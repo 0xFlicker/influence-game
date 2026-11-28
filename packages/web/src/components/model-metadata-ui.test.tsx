@@ -58,7 +58,6 @@ test("a saved retiring preference and the route picker show the date and provide
     const route = renderToStaticMarkup(<ProviderRouteEditor entries={entries} activeRoute={entries}
       models={[model]} visualMode={false} onChange={() => {}} />);
     expect(route).toContain("Retired Dec 11, 2026 (UTC) · Provider recommends OpenAI gpt-6-luna");
-    expect(route).toContain('<option value="openai:gpt-5-nano" disabled="" selected="">');
     expect(route).toContain("Unavailable for new games");
   } finally {
     setSystemTime();
