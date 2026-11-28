@@ -12,6 +12,8 @@ Edit a character's preference in its editor. Admin creation has separate contest
 
 ## Authority and recovery
 
+When creating an Influence or Werewolf game in Admin, type a model name, provider or ID into any contestant or House route dropdown. Use the arrow keys and Enter or click a result to select it. The exact model ID field below each dropdown also accepts manual entry.
+
 The character editor uses a searchable model combobox in a compact preference row. Type a model name, provider or ID to filter; arrow keys navigate and Enter selects. Selection updates the form draft; **Save changes** persists it atomically with the other edits. Cancel discards the change. Admins/sysops can expand “Use an exact model ID” for manual entry. The preference remains operational metadata outside content moderation; the best-effort notice stays beside the control.
 
 `MODEL_CATALOG` and `modelCatalogEntryById` expose resolved model records: audited provider capabilities and the provider-qualified rate card are attached before API, UI, or runtime consumers read them. The inventory adds discovery availability; game creation has no separate model facts or descriptive catalog. Unknown prices remain null, never another model's price. Capability evidence and exact-schema requirements remain structured diagnostics, not picker warning prose.

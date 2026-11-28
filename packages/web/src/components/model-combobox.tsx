@@ -1,18 +1,19 @@
 "use client";
 
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState, type Ref } from "react";
 import {
   autoUpdate, flip, FloatingPortal, offset, shift, size,
   useDismiss, useFloating, useInteractions, useListNavigation, useMergeRefs, useRole,
 } from "@floating-ui/react";
 import styles from "./model-combobox.module.css";
 
-export function ModelCombobox({ label, value, options, onChange, onOpen, disabled = false }: {
+export function ModelCombobox({ label, value, options, onChange, onOpen, inputRef, disabled = false }: {
   label: string;
   value: string;
   options: readonly { value: string; label: string; detail?: string; disabled?: boolean }[];
   onChange: (value: string) => void;
   onOpen?: () => void;
+  inputRef?: Ref<HTMLInputElement>;
   disabled?: boolean;
 }) {
   const id = useId();
@@ -47,7 +48,7 @@ export function ModelCombobox({ label, value, options, onChange, onOpen, disable
       });
     } })],
   });
-  const referenceRef = useMergeRefs([input, setReference]);
+  const referenceRef = useMergeRefs([input, setReference, inputRef]);
   const dismiss = useDismiss(context);
   const role = useRole(context, { role: "combobox" });
   const navigation = useListNavigation(context, {

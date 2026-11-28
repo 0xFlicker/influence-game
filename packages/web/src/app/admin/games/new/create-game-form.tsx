@@ -8,6 +8,7 @@ import { createWerewolfLobby } from "@/lib/werewolf-api";
 import type { WerewolfSetup } from "@influence/engine/werewolf/types";
 import { useRouter } from "next/navigation";
 import { MODEL_CATALOG, MODEL_REASONING_POLICIES, modelCatalogEntryById } from "@influence/engine/model-catalog";
+import { ModelCombobox } from "@/components/model-combobox";
 import { ModelPricing } from "@/components/model-pricing";
 import { ModelRetirement, modelRetirement } from "@/components/model-retirement";
 import { isHouseModelCutoffActive, isModelRetired, type HouseModelCutoff, type HouseModelCutoffs } from "@influence/engine/model-route-metadata";
@@ -426,14 +427,14 @@ export function ProviderRouteEditor({
   cutoffs?: HouseModelCutoffs;
   onChange: (entries: ProviderRouteEntry[]) => void;
 }) {
-  const modelSelectRefs = useRef<Record<string, HTMLSelectElement | null>>({});
+  const modelInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const pendingFocusId = useRef<string | null>(null);
 
   useEffect(() => {
     const pending = pendingFocusId.current;
     if (!pending) return;
     pendingFocusId.current = null;
-    window.requestAnimationFrame(() => modelSelectRefs.current[pending]?.focus());
+    window.requestAnimationFrame(() => modelInputRefs.current[pending]?.focus());
   }, [entries]);
 
   function updateEntry(index: number, update: Partial<ProviderRouteEntry>) {
@@ -502,11 +503,24 @@ export function ProviderRouteEditor({
 
       <div className="space-y-3">
         {entries.map((entry, index) => {
+          const slotLabel = `${labelPrefix}${index === 0 ? "Primary" : `Fallback ${index}`}`;
           const selectedModel = models.find((model) => model.catalogId === entry.catalogId);
           const allowedPolicies = selectedModel?.allowedReasoningPolicies ?? ["action-policy"];
           const textOnly = visualMode && !supportsVisualMode(entry.catalogId, models);
           const activeIndex = activeRoute.findIndex(active => active.catalogId === entry.catalogId);
           const error = routeEntryError(entry, activeIndex, selectedModel, cutoffs[entry.catalogId]);
+          const options = models.map(model => {
+            const selectedElsewhere = entries.some((other, otherIndex) => otherIndex !== index && other.catalogId === model.catalogId);
+            const unavailable = !model.configured;
+            const retirement = modelRetirement(model.catalogId, model.metadata, cutoffs[model.catalogId]);
+            const status = selectedElsewhere ? "Already used" : unavailable ? "Unavailable" : undefined;
+            return {
+              value: model.catalogId,
+              label: model.displayName,
+              detail: [status, retirement?.text].filter(Boolean).join(" · "),
+              disabled: selectedElsewhere || unavailable || retirement?.retired,
+            };
+          });
           return (
             <fieldset
               key={entry.uiId}
@@ -565,45 +579,18 @@ export function ProviderRouteEditor({
               </div>
 
               <div className={`grid gap-4 ${index === 0 ? "md:grid-cols-1" : "md:grid-cols-[minmax(0,1fr)_11rem]"}`}>
-                <label className="block">
-                  <span className="mb-2 block text-xs font-medium uppercase tracking-[0.14em] text-white/40">
-                    Model
-                  </span>
-                  <select
-                    ref={(node) => { modelSelectRefs.current[entry.uiId] = node; }}
-                    aria-label={`${labelPrefix}${index === 0 ? "Primary" : `Fallback ${index}`} model`}
+                <div className="min-w-0">
+                  <ModelCombobox
+                    inputRef={node => { modelInputRefs.current[entry.uiId] = node; }}
+                    label={`${slotLabel} model`}
                     value={entry.catalogId}
-                    onChange={(event) => selectModel(index, event.target.value)}
-                    className="w-full rounded-lg border border-white/10 bg-[#09090c] px-3 py-2.5 text-sm text-white outline-none transition-colors focus:border-indigo-500"
-                  >
-                    {!selectedModel && <option value={entry.catalogId}>{entry.catalogId}</option>}
-                    {models.map((model) => {
-                      const selectedElsewhere = entries.some(
-                        (other, otherIndex) => otherIndex !== index && other.catalogId === model.catalogId,
-                      );
-                      const unavailable = !model.configured;
-                      const retirement = modelRetirement(model.catalogId, model.metadata, cutoffs[model.catalogId]);
-                      return (
-                        <option
-                          key={model.catalogId}
-                          value={model.catalogId}
-                          disabled={selectedElsewhere || unavailable || retirement?.retired}
-                        >
-                          {model.displayName}
-                          {selectedElsewhere
-                            ? " (already used)"
-                            : unavailable
-                              ? " (unavailable)"
-                              : ""}
-                          {retirement ? ` · ${retirement.text}` : ""}
-                        </option>
-                      );
-                    })}
-                  </select>
-                  <input aria-label={`${labelPrefix}${index === 0 ? "Primary" : `Fallback ${index}`} exact model ID`} value={entry.catalogId} onInput={event => selectModel(index, event.currentTarget.value)} className="mt-2 w-full rounded border border-white/10 bg-[#09090c] px-3 py-2 text-xs" />
+                    options={options}
+                    onChange={catalogId => selectModel(index, catalogId)}
+                  />
+                  <input aria-label={`${slotLabel} exact model ID`} value={entry.catalogId} onInput={event => selectModel(index, event.currentTarget.value)} className="mt-2 w-full rounded border border-white/10 bg-[#09090c] px-3 py-2 text-xs" />
                   <ModelRetirement catalogId={entry.catalogId} metadata={selectedModel?.metadata} cutoff={cutoffs[entry.catalogId]} />
                   <ModelPricing rateCard={(selectedModel?.metadata ?? modelCatalogEntryById(entry.catalogId)?.metadata)?.rateCard} />
-                </label>
+                </div>
 
                 {index > 0 && (
                   <label className="block">

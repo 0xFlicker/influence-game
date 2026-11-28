@@ -13,10 +13,11 @@ mock.module("next/navigation", () => ({
 const { CreateGameForm } = await import("./create-game-form");
 
 const originalFetch = globalThis.fetch;
-const originalWindow = globalThis.window;
-const originalDocument = globalThis.document;
-const originalNavigator = globalThis.navigator;
-const originalLocalStorage = globalThis.localStorage;
+const domGlobals = [
+  "window", "document", "navigator", "localStorage", "HTMLElement", "Element", "Node",
+  "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver",
+] as const;
+const originalGlobals = new Map(domGlobals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 let activeWindow: HappyDOMWindow | null = null;
 
 afterEach(async () => {
@@ -24,12 +25,13 @@ afterEach(async () => {
   await act(async () => { cleanup(); });
   pushed.length = 0;
   globalThis.fetch = originalFetch;
-  Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow });
-  Object.defineProperty(globalThis, "document", { configurable: true, value: originalDocument });
-  Object.defineProperty(globalThis, "navigator", { configurable: true, value: originalNavigator });
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalLocalStorage });
   activeWindow?.close();
   activeWindow = null;
+  for (const key of domGlobals) {
+    const descriptor = originalGlobals.get(key);
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 describe("new game form", () => {
@@ -44,6 +46,34 @@ describe("new game form", () => {
     const rounds = mounted.getByPlaceholderText("e.g. 9") as HTMLInputElement;
     expect(rounds.min).toBe("5");
     expect(rounds.max).toBe("16");
+  });
+
+  test.each(["influence", "werewolf"] as const)("searches contestant and House model routes when creating %s", async initialKind => {
+    installDom();
+    const inventory = providerInventory();
+    inventory.models.find(model => model.catalogId === "katana:deepseek-v3")!.configured = false;
+    const requests = mock(async () => jsonResponse(inventory));
+    globalThis.fetch = requests as unknown as typeof fetch;
+    const mounted = await act(async () => render(<CreateGameForm initialKind={initialKind} />));
+
+    const primary = mounted.getByRole("combobox", { name: "Primary model" }) as HTMLInputElement;
+    fireEvent.click(primary);
+    const choices = within(mounted.getByRole("listbox", { name: "Primary model" }));
+    fireEvent.input(primary, { target: { value: "haiku" } });
+    expect(choices.getByRole("option").getAttribute("aria-disabled")).toBe("true");
+    expect(choices.getByRole("option").textContent).toContain("Already used");
+    fireEvent.input(primary, { target: { value: "deepseek" } });
+    expect(choices.getByRole("option").getAttribute("aria-disabled")).toBe("true");
+    expect(choices.getByRole("option").textContent).toContain("Unavailable");
+    fireEvent.input(primary, { target: { value: "GLM 5.2" } });
+    expect(choices.getAllByRole("option")).toHaveLength(1);
+    fireEvent.keyDown(primary, { key: "Enter" });
+    expect(primary.value).toBe("Katana GLM 5.2");
+    expect(requests).toHaveBeenCalledTimes(1);
+
+    await chooseModel(mounted, "House Fallback 1 model", "katana:glm-5-2");
+    expect((mounted.getByRole("textbox", { name: "House Fallback 1 exact model ID" }) as HTMLInputElement).value).toBe("katana:glm-5-2");
+    expect((mounted.getByRole("spinbutton", { name: "House Fallback 1 max calls per game" }) as HTMLInputElement).value).toBe("1000");
   });
 
   test("selects allowed models with checkboxes and submits only unchecked exclusions", async () => {
@@ -107,12 +137,11 @@ describe("new game form", () => {
     expect(mounted.queryByText(/Could not refresh model catalogs/)).toBeNull();
     expect(mounted.queryByText(/Curated models and exact IDs/)).toBeNull();
     expect(mounted.queryByText(/Live model inventory is unavailable/)).toBeNull();
-    const fallback = mounted.getByRole("combobox", { name: "Fallback 1 model" }) as HTMLSelectElement;
+    const fallback = mounted.getByRole("combobox", { name: "Fallback 1 model" }) as HTMLInputElement;
     expect(fallback.value).toBe("anthropic:claude-haiku-5-5");
     expect(fallback.disabled).toBe(false);
-    const primary = mounted.getByRole("combobox", { name: "Primary model" }) as HTMLSelectElement;
-    fireEvent.change(primary, { target: { value: "katana:grok-4-5" } });
-    expect(primary.value).toBe("katana:grok-4-5");
+    await chooseModel(mounted, "Primary model", "katana:grok-4-5");
+    expect((mounted.getByRole("combobox", { name: "Primary model" }) as HTMLInputElement).value).toBe("xAI Grok 4.5");
   });
 
   test("does not automatically add a fallback from a failed provider listing", async () => {
@@ -125,10 +154,12 @@ describe("new game form", () => {
       expect(String(request)).toEndWith("/api/provider-models");
       return jsonResponse(inventory);
     }) as typeof fetch;
-    const mounted = render(<CreateGameForm />);
-    await waitFor(() => expect((mounted.getByRole("combobox", { name: "Primary model" }) as HTMLSelectElement).options.length).toBe(inventory.models.length));
+    const mounted = await act(async () => render(<CreateGameForm />));
+    fireEvent.click(mounted.getByRole("combobox", { name: "Primary model" }));
+    const primaryOptions = within(mounted.getByRole("listbox", { name: "Primary model" }));
+    expect(primaryOptions.getAllByRole("option")).toHaveLength(inventory.models.length);
     expect(mounted.queryByRole("combobox", { name: "Fallback 1 model" })).toBeNull();
-    expect(mounted.getAllByRole("option", { name: "xAI Grok 4.6" }).length).toBeGreaterThan(0);
+    expect(primaryOptions.getByRole("option", { name: /xAI Grok 4.6/ })).not.toBeNull();
   });
 
   test("saves an experimental House route and its own capped fallback without changing contestants", async () => {
@@ -169,9 +200,7 @@ describe("new game form", () => {
       bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
       return jsonResponse({ id: "luna-game", slug: "luna-visual" }, 201);
     }) as typeof fetch;
-    const mounted = render(<CreateGameForm />);
-    await waitFor(() => expect(mounted.getAllByRole("option", { name: "OpenAI gpt-6-luna" })[0]).not.toBeNull());
-    fireEvent.change(mounted.getByRole("combobox", { name: "Primary model" }), { target: { value: model.id } });
+    const mounted = await act(async () => render(<CreateGameForm />));
     fireEvent.click(mounted.getByRole("checkbox", { name: /Visual Mode/ }));
     expect(mounted.queryByText(/These provider slots do not support image input/)).toBeNull();
     fireEvent.click(mounted.getByRole("button", { name: /Create .* Game/ }));
@@ -238,7 +267,7 @@ describe("new game form", () => {
     }) as typeof fetch;
     const mounted = render(<CreateGameForm />);
     await configureTextFallbacks(mounted);
-    fireEvent.change(mounted.getByRole("combobox", { name: "Primary model" }), { target: { value: "katana:deepseek-v3" } });
+    await chooseModel(mounted, "Primary model", "katana:deepseek-v3");
     fireEvent.click(mounted.getByRole("checkbox", { name: /Visual Mode/ }));
     fireEvent.click(mounted.getByRole("button", { name: /Create .* Game/ }));
     await waitFor(() => expect(pushed).toEqual(["/games/text-visual"]));
@@ -257,7 +286,7 @@ describe("new game form", () => {
     const mounted = render(<CreateGameForm />);
     await configureTextFallbacks(mounted);
     fireEvent.click(mounted.getByRole("checkbox", { name: /Visual Mode/ }));
-    fireEvent.change(mounted.getByRole("combobox", { name: "Fallback 1 model" }), { target: { value: "openai:gpt-5.6-luna" } });
+    await chooseModel(mounted, "Fallback 1 model", "openai:gpt-5.6-luna");
     expect(mounted.container.querySelectorAll('[data-visual-skipped="true"]').length).toBe(0);
     expect((mounted.getByRole("spinbutton", { name: "Fallback 1 max calls per game" }) as HTMLInputElement).disabled).toBe(false);
   });
@@ -275,10 +304,10 @@ describe("new game form", () => {
     expect(mounted.queryByText(/Mixed/)).toBeNull();
     expect(mounted.getAllByText("Adaptive").length).toBe(6);
 
-    const routeSelectors = Array.from(mounted.container.querySelectorAll<HTMLSelectElement>(
-      'select[aria-label$="model"]',
+    const routeIds = Array.from(mounted.container.querySelectorAll<HTMLInputElement>(
+      'input[aria-label$="exact model ID"]',
     ));
-    expect(routeSelectors.map((select) => select.value)).toEqual([
+    expect(routeIds.map(input => input.value)).toEqual([
       "openai:gpt-6-luna",
       "anthropic:claude-haiku-5-5",
       "xai:grok-4.3",
@@ -287,11 +316,11 @@ describe("new game form", () => {
       "xai:grok-4.3",
     ]);
 
-    const options = Array.from(mounted.container.querySelectorAll("option"))
-      .map((option) => option.textContent);
-    expect(options).toContain("xAI Grok 4.5");
-    expect(options).toContain("Katana GLM 5.2");
-    expect(options).toContain("Katana deepseek-v3");
+    fireEvent.click(mounted.getByRole("combobox", { name: "Primary model" }));
+    const choices = within(mounted.getByRole("listbox", { name: "Primary model" }));
+    for (const name of [/xAI Grok 4.5/, /Katana GLM 5.2/, /Katana deepseek-v3/]) {
+      expect(choices.getByRole("option", { name })).not.toBeNull();
+    }
   });
 
   test("reorders the route and submits only the sealed provider manifest", async () => {
@@ -443,9 +472,11 @@ describe("new game form", () => {
     const mounted = render(<CreateGameForm />);
     await waitFor(() => expect(mounted.getAllByText("Fallback 1").length).toBeGreaterThan(0));
     expect(mounted.getAllByText("Fallback 2").length).toBeGreaterThan(0);
-    const glmOption = Array.from(mounted.container.querySelectorAll("option"))
-      .find((option) => option.value === "katana:glm-5-2");
-    expect(glmOption?.disabled).toBe(false);
+    const primary = mounted.getByRole("combobox", { name: "Primary model" });
+    fireEvent.click(primary);
+    const options = within(mounted.getByRole("listbox", { name: "Primary model" }));
+    expect(options.getByRole("option", { name: /Katana GLM 5.2/ }).hasAttribute("aria-disabled")).toBe(false);
+    fireEvent.keyDown(primary, { key: "Escape" });
 
     const maxCallsInput = mounted.getByRole("spinbutton", {
       name: "Fallback 1 max calls per game",
@@ -456,11 +487,18 @@ describe("new game form", () => {
 });
 
 function installDom() {
-  activeWindow = new HappyDOMWindow({ url: "https://influence.test/admin/games/new" });
-  Object.defineProperty(globalThis, "window", { configurable: true, value: activeWindow });
-  Object.defineProperty(globalThis, "document", { configurable: true, value: activeWindow.document });
-  Object.defineProperty(globalThis, "navigator", { configurable: true, value: activeWindow.navigator });
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: activeWindow.localStorage });
+  const window = new HappyDOMWindow({ url: "https://influence.test/admin/games/new" });
+  activeWindow = window;
+  const values = {
+    window, document: window.document, navigator: window.navigator, localStorage: window.localStorage,
+    HTMLElement: window.HTMLElement, Element: window.Element, Node: window.Node,
+    getComputedStyle: window.getComputedStyle.bind(window), ResizeObserver: window.ResizeObserver,
+    requestAnimationFrame: window.requestAnimationFrame.bind(window),
+    cancelAnimationFrame: window.cancelAnimationFrame.bind(window),
+  };
+  for (const key of domGlobals) {
+    Object.defineProperty(globalThis, key, { configurable: true, value: values[key] });
+  }
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -542,12 +580,21 @@ function providerInventory() {
   };
 }
 
+async function chooseModel(mounted: ReturnType<typeof render>, label: string, catalogId: string) {
+  const input = mounted.getByRole("combobox", { name: label });
+  fireEvent.click(input);
+  fireEvent.input(input, { target: { value: catalogId } });
+  const list = within(mounted.getByRole("listbox", { name: label }));
+  const option = await list.findByText(catalogId, { selector: '[role="option"] span' });
+  fireEvent.click(option);
+}
+
 async function configureTextFallbacks(mounted: ReturnType<typeof render>) {
-  await waitFor(() => expect(mounted.getAllByRole("option", { name: "Katana GLM 5.2" }).length).toBeGreaterThan(0));
+  await act(async () => {});
   if (!mounted.queryByRole("combobox", { name: "Fallback 1 model" })) fireEvent.click(mounted.getByRole("button", { name: "+ Add fallback" }));
-  fireEvent.change(mounted.getByRole("combobox", { name: "Fallback 1 model" }), { target: { value: "katana:glm-5-2" } });
+  await chooseModel(mounted, "Fallback 1 model", "katana:glm-5-2");
   if (!mounted.queryByRole("combobox", { name: "Fallback 2 model" })) fireEvent.click(mounted.getByRole("button", { name: "+ Add fallback" }));
-  fireEvent.change(mounted.getByRole("combobox", { name: "Fallback 2 model" }), { target: { value: "katana:grok-4-5" } });
+  await chooseModel(mounted, "Fallback 2 model", "katana:grok-4-5");
 }
 
 
