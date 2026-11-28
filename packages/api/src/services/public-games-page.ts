@@ -10,13 +10,15 @@ export interface PublicGamesFilter {
 }
 export interface PublicGamesPosition { rank: number; time: string | null; id: string }
 
+const CURSOR_VERSION = 2;
+
 function fingerprint(filter: PublicGamesFilter): string {
   return createHash("sha256").update(JSON.stringify([filter.kind,filter.status,filter.collection,filter.season,filter.category,filter.excludeSeason])).digest("base64url");
 }
 
 export function encodePublicGamesCursor(filter: PublicGamesFilter, position: PublicGamesPosition): string {
   if (!validPosition(position)) throw new Error("Invalid game cursor");
-  return Buffer.from(JSON.stringify([1,fingerprint(filter),position])).toString("base64url");
+  return Buffer.from(JSON.stringify([CURSOR_VERSION,fingerprint(filter),position])).toString("base64url");
 }
 
 export function decodePublicGamesCursor(filter: PublicGamesFilter, cursor: string): PublicGamesPosition | null {
@@ -25,7 +27,7 @@ export function decodePublicGamesCursor(filter: PublicGamesFilter, cursor: strin
     const bytes = Buffer.from(cursor,"base64url");
     if (bytes.toString("base64url")!==cursor) return null;
     const value: unknown = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
-    return Array.isArray(value) && value.length===3 && value[0]===1 && value[1]===fingerprint(filter) && validPosition(value[2]) ? value[2] : null;
+    return Array.isArray(value) && value.length===3 && value[0]===CURSOR_VERSION && value[1]===fingerprint(filter) && validPosition(value[2]) ? value[2] : null;
   } catch { return null; }
 }
 

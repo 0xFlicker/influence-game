@@ -13,7 +13,7 @@ test("direct library pages both kinds in status order with filters and stable cu
   const app=createPublicGamesPageRoutes(db);
   await db.insert(schema.seasons).values({id:"season-a",slug:"season-a",name:"Season Alpha",status:"active"});
   const config=JSON.stringify({visibility:"public",providerManifest:[{catalogId:DEFAULT_MODEL_CATALOG_ID}]});
-  const games=Array.from({length:130},(_,i)=>({id:`game-${String(i).padStart(3,"0")}`,slug:`room-${String(i).padStart(3,"0")}`,gameKind:i%2 ? "werewolf" as const : "influence" as const,status:(["waiting","in_progress","suspended","completed","cancelled"] as const)[i%5]!,seasonId:i%2===0 && i%4===0 ? "season-a" : null,trackType:i%4===2 ? "free" as const : "custom" as const,config,createdAt:new Date(Date.UTC(2026,0,1,0,0,i)).toISOString()}));
+  const games=Array.from({length:130},(_,i)=>({id:`game-${String(i).padStart(3,"0")}`,slug:`room-${String(i).padStart(3,"0")}`,gameKind:i%2 ? "werewolf" as const : "influence" as const,status:(["waiting","in_progress","suspended","completed","cancelled"] as const)[i%5]!,seasonId:i%2===0 && i%4===0 ? "season-a" : null,trackType:i%4===2 ? "free" as const : "custom" as const,config,createdAt:new Date(Date.UTC(2026,0,1,0,0,i)).toISOString(),endedAt:i%5===3 ? new Date(Date.UTC(2026,0,2,0,0,i)).toISOString() : null}));
   await db.insert(schema.games).values(games);
   await db.insert(schema.gameEpisodePresentations).values(games.map((game,i)=>({gameId:game.id,title:i===1 ? "Rare title" : `Episode ${i}`,description:"Public teaser"})));
   await db.insert(schema.games).values([
@@ -67,6 +67,38 @@ test("direct library pages both kinds in status order with filters and stable cu
   expect((await app.request("/api/public-games/page?q=Rare%20title")).status).toBe(400);
 });
 
+test("completed games seek by finish time across game types, with undated games last", async () => {
+  const db = await setupTestDB();
+  const app = createPublicGamesPageRoutes(db);
+  const config = JSON.stringify({ visibility: "public", providerManifest: [{ catalogId: DEFAULT_MODEL_CATALOG_ID }] });
+  const games = [
+    { id: "finished-latest", gameKind: "influence", createdAt: "2026-01-01T00:00:00Z", endedAt: "2026-01-06T02:00:00+01:00" },
+    { id: "finished-tie-b", gameKind: "werewolf", createdAt: "2026-01-02T00:00:00Z", endedAt: "2026-01-06T00:00:00Z" },
+    { id: "finished-tie-a", gameKind: "influence", createdAt: "2026-01-03T00:00:00Z", endedAt: "2026-01-06T01:00:00+01:00" },
+    { id: "undated", gameKind: "werewolf", createdAt: "2026-01-04T00:00:00Z", endedAt: null },
+    { id: "invalid-finish", gameKind: "influence", createdAt: "2026-01-05T00:00:00Z", endedAt: "invalid" },
+  ] as const;
+  await db.insert(schema.games).values(games.map(game => ({ ...game, slug: game.id, status: "completed" as const, config })));
+
+  const ids: string[] = [];
+  let cursor: string | null = null;
+  for (let i = 0; i < games.length; i++) {
+    const params = new URLSearchParams({ status: "completed", limit: "1" });
+    if (cursor) params.set("cursor", cursor);
+    const response = await app.request(`/api/public-games/page?${params}`);
+    expect(response.status).toBe(200);
+    const page = await response.json() as { items: Array<{ game: { id: string; completedAt?: string } }>; nextCursor: string | null };
+    expect(page.items).toHaveLength(1);
+    const game = page.items[0]!.game;
+    ids.push(game.id);
+    expect(game.completedAt).toBe(games.find(row => row.id === game.id)?.endedAt ?? undefined);
+    cursor = page.nextCursor;
+    if (!cursor) break;
+  }
+  expect(ids).toEqual(["finished-latest", "finished-tie-b", "finished-tie-a", "undated", "invalid-finish"]);
+  expect(cursor).toBeNull();
+});
+
 test("direct index functions are timezone-stable, fail closed, and migration is additive", async () => {
   const db=await setupTestDB();
   const [row]=await db.execute<{same:boolean;bad_time:boolean;bad_json:boolean;nonpublic:boolean}>(sql`
@@ -85,6 +117,9 @@ test("status cursors reject malformed ranks and filters", () => {
   expect(decodePublicGamesCursor(filter,cursor)).toEqual({rank:-3,time:null,id:"game"});
   expect(decodePublicGamesCursor({...filter,kind:"werewolf"},cursor)).toBeNull();
   const value=JSON.parse(Buffer.from(cursor,"base64url").toString("utf8"));
+  value[0]=1;
+  expect(decodePublicGamesCursor(filter,Buffer.from(JSON.stringify(value)).toString("base64url"))).toBeNull();
+  value[0]=2;
   value[2].rank=42;
   expect(decodePublicGamesCursor(filter,Buffer.from(JSON.stringify(value)).toString("base64url"))).toBeNull();
 });

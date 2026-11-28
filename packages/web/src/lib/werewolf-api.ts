@@ -4,7 +4,7 @@ import type { WerewolfAudience } from "@influence/engine/werewolf/observation";
 import type { WerewolfWatchPosition } from "@influence/engine/werewolf/watch-contract";
 import type { WerewolfPreset } from "@influence/engine/werewolf/types";
 
-export interface WerewolfGameSummary { episode?: import("./api").EpisodePresentation; gameKind: "werewolf"; id: string; slug: string; status: GameStatus; playerCount: number; joinedPlayers: number; modelLabel: string; createdAt: string }
+export interface WerewolfGameSummary { episode?: import("./api").EpisodePresentation; gameKind: "werewolf"; id: string; slug: string; status: GameStatus; playerCount: number; joinedPlayers: number; modelLabel: string; createdAt: string; completedAt?: string }
 export interface WerewolfLobbyData {
   episode?: import("./api").EpisodePresentation;
   id: string; slug: string; visibility: import("./api").GameVisibility; status: GameStatus; started: boolean; playerCount: number; modelLabel: string; preset: WerewolfPreset;

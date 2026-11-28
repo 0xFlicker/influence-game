@@ -2,16 +2,16 @@ import postgres from "postgres";
 
 /** These indexes are built separately because the normal migrator is transactional. */
 const INDEXES = [
-  { name: "games_public_browse_order_idx", prefix: "" },
-  { name: "games_public_browse_kind_idx", prefix: "game_kind, " },
-  { name: "games_public_browse_status_idx", prefix: "status, " },
-  { name: "games_public_browse_season_idx", prefix: "season_id, " },
-  { name: "games_public_browse_kind_status_idx", prefix: "game_kind, status, " },
+  { name: "games_public_browse_order_v2_idx", prefix: "" },
+  { name: "games_public_browse_kind_v2_idx", prefix: "game_kind, " },
+  { name: "games_public_browse_status_v2_idx", prefix: "status, " },
+  { name: "games_public_browse_season_v2_idx", prefix: "season_id, " },
+  { name: "games_public_browse_kind_status_v2_idx", prefix: "game_kind, status, " },
 ] as const;
 
 const rank = "(CASE status WHEN 'waiting' THEN 0 WHEN 'in_progress' THEN -1 WHEN 'suspended' THEN -2 WHEN 'completed' THEN -3 ELSE -4 END)";
 const canonicalRank = "( CASE status WHEN 'waiting'::text THEN 0 WHEN 'in_progress'::text THEN '-1'::integer WHEN 'suspended'::text THEN '-2'::integer WHEN 'completed'::text THEN '-3'::integer ELSE '-4'::integer END)";
-const canonicalTail = `COALESCE(public.public_game_sort_time(created_at), '-infinity'::timestamp with time zone) DESC, id COLLATE "C" DESC) WHERE ((hidden_at IS NULL) AND public.public_game_is_public(config))`;
+const canonicalTail = `COALESCE(public.public_game_sort_time( CASE status WHEN 'completed'::text THEN ended_at ELSE created_at END), '-infinity'::timestamp with time zone) DESC, id COLLATE "C" DESC) WHERE ((hidden_at IS NULL) AND public.public_game_is_public(config))`;
 const normalized = (value: string) => value.replace(/\s+/g, " ").trim();
 
 type Index = (typeof INDEXES)[number];
@@ -69,7 +69,7 @@ export async function ensurePublicBrowseIndexes(databaseUrl: string): Promise<vo
       for (const index of INDEXES) {
         requireConnection();
         if (await indexExists(connection, index)) continue;
-        await connection.unsafe(`CREATE INDEX CONCURRENTLY ${index.name} ON public.games (${index.prefix}${rank} DESC, (coalesce(public.public_game_sort_time(created_at),'-infinity'::timestamptz)) DESC, id COLLATE "C" DESC) WHERE hidden_at IS NULL AND public.public_game_is_public(config)`);
+        await connection.unsafe(`CREATE INDEX CONCURRENTLY ${index.name} ON public.games (${index.prefix}${rank} DESC, (coalesce(public.public_game_sort_time(CASE status WHEN 'completed' THEN ended_at ELSE created_at END),'-infinity'::timestamptz)) DESC, id COLLATE "C" DESC) WHERE hidden_at IS NULL AND public.public_game_is_public(config)`);
         requireConnection();
         if (!await indexExists(connection, index)) throw new Error(`Index ${index.name} was not found after creation`);
       }

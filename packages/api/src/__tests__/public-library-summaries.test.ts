@@ -21,7 +21,7 @@ test("selected public-summary readers preserve both existing list responses", as
   const directInfluence = await readPublicInfluenceSummaries(db, [influence!], { includeEpisodeNumbers: true });
   const directWerewolf = await readPublicWerewolfSummaries(db, [{
     id: werewolf!.id, slug: werewolf!.slug, status: werewolf!.status, gameKind: werewolf!.gameKind,
-    seasonId: werewolf!.seasonId, config: werewolf!.config, createdAt: werewolf!.createdAt, playerCount: werewolf!.maxPlayers,
+    seasonId: werewolf!.seasonId, config: werewolf!.config, createdAt: werewolf!.createdAt, endedAt: werewolf!.endedAt, playerCount: werewolf!.maxPlayers,
   }], { includeEpisodeNumbers: true });
   const influenceResponse = await createGameRoutes(db).request("/api/games");
   const werewolfResponse = await createWerewolfRoutes(db).request("/api/werewolf");
@@ -45,6 +45,7 @@ test("Werewolf search source includes public games older than the legacy 100 wit
     id: `search-wolf-${String(i).padStart(3, "0")}`, slug: `search-wolf-${String(i).padStart(3, "0")}`,
     gameKind: "werewolf" as const, status: "completed" as const, config,
     createdAt: new Date(Date.UTC(2025, 0, 1, 0, 0, i)).toISOString(),
+    endedAt: i === 0 ? "2026-01-03T00:00:00.000Z" : null,
   })));
   await db.insert(schema.games).values([
     { id: "search-hidden", slug: "search-hidden", gameKind: "werewolf", config, hiddenAt: "2026-01-01", createdAt: "2030-01-01T00:00:00.000Z" },
@@ -57,10 +58,12 @@ test("Werewolf search source includes public games older than the legacy 100 wit
   expect(legacyResponse.status).toBe(200); expect(searchResponse.status).toBe(200);
   expect(searchResponse.headers.get("cache-control")).toContain("no-store");
   const legacy = await legacyResponse.json() as Array<{id:string}>;
-  const search = await searchResponse.json() as Array<{id:string;config?:unknown;episode?:{title:string}}>;
+  const search = await searchResponse.json() as Array<{id:string;config?:unknown;completedAt?:string;episode?:{title:string}}>;
   expect(legacy).toHaveLength(100); expect(legacy.some(game=>game.id==="search-wolf-000")).toBe(false);
   expect(search).toHaveLength(125); expect(legacy).toEqual(search.slice(0, 100));
-  expect(search.find(game=>game.id==="search-wolf-000")?.episode?.title).toBe("Ancient moon");
+  expect(search.find(game=>game.id==="search-wolf-000")).toMatchObject({
+    episode: { title: "Ancient moon" }, completedAt: "2026-01-03T00:00:00.000Z",
+  });
   expect(search.some(game=>game.id==="search-hidden" || game.id==="search-unlisted")).toBe(false);
   expect(search.every(game=>!("config" in game))).toBe(true);
   const enabled = process.env.NEXT_PUBLIC_ENABLED_GAMES;

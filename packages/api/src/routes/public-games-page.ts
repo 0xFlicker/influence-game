@@ -32,7 +32,8 @@ export function createPublicGamesPageRoutes(db: DrizzleDB) {
     catch { return c.json({error:"Invalid game page query"},400); }
     const {filter}=request, kinds=enabledGameKinds().filter(kind=>filter.kind==="all" || filter.kind===kind);
     if (!kinds.length) return c.json({items:[],nextCursor:null});
-    const g=schema.games, rawTime=sql`public.public_game_sort_time(${g.createdAt})`;
+    const g=schema.games;
+    const rawTime=sql`public.public_game_sort_time(CASE ${g.status} WHEN 'completed' THEN ${g.endedAt} ELSE ${g.createdAt} END)`;
     const rank=sql<number>`CASE ${g.status} WHEN 'waiting' THEN 0 WHEN 'in_progress' THEN -1 WHEN 'suspended' THEN -2 WHEN 'completed' THEN -3 ELSE -4 END`;
     const sort=sql`coalesce(${rawTime},'-infinity'::timestamptz)`;
     const predicates: SQL[]=[inArray(g.gameKind,kinds),isNull(g.hiddenAt),sql`public.public_game_is_public(${g.config})`];
@@ -55,7 +56,7 @@ export function createPublicGamesPageRoutes(db: DrizzleDB) {
         const candidates=rows.slice(0,budget), source=candidates.map(row=>row.game);
         const [influence,wolves]=await Promise.all([
           readPublicInfluenceSummaries(tx,source.filter(game=>game.gameKind==="influence"),{includeEpisodeNumbers:false,includeKernelHealth:false}),
-          readPublicWerewolfSummaries(tx,source.filter(game=>game.gameKind==="werewolf").map(game=>({id:game.id,slug:game.slug,status:game.status,gameKind:game.gameKind,seasonId:game.seasonId,config:game.config,createdAt:game.createdAt,playerCount:game.maxPlayers})),{includeEpisodeNumbers:false}),
+          readPublicWerewolfSummaries(tx,source.filter(game=>game.gameKind==="werewolf").map(game=>({id:game.id,slug:game.slug,status:game.status,gameKind:game.gameKind,seasonId:game.seasonId,config:game.config,createdAt:game.createdAt,endedAt:game.endedAt,playerCount:game.maxPlayers})),{includeEpisodeNumbers:false}),
         ]);
         const byId=new Map<string,Item>([...influence.map(game=>[game.id,{kind:"influence" as const,game}] as const),...wolves.map(game=>[game.id,{kind:"werewolf" as const,game}] as const)]);
         const items:Item[]=[]; let consumed=0;

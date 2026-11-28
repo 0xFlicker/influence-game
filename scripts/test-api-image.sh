@@ -47,12 +47,12 @@ if check_output="$(docker run --rm --network "$scope" -e DATABASE_URL="$fixture_
   echo "Browse index check unexpectedly passed before the indexes were built" >&2
   exit 1
 fi
-if [[ "$check_output" != *"Required index games_public_browse_order_idx is missing"* ]]; then
+if [[ "$check_output" != *"Required index games_public_browse_order_v2_idx is missing"* ]]; then
   echo "Browse index check failed for an unexpected reason: $check_output" >&2
   exit 1
 fi
 index_count="$(docker exec "$db" psql -U influence -d image_check -Atqc \
-  "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN ('games_public_browse_order_idx', 'games_public_browse_kind_idx', 'games_public_browse_status_idx', 'games_public_browse_season_idx', 'games_public_browse_kind_status_idx')")"
+  "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN ('games_public_browse_order_v2_idx', 'games_public_browse_kind_v2_idx', 'games_public_browse_status_v2_idx', 'games_public_browse_season_v2_idx', 'games_public_browse_kind_status_v2_idx')")"
 if [ "$index_count" != 0 ]; then
   echo "Browse index check unexpectedly created indexes" >&2
   exit 1

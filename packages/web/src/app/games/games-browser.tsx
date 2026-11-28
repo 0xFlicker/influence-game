@@ -329,6 +329,18 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
     cancelled: 4,
   };
 
+  type LibraryOrder = Pick<GameSummary, "id" | "status" | "createdAt" | "completedAt">;
+  const compareGames = (a: LibraryOrder, b: LibraryOrder) => {
+    const statusDiff = STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
+    if (statusDiff) return statusDiff;
+    if (a.status !== "completed") return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+
+    const aTime = Date.parse(a.completedAt ?? "");
+    const bTime = Date.parse(b.completedAt ?? "");
+    const completedDiff = (Number.isFinite(bTime) ? bTime : -Infinity) - (Number.isFinite(aTime) ? aTime : -Infinity);
+    return completedDiff || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+  };
+
   const searchQuery = filters.search.toLowerCase();
   const collectionName = collection
     ? collectionLabel(collection, collection.kind === "season" ? games.find(game => game.season?.slug === collection.slug)?.season?.name : undefined)
@@ -344,18 +356,14 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
       }
       return true;
     })
-    .sort((a, b) => {
-      const statusDiff = STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
-      if (statusDiff !== 0) return statusDiff;
-      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-    });
+    .sort(compareGames);
 
   const filteredWerewolf = werewolfGames.filter(game => kind !== "influence"
     && (filters.status === "all" || game.status === filters.status)
     && (filters.category === "all" || filters.category === "custom")
     && (!collection || collection.kind === "public" || collection.kind === "open" || (collection.kind === "game" && collection.game === "werewolf"))
     && `werewolf ${game.slug} ${game.modelLabel} ${game.episode?.title ?? ""} ${game.episode?.description ?? ""} ${(game.episode?.cast ?? []).map(player => player.name).join(" ")}`.toLowerCase().includes(searchQuery))
-    .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    .sort(compareGames);
 
   const activeSeason = seasons.find(season => season.status === "active");
   const openGames = showShelves ? [
