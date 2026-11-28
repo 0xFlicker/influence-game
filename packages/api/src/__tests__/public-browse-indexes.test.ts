@@ -6,10 +6,10 @@ import { calculateMigrationSet } from "../db/migrate.js";
 import { applyMigrationsSerialized } from "../db/serialized-migrations.js";
 
 const url = process.env.TEST_DATABASE_URL ?? "postgresql://influence:influence@127.0.0.1:54320/influence_test";
-const names = ["games_public_browse_order_idx", "games_public_browse_kind_idx", "games_public_browse_status_idx", "games_public_browse_season_idx", "games_public_browse_kind_status_idx"];
+const names = ["games_public_browse_order_v2_idx", "games_public_browse_kind_v2_idx", "games_public_browse_status_v2_idx", "games_public_browse_season_v2_idx", "games_public_browse_kind_status_v2_idx"];
 
 async function dropOrder(client: ReturnType<typeof postgres>) {
-  await client.unsafe("DROP INDEX CONCURRENTLY IF EXISTS public.games_public_browse_order_idx");
+  await client.unsafe("DROP INDEX CONCURRENTLY IF EXISTS public.games_public_browse_order_v2_idx");
 }
 
 test("concurrent browse indexes verify retries and refuse invalid or mismatched existing names", async () => {
@@ -25,16 +25,16 @@ test("concurrent browse indexes verify retries and refuse invalid or mismatched 
       SELECT c.relname,i.indisvalid,i.indisready FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid WHERE c.relname=ANY(${names}::text[])`;
     expect(rows).toHaveLength(5); expect(rows.every(row => row.indisvalid && row.indisready)).toBe(true);
     await dropOrder(client);
-    await client.unsafe("CREATE INDEX CONCURRENTLY games_public_browse_order_idx ON public.games(id)");
+    await client.unsafe("CREATE INDEX CONCURRENTLY games_public_browse_order_v2_idx ON public.games(id)");
     await expect(ensurePublicBrowseIndexes(url)).rejects.toThrow("invalid or differs");
     await expect(checkPublicBrowseIndexes(url)).rejects.toThrow("invalid or differs");
     await dropOrder(client);
     await client`INSERT INTO public.games(id,slug,status,config) VALUES ('index-a','index-a','waiting','{}'),('index-b','index-b','waiting','{}')`;
     let duplicateRejected = false;
-    try { await client.unsafe("CREATE UNIQUE INDEX CONCURRENTLY games_public_browse_order_idx ON public.games(status)"); }
+    try { await client.unsafe("CREATE UNIQUE INDEX CONCURRENTLY games_public_browse_order_v2_idx ON public.games(status)"); }
     catch { duplicateRejected = true; }
     expect(duplicateRejected).toBe(true);
-    const [invalid] = await client<{ indisvalid: boolean }[]>`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='games_public_browse_order_idx'`;
+    const [invalid] = await client<{ indisvalid: boolean }[]>`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='games_public_browse_order_v2_idx'`;
     expect(invalid?.indisvalid).toBe(false);
     await expect(ensurePublicBrowseIndexes(url)).rejects.toThrow("invalid or differs");
     await expect(checkPublicBrowseIndexes(url)).rejects.toThrow("invalid or differs");
@@ -108,7 +108,7 @@ test("a lost builder session aborts and leaves an invalid index for explicit ins
     const error = await outcome;
     expect(error).toBeInstanceOf(Error);
     release(); await holding;
-    const [invalid] = await admin<{ indisvalid: boolean }[]>`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='games_public_browse_order_idx'`;
+    const [invalid] = await admin<{ indisvalid: boolean }[]>`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='games_public_browse_order_v2_idx'`;
     expect(invalid?.indisvalid).toBe(false);
     await expect(ensurePublicBrowseIndexes(url)).rejects.toThrow("invalid or differs");
     await dropOrder(admin);
@@ -140,8 +140,8 @@ test("a lock timeout fails closed and an inspected interrupted build can be retr
     expect(error?.code).toBe("55P03"); // lock_timeout, not a successful build
     release(); await holding;
     const [row] = await admin<{ exists: boolean; valid: boolean | null }[]>`
-      SELECT to_regclass('public.games_public_browse_order_idx') IS NOT NULL AS exists,
-        (SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass('public.games_public_browse_order_idx')) AS valid`;
+      SELECT to_regclass('public.games_public_browse_order_v2_idx') IS NOT NULL AS exists,
+        (SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass('public.games_public_browse_order_v2_idx')) AS valid`;
     if (row?.exists) {
       expect(row.valid).toBe(false);
       await expect(ensurePublicBrowseIndexes(url)).rejects.toThrow("invalid or differs");
@@ -262,7 +262,7 @@ test("bundled release commands fail closed before building and verify afterwards
     await dropOrder(admin);
     const failedCheck = await run("public-browse-indexes.js", "--check");
     expect(failedCheck.exit).not.toBe(0); expect(failedCheck.output).toContain("is missing");
-    const [missing] = await admin<{ missing: boolean }[]>`SELECT to_regclass('public.games_public_browse_order_idx') IS NULL AS missing`;
+    const [missing] = await admin<{ missing: boolean }[]>`SELECT to_regclass('public.games_public_browse_order_v2_idx') IS NULL AS missing`;
     expect(missing?.missing).toBe(true);
     expect((await run("public-browse-indexes.js")).exit).toBe(0);
     expect((await run("public-browse-indexes.js", "--check")).exit).toBe(0);

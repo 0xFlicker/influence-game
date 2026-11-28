@@ -94,7 +94,7 @@ export async function readPublicInfluenceSummaries(db: Pick<DrizzleDB, "select" 
   return summaries;
 }
 
-type WerewolfSummaryRow = Pick<typeof schema.games.$inferSelect, "id" | "slug" | "status" | "gameKind" | "seasonId" | "config" | "createdAt"> & { playerCount: number };
+type WerewolfSummaryRow = Pick<typeof schema.games.$inferSelect, "id" | "slug" | "status" | "gameKind" | "seasonId" | "config" | "createdAt" | "endedAt"> & { playerCount: number };
 
 /** Enrich only selected Werewolf rows; selection and visibility are caller responsibilities. */
 export async function readPublicWerewolfSummaries(db: Pick<DrizzleDB, "select" | "selectDistinctOn">, rows: WerewolfSummaryRow[], options: { includeEpisodeNumbers: boolean }) {
@@ -102,9 +102,9 @@ export async function readPublicWerewolfSummaries(db: Pick<DrizzleDB, "select" |
     .where(inArray(schema.werewolfLobbySeats.gameId, rows.map(game => game.id))).groupBy(schema.werewolfLobbySeats.gameId) : [];
   const joined = new Map(seats.map(row => [row.gameId, row.total]));
   const episodes = await readEpisodePresentations(db, rows, { includeEpisodeNumbers: options.includeEpisodeNumbers });
-  return rows.flatMap(({ config, ...game }) => {
+  return rows.flatMap(({ config, endedAt, ...game }) => {
     try {
-      return [{ ...game, episode: episodes.get(game.id), gameKind: "werewolf" as const, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.playerCount, modelLabel: modelLabelFromConfig(JSON.parse(config)) }];
+      return [{ ...game, completedAt: endedAt ?? undefined, episode: episodes.get(game.id), gameKind: "werewolf" as const, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.playerCount, modelLabel: modelLabelFromConfig(JSON.parse(config)) }];
     } catch {
       console.warn(`[werewolf] Skipping corrupt list row for game ${game.id}: invalid model configuration`);
       return [];

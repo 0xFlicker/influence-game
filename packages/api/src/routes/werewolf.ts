@@ -18,7 +18,7 @@ import { abortWerewolf } from "../services/werewolf-runtime.js";
 /** Shared public selection keeps the legacy list and search fallback consistent. */
 function publicWerewolfRows(db: DrizzleDB) {
   return db.select({ id: schema.games.id, slug: schema.games.slug, status: schema.games.status,
-    gameKind: schema.games.gameKind, seasonId: schema.games.seasonId, playerCount: schema.games.maxPlayers, config: schema.games.config, createdAt: schema.games.createdAt }).from(schema.games)
+    gameKind: schema.games.gameKind, seasonId: schema.games.seasonId, playerCount: schema.games.maxPlayers, config: schema.games.config, createdAt: schema.games.createdAt, endedAt: schema.games.endedAt }).from(schema.games)
     .where(and(eq(schema.games.gameKind, "werewolf"), publicGameFilter())).orderBy(desc(schema.games.createdAt));
 }
 

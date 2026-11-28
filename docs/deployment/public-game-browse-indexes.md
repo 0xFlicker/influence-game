@@ -2,6 +2,8 @@
 
 The public games page uses direct keyset queries. The ordinary migration creates the two immutable lookup functions only; its transaction must not build indexes on `games`, because that could hold a write-blocking lock throughout the migration transaction.
 
+Completed games sort by finish date, newest first, with missing or invalid finish dates last among completed games. Other statuses still use creation date. Cursor version 2 uses this order. The five `_v2_idx` indexes cover the new sort expression. Existing index names can still serve the previous release during rollback.
+
 The five browse indexes are built one at a time with an explicitly supplied `DATABASE_URL`. The API image bundles the migrator as `dist/migrate.js` and the builder/checker as `dist/public-browse-indexes.js`. With the candidate image and its normal migration directory, `bun dist/migrate.js` applies pending migrations, `bun dist/public-browse-indexes.js` builds missing indexes concurrently, and `bun dist/public-browse-indexes.js --check` verifies all definitions and readiness without modifying them. The builder uses `CREATE INDEX CONCURRENTLY` outside a transaction, holds a dedicated session advisory lock, checks each existing index's complete definition and validity, and refuses an unexpected or invalid name. It never drops an index. Its lock timeout is two seconds and its statement timeout is 15 minutes. An interrupted build can leave an invalid index; inspect it before explicitly removing that invalid index concurrently and rerunning the builder.
 
 ## Staging qualification

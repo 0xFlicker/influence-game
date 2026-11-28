@@ -31,6 +31,7 @@ test("overview limits finished cards, keeps live games and exposes complete filt
     id: `game-${i}`, slug: `game-${i}`, status: "completed", visibility: "public", trackType: "custom",
     playerCount: 8, alivePlayers: 0, currentPhase: "done", currentRound: 1, maxRounds: 10, modelLabel: "test",
     createdAt: new Date(Date.UTC(2026, 0, 1 + i)).toISOString(),
+    completedAt: i === 0 ? undefined : new Date(Date.UTC(2026, 1, 20 - i)).toISOString(),
     episode: { title: `Episode ${i}`, description: "A game", cast: [], coverUrl: null },
   }));
   const live = { ...games[0], id: "live", slug: "live", status: "in_progress", episode: { ...games[0]!.episode, title: "Live game" } };
@@ -57,4 +58,10 @@ test("overview limits finished cards, keeps live games and exposes complete filt
   fireEvent.change(view.getByLabelText("Game status"), { target: { value: "completed" } });
   await waitFor(() => expect(view.getByText("Episode 0")).toBeTruthy());
   expect(view.getAllByTestId("episode-card")).toHaveLength(36);
+  for (const [shelf, title] of [[influence, "Episode"], [wolfShelf, "Wolf episode"]] as const) {
+    const cards = within(shelf).getAllByTestId("episode-card");
+    expect(within(cards[0]!).getByText(`${title} 1`)).toBeTruthy();
+    expect(within(cards[10]!).getByText(`${title} 11`)).toBeTruthy();
+    expect(within(cards[11]!).getByText(`${title} 0`)).toBeTruthy();
+  }
 });
