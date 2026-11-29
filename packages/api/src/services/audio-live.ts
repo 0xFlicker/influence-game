@@ -1,4 +1,5 @@
 import { and, desc, eq } from "drizzle-orm";
+import { compileAudioDelivery } from "@influence/engine/audio-delivery";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { freezeLiveVoices } from "./audio-voices.js";
 import { readJson, storeJson } from "./payload-storage.js";
@@ -40,7 +41,14 @@ async function generateRequiredLiveAudio(db: DrizzleDB, gameId: string, ownerEpo
     const recipe = audioRecipe(line, voice), recipeHash = sha256StableJson(recipe);
     const prior = existing.get(line.momentId);
     if (prior) {
-      if (prior.recipeHash !== recipeHash) throw new LiveAudioBlocked("An accepted audio source changed");
+      if (prior.recipeHash !== recipeHash) {
+        // A live track may already own the exact recipe from before formal labels
+        // were separated. Keep that immutable take when advancing the frontier.
+        const { formalSpeechText, ...legacy } = recipe;
+        if (formalSpeechText === undefined || prior.recipeHash !== sha256StableJson({
+          ...legacy, synthesisText: compileAudioDelivery(legacy.text, legacy.context).synthesisText,
+        })) throw new LiveAudioBlocked("An accepted audio source changed");
+      }
       continue;
     }
     characters += audioCharacters(recipe.synthesisText) * 3;

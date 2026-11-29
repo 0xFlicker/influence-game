@@ -12,6 +12,7 @@ import { isSpectatorHuddleSpeech } from "@influence/engine";
 import { HistoryPageUnavailable, parseHistoryCursor, readHouseParticipation, readHouseParticipationPage } from "../services/house-participation.js";
 import { forecastRetrospectiveBudget } from "@influence/engine/retrospective-budget";
 import { createGameResultsRoutes } from "./game-results.js";
+import { indexFormalSpeech, isLabeledFormalSpeechRow } from "../services/formal-speech-presentation.js";
 import { getPersistedGameEvents } from "../services/game-event-read-model.js";
 import { getPersistedGameProjection } from "../services/game-projection-read-model.js";
 import { enabledGameKinds } from "@influence/engine/game-availability";
@@ -1043,9 +1044,10 @@ export function createGameRoutes(db: DrizzleDB) {
     };
 
     const historicalResults = await readHistoricalHouseResults(db,gameId,rows.filter(row=>!row.safeContext?.houseResult));
-    const allianceHistory = rows.some(row => row.safeContext?.sessionId && !row.safeContext.allianceName)
+    const history = rows.some(row => row.safeContext?.sessionId && !row.safeContext.allianceName || isLabeledFormalSpeechRow(row))
       ? await getPersistedGameEvents(db, gameId) : null;
-    const allianceEvents = allianceHistory?.status === "complete" ? allianceHistory.events.map(event => event.envelope) : [];
+    const acceptedEvents = history?.status === "complete" ? history.events.map(event => event.envelope) : [];
+    const formalSpeech = indexFormalSpeech(acceptedEvents);
     const entries = rows.filter(row => row.scope !== "huddle" || isSpectatorHuddleSpeech({ ...row, dialogueContext: row.safeContext })).map((row) => {
       const roomMetadata = parseJsonOrNull(row.roomMetadata);
       return {
@@ -1053,7 +1055,7 @@ export function createGameRoutes(db: DrizzleDB) {
         entrySequence: row.entrySequence ?? undefined,
         dialogueKind: row.dialogueKind,
         allianceIntroduction: row.safeContext?.allianceIntroduction,
-        allianceSession: allianceSessionPresentation(row.safeContext, allianceEvents, row.firstDurableEventSequence ?? undefined),
+        allianceSession: allianceSessionPresentation(row.safeContext, acceptedEvents, row.firstDurableEventSequence ?? undefined),
         firstDurableEventSequence: row.firstDurableEventSequence,
         speakerPlayerId: row.safeContext?.anonymous ? null : row.speakerPlayerId,
         anonymous: row.safeContext?.anonymous === true,
@@ -1061,6 +1063,7 @@ export function createGameRoutes(db: DrizzleDB) {
         acceptedBallot: row.safeContext?.acceptedBallot,
         houseResult: row.safeContext?.houseResult ?? historicalResults.get(row.id),
         decisionSpeech: row.safeContext?.decisionSpeech,
+        formalSpeech: formalSpeech(row),
         visualScene: row.safeContext?.visualScene,
         gameId: row.gameId,
         round: row.round,

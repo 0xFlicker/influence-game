@@ -29,8 +29,45 @@
 .headshot img { display: block; width: 100%; aspect-ratio: 4 / 5; object-fit: cover; border-radius: 4px; }
 .rank { position: absolute; bottom: -8px; left: 10px; display: grid; place-items: center; width: clamp(24px, 3cqw, 44px); aspect-ratio: 1; border: 1px solid #8e7850; background: #14120e; color: #efd69e; font-size: clamp(14px, 2cqw, 26px); font-weight: 600; font-variant-numeric: tabular-nums; }
 .caption { margin-top: 20px; font-size: clamp(12px, 1.35cqw, 20px); font-weight: 500; line-height: 1.2; overflow-wrap: anywhere; }
-.remaining { display: flex; flex-direction: column; justify-content: center; gap: clamp(8px, 1.5cqw, 24px); min-width: 0; min-height: 0; }
-.remaining > div { min-width: 0; }
+.remaining, .pages { display: flex; flex-direction: column; gap: clamp(8px, 1.5cqw, 24px); min-width: 0; }
+.remaining { min-height: 0; }
+.standingsSpace { position: relative; display: grid; align-items: center; flex: 1; min-width: 0; min-height: 0; }
+.gallery {
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: clamp(8px, 2cqh, 22px);
+}
+.gallery[data-visible="false"] { visibility: hidden; }
+.podium {
+  display: flex;
+  align-items: end;
+  gap: clamp(6px, 1.2cqw, 20px);
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.podium .placement { flex: 1.25; --portrait-width: clamp(44px, 28cqh, 250px); }
+.podium .placement:nth-child(2) { flex: 1; --portrait-width: clamp(38px, 23cqh, 215px); }
+.podium .placement:nth-child(3) { flex: .8; --portrait-width: clamp(32px, 19cqh, 180px); }
+.podium .headshot { width: min(100%, var(--portrait-width)); }
+.podium .caption { margin-top: 12px; font-size: clamp(12px, 1.25cqw, 18px); }
+.galleryRoster { display: grid; gap: clamp(8px, 1.2cqw, 18px); }
+.galleryCast {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(46px, 5.6cqw, 76px)), 1fr));
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.galleryCast .headshot { width: min(100%, clamp(38px, 11cqh, 88px)); }
+.galleryCast .headshot img { aspect-ratio: 1; border-radius: 50%; }
+.galleryCast .rank { left: auto; right: 0; bottom: -4px; width: 20px; font-size: 12px; border-radius: 50%; }
+.galleryCast .caption { margin-top: 6px; font-size: clamp(12px, 1.1cqw, 15px); }
 .cast { display: grid; gap: 8px; padding: 0; margin-top: 8px; list-style: none; }
 .cast .placement { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .cast .headshot { flex: 0 0 clamp(32px, 3.8cqw, 52px); }
@@ -60,4 +97,15 @@
   .heading h2 { margin-top: 3px; font-size: 16px; }
   .counts { margin-top: 4px; padding: 4px; font-size: 12px; line-height: 1.15; }
   .cast .headshot { flex-basis: 28px; }
+}
+
+@container winner (max-height: 160px) {
+  .layout { gap: 8px; padding: 6px; }
+  .remaining { gap: 4px; padding-top: 0; }
+  .pages { gap: 4px; }
+  .eyebrow { line-height: 1.1; }
+  .counts { margin: 0; }
+  .cast { gap: 4px; margin-top: 3px; }
+  .cast .headshot { flex-basis: 24px; }
+  .unavailable { margin-top: 2px; line-height: 1; }
 }

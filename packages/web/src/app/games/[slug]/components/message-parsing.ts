@@ -116,6 +116,7 @@ export function wsEntryToTranscriptEntry(
     acceptedBallot: entry.acceptedBallot,
     houseResult: entry.houseResult,
     decisionSpeech: entry.decisionSpeech,
+    formalSpeech: entry.formalSpeech,
     visualScene: entry.visualScene,
     anonymous: entry.anonymous,
     gameId,

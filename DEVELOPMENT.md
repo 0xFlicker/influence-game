@@ -543,7 +543,7 @@ Inspect the new `packages/engine/docs/simulations/batch-*/summary.md`, `game-1.t
 
 For Save-or-Exit, check whether agents count one ballot per contestant in Mingle, alliance terms, huddles, and ballot reasoning. In a plan with reciprocal SAVEs, count an EXIT only if it comes from a different voter.
 
-The fuller checklist and triage live in `docs/local-model-evaluation.md`.
+The fuller checklist and triage live in `docs/local-model-evaluation.md`. For Judgment and Tribunal, use `--chatty` plus the saved turns to check whether the spoken question or accusation directly addresses its structured recipient.
 
 ```bash
 # Simulator validation uses repo scripts, which inject Doppler dev secrets explicitly:

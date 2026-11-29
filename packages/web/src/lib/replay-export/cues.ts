@@ -106,6 +106,8 @@ export interface ExportCue {
     speakerId: string | null;
     speaker: string;
     text: string;
+    /** Preserve generated audio binding to the accepted transcript. */
+    recordingText?: string;
   } | null;
   music: MusicSection | null;
   alignment?: import("./speech").SpeechAlignment[];
@@ -295,6 +297,7 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
               speakerId: spoken.playerId,
               speaker: spoken.speaker,
               text: spoken.text,
+              ...(message?.formalSpeech && { recordingText: message.text }),
             }
           : null,
       music: influenceMusic(game.id, winners[index] ?? cue, message),

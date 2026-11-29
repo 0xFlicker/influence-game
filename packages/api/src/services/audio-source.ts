@@ -19,6 +19,8 @@ export interface AudioSourceLine {
   watch?: Partial<Record<ProductionAudience, import("@influence/engine/audio-watch").AudioWatchCoordinate>>;
   speakerId: string | null;
   text: string;
+  /** Clean formal speech. The stored transcript text still identifies the recording. */
+  formalSpeechText?: string;
   synthesisText: string;
   context: AudioDeliveryContext;
   eventSequence: number;
@@ -133,7 +135,7 @@ export async function readAudioSource(db: DrizzleDB | Parameters<Parameters<Driz
         const ballot = message.acceptedBallot, receipt = message.entrySequence;
         message = source.messages.find(row => row.round === transcript!.round && row.phase === transcript!.phase && row.decisionSpeech && row.decisionSpeech.actorId === ballot.voterId && receipt !== undefined && row.decisionSpeech.receiptEntrySequence === receipt);
       }
-      const {text} = productionMomentContent(source, moment);
+      const {text, recordingText} = productionMomentContent(source, moment);
       if (!text?.trim()) continue;
       const context = moment.kind === "thinking" ? "thinking" : "speech";
       const decisionMessage = message?.acceptedBallot ? source.messages.find(row => row.round === message!.round && row.phase === message!.phase
@@ -143,7 +145,8 @@ export async function readAudioSource(db: DrizzleDB | Parameters<Parameters<Driz
         ? cognition.filter(row => row.sequence === ref.eventSequence && row.actorId === moment.actorId).flatMap(row => row.decisionId ? [row.decisionId] : []) : []);
       if (decisions.size > 1) throw new Error("Ambiguous accepted audio decision provenance");
       if (decisions.size === 1) decisionByMoment.set(moment.id, [...decisions][0]!);
-      lines.push({ ...(message?.firstDurableEventSequence != null && {annotationSequence:message.firstDurableEventSequence}), momentId: moment.id, speakerId: moment.actorId ?? null, text,
+      lines.push({ ...(message?.firstDurableEventSequence != null && {annotationSequence:message.firstDurableEventSequence}), momentId: moment.id, speakerId: moment.actorId ?? null,
+        text: recordingText ?? text, ...(recordingText !== undefined && { formalSpeechText: text }),
         synthesisText: compileAudioDelivery(text, context).synthesisText, context,
         watch: {public:{kind:"influence",...(ref.kind === "influence-transcript" ? {transcriptId:ref.transcriptId} : message?.decisionSpeech && ["bounce-pointer", "format-tiebreak", "format-two-names-tiebreak", ...TWO_NAMES_PUBLIC_DECISION_ACTIONS].includes(message.decisionSpeech.action) ? {transcriptId:String(message.id), ...(message.entrySequence !== undefined && {entrySequence:message.entrySequence})} : {}),eventSequence:"eventSequence" in ref ? ref.eventSequence : message?.firstDurableEventSequence ?? 0,actorId:moment.actorId ?? null,part:context}},
         eventSequence: "eventSequence" in ref ? ref.eventSequence : message?.firstDurableEventSequence ?? 0, audiences: ["public"] });
@@ -170,7 +173,7 @@ export async function readAudioSource(db: DrizzleDB | Parameters<Parameters<Driz
   for (const [index, { candidates }] of matches.entries()) {
     const delivery = deliveries[index]!;
     for (const line of candidates) {
-      const fields = delivery.fields.filter(field => field.delivery.cleanText === line.text && field.delivery.context === line.context);
+      const fields = delivery.fields.filter(field => field.delivery.cleanText === (line.formalSpeechText ?? line.text) && field.delivery.context === line.context);
       if (fields.length > 1 && new Set(fields.map(field => field.delivery.synthesisText)).size > 1) throw new Error("Ambiguous accepted audio annotations");
       if (fields[0]) line.synthesisText = compileAudioDelivery(fields[0].delivery.synthesisText, line.context).synthesisText;
     }

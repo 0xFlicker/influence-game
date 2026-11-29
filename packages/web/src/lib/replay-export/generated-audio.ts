@@ -30,7 +30,7 @@ export async function attachGeneratedAudio(input: {
     const candidates = moment.segments.filter(cue => recordingIdentity(cue));
     if (candidates.length !== 1) throw new Error(`Audio moment lacks one unambiguous accepted line: ${moment.id}`);
     const cue = candidates[0]!, identity = recordingIdentity(cue)!;
-    if (identity.speakerId !== clip.speakerId || await input.hash(identity.text) !== clip.textHash) throw new Error("Generated audio text or speaker changed");
+    if (identity.speakerId !== clip.speakerId || await input.hash(cue.speech?.recordingText ?? identity.text) !== clip.textHash) throw new Error("Generated audio text or speaker changed");
     const expected = frozen.get(moment.id);
     if (expected && (expected.versionId !== clip.versionId || expected.sha256 !== clip.sha256 || expected.textHash !== clip.textHash || expected.speakerId !== clip.speakerId || expected.durationMs !== clip.durationMs)) throw new Error("Frozen audio version changed");
     const asset = await input.asset(clip); input.signal?.throwIfAborted();

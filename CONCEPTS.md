@@ -660,6 +660,12 @@ Judgment public speeches (opening statements, jury questions/answers, and closin
 
 The canonical, presentation-independent label written into simulation results. The latest `endgame.stage_set` event by sequence determines `reckoning`, `tribunal`, or `judgment`; a run with no stage event is `normal`. Simulation stage, accepted jury-question, jury-ballot, and endgame-phase instrumentation also counts canonical events. Transcript/House banners may display those moments but cannot classify or instrument them.
 
+## Formal speech caption
+
+The visible accusation, defense, jury question or jury answer label paired with a public Influence speech. The event supplies the speech kind, accepted quote and applicable addressee. The frozen cast supplies the display name. New voice synthesis reads the accepted quote with its delivery annotations. Historical transcript wrappers remain in saved source text and recording identities.
+
+Judgment jurors and Tribunal accusers are prompted to name their selected recipient in the spoken line and address them directly. The structured target determines the recipient.
+
 ## Game projection
 
 A derived read model rebuilt from canonical game events, such as current board state, a vote ledger, player timeline, room conversation view, or MCP search index. Projections may be cached or indexed, but they must stay rebuildable from the canonical event log and must not infer XState phase transitions.

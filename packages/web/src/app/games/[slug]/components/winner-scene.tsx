@@ -1,7 +1,7 @@
 "use client";
 
 import {characterImageError} from "@/components/character/image-error";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { GamePlayer } from "@/lib/api";
 import { resolveAgentAvatarUrl } from "@/components/agent-avatar";
 import styles from "./winner-scene.module.css";
@@ -15,9 +15,32 @@ export interface WinnerSceneBeat {
   standings: Array<GamePlayer & { placement: number | null; juryMember: boolean }>;
 }
 
+type Standing = WinnerSceneBeat["standings"][number];
+
+function placementLabel(standings: Standing[]): string {
+  const places = standings.map(player => player.placement);
+  if (places.length === 1) return `Place ${places[0]}`;
+  const contiguous = places.length > 2 && places.every((place, index) => place === places[0]! + index);
+  return `Places ${contiguous ? `${places[0]}–${places.at(-1)}` : places.join(" & ")}`;
+}
+
 /** The final tableau stays visible after the director stops, including while paused. */
 export function WinnerScene({ beat, elapsedMs }: { beat: WinnerSceneBeat; elapsedMs: number }) {
   const [failedBody, setFailedBody] = useState<string | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const availableRef = useRef<HTMLDivElement>(null);
+  const galleryRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const available = availableRef.current;
+    const gallery = galleryRef.current;
+    if (!available || !gallery) return;
+    const measure = () => setShowAll(available.clientWidth >= 162 && gallery.offsetHeight <= available.clientHeight);
+    const observer = new ResizeObserver(measure);
+    observer.observe(available);
+    observer.observe(gallery);
+    measure();
+    return () => observer.disconnect();
+  }, [beat.standings.length]);
   const { winner } = beat;
   const fullBody = winner.fullBodyReferenceUrl && winner.fullBodyReferenceUrl !== failedBody ? winner.fullBodyReferenceUrl : null;
   const portrait = resolveAgentAvatarUrl(winner.avatarUrl, winner.persona, winner.name, winner.personaKey);
@@ -28,7 +51,7 @@ export function WinnerScene({ beat, elapsedMs }: { beat: WinnerSceneBeat; elapse
   const ordered = [...finalists, ...jury, ...rest];
   const page = winnerScenePage(elapsedMs, ordered.length);
   const visible = ordered.slice(page * WINNER_PAGE_SIZE, (page + 1) * WINNER_PAGE_SIZE);
-  return <section aria-label="Final standings" data-winner-scene className={styles.scene} style={beat.backgroundUrl ? {backgroundImage:`linear-gradient(90deg,rgba(0,0,0,.25),rgba(0,0,0,.45)),url("${beat.backgroundUrl}")`, backgroundSize:"cover",backgroundPosition:"center"} : undefined}>
+  return <section aria-label="Final standings" data-winner-scene data-winner-layout={showAll ? "gallery" : "paged"} className={styles.scene} style={beat.backgroundUrl ? {backgroundImage:`linear-gradient(90deg,rgba(0,0,0,.25),rgba(0,0,0,.45)),url("${beat.backgroundUrl}")`, backgroundSize:"cover",backgroundPosition:"center"} : undefined}>
     <div className={styles.layout}>
       <div className={styles.winner}>
         <header className={styles.heading}>
@@ -40,21 +63,43 @@ export function WinnerScene({ beat, elapsedMs }: { beat: WinnerSceneBeat; elapse
           <img key={fullBody ?? portrait} src={fullBody ?? portrait} alt={winner.name} onError={fullBody ? event => void characterImageError(event, () => setFailedBody(fullBody)) : undefined} />
         </div>
       </div>
-      {(ordered.length > 0 || beat.counts) && <div className={styles.remaining} data-winner-page={page}>
+      {(ordered.length > 0 || beat.counts) && <div className={styles.remaining}>
         {beat.counts && <p data-winner-votes className={styles.counts}>Jury vote · {beat.counts.map(row=>`${row.name}: ${row.votes}`).join(" · ")}</p>}
-        {[{ label: "Final four", members: visible.filter(player => player.placement !== null && player.placement <= 4) }, { label: "Jury", members: visible.filter(player => (player.placement === null || player.placement > 4) && player.juryMember) }, { label: "Rest of the cast", members: visible.filter(player => (player.placement === null || player.placement > 4) && !player.juryMember) }].map(({ label, members }) => members.length > 0 && <div key={label}>
-          <h3 className={styles.eyebrow}>{label}</h3>
-          <ol aria-label={label} className={styles.cast}>
-            {members.map(player => <PlacementPortrait key={player.id} player={player} />)}
-          </ol>
-        </div>)}
+        {ordered.length > 0 && <div className={styles.standingsSpace} ref={availableRef}>
+          <div ref={galleryRef} className={styles.gallery} aria-hidden={!showAll} data-visible={showAll}>
+            <StandingGroup members={finalists} className={styles.podium} active={showAll} />
+            {(jury.length > 0 || rest.length > 0) && <div className={styles.galleryRoster} style={{
+              gridTemplateColumns: jury.length && rest.length ? `minmax(0, ${jury.length}fr) minmax(0, ${rest.length}fr)` : undefined,
+            }}>
+              <StandingGroup members={jury} label="Jury" className={styles.galleryCast} active={showAll} />
+              <StandingGroup members={rest} label="Rest of the cast" className={styles.galleryCast} active={showAll} />
+            </div>}
+          </div>
+          {!showAll && <div className={styles.pages} data-winner-page={page}>
+            <StandingGroup members={visible.filter(player => finalists.includes(player))} className={styles.cast} />
+            <StandingGroup members={visible.filter(player => jury.includes(player))} label="Jury" className={styles.cast} />
+            <StandingGroup members={visible.filter(player => rest.includes(player))} label="Rest of the cast" className={styles.cast} />
+          </div>}
+        </div>}
       </div>}
     </div>
   </section>;
 }
 
-function PlacementPortrait({ player }: { player: WinnerSceneBeat["standings"][number] }) {
-  return <li value={player.placement ?? undefined} data-winner-player={player.id} data-placement={player.placement ?? "unknown"} className={styles.placement}>
+function StandingGroup({members, label, className, active = true}: {members: Standing[]; label?: string; className: string; active?: boolean}) {
+  if (!members.length) return null;
+  const heading = label ?? placementLabel(members);
+  return <div>
+    <h3 className={styles.eyebrow}>{heading}</h3>
+    <ol aria-label={heading} className={className}>
+      {members.map(player => <PlacementPortrait key={player.id} player={player} active={active} />)}
+    </ol>
+  </div>;
+}
+
+function PlacementPortrait({ player, active }: { player: Standing; active: boolean }) {
+  return <li value={player.placement ?? undefined} data-winner-player={active ? player.id : undefined}
+    data-placement={active ? player.placement ?? "unknown" : undefined} className={styles.placement}>
     <div className={styles.headshot}>
       {/* eslint-disable-next-line @next/next/no-img-element -- saved game headshot */}
       <img src={resolveAgentAvatarUrl(player.avatarUrl, player.persona, player.name, player.personaKey)} alt={player.name} />

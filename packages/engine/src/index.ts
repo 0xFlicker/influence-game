@@ -177,6 +177,7 @@ export type {
   FormalSpeechAgentTurnInput,
   FormalSpeechKind,
   FormalSpeechLane,
+  FormalSpeechPresentation,
   FormalSpeechVocabulary,
 } from "./accepted-formal-speech";
 export {

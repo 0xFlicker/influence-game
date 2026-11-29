@@ -1002,7 +1002,7 @@ const TOOL_MAKE_ACCUSATION: DecisionSchema = {
     properties: {
       thinking: { type: "string", description: "Your internal reasoning for this accusation (hidden from other players)" },
       target: { type: "string", description: "Player name to accuse" },
-      accusation: { type: "string", description: "Your accusation text" },
+      accusation: { type: "string", description: "Your spoken accusation. Name the contestant selected in target near the start and address them as “you.”" },
     },
     required: ["thinking", "target", "accusation"],
     additionalProperties: false,
@@ -1017,7 +1017,7 @@ const TOOL_ASK_JURY_QUESTION: DecisionSchema = {
     properties: {
       thinking: { type: "string", description: "Your internal reasoning for this question (hidden from other players)" },
       target: { type: "string", description: "Finalist name to ask" },
-      question: { type: "string", description: "Your question" },
+      question: { type: "string", description: "Your spoken question. Name the finalist selected in target near the start and address them as “you.”" },
     },
     required: ["thinking", "target", "question"],
     additionalProperties: false,
@@ -4714,6 +4714,7 @@ Return the exit_vote JSON response to cast your vote.`;
 ${ENDGAME_PERSONALITY_HINTS[this.personality]}
 
 Only 3 contestants remain. You must publicly accuse ONE other contestant: who and why they should exit.
+In the accusation you say aloud, use the name you chose in target near the start. Speak directly to that contestant using “you.”
 Be specific — reference their gameplay, betrayals, or strategies.
 
 Available players: ${others.map((p) => p.name).join(", ")}
@@ -4798,6 +4799,7 @@ Finalists:
 1. ${finalist0.name}
 2. ${finalist1.name}
 
+Choose one finalist in target. In the question you say aloud, use that finalist's name near the start and address them as “you.” Make the question clear to someone who only hears you speak.
 Ask a pointed, revealing question. You want to know who truly deserves to win.
 If prior Judgment questions are listed, ask from a distinct angle rather than repeating the same deal, betrayal, contingency, or accountability frame.
 

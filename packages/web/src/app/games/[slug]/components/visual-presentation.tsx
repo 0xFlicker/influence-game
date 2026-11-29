@@ -153,8 +153,9 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
     const empower = naturalHouseMessages && beat.result.kind === "format-result" && isCompactEmpowerResult(beat.result.cue) ? beat.result : null;
     const result = empower
       ? <FormatPresentation cue={empower.cue} roster={empower.roster} currentStateEntry sharedBackdrop />
-      : <VisualPresentationFrame beat={beat.result} naturalHouseMessages={naturalHouseMessages} houseLogoUrl={houseLogoUrl} rooms={rooms} elapsedMs={0} currentStateEntry paused reducedMotion={reducedMotion} fullscreen={fullscreen} controlsInset={0} roster={roster} />;
-    content = naturalHouseMessages ? <HouseResultLayout text={beat.text} elapsedMs={readingElapsedMs} logoUrl={houseLogoUrl} controlsInset={fullscreen ? controlsInset : 0}
+      : <VisualPresentationFrame beat={beat.result} naturalHouseMessages={naturalHouseMessages} houseLogoUrl={houseLogoUrl} rooms={rooms}
+        elapsedMs={beat.result.kind === "winner" ? clockElapsedMs : 0} currentStateEntry paused reducedMotion={reducedMotion} fullscreen={fullscreen} controlsInset={0} roster={roster} />;
+    content = naturalHouseMessages ? <HouseResultLayout text={beat.text} elapsedMs={readingElapsedMs} logoUrl={houseLogoUrl} controlsInset={fullscreen ? controlsInset : 0} winner={beat.result.kind === "winner"}
       backdrop={empower && <RoomBackdrop source={resultRoom(empower.cue.phase)} resilient />}>{result}</HouseResultLayout>
       : <div className="flex min-h-0 flex-1 flex-col gap-3" style={{paddingBottom:fullscreen ? controlsInset : 0}} data-house-result>
         {result}

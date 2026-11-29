@@ -4,6 +4,7 @@ import { closedViewerPhases } from "@influence/engine/viewer-phase-prefix";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { audioReadySequence } from "./audio-frontier.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
+import { indexFormalSpeech } from "./formal-speech-presentation.js";
 import { publicTranscriptEntry } from "./game-publications.js";
 import { buildGameWatchState, getGameWatchReplayFrames } from "./game-watch-state.js";
 import { isViewerGame } from "./game-visibility.js";
@@ -84,10 +85,11 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
     }
     if (afterSequence > throughSequence) throw new Error("Presentation cursor is ahead of the released history");
     const finished = game.status === "completed" && throughSequence === events.at(-1)?.sequence;
+    const formalSpeech = indexFormalSpeech(events);
     const messages = transcript.filter(row => row.firstDurableEventSequence === null
       ? finished && afterSequence === 0
       : row.firstDurableEventSequence > afterSequence && row.firstDurableEventSequence <= throughSequence)
-      .map(row => ({ id: row.id, entry: publicTranscriptEntry(row, events) }));
+      .map(row => ({ id: row.id, entry: publicTranscriptEntry(row, events, formalSpeech(row)) }));
     const frames = await getGameWatchReplayFrames(tx, game.id, { afterSequence, throughSequence, presentationOnly: true });
     const watchState = await buildGameWatchState(tx, game, throughSequence);
     return { gameId: game.id, throughSequence, phaseStartSequence, status: game.status, finished, watchState, frames: frames ?? [], messages };
