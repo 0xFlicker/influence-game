@@ -224,6 +224,8 @@ import { HOUSE_CAST } from "./house-personas";
  * not truncation or a structured-response token cap; inspect actual --chatty speech.
  * API-backed durable games commit Mingle one simultaneous beat at a time;
  * this local runner uses the same phase rules without the persistence boundary.
+ * In --chatty evaluations, compare House huddle rationales with the latest
+ * Mingle room allocations and check whether the conversation advances a choice.
  *
  * Usage:
  *   bun run simulate

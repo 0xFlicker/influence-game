@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { ContextBuilder } from "../context-builder";
 import { GameState } from "../game-state";
-import { TemplateHouseInterviewer } from "../house-interviewer";
+import { TemplateHouseInterviewer, type HouseAllianceHuddleScheduleContext } from "../house-interviewer";
 import { advanceHuddleConversation, beginAllianceHuddleWindow, runAllianceHuddleWindow } from "../phases/alliances";
 import type { PhaseActor, PhaseRunnerContext } from "../phases/phase-runner-context";
 import type { GameStreamEvent } from "../game-runner.types";
@@ -76,6 +76,48 @@ function activatePair(gameState: GameState, allianceId: string, lineageId: strin
 }
 
 describe("private conversational alliance huddles", () => {
+  it("gives the House each alliance's co-presence in the latest Mingle window by beat", async () => {
+    const { ctx, gameState } = createHuddleHarness();
+    const round = gameState.round;
+    gameState.recordRoomAllocations([
+      { roomId: 1, round, beat: 1, playerIds: ["alice", "charlie"] },
+    ], [], [], Phase.FORMAT_MINGLE);
+    gameState.recordRoomAllocations([
+      { roomId: 1, round, beat: 1, playerIds: ["alice", "bob", "dana"] },
+      { roomId: 2, round, beat: 1, playerIds: ["charlie", "echo"] },
+      { roomId: 1, round, beat: 2, playerIds: ["alice", "bob", "charlie"] },
+      { roomId: 2, round, beat: 2, playerIds: ["dana", "echo"] },
+    ], [], [], Phase.FORMAT_MINGLE);
+    activatePair(gameState, "ab", "lab", "vab", "alice", "bob");
+    activatePair(gameState, "ac", "lac", "vac", "alice", "charlie");
+    activatePair(gameState, "ce", "lce", "vce", "charlie", "echo");
+    let candidates: HouseAllianceHuddleScheduleContext["candidates"] = [];
+    class CapturingHouse extends TemplateHouseInterviewer {
+      override async planAllianceHuddles(context: HouseAllianceHuddleScheduleContext) {
+        candidates = context.candidates;
+        return super.planAllianceHuddles(context);
+      }
+    }
+    ctx.houseInterviewer = new CapturingHouse();
+
+    await beginAllianceHuddleWindow(ctx, Phase.FORMAT_MINGLE);
+
+    expect(candidates.map(({ allianceId, priorSessionCount, recentMingleOverlap }) => ({
+      allianceId, priorSessionCount, recentMingleOverlap,
+    }))).toEqual([
+      { allianceId: "ab", priorSessionCount: 0, recentMingleOverlap: [
+        { beat: 1, memberNames: ["Alice", "Bob"] },
+        { beat: 2, memberNames: ["Alice", "Bob"] },
+      ] },
+      { allianceId: "ac", priorSessionCount: 0, recentMingleOverlap: [
+        { beat: 2, memberNames: ["Alice", "Charlie"] },
+      ] },
+      { allianceId: "ce", priorSessionCount: 0, recentMingleOverlap: [
+        { beat: 1, memberNames: ["Charlie", "Echo"] },
+      ] },
+    ]);
+  });
+
   it("authors a batch only after every selected conversation, without adding narration to contestant context", async () => {
     const { ctx, gameState, actor, logger, phaseCompleteEvents } = createHuddleHarness();
     activatePair(gameState, "ab", "lab", "vab", "alice", "bob");

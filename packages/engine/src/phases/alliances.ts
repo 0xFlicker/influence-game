@@ -3,10 +3,11 @@ import { createHash } from "node:crypto";
 import { Phase } from "../types";
 import type { AllianceAction, AllianceActionOpportunity, AllianceHuddlePromptContext, AllianceHuddleTurnAction } from "../game-runner.types";
 import type {
+  HouseAllianceHuddleCandidate,
   HouseAllianceProposerCandidate,
   HouseAllianceProposerSelectionResult,
 } from "../house-interviewer";
-import type { AllianceHuddleScheduleRecord, AllianceHuddleWindow, AllianceRecord, UUID } from "../types";
+import type { AllianceHuddleScheduleRecord, AllianceHuddleWindow, AllianceRecord, RoomAllocation, UUID } from "../types";
 import {
   formatAllianceActionOperatorText,
   formatAllianceHuddleScheduleOperatorText,
@@ -531,14 +532,24 @@ function allianceMemberNames(ctx: PhaseRunnerContext, memberIds: readonly UUID[]
   return memberIds.map((memberId) => ctx.gameState.getPlayerName(memberId));
 }
 
-function huddleCandidate(ctx: PhaseRunnerContext, alliance: AllianceRecord, window: AllianceHuddleWindow) {
+function huddleCandidate(
+  ctx: PhaseRunnerContext,
+  alliance: AllianceRecord,
+  window: AllianceHuddleWindow,
+  recentMingleRooms: readonly RoomAllocation[],
+): HouseAllianceHuddleCandidate {
+  const memberIds = new Set(liveAllianceMemberIds(ctx, alliance));
   return {
     allianceId: alliance.id,
     name: alliance.name,
-    memberNames: allianceMemberNames(ctx, liveAllianceMemberIds(ctx, alliance)),
+    memberNames: allianceMemberNames(ctx, [...memberIds]),
     purpose: alliance.purpose,
     timebox: alliance.timebox,
     priorSessionCount: Object.values(ctx.gameState.getDomainProjection().allianceHuddleSessions).filter(session => session.allianceId === alliance.id && session.window === window).length,
+    recentMingleOverlap: recentMingleRooms.flatMap(({ beat, playerIds }) => {
+      const roommates = playerIds.filter((playerId) => memberIds.has(playerId));
+      return roommates.length > 1 ? [{ beat, memberNames: allianceMemberNames(ctx, roommates) }] : [];
+    }),
   };
 }
 
@@ -813,13 +824,14 @@ export async function beginAllianceHuddleWindow(ctx: PhaseRunnerContext, phase: 
   const windowEventSequence = ctx.gameState.getCanonicalEvents().at(-1)?.sequence ?? 0;
   if (eligible.length === 0) return { scheduleIds, index: 0, conversation: null };
   const eligibleById = new Map(eligible.map((alliance) => [alliance.id, alliance]));
+  const recentMingleRooms = ctx.gameState.getRoomAllocations(ctx.gameState.round)?.rooms ?? [];
   const housePlan = await ctx.houseInterviewer.planAllianceHuddles({
     round: ctx.gameState.round,
     phase,
     window,
     budget,
     alivePlayers: ctx.gameState.getAlivePlayers().map((player) => player.name),
-    candidates: eligible.map((alliance) => huddleCandidate(ctx, alliance, window)),
+    candidates: eligible.map((alliance) => huddleCandidate(ctx, alliance, window, recentMingleRooms)),
   });
   const scheduled: Array<{ alliance: AllianceRecord; rationale: string; pass: number; order: number }> = [];
   const scheduledCounts = new Map<UUID, number>();

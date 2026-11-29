@@ -372,6 +372,8 @@ For named-alliance quality, inspect whether the post-pick Format Mingle sequence
 
 For API-backed games, current execution authority is the committed logical-turn frontier: XState snapshot, typed cursor, canonical/dialogue heads, player continuity, House narrative continuity, provider-call journal links, and viewer-publication head. Restart the API normally during local evaluation; startup adopts unfinished `in_progress` games and continues the same ID. The admin durable-run read model may still show hydration passports for historical checkpoint rows, but those are forensic status reports and are not current startup selectors. See `docs/statefulness-plan.md` for the exact durability contract and limits.
 
+In a `--chatty` Influence evaluation, compare `alliance-huddle-schedule` rationales with the latest Mingle room allocations in the saved events. Check whether the chosen huddle gives a fresh player combination a concrete choice to settle. When the same players shared both Mingle beats, use the subsequent dialogue to check whether a changed situation or unresolved choice justified another conversation.
+
 To query completed and still-growing simulation batches from another local MCP client, run:
 
 ```bash
