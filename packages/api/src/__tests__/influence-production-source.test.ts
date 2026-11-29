@@ -1,6 +1,6 @@
 import { storeFields } from "../services/payload-storage.js";
 import { beforeEach, expect, test } from "bun:test";
-import { Phase, type CanonicalGameEvent, type GameTurnIntentV1 } from "@influence/engine";
+import { buildFormalSpeechCorrelationKey, GameState, Phase, type CanonicalGameEvent, type GameTurnIntentV1 } from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
 import { and, eq, gt } from "drizzle-orm";
 import sharp from "sharp";
@@ -16,6 +16,9 @@ import { setupTestDB } from "./test-utils.js";
 import { createVisualRoutes } from "../routes/visual.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 import { deleteAccount } from "../services/account-deletion.js";
+import { readAudioSource } from "../services/audio-source.js";
+import { readGamePresentation } from "../services/game-presentation.js";
+import { createGameRoutes } from "../routes/games.js";
 
 let db: DrizzleDB;
 beforeEach(async () => { db = await setupTestDB(); });
@@ -43,7 +46,7 @@ test("current builds retain alliance presentation and pinned v6–v8 source iden
     audiencePlayerIds: ["atlas", "echo"], toPlayerIds: '["echo"]', captureVersion: 1, dialogueKind: "huddle_speech",
     safeContext: { version: 1, allianceId: "ae", allianceName: "Night Shift", sessionId: "meeting-ae", sessionAudiencePlayerIds: ["atlas", "echo"] } });
   const current = await buildInfluenceProductionSourceSnapshot(db, gameId);
-  expect(current.snapshot.projectionVersion).toBe(9);
+  expect(current.snapshot.projectionVersion).toBe(10);
   expect(current.messages.find(row => row.entrySequence === 1)?.allianceSession?.allianceName).toBe("Night Shift");
   const { gameKind, audience, throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff } = current.snapshot;
   for (const projectionVersion of [6, 7, 8] as const) {
@@ -60,6 +63,59 @@ test("current builds retain alliance presentation and pinned v6–v8 source iden
   expect(frozen.messages.some(row => "allianceSession" in row || "allianceIntroduction" in row)).toBe(projectionVersion >= 8);
   expect(frozen.catalog.moments.map(moment => moment.id)).toEqual(current.catalog.moments.map(moment => moment.id));
   }
+});
+
+test("public formal captions and synthesis use the exact canonical speech while pinned v9 source still opens", async () => {
+  const gameId = await insertGame(db, { id: "formal-speech", status: "completed" });
+  await db.update(schema.games).set({ gameKernel: "format" }).where(eq(schema.games.id, gameId));
+  const roster = [{ id: "kat", name: "Kat Voss" }, { id: "milo", name: "Milo Ledger" }, { id: "vera", name: "Vera Calder" }];
+  await db.insert(schema.gamePlayers).values(roster.map(player => ({ id: player.id, gameId, persona: JSON.stringify(player), agentConfig: "{}" })));
+  const game = new GameState(roster, { gameId });
+  game.startRound();
+  const lines = [
+    { phase: Phase.ACCUSATION, kind: "accusation", actorId: "kat", targetId: "milo", prefix: "[ACCUSES Milo Ledger]", text: "Milo, people kept turning to you." },
+    { phase: Phase.DEFENSE, kind: "defense", actorId: "milo", targetId: "kat", prefix: "[DEFENSE]", text: "Everyone saw my vote." },
+    { phase: Phase.JURY_QUESTIONS, kind: "jury_question", actorId: "vera", targetId: "kat", prefix: "[QUESTION to Kat Voss]", text: "Why did you vote for Milo?" },
+    { phase: Phase.JURY_QUESTIONS, kind: "jury_answer", actorId: "kat", targetId: "vera", prefix: "[ANSWER to Vera Calder]", text: "My notes say [Round 3]. I stood by that vote." },
+  ] as const;
+  for (const [index, line] of lines.entries()) {
+    const usesCorrelation = line.kind === "defense" || line.kind === "jury_question";
+    const correlationKey = buildFormalSpeechCorrelationKey({ kind: line.kind, playerId: line.actorId, round: 1, phase: line.phase,
+      ...(line.kind === "accusation" ? { targetId: line.targetId } : { counterpartId: line.targetId }) });
+    const input = { playerId: line.actorId, phase: line.phase, text: line.text, provenance: "agent" as const,
+      sourcePointers: usesCorrelation ? [] : [{ kind: "transcript_entry" as const, sequence: index + 1, actorId: line.actorId }] };
+    const event = line.kind === "jury_question" || line.kind === "jury_answer"
+      ? game.recordJudgmentSpeech({ ...input, speechKind: line.kind, addresseeId: line.targetId })
+      : game.recordEndgameSpeech({ ...input, speechKind: line.kind, correlationKey,
+        ...(line.kind === "accusation" ? { targetId: line.targetId } : { counterpartId: line.targetId }) });
+    await dialogue(gameId, index + 1, { phase: line.phase, speakerPlayerId: line.actorId, fromPlayerId: line.actorId,
+      ...(usesCorrelation && { safeContext: { version: 1, formalSpeechCorrelationKey: correlationKey } }),
+      entrySequence: index + 1, firstDurableEventSequence: event.sequence, text: `${line.prefix} ${line.text}`, thinking: null });
+  }
+  await dialogue(gameId, 5, { phase: Phase.DEFENSE, entrySequence: 5, fromPlayerId: "kat", text: "[DEFENSE] An older unlinked transcript." });
+  await appendGameEvents(db, { gameId, ownerEpoch: await insertOwner(db, gameId), events: game.getCanonicalEvents() });
+  const current = await buildInfluenceProductionSourceSnapshot(db, gameId);
+  const expected = lines.map(line => ({ kind: line.kind, text: line.text, ...(line.kind !== "defense" && { targetId: line.targetId }) }));
+  expect(current.messages.map(row => row.formalSpeech)).toEqual([...expected, undefined]);
+  expect((await readGamePresentation(db, gameId))?.messages.map(row => row.entry.formalSpeech)).toEqual([...expected, undefined]);
+  const response = await createGameRoutes(db).request(`/api/games/${gameId}/transcript`);
+  expect(response.status).toBe(200);
+  expect((await response.json() as { formalSpeech?: unknown }[]).map(row => row.formalSpeech)).toEqual([...expected, undefined]);
+  const audio = await readAudioSource(db, gameId);
+  expect(audio.lines.filter(line => line.formalSpeechText).map(line => line.synthesisText)).toEqual(lines.map(line => line.text));
+
+  const { acceptedSourceHash: _accepted, sourceHash: _source, publicationCutoff, mediaReferences, ...acceptedBoundary } = current.snapshot;
+  const messages = current.messages.map(({ formalSpeech: _formal, ...row }) => row);
+  const boundary = { ...acceptedBoundary, projectionVersion: 9 as const,
+    acceptedSourceHash: sha256StableJson({ acceptedBoundary: { ...acceptedBoundary, projectionVersion: 9 },
+      game: { ...current.game, status: undefined }, messages, frames: current.frames, acceptedThoughts: current.acceptedThoughts, catalog: current.catalog }),
+    publicationCutoff, mediaReferences };
+  const { fullBodies: _bodies, fullBodyHeads: _heads, ...mediaFacts } = mediaReferences;
+  const { fullBodies: _images, fullBodyHeads: _imageHeads, ...visualFacts } = current.visual;
+  const pinned = await buildInfluenceProductionSourceSnapshot(db, gameId, { snapshot: { ...boundary,
+    sourceHash: sha256StableJson({ boundary: { ...boundary, mediaReferences: mediaFacts }, visual: visualFacts }) } });
+  expect(pinned.messages).toEqual(messages);
+  expect(pinned.catalog).toEqual(current.catalog);
 });
 async function fixture(id = "production-influence", resolved = true, duplicatePointer = false) {
   const gameId = await insertGame(db, { id, slug: id, status: "completed", config: { visualMode: true, privateConfig: "CONFIG_SENTINEL" } });

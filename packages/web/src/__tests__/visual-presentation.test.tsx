@@ -257,7 +257,7 @@ test("winner tableau retains transparent art after a transient image failure", (
   fireEvent.error(view.getByRole("img", { name: "Winner" }));
   expect(view.getByRole("img", { name: "Winner" }).getAttribute("src")).toBe(body);
   expect(view.getByRole("img", { name: "Runner-up" }).getAttribute("src")).toBe("/runner-head.png");
-  expect(view.getByText("Place 2")).not.toBeNull();
+  expect(within(view.getByRole("list", {name: "Place 2"})).getByRole("listitem")).not.toBeNull();
 });
 
 test.each([false, true])("room bubbles leave a clear camera interval and hold the scene after hiding (reduced motion: %s)", reducedMotion => {

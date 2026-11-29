@@ -50,6 +50,12 @@ export const FORMAL_SPEECH_KINDS = [
 
 export type FormalSpeechKind = (typeof FORMAL_SPEECH_KINDS)[number];
 
+/** Public caption metadata for formal speech with a transcript label. */
+export type FormalSpeechPresentation = { text: string } & (
+  | { kind: "defense" }
+  | { kind: "accusation" | "jury_question" | "jury_answer"; targetId?: string }
+);
+
 export type FormalSpeechLane = "judgment" | "endgame";
 
 /** Stable formal-speech vocabulary for API parity (U6). */

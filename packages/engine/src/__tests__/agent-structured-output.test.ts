@@ -5099,6 +5099,12 @@ describe("InfluenceAgent structured output mode", () => {
     expect(questionPrompt).toContain("Rex to Mira: \"Why should I trust the deal you made with Vera?\"");
     expect(questionPrompt).not.toContain("Because I used that deal to keep the vote stable.");
     expect(questionPrompt).toContain("ask from a distinct angle");
+    expect(questionPrompt).toContain("use that finalist's name near the start and address them as “you.”");
+    expect(schemaFormat(questionRequests[0]).schema).toMatchObject({
+      required: ["thinking", "target", "question"],
+      additionalProperties: false,
+      properties: { question: { description: expect.stringContaining("Name the finalist selected in target") } },
+    });
   });
 
   it("asks Council candidates role-aware diary questions without inventing their vote", async () => {
@@ -6878,6 +6884,26 @@ it("keeps annotated jury speech private while accepting clean dialogue and think
   expect(JSON.stringify(records[0]!.rawResponse)).toContain("<emphasis>");
   const messages = requests[0]!.messages as Array<{ role: string; content: string }>;
   expect(messages.find(message => message.role === "system")?.content).toContain("Prefer <higher-pitch>");
+});
+
+it("asks for a Tribunal accusation spoken directly to its structured target", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const ctx = makeContext(Phase.ACCUSATION);
+  const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic",
+    makeToolOpenAIStub(requests, "make_accusation", {
+      target: "Vera", accusation: "Vera, you made that deal and walked away from it.", thinking: "Focus on the deal.", strategyDelta: null,
+    }), "gpt-5-nano");
+  agent.onGameStart(ctx.gameId, ctx.alivePlayers);
+  expect(await agent.getAccusation(ctx)).toMatchObject({
+    targetId: "vera-id", text: "Vera, you made that deal and walked away from it.",
+  });
+  const messages = requests[0]!.messages as Array<{ content: string }>;
+  expect(messages.at(-1)!.content).toContain("use the name you chose in target near the start. Speak directly to that contestant using “you.”");
+  expect(schemaFormat(requests[0]).schema).toMatchObject({
+    required: ["thinking", "target", "accusation", "strategyDelta"],
+    additionalProperties: false,
+    properties: { accusation: { description: expect.stringContaining("Name the contestant selected in target") } },
+  });
 });
 
 it.each([true, false])("puts the complete Safety Bounce board and personal status in the pre-Mingle prompt (safe=%s)", async safe => {

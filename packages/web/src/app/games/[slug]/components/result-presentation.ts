@@ -36,8 +36,12 @@ export function withResultPresentation(cues: readonly PresentationCue[], scenes:
     // moments when the result is directly followed by its House announcement.
     const joinsPreviousResult = !(target.kind === "format_selected" && target.stage === "rules_reveal")
       && result[index-1]?.key === target.key;
-    const minimumDurationMs = resultReadingMs(target) ?? 6000;
+    const minimumDurationMs = Math.max(
+      resultReadingMs(target) ?? 6000,
+      target.kind === "endgame_winner" ? target.minimumDurationMs ?? 0 : 0,
+    );
     result[index] = {...cue, houseResultCue: target, ...(joinsPreviousResult && {joinsPreviousResult:true}),
+      ...(target.kind === "endgame_winner" && {readingHold: target.readingHold}),
       minimumDurationMs, baseDurationMs: Math.max(minimumDurationMs, cue.baseDurationMs)};
   }
   return result;

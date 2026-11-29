@@ -39,6 +39,7 @@ type PublicWsRoomMetadata = {
 
 /** Public transcript entry sent to WebSocket clients (matches WsTranscriptEntry in web/lib/api.ts). */
 export interface PublicWsTranscriptEntry {
+  formalSpeech?: import("@influence/engine").FormalSpeechPresentation;
   allianceIntroduction?: import("@influence/engine").AllianceIntroduction;
   allianceSession?: import("@influence/engine").AllianceSessionPresentation;
   decisionSpeech?: { action: string; actorId: string; receiptEntrySequence?: number };

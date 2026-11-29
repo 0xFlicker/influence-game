@@ -19,6 +19,15 @@ Freeze one complete private input at the original outcome and prepare the next a
 
 Retrospective speech remains ordinary presentation. Correlate captured Influence dialogue to its canonical actor, ordinal, text and event boundary before adding it to a production source. Werewolf derives its audience-local entry from its own validated history. Stable IDs and frozen source/media/recording hashes carry that provenance through Studio, compiler and offline movie. Selection uses reviewed IDs; the result is independent, and a later label or artwork cannot expand a cut.
 
+Influence formal Endgame captions likewise use exact canonical links. Some older
+speech events carry a recorded correlation key and later events carry transcript
+pointers. Keep the archival wrapper in the original recording identity when
+separating the visible label from the quote. This lets existing clips and frozen
+selections reopen while a new synthesis request carries the accepted quote.
+Ask the juror or accuser to address the structured target by name in the
+spoken line so the dialogue is clear in audio. The selected target remains
+structured throughout capture and replay.
+
 Influence playback and full replay exports close on the accepted winner and standings after `retrospective.completed`. Preserve that event in presentation-only frame reads even when a later END frame exists. The endgame cue compiler repeats the existing result at the completion coordinate, preserving chronological seeks and live append without inventing a second game outcome. An unfinished retrospective stays on its accepted speeches; historical games without a retrospective retain their original result ending.
 
 Proof combines reducer/journal/recovery PostgreSQL tests, browser result-to-speech/paused-tail navigation, source substitution rejection and actual Studio-to-encoded-frame comparison. Deterministic local proof does not establish real-model character voice or deployed worker/provider behavior. See [runtime guide](../../game-retrospective-runtime.md) and [implementation evidence](../../plans/2026-10-10-004-feat-game-retrospectives-implementation-plan.md).

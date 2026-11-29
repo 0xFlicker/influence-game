@@ -26,7 +26,7 @@ export interface SceneComposition {
   cast: Array<{id:string;name:string;items?:readonly string[];source:string;frame:SceneFrame;head:HeadRect;labelTop:number}>;
 }
 
-export interface VisualSpeech { id: string; playerId: string | null; speaker: string; text: string; portrait?: { avatarUrl?: string | null; persona: string; personaKey?: string | null } }
+export interface VisualSpeech { id: string; playerId: string | null; speaker: string; text: string; formalLabel?: string; portrait?: { avatarUrl?: string | null; persona: string; personaKey?: string | null } }
 
 /** Camera, bubble pages and speech share the director's presentation time. */
 export function VisualSceneView({ scene: roomScene, composition, previousFocusPlayerId, speech, elapsedMs, readingElapsedMs = elapsedMs, reducedMotion = false, navigationRevision = 0, paused = false, controlsInset = 0, speechPresentation = "scene", speechDurationMs, panelTreatment = "separate", onReadyChange, focusPlayerId, focusActor, fitShortThought = false }: {
@@ -158,7 +158,10 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
   const focus = thinkingFocus(size.width, available, faceFrame, thinkingReady ? thought?.focus ?? 0 : 0, fallback, reducedMotion,
     !fallback && face.x + face.width / 2 > .5 ? "right" : "left", Boolean(composition) || compactThought);
   const speechBox = rawBubble;
-  const speechFit = useBubbleTypography(frameRef, speech?.text ?? "", speechBox, "speech", available < 300, 28, composition ? speech?.speaker : undefined);
+  const showFallbackAvatar = (imageFailed || !anchor && !pointer) && Boolean(speech?.playerId);
+  const header = speech?.formalLabel ? `${speech.speaker}\n${speech.formalLabel}` : composition ? speech?.speaker : undefined;
+  const speechFit = useBubbleTypography(frameRef, speech?.text ?? "", speechBox, "speech", available < 300, 28, header,
+    speech?.formalLabel && showFallbackAvatar ? 36 : 0);
   const bubble = {...speechBox,width:speechFit.typography?.width ?? speechBox.width,height:speechFit.typography?.height ?? speechBox.height};
   if(castHead && head) {
     const x=framing.left+(head.x+head.width/2)*framing.width;
@@ -201,8 +204,11 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
     {!thought && speech && imageKnown && !transitioning && opacity > 0 && <div data-speech-bubble className="absolute z-10 flex flex-col rounded-2xl border-2 border-white/60 bg-black/90 px-4 py-3 text-white shadow-xl"
       style={{ opacity, width: bubble.width, height: bubble.height, left: bubble.left, top: bubble.top, padding:speechFit.padding }}>
       <div className={`mb-2 flex shrink-0 items-center gap-3 ${speechFit.typography && speechFit.typography.pages.length > 1 && !speechFit.typography.footerHeight ? "pr-12" : ""}`}>
-        {(imageFailed || !anchor && !pointer) && speech.playerId && <div data-headshot-fallback><AgentAvatar {...speech.portrait} persona={speech.portrait?.persona ?? ""} name={speech.speaker} size="12" /></div>}
-        <p className={`${composition ? "whitespace-normal break-words [overflow-wrap:anywhere]" : "truncate"} text-base font-semibold leading-5 text-white/80`}>{speech.playerId === null ? "Anonymous" : speech.speaker}</p>
+        {showFallbackAvatar && <div data-headshot-fallback className="shrink-0"><AgentAvatar {...speech.portrait} persona={speech.portrait?.persona ?? ""} name={speech.speaker} size={speech.formalLabel ? "6" : "12"} /></div>}
+        <div className={`${composition || speech.formalLabel ? "min-w-0 whitespace-normal break-words [overflow-wrap:anywhere]" : "truncate"} text-base font-semibold leading-5 text-white/80`}>
+          {speech.playerId === null ? "Anonymous" : speech.speaker}
+          {speech.formalLabel && <p data-formal-speech-label className="text-amber-200">{speech.formalLabel}</p>}
+        </div>
       </div>
       <TimedSpeech advancePart="speech" typography={speechFit.typography} text={speech.text} elapsedMs={speechPresentation === "solo" ? soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs : readingElapsedMs - SCENE_SPEECH_START_MS} progressDurationMs={speechDurationMs !== undefined ? Math.max(1,speechDurationMs - 1450) : undefined}
         progress={speechDurationMs !== undefined && sampled?.speech?.text !== speech.text ? Math.max(0,(readingElapsedMs - 850)/Math.max(1,speechDurationMs - 1450)) : undefined} className="text-sm leading-relaxed" />

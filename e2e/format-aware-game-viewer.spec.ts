@@ -1580,11 +1580,13 @@ test.describe("format-aware game viewer", () => {
       await expect(tableau.locator('[data-winner-image="full-body"] img')).toBeVisible();
       await expect(tableau.locator('[data-placement="2"]')).toContainText("Lyra");
       await expect(tableau.locator('[data-placement="3"]')).toContainText("Echo");
-      await expect(tableau.getByRole("list", { name: "Final four" }).getByRole("listitem")).toHaveCount(2);
+      const gallery = await tableau.getAttribute("data-winner-layout") === "gallery";
+      await expect(tableau.getByRole("list", {name: gallery ? "Places 2–4" : "Places 2 & 3" }).getByRole("listitem")).toHaveCount(gallery ? 3 : 2);
       await expect(tableau.locator('[data-placement="3"]')).toContainText("Jury");
       await page.getByRole("button", { name: "Play replay", exact: true }).click();
       await page.clock.runFor(5_200);
       await expect(tableau.locator('[data-placement="4"]')).toContainText("Atlas");
+      await expect(tableau.getByRole("list", { name: gallery ? "Places 2–4" : "Place 4" })).toContainText("Atlas");
       await expect(tableau.getByRole("list", { name: "Jury", exact: true }).getByRole("listitem")).toHaveCount(1);
       await expect(tableau.getByRole("list", { name: "Jury", exact: true })).toContainText("Sage");
       await expect(tableau.locator('[data-placement="5"]')).toContainText("Sage");
@@ -1604,16 +1606,24 @@ test.describe("format-aware game viewer", () => {
       await expect(tableau).toBeVisible();
       await expect(tableau).toHaveCSS("opacity", "1");
       await tableau.screenshot({ path: testInfo.outputPath("winner-tableau.png") });
+      const standingsRows = tableau.locator("[data-placement]");
       await page.getByRole("button", { name: "Enter fullscreen" }).click();
       const winnerBox = await tableau.locator('[data-winner-image]').boundingBox();
       const sceneBox = await tableau.boundingBox();
       expect(winnerBox!.width / sceneBox!.width).toBeGreaterThan(.33);
       expect(winnerBox!.width / sceneBox!.width).toBeLessThanOrEqual(.5);
-      await expect(tableau.locator('[data-placement="2"] img')).toBeVisible();
+      if (!mobile) {
+        await expect(tableau).toHaveAttribute("data-winner-layout", "gallery");
+        await expect(standingsRows).toHaveCount(5);
+        const podium = tableau.getByRole("list", {name: "Places 2–4"});
+        const widths = await podium.locator("img").evaluateAll(images=>images.map(image=>image.getBoundingClientRect().width));
+        expect(widths[0]!).toBeGreaterThan(widths[1]!);
+        expect(widths[1]!).toBeGreaterThan(widths[2]!);
+      }
       await tableau.screenshot({ path: testInfo.outputPath("winner-fullscreen.png") });
       if (mobile) await page.setViewportSize({ width: 844, height: 390 });
       await expect(tableau.getByRole("img", { name: "Rex", exact: true })).toBeInViewport();
-      await expect(tableau.locator('[data-placement="2"]')).toBeInViewport();
+      await expect(standingsRows.first()).toBeInViewport();
       await page.getByRole("button", { name: "Exit fullscreen" }).click();
       await page.reload();
       await expect(page.locator("[data-winner-scene]")).toHaveCount(0);

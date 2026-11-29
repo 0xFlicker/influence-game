@@ -1,6 +1,6 @@
 /** Browser entry for the opt-in, provider-free viewer/export render comparison. */
 import {useLayoutEffect, useMemo, useState} from "react";
-import {Artifact, Composition, registerRoot, getInputProps, useCurrentFrame, delayRender, continueRender, cancelRender} from "remotion";
+import {Artifact, Composition, registerRoot, getInputProps, useCurrentFrame, delayRender, continueRender, cancelRender, staticFile} from "remotion";
 import {ReplayFrame} from "../remotion/house-replay/frame";
 import {cueIndexAt, type ReplayManifest} from "../lib/replay-export/manifest";
 import type {ExportCue} from "../lib/replay-export/cues";
@@ -135,13 +135,16 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
       }
       const room = document.querySelector<HTMLElement>("[data-paginated-portrait-room]");
       const winner = document.querySelector<HTMLElement>("[data-winner-scene]");
+      const winnerRecapPage = winner?.closest("[data-house-result]")?.querySelector<HTMLElement>("[data-house-message] [data-speech-page-copy]");
+      const winnerHeadings = Array.from(winner?.querySelectorAll("[data-winner-page] h3, [data-visible=true] h3") ?? []);
+      const winnerGallery = winner?.querySelector<HTMLElement>("[data-visible]");
       if (winner) {
         const bounds = winner.getBoundingClientRect();
         for (const element of [winner, ...winner.querySelectorAll<HTMLElement>("*")]) {
           const style = getComputedStyle(element);
           if (["auto", "scroll"].includes(style.overflowX) || ["auto", "scroll"].includes(style.overflowY)) throw new Error("Winner scene contains a scrollable element");
         }
-        for (const label of winner.querySelectorAll<HTMLElement>("[data-winner-player] p, [data-winner-votes], h2, h3")) {
+        for (const label of [...winner.querySelectorAll<HTMLElement>("[data-winner-player] p, [data-winner-votes], h2"), ...winnerHeadings]) {
           const rect = label.getBoundingClientRect();
           if (rect.left < bounds.left - 1 || rect.right > bounds.right + 1 || rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1 || label.scrollHeight > label.clientHeight + 4 || parseFloat(getComputedStyle(label).fontSize) < 12)
             throw new Error(`Winner label does not fit: ${label.textContent} ${JSON.stringify({rect,bounds})}`);
@@ -153,6 +156,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         }
         const winnerImage = winner.querySelector<HTMLElement>("[data-winner-image]");
         if (!winnerImage || winnerImage.getBoundingClientRect().height < 24) throw new Error("Winner artwork has no readable space");
+        if (winnerRecapPage && winnerRecapPage.getBoundingClientRect().bottom > winnerRecapPage.closest("[data-house-message]")!.getBoundingClientRect().bottom + 1)
+          throw new Error("Winner recap text leaves its reading area");
       }
       const hunt = document.querySelector<HTMLElement>("[data-night-hunt]");
       if (hunt) {
@@ -165,6 +170,18 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
       const namePage = room?.querySelector<HTMLElement>("[data-room-context-label] [data-speech-page]");
       const speechBox = room?.querySelector<HTMLElement>("[data-speech-bubble], [data-in-scene-thinking]") ?? document.querySelector<HTMLElement>("[data-speech-bubble], [data-in-scene-thinking]");
       const speechPage = speechBox && Number(getComputedStyle(speechBox).opacity) > .1 ? speechBox.querySelector<HTMLElement>("[data-speech-page]") : null;
+      const formalLabel = speechBox?.querySelector<HTMLElement>("[data-formal-speech-label]");
+      if (formalLabel && speechBox) {
+        const box = speechBox.getBoundingClientRect(), label = formalLabel.getBoundingClientRect(), copy = speechPage?.getBoundingClientRect();
+        if (label.left < box.left || label.right > box.right + 1 || label.top < box.top || label.bottom > box.bottom + 1
+          || copy && (copy.top < label.bottom || copy.bottom > box.bottom + 1) || formalLabel.scrollWidth > formalLabel.clientWidth + 1)
+          throw new Error(`Formal speech label or copy does not fit at frame ${frame}`);
+        for (const item of [speechBox, ...speechBox.querySelectorAll<HTMLElement>("*")]) {
+          const style = getComputedStyle(item);
+          if (["auto", "scroll"].includes(style.overflowX) || ["auto", "scroll"].includes(style.overflowY))
+            throw new Error("Formal speech contains scrollable content");
+        }
+      }
       const transformation = document.querySelector<HTMLElement>("[data-wolf-transformation]");
       if (transformation) {
         const bounds = transformation.getBoundingClientRect();
@@ -235,10 +252,16 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         castNames:nameNodes.filter(node=>{const r=node.getBoundingClientRect();return r.left>=0 && r.top>=0 && r.right<=window.innerWidth+1 && r.bottom<=window.innerHeight+1;}).map(node=>{const copy=node.querySelector<HTMLElement>("[data-speech-page-copy]");return {id:node.dataset.roomPlayerName,page:Number(copy?.dataset.speechPage ?? 0),text:copy?.textContent ?? ""};}),
         namePage:namePage?.dataset.speechPage,speechPage:speechPage?.dataset.speechPage,
         wolfForms:transformation ? Array.from(transformation.querySelectorAll<HTMLElement>("[data-wolf-form]")).map(node=>node.dataset.wolfForm) : null,
-        visibleCopy:speechPage?.textContent,
+        visibleCopy:speechPage?.textContent,formalLabel:speechPage ? formalLabel?.textContent : undefined,
         speechPages:Array.from(document.querySelectorAll<HTMLElement>("[data-speech-page]")).map(page=>({page:page.dataset.speechPage,text:page.textContent})),
         castMembers:Array.from(document.querySelectorAll<HTMLElement>("[data-room-player]")).map(member=>member.dataset.roomPlayer),
-        winnerMembers:Array.from(document.querySelectorAll<HTMLElement>("[data-winner-player]")).map(member=>member.dataset.winnerPlayer)}));
+        winnerMembers:Array.from(document.querySelectorAll<HTMLElement>("[data-winner-player]")).map(member=>member.dataset.winnerPlayer),
+        winnerLayout:winner?.dataset.winnerLayout,winnerHeadings:winnerHeadings.map(heading=>heading.textContent),
+        winnerGallery:winnerGallery && {height:winnerGallery.offsetHeight,availableHeight:winnerGallery.parentElement?.clientHeight},
+        winnerPortraits:Array.from(winner?.querySelectorAll<HTMLElement>("[data-winner-player]") ?? []).map(row=>({
+          placement:Number(row.dataset.placement),width:row.querySelector("img")?.getBoundingClientRect().width,
+        })),
+        winnerRecap:winnerRecapPage && {text:winnerRecapPage.textContent,pages:Number(winnerRecapPage.dataset.speechPageCount)}}));
       continueRender(handle);
     })().catch(cancelRender);
   },[frame,handle,expectedFormat,expectedPaged,expectedItemPlayers,controlsInset,expectedCircular]);
@@ -296,7 +319,7 @@ function ViewerFrame({manifest,reference:singleReference,references,controlsInse
       <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">{reference.label}</div>
       <div data-influence-stage className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden"><SceneThinkingProvider thought={thought}>
         {reference.activeFormatId && <ActiveFormatOverlay formatId={reference.activeFormatId} onOpen={() => {}} />}
-        <VisualPresentationFrame previousSpeakerId={reference.previousRoomSpeakerId !== undefined ? reference.previousRoomSpeakerId : previousPortraitRoomSpeaker(picture.beat, previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null)} beat={picture.beat} rooms={picture.rooms} elapsedMs={sample.elapsedMs} reducedMotion={manifest.reducedMotion} fullscreen controlsInset={controlsInset} roster={picture.roster} voteLedger={picture.ledger ?? undefined}/>
+        <VisualPresentationFrame previousSpeakerId={reference.previousRoomSpeakerId !== undefined ? reference.previousRoomSpeakerId : previousPortraitRoomSpeaker(picture.beat, previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null)} beat={picture.beat} rooms={picture.rooms} elapsedMs={sample.elapsedMs} reducedMotion={manifest.reducedMotion} fullscreen controlsInset={controlsInset} roster={picture.roster} voteLedger={picture.ledger ?? undefined} houseLogoUrl={staticFile("logo.png")}/>
       </SceneThinkingProvider></div>
     </> : null}
     <FormatAudit key={frame} expectedCircular={manifest.game.slug.startsWith("composed-lobby-fallback")} controlsInset={controlsInset} expectedItemPlayers={manifest.game.slug.startsWith("composed-hunter-held-") && picture.kind==="werewolf" ? picture.cue.moment.snapshot.players.filter(player=>player.alive && player.items?.length).map(player=>player.id) : undefined} expectedFormat={reference.activeFormatId} expectedPaged={picture.kind === "influence" && picture.beat?.kind === "portrait-room" && picture.beat.paginateLargeCast === true && picture.beat.participants.length > 4 && (manifest.width < 600 || manifest.height < 374 || picture.beat.participants.length > 8)} />

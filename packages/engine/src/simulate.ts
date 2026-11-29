@@ -384,6 +384,8 @@ import { HOUSE_CAST } from "./house-personas";
  * durable API match-read surfaces; local `--chatty` formatting and simulation
  * artifacts remain first-class and continue to surface thinking / reasoningContext
  * for human review without treating them as public speech.
+ * Review jury questions and Tribunal accusations in `--chatty` alongside their
+ * structured targets to check that the recipient is clear from the spoken line.
  * Format-kernel turns record `format-pick` when a two-card menu exists,
  * `format-ballot`, `bounce-pointer`, `format-tiebreak`, and one post-commit
  * `elimination-message` action. The

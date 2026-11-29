@@ -3,7 +3,7 @@ import type {ProductionMoment} from "@influence/engine/production-moments";
 import {werewolfHouseSpeech,werewolfNightHouseSpeech} from "@influence/engine/werewolf/house-speech";
 import type {EditorialSource} from "./production-editorial-source.js";
 /** Accepted text bindings only. Prose never establishes source identity or facts. */
-export function productionMomentContent(source:EditorialSource,moment:ProductionMoment):{text:string|null;actorName:string|null;speakerId:string|null} {
+export function productionMomentContent(source:EditorialSource,moment:ProductionMoment):{text:string|null;recordingText?:string;actorName:string|null;speakerId:string|null} {
   if ("window" in source) {
     const position=source.window.moments.find(row=>row.cursor===moment.order.anchor);
     const sequence="eventSequence" in moment.source ? moment.source.eventSequence : 0;
@@ -52,6 +52,8 @@ export function productionMomentContent(source:EditorialSource,moment:Production
   const text=moment.kind === "thinking" ? ref.kind === "influence-event"
     ? source.acceptedThoughts.find(row=>row.eventSequence===ref.eventSequence && row.actorId===moment.actorId)?.thinking ?? message?.thinking : message?.thinking
     : event?.type === "format.two_names_plea_recorded" && presentation?.kind === "two_names_plea" && event.payload.status === "accepted" ? event.payload.text
-    : ["speech","scene","ballot","action"].includes(moment.kind) ? message?.text:undefined;
-  return {text:text?.trim() ? text:null,actorName:source.game.players.find(row=>row.id===moment.actorId)?.name ?? null,speakerId:moment.actorId ?? null};
+    : ["speech","scene","ballot","action"].includes(moment.kind) ? message?.formalSpeech?.text ?? message?.text:undefined;
+  return {text:text?.trim() ? text:null,
+    ...(moment.kind === "speech" && message?.formalSpeech && { recordingText: message.text }),
+    actorName:source.game.players.find(row=>row.id===moment.actorId)?.name ?? null,speakerId:moment.actorId ?? null};
 }

@@ -18,6 +18,7 @@ import type {GameWatchReplayFrame, TranscriptEntry, ViewerDecisionEvent} from ".
 import {assembleProductionCatalog} from "@influence/engine/production-moments";
 import {buildInfluenceProductionSources} from "@influence/engine/production-moments/influence-source";
 import {bindInfluenceProductionPresentation} from "../lib/replay-export/production-presentation";
+import {attachGeneratedAudio} from "../lib/replay-export/generated-audio";
 import type {ReplaySource} from "../lib/replay-export/source";
 import {formatWalkthroughFixture} from "./format-walkthrough-fixture";
 import {formatWalkthroughTimeline} from "../app/games/[slug]/components/format-walkthrough-shots";
@@ -51,6 +52,58 @@ cases.push({name:"format-menu",reference:menu,cue:menu});
 const selectedRules = influence.find(cue => cue.picture.kind === "influence" && cue.picture.cue.source === "format" && cue.picture.cue.kind === "format_selected" && cue.picture.cue.stage === "rules_reveal");
 if (!selectedRules) throw new Error("Missing selected rules fixture");
 cases.push({name:"format-rules",reference:selectedRules,cue:selectedRules});
+if (process.env.FORMAL_SPEECH_PARITY === "1") {
+  const roster = players.map((player, index) => index === 1 ? {...player, name:"Lyra of the Northern Observatory"} : player);
+  const [kat, milo, vera] = roster;
+  const speeches = [
+    {phase:Phase.ACCUSATION, actor:kat!, kind:"accusation", targetId:milo!.id, prefix:`[ACCUSES ${milo!.name}]`,
+      label:`Accuses ${milo!.name}`, text:"People kept turning to you when the game needed a decision. Each time you sent them away with a different promise."},
+    {phase:Phase.DEFENSE, actor:milo!, kind:"defense", prefix:"[DEFENSE]", label:"Defense",
+      text:"I didn't hide that vote. Everyone saw it, and I stood apart because I believed it was the right decision."},
+    {phase:Phase.JURY_QUESTIONS, actor:vera!, kind:"jury_question", targetId:kat!.id, prefix:`[QUESTION to ${kat!.name}]`,
+      label:`Question to ${kat!.name}`, text:"Why did you give your vote to someone else after nearly everyone empowered you?"},
+    {phase:Phase.JURY_QUESTIONS, actor:kat!, kind:"jury_answer", targetId:vera!.id, prefix:`[ANSWER to ${vera!.name}]`,
+      label:`Answer to ${vera!.name}`, text:"I meant what I wrote in my notes [Round 3]."},
+  ] as const;
+  const messages: TranscriptEntry[] = speeches.map(({phase, actor, kind, prefix, text, ...info}, index) => ({
+    id:1001+index, entrySequence:1001+index, firstDurableEventSequence:1+index, gameId:"g", round:1, phase, scope:"public",
+    dialogueKind:"public_speech", speakerPlayerId:actor.id, fromPlayerId:actor.id, fromPlayerName:actor.name,
+    toPlayerIds:null, timestamp:1001+index, text:`${prefix} ${text}`, formalSpeech:{kind,text,...("targetId" in info && {targetId:info.targetId})},
+    ...(index < 3 && {visualScene:{id:"endgame-room",roomId:"tribunal"}}),
+    ...(index === 1 && {thinking:"I can explain exactly what happened."}),
+  }));
+  const source: Extract<ReplaySource,{kind:"influence"}> = {kind:"influence",projectionVersion:10,
+    game:{id:"g",slug:"endgame-room",status:"completed",gameKernel:"format",players:roster},messages,thoughts:{},
+    frames:messages.map((message,index)=>({...frames[0]!, sequence:index+1, round:message.round, phase:message.phase, timestamp:message.timestamp,
+      eventType:message.phase === Phase.JURY_QUESTIONS ? "judgment.speech_recorded" : "endgame.speech_recorded", players:roster,viewerDecisionEvent:undefined})),
+    visual:{enabled:true,status:null,portraits:{},scenes:[{id:"endgame-room",roomId:"tribunal",version:1,afterDialogueSequence:1000,
+      imageUrl:"/visual/influence/rooms-v1/council.jpg",participantIds:roster.map(player=>player.id),anchors:roster.flatMap((player,index)=>index === 1 ? [] : [{
+        playerId:player.id, label:index+1, confidence:"clear", head:{x:.15+index*.18,y:.22,width:.09,height:.18},
+      }])}]}};
+  const catalog = assembleProductionCatalog({gameId:"g",gameKind:"influence",audience:"public",
+    sources:buildInfluenceProductionSources({gameId:"g",gameKernel:"format",transcripts:messages,frames:source.frames})});
+  const bound = await bindInfluenceProductionPresentation({source,catalog,thoughts:[]});
+  const references = buildExportCues(source);
+  const moments = messages.map(message=>bound.find(moment=>moment.segments.some(cue=>cue.speech?.messageId===String(message.id)))!);
+  const reference = (index:number) => references.find(cue=>cue.speech?.messageId===String(messages[index]!.id))!;
+  const sequence = moments.map((moment,index)=>{
+    const cue = moment?.segments[0], speech = speeches[index]!;
+    if (cue?.speech?.text !== speech.text || cue.picture.kind !== "influence" || !cue.picture.beat
+      || !("speech" in cue.picture.beat) || cue.picture.beat.speech?.formalLabel !== speech.label) throw new Error("Formal speech did not bind to its caption");
+    return cue;
+  });
+  cases.push({name:"formal-speech-sequence",cue:sequence[0]!,reference:reference(0),sequence,references:speeches.map((_,index)=>reference(index))});
+  const thought = bound.find(moment=>moment.segments.some(cue=>cue.picture.kind==="thinking"))!.segments[0]!;
+  if (JSON.stringify(thought).includes(speeches[1].text) || JSON.stringify(thought).includes("formalLabel"))
+    throw new Error("Omitted formal speech entered a thought-only picture");
+  cases.push({name:"formal-speech-thought",cue:thought,reference:reference(1),reducedMotion:true});
+  const answer = moments[3]!;
+  const {source:recorded} = await attachGeneratedAudio({source:bound,selectedIds:[answer.id],hash:sha256,publication:{id:"endgame-audio",clips:[{
+    momentId:answer.id,speakerId:kat!.id,textHash:sha256(messages[3]!.text),sha256:"fixture",versionId:"fixture",durationMs:2000,url:"assets/format-context-voice.wav",
+  }]},asset:async clip=>({path:clip.url,sha256:clip.sha256,mediaType:"audio",durationMs:clip.durationMs})});
+  cases.push({name:"formal-speech-answer-recorded",reference:reference(3),cue:recorded.find(moment=>moment.id===answer.id)!.segments[0]!,reducedMotion:true});
+  await writeFile(join(output,"formal-speech-source.json"),JSON.stringify({source,catalog,selectedIds:moments.map(moment=>moment.id)},null,2));
+}
 if (process.env.RESULT_PARITY === "1") {
   const roster = players.map(player => ({...player, name:player.id === "lyra" ? "Lyra of the Northern Observatory" : player.name}));
   const meta = {round:1, phase:Phase.VOTE, timestamp:"2026-09-23T00:00:00.000Z"};
@@ -175,6 +228,48 @@ const winnerSequence = buildExportCues({kind:"influence",game:{id:"g",slug:"g",s
 const winnerCue = winnerSequence.find(cue=>cue.picture.kind === "influence" && cue.picture.beat?.kind === "winner");
 if (!winnerCue) throw new Error("Missing Influence winner fixture");
 cases.push({name:"influence-winner",reference:winnerCue,cue:winnerCue});
+function winnerBeat(cue: ExportCue) {
+  const beat = cue.picture.kind === "influence" ? cue.picture.beat : null;
+  const result = beat?.kind === "house-result" ? beat.result : beat;
+  return result?.kind === "winner" ? result : null;
+}
+if (process.env.WINNER_PLACEMENT_PARITY === "1") {
+  const roster = winnerPlayers.slice(0,9).map((player,index)=>({...player,name:["Mira","Vera","Echo","Rex","Ione","Kaiya","Arden","Marnie","Nova"][index]!}));
+  const verdict = {...winnerEvent,payload:{...winnerEvent.payload,
+    votes:Object.fromEntries(roster.slice(2).map((juror,index)=>[juror.id,roster[index<5 ? 0 : 1]!.id]))}};
+  const recap: TranscriptEntry = {id:101,entrySequence:1,gameId:"g",round:winnerEvent.round,phase:Phase.JURY_VOTE,
+    scope:"system",dialogueKind:"house_summary",fromPlayerId:null,fromPlayerName:null,toPlayerIds:null,
+    firstDurableEventSequence:101,timestamp:winnerFrame.timestamp+1,houseResult:{eventSequence:100,authoringRevision:"results-mc-v1"},
+    text:"Mira wins the jury vote, five to two over Vera. The jury rewarded Mira for sticking to her plan and owning the votes that got her here."};
+  const retrospective: TranscriptEntry = {id:102,entrySequence:2,gameId:"g",round:recap.round,phase:Phase.RETROSPECTIVE,
+    scope:"public",dialogueKind:"public_speech",fromPlayerId:roster[0]!.id,fromPlayerName:roster[0]!.name,toPlayerIds:null,
+    firstDurableEventSequence:102,retrospectiveSource:{eventSequence:102,ordinal:0},timestamp:recap.timestamp+1,
+    text:"I learned when to listen."};
+  const source: Extract<ReplaySource,{kind:"influence"}> = {
+    kind:"influence",projectionVersion:10,game:{id:"g",slug:"winner-recap",status:"completed",gameKernel:"classic",players:roster},
+    frames:[...winnerExits.slice(0,7),{...winnerFrame,viewerDecisionEvent:verdict},
+      {...winnerFrame,sequence:102,phase:Phase.RETROSPECTIVE,eventType:"retrospective.statement_recorded",timestamp:retrospective.timestamp,viewerDecisionEvent:undefined},
+    ].map(frame=>({...frame,players:roster})),messages:[recap,retrospective],thoughts:{},
+    visual:{enabled:false,status:null,portraits:{},scenes:[],fullBodies:{[roster[0]!.id]:"/avatars/personas/full-body-v1/strategic.webp"}},
+  };
+  const catalog = assembleProductionCatalog({gameId:"g",gameKind:"influence",audience:"public",
+    sources:buildInfluenceProductionSources({gameId:"g",gameKernel:"classic",transcripts:source.messages,frames:source.frames})});
+  const sourceCues = buildExportCues(source);
+  const reference = sourceCues.find(cue=>cue.speech?.messageId === String(recap.id));
+  const bound = await bindInfluenceProductionPresentation({source,catalog,thoughts:[]});
+  const [ballot, result, summary, next] = bound.slice(-4);
+  if (!reference || !ballot || !result || !summary || !next) throw new Error("Missing narrated jury result fixture");
+  const profile = parseTimingProfile({ending:{holdMs:0}});
+  const selectedIds = [ballot.id,result.id,summary.id,next.id];
+  const joined = compilePresentation({source:bound,selectedIds,profile,fps:30,assets:{},music:false});
+  if (joined.joinedResults?.[result.id] !== summary.id || joined.cues.length !== 3 || joined.cues[2]?.speech?.text !== retrospective.text)
+    throw new Error("The jury result and its recap did not join");
+  const cue = joined.cues[1]!;
+  cases.push({name:"influence-winner-recap",reference,cue,sequence:joined.cues,references:[ballot.segments[0]!,reference,next.segments[0]!]});
+  cases.push({name:"influence-winner-recap-recorded",reference,cue:{...cue,timing:{...cue.timing,
+    recording:{assetId:"assets/format-context-voice.wav",durationMs:2000}}},reducedMotion:true});
+  await writeFile(join(output,"winner-recap-source.json"),JSON.stringify({source,catalog,selectedIds,joinedResults:joined.joinedResults},null,2));
+}
 const largeFrames = socialFrames.slice(0,2).map(frame => ({...frame,players:largePlayers,counts:{...frame.counts,totalPlayers:largePlayers.length,alivePlayers:largePlayers.length}}));
 const huddleMembers = largePlayers.slice(0,-1);
 const largeHuddle:TranscriptEntry = {...huddle,id:103,entrySequence:103,toPlayerIds:huddleMembers.slice(1).map(player=>player.id),
@@ -445,6 +540,7 @@ const encodedResults:{name:string;frame:number;meanDifference:number;video:strin
 const audioResults:unknown[]=[];
 const studioResults:unknown[]=[];
 const sequenceResults:unknown[]=[];
+const winnerReverseDifferences:unknown[]=[];
 const pageCoverage:unknown[]=[];
 async function pixels(path:string) {
   const destination=join(scratch,"pixels.rgb");
@@ -472,21 +568,25 @@ try {
   await runProcess("ffmpeg",["-y","-v","error","-f","lavfi","-i","sine=frequency=523:sample_rate=44100","-t","2",join(serveUrl,"assets/format-context-voice.wav")]);
   await mkdir(join(serveUrl,"public","assets"),{recursive:true});
   await cp(join(serveUrl,"assets/format-context-voice.wav"),join(serveUrl,"public/assets/format-context-voice.wav"));
-  let browser=await openBrowser("chrome",{browserExecutable:process.env.REPLAY_BROWSER_EXECUTABLE});
+  const browserOptions = {browserExecutable:process.env.REPLAY_BROWSER_EXECUTABLE,
+    ...(process.env.WINNER_PLACEMENT_PARITY === "1" && {chromiumOptions:{gl:"swangle" as const}})};
+  let browser=await openBrowser("chrome",browserOptions);
   const resetComparisonBrowser = async () => {
     await browser.close({silent:true});
-    browser = await openBrowser("chrome",{browserExecutable:process.env.REPLAY_BROWSER_EXECUTABLE});
+    browser = await openBrowser("chrome",browserOptions);
   };
   try {
+    const formalSpeech = process.env.FORMAL_SPEECH_PARITY === "1";
+    const winnerPlacements = process.env.WINNER_PLACEMENT_PARITY === "1";
     const narrow = process.env.FORMAT_CONTEXT_NARROW === "1";
     const portrait = process.env.FORMAT_CONTEXT_PORTRAIT === "1";
     const formatOnly = process.env.FORMAT_CONTEXT_ONLY === "1";
-    const geometries: readonly (readonly [number, number])[] = process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? [[320,480]] : [[1280,720],[640,360],...(process.env.FORMAT_CONTEXT_CASE === "page-werewolf-ballot" ? [[320,480] as const] : []),...(process.env.RESULT_PARITY === "1" || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || process.env.FORMAT_CONTEXT_CASE === "influence-winner" ? [[360,240] as const, [390,700] as const] : [])];
+    const geometries: readonly (readonly [number, number])[] = process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements) ? [[390,700]] : [[320,480]] : [[1280,720],[640,360],...(process.env.FORMAT_CONTEXT_CASE === "page-werewolf-ballot" ? [[320,480] as const] : []),...(formalSpeech || winnerPlacements || process.env.RESULT_PARITY === "1" || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || process.env.FORMAT_CONTEXT_CASE === "influence-winner" ? [[360,240] as const, [390,700] as const] : [])];
     const geometryCases = process.env.FORMAT_WALKTHROUGH_PARITY === "1" ? cases.filter(item => item.name.startsWith("format-rules"))
       : (narrow || portrait) && !suppliedCases ? cases.filter(item => item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("format-huddle-published") || item.name.startsWith("format-result-") || ["page-werewolf-ballot","influence-winner","format-mingle","format-huddle","format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-thought","format-rules"].includes(item.name))
       : formatOnly ? cases.filter(item => item.name.startsWith("format-")) : cases;
     const requestedCases = process.env.FORMAT_CONTEXT_CASE?.split(",");
-    const selectedCases = process.env.COMPOSED_ROOM_PARITY === "1" ? geometryCases.filter(item => item.name.startsWith("composed-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.WINNER_SEQUENCE_ONLY === "1" ? [] : requestedCases ? geometryCases.filter(item => requestedCases.includes(item.name)) : geometryCases;
+    const selectedCases = winnerPlacements ? cases.filter(item=>item.name.startsWith("influence-winner") && (!requestedCases || requestedCases.includes(item.name))) : formalSpeech ? cases.filter(item => item.name.startsWith("formal-speech-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.COMPOSED_ROOM_PARITY === "1" ? geometryCases.filter(item => item.name.startsWith("composed-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.WINNER_SEQUENCE_ONLY === "1" ? [] : requestedCases ? geometryCases.filter(item => requestedCases.includes(item.name)) : geometryCases;
     if (process.env.COMPOSED_ROOM_PARITY === "1" && !selectedCases.length) throw new Error("No composed-room proof cases selected");
     for(const [width,height] of geometries) for(const item of selectedCases) {
       // The user requested restoration of the original gallery, not a portrait
@@ -495,7 +595,7 @@ try {
       if(item.name.startsWith("composed-lobby-fallback") && height<360)continue;
       // Keep dense cutouts and multi-shot comparisons from retaining browser
       // rendering state across the matrix.
-      if ((process.env.COMPOSED_ROOM_PARITY === "1" || process.env.FORMAT_WALKTHROUGH_PARITY === "1") && results.length)
+      if ((winnerPlacements || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.FORMAT_WALKTHROUGH_PARITY === "1") && results.length)
         await resetComparisonBrowser();
       const profile=parseTimingProfile({ending:{holdMs:0}}),fps=30;
       const preparedCues = item.sequence ?? [item.cue];
@@ -609,8 +709,19 @@ try {
           return Math.round((segment.startMs+(source-segment.sourceStartMs)/(segment.sourceEndMs-segment.sourceStartMs)*(segment.endMs-segment.startMs))*fps/1000);
         });
       }
-      const winnerRemaining = item.cue.picture.kind === "influence" && item.cue.picture.beat?.kind === "winner" ? item.cue.picture.beat.standings.length : 0;
-      const winnerSamples = item.name === "influence-winner" ? Array.from({length:Math.ceil(winnerRemaining/WINNER_PAGE_SIZE)},(_,page)=>Math.min(manifest.range.untilFrame-1,Math.floor((page+.5)*WINNER_PAGE_MS*fps/1000))) : [];
+      const winnerSamples = item.name.startsWith("influence-winner") ? timeline.flatMap((row,index)=>{
+        const beat = winnerBeat(preparedCues[index]!);
+        if (!beat) return [];
+        const pageCount = Math.ceil(beat.standings.length/WINNER_PAGE_SIZE);
+        const frames: number[] = [row.startFrame, row.endFrame-1];
+        for (let page = 0; page < pageCount; page++) {
+          const middle = (page+.5)*WINNER_PAGE_MS;
+          const first = row.segments.find(part=>part.sourceStartMs<=middle && part.sourceEndMs>middle);
+          if (!first) throw new Error("Winner cue cannot reach every standings page");
+          frames.push(Math.floor((first.startMs+(middle-first.sourceStartMs)*(first.endMs-first.startMs)/(first.sourceEndMs-first.sourceStartMs))*fps/1000));
+        }
+        return frames;
+      }) : [];
       const cameraSamples = item.name.startsWith("composed-camera-") ? timeline.flatMap(row=>[0,3,7,13,14].map(offset=>Math.min(row.endFrame-1,row.startFrame+offset))) : [];
       const roomCast=item.cue.picture.kind==="thinking" ? item.cue.picture.room?.players ?? [] : item.cue.picture.kind==="influence" && item.cue.picture.beat?.kind==="portrait-room" ? item.cue.picture.beat.participants : item.cue.picture.kind==="werewolf" ? werewolfPortraitRoom(item.cue.picture.cue)?.participants ?? [] : [];
       const verifyNames=item.name.startsWith("composed-") && roomCast.every(player=>player.fullBodyReferenceUrl) && !item.sequence && !(item.cue.picture.kind==="thinking" && width>=640 && height>=394);
@@ -647,6 +758,7 @@ try {
       const observedNames=new Map<string,Map<number,string>>();
       const observedWinnerCast = new Set<string>();
       const observedDialoguePages = new Set<string>(), observedRoomPages = new Set<string>();
+      const observedFormalLabels = new Set<string>();
       for(const frame of samples) {
         const paths={viewer:`${prefix}-${frame}-viewer.png`,export:`${prefix}-${frame}-export.png`};
         const frameAudits:unknown[]=[];
@@ -659,6 +771,46 @@ try {
         await renderStill({serveUrl,composition:exported,inputProps,frame,output:paths.export,imageFormat:"png",puppeteerInstance:browser,
           onArtifact:artifact=>{if (artifact.filename.startsWith("format-audit-")) {const data=JSON.parse(typeof artifact.content === "string" ? artifact.content : new TextDecoder().decode(artifact.content)); frameAudits.push(data); for(const name of data.castNames ?? []){if(!observedNames.has(name.id))observedNames.set(name.id,new Map());observedNames.get(name.id)!.set(name.page,name.text);} for (const id of data.castMembers ?? []) observedCast.add(id); for (const id of data.winnerMembers ?? []) observedWinnerCast.add(id); if(data.namePage !== undefined) observedRoomPages.add(data.namePage); if(data.speechPage !== undefined) observedDialoguePages.add(data.speechPage);}}});
         await writeFile(`${prefix}-${frame}-audit.json`,JSON.stringify(frameAudits,null,2));
+        if (winnerPlacements) {
+          const index = cueIndexAt(timeline,frame*1000/fps);
+          const beat = winnerBeat(preparedCues[index]!);
+          const audit = frameAudits[0] as {winnerMembers:string[];winnerHeadings:string[];winnerLayout?:string;winnerGallery?:unknown;
+            winnerPortraits:{placement:number;width:number}[];winnerRecap?:{text:string;pages:number}};
+          if (beat) {
+            const top = beat.standings.filter(row=>row.placement !== null && row.placement <= 4);
+            const other = beat.standings.filter(row=>!top.includes(row));
+            const page = Math.floor(sampleTiming(timeline[index]!,frame*1000/fps).elapsedMs/WINNER_PAGE_MS);
+            const ordered = [...top,...other.filter(row=>row.juryMember),...other.filter(row=>!row.juryMember)];
+            const offset = Math.min(page,Math.max(0,Math.ceil(ordered.length/WINNER_PAGE_SIZE)-1))*WINNER_PAGE_SIZE;
+            const gallery = audit.winnerLayout === "gallery";
+            if (width>=1280 && height>=720 && !gallery || height<=240 && gallery)
+              throw new Error(`The winner layout did not adapt to ${width}×${height}: ${JSON.stringify(audit.winnerGallery)}`);
+            const shown = gallery ? ordered : ordered.slice(offset,offset+WINNER_PAGE_SIZE);
+            const places = shown.filter(row=>top.includes(row)).map(row=>row.placement);
+            const label = places.length === 1 ? `Place ${places[0]}`
+              : `Places ${places.length === 3 ? `${places[0]}–${places[2]}` : places.join(" & ")}`;
+            if (JSON.stringify(audit.winnerMembers) !== JSON.stringify(shown.map(row=>row.id))
+              || places.length > 0 && audit.winnerHeadings[0] !== label || audit.winnerHeadings.includes("Final four"))
+              throw new Error(`The standings heading or cast is wrong on frame ${frame}`);
+            const podium = audit.winnerPortraits.filter(row=>row.placement>1 && row.placement<=4);
+            if (gallery && podium.some((row,index)=>index>0 && row.width>=podium[index-1]!.width))
+              throw new Error(`The ranked gallery lost its descending portrait sizes at frame ${frame}`);
+            const text = preparedCues[index]!.speech?.text;
+            if (text && (!audit.winnerRecap?.text.trim() || audit.winnerRecap.pages > text.split(/\s+/).length))
+              throw new Error(`The winner recap needs readable pages at frame ${frame}`);
+          } else if (audit.winnerMembers.length > 0) {
+            throw new Error(`The standings leaked into the neighboring shot at frame ${frame}`);
+          }
+        }
+        if (formalSpeech) {
+          const cue = preparedCues[cueIndexAt(timeline,frame*1000/fps)]!;
+          const audit = frameAudits[0] as {formalLabel?:string;visibleCopy?:string};
+          const beat = cue.picture.kind === "influence" ? cue.picture.beat : null;
+          const expected = beat && "speech" in beat ? beat.speech?.formalLabel : undefined;
+          if (audit.formalLabel) observedFormalLabels.add(audit.formalLabel);
+          if (audit.formalLabel && (audit.formalLabel !== expected || !audit.visibleCopy || !cue.speech?.text.includes(audit.visibleCopy.trim())))
+            throw new Error(`Wrong formal caption or copy at frame ${frame}`);
+        }
         if (item.name.startsWith("format-result-")) {
           const picture = preparedCues[cueIndexAt(timeline,frame*1000/fps)]!.picture;
           const combined = picture.kind === "influence" && picture.beat?.kind === "house-result";
@@ -701,7 +853,7 @@ try {
         }
       }
       if((item.name.startsWith("format-huddle-large") || item.name === "format-huddle-six-thought" || item.name === "format-huddle-five") && expectedCast.some(player=>!observedCast.has(player.id))) throw new Error(`Not every huddle member appeared: ${[...observedCast].join(", ")}`);
-      if(item.name === "influence-winner" && winnerPlayers.slice(1).some(player=>!observedWinnerCast.has(player.id))) throw new Error(`Not every winner-scene cast member appeared: ${[...observedWinnerCast].join(", ")}`);
+      if(item.name.startsWith("influence-winner") && winnerBeat(item.cue)?.standings.some(player=>!observedWinnerCast.has(player.id))) throw new Error(`Not every winner-scene cast member appeared: ${[...observedWinnerCast].join(", ")}`);
       if((item.name.startsWith("format-huddle-large") || item.name === "format-huddle-six-thought") && (observedRoomPages.size !== expectedRoomPages || observedDialoguePages.size !== expectedDialoguePages))
         throw new Error(`Not every huddle page appeared: room ${observedRoomPages.size}/${expectedRoomPages}, dialogue ${observedDialoguePages.size}/${expectedDialoguePages}`);
       if(verifyNames)for(const player of roomCast) {
@@ -715,20 +867,49 @@ try {
       if (expectedDialoguePages > 0 && (item.name === "page-werewolf-ballot" || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("lone-wolf-") || item.name.startsWith("composed-")) && observedDialoguePages.size !== expectedDialoguePages)
         throw new Error(`Not every measured dialogue page appeared: ${observedDialoguePages.size}/${expectedDialoguePages}`);
       // Verify random-access stability independently of prior React/browser state.
-      if (process.env.COMPOSED_ROOM_PARITY === "1" || packEntrance) await resetComparisonBrowser();
+      if (process.env.COMPOSED_ROOM_PARITY === "1" || packEntrance || formalSpeech || winnerPlacements) await resetComparisonBrowser();
       for(const frame of samples.toReversed()) {
         const path=join(scratch,"reverse.png");
-        await renderStill({serveUrl,composition:exported,inputProps,frame,output:path,imageFormat:"png",puppeteerInstance:browser});
-        if(sha256(await readFile(path))!==results.find(row=>row.name===item.name && row.width===width && row.frame===frame)!.exportHash) throw new Error("Reverse-order render mismatch");
+        const winnerAudit = (data: {winnerMembers?:unknown;winnerHeadings?:unknown;winnerRecap?:unknown;winnerLayout?:unknown}) =>
+          JSON.stringify([data.winnerMembers,data.winnerHeadings,data.winnerRecap,data.winnerLayout]);
+        let reverseAudit: string | undefined;
+        await renderStill({serveUrl,composition:exported,inputProps,frame,output:path,imageFormat:"png",puppeteerInstance:browser,
+          ...(winnerPlacements && {onArtifact: (artifact: {filename:string;content:string|Uint8Array}) => {
+            if (artifact.filename.startsWith("format-audit-"))
+              reverseAudit = winnerAudit(JSON.parse(typeof artifact.content === "string" ? artifact.content : new TextDecoder().decode(artifact.content)));
+          }})});
+        if (winnerPlacements) {
+          const [forward] = JSON.parse(await readFile(`${prefix}-${frame}-audit.json`,"utf8"));
+          if (winnerAudit(forward) !== reverseAudit) throw new Error(`Reverse seek changed the standings or recap at frame ${frame}`);
+        }
+        const expected = results.find(row=>row.name===item.name && row.width===width && row.frame===frame)!;
+        if (sha256(await readFile(path)) !== expected.exportHash) {
+          const reverse = `${prefix}-${frame}-reverse.png`;
+          await cp(path,reverse);
+          const delta = difference(await pixels(expected.export),await pixels(reverse));
+          // Headless Chrome can rasterize a few glyphs differently after a fresh
+          // browser launch. Require exact visible DOM content and bound the pixel delta.
+          if (!winnerPlacements || delta > .15)
+            throw new Error(`Reverse-order render mismatch: ${item.name} ${width}×${height} frame ${frame}, difference ${delta}`);
+          winnerReverseDifferences.push({name:item.name,width,height,frame,meanDifference:delta,tolerance:.15,path:reverse});
+        }
+      }
+      if (formalSpeech) for (const cue of preparedCues) {
+        const beat = cue.picture.kind === "influence" ? cue.picture.beat : null;
+        if (beat && "speech" in beat && beat.speech?.formalLabel && !observedFormalLabels.has(beat.speech.formalLabel))
+          throw new Error(`Missing rendered formal speech label: ${beat.speech.formalLabel}`);
       }
       const resultCase = item.name.startsWith("format-result-");
       const encodeWalkthrough = process.env.FORMAT_WALKTHROUGH_PARITY === "1" && ["format-rules", "format-rules-two-names", "format-rules-even-votes", "format-rules-repeat"].includes(item.name);
-      if (packEntrance && width === 360 || width===640 && (resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot","influence-winner","format-menu","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
+      const encodeWinnerGallery = width === 1280 && item.name === "influence-winner-recap";
+      if (encodeWinnerGallery || packEntrance && width === 360 || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
         const recorded = item.name.endsWith("-recorded");
-        const losslessFrames = resultCase || item.name.startsWith("composed-");
+        const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-");
         if (process.env.COMPOSED_ROOM_PARITY === "1") await resetComparisonBrowser();
-        await renderMedia({serveUrl,composition:exported,inputProps,codec:"h264",imageFormat:losslessFrames ? "png" : undefined,crf:item.name === "influence-winner" || losslessFrames ? 10 : undefined,audioCodec:"aac",muted:!recorded && !winnerAudio,outputLocation:`${prefix}.mp4`,concurrency:2,puppeteerInstance:browser});
-        for(const frame of samples) {
+        const galleryEndFrame = Math.min(exported.durationInFrames - 1, fps * 6 - 1);
+        await renderMedia({serveUrl,composition:exported,inputProps,codec:"h264",imageFormat:losslessFrames ? "png" : undefined,crf:item.name === "influence-winner" || losslessFrames ? 10 : undefined,audioCodec:"aac",muted:!recorded && !winnerAudio,outputLocation:`${prefix}.mp4`,concurrency:2,puppeteerInstance:browser,
+          ...(encodeWinnerGallery && {frameRange:[0,galleryEndFrame]})});
+        for(const frame of samples.filter(frame=>!encodeWinnerGallery || frame <= galleryEndFrame)) {
           const encoded=`${prefix}-${frame}-encoded.png`;
           await runProcess("ffmpeg",["-y","-v","error","-i",`${prefix}.mp4`,"-vf",`select=eq(n\\,${frame})`,"-frames:v","1",encoded]);
           const meanDifference=difference(await pixels(`${prefix}-${frame}-viewer.png`),await pixels(encoded));
@@ -800,6 +981,7 @@ try {
       console.log("Verified ballot-to-winner sequence and handoff");
     }
   } finally {await browser.close({silent:true});}
-  await writeFile(join(output,"comparison.json"),JSON.stringify({source:proofSource,reverseOrder:true,frames:results,studio:studioResults,encoded:encodedResults,audio:audioResults,sequence:sequenceResults},null,2));
+  await writeFile(join(output,"comparison.json"),JSON.stringify({source:proofSource,reverseOrder:true,frames:results,studio:studioResults,encoded:encodedResults,audio:audioResults,sequence:sequenceResults,
+    ...(process.env.WINNER_PLACEMENT_PARITY === "1" && {winnerReverseDifferences})},null,2));
   console.log(`Saved ${results.length} comparisons and ${new Set(encodedResults.map(row=>row.video)).size} fresh videos: ${output}`);
 } finally {await rm(scratch,{recursive:true,force:true});}

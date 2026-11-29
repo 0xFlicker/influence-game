@@ -51,7 +51,7 @@ async function validateGeneratedRecordings(db:Pick<DrizzleDB,"select">,source:Aw
       throw new StudioInputError("Generated recording does not match its authorized stored version");
     const moment = catalog.moments.find(moment => moment.id === recording.momentId);
     const content = moment && productionMomentContent(source, moment);
-    if (!content?.text || content.speakerId !== recording.speakerId || createHash("sha256").update(content.text).digest("hex") !== recording.textHash)
+    if (!content?.text || content.speakerId !== recording.speakerId || createHash("sha256").update(content.recordingText ?? content.text).digest("hex") !== recording.textHash)
       throw new StudioInputError("Generated recording does not match its frozen source text");
   }
 }

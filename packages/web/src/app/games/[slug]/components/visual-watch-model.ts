@@ -33,7 +33,8 @@ export function isSoloTranscript(message: TranscriptEntry): boolean {
 
 export function transcriptPresentationDurationMs(message: TranscriptEntry, players: readonly GamePlayer[] = [], frames: readonly GameWatchReplayFrame[] = [], composeRooms = false) {
   if (message.allianceIntroduction) return allianceIntroductionDurationMs(message.text, message.allianceIntroduction.memberIds.length);
-  const text = message.acceptedBallot ? players.find(player => player.id === message.acceptedBallot!.targetId)?.name ?? message.text : message.text;
+  const dialogue = message.formalSpeech?.text ?? message.text;
+  const text = message.acceptedBallot ? players.find(player => player.id === message.acceptedBallot!.targetId)?.name ?? dialogue : dialogue;
   const lobbyCount=largeLobbyCastCount(message,players,frames);
   if(composeRooms && lobbyCount>8)return portraitRoomDurationMs(text,lobbyCount);
   return isSoloTranscript(message) ? soloPresentationDurationMs(text)
@@ -106,9 +107,17 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
       return {rooms,beat:{kind:"house-result",text:message.text,result:{kind:"canonical-result",headline,detail,players:players.filter(player=>ids.includes(player.id)).map(player=>({...player,avatarUrl:data.portraits[player.id] ?? player.avatarUrl}))}}};
     }
   }
+  const formal = message?.formalSpeech;
+  const addressee = formal && "targetId" in formal ? players.find(player => player.id === formal.targetId)?.name : undefined;
+  const formalLabel = formal && (
+    addressee && formal.kind !== "defense"
+      ? `${{ accusation: "Accuses", jury_question: "Question to", jury_answer: "Answer to" }[formal.kind]} ${addressee}`
+      : { accusation: "Accusation", defense: "Defense", jury_question: "Jury question", jury_answer: "Jury answer" }[formal.kind]
+  );
+  const formalDialogue = formal && { text: formal.text, formalLabel };
   const portrait = (id: string, text: string, purpose: Extract<VisualPresentationBeat, {kind: "portrait"}>["purpose"], caption?: string, ballotPurpose?: "empower" | "council") => {
     const player = players.find((entry) => entry.id === id);
-    if (player) beat = { kind: "portrait", purpose, caption, ballotPurpose, player: { ...player, avatarUrl: data.portraits[id] ?? player.avatarUrl, fullBodyReferenceUrl: data.fullBodies?.[id], headRectangle: data.fullBodyHeads?.[id] }, speech: { id: cue?.key ?? String(message?.id), playerId: id, speaker: player.name, text } };
+    if (player) beat = { kind: "portrait", purpose, caption, ballotPurpose, player: { ...player, avatarUrl: data.portraits[id] ?? player.avatarUrl, fullBodyReferenceUrl: data.fullBodies?.[id], headRectangle: data.fullBodyHeads?.[id] }, speech: { id: cue?.key ?? String(message?.id), playerId: id, speaker: player.name, text, ...formalDialogue } };
   };
   if (cue?.source === "endgame") {
     if (cue.kind === "endgame_winner") {
@@ -257,7 +266,7 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
         ...(largeSocialCastCount(message) > 4 && cue ? {speechDurationMs:cue.baseDurationMs} : {}), speech: speakerId || message.anonymous ? {
         id: String(message.id), playerId: message.anonymous ? null : speakerId,
         portrait: speakerId ? { avatarUrl: data.portraits[speakerId] ?? players.find(p => p.id === speakerId)?.avatarUrl, persona: players.find(p => p.id === speakerId)?.persona ?? "", personaKey: players.find(p => p.id === speakerId)?.personaKey } : undefined,
-        speaker: message.anonymous ? "Anonymous" : players.find((player) => player.id === speakerId)?.name ?? message.fromPlayerName ?? "Player", text: message.text,
+        speaker: message.anonymous ? "Anonymous" : players.find((player) => player.id === speakerId)?.name ?? message.fromPlayerName ?? "Player", text: message.text, ...formalDialogue,
       } : null };
     }
     if (!beat && message.anonymous) beat = { kind: "anonymous", speech: { id: String(message.id), playerId: null, speaker: "Anonymous", text: message.text } };
@@ -271,7 +280,7 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
     const name = message.fromPlayerName ?? speakerId;
     const purpose = message.phase === "INTRODUCTION" ? "Introduction" : message.presentationPurpose === "farewell" ? "Farewell" : message.scope === "diary" ? "Diary" : "Conversation";
     beat = { kind: "portrait", purpose, player: { id: speakerId, name, persona: "" },
-      speech: { id: String(message.id), playerId: null, speaker: name, text: message.text } };
+      speech: { id: String(message.id), playerId: null, speaker: name, text: message.text, ...formalDialogue } };
   }
   return { rooms, beat };
 }

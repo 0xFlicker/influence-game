@@ -12,7 +12,7 @@ import { buildStoryScenes, isStoryDialogue, withHouseBridges } from "../app/game
 import { createPresentationDirector } from "../app/games/[slug]/components/influence-presentation-director";
 import { buildClassicPresentationCues, comparePresentationCues } from "../app/games/[slug]/components/dramatic-replay-viewer";
 import { buildExportCues } from "../lib/replay-export/cues";
-import { compileTiming, parseTimingProfile } from "../lib/replay-export/timing";
+import { compileTiming, parseTimingProfile, sampleTiming } from "../lib/replay-export/timing";
 import { compileAudio } from "../lib/replay-export/audio";
 import { winnerScenePage, winnerSceneDurationMs } from "../app/games/[slug]/components/winner-scene-timing";
 
@@ -69,6 +69,50 @@ test("jury ballots precede the winner and cannot be confused with elimination vo
   expect(cues.map(c => c.kind)).toEqual(["endgame_ballot", "endgame_ballot", "endgame_winner"]);
   expect(cues[0]?.ballot?.purpose).toBe("winner");
   expect(visualWatchPresentation({ enabled: true, status: null, portraits: {}, scenes: [] }, cues[2]!, null, players).beat).toMatchObject({ kind: "winner", winner: { id: "Ione" } });
+});
+
+test("the narrated jury result holds every standings page and names the visible places", () => {
+  const jury = frame({ ...base, round: 4, phase: Phase.JURY_VOTE, sequence: 30, type: "jury.winner_determined",
+    payload: { votes: { Arden: "Ione", Marnie: "Kaiya" }, winnerId: "Ione" } });
+  const summary: TranscriptEntry = {id: 31, gameId: "endgame", round: 4, phase: Phase.JURY_VOTE, scope: "system",
+    fromPlayerId: null, fromPlayerName: null, toPlayerIds: null, dialogueKind: "house_summary",
+    firstDurableEventSequence: 31, houseResult: {eventSequence: 30, authoringRevision: "results-mc-v1"},
+    timestamp: 31, text: "Ione wins the jury vote."};
+  const retrospective: TranscriptEntry = {id: 32, entrySequence: 2, gameId: "endgame", round: 4, phase: Phase.RETROSPECTIVE,
+    firstDurableEventSequence: 32, retrospectiveSource: {eventSequence: 32, ordinal: 0}, dialogueKind: "public_speech",
+    fromPlayerId: "Ione", fromPlayerName: "Ione", scope: "public", toPlayerIds: null, timestamp: 32, text: "I learned to listen."};
+  const source = {kind: "influence" as const, game: {id: "endgame", slug: "endgame", status: "completed" as const, gameKernel: "classic" as const, players},
+    frames: [finalFour, ardenOut, finalThree, marnieOut, jury, {...jury,sequence: 32, phase: Phase.RETROSPECTIVE,
+      timestamp: 32, eventType: "retrospective.statement_recorded", viewerDecisionEvent: undefined}],
+    messages: [summary, retrospective], thoughts: {},
+    visual: {enabled: false, status: null, portraits: {}, scenes: []}};
+  const [narrated, firstRetrospective] = buildExportCues(source).slice(-2);
+  if (!narrated || !firstRetrospective) throw new Error("Missing jury result or retrospective");
+  expect(narrated.picture).toMatchObject({kind: "influence", beat: {kind: "house-result", result: {kind: "winner"}}});
+  expect(firstRetrospective.picture).toMatchObject({kind: "influence", beat: {kind: "portrait", purpose: "Retrospective"}});
+  expect(narrated.timing).toMatchObject({baseDurationMs: 10_000, minimumDurationMs: 10_000, readingHold: true});
+  const profile = parseTimingProfile({motionScale: .5, readingRate: 2, ending: {holdMs: 0}});
+  const [timing, next] = compileTiming([{...narrated.timing, recording: {assetId: "voice.wav", durationMs: 1200}}, firstRetrospective.timing], profile, 30);
+  expect(timing).toMatchObject({recording: {startMs: 0, durationMs: 1200}});
+  expect(timing!.endMs).toBeGreaterThanOrEqual(10_000);
+  expect(next!.startMs).toBe(timing!.endMs);
+  expect(sampleTiming(timing!, timing!.endMs - 1).elapsedMs).toBeGreaterThan(9_000);
+
+  if (narrated.picture.kind !== "influence" || !narrated.picture.beat) throw new Error("Missing winner picture");
+  const {beat} = narrated.picture;
+  const htmlAt = (elapsedMs: number) => renderToStaticMarkup(createElement(VisualPresentationFrame, {
+    beat, rooms: [], elapsedMs,
+  }));
+  const first = htmlAt(4_999);
+  const second = htmlAt(5_000);
+  expect(first).toContain("Places 2 &amp; 3");
+  expect(first).toContain('data-winner-player="Kaiya" data-placement="2"');
+  expect(first).toContain('data-winner-player="Marnie" data-placement="3"');
+  expect(second).toContain("Place 4");
+  expect(second).toContain('data-winner-player="Arden" data-placement="4"');
+  expect(second).not.toContain("Places 2 &amp; 3");
+  expect(htmlAt(10_000)).toContain("Place 4");
+  expect(htmlAt(4_999)).toBe(first);
 });
 
 test("winner holds end at the retrospective boundary and canonical parts survive backward seeks", () => {

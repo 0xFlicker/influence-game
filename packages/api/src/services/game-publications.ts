@@ -20,6 +20,8 @@ import type {
   WsPublicationEvent,
   WsPublicationPayload,
 } from "./ws-manager.js";
+import { indexFormalSpeech, isLabeledFormalSpeechRow } from "./formal-speech-presentation.js";
+import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { getGameWatchState } from "./game-watch-state.js";
 import { isDialogueTranscriptScope } from "./transcript-capture.js";
 
@@ -232,9 +234,12 @@ async function materializePayload(
           `Transcript publication ${gameId}:${payload.turnId}:${payload.transcriptOrdinal} has a private scope`,
         );
       }
+      const history = isLabeledFormalSpeechRow(row) ? await getPersistedGameEvents(db, gameId) : null;
+      if (history?.status === "invalid") throw new GamePublicationIntegrityError("Formal speech history failed validation");
+      const formalSpeech = history ? indexFormalSpeech(history.events.map(event => event.envelope))(row) : undefined;
       return {
         type: "message",
-        entry: publicTranscriptEntry(row),
+        entry: publicTranscriptEntry(row, [], formalSpeech),
       };
     }
 
@@ -307,7 +312,7 @@ export function publicTranscriptEntry(row: {
   timestamp: number;
   dialogueKind: PublicWsTranscriptEntry["dialogueKind"];
   safeContext: import("../db/schema.js").TranscriptSafeContext | null;
-}, events: readonly CanonicalGameEvent[] = []): PublicWsTranscriptEntry {
+}, events: readonly CanonicalGameEvent[] = [], formalSpeech?: PublicWsTranscriptEntry["formalSpeech"]): PublicWsTranscriptEntry {
   const from = row.safeContext?.anonymous ? "Anonymous" : row.speakerPlayerId
     ?? row.fromPlayerId
     ?? (row.dialogueKind === "house_summary" ? "House" : "SYSTEM");
@@ -315,6 +320,7 @@ export function publicTranscriptEntry(row: {
   const roomMetadata = parseRoomMetadata(row.roomMetadata);
   return {
     dialogueKind: row.dialogueKind,
+    ...(formalSpeech && { formalSpeech }),
     allianceIntroduction: row.safeContext?.allianceIntroduction,
     allianceSession: allianceSessionPresentation(row.safeContext, events, row.firstDurableEventSequence ?? undefined),
     firstDurableEventSequence: row.firstDurableEventSequence,

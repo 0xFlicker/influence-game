@@ -14,7 +14,7 @@ export type InfluenceExportGame = Pick<
 export type ReplaySource =
   | {
       kind: "influence";
-      projectionVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9;
+      projectionVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
       game: InfluenceExportGame;
       messages: TranscriptEntry[];
       frames: GameWatchReplayFrame[];

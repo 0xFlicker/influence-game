@@ -199,6 +199,8 @@ Decision methods on `IAgent` / `InfluenceAgent` return the extra fields (typed o
 
 (Similar treatment for public messages, `getPowerLobbyMessage`, diary entries, accusations, jury questions, etc.)
 
+For `jury-question` and `accusation`, compare the structured recipient with the accepted spoken line. The model is prompted to name that person near the start and address them directly. Delivery style is reviewed from the speech. Target resolution uses the structured field.
+
 Phase runners receive the rich result, record only the narrow game-state value when required, then forward the reasoning fields:
 
 - `phases/vote.ts`: `logger.logSystem(..., votes.thinking, votes.reasoningContext)`

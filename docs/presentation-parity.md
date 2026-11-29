@@ -84,11 +84,29 @@ alliance introduction, when included, keeps its earlier source position.
 Rebuild prepared bundles from the same selection to adopt the timing. To adopt
 a newly published huddle scene, refresh the source visuals before rebuilding.
 
-Influence winner scenes page the other finalists, jury and cast members in pairs on the
-sampled presentation clock. The winner cue reserves five seconds per page;
-the final page remains held at the end. Rebuild existing bundles from their
-frozen selection and source to pick up the revised timing and layout, then
-render existing movies again. Do not alter the selected source or media pins.
+Influence winner scenes show the full standings when the ranked gallery fits
+after the jury tally and recap claim their space. The three highest remaining
+placements use descending portrait sizes. Tight stages page the other
+contestants in pairs on the sampled presentation clock. Headings name the
+visible top placements in both layouts.
+The standalone result and the result shown with the House recap both reserve
+the full standings hold, including when the recap has a shorter recording.
+Short stages reserve a compact recap with a readable line of text so the
+standings fit above it. The closing page stays visible when playback ends.
+Rebuild existing bundles from the same frozen selection and source, then
+encode the movie again.
+
+Run the winner standings proof from `packages/web`:
+
+```sh
+WINNER_PLACEMENT_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/winner-gallery
+```
+
+The proof covers the twelve-player standalone result, the last jury ballot,
+the narrated result and its handoff into the first retrospective, and an
+isolated result with fixture audio. It encodes the opening six seconds of the
+wide recap to capture the gallery, plus the compact sequences at 640 × 360.
 
 For a new beat, explicitly decide its catalog identity, source position, duration,
 speech/thought ownership, recording identity, selection/default inclusion, allowed
@@ -391,3 +409,25 @@ Reprepare existing Studio selections and rebuild bundles from the same frozen
 source/selection to pick up this renderer. A source that predates full-body room
 metadata needs an explicit source refresh to adopt available artwork; it remains
 playable with portraits until then. Existing MP4s must be encoded again.
+
+## Influence formal speech
+
+Accusations, defenses, jury questions and jury answers linked by canonical
+transcript pointers or recorded correlation keys display a label below the
+speaker's name. The measured caption and new voice synthesis use the accepted
+dialogue. The addressee comes from the same canonical event and the frozen cast.
+Historical entries without an exact link retain their archived caption.
+
+From `packages/web`, run:
+
+```sh
+FORMAL_SPEECH_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/endgame-formal-speech
+```
+
+The proof covers the sequence, an isolated thought and an isolated recorded
+answer across Viewer, Studio Source and Selected cut, and the export. It uses
+local fixture audio. Pinned v3–v9 sources reopen with their original caption
+treatment. Load a fresh v10 source and reprepare the cut to adopt the labels.
+Existing audio pins still resolve to the original take. Any spoken label in
+that take needs a replacement recording, and existing MP4s need re-encoding.

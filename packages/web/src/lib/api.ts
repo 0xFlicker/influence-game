@@ -2955,6 +2955,7 @@ export interface WsRoomMetadata {
 }
 
 export interface TranscriptEntry {
+  formalSpeech?: import("@influence/engine").FormalSpeechPresentation;
   allianceIntroduction?: import("@influence/engine/alliance-introductions").AllianceIntroduction;
   allianceSession?: import("@influence/engine/alliance-introductions").AllianceSessionPresentation;
   houseResult?: import("@influence/engine").TranscriptDialogueContext["houseResult"];
@@ -3031,6 +3032,7 @@ export interface GameDetail {
 
 /** Public transcript entry received over WebSocket (matches PublicWsTranscriptEntry in packages/api) */
 export interface WsTranscriptEntry {
+  formalSpeech?: import("@influence/engine").FormalSpeechPresentation;
   allianceIntroduction?: import("@influence/engine/alliance-introductions").AllianceIntroduction;
   allianceSession?: import("@influence/engine/alliance-introductions").AllianceSessionPresentation;
   houseResult?: import("@influence/engine").TranscriptDialogueContext["houseResult"];
