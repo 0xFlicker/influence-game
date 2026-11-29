@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Phase } from "@influence/engine";
+import { buildCompletedGameResults, GameState, Phase } from "@influence/engine";
 import { renderToString } from "react-dom/server";
 import { CompletedResultsVoteMatrix } from "../app/games/[slug]/components/completed-results-vote-matrix";
 import { CompletedResultsAgentCard } from "../app/games/[slug]/components/completed-results-agent-card";
@@ -9,6 +9,7 @@ import {
   CompletedFormatRoundRecap,
   CompletedResultsSeasonSummary,
 } from "../app/games/[slug]/components/completed-results-review";
+import { buildCompletedResultsReviewModel } from "../app/games/[slug]/components/completed-results-model";
 import { FormatTerminalSnapshot } from "../app/games/[slug]/components/format-terminal-snapshot";
 import type { ViewerDecisionEvent } from "../lib/api";
 
@@ -379,6 +380,90 @@ describe("completed results review components", () => {
     expect(html).toContain("Plurality status");
     expect(html).toContain("Highest total");
     expect(html).not.toMatch(/zero.safe|Vulnerable|Power|Council/i);
+  });
+
+  it("renders a historical Two Names recap with the two nominees and four eligible ballots", () => {
+    const state = new GameState([
+      { id: "david", name: "David" },
+      { id: "milo", name: "Milo" },
+      { id: "claudia", name: "Claudia" },
+      { id: "zendi", name: "Zendi" },
+      { id: "nyia", name: "Nyia" },
+      { id: "helen", name: "Helen" },
+      { id: "kat", name: "Kat" },
+      { id: "nico", name: "Nico" },
+    ], { formatManifest: ["vote_bomb", "two_names"] });
+    state.startRound();
+    state.eliminatePlayer("nico");
+    state.startRound();
+    state.setEmpowered("david");
+    state.recordFormatMenu("david", ["vote_bomb", "two_names"]);
+    state.recordFormatSelected("david", "two_names");
+    const finalists = ["milo", "claudia"] as const;
+    state.recordTwoNamesSetup({
+      empoweredId: "david",
+      initialNomineeIds: [...finalists],
+      overrideHolderId: "helen",
+    });
+    state.recordTwoNamesMingleCompleted("initial_names", [...finalists]);
+    state.recordTwoNamesOverrideDeclined("helen", [...finalists]);
+    state.recordTwoNamesPlea({
+      speakerId: "milo", ordinal: 0, status: "accepted", text: "Keep me.", absenceReason: null,
+    });
+    state.recordTwoNamesPlea({
+      speakerId: "claudia", ordinal: 1, status: "accepted", text: "Keep me.", absenceReason: null,
+    });
+    const voters = ["zendi", "nyia", "helen", "kat"];
+    for (const voterId of [...voters].reverse()) {
+      state.recordFormatBallot({ formatId: "two_names", voterId, targetId: "claudia" });
+    }
+
+    const sealed = buildCompletedGameResults({ events: state.getCanonicalEvents() });
+    expect(sealed.rounds[1]?.formatRecap).toMatchObject({
+      status: "incomplete", eliminated: null, scoring: null,
+      ballotPresentation: { status: "sealed", rollCall: [] },
+    });
+
+    state.recordFormatResolution({
+      formatId: "two_names",
+      empoweredId: "david",
+      eliminatedId: "claudia",
+      resolutionKind: "clear",
+      tiedPlayerIds: [],
+      tiebreakerId: null,
+      aggregate: {
+        capability: "two_names",
+        initialNomineeIds: [...finalists],
+        overrideHolderId: "helen",
+        overrideAction: "declined",
+        removedNomineeId: null,
+        replacementNomineeId: null,
+        finalistPlayerIds: [...finalists],
+        eligibleVoterIds: voters,
+        totals: { claudia: 4, milo: 0 },
+      },
+    });
+    state.eliminatePlayer("claudia");
+    state.startRound();
+    state.eliminatePlayer("zendi");
+
+    const results = buildCompletedGameResults({ events: state.getCanonicalEvents() });
+    const model = buildCompletedResultsReviewModel(results);
+    const [recap] = model.formatRecaps;
+    if (!recap) throw new Error("Expected a Two Names recap");
+    expect(recap).toMatchObject({
+      status: "available", eliminatedName: "Claudia", ledgerStatus: "revealed",
+      scoring: { rows: [{ playerName: "Claudia", values: ["4"] }, { playerName: "Milo", values: ["0"] }] },
+    });
+    expect(recap.ledger).toEqual(["Zendi", "Nyia", "Helen", "Kat"].map((voterName) => ({
+      voterName, targetName: "Claudia", polarity: null,
+    })));
+    expect(model.voteMatrix.columns).toContainEqual(expect.objectContaining({ round: 2, kind: "format" }));
+    const html = renderToString(<CompletedFormatRoundRecap recap={recap} />);
+    expect(html).toContain('data-format-recap-status="available"');
+    expect(html).toContain("Eliminated");
+    expect(html.replaceAll("<!-- -->", "")).toContain("Kat → Claudia");
+    expect(html).not.toContain("Ballot evidence unavailable");
   });
 
   it("labels incomplete format recaps without fabricating scoring or a ledger", () => {

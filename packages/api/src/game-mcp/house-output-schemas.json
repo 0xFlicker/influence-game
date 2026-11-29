@@ -9596,6 +9596,26 @@
                 ]
               },
               {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "two_names"
+                  },
+                  "rows": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/RevealedVoteCount"
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "rows"
+                ]
+              },
+              {
                 "type": "null"
               }
             ]

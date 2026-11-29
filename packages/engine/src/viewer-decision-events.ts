@@ -12,6 +12,7 @@ import {
   type FormatEliminationResolution,
   type LaunchFormatId,
 } from "./formats";
+import { projectTwoNamesRound } from "./formats/two-names-events";
 import { TWO_NAMES_PUBLIC_DECISION_ACTIONS } from "./influence-decision-speech";
 import type { Phase, PowerAction, UUID } from "./types";
 
@@ -664,6 +665,49 @@ function selectionMatchesMenuOrManifest(
     livingIds,
   });
   return available.length === 1 && available[0] === selected.payload.formatId;
+}
+
+/** Reveal the validated Two Names roll call from a single round's event prefix. */
+export function projectTwoNamesBallotPresentation(
+  roundEvents: readonly CanonicalGameEvent[],
+  round: number,
+  livingIds: readonly UUID[],
+  formatManifest: readonly LaunchFormatId[] | undefined,
+): ProjectedFormatBallotPresentation {
+  const selections = eventsOfType(roundEvents, "format.selected");
+  const selected = selections[0];
+  const resolutions = eventsOfType(roundEvents, "format.resolved");
+  const ballots = eventsOfType(roundEvents, "format.ballot_cast");
+  if (
+    selections.length !== 1
+    || selected?.payload.formatId !== "two_names"
+    || !selectionMatchesMenuOrManifest(
+      eventsOfType(roundEvents, "format.menu_offered"), selected, formatManifest, round, livingIds,
+    )
+    || resolutions.length > 1
+    || resolutions.some((event) => event.payload.formatId !== "two_names"
+      || event.payload.empoweredId !== selected.payload.empoweredId)
+    || ballots.some((event) => event.payload.formatId !== "two_names" || event.payload.polarity !== null)
+    || eventsOfType(roundEvents, "format.ballot_forfeited").length > 0
+  ) {
+    return ballotPresentation("unavailable");
+  }
+
+  try {
+    const projected = projectTwoNamesRound(roundEvents, round, livingIds);
+    if (!projected) return ballotPresentation("unavailable");
+    if (projected.stage !== "resolved") return ballotPresentation("sealed");
+
+    const targetsByVoter = new Map(projected.ballots.map(({ voterId, targetId }) => [voterId, targetId]));
+    return {
+      status: "revealed",
+      rollCall: projected.eligibleVoterIds.map((voterId) => ({
+        voterId, targetId: targetsByVoter.get(voterId)!, polarity: null,
+      })),
+    };
+  } catch {
+    return ballotPresentation("unavailable");
+  }
 }
 
 function validRestrictedHistoryForfeitures(options: {
