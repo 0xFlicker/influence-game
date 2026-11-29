@@ -16,7 +16,7 @@ const { jobs } = Bun.YAML.parse(
 const gate = jobs["api-postgres"]!;
 const shards = jobs["api-postgres-shards"]!;
 
-test("required PostgreSQL gate covers every isolated serial shard", async () => {
+test("required PostgreSQL gate covers every isolated parallel shard", async () => {
   expect(gate.name).toBe("API / PostgreSQL tests");
   expect(gate.needs).toEqual(["api-postgres-shards"]);
   expect(gate.if).toBe("${{ always() && github.event_name != 'pull_request' }}");
@@ -35,8 +35,12 @@ test("required PostgreSQL gate covers every isolated serial shard", async () => 
   expect(count).toBeGreaterThan(1);
   expect(shards.strategy?.matrix.shard).toEqual(Array.from({ length: count }, (_, i) => i + 1));
   const api = await Bun.file(new URL("../packages/api/package.json", import.meta.url)).json();
-  expect(api.scripts["test:postgres"]).toContain("--max-concurrency 1");
-  expect(api.scripts["test:postgres"]).not.toMatch(/--(?:parallel|concurrent)\b/);
+  expect(api.scripts["test:postgres"]).toContain("run-postgres-tests.ts");
+  const runner = await Bun.file(new URL("../packages/api/src/scripts/run-postgres-tests.ts", import.meta.url)).text();
+  expect(runner).toContain("const SHARD_COUNT = 4");
+  expect(runner).toContain('"--max-concurrency"');
+  expect(runner).toContain("TEMPLATE template0");
+  expect(runner).toContain("Promise.all(shardRuns)");
   expect(jobs["release-manifest"]!.needs).toContain("api-postgres");
 });
 

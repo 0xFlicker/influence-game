@@ -62,7 +62,7 @@ The format viewer harness seeds `dark-coral-horn`, `mild-cream-rune`, `young-rub
 
 ## PostgreSQL isolation
 
-`bun run test:postgres` is one Bun process with `--max-concurrency 1`. Every shared-database test must call `setupTestDB()` before mutation. Its reserved PostgreSQL connection holds a process-lifetime advisory lock, so separately launched Bun processes wait instead of truncating underneath one another. The lock does not serialize `test.concurrent` or `describe.concurrent`; those APIs remain prohibited for shared-DB tests.
+`bun run test:postgres` starts four Bun file shards in parallel by default. The runner creates one disposable database per shard and removes it after the shard exits. CI invokes `--shard=n/4` to run one shard on each independent PostgreSQL service. An overridden `TEST_DATABASE_URL` must target loopback PostgreSQL and name a database ending in `_test`; the runner leaves that database untouched. Tests that mutate their shard's shared database must call `setupTestDB()` before mutation and remain sequential within their shard process (`--max-concurrency 1`). The helper's reserved PostgreSQL connection still holds a process-lifetime advisory lock, so direct Bun processes aimed at the same `TEST_DATABASE_URL` wait instead of truncating underneath one another. The lock does not serialize `test.concurrent` or `describe.concurrent`; those APIs remain prohibited for tests sharing a database.
 
 The reset list covers every current Influence schema table. Browser harnesses do not use the shared truncation list: they create and drop per-run databases.
 
