@@ -26,10 +26,12 @@ afterEach(() => {
   for (const key of globalKeys) { const descriptor = saved.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
 });
 function mount(withIngredients = false, hasImage = false, headRequired = false) {
+  const generationCalls = generated;
+  const appearanceCalls = appearances;
   function Harness() {
     const [ids, setIds] = useState<AgentCreationTraitId[]>([]);
     const [draft, setDraft] = useState(withIngredients ? { ...profile, personality: "" } : profile);
-    return <AgentCreationChat creationTraitIds={ids} onCreationTraitIdsChange={withIngredients ? setIds : undefined} profile={draft} onGenerate={async message => { generated.push(message); setDraft(current => ({ ...current, personality: profile.personality })); return true; }} onAppearance={async message => { appearances.push(message); return true; }} busy={false} blocked={false} headRequired={headRequired} hasImage={hasImage} onHeadshot={() => {}} />;
+    return <AgentCreationChat creationTraitIds={ids} onCreationTraitIdsChange={withIngredients ? setIds : undefined} profile={draft} onGenerate={async message => { generationCalls.push(message); setDraft(current => ({ ...current, personality: profile.personality })); return true; }} onAppearance={async message => { appearanceCalls.push(message); return true; }} busy={false} blocked={false} headRequired={headRequired} hasImage={hasImage} onHeadshot={() => {}} />;
   }
   return render(<Harness />);
 }
@@ -122,13 +124,18 @@ test("an illegal command cannot generate images or advance review", async () => 
   await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Couldn’t update character."));
   expect(generated).toHaveLength(0); expect(appearances).toHaveLength(0);
 });
-for (const end of ["end_abuse", "end_fatigue"]) test(`${end} ends chat while preserving the character`, async () => {
+test.each([
+  ["end_abuse", /I’m ending this conversation here/],
+  ["end_fatigue", /We seem to be going in circles/],
+])("%s ends chat while preserving the character", async (end, reply) => {
   command = end;
   const view = mount();
   fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "Please change this character" } });
   await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
-  await waitFor(() => expect(view.queryByLabelText("Message the character assistant")).toBeNull());
+  await view.findByText(reply);
+  expect(view.queryByLabelText("Message the character assistant") === null).toBe(true);
   expect(view.getByRole("button", { name: "Revise Character prompt" })).toBeTruthy();
+  expect(fetchCalls).toBe(1);
   expect(generated).toHaveLength(0);
 });
 
@@ -162,12 +169,13 @@ test("starter pills can be removed and sent without typing a prompt", async () =
   fireEvent.click(view.getByRole("button", { name: `Remove ${second} ingredient` }));
   expect(view.queryByRole("button", { name: `Remove ${second} ingredient` })).toBeNull();
   await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
-  await waitFor(() => expect(generated).toHaveLength(1));
+  await view.findByRole("button", { name: "Continue" });
+  expect(fetchCalls).toBe(1);
+  expect(generated).toHaveLength(1);
   expect(generated[0]).toContain(first);
   expect(generated[0]).not.toContain(second);
   expect(view.queryByText("Character ingredients")).toBeNull();
   expect(view.queryByRole("button", { name: `Add ${second} ingredient` })).toBeNull();
-  expect(view.getByRole("button", { name: "Continue" })).toBeTruthy();
   expect(view.queryByText("Your character starts here.")).toBeNull();
   expect(view.getByRole("button", { name: "Revise Character prompt" })).toBeTruthy();
 });
