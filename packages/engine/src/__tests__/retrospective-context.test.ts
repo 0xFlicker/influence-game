@@ -105,7 +105,7 @@ describe("frozen Influence account", () => {
     expect(() => freezeInfluenceRetrospective({ ...fixture, seats: seats.map(seat => ({ ...seat, name: "Current profile name" })) })).toThrow("original seat identity");
   });
 
-  test("a format ending with one survivor keeps tie aggregates and excludes production internals", () => {
+  test("a format ending with one survivor reveals sealed ballot choices alongside tie aggregates", () => {
     const game = new GameState(seats.slice(0, 3), { gameId: "rt02-format" });
     game.recordPhaseEntered(Phase.FORMAT_RESOLVE);
     game.recordFormatBallot({ formatId: "vote_bomb", voterId: "atlas", targetId: "echo" });
@@ -117,8 +117,7 @@ describe("frozen Influence account", () => {
     expect(frozen.input.sections.map(section => section.summary).join("\n")).toContain('"tiedPlayerIds":["echo","mira"]');
     expect(frozen.input.sections.at(-1)?.summary).toContain("outcome winner=atlas");
     const ballotLine = frozen.input.sections.flatMap(section => section.summary.split("\n")).find(line => line.includes("format.ballot_cast"))!;
-    expect(ballotLine).toContain("sealed_ballot_recorded");
-    expect(ballotLine).not.toContain("targetId");
+    expect(ballotLine).toEndWith('format.ballot_cast {"formatId":"vote_bomb","polarity":null,"targetId":"echo","voterId":"atlas"}');
   });
 
   test("restart reuses the committed definition and rejects source drift", () => {
