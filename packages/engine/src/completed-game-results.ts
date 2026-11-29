@@ -6,6 +6,7 @@ import {
   type RevealedFactsDiagnosticSeverity,
   type RevealedPlayerRef,
   type RevealedRoundFactsRead,
+  type RevealedVoteCount,
 } from "./revealed-round-facts";
 import type { LaunchFormatId } from "./formats";
 import {
@@ -142,6 +143,10 @@ export type CompletedGameResultsFormatScoring =
   | {
       kind: "safety_bounce";
       rows: CompletedGameResultsSafetyBounceScore[];
+    }
+  | {
+      kind: "two_names";
+      rows: RevealedVoteCount[];
     };
 
 export interface CompletedGameResultsSafetyBounceRecap {
@@ -544,6 +549,9 @@ function buildFormatScoring(
           : [{ player: playerRef(projection, playerId), votes }];
       }),
     };
+  }
+  if (format.selectedFormatId === "two_names" && format.twoNames) {
+    return { kind: "two_names", rows: format.twoNames.totals };
   }
   return null;
 }

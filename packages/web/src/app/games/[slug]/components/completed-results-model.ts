@@ -504,9 +504,9 @@ function formatScoringModel(
       })),
     };
   }
-  if (scoring.kind === "safety_bounce") {
+  if (scoring.kind === "safety_bounce" || scoring.kind === "two_names") {
     return {
-      columns: ["Vulnerable agent", "Votes"],
+      columns: [scoring.kind === "two_names" ? "Nominee" : "Vulnerable agent", "Votes"],
       rows: scoring.rows.map((row) => ({
         playerName: row.player.name,
         values: [String(row.votes)],

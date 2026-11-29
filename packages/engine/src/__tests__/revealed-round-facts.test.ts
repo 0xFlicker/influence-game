@@ -783,7 +783,7 @@ describe("buildRevealedRoundFacts", () => {
         { id: "dave", name: "Dave" },
         { id: "erin", name: "Erin" },
       ],
-      { gameId: "game-two-names-facts", now: fixedClock() },
+      { gameId: "game-two-names-facts", now: fixedClock(), formatManifest: ["two_names"] },
     );
     state.startRound();
     state.setEmpowered("alice");
@@ -841,6 +841,13 @@ describe("buildRevealedRoundFacts", () => {
     const read = buildRevealedRoundFacts({ events: state.getCanonicalEvents(), round: 1 });
 
     expect(read.availability.canonicalFactsStatus).toBe("available");
+    expect(read.roundFacts.format.ballotPresentation).toEqual({
+      status: "revealed",
+      rollCall: [
+        { voter: { id: "bob", name: "Bob" }, target: { id: "erin", name: "Erin" }, polarity: null },
+        { voter: { id: "dave", name: "Dave" }, target: { id: "charlie", name: "Charlie" }, polarity: null },
+      ],
+    });
     expect(read.roundFacts.format.twoNames).toEqual({
       initialNominees: [{ id: "bob", name: "Bob" }, { id: "charlie", name: "Charlie" }],
       overrideHolder: { id: "dave", name: "Dave" },
@@ -869,5 +876,13 @@ describe("buildRevealedRoundFacts", () => {
         { player: { id: "erin", name: "Erin" }, votes: 1 },
       ],
     });
+
+    const corrupted = state.getCanonicalEvents().map((event) =>
+      event.type === "format.ballot_cast" && event.payload.voterId === "bob"
+        ? { ...event, payload: { ...event.payload, targetId: "dave" } }
+        : event
+    );
+    expect(buildRevealedRoundFacts({ events: corrupted, round: 1 }).roundFacts.format.ballotPresentation)
+      .toEqual({ status: "unavailable", rollCall: [] });
   });
 });

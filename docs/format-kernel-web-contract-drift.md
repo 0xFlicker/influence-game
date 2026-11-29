@@ -18,7 +18,7 @@ contradictions retain the stored route with an incomplete diagnostic.
 | Format offer | The two immutable House cards remain stable until the selected card becomes legible and expands into its concise fixed rules. |
 | Safety Bounce | Typed starter/pointer facts drive the center actor, bench, Safe/Vulnerable lanes, deterministic presentation-only cycling, and canonical landing. |
 | Phase-end ballot | The aggregate appears first, then the existing ballots reveal in trusted roster order. Save-or-Eliminate preserves Save/Eliminate polarity. |
-| Completed results | Per-round recaps include offer/selection, format scoring, elimination, ledger, and Safety Bounce chain/pools without deleting classic vote columns. |
+| Completed results | Per-round recaps include offer/selection, format scoring, elimination, ledger, and Safety Bounce chain/pools without deleting classic vote columns. Two Names shows both final nominees' totals and the eligible voters' ballots in roster order. |
 | Terminal games | Suspended/cancelled format games compile the last valid typed prefix and render it read-only beneath the existing terminal banner. |
 | Reduced motion | The same cue sequence and DOM render with animation interpolation disabled; no semantic beat is skipped. |
 | Audio | No format audio assets, playback behavior, autoplay contract, or audio controls were added. |
@@ -39,6 +39,10 @@ transport privacy promise.
 - At resolution, the trusted projection orders those same ballots by roster and
   changes presentation lifecycle to `revealed`. Sole-vulnerable Safety Bounce
   is `not_applicable`; contradictory evidence is `unavailable`.
+
+For Two Names, format availability uses the living roster at selection. The
+canonical round lifecycle validates the final nominee pair, eligible voters,
+and the tally before the recap reveals any ballot.
 
 There is no `ballotReveal` payload, duplicate ledger, database migration,
 historical rewrite, or transcript-derived repair.

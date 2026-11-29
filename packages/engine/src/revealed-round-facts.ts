@@ -5,6 +5,7 @@ import { replayCanonicalEvents, type CanonicalGameProjection } from "./game-proj
 import { PlayerStatus, type Phase, type PowerActionType, type UUID } from "./types";
 import {
   projectFormatBallotPresentation,
+  projectTwoNamesBallotPresentation,
   reconstructSafetyBouncePrefix,
   type FormatBallotPresentationStatus,
 } from "./viewer-decision-events";
@@ -644,19 +645,21 @@ function buildFormatFacts(
       ? []
       : rawTiedIds;
   const acceptedBallots = buildAcceptedFormatBallots(events, projection);
-  const eligibleVoterIds = twoNamesAggregate?.eligibleVoterIds
-    ?? projection.playerOrder.filter((playerId) =>
-      projection.players[playerId]?.status === PlayerStatus.ALIVE
-      || events.some(
-        (event) => event.type === "player.eliminated" && event.payload.playerId === playerId,
-      )
-    );
-  const projectedPresentation = projectFormatBallotPresentation({
-    events,
-    round: events[0]?.round ?? 0,
-    eligibleVoterIds,
-    formatManifest: projection.formatManifest,
-  });
+  const livingIdsAtSelection = projection.playerOrder.filter((playerId) =>
+    projection.players[playerId]?.status === PlayerStatus.ALIVE
+    || events.some((event) => event.type === "player.eliminated"
+      && event.payload.playerId === playerId
+      && event.sequence > (selected?.sequence ?? 0))
+  );
+  const round = events[0]?.round ?? 0;
+  const projectedPresentation = selectedFormatId === "two_names"
+    ? projectTwoNamesBallotPresentation(events, round, livingIdsAtSelection, projection.formatManifest)
+    : projectFormatBallotPresentation({
+        events,
+        round,
+        eligibleVoterIds: livingIdsAtSelection,
+        formatManifest: projection.formatManifest,
+      });
   const ballotPresentation: RevealedFormatBallotPresentation = {
     status: projectedPresentation.status,
     rollCall: projectedPresentation.rollCall.map((entry) =>
