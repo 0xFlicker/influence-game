@@ -19,7 +19,8 @@ export function HouseResultLayout({children, text, elapsedMs = 0, progress, prog
       if (winner && !wide && height > 260) {
         // Whole-pixel stage bounds keep the backdrop crop consistent in the Studio Player and export.
         const contentHeight = height - parseFloat(getComputedStyle(element).paddingTop);
-        setWinnerCaptionHeight(Math.max(86, Math.round(contentHeight * .28)));
+        const portrait = element.clientWidth < height;
+        setWinnerCaptionHeight(Math.max(86, Math.round(contentHeight * (portrait ? .17 : .28))));
       }
     };
     const observer = new ResizeObserver(update);

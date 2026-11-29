@@ -19,7 +19,7 @@
 
 .winner { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .heading { flex-shrink: 0; padding-bottom: 12px; }
-.eyebrow { color: #d5b778; font-size: clamp(12px, 1.1cqw, 14px); font-weight: 600; letter-spacing: .16em; text-transform: uppercase; }
+.eyebrow { color: #d5b778; font-size: clamp(12px, 1.1cqw, 14px); font-weight: 600; letter-spacing: .16em; line-height: 1.25; text-transform: uppercase; }
 .heading h2 { margin-top: 8px; font-size: clamp(20px, 3.4cqw, 52px); line-height: 1.05; font-weight: 600; letter-spacing: -.035em; text-wrap: balance; }
 .counts { margin-top: 12px; border-radius: 8px; background: #000b; padding: 8px; font-size: 14px; line-height: 1.3; color: white; overflow-wrap: anywhere; }
 .winnerImage { flex: 1; min-height: 0; position: relative; }
@@ -43,22 +43,23 @@
 }
 .gallery[data-visible="false"] { visibility: hidden; }
 .podium {
-  display: flex;
-  align-items: end;
-  gap: clamp(6px, 1.2cqw, 20px);
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, .8fr);
+  grid-template-rows: auto auto auto;
+  column-gap: clamp(6px, 1.2cqw, 20px);
   margin: 8px 0 0;
   padding: 0;
   list-style: none;
 }
-.podium .placement { flex: 1.25; --portrait-width: clamp(44px, 28cqh, 250px); }
-.podium .placement:nth-child(2) { flex: 1; --portrait-width: clamp(38px, 23cqh, 215px); }
-.podium .placement:nth-child(3) { flex: .8; --portrait-width: clamp(32px, 19cqh, 180px); }
-.podium .headshot { width: min(100%, var(--portrait-width)); }
-.podium .caption { margin-top: 12px; font-size: clamp(12px, 1.25cqw, 18px); }
+.podium .placement { display: grid; grid-row: 1 / span 3; grid-template-rows: subgrid; --portrait-width: clamp(44px, 28cqh, 250px); }
+.podium .placement:nth-child(2) { --portrait-width: clamp(38px, 23cqh, 215px); }
+.podium .placement:nth-child(3) { --portrait-width: clamp(32px, 19cqh, 180px); }
+.podium .headshot { align-self: end; width: min(100%, var(--portrait-width)); }
+.podium .caption { display: grid; grid-row: 2 / span 2; grid-template-rows: subgrid; margin-top: 12px; font-size: clamp(12px, 1.25cqw, 18px); }
 .galleryRoster { display: grid; gap: clamp(8px, 1.2cqw, 18px); }
 .galleryCast {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(46px, 5.6cqw, 76px)), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(52px, 6cqw, 76px)), 1fr));
   gap: 6px;
   margin: 6px 0 0;
   padding: 0;
@@ -76,11 +77,32 @@
 .cast .caption { flex: 1; min-width: 0; margin-top: 0; font-size: clamp(12px, 1.2cqw, 16px); }
 .unavailable { display: block; margin-top: 4px; font-size: 12px; color: #aaa69e; }
 
+@container winner (min-aspect-ratio: 1 / 1) {
+  .galleryRoster[data-inline="true"] {
+    grid-template-columns: repeat(var(--roster-size), minmax(0, 1fr));
+    gap: 6px;
+  }
+  .galleryRoster[data-inline="true"] > div {
+    display: grid;
+    grid-column: span var(--group-size);
+    grid-row: 1 / span 2;
+    grid-template: subgrid / subgrid;
+  }
+  .galleryRoster[data-inline="true"] h3, .galleryRoster[data-inline="true"] .galleryCast { grid-column: 1 / -1; }
+  .galleryRoster[data-inline="true"] .galleryCast { grid-template-columns: subgrid; margin-top: 0; }
+}
+
 @container winner (max-width: 560px) {
   .layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
   .heading h2 { font-size: clamp(16px, 5cqw, 30px); }
   .rank { left: 4px; bottom: -6px; }
   .cast { gap: 8px; }
+}
+
+@container winner (min-aspect-ratio: 1 / 1) and (max-height: 520px) {
+  .podium .placement { --portrait-width: clamp(44px, 20.5cqh, 250px); }
+  .podium .placement:nth-child(2) { --portrait-width: clamp(38px, 17cqh, 215px); }
+  .podium .placement:nth-child(3) { --portrait-width: clamp(32px, 14cqh, 180px); }
 }
 
 @container winner (max-height: 400px) and (min-width: 561px) {
@@ -90,6 +112,30 @@
   .remaining { padding-top: 6px; }
   .cast { margin-top: 6px; gap: 6px; }
   .cast .headshot { flex-basis: 28px; }
+}
+
+@container winner (orientation: portrait) and (min-height: 340px) {
+  .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(clamp(104px, 20cqh, 340px), auto) minmax(0, 1fr); gap: 8px; }
+  .winner { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); align-items: center; gap: 12px; }
+  .heading { padding: 0; }
+  .heading h2 { font-size: clamp(22px, 6cqw, 50px); overflow-wrap: anywhere; }
+  .winnerImage { align-self: stretch; }
+  .winnerImage img { object-position: center; }
+  .remaining { padding-top: 0; }
+  .counts { margin-top: 0; }
+  .standingsSpace { align-items: start; }
+  .gallery { top: 0; transform: none; gap: clamp(8px, 1.4cqh, 16px); }
+  .podium { margin-top: 6px; }
+  .podium .placement { --portrait-width: clamp(48px, min(15cqh, 20cqw), 160px); }
+  .podium .placement:nth-child(2) { --portrait-width: clamp(40px, min(12.5cqh, 16.5cqw), 132px); }
+  .podium .placement:nth-child(3) { --portrait-width: clamp(32px, min(10cqh, 13.5cqw), 106px); }
+  .podium .caption { margin-top: 8px; }
+  .galleryCast { grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(96px, 27cqw, 158px)), 1fr)); }
+  .galleryCast .placement { display: flex; align-items: center; gap: 8px; }
+  .galleryCast .headshot { flex: 0 0 clamp(30px, 9cqw, 64px); }
+  .galleryCast .caption { flex: 1; min-width: 0; margin: 0; }
+  .cast { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cast .headshot { flex-basis: clamp(38px, 12cqw, 68px); }
 }
 
 @container winner (max-height: 300px) {
