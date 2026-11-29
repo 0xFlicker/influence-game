@@ -279,10 +279,13 @@ DRIZZLE_MIGRATIONS_DIR=./drizzle \
 bun test src/__tests__/production-game-mcp-read-model.test.ts
 ```
 
-The shared API test database uses `setupTestDB()` and its process advisory lock.
-Run the API/PostgreSQL lane as one Bun process with `--max-concurrency 1`; do not
-use `test.concurrent` or `describe.concurrent` in shared-DB tests. Browser
-harnesses use unique databases instead and never truncate the shared database.
+The API/PostgreSQL runner starts four Bun file shards in parallel locally and
+creates a disposable database for each shard. CI selects one shard per runner
+with `--shard=n/4`. Each Bun process keeps `--max-concurrency 1`, because
+`setupTestDB()` truncates that shard's database between tests. Its process
+advisory lock still serializes direct invocations that share a
+`TEST_DATABASE_URL`. Do not use `test.concurrent` or `describe.concurrent` in
+tests sharing a database. Browser harnesses also use unique databases.
 
 A fresh controlled format game is still required for end-to-end API/WebSocket
 integration proof beyond the deterministic browser-routed story. Use

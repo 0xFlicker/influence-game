@@ -199,12 +199,16 @@ the lockfile-pinned Remotion `ffmpeg` and `ffprobe` binaries for their audio
 fixtures. Local test runs need full FFmpeg on `PATH` for the media fixtures.
 
 Required PostgreSQL CI uses four Bun file shards, each on an independent runner
-with its own PostgreSQL service. Each shard keeps `--max-concurrency 1` and the
-existing `setupTestDB()` process lock; tests sharing a database must remain
-sequential. Concurrent local shard runs require distinct disposable databases
-through `TEST_DATABASE_URL`. The ordinary unsharded command still discovers all
-API tests. Do not add `--parallel`, `test.concurrent`, or `describe.concurrent`
-against the shared test database.
+with its own PostgreSQL service. `bun run test:postgres` launches the four file
+shards in parallel locally and creates one disposable database per shard. CI
+passes `--shard=n/4` so each runner creates a database for only its shard. Each
+Bun process keeps `--max-concurrency 1`; tests that truncate a database remain
+sequential within that process. The process advisory lock still protects direct
+test runs that share one `TEST_DATABASE_URL`. Do not add `test.concurrent` or
+`describe.concurrent` to tests sharing a database.
+If overriding `TEST_DATABASE_URL`, point it at a loopback PostgreSQL server and
+use a database name ending in `_test`; the runner derives its connection and
+credentials from that URL but leaves the named database untouched.
 Each test file must initialize and restore its own environment fixtures; shard
 assignment must not rely on another file setting authentication secrets or state.
 

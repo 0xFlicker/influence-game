@@ -137,8 +137,8 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    # Each matrix job owns its runner and PostgreSQL service. Tests within a
-    # shard remain sequential because setupTestDB truncates their shared DB.
+    # Each matrix job owns its runner and PostgreSQL service. The runner creates
+    # a disposable database for its shard; tests within that database stay serial.
     services:
       postgres:
         image: postgres:16
@@ -170,7 +170,7 @@ jobs:
       - name: Expose bundled FFmpeg test tools
         run: bash scripts/setup-ci-ffmpeg.sh
 
-      - name: Run automatically discovered API test shard serially
+      - name: Run automatically discovered API test shard
         run: bun run test:postgres --shard=${{ matrix.shard }}/4
 
   api-postgres:
