@@ -146,12 +146,15 @@
 }
 
 @container winner (max-height: 160px) {
-  .layout { gap: 8px; padding: 6px; }
+  .layout { gap: 8px; padding: 5px 6px; }
   .remaining { gap: 4px; padding-top: 0; }
-  .pages { gap: 4px; }
+  .standingsSpace { align-items: start; }
+  .pages { gap: 2px; }
   .eyebrow { line-height: 1.1; }
   .counts { margin: 0; }
-  .cast { gap: 4px; margin-top: 3px; }
+  .cast { gap: 3px; margin-top: 2px; }
+  .cast .placement { gap: 8px; }
   .cast .headshot { flex-basis: 24px; }
+  .cast .rank { bottom: -2px; }
   .unavailable { margin-top: 2px; line-height: 1; }
 }
