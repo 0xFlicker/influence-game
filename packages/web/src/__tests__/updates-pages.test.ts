@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { centeredScrollLeft } from "../components/updates/update-diagram-lightbox";
+import { UpdateMarkdown } from "../components/updates/update-markdown";
+import { getPostBySlug } from "../lib/updates";
 import { UpdateMarkdownAnchor } from "../components/updates/update-markdown-anchor";
 
 const indexSource = readFileSync(
@@ -40,11 +42,47 @@ describe("updates pages", () => {
     expect(postSource).toContain("generateStaticParams");
     expect(postSource).toContain("params: Promise<{ slug: string }>");
     expect(postSource).toContain("await params");
-    expect(postSource).toContain("ReactMarkdown");
+    expect(postSource).toContain("<UpdateMarkdown body={post.body}");
     expect(postSource).toContain("getPostBySlug");
     expect(postSource).toContain("UpdatesShell");
     expect(postSource).toContain("activeSlug");
-    expect(postSource).toContain("UpdateMarkdownAnchor");
+  });
+
+  it("keeps championship results and omniscient links inside a closed disclosure", () => {
+    const post = getPostBySlug("2026-11-28-season-0-championship");
+    expect(post).not.toBeNull();
+    const html = renderToStaticMarkup(
+      createElement(UpdateMarkdown, { body: post!.body }),
+    );
+    const [intro, rest] = html.split("<details");
+    const [disclosure, closing] = rest.split("</details>");
+    expect(disclosure.split(">")[0]).not.toContain(" open");
+    expect(intro).toContain("championship-schedule");
+    expect(disclosure).toContain("Reveal results and Werewolf spoilers");
+    expect(disclosure).toContain("won the Werewolf series");
+    expect(disclosure).toContain("4–1 over Nova III");
+    expect(disclosure.match(/audience=omniscient/g)).toHaveLength(3);
+    for (const outside of [intro, closing, post!.summary, post!.title]) {
+      expect(outside).not.toContain("won the Werewolf series");
+      expect(outside).not.toContain("4–1 over Nova III");
+      expect(outside).not.toContain("audience=omniscient");
+    }
+    expect(closing).toContain('href="/season-1/create"');
+    expect(closing).toContain('href="/seasons"');
+  });
+
+  it("renders older Markdown normally and fails closed on an unmatched marker", () => {
+    const article = createElement(UpdateMarkdown, {
+      body: "## An ordinary update\n\n[All updates](/updates)",
+    });
+    expect(renderToStaticMarkup(article)).toBe(
+      '<h2>An ordinary update</h2>\n<p><a href="/updates">All updates</a></p>',
+    );
+    expect(() =>
+      renderToStaticMarkup(createElement(UpdateMarkdown, {
+        body: "Intro\n<!-- spoilers:start -->\nDo not show this",
+      })),
+    ).toThrow("paired start/end block");
   });
 
   it("renders a fit-width diagram preview with a full-size lightbox", () => {
