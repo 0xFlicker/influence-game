@@ -402,6 +402,9 @@ import { HOUSE_CAST } from "./house-personas";
  * is diagnostic evidence, never canonical game fact. Safety Bounce pointer
  * prompts render the acting player's computed status and the exact consequence:
  * SAFE makes the target VULNERABLE; VULNERABLE makes the target SAFE.
+ * Inspect Save-or-Exit Mingle, alliance, and ballot traces for one action and
+ * one target per contestant. Reciprocal SAVEs use both partners' ballots.
+ * Any EXIT in that same plan requires a different voter.
  * Provider requests call the renamed formats Save-or-Exit (`save_or_exit`),
  * The Short List (`short_list`), and Highest Count (`highest_count`), use
  * remaining/exited/exit vocabulary, and expose matching decision schema names.
