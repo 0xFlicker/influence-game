@@ -234,9 +234,17 @@ function winnerBeat(cue: ExportCue) {
   return result?.kind === "winner" ? result : null;
 }
 if (process.env.WINNER_PLACEMENT_PARITY === "1") {
-  const roster = winnerPlayers.slice(0,9).map((player,index)=>({...player,name:["Mira","Vera","Echo","Rex","Ione","Kaiya","Arden","Marnie","Nova"][index]!}));
+  const cast = [
+    ["Mira", "strategic"], ["Vera", "diplomat"], ["Alexandria Bellweather", "loyalist"],
+    ["Rex", "contrarian"], ["Nico Patchwell", "honest"], ["Hot Mess Helen", "provocateur"],
+    ["Arden", "wildcard"], ["Marnie", "observer"], ["David Bellweather Montgomery", "aggressive"], ["Nova", "social"],
+  ] as const;
+  const roster = winnerPlayers.slice(0,cast.length).map((player,index)=>{
+    const [name, avatar] = cast[index]!;
+    return {...player, name, avatarUrl:`/avatars/personas/${avatar}.png`};
+  });
   const verdict = {...winnerEvent,payload:{...winnerEvent.payload,
-    votes:Object.fromEntries(roster.slice(2).map((juror,index)=>[juror.id,roster[index<5 ? 0 : 1]!.id]))}};
+    votes:Object.fromEntries(roster.slice(3).map((juror,index)=>[juror.id,roster[index<5 ? 0 : 1]!.id]))}};
   const recap: TranscriptEntry = {id:101,entrySequence:1,gameId:"g",round:winnerEvent.round,phase:Phase.JURY_VOTE,
     scope:"system",dialogueKind:"house_summary",fromPlayerId:null,fromPlayerName:null,toPlayerIds:null,
     firstDurableEventSequence:101,timestamp:winnerFrame.timestamp+1,houseResult:{eventSequence:100,authoringRevision:"results-mc-v1"},
@@ -247,7 +255,7 @@ if (process.env.WINNER_PLACEMENT_PARITY === "1") {
     text:"I learned when to listen."};
   const source: Extract<ReplaySource,{kind:"influence"}> = {
     kind:"influence",projectionVersion:10,game:{id:"g",slug:"winner-recap",status:"completed",gameKernel:"classic",players:roster},
-    frames:[...winnerExits.slice(0,7),{...winnerFrame,viewerDecisionEvent:verdict},
+    frames:[...winnerExits.slice(0,roster.length-2),{...winnerFrame,viewerDecisionEvent:verdict},
       {...winnerFrame,sequence:102,phase:Phase.RETROSPECTIVE,eventType:"retrospective.statement_recorded",timestamp:retrospective.timestamp,viewerDecisionEvent:undefined},
     ].map(frame=>({...frame,players:roster})),messages:[recap,retrospective],thoughts:{},
     visual:{enabled:false,status:null,portraits:{},scenes:[],fullBodies:{[roster[0]!.id]:"/avatars/personas/full-body-v1/strategic.webp"}},
@@ -581,7 +589,9 @@ try {
     const narrow = process.env.FORMAT_CONTEXT_NARROW === "1";
     const portrait = process.env.FORMAT_CONTEXT_PORTRAIT === "1";
     const formatOnly = process.env.FORMAT_CONTEXT_ONLY === "1";
-    const geometries: readonly (readonly [number, number])[] = process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements) ? [[390,700]] : [[320,480]] : [[1280,720],[640,360],...(process.env.FORMAT_CONTEXT_CASE === "page-werewolf-ballot" ? [[320,480] as const] : []),...(formalSpeech || winnerPlacements || process.env.RESULT_PARITY === "1" || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || process.env.FORMAT_CONTEXT_CASE === "influence-winner" ? [[360,240] as const, [390,700] as const] : [])];
+    const geometries: readonly (readonly [number, number])[] = process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements) ? [[390,700]] : [[320,480]]
+      : winnerPlacements ? [[390,700],[1280,720],[640,360],[360,240]]
+      : [[1280,720],[640,360],...(process.env.FORMAT_CONTEXT_CASE === "page-werewolf-ballot" ? [[320,480] as const] : []),...(formalSpeech || process.env.RESULT_PARITY === "1" || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || process.env.FORMAT_CONTEXT_CASE === "influence-winner" ? [[360,240] as const, [390,700] as const] : [])];
     const geometryCases = process.env.FORMAT_WALKTHROUGH_PARITY === "1" ? cases.filter(item => item.name.startsWith("format-rules"))
       : (narrow || portrait) && !suppliedCases ? cases.filter(item => item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("format-huddle-published") || item.name.startsWith("format-result-") || ["page-werewolf-ballot","influence-winner","format-mingle","format-huddle","format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-thought","format-rules"].includes(item.name))
       : formatOnly ? cases.filter(item => item.name.startsWith("format-")) : cases;
@@ -589,9 +599,6 @@ try {
     const selectedCases = winnerPlacements ? cases.filter(item=>item.name.startsWith("influence-winner") && (!requestedCases || requestedCases.includes(item.name))) : formalSpeech ? cases.filter(item => item.name.startsWith("formal-speech-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.COMPOSED_ROOM_PARITY === "1" ? geometryCases.filter(item => item.name.startsWith("composed-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.WINNER_SEQUENCE_ONLY === "1" ? [] : requestedCases ? geometryCases.filter(item => requestedCases.includes(item.name)) : geometryCases;
     if (process.env.COMPOSED_ROOM_PARITY === "1" && !selectedCases.length) throw new Error("No composed-room proof cases selected");
     for(const [width,height] of geometries) for(const item of selectedCases) {
-      // The user requested restoration of the original gallery, not a portrait
-      // redesign. Its pre-existing twelve-player 360×240 caption limit remains
-      // outside this proof's reading claim; complete-art cases still cover it.
       if(item.name.startsWith("composed-lobby-fallback") && height<360)continue;
       // Keep dense cutouts and multi-shot comparisons from retaining browser
       // rendering state across the matrix.
@@ -775,7 +782,8 @@ try {
           const index = cueIndexAt(timeline,frame*1000/fps);
           const beat = winnerBeat(preparedCues[index]!);
           const audit = frameAudits[0] as {winnerMembers:string[];winnerHeadings:string[];winnerLayout?:string;winnerGallery?:unknown;
-            winnerPortraits:{placement:number;width:number}[];winnerRecap?:{text:string;pages:number}};
+            winnerStacked?:boolean;winnerRoster:{heading:DOMRect;firstImage:DOMRect}[];
+            winnerPortraits:{placement:number;image:DOMRect;name:DOMRect;statusTop?:number}[];winnerRecap?:{text:string;pages:number}};
           if (beat) {
             const top = beat.standings.filter(row=>row.placement !== null && row.placement <= 4);
             const other = beat.standings.filter(row=>!top.includes(row));
@@ -783,8 +791,12 @@ try {
             const ordered = [...top,...other.filter(row=>row.juryMember),...other.filter(row=>!row.juryMember)];
             const offset = Math.min(page,Math.max(0,Math.ceil(ordered.length/WINNER_PAGE_SIZE)-1))*WINNER_PAGE_SIZE;
             const gallery = audit.winnerLayout === "gallery";
-            if (width>=1280 && height>=720 && !gallery || height<=240 && gallery)
+            const portrait = width === 390 && height === 700;
+            const expectsGallery = width >= 1280 && height >= 720 || portrait && item.name.startsWith("influence-winner-recap");
+            if (expectsGallery && !gallery || height <= 240 && gallery)
               throw new Error(`The winner layout did not adapt to ${width}×${height}: ${JSON.stringify(audit.winnerGallery)}`);
+            if (portrait && !audit.winnerStacked)
+              throw new Error(`The portrait cast must start beneath the full-width winner header at frame ${frame}`);
             const shown = gallery ? ordered : ordered.slice(offset,offset+WINNER_PAGE_SIZE);
             const places = shown.filter(row=>top.includes(row)).map(row=>row.placement);
             const label = places.length === 1 ? `Place ${places[0]}`
@@ -793,8 +805,20 @@ try {
               || places.length > 0 && audit.winnerHeadings[0] !== label || audit.winnerHeadings.includes("Final four"))
               throw new Error(`The standings heading or cast is wrong on frame ${frame}`);
             const podium = audit.winnerPortraits.filter(row=>row.placement>1 && row.placement<=4);
-            if (gallery && podium.some((row,index)=>index>0 && row.width>=podium[index-1]!.width))
-              throw new Error(`The ranked gallery lost its descending portrait sizes at frame ${frame}`);
+            if (gallery && podium.some((row,index)=>index>0 && (row.image.width >= podium[index-1]!.image.width
+              || Math.abs(row.image.bottom - podium[0]!.image.bottom) > 1 || Math.abs(row.name.top - podium[0]!.name.top) > 1
+              || Math.abs(row.name.height - podium[0]!.name.height) > 1)))
+              throw new Error(`The ranked portraits must descend in size with aligned artwork and names at frame ${frame}`);
+            const statusRows = podium.flatMap(row=>row.statusTop === undefined ? [] : [row.statusTop]);
+            if (gallery && statusRows.some(top=>Math.abs(top - statusRows[0]!) > 1))
+              throw new Error(`Jury status must start below the shared name row at frame ${frame}`);
+            const [jury, rest] = audit.winnerRoster;
+            if (width >= 1280 && jury && rest && (rest.heading.left <= jury.heading.left
+              || Math.abs(rest.heading.top - jury.heading.top) > 1 || Math.abs(rest.heading.height - jury.heading.height) > 1
+              || Math.abs(rest.firstImage.top - jury.firstImage.top) > 1 || Math.abs(rest.firstImage.height - jury.firstImage.height) > 1))
+              throw new Error(`The jury and rest of the cast must share a heading and portrait row at frame ${frame}`);
+            if (width === 390 && jury && rest && (Math.abs(jury.heading.left - rest.heading.left) > 1 || rest.heading.top <= jury.firstImage.bottom))
+              throw new Error(`The portrait jury and rest of the cast must stack at frame ${frame}`);
             const text = preparedCues[index]!.speech?.text;
             if (text && (!audit.winnerRecap?.text.trim() || audit.winnerRecap.pages > text.split(/\s+/).length))
               throw new Error(`The winner recap needs readable pages at frame ${frame}`);
@@ -901,7 +925,7 @@ try {
       }
       const resultCase = item.name.startsWith("format-result-");
       const encodeWalkthrough = process.env.FORMAT_WALKTHROUGH_PARITY === "1" && ["format-rules", "format-rules-two-names", "format-rules-even-votes", "format-rules-repeat"].includes(item.name);
-      const encodeWinnerGallery = width === 1280 && item.name === "influence-winner-recap";
+      const encodeWinnerGallery = (width === 1280 || width === 390) && item.name === "influence-winner-recap";
       if (encodeWinnerGallery || packEntrance && width === 360 || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
         const recorded = item.name.endsWith("-recorded");
         const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-");

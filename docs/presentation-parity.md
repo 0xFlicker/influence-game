@@ -89,6 +89,12 @@ after the jury tally and recap claim their space. The three highest remaining
 placements use descending portrait sizes. Tight stages page the other
 contestants in pairs on the sampled presentation clock. Headings name the
 visible top placements in both layouts.
+The ranked portraits share a bottom edge. Their name row grows to fit the
+longest name and jury status starts below that shared row.
+When Jury and Rest of the cast fit side by side, they share a heading track
+and a portrait row. Portrait stages arrange the winner above full-width
+standings, with the roster groups stacked. The portrait recap reserves more
+of the picture for the standings.
 The standalone result and the result shown with the House recap both reserve
 the full standings hold, including when the recap has a shorter recording.
 Short stages reserve a compact recap with a readable line of text so the
@@ -100,13 +106,13 @@ Run the winner standings proof from `packages/web`:
 
 ```sh
 WINNER_PLACEMENT_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
-  bun run src/scripts/verify-presentation-parity.ts ../../.renders/winner-gallery
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/winner-rows
 ```
 
-The proof covers the twelve-player standalone result, the last jury ballot,
-the narrated result and its handoff into the first retrospective, and an
+The proof covers the twelve-player standalone result, a ten-player jury result
+with both roster groups, the handoff into the first retrospective, and an
 isolated result with fixture audio. It encodes the opening six seconds of the
-wide recap to capture the gallery, plus the compact sequences at 640 × 360.
+wide and portrait recaps, plus the compact sequences at 640 × 360.
 
 For a new beat, explicitly decide its catalog identity, source position, duration,
 speech/thought ownership, recording identity, selection/default inclusion, allowed

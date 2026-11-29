@@ -1616,9 +1616,23 @@ test.describe("format-aware game viewer", () => {
         await expect(tableau).toHaveAttribute("data-winner-layout", "gallery");
         await expect(standingsRows).toHaveCount(5);
         const podium = tableau.getByRole("list", {name: "Places 2–4"});
-        const widths = await podium.locator("img").evaluateAll(images=>images.map(image=>image.getBoundingClientRect().width));
-        expect(widths[0]!).toBeGreaterThan(widths[1]!);
-        expect(widths[1]!).toBeGreaterThan(widths[2]!);
+        const portraits = await podium.locator("img").evaluateAll(images=>images.map(image=>{
+          const {width,bottom} = image.getBoundingClientRect();
+          return {width,bottom};
+        }));
+        expect(portraits[0].width).toBeGreaterThan(portraits[1].width);
+        expect(portraits[1].width).toBeGreaterThan(portraits[2].width);
+        for (const portrait of portraits.slice(1)) expect(portrait.bottom).toBeCloseTo(portraits[0].bottom, 0);
+        const nameHeights = await podium.locator("li p").evaluateAll(names=>names.map(name=>name.getBoundingClientRect().height));
+        for (const height of nameHeights.slice(1)) expect(height).toBeCloseTo(nameHeights[0], 0);
+        const juryPortrait = await tableau.getByRole("list", {name: "Jury", exact: true}).locator("img").boundingBox();
+        const restPortrait = await tableau.getByRole("list", {name: "Rest of the cast"}).locator("img").boundingBox();
+        expect(restPortrait!.y).toBeCloseTo(juryPortrait!.y, 0);
+      } else {
+        const hero = await tableau.locator("[data-winner-hero]").boundingBox();
+        const standings = await tableau.locator("[data-winner-standings]").boundingBox();
+        expect(standings!.width).toBeCloseTo(hero!.width, 0);
+        expect(standings!.y).toBeGreaterThanOrEqual(hero!.y + hero!.height);
       }
       await tableau.screenshot({ path: testInfo.outputPath("winner-fullscreen.png") });
       if (mobile) await page.setViewportSize({ width: 844, height: 390 });

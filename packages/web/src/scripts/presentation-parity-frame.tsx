@@ -138,6 +138,9 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
       const winnerRecapPage = winner?.closest("[data-house-result]")?.querySelector<HTMLElement>("[data-house-message] [data-speech-page-copy]");
       const winnerHeadings = Array.from(winner?.querySelectorAll("[data-winner-page] h3, [data-visible=true] h3") ?? []);
       const winnerGallery = winner?.querySelector<HTMLElement>("[data-visible]");
+      const winnerHero = winner?.querySelector("[data-winner-hero]")?.getBoundingClientRect();
+      const winnerStandings = winner?.querySelector("[data-winner-standings]")?.getBoundingClientRect();
+      const winnerRoster = winner?.querySelector("[data-visible=true] [data-winner-roster]");
       if (winner) {
         const bounds = winner.getBoundingClientRect();
         for (const element of [winner, ...winner.querySelectorAll<HTMLElement>("*")]) {
@@ -258,8 +261,16 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         winnerMembers:Array.from(document.querySelectorAll<HTMLElement>("[data-winner-player]")).map(member=>member.dataset.winnerPlayer),
         winnerLayout:winner?.dataset.winnerLayout,winnerHeadings:winnerHeadings.map(heading=>heading.textContent),
         winnerGallery:winnerGallery && {height:winnerGallery.offsetHeight,availableHeight:winnerGallery.parentElement?.clientHeight},
+        winnerStacked:winnerHero && winnerStandings && winnerStandings.top >= winnerHero.bottom - 1
+          && Math.abs(winnerStandings.width - winnerHero.width) <= 1,
+        winnerRoster:Array.from(winnerRoster?.children ?? []).map(group=>({
+          heading:group.querySelector("h3")?.getBoundingClientRect().toJSON(),
+          firstImage:group.querySelector("img")?.getBoundingClientRect().toJSON(),
+        })),
         winnerPortraits:Array.from(winner?.querySelectorAll<HTMLElement>("[data-winner-player]") ?? []).map(row=>({
-          placement:Number(row.dataset.placement),width:row.querySelector("img")?.getBoundingClientRect().width,
+          placement:Number(row.dataset.placement),image:row.querySelector("img")?.getBoundingClientRect().toJSON(),
+          name:row.querySelector("p")?.getBoundingClientRect().toJSON(),
+          statusTop:row.querySelector("[data-winner-status]")?.getBoundingClientRect().top,
         })),
         winnerRecap:winnerRecapPage && {text:winnerRecapPage.textContent,pages:Number(winnerRecapPage.dataset.speechPageCount)}}));
       continueRender(handle);

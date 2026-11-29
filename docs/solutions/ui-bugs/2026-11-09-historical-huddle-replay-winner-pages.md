@@ -34,6 +34,13 @@ temporary player controls remain chrome. Existing selections can rebuild fresh
 bundles from their frozen sources; old bundles and encoded MP4s retain their
 old layout and timing and must be rebuilt or rendered again.
 
+Use shared heading and portrait rows when Jury and Rest of the cast sit side
+by side. A wrapped heading must reserve the same height for both groups.
+Align ranked portraits along their bottom edge and give their names a shared
+starting line, including names that wrap or have a jury status underneath.
+On tall portrait stages place the winner and tally above the full-width cast
+so the headings and names can wrap naturally.
+
 The jury recap can share the winner shot. It must inherit that shot's minimum
 hold and pass the sampled clock into its standings. Otherwise the recap can
 hold the first page for the entire reveal. Show the visible placement numbers
