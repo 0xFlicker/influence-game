@@ -199,6 +199,7 @@ export interface HouseAllianceHuddleCandidate {
   purpose: string;
   timebox?: string | null;
   priorSessionCount: number;
+  recentMingleOverlap: Array<{ beat: number; memberNames: string[] }>;
 }
 
 export interface HouseAllianceHuddleScheduleContext {
@@ -1497,6 +1498,9 @@ Respond with JSON only.`;
         `purpose=${this.contextSpans.add(candidate.purpose)}`,
         `timebox=${candidate.timebox ?? "open-ended"}`,
         `priorSessions=${candidate.priorSessionCount}`,
+        `recentMingleOverlap=${candidate.recentMingleOverlap.map(({ beat, memberNames }) =>
+          `beat ${beat} (${memberNames.join(", ")})`,
+        ).join(", ") || "none recorded"}`,
       ].join("; "))
       .join("\n");
     const prompt = `Schedule scarce named-alliance huddles for Influence.
@@ -1512,11 +1516,11 @@ ${candidates || "(none)"}
 
 Your job:
 - Choose which active alliances earn huddle time in this window.
-- You may schedule fewer than the budget, including zero, when the room does not need more private coordination.
-- Prefer huddles that create decision-relevant drama: concrete format ballots or targets, Council danger, betrayal risk, underdog flips, dominance interruption, fresh tension, or unresolved promises.
-- Skip stale, redundant, or low-relevance alliances.
+- Prefer alliances that bring together players who spent little or no time in the same recent Mingle room and have something consequential to settle before the next decision. Look for specific ballot choices, conflicting promises, a possible flip, or a changed target or threat.
+- recentMingleOverlap shows which members of each alliance shared a room in each beat of the latest Mingle window this round. A new alliance name can still be the same group we just heard. Give a repeat group more time only if a concrete new development or unresolved choice warrants another conversation.
+- Skip huddles likely to repeat a settled plan or end in vague talk about checking with outsiders. Huddle time only brings together the listed members. Use fewer than the budget, including zero, when no conversation would add anything.
 - Use only alliance IDs listed above.
-- Do not invent alliances or expose this rationale to players.
+- Give each selection a private rationale that names what this conversation could change. Do not invent alliances or expose this rationale to players.
 
 Respond with JSON only.`;
 

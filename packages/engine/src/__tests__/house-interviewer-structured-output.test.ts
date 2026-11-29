@@ -376,6 +376,7 @@ function makeHuddleScheduleContext(): HouseAllianceHuddleScheduleContext {
         purpose: "Coordinate Vote Bomb ballots.",
         timebox: "through council",
         priorSessionCount: 0,
+        recentMingleOverlap: [],
       },
       {
         allianceId: "alliance-veil",
@@ -384,6 +385,10 @@ function makeHuddleScheduleContext(): HouseAllianceHuddleScheduleContext {
         purpose: "Compare pressure reads.",
         timebox: null,
         priorSessionCount: 1,
+        recentMingleOverlap: [
+          { beat: 1, memberNames: ["Mira", "Vera"] },
+          { beat: 2, memberNames: ["Mira", "Vera"] },
+        ],
       },
     ],
   };
@@ -487,6 +492,10 @@ describe("LLMHouseInterviewer structured alliance huddle scheduling", () => {
     expect(producerPrompt).not.toContain("Alive players:");
     // Alliance purpose is player-authored input, so old terminology remains opaque.
     expect(producerPrompt).toContain("purpose=Coordinate Vote Bomb ballots.");
+    expect(producerPrompt).toContain("recentMingleOverlap=beat 1 (Mira, Vera), beat 2 (Mira, Vera)");
+    expect(producerPrompt).toContain("recentMingleOverlap=none recorded");
+    expect(producerPrompt).toContain("A new alliance name can still be the same group we just heard.");
+    expect(producerPrompt).toContain("Use fewer than the budget, including zero");
     expect(requests[0]?.response_format).toMatchObject({
       type: "json_schema",
       json_schema: {
