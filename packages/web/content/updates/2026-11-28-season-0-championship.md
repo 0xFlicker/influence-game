@@ -31,9 +31,9 @@ Stick with Mystery in Werewolf if you want to work out the roles for yourself.
 When somebody says “you have to see this vote,” a link to the start of the game
 only gets you so far. You can share a specific moment, and a moment link copied
 during a live match now still works after the match becomes a replay.
-[Try a 5–5 vote in a separate Influence match](/games/iron-sage-lake/replay/91):
-that's a tie over who gets to choose the round's rules, before anybody votes
-someone out.
+[Start at the vote that ends 5–5 in another Influence match](/games/iron-sage-lake/replay/91).
+The players are picking who gets to choose the round's rules. Nobody is
+voting anyone out yet.
 
 The section below gives away the championship winners and several Werewolf
 roles. The Werewolf links inside open in Omniscient, so you can see the night
