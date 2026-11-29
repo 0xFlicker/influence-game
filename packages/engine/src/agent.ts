@@ -910,7 +910,7 @@ function buildPickRoundFormatTool(
 function buildSaveOrEliminateBallotTool(legalTargetNames: string[]): DecisionSchema {
   return {
     name: "save_or_exit_ballot",
-    description: "Cast one sealed Save-or-Exit ballot for a legal non-self contestant.",
+    description: "Cast your single sealed Save-or-Exit ballot with exactly one polarity and one legal non-self target.",
     schema: {
       type: "object",
       properties: {
@@ -918,7 +918,7 @@ function buildSaveOrEliminateBallotTool(legalTargetNames: string[]): DecisionSch
         polarity: {
           type: "string",
           enum: ["save", "exit"],
-          description: "Whether this ballot adds +1 SAVE or −1 EXIT to the target's net.",
+          description: "Choose one effect on the target's net: save adds 1, exit subtracts 1.",
         },
         target: {
           type: "string",
@@ -3832,7 +3832,8 @@ Return the pick_round_format JSON response with exactly one offered format id.`;
 ## Save-or-Exit Ballot
 ${supplementalActiveFormatRule(ctx, "save_or_eliminate")}
 
-Your ballot is sealed until the House reveal. Choose SAVE (+1 net) or EXIT (−1 net) for exactly one remaining non-self contestant.
+You have one ballot this round, sealed until the House reveal. Choose one action (SAVE for +1 net or EXIT for −1 net) and one remaining non-self contestant.
+A SAVE uses your one ballot even when the target SAVEs you back.
 Legal targets: ${legalTargets.map((player) => player.name).join(", ")}
 
 Return the save_or_exit_ballot JSON response.`;
@@ -5159,8 +5160,13 @@ Use these as live facts for strategy and conversation. You may plead, bargain, r
 
     const lockedName =
       pressure.selectedFormatName ?? displayNameForFormat(pressure.selectedFormat);
+    const saveOrExitGuidance = pressure.selectedFormat === "save_or_eliminate" && ctx.phase === Phase.FORMAT_MINGLE
+      ? `\n\n## Save-or-Exit Coordination
+- Each remaining contestant has one sealed ballot for one action (SAVE or EXIT) and one target.
+- A reciprocal SAVE uses both partners' ballots. Any EXIT in the same plan must come from a different contestant.`
+      : "";
     // Ballot requests receive this same guidance from the sealed decision surface.
-    const coordinationGuidance = pressure.selectedFormat === "vote_bomb" && ctx.phase !== Phase.FORMAT_RESOLVE
+    const shortListGuidance = pressure.selectedFormat === "vote_bomb" && ctx.phase !== Phase.FORMAT_RESOLVE
       ? `\n\n## The Short List Coordination\n${getFormatRegistration("vote_bomb").decision.strategyGuidance}`
       : "";
     const board = pressure.bounceBoard;
@@ -5175,7 +5181,7 @@ Use these as live facts for strategy and conversation. You may plead, bargain, r
 - Empowered chooser and format tiebreaker: ${pressure.empoweredName}
 - Active rule sheet: ${pressure.ruleSheetSummary ?? ruleSheetForFormat(pressure.selectedFormat)}
 - Visibility: ${this.formatVisibilityGuidance(pressure.selectedFormat)}
-Use only this locked format for the current round. Prefer the full public name in speech. Do not import rules from an unselected format or the retired default Power-to-Council loop.${coordinationGuidance}${bounceGuidance}`;
+Use only this locked format for the current round. Prefer the full public name in speech. Do not import rules from an unselected format or the retired default Power-to-Council loop.${saveOrExitGuidance}${shortListGuidance}${bounceGuidance}`;
   }
 
   private buildRestrictedHistoryLegalitySection(ctx: PhaseContext): string {
