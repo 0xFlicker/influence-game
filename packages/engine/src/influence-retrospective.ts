@@ -39,7 +39,8 @@ function influenceFact(event: CanonicalGameEvent): unknown {
     case "format.two_names_override_used": return { overrideHolderId: event.payload.overrideHolderId, removedNomineeId: event.payload.removedNomineeId };
     case "format.two_names_replacement_named": return { empoweredId: event.payload.empoweredId, replacementNomineeId: event.payload.replacementNomineeId, finalistPlayerIds: event.payload.finalistPlayerIds };
     case "format.two_names_plea_recorded": return { speakerId: event.payload.speakerId, ordinal: event.payload.ordinal, status: event.payload.status, absenceReason: event.payload.absenceReason };
-    case "format.ballot_cast": return { formatId: event.payload.formatId, voterId: event.payload.voterId, status: "sealed_ballot_recorded" };
+    case "format.ballot_cast": return { formatId: event.payload.formatId, voterId: event.payload.voterId,
+      targetId: event.payload.targetId, polarity: event.payload.polarity };
     case "format.ballot_forfeited": return { formatId: event.payload.formatId, voterId: event.payload.voterId, reason: event.payload.reason };
     case "format.safety_bounce_started": return { starterId: event.payload.starterId };
     case "format.safety_bounce_pointer": return { actorId: event.payload.actorId, targetId: event.payload.targetId, classification: event.payload.classification };

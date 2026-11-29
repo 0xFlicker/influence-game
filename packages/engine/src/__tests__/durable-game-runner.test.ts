@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { hashCanonicalJson } from "@influence/prompt-lab-protocol";
+import { canonicalJson, hashCanonicalJson } from "@influence/prompt-lab-protocol";
 import type { CanonicalGameEvent } from "../canonical-events";
 import type {
   GamePublicationV1,
@@ -550,6 +550,9 @@ describe("GameRunner durable logical turns", () => {
     expect(store.snapshot!.execution.cursor).toEqual({ version: 1, kind: "retrospective", stage: "initialize" });
     expect(store.committedDrafts.flatMap(draft => draft.publications).some(publication => publication.kind === "completion")).toBeFalse();
     expect(agents.flatMap(agent => agent.retrospective.contexts)).toHaveLength(0);
+    const ballotLines = store.snapshot!.canonicalEvents.flatMap(event => event.type === "format.ballot_cast"
+      ? [`[event ${event.sequence}] format.ballot_cast ${canonicalJson(event.payload)}`] : []);
+    expect(ballotLines.length).toBeGreaterThan(0);
 
     let frozenOrder: string[] = [];
     let initialized = false;
@@ -576,6 +579,8 @@ describe("GameRunner durable logical turns", () => {
         expect(context.self.id).toBe(frozenOrder[accepted - 1]!);
         expect(context.priorStatements).toEqual(retrospective.statements.slice(0, -1).map(({ eventSequence, ordinal, actorId, speech }) => ({ eventSequence, ordinal, actorId, speech })));
         expect(context.game.outcome).toEqual(outcome);
+        expect(context.game.sections.flatMap(section => section.summary.split("\n"))
+          .filter(line => line.includes("] format.ballot_cast "))).toEqual(ballotLines);
         const speech = retrospective.statements.at(-1)!;
         const event = store.snapshot!.canonicalEvents[speech.eventSequence - 1]!;
         const dialogue = store.snapshot!.transcriptEntries.find(entry => entry.entrySequence === event.sourcePointers[0]?.sequence);
