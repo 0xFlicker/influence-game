@@ -1,8 +1,11 @@
 import { FAILURE_HEADER, REQUEST_ID_HEADER, edgeRequestId, failureDetails, releaseSha, safeErrorField, safeMethod, uuid, type ApiFailureCode } from "@influence/engine/operational-errors";
-import { browserDiagnostic } from "./analytics-errors";
+import { ErrorTracking } from "@posthog/core";
+import { browserDiagnostic, browserDiagnosticFrames } from "./analytics-errors";
 import { analyticsActive, captureRequestFailure, markReportedRequest } from "./product-analytics";
 
 import { diagnosticEndpoint } from "./diagnostic-endpoint";
+
+const parseStack = ErrorTracking.createDefaultStackParser();
 
 type RequestStage = "setup" | "transport" | "timeout" | "http" | "decode";
 
@@ -49,14 +52,15 @@ export async function observeApiRequest<T>(
     const aborted = options?.signal?.aborted || errorName === "AbortError";
     if (analyticsActive() && typeof location !== "undefined" && (!aborted || timedOut)) {
       try {
-        const { frames, properties } = browserDiagnostic(error, "route_boundary", location.pathname);
+        const diagnostic = browserDiagnostic(error, "route_boundary", location.pathname);
+        const { frames, properties } = browserDiagnosticFrames(diagnostic, diagnostic.stack ? parseStack(diagnostic.stack) : []);
         captureRequestFailure({
           error_source: "api_request", ...requestFailure(timedOut ? "timeout" : observation.stage, observation.response),
-          diagnostic_route: properties.diagnostic_route, release_sha: releaseSha(process.env.NEXT_PUBLIC_GIT_SHA) ?? "unknown",
+          diagnostic_route: diagnostic.properties.diagnostic_route, release_sha: releaseSha(process.env.NEXT_PUBLIC_GIT_SHA) ?? "unknown",
           api_endpoint: diagnosticEndpoint(path), method: safeMethod(options?.method ?? "GET"),
           duration_ms: Math.round(performance.now() - started),
           ...(attemptId ? { attempt_id: attemptId } : {}),
-          ...(frames.length ? { stack_frames: JSON.stringify(frames) } : { no_frames_reason: properties.no_frames_reason ?? "stack_unavailable" }),
+          ...properties, ...(frames.length ? { stack_frames: JSON.stringify(frames) } : {}),
         });
         markReportedRequest(error);
       } catch { console.warn("[Analytics] request_diagnostics_failed"); }

@@ -7,7 +7,7 @@ import {
   getStoredCampaignAttribution,
   retainCampaignTouch,
 } from "./campaign-attribution";
-import { browserDiagnostic, diagnosticSdkContext, sdkExceptionFrames, type ErrorSource } from "./analytics-errors";
+import { browserDiagnostic, browserDiagnosticFrames, diagnosticSdkContext, type ErrorSource } from "./analytics-errors";
 import { uuid } from "@influence/engine/operational-errors";
 import { getAnalyticsConsent, subscribeAnalyticsConsent } from "./analytics-consent";
 import type { PostHog, PostHogConfig } from "posthog-js";
@@ -107,6 +107,9 @@ export async function initializeAnalytics(key: string, host: string): Promise<bo
       capture_pageleave: true,
       // Next's early browser entry point captures with House-controlled data.
       capture_exceptions: false,
+      // Categorize injected script failures ourselves instead of losing those events
+      // before the sanitized before_send callback runs.
+      error_tracking: { captureExtensionExceptions: true },
       // Leave capture_performance unset so Web Vitals follows project settings.
       disable_surveys: true,
       respect_dnt: true,
@@ -135,23 +138,25 @@ export async function initializeAnalytics(key: string, host: string): Promise<bo
         if (event.event === "$exception") {
           const diagnostic = sendingException;
           if (!diagnostic) return null;
-          const sdkFrames = sdkExceptionFrames(event.properties.$exception_list);
-          const frames = diagnostic.frames.map(original => {
-            const match = sdkFrames.find(candidate => candidate.filename === original.filename &&
-              candidate.lineno === original.lineno && candidate.colno === original.colno);
-            return match ?? original;
-          });
+          const list = event.properties.$exception_list;
+          const { frames, properties: stackProperties } = browserDiagnosticFrames(
+            diagnostic, Array.isArray(list) ? list[0]?.stacktrace?.frames : undefined,
+          );
           const releaseId = uuid(event.properties.$release_id);
+          const summary = stackProperties.script_source === "in_app_browser_script" ? "An in-app browser script failed."
+            : stackProperties.script_source === "browser_extension" ? "A browser extension script failed."
+            : diagnostic.properties.error_code === "browser_error" && !frames.length ? "Browser exception without a usable application stack."
+            : diagnostic.summary;
           return { event: event.event, uuid: event.uuid, timestamp: event.timestamp, properties: {
-            ...diagnosticSdkContext(event.properties), ...diagnostic.properties, token: projectToken,
+            ...diagnosticSdkContext(event.properties), ...diagnostic.properties, ...stackProperties, error_summary: summary, token: projectToken,
             channel: "web", environment: "production",
             ...(releaseId ? { $release_id: releaseId } : {}),
             $exception_level: "error",
             ...(!frames.length ? { $exception_fingerprint: [diagnostic.properties.error_code,
               diagnostic.properties.diagnostic_route, diagnostic.properties.error_source,
-              diagnostic.properties.error_digest ?? diagnostic.type].join(":") } : {}),
+              diagnostic.properties.error_digest ?? stackProperties.script_source ?? diagnostic.type].join(":") } : {}),
             $exception_list: [{
-              type: diagnostic.type, value: diagnostic.summary,
+              type: diagnostic.type, value: summary,
               mechanism: { type: "generic", handled: !["window_error", "unhandled_rejection"].includes(diagnostic.properties.error_source) },
               stacktrace: { type: "raw", frames },
             }],
@@ -236,15 +241,9 @@ export function captureProductException(
   if (error && typeof error === "object" && reported.has(error)) return;
   sdkOperation("exception_capture_failed", () => {
     const diagnostic = browserDiagnostic(error, source, globalThis.location?.pathname ?? "/", locationHint);
-    const safe = new Error(diagnostic.summary);
-    safe.name = diagnostic.type;
-    // Reparse the sanitized coordinates with the installed SDK so native
-    // debug IDs can be associated with the exact compiled filenames.
-    safe.stack = [`${safe.name}: ${safe.message}`,
-      ...[...diagnostic.frames].reverse().map(frame => `    at ${frame.filename}:${frame.lineno}:${frame.colno}`)].join("\n");
     sendingException = diagnostic;
     try {
-      posthog.captureException(safe);
+      posthog.captureException(diagnostic.localError);
       if (error && typeof error === "object") reported.add(error);
     } finally { sendingException = undefined; }
   });
