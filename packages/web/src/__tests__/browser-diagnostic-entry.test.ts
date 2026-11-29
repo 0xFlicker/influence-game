@@ -6,6 +6,8 @@ test("early browser listeners and real apiFetch report only while permitted", ()
     import { mock } from "bun:test";
     import { strict as assert } from "node:assert";
     import { Window } from "happy-dom";
+    import { ErrorTracking } from "@posthog/core";
+    const parseStack = ErrorTracking.createDefaultStackParser();
     const dom = new Window({ url: "https://thehouse.game/season-1/create?secret=PRIVATE" });
     for (const key of ["window", "document", "navigator", "location", "localStorage", "ErrorEvent", "HTMLScriptElement", "CustomEvent"]) {
       Object.defineProperty(globalThis, key, { configurable: true, value: key === "window" ? dom : dom[key] });
@@ -20,7 +22,7 @@ test("early browser listeners and real apiFetch report only while permitted", ()
       },
       captureException: error => {
         const clean = config.before_send({ event: "$exception", properties: {
-          $exception_list: [{type: error.name, value: error.message}],
+          $exception_list: [{type: error.name, value: error.message, stacktrace: { frames: parseStack(error.stack) }}],
           $release_id: "01234567-89ab-cdef-0123-456789abcdef",
           $current_url: location.href,
         }});
@@ -50,6 +52,12 @@ test("early browser listeners and real apiFetch report only while permitted", ()
     analytics.setAnalyticsIdentity(null, false);
     assert.equal(transmitted.length, 0);
     emit();
+    const firstParty = new Error("PRIVATE entered value");
+    firstParty.stack = "Error: PRIVATE\\n    at PRIVATE (https://thehouse.game/_next/static/chunks/app/agent-creator-v2.js?email=PRIVATE:22:9)";
+    dom.dispatchEvent(new dom.ErrorEvent("error", { message: firstParty.message, error: firstParty }));
+    const injected = new Error("PRIVATE injected error");
+    injected.stack = "Error: PRIVATE\\n    at PRIVATE (iabjs://PRIVATE/nav.js:1:7)";
+    dom.dispatchEvent(new dom.ErrorEvent("error", { message: injected.message, error: injected }));
     const rejection = new dom.Event("unhandledrejection");
     Object.defineProperty(rejection, "reason", { value: { message: "PRIVATE" } });
     dom.dispatchEvent(rejection);
@@ -58,7 +66,14 @@ test("early browser listeners and real apiFetch report only while permitted", ()
     await assert.rejects(apiFetch("/api/agent-profiles/generate", { method: "POST", body: "PRIVATE" }));
     assert.equal(transmitted[0].properties.$exception_list[0].stacktrace.frames[0].lineno, 12);
     assert.equal(transmitted[0].properties.$release_id, "01234567-89ab-cdef-0123-456789abcdef");
-    assert.equal(transmitted[1].properties.error_code, "unhandled_rejection");
+    assert.deepEqual(transmitted[1].properties.$exception_list[0].stacktrace.frames, [{
+      filename: "https://thehouse.game/_next/static/chunks/app/agent-creator-v2.js", lineno: 22, colno: 9,
+      in_app: true, platform: "web:javascript",
+    }]);
+    assert.equal(transmitted[2].properties.script_source, "in_app_browser_script");
+    assert.equal(transmitted[2].properties.error_summary, "An in-app browser script failed.");
+    assert.equal(transmitted[3].properties.error_code, "unhandled_rejection");
+    assert.deepEqual(transmitted[3].properties.$exception_list[0].stacktrace.frames, []);
     const failures = transmitted.filter(event => event.event === "api_request_failed").map(event => event.properties);
     assert.deepEqual(failures.map(event => [event.api_endpoint, event.error_origin]), [
       ["/api/agent-profiles/anonymous", "upstream"], ["/api/agent-profiles/generate", "unattributed"],

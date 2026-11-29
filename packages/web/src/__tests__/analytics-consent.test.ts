@@ -61,7 +61,7 @@ test("consent gates SDK, drops earlier activity, and revokes across tabs", () =>
       assert.equal(sdkConfig.opt_out_persistence_by_default, true);
       analytics.captureProductException(new Error("Replay source failed to load"));
       assert.equal(errors.length, 1);
-      assert.equal(errors[0].properties.$exception_list[0].value, "An unexpected error interrupted the web application.");
+      assert.equal(errors[0].properties.$exception_list[0].value, "Browser exception without a usable application stack.");
       assert.equal(errors[0].properties.no_frames_reason, "no_first_party_coordinates");
       assert.ok(!JSON.stringify(errors).includes("SECRET"));
       assert.equal(sendException("Unexpected SDK exception"), null);

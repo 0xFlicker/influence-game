@@ -5,7 +5,7 @@ const types = new Set(["Error", "TypeError", "ReferenceError", "SyntaxError", "R
   "EvalError", "AggregateError", "DOMException", "ApiError", "AbortError", "SecurityError", "NetworkError", "QuotaExceededError"]);
 export type ErrorSource = "window_error" | "unhandled_rejection" | "route_boundary" | "root_boundary" | "runtime_config" | "game_socket_closed" | "game_socket_message";
 type Frame = { filename: string; lineno: number; colno: number; chunk_id?: string; platform: "web:javascript"; in_app: true };
-type ErrorLocation = { filename: string; lineno: number; colno: number };
+export type ErrorLocation = { filename: string; lineno: number; colno: number };
 
 export function diagnosticRoute(path: string): string {
   if (path === "/") return "/";
@@ -22,24 +22,23 @@ export function diagnosticRoute(path: string): string {
 function frame(value: ErrorLocation): Frame | undefined {
   const { filename, lineno, colno } = value;
   if (!Number.isSafeInteger(lineno) || lineno < 1 || !Number.isSafeInteger(colno) || colno < 0) return;
-  if (!/^(?:https:\/\/thehouse\.game\/|\/|\.\/)?_next\/static\//.test(filename)) return;
-  const url = new URL(filename, origin);
-  // Turbopack's production client chunks use content hashes. Restrict the
-  // filename slot too, since thrown objects can carry user-controlled stacks.
-  if (!/^\/_next\/static\/chunks\/(?:turbopack-)?[a-f0-9]{16}\.js$/.test(url.pathname) ||
-    filename.split(/[?#]/, 1)[0].includes("..")) return;
-  return { filename: origin + url.pathname, lineno, colno, platform: "web:javascript", in_app: true };
+  // Restrict output to public compiled JS, not a list of bundle names. Never send
+  // raw URLs, function names, local files, or data from cross-origin scripts.
+  const path = filename.split(/[?#]/, 1)[0] ?? "";
+  if (path.length > 512 || !/^(?:https?:\/\/[^/]+\/|\/?|\.\/)_next\/static\/[a-zA-Z0-9_./~-]+\.[cm]?js$/.test(path) ||
+    path.includes("/../") || path.includes("/./")) return;
+  const pageOrigin = globalThis.location?.origin ?? origin;
+  let url: URL;
+  try { url = new URL(path, pageOrigin + "/"); } catch { return; }
+  if (url.origin !== pageOrigin || url.username || url.password) return;
+  return { filename: url.origin + url.pathname, lineno, colno, platform: "web:javascript", in_app: true };
 }
 
-function stackFrames(stack: string): Frame[] {
-  // V8/Bun "at f (url:line:col)" and WebKit/Firefox "f@url:line:col".
-  return stack.slice(0, 24_000).split("\n").flatMap(line => {
-    if (!/^\s*at\s+/.test(line) && !line.includes("@")) return [];
-    const match = line.match(/(?:^|[ (@])([^\s()@]+):(\d+):(\d+)\)?\s*$/);
-    if (!match) return [];
-    const location = frame({ filename: match[1], lineno: Number(match[2]), colno: Number(match[3]) });
-    return location ? [location] : [];
-  }).slice(0, 30);
+function scriptCategory(filename: unknown) {
+  if (typeof filename !== "string") return undefined;
+  if (/^iabjs:/i.test(filename)) return "in_app_browser_script";
+  if (/^(?:chrome-extension|moz-extension|safari-extension|safari-web-extension|webkit-masked-url):/i.test(filename)) return "browser_extension";
+  return undefined;
 }
 
 function classify(type: string, message: string, source: ErrorSource, digest?: string): [string, string] {
@@ -65,28 +64,48 @@ function classify(type: string, message: string, source: ErrorSource, digest?: s
   return ["browser_error", "An unexpected error interrupted the web application."];
 }
 
-/** Build the payload from controlled fields before handing anything to the SDK. */
+/** A local-only Error wrapper: PostHog parses the original stack, never the original message. */
 export function browserDiagnostic(error: unknown, source: ErrorSource, pathname: string, location?: ErrorLocation) {
-  const stack = safeErrorField(error, "stack");
   const digest = errorDigest(error);
   const name = safeErrorField(error, "name");
   const type = !digest && name && types.has(name) ? name : "Error";
   const message = digest ? "" : typeof error === "string" ? error : safeErrorField(error, "message") ?? "";
   const [code, summary] = classify(type, message.slice(0, 300), source, digest);
-  const frames = stack && !digest ? stackFrames(stack) : [];
+  const stack = digest ? undefined : safeErrorField(error, "stack")?.slice(0, 24_000);
   const fallback = location && !digest ? frame(location) : undefined;
-  if (!frames.length && fallback) frames.push(fallback);
-  const route = diagnosticRoute(pathname);
-  const noFramesReason = digest ? "server_render" : code === "opaque_script_error" ? "browser_withheld_details"
-    : stack || location?.filename ? "no_first_party_coordinates" : "stack_unavailable";
-  return {
-    type, summary, frames: frames.reverse(), properties: {
-      error_source: source, error_code: code, error_summary: summary, diagnostic_route: route,
-      release_sha: releaseSha(process.env.NEXT_PUBLIC_GIT_SHA) ?? "unknown",
-      ...(digest ? { error_digest: digest } : {}),
-      ...(frames.length ? {} : { no_frames_reason: noFramesReason }),
-    },
-  };
+  const localError = new Error(summary);
+  localError.name = type;
+  // A nonempty heading with no coordinates prevents the SDK from inventing a
+  // synthetic stack at the reporting call site when the original had no stack.
+  localError.stack = stack || `${type}: ${summary}${fallback
+    ? `\n    at ${fallback.filename}:${fallback.lineno}:${fallback.colno}` : ""}`;
+  return { type, summary, localError, fallback, stack, location, properties: {
+    error_source: source, error_code: code, error_summary: summary, diagnostic_route: diagnosticRoute(pathname),
+    release_sha: releaseSha(process.env.NEXT_PUBLIC_GIT_SHA) ?? "unknown",
+    ...(digest ? { error_digest: digest } : {}),
+  } };
+}
+
+/** SDK frames are ordered oldest to newest. Retain coordinates, not arbitrary text. */
+export function browserDiagnosticFrames(diagnostic: ReturnType<typeof browserDiagnostic>, input: unknown) {
+  const parsed = Array.isArray(input) ? input.slice(-30) : [];
+  const frames = (diagnostic.properties.error_digest ? [] : parsed).flatMap(value => {
+    if (!value || typeof value.filename !== "string") return [];
+    const clean = frame(value);
+    const chunk = uuid(value.chunk_id);
+    return clean ? [{ ...clean, ...(chunk ? { chunk_id: chunk } : {}) }] : [];
+  });
+  if (!frames.length && diagnostic.fallback) frames.push(diagnostic.fallback);
+  const category = !frames.length && !diagnostic.properties.error_digest
+    ? scriptCategory(parsed.at(-1)?.filename) ?? scriptCategory(diagnostic.location?.filename)
+    : undefined;
+  const noFramesReason = diagnostic.properties.error_digest ? "server_render"
+    : diagnostic.properties.error_code === "opaque_script_error" ? "browser_withheld_details"
+    : diagnostic.stack || diagnostic.location?.filename ? "no_first_party_coordinates" : "stack_unavailable";
+  return { frames, properties: {
+    ...(frames.length ? {} : { no_frames_reason: noFramesReason }),
+    ...(category ? { script_source: category } : {}),
+  } };
 }
 
 const sdkFields = ["distinct_id", "$device_id", "$user_id", "$session_id", "$window_id", "$browser", "$browser_version",
@@ -99,16 +118,4 @@ export function diagnosticSdkContext(properties: Record<string, unknown>) {
     return typeof value === "boolean" || typeof value === "number" ||
       (typeof value === "string" && /^[\w. ()+-]{1,100}$/.test(value)) ? [[key, value]] : [];
   }));
-}
-
-/** Defensive frame cleanup after the SDK adds native Turbopack debug IDs. */
-export function sdkExceptionFrames(list: unknown): Frame[] {
-  const input = Array.isArray(list) ? list[0]?.stacktrace?.frames : undefined;
-  if (!Array.isArray(input)) return [];
-  return input.slice(-30).flatMap(value => {
-    if (!value || typeof value.filename !== "string") return [];
-    const clean = frame(value);
-    const chunk = uuid(value.chunk_id);
-    return clean ? [{ ...clean, ...(chunk ? { chunk_id: chunk } : {}) }] : [];
-  });
 }
