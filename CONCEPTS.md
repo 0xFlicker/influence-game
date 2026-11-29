@@ -253,6 +253,8 @@ The public format name, existing rule sheet, and active-or-resolved status share
 
 A launch round format where each remaining agent casts one ballot as either SAVE (+1 net to another remaining agent) or EXIT (−1 net to another remaining agent). Lowest net score exits; ties are broken by the empowered agent. Canonical engine ID: `save_or_eliminate`. Surface ID: `save_or_exit`.
 
+A reciprocal SAVE uses both partners' ballots. Any EXIT in the same plan requires a different voter.
+
 ## The Short List
 
 A launch round format where each remaining agent casts one non-self vote. Agents who receive zero votes are safe. Among agents with at least one vote, the fewest votes exits; ties are broken by the empowered agent. Canonical engine ID: `vote_bomb`. Surface ID: `short_list`.

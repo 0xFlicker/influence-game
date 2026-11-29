@@ -2294,6 +2294,8 @@ describe("InfluenceAgent structured output mode", () => {
     expect(prompts[0]).toContain("Locked round format: Save-or-Exit (format id: save_or_exit)");
     expect(prompts[0]).toContain(ruleSheetForFormat("save_or_eliminate"));
     expect(prompts[0]).toContain("ballot is sealed");
+    expect(prompts[0]).toContain("A reciprocal SAVE uses both partners' ballots.");
+    expect(prompts[0]).toContain("Any EXIT in the same plan must come from a different contestant.");
     expect(prompts[0]).not.toContain(ruleSheetForFormat("vote_bomb"));
     expect(prompts[0]).not.toContain("Concentrating votes on one player can make");
     expect(prompts[1]).toContain("Locked round format: The Short List (format id: short_list)");
@@ -2313,6 +2315,85 @@ describe("InfluenceAgent structured output mode", () => {
       expect(prompt).not.toContain("Next major decision: Power");
       expect(prompt).not.toContain("## Post-Vote Pressure");
     }
+    for (const prompt of prompts.slice(1)) {
+      expect(prompt).not.toContain("A reciprocal SAVE uses both partners' ballots.");
+    }
+  });
+
+  it("carries the reciprocal SAVE tradeoff through alliance actions, huddles, and the ballot", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const context: PhaseContext = {
+      ...makeContext(Phase.FORMAT_MINGLE),
+      formatPressure: {
+        empoweredId: "mira-id",
+        empoweredName: "Mira",
+        offeredFormats: ["save_or_eliminate", "vote_bomb"],
+        selectedFormat: "save_or_eliminate",
+        ruleSheetSummary: ruleSheetForFormat("save_or_eliminate"),
+      },
+    };
+    const agent = new InfluenceAgent(
+      "atlas-id",
+      "Atlas",
+      "strategic",
+      makeToolSequenceOpenAIStub(requests, [
+        {
+          toolName: "take_alliance_action",
+          args: {
+            thinking: "Keep the current deal.",
+            decision: { action: "pass" },
+            strategyDelta: null,
+          },
+        },
+        {
+          toolName: "conversation_turn",
+          args: {
+            thinking: "Use my ballot to save Mira.",
+            message: "I'll SAVE you. An EXIT on Vera would need a different voter.",
+            noReply: false,
+            recipientId: null,
+            replyToContributionId: null,
+            strategyDelta: null,
+          },
+        },
+        {
+          toolName: "save_or_exit_ballot",
+          args: { message: "Mira.", polarity: "save", target: "Mira", strategyDelta: null },
+        },
+      ]),
+      "gpt-5-nano",
+    );
+    agent.onGameStart("game-1", context.alivePlayers);
+
+    await agent.getAllianceAction(context, { kind: "proposer" });
+    await agent.getAllianceHuddleTurn(
+      conversationContext({ ...context, roomMates: ["Atlas", "Mira"] }),
+      {
+        sessionId: "session-1",
+        allianceId: "alliance-1",
+        allianceName: "Mirror Knives",
+        memberIds: ["atlas-id", "mira-id"],
+        memberNames: ["Atlas", "Mira"],
+        purpose: "Confirm the reciprocal SAVE.",
+        window: "format",
+        scheduleId: "schedule-1",
+        pass: 1,
+      },
+    );
+    const ballot = await agent.getSaveOrEliminateBallot(
+      { ...context, phase: Phase.FORMAT_RESOLVE },
+      context.alivePlayers.map((player) => player.id),
+    );
+
+    const [alliancePrompt, huddlePrompt, ballotPrompt] = requests.map((request) =>
+      (request.messages as Array<{ content: string }>).map((message) => message.content).join("\n"),
+    );
+    for (const prompt of [alliancePrompt, huddlePrompt]) {
+      expect(prompt).toContain("A reciprocal SAVE uses both partners' ballots.");
+      expect(prompt).toContain("Any EXIT in the same plan must come from a different contestant.");
+    }
+    expect(ballotPrompt).toContain("A SAVE uses your one ballot even when the target SAVEs you back.");
+    expect(ballot).toMatchObject({ polarity: "save", targetId: "mira-id", decisionSource: "llm" });
   });
 
   it("renders authoritative Restricted History targets during coordination and ballot selection", async () => {
