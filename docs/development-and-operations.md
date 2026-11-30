@@ -724,6 +724,8 @@ missing season returns a successful no-op with `drawn: false` and
 `code: season_intake_closed`; it creates no game and does not modify the queue.
 Duplicate requests still return their original game.
 
+Admin → Games → Seasons can set the contestant model manifest for the active season. The scheduled draw snapshots that route into each newly created game's config.modelRouting; an unset season route inherits the shared model default. Editing the season route changes future draws only and does not rewrite already-created games.
+
 The Daily Free start endpoint requires a previously assigned season
 (`season_admission_required` for legacy unassigned free lobbies). It does not
 require that season still accept new entrants: already-admitted games can start

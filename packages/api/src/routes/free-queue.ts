@@ -322,7 +322,8 @@ export function createFreeQueueRoutes(db: DrizzleDB) {
       // Enrollment and closeout share this transaction lock. Pin one admission
       // instant so a deadline crossing during roster preparation cannot unrate it.
       const admittedAt = new Date().toISOString();
-      if (!await getActiveSeason(tx, admittedAt)) {
+      const activeSeason = await getActiveSeason(tx, admittedAt);
+      if (!activeSeason) {
         return { drawn: false as const, code: "season_intake_closed",
           reason: "Daily Free intake is closed. No season is accepting entries." };
       }
@@ -380,7 +381,7 @@ export function createFreeQueueRoutes(db: DrizzleDB) {
       await tx.insert(schema.games).values({
           id: gameId,
           slug,
-          config: JSON.stringify({ ...config, modelRouting: await dailyFreeModelRouting(tx) }),
+          config: JSON.stringify({ ...config, modelRouting: await dailyFreeModelRouting(tx, activeSeason.modelManifest) }),
           status: "waiting",
           trackType: "free",
           freeDrawRequestKey: idempotencyKey,

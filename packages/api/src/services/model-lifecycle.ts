@@ -115,6 +115,7 @@ async function planMigration(db: Reader, userId: string, value: unknown, setting
       .orderBy(asc(table.id)),
   ))).flat();
   const blocked: string[] = [];
+  const cutoff = { cutoffDate: change.cutoffDate, replacementCatalogId };
   const lobbies = waiting.flatMap(game => {
     const before = gameModelPolicy(game.config);
     const referencesSource = [...before.defaultManifest, ...before.houseManifest, ...Object.values(before.overrides)]
@@ -133,6 +134,27 @@ async function planMigration(db: Reader, userId: string, value: unknown, setting
     const routeChanged = sha256StableJson(before) !== sha256StableJson(after);
     return seats.length || referencesSource ? [{ id: game.id, slug: game.slug, kind: game.kind, before, after, seats, routeChanged, config: game.config }] : [];
   });
+  const seasonsTable = schema.seasons;
+  const seasonsQuery = db.select({
+    id: seasonsTable.id,
+    name: seasonsTable.name,
+    modelManifest: seasonsTable.modelManifest,
+  }).from(seasonsTable).where(eq(seasonsTable.status, "active")).orderBy(asc(seasonsTable.id));
+  const seasonRoutes = (lock ? await seasonsQuery.for("update") : await seasonsQuery).flatMap(season => {
+    const before = season.modelManifest;
+    if (!before?.some(entry => entry.catalogId === sourceCatalogId)) return [];
+    let after = before;
+    try {
+      after = manifest(before);
+      assertCurrentGameModelRouting(gameModelPolicy({ providerManifest: after }), {
+        ...settings.cutoffs,
+        [sourceCatalogId]: cutoff,
+      });
+    } catch (error) {
+      blocked.push("Season " + season.name + " — " + (error instanceof Error ? error.message : "Invalid model route."));
+    }
+    return [{ id: season.id, name: season.name, before, after }];
+  });
   const owners = [...new Set([...profiles.map(profile => profile.userId),
     ...lobbies.flatMap(lobby => lobby.seats.flatMap(seat => seat.userId && !Object.hasOwn(lobby.after.overrides, seat.id) ? [seat.userId] : []))])];
   if (owners.length) {
@@ -147,7 +169,6 @@ async function planMigration(db: Reader, userId: string, value: unknown, setting
   const defaultsBefore = lifecycleDefaultManifest(settings);
   const defaultsAfter = manifest(defaultsBefore);
   const defaultsChanged = sha256StableJson(defaultsBefore) !== sha256StableJson(defaultsAfter);
-  const cutoff = { cutoffDate: change.cutoffDate, replacementCatalogId };
   if (defaultsChanged) {
     const cutoffs = { ...settings.cutoffs, [sourceCatalogId]: cutoff };
     assertCurrentGameModelRouting(gameModelPolicy({ providerManifest: defaultsAfter }), cutoffs);
@@ -158,6 +179,7 @@ async function planMigration(db: Reader, userId: string, value: unknown, setting
     accountCount: new Set(profiles.map(profile => profile.userId)).size,
     profiles,
     lobbies: lobbies.map(({ config: _config, ...lobby }) => lobby),
+    seasonRoutes,
     defaults: { before: defaultsBefore, after: defaultsAfter, changed: defaultsChanged },
     blocked,
   };
@@ -175,6 +197,7 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
   if (typeof previewId !== "string") throw new ModelLifecycleError("Preview the migration before approving it.");
   return db.transaction(async tx => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${MODEL_LIFECYCLE_KEY}))`);
+    await tx.execute(sql.raw("SELECT pg_advisory_xact_lock(hashtext('influence-season-free'))"));
     await requireLifecycleAdmin(tx, userId);
     const settings = await readModelLifecycle(tx);
     const { change } = readChange(value, settings);
@@ -197,6 +220,12 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
       for (const seat of lobby.seats) {
         await tx.update(table).set({ modelPreference: seat.after }).where(and(eq(table.id, seat.id), eq(table.gameId, lobby.id)));
       }
+    }
+    for (const seasonRoute of plan.seasonRoutes) {
+      await tx.update(schema.seasons).set({
+        modelManifest: seasonRoute.after,
+        updatedAt: approvedAt,
+      }).where(eq(schema.seasons.id, seasonRoute.id));
     }
     const rule = { cutoffDate: change.cutoffDate, replacementCatalogId: change.replacementCatalogId, approvedAt, approvedBy: userId, previewId };
     const next = { cutoffs: { ...settings.cutoffs, [change.sourceCatalogId]: rule }, defaultManifest: plan.defaults.changed ? plan.defaults.after : settings.defaultManifest };

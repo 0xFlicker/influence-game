@@ -4,6 +4,7 @@ import { requestSignupStep, waitForCampaignRedemption } from "./signup-verificat
 import { getAnalyticsConsent, loadAnalyticsConsent } from "./analytics-consent";
 import type { EmpowerRevoteVersion } from "@influence/engine/empower-revote-rules";
 import type { ModelPreference, GameModelRouting } from "@influence/engine/game-model-routing";
+import type { GameProviderManifest } from "@influence/engine/model-catalog";
 import { analyticsOperation, getConversionSessionId, measureProductRequest } from "@/lib/product-analytics";
 import { getStoredCampaignAttribution } from "@/lib/campaign-attribution";
 import { getFirstShareOpen, hasShareOpenTicket, removeShareOpenTicket, retainFirstShareOpen } from "@/lib/share-attribution";
@@ -4056,6 +4057,24 @@ export function agentSeasonExportUrl(
 
 export async function getProducerSeasonDiagnostics(idOrSlug: string): Promise<ProducerSeasonDiagnostics> {
   return apiFetch(`/api/admin/seasons/${encodeURIComponent(idOrSlug)}/diagnostics`);
+}
+
+export async function getAdminSeasonModelManifest(seasonId: string): Promise<GameProviderManifest | null> {
+  const response = await apiFetch<{ schemaVersion: 1; modelManifest: GameProviderManifest | null }>(
+    `/api/admin/seasons/${encodeURIComponent(seasonId)}/model-manifest`,
+  );
+  return response.modelManifest;
+}
+
+export async function updateAdminSeasonModelManifest(
+  seasonId: string,
+  modelManifest: GameProviderManifest | null,
+): Promise<GameProviderManifest | null> {
+  const response = await apiFetch<{ schemaVersion: 1; modelManifest: GameProviderManifest | null }>(
+    `/api/admin/seasons/${encodeURIComponent(seasonId)}/model-manifest`,
+    { method: "PUT", body: JSON.stringify({ modelManifest }) },
+  );
+  return response.modelManifest;
 }
 
 export async function createAdminSeason(input: {

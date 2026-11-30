@@ -1268,6 +1268,13 @@
       "when": 1795219200006,
       "tag": "0180_discord_announcement_jobs",
       "breakpoints": true
+    },
+    {
+      "idx": 181,
+      "version": "7",
+      "when": 1795910400000,
+      "tag": "0181_season_model_manifest",
+      "breakpoints": true
     }
   ]
 }

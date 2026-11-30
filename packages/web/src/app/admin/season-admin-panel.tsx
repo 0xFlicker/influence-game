@@ -3,13 +3,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PermissionGate } from "@/components/admin-gate";
 import { SeasonEnrollmentPanel } from "@/app/seasons/season-enrollment";
+import { ProviderRouteEditor, type ProviderRouteEntry } from "@/app/admin/games/new/create-game-form";
+import { DEFAULT_GAME_FALLBACKS } from "@influence/engine/model-defaults";
+import { DEFAULT_MODEL_CATALOG_ID, normalizeProviderManifest, type GameProviderManifest } from "@influence/engine/model-catalog";
 import {
   closeAdminSeason,
   createAdminSeason,
   finalizeAdminSeason,
+  getAdminSeasonModelManifest,
+  getProviderModels,
   reconcileAdminSeasonAwards,
   getProducerSeasonDiagnostics,
   listSeasons,
+  updateAdminSeasonModelManifest,
+  type ProviderModelInventory,
   type ProducerSeasonDiagnostics,
   type SeasonIdentity,
 } from "@/lib/api";
@@ -20,6 +27,13 @@ export function suggestSeasonName(seasons: Pick<SeasonIdentity, "name">[]): stri
     return match ? Math.max(highest, Number(match[1])) : highest;
   }, -1);
   return `Season ${highestNumber + 1}`;
+}
+
+function sharedDailyFreeManifest(inventory: ProviderModelInventory): GameProviderManifest {
+  return inventory.defaultManifest ?? normalizeProviderManifest([
+    { catalogId: DEFAULT_MODEL_CATALOG_ID },
+    ...DEFAULT_GAME_FALLBACKS,
+  ]);
 }
 
 function seasonSlug(name: string): string {
@@ -175,6 +189,12 @@ export function SeasonAdminPanel() {
             )}
           </div>
 
+          {selected?.status === "active" && (
+            <PermissionGate permission="manage_seasons">
+              <SeasonModelManifestPanel key={selected.id} season={selected} />
+            </PermissionGate>
+          )}
+
           {enrollment && (
             <SeasonEnrollmentPanel
               enrollment={enrollment}
@@ -263,6 +283,121 @@ export function SeasonEvidence({ diagnostics }: { diagnostics: ProducerSeasonDia
         }))}
       />
     </div>
+  );
+}
+
+function SeasonModelManifestPanel({ season }: { season: SeasonIdentity }) {
+  const [inventory, setInventory] = useState<ProviderModelInventory | null>(null);
+  const [savedManifest, setSavedManifest] = useState<GameProviderManifest | null>(null);
+  const [entries, setEntries] = useState<ProviderRouteEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    let current = true;
+    setLoading(true);
+    setError("");
+    setNotice("");
+    void Promise.all([
+      getProviderModels(),
+      getAdminSeasonModelManifest(season.id),
+    ]).then(([nextInventory, nextManifest]) => {
+      const activeManifest = nextManifest ?? sharedDailyFreeManifest(nextInventory);
+      if (!current) return;
+      setInventory(nextInventory);
+      setSavedManifest(nextManifest);
+      setEntries(activeManifest.map((entry, index) => ({
+        ...entry,
+        uiId: "season-route-" + season.id + "-" + index,
+      })));
+    }).catch(cause => {
+      if (current) setError(cause instanceof Error ? cause.message : "Could not load the season model route.");
+    }).finally(() => {
+      if (current) setLoading(false);
+    });
+    return () => { current = false; };
+  }, [season.id]);
+
+  async function save() {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const manifest = entries.map(({ uiId: _uiId, ...entry }) => entry);
+      const saved = await updateAdminSeasonModelManifest(season.id, manifest);
+      setSavedManifest(saved);
+      setNotice("Season route saved. Future draws will use it.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save the season model route.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function useSharedDefault() {
+    if (!inventory) return;
+    const sharedManifest = sharedDailyFreeManifest(inventory);
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const saved = await updateAdminSeasonModelManifest(season.id, null);
+      setSavedManifest(saved);
+      setEntries(sharedManifest.map((entry, index) => ({
+        ...entry,
+        uiId: "season-route-" + season.id + "-default-" + index,
+      })));
+      setNotice("This season now follows the shared model route.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not restore the shared model route.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="influence-panel mt-4 rounded-xl p-5" aria-labelledby="season-model-route-title">
+      <div>
+        <h3 id="season-model-route-title" className="text-sm font-semibold text-text-primary">Daily Free model route</h3>
+        <p className="influence-copy mt-1 text-sm">
+          Set the contestant primary and fallback models for future draws in this season. Each draw saves its route on the game.
+        </p>
+      </div>
+      {error && <p role="alert" className="mt-3 rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-300">{error}</p>}
+      {notice && <p role="status" className="mt-3 text-sm text-emerald-300">{notice}</p>}
+      {loading ? (
+        <p className="mt-4 text-sm influence-copy-muted">Loading model catalog…</p>
+      ) : inventory ? (
+        <>
+          <p className="mt-3 text-xs influence-copy-muted">
+            {savedManifest ? "Using a season-specific route." : "Following the shared default route."}
+            {" "}Changing this setting does not rewrite games already drawn.
+          </p>
+          <div className="mt-4">
+            <ProviderRouteEditor
+              entries={entries}
+              models={inventory.models}
+              visualMode={false}
+              activeRoute={entries}
+              cutoffs={inventory.cutoffs}
+              onChange={setEntries}
+            />
+          </div>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button type="button" disabled={busy || loading || entries.length === 0} onClick={() => void save()}
+              className="influence-button-primary rounded-lg px-4 py-2 text-sm disabled:opacity-50">
+              Save season route
+            </button>
+            {savedManifest && <button type="button" disabled={busy} onClick={() => void useSharedDefault()}
+              className="influence-button-secondary rounded-lg px-4 py-2 text-sm disabled:opacity-50">
+              Use shared default
+            </button>}
+          </div>
+        </>
+      ) : null}
+    </section>
   );
 }
 

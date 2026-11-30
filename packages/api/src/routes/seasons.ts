@@ -19,6 +19,8 @@ import {
   closeSeason,
   createSeason,
   finalizeSeason,
+  readSeasonModelManifest,
+  updateSeasonModelManifest,
 } from "../services/seasons.js";
 
 export function createSeasonRoutes(db: DrizzleDB) {
@@ -111,6 +113,44 @@ export function createSeasonRoutes(db: DrizzleDB) {
           admissionClosesAt: nullableText(body.admissionClosesAt),
         });
         return c.json({ schemaVersion: 1, season }, 201);
+      } catch (error) {
+        return seasonError(c, error);
+      }
+    },
+  );
+
+  app.get(
+    "/api/admin/seasons/:seasonId/model-manifest",
+    requireAuth(db),
+    requirePermission("manage_seasons"),
+    async (c) => {
+      try {
+        return c.json({
+          schemaVersion: 1,
+          modelManifest: await readSeasonModelManifest(db, c.req.param("seasonId")),
+        });
+      } catch (error) {
+        return seasonError(c, error);
+      }
+    },
+  );
+
+  app.put(
+    "/api/admin/seasons/:seasonId/model-manifest",
+    requireAuth(db),
+    requirePermission("manage_seasons"),
+    async (c) => {
+      const body = await parseJsonBody(c, "PUT /api/admin/seasons/:seasonId/model-manifest");
+      if (!body || typeof body !== "object" || Array.isArray(body)
+        || Object.keys(body).length !== 1 || !Object.hasOwn(body, "modelManifest")) {
+        return c.json({ error: "Provide modelManifest as a provider route or null." }, 400);
+      }
+      const modelManifest = (body as Record<string, unknown>).modelManifest;
+      try {
+        return c.json({
+          schemaVersion: 1,
+          modelManifest: await updateSeasonModelManifest(db, c.req.param("seasonId"), modelManifest),
+        });
       } catch (error) {
         return seasonError(c, error);
       }
