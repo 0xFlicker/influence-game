@@ -91,6 +91,11 @@ export async function createEvidenceManifest(
     const manifestId = input.manifestId ?? randomUUID();
 
     await retryEvidenceTransaction(() => db.transaction(async (tx) => {
+      // Manifest insertion takes a game foreign-key lock. Match provider and
+      // ownership transactions by locking the game before the owner row.
+      const [game] = await tx.select({ id: schema.games.id }).from(schema.games)
+        .where(eq(schema.games.id, input.gameId)).for("update");
+      if (!game) throw new Error("durable game not found");
       await tx.execute(sql`
         SELECT id
         FROM game_run_owners

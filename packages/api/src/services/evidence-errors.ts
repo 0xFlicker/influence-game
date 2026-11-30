@@ -19,7 +19,7 @@ export function safeEvidenceError(error: unknown): string {
   if (code) return `PostgreSQL ${code}${constraint ? ` (${constraint})` : ""}`;
   // These are local invariant failures, never provider/driver messages.
   const message = error instanceof Error ? error.message : "";
-  if (/^(durable owner not found|owner (expired|is (active|closed|expired|failed))|evidence manifest event boundary not found|Evidence manifest id (conflict could not be resolved|has conflicting immutable identity))$/.test(message)) return message;
+  if (/^(durable (game|owner) not found|owner (expired|is (active|closed|expired|failed))|evidence manifest event boundary not found|Evidence manifest id (conflict could not be resolved|has conflicting immutable identity))$/.test(message)) return message;
   return "Evidence manifest persistence failed";
 }
 

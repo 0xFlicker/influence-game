@@ -13,7 +13,7 @@ import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { rebuildPromptReuseRollupInTransaction } from "./prompt-reuse-accounting.js";
 import { PRIVATE_TRACE_EVIDENCE_TYPE } from "./private-trace-writer.js";
 
-type CorrelationReadDB = Pick<DrizzleDB, "select">;
+type CorrelationReadDB = Pick<DrizzleDB, "select" | "execute">;
 
 export interface AcceptedActionDecisionRef {
   gameId: string;
@@ -353,6 +353,42 @@ export async function summarizeAcceptedActionCorrelations(
     missingCaptureDecisionCount: summary.missingCaptureDecisionCount,
     conflictDecisionCount: summary.conflictDecisionCount,
   };
+}
+
+export class HistoricalCaptureProofError extends Error {}
+
+/** A producer-only repair plan for explicitly selected cross-owner events. */
+export async function previewHistoricalCaptureLinks(
+  db: CorrelationReadDB,
+  persistedEvents: readonly TrustedPersistedGameEvent[],
+) {
+  const refs = acceptedActionDecisionRefs(persistedEvents);
+  if (refs.length !== persistedEvents.length || refs.some(ref => ref.canonicalConflict)
+    || persistedEvents.some(event => refs.filter(ref => ref.gameId === event.gameId && ref.eventSequence === event.sequence).length !== 1)) {
+    throw new HistoricalCaptureProofError("Selected events do not each identify one accepted decision");
+  }
+  const provenance = await acceptedCaptureProvenance(db, refs, true);
+  const rowsByRef = await loadCorrelationRowsByRef(db, refs);
+  const owners = await db.select({ gameId: schema.gameRunOwners.gameId, ownerEpoch: schema.gameRunOwners.ownerEpoch, status: schema.gameRunOwners.status })
+    .from(schema.gameRunOwners).where(inArray(schema.gameRunOwners.ownerEpoch, [...new Set([...provenance.values()].map(value => value.ownerEpoch))]));
+  return refs.map(ref => {
+    const source = provenance.get(captureProvenanceKey(ref));
+    const owner = owners.find(value => value.gameId === ref.gameId && value.ownerEpoch === source?.ownerEpoch);
+    const rows = rowsByRef.get(correlationRefKey(ref))!;
+    const status = rowStatus(ref, rows);
+    if (!source || !owner || owner.status === "active" || status.missing.length || status.actionMismatch || status.conflictSequences.length
+      || rows.manifests.some(row => row.redactionStatus !== "active") || rows.cognition.some(row => row.redactionStatus !== "active")) {
+      throw new HistoricalCaptureProofError("Selected capture lacks safe inactive-owner provenance or has missing, redacted, or conflicting evidence");
+    }
+    const indexed = (values: Array<{ id: string; eventSequence: number | null }>) => values
+      .map(({ id, eventSequence }) => ({ id, eventSequence })).sort((a, b) => a.id.localeCompare(b.id));
+    return {
+      eventSequence: ref.eventSequence, canonicalEventHash: ref.canonicalEventHash,
+      decisionId: ref.decisionId, commitOwnerEpoch: ref.ownerEpoch, sourceOwnerEpoch: source.ownerEpoch,
+      attemptId: source.attemptId, manifests: indexed(rows.manifests), cognition: indexed(rows.cognition),
+      promptReuse: indexed(rows.promptReuseSources),
+    };
+  });
 }
 
 export async function reconcileAcceptedActionCorrelations(

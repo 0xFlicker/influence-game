@@ -20,6 +20,36 @@ it never changes their owner, object content, or canonical gameplay. Unrelated,
 uncommitted, conflicting, and cross-game evidence remains excluded. No public
 projection or authorization changes are made.
 
+Some engine-owned atomic turns predate per-subcall turn binding. For an entirely
+unbound accepted call, correlation locates the committing owner's latest turn
+before the event and validates the immutable receipt's game, owner, turn, hashes,
+event, decision, actor, action, phase and round. A partial or conflicting binding
+is never treated as unbound. This allows the original capture to be recognized
+without changing the journal or historical event.
+
+### Link existing sidecars
+
+For existing missing links, `repair-historical-capture-links.ts` previews only
+explicit canonical event sequences, requiring the original capture owner to be
+inactive and the verified manifest and cognition to be present, unredacted and
+conflict-free. It pins a reviewed canonical prefix and hashes the exact plan,
+including sidecar identities and existing link values. The preview is a read-only
+transaction. From `packages/api` with the intended environment configured:
+
+```sh
+bun src/scripts/repair-historical-capture-links.ts --game GAME_ID --through-sequence HEAD_SEQUENCE --through-hash sha256:HEAD_HASH --events 35,36
+```
+
+Review and retain the complete plan and its hash. Applying requires separate
+operator approval: rerun with the same arguments plus `--apply --plan-hash
+sha256:REVIEWED_PLAN_HASH --reason 'ISSUE: reviewed repair'`, and retain the
+output as the operator receipt. The transaction revalidates the plan and locks
+the game in the normal order. It changes only eligible null sidecar links and
+their derived prompt-reuse rollup, not canonical events, object contents, owner
+identity or provider journal bindings. If the plan or evidence changed, stop and
+review a fresh preview. A later canonical head is allowed if the pinned prefix
+still validates; inspect fresh diagnostics after application.
+
 PostgreSQL failures retain SQLSTATE and a sanitized constraint name, not SQL,
 parameters, model text or driver detail. Only serialization failures and deadlocks
 (40001/40P01, known-aborted transactions) retry, at most three total attempts.
