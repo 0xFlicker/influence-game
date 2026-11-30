@@ -8,7 +8,7 @@ import { acceptedActionDecisionRefs } from "./accepted-action-correlation.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { assertPrivateContentStoragePointer } from "./game-evidence.js";
 import { buildTraceMetadata, PRIVATE_TRACE_EVIDENCE_TYPE } from "./private-trace-writer.js";
-import { createPrivateTraceStorageAdapter, getPrivateTraceBucket, PRIVATE_TRACE_STORAGE_PROVIDER, type PrivateTraceStorageAdapter } from "./private-trace-storage.js";
+import { createPrivateTraceStorageAdapter, getPrivateTraceBucket, getPrivateTraceStorageProvider, type PrivateTraceStorageAdapter } from "./private-trace-storage.js";
 import { retryEvidenceTransaction } from "./evidence-errors.js";
 
 export class PrivateTraceIndexRecoveryError extends Error {}
@@ -25,7 +25,7 @@ export async function recoverPrivateTraceIndex(
 ) {
   if (input.apply && !input.reason?.trim()) throw new PrivateTraceIndexRecoveryError("Reviewed recovery reason required for apply");
   if (!/^sha256:[a-f0-9]{64}$/.test(input.expectedSha256)) throw new PrivateTraceIndexRecoveryError("Expected trace hash required");
-  const pointer = { provider: PRIVATE_TRACE_STORAGE_PROVIDER, bucket: getPrivateTraceBucket(), key: input.key };
+  const pointer = { provider: getPrivateTraceStorageProvider(), bucket: getPrivateTraceBucket(), key: input.key };
   assertPrivateContentStoragePointer(pointer);
   if (!input.key.startsWith(`content/${input.gameId}/private-traces/`)) throw new PrivateTraceIndexRecoveryError("Trace belongs to another game or evidence class");
   const object = await storage.getObject({ bucket: pointer.bucket, key: pointer.key });
@@ -58,7 +58,13 @@ export async function recoverPrivateTraceIndex(
       eq(schema.gameEvidenceManifests.decisionId, decisionId),
       eq(schema.gameEvidenceManifests.evidenceType, PRIVATE_TRACE_EVIDENCE_TYPE),
     ));
-    if (existing.some(row => row.storageProvider !== pointer.provider || row.storageBucket !== pointer.bucket || row.storageKey !== pointer.key || row.metadata.sha256 !== input.expectedSha256 || (row.eventSequence !== null && row.eventSequence !== ref.eventSequence))) throw new PrivateTraceIndexRecoveryError("Existing trace index conflicts with recovery evidence");
+    if (existing.some(row => {
+      const sameLocation = row.storageProvider === pointer.provider && row.storageBucket === pointer.bucket
+        || pointer.provider === "aws_s3" && Boolean(process.env.HOUSE_LEGACY_PRIVATE_BUCKET) && row.storageProvider === "linode_object_storage"
+          && row.storageBucket === process.env.HOUSE_LEGACY_PRIVATE_BUCKET;
+      return !sameLocation || row.storageKey !== pointer.key || row.metadata.sha256 !== input.expectedSha256
+        || (row.eventSequence !== null && row.eventSequence !== ref.eventSequence);
+    })) throw new PrivateTraceIndexRecoveryError("Existing trace index conflicts with recovery evidence");
     const plan = { gameId: input.gameId, ownerEpoch, decisionId, eventSequence: ref.eventSequence, sha256: input.expectedSha256, alreadyIndexed: existing.length > 0 };
     if (!input.apply || existing.length) return { ...plan, applied: false };
     const audit = await tx.execute<{ role: string }>(sql`SELECT current_user AS role`);

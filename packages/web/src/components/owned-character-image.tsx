@@ -1,12 +1,15 @@
 "use client";
 import { useEffect, useState, type ImgHTMLAttributes } from "react";
 import { apiFetchMedia, resolveApiUrl } from "@/lib/api";
+import { resolvePublicMediaUrl } from "@/lib/public-media-delivery";
+import { usePublicMediaDelivery } from "@/lib/public-media-delivery-context";
 /** Draft bytes require owner authentication; accepted assets use the same stable source URL. */
 export function OwnedCharacterImage({
   src,
   alt,
   ...props
 }: ImgHTMLAttributes<HTMLImageElement> & { src: string; alt: string }) {
+  const delivery = usePublicMediaDelivery();
   const [loaded, setLoaded] = useState<{ source: string; url: string } | null>(
       null,
     ),
@@ -42,7 +45,7 @@ export function OwnedCharacterImage({
     <img
       {...props}
       alt={alt}
-      src={privateSource ? loaded!.url : resolveApiUrl(src)}
+      src={privateSource ? loaded!.url : resolveApiUrl(resolvePublicMediaUrl(src, delivery))}
     />
   );
 }

@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ChampionshipEventView, championshipDesk, featuredChampionshipMatch } from "../app/events/championship-view";
 import { AwardShelf } from "../components/award-shelf";
 import type { ChampionshipView } from "../lib/championship";
+import { PublicMediaDeliveryProvider } from "../lib/public-media-delivery-context";
 
 describe("championship presentation", () => {
   test("empty schedules do not imply completion; preparing art has a stable honest fallback", () => {
@@ -75,6 +76,16 @@ describe("championship presentation", () => {
     matches[2] = {...matches[2]!,status:"running",gameSlug:"game-3"};
     expect(featuredChampionshipMatch(matches)?.ordinal).toBe(3);
     expect(matches.map(match=>match.ordinal)).toEqual([1,2,3]);
+  });
+  test("delivers historical frozen finalist art from the configured host", () => {
+    const old="https://influence-assets-prd.us-iad-10.linodeobjects.com";
+    const delivery={version:1 as const,publicBaseUrl:"https://assets.thehouse.game",legacyBases:[old]};
+    const view:ChampionshipView={id:"event",slug:"event",name:"Event",status:"locked",season:{id:"season",slug:"season",name:"Season"},entries:[{agentId:"agent",name:"Finalist",rank:1,seasonPoints:1,transparentBodyUrl:`${old}/characters/body.png`}],matches:[],lineups:[],startDate:null,policies:{points:null,roleComposition:null,equalScoreFallback:null,participationMinimumCompletedGames:null,ownerAttribution:null}};
+    for (const entry of [view.entries[0]!, {...view.entries[0]!,transparentBodyUrl:null,avatarUrl:`${old}/pfp/head.png`}, {...view.entries[0]!,transparentBodyUrl:null,avatarUrl:null,bodyUrl:`${old}/characters/body.png`}]) {
+      const html=renderToStaticMarkup(<PublicMediaDeliveryProvider delivery={delivery}><ChampionshipEventView event={{...view,entries:[entry]}}/></PublicMediaDeliveryProvider>);
+      expect(html).toContain("https://assets.thehouse.game/");
+      expect(html).not.toContain(old);
+    }
   });
   test("award shelf uses accessible text and source-specific titles", () => {
     const html = renderToStaticMarkup(<AwardShelf awards={[{ id: "award", code: "season-0-top-eight", title: "Season 0 Top 8", theme: "season-0",

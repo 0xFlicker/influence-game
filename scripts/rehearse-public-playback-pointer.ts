@@ -16,7 +16,9 @@ try {
   docker(["run","--detach","--name",name,"--network","none","--tmpfs","/var/lib/postgresql/data","-e","POSTGRES_HOST_AUTH_METHOD=trust","postgres:17-bookworm"]);created=true;
   let ready=false;
   for(let retry=0;retry<50;retry++) {
-    const result=Bun.spawnSync(["docker","exec",name,"pg_isready","-U","postgres"],{stdout:"ignore",stderr:"ignore"});
+    // The image's temporary initialization server accepts socket connections
+    // before it shuts down. Wait for the final server's loopback listener.
+    const result=Bun.spawnSync(["docker","exec",name,"pg_isready","-h","127.0.0.1","-U","postgres"],{stdout:"ignore",stderr:"ignore"});
     if(result.exitCode===0){ready=true;break;}await Bun.sleep(100);
   }
   if(!ready) throw new Error("Disposable PostgreSQL did not start");

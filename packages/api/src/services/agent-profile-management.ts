@@ -403,11 +403,19 @@ export async function getOwnedAgent(
   const accountRating = await getAccountRating(db, input.userId);
   const profile = await requireOwnedAgentProfile(db, input.userId, input.agentId);
   const serialization = await loadAgentSerializationContext(db, input.userId, [profile], accountRating);
+  const ownerContent = await readOwnerContent(db, profile);
   return {
     schemaVersion: 1,
     accountRating,
     agent: serializeAgent(profile, serialization),
-    ownerContent: await readOwnerContent(db, profile),
+    ownerContent: {
+      ...ownerContent,
+      published: ownerContent.published && deliverAgentContentImages(ownerContent.published),
+      submitted: ownerContent.submitted && {
+        ...ownerContent.submitted,
+        content: deliverAgentContentImages(ownerContent.submitted.content),
+      },
+    },
   };
 }
 
@@ -691,7 +699,7 @@ export async function updateOwnedAgentProfile(
   catch (error) { if (error instanceof ContentSubmissionConflict) throw new AgentProfileManagementError("agent_profile_stale", error.message, 409); throw error; }
   if (context.avatarGenerationRequestId) throw new AgentProfileManagementError("invalid_agent_input", "Select the completed portrait before submitting.", 400);
   const startingDraft = await latestSubmittedProfile(db, startingProfile);
-  const prepared = prepareAgentProfileUpdates(context, input, startingDraft.avatarUrl);
+  const prepared = prepareAgentProfileUpdates(context, input, startingDraft);
   await assertAvailableProfileName(db, prepared.name ?? startingDraft.name, agentId);
   const savedAssets = await readSavedContentAssets(db, startingDraft);
   // Explicitly selected images must still be read and validated, even at the same URL.
@@ -862,7 +870,7 @@ export async function updateOwnedAgentProfileInLockedTransaction(
   if(!existing.currentRevisionId){const baseline=await ensureActiveAgentRevisionInTransaction(tx,{profile:existing,effectiveRuntimeSnapshot:resolveFreeTrackEffectiveRuntimeSnapshot(existing),trigger:"initial_backfill"});existing={...existing,currentRevisionId:baseline.revision.id};}
   existing=await captureExistingAgentBaseline(tx,existing,input.context.contentAssets);
   const draft = await latestSubmittedProfile(tx, existing);
-  const updates = prepareAgentProfileUpdates(input.context, input.input, draft.avatarUrl);
+  const updates = prepareAgentProfileUpdates(input.context, input.input, draft);
   updates.headPosition = await confirmProfileHead({ ...draft, ...updates }, draft, input.context.userId, input.context.contentAssets, input.context.publicBaseUrl);
   let modelPreference = draft.modelPreference;
   if (input.input.modelPreference !== undefined) {
@@ -898,9 +906,14 @@ export async function updateOwnedAgentProfileInLockedTransaction(
 function prepareAgentProfileUpdates(
   context: AgentProfileManagementContext,
   input: UpdateAgentProfileMutationInput,
-  currentAvatarUrl: string | null,
+  current: AgentProfileRow,
 ): Partial<typeof schema.agentProfiles.$inferInsert> {
   const updates: Partial<typeof schema.agentProfiles.$inferInsert> = contentMetadata(input);
+  // The delivery URL is a view of the same saved object, not a new selection.
+  const savedIdentity = (value: string | null, saved: string | null) =>
+    value && saved && resolvePublicObjectDeliveryUrl(value) === resolvePublicObjectDeliveryUrl(saved) ? saved : value;
+  if (updates.headPosition) updates.headPosition = { ...updates.headPosition, sourceUrl: savedIdentity(updates.headPosition.sourceUrl, current.headPosition?.sourceUrl ?? current.fullBodyReferenceUrl)! };
+  if (updates.portraitCrop) updates.portraitCrop = { ...updates.portraitCrop, sourceUrl: savedIdentity(updates.portraitCrop.sourceUrl, current.portraitCrop?.sourceUrl ?? current.fullBodyReferenceUrl)! };
   if (input.name !== undefined) {
     const name = requiredStringField(input.name, "name", MAX_AGENT_DISPLAY_NAME_LENGTH);
     assertAgentNameNotReserved(name);
@@ -928,7 +941,7 @@ function prepareAgentProfileUpdates(
   if (input.fullBodyReferenceUrl !== undefined) {
     const reference = normalizeAgentAvatarUrlInput(input.fullBodyReferenceUrl, context.publicBaseUrl);
     if (!reference.ok) throw new AgentProfileManagementError("invalid_agent_input", `Invalid full-body reference: ${reference.error}`, 400);
-    updates.fullBodyReferenceUrl = reference.value ?? null;
+    updates.fullBodyReferenceUrl = savedIdentity(reference.value ?? null, current.fullBodyReferenceUrl);
   }
   if (input.personaKey !== undefined) {
     updates.personaKey = input.personaKey === null ? null : optionalArchetype(input.personaKey);
@@ -940,12 +953,12 @@ function prepareAgentProfileUpdates(
     const avatarUrl = normalizeAgentAvatarUrlInput(
       input.avatarUrl,
       context.publicBaseUrl,
-      currentAvatarUrl,
+      current.avatarUrl,
     );
     if (!avatarUrl.ok) {
       throw new AgentProfileManagementError("invalid_agent_input", avatarUrl.error, 400);
     }
-    updates.avatarUrl = avatarUrl.value ?? null;
+    updates.avatarUrl = savedIdentity(avatarUrl.value ?? null, current.avatarUrl);
   }
   return updates;
 }
@@ -1338,6 +1351,16 @@ function enrollmentStatusRank(status: string): number {
   return 3;
 }
 
+function deliverAgentContentImages<T extends Pick<AgentProfileRow, "avatarUrl" | "fullBodyReferenceUrl" | "portraitCrop" | "headPosition">>(content: T): T {
+  return {
+    ...content,
+    avatarUrl: resolvePublicObjectDeliveryUrl(content.avatarUrl),
+    fullBodyReferenceUrl: resolvePublicObjectDeliveryUrl(content.fullBodyReferenceUrl),
+    portraitCrop: content.portraitCrop && { ...content.portraitCrop, sourceUrl: resolvePublicObjectDeliveryUrl(content.portraitCrop.sourceUrl) },
+    headPosition: content.headPosition && { ...content.headPosition, sourceUrl: resolvePublicObjectDeliveryUrl(content.headPosition.sourceUrl) },
+  };
+}
+
 function serializeAgent(
   profile: AgentProfileRow,
   context: {
@@ -1370,7 +1393,7 @@ function serializeAgent(
     gender: profile.gender,
     avatarUrl: resolvePublicObjectDeliveryUrl(profile.avatarUrl),
     fullBodyReferenceUrl: resolvePublicObjectDeliveryUrl(profile.fullBodyReferenceUrl),
-    headPosition: profile.headPosition,
+    headPosition: profile.headPosition && { ...profile.headPosition, sourceUrl: resolvePublicObjectDeliveryUrl(profile.headPosition.sourceUrl) },
     performanceInstructions: profile.performanceInstructions,
     stats: {
       gamesPlayed: profile.gamesPlayed,
