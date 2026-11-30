@@ -657,6 +657,9 @@
                   "durationSeconds": {
                     "type": "number"
                   },
+                  "publishedAt": {
+                    "type": "string"
+                  },
                   "preview": {
                     "$ref": "#/definitions/PostgameMediaPreviewMetadata"
                   },
@@ -753,6 +756,7 @@
                   "mediaType",
                   "poster",
                   "preview",
+                  "publishedAt",
                   "renderVersion",
                   "schemaVersion",
                   "shareHref",
@@ -1635,6 +1639,9 @@
                   "durationSeconds": {
                     "type": "number"
                   },
+                  "publishedAt": {
+                    "type": "string"
+                  },
                   "preview": {
                     "$ref": "#/definitions/PostgameMediaPreviewMetadata"
                   },
@@ -1731,6 +1738,7 @@
                   "mediaType",
                   "poster",
                   "preview",
+                  "publishedAt",
                   "renderVersion",
                   "schemaVersion",
                   "shareHref",
