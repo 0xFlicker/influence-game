@@ -310,6 +310,7 @@ function SeasonModelManifestPanel({ season }: { season: SeasonIdentity }) {
       setSavedManifest(nextManifest);
       setEntries(activeManifest.map((entry, index) => ({
         ...entry,
+        reasoningPolicy: entry.reasoningPolicy ?? "action-policy",
         uiId: "season-route-" + season.id + "-" + index,
       })));
     }).catch(cause => {
@@ -325,7 +326,11 @@ function SeasonModelManifestPanel({ season }: { season: SeasonIdentity }) {
     setError("");
     setNotice("");
     try {
-      const manifest = entries.map(({ uiId: _uiId, ...entry }) => entry);
+      const manifest = entries.map((entry) => ({
+        catalogId: entry.catalogId,
+        reasoningPolicy: entry.reasoningPolicy,
+        ...(entry.maxCallsPerGame === undefined ? {} : { maxCallsPerGame: entry.maxCallsPerGame }),
+      }));
       const saved = await updateAdminSeasonModelManifest(season.id, manifest);
       setSavedManifest(saved);
       setNotice("Season route saved. Future draws will use it.");
@@ -336,7 +341,7 @@ function SeasonModelManifestPanel({ season }: { season: SeasonIdentity }) {
     }
   }
 
-  async function useSharedDefault() {
+  async function resetSharedDefault() {
     if (!inventory) return;
     const sharedManifest = sharedDailyFreeManifest(inventory);
     setBusy(true);
@@ -347,6 +352,7 @@ function SeasonModelManifestPanel({ season }: { season: SeasonIdentity }) {
       setSavedManifest(saved);
       setEntries(sharedManifest.map((entry, index) => ({
         ...entry,
+        reasoningPolicy: entry.reasoningPolicy ?? "action-policy",
         uiId: "season-route-" + season.id + "-default-" + index,
       })));
       setNotice("This season now follows the shared model route.");
@@ -390,7 +396,7 @@ function SeasonModelManifestPanel({ season }: { season: SeasonIdentity }) {
               className="influence-button-primary rounded-lg px-4 py-2 text-sm disabled:opacity-50">
               Save season route
             </button>
-            {savedManifest && <button type="button" disabled={busy} onClick={() => void useSharedDefault()}
+            {savedManifest && <button type="button" disabled={busy} onClick={() => void resetSharedDefault()}
               className="influence-button-secondary rounded-lg px-4 py-2 text-sm disabled:opacity-50">
               Use shared default
             </button>}

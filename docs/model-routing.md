@@ -40,7 +40,7 @@ Documented retirement dates and provider-recommended replacements appear in the 
 
 ### Season Daily Free route
 
-Admin → Games → Seasons can save a contestant provider manifest for the active season. The route editor uses the shared provider inventory and shows the same model lookup, retirement status, and per-token rate card as game creation. A season without an override follows the shared default. The Daily Free draw reads the active season route under the enrollment/closeout transaction lock and copies it into the new game's config.modelRouting; the House route continues to use the shared default. Route changes affect later draws only. Games already drawn keep their saved route.
+Admin → Games → Seasons can save a contestant provider manifest for the active season. The route editor uses the shared provider inventory and shows the same model lookup, retirement status, and per-token rate card as game creation. A season without an override follows the shared default. The Daily Free draw reads the active season route under the enrollment/closeout transaction lock and copies it into the new game's config.modelRouting; the House route continues to use the shared default. Provider-health admission reporting uses the same active season route. Route changes affect later draws only. Games already drawn keep their saved route.
 
 ### Model lifecycle
 

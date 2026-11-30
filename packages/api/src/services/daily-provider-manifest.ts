@@ -7,6 +7,7 @@ import {
 import { assertCurrentGameModelRouting, gameModelPolicy } from "@influence/engine/game-model-routing";
 import type { DrizzleDB } from "../db/index.js";
 import { lifecycleDefaultManifest, readModelLifecycle } from "./model-lifecycle-settings.js";
+import { getActiveSeason } from "./seasons.js";
 
 export async function dailyFreeModelRouting(
   db: Pick<DrizzleDB, "select">,
@@ -22,5 +23,6 @@ export async function dailyFreeModelRouting(
 }
 
 export async function resolveDailyFreeProviderManifest(db: Pick<DrizzleDB, "select">): Promise<ResolvedProviderManifestEntry[]> {
-  return resolveProviderManifest((await dailyFreeModelRouting(db)).defaultManifest);
+  const activeSeason = await getActiveSeason(db);
+  return resolveProviderManifest((await dailyFreeModelRouting(db, activeSeason?.modelManifest)).defaultManifest);
 }

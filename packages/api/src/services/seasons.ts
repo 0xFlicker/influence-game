@@ -167,7 +167,7 @@ export async function closeSeason(
 }
 
 export async function getActiveSeason(
-  db: DatabaseExecutor,
+  db: Pick<DrizzleDB, "select">,
   now = new Date().toISOString(),
 ): Promise<typeof schema.seasons.$inferSelect | null> {
   const checkedAt = normalizeTimestamp(now, "Admission check time");
