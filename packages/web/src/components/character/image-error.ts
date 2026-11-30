@@ -4,10 +4,10 @@ import type { SyntheticEvent } from "react";
 const attempted = new WeakMap<HTMLImageElement, string>();
 
 /** img.onerror has no HTTP status. Only a verified 404 permits replacement. */
-export async function characterImageError(event: SyntheticEvent<HTMLImageElement>, missing: () => void): Promise<void> {
+export async function characterImageError(event: SyntheticEvent<HTMLImageElement>, missing: () => void, unavailable?: () => void): Promise<void> {
   const image = event.currentTarget;
   const source = image.src;
-  if (attempted.get(image) === source) return;
+  if (attempted.get(image) === source) {unavailable?.(); return;}
   attempted.set(image, source);
   let absent = false;
   try {

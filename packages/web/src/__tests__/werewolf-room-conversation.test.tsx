@@ -235,7 +235,7 @@ test.each(["omniscient","mystery"] as const)("composed village rooms retain audi
   expect(view.container.querySelector("[data-composed-room]")).not.toBeNull();
   expect(view.container.querySelectorAll('[data-item-badge="snipe"]')).toHaveLength(allowed.length);
   if(allowed.length)expect(view.container.querySelector('[data-composed-item-player]')?.getAttribute("data-composed-item-player")).toBe(allowed[0]!.id);
-  expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(moment.snapshot.players.filter(player=>player.alive).length);
+  expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(0);
   view.unmount();
   }
 });

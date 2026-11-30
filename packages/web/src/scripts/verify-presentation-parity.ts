@@ -286,6 +286,41 @@ const largeHuddle:TranscriptEntry = {...huddle,id:103,entrySequence:103,toPlayer
   allianceSession:{sessionId:"large",allianceId:"large",allianceName:"The Exceptionally Long Night Shift Alliance",memberIds:huddleMembers.map(player=>player.id)}};
 const largeCues = buildExportCues({kind:"influence",game:{id:"g",slug:"g",status:"completed",gameKernel:"format",players:largePlayers},messages:[largeHuddle],frames:largeFrames,thoughts:{},visual:{enabled:false,status:null,portraits:{},scenes:[]}});
 if (process.env.COMPOSED_ROOM_PARITY === "1") {
+  if (process.env.COMPOSED_HISTORICAL_SOURCE) {
+    const {proofTranscriptIds,...saved}=JSON.parse(await readFile(process.env.COMPOSED_HISTORICAL_SOURCE,"utf8")) as Omit<Extract<ReplaySource,{kind:"influence"}>,"kind"|"thoughts"> & {proofTranscriptIds:number[]};
+    const source:Extract<ReplaySource,{kind:"influence"}>={kind:"influence",...saved,thoughts:{}};
+    const references=buildExportCues(source);
+    const selected=proofTranscriptIds.map(id=>references.find(cue=>cue.speech?.messageId===String(id)));
+    if(selected.length!==2 || selected.some(cue=>!cue))throw new Error("Historical source is missing the selected introduction or Lobby moment");
+    const [introduction,lobby]=selected as [ExportCue,ExportCue];
+    const selectedPayload=JSON.stringify(selected);
+    for(const message of source.messages)if(!proofTranscriptIds.includes(message.id) && message.text && selectedPayload.includes(message.text))throw new Error(`An omitted historical message entered the selected cut: ${message.id}`);
+    cases.push({name:"composed-historical-lobby",reference:lobby,cue:lobby});
+    cases.push({name:"composed-historical-phase-cut",reference:introduction,cue:introduction,sequence:[introduction,lobby],references:[introduction,lobby]});
+    const thought=source.messages.find(message=>message.id===proofTranscriptIds[1])?.thinking;
+    if(thought && lobby.speech?.speakerId)cases.push({name:"composed-historical-thought",reference:lobby,cue:thinkingSegment(lobby,"composed-historical-thought",thought,lobby.speech.speakerId)});
+  }
+  if (process.env.COMPOSED_ROOM_REAL_ART) {
+    const visual = JSON.parse(await readFile(process.env.COMPOSED_ROOM_REAL_ART,"utf8")) as {fullBodyHeads:Record<string,{x:number;y:number;width:number;height:number}>};
+    const names = ["Marek Venn","Dantae","Demeter McCoy","Damien Mercer","Velvet Marlowe","Milo Ledger","Brittany Mallory","Vivienne Ashcombe","Quim Almasry","Mireille","Claudia","Violetta Ashcombe"];
+    const ids = Object.keys(visual.fullBodyHeads);
+    if (ids.length !== 12) throw new Error("Real cast proof needs twelve frozen head rectangles");
+    const roster = ids.map((id,index)=>({...players[0]!,id,name:names[index]!}));
+    const message:TranscriptEntry={id:119,entrySequence:119,gameId:"g",round:1,phase:"LOBBY",scope:"public",speakerPlayerId:ids[4]!,fromPlayerId:ids[4]!,fromPlayerName:names[4]!,toPlayerIds:[],text:"Someone who can say ‘I picked it’ when the room goes quiet, not ‘we all wanted it.’ Would you want the pick, Dantae?",timestamp:1};
+    const cue=buildExportCues({kind:"influence",game:{id:"g",slug:"g",status:"completed",gameKernel:"classic",players:roster},messages:[message],frames:[],thoughts:{},visual:{enabled:false,status:null,portraits:{},scenes:[],fullBodies:Object.fromEntries(ids.map(id=>[id,`/room-proof/${id}.png`])),fullBodyHeads:visual.fullBodyHeads}}).find(item=>item.speech?.text===message.text);
+    if (!cue) throw new Error("Missing real twelve-player Lobby cue");
+    cases.push({name:"composed-real-lobby",reference:cue,cue});
+    const thought = thinkingSegment(cue,"composed-real-lobby-thought","I want to hear who is willing to own the choice.",ids[4]!);
+    cases.push({name:"composed-real-lobby-thought",reference:cue,cue:thought});
+    cases.push({name:"composed-real-lobby-thought-recorded",reference:cue,cue:{...thought,timing:{...thought.timing,recording:{assetId:"assets/format-context-voice.wav",durationMs:2000}}}});
+    cases.push({name:"composed-real-lobby-recorded",reference:cue,cue:{...cue,timing:{...cue.timing,recording:{assetId:"assets/format-context-voice.wav",durationMs:2000}}},reducedMotion:true});
+    const roomIds=[ids[0]!,ids[1]!,ids[2]!,ids[4]!,ids[6]!,ids[7]!,ids[8]!,ids[10]!,ids[11]!];
+    const mingle:TranscriptEntry={...social,roomId:1,fromPlayerId:ids[4]!,speakerPlayerId:ids[4]!,fromPlayerName:names[4]!,toPlayerIds:roomIds.filter(id=>id!==ids[4]),
+      text:"Dantae, if we get a huddle, would you be up for settling on one ballot name together?"};
+    const mingleCue=buildExportCues({kind:"influence",game:{id:"g",slug:"g",status:"completed",gameKernel:"classic",players:roster},messages:[mingle],frames:[],thoughts:{},visual:{enabled:false,status:null,portraits:{},scenes:[],fullBodies:Object.fromEntries(ids.map(id=>[id,`/room-proof/${id}.png`])),fullBodyHeads:visual.fullBodyHeads}}).find(item=>item.speech?.text===mingle.text);
+    if (!mingleCue) throw new Error("Missing real nine-player Mingle cue");
+    cases.push({name:"composed-real-mingle",reference:mingleCue,cue:mingleCue});
+  }
   const bodies = Object.fromEntries(largePlayers.map(player => [player.id,"/avatars/personas/full-body-v1/strategic.webp"]));
   const cue = buildExportCues({kind:"influence",game:{id:"g",slug:"g",status:"completed",gameKernel:"format",players:largePlayers},messages:[largeHuddle],frames:largeFrames,thoughts:{},
     visual:{enabled:false,status:null,portraits:{},fullBodies:bodies,scenes:[]}}).find(cue => cue.speech?.text === largeHuddle.text)!;
@@ -321,6 +356,21 @@ if (process.env.COMPOSED_ROOM_PARITY === "1") {
   cases.push({name:"composed-camera-reduced",reference:eight,cue:eight,sequence:eightSequence,references:eightSequence,reducedMotion:true});
   cases.push({name:"composed-camera-isolated",reference:eightSequence[1]!,cue:eightSequence[1]!});
   cases.push({name:"composed-camera-isolated-thought",reference:eightSequence[1]!,cue:thinkingSegment(eightSequence[1]!,"composed-camera-isolated-thought","I need to hear their reasons.",eightPlayers[1]!.id)});
+  const roomMessages:TranscriptEntry[]=[0,1].map((room,index)=>({...social,id:130+index,entrySequence:130+index,roomId:room+1,
+    fromPlayerId:eightPlayers[index*4]!.id,speakerPlayerId:eightPlayers[index*4]!.id,fromPlayerName:eightPlayers[index*4]!.name,
+    toPlayerIds:eightPlayers.slice(index*4+1,index*4+4).map(player=>player.id),text:index ? "The second room has a different group." : "Let's hear from this room."}));
+  const roomSequence=buildExportCues({kind:"influence",game:{id:"g",slug:"g",status:"completed",gameKernel:"classic",players:eightPlayers},messages:roomMessages,frames:[],thoughts:{},
+    visual:{enabled:false,status:null,portraits:{},fullBodies:Object.fromEntries(eightPlayers.map((player,index)=>[player.id,`/avatars/personas/full-body-v1/${personas[index]}.webp`])),scenes:[]}})
+    .filter(cue=>roomMessages.some(message=>message.text===cue.speech?.text));
+  if(roomSequence.length!==2)throw new Error("Missing the two-room Mingle handoff");
+  cases.push({name:"composed-room-handoff",reference:roomSequence[0]!,cue:roomSequence[0]!,sequence:roomSequence,references:roomSequence});
+  const openingMessages:TranscriptEntry[]=[{...lobby,id:140,entrySequence:140,phase:"INTRODUCTION",fromPlayerName:eightPlayers[0]!.name,fromPlayerId:eightPlayers[0]!.id,speakerPlayerId:eightPlayers[0]!.id,text:"Hello, everyone."},
+    {...lobby,id:141,entrySequence:141,fromPlayerName:eightPlayers[1]!.name,fromPlayerId:eightPlayers[1]!.id,speakerPlayerId:eightPlayers[1]!.id,text:"Welcome to the Lobby."}];
+  const phaseSequence=buildExportCues({kind:"influence",game:{id:"g",slug:"g",status:"completed",gameKernel:"classic",players:eightPlayers},messages:openingMessages,frames:[],thoughts:{},
+    visual:{enabled:false,status:null,portraits:{},fullBodies:Object.fromEntries(eightPlayers.map((player,index)=>[player.id,`/avatars/personas/full-body-v1/${personas[index]}.webp`])),scenes:[]}})
+    .filter(cue=>openingMessages.some(message=>message.text===cue.speech?.text));
+  if(phaseSequence.length!==2)throw new Error("Missing the introduction-to-Lobby handoff");
+  cases.push({name:"composed-phase-handoff",reference:phaseSequence[0]!,cue:phaseSequence[0]!,sequence:phaseSequence,references:phaseSequence});
   const pair = socialCues.find(cue => cue.speech?.text === social.text)!;
   cases.push({name:"composed-pair-recorded",reference:pair,cue:{...pair,timing:{...pair.timing,recording:{assetId:"assets/format-context-voice.wav",durationMs:2000}}}});
 }
@@ -589,7 +639,7 @@ try {
     const narrow = process.env.FORMAT_CONTEXT_NARROW === "1";
     const portrait = process.env.FORMAT_CONTEXT_PORTRAIT === "1";
     const formatOnly = process.env.FORMAT_CONTEXT_ONLY === "1";
-    const geometries: readonly (readonly [number, number])[] = process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements) ? [[390,700]] : [[320,480]]
+    const geometries: readonly (readonly [number, number])[] = process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements || process.env.COMPOSED_ROOM_REAL_ART || process.env.COMPOSED_HISTORICAL_SOURCE) ? [[390,700]] : [[320,480]]
       : winnerPlacements ? [[390,700],[1280,720],[640,360],[360,240]]
       : [[1280,720],[640,360],...(process.env.FORMAT_CONTEXT_CASE === "page-werewolf-ballot" ? [[320,480] as const] : []),...(formalSpeech || process.env.RESULT_PARITY === "1" || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || process.env.FORMAT_CONTEXT_CASE === "influence-winner" ? [[360,240] as const, [390,700] as const] : [])];
     const geometryCases = process.env.FORMAT_WALKTHROUGH_PARITY === "1" ? cases.filter(item => item.name.startsWith("format-rules"))
@@ -640,7 +690,7 @@ try {
       }
       const expectedCast = item.name === "format-huddle-five" ? fiveMembers : huddleMembers;
       const castPages = portraitRoomPageCount(expectedCast.length);
-      const castSamples = ["format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-recorded"].includes(item.name) ? Array.from({length:castPages},(_,page) => Math.floor((650 + (item.cue.timing.baseDurationMs - 1050) * (page + .5) / castPages) * fps / 1000))
+      const castSamples = ["format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-recorded","composed-real-lobby","composed-real-lobby-recorded","composed-real-mingle"].includes(item.name) ? Array.from({length:castPages},(_,page) => Math.floor((650 + (item.cue.timing.baseDurationMs - 1050) * (page + .5) / castPages) * fps / 1000))
         : (item.name.startsWith("format-huddle-large-thought") || item.name === "format-huddle-six-thought") && thought ? Array.from({length:castPages},(_,page) => Math.floor((thought.readAtMs + (thought.hideAtMs - thought.readAtMs) * (page + .5) / castPages) * fps / 1000)) : [];
       let dialogueSamples:number[]=[];
       let roomSamples:number[]=[];
@@ -731,38 +781,12 @@ try {
       }) : [];
       const cameraSamples = item.name.startsWith("composed-camera-") ? timeline.flatMap(row=>[0,3,7,13,14].map(offset=>Math.min(row.endFrame-1,row.startFrame+offset))) : [];
       const roomCast=item.cue.picture.kind==="thinking" ? item.cue.picture.room?.players ?? [] : item.cue.picture.kind==="influence" && item.cue.picture.beat?.kind==="portrait-room" ? item.cue.picture.beat.participants : item.cue.picture.kind==="werewolf" ? werewolfPortraitRoom(item.cue.picture.cue)?.participants ?? [] : [];
-      const verifyNames=item.name.startsWith("composed-") && roomCast.every(player=>player.fullBodyReferenceUrl) && !item.sequence && !(item.cue.picture.kind==="thinking" && width>=640 && height>=394);
-      const nameSamples:number[]=[];
-      if(verifyNames)for(const player of roomCast) {
-        const namePages=Object.values(pages).findLast(value=>value.join("")===player.name);
-        if(!namePages?.length)throw new Error(`Missing measured participant name: ${player.name}`);
-        const weights=namePages.map(page=>Math.max(1,page.trim().split(/\s+/u).length)),total=weights.reduce((a,b)=>a+b,0);let before=0;
-        for(const weight of weights) {
-          let progress=(before+weight/2)/total;before+=weight;
-          const actorId=item.cue.picture.kind==="thinking" ? item.cue.picture.actor.id : item.cue.speech?.speakerId;
-          const progressOptions=[progress];
-          if(roomCast.length>8 && player.id!==actorId) {
-            const guests=roomCast.filter(player=>player.id!==actorId),castPages=Math.max(1,Math.ceil(guests.length/7));
-            progress=(Math.floor(guests.findIndex(guest=>guest.id===player.id)/7)+progress)/castPages;
-          }
-          progressOptions.push(progress);
-          for(const progress of new Set(progressOptions)) {
-          if(thought)nameSamples.push(Math.round((thought.insertAt+thought.readAtMs+progress*(thought.hideAtMs-thought.readAtMs))*fps/1000));
-          else {
-            const source=650+progress*(item.cue.timing.baseDurationMs-1050);
-            const part=timeline[0]!.segments.find(part=>part.sourceStartMs<=source && part.sourceEndMs>=source && part.sourceStartMs!==part.sourceEndMs);
-            if(part)nameSamples.push(Math.round((part.startMs+(source-part.sourceStartMs)/(part.sourceEndMs-part.sourceStartMs)*(part.endMs-part.startMs))*fps/1000));
-          }
-          }
-        }
-      }
       const packEntrance = item.name.startsWith("pack-transformation-") ? item.cue.timing.thinkingLeadInMs! : 0;
       const huddleEntrance = item.name.startsWith("format-huddle-published") ? thought?.insertAt ?? 0 : 0;
       const entranceSamples = packEntrance ? [0,800,packEntrance-40,packEntrance+40].map(ms=>Math.round(ms*fps/1000))
         : huddleEntrance ? [0, Math.ceil(huddleEntrance*fps/1000)-1] : [];
-      const samples=[...new Set([...(rulesSamples ?? (thought ? [Math.round((thought.insertAt+thought.enterMs*.5)*fps/1000),Math.round((thought.insertAt+thought.readAtMs+500)*fps/1000),Math.round((thought.insertAt+thought.returnAtMs+450)*fps/1000)] : item.cue.picture.kind === "werewolf-opening" || item.cue.picture.kind === "werewolf" && (item.cue.picture.cue.reprise || item.cue.picture.cue.transformation) ? [0,15,60,120,manifest.range.untilFrame-1].map(frame=>Math.min(frame,manifest.range.untilFrame-1)) : (item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("format-") && item.name !== "format-menu") ? [0,Math.min(60,manifest.range.untilFrame-1),manifest.range.untilFrame-1] : [Math.min(60,manifest.range.untilFrame-1)])),...(item.name.startsWith("lone-wolf-") ? [Math.floor(manifest.range.untilFrame*.65)] : []),...entranceSamples,...castSamples,...dialogueSamples,...roomSamples,...winnerSamples,...cameraSamples,...nameSamples,...(item.sequence ? timeline.flatMap(row=>[row.startFrame,Math.min(row.endFrame-1,row.startFrame+60),row.endFrame-1]) : [])])];
+      const samples=[...new Set([...(rulesSamples ?? (thought ? [Math.round((thought.insertAt+thought.enterMs*.5)*fps/1000),Math.round((thought.insertAt+thought.readAtMs+500)*fps/1000),Math.round((thought.insertAt+thought.returnAtMs+450)*fps/1000)] : item.cue.picture.kind === "werewolf-opening" || item.cue.picture.kind === "werewolf" && (item.cue.picture.cue.reprise || item.cue.picture.cue.transformation) ? [0,15,60,120,manifest.range.untilFrame-1].map(frame=>Math.min(frame,manifest.range.untilFrame-1)) : (item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("format-") && item.name !== "format-menu") ? [0,Math.min(60,manifest.range.untilFrame-1),manifest.range.untilFrame-1] : [Math.min(60,manifest.range.untilFrame-1)])),...(item.name.startsWith("lone-wolf-") ? [Math.floor(manifest.range.untilFrame*.65)] : []),...entranceSamples,...castSamples,...dialogueSamples,...roomSamples,...winnerSamples,...cameraSamples,...(item.sequence ? timeline.flatMap(row=>[row.startFrame,Math.min(row.endFrame-1,row.startFrame+60),row.endFrame-1]) : [])])];
       const observedCast = new Set<string>();
-      const observedNames=new Map<string,Map<number,string>>();
       const observedWinnerCast = new Set<string>();
       const observedDialoguePages = new Set<string>(), observedRoomPages = new Set<string>();
       const observedFormalLabels = new Set<string>();
@@ -776,7 +800,7 @@ try {
         }
         await renderStill({serveUrl,composition:viewer,inputProps,frame,output:paths.viewer,imageFormat:"png",puppeteerInstance:browser});
         await renderStill({serveUrl,composition:exported,inputProps,frame,output:paths.export,imageFormat:"png",puppeteerInstance:browser,
-          onArtifact:artifact=>{if (artifact.filename.startsWith("format-audit-")) {const data=JSON.parse(typeof artifact.content === "string" ? artifact.content : new TextDecoder().decode(artifact.content)); frameAudits.push(data); for(const name of data.castNames ?? []){if(!observedNames.has(name.id))observedNames.set(name.id,new Map());observedNames.get(name.id)!.set(name.page,name.text);} for (const id of data.castMembers ?? []) observedCast.add(id); for (const id of data.winnerMembers ?? []) observedWinnerCast.add(id); if(data.namePage !== undefined) observedRoomPages.add(data.namePage); if(data.speechPage !== undefined) observedDialoguePages.add(data.speechPage);}}});
+          onArtifact:artifact=>{if (artifact.filename.startsWith("format-audit-")) {const data=JSON.parse(typeof artifact.content === "string" ? artifact.content : new TextDecoder().decode(artifact.content)); frameAudits.push(data); for (const id of data.castMembers ?? []) observedCast.add(id); for (const id of data.winnerMembers ?? []) observedWinnerCast.add(id); if(data.namePage !== undefined) observedRoomPages.add(data.namePage); if(data.speechPage !== undefined) observedDialoguePages.add(data.speechPage);}}});
         await writeFile(`${prefix}-${frame}-audit.json`,JSON.stringify(frameAudits,null,2));
         if (winnerPlacements) {
           const index = cueIndexAt(timeline,frame*1000/fps);
@@ -877,15 +901,10 @@ try {
         }
       }
       if((item.name.startsWith("format-huddle-large") || item.name === "format-huddle-six-thought" || item.name === "format-huddle-five") && expectedCast.some(player=>!observedCast.has(player.id))) throw new Error(`Not every huddle member appeared: ${[...observedCast].join(", ")}`);
+      if(["composed-real-lobby","composed-real-lobby-recorded","composed-real-mingle"].includes(item.name) && roomCast.some(player=>!observedCast.has(player.id))) throw new Error(`Not every real room member appeared: ${[...observedCast].join(", ")}`);
       if(item.name.startsWith("influence-winner") && winnerBeat(item.cue)?.standings.some(player=>!observedWinnerCast.has(player.id))) throw new Error(`Not every winner-scene cast member appeared: ${[...observedWinnerCast].join(", ")}`);
       if((item.name.startsWith("format-huddle-large") || item.name === "format-huddle-six-thought") && (observedRoomPages.size !== expectedRoomPages || observedDialoguePages.size !== expectedDialoguePages))
         throw new Error(`Not every huddle page appeared: room ${observedRoomPages.size}/${expectedRoomPages}, dialogue ${observedDialoguePages.size}/${expectedDialoguePages}`);
-      if(verifyNames)for(const player of roomCast) {
-        if(!observedCast.has(player.id))throw new Error(`Participant never appeared: ${player.id}`);
-        const seen=observedNames.get(player.id);
-        const text=seen ? [...seen].sort(([a],[b])=>a-b).map(([,text])=>text).join("") : "";
-        if(text.replace(/\s/gu,"")!==player.name.replace(/\s/gu,""))throw new Error(`Participant name was not fully shown: ${player.name} => ${text}`);
-      }
       pageCoverage.push({name:item.name,width,height,expectedDialoguePages,observedDialoguePages:[...observedDialoguePages],samples});
       await writeFile(join(output,"page-coverage.json"),JSON.stringify(pageCoverage,null,2));
       if (expectedDialoguePages > 0 && (item.name === "page-werewolf-ballot" || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("lone-wolf-") || item.name.startsWith("composed-")) && observedDialoguePages.size !== expectedDialoguePages)
@@ -926,14 +945,15 @@ try {
       const resultCase = item.name.startsWith("format-result-");
       const encodeWalkthrough = process.env.FORMAT_WALKTHROUGH_PARITY === "1" && ["format-rules", "format-rules-two-names", "format-rules-even-votes", "format-rules-repeat"].includes(item.name);
       const encodeWinnerGallery = (width === 1280 || width === 390) && item.name === "influence-winner-recap";
-      if (encodeWinnerGallery || packEntrance && width === 360 || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
+      if (encodeWinnerGallery || packEntrance && width === 360 || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
         const recorded = item.name.endsWith("-recorded");
         const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-");
         if (process.env.COMPOSED_ROOM_PARITY === "1") await resetComparisonBrowser();
         const galleryEndFrame = Math.min(exported.durationInFrames - 1, fps * 6 - 1);
+        const boundedClip = encodeWinnerGallery || item.name === "composed-real-lobby-recorded";
         await renderMedia({serveUrl,composition:exported,inputProps,codec:"h264",imageFormat:losslessFrames ? "png" : undefined,crf:item.name === "influence-winner" || losslessFrames ? 10 : undefined,audioCodec:"aac",muted:!recorded && !winnerAudio,outputLocation:`${prefix}.mp4`,concurrency:2,puppeteerInstance:browser,
-          ...(encodeWinnerGallery && {frameRange:[0,galleryEndFrame]})});
-        for(const frame of samples.filter(frame=>!encodeWinnerGallery || frame <= galleryEndFrame)) {
+          ...(boundedClip && {frameRange:[0,galleryEndFrame]})});
+        for(const frame of samples.filter(frame=>!boundedClip || frame <= galleryEndFrame)) {
           const encoded=`${prefix}-${frame}-encoded.png`;
           await runProcess("ffmpeg",["-y","-v","error","-i",`${prefix}.mp4`,"-vf",`select=eq(n\\,${frame})`,"-frames:v","1",encoded]);
           const meanDifference=difference(await pixels(`${prefix}-${frame}-viewer.png`),await pixels(encoded));

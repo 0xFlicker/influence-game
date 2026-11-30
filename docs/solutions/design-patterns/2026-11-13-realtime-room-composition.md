@@ -25,15 +25,14 @@ scene records or gameplay authority. A missing reference anywhere in the full
 game roster retains portraits, even when that player is outside the current room.
 Accepted generated scene bindings remain authoritative.
 Room fitting is independent of Influence's `paginateLargeCast` timing flag, so
-Lobby and Werewolf rooms receive the same protection. Larger players compose
-bodies on the floor with bounded, shared-clock name labels and audience-safe
-item badges. Captions reserve those labels and head boxes and retain the speaker
-pointer. Narrow/short players reuse the compact room
-renderer with full-body cutouts and name labels in a two-column cast grid. The
-speaker stays on every page; seven other attendees fit per page, so existing
-speech holds remain sufficient and no game timing policy changes. The compact
-renderer uses the actual cue's speech duration, including Werewolf, and the
-thought's own sampled clock. Labels paginate without a counter or scrolling.
+Lobby and Werewolf rooms receive the same protection. Bodies stand on responsive
+floor rows, with audience-safe item badges and no floating name tags. Captions
+identify the speaker and point toward the frozen head box with a small gap.
+For nine or more attendees, a sampled speaker accent highlights the current
+speaker. On very short or narrow stages, rooms of more than eight page the
+speaker plus three attendees on the shared clock; rooms of eight or fewer stay
+together. Thinking returns to the shared zoomed scene even on tight stages.
+See the current parity checklist for proof and bundle refresh details.
 
 Independent thoughts retain only allowed cast/artwork/room framing. They do not
 carry omitted speech, future choices or private room members. Pack rooms continue
@@ -41,7 +40,7 @@ to contain only living wolves and use their frozen character art. They do not
 substitute wolf transformation images.
 Carry the audience-filtered held-item metadata into the composition as well as
 the body/head geometry. Shared item badges stay beside their owner's visible
-name through camera movement and compact cast pages; Mystery must never gain an omniscient Hunter's
+character through camera movement and compact cast pages; Mystery must never gain an omniscient Hunter's
 held Snipe. Item information comes only from the projected roster.
 
 Cold loads must hold the director until both scenery and cutouts are known.

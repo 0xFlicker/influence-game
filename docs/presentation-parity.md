@@ -370,6 +370,24 @@ fallbacks; public Mystery exports never receive the private hunt composite.
 
 ## Realtime full-body room composition
 
+Full-body rooms use the same floor staging in Lobby, Mingle and huddles. The cast
+retains its order and positions between turns; in rooms of nine or more the active
+speaker receives a sampled scale and lighting accent. At very short or narrow
+geometries, rooms of more than eight page the speaker and three attendees on the
+shared clock; rooms of eight or fewer stay together. A speech caret points toward
+the active frozen head rectangle with a small gap, while the
+existing above/below caption placement and clock-driven pagination remain in use.
+Other characters can sit behind the caption. Floating cast names are omitted in
+room and portrait compositions; the speaker remains identified in the caption and
+audience-safe held-item indicators remain visible. Historical games without
+complete full-body art retain the portrait presentation.
+Thinking uses the existing sampled focus and zoom, including on compact stages.
+
+Reprepare Studio selections and export bundles from the existing frozen source
+and selection to adopt the updated composition, then render a new MP4. Sources
+that predate full-body metadata require an explicit source refresh to use the
+available art; their existing portrait presentation remains valid.
+
 When every player in the frozen game roster has a full-body reference, portrait
 rooms compose the room's audience-safe cast from those transparent images on the
 existing static `rooms-v1` backgrounds. Full-body references are treated as
@@ -382,11 +400,8 @@ and Werewolf village/pack conversations, including independent Studio/export
 thoughts. `VisualSceneView` supplies the existing camera, thinking focus, speech
 pagination and sampled clock. Composition coordinates are presentation data;
 they never become accepted scene records, contestant observations or model input.
-Short or narrow stages use shared-clock full-body cast pages when the composed
-head/label bounds leave insufficient room for a readable speech line or fixed
-identity labels would overlap at the requested geometry. Names are
-literal identity text; each guest completes its name pages during its own cast
-page, while the persistent speaker uses the whole contribution clock. Large
+Short or narrow stages use shared-clock full-body cast pages for rooms of more
+than eight when the available stage is very short or narrow. Large
 Lobby cues reserve at least 3.5 seconds per compact cast page in their canonical
 presentation timing, including recorded speech and isolated thinking cuts, only
 when the entire frozen game cast has full-body references. The viewer compiles
@@ -395,6 +410,9 @@ visible images for each active beat. Games with any missing full-body reference
 retain their existing portrait-ring layout, thinking focus, caption timing and
 existing Mingle/huddle pagination rules. Full-body compact rooms reserve the
 visible transport-control inset before sizing cast and captions.
+During a Mingle room change the last complete room remains visible while the next
+room's background and cast load. Solo shots hold their image across the shot and
+pause their director until its image is ready; dialogue retains its own fade.
 No provider request or generated image is involved. Saved head boxes follow the
 source image; older art uses the same presentation head position as solo shots.
 
