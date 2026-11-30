@@ -9,11 +9,11 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { AgentAvatar } from "@/components/agent-avatar";
 import {ItemBadges} from "@/components/watch/item-badges";
 import { selectVisualShot, type AcceptedVisualScene } from "@influence/engine/visual-mode";
-import { composedCastHead, frameVisualScene, placeSceneBubble, sceneCameraProgress, type PanelTreatment, type SceneFrame, type HeadRect } from "./visual-scene-layout";
+import { frameVisualScene, placeSceneBubble, sceneCameraProgress, type PanelTreatment, type SceneFrame, type HeadRect } from "./visual-scene-layout";
 import { TimedSpeech } from "./timed-speech";
-import { SCENE_SPEECH_START_MS, sceneSpeechOpacity, sceneSpeechDurationMs } from "./scene-speech-timing";
+import { SCENE_SPEECH_START_MS, sceneSpeechOpacity } from "./scene-speech-timing";
 import { soloPresentationMotion } from "./solo-presentation-timing";
-import { StageBackdrop, sceneBackdropSources } from "./stage-backdrop";
+import { RoomBackdrop, StageBackdrop, sceneBackdropSources } from "./stage-backdrop";
 import { SceneImage, panelTransition, sceneImageLayers, type SceneCameraView } from "./scene-image";
 
 // Finish the 450ms room-to-speaker move before speech/thinking starts at 650ms.
@@ -23,6 +23,8 @@ export interface SceneComposition {
   width:number; height:number; ready:boolean;
   /** Crowded social rooms retain their entire cast through ordinary speech. */
   fitCast?:boolean;
+  ensemble?:boolean;
+  floor?:boolean;
   cast: Array<{id:string;name:string;items?:readonly string[];source:string;frame:SceneFrame;head:HeadRect;labelTop:number}>;
 }
 
@@ -141,10 +143,18 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
   const layers = sceneImageLayers(from, to, cameraElapsedMs, direction);
   const currentLayer = layers[layers.length - 1]!;
   const framing = currentLayer.frame;
+  const [retainedComposition,setRetainedComposition] = useState<{key:string;composition:SceneComposition;layer:typeof currentLayer}|null>(null);
+  const retainedKey=composition ? JSON.stringify([scene.id,size.width,size.height,composition]) : "";
+  if (imageKnown && composition && currentLayer.url === scene.imageUrl && retainedComposition?.key !== retainedKey)
+    setRetainedComposition({key:retainedKey,composition,layer:currentLayer});
+  const retained = !imageKnown && composition ? retainedComposition : null;
   const transitioning = imageKnown && from.url !== to.url && sceneCameraProgress(cameraElapsedMs) < 1;
   const thinkingReady = imageKnown && !transitioning && currentLayer.url === scene.imageUrl;
-  const castHead = composition?.fitCast ? composedCastHead(composition.cast,composition.height,framing) : undefined;
-  const rawBubble = placeSceneBubble(size.width, Math.max(0, size.height - controlsInset), framing, castHead ?? head);
+  const selected = composition ? composition.cast.find(player=>player.id===focusedPlayerId) : undefined;
+  const selectedScale = !composition?.ensemble ? 1 : reducedMotion ? 1.045 : 1 + .045 * sceneCameraProgress(elapsedMs);
+  const selectedHead = selected && head ? {x:head.x + (head.x + head.width/2 - (selected.frame.left + selected.frame.width/2)/composition!.width) * (selectedScale-1),
+    y:head.y + (head.y - (selected.frame.top + selected.frame.height)/composition!.height) * (selectedScale-1),width:head.width,height:head.height} : head;
+  const rawBubble = placeSceneBubble(size.width, Math.max(0, size.height - controlsInset), framing, selectedHead);
   const thought = useSceneThinking();
   const available = Math.max(0,size.height - controlsInset);
   // Use the verified head box even when the speech pointer has zero dimensions.
@@ -160,43 +170,53 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
   const speechBox = rawBubble;
   const showFallbackAvatar = (imageFailed || !anchor && !pointer) && Boolean(speech?.playerId);
   const header = speech?.formalLabel ? `${speech.speaker}\n${speech.formalLabel}` : composition ? speech?.speaker : undefined;
-  const speechFit = useBubbleTypography(frameRef, speech?.text ?? "", speechBox, "speech", available < 300, 28, header,
+  const speechFit = useBubbleTypography(frameRef, speech?.text ?? "", speechBox, "speech", available < 300 || Boolean(composition) && available < 360, 28, header,
     speech?.formalLabel && showFallbackAvatar ? 36 : 0);
   const bubble = {...speechBox,width:speechFit.typography?.width ?? speechBox.width,height:speechFit.typography?.height ?? speechBox.height};
-  if(castHead && head) {
-    const x=framing.left+(head.x+head.width/2)*framing.width;
+  if (composition && selectedHead) {
+    const x=framing.left+(selectedHead.x+selectedHead.width/2)*framing.width;
     bubble.left=Math.max(12,Math.min(size.width-bubble.width-12,x-bubble.width/2));
-    if(!bubble.below)bubble.top=speechBox.top+speechBox.height-bubble.height;
     bubble.arrowLeft=Math.max(12,Math.min(bubble.width-20,x-bubble.left-4));
+    bubble.top=bubble.below ? framing.top+(selectedHead.y+selectedHead.height)*framing.height+18
+      : framing.top+selectedHead.y*framing.height-bubble.height-18;
   }
-  return <section ref={frameRef} aria-label="Current room" data-fit-cast={composition?.fitCast || undefined} data-thinking-shot={Boolean(thought) || undefined} data-panel-treatment={treatment} data-scene-loading={!imageKnown || undefined} data-panel-transition={transitioning || undefined} className="relative min-h-0 w-full flex-1 overflow-hidden">
+  return <section ref={frameRef} aria-label="Current room" data-fit-cast={composition?.fitCast || undefined} data-ensemble={composition?.ensemble || undefined} data-thinking-shot={Boolean(thought) || undefined} data-panel-treatment={treatment} data-scene-loading={!imageKnown || undefined} data-panel-transition={transitioning || undefined} className="relative min-h-0 w-full flex-1 overflow-hidden">
     <div data-thinking-camera className="absolute inset-0" style={focus.mediaStyle}>
     {layers.filter(layer => layer.url).map(layer => <div key={layer.url} data-backdrop-layer className="pointer-events-none absolute inset-0" style={{ opacity: layer.opacity }}>
-      <StageBackdrop source={layer.url} frame={layer.frame} panelTreatment={layer.panelTreatment} {...sceneBackdropSources(layer.url, layer.shots)} />
+      {composition?.floor ? <RoomBackdrop source={layer.url}/> : <StageBackdrop source={layer.url} frame={layer.frame} panelTreatment={layer.panelTreatment} {...sceneBackdropSources(layer.url, layer.shots)} />}
     </div>)}
     {/* eslint-disable-next-line @next/next/no-img-element -- preload the next panel before removing any visible pixels */}
     {!imageKnown && <img data-scene-preload key={scene.imageUrl} src={scene.imageUrl} alt="" aria-hidden="true" className="hidden" onError={() => { setFailedUrl(scene.imageUrl); }} onLoad={(event) => {
       setLoaded({ url: scene.imageUrl, width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
     }} />}
-    <SceneImage layers={layers} failedUrl={failedUrl} />
+    {!composition?.floor && <SceneImage layers={layers} failedUrl={failedUrl} />}
     {composition && imageKnown && layers.map(layer => <div key={layer.url} data-composed-cast className="pointer-events-none absolute inset-0" style={{opacity:layer.opacity}}>
       {/* eslint-disable-next-line @next/next/no-img-element -- frozen transparent characters share the scene camera */}
-      {composition.cast.map(player => <img key={player.id} data-room-player={player.id} src={player.source} alt={player.name}
+      {composition.cast.map(player => <img key={player.id} data-room-player={player.id} data-active-speaker={player.id === focusedPlayerId} data-head-x={(player.head.x*composition.width-player.frame.left)/Math.max(1,player.frame.width)} data-head-y={(player.head.y*composition.height-player.frame.top)/Math.max(1,player.frame.height)} data-head-width={player.head.width*composition.width/Math.max(1,player.frame.width)} data-head-height={player.head.height*composition.height/Math.max(1,player.frame.height)} src={player.source} alt={player.name}
         className="absolute max-w-none" style={{left:layer.frame.left + player.frame.left / composition.width * layer.frame.width,
           top:layer.frame.top + player.frame.top / composition.height * layer.frame.height,
           width:player.frame.width / composition.width * layer.frame.width,height:player.frame.height / composition.height * layer.frame.height,
-          filter:"drop-shadow(0 12px 12px #0007)"}} />)}
-      {composition.cast.map(player => {
+          transformOrigin:"center bottom",transform:composition.ensemble && player.id === focusedPlayerId ? `scale(${selectedScale})` : undefined,
+          filter:composition.ensemble && player.id === focusedPlayerId ? "brightness(1.1) drop-shadow(0 0 8px #f4c87988)" : "drop-shadow(0 12px 12px #0007)"}} />)}
+      {composition.cast.filter(player => player.items?.length).map(player => {
         const x=layer.frame.left+(player.frame.left+player.frame.width/2)/composition.width*layer.frame.width;
         const y=layer.frame.top+player.labelTop/composition.height*layer.frame.height-36;
         if(x<0 || x>size.width || y<0 || y>available) return null;
-        const progress=thought ? thought.elapsedMs/Math.max(1,thought.durationMs) : Math.max(0,(readingElapsedMs-650)/Math.max(1,(speechDurationMs ?? sceneSpeechDurationMs(speech?.text ?? ""))-1050));
-        return <div key={player.id} data-room-player-name={player.id} data-composed-item-player={player.items?.length ? player.id : undefined} aria-label={player.name} className="absolute flex h-8 items-center gap-0.5 rounded bg-black/80 px-1 text-center text-sm leading-4 text-white"
-          style={{left:Math.max(8,Math.min(size.width-120,x-56)),top:Math.max(8,Math.min(available-40,y)),width:112}}>
-          <TimedSpeech literal text={player.name} elapsedMs={readingElapsedMs} progress={progress} pageCounter={false} className="h-full min-w-0 text-sm leading-4"/><ItemBadges items={player.items} compact/>
+        return <div key={player.id} data-composed-item-player={player.id} aria-label={`${player.name} held items`} className="absolute"
+          style={{left:Math.max(8,Math.min(size.width-28,x-14)),top:Math.max(8,Math.min(available-28,y))}}>
+          <ItemBadges items={player.items} compact/>
         </div>;
       })}
     </div>)}
+    {retained && <div data-retained-room aria-hidden="true" className="pointer-events-none absolute inset-0">
+      {retained.composition.floor ? <RoomBackdrop source={retained.layer.url}/> : <><StageBackdrop source={retained.layer.url} frame={retained.layer.frame} panelTreatment={retained.layer.panelTreatment} {...sceneBackdropSources(retained.layer.url,retained.layer.shots)} /><SceneImage layers={[retained.layer]}/></>}
+      {/* eslint-disable-next-line @next/next/no-img-element -- retain the previously decoded frozen cutout while the next room loads */}
+      {retained.composition.cast.map(player => <img key={player.id} src={player.source} alt="" className="absolute max-w-none" style={{
+        left:retained.layer.frame.left+player.frame.left/retained.composition.width*retained.layer.frame.width,
+        top:retained.layer.frame.top+player.frame.top/retained.composition.height*retained.layer.frame.height,
+        width:player.frame.width/retained.composition.width*retained.layer.frame.width,
+        height:player.frame.height/retained.composition.height*retained.layer.frame.height,filter:"drop-shadow(0 12px 12px #0007)"}} />)}
+    </div>}
     {/* eslint-disable-next-line @next/next/no-img-element -- frozen speaker portrait when scene head geometry is unavailable */}
     {thinkingReady && thought && fallback && portraitActor && <img alt={portraitActor.name} src={resolveAgentAvatarUrl(portraitActor.avatarUrl,portraitActor.persona,portraitActor.name,portraitActor.personaKey)}
       className="absolute rounded-full object-cover" style={{...fallbackFrame,opacity:thought.focus}} />}
@@ -212,7 +232,7 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
       </div>
       <TimedSpeech advancePart="speech" typography={speechFit.typography} text={speech.text} elapsedMs={speechPresentation === "solo" ? soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs : readingElapsedMs - SCENE_SPEECH_START_MS} progressDurationMs={speechDurationMs !== undefined ? Math.max(1,speechDurationMs - 1450) : undefined}
         progress={speechDurationMs !== undefined && sampled?.speech?.text !== speech.text ? Math.max(0,(readingElapsedMs - 850)/Math.max(1,speechDurationMs - 1450)) : undefined} className="text-sm leading-relaxed" />
-      {head && <span aria-hidden="true" className={`absolute h-4 w-4 rotate-45 border-white/60 bg-black/90 ${bubble.below ? "border-t-2 border-l-2" : "border-b-2 border-r-2"}`} style={{ left: bubble.arrowLeft, top: bubble.below ? -8 : undefined, bottom: bubble.below ? undefined : -8 }} />}
+      {head && <span aria-hidden="true" data-speech-caret className={`absolute h-4 w-4 rotate-45 border-white/60 bg-black/90 ${bubble.below ? "border-t-2 border-l-2" : "border-b-2 border-r-2"}`} style={{ left: bubble.arrowLeft, top: bubble.below ? -8 : undefined, bottom: bubble.below ? undefined : -8 }} />}
     </div>}
     {thinkingReady && <ThinkingFocusOverlay wrapSpeaker={Boolean(composition) || compactThought} frame={frameRef} layout={focus} />}
   </section>;

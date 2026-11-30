@@ -23,6 +23,8 @@ export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInse
   /** Short ballot receipts stay static; spoken explanations use measured pages. */
   staticSpeech?: boolean;
   onImageReady?: (source: string | null) => void;
+  onReadyChange?: (ready: boolean) => void;
+  continuousImage?: boolean;
   readingElapsedMs?: number;
   paused?: boolean;
   reducedMotion?: boolean;

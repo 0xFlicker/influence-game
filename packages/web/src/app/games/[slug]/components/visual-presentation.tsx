@@ -92,7 +92,7 @@ export function VisualPresentation({ director, retainTail = true, ...props }: Om
   const onSceneReadyChange = useCallback((ready: boolean) => {
     if (cueKey) director.setReady(cueKey, ready);
   }, [director, cueKey]);
-  const waitsForMedia = props.beat.kind === "scene" || props.beat.kind === "portrait-room" && props.beat.participants.length > 0 && props.beat.participants.every(player => player.fullBodyReferenceUrl);
+  const waitsForMedia = props.beat.kind === "scene" || props.beat.kind === "portrait" || props.beat.kind === "portrait-room" && props.beat.participants.length > 0 && props.beat.participants.every(player => player.fullBodyReferenceUrl);
   useLayoutEffect(() => {
     if (!waitsForMedia) onSceneReadyChange(true);
     return () => onSceneReadyChange(true);
@@ -181,9 +181,9 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   } else if (beat.kind === "portrait-room") {
     content = <PortraitRoom previousSpeakerId={beat.participants.length>0 && beat.participants.every(player=>player.fullBodyReferenceUrl) ? previousSpeakerId : undefined} navigationRevision={navigationRevision} paused={paused} onReadyChange={onSceneReadyChange} paginateLargeCast={beat.paginateLargeCast} floorPerspective backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} reducedMotion={reducedMotion} speechPresentation={speechPresentation} />;
   } else if (beat.kind === "portrait") {
-    content = voteLedger ? <VotePresentation backgroundUrl={backgroundUrl} beat={beat} ledger={voteLedger} roster={roster} controlsInset={controlsInset}
+    content = voteLedger ? <VotePresentation backgroundUrl={backgroundUrl} beat={beat} ledger={voteLedger} roster={roster} controlsInset={controlsInset} onReadyChange={onSceneReadyChange} continuousImage
       paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} />
-      : <SoloPresentation backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} />;
+      : <SoloPresentation backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} onReadyChange={onSceneReadyChange} continuousImage />;
   } else if (beat.kind === "anonymous") {
     const opacity = sceneSpeechOpacity(beat.speech.text, clockElapsedMs, reducedMotion);
     content = <section aria-label="Anonymous speech" className={`mx-auto w-full max-w-2xl py-10 ${fullscreen ? "flex min-h-0 flex-1 flex-col px-4" : ""}`}><p className="mb-4 text-xs text-white/50">Anonymous</p>{opacity > 0 && <blockquote data-speech-bubble style={{ opacity }} className={`rounded-2xl border-2 border-white/60 bg-black/85 p-5 ${fullscreen ? "flex min-h-0 flex-1 flex-col" : ""}`}>{fullscreen ? <TimedSpeech advancePart="speech" text={beat.speech.text} elapsedMs={readingElapsedMs - SCENE_SPEECH_START_MS} /> : beat.speech.text}</blockquote>}</section>;

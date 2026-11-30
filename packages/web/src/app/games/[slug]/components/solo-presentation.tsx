@@ -17,7 +17,7 @@ import { DEFAULT_ROOM_BACKDROP, RoomBackdrop } from "./stage-backdrop";
 import backdropStyles from "./stage-backdrop.module.css";
 
 /** Frozen character art, never a generated talking-head clip or an inferred crop. */
-export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs, paused = false, reducedMotion = false, controlsInset = 0, speechPresentation = "solo", imageOpacity, onImageReady, backgroundUrl, hideSpeech = false, reserveSpeechSpace = !hideSpeech, staticSpeech = false, compactSideBySide = false }: {
+export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs, paused = false, reducedMotion = false, controlsInset = 0, speechPresentation = "solo", imageOpacity, onImageReady, onReadyChange, continuousImage = false, backgroundUrl, hideSpeech = false, reserveSpeechSpace = !hideSpeech, staticSpeech = false, compactSideBySide = false }: {
   beat: Extract<VisualPresentationBeat, { kind: "portrait" }>;
   elapsedMs: number;
   readingElapsedMs?: number;
@@ -36,6 +36,8 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   /** Keep full-body pack art legible in short, narrow players. */
   compactSideBySide?: boolean;
   onImageReady?: (source: string | null) => void;
+  onReadyChange?: (ready: boolean) => void;
+  continuousImage?: boolean;
 }) {
   const { player, speech } = beat;
   const sampled = useSampledStage();
@@ -51,6 +53,10 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   const frame = useRef<HTMLElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [loaded, setLoaded] = useState({ source: "", width: 0, height: 0 });
+  const [missing,setMissing] = useState<string|null>(null);
+  if (missing === source) throw new Error(`Character image could not be loaded: ${source}`);
+  const imageKnown=loaded.source === source && loaded.width > 0 && loaded.height > 0;
+  useLayoutEffect(()=>{onReadyChange?.(imageKnown);},[imageKnown,onReadyChange]);
   // A retained image does not fire another load event when the next cue uses it.
   // Reannounce only the current successfully loaded source to the new cue.
   useEffect(() => {
@@ -95,10 +101,11 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
         onImageReady?.(source);
       }}
       onError={event => void characterImageError(event, () => {
+        if (source === resolveAgentAvatarUrl(null, player.persona, player.name, player.personaKey)) {setMissing(source);return;}
         setFailedImages(previous => new Set(previous).add(source));
         onImageReady?.(null);
-      })}
-      className={`absolute max-w-none ${fullBody ? `object-contain ${backdropStyles.featheredBody}` : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"}`} style={{ ...geometry.image, opacity: imageOpacity ?? portraitOpacity }} />
+      }, () => setMissing(source))}
+      className={`absolute max-w-none ${fullBody ? `object-contain ${backdropStyles.featheredBody}` : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"}`} style={{ ...geometry.image, opacity: imageOpacity ?? (continuousImage ? 1 : portraitOpacity) }} />
     </div>
     {!thought && !hideSpeech && motion.speechOpacity > 0 && <SpeechBubble wrapSpeaker={compactSideBySide} speaker={player.name} formalLabel={speech.formalLabel} caption={beat.caption ?? beat.purpose} roleLabel={beat.roleLabel} itemLabels={player.items}
       text={speech.text} box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} staticSpeech={staticSpeech}

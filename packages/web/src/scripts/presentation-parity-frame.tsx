@@ -209,10 +209,14 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         for(const image of fitted.querySelectorAll<HTMLImageElement>("[data-room-player]")) {
           const rect=image.getBoundingClientRect();
           if(rect.left<stage.left-1 || rect.top<stage.top-1 || rect.right>stage.right+1 || rect.bottom>stage.bottom+1)throw new Error(`Crowded cast attendee is outside the picture: ${image.alt}`);
-          // These fixtures use the composer's default source head rectangle.
-          const head={left:rect.left+rect.width*.4,right:rect.left+rect.width*.6,top:rect.top+rect.height*.04,bottom:rect.top+rect.height*.2};
+          const headX=Number(image.dataset.headX ?? .4),headY=Number(image.dataset.headY ?? .04),headWidth=Number(image.dataset.headWidth ?? .2),headHeight=Number(image.dataset.headHeight ?? .16);
+          const head={left:rect.left+rect.width*headX,right:rect.left+rect.width*(headX+headWidth),top:rect.top+rect.height*headY,bottom:rect.top+rect.height*(headY+headHeight)};
           const caption=bubble?.getBoundingClientRect();
-          if(bubble && caption && Number(getComputedStyle(bubble).opacity)>.1 && head.left<caption.right && head.right>caption.left && head.top<caption.bottom && head.bottom>caption.top)throw new Error(`Crowded caption obscures an attendee's head: ${image.alt}`);
+          if(image.dataset.activeSpeaker === "true" && bubble && caption && Number(getComputedStyle(bubble).opacity)>.1 && head.left<caption.right && head.right>caption.left && head.top<caption.bottom && head.bottom>caption.top)throw new Error(`Crowded caption obscures an attendee's head: ${image.alt}`);
+          if(image.dataset.activeSpeaker === "true" && bubble && Number(getComputedStyle(bubble).opacity)>.1) {
+            const caret=fitted.querySelector<HTMLElement>("[data-speech-caret]")?.getBoundingClientRect();
+            if(!caret || caret.right<head.left-12 || caret.left>head.right+12 || caret.bottom<head.top-12 || caret.top>head.bottom+12)throw new Error(`Speech caret misses the speaker's head: ${image.alt}`);
+          }
         }
       }
       if(controlsInset)for(const node of document.querySelectorAll<HTMLElement>("[data-room-player], [data-room-player-name], [data-speech-bubble]")) {

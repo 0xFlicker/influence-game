@@ -346,16 +346,16 @@ test("paused seeking leaves the image clear until a click reveals speech", () =>
   expect(view.getByRole("img").style.opacity).toBe("1");
 });
 
-test("solo image and bubble render their separate director-driven fades", () => {
+test("solo image stays visible through the speech entrance and exit", () => {
   const portrait: VisualPresentationBeat = { kind: "portrait", purpose: "Ballot", player: { id: "p1", name: "Arden", persona: "diplomat" }, speech };
   const view = render(<VisualPresentationFrame beat={portrait} rooms={[]} elapsedMs={175} paused />);
-  expect((view.getByRole("img") as HTMLImageElement).style.opacity).toBe("0.5");
+  expect((view.getByRole("img") as HTMLImageElement).style.opacity).toBe("1");
   expect(view.queryByText(speech.text)).toBeNull();
   view.rerender(<VisualPresentationFrame beat={portrait} rooms={[]} elapsedMs={1125} paused />);
   expect((view.getByRole("img") as HTMLImageElement).style.opacity).toBe("1");
   expect(view.container.querySelector("blockquote")?.parentElement?.style.opacity).toBe("0.5");
   view.rerender(<VisualPresentationFrame beat={portrait} rooms={[]} elapsedMs={soloPresentationDurationMs(speech.text) - 175} paused />);
-  expect((view.getByRole("img") as HTMLImageElement).style.opacity).toBe("0.5");
+  expect((view.getByRole("img") as HTMLImageElement).style.opacity).toBe("1");
   expect(view.queryByText(speech.text)).toBeNull();
 });
 
@@ -514,6 +514,36 @@ test("complete frozen room art composes full bodies on the portrait-room plate a
   expect(view.container.querySelector("[data-portrait-room]")).not.toBeNull();
 });
 
+test("a new composed Mingle room keeps the previous room visible until its background loads", () => {
+  const participants=[{id:"a",name:"Arden",persona:"",fullBodyReferenceUrl:"/a.png"},{id:"b",name:"Marlow",persona:"",fullBodyReferenceUrl:"/b.png"}];
+  const images={"/a.png":{width:400,height:900},"/b.png":{width:400,height:900},"/room-a.jpg":{width:1600,height:900}};
+  const composition={...composeRoomCast(participants,images),fitCast:true};
+  const scene=(imageUrl:string):AcceptedVisualScene=>({id:imageUrl,roomId:"mingle-1",version:1,imageUrl,annotatedImageUrl:"",participantIds:["a","b"],anchors:composition.cast.map((player,index)=>({playerId:player.id,label:index+1,confidence:"clear" as const,head:player.head}))});
+  const readiness:boolean[]=[];
+  const draw=(url:string)=><SampledStageProvider value={{images,previousScene:null,previousSpeaker:null,firstInScene:false}}><VisualSceneView scene={scene(url)} composition={composition} speech={{id:url,playerId:"a",speaker:"Arden",text:"Hello."}} elapsedMs={1200} onReadyChange={ready=>readiness.push(ready)}/></SampledStageProvider>;
+  const view=renderReact(draw("/room-a.jpg"));
+  expect(readiness.at(-1)).toBe(true);
+  view.rerender(draw("/room-b.jpg"));
+  expect(view.container.querySelector("[data-scene-loading]")).not.toBeNull();
+  expect(readiness.at(-1)).toBe(false);
+  expect(view.container.querySelectorAll("[data-retained-room] img[src$='.png']")).toHaveLength(2);
+  expect(view.container.querySelector("[data-speech-bubble]")).toBeNull();
+  loadScene(view.container);
+  expect(readiness.at(-1)).toBe(true);
+  expect(view.container.querySelector("[data-retained-room]")).toBeNull();
+});
+
+test("a solo shot holds readiness until its new character image loads",()=>{
+ const readiness:boolean[]=[];
+ const beat:VisualPresentationBeat={kind:"portrait",purpose:"Ballot",player:{id:"a",name:"Arden",persona:"",fullBodyReferenceUrl:"/a.png"},speech:{id:"vote",playerId:"a",speaker:"Arden",text:"Marlow"}};
+ const view=render(<VisualPresentationFrame beat={beat} rooms={[]} elapsedMs={1000} onSceneReadyChange={ready=>readiness.push(ready)}/>);
+ expect(readiness.at(-1)).toBe(false);
+ const image=view.container.querySelector<HTMLImageElement>("[data-solo-portrait]")!;
+ Object.defineProperties(image,{naturalWidth:{configurable:true,value:400},naturalHeight:{configurable:true,value:900}});
+ fireEvent.load(image);
+ expect(readiness.at(-1)).toBe(true);
+});
+
 test.each([2,8,12])("composed %i-player cast fits the floor and retains image aspect ratios", count => {
   const participants = Array.from({length:count},(_,index)=>({id:String(index),name:`Player ${index}`,persona:"",fullBodyReferenceUrl:`/body-${index}.png`,headRectangle:{x:.4,y:.04,width:.2,height:.16}}));
   const images = Object.fromEntries(participants.map((player,index)=>[player.fullBodyReferenceUrl,{width:400 + index * 10,height:900}]));
@@ -542,6 +572,16 @@ test("eight-player rooms stagger the floor rows and scale the back row into pers
   }
 });
 
+test.each([[1280,720],[640,360],[390,700],[360,200]])("responsive cast feet stay on the room floor at %i by %i",(width,height)=>{
+  const participants=Array.from({length:8},(_,index)=>({id:String(index),name:`Player ${index}`,persona:"",fullBodyReferenceUrl:"/body.png"}));
+  const room=composeRoomCast(participants,{"/body.png":{width:600,height:900}},{width,height});
+  for(const player of room.cast) {
+    const floor=(player.frame.top+player.frame.height)/room.height;
+    expect(floor).toBeGreaterThanOrEqual(.8);
+    expect(floor).toBeLessThanOrEqual(.92);
+  }
+});
+
 test("a paused composed-room seek matches a fresh frame instead of panning from the previous speaker", () => {
   const prototype = dom.HTMLElement.prototype;
   const dimensions = new Map(["clientWidth","clientHeight"].map(key=>[key,Object.getOwnPropertyDescriptor(prototype,key)]));
@@ -562,7 +602,7 @@ test("a paused composed-room seek matches a fresh frame instead of panning from 
     const initial = left();
     view.rerender(draw("b",1));
     const sought = left();
-    expect(sought).not.toBe(initial);
+    expect(sought).toBe(initial);
     view.unmount();
     const fresh = render(draw("b",1)); ready(fresh.container);
     expect(JSON.stringify(Array.from(fresh.container.querySelectorAll<HTMLElement>("[data-room-player]")).map(player=>player.dataset.roomPlayer))).toBe(sought);
@@ -619,12 +659,23 @@ test.each([[390,700],[360,240],[640,360],[640,700]])("crowded composed rooms ret
     for(const paginateLargeCast of [false,true]) {
     const view=render(<SampledStageProvider value={{images,previousScene:null,previousSpeaker:null,firstInScene:true}}><VisualPresentationFrame beat={{kind:"portrait-room",roomNumber:null,roomLabel:"Lobby",paginateLargeCast:paginateLargeCast ? true : undefined,participants,
       speech:{id:"crowd",playerId:"0",speaker:"Player 0",text:"Let us hear everyone."}}} rooms={[]} elapsedMs={1000} controlsInset={0}/></SampledStageProvider>);
-    expect(view.container.querySelector("[data-paginated-portrait-room]")).not.toBeNull();
+    if (participants.length === 12) {
+      expect(view.container.querySelector("[data-paginated-portrait-room]")).toBeNull();
+      const cast = [...view.container.querySelectorAll<HTMLImageElement>("[data-room-player]")];
+      expect(cast.map(player=>player.dataset.roomPlayer)).toEqual(participants.map(player=>player.id));
+      expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(0);
+      expect(view.container.querySelector('[data-room-player="0"]')?.getAttribute("data-active-speaker")).toBe("true");
+      expect(view.container.querySelector("[data-speech-caret]")).not.toBeNull();
+      expect(view.container.querySelector("[data-speaker-connector]")).toBeNull();
+      view.unmount();
+      continue;
+    }
+    expect(view.container.querySelector("[data-paginated-portrait-room]")).toBeNull();
     const bodies=view.container.querySelectorAll<HTMLImageElement>("[data-room-player]");
     expect(bodies).toHaveLength(8);
-    expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(8);
+    expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(0);
     expect(Array.from(bodies).map(body=>body.getAttribute("data-room-player"))).toEqual(participants.slice(0,8).map(player=>player.id));
-    for(const body of bodies)expect(body.querySelector("img")?.getAttribute("src")).toBe("/body.png");
+    for(const body of bodies)expect(body.getAttribute("src")).toBe("/body.png");
     view.unmount();
     }
   } finally {
@@ -643,6 +694,49 @@ test("compact full-body rooms reserve the expanded player's transport inset",()=
   const view=render(<SampledStageProvider value={{images:{"/body.png":{width:400,height:900}},previousScene:null,previousSpeaker:null,firstInScene:true}}><VisualPresentationFrame beat={{kind:"portrait-room",roomNumber:null,roomLabel:"Lobby",participants,speech:{id:"inset",playerId:"0",speaker:"P0",text:"Yes."}}} rooms={[]} elapsedMs={2000} controlsInset={140}/></SampledStageProvider>);
   expect(view.container.querySelector<HTMLElement>("[data-composed-room]")?.style.paddingBottom).toBe("140px");
   expect(view.container.querySelectorAll("[data-room-player]")).toHaveLength(8);
+ }finally {cleanup();for(const [key,descriptor]of dimensions){if(descriptor)Object.defineProperty(prototype,key,descriptor);else Reflect.deleteProperty(prototype,key);}}
+});
+
+test.each([[1280,720],[640,360],[390,700],[360,240]])("large Mingle keeps its cast positions and connects the active speaker at %i by %i",(width,height)=>{
+ const prototype=dom.HTMLElement.prototype;
+ const dimensions=new Map(["clientWidth","clientHeight"].map(key=>[key,Object.getOwnPropertyDescriptor(prototype,key)]));
+ try {
+  Object.defineProperty(prototype,"clientWidth",{configurable:true,get:()=>width});
+  Object.defineProperty(prototype,"clientHeight",{configurable:true,get:()=>height});
+  const participants=Array.from({length:12},(_,index)=>({id:String(index),name:`Player ${index}`,persona:"",fullBodyReferenceUrl:"/body.png"}));
+  const images={"/body.png":{width:400,height:900},[INFLUENCE_ROOMS.mingle[0]]:{width:1600,height:900}};
+  const draw=(speaker:string)=><SampledStageProvider value={{images,previousScene:null,previousSpeaker:null,firstInScene:true}}><VisualPresentationFrame beat={{kind:"portrait-room",roomNumber:1,roomLabel:"Mingle · Room 1",participants,speech:{id:speaker,playerId:speaker,speaker:`Player ${speaker}`,text:"Let us hear everyone."}}} rooms={[]} elapsedMs={1200} controlsInset={0}/></SampledStageProvider>;
+  const view=render(draw("0"));
+  const positions=()=>[...view.container.querySelectorAll<HTMLImageElement>("[data-room-player]")].map(player=>[player.dataset.roomPlayer,player.style.left,player.style.top]);
+  const original=positions();
+  expect(original).toHaveLength(12);
+  expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(0);
+  expect(view.container.querySelector("[data-speech-caret]")).not.toBeNull();
+  expect(view.container.querySelector("[data-speaker-connector]")).toBeNull();
+  view.rerender(draw("7"));
+  expect(positions()).toEqual(original);
+  expect(view.container.querySelector('[data-room-player="7"]')?.getAttribute("data-active-speaker")).toBe("true");
+ }finally {cleanup();for(const [key,descriptor]of dimensions){if(descriptor)Object.defineProperty(prototype,key,descriptor);else Reflect.deleteProperty(prototype,key);}}
+});
+
+test("a very short large room pages all guests without floating names",()=>{
+ const prototype=dom.HTMLElement.prototype;
+ const dimensions=new Map(["clientWidth","clientHeight"].map(key=>[key,Object.getOwnPropertyDescriptor(prototype,key)]));
+ try {
+  Object.defineProperty(prototype,"clientWidth",{configurable:true,get:()=>360});
+  Object.defineProperty(prototype,"clientHeight",{configurable:true,get:()=>200});
+  const participants=Array.from({length:12},(_,index)=>({id:String(index),name:`Player ${index}`,persona:"",fullBodyReferenceUrl:"/body.png"}));
+  const images={"/body.png":{width:400,height:900},[INFLUENCE_ROOMS.lobby]:{width:1600,height:900}};
+  const draw=(elapsedMs:number)=><SampledStageProvider value={{images,previousScene:null,previousSpeaker:null,firstInScene:true}}><VisualPresentationFrame beat={{kind:"portrait-room",roomNumber:null,roomLabel:"Lobby",participants,speech:{id:"speech",playerId:"0",speaker:"Player 0",text:"Let us hear everyone."}}} rooms={[]} elapsedMs={elapsedMs} controlsInset={0}/></SampledStageProvider>;
+  const view=render(draw(1800));const seen=new Set<string>();
+  for(const elapsed of [1800,5300,8800,12300]) {
+    view.rerender(draw(elapsed));
+    expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(0);
+    const cast=[...view.container.querySelectorAll<HTMLElement>("[data-room-player]")];
+    expect(cast.length).toBeLessThanOrEqual(4);
+    for(const player of cast)seen.add(player.dataset.roomPlayer!);
+  }
+  expect(seen.size).toBe(12);
  }finally {cleanup();for(const [key,descriptor]of dimensions){if(descriptor)Object.defineProperty(prototype,key,descriptor);else Reflect.deleteProperty(prototype,key);}}
 });
 
