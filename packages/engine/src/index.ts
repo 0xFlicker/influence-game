@@ -46,6 +46,8 @@ export {
 
 // Game state
 export { GameState, createUUID } from "./game-state";
+export { ContextBuilder } from "./context-builder";
+export { TranscriptLogger } from "./transcript-logger";
 export type { GameStateOptions } from "./game-state";
 
 // Official huddle outcome compact projection / authorization

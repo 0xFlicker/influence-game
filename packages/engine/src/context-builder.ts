@@ -155,8 +155,13 @@ export class ContextBuilder {
 
   private formatCounts(counts: Record<UUID, number> | undefined): string {
     if (!counts || Object.keys(counts).length === 0) return "none";
+    // Tally maps are created in roster order. JSONB does not preserve object
+    // key order, so use the canonical roster to break ties after recovery.
+    const rosterOrder = new Map(this.gameState.getAllPlayers().map((player, index) => [player.id, index]));
     return Object.entries(counts)
-      .sort(([, a], [, b]) => b - a)
+      .sort(([idA, a], [idB, b]) => b - a
+        || (rosterOrder.get(idA) ?? Number.MAX_SAFE_INTEGER) - (rosterOrder.get(idB) ?? Number.MAX_SAFE_INTEGER)
+        || idA.localeCompare(idB))
       .map(([playerId, count]) => `${this.name(playerId)}=${count}`)
       .join(", ");
   }
