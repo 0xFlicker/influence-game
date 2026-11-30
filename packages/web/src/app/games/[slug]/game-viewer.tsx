@@ -1013,6 +1013,7 @@ export function GameViewer({
         key={`completed-entry:${game.slug}`}
         gameId={game.slug}
         hasReplay={messages.length > 0 || playbackCompletedMode !== "results"}
+        visibility={game.visibility}
         initialMedia={initialPostgameMedia}
       />
     );

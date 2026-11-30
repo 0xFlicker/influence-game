@@ -1493,6 +1493,7 @@ export type PublicPostgameMediaResponse =
       status: "ready";
       renderVersion: number;
       durationSeconds: number;
+      publishedAt: string;
       preview: {
         title: string;
         description: string;
@@ -1519,6 +1520,15 @@ export type PublicPostgameMediaResponse =
         contentType: string;
       };
     };
+
+export interface PublicPostgameTrailerIndexResponse {
+  schemaVersion: 1;
+  trailers: Array<{
+    slug: string;
+    media: Pick<Extract<PublicPostgameMediaResponse, { status: "ready" }>,
+      "status" | "durationSeconds" | "publishedAt" | "preview" | "video" | "poster">;
+  }>;
+}
 
 export async function getPostgameMedia(
   gameIdOrSlug: string,

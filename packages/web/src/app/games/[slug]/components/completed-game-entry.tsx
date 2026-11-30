@@ -3,6 +3,7 @@
 import Link from "next/link";
 import {
   type GameCompetitionReceipt,
+  type GameVisibility,
   type PublicPostgameMediaResponse,
 } from "@/lib/api";
 import { completedGameModeHref, gameHighlightsHref } from "@/lib/game-links";
@@ -13,12 +14,14 @@ export { postgameMediaStateCopy } from "./postgame-trailer";
 interface CompletedGameEntryProps {
   gameId: string;
   hasReplay: boolean;
+  visibility: GameVisibility;
   initialMedia?: PublicPostgameMediaResponse;
 }
 
 export function CompletedGameEntry({
   gameId,
   hasReplay,
+  visibility,
   initialMedia,
 }: CompletedGameEntryProps) {
   return (
@@ -33,7 +36,7 @@ export function CompletedGameEntry({
         Watch the House trailer, replay the game unspoiled, or inspect the full results.
       </p>
       <div className="mt-6 text-left">
-        <PostgameTrailer key={gameId} gameId={gameId} initialMedia={initialMedia} />
+        <PostgameTrailer key={gameId} gameId={gameId} initialMedia={initialMedia} publicGame={visibility === "public"} />
       </div>
 
       <div className="mt-5 grid w-full gap-3 text-left sm:grid-cols-3">
