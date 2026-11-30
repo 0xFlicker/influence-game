@@ -4,6 +4,9 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
+import { assertCurrentGameModelRouting, gameModelPolicy } from "@influence/engine/game-model-routing";
+import { normalizeProviderManifest, type GameProviderManifest } from "@influence/engine/model-catalog";
+import { readModelLifecycle } from "./model-lifecycle-settings.js";
 import {
   COMPETITION_RATING_POLICY_VERSION,
   calculateArchitectScore,
@@ -25,7 +28,8 @@ export class SeasonStateError extends Error {
       | "season_not_found"
       | "invalid_state"
       | "season_not_ready"
-      | "rated_roster_invalid",
+      | "rated_roster_invalid"
+      | "model_route_invalid",
   ) {
     super(message);
     this.name = "SeasonStateError";
@@ -86,6 +90,59 @@ export async function createSeason(
   });
 }
 
+export async function readSeasonModelManifest(
+  db: Pick<DrizzleDB, "select">,
+  seasonId: string,
+): Promise<GameProviderManifest | null> {
+  const season = (await db.select({ id: schema.seasons.id, modelManifest: schema.seasons.modelManifest })
+    .from(schema.seasons).where(eq(schema.seasons.id, seasonId)).limit(1))[0];
+  if (!season) throw new SeasonStateError("Season not found.", "season_not_found");
+  return season.modelManifest ?? null;
+}
+
+export async function updateSeasonModelManifest(
+  db: DrizzleDB,
+  seasonId: string,
+  value: unknown,
+): Promise<GameProviderManifest | null> {
+  return db.transaction(async tx => {
+    await tx.execute(sql.raw("SELECT pg_advisory_xact_lock(hashtext('influence-season-free'))"));
+    const season = (await tx.select({ id: schema.seasons.id, status: schema.seasons.status })
+      .from(schema.seasons).where(eq(schema.seasons.id, seasonId)).for("update").limit(1))[0];
+    if (!season) throw new SeasonStateError("Season not found.", "season_not_found");
+    if (season.status !== "active") {
+      throw new SeasonStateError("Only an active season can change its model route.", "invalid_state");
+    }
+
+    let modelManifest: GameProviderManifest | null = null;
+    if (value !== null) {
+      try {
+        modelManifest = normalizeProviderManifest(value);
+      } catch (error) {
+        throw new SeasonStateError(
+          error instanceof Error ? error.message : "Choose a valid, current model route.",
+          "model_route_invalid",
+        );
+      }
+      const settings = await readModelLifecycle(tx);
+      try {
+        assertCurrentGameModelRouting(gameModelPolicy({ providerManifest: modelManifest }), settings.cutoffs);
+      } catch (error) {
+        throw new SeasonStateError(
+          error instanceof Error ? error.message : "Choose a valid, current model route.",
+          "model_route_invalid",
+        );
+      }
+    }
+
+    await tx.update(schema.seasons).set({
+      modelManifest,
+      updatedAt: new Date().toISOString(),
+    }).where(eq(schema.seasons.id, seasonId));
+    return modelManifest;
+  });
+}
+
 export async function closeSeason(
   db: DrizzleDB,
   seasonId: string,
@@ -110,7 +167,7 @@ export async function closeSeason(
 }
 
 export async function getActiveSeason(
-  db: DatabaseExecutor,
+  db: Pick<DrizzleDB, "select">,
   now = new Date().toISOString(),
 ): Promise<typeof schema.seasons.$inferSelect | null> {
   const checkedAt = normalizeTimestamp(now, "Admission check time");
