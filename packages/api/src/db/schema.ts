@@ -1,5 +1,6 @@
 import { payloadColumn, payloadChecks } from "./payload-column.js";
 import type { StoredPayload } from "../services/payload-storage.js";
+import type { GameProviderManifest } from "@influence/engine/model-catalog";
 /**
  * Influence Game — Database Schema
  *
@@ -568,6 +569,7 @@ export const seasons = pgTable("seasons", {
   id: text("id").primaryKey(),
   slug: text("slug").notNull().unique(),
   name: text("name").notNull(),
+  modelManifest: jsonb("model_manifest").$type<GameProviderManifest | null>(),
   status: text("status").notNull().$type<SeasonStatus>().default("active"),
   ratedPool: text("rated_pool").notNull().$type<SeasonRatedPool>().default("free"),
   admissionStartsAt: text("admission_starts_at"),

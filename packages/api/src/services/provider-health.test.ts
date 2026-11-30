@@ -8,6 +8,7 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { setupTestDB } from "../__tests__/test-utils.js";
+import { resolveDailyFreeProviderManifest } from "./daily-provider-manifest.js";
 import {
   acquireProviderHealthProbe,
   assertProviderDispatchHealthInTransaction,
@@ -370,6 +371,24 @@ describe("provider health circuit authority", () => {
       await listProviderHealth(db),
       dailyManifest,
     ).dailyAdmissionPaused).toBeTrue();
+  });
+
+  test("Daily health impact follows the active season primary", async () => {
+    const catalogId = "anthropic:claude-haiku-5-5";
+    await db.insert(schema.seasons).values({
+      id: "provider-health-season",
+      slug: "provider-health-season",
+      name: "Provider Health Season",
+      modelManifest: [{ catalogId }],
+    });
+    await record(db, "authentication", { providerProfileId: "anthropic", catalogId });
+
+    const manifest = await resolveDailyFreeProviderManifest(db);
+    expect(manifest.map((entry) => entry.catalogId)).toEqual([catalogId]);
+    expect(projectDailyProviderAdmissionImpact(await listProviderHealth(db), manifest)).toEqual({
+      dailyAdmissionPaused: true,
+      affectedDailyPrimaryScopeKeys: ["provider:anthropic", `entry:${catalogId}`],
+    });
   });
 
   test("scope constructors keep provider and entry authority distinct", () => {

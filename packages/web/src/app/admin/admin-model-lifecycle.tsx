@@ -19,6 +19,7 @@ type Preview = {
   accountCount: number;
   profiles: (PreferenceChange & { name: string; userId: string })[];
   lobbies: { id: string; slug: string; kind: string; before: GameModelRouting; after: GameModelRouting; routeChanged: boolean; seats: PreferenceChange[] }[];
+  seasonRoutes: { id: string; name: string; before: GameProviderManifest; after: GameProviderManifest }[];
   defaults: { before: GameProviderManifest; after: GameProviderManifest; changed: boolean };
   blocked: string[];
   sourceRateCard: ModelRateCard | null;
@@ -98,7 +99,7 @@ export function AdminModelLifecycle() {
   return <section className="mb-8 rounded-xl border border-white/10 bg-white/[0.02] p-5" aria-labelledby="model-lifecycle-title">
     <h2 id="model-lifecycle-title" className="text-lg font-semibold text-white">Model lifecycle</h2>
     <p className="mt-1 max-w-2xl text-sm text-white/65">
-      Set The House cutoff ahead of a provider retirement. Approval moves the reviewed preferences, waiting lobbies, and defaults immediately. The cutoff controls new selections.
+      Set The House cutoff ahead of a provider retirement. Approval moves the reviewed preferences, waiting lobbies, active season routes, and defaults immediately. The cutoff controls new selections.
     </p>
     {error && <p role="alert" className="mt-3 text-sm text-amber-200">{error}</p>}
     <p role="status" className={notice ? "mt-3 text-sm text-indigo-200" : "sr-only"}>{notice}</p>
@@ -159,6 +160,13 @@ export function AdminModelLifecycle() {
               })}
             </>}
             {lobby.seats.map(seat => <p key={seat.id}>Seat {seat.id} · {describePreference(seat.before)} → {describePreference(seat.after)}</p>)}
+          </li>)}</ul>
+        </details>
+        <details className="text-sm text-white/75">
+          <summary className="cursor-pointer py-1 font-medium text-white">{preview.seasonRoutes.length} active season {preview.seasonRoutes.length === 1 ? "route" : "routes"}</summary>
+          <ul className="mt-1 space-y-3 pl-4">{preview.seasonRoutes.map(route => <li key={route.id} className="break-words">
+            {route.name}
+            <RouteDiff label="Contestants" before={route.before} after={route.after} />
           </li>)}</ul>
         </details>
         <div className="break-words text-sm text-white/75">
