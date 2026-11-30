@@ -190,6 +190,27 @@ describe("ContextBuilder", () => {
     );
   });
 
+  it("renders tied tally counts in roster order after event keys are reordered", () => {
+    const state = new GameState([
+      { id: "z", name: "Zoe" }, { id: "a", name: "Ada" },
+      { id: "m", name: "Mira" }, { id: "b", name: "Bea" },
+    ]);
+    state.startRound();
+    for (const player of state.getAlivePlayers()) state.recordVote(player.id, "m");
+    state.tallyEmpowerVotes();
+    const original = state.getCanonicalEvents();
+    const reordered = structuredClone(original);
+    const tally = reordered.find((event) => event.type === "vote.empower_tally_resolved");
+    if (!tally || tally.type !== "vote.empower_tally_resolved") throw new Error("Missing tally");
+    tally.payload.counts = Object.fromEntries(Object.entries(tally.payload.counts).sort(([a], [b]) => a.localeCompare(b)));
+    const restored = GameState.fromCanonicalEvents(reordered);
+    const context = (game: GameState) => new ContextBuilder(game, new TranscriptLogger(game), new Map(), 4)
+      .buildPhaseContext("z", Phase.DIARY_ROOM).gameEventRecord;
+    expect(context(state)).toEqual(context(restored));
+    expect(context(restored)?.find((line) => line.includes("Empower tally resolved")))
+      .toContain("Mira=4, Zoe=0, Ada=0, Bea=0");
+  });
+
   it("buildPhaseContext includes current mingle room inbox (mingleMessages)", () => {
     const alice = gs.getAlivePlayers().find((p) => p.name === "Alice")!;
     mingleInbox.set(alice.id, [{ from: "Bob", text: "Secret" }]);
