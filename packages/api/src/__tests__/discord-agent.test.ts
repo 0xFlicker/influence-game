@@ -7,6 +7,8 @@ import sharp from "sharp";
 import { completedWerewolfResultsFixture, werewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
 import { projectWerewolfPresentation } from "@influence/engine/werewolf/presentation";
+import { buildWerewolfResults } from "@influence/engine/werewolf/results";
+import { GameState } from "@influence/engine";
 import { werewolfThinkingActions, type WerewolfThinkingEntry } from "@influence/engine/werewolf/thinking";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
@@ -15,6 +17,8 @@ import { activeOffer, destination, prepareReply, roomContext, validatedConsent, 
 import { filterInference, mcpBridgeResponse } from "../discord/conversation/sandbox.js";
 import { prepareVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
 import { setupTestDB } from "./test-utils.js";
+import { insertCanonicalEventRows, insertOwner, withJuryWinner } from "./durable-run-test-utils.js";
+import { readHouseGameResults } from "../services/house-game-results.js";
 
 const guild = "1521918107554152468";
 const room = "1521921716224393437";
@@ -380,12 +384,70 @@ test("Werewolf thinking pages keep the canonical release order and respect live 
   expect(JSON.stringify(frozen)).not.toContain("private profile");
   await db.insert(schema.werewolfEvents).values({ gameId: id, sequence: outcome.sequence, event: outcome });
   const results = await content(await tool(shared, "read_results", { game: id }));
-  expect(results.result.results.outcome).toEqual(outcome.payload);
+  expect(results.outcome).toEqual(outcome.payload);
   expect(JSON.stringify(results)).not.toContain(claim);
   const url = `https://thehouse.game/games/${id}/results`;
   expect(await contentForLink(shared, url)).toMatchObject({ status: "found", reference: id, url });
   expect((await readThinking(shared)).entries).toEqual((await readThinking(reveal)).entries);
   expect((await readThinking(owner)).entries).toEqual(known.filter(entry => entry.actorId === alicePlayer.id));
+});
+
+test("Discord returns compact Influence results and complete selected-round facts for a twelve-player game", async () => {
+  const id = "influence-discord-results";
+  const players = Array.from({ length: 12 }, (_, i) => ({ id: `player-${i}`, name: `Player ${i} ${"Long name ".repeat(6).trim()}` }));
+  const state = new GameState(players, { gameId: id });
+  for (let round = 0; round < 10; round++) {
+    state.startRound();
+    for (const player of players) state.recordVote(player.id, "player-1", "player-2");
+    state.tallyEmpowerVotes();
+  }
+  const events = withJuryWinner(state.getCanonicalEvents(), "player-0").map(event =>
+    event.type === "jury.winner_determined" ? { ...event, round: 10 } : event);
+  await db.insert(schema.games).values({ id, slug: id, status: "completed", config: "{}" });
+  await insertCanonicalEventRows(db, id, await insertOwner(db, id), events);
+  const official = await readHouseGameResults(db, id);
+  if (!official.ok || official.gameKind !== "influence") throw new Error("Expected Influence results");
+  expect(JSON.stringify(official).length).toBeGreaterThan(96 * 1024);
+  const shared = await grant("room");
+  const summary = await content(await tool(shared, "read_results", { game: id }));
+  expect(summary).toMatchObject({ result: { game: { id }, gameKind: "influence" }, summary: official.results.summary,
+    players: official.results.players, eliminationOrder: official.results.eliminationOrder });
+  expect(summary.players).toHaveLength(12);
+  expect(summary).not.toHaveProperty("votePatterns");
+  expect(JSON.stringify(summary).length).toBeLessThan(12_000);
+  const round = official.results.rounds[0]!;
+  const detail = await content(await tool(shared, "read_results", { game: id, round: round.round }));
+  expect(detail.round).toEqual(round);
+  expect((await tool(shared, "read_results", { game: id, round: 999 })).status).toBe(403);
+  expect((await tool(shared, "read_results", { game: id, after: 1 })).status).toBe(403);
+  expect((await tool(await grant("dm", bob), "read_results", { game: id })).status).toBe(403);
+});
+
+test("Discord returns Werewolf faction results and complete day details without widening access", async () => {
+  const id = "wolf-discord-results";
+  const events = await completedWerewolfResultsFixture("saved", id);
+  await db.insert(schema.games).values({ id, slug: id, gameKind: "werewolf", status: "completed", startedAt: "now", config: "{}" });
+  await db.insert(schema.werewolfEvents).values(events.map(event => ({ gameId: id, sequence: event.sequence, event })));
+  const official = buildWerewolfResults(events);
+  expect(official.recap.filter(entry => entry.day === official.recap[0]!.day).length).toBeGreaterThan(5);
+  const shared = await grant("room");
+  const summary = await content(await tool(shared, "read_results", { game: id }));
+  expect(summary.outcome).toEqual(official.outcome);
+  expect(summary.players).toEqual(official.players);
+  expect(summary).not.toHaveProperty("recap");
+  expect(JSON.stringify(summary)).not.toContain("SECRET_");
+  for (const day of new Set(official.recap.map(entry => entry.day))) {
+    const received = [];
+    let after: number | null = 0;
+    do {
+      const page = await content(await tool(shared, "read_results", { game: id, round: day, after }));
+      received.push(...page.entries);
+      after = page.nextAfter;
+    } while (after !== null);
+    expect(received).toEqual(official.recap.filter(entry => entry.day === day));
+  }
+  expect((await tool(shared, "read_results", { game: id, round: 999 })).status).toBe(403);
+  expect((await tool(await grant("dm", bob), "read_results", { game: id, round: 1 })).status).toBe(403);
 });
 
 test("an explicit Mystery replay keeps text, continuation and published scene inspection at that audience", async () => {

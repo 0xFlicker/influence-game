@@ -40,7 +40,10 @@ reply schema. Use the supplied reason to correct the reply and keep the same
 conversation and spoiler scope. `maxImageAttachments` is the maximum size of
 `imageRefs` for that attempt. Use fresh tool responses for any references.
 
-For a settled outcome, start with `read_results`. For turning points, check
+For a settled outcome, start with `read_results`. Its default response is a
+compact official summary. Pass `round` to `read_results` for the full details
+of an Influence round or Werewolf day; follow `nextAfter` for additional
+Werewolf details. For turning points, check
 the accepted record in `read_game` and accepted Influence dialogue in
 `read_speech`. Use `read_frozen_roster` for the agent identity or artwork that
 played in that game. Use `read_thinking` for an agent's own recorded reasoning

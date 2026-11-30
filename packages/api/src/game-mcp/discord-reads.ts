@@ -5,9 +5,10 @@ import { parseHouseShareTarget, SHARE_CODE_PATTERN } from "@influence/engine/hou
 import { replayWerewolf } from "@influence/engine/werewolf";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { houseGameIdentity, houseOwnedGameIds } from "../services/house-game-access.js";
-import { readHouseGame, readHouseInspectionResults } from "../services/house-game-inspection.js";
+import { HouseInspectionError, houseGameIdentity, houseOwnedGameIds } from "../services/house-game-access.js";
+import { readHouseGame } from "../services/house-game-inspection.js";
 import { readHouseGameResults } from "../services/house-game-results.js";
+import { fitHousePage } from "../services/house-read-cursor.js";
 import { isViewerGame, storedGameVisibility } from "../services/game-visibility.js";
 import { resolveMatchAccessContext } from "../services/match-access-context.js";
 import { loadPayloads } from "../services/payload-storage.js";
@@ -47,7 +48,7 @@ export const discordReadTools = [
   tool("get_rules", "Read House rules for Influence or Werewolf.", { gameKind }, ["gameKind"]),
   tool("list_games", "List games available in this conversation, most recent first. Use nextAfter to continue.", { gameKind, ...range }),
   tool("read_game", "Read canonical board and replay. Use the game ID for follow-ups. For a Mystery Werewolf view, pass audience mystery and keep it on continuation calls; otherwise the House assigns the authorized audience.", { ...game, ...page, ...mysteryView }, ["game"]),
-  tool("read_results", "Read official settled results for an available completed game.", game, ["game"]),
+  tool("read_results", "Read a compact official outcome, standings and round outline for a settled game. For full details of one Influence round or Werewolf day, pass round; for Werewolf continue with nextAfter as after. Results reveal the ending.", { ...game, round: { type: "integer", minimum: 0, maximum: 2147483647 }, ...range }, ["game"]),
   tool("read_speech", "Read accepted Influence dialogue, in pages. Werewolf speech is in read_game.", { ...game, ...range }, ["game"]),
   tool("read_thinking", "Read authorized saved gameplay thinking. Use nextAfter as after to continue. Werewolf thinking uses Omniscient replay positions.", { ...game, ...range }, ["game"]),
   tool("resolve_house_link", "Resolve a complete first-party House link, including a short or timestamped replay link, to an authorized player, agent, game or replay. Use the returned reference with the specialized readers and use the returned URL in replies. A replay position is navigation context, never permission for a spoiler or an opaque read_game continuation.", { url: { ...string, maxLength: 2048 } }, ["url"]),
@@ -423,7 +424,39 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
 
   const match = await discordGame(db, grant, ref(input.game));
   const id = match.row.id;
-  if (name === "read_results") return withoutArt(await readHouseInspectionResults(db, id));
+  if (name === "read_results") {
+    if (input.after !== undefined && input.round === undefined) throw new HouseInspectionError("invalid_input", "A round is required for continuation");
+    const read = await readHouseGameResults(db, id);
+    if (!read.ok) throw new HouseInspectionError(read.status === "not_found" ? "not_accessible" : read.status, read.error);
+    const result = { game: read.game, gameKind: read.gameKind };
+    if (read.gameKind === "influence") {
+      if (input.round !== undefined) {
+        if (input.after !== undefined) throw new HouseInspectionError("invalid_input", "Influence round details do not have a continuation");
+        const round = read.results.rounds.find(item => item.round === input.round);
+        if (!round) throw new HouseInspectionError("invalid_input", "Round not found");
+        return withoutArt({ schemaVersion: 1, result, round });
+      }
+      const { summary, players, eliminationOrder, jury, availability, source, rounds } = read.results;
+      return withoutArt({ schemaVersion: 1, result, source, availability, summary, players, eliminationOrder,
+        jury: { status: jury.status, voteCounts: jury.voteCounts, winner: jury.winner, method: jury.method },
+        rounds: rounds.map(round => ({ round: round.round, empowered: round.canonicalFacts.roundFacts.standardVote.empowered,
+          format: round.formatRecap?.selectedFormatId ?? null,
+          eliminations: eliminationOrder.filter(item => item.round === round.round) })) });
+    }
+    const { results } = read;
+    if (input.round !== undefined) {
+      const entries = results.recap.filter(item => item.day === input.round);
+      if (!entries.length || after >= entries.length) throw new HouseInspectionError("invalid_input", "Day or continuation not found");
+      return fitHousePage(count => withoutArt({ schemaVersion: 1, result, day: input.round,
+        entries: entries.slice(after, after + count), nextAfter: after + count < entries.length ? after + count : null }),
+      Math.min(5, entries.length - after));
+    }
+    return withoutArt({ schemaVersion: 1, result, availability: { status: "available" }, outcome: results.outcome, rulesVersion: results.rulesVersion,
+      day: results.day, maxDays: results.maxDays, source: results.source, players: results.players,
+      rounds: results.recap.map(entry => ({ day: entry.day, kind: entry.kind, source: entry.source,
+        eliminatedId: entry.kind === "night" ? entry.result.killedId : entry.result.eliminatedId,
+        ...(entry.kind === "night" && entry.result.snipe?.killedId ? { snipeKilledId: entry.result.snipe.killedId } : {}) })) });
+  }
   if (name === "read_game") {
     const read = await readHouseGame(db, { gameIdOrSlug: id, audience: discordWatchAudience(grant, match, input.audience), cursor, view: "replay", limit: 8 });
     const { trailer: _trailer, links: _links, ...safe } = read;

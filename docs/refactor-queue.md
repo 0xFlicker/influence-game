@@ -99,6 +99,15 @@ Status legend:
 
 The [current list](../TODO.md) distinguishes implementation from remaining verification.
 
+### W18. Reuse validated projections for compact and detailed game results
+
+- Status: `ready` — promoted by operator request on 2026-11-30, superseding the earlier decision to wait for a latency signal.
+- Evidence: Discord's compact results reduce the model-facing payload, but the API still builds the full results first. Influence's completed-results builder replays the event history and builds every round's facts, each of which replays history again. Werewolf results also replay the history at multiple read layers. The actual latency and CPU impact have not yet been measured.
+- Scope: measure representative completed 12-player Influence and supported Werewolf games, including an older accepted game for each kind. Profile summary and selected-round/day reads, event validation, projection, serialization and repeated requests. Record baseline and after measurements under comparable conditions.
+- Implementation: reuse validated canonical state and game-specific result projections across the shared results readers; build the summary or the requested round/day without constructing every detailed round and vote pattern. Prefer a single-pass or incrementally reused projection when it preserves the existing semantics. Preserve the existing full results and MCP contracts and full detail on demand. Do not add a persisted snapshot or cache without measured need and an explicit validity, versioning and invalidation design.
+- Authority and access: retain canonical event integrity and lifecycle validation, historical version-specific reducers, completed and paused outcome semantics, visibility checks, Werewolf audience boundaries, and the distinction between public results and private reasoning. Keep Influence format `power`/`council` omission and sealed-ballot scoping; never infer results from dialogue or rewrite history.
+- Verification: compare summary, all round/day details and the existing full results against the current projection for current and historical games of both kinds, including corruption, unavailable outcomes, partial/paused retrospectives and denied access. Add representative multi-round and maximum-supported-cast regression fixtures, prove detail pagination does not lose entries, and report performance and correctness evidence before and after. Preserve normal game continuity; no size-only game failure.
+
 ### R35. Share the current replay moment across House game players
 
 - Status: `core implemented; validation follow-ups retained`
@@ -324,17 +333,6 @@ The [current workspace](agent-content-submissions.md) uses durable artwork jobs.
 
 - Status: `future` (audited November 25). Vote Bomb, Majority Elimination, Even Votes and Restricted History all delegate sealed ballots to the same runner. Two Names shares tool builders and one target-decision path for replacement, ballot and tiebreak.
 - Format selection, Save or Eliminate and Safety Bounce still have distinct validation and fallback code in `InfluenceAgent`. Revisit extraction when a new format repeats one of those decisions. [Agent call sites](../packages/engine/src/agent.ts) · [Shared format surface](../packages/engine/src/formats/agent-surface.ts) · [Format integration tests](../packages/engine/src/__tests__/format-kernel-integration.test.ts)
-
-### W18. Single-pass revealed round facts for postgame / completed results
-
-- Status: `future`
-- Consolidates: format-kernel code review finding #21 (manual class).
-- Decision (2026-07-25): **leave future** — no measured postgame/MCP pain yet; LLM wall-clock dominates operator proof. Promote only with a latency/profile signal.
-- Sources: `packages/engine/src/completed-game-results.ts` (`buildRounds`), `packages/engine/src/revealed-round-facts.ts` (`buildRevealedRoundFacts`), format-kernel multi-round postgame/MCP consumers.
-- Signal: completed-results / postgame rebuilds round facts with full event-log replay per round (and sometimes double replay inside the builder). Format-kernel games with more standard rounds amplify wall-clock and CPU for operator proof and MCP briefs.
-- Concrete seam: one-pass `buildAllRevealedRoundFacts` (or equivalent) reusing a single projection/kernel; thin single-round wrapper kept for live `read_round_facts`.
-- Promotion trigger: measurable postgame or MCP latency on multi-round format games, or profiling shows O(rounds × events) dominating completed-results.
-- Suggested slice if promoted: preserve dual-shape omit rules (`power`/`council` absent on format kernel) and sealed-ballot access scoping; add a multi-round format fixture as a cost/regression guard.
 
 ## Closed / Removed
 

@@ -60,6 +60,10 @@ For game commentary, The House uses official results, accepted gameplay and
 the frozen cast. The public roster includes stable agent IDs that join to past
 games, even when an agent has yet to play. Contestant speech and saved thinking
 are attributed to the actor. The accepted record establishes what happened.
+`read_results` returns a compact settled outcome, cast and round outline for
+both games. Pass `round` to retrieve the full canonical facts for an Influence
+round or a Werewolf day; Werewolf day results paginate with `nextAfter`. These
+reads use the same game access and spoiler boundaries as the full results.
 
 ## Runtime
 
@@ -156,6 +160,11 @@ the normal staging qualification and protected production approval. Verify the
 deployed resolver catalog and link validation before rolling out a worker that
 uses them. The DM subject tracking can release independently against the
 existing API.
+
+For compact results, deploy and verify the API's `read_results` catalog and
+round argument before the conversation worker that instructs Codex to use it.
+Verify a large completed Influence result and a completed Werewolf day through
+the Discord grant path; deployment remains subject to operator approval.
 
 Confirm a consented member can use a Public game link in `#ask-the-house` and
 can recover a recent replay by replying to The House in a verified DM. Use an
