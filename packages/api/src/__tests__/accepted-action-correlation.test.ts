@@ -269,10 +269,16 @@ describe("accepted action correlation", () => {
     },
   );
 
-  test("plans orphan recovery read-only and restores verified index idempotently with provenance", async () => {
+  test.each(["linode", "aws"] as const)("plans and restores a verified trace index in %s storage", async provider => {
     const f = await recoveredDecision(db, true);
-    const previous = process.env.LINODE_PRIVATE_CONTENT_BUCKET;
+    const keys = ["HOUSE_OBJECT_STORAGE_PROVIDER", "HOUSE_PUBLIC_BUCKET", "HOUSE_DATA_BUCKET", "HOUSE_EVIDENCE_BUCKET", "HOUSE_LEGACY_PRIVATE_BUCKET", "LINODE_PRIVATE_CONTENT_BUCKET"];
+    const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+    process.env.HOUSE_OBJECT_STORAGE_PROVIDER = provider;
     process.env.LINODE_PRIVATE_CONTENT_BUCKET = "private-recovery-test";
+    if (provider === "aws") Object.assign(process.env, {
+      HOUSE_PUBLIC_BUCKET: "test-public", HOUSE_DATA_BUCKET: "test-data", HOUSE_EVIDENCE_BUCKET: "test-evidence",
+      HOUSE_LEGACY_PRIVATE_BUCKET: "private-recovery-test",
+    });
     try {
       const trace: PrivateDecisionTrace = { version: 2, gameId: f.gameId, ownerEpoch: f.oldOwner, decisionId: f.decisionId,
         action: "vote", actor: { id: "atlas", name: "Atlas", role: "player" }, phase: Phase.VOTE, round: 1,
@@ -296,10 +302,21 @@ describe("accepted action correlation", () => {
       const rows = await db.select().from(schema.gameEvidenceManifests);
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ ownerEpoch: f.oldOwner, eventSequence: 1, accessScope: "producer_admin", storageKey: input.key });
+      expect(rows[0]).toMatchObject({ storageProvider: provider === "aws" ? "aws_s3" : "linode_object_storage", storageBucket: provider === "aws" ? "test-evidence" : "private-recovery-test" });
       expect(rows[0]!.metadata).toHaveProperty("indexRecovery");
       expect(JSON.stringify(rows[0])).not.toContain("private reasoning");
+      if (provider === "aws") {
+        await db.update(schema.gameEvidenceManifests).set({ storageProvider: "linode_object_storage", storageBucket: "private-recovery-test" });
+        expect(await recoverPrivateTraceIndex(db, { ...input, apply: true }, storage)).toMatchObject({ applied: false, alreadyIndexed: true });
+        const [historical] = await db.select().from(schema.gameEvidenceManifests);
+        expect(historical).toMatchObject({ storageProvider: "linode_object_storage", storageBucket: "private-recovery-test" });
+        await db.update(schema.gameEvidenceManifests).set({ storageBucket: "unrelated-bucket" });
+        await expect(recoverPrivateTraceIndex(db, input, storage)).rejects.toThrow("conflicts");
+      }
     } finally {
-      if (previous === undefined) delete process.env.LINODE_PRIVATE_CONTENT_BUCKET; else process.env.LINODE_PRIVATE_CONTENT_BUCKET = previous;
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+      }
     }
   });
 

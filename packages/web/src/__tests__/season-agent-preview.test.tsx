@@ -5,6 +5,7 @@ import { Window } from "happy-dom";
 import { SeasonAgentPreview } from "../app/seasons/season-agent-preview";
 import { pinSeasonCreationTarget } from "../app/dashboard/agents/season-creation-target";
 import { setApiBase, type SavedAgent } from "../lib/api";
+import { PublicMediaDeliveryProvider } from "../lib/public-media-delivery-context";
 
 const originalFetch = globalThis.fetch;
 const previous = {localStorage:globalThis.localStorage,window:globalThis.window,document:globalThis.document,navigator:globalThis.navigator};
@@ -45,4 +46,12 @@ test("unavailable continuation storage stops before agent creation",()=>{
 test("an original body is never substituted for missing transparent art",()=>{
  const view=render(<SeasonAgentPreview agent={{...agent,transparentBodyUrl:null}}/>);
  expect(view.getByRole("img").getAttribute("src")).toBe("/head.webp");
+});
+test("season preview uses the runtime delivery map for historical artwork",()=>{
+ const old="https://influence-assets-prd.us-iad-10.linodeobjects.com";
+ const delivery={version:1 as const,publicBaseUrl:"https://assets.thehouse.game",legacyBases:[old]};
+ const view=render(<PublicMediaDeliveryProvider delivery={delivery}><SeasonAgentPreview agent={{...agent,transparentBodyUrl:`${old}/characters/body.png`,avatarUrl:`${old}/pfp/head.png`}}/></PublicMediaDeliveryProvider>);
+ expect(view.getByRole("img").getAttribute("src")).toBe("https://assets.thehouse.game/characters/body.png");
+ fireEvent.error(view.getByRole("img"));
+ expect(view.getByRole("img").getAttribute("src")).toBe("https://assets.thehouse.game/pfp/head.png");
 });

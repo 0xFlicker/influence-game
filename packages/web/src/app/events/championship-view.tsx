@@ -5,6 +5,8 @@ import Link from "next/link";
 import dynamic from "next/dynamic";
 import { AgentProfileLink } from "@/components/agent-profile-link";
 import { resolveApiUrl } from "@/lib/api";
+import { resolvePublicMediaUrl } from "@/lib/public-media-delivery";
+import { usePublicMediaDelivery } from "@/lib/public-media-delivery-context";
 import type { ChampionshipView } from "@/lib/championship";
 import styles from "./championship.module.css";
 import {WerewolfWatchChoices} from "@/components/games/werewolf/werewolf-watch-choices";
@@ -35,6 +37,7 @@ export function championshipDesk(event: ChampionshipView): { title: string; deta
 }
 const number = (value: number) => String(value).padStart(2, "0");
 export function ChampionshipEventView({ event }: { event: ChampionshipView }) {
+  const delivery = usePublicMediaDelivery();
   const [chosen, setChosen] = useState<number>();
   const [watching, setWatching] = useState(false);
   const [audience, setAudience] = useState<"mystery" | "omniscient" | null>(null);
@@ -74,7 +77,7 @@ export function ChampionshipEventView({ event }: { event: ChampionshipView }) {
     </section>
     <section id="championship-finalists" className={styles.finalists}><div className={styles.sectionTitle}><div><span className={styles.eyebrow}>{event.entries.length === 8 ? "The field is set" : "Preparing the field"}</span><h2>The final <em>eight.</em></h2></div></div>
       {event.entries.length > 0 ? <ol className={styles.lineup}>{event.entries.map(entry => <li key={entry.agentId}><AgentProfileLink agentId={entry.agentId} className={styles.finalist}>
-        <span className={styles.seed}>#{number(entry.rank)}</span><div className={styles.character}>{entry.transparentBodyUrl ? <img src={entry.transparentBodyUrl} alt={`${entry.name}, championship full-body portrait`} loading="lazy" /> : entry.avatarUrl ? <img src={resolveApiUrl(entry.avatarUrl)} alt={`${entry.name}, championship headshot`} loading="lazy" className={styles.headshot} /> : entry.bodyUrl ? <img src={entry.bodyUrl} alt={`${entry.name}, championship full-body portrait`} loading="lazy" className={styles.originalBody} /> : <span className={styles.noArt} aria-hidden="true">{entry.name.charAt(0)}</span>}</div>
+        <span className={styles.seed}>#{number(entry.rank)}</span><div className={styles.character}>{entry.transparentBodyUrl ? <img src={resolveApiUrl(resolvePublicMediaUrl(entry.transparentBodyUrl, delivery))} alt={`${entry.name}, championship full-body portrait`} loading="lazy" /> : entry.avatarUrl ? <img src={resolveApiUrl(resolvePublicMediaUrl(entry.avatarUrl, delivery))} alt={`${entry.name}, championship headshot`} loading="lazy" className={styles.headshot} /> : entry.bodyUrl ? <img src={resolveApiUrl(resolvePublicMediaUrl(entry.bodyUrl, delivery))} alt={`${entry.name}, championship full-body portrait`} loading="lazy" className={styles.originalBody} /> : <span className={styles.noArt} aria-hidden="true">{entry.name.charAt(0)}</span>}</div>
         <div className={styles.nameplate}><h3>{entry.name}</h3><p>{entry.seasonPoints.toLocaleString("en")} Season 0 points</p></div>
       </AgentProfileLink></li>)}</ol> : <div className={styles.preparingField} role="status">
         <div className={styles.preparingSeats} aria-hidden="true">{Array.from({length:8}, (_,index) => <span key={index}><strong>{number(index+1)}</strong><i /></span>)}</div>

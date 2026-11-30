@@ -7,11 +7,13 @@ import { assertPrivateContentStoragePointer } from "../services/game-evidence.js
 import { renderDownload, renderUpload } from "../services/render-object-storage.js";
 import { eq } from "drizzle-orm";
 import { schema } from "../db/index.js";
-import { setupTestDB } from "./test-utils.js";
+import { setupTestDB, acceptTestAgent } from "./test-utils.js";
 import { insertGame, insertOwner } from "./durable-run-test-utils.js";
 import { writePrivateDecisionTrace } from "../services/private-trace-writer.js";
 import { PrivateTraceReadModel } from "../services/private-trace-read-model.js";
-import { listOwnedAgents } from "../services/agent-profile-management.js";
+import { createOwnedAgentProfile, getOwnedAgent, listOwnedAgents, updateOwnedAgent } from "../services/agent-profile-management.js";
+import { headPositionFixture } from "./content-image-fixture.js";
+import { randomUUID } from "node:crypto";
 import { getPublicPostgameMedia, type PostgameMediaArtifactMetadata } from "../services/postgame-media.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
 
@@ -34,6 +36,47 @@ afterEach(() => {
 });
 
 describe("AWS object storage compatibility", () => {
+  test("MCP reads and unchanged edits use AWS delivery while preserving historical image identities", async () => {
+    const db = await setupTestDB();
+    const userId = "storage-roundtrip-owner";
+    await db.insert(schema.users).values({ id: userId });
+    const old = "https://influence-assets-stg.us-iad-10.linodeobjects.com/characters/fixture.png";
+    const delivered = "https://assets.thehouse.game/characters/fixture.png";
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP9sAAAAASUVORK5CYII=", "base64");
+    const fetchImage = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      async () => new Response(png, { status: 200 }), { preconnect: globalThis.fetch.preconnect },
+    ));
+    try {
+      process.env.HOUSE_OBJECT_STORAGE_PROVIDER = "linode";
+      process.env.LINODE_OBJ_BUCKET = "influence-assets-stg";
+      process.env.LINODE_OBJ_ENDPOINT = "https://us-iad-10.linodeobjects.com";
+      const head = await headPositionFixture(old);
+      const crop = { sourceUrl: old, x: 0, y: 0, width: 1, height: 1 };
+      const created = await createOwnedAgentProfile(db, { userId, publicBaseUrl: "http://localhost" }, {
+        name: "Storage Roundtrip", personality: "Observant", avatarUrl: old, fullBodyReferenceUrl: old,
+        headPosition: head, portraitCrop: crop, creationRequestId: randomUUID(),
+      });
+      await acceptTestAgent(db, created.profile.id);
+      process.env.HOUSE_OBJECT_STORAGE_PROVIDER = "aws";
+      const read = await getOwnedAgent(db, { userId, agentId: created.profile.id });
+      expect(read.agent).toMatchObject({ avatarUrl: delivered, fullBodyReferenceUrl: delivered, headPosition: { sourceUrl: delivered } });
+      expect(read.ownerContent?.published).toMatchObject({ avatarUrl: delivered, fullBodyReferenceUrl: delivered, headPosition: { sourceUrl: delivered }, portraitCrop: { sourceUrl: delivered } });
+      expect(read.ownerContent?.submitted?.content).toMatchObject({ avatarUrl: delivered, fullBodyReferenceUrl: delivered, headPosition: { sourceUrl: delivered }, portraitCrop: { sourceUrl: delivered } });
+      const updated = await updateOwnedAgent(db, { userId, publicBaseUrl: "http://localhost" }, {
+        agentId: created.profile.id, avatarUrl: delivered, fullBodyReferenceUrl: delivered,
+        headPosition: read.agent.headPosition, portraitCrop: read.ownerContent!.published!.portraitCrop,
+        submissionId: randomUUID(), expectedContentRevisionId: read.agent.latestContentRevisionId,
+      });
+      expect(updated.agent.latestContentRevisionId).toBe(read.agent.latestContentRevisionId);
+      await expect(updateOwnedAgent(db, { userId, publicBaseUrl: "http://localhost" }, {
+        agentId: created.profile.id, fullBodyReferenceUrl: delivered,
+        headPosition: { ...read.agent.headPosition!, sourceUrl: "https://assets.thehouse.game/characters/other.png" },
+      })).rejects.toThrow("different image");
+      const [stored] = await db.select().from(schema.agentProfiles).where(eq(schema.agentProfiles.id, created.profile.id));
+      expect(stored).toMatchObject({ avatarUrl: old, fullBodyReferenceUrl: old, headPosition: { sourceUrl: old }, portraitCrop: { sourceUrl: old } });
+      expect(fetchImage.mock.calls.some(([url]) => String(url) === delivered)).toBe(true);
+    } finally { fetchImage.mockRestore(); }
+  });
   test("rejects a local public backend when AWS is the selected provider", async () => {
     process.env.INFLUENCE_STORAGE_BACKEND = "LoCaL";
     expect(() => getStorageBackend()).toThrow("AWS");

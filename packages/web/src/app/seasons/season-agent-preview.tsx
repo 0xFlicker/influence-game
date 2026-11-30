@@ -1,14 +1,15 @@
 "use client";
 /* eslint-disable @next/next/no-img-element -- Existing account image URLs and local assets. */
 import { useState } from "react";
-import { resolveAgentAvatarUrl } from "@/components/agent-avatar";
+import { useAgentAvatarUrl } from "@/components/agent-avatar";
 import type { SavedAgent } from "@/lib/api";
 import styles from "./seasons.module.css";
 
 export function SeasonAgentPreview({agent}: {agent?: SavedAgent}) {
   const [failed, setFailed] = useState<string[]>([]);
+  const resolveAvatar = useAgentAvatarUrl();
   if (!agent) return <div className={styles.emptyPortrait}><span role="img" aria-label="Choose your first agent">?</span></div>;
-  const resolve = (url: string | null | undefined) => resolveAgentAvatarUrl(url, agent.personaKey ?? "", agent.name, agent.personaKey);
+  const resolve = (url: string | null | undefined) => resolveAvatar(url, agent.personaKey ?? "", agent.name, agent.personaKey);
   const candidates = [
     ...(agent.transparentBodyUrl ? [{src:resolve(agent.transparentBodyUrl),body:true}] : []),
     ...(agent.avatarUrl ? [{src:resolve(agent.avatarUrl),body:false}] : []),
