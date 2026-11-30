@@ -21,6 +21,7 @@ import {
   decodeHouseCursor,
   assertHouseCursorHead,
   houseJsonBytes,
+  fitHousePage,
   HOUSE_PAGE_BYTES,
   type HouseCursor,
 } from "./house-read-cursor.js";
@@ -99,20 +100,6 @@ function paging(
 
   return c;
 }
-/** Whole-entry budget. The response is rebuilt at every prefix so its board cannot run ahead. */
-function fitPage<T>(build: (count: number) => T, maximum: number): T {
-  for (let count = maximum; count >= 0; count--) {
-    const value = build(count);
-    if (houseJsonBytes(value) <= HOUSE_PAGE_BYTES - 8192) {
-      if (count === 0 && maximum > 0) break;
-      return value;
-    }
-  }
-  throw new HouseInspectionError(
-    "entry_too_large",
-    "A complete entry exceeds the response budget",
-  );
-}
 export async function readHouseGame(
   db: DrizzleDB,
   input: HouseInspectionInput,
@@ -154,7 +141,7 @@ export async function readHouseGame(
           : null;
         const frames = await loadHouseWerewolfHistory(tx, game, audience),
           c = paging(input, game, audience, [frames.length]);
-        return fitPage(
+        return fitHousePage(
           (count) => {
             const entries =
               view === "current"
@@ -203,7 +190,7 @@ export async function readHouseGame(
         c = paging(input, game, audience, [facts.length, dialogue.length]);
       const priorRetrospective = dialogue.slice(0, c.after[1]).findLast(entry => entry.retrospectiveSource !== null)?.retrospectiveSource;
       if (view === "replay" && priorRetrospective && priorRetrospective.eventSequence > (facts[c.after[0]! - 1]?.sequence ?? 0)) throw new HouseInspectionError("invalid_cursor", "Dialogue cursor advances beyond its canonical retrospective prefix");
-      return fitPage(
+      return fitHousePage(
         (count) => {
           // Two independent lanes, alternating page allocation; no invented merged chronology.
           let f = c.after[0]!,
@@ -360,7 +347,7 @@ export async function readHouseGameThinking(
             "invalid_cursor",
             "Thinking cutoff changed",
           );
-        return fitPage(
+        return fitHousePage(
           (count) => {
             const page = entries.slice(
               c.after[0],

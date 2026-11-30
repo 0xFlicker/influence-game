@@ -93,3 +93,15 @@ export const HOUSE_PAGE_BYTES = 64 * 1024;
 export function houseJsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
+
+/** Keep entries whole while leaving room for the transport envelope. */
+export function fitHousePage<T>(build: (count: number) => T, maximum: number): T {
+  for (let count = maximum; count >= 0; count--) {
+    const value = build(count);
+    if (houseJsonBytes(value) <= HOUSE_PAGE_BYTES - 8192) {
+      if (count === 0 && maximum > 0) break;
+      return value;
+    }
+  }
+  throw new HouseInspectionError("entry_too_large", "A complete entry exceeds the response budget");
+}
