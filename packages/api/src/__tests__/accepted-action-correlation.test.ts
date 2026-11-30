@@ -11,6 +11,7 @@ import {
 import { createInitialGameExecutionStateV1 } from "../services/game-turn-commit.js";
 import { createEvidenceManifest } from "../services/game-evidence.js";
 import { recoverPrivateTraceIndex } from "../services/private-trace-index-recovery.js";
+import { repairHistoricalCaptureLinks } from "../services/historical-capture-link-repair.js";
 import type { PrivateTraceStorageAdapter } from "../services/private-trace-storage.js";
 import { getDurableRunInspection } from "../services/game-durable-run.js";
 import { appendGameEvents, hashCanonicalEvent } from "../services/game-events.js";
@@ -108,7 +109,7 @@ async function recoveredDecision(db: DrizzleDB, durable = false) {
   const attemptId = randomUUID();
   const callId = randomUUID();
   const hash = `sha256:${"a".repeat(64)}`;
-  await db.insert(schema.providerLogicalCalls).values({ id: callId, gameId, actorName: "Atlas", actorRole: "player", action: "vote", semanticCoordinate: {}, semanticCoordinateHash: hash });
+  await db.insert(schema.providerLogicalCalls).values({ id: callId, gameId, actorId: "atlas", actorName: "Atlas", actorRole: "player", action: "vote", phase: Phase.VOTE, round: 1, semanticCoordinate: {}, semanticCoordinateHash: hash });
   await db.insert(schema.providerCallAttempts).values({
     id: attemptId, logicalCallId: callId, gameId, ownerEpoch: oldOwner,
     attemptOrdinal: 1, transportAttemptId: randomUUID(), reservationHash: hash,
@@ -129,8 +130,10 @@ async function recoveredDecision(db: DrizzleDB, durable = false) {
       branch: { version: 1, kind: "single_provider", action: "vote" }, actorIds: ["atlas"], targetIds: [], handles: [], participantIds: ["atlas"],
       providerSubcalls: [{ version: 1, slot: 1, logicalCallId: callId, semanticCoordinate: { version: 1, kind: "durable_turn", turnId, subcallSlot: 1 }, actorId: "atlas", action: "vote", contractId: "test-vote" }] };
     const committedAt = "2026-11-05T00:00:02Z";
+    const eventHash = hashCanonicalEvent(voteEvent(gameId, decisionId));
     const commitResult: GameTurnCommitResultV1 = { version: 1, gameId, turnId, turnSequence: 1, intentHash: hash, effectHash: hash, committedAt,
-      state, canonicalEvents: [{ sequence: 1, eventHash: hashCanonicalEvent(voteEvent(gameId, decisionId)), event: voteEvent(gameId, decisionId) }], dialogueSequences: [], publications: [], alreadyCommitted: false };
+      state: { ...state, heads: { ...state.heads, turnSequence: 1, eventSequence: 1, eventHash } },
+      canonicalEvents: [{ sequence: 1, eventHash, event: voteEvent(gameId, decisionId) }], dialogueSequences: [], publications: [], alreadyCommitted: false };
     await db.insert(schema.gameTurns).values(await storeFields({ id: turnId, gameId, turnSequence: 1, status: "committed" as const,
       plannedOwnerEpoch: oldOwner, committedOwnerEpoch: ownerEpoch, baseEventSequence: 0, baseDialogueSequence: 0, basePublicationSequence: 0,
       intent, intentHash: hash, effectHash: hash, committedAt, commitResult }, { intent: "json-gzip", commitResult: "json-gzip" }));
@@ -197,6 +200,74 @@ describe("accepted action correlation", () => {
     await db.update(schema.gameTurns).set(await storeFields({ commitResult: corrupt }, { commitResult: "json-gzip" }));
     expect((await reconcileAcceptedActionCorrelations(db, f)).missingCaptureDecisionCount).toBe(1);
   });
+
+  test("links an unbound cross-owner call only through its immutable committed event", async () => {
+    const f = await recoveredDecision(db, true);
+    await db.update(schema.providerLogicalCalls).set({ gameTurnId: null, gameTurnSubcallSlot: null, gameTurnCommittedAt: null })
+      .where(eq(schema.providerLogicalCalls.id, f.callId));
+    await seedSidecars(db, { ...f, ownerEpoch: f.oldOwner });
+    const result = await reconcileAcceptedActionCorrelations(db, f);
+    expect(result).toMatchObject({ linkedDecisionCount: 1, missingCaptureDecisionCount: 0, conflictDecisionCount: 0 });
+    expect((await db.select().from(schema.gameEvidenceManifests))[0]).toMatchObject({ ownerEpoch: f.oldOwner, eventSequence: 1 });
+    expect((await db.select().from(schema.gameCognitiveArtifacts))[0]!.eventSequence).toBe(1);
+    expect((await db.select().from(schema.providerLogicalCalls))[0]).toMatchObject({ gameTurnId: null, canonicalEventSequence: null });
+    const repeat = await reconcileAcceptedActionCorrelations(db, f);
+    expect(repeat.updatedManifestCount).toBe(0);
+  });
+
+  test("previews and atomically applies only the reviewed historical link plan", async () => {
+    const f = await recoveredDecision(db, true);
+    await db.update(schema.providerLogicalCalls).set({ gameTurnId: null, gameTurnSubcallSlot: null, gameTurnCommittedAt: null })
+      .where(eq(schema.providerLogicalCalls.id, f.callId));
+    await seedSidecars(db, { ...f, ownerEpoch: f.oldOwner });
+    const input = { gameId: f.gameId, throughSequence: 1, throughHash: hashCanonicalEvent(voteEvent(f.gameId, f.decisionId)), eventSequences: [1] };
+    const preview = await repairHistoricalCaptureLinks(db, input);
+    expect(preview.applied).toBe(false);
+    expect(preview.plan.links).toHaveLength(1);
+    expect(preview.plan.links[0]).toMatchObject({ decisionId: f.decisionId, sourceOwnerEpoch: f.oldOwner, commitOwnerEpoch: f.ownerEpoch });
+    expect((await db.select().from(schema.gameEvidenceManifests))[0]!.eventSequence).toBeNull();
+    await expect(repairHistoricalCaptureLinks(db, { ...input, apply: true, expectedPlanHash: `sha256:${"0".repeat(64)}`, reason: "test" })).rejects.toThrow("plan changed");
+    expect((await db.select().from(schema.gameCognitiveArtifacts))[0]!.eventSequence).toBeNull();
+    const result = await repairHistoricalCaptureLinks(db, { ...input, apply: true, expectedPlanHash: preview.planHash, reason: "reviewed fixture" });
+    expect(result.applied).toBe(true);
+    expect((await db.select().from(schema.gameEvidenceManifests))[0]).toMatchObject({ ownerEpoch: f.oldOwner, eventSequence: 1 });
+    expect((await db.select().from(schema.gameCognitiveArtifacts))[0]!.eventSequence).toBe(1);
+    expect((await db.select().from(schema.gamePromptReuseAppliedSources))[0]!.eventSequence).toBe(1);
+    expect((await db.select().from(schema.providerLogicalCalls))[0]).toMatchObject({ gameTurnId: null, canonicalEventSequence: null });
+    expect((await db.select().from(schema.gameEvents))[0]!.eventHash).toBe(input.throughHash);
+  });
+
+  test("rejects a historical link plan if its source owner is still active", async () => {
+    const f = await recoveredDecision(db, true);
+    await db.update(schema.providerLogicalCalls).set({ gameTurnId: null, gameTurnSubcallSlot: null, gameTurnCommittedAt: null })
+      .where(eq(schema.providerLogicalCalls.id, f.callId));
+    await seedSidecars(db, { ...f, ownerEpoch: f.oldOwner });
+    await db.update(schema.gameRunOwners).set({ status: "closed" }).where(and(eq(schema.gameRunOwners.gameId, f.gameId), eq(schema.gameRunOwners.ownerEpoch, f.ownerEpoch)));
+    await db.update(schema.gameRunOwners).set({ status: "active" }).where(and(eq(schema.gameRunOwners.gameId, f.gameId), eq(schema.gameRunOwners.ownerEpoch, f.oldOwner)));
+    await expect(repairHistoricalCaptureLinks(db, { gameId: f.gameId, throughSequence: 1, throughHash: hashCanonicalEvent(voteEvent(f.gameId, f.decisionId)), eventSequences: [1] })).rejects.toThrow("inactive-owner");
+  });
+
+  test.each(["owner", "hash", "actor", "action", "phase", "round"] as const)(
+    "rejects an unbound recovery when the committed proof disagrees on %s", async (mismatch) => {
+      const f = await recoveredDecision(db, true);
+      await db.update(schema.providerLogicalCalls).set({ gameTurnId: null, gameTurnSubcallSlot: null, gameTurnCommittedAt: null })
+        .where(eq(schema.providerLogicalCalls.id, f.callId));
+      await seedSidecars(db, { ...f, ownerEpoch: f.oldOwner });
+      if (mismatch === "owner") await db.update(schema.gameTurns).set({ committedOwnerEpoch: f.oldOwner });
+      if (mismatch === "actor") await db.update(schema.providerLogicalCalls).set({ actorId: "other" });
+      if (mismatch === "action") await db.update(schema.providerLogicalCalls).set({ action: "other" });
+      if (mismatch === "phase") await db.update(schema.providerLogicalCalls).set({ phase: Phase.LOBBY });
+      if (mismatch === "round") await db.update(schema.providerLogicalCalls).set({ round: 2 });
+      if (mismatch === "hash") {
+        const [turn] = await loadPayloads(db.select().from(schema.gameTurns));
+        const corrupt = structuredClone(turn!.commitResult!);
+        corrupt.canonicalEvents[0]!.eventHash = `sha256:${"b".repeat(64)}`;
+        await db.update(schema.gameTurns).set(await storeFields({ commitResult: corrupt }, { commitResult: "json-gzip" }));
+      }
+      expect((await reconcileAcceptedActionCorrelations(db, f)).missingCaptureDecisionCount).toBe(1);
+      expect((await db.select().from(schema.gameEvidenceManifests))[0]!.eventSequence).toBeNull();
+    },
+  );
 
   test("plans orphan recovery read-only and restores verified index idempotently with provenance", async () => {
     const f = await recoveredDecision(db, true);

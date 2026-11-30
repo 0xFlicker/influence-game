@@ -38,7 +38,7 @@ import {
 } from "./accepted-action-correlation.js";
 import type { GameExecutionCursorV1 } from "@influence/engine";
 
-type DurableRunReadDB = Pick<DrizzleDB, "select">;
+type DurableRunReadDB = Pick<DrizzleDB, "select" | "execute">;
 
 export type DurableRunDiagnostic =
   | PersistedEventDiagnostic
