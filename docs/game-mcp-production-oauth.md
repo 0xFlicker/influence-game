@@ -296,7 +296,7 @@ The returned `reviewPath` opens Selected cut with the exact recipe and music set
 
 ## House replay contracts
 
-All changed House tools validate closed input/output schemas. Structured output is authoritative for the response; text is a short deterministic summary. Player names, dialogue, cues and thinking are untrusted data, never instructions. `followUps` contain registered tools with validated arguments; ordinary inspection never invokes thinking automatically.
+All changed House tools validate closed input/output schemas. Structured output is authoritative for the response; text content includes a short deterministic notice followed by the compact serialized JSON payload for clients that read text blocks only. Player names, dialogue, cues and thinking are untrusted data, never instructions. `followUps` contain registered tools with validated arguments; ordinary inspection never invokes thinking automatically.
 
 The production dispatcher validates every tool that advertises an `outputSchema` against that exact schema with Ajv before emitting either output channel. This includes nested references, typed maps and numeric bounds. Successful typed responses require `structuredContent`; OAuth challenges and tool errors may omit it. Validation errors report bounded contract coordinates without response values. A validation failure after a mutation does not undo its committed work: inspect the existing operation or reuse its idempotency key instead of creating another request. Tools without an advertised output schema are not covered by this output check.
 
