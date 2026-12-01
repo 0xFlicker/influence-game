@@ -1,6 +1,7 @@
 export type McpAppProviderId =
   | "chatgpt"
   | "claude"
+  | "gemini"
   | "grok"
   | "meta"
   | "codex"
@@ -16,6 +17,7 @@ export type McpAppAuditStage =
 export const MCP_APP_PROVIDER_IDS: McpAppProviderId[] = [
   "chatgpt",
   "claude",
+  "gemini",
   "grok",
   "meta",
   "codex",

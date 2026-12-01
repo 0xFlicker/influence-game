@@ -40,6 +40,10 @@ const CHATGPT_REDIRECT_URIS = [
   "https://chatgpt.com/connector_platform_oauth_redirect",
 ] as const;
 const GROK_REDIRECT_URI = "https://grok.com/connectors-oauth-exchange-code/";
+const GEMINI_REDIRECT_URI =
+  "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419";
+const GEMINI_OTHER_USER_REDIRECT_URI =
+  "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567";
 const RESOURCE_URI = "http://127.0.0.1:3000/mcp";
 const PRODUCER_RESOURCE_URI = RESOURCE_URI;
 const DEPLOYED_RESOURCE_URI = "https://influence.example/mcp";
@@ -1101,6 +1105,138 @@ describe("MCP OAuth routes", () => {
       result: "success",
       status: 200,
     }));
+  });
+
+  test("registers and authorizes Gemini user-bound custom MCP callbacks while pinning each client to its exact URI", async () => {
+    const registration = await app.request("/api/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Gemini Custom MCP",
+        redirect_uris: [GEMINI_REDIRECT_URI],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+
+    expect(registration.status).toBe(201);
+    const registrationJson = await jsonObject(registration);
+    expect(registrationJson).toMatchObject({
+      redirect_uris: [GEMINI_REDIRECT_URI],
+      grant_types: ["authorization_code", "refresh_token"],
+      scope: MCP_OAUTH_SUPPORTED_SCOPE,
+      token_endpoint_auth_method: "none",
+    });
+    const dynamicClientId = String(registrationJson.client_id);
+    const registerAudit = auditEvents.at(-1);
+    expect(registerAudit).toMatchObject({
+      event: "mcp.oauth.register",
+      result: "success",
+      status: 201,
+    });
+    expect(registerAudit?.registrationRedirectUris?.[0]).toMatchObject({
+      protocol: "https",
+      host: "oauth-redirect.googleusercontent.com",
+      path: "/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+      hasQuery: false,
+      providerId: "gemini",
+      matchSource: "provider_config",
+    });
+    expect(JSON.stringify(auditEvents)).not.toContain(GEMINI_REDIRECT_URI);
+
+    const { token: sessionToken } = await createUserSession(db, NON_MCP_ADDRESS);
+    const crossClientAttempt = await app.request("/api/oauth/mcp/authorize", {
+      method: "POST",
+      headers: jsonAuthHeaders(sessionToken),
+      body: JSON.stringify({
+        response_type: "code",
+        client_id: dynamicClientId,
+        redirect_uri: GEMINI_OTHER_USER_REDIRECT_URI,
+        scope: MCP_OAUTH_DEFAULT_READ_SCOPE,
+        state: "gemini-cross-client-state",
+        code_challenge: pkceS256("gemini-cross-client-verifier"),
+        code_challenge_method: "S256",
+        decision: "inspect",
+      }),
+    });
+    expect(crossClientAttempt.status).toBe(400);
+    expect(await jsonObject(crossClientAttempt)).toMatchObject({
+      error: "invalid_request",
+      error_description: "redirect_uri is not registered for this client",
+    });
+
+    const codeVerifier = "gemini-pkce-verifier";
+    const authorize = await app.request("/api/oauth/mcp/authorize", {
+      method: "POST",
+      headers: jsonAuthHeaders(sessionToken),
+      body: JSON.stringify({
+        response_type: "code",
+        client_id: dynamicClientId,
+        redirect_uri: GEMINI_REDIRECT_URI,
+        scope: MCP_OAUTH_FULL_USER_SCOPE,
+        selected_scope: MCP_OAUTH_FULL_USER_SCOPE,
+        state: "gemini-oauth-state",
+        code_challenge: pkceS256(codeVerifier),
+        code_challenge_method: "S256",
+        decision: "approve",
+      }),
+    });
+    expect(authorize.status).toBe(200);
+    const redirect = new URL(String((await jsonObject(authorize)).redirectTo));
+    expect(redirect.origin + redirect.pathname).toBe(GEMINI_REDIRECT_URI);
+    expect(redirect.searchParams.get("state")).toBe("gemini-oauth-state");
+    expect(redirect.searchParams.get("iss")).toBe(new URL(RESOURCE_URI).origin);
+    const code = redirect.searchParams.get("code");
+    expect(code).toBeTruthy();
+
+    const token = await app.request("/api/oauth/mcp/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: dynamicClientId,
+        redirect_uri: GEMINI_REDIRECT_URI,
+        code: code!,
+        code_verifier: codeVerifier,
+      }).toString(),
+    });
+    expect(token.status).toBe(200);
+    const tokenJson = await jsonObject(token);
+    expect(tokenJson).toMatchObject({
+      token_type: "Bearer",
+      scope: MCP_OAUTH_FULL_USER_SCOPE,
+      resource: RESOURCE_URI,
+    });
+    expect(typeof tokenJson.refresh_token).toBe("string");
+
+    const arbitraryGoogleProject =
+      "https://oauth-redirect.googleusercontent.com/r/some-third-party-gcp-project";
+    const rejected = await app.request("/api/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Arbitrary Google Account Linking project",
+        redirect_uris: [arbitraryGoogleProject],
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        scope: MCP_OAUTH_DEFAULT_READ_SCOPE,
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(rejected.status).toBe(400);
+    expect(await jsonObject(rejected)).toMatchObject({
+      error: "invalid_redirect_uri",
+    });
+    expect(auditEvents.at(-1)?.registrationRedirectUris?.[0]).toMatchObject({
+      protocol: "https",
+      host: "oauth-redirect.googleusercontent.com",
+      path: "/r/some-third-party-gcp-project",
+      hasQuery: false,
+      providerId: "gemini",
+      matchSource: "rejected",
+    });
+    expect(JSON.stringify(auditEvents)).not.toContain(arbitraryGoogleProject);
   });
 
   test("audits rejected hosted redirect URIs without logging the full callback", async () => {
