@@ -1,4 +1,5 @@
 import { providerDeadlineSignal } from "./provider-deadline";
+import { reasoningOutputTokenFloor } from "./reasoning-output-budget";
 import { ContextSpans } from "./context-adaptation";
 import { ALLIANCE_INTRODUCTION_INSTRUCTIONS, allianceIntroductionArtifact,
   type AllianceIntroductionContext, type AllianceIntroductionResult } from "./alliance-introductions";
@@ -1175,7 +1176,7 @@ export class LLMHouseInterviewer implements IHouseInterviewer {
   }
 
   private applyStructuredTokenFloor(maxTokens: number): number {
-    return Math.max(maxTokens, 8192);
+    return Math.max(maxTokens, reasoningOutputTokenFloor(this.requestedReasoningEffort()));
   }
 
   private structuredOutputSignalFactory(): (() => AbortSignal) | undefined {

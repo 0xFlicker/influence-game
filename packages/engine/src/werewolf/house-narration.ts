@@ -1,6 +1,7 @@
 import {createExactStructuredOutputArtifact, type StructuredDomainDecodeResult} from "../structured-output";
 import {ProviderExecutionCoordinator, providerLogicalCallId, type ProviderExecutionHooks} from "../provider-execution";
 import {executeModelInvocation} from "../provider-adapters";
+import {REASONING_OUTPUT_TOKEN_FLOORS} from "../reasoning-output-budget";
 import {providerDeadlineSignal} from "../provider-deadline";
 import type {LlmProviderRuntime} from "../llm-client";
 import type {WerewolfAudience} from "./observation";
@@ -109,7 +110,7 @@ export async function generateWerewolfHouseNarration(options: {events: readonly 
     requestSignalFactory: () => providerDeadlineSignal(300_000),
     invocation: {messages: [
       {role: "system", content: houseNarrationInstructions(scoped.announcementKind)},
-      {role: "user", content: JSON.stringify(scoped)}], result: {kind: "structured", artifact: werewolfHouseNarrationArtifact(scoped.requestedParts)}, outputTokenLimit: 4096},
+      {role: "user", content: JSON.stringify(scoped)}], result: {kind: "structured", artifact: werewolfHouseNarrationArtifact(scoped.requestedParts)}, outputTokenLimit: REASONING_OUTPUT_TOKEN_FLOORS.low},
     validate: (_outcome, value) => value ? {status: "usable", value} : {status: "unusable", kind: "undecodable_structured_output", message: "Missing House narration"}});
     callIds[part] = providerLogicalCallId(event.gameId,coordinate);
     Object.assign(copy,result.value);

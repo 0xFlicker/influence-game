@@ -8,6 +8,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { GoogleGenAI } from "@google/genai";
 import { AnthropicProviderAdapter } from "./anthropic-provider-adapter";
 import { GoogleProviderAdapter } from "./google-provider-adapter";
+import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { DEFAULT_LM_STUDIO_TIMEOUT_MS } from "./local-inference";
 import type {
   ChatCompletion,
@@ -641,9 +642,11 @@ export function compileMetaMuseResponsesRequest(
   runtime: ProviderRuntimeDescriptor,
 ): ResponseCreateParamsNonStreaming {
   const body = compileOpenAIResponsesRequest(invocation, runtime) as unknown as Record<string, unknown>;
-  if (typeof body.max_output_tokens === "number" && body.max_output_tokens < META_MUSE_MIN_OUTPUT_TOKENS) {
-    body.max_output_tokens = META_MUSE_MIN_OUTPUT_TOKENS;
-  }
+  const effort = requestedReasoningEffort(invocation, runtime);
+  body.max_output_tokens = resolveProviderOutputTokenLimit(invocation, runtime, effort, {
+    minFloor: META_MUSE_MIN_OUTPUT_TOKENS,
+    reasoningActive: runtime.modelCapabilities.supportsReasoningEffort,
+  });
   return body as unknown as ResponseCreateParamsNonStreaming;
 }
 
@@ -769,11 +772,14 @@ export function compileOpenAIResponsesRequest(
   const reasoningEffort = requestedReasoningEffort(invocation, runtime);
   const summary = runtime.modelCapabilities.supportsReasoningEffort
     ? invocation.reasoning?.summary ?? runtime.openAIReasoningSummary : undefined;
+  const maxOutputTokens = resolveProviderOutputTokenLimit(invocation, runtime, reasoningEffort, {
+    reasoningActive: runtime.modelCapabilities.supportsReasoningEffort,
+  });
   const body: Record<string, unknown> = {
     model: runtime.modelId,
     input,
     ...(instructions && { instructions }),
-    max_output_tokens: invocation.outputTokenLimit,
+    max_output_tokens: maxOutputTokens,
     store: false,
     ...(runtime.openAIServiceTier && { service_tier: runtime.openAIServiceTier }),
     ...(invocation.promptCache && {
@@ -819,19 +825,21 @@ export function compileChatCompletionsRequest(
     model: runtime.modelId,
     messages: invocation.messages.map(chatMessage),
   };
+  const reasoningEffort = requestedReasoningEffort(
+    invocation,
+    runtime,
+  );
   body[runtime.modelCapabilities.usesMaxCompletionTokens
     ? "max_completion_tokens"
-    : "max_tokens"] = invocation.outputTokenLimit;
+    : "max_tokens"] = resolveProviderOutputTokenLimit(invocation, runtime, reasoningEffort, {
+    reasoningActive: runtime.modelCapabilities.supportsReasoningEffort,
+  });
   if (
     invocation.temperature !== undefined &&
     runtime.modelCapabilities.supportsTemperature
   ) {
     body.temperature = invocation.temperature;
   }
-  const reasoningEffort = requestedReasoningEffort(
-    invocation,
-    runtime,
-  );
   if (reasoningEffort) body.reasoning_effort = reasoningEffort;
 
   if (invocation.result.kind === "structured") {

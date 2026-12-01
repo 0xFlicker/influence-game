@@ -197,7 +197,7 @@ describe("native Google (Gemini Interactions)", () => {
       system_instruction: "Rules",
       input: [{ type: "user_input", content: [{ type: "text", text: "Choose" }] }],
       generation_config: {
-        max_output_tokens: 2048,
+        max_output_tokens: 16_384,
         thinking_level: "low",
         thinking_summaries: "auto",
       },

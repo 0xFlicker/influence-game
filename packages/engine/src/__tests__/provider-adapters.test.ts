@@ -118,7 +118,7 @@ it.each([
     allowedReasoningEfforts: model.allowedReasoningEfforts,
   });
   expect(body).toMatchObject({
-    [tokenLimitField]: structuredInvocation.outputTokenLimit,
+    [tokenLimitField]: 16_384,
     reasoning_effort: "low",
     response_format: { type: "json_schema", json_schema: { strict: true } },
   });
@@ -604,7 +604,7 @@ describe("provider-native adapters", () => {
       store: false,
       service_tier: "flex",
       reasoning: { effort: "medium", summary: "auto" },
-      max_output_tokens: 4_096,
+      max_output_tokens: 32_768,
       prompt_cache_options: { ttl: "30m" },
     });
     expect(withFallbacks).not.toHaveProperty("tools");
@@ -623,7 +623,7 @@ describe("provider-native adapters", () => {
 
     expect(grokBody).toMatchObject({
       model: "grok-4-5",
-      max_tokens: 4_096,
+      max_tokens: 32_768,
       temperature: 0.65,
       reasoning_effort: "medium",
     });
@@ -631,7 +631,7 @@ describe("provider-native adapters", () => {
     expect(grokBody.response_format).toMatchObject({type: "json_schema"});
     expect(glmBody).toMatchObject({
       model: "glm-5-2",
-      max_tokens: 4_096,
+      max_tokens: 32_768,
       temperature: 0.65,
       reasoning_effort: "medium",
     });
@@ -773,9 +773,9 @@ describe("provider-native adapters", () => {
 
     expect(result.catalogId).toBe("katana:grok-4-5");
     expect(openaiRequests).toHaveLength(1);
-    expect(openaiRequests[0]).toHaveProperty("max_output_tokens", 4_096);
+    expect(openaiRequests[0]).toHaveProperty("max_output_tokens", 32_768);
     expect(katanaRequests).toHaveLength(1);
-    expect(katanaRequests[0]).toHaveProperty("max_tokens", 4_096);
+    expect(katanaRequests[0]).toHaveProperty("max_tokens", 32_768);
     expect(katanaRequests[0]).toHaveProperty("reasoning_effort", "medium");
     expect(records.map((record) => [
       record.attemptOrdinal,
@@ -931,15 +931,15 @@ describe("provider-native adapters", () => {
       },
     });
     expect(body.tool_choice).toBeUndefined();
-    // The 256-token fixture cap is floored so Meta reasoning tokens cannot
-    // starve visible structured output.
-    expect(body.max_output_tokens).toBe(2_048);
+    // The 256-token fixture cap is floored to the standardized reasoning budget
+    // so Meta reasoning tokens cannot starve visible structured output.
+    expect(body.max_output_tokens).toBe(32_768);
   });
 
   it("keeps larger Meta Muse output limits unchanged", () => {
     const meta = runtime("meta-muse:muse-spark-1.3-contributor", {} as OpenAI);
-    const body = compileMetaMuseResponsesRequest(invocation, meta) as unknown as Record<string, unknown>;
-    expect(body.max_output_tokens).toBe(4_096);
+    const body = compileMetaMuseResponsesRequest({ ...invocation, outputTokenLimit: 48_000 }, meta) as unknown as Record<string, unknown>;
+    expect(body.max_output_tokens).toBe(48_000);
   });
 
   it("decodes Muse JSON responses and rejects prose", async () => {

@@ -1,4 +1,5 @@
 import { providerDeadlineSignal } from "./provider-deadline";
+import { REASONING_OUTPUT_TOKEN_FLOORS, reasoningOutputTokenFloor } from "./reasoning-output-budget";
 import { CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION, type InfluenceDecisionContractVersion, withDecisionSpeech, validateDecisionSpeech, decisionSpeechPolicy } from "./influence-decision-speech";
 import { speechDraftingGuidance } from "./speech-budget";
 import { HOUSE_CAST } from "./house-personas";
@@ -5811,11 +5812,11 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
    * lobby chat) and more headroom for complex decisions (votes and format actions).
    * Structured output (JSON schema) adds ~200-400 tokens of formatting overhead.
    */
-  private static REASONING_TOKEN_OVERHEAD = 8192;
-  private static REASONING_OVERHEAD_HIGH = 16384;
-  private static REASONING_OVERHEAD_LOW = 4096;
+  private static REASONING_TOKEN_OVERHEAD = REASONING_OUTPUT_TOKEN_FLOORS.medium;
+  private static REASONING_OVERHEAD_HIGH = REASONING_OUTPUT_TOKEN_FLOORS.high;
+  private static REASONING_OVERHEAD_LOW = REASONING_OUTPUT_TOKEN_FLOORS.low;
   private static MIN_MESSAGE_TOKENS = 4096;
-  private static MIN_STRUCTURED_TOKENS = 8192;
+  private static MIN_STRUCTURED_TOKENS = REASONING_OUTPUT_TOKEN_FLOORS.low;
 
   /** JSON Schema for structured AgentResponse output (thinking + message) */
   private static readonly AGENT_RESPONSE_FORMAT = {
@@ -6176,9 +6177,12 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     options?: LlmCallOptions,
   ): Promise<AgentResponse> {
     const reasoning = this.usesReasoningBudget();
-    const overhead = options?.reasoningOverhead ?? InfluenceAgent.REASONING_TOKEN_OVERHEAD;
+    const effort = this.requestedReasoningEffort(options);
+    const overhead = reasoning
+      ? Math.max(options?.reasoningOverhead ?? 0, reasoningOutputTokenFloor(effort))
+      : 0;
     let effectiveMaxTokens = this.applyMessageTokenFloor(
-      reasoning ? maxTokens + overhead : maxTokens,
+      reasoning ? Math.max(maxTokens, overhead) : maxTokens,
     );
     const maxAttempts = this.structuredCallMaxAttempts ?? 2;
     const sourceKey = options?.action
@@ -6286,9 +6290,12 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     options?: LlmCallOptions,
   ): Promise<TDomainValue & { decisionId?: UUID }> {
     const reasoning = this.usesReasoningBudget();
-    const overhead = options?.reasoningOverhead ?? InfluenceAgent.REASONING_TOKEN_OVERHEAD;
+    const effort = this.requestedReasoningEffort(options);
+    const overhead = reasoning
+      ? Math.max(options?.reasoningOverhead ?? 0, reasoningOutputTokenFloor(effort))
+      : 0;
     let effectiveMaxTokens = this.applyStructuredTokenFloor(
-      reasoning ? maxTokens + overhead : maxTokens,
+      reasoning ? Math.max(maxTokens, overhead) : maxTokens,
     );
     const maxAttempts = this.structuredCallMaxAttempts ?? 2; // 1 initial + 1 retry
     const sourceKey = options?.action ? `${this.name}/${options.action}` : this.name;

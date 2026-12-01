@@ -1,5 +1,6 @@
 import { ApiError, GoogleGenAI, type GoogleGenAIInteraction, type Interactions } from "@google/genai";
 import type { LlmProviderAdapter, ModelInvocation, ProviderModelOutcome, ProviderNativeRequest, ProviderRuntimeDescriptor } from "./model-invocation";
+import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { classifyProviderError, type ProviderAttemptAccountingFacts, type ProviderAttemptFailureOutcome } from "./provider-execution";
 import { parseProviderImageUri } from "./provider-images";
 
@@ -164,6 +165,11 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
     const effort = runtime.reasoningPolicy === "action-policy"
       ? invocation.reasoning?.effort ?? "low"
       : runtime.reasoningPolicy;
+    const outputTokenLimit = resolveProviderOutputTokenLimit(
+      invocation,
+      runtime,
+      native.thinking === "level" ? effort : undefined,
+    );
     const body: InteractionBody = {
       model: runtime.modelId,
       input: steps,
@@ -173,7 +179,7 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
       service_tier: runtime.googleServiceTier ?? "standard",
       ...(system.length && { system_instruction: system.join("\n\n") }),
       generation_config: {
-        max_output_tokens: invocation.outputTokenLimit,
+        max_output_tokens: outputTokenLimit,
         ...(native.thinking === "level" && {
           thinking_level: effort,
           thinking_summaries: "auto",

@@ -47,8 +47,10 @@ and [context/thinking docs](https://aistudio.google.com/docs/thinking):
   user/assistant messages become `user_input` / `model_output` steps. Tool history
   and assistant prefilling are rejected.
 - Reasoning uses frozen `low` / `medium` / `high` `generation_config.thinking_level`
-  with `thinking_summaries: "auto"`. `generation_config.max_output_tokens` carries
-  the owning invocation's output limit (which includes thought tokens on Gemini).
+  with `thinking_summaries: "auto"`. `generation_config.max_output_tokens` uses
+  the standardized reasoning effort floor (`16,384` / `32,768` / `65,536`,
+  clamped to each model's documented `outputTokens` ceiling such as `32,768` on
+  Carbon/Argon) on structured turns so thought tokens do not starve JSON output.
 - Structured turns send `response_format: { type: "text", mime_type: "application/json", schema }`.
   Because Gemini's constrained decoding ignores string-length and unique-item
   keywords, local Ajv + semantic validation inside the attempt boundary remains

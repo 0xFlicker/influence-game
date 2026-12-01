@@ -154,7 +154,7 @@ describe("dedicated retrospective invocation", () => {
     expect(generated!.instructions).not.toContain("I suspected then");
     expect(generated!.instructions).toContain("no pass, production cue, gameplay action, strategy update or private-thinking field");
     expect(generated!.reasoning?.effort).toBe("high");
-    expect(generated!.max_output_tokens).toBe(RETROSPECTIVE_OUTPUT_TOKEN_LIMIT);
+    expect(generated!.max_output_tokens).toBe(65_536);
     expect(generated!.tool_choice).toBeUndefined();
     expect(generated!.parallel_tool_calls).toBeUndefined();
     expect(generated!.tools).toBeUndefined();

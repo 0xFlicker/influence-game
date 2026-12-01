@@ -54,7 +54,7 @@ describe("native Anthropic", () => {
     const request = adapter.compile(invocation, runtime);
     const outcome = await adapter.dispatch(request, { maxRetries: 0, headers: {} });
     expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ model: model.modelId, max_tokens: 2048, system: "Rules",
+    expect(requests[0]).toMatchObject({ model: model.modelId, max_tokens: 16_384, system: "Rules",
       thinking: { type: "adaptive", display: "summarized" }, output_config: { effort: "low", format: { type: "json_schema" } },
       cache_control: { type: "ephemeral", ttl: "5m" } });
     expect(requests[0]).not.toHaveProperty("temperature");
