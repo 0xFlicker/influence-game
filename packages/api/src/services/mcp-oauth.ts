@@ -553,7 +553,7 @@ export function describeMcpOAuthClientRegistrationForAudit(
   return {
     registrationRedirectUriCount: redirectUris?.length,
     registrationRedirectUris: redirectUris
-      ?.slice(0, 5)
+      ?.slice(0, 10)
       .map((redirectUri) =>
         createRedirectAuditDetail(redirectUri, registeredRedirectMatchSource(redirectUri))
       ),

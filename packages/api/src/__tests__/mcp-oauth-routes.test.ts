@@ -42,6 +42,14 @@ const CHATGPT_REDIRECT_URIS = [
 const GROK_REDIRECT_URI = "https://grok.com/connectors-oauth-exchange-code/";
 const GEMINI_REDIRECT_URI =
   "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419";
+const GEMINI_REDIRECT_URIS = [
+  "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+  "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+  GEMINI_REDIRECT_URI,
+  "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
+  "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
+  "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
+] as const;
 const GEMINI_OTHER_USER_REDIRECT_URI =
   "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567";
 const RESOURCE_URI = "http://127.0.0.1:3000/mcp";
@@ -1113,7 +1121,7 @@ describe("MCP OAuth routes", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         client_name: "Gemini Custom MCP",
-        redirect_uris: [GEMINI_REDIRECT_URI],
+        redirect_uris: [...GEMINI_REDIRECT_URIS],
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         token_endpoint_auth_method: "none",
@@ -1123,7 +1131,7 @@ describe("MCP OAuth routes", () => {
     expect(registration.status).toBe(201);
     const registrationJson = await jsonObject(registration);
     expect(registrationJson).toMatchObject({
-      redirect_uris: [GEMINI_REDIRECT_URI],
+      redirect_uris: [...GEMINI_REDIRECT_URIS],
       grant_types: ["authorization_code", "refresh_token"],
       scope: MCP_OAUTH_SUPPORTED_SCOPE,
       token_endpoint_auth_method: "none",
@@ -1134,8 +1142,10 @@ describe("MCP OAuth routes", () => {
       event: "mcp.oauth.register",
       result: "success",
       status: 201,
+      registrationRedirectUriCount: 6,
     });
-    expect(registerAudit?.registrationRedirectUris?.[0]).toMatchObject({
+    expect(registerAudit?.registrationRedirectUris).toHaveLength(6);
+    expect(registerAudit?.registrationRedirectUris?.[2]).toMatchObject({
       protocol: "https",
       host: "oauth-redirect.googleusercontent.com",
       path: "/r/user_bound_custom-mcp-29176efe67341fa121da5419",
@@ -1143,7 +1153,17 @@ describe("MCP OAuth routes", () => {
       providerId: "gemini",
       matchSource: "provider_config",
     });
-    expect(JSON.stringify(auditEvents)).not.toContain(GEMINI_REDIRECT_URI);
+    expect(registerAudit?.registrationRedirectUris?.[5]).toMatchObject({
+      protocol: "https",
+      host: "oauth-redirect.googleusercontent.com",
+      path: "/a/user_bound_custom-mcp-29176efe67341fa121da5419",
+      hasQuery: false,
+      providerId: "gemini",
+      matchSource: "provider_config",
+    });
+    for (const uri of GEMINI_REDIRECT_URIS) {
+      expect(JSON.stringify(auditEvents)).not.toContain(uri);
+    }
 
     const { token: sessionToken } = await createUserSession(db, NON_MCP_ADDRESS);
     const crossClientAttempt = await app.request("/api/oauth/mcp/authorize", {

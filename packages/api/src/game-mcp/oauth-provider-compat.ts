@@ -60,18 +60,19 @@ export const MCP_OAUTH_GEMINI_REDIRECT_HOSTS = [
 const GEMINI_REDIRECT_HOST_SET = new Set<string>(MCP_OAUTH_GEMINI_REDIRECT_HOSTS);
 
 /**
- * Gemini Connected Apps generates a per-user custom MCP callback path under
- * Google's OAuth redirect relay:
- * `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-<hex>`.
+ * Gemini Connected Apps registers six per-user custom MCP callback URLs across
+ * Google's OAuth redirect relay hosts (both `/r/` web redirect and `/a/` App
+ * Flip redirect paths):
+ * `https://oauth-redirect{,-sandbox,-test}.googleusercontent.com/{r,a}/user_bound_custom-mcp-<hex>`.
  *
- * We intentionally do NOT allow generic `/r/*`, because third-party Google
- * Cloud / Account Linking projects also share `oauth-redirect.googleusercontent.com/r/<project-id>`.
+ * We intentionally do NOT allow generic `/{r,a}/*`, because third-party Google
+ * Cloud / Account Linking projects also share `oauth-redirect.googleusercontent.com/{r,a}/<project-id>`.
  * Normal GCP project IDs forbid underscores and are capped at 30 chars, so
  * requiring the exact `user_bound_custom-mcp-` prefix plus a 16-64 lowercase
  * hex suffix scopes trust to Gemini's internal custom-MCP namespace.
  */
 const GEMINI_USER_BOUND_MCP_PATH_PATTERN =
-  /^\/r\/user_bound_custom-mcp-[0-9a-f]{16,64}$/;
+  /^\/[ra]\/user_bound_custom-mcp-[0-9a-f]{16,64}$/;
 
 export function isGeminiUserBoundMcpRedirectUri(redirectUri: string): boolean {
   let url: URL;
