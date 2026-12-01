@@ -102,7 +102,6 @@ export async function generateVisualImage(request: VisualImageRequest, journal: 
 export function googleImageFormat(request: Pick<VisualImageRequest, "width" | "height" | "references">): {
   type: "image";
   image_size: "1K" | "2K";
-  delivery: "inline";
   aspect_ratio?: string;
 } {
   const { width, height, references } = request;
@@ -122,7 +121,6 @@ export function googleImageFormat(request: Pick<VisualImageRequest, "width" | "h
   return {
     type: "image",
     image_size,
-    delivery: "inline",
     ...(aspect_ratio && { aspect_ratio }),
   };
 }

@@ -116,10 +116,11 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
         ],
       },
     ],
-    response_format: { type: "image", image_size: "2K", delivery: "inline", aspect_ratio: "16:9" },
+    response_format: { type: "image", image_size: "2K", aspect_ratio: "16:9" },
   });
-  // Google Interactions v1 rejects response_format.mime_type="image/png"
+  // Google Interactions v1 rejects response_format.mime_type="image/png" and response_format.delivery
   expect(seen[0]!.body.response_format).not.toHaveProperty("mime_type");
+  expect(seen[0]!.body.response_format).not.toHaveProperty("delivery");
   expect(seen[0]!.body).not.toHaveProperty("service_tier");
   expect(seen[1]!.body).toMatchObject({
     model: "gemini-3-pro-image",
@@ -132,9 +133,10 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
         ],
       },
     ],
-    response_format: { type: "image", image_size: "2K", delivery: "inline" },
+    response_format: { type: "image", image_size: "2K" },
   });
   expect(seen[1]!.body.response_format).not.toHaveProperty("mime_type");
+  expect(seen[1]!.body.response_format).not.toHaveProperty("delivery");
   expect(seen[1]!.body.response_format).not.toHaveProperty("aspect_ratio");
   expect(seen[2]!.body.response_format).toMatchObject({ aspect_ratio: "21:9", image_size: "2K" });
 });
