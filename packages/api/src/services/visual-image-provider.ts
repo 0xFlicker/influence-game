@@ -8,6 +8,22 @@ import { DEFAULT_VISUAL_IMAGE_MODEL, type VisualImageModelId } from "@influence/
 export type VisualImageProvider = "openai" | "xai" | "google";
 export const GOOGLE_FALLBACK_IMAGE_MODEL = "gemini-nano-banana-2.1" as const;
 
+const OPAQUE_CUTOUT_BACKDROP =
+  "solid flat uniform neutral mid-grey (#808080) studio cyclorama background, soft even edge lighting, no cast shadows on background, no scenery, no floor line, no checkerboard pattern";
+
+/**
+ * Opaque-only image models (such as Gemini Nano Banana) draw fake checkerboard
+ * patterns if asked for a "transparent background with real alpha". Replace
+ * transparency directives with a flat neutral cyclorama suited for BiRefNet cutout.
+ */
+export function adaptPromptForOpaqueProvider(prompt: string, background: "opaque" | "transparent"): string {
+  if (background !== "transparent") return prompt;
+  if (/transparent background with real alpha,\s*no scenery or floor/i.test(prompt)) {
+    return prompt.replace(/transparent background with real alpha,\s*no scenery or floor/gi, OPAQUE_CUTOUT_BACKDROP);
+  }
+  return `${prompt}\nBackground: ${OPAQUE_CUTOUT_BACKDROP}.`;
+}
+
 export interface VisualImageRequest {
   operation: "create" | "edit";
   background: "opaque" | "transparent";
@@ -150,7 +166,7 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
     body = JSON.stringify({
       model,
       input: [
-        { type: "text", text: request.prompt },
+        { type: "text", text: adaptPromptForOpaqueProvider(request.prompt, request.background) },
         ...request.references.map((bytes) => ({
           type: "image",
           mime_type: "image/png",
@@ -244,11 +260,15 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
       || (request.references.length === 0 && request.background === "opaque")
     );
     // Contain preserves all people when aspect ratios diverge significantly.
-    // Close aspect matches (<3%) and empty panoramas use cover to avoid dark border strips.
+    // Close aspect matches (<3%) and empty panoramas use cover to avoid border strips.
+    // Opaque transparent-destined renders pad with mid-grey (#808080) matching the cyclorama
+    // rather than dark #161616 bars so BiRefNet segmentation has clean edges.
     image = await sharp(source)
       .resize(request.width, request.height, {
         fit: useCover ? "cover" : "contain",
-        background: request.background === "transparent" && provider === "openai" ? { r: 0, g: 0, b: 0, alpha: 0 } : "#161616",
+        background: request.background === "transparent"
+          ? (provider === "openai" ? { r: 0, g: 0, b: 0, alpha: 0 } : "#808080")
+          : "#161616",
       }).png().toBuffer();
   } catch (error) {
     // The provider completed its image response. Output validation cannot undo

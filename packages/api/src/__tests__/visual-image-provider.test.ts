@@ -135,6 +135,32 @@ test("Google primary falls back to OpenAI on 503/429 and strips base64 from inco
   expect(JSON.stringify(receipts[0]?.failure)).not.toContain("SECRET_BASE64_SHOULD_NOT_LEAK");
 });
 
+test("adapts transparent character prompts to a flat neutral studio backdrop for Google without altering OpenAI prompts", async () => {
+  const seenPrompts: string[] = [];
+  const portrait = (await sharp({ create: { width: 1696, height: 2528, channels: 3, background: "#808080" } }).png().toBuffer()).toString("base64");
+  globalThis.fetch = Object.assign(async (_url: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { input: Array<{ type: string; text?: string }> };
+    seenPrompts.push(body.input[0]!.text!);
+    return googleSuccess(portrait);
+  }, { preconnect: originalFetch.preconnect });
+
+  const result = await generateVisualImage({
+    operation: "edit",
+    background: "transparent",
+    prompt: "Create a full-body werewolf form. Entire body visible, transparent background with real alpha, no scenery or floor.",
+    width: 1024,
+    height: 1536,
+    references: [Buffer.from(png, "base64")],
+    imageModel: "google:gemini-nano-banana-2.1",
+  }, journal);
+
+  expect(seenPrompts[0]).not.toContain("transparent background");
+  expect(seenPrompts[0]).toContain("solid flat uniform neutral mid-grey (#808080) studio cyclorama background");
+  expect(seenPrompts[0]).toContain("no checkerboard pattern");
+  const meta = await sharp(result.image).metadata();
+  expect([meta.width, meta.height]).toEqual([1024, 1536]);
+});
+
 test("retains transport evidence and never repeats an uncertain paid request", async () => {
   let calls = 0;
   globalThis.fetch = Object.assign(async () => { if (++calls === 1) throw new TypeError("network"); return success(); }, { preconnect: originalFetch.preconnect });

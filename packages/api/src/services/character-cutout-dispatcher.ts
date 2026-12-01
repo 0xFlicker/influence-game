@@ -1,55 +1,155 @@
+import { randomUUID } from "node:crypto";
 import { operationalError } from "@influence/engine/operational-errors";
 import { BatchClient, SubmitJobCommand } from "@aws-sdk/client-batch";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { createCharacterCutoutRoutes } from "../routes/character-cutouts.js";
 import { cutoutMode, expireCutoutLeases, prepareCutoutDemands, reserveCutout } from "./character-cutouts.js";
 
+export interface LocalCutoutRunner {
+  run(job: { jobId: string; token: string; apiUrl: string; image: string; containerName: string }): Promise<number>;
+  stop?(containerName: string): Promise<void>;
+}
+
+const defaultLocalRunner: LocalCutoutRunner = {
+  async run({ jobId, token, apiUrl, image, containerName }) {
+    const child = Bun.spawn([
+      "docker", "run", "--rm", "--name", containerName,
+      "--cpus=2", "--memory=16g", "--memory-swap=16g",
+      "-e", "CUTOUT_API_URL", "-e", "CUTOUT_JOB_ID", "-e", "CUTOUT_JOB_TOKEN",
+      image,
+    ], {
+      env: { ...process.env, CUTOUT_API_URL: apiUrl, CUTOUT_JOB_ID: jobId, CUTOUT_JOB_TOKEN: token },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    return child.exited;
+  },
+  async stop(containerName) {
+    await Bun.spawn(["docker", "stop", "--time", "2", containerName], { stdout: "ignore", stderr: "ignore" }).exited;
+  },
+};
+
 /** One bounded, best-effort loop; database reservations fence multiple API instances. */
-export function startCharacterCutoutDispatcher(db: DrizzleDB, canClaimWork: () => boolean) {
+export function startCharacterCutoutDispatcher(
+  db: DrizzleDB,
+  canClaimWork: () => boolean,
+  options: { pollMs?: number; localRunner?: LocalCutoutRunner } = {},
+) {
   const mode = cutoutMode();
   const client = mode === "aws-batch" ? new BatchClient({ region: process.env.AWS_REGION }) : null;
+  const localRunner = mode === "local" ? (options.localRunner ?? defaultLocalRunner) : null;
+  let localServer: ReturnType<typeof Bun.serve> | null = null;
+  const activeContainers = new Set<string>();
+  const localTasks = new Set<Promise<void>>();
   let stopped = false;
   let running: Promise<void> | null = null;
+
+  function ensureLocalCallbackServer(apiUrl: string) {
+    if (localServer || options.localRunner) return;
+    const url = new URL(apiUrl);
+    const port = Number(url.port || 80);
+    if (!Number.isInteger(port) || port <= 0) return;
+    try {
+      localServer = Bun.serve({ hostname: "0.0.0.0", port, fetch: createCharacterCutoutRoutes(db).fetch });
+    } catch (error) {
+      // If another process (or the API server itself) already listens on this port, reuse it.
+      if ((error as { code?: string })?.code !== "EADDRINUSE") throw error;
+    }
+  }
+
   async function tick() {
     if (stopped || !canClaimWork()) return;
     if (mode !== "disabled") await expireCutoutLeases(db);
     await prepareCutoutDemands(db);
-    if (!client || !canClaimWork()) return;
-    // Capacity is also bounded by the Batch compute environment. This limit avoids
-    // submitting a large backlog whose capabilities would expire in the queue.
+    if ((!client && !localRunner) || !canClaimWork()) return;
+    const maxConcurrent = mode === "local" ? 1 : 2;
+    if (mode === "local" && localTasks.size >= maxConcurrent) return;
+    // Capacity is also bounded by the Batch compute environment (or local host RAM).
+    // This limit avoids submitting a large backlog whose capabilities would expire in the queue.
     const active = await db.select({ id: schema.characterCutouts.id }).from(schema.characterCutouts)
       .where(inArray(schema.characterCutouts.status, ["submitted", "running"]));
     const pending = await db.select({ id: schema.characterCutouts.id }).from(schema.characterCutouts)
-      .where(eq(schema.characterCutouts.status, "pending")).orderBy(asc(schema.characterCutouts.createdAt)).limit(Math.max(0, 2 - active.length));
+      .where(eq(schema.characterCutouts.status, "pending")).orderBy(asc(schema.characterCutouts.createdAt)).limit(Math.max(0, maxConcurrent - active.length));
     for (const row of pending) {
-      if (!canClaimWork()) return;
+      if (stopped || !canClaimWork()) return;
+      if (mode === "local" && localTasks.size >= maxConcurrent) return;
       const reservation = await reserveCutout(db, row.id);
       if (!reservation) continue;
-      try {
-        const result = await client.send(new SubmitJobCommand({
-          jobName: `cutout-${row.id}-${reservation.job.attempts}`, jobQueue: process.env.CUTOUT_BATCH_QUEUE!,
-          jobDefinition: process.env.CUTOUT_BATCH_JOB_DEFINITION!,
-          containerOverrides: { environment: [
-            { name: "CUTOUT_API_URL", value: process.env.CUTOUT_API_URL! },
-            { name: "CUTOUT_JOB_ID", value: row.id }, { name: "CUTOUT_JOB_TOKEN", value: reservation.token },
-          ] },
-        }), { abortSignal: AbortSignal.timeout(30_000) });
-        await db.update(schema.characterCutouts).set({ batchJobId: result.jobId ?? null })
-          .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
-      } catch (error) {
-        // Submission may have succeeded. Keep its fence until lease expiry instead
-        // of immediately issuing another paid job with a second valid capability.
-        console.error("[worker-error]", operationalError("cutout-dispatcher", "batch_submission_unconfirmed",
-          "Batch submission is unconfirmed. The job will wait for claim or expiry.", error, { job_id: row.id }));
-        await db.update(schema.characterCutouts).set({ error: "Batch submission unconfirmed; waiting for claim or expiry" })
-          .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+      if (client) {
+        try {
+          const result = await client.send(new SubmitJobCommand({
+            jobName: `cutout-${row.id}-${reservation.job.attempts}`, jobQueue: process.env.CUTOUT_BATCH_QUEUE!,
+            jobDefinition: process.env.CUTOUT_BATCH_JOB_DEFINITION!,
+            containerOverrides: { environment: [
+              { name: "CUTOUT_API_URL", value: process.env.CUTOUT_API_URL! },
+              { name: "CUTOUT_JOB_ID", value: row.id }, { name: "CUTOUT_JOB_TOKEN", value: reservation.token },
+            ] },
+          }), { abortSignal: AbortSignal.timeout(30_000) });
+          await db.update(schema.characterCutouts).set({ batchJobId: result.jobId ?? null })
+            .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+        } catch (error) {
+          // Submission may have succeeded. Keep its fence until lease expiry instead
+          // of immediately issuing another paid job with a second valid capability.
+          console.error("[worker-error]", operationalError("cutout-dispatcher", "batch_submission_unconfirmed",
+            "Batch submission is unconfirmed. The job will wait for claim or expiry.", error, { job_id: row.id }));
+          await db.update(schema.characterCutouts).set({ error: "Batch submission unconfirmed; waiting for claim or expiry" })
+            .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+        }
+      } else if (localRunner) {
+        const apiUrl = process.env.CUTOUT_API_URL!;
+        const image = process.env.CUTOUT_DOCKER_IMAGE ?? "house-character-cutouts:local";
+        const containerName = `house-cutout-${randomUUID()}`;
+        try {
+          ensureLocalCallbackServer(apiUrl);
+        } catch (error) {
+          console.error("[worker-error]", operationalError("cutout-dispatcher", "local_callback_server_failed",
+            "Local cutout callback server failed to bind.", error, { job_id: row.id }));
+          await db.update(schema.characterCutouts).set({ error: "Local cutout callback server failed to bind; waiting for lease expiry" })
+            .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+          continue;
+        }
+        activeContainers.add(containerName);
+        const task = (async () => {
+          try {
+            const code = await localRunner.run({ jobId: row.id, token: reservation.token, apiUrl, image, containerName });
+            if (code !== 0) {
+              const error = `Local cutout container exited ${code}; lease retained until expiry`;
+              await db.update(schema.characterCutouts).set({ error })
+                .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+            }
+          } catch (error) {
+            console.error("[worker-error]", operationalError("cutout-dispatcher", "local_cutout_failed",
+              "Local cutout runner failed.", error, { job_id: row.id }));
+            await db.update(schema.characterCutouts).set({ error: error instanceof Error ? error.message.slice(0, 500) : "Local cutout runner failed" })
+              .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+          } finally {
+            activeContainers.delete(containerName);
+          }
+        })();
+        localTasks.add(task);
+        void task.finally(() => { localTasks.delete(task); });
       }
     }
   }
   const launch = () => {
     if (!running) running = tick().catch(error => console.error("[worker-error]", operationalError("cutout-dispatcher", "dispatch_iteration_failed", "The cutout dispatcher iteration failed.", error))).finally(() => { running = null; });
   };
-  const timer = setInterval(launch, 15_000);
+  const pollMs = options.pollMs ?? (mode === "local" ? 2_000 : 15_000);
+  const timer = setInterval(launch, pollMs);
   launch();
-  return { async stop() { stopped = true; clearInterval(timer); await running; client?.destroy(); } };
+  return {
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      await running;
+      if (localRunner?.stop) {
+        await Promise.all([...activeContainers].map((name) => localRunner.stop!(name).catch(() => {})));
+      }
+      await Promise.allSettled([...localTasks]);
+      localServer?.stop(true);
+      localServer = null;
+      client?.destroy();
+    },
+  };
 }

@@ -129,3 +129,23 @@ test("worker stores resolved references on candidate, never mutates its immutabl
   expect(candidate!.plan.cast[0]!.variant?.resolved).toBe(true);
   expect(await db.select().from(schema.visualMediaPublications)).toHaveLength(0);
 });
+
+test("forwards selected Google imageModel and skips redundant cutout demand when wolf form already has alpha", async () => {
+  const transparentPixels = Buffer.alloc(64 * 96 * 4, 255);
+  transparentPixels[3] = 0;
+  const transparentWolf = await sharp(transparentPixels, { raw: { width: 64, height: 96, channels: 4 } }).png().toBuffer();
+  let seenModel: string | undefined;
+  const resolved = await resolveCharacterVariants(db, "variants", plan("gemini-test"), {
+    imageModel: "google:gemini-nano-banana-2.1",
+  }, {
+    ...providers,
+    render: async (_db, input) => {
+      seenModel = input.request.imageModel;
+      return { image: transparentWolf, receipt: { ...receipt, provider: "google", model: "gemini-nano-banana-2.1" } };
+    },
+  });
+  expect(seenModel).toBe("google:gemini-nano-banana-2.1");
+  expect(resolved.cast[0]!.variant?.resolved).toBe(true);
+  // Already transparent (e.g. via inline BiRefNet or OpenAI native alpha): do not enqueue a second cutout demand.
+  expect(await db.select().from(schema.characterCutoutDemands)).toHaveLength(0);
+});
