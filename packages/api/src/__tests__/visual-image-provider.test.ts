@@ -80,15 +80,17 @@ test("falls back once to Google Nano Banana for an OpenAI HTML service outage an
 
 test("dispatches Google Nano Banana Interactions requests with aspect/size mapping and ignores interim thought images", async () => {
   const seen: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
-  const wide = (await sharp({ create: { width: 2752, height: 1536, channels: 3, background: "#446688" } }).png().toBuffer()).toString("base64");
+  const wideJpeg = (await sharp({ create: { width: 2752, height: 1536, channels: 3, background: "#446688" } }).jpeg().toBuffer()).toString("base64");
+  const webpRef = await sharp({ create: { width: 16, height: 16, channels: 3, background: "#884466" } }).webp().toBuffer();
   globalThis.fetch = Object.assign(async (url: unknown, init?: RequestInit) => {
     seen.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string>, body: JSON.parse(String(init?.body)) });
-    return googleSuccess(wide);
+    return googleSuccess(wideJpeg);
   }, { preconnect: originalFetch.preconnect });
   const ref = Buffer.from(png, "base64");
-  // 16:9 scene
-  const single = await generateVisualImage({ ...request, width: 1536, height: 864, references: [ref], imageModel: "google:gemini-nano-banana-2.1" }, journal);
-  expect((await sharp(single.image).metadata()).width).toBe(1536);
+  // 16:9 scene (JPEG output normalized to PNG, WebP input reference retains image/webp MIME type)
+  const single = await generateVisualImage({ ...request, width: 1536, height: 864, references: [webpRef], imageModel: "google:gemini-nano-banana-2.1" }, journal);
+  const singleMeta = await sharp(single.image).metadata();
+  expect([singleMeta.format, singleMeta.width, singleMeta.height]).toEqual(["png", 1536, 864]);
   // 2:1 harmonization edit omits aspect_ratio so Gemini can inherit the assembly ratio
   await generateVisualImage({ ...request, operation: "edit", width: 3072, height: 1536, references: [ref], imageModel: "google:gemini-3-pro-image" }, journal);
   // 2:1 empty panorama uses 21:9
@@ -105,13 +107,24 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
     store: false,
     stream: false,
     background: false,
-    response_format: { type: "image", mime_type: "image/png", image_size: "2K", delivery: "inline", aspect_ratio: "16:9" },
+    input: [
+      { type: "text" },
+      { type: "image", mime_type: "image/webp" },
+    ],
+    response_format: { type: "image", image_size: "2K", delivery: "inline", aspect_ratio: "16:9" },
   });
+  // Google Interactions v1 rejects response_format.mime_type="image/png"
+  expect(seen[0]!.body.response_format).not.toHaveProperty("mime_type");
   expect(seen[0]!.body).not.toHaveProperty("service_tier");
   expect(seen[1]!.body).toMatchObject({
     model: "gemini-3-pro-image",
-    response_format: { type: "image", mime_type: "image/png", image_size: "2K", delivery: "inline" },
+    input: [
+      { type: "text" },
+      { type: "image", mime_type: "image/png" },
+    ],
+    response_format: { type: "image", image_size: "2K", delivery: "inline" },
   });
+  expect(seen[1]!.body.response_format).not.toHaveProperty("mime_type");
   expect(seen[1]!.body.response_format).not.toHaveProperty("aspect_ratio");
   expect(seen[2]!.body.response_format).toMatchObject({ aspect_ratio: "21:9", image_size: "2K" });
 });
