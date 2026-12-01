@@ -98,9 +98,12 @@ describe("MCP App provider audit hints", () => {
   test("accepts bounded Gemini user-bound custom MCP callbacks and rejects arbitrary Google relay paths", () => {
     const validCallbacks = [
       "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+      "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
       "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567",
       "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+      "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
       "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+      "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
     ];
     for (const callback of validCallbacks) {
       expect(providerRedirectRuleForUri(callback)).toEqual({
@@ -120,6 +123,8 @@ describe("MCP App provider audit hints", () => {
     const observed = validCallbacks[0]!;
     const rejectedCallbacks = [
       "https://oauth-redirect.googleusercontent.com/r/arbitrary-gcp-project-id",
+      "https://oauth-redirect.googleusercontent.com/a/arbitrary-gcp-project-id",
+      "https://oauth-redirect.googleusercontent.com/x/user_bound_custom-mcp-29176efe67341fa121da5419",
       "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-",
       "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1234",
       "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-zzzzzzzzzzzzzzzzzzzzzzzz",

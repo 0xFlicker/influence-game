@@ -54,7 +54,7 @@ export const MCP_OAUTH_PROVIDER_REDIRECT_URIS = [
 ];
 ```
 
-Gemini Connected Apps uses a per-user custom MCP instance ID on Google's OAuth redirect relay (`https://oauth-redirect{,-sandbox,-test}.googleusercontent.com/r/user_bound_custom-mcp-<16..64 lowercase hex>`). That bounded pattern is validated in `oauth-provider-compat.ts` with canonical-URL equality (no query, fragment, port, or extra segments) rather than opening generic `/r/*`, because third-party Google Cloud / Account Linking projects also share `/r/<project-id>` (where GCP project IDs forbid underscores and are capped at 30 chars). Each dynamic Gemini registration still pins its `client_id` to its exact registered `redirect_uri`.
+Gemini Connected Apps registers six per-user custom MCP callback URLs on Google's OAuth redirect relay (`https://oauth-redirect{,-sandbox,-test}.googleusercontent.com/{r,a}/user_bound_custom-mcp-<16..64 lowercase hex>`, covering both `/r/` web redirect and `/a/` App Flip paths). That bounded pattern is validated in `oauth-provider-compat.ts` with canonical-URL equality (no query, fragment, port, or extra segments) rather than opening generic `/{r,a}/*`, because third-party Google Cloud / Account Linking projects also share `/{r,a}/<project-id>` (where GCP project IDs forbid underscores and are capped at 30 chars). Each dynamic Gemini registration still pins its `client_id` to its exact registered `redirect_uri` set.
 
 Provider compatibility sits on top of the current single MCP resource:
 
