@@ -15,7 +15,7 @@ import { applyRetrospectiveRecord, prepareRetrospectiveRequest, RetrospectiveCon
 import { freezeRetrospectiveGame, materializeRetrospectiveContext, preflightRetrospectiveContext,
   serializeRetrospectiveContext, type RetrospectiveSpeakerContext } from "../retrospective-context";
 import { prepareRetrospectiveCapacityPolicy, prepareRetrospectiveInvocation,
-  RETROSPECTIVE_OUTPUT_TOKEN_LIMIT, RETROSPECTIVE_SYSTEM_PROMPT } from "../retrospective-invocation";
+  RETROSPECTIVE_SYSTEM_PROMPT } from "../retrospective-invocation";
 import { createStagedAgents } from "../durable-game-runner";
 import type { DurableGameTurnSnapshotV1, PhaseContext } from "../game-runner.types";
 import type { GameTurnIntentV1 } from "../durable-game-turn";
