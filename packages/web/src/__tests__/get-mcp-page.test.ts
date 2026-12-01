@@ -45,6 +45,8 @@ describe("/get-mcp setup page", () => {
 
     expect(clients.map((client) => client.id)).toEqual([
       "chatgpt",
+      "gemini",
+      "antigravity",
       "muse-assistant",
       "muse-code",
       "codex",

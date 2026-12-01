@@ -46,11 +46,13 @@ describe("buildMcpSetupClients", () => {
     expect(chatgpt?.steps?.join(" ")).toContain("Streamable HTTP");
     expect(chatgpt?.steps?.join(" ")).toContain("Leave client ID and client secret blank");
   });
-  it("builds Codex, Claude Code, and Grok setup for the same MCP URL", () => {
+  it("builds Codex, Claude Code, Gemini, Antigravity, and Grok setup for the same MCP URL", () => {
     const clients = buildMcpSetupClients("https://api.influence.example/mcp");
 
     expect(clients.map((client) => client.id)).toEqual([
       "chatgpt",
+      "gemini",
+      "antigravity",
       "muse-assistant",
       "muse-code",
       "codex",
@@ -58,23 +60,44 @@ describe("buildMcpSetupClients", () => {
       "grok-cli",
       "grok-app",
     ]);
-    expect(clients[3]?.commands).toEqual([
+    const gemini = clients.find((client) => client.id === "gemini");
+    expect(gemini?.name).toBe("Gemini");
+    expect(gemini?.commands).toEqual([]);
+    expect(gemini?.steps?.join(" ")).toContain("Connected Apps");
+    expect(gemini?.steps?.join(" ")).toContain("Add a custom app");
+    expect(gemini?.steps?.join(" ")).toContain("https://api.influence.example/mcp");
+    expect(gemini?.steps?.join(" ")).toContain("Leave OAuth client ID and client secret blank");
+
+    const antigravity = clients.find((client) => client.id === "antigravity");
+    expect(antigravity?.name).toBe("Antigravity");
+    expect(antigravity?.commands).toEqual([]);
+    expect(antigravity?.docsUrl).toBe("https://antigravity.google/docs/mcp");
+    expect(antigravity?.steps?.join(" ")).toContain("Customization → Installed → MCP Servers");
+    expect(antigravity?.steps?.join(" ")).toContain("https://api.influence.example/mcp");
+    expect(antigravity?.steps?.join(" ")).toContain("mcp_config.json");
+    expect(antigravity?.steps?.join(" ")).toContain("Authenticate");
+
+    const codex = clients.find((client) => client.id === "codex");
+    expect(codex?.commands).toEqual([
       "codex mcp add the-house-influence --url https://api.influence.example/mcp",
     ]);
     expect(clients[0]).not.toHaveProperty("refreshCommands");
-    expect(clients[4]?.commands).toEqual([
+    const claudeCode = clients.find((client) => client.id === "claude-code");
+    expect(claudeCode?.commands).toEqual([
       "claude mcp add --transport http the-house-influence https://api.influence.example/mcp",
     ]);
-    expect(clients[5]?.commands).toEqual([
+    const grokCli = clients.find((client) => client.id === "grok-cli");
+    expect(grokCli?.commands).toEqual([
       "grok mcp add --transport http the-house-influence https://api.influence.example/mcp",
     ]);
-    expect(clients[6]?.commands).toEqual([]);
-    expect(clients[6]?.steps).toEqual([
+    const grokApp = clients.find((client) => client.id === "grok-app");
+    expect(grokApp?.commands).toEqual([]);
+    expect(grokApp?.steps).toEqual([
       "Open https://grok.com/connectors.",
       "Click New Connector, then select Custom.",
       "Enter the MCP server URL (https://api.influence.example/mcp), then press Add Connector.",
     ]);
-    expect(clients[6]?.authHint).toBe(
+    expect(grokApp?.authHint).toBe(
       "Grok App prompts for OAuth after you press Add Connector.",
     );
     const museCode = clients.find((client) => client.id === "muse-code");
