@@ -165,6 +165,9 @@ The engine and API read LLM provider settings through a shared OpenAI-compatible
 | `API_KAT_IMGNAI_KEY` | unset | Katana router API key. Used only when a game or simulator run explicitly selects the Katana provider profile. |
 | `API_KAT_IMGNAI_SECRET` | unset | Katana router API secret paired with `API_KAT_IMGNAI_KEY`. |
 | `META_MUSE_API_KEY` | unset | Meta Model API key. Used only when a game or simulator run explicitly selects the Meta Muse provider profile. |
+| `ANTHROPIC_API_KEY` | unset | Native Anthropic Messages API key. Used only for `anthropic:` routes (`anthropicUsd` local task budget currency). |
+| `XAI_API_KEY` | unset | Native xAI Responses API key. Used only for `xai:` routes. |
+| `GEMINI_API_KEY` | unset | Native Google Gemini Interactions API key. Used only for `google:` routes (`googleUsd` local task budget currency). |
 | `INFLUENCE_LLM_PREFLIGHT` | enabled | API game start validates the selected provider/model before claiming the run. Set to `off` only for local provider experiments where the model metadata endpoint is incompatible. |
 | `INFLUENCE_LLM_PREFLIGHT_TIMEOUT_MS` | `10000` | Timeout for the API start preflight metadata request. |
 | `INFLUENCE_OPENAI_REASONING_SUMMARY` | `auto` for hosted OpenAI, off for local base URLs | Hosted OpenAI Responses reasoning summary mode: `auto`, `concise`, `detailed`, or `off`. Local OpenAI-compatible base URLs ignore this because they do not implement the hosted summary contract. |

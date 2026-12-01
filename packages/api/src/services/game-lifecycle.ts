@@ -493,8 +493,9 @@ export interface ModelPreflightClient {
   providerLabel: string;
   client: {
     models: {
-      list: () => Promise<{ data?: Array<{ id: string }> }>;
-      retrieve: (modelId: string) => Promise<unknown>;
+      list: () => Promise<{ data?: Array<{ id: string }> } | AsyncIterable<{ id?: string; name?: string }>>;
+      retrieve?: (modelId: string) => Promise<unknown>;
+      get?: (params: { model: string }) => Promise<unknown>;
     };
   };
 }
@@ -506,13 +507,25 @@ export async function preflightSelectedModel(
 ): Promise<void> {
   if (providerProfileId === "katana") {
     const models = await llmConfig.client.models.list();
-    const modelIds = models.data?.map((model) => model.id) ?? [];
+    const modelIds = "data" in models && Array.isArray(models.data)
+      ? models.data.map((model) => model.id)
+      : [];
     if (!modelIds.includes(modelId)) {
       throw new Error(`Model ${modelId} is not available from ${llmConfig.providerLabel}`);
     }
     return;
   }
+  if (providerProfileId === "google") {
+    if (!llmConfig.client.models.get) {
+      throw new Error(`Model preflight is unavailable for ${llmConfig.providerLabel}`);
+    }
+    await llmConfig.client.models.get({ model: modelId });
+    return;
+  }
 
+  if (!llmConfig.client.models.retrieve) {
+    throw new Error(`Model preflight is unavailable for ${llmConfig.providerLabel}`);
+  }
   await llmConfig.client.models.retrieve(modelId);
 }
 
@@ -541,7 +554,11 @@ export async function preflightProviderManifest(
   await Promise.all([...providerEntries].map(async ([providerProfileId, provider]) => {
     if (providerProfileId === "katana") {
       const models = await provider.client.client.models.list();
-      const availableModelIds = new Set(models.data?.map((model) => model.id) ?? []);
+      const availableModelIds = new Set(
+        "data" in models && Array.isArray(models.data)
+          ? models.data.map((model) => model.id)
+          : [],
+      );
       const unavailableModelId = provider.modelIds.find(
         (modelId) => !availableModelIds.has(modelId),
       );

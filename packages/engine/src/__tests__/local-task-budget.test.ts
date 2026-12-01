@@ -8,7 +8,7 @@ import { ProviderCircuitOpenError, ProviderCallBudgetExhaustedError, ProviderJou
 
 async function fixture(run: (path: string, env: NodeJS.ProcessEnv) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "local-task-budget-")), path = join(dir, "ledger.json");
-  const ledger: LocalTaskLedger = { version: 1, limits: { openaiUsd: 15, katanaCredits: 10000, xaiUsd: 15, metaUsd: 0, anthropicUsd: 0 }, prior: { openaiUsd: 0, katanaCredits: 0, xaiUsd: 0, metaUsd: 0, anthropicUsd: 0 }, allowedGameIds: ["g"], entries: [] };
+  const ledger: LocalTaskLedger = { version: 1, limits: { openaiUsd: 15, katanaCredits: 10000, xaiUsd: 15, metaUsd: 0, anthropicUsd: 0, googleUsd: 0 }, prior: { openaiUsd: 0, katanaCredits: 0, xaiUsd: 0, metaUsd: 0, anthropicUsd: 0, googleUsd: 0 }, allowedGameIds: ["g"], entries: [] };
   await writeFile(path, JSON.stringify(ledger));
   try { await run(path, { INFLUENCE_LOCAL_TASK_BUDGET: path }); } finally { await rm(dir, { recursive: true, force: true }); }
 }
@@ -71,6 +71,25 @@ test("Anthropic reserves the higher prompt tier and cannot exceed its separate $
   huge.preparedRequest.body = { max_tokens: 1_000_000 };
   await expect(hooks.onReserve!(huge)).rejects.toThrow("anthropicUsd allowance exhausted");
   await expect(hooks.onReserve!(intent("openai"))).rejects.toThrow("openaiUsd allowance exhausted");
+}));
+
+test("Google reads nested generation_config.max_output_tokens and spends only its separate googleUsd allocation", () => fixture(async (path, env) => {
+  await updateLocalTaskLedger(path, ledger => { ledger.limits.googleUsd = 5; ledger.limits.openaiUsd = 0; });
+  const hooks = withLocalTaskBudget({}, env);
+  const request = intent("gemini", "google:gemini-3.5-flash-lite");
+  request.preparedRequest.transport = "google.interactions";
+  request.preparedRequest.providerProfileId = "google";
+  request.preparedRequest.body = { input: [{ type: "user_input", content: [{ type: "text", text: "hi" }] }], generation_config: { max_output_tokens: 4096 } };
+  await hooks.onReserve!(request);
+  let ledger = JSON.parse(await readFile(path, "utf8")) as LocalTaskLedger;
+  expect(ledger.entries[0]).toMatchObject({ currency: "googleUsd", inputRate: 0.6, outputRate: 5 });
+  await hooks.onTerminal!({ ...request, completedAt: new Date().toISOString(), latencyMs: 1, outcome: { kind: "usable" }, disposition: "accepted",
+    accounting: { usage: { promptTokens: 1000, completionTokens: 200, reasoningTokens: 120 } } });
+  ledger = JSON.parse(await readFile(path, "utf8")) as LocalTaskLedger;
+  expect(ledger.entries[0]!.charged).toBeCloseTo(0.0016);
+  const huge = intent("huge-gemini", "google:gemini-3.5-flash-lite");
+  huge.preparedRequest.body = { generation_config: { max_output_tokens: 2_000_000 } };
+  await expect(hooks.onReserve!(huge)).rejects.toThrow("googleUsd allowance exhausted");
 }));
 test("audio cannot spend for unrelated queued games", () => fixture(async(_path,env)=>{
   await expect(reserveLocalTaskAudio("old-track", "hello", "unrelated", env)).rejects.toThrow("outside");

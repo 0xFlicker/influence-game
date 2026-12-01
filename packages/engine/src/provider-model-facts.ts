@@ -1,6 +1,7 @@
 import openai from "./openai-catalog-snapshot.json";
 import katana from "./katana-catalog-snapshot.json";
 import anthropic from "./anthropic-catalog-snapshot.json";
+import google from "./google-catalog-snapshot.json";
 import { XAI_MODEL_FACTS } from "./xai-model-facts";
 import type { ModelRequestCapabilities, ModelReasoningEffort } from "./model-catalog";
 import type { ModelPricing } from "./token-tracker";
@@ -107,9 +108,26 @@ export const META_MODEL_FACTS: Readonly<Record<string, ProviderModelFacts>> = {
   },
 };
 
+export const GOOGLE_MODEL_FACTS: Readonly<Record<string, ProviderModelFacts>> = Object.fromEntries(
+  Object.entries(google.models).map(([id, row]) => [id, {
+    source: google.source, checkedAt: "checkedAt" in row ? String(row.checkedAt) : google.checkedAt,
+    contextTokens: row.contextTokens, outputTokens: row.outputTokens,
+    pricing: row.pricing, ...("flexPricing" in row && row.flexPricing && { flexPricing: row.flexPricing }),
+    allowedReasoningEfforts: ["low", "medium", "high"],
+    parameters: ["generation_config.max_output_tokens", "generation_config.thinking_level", "generation_config.thinking_summaries", "response_format", "service_tier", "store", "system_instruction"],
+    capabilities: { supportsImageInput: true, supportsStructuredOutput: true, supportsTools: false,
+      supportsReasoningEffort: true, supportsToolReasoningEffort: false,
+      usesMaxCompletionTokens: false, supportsTemperature: false, supportsOpenAIResponses: false,
+      supportsPromptCacheRetention: false,
+      supportsFlexProcessing: "flexPricing" in row && Boolean(row.flexPricing),
+      google: { apiVersion: "v1", transport: "interactions", thinking: "level" } },
+  }]),
+);
+
 export function providerModelFacts(provider: string, model: string): ProviderModelFacts | undefined {
   return (provider === "openai" ? OPENAI_MODEL_FACTS : provider === "katana" ? KATANA_MODEL_FACTS
     : provider === "anthropic" ? ANTHROPIC_MODEL_FACTS
+    : provider === "google" ? GOOGLE_MODEL_FACTS
     : provider === "xai" ? XAI_MODEL_FACTS
     : provider === "meta-muse" ? META_MODEL_FACTS : {})[model];
 }

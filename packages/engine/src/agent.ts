@@ -1757,7 +1757,7 @@ export class InfluenceAgent implements IAgent {
     id: UUID,
     name: string,
     personality: Personality,
-    provider: OpenAI | import("@anthropic-ai/sdk").default | LlmProviderAdapter,
+    provider: OpenAI | import("@anthropic-ai/sdk").default | import("@google/genai").GoogleGenAI | LlmProviderAdapter,
     model = DEFAULT_MODEL_ID,
     backstory?: string,
     memoryStore?: MemoryStore,

@@ -206,7 +206,7 @@ async function runLiveProviderHealthProbe(
     messages: [{ role: "user", content: "Reply with OK." }],
     result: { kind: "text" },
     // Thinking models need room for reasoning before their visible OK.
-    outputTokenLimit: ["meta-muse", "lm-studio", "anthropic"].includes(target.providerProfileId) ? 2_048 : 16,
+    outputTokenLimit: ["meta-muse", "lm-studio", "anthropic", "google"].includes(target.providerProfileId) ? 2_048 : 16,
   };
   const config = createClient(env, {
     providerProfileId: target.providerProfileId,
@@ -240,6 +240,9 @@ async function runLiveProviderHealthProbe(
     }),
     ...(config.openAIServiceTier && {
       openAIServiceTier: config.openAIServiceTier,
+    }),
+    ...(config.googleServiceTier && {
+      googleServiceTier: config.googleServiceTier,
     }),
     position: 0,
     role: "primary",

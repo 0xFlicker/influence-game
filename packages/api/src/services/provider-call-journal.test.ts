@@ -384,7 +384,7 @@ describe("provider call journal", () => {
     const entry = { catalogId: "openai:gpt-6-luna", maxAttempts: 1,
       contextIdentity: () => ({ sourceHash: `sha256:${"a".repeat(64)}`, revision: 0, maxAttempts: 1 }),
       preparedRequest: { transport: "openai.responses", providerProfileId: "openai" as const, catalogId: "openai:gpt-6-luna", model: "gpt-6-luna", body: { service_tier: "flex", input: "Vote", reasoning: { effort: "low" } } },
-      dispatch: async ({ serviceTier }: { serviceTier?: "default" }) => {
+      dispatch: async ({ serviceTier }: { serviceTier?: "default" | "standard" }) => {
         tiers.push(serviceTier ?? "flex");
         if (!serviceTier) throw Object.assign(new Error("capacity"), { status: 429, headers: { "retry-after": "300" }, error: { code: "flex_unavailable" } });
         return { target: "Bea" };
@@ -2162,5 +2162,55 @@ describe("provider call journal", () => {
     expect(storage.puts).toHaveLength(1);
     expect(storage.puts[0]!.body).not.toContain(secret);
     expect(storage.puts[0]!.body).not.toContain("url-secret-value");
+  });
+
+  test("does not deadlock when parallel provider calls race concurrent evidence outbox manifest inserts", async () => {
+    const gameId = await insertGame(db);
+    const ownerEpoch = await insertOwner(db, gameId);
+    const storage = new FakeProviderEvidenceStorage();
+    const hooks = createApiProviderExecutionHooks(db, {
+      gameId,
+      ownerEpoch,
+      evidenceStorage: storage,
+    });
+    const coordinator = new ProviderExecutionCoordinator({ hooks });
+    const runCall = (slot: number) =>
+      coordinator.startCall({
+        ...makeIntent(gameId, ownerEpoch).coordinate,
+        actor: { id: `player-${slot}`, name: `Player ${slot}`, role: "player" },
+        semantic: { version: 1, kind: "phase_call", phase: Phase.LOBBY, round: 1, canonicalEventSequence: 1, callSlot: slot },
+      }).execute({
+        preparedRequest: {
+          transport: "google.interactions",
+          providerProfileId: "google",
+          catalogId: "google:gemini-4-neon",
+          model: "gemini-4-neon",
+          body: { model: "gemini-4-neon", service_tier: "flex", input: [{ type: "user_input", content: [{ type: "text", text: `turn ${slot}` }] }] },
+        },
+        maxAttempts: 1,
+        dispatch: async () => ({ priority: slot }),
+        validate: (response: { priority: number }) => ({ status: "usable", value: response }),
+        accounting: () => ({ effectiveServiceTier: "flex", usage: { promptTokens: 100, completionTokens: 20, totalTokens: 120 } }),
+      });
+
+    // Seed pending evidence then race 7 concurrent calls with outbox flushes across 3 waves.
+    await runCall(1);
+    for (let wave = 0; wave < 3; wave += 1) {
+      const baseSlot = 2 + wave * 7;
+      await Promise.all([
+        ...Array.from({ length: 7 }, (_, index) => runCall(baseSlot + index)),
+        reconcileProviderAttemptEvidence(db, { evidenceStorage: storage, limit: 20 }),
+        reconcileProviderAttemptEvidence(db, { evidenceStorage: storage, limit: 20 }),
+      ]);
+    }
+    await reconcileProviderAttemptEvidence(db, { evidenceStorage: storage, limit: 50 });
+
+    const attempts = await db.select().from(schema.providerCallAttempts)
+      .where(eq(schema.providerCallAttempts.gameId, gameId));
+    expect(attempts).toHaveLength(22);
+    expect(attempts.every((row) => row.status === "terminal" && row.evidenceState === "stored")).toBe(true);
+    const manifests = await db.select().from(schema.gameEvidenceManifests)
+      .where(eq(schema.gameEvidenceManifests.gameId, gameId));
+    expect(manifests).toHaveLength(22);
   });
 });

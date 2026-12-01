@@ -146,6 +146,9 @@
                   "day": {
                     "type": "number"
                   },
+                  "audience": {
+                    "$ref": "#/definitions/WerewolfAudience"
+                  },
                   "phase": {
                     "enum": [
                       "complete",
@@ -239,9 +242,6 @@
                         "type": "null"
                       }
                     ]
-                  },
-                  "audience": {
-                    "$ref": "#/definitions/WerewolfAudience"
                   },
                   "rulesVersion": {
                     "enum": [
@@ -385,6 +385,9 @@
                     "day": {
                       "type": "number"
                     },
+                    "audience": {
+                      "$ref": "#/definitions/WerewolfAudience"
+                    },
                     "phase": {
                       "enum": [
                         "complete",
@@ -478,9 +481,6 @@
                           "type": "null"
                         }
                       ]
-                    },
-                    "audience": {
-                      "$ref": "#/definitions/WerewolfAudience"
                     },
                     "rulesVersion": {
                       "enum": [
@@ -2007,6 +2007,13 @@
           "position"
         ]
       },
+      "WerewolfAudience": {
+        "enum": [
+          "mystery",
+          "omniscient"
+        ],
+        "type": "string"
+      },
       "WerewolfConversationState": {
         "type": "object",
         "properties": {
@@ -2182,13 +2189,6 @@
           "reason",
           "winnerIds"
         ]
-      },
-      "WerewolfAudience": {
-        "enum": [
-          "mystery",
-          "omniscient"
-        ],
-        "type": "string"
       },
       "WerewolfPublicEntry": {
         "anyOf": [

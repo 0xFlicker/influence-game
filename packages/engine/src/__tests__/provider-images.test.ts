@@ -51,6 +51,18 @@ describe("provider image attachments", () => {
     expect(await attachments.request(evidence)).toEqual({ type: "image", source: { type: "url", url: expect.stringContaining("https://") } });
   });
 
+  test("handles Google Interactions inline base64 and URI image blocks", async () => {
+    const attachments = new ProviderImageAttachments(storage().adapter);
+    const body = { type: "image", mime_type: "image/png", data: base64 };
+    const evidence = await attachments.evidence(body);
+    expect(evidence.data).toBe(uri);
+    expect(await attachments.request(evidence)).toEqual({
+      type: "image",
+      mime_type: "image/png",
+      uri: expect.stringContaining("https://"),
+    });
+  });
+
   test("SDK transport sends signed URL; reservation and success evidence contain only durable image references", async () => {
     const s = storage();
     const records: ProviderAttemptRecord[] = [];

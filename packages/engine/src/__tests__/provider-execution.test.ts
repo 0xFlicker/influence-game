@@ -61,7 +61,7 @@ describe("ProviderExecutionCoordinator", () => {
     const entry = { catalogId: "openai:gpt-6-luna", maxAttempts: 1,
       preparedRequest: { transport: "openai.responses", providerProfileId: "openai" as const, catalogId: "openai:gpt-6-luna", model: "gpt-6-luna",
         body: { service_tier: "flex", input: "unchanged", reasoning: { effort: "high" }, text: { format: { type: "json_schema" } } } },
-      dispatch: async ({ serviceTier }: { serviceTier?: "default" }) => {
+      dispatch: async ({ serviceTier }: { serviceTier?: "default" | "standard" }) => {
         tiers.push(serviceTier ?? "flex");
         if (!serviceTier) throw Object.assign(new Error("capacity"), { status: 429, headers: { "retry-after": "300" }, error: { code: "flex_unavailable" } });
         return { target: "Bea" };

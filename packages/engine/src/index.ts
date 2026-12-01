@@ -646,15 +646,19 @@ export {
   createLlmClientFromEnv,
   createLlmProviderRuntimesFromEnv,
   describeLlmProvider,
+  listLlmClientModelIds,
   normalizeOpenAIRequestServiceTier,
   resolveOpenAIReasoningSummaryMode,
 } from "./llm-client";
+export { GoogleProviderAdapter, googleAccounting } from "./google-provider-adapter";
 export type {
   FlexProcessingFetchOptions,
   FlexProcessingObserver,
   FlexTransportDispatchIntent,
   FlexTransportTerminalOutcome,
+  GoogleRequestServiceTier,
   LlmClientConfig,
+  LlmNativeClient,
   LlmProviderRuntime,
   OpenAIReasoningSummaryMode,
   OpenAIRequestServiceTier,

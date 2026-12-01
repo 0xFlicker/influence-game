@@ -285,10 +285,11 @@ async function assertActiveOwner(
   tx: Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0],
   options: CreateApiProviderExecutionHooksOptions,
 ): Promise<void> {
-  // Ownership/adoption locks game then owner. Provider inserts also take a
-  // game FK lock: acquiring owner first can deadlock against a healthy-owner
-  // discovery attempt. Use the same order for every journal transaction.
-  const [game] = await tx.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.id, options.gameId)).for("update");
+  // Ownership/adoption locks game then owner. Use FOR NO KEY UPDATE so
+  // owner/status transitions remain strictly serialized while concurrent
+  // foreign-key FOR KEY SHARE checks (such as outbox inserts into
+  // game_evidence_manifests) never block or deadlock against active turns.
+  const [game] = await tx.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.id, options.gameId)).for("no key update");
   if (!game) throw new Error("Provider journal game not found");
   if (options.episodeLease) {
     const [job] = await tx.select().from(schema.gameEpisodePresentations).where(eq(schema.gameEpisodePresentations.gameId, options.gameId)).for("update");
@@ -300,7 +301,7 @@ async function assertActiveOwner(
     FROM game_run_owners
     WHERE game_id = ${options.gameId}
       AND owner_epoch = ${options.ownerEpoch}
-    FOR UPDATE
+    FOR NO KEY UPDATE
   `);
   const owner = owners[0];
   if (!owner) throw new Error("Provider journal owner not found");
@@ -360,7 +361,7 @@ async function assertProviderDispatchPolicy(
   });
   if (entry.maxCallsPerGame === undefined) return null;
 
-  // assertActiveOwner holds the game-owner row FOR UPDATE, serializing every
+  // assertActiveOwner holds the game-owner row FOR NO KEY UPDATE, serializing every
   // reservation for this game. Counting existing rows therefore atomically
   // consumes the final permitted fallback unit without a refundable counter.
   const budgetKey = config.modelRouting ? `${["house", "system", "producer"].includes(intent.coordinate.actor.role) ? "house" : "contestants"}:${catalogId}` : null;
@@ -1219,6 +1220,13 @@ async function createEvidenceManifestFromOutbox(
       await assertMatchingEvidenceManifest(tx, row.manifestId, values);
       return;
     }
+
+    // Lock the parent game row in KEY SHARE mode before INSERT so FK checks
+    // always follow the global games -> game_run_owners lock order.
+    await tx.select({ id: schema.games.id })
+      .from(schema.games)
+      .where(eq(schema.games.id, row.gameId))
+      .for("key share");
 
     const inserted = await tx.insert(schema.gameEvidenceManifests).values(values)
       .onConflictDoNothing({ target: schema.gameEvidenceManifests.id })

@@ -24,7 +24,7 @@ function assertCurrentSelection(catalogId: string, cutoffs: HouseModelCutoffs = 
 
 export const DEFAULT_CONTESTANT_RECOVERY_CALLS = 24;
 
-export const FREE_MODEL_CATALOG_IDS = ["openai:gpt-6-luna", "katana:deepseek-v4-flash", "meta-muse:muse-spark-1.3-contributor", "anthropic:claude-haiku-5-5", "meta-muse:muse-ember-1.0"] as const;
+export const FREE_MODEL_CATALOG_IDS = ["openai:gpt-6-luna", "katana:deepseek-v4-flash", "meta-muse:muse-spark-1.3-contributor", "anthropic:claude-haiku-5-5", "meta-muse:muse-ember-1.0", "google:gemini-3.5-flash-lite", "google:gemini-3.1-flash-lite"] as const;
 export type ModelPreference = "default" | GameModelSelection;
 
 /** Small game configuration only. Provider evidence and contexts remain in object storage. */

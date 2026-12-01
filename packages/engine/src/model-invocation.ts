@@ -4,6 +4,7 @@ import type {
   ProviderProfileId,
 } from "./model-catalog";
 import type {
+  GoogleRequestServiceTier,
   OpenAIRequestServiceTier,
 } from "./llm-client";
 import type { ProviderAttemptAccountingFacts } from "./provider-execution";
@@ -85,6 +86,7 @@ export interface ProviderRuntimeDescriptor {
   allowedReasoningEfforts?: readonly ModelReasoningEffort[];
   openAIReasoningSummary?: ModelReasoningSummaryMode;
   openAIServiceTier?: OpenAIRequestServiceTier;
+  googleServiceTier?: GoogleRequestServiceTier;
 }
 
 export interface ProviderNativeRequest {
