@@ -134,6 +134,20 @@ describe("durable visual render journal", () => {
     expect((await renderDurableVisualImage(db, { gameId: "visual-game", operationKey: operation.operationKey, request })).receipt.provider).toBe("xai");
   });
 
+  test("persists Google Nano Banana primary attempts and allows OpenAI fallback only after Google availability failure", async () => {
+    const googleRequest = { ...request, imageModel: "google:gemini-nano-banana-2.1" as const };
+    const operation = await reserveVisualRender(db, "visual-game", "scene-google:1", googleRequest);
+    const journal = visualImageJournal(db, operation);
+    const googlePrimary = { provider: "google" as const, model: "gemini-nano-banana-2.1", requestHash: "google-req" };
+    const openaiFallback = { provider: "openai" as const, model: "gpt-image-2.6-flare", requestHash: "openai-fb" };
+    await expect(journal.begin(openaiFallback)).rejects.toThrow("fallback");
+    await journal.begin(googlePrimary);
+    await journal.finish({ ...receipt, ...googlePrimary, requestId: null, status: 503, chargeUncertain: true });
+    await journal.begin(openaiFallback);
+    await journal.finish({ ...receipt, ...openaiFallback, status: 200, chargeUncertain: false }, await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer());
+    expect((await renderDurableVisualImage(db, { gameId: "visual-game", operationKey: operation.operationKey, request: googleRequest })).receipt.provider).toBe("openai");
+  });
+
   test("blocks configuration-error fallback and allows an explicit retry with a fresh generation", async () => {
     const operation = await reserve();
     const journal = visualImageJournal(db, operation);

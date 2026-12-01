@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { stableJson } from "./stable-hash.js";
-import { generateVisualImage, visualImageSettings, type VisualImageJournal, type VisualImageReceipt, type VisualImageRequest } from "./visual-image-provider.js";
+import { generateVisualImage, visualImageSettings, visualPrimaryProvider, type VisualImageJournal, type VisualImageReceipt, type VisualImageRequest } from "./visual-image-provider.js";
 import { prepareTransparentCharacterImage } from "./transparent-character-image.js";
 
 const operations = schema.visualRenderOperations;
@@ -129,11 +129,13 @@ export function visualImageJournal(db: DrizzleDB, operation: Operation, beforeDi
         } else if (operation.userId) {
           if(!operation.operationKey.startsWith('full-body:')) await checkInferenceDispatch(tx,operation.userId);
         }
-        if (operation.repairJobId && input.provider === "xai") {
+        const primaryProvider = visualPrimaryProvider(operation.request);
+        const isFallback = input.provider !== primaryProvider;
+        if (operation.repairJobId && isFallback) {
           const [job] = await loadPayloads(tx.select().from(schema.visualRepairJobs).where(eq(schema.visualRepairJobs.id, operation.repairJobId)).for("update"));
           if (!job || job.fallbackUsed) throw new VisualRenderRecoveryRequired(operation.id, "Repair fallback budget consumed");
           await tx.update(schema.visualRepairJobs).set({ fallbackUsed: true }).where(eq(schema.visualRepairJobs.id, job.id));
-        } else if (operation.sceneId && input.provider === "xai") {
+        } else if (operation.sceneId && isFallback) {
           const [scene] = await tx.select().from(schema.visualScenes).where(eq(schema.visualScenes.id, operation.sceneId)).for("update");
           if (!scene || scene.status !== "preparing" || scene.repairBudgetUsed) throw new VisualRenderRecoveryRequired(operation.id, "Scene repair budget already consumed");
           await tx.update(schema.visualScenes).set({ repairBudgetUsed: true }).where(eq(schema.visualScenes.id, scene.id));
@@ -141,11 +143,11 @@ export function visualImageJournal(db: DrizzleDB, operation: Operation, beforeDi
         const [current] = await loadPayloads(tx.select().from(operations).where(eq(operations.id, operation.id)).for("update"));
         if (!current || current.generation !== operation.generation) throw new Error("Stale visual render generation");
         const prior = await loadPayloads(tx.select().from(attempts).where(and(eq(attempts.operationId, operation.id), eq(attempts.generation, operation.generation))));
-        // xAI is allowed only after a recorded OpenAI availability failure.
-        const primary = prior.find((entry) => entry.provider === "openai");
+        // A fallback provider is allowed only after a recorded primary availability failure.
+        const primary = prior.find((entry) => entry.provider === primaryProvider);
         if (prior.some((entry) => entry.provider === input.provider || (entry.image !== null || entry.localization !== null) && !entry.receipt?.failure)
-          || (input.provider === "openai" && prior.length > 0)
-          || (input.provider === "xai" && (!primary?.receipt || !isAvailabilityFailure(primary.receipt)))) {
+          || (!isFallback && prior.length > 0)
+          || (isFallback && (!primary?.receipt || !isAvailabilityFailure(primary.receipt)))) {
           throw new VisualRenderRecoveryRequired(operation.id, "Visual request already dispatched or fallback is not permitted");
         }
         await tx.insert(attempts).values(await storeFields({ id: randomUUID(), operationId: operation.id, generation: operation.generation, ...input }, {"image":"image"}));

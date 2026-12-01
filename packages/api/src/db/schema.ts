@@ -3846,7 +3846,7 @@ export const visualRenderAttempts = pgTable("visual_render_attempts", {
   id: text("id").primaryKey(),
   operationId: text("operation_id").notNull().references(() => visualRenderOperations.id, { onDelete: "cascade" }),
   generation: integer("generation").notNull(),
-  provider: text("provider").notNull().$type<"openai" | "xai">(),
+  provider: text("provider").notNull().$type<"openai" | "xai" | "google">(),
   model: text("model").notNull(),
   requestHash: text("request_hash").notNull(),
   receipt: jsonb("receipt").$type<import("../services/visual-image-provider.js").VisualImageReceipt>(),
@@ -3862,7 +3862,7 @@ export const visualRenderAttempts = pgTable("visual_render_attempts", {
   ...payloadChecks("visual_render_attempts", { image: [table.image, "binary"] }),
   unique("visual_render_attempts_dispatch_unique").on(table.operationId, table.generation, table.provider),
   check("visual_render_attempts_generation_check", sql`${table.generation} > 0`),
-  check("visual_render_attempts_provider_check", sql`${table.provider} IN ('openai', 'xai')`),
+  check("visual_render_attempts_provider_check", sql`${table.provider} IN ('openai', 'xai', 'google')`),
   check("visual_render_attempts_image_check", sql`(${table.image} IS NULL) = (${table.imageHash} IS NULL)`),
   check("visual_render_attempts_cost_check", sql`${table.costMicrousd} IS NULL OR ${table.costMicrousd} >= 0`),
 ]);

@@ -12,6 +12,9 @@ export function visualReceiptCostMicrousd(receipt: VisualImageReceipt): number |
   }
   const usage = record(receipt.usage);
   if (!usage) return null;
+  if (receipt.provider === "google") {
+    return googleVisualCostMicrousd(receipt.model, usage);
+  }
   const output = count(usage.output_tokens), input = count(usage.input_tokens);
   if (output === null || input === null) return null;
   const details = record(usage.input_tokens_details);
@@ -33,4 +36,31 @@ export function visualReceiptCostMicrousd(receipt: VisualImageReceipt): number |
   const cachedImage = count(cacheDetails?.image_tokens ?? (cached === 0 ? 0 : undefined));
   if (cachedText === null || cachedImage === null || cachedText + cachedImage !== cached || cachedText > text || cachedImage > image) return null;
   return Math.round((text - cachedText) * 5 + cachedText * 1.25 + (image - cachedImage) * 8 + cachedImage * 2 + output * 30);
+}
+
+/** Audited 2026-11-30 Google Nano Banana Standard rates (USD per 1M tokens = micro-USD per token). */
+const GOOGLE_IMAGE_RATES: Readonly<Record<string, { input: number; textOutput: number; imageOutput: number }>> = {
+  "gemini-nano-banana-2.1": { input: 1.5, textOutput: 7.5, imageOutput: 30 },
+  "gemini-3-pro-image": { input: 2, textOutput: 12, imageOutput: 120 },
+};
+
+function googleVisualCostMicrousd(model: string, usage: Record<string, unknown>): number | null {
+  const rates = GOOGLE_IMAGE_RATES[model];
+  if (!rates) return null;
+  const input = count(usage.total_input_tokens);
+  const thoughts = count(usage.total_thought_tokens ?? 0);
+  const modalities = Array.isArray(usage.output_tokens_by_modality) ? usage.output_tokens_by_modality : null;
+  if (input === null || thoughts === null || !modalities || modalities.length === 0) return null;
+  let imageOutput = 0;
+  let textOutput = 0;
+  for (const entry of modalities) {
+    const item = record(entry);
+    const tokens = count(item?.tokens);
+    const modality = typeof item?.modality === "string" ? item.modality.toLowerCase() : null;
+    if (tokens === null || !modality) return null;
+    if (modality === "image") imageOutput += tokens;
+    else if (modality === "text") textOutput += tokens;
+    else if (tokens > 0) return null;
+  }
+  return Math.round(input * rates.input + (textOutput + thoughts) * rates.textOutput + imageOutput * rates.imageOutput);
 }

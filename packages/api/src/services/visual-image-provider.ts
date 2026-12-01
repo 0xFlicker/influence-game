@@ -3,8 +3,11 @@ import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { hasCharacterTransparency } from "./character-transparency.js";
 import type { VisualLocalization } from "@influence/engine/visual-localization";
+import { DEFAULT_VISUAL_IMAGE_MODEL, type VisualImageModelId } from "@influence/engine/visual-mode";
 
-export type VisualImageProvider = "openai" | "xai";
+export type VisualImageProvider = "openai" | "xai" | "google";
+export const GOOGLE_FALLBACK_IMAGE_MODEL = "gemini-nano-banana-2.1" as const;
+
 export interface VisualImageRequest {
   operation: "create" | "edit";
   background: "opaque" | "transparent";
@@ -12,10 +15,26 @@ export interface VisualImageRequest {
   width: number;
   height: number;
   references: readonly Uint8Array[];
+  imageModel?: VisualImageModelId;
 }
 export const VISUAL_IMAGE_QUALITY = "medium" as const;
-export function visualImageSettings(request: Pick<VisualImageRequest, "operation" | "background">) {
-  return { model: request.operation === "edit" ? "gpt-image-2.6-sunburst" : "gpt-image-2.6-flare", quality: VISUAL_IMAGE_QUALITY, background: request.background };
+
+export function visualPrimaryProvider(request: Record<string, unknown> | null | undefined): "openai" | "google" {
+  if (request?.provider === "google") return "google";
+  if (typeof request?.imageModel === "string" && request.imageModel.startsWith("google:")) return "google";
+  return "openai";
+}
+
+export function visualImageSettings(request: Pick<VisualImageRequest, "operation" | "background" | "imageModel">) {
+  if (!request.imageModel || request.imageModel === DEFAULT_VISUAL_IMAGE_MODEL) {
+    return { model: request.operation === "edit" ? "gpt-image-2.6-sunburst" : "gpt-image-2.6-flare", quality: VISUAL_IMAGE_QUALITY, background: request.background };
+  }
+  return {
+    provider: "google" as const,
+    model: request.imageModel.slice("google:".length),
+    quality: "2K" as const,
+    background: request.background,
+  };
 }
 export interface VisualImageReceipt {
   provider: VisualImageProvider;
@@ -52,46 +71,104 @@ export async function generateVisualImage(request: VisualImageRequest, journal: 
     || Math.max(request.width, request.height) > 3 * Math.min(request.width, request.height)) {
     throw new VisualImageFailure("Invalid visual image request", false);
   }
-  for (const provider of ["openai", "xai"] as const) {
+  const primary: "openai" | "google" = request.imageModel?.startsWith("google:") ? "google" : "openai";
+  const fallback: "openai" | "google" = primary === "openai" ? "google" : "openai";
+  for (const provider of [primary, fallback] as const) {
     try {
       return await attempt(provider, request, journal, signal);
     } catch (error) {
-      if (!allowFallback || provider !== "openai" || !(error instanceof VisualImageFailure) || !error.availabilityFailure || signal?.aborted) throw error;
+      if (!allowFallback || provider !== primary || !(error instanceof VisualImageFailure) || !error.availabilityFailure || signal?.aborted) throw error;
     }
   }
   throw new VisualImageFailure("Image providers unavailable", true);
 }
 
-async function attempt(provider: VisualImageProvider, request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal) {
-  const key = process.env[provider === "openai" ? "OPENAI_API_KEY" : "XAI_API_KEY"];
+export function googleImageFormat(request: Pick<VisualImageRequest, "width" | "height" | "references">): {
+  type: "image";
+  mime_type: "image/png";
+  image_size: "1K" | "2K";
+  delivery: "inline";
+  aspect_ratio?: string;
+} {
+  const { width, height, references } = request;
+  const image_size: "1K" | "2K" = width <= 1024 && height <= 1024 ? "1K" : "2K";
+  const ratio = width / height;
+  let aspect_ratio: string | undefined;
+  if (width === height) aspect_ratio = "1:1";
+  else if (Math.abs(ratio - 16 / 9) < 0.03) aspect_ratio = "16:9";
+  else if (Math.abs(ratio - 2 / 3) < 0.03) aspect_ratio = "2:3";
+  else if (Math.abs(ratio - 3 / 2) < 0.03) aspect_ratio = "3:2";
+  else if (Math.abs(ratio - 2) < 0.03) {
+    // 3072x1536 (2:1): omit aspect_ratio on edits so Gemini can match the 2:1
+    // assembly input; empty wide panoramas (0 refs) use 21:9 + cover.
+    aspect_ratio = references.length > 0 ? undefined : "21:9";
+  } else if (Math.abs(ratio - 0.5) < 0.03) aspect_ratio = "9:16";
+  else aspect_ratio = ratio > 1 ? "16:9" : "2:3";
+  return {
+    type: "image",
+    mime_type: "image/png",
+    image_size,
+    delivery: "inline",
+    ...(aspect_ratio && { aspect_ratio }),
+  };
+}
+
+function modelForProvider(provider: "openai" | "google", request: VisualImageRequest): string {
+  if (provider === "openai") return request.operation === "edit" ? "gpt-image-2.6-sunburst" : "gpt-image-2.6-flare";
+  if (request.imageModel?.startsWith("google:")) return request.imageModel.slice("google:".length);
+  return GOOGLE_FALLBACK_IMAGE_MODEL;
+}
+
+async function attempt(provider: "openai" | "google", request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal) {
+  const key = process.env[provider === "openai" ? "OPENAI_API_KEY" : "GEMINI_API_KEY"]?.trim();
   if (!key) throw new VisualImageFailure(`Missing ${provider} image credential`, false);
   const settings = visualImageSettings(request);
-  const model = provider === "openai" ? settings.model : "grok-imagine-image-2.0";
-  const requestHash = createHash("sha256").update(JSON.stringify({ ...request, ...settings, model,
+  const model = modelForProvider(provider, request);
+  const requestHash = createHash("sha256").update(JSON.stringify({ ...request, ...settings, provider, model,
     references: request.references.map((image) => createHash("sha256").update(image).digest("hex")),
   })).digest("hex");
-  const headers: Record<string, string> = { Authorization: `Bearer ${key}` };
-  const route = request.references.length ? "edits" : "generations";
+
+  let url: string;
+  const headers: Record<string, string> = {};
   let body: string | FormData;
-  if (provider === "openai" && request.references.length) {
-    body = new FormData();
-    for (const [name, value] of Object.entries({ model, prompt: request.prompt, n: "1", quality: settings.quality, background: request.background, output_format: "png", size: `${request.width}x${request.height}` })) body.append(name, value);
-    for (const [index, bytes] of request.references.entries()) body.append("image[]", new Blob([new Uint8Array(bytes)], { type: "image/png" }), `reference-${index}.png`);
+  if (provider === "openai") {
+    headers.Authorization = `Bearer ${key}`;
+    const route = request.references.length ? "edits" : "generations";
+    url = `https://api.openai.com/v1/images/${route}`;
+    if (request.references.length) {
+      body = new FormData();
+      for (const [name, value] of Object.entries({ model, prompt: request.prompt, n: "1", quality: VISUAL_IMAGE_QUALITY, background: request.background, output_format: "png", size: `${request.width}x${request.height}` })) body.append(name, value);
+      for (const [index, bytes] of request.references.entries()) body.append("image[]", new Blob([new Uint8Array(bytes)], { type: "image/png" }), `reference-${index}.png`);
+    } else {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify({ model, prompt: request.prompt, n: 1, quality: VISUAL_IMAGE_QUALITY, background: request.background, output_format: "png", size: `${request.width}x${request.height}` });
+    }
   } else {
+    url = "https://generativelanguage.googleapis.com/v1/interactions";
+    headers["x-goog-api-key"] = key;
     headers["Content-Type"] = "application/json";
-    body = JSON.stringify(provider === "openai" ? {
-      model, prompt: request.prompt, n: 1, quality: settings.quality, background: request.background, output_format: "png", size: `${request.width}x${request.height}`,
-    } : {
-      model, prompt: request.prompt, n: 1, quality: "medium", resolution: "2k", response_format: "b64_json",
-      aspect_ratio: request.width === request.height ? "1:1" : request.width > request.height ? "16:9" : "2:3",
-      ...(request.references.length ? { images: request.references.map((bytes) => ({ type: "image_url", url: `data:image/png;base64,${Buffer.from(bytes).toString("base64")}` })) } : {}),
+    body = JSON.stringify({
+      model,
+      input: [
+        { type: "text", text: request.prompt },
+        ...request.references.map((bytes) => ({
+          type: "image",
+          mime_type: "image/png",
+          data: Buffer.from(bytes).toString("base64"),
+        })),
+      ],
+      store: false,
+      stream: false,
+      background: false,
+      response_format: googleImageFormat(request),
     });
   }
+
   await journal.begin({ provider, model, requestHash });
   const start = Date.now();
   let response: Response;
   try {
-    response = await fetch(`https://api.${provider === "openai" ? "openai.com" : "x.ai"}/v1/images/${route}`, {
+    response = await fetch(url, {
       method: "POST", headers, body,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
     });
@@ -114,29 +191,65 @@ async function attempt(provider: VisualImageProvider, request: VisualImageReques
     await journal.finish(receipt);
     throw new VisualImageFailure(`${provider} image response was not valid JSON (HTTP ${response.status})`, availabilityFailure(response.status));
   }
+  if (provider === "google" && !receipt.requestId && typeof raw.id === "string") receipt.requestId = raw.id;
   receipt.usage = raw.usage ?? null;
   if (!response.ok) {
-    receipt.failure = visualFailureEvidence(new Error(`${provider} HTTP ${response.status}`), "http", responseBody);
+    receipt.failure = visualFailureEvidence(new Error(`${provider} HTTP ${response.status}`), "http", sanitizeRawError(raw, responseBody));
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt);
     throw new VisualImageFailure(`${provider} image HTTP ${response.status}`, availabilityFailure(response.status));
   }
-  const data = Array.isArray(raw.data) ? raw.data.filter(isRecord) : [];
-  if (data.length !== 1 || typeof data[0]?.b64_json !== "string") {
-    receipt.failure = visualFailureEvidence(new Error("Expected exactly one image"), "response", JSON.stringify({ error: raw.error, dataCount: data.length, fields: Object.keys(raw) }));
-    receipt.elapsedMs = Date.now() - start;
-    await journal.finish(receipt);
-    throw new VisualImageFailure(`${provider} did not return exactly one image`, false);
+
+  let source: Buffer;
+  if (provider === "openai") {
+    const data = Array.isArray(raw.data) ? raw.data.filter(isRecord) : [];
+    if (data.length !== 1 || typeof data[0]?.b64_json !== "string") {
+      receipt.failure = visualFailureEvidence(new Error("Expected exactly one image"), "response", JSON.stringify({ error: raw.error, dataCount: data.length, fields: Object.keys(raw) }));
+      receipt.elapsedMs = Date.now() - start;
+      await journal.finish(receipt);
+      throw new VisualImageFailure(`${provider} did not return exactly one image`, false);
+    }
+    source = Buffer.from(data[0].b64_json, "base64");
+  } else {
+    if (raw.status !== "completed") {
+      const transient = isGoogleTransientInteractionError(raw);
+      receipt.chargeUncertain = raw.status === "in_progress";
+      receipt.failure = visualFailureEvidence(new Error(`Google interaction stopped with status ${String(raw.status ?? "unknown")}`), "response", JSON.stringify({ id: raw.id, status: raw.status, errors: raw.errors, error: raw.error }));
+      receipt.elapsedMs = Date.now() - start;
+      await journal.finish(receipt);
+      throw new VisualImageFailure(`google image interaction ${String(raw.status ?? "unknown")}`, transient);
+    }
+    const images = extractGoogleModelOutputImages(raw);
+    if (images.length !== 1) {
+      receipt.chargeUncertain = false;
+      receipt.failure = visualFailureEvidence(new Error("Expected exactly one image"), "response", JSON.stringify({ id: raw.id, status: raw.status, imageCount: images.length, stepTypes: Array.isArray(raw.steps) ? raw.steps.map(step => isRecord(step) ? step.type : null) : null }));
+      receipt.elapsedMs = Date.now() - start;
+      await journal.finish(receipt);
+      throw new VisualImageFailure("google did not return exactly one image", false);
+    }
+    source = Buffer.from(images[0]!, "base64");
   }
-  const source=Buffer.from(data[0].b64_json,"base64");
+
   let image: Buffer;
   try {
     if (provider === "openai" && request.background === "transparent" && !await hasCharacterTransparency(source)) {
       throw new Error("OpenAI returned an opaque image for a transparent request. The source is retained for inspection.");
     }
-    // Contain preserves all people even when fallback aspect ratios differ. Localization sees these final pixels.
+    const meta = await sharp(source).metadata();
+    const sourceRatio = meta.width && meta.height ? meta.width / meta.height : null;
+    const targetRatio = request.width / request.height;
+    const closeAspect = sourceRatio !== null && Math.abs(sourceRatio - targetRatio) / targetRatio <= 0.03;
+    const useCover = provider === "google" && (
+      closeAspect
+      || (request.references.length === 0 && request.background === "opaque")
+    );
+    // Contain preserves all people when aspect ratios diverge significantly.
+    // Close aspect matches (<3%) and empty panoramas use cover to avoid dark border strips.
     image = await sharp(source)
-      .resize(request.width, request.height, { fit: "contain", background: request.background === "transparent" && provider === "openai" ? { r: 0, g: 0, b: 0, alpha: 0 } : "#161616" }).png().toBuffer();
+      .resize(request.width, request.height, {
+        fit: useCover ? "cover" : "contain",
+        background: request.background === "transparent" && provider === "openai" ? { r: 0, g: 0, b: 0, alpha: 0 } : "#161616",
+      }).png().toBuffer();
   } catch (error) {
     // The provider completed its image response. Output validation cannot undo
     // that paid generation or discard the bytes and usage needed to audit it.
@@ -151,5 +264,32 @@ async function attempt(provider: VisualImageProvider, request: VisualImageReques
   await journal.finish(receipt, image);
   return { image, receipt };
 }
+
+function extractGoogleModelOutputImages(raw: Record<string, unknown>): string[] {
+  const images: string[] = [];
+  if (!Array.isArray(raw.steps)) return images;
+  for (const step of raw.steps) {
+    if (!isRecord(step) || step.type !== "model_output" || !Array.isArray(step.content)) continue;
+    for (const part of step.content) {
+      if (isRecord(part) && part.type === "image" && typeof part.data === "string" && part.data.length > 0) {
+        images.push(part.data);
+      }
+    }
+  }
+  return images;
+}
+
+function isGoogleTransientInteractionError(raw: Record<string, unknown>): boolean {
+  const text = JSON.stringify({ errors: raw.errors, error: raw.error }).toUpperCase();
+  return /RESOURCE_EXHAUSTED|UNAVAILABLE|OVERLOADED|INTERNAL|DEADLINE_EXCEEDED|RATE_LIMIT/.test(text);
+}
+
+function sanitizeRawError(raw: Record<string, unknown>, fallbackBody: string): string {
+  if ("steps" in raw || "data" in raw) {
+    return JSON.stringify({ id: raw.id, status: raw.status, error: raw.error, errors: raw.errors });
+  }
+  return fallbackBody;
+}
+
 function availabilityFailure(status: number): boolean { return status === 429 || status >= 500 && status <= 599; }
 function isRecord(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }

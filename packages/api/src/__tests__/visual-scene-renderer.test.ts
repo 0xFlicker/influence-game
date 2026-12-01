@@ -180,10 +180,10 @@ test("loss of the boundary retains paid output but prevents subsequent dispatch 
   expect(imageCalls).toBe(4);
 });
 
-test("checks the boundary again before xAI availability fallback", async () => {
+test("checks the boundary again before Google availability fallback", async () => {
   const planned = await scene(3);
-  const savedXaiKey = process.env.XAI_API_KEY;
-  process.env.XAI_API_KEY = "test-not-a-real-key";
+  const savedGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-not-a-real-key";
   globalThis.fetch = Object.assign(async () => {
     imageCalls += 1;
     return Response.json({ error: "Unavailable" }, { status: 503 });
@@ -196,7 +196,7 @@ test("checks the boundary again before xAI availability fallback", async () => {
     expect(await readVisualRenderAccounting(db, "game")).toMatchObject({ uncertainAttempts: 1 });
     expect((await readCurrentVisualScene(db, "game", "lobby"))?.status).toBe("preparing");
   } finally {
-    if (savedXaiKey === undefined) delete process.env.XAI_API_KEY; else process.env.XAI_API_KEY = savedXaiKey;
+    if (savedGeminiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedGeminiKey;
   }
 });
 
@@ -345,12 +345,20 @@ test("malformed geometry cannot publish an unverified scene", async () => {
 
 test("fallback consumes one shared repair allowance across a multi-section scene", async () => {
   const { renderVisualSceneBestEffort } = await import("../services/visual-best-effort.js");
-  const savedXai = process.env.XAI_API_KEY;
-  process.env.XAI_API_KEY = "test";
+  const savedGemini = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test";
   let fallbackCalls = 0;
   globalThis.fetch = Object.assign(async (url: string | URL | Request) => {
     imageCalls++;
-    if (String(url).includes("api.x.ai")) { fallbackCalls++; return Response.json({ data: [{ b64_json: png.toString("base64") }] }); }
+    if (String(url).includes("generativelanguage.googleapis.com")) {
+      fallbackCalls++;
+      return Response.json({
+        id: "int_fallback",
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: png.toString("base64") }] }],
+        usage: { total_input_tokens: 100, output_tokens_by_modality: [{ modality: "image", tokens: 1680 }] },
+      });
+    }
     return Response.json({ error: { code: "rate_limit", message: "Slow down" } }, { status: 429 });
   }, { preconnect: originalFetch.preconnect });
   try {
@@ -363,7 +371,7 @@ test("fallback consumes one shared repair allowance across a multi-section scene
     expect(await renderVisualSceneBestEffort(db, stored!, async () => {})).toBeNull();
     expect(imageCalls).toBe(3);
   } finally {
-    if (savedXai === undefined) delete process.env.XAI_API_KEY; else process.env.XAI_API_KEY = savedXai;
+    if (savedGemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedGemini;
   }
 });
 
