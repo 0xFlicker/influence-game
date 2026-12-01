@@ -290,7 +290,8 @@ export class ProductionGameMcpJsonRpcServer {
           tools: {},
         },
         serverInfo: {
-          name: "influence-game-production",
+          name: "the-house",
+          title: "The House",
           version: "0.1.0",
         },
         instructions: [

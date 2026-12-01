@@ -11,6 +11,7 @@ import {
 describe("MCP App provider audit hints", () => {
   test("defines bounded provider IDs for app hosts and tool clients", () => {
     expect(MCP_APP_PROVIDER_IDS).toEqual([
+      "antigravity",
       "chatgpt",
       "claude",
       "gemini",
@@ -23,12 +24,47 @@ describe("MCP App provider audit hints", () => {
 
   test("parses provider hints case-insensitively and rejects unknown values", () => {
     expect(parseMcpAppProviderId(" Grok ")).toBe("grok");
+    expect(parseMcpAppProviderId("Antigravity")).toBe("antigravity");
     expect(parseMcpAppProviderId("GEMINI")).toBe("gemini");
     expect(parseMcpAppProviderId("CLAUDE-CODE")).toBe("claude-code");
     expect(parseMcpAppProviderId("unknown")).toBeUndefined();
   });
 
   test("keeps hosted OAuth callbacks in code-owned provider config", () => {
+    const antigravityCallback = "https://antigravity.google/oauth-callback";
+    expect(providerRedirectRuleForUri(antigravityCallback)).toEqual({
+      providerId: "antigravity",
+      redirectUri: antigravityCallback,
+    });
+    expect(createRedirectAuditDetail(antigravityCallback, "provider_config")).toMatchObject({
+      protocol: "https",
+      host: "antigravity.google",
+      path: "/oauth-callback",
+      hasQuery: false,
+      providerId: "antigravity",
+      matchSource: "provider_config",
+    });
+    for (const uri of [
+      `${antigravityCallback}/`,
+      `${antigravityCallback}?extra=1`,
+      antigravityCallback.replace("https:", "http:"),
+      antigravityCallback.replace("antigravity.google", "antigravity.google.evil.example"),
+      "https://antigravity.google/other-callback",
+    ]) {
+      expect(providerRedirectRuleForUri(uri)).toBeUndefined();
+    }
+    expect(createRedirectAuditDetail(
+      "https://antigravity.google/other-callback",
+      "rejected",
+    )).toMatchObject({
+      protocol: "https",
+      host: "antigravity.google",
+      path: "/other-callback",
+      hasQuery: false,
+      providerId: "antigravity",
+      matchSource: "rejected",
+    });
+
     const metaCallback = "https://agent.meta.ai/api/hatch/oauth/callback";
     expect(providerRedirectRuleForUri(metaCallback)).toEqual({ providerId: "meta", redirectUri: metaCallback });
     expect(createRedirectAuditDetail(metaCallback, "provider_config").providerId).toBe("meta");

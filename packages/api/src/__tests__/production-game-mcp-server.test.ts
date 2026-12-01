@@ -3564,7 +3564,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
 
       expect(response?.error).toBeUndefined();
       expect(response?.result).toMatchObject({
-        serverInfo: { name: "influence-game-production" },
+        serverInfo: { name: "the-house", title: "The House" },
       });
     } finally {
       restoreEnv("LINODE_PRIVATE_CONTENT_ENDPOINT", previous.endpoint);
