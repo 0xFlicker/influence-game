@@ -1,3 +1,4 @@
+import { isVisualImageModelId } from "@influence/engine/visual-mode";
 import { decodeVisualShotReview } from "./visual-shot-review.js";
 import type { MediaControl } from "./visual-media-repair.js";
 
@@ -14,16 +15,22 @@ export function decodeVisualMediaControl(value: unknown): MediaControl | null {
   } else if (b.action === "verify" || b.action === "harmonize") {
     if (!string("sourceVersionId")) return null;
     fields.push("sourceVersionId");
+    if (b.action === "harmonize") {
+      if (b.imageModel !== undefined && !isVisualImageModelId(b.imageModel)) return null;
+      fields.push("imageModel");
+    }
   } else if (b.action === "continue") {
     if (b.sourceJobId !== undefined && !string("sourceJobId")) return null;
-    fields.push("sourceJobId");
+    if (b.imageModel !== undefined && !isVisualImageModelId(b.imageModel)) return null;
+    fields.push("sourceJobId", "imageModel");
   } else if (b.action === "publish") {
     if (!string("versionId") || !Number.isSafeInteger(b.expectedPublication) || Number(b.expectedPublication) < 0) return null;
     if (b.audience !== undefined && b.audience !== "public" && b.audience !== "private") return null;
     fields.push("versionId", "expectedPublication", "audience");
   } else if (b.action === "regenerate") {
     if (b.regenerateForms !== undefined && typeof b.regenerateForms !== "boolean") return null;
-    fields.push("regenerateForms");
+    if (b.imageModel !== undefined && !isVisualImageModelId(b.imageModel)) return null;
+    fields.push("regenerateForms", "imageModel");
   } else return null;
   if (Object.keys(b).some(key => !fields.includes(key))) return null;
   return b as MediaControl;

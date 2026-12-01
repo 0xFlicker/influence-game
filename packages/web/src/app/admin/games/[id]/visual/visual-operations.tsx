@@ -7,13 +7,14 @@ import { useAdminRead, useAdminSession, useAdminValue,type Operation } from "../
 import {ReconcileAttempt} from "../../../production-recovery-tools";
 import { usePermissions } from "@/hooks/use-permissions";
 
+import { VISUAL_IMAGE_MODEL_OPTIONS, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { SceneRepairPanel, type MediaRecords } from "./scene-repair-panel";
 
 type Policy = "best_effort" | "require_visuals";
 interface Failure { kind: string; name: string; message: string; stack?: string; responseBody?: string; truncated?: boolean }
 interface VisualExport {
   media: MediaRecords;
-  gameId: string; gameStatus: string; policy: Policy; pause: { reason: string; boundarySequence: number } | null;
+  gameId: string; gameStatus: string; policy: Policy; visualImageModel?: VisualImageModelId; pause: { reason: string; boundarySequence: number } | null;
   assets: { status: string; failure: string | null } | null;
   rebuildPreview: { sceneId: string; roomId: string; boundarySequence: number; expectedRevision: number; previewHash: string;
     expectedParticipants: Array<{ id: string; name: string }>; sceneParticipants: Array<{ id: string; name: string }>; missingIds: string[]; extraIds: string[] } | null;
@@ -117,6 +118,7 @@ export function VisualOperations({ gameId,hideIndependentMedia=false }: { gameId
     {!data ? !readError && !error && <p role="status">Loading visual records…</p> : <>
       <section aria-label="Visual policy" className="space-y-3 rounded-xl border border-white/15 p-5">
         <p>Game: {data.gameStatus} · Assets: {data.assets?.status ?? "Not prepared"}</p>
+        {data.visualImageModel && <p className="text-sm text-white/60">Image model: {VISUAL_IMAGE_MODEL_OPTIONS.find(option => option.id === data.visualImageModel)?.label ?? data.visualImageModel}</p>}
         <VisualFailurePolicyControl value={data.policy} disabled={!canOperate || busy} onChange={policy => void control({action:"policy",policy},"Policy saved. It applies at visual preparation boundaries.")} />
         {data.pause && <div className="space-y-3 border-t border-white/15 pt-3"><p className="text-amber-200">Paused at boundary {data.pause.boundarySequence}: {data.pause.reason}</p>
           {canOperate && <div className="flex flex-wrap gap-3">{data.assets?.status !== "ready" && <button className={button} disabled={busy} onClick={() => void control({ action: "repair_assets" }, "Asset repair prepared. Resume when ready to run it.")}>Prepare game recovery</button>}<button className={button} disabled={busy} onClick={() => void control({ action: "resume" }, "Resume queued for the game worker at the committed boundary.")}>Resume game</button></div>}
@@ -155,7 +157,7 @@ export function VisualOperations({ gameId,hideIndependentMedia=false }: { gameId
         <div className="space-y-2 p-4"><p>{scene.roomId} · boundary {scene.boundarySequence} · revision {scene.renderRevision}</p><p>{scene.status === "ready" ? "Image verified" : scene.status} · {scene.anchors?.length ?? 0} verified anchors</p>{scene.failure && <p className="text-sm text-amber-200">{scene.failure}</p>}
           {scene.candidateArtifactId && (scene.status !== "ready" || scene.candidateArtifactId !== scene.imageArtifactId) && <EvidenceImage key={scene.candidateArtifactId} gameId={gameId} id={scene.candidateArtifactId} kind="artifact" onOpen={(url) => setOpenImage({ url, label: `${scene.roomId} · boundary ${scene.boundarySequence} · candidate image` })} />}
           {data.pause && canOperate && scene.status !== "preparing" && <button className={button} disabled={busy} onClick={() => void control({ action: "repair_scene", sceneId: scene.id, expectedRevision: scene.renderRevision, mode: "regenerate" }, "Game recovery prepared. Resume is still required.")}>Prepare game recovery</button>}
-          {!hideIndependentMedia && <SceneRepairPanel gameId={gameId} sceneId={scene.id} originalFailed={scene.status === "failed"} media={data.media} canOperate={canProduce} refresh={refresh} refreshError={readError} attempts={data.accounting.attempts} onOpen={(url, label) => setOpenImage({ url, label })} />}
+          {!hideIndependentMedia && <SceneRepairPanel gameId={gameId} sceneId={scene.id} originalFailed={scene.status === "failed"} media={data.media} canOperate={canProduce} defaultImageModel={data.visualImageModel} refresh={refresh} refreshError={readError} attempts={data.accounting.attempts} onOpen={(url, label) => setOpenImage({ url, label })} />}
         </div>
       </article>)}</div>
       <h2 className="text-lg font-semibold">Operational timeline</h2>

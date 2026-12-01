@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { DurableGameTurnSnapshotV1 } from "@influence/engine";
+import { resolveVisualImageModelId, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualExecutionBoundaryGuard } from "./visual-execution-boundary.js";
@@ -7,6 +8,14 @@ import { readGameExecutionState } from "./game-turn-commit.js";
 
 export type VisualFailurePolicy = "best_effort" | "require_visuals";
 export const visualFailurePolicy = (config: Record<string, unknown>): VisualFailurePolicy => config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort";
+export const visualImageModel = (config: Record<string, unknown>): VisualImageModelId => resolveVisualImageModelId(config.visualImageModel);
+
+export async function readGameVisualImageModel(db: Pick<DrizzleDB, "select">, gameId: string): Promise<VisualImageModelId> {
+  const [game] = await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId));
+  if (!game) return resolveVisualImageModelId(undefined);
+  try { return visualImageModel(JSON.parse(game.config) as Record<string, unknown>); }
+  catch { return resolveVisualImageModelId(undefined); }
+}
 
 /** Discovery validates the saved Influence pause against its committed execution head. */
 export async function readInfluenceVisualPause(db: Pick<DrizzleDB, "select">, gameId: string) {

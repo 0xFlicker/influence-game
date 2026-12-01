@@ -103,3 +103,32 @@ test("a lost Influence resume response is confirmed when the worker already comp
   expect(view.queryByText("No saved change is recorded. Review the current recovery state before trying again.")).toBeNull();
   expect(view.getByText("Game: completed · Assets: ready")).toBeTruthy();expect(posts).toBe(1);
 },15_000);
+
+test("missing-scene requests and wolf-form recovery forward selected imageModel overrides", async () => {
+  const bodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const data = { ...recovery(), visualImageModel: "openai:gpt-image-2.6" as const };
+  respond(async (url, init) => {
+    if (init?.method === "POST") {
+      bodies.push({ url, body: JSON.parse(String(init.body)) });
+      return Response.json({ accepted: true });
+    }
+    return Response.json(data);
+  });
+  function MissingWithModel() {
+    const { render: requestMissing } = useMissingProductionScene("game", async () => {});
+    return <button onClick={() => void requestMissing({ key: "scene", previewHash: "hash", imageModel: "google:gemini-nano-banana-2.1" })}>Render missing with Gemini</button>;
+  }
+  const auth = { ready: true, authenticated: false, account: null, hydrationError: false } as InfluenceAuthState;
+  const view = render(<InfluenceAuthContext.Provider value={auth}><MissingWithModel /><GameProductionRecovery gameId="game" /></InfluenceAuthContext.Provider>);
+  fireEvent.click(view.getByText("Render missing with Gemini"));
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  expect(bodies[0]!.url).toContain("/visual/missing");
+  expect(bodies[0]!.body).toMatchObject({ key: "scene", previewHash: "hash", imageModel: "google:gemini-nano-banana-2.1" });
+
+  await waitFor(() => expect(view.getByLabelText("Image model")).toBeTruthy());
+  fireEvent.change(view.getByLabelText("Image model"), { target: { value: "google:gemini-nano-banana-2.1" } });
+  fireEvent.click(view.getByText("Repair wolf form"));
+  await waitFor(() => expect(bodies).toHaveLength(2));
+  expect(bodies[1]!.url).toContain("/visual/forms");
+  expect(bodies[1]!.body).toMatchObject({ pauseId: "pause", imageModel: "google:gemini-nano-banana-2.1" });
+});

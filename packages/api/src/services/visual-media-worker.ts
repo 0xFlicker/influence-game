@@ -7,6 +7,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { assertVisualAnchors, assertVisualShot } from "@influence/engine/visual-mode";
 import { annotateVisualScene } from "./visual-scene-localization.js";
 import { readVisualArtifact, storeVisualArtifact, type StoredVisualScene } from "./visual-scene-store.js";
+import { readGameVisualImageModel } from "./visual-policy.js";
 import { renderVisualCandidate } from "./visual-scene-renderer.js";
 import { mediaAttempts, VISUAL_LOCALIZATION_VERSION } from "./visual-media-repair.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
@@ -37,6 +38,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
   };
   try {
     await guard();
+    const imageModel = job.renderContext.imageModel ?? await readGameVisualImageModel(db, job.gameId);
     if (job.mode === "forms") {
       const { readWerewolfVisualPause } = await import("./werewolf-visual-policy.js");
       const formGuard: VisualBoundaryGuard = async tx => {
@@ -45,7 +47,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
         const pause = await readWerewolfVisualPause(tx ?? db, job.gameId);
         if (pause?.id !== job.reusePrefix) throw new Error("Wolf-form repair is no longer current");
       };
-      await resolveVariants(db, job.gameId, job.plan, { signal, guard: formGuard, jobId: job.id });
+      await resolveVariants(db, job.gameId, job.plan, { signal, guard: formGuard, jobId: job.id, imageModel });
       await db.transaction(async tx => {
         await formGuard(tx);
         await tx.update(jobs).set({ status: "ready", step: "wolf form ready", finishedAt: now(), leaseUntil: null, owner: null }).where(eq(jobs.id, job.id));
@@ -59,7 +61,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     const [source] = job.sourceVersionId ? await db.select().from(schema.visualMediaVersions).where(and(eq(schema.visualMediaVersions.id, job.sourceVersionId), eq(schema.visualMediaVersions.gameId, job.gameId), eq(schema.visualMediaVersions.sceneId, job.sceneId))) : [];
     if ((job.mode === "harmonize" || job.sourceVersionId) && (!source?.shots || source.shots.mode === "portraits" || source.shots.groups.length < 2)) throw new Error("Saved harmonization panels are unavailable");
     const onStep = async (step: string) => { await db.transaction(async tx => { await guard(tx); await tx.update(jobs).set({ step, status: step.startsWith("verifying") ? "verifying" : "rendering" }).where(eq(jobs.id, job.id)); }); };
-    const plan = source ? job.plan : await resolveVariants(db, job.gameId, job.plan, { signal, guard, sceneId, jobId: job.id, onStep });
+    const plan = source ? job.plan : await resolveVariants(db, job.gameId, job.plan, { signal, guard, sceneId, jobId: job.id, onStep, imageModel });
     const scene: StoredVisualScene = { ...original, plan, status: "preparing", candidateArtifactId: job.sourceImageId, repairMode: job.sourceImageId ? "verify" : "regenerate" };
     const result = await render(db, scene, signal, guard, { jobId: job.id, renderContext: job.renderContext, operationPrefix: `media:${job.id}`, reusePrefix: job.reusePrefix ?? undefined,
       sourcePanels: source?.shots?.groups,

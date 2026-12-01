@@ -1,7 +1,7 @@
 "use client";
 import { useAdminSession, useAdminValue, type Operation } from "../../../admin-session";
 import { useQueryClient } from "@tanstack/react-query";
-import type { StoredVisualShot, VisualShotPresentation, VisualPlayerAnchor, VisualRoomId } from "@influence/engine/visual-mode";
+import { DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_IMAGE_MODEL_OPTIONS, type StoredVisualShot, type VisualImageModelId, type VisualShotPresentation, type VisualPlayerAnchor, type VisualRoomId } from "@influence/engine/visual-mode";
 import { useEffect, useState } from "react";
 import { ImageReviewEditor } from "./image-review-editor";
 import { VersionFraming } from "./version-framing";
@@ -62,8 +62,9 @@ function VersionImages({version, label, annotated = false, ...props}: {
   </div>;
 }
 
-export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOperate, refresh, refreshError, onOpen, attempts, versionId, onVersionChange, apiPrefix = "/api/admin/games", readApiPrefix = apiPrefix, renderLabel = "Regenerate scene", publicationAudience = "viewers", requirePublication = false, wolfForms = false, onRequestPending }: {
+export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOperate, refresh, refreshError, onOpen, attempts, versionId, onVersionChange, apiPrefix = "/api/admin/games", readApiPrefix = apiPrefix, renderLabel = "Regenerate scene", publicationAudience = "viewers", requirePublication = false, wolfForms = false, defaultImageModel, onRequestPending }: {
   wolfForms?: boolean; requirePublication?: boolean; apiPrefix?: string; readApiPrefix?: string; renderLabel?: string; publicationAudience?: "viewers" | "private production";
+  defaultImageModel?: VisualImageModelId;
   onRequestPending?: (pending: boolean) => void;
   gameId: string; sceneId: string; originalFailed: boolean; media: MediaRecords; canOperate: boolean;
   refresh: () => Promise<void>; refreshError: string | null; onOpen: (url: string, label: string) => void;
@@ -84,6 +85,9 @@ export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOp
   const selected = versions.find(version => version.id === (versionId ?? selection)) ?? versions[0];
   const [editingVersion, setEditingVersion] = useAdminValue<number | null>(`ui:${resource}:${sceneId}:editing`, null);
   const selectedAnchors = selected?.shots ? new Set([...selected.shots.groups, ...(selected.shots.overview ? [selected.shots.overview] : [])].flatMap(shot => shot.anchors.map(anchor => anchor.playerId))).size : selected?.localization.anchors.length ?? 0;
+  const [selectedImageModel, setSelectedImageModel] = useState<VisualImageModelId | null>(null);
+  const imageModel = selectedImageModel ?? defaultImageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
+  const imageModelOverride = selectedImageModel ? { imageModel: selectedImageModel } : {};
   const [regenerateForms, setRegenerateForms] = useState(false);
   const [review, setReview] = useState(Boolean(versionId));
   const [annotated, setAnnotated] = useState(false);
@@ -121,14 +125,15 @@ export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOp
   const regenerate = () => {
     if (!canOperate || repairDisabled) return;
     setEditingVersion(null);
-    void send({ action: "regenerate", ...(wolfForms && regenerateForms ? { regenerateForms: true } : {}) });
+    void send({ action: "regenerate", ...(wolfForms && regenerateForms ? { regenerateForms: true } : {}), ...imageModelOverride });
   };
   return <section aria-label="Scene repair" className="space-y-3 border-t border-white/15 pt-3">
     <p className="text-xs text-white/60">{publicationAudience === "viewers" ? "Viewer version" : "Production version"}: {published ? `v${published.version}` : publicationAudience === "viewers" ? "Portraits" : "Unpublished"} · Publication {publications[0]?.revision ?? 0}</p>
+    {canOperate && <StudioSelect label="Image model" value={imageModel} disabled={repairDisabled} onChange={value => setSelectedImageModel(value as VisualImageModelId)} options={VISUAL_IMAGE_MODEL_OPTIONS.map(option => ({ value: option.id, label: option.label }))} />}
     {canOperate && <div className="flex flex-wrap gap-2">
       <button className={button} disabled={repairDisabled} onClick={() => setEditingVersion(latest?.version ?? 0)}>Correct images</button>
       <button className={button} disabled={repairDisabled} onClick={regenerate}>{renderLabel}</button>
-      {(latest && ["failed", "needs_reconciliation"].includes(latest.status) || !latest && originalFailed) && <button className={button} disabled={repairDisabled} onClick={() => void send({ action: "continue", ...(latest && { sourceJobId: latest.id }) })}>Continue failed repair</button>}
+      {(latest && ["failed", "needs_reconciliation"].includes(latest.status) || !latest && originalFailed) && <button className={button} disabled={repairDisabled} onClick={() => void send({ action: "continue", ...(latest && { sourceJobId: latest.id }), ...imageModelOverride })}>Continue failed repair</button>}
       {uncertain && <button className={button} disabled={busy} onClick={() => void send({})}>Check request</button>}
     </div>}
     {canOperate && wolfForms && <label className="flex items-center gap-2 text-sm text-white/70"><input type="checkbox" checked={regenerateForms} onChange={event => setRegenerateForms(event.target.checked)} />Regenerate wolf forms too</label>}
@@ -164,7 +169,7 @@ export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOp
         {selected.shots && selected.shots.mode !== "scene" && <p className="text-sm text-white/60">{selected.shots.mode === "portraits" ? "This version uses portraits." : `${selected.shots.groups.length} group shots. Open Correct images to inspect each picture.`}</p>}
         <details><summary className="text-sm">Identity and head findings</summary><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs">{JSON.stringify({ verifier: selected.verificationVersion, ...selected.localization }, null, 2)}</pre></details>
         {canOperate && <div className="flex flex-wrap gap-2">
-          {selected.shots && selected.shots.mode !== "portraits" && selected.shots.groups.length > 1 && <button className={button} disabled={repairDisabled} onClick={() => void send({ action: "harmonize", sourceVersionId: selected.id })}>Harmonize existing panels</button>}
+          {selected.shots && selected.shots.mode !== "portraits" && selected.shots.groups.length > 1 && <button className={button} disabled={repairDisabled} onClick={() => void send({ action: "harmonize", sourceVersionId: selected.id, ...imageModelOverride })}>Harmonize existing panels</button>}
           {(!selected.shots || selected.shots.mode === "scene") && <button className={button} disabled={repairDisabled} onClick={() => void send({ action: "verify", sourceVersionId: selected.id })}>Recheck image</button>}
           <button className={button} disabled={busy || uncertain || selected.id === published?.id} onClick={() => void send({ action: "publish", ...(requirePublication ? { audience: publicationAudience === "viewers" ? "public" : "private" } : {}), versionId: selected.id, expectedPublication: publications[0]?.revision ?? 0 })}>{publications.some(p => p.versionId === selected.id && (p.audience ?? "public") === (publicationAudience === "viewers" ? "public" : "private")) || !requirePublication && selected.version === 0 ? `Restore for ${publicationAudience}` : `Publish for ${publicationAudience}`}</button>
         </div>}

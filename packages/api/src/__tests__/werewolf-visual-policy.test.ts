@@ -175,6 +175,26 @@ test("creation validates and persists both policy choices", async () => {
     expect(JSON.parse(row!.config).visualFailurePolicy).toBe(policy);
   }
   await expect(createWerewolfLobby(db, "operator", { preset: "one_wolf", visualFailurePolicy: "ignore" })).rejects.toThrow("Invalid visual");
+
+  const geminiGame = await createWerewolfLobby(db, "operator", { preset: "one_wolf", visualMode: true, visualImageModel: "google:gemini-nano-banana-2.1" });
+  const [geminiRow] = await db.select().from(schema.games).where(eq(schema.games.id, geminiGame.id));
+  expect(JSON.parse(geminiRow!.config).visualImageModel).toBe("google:gemini-nano-banana-2.1");
+  await expect(createWerewolfLobby(db, "operator", { preset: "one_wolf", visualMode: true, visualImageModel: "xai:grok-imagine-image" })).rejects.toThrow("supported visual image model");
+});
+
+test("wolf-form repair forwards explicit imageModel override to variant resolution", async () => {
+  const f = await fixture("one_wolf");
+  await fail(f, "attack", true);
+  const pause = (await readWerewolfVisualPause(db, f.game.id))!;
+  await queueWerewolfFormRepair(db, f.game.id, "operator", pause.id, "form-gemini", "google:gemini-nano-banana-2.1");
+  const claimed = await claimVisualMediaJob(db, "worker-form-gemini");
+  expect(claimed?.renderContext.imageModel).toBe("google:gemini-nano-banana-2.1");
+  let seenModel: string | undefined;
+  await executeVisualMediaJob(db, claimed!, new AbortController().signal, undefined, async (_db, _gameId, plan, options) => {
+    seenModel = options?.imageModel;
+    return plan;
+  });
+  expect(seenModel).toBe("google:gemini-nano-banana-2.1");
 });
 test("producer can inspect and repair but cannot change policy or resume without start_game", async () => {
   const f = await fixture();

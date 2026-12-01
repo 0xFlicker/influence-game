@@ -1,6 +1,7 @@
 import {readReplayVisualSceneCatalog,ReplayVisualError} from "./visual-replay-production.js";
 import {readVisualSceneMedia,readVisualSceneSummaries} from "./visual-media-repair.js";
 import {readVisualSceneAttempts} from "./visual-render-journal.js";
+import {readGameVisualImageModel} from "./visual-policy.js";
 import type {DrizzleDB} from "../db/index.js";
 
 type Inventory=Awaited<ReturnType<typeof readReplayVisualSceneCatalog>>;
@@ -48,14 +49,15 @@ export async function readProductionScene(db:DrizzleDB,gameId:string,sceneKey:st
   const inventory=await readReplayVisualSceneCatalog(db,gameId),scene=permittedScenes(inventory,options.audience).find(scene=>scene.key===sceneKey);
   if (!scene) throw new ReplayVisualError("Scene not found for this game","scene_missing",404);
   const sceneId=scene.sceneId;
-  const [summaries,detail,accounting]=await Promise.all([
+  const [summaries,detail,accounting,visualImageModel]=await Promise.all([
     readVisualSceneSummaries(db,gameId,sceneId ? [sceneId] : []),
     sceneId ? readVisualSceneMedia(db,gameId,sceneId,{offset,limit,versionId:options.versionId}) : {selectedVersion:null,media:{versions:[],jobs:[],publications:[],requests:[]},pages:{nextVersionOffset:null,nextJobOffset:null,nextPublicationOffset:null,nextRequestOffset:null}},
     sceneId ? readVisualSceneAttempts(db,gameId,sceneId,offset,limit) : {attempts:[],nextOffset:null},
+    readGameVisualImageModel(db,gameId),
   ]);
   if (options.versionId && !detail.selectedVersion) throw new ReplayVisualError("Version not found for this scene","version_missing",404);
   const root=`/api/admin/production/games/${encodeURIComponent(gameId)}/visual`;
-  return {scene:sceneMetadata(scene,sceneId ? summaries.get(sceneId) : undefined),media:detail.media,selectedVersion:detail.selectedVersion,
+  return {scene:sceneMetadata(scene,sceneId ? summaries.get(sceneId) : undefined),visualImageModel,media:detail.media,selectedVersion:detail.selectedVersion,
     attempts:accounting.attempts.map(attempt=>({...attempt,...(attempt.imageHash ? {imageEvidenceUrl:`${root}/evidence/attempt/${encodeURIComponent(attempt.id)}`} : {})})),
     pages:{...detail.pages,nextAttemptOffset:accounting.nextOffset}};
 }

@@ -235,3 +235,47 @@ test("a failed queued render releases controls even when its promised version wa
   expect((mounted.getByText("Correct images") as HTMLButtonElement).disabled).toBe(false);
   expect((mounted.getByText("Regenerate scene") as HTMLButtonElement).disabled).toBe(false);
 });
+
+test("image model override applies to regenerate, continue, and harmonize requests without changing untouched defaults", async () => {
+  const writes: Record<string, unknown>[] = [];
+  respond(async (_, init) => {
+    if (init?.method === "POST") {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ accepted: true, code: "queued", message: "Queued", jobId: `job-${writes.length}` });
+    }
+    return Response.json({ imageUrl: "data:image/png;base64,AAAA" });
+  });
+  const shot = (id: string) => ({ imageArtifactId: id, annotatedArtifactId: id, participantIds: [], visibleParticipantIds: [], anchors: [], pointers: [] });
+  const version: MediaRecords["versions"][number] = {
+    id: "v0", sceneId: "scene", version: 0, imageArtifactId: "left", annotatedArtifactId: "left",
+    verificationVersion: "test", localization: { count: 0, anchors: [] },
+    shots: { mode: "groups", overview: null, groups: [shot("left"), shot("right")] },
+  };
+  const media = { ...empty(), jobs: [job("failed")], versions: [version] };
+  const mounted = render(<SceneRepairPanel {...props(media)} defaultImageModel="google:gemini-nano-banana-2.1" />);
+
+  // Selecting OpenAI overrides even a Google-default game explicitly.
+  const modelTrigger = mounted.getByRole("combobox", { name: /^Image model/ });
+  expect(modelTrigger.textContent).toContain("Google Gemini Nano Banana 2.1");
+  fireEvent.click(modelTrigger);
+  fireEvent.click(await mounted.findByRole("option", { name: /OpenAI GPT Image 2\.6/ }));
+
+  fireEvent.click(mounted.getByText("Regenerate scene"));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ action: "regenerate", imageModel: "openai:gpt-image-2.6" });
+
+  // Switch to Gemini 3 Pro Image and harmonize existing panels.
+  mounted.rerender(<SceneRepairPanel {...props({ ...media, jobs: [{ ...job("failed"), id: "job-1", version: 2 }] })} defaultImageModel="google:gemini-nano-banana-2.1" />);
+  fireEvent.click(mounted.getByRole("combobox", { name: /^Image model/ }));
+  fireEvent.click(await mounted.findByRole("option", { name: /Google Gemini 3 Pro Image/ }));
+  fireEvent.click(mounted.getByText("Versions and review"));
+  fireEvent.click(mounted.getByText("Harmonize existing panels"));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]).toMatchObject({ action: "harmonize", sourceVersionId: "v0", imageModel: "google:gemini-3-pro-image" });
+
+  // Continue failed repair carries the selected override too.
+  mounted.rerender(<SceneRepairPanel {...props({ ...media, jobs: [{ ...job("failed"), id: "job-2", version: 3 }] })} defaultImageModel="google:gemini-nano-banana-2.1" />);
+  fireEvent.click(mounted.getByText("Continue failed repair"));
+  await waitFor(() => expect(writes).toHaveLength(3));
+  expect(writes[2]).toMatchObject({ action: "continue", sourceJobId: "job-2", imageModel: "google:gemini-3-pro-image" });
+});

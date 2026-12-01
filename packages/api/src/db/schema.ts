@@ -4086,7 +4086,7 @@ export const visualRepairJobs = pgTable("visual_repair_jobs", {
   sceneId: text("scene_id").references(() => visualScenes.id), version: integer("version").notNull(),
   operatorId: text("operator_id").notNull(), mode: text("mode").notNull().$type<"regenerate" | "harmonize" | "verify" | "continue" | "review" | "forms">(),
   plan: jsonb("plan").notNull().$type<import("@influence/engine/visual-scene-plan").VisualScenePlan>(),
-  renderContext: payloadColumn("render_context_object", "json-gzip").notNull().$type<StoredPayload<{ style: string; roomName: string; roomDirection: string }>>(),
+  renderContext: payloadColumn("render_context_object", "json-gzip").notNull().$type<StoredPayload<{ style: string; roomName: string; roomDirection: string; imageModel?: import("@influence/engine/visual-mode").VisualImageModelId }>>(),
   candidateArtifactId: text("candidate_artifact_id"),
   sourceImageId: text("source_image_id"), reusePrefix: text("reuse_prefix"),
   sourceVersionId: text("source_version_id").references((): AnyPgColumn => visualMediaVersions.id),

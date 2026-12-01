@@ -505,3 +505,18 @@ test("historical scene receipts block continuation but remain visible after a fr
   expect(result).toMatchObject({accepted:true,code:"queued",version:2});expect(calls).toEqual([]);
   expect(await readVisualSceneAttempts(db,"media",scene.id,0,10)).toEqual(receipt);
 });
+
+test("Studio imageModel overrides persist on repair jobs and propagate to scene and variant renderers", async () => {
+  await acceptedPanels();
+  const receipt = await send({ action: "harmonize", sourceVersionId: `original:${scene.id}`, imageModel: "google:gemini-3-pro-image" });
+  expect(receipt).toMatchObject({ accepted: true, code: "queued", version: 1 });
+  const claimed = await claimVisualMediaJob(db, "worker-model-override");
+  expect(claimed?.renderContext.imageModel).toBe("google:gemini-3-pro-image");
+  let seenRenderModel: string | undefined;
+  await executeVisualMediaJob(db, claimed!, new AbortController().signal, async (_db, _scene, _signal, _guard, options) => {
+    seenRenderModel = options?.renderContext?.imageModel;
+    return { imageArtifactId: imageId, localization: { count: 6, verifiedParticipantIds: scene.plan.cast.map(m => m.id), anchors: [] } };
+  });
+  expect(seenRenderModel).toBe("google:gemini-3-pro-image");
+  expect((await readVisualProductionExport(db, "media")).visualImageModel).toBe("openai:gpt-image-2.6");
+});
