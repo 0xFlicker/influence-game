@@ -145,13 +145,13 @@ export function buildMcpSetupClients(
       name: "Antigravity",
       commands: [],
       steps: [
-        "In the Antigravity desktop app, go to Customization → Installed → MCP Servers and click +. (In Antigravity IDE, open the ... menu in the agent panel → MCP Servers → Manage MCP Servers.)",
-        `Add a Streamable HTTP server named ${serverName} with URL ${mcpUrl} (or add "${serverName}": { "url": "${mcpUrl}" } under "mcpServers" in ~/.gemini/config/mcp_config.json).`,
-        "Under Installed → MCP Servers, click Authenticate next to The House and complete the browser sign-in and scope approval (agents:read, agents:write, and games:read).",
-        "Start a conversation or type @ to select The House, then ask it to list your agents to verify the connection.",
+        "In the Antigravity App, go to Customizations → Installed → MCP Servers and click Copy Config File Path (or in Antigravity IDE, open the ... menu in the agent panel → MCP Servers → Manage MCP Servers → View raw config).",
+        `Open ~/.gemini/config/mcp_config.json (or .agents/mcp_config.json in your workspace) and add "${serverName}": { "serverUrl": "${mcpUrl}" } under "mcpServers".`,
+        "Back in Customizations → Installed → MCP Servers, click Authenticate next to The House and sign in to approve agents:read, agents:write, and games:read in your browser.",
+        "Copy the authorization code shown on the Antigravity callback page, paste it into Enter authorization code in Antigravity, and click Submit.",
       ],
       docsUrl: "https://antigravity.google/docs/mcp",
-      authHint: "Antigravity connects over Streamable HTTP using OAuth 2.1 with PKCE and dynamic client registration; leave client ID and client secret blank.",
+      authHint: "Antigravity connects over Streamable HTTP using OAuth 2.1 with PKCE and dynamic client registration; no oauth clientId or clientSecret block is needed.",
     },
     {
       id: "muse-assistant",

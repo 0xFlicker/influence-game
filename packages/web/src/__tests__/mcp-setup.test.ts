@@ -72,10 +72,12 @@ describe("buildMcpSetupClients", () => {
     expect(antigravity?.name).toBe("Antigravity");
     expect(antigravity?.commands).toEqual([]);
     expect(antigravity?.docsUrl).toBe("https://antigravity.google/docs/mcp");
-    expect(antigravity?.steps?.join(" ")).toContain("Customization → Installed → MCP Servers");
-    expect(antigravity?.steps?.join(" ")).toContain("https://api.influence.example/mcp");
+    expect(antigravity?.steps?.join(" ")).toContain("Customizations → Installed → MCP Servers");
+    expect(antigravity?.steps?.join(" ")).toContain("Copy Config File Path");
+    expect(antigravity?.steps?.join(" ")).toContain('"serverUrl": "https://api.influence.example/mcp"');
     expect(antigravity?.steps?.join(" ")).toContain("mcp_config.json");
     expect(antigravity?.steps?.join(" ")).toContain("Authenticate");
+    expect(antigravity?.steps?.join(" ")).toContain("Enter authorization code");
 
     const codex = clients.find((client) => client.id === "codex");
     expect(codex?.commands).toEqual([

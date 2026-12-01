@@ -40,6 +40,7 @@ const CHATGPT_REDIRECT_URIS = [
   "https://chatgpt.com/connector_platform_oauth_redirect",
 ] as const;
 const GROK_REDIRECT_URI = "https://grok.com/connectors-oauth-exchange-code/";
+const ANTIGRAVITY_REDIRECT_URI = "https://antigravity.google/oauth-callback";
 const GEMINI_REDIRECT_URI =
   "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419";
 const GEMINI_REDIRECT_URIS = [
@@ -88,7 +89,7 @@ describe("MCP OAuth routes", () => {
       authorization_servers: ["http://127.0.0.1:3000"],
       scopes_supported: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media"],
       bearer_methods_supported: ["header"],
-      resource_name: "Influence MCP",
+      resource_name: "The House",
     });
 
     const protectedResourceForPath = await app.request("/.well-known/oauth-protected-resource/mcp");
@@ -645,6 +646,75 @@ describe("MCP OAuth routes", () => {
       redirectUri: CLAUDE_REDIRECT_URI,
     });
     expect(staticToken.status).toBe(200);
+  });
+
+  test("accepts Antigravity OAuth callback during registration and authorization while rejecting variants", async () => {
+    const registration = await app.request("/api/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Google Antigravity",
+        redirect_uris: [ANTIGRAVITY_REDIRECT_URI],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(registration.status).toBe(201);
+    const registrationJson = await jsonObject(registration);
+    const dynamicClientId = String(registrationJson.client_id);
+    expect(auditEvents.at(-1)?.registrationRedirectUris?.[0]).toMatchObject({
+      protocol: "https",
+      host: "antigravity.google",
+      path: "/oauth-callback",
+      hasQuery: false,
+      providerId: "antigravity",
+      matchSource: "provider_config",
+    });
+    expect(JSON.stringify(auditEvents)).not.toContain(ANTIGRAVITY_REDIRECT_URI);
+
+    const { token: sessionToken } = await createUserSession(db, NON_MCP_ADDRESS);
+    const code = await authorizeCode(sessionToken, "antigravity-verifier", "antigravity-state", {
+      clientId: dynamicClientId,
+      redirectUri: ANTIGRAVITY_REDIRECT_URI,
+      scope: MCP_OAUTH_FULL_USER_SCOPE,
+      selectedScope: MCP_OAUTH_FULL_USER_SCOPE,
+    });
+    const token = await exchangeCode(code, "antigravity-verifier", {
+      clientId: dynamicClientId,
+      redirectUri: ANTIGRAVITY_REDIRECT_URI,
+    });
+    expect(token.status).toBe(200);
+    expect(await jsonObject(token)).toMatchObject({
+      token_type: "Bearer",
+      scope: MCP_OAUTH_FULL_USER_SCOPE,
+      resource: RESOURCE_URI,
+    });
+
+    const rejectedUri = "https://antigravity.google/other-callback";
+    const rejected = await app.request("/api/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Google Antigravity probe",
+        redirect_uris: [rejectedUri],
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(rejected.status).toBe(400);
+    expect(await jsonObject(rejected)).toMatchObject({
+      error: "invalid_redirect_uri",
+    });
+    expect(auditEvents.at(-1)?.registrationRedirectUris?.[0]).toMatchObject({
+      protocol: "https",
+      host: "antigravity.google",
+      path: "/other-callback",
+      providerId: "antigravity",
+      matchSource: "rejected",
+    });
+    expect(JSON.stringify(auditEvents)).not.toContain(rejectedUri);
   });
 
   test("accepts Meta registration and rejects callback variants", async () => {

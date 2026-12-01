@@ -26,6 +26,10 @@ export interface McpOAuthRedirectAuditDetail {
 
 export const MCP_OAUTH_PROVIDER_REDIRECT_URIS: McpOAuthProviderRedirectRule[] = [
   {
+    providerId: "antigravity",
+    redirectUri: "https://antigravity.google/oauth-callback",
+  },
+  {
     providerId: "meta",
     redirectUri: "https://agent.meta.ai/api/hatch/oauth/callback",
   },
@@ -134,6 +138,12 @@ export function providerIdForRedirectUrl(url: URL): McpAppProviderId | undefined
   }
   if (GEMINI_REDIRECT_HOST_SET.has(hostname)) {
     return "gemini";
+  }
+  if (
+    hostname === "antigravity.google" ||
+    hostname.endsWith(".antigravity.google")
+  ) {
+    return "antigravity";
   }
   return undefined;
 }

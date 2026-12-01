@@ -1,4 +1,5 @@
 export type McpAppProviderId =
+  | "antigravity"
   | "chatgpt"
   | "claude"
   | "gemini"
@@ -15,6 +16,7 @@ export type McpAppAuditStage =
   | "app_resource_fetch";
 
 export const MCP_APP_PROVIDER_IDS: McpAppProviderId[] = [
+  "antigravity",
   "chatgpt",
   "claude",
   "gemini",
