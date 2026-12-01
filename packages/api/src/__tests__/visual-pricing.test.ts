@@ -15,8 +15,11 @@ test("unknown and inconsistent receipts stay unpriced and rejected requests cost
 test("vision usage accounts for cache reads and writes", () => {
   expect(visualReceiptCostMicrousd({ ...receipt, model: "gpt-5.6-luna", usage: { input_tokens: 1000, output_tokens: 100, input_tokens_details: { cached_tokens: 100, cache_write_tokens: 100 } } })).toBe(307);
 });
-test("GPT-6 Sol portrait localization uses half the GPT-5.6 Sol standard rates", () => {
+test("GPT-6.2 Sol and GPT-6 Sol localization rates preserve historical receipts and apply lower cached input cost", () => {
   const usage = { input_tokens: 1000, output_tokens: 100, input_tokens_details: { cached_tokens: 100, cache_write_tokens: 100 } };
+  expect(visualReceiptCostMicrousd({ ...receipt, model: "gpt-6.2-sol", usage })).toBe(2860);
   expect(visualReceiptCostMicrousd({ ...receipt, model: "gpt-6-sol", usage })).toBe(2870);
   expect(visualReceiptCostMicrousd({ ...receipt, model: "gpt-5.6-sol", usage })).toBe(5740);
+  // Long-context tier (> 272K input tokens) on gpt-6.2-sol
+  expect(visualReceiptCostMicrousd({ ...receipt, model: "gpt-6.2-sol", usage: { input_tokens: 280_000, output_tokens: 1000, input_tokens_details: { cached_tokens: 100_000, cache_write_tokens: 0 } } })).toBe(755_000);
 });

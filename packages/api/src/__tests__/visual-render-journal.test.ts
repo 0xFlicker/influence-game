@@ -176,7 +176,7 @@ test("portrait model migration preserves accepted evidence and blocks uncertain 
   globalThis.fetch = Object.assign(async (_url: string | URL | Request, init?: RequestInit) => {
     calls++;
     const body = JSON.parse(String(init?.body));
-    expect(body.model).toBe("gpt-6-sol");
+    expect(body.model).toBe("gpt-6.2-sol");
     expect(body.text.format.strict).toBe(true);
     if (fail) throw new Error("Interrupted provider transport");
     return Response.json({ status: "completed", usage: { input_tokens: 1000, output_tokens: 100 }, output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(accepted) }] }] });
@@ -185,9 +185,9 @@ test("portrait model migration preserves accepted evidence and blocks uncertain 
   const result = await localizeOwnedVisualReference(db, input);
   expect(result.anchors).toEqual(accepted.anchors);
   const [attempt] = await loadPayloads(db.select().from(schema.visualRenderAttempts));
-  expect(attempt?.model).toBe("gpt-6-sol");
-  // Simulate previously accepted GPT-5.6 evidence at this immutable boundary.
-  await db.update(schema.visualRenderAttempts).set({ model: "gpt-5.6-sol", receipt: { ...attempt!.receipt!, model: "gpt-5.6-sol" } }).where(eq(schema.visualRenderAttempts.id, attempt!.id));
+  expect(attempt?.model).toBe("gpt-6.2-sol");
+  // Simulate previously accepted GPT-6 evidence at this immutable boundary.
+  await db.update(schema.visualRenderAttempts).set({ model: "gpt-6-sol", receipt: { ...attempt!.receipt!, model: "gpt-6-sol" } }).where(eq(schema.visualRenderAttempts.id, attempt!.id));
   expect(await localizeOwnedVisualReference(db, input)).toEqual(accepted);
   expect(calls).toBe(1);
   fail = true;
