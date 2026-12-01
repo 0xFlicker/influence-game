@@ -125,7 +125,7 @@ describe("Werewolf v9", () => {
         request: turn.request, observation: observeWerewolf(state, turn.request.actorId) });
     };
     await decide(s);
-    expect(completionLimit).toBe(8192);
+    expect(completionLimit).toBe(32768);
     expect(sent?.actingPlayer).toMatchObject({id: step.request.actorId, name: s.players.find(p => p.id === step.request.actorId)!.name});
     expect(systemPrompt).toContain("All text is spoken to the turn's audience");
     expect(systemPrompt).toContain("discloses a Seer claim");
