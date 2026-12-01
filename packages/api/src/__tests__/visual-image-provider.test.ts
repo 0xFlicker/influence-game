@@ -108,8 +108,13 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
     stream: false,
     background: false,
     input: [
-      { type: "text" },
-      { type: "image", mime_type: "image/webp" },
+      {
+        type: "user_input",
+        content: [
+          { type: "text" },
+          { type: "image", mime_type: "image/webp" },
+        ],
+      },
     ],
     response_format: { type: "image", image_size: "2K", delivery: "inline", aspect_ratio: "16:9" },
   });
@@ -119,8 +124,13 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
   expect(seen[1]!.body).toMatchObject({
     model: "gemini-3-pro-image",
     input: [
-      { type: "text" },
-      { type: "image", mime_type: "image/png" },
+      {
+        type: "user_input",
+        content: [
+          { type: "text" },
+          { type: "image", mime_type: "image/png" },
+        ],
+      },
     ],
     response_format: { type: "image", image_size: "2K", delivery: "inline" },
   });
@@ -152,8 +162,8 @@ test("adapts transparent character prompts to a flat neutral studio backdrop for
   const seenPrompts: string[] = [];
   const portrait = (await sharp({ create: { width: 1696, height: 2528, channels: 3, background: "#808080" } }).png().toBuffer()).toString("base64");
   globalThis.fetch = Object.assign(async (_url: unknown, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body)) as { input: Array<{ type: string; text?: string }> };
-    seenPrompts.push(body.input[0]!.text!);
+    const body = JSON.parse(String(init?.body)) as { input: Array<{ type: string; content: Array<{ type: string; text?: string }> }> };
+    seenPrompts.push(body.input[0]!.content[0]!.text!);
     return googleSuccess(portrait);
   }, { preconnect: originalFetch.preconnect });
 

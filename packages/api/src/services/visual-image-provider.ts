@@ -174,12 +174,17 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
     body = JSON.stringify({
       model,
       input: [
-        { type: "text", text: adaptPromptForOpaqueProvider(request.prompt, request.background) },
-        ...request.references.map((bytes) => ({
-          type: "image",
-          mime_type: detectImageMimeType(bytes),
-          data: Buffer.from(bytes).toString("base64"),
-        })),
+        {
+          type: "user_input",
+          content: [
+            { type: "text", text: adaptPromptForOpaqueProvider(request.prompt, request.background) },
+            ...request.references.map((bytes) => ({
+              type: "image",
+              mime_type: detectImageMimeType(bytes),
+              data: Buffer.from(bytes).toString("base64"),
+            })),
+          ],
+        },
       ],
       store: false,
       stream: false,
