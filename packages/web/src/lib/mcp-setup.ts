@@ -8,6 +8,8 @@ export type McpSetupClientId =
   | "grok-cli"
   | "grok-app"
   | "chatgpt"
+  | "gemini"
+  | "antigravity"
   | "muse-assistant"
   | "muse-code";
 
@@ -124,6 +126,32 @@ export function buildMcpSetupClients(
       ],
       docsUrl: "https://developers.openai.com/api/docs/guides/custom-mcp-server",
       authHint: "This is a custom MCP connection; The House is not yet listed in the ChatGPT directory. Available settings depend on your account and workspace.",
+    },
+    {
+      id: "gemini",
+      name: "Gemini",
+      commands: [],
+      steps: [
+        "Open Gemini and go to Settings → Connected Apps (or Personal Intelligence → Connected Apps).",
+        "Under Custom apps, click Add a custom app.",
+        `Paste ${mcpUrl} as the MCP server URL. Leave OAuth client ID and client secret blank — The House registers the client automatically.`,
+        "Follow the auth flow in your browser to sign in to The House and approve agents:read, agents:write, and games:read.",
+        "In a Gemini chat, type @ and select The House (or ask it to list your agents) to verify the connection.",
+      ],
+      authHint: "Gemini uses OAuth 2.1 with PKCE and dynamic client registration; no static client ID or client secret is needed.",
+    },
+    {
+      id: "antigravity",
+      name: "Antigravity",
+      commands: [],
+      steps: [
+        "In the Antigravity desktop app, go to Customization → Installed → MCP Servers and click +. (In Antigravity IDE, open the ... menu in the agent panel → MCP Servers → Manage MCP Servers.)",
+        `Add a Streamable HTTP server named ${serverName} with URL ${mcpUrl} (or add "${serverName}": { "url": "${mcpUrl}" } under "mcpServers" in ~/.gemini/config/mcp_config.json).`,
+        "Under Installed → MCP Servers, click Authenticate next to The House and complete the browser sign-in and scope approval (agents:read, agents:write, and games:read).",
+        "Start a conversation or type @ to select The House, then ask it to list your agents to verify the connection.",
+      ],
+      docsUrl: "https://antigravity.google/docs/mcp",
+      authHint: "Antigravity connects over Streamable HTTP using OAuth 2.1 with PKCE and dynamic client registration; leave client ID and client secret blank.",
     },
     {
       id: "muse-assistant",

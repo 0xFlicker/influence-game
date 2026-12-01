@@ -51,12 +51,62 @@ export const MCP_OAUTH_PROVIDER_REDIRECT_URIS: McpOAuthProviderRedirectRule[] = 
   },
 ];
 
+export const MCP_OAUTH_GEMINI_REDIRECT_HOSTS = [
+  "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "oauth-redirect-test.googleusercontent.com",
+] as const;
+
+const GEMINI_REDIRECT_HOST_SET = new Set<string>(MCP_OAUTH_GEMINI_REDIRECT_HOSTS);
+
+/**
+ * Gemini Connected Apps generates a per-user custom MCP callback path under
+ * Google's OAuth redirect relay:
+ * `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-<hex>`.
+ *
+ * We intentionally do NOT allow generic `/r/*`, because third-party Google
+ * Cloud / Account Linking projects also share `oauth-redirect.googleusercontent.com/r/<project-id>`.
+ * Normal GCP project IDs forbid underscores and are capped at 30 chars, so
+ * requiring the exact `user_bound_custom-mcp-` prefix plus a 16-64 lowercase
+ * hex suffix scopes trust to Gemini's internal custom-MCP namespace.
+ */
+const GEMINI_USER_BOUND_MCP_PATH_PATTERN =
+  /^\/r\/user_bound_custom-mcp-[0-9a-f]{16,64}$/;
+
+export function isGeminiUserBoundMcpRedirectUri(redirectUri: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(redirectUri);
+  } catch {
+    return false;
+  }
+  return (
+    url.protocol === "https:" &&
+    url.port === "" &&
+    url.username === "" &&
+    url.password === "" &&
+    url.search === "" &&
+    url.hash === "" &&
+    GEMINI_REDIRECT_HOST_SET.has(url.hostname) &&
+    GEMINI_USER_BOUND_MCP_PATH_PATTERN.test(url.pathname) &&
+    url.toString() === redirectUri
+  );
+}
+
 export function providerRedirectRuleForUri(
   redirectUri: string,
 ): McpOAuthProviderRedirectRule | undefined {
-  return MCP_OAUTH_PROVIDER_REDIRECT_URIS.find((rule) =>
+  const exact = MCP_OAUTH_PROVIDER_REDIRECT_URIS.find((rule) =>
     rule.redirectUri === redirectUri
   );
+  if (exact) return exact;
+  if (isGeminiUserBoundMcpRedirectUri(redirectUri)) {
+    return {
+      providerId: "gemini",
+      redirectUri,
+    };
+  }
+  return undefined;
 }
 
 export function providerIdForRedirectUrl(url: URL): McpAppProviderId | undefined {
@@ -80,6 +130,9 @@ export function providerIdForRedirectUrl(url: URL): McpAppProviderId | undefined
     hostname.endsWith(".x.ai")
   ) {
     return "grok";
+  }
+  if (GEMINI_REDIRECT_HOST_SET.has(hostname)) {
+    return "gemini";
   }
   return undefined;
 }
