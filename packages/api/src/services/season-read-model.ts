@@ -1,7 +1,7 @@
 import { Hydrated, loadPayloads } from "./payload-storage.js";
 import { publicGameFilter, isViewerGame } from "./game-visibility.js";
 import { MAX_NEW_GAME_PLAYERS } from "@influence/engine";
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { getNextDailyFreeDrawAt } from "./free-game-schedule.js";
@@ -205,17 +205,13 @@ export async function listPublicSeasons(db: DrizzleDB): Promise<PublicSeasonIden
 export async function getCurrentPublicSeasonDashboard(
   db: DrizzleDB,
 ): Promise<PublicSeasonDashboard | null> {
-  const seasons = await db.select({
-    id: schema.seasons.id,
-    status: schema.seasons.status,
-  }).from(schema.seasons)
-    .orderBy(desc(schema.seasons.createdAt), desc(schema.seasons.id));
-  const statusOrder = ["active", "closing", "final"] as const;
-  for (const status of statusOrder) {
-    const season = seasons.find((candidate) => candidate.status === status);
-    if (season) return getPublicSeasonDashboard(db, season.id);
-  }
-  return null;
+  const statusRank = sql<number>`CASE ${schema.seasons.status} WHEN 'active' THEN 0 WHEN 'closing' THEN 1 WHEN 'final' THEN 2 ELSE 3 END`;
+  const [season] = await db.select()
+    .from(schema.seasons)
+    .where(inArray(schema.seasons.status, ["active", "closing", "final"]))
+    .orderBy(asc(statusRank), desc(schema.seasons.createdAt), desc(schema.seasons.id))
+    .limit(1);
+  return season ? buildPublicSeasonDashboard(db, season) : null;
 }
 
 export async function getPublicSeasonDashboard(
@@ -224,22 +220,34 @@ export async function getPublicSeasonDashboard(
 ): Promise<PublicSeasonDashboard | null> {
   const seasonRow = await resolveSeason(db, idOrSlug);
   if (!seasonRow) return null;
+  return buildPublicSeasonDashboard(db, seasonRow);
+}
+
+async function buildPublicSeasonDashboard(
+  db: DrizzleDB,
+  seasonRow: SeasonRow,
+): Promise<PublicSeasonDashboard> {
   const season = publicSeasonIdentity(seasonRow);
-  const receipts = await loadReceiptRows(db, season.id, true);
+  const [receipts, honorRows, championships] = await Promise.all([
+    loadReceiptRows(db, season.id, { discovery: true }),
+    db.select({
+      agentChampionAgentProfileId: schema.seasonHonors.agentChampionAgentProfileId,
+      agentChampionOwnerId: schema.seasonHonors.agentChampionOwnerId,
+      agentChampionNameSnapshot: schema.seasonHonors.agentChampionNameSnapshot,
+      agentChampionOwnerNameSnapshot: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM users WHERE id = ${schema.seasonHonors.agentChampionOwnerId} AND deleted_at IS NOT NULL) THEN NULL ELSE ${schema.seasonHonors.agentChampionOwnerNameSnapshot} END`,
+      agentChampionPoints: schema.seasonHonors.agentChampionPoints,
+      architectChampionOwnerId: schema.seasonHonors.architectChampionOwnerId,
+      architectChampionOwnerNameSnapshot: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM users WHERE id = ${schema.seasonHonors.architectChampionOwnerId} AND deleted_at IS NOT NULL) THEN NULL ELSE ${schema.seasonHonors.architectChampionOwnerNameSnapshot} END`,
+      architectChampionPointsHundredths: schema.seasonHonors.architectChampionPointsHundredths,
+      architectContributions: schema.seasonHonors.architectContributions,
+    }).from(schema.seasonHonors).where(eq(schema.seasonHonors.seasonId, season.id)).limit(1),
+    db.select({ slug: schema.championshipEvents.slug, name: schema.championshipEvents.name, status: schema.championshipEvents.status })
+      .from(schema.championshipEvents).where(and(eq(schema.championshipEvents.sourceSeasonId, season.id), eq(schema.championshipEvents.published, true))),
+  ]);
+  const honor = honorRows[0];
   const eligible = receipts.filter((receipt) => receipt.eligibilityStatus === "eligible");
-  const internalAgentStandings = buildAgentStandings(eligible);
-  const internalArchitectStandings = buildArchitectStandings(internalAgentStandings, eligible);
-  const honor = (await db.select({
-    agentChampionAgentProfileId: schema.seasonHonors.agentChampionAgentProfileId,
-    agentChampionOwnerId: schema.seasonHonors.agentChampionOwnerId,
-    agentChampionNameSnapshot: schema.seasonHonors.agentChampionNameSnapshot,
-    agentChampionOwnerNameSnapshot: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM users WHERE id = ${schema.seasonHonors.agentChampionOwnerId} AND deleted_at IS NOT NULL) THEN NULL ELSE ${schema.seasonHonors.agentChampionOwnerNameSnapshot} END`,
-    agentChampionPoints: schema.seasonHonors.agentChampionPoints,
-    architectChampionOwnerId: schema.seasonHonors.architectChampionOwnerId,
-    architectChampionOwnerNameSnapshot: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM users WHERE id = ${schema.seasonHonors.architectChampionOwnerId} AND deleted_at IS NOT NULL) THEN NULL ELSE ${schema.seasonHonors.architectChampionOwnerNameSnapshot} END`,
-    architectChampionPointsHundredths: schema.seasonHonors.architectChampionPointsHundredths,
-    architectContributions: schema.seasonHonors.architectContributions,
-  }).from(schema.seasonHonors).where(eq(schema.seasonHonors.seasonId, season.id)).limit(1))[0];
+  const { standings: internalAgentStandings, reachedAtByAgent } = buildAgentStandingsWithReachedAt(eligible);
+  const internalArchitectStandings = buildArchitectStandings(internalAgentStandings, reachedAtByAgent);
   const identities = await getPublicPlayerIdentityMap(db, [
     ...receipts.map((receipt) => receipt.ownerId),
     ...(honor
@@ -264,8 +272,7 @@ export async function getPublicSeasonDashboard(
   }));
   return {
     schemaVersion: 2,
-    championships: await db.select({ slug: schema.championshipEvents.slug, name: schema.championshipEvents.name, status: schema.championshipEvents.status })
-      .from(schema.championshipEvents).where(and(eq(schema.championshipEvents.sourceSeasonId, season.id), eq(schema.championshipEvents.published, true))),
+    championships,
     season,
     agentStandings,
     architectStandings,
@@ -297,26 +304,36 @@ export async function getPublicGameCompetitionReceipts(
   db: DrizzleDB,
   seasonIdOrSlug: string,
   gameIdOrSlug: string,
+  preloadedGame?: Pick<typeof schema.games.$inferSelect, "id" | "config" | "hiddenAt" | "seasonId">,
 ): Promise<{ season: PublicSeasonIdentity; receipts: PublicGameCompetitionReceipt[] } | null> {
-  const season = await resolveSeason(db, seasonIdOrSlug);
-  if (!season) return null;
-  const game = (await db.select({ id: schema.games.id, config: schema.games.config, hiddenAt: schema.games.hiddenAt, seasonId: schema.games.seasonId }).from(schema.games)
-    .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))).limit(1))[0];
-  if (!game || !isViewerGame(game) || game.seasonId !== season.id) return null;
-  const seasonReceipts = await loadReceiptRows(db, season.id);
-  const gameReceipts = seasonReceipts.filter((receipt) => receipt.gameId === game.id);
-  const identities = await getPublicPlayerIdentityMap(
-    db,
-    gameReceipts.map((receipt) => receipt.ownerId),
-  );
-  const seasonTotalPointsByAgent = new Map<string, number>();
-  for (const receipt of seasonReceipts) {
-    if (receipt.eligibilityStatus !== "eligible") continue;
-    seasonTotalPointsByAgent.set(
-      receipt.agentProfileId,
-      (seasonTotalPointsByAgent.get(receipt.agentProfileId) ?? 0) + receipt.totalPoints,
-    );
+  const [season, game] = await Promise.all([
+    resolveSeason(db, seasonIdOrSlug),
+    preloadedGame !== undefined
+      ? Promise.resolve(preloadedGame)
+      : db.select({ id: schema.games.id, config: schema.games.config, hiddenAt: schema.games.hiddenAt, seasonId: schema.games.seasonId }).from(schema.games)
+          .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))).limit(1).then((rows) => rows[0]),
+  ]);
+  if (!season || !game || !isViewerGame(game) || game.seasonId !== season.id) return null;
+  const gameReceipts = await loadReceiptRows(db, season.id, { gameId: game.id });
+  if (gameReceipts.length === 0) {
+    return { season: publicSeasonIdentity(season), receipts: [] };
   }
+  const agentIds = [...new Set(gameReceipts.map((receipt) => receipt.agentProfileId))];
+  const [identities, totals] = await Promise.all([
+    getPublicPlayerIdentityMap(db, gameReceipts.map((receipt) => receipt.ownerId)),
+    db.select({
+      agentProfileId: schema.competitionReceipts.agentProfileId,
+      totalPoints: sql<number>`coalesce(sum(${schema.competitionReceipts.totalPoints}), 0)::int`,
+    }).from(schema.competitionReceipts)
+      .innerJoin(schema.games, eq(schema.competitionReceipts.gameId, schema.games.id))
+      .where(and(
+        eq(schema.competitionReceipts.seasonId, season.id),
+        eq(schema.competitionReceipts.eligibilityStatus, "eligible"),
+        inArray(schema.competitionReceipts.agentProfileId, agentIds),
+      ))
+      .groupBy(schema.competitionReceipts.agentProfileId),
+  ]);
+  const seasonTotalPointsByAgent = new Map(totals.map((row) => [row.agentProfileId, row.totalPoints]));
   const receipts = gameReceipts.map((receipt) => ({
       ...publicReceipt(receipt, identities.get(receipt.ownerId) ?? null),
       seasonTotalPoints: seasonTotalPointsByAgent.get(receipt.agentProfileId) ?? 0,
@@ -348,18 +365,21 @@ export async function getOwnedAgentSeasonAnalysis(
   }>;
   receipts: OwnedCompetitionReceipt[];
 }> {
-  const season = await resolveSeason(db, input.seasonIdOrSlug);
-  if (!season) return null;
-  const profile = (await db.select({ id: schema.agentProfiles.id, name: schema.agentProfiles.name })
-    .from(schema.agentProfiles).where(and(
-      eq(schema.agentProfiles.id, input.agentId),
-      eq(schema.agentProfiles.userId, input.ownerId),
-    )).limit(1))[0];
-  if (!profile) return null;
-  const rows = (await loadReceiptRows(db, season.id))
-    .filter((receipt) => receipt.agentProfileId === input.agentId);
-  const revisions = await db.select({ id: schema.agentRevisions.id, ordinal: schema.agentRevisions.ordinal })
-    .from(schema.agentRevisions).where(eq(schema.agentRevisions.agentProfileId, input.agentId));
+  const [season, profileRows] = await Promise.all([
+    resolveSeason(db, input.seasonIdOrSlug),
+    db.select({ id: schema.agentProfiles.id, name: schema.agentProfiles.name })
+      .from(schema.agentProfiles).where(and(
+        eq(schema.agentProfiles.id, input.agentId),
+        eq(schema.agentProfiles.userId, input.ownerId),
+      )).limit(1),
+  ]);
+  const profile = profileRows[0];
+  if (!season || !profile) return null;
+  const [rows, revisions] = await Promise.all([
+    loadReceiptRows(db, season.id, { agentProfileId: input.agentId }),
+    db.select({ id: schema.agentRevisions.id, ordinal: schema.agentRevisions.ordinal })
+      .from(schema.agentRevisions).where(eq(schema.agentRevisions.agentProfileId, input.agentId)),
+  ]);
   const ordinalById = new Map(revisions.map((revision) => [revision.id, revision.ordinal]));
   const eligible = rows.filter((row) => row.eligibilityStatus === "eligible");
   const revisionGroups = new Map<string, typeof eligible>();
@@ -414,18 +434,21 @@ export async function exportOwnedSeasonReceipts(
 }> {
   const season = await resolveSeason(db, input.seasonIdOrSlug);
   if (!season) return null;
-  const allRows = (await loadReceiptRows(db, season.id))
-    .filter((receipt) => receipt.ownerId === input.ownerId)
-    .filter((receipt) => !input.agentId || receipt.agentProfileId === input.agentId);
   const limit = Math.max(1, Math.min(input.limit ?? DEFAULT_EXPORT_LIMIT, MAX_EXPORT_LIMIT));
-  const rows = allRows.slice(0, limit).map(ownerReceipt);
+  const fetched = await loadReceiptRows(db, season.id, {
+    ownerId: input.ownerId,
+    agentProfileId: input.agentId,
+    limit: limit + 1,
+  });
+  const rows = fetched.slice(0, limit).map(ownerReceipt);
+  const truncated = fetched.length > limit;
   if (input.format === "json") {
     return {
       contentType: "application/json",
       filename: `${season.slug}-agent-data.json`,
       body: JSON.stringify({ schemaVersion: 1, season: publicSeasonIdentity(season), receipts: rows }, null, 2),
       rowCount: rows.length,
-      truncated: allRows.length > rows.length,
+      truncated,
     };
   }
   const headers = [
@@ -442,7 +465,7 @@ export async function exportOwnedSeasonReceipts(
     filename: `${season.slug}-agent-data.csv`,
     body,
     rowCount: rows.length,
-    truncated: allRows.length > rows.length,
+    truncated,
   };
 }
 
@@ -476,62 +499,65 @@ export async function getProducerSeasonDiagnostics(
 }> {
   const season = await resolveSeason(db, seasonIdOrSlug);
   if (!season) return null;
-  const receiptRows = await db.select({
-    id: schema.competitionReceipts.id,
-    agentProfileId: schema.competitionReceipts.agentProfileId,
-  }).from(schema.competitionReceipts).where(eq(schema.competitionReceipts.seasonId, season.id));
+  const [receiptRows, games] = await Promise.all([
+    db.select({
+      id: schema.competitionReceipts.id,
+      gameId: schema.competitionReceipts.gameId,
+      agentProfileId: schema.competitionReceipts.agentProfileId,
+      eligibilityStatus: schema.competitionReceipts.eligibilityStatus,
+    }).from(schema.competitionReceipts).where(eq(schema.competitionReceipts.seasonId, season.id)),
+    db.select({ id: schema.games.id, status: schema.games.status })
+      .from(schema.games).where(eq(schema.games.seasonId, season.id)),
+  ]);
   const receiptIds = receiptRows.map((receipt) => receipt.id);
   const agentIds = [...new Set(receiptRows.map((receipt) => receipt.agentProfileId))];
-  const ratingEvents = await db.select().from(schema.competitionRatingEvents)
-    .where(agentIds.length === 0
-      ? eq(schema.competitionRatingEvents.seasonId, season.id)
-      : or(
-        eq(schema.competitionRatingEvents.seasonId, season.id),
-        and(
-          eq(schema.competitionRatingEvents.eventType, "revision_recalibration"),
-          inArray(schema.competitionRatingEvents.agentProfileId, agentIds),
-        ),
-      ))
-    .orderBy(asc(schema.competitionRatingEvents.createdAt));
-  const ratings = agentIds.length === 0 ? [] : await db.select({
-    agentProfileId: schema.agentCompetitionRatings.agentProfileId,
-    effectiveRevisionId: schema.agentCompetitionRatings.effectiveRevisionId,
-    mu: schema.agentCompetitionRatings.mu,
-    sigma: schema.agentCompetitionRatings.sigma,
-    gamesPlayed: schema.agentCompetitionRatings.gamesPlayed,
-    ratingPolicyVersion: schema.agentCompetitionRatings.ratingPolicyVersion,
-  }).from(schema.agentCompetitionRatings)
-    .where(inArray(schema.agentCompetitionRatings.agentProfileId, agentIds));
-  const receiptEvidence = receiptIds.length === 0 ? [] : await db.select()
-    .from(schema.competitionReceiptEvidence)
-    .where(inArray(schema.competitionReceiptEvidence.receiptId, receiptIds));
-  const revisions = agentIds.length === 0 ? [] : await loadPayloads(db.select().from(schema.agentRevisions)
-    .where(inArray(schema.agentRevisions.agentProfileId, agentIds))
-    .orderBy(asc(schema.agentRevisions.agentProfileId), asc(schema.agentRevisions.ordinal)));
-  const games = await db.select({ id: schema.games.id, status: schema.games.status })
-    .from(schema.games).where(eq(schema.games.seasonId, season.id));
   const gameIds = games.map((game) => game.id);
-  const ratingSnapshots = gameIds.length === 0 ? [] : await db.select()
-    .from(schema.competitionRatingSnapshots)
-    .where(inArray(schema.competitionRatingSnapshots.gameId, gameIds))
-    .orderBy(asc(schema.competitionRatingSnapshots.capturedAt));
   const completedGameIds = games.filter((game) => game.status === "completed").map((game) => game.id);
-  const ownedSeats = completedGameIds.length === 0 ? [] : (await db.select({
-    gameId: schema.gamePlayers.gameId,
-    agentProfileId: schema.gamePlayers.agentProfileId,
-  }).from(schema.gamePlayers).where(inArray(schema.gamePlayers.gameId, completedGameIds)))
-    .filter((seat) => seat.agentProfileId !== null);
-  const receipts = await db.select({
-    gameId: schema.competitionReceipts.gameId,
-    agentProfileId: schema.competitionReceipts.agentProfileId,
-    eligibilityStatus: schema.competitionReceipts.eligibilityStatus,
-  }).from(schema.competitionReceipts).where(eq(schema.competitionReceipts.seasonId, season.id));
-  const receiptKeys = new Set(receipts.map((receipt) => `${receipt.gameId}:${receipt.agentProfileId}`));
+  const [ratingEvents, ratings, receiptEvidence, revisions, ratingSnapshots, ownedSeats] = await Promise.all([
+    db.select().from(schema.competitionRatingEvents)
+      .where(agentIds.length === 0
+        ? eq(schema.competitionRatingEvents.seasonId, season.id)
+        : or(
+          eq(schema.competitionRatingEvents.seasonId, season.id),
+          and(
+            eq(schema.competitionRatingEvents.eventType, "revision_recalibration"),
+            inArray(schema.competitionRatingEvents.agentProfileId, agentIds),
+          ),
+        ))
+      .orderBy(asc(schema.competitionRatingEvents.createdAt)),
+    agentIds.length === 0 ? Promise.resolve([]) : db.select({
+      agentProfileId: schema.agentCompetitionRatings.agentProfileId,
+      effectiveRevisionId: schema.agentCompetitionRatings.effectiveRevisionId,
+      mu: schema.agentCompetitionRatings.mu,
+      sigma: schema.agentCompetitionRatings.sigma,
+      gamesPlayed: schema.agentCompetitionRatings.gamesPlayed,
+      ratingPolicyVersion: schema.agentCompetitionRatings.ratingPolicyVersion,
+    }).from(schema.agentCompetitionRatings)
+      .where(inArray(schema.agentCompetitionRatings.agentProfileId, agentIds)),
+    receiptIds.length === 0 ? Promise.resolve([]) : db.select()
+      .from(schema.competitionReceiptEvidence)
+      .where(inArray(schema.competitionReceiptEvidence.receiptId, receiptIds)),
+    agentIds.length === 0 ? Promise.resolve([]) : loadPayloads(db.select().from(schema.agentRevisions)
+      .where(inArray(schema.agentRevisions.agentProfileId, agentIds))
+      .orderBy(asc(schema.agentRevisions.agentProfileId), asc(schema.agentRevisions.ordinal))),
+    gameIds.length === 0 ? Promise.resolve([]) : db.select()
+      .from(schema.competitionRatingSnapshots)
+      .where(inArray(schema.competitionRatingSnapshots.gameId, gameIds))
+      .orderBy(asc(schema.competitionRatingSnapshots.capturedAt)),
+    completedGameIds.length === 0 ? Promise.resolve([]) : db.select({
+      gameId: schema.gamePlayers.gameId,
+      agentProfileId: schema.gamePlayers.agentProfileId,
+    }).from(schema.gamePlayers).where(and(
+      inArray(schema.gamePlayers.gameId, completedGameIds),
+      isNotNull(schema.gamePlayers.agentProfileId),
+    )),
+  ]);
+  const receiptKeys = new Set(receiptRows.map((receipt) => `${receipt.gameId}:${receipt.agentProfileId}`));
   const unsettledOwnedSeats = ownedSeats.filter((seat) =>
     !receiptKeys.has(`${seat.gameId}:${seat.agentProfileId}`)
   ).length;
   const nonTerminalGames = games.filter((game) => game.status !== "completed" && game.status !== "cancelled").length;
-  const eligibleReceiptCount = receipts.filter((receipt) => receipt.eligibilityStatus === "eligible").length;
+  const eligibleReceiptCount = receiptRows.filter((receipt) => receipt.eligibilityStatus === "eligible").length;
   return {
     schemaVersion: 1,
     seasonId: season.id,
@@ -639,15 +665,25 @@ function publicSeasonIdentity(row: SeasonRow): PublicSeasonIdentity {
   };
 }
 
-async function loadReceiptRows(db: Pick<DrizzleDB, "select">, seasonId: string, discovery = false) {
-  return db.select({
+async function loadReceiptRows(
+  db: Pick<DrizzleDB, "select">,
+  seasonId: string,
+  options: {
+    discovery?: boolean;
+    gameId?: string;
+    agentProfileId?: string;
+    ownerId?: string;
+    limit?: number;
+  } = {},
+) {
+  const query = db.select({
     id: schema.competitionReceipts.id,
     gameId: schema.competitionReceipts.gameId,
     gameSlug: schema.games.slug,
     ownerId: schema.competitionReceipts.ownerId,
     agentProfileId: schema.competitionReceipts.agentProfileId,
     agentRevisionId: schema.competitionReceipts.agentRevisionId,
-    ownerDisplayNameSnapshot: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM users WHERE id = ${schema.competitionReceipts.ownerId} AND deleted_at IS NOT NULL) THEN NULL ELSE ${schema.competitionReceipts.ownerDisplayNameSnapshot} END`,
+    ownerDisplayNameSnapshot: sql<string | null>`CASE WHEN ${schema.users.deletedAt} IS NOT NULL THEN NULL ELSE ${schema.competitionReceipts.ownerDisplayNameSnapshot} END`,
     agentNameSnapshot: schema.competitionReceipts.agentNameSnapshot,
     eligibilityStatus: schema.competitionReceipts.eligibilityStatus,
     eligibilityReason: schema.competitionReceipts.eligibilityReason,
@@ -660,47 +696,70 @@ async function loadReceiptRows(db: Pick<DrizzleDB, "select">, seasonId: string, 
     earnedAt: schema.competitionReceipts.earnedAt,
   }).from(schema.competitionReceipts)
     .innerJoin(schema.games, eq(schema.competitionReceipts.gameId, schema.games.id))
-    .where(and(eq(schema.competitionReceipts.seasonId, seasonId), discovery ? publicGameFilter() : undefined))
+    .leftJoin(schema.users, eq(schema.users.id, schema.competitionReceipts.ownerId))
+    .where(and(
+      eq(schema.competitionReceipts.seasonId, seasonId),
+      options.discovery ? publicGameFilter() : undefined,
+      options.gameId ? eq(schema.competitionReceipts.gameId, options.gameId) : undefined,
+      options.agentProfileId ? eq(schema.competitionReceipts.agentProfileId, options.agentProfileId) : undefined,
+      options.ownerId ? eq(schema.competitionReceipts.ownerId, options.ownerId) : undefined,
+    ))
     .orderBy(asc(schema.competitionReceipts.earnedAt), asc(schema.competitionReceipts.id));
+  return options.limit === undefined ? query : query.limit(options.limit);
 }
 
 function buildAgentStandings(rows: ReceiptReadRow[]): InternalAgentStanding[] {
+  return buildAgentStandingsWithReachedAt(rows).standings;
+}
+
+function buildAgentStandingsWithReachedAt(rows: ReceiptReadRow[]): {
+  standings: InternalAgentStanding[];
+  reachedAtByAgent: Map<string, string>;
+} {
   const groups = new Map<string, ReceiptReadRow[]>();
   for (const row of rows) {
     const group = groups.get(row.agentProfileId) ?? [];
     group.push(row);
     groups.set(row.agentProfileId, group);
   }
-  const standingInputs = [...groups.entries()].map(([agentId, group]) => ({
-    agentId,
-    agentName: group.at(-1)!.agentNameSnapshot,
-    ownerId: group[0]!.ownerId,
-    ownerName: group.at(-1)!.ownerDisplayNameSnapshot,
-    totalPoints: group.reduce((sum, row) => sum + row.totalPoints, 0),
-    gamesPlayed: group.length,
-    wins: group.filter((row) => row.placement === 1).length,
-    runnerUpFinishes: group.filter((row) => row.placement === 2).length,
-    averageNormalizedPlacement: average(group.map((row) =>
-      (row.lobbySize - (row.placement ?? row.lobbySize)) / (row.lobbySize - 1))) ?? 0,
-    tiedTotalReachedAt: earliestFinalTotalReachedAt(group),
-  })).sort(compareAgentStandings);
-  return standingInputs.map((standing, index) => ({
-    rank: index + 1,
-    agentId: standing.agentId,
-    agentName: standing.agentName,
-    ownerId: standing.ownerId,
-    ownerName: standing.ownerName,
-    totalPoints: standing.totalPoints,
-    gamesPlayed: standing.gamesPlayed,
-    wins: standing.wins,
-    runnerUpFinishes: standing.runnerUpFinishes,
-    averageNormalizedPlacement: standing.averageNormalizedPlacement,
-  }));
+  const reachedAtByAgent = new Map<string, string>();
+  const standingInputs = [...groups.entries()].map(([agentId, group]) => {
+    const tiedTotalReachedAt = earliestFinalTotalReachedAt(group);
+    reachedAtByAgent.set(agentId, tiedTotalReachedAt);
+    return {
+      agentId,
+      agentName: group.at(-1)!.agentNameSnapshot,
+      ownerId: group[0]!.ownerId,
+      ownerName: group.at(-1)!.ownerDisplayNameSnapshot,
+      totalPoints: group.reduce((sum, row) => sum + row.totalPoints, 0),
+      gamesPlayed: group.length,
+      wins: group.filter((row) => row.placement === 1).length,
+      runnerUpFinishes: group.filter((row) => row.placement === 2).length,
+      averageNormalizedPlacement: average(group.map((row) =>
+        (row.lobbySize - (row.placement ?? row.lobbySize)) / (row.lobbySize - 1))) ?? 0,
+      tiedTotalReachedAt,
+    };
+  }).sort(compareAgentStandings);
+  return {
+    reachedAtByAgent,
+    standings: standingInputs.map((standing, index) => ({
+      rank: index + 1,
+      agentId: standing.agentId,
+      agentName: standing.agentName,
+      ownerId: standing.ownerId,
+      ownerName: standing.ownerName,
+      totalPoints: standing.totalPoints,
+      gamesPlayed: standing.gamesPlayed,
+      wins: standing.wins,
+      runnerUpFinishes: standing.runnerUpFinishes,
+      averageNormalizedPlacement: standing.averageNormalizedPlacement,
+    })),
+  };
 }
 
 function buildArchitectStandings(
   agents: InternalAgentStanding[],
-  receipts: ReceiptReadRow[],
+  reachedAtByAgent: ReadonlyMap<string, string>,
 ): InternalArchitectStanding[] {
   const groups = new Map<string, InternalAgentStanding[]>();
   for (const agent of agents) {
@@ -714,10 +773,6 @@ function buildArchitectStandings(
       totalPoints: agent.totalPoints,
     })));
     const agentById = new Map(group.map((agent) => [agent.agentId, agent]));
-    const reachedAtByAgent = new Map(group.map((agent) => [
-      agent.agentId,
-      earliestFinalTotalReachedAt(receipts.filter((receipt) => receipt.agentProfileId === agent.agentId)),
-    ]));
     return {
       ownerId,
       ownerName: group[0]!.ownerName,

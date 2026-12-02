@@ -1,5 +1,4 @@
-import { hasModerationAccess } from "../services/moderation-intake.js";
-import { hasRetrospectiveRecoveryAccess } from "../services/retrospective-recovery-policy.js";
+import { eq } from "drizzle-orm";
 import {
   invalidMcpOAuthScopeSetReason,
   mcpOAuthScopeSetIncludesAll,
@@ -8,9 +7,8 @@ import {
   type McpOAuthRequiredRole,
   type McpOAuthScope,
 } from "../services/mcp-scope-policy.js";
-import type { DrizzleDB } from "../db/index.js";
+import { schema, type DrizzleDB } from "../db/index.js";
 import {
-  hasCurrentProducerRoleForUserId,
   resolveMcpOAuthClientScopeEnvelope,
 } from "../services/mcp-oauth.js";
 import type { GameMcpAuthContext } from "./auth.js";
@@ -38,6 +36,8 @@ export type GameMcpEligibilityIdentity = Pick<
 
 export interface GameMcpEligibilityRequest extends GameMcpEligibilityIdentity {
   needsProducerRole: boolean;
+  needsModerationRole?: boolean;
+  needsRetrospectiveRecoveryAccess?: boolean;
 }
 
 export interface GameMcpEligibilitySnapshot {
@@ -51,27 +51,74 @@ export type GameMcpEligibilityResolver = (
   request: GameMcpEligibilityRequest,
 ) => Promise<GameMcpEligibilitySnapshot | null>;
 
+const RETROSPECTIVE_RECOVERY_ROLES = new Set(["sysop", "admin", "producer"]);
+
+async function loadUserEligibilityRbac(db: DrizzleDB, userId: string) {
+  const rows = await db
+    .select({
+      deletedAt: schema.users.deletedAt,
+      role: schema.roles.name,
+      permission: schema.permissions.name,
+    })
+    .from(schema.users)
+    .leftJoin(schema.userRoles, eq(schema.users.id, schema.userRoles.userId))
+    .leftJoin(schema.roles, eq(schema.roles.id, schema.userRoles.roleId))
+    .leftJoin(schema.rolePermissions, eq(schema.rolePermissions.roleId, schema.roles.id))
+    .leftJoin(schema.permissions, eq(schema.permissions.id, schema.rolePermissions.permissionId))
+    .where(eq(schema.users.id, userId));
+
+  if (rows.length === 0) {
+    return { activeUser: false, hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false };
+  }
+  const activeUser = rows[0]!.deletedAt === null;
+  let hasProducerRole = false;
+  let hasModerationRole = false;
+  let hasRecoveryRole = false;
+  let hasRecoveryPermission = false;
+  for (const row of rows) {
+    if (row.role === "producer") hasProducerRole = true;
+    if (row.role && RETROSPECTIVE_RECOVERY_ROLES.has(row.role)) hasRecoveryRole = true;
+    if (row.permission === "review_agent_content") hasModerationRole = true;
+    if (row.permission === "resume_game_retrospective") hasRecoveryPermission = true;
+  }
+  return {
+    activeUser,
+    hasProducerRole,
+    hasModerationRole,
+    hasRetrospectiveRecoveryAccess: hasRecoveryRole && hasRecoveryPermission,
+  };
+}
+
 export function createGameMcpEligibilityResolver(
   db: DrizzleDB,
 ): GameMcpEligibilityResolver {
   return async (request) => {
-    const clientScopesPromise = resolveMcpOAuthClientScopeEnvelope(
-      db,
-      request.clientId,
-    );
-    const hasModerationRole = await hasModerationAccess(db, request.userId);
-    const recovery = await hasRetrospectiveRecoveryAccess(db, request.userId);
-    if (!request.needsProducerRole) {
-      const clientScopes = await clientScopesPromise;
-      return clientScopes ? { clientScopes, hasProducerRole: false, hasModerationRole, hasRetrospectiveRecoveryAccess: recovery } : null;
+    const needsProducer = request.needsProducerRole;
+    const needsModeration = request.needsModerationRole ?? true;
+    const needsRecovery = request.needsRetrospectiveRecoveryAccess ?? true;
+
+    if (!needsProducer && !needsModeration && !needsRecovery) {
+      const clientScopes = await resolveMcpOAuthClientScopeEnvelope(
+        db,
+        request.clientId,
+      );
+      return clientScopes
+        ? { clientScopes, hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false }
+        : null;
     }
 
-    const [clientScopes, hasProducerRole] = await Promise.all([
-      clientScopesPromise,
-      hasCurrentProducerRoleForUserId(db, request.userId),
+    const [clientScopes, rbac] = await Promise.all([
+      resolveMcpOAuthClientScopeEnvelope(db, request.clientId),
+      loadUserEligibilityRbac(db, request.userId),
     ]);
-    if (!clientScopes || hasProducerRole === null) return null;
-    return { clientScopes, hasProducerRole, hasModerationRole, hasRetrospectiveRecoveryAccess: recovery };
+    if (!clientScopes) return null;
+    if (needsProducer && !rbac.activeUser) return null;
+    return {
+      clientScopes,
+      hasProducerRole: needsProducer ? rbac.hasProducerRole : false,
+      hasModerationRole: needsModeration ? rbac.hasModerationRole : false,
+      hasRetrospectiveRecoveryAccess: needsRecovery ? rbac.hasRetrospectiveRecoveryAccess : false,
+    };
   };
 }
 
@@ -288,6 +335,20 @@ export function isGameMcpToolName(name: string): name is GameMcpToolName {
 export function gameMcpToolNeedsProducerRole(name: GameMcpToolName): boolean {
   return GAME_MCP_TOOL_ACCESS[name].scopeAlternatives.some(
     (alternative) => alternative.requiredRole === "producer",
+  );
+}
+
+export function gameMcpToolNeedsModerationRole(name: GameMcpToolName): boolean {
+  const alternatives: readonly GameMcpToolScopeAlternative[] = GAME_MCP_TOOL_ACCESS[name].scopeAlternatives;
+  return alternatives.some(
+    (alternative) => alternative.requiredRole === "moderator",
+  );
+}
+
+export function gameMcpToolNeedsRetrospectiveRecoveryAccess(name: GameMcpToolName): boolean {
+  const alternatives: readonly GameMcpToolScopeAlternative[] = GAME_MCP_TOOL_ACCESS[name].scopeAlternatives;
+  return alternatives.some(
+    (alternative) => alternative.requiredRecoveryAccess === true,
   );
 }
 

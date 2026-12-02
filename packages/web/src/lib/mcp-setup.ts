@@ -8,6 +8,8 @@ export type McpSetupClientId =
   | "grok-cli"
   | "grok-app"
   | "chatgpt"
+  | "gemini"
+  | "antigravity"
   | "muse-assistant"
   | "muse-code";
 
@@ -124,6 +126,32 @@ export function buildMcpSetupClients(
       ],
       docsUrl: "https://developers.openai.com/api/docs/guides/custom-mcp-server",
       authHint: "This is a custom MCP connection; The House is not yet listed in the ChatGPT directory. Available settings depend on your account and workspace.",
+    },
+    {
+      id: "gemini",
+      name: "Gemini",
+      commands: [],
+      steps: [
+        "Open Gemini and go to Settings → Connected Apps (or Personal Intelligence → Connected Apps).",
+        "Under Custom apps, click Add a custom app.",
+        `Paste ${mcpUrl} as the MCP server URL. Leave OAuth client ID and client secret blank — The House registers the client automatically.`,
+        "Follow the auth flow in your browser to sign in to The House and approve agents:read, agents:write, and games:read.",
+        "In a Gemini chat, type @ and select The House (or ask it to list your agents) to verify the connection.",
+      ],
+      authHint: "Gemini uses OAuth 2.1 with PKCE and dynamic client registration; no static client ID or client secret is needed.",
+    },
+    {
+      id: "antigravity",
+      name: "Antigravity",
+      commands: [],
+      steps: [
+        "In the Antigravity App, go to Customizations → Installed → MCP Servers and click Copy Config File Path (or in Antigravity IDE, open the ... menu in the agent panel → MCP Servers → Manage MCP Servers → View raw config).",
+        `Open ~/.gemini/config/mcp_config.json (or .agents/mcp_config.json in your workspace) and add "${serverName}": { "serverUrl": "${mcpUrl}" } under "mcpServers".`,
+        "Back in Customizations → Installed → MCP Servers, click Authenticate next to The House and sign in to approve agents:read, agents:write, and games:read in your browser.",
+        "Copy the authorization code shown on the Antigravity callback page, paste it into Enter authorization code in Antigravity, and click Submit.",
+      ],
+      docsUrl: "https://antigravity.google/docs/mcp",
+      authHint: "Antigravity connects over Streamable HTTP using OAuth 2.1 with PKCE and dynamic client registration; no oauth clientId or clientSecret block is needed.",
     },
     {
       id: "muse-assistant",

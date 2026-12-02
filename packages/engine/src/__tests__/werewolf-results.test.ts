@@ -1,6 +1,6 @@
 import {expect,test} from "bun:test";
-import {werewolfResultsFixture} from "../fixtures/werewolf-results";
-import {buildWerewolfResults} from "../werewolf/results";
+import {completedCurrentWerewolfFixture,werewolfResultsFixture} from "../fixtures/werewolf-results";
+import {buildWerewolfResults,buildWerewolfResultsDay,buildWerewolfResultsSummary} from "../werewolf/results";
 import {projectWerewolfWatch,walkWerewolfHistory} from "../werewolf/watch";
 
 for (const scenario of ["village","wolves","saved","disagreement","unavailable"] as const) test(`results: ${scenario} canonical outcome and evidence`,async()=>{
@@ -51,3 +51,39 @@ test("maximum-duration results remain bounded without conversation or private pa
  expect(result.outcome).toMatchObject({faction:null,reason:"day_limit",winnerIds:[]});
  expect(JSON.stringify(result).length).toBeLessThan(200_000);
 },30_000);
+
+test("compact summary and selected-day Werewolf readers match full results across historical v8 and current multi-day games", async () => {
+ const historical = await werewolfResultsFixture("wolves", "ww-parity-v8", 10);
+ const current = await completedCurrentWerewolfFixture("ww-parity-v13", 13);
+
+ for (const events of [historical, current]) {
+  const full = buildWerewolfResults(events);
+  const summary = buildWerewolfResultsSummary(events);
+  expect(summary).toEqual({
+   rulesVersion: full.rulesVersion,
+   day: full.day,
+   maxDays: full.maxDays,
+   outcome: full.outcome,
+   source: full.source,
+   players: full.players,
+   rounds: full.recap.map((entry) => ({
+    day: entry.day,
+    kind: entry.kind,
+    source: entry.source,
+    eliminatedId: entry.kind === "night" ? entry.result.killedId : entry.result.eliminatedId,
+    ...(entry.kind === "night" && entry.result.snipe?.killedId ? { snipeKilledId: entry.result.snipe.killedId } : {}),
+   })),
+  });
+
+  const days = [...new Set(full.recap.map((entry) => entry.day))];
+  for (const day of days) {
+   const dayRead = buildWerewolfResultsDay(events, day);
+   expect(dayRead.source).toEqual(full.source);
+   expect(dayRead.entries).toEqual(full.recap.filter((entry) => entry.day === day));
+  }
+  expect(buildWerewolfResultsDay(events, 999).entries).toEqual([]);
+ }
+
+ expect(() => buildWerewolfResultsSummary(historical.slice(0, -1))).toThrow();
+ expect(() => buildWerewolfResultsDay(historical.slice(0, -1), 1)).toThrow();
+}, 30_000);

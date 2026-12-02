@@ -29,8 +29,8 @@ import {
 } from "../lib/public-player-identity.js";
 import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
 import {
-  getPublicPlayerIdentityMap,
   publicPlayerDisplayName,
+  publicPlayerLinkIdentity,
 } from "../services/public-player-identity.js";
 
 // ---------------------------------------------------------------------------
@@ -60,13 +60,16 @@ export function createProfileRoutes(db: DrizzleDB) {
   app.get("/api/profile", requireAuth(db), async (c) => {
     const user = c.get("user");
 
-    const profile = await loadPrivateProfile(db, user.id);
+    const [profile, awards] = await Promise.all([
+      loadPrivateProfile(db, user.id),
+      publicAccountAwards(db, user.id),
+    ]);
 
     if (!profile) {
       return c.json({ error: "User not found" }, 404);
     }
 
-    return c.json({ ...toPrivateProfileResponse(profile), awards: await publicAccountAwards(db, user.id) });
+    return c.json({ ...toPrivateProfileResponse(profile), awards });
   });
 
   // -------------------------------------------------------------------------
@@ -152,6 +155,8 @@ export function createProfileRoutes(db: DrizzleDB) {
     const rows = await db
       .select({
         id: schema.users.id,
+        publicId: schema.users.publicId,
+        handle: schema.users.handle,
         displayName: schema.users.displayName,
         walletAddress: schema.users.walletAddress,
         rating: schema.users.rating,
@@ -166,11 +171,10 @@ export function createProfileRoutes(db: DrizzleDB) {
 
     // Only include users who have played at least one game
     const playedRows = rows.filter((row) => row.gamesPlayed > 0);
-    const identityMap = await getPublicPlayerIdentityMap(db, playedRows.map((row) => row.id));
     const leaderboard = playedRows
       .map((r, i) => ({
         rank: i + 1,
-        player: identityMap.get(r.id) ?? null,
+        player: publicPlayerLinkIdentity(r),
         displayName: publicPlayerDisplayName(r),
         rating: r.rating,
         gamesPlayed: r.gamesPlayed,

@@ -677,12 +677,17 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: {resumeVisualUp
       return c.json({ error: "Agent profile not found" }, 404);
     }
 
-    const avatarCompletion = await latestAvatarCompletion(db, user.id, profile.id) ?? undefined;
+    const [avatarCompletionResult, transparentBodies, ownerContent] = await Promise.all([
+      latestAvatarCompletion(db, user.id, profile.id),
+      readAgentTransparentBodies(db, [profile]),
+      readOwnerContent(db, profile),
+    ]);
+    const avatarCompletion = avatarCompletionResult ?? undefined;
     return c.json({
       ...playerSafeAgentProfile(profile),
-      transparentBodyUrl: (await readAgentTransparentBodies(db, [profile])).get(profile.id) ?? null,
+      transparentBodyUrl: transparentBodies.get(profile.id) ?? null,
       profileHref: ownedAgentPublicHref(profile, user.walletAddress),
-      ownerContent: await readOwnerContent(db, profile),
+      ownerContent,
       ...(avatarCompletion && { avatarCompletion }),
     });
   });

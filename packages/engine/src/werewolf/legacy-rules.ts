@@ -2,6 +2,16 @@ import { seededRandom } from "../seeded-random";
 import { hashCanonicalJson } from "@influence/prompt-lab-protocol";
 import { applyRetrospectiveRecord, type RetrospectiveRecordV1 } from "../retrospective";
 import { werewolfRetrospectiveSpeakerIds } from "./retrospective-order";
+import {
+  cloneAcceptedAction,
+  cloneDayResult,
+  cloneDiscussion,
+  cloneNightResult,
+  cloneOutcome,
+  clonePackVote,
+  hasExactKeys,
+  sameStringArray,
+} from "./clone";
 import type {
   WerewolfAcceptedAction, WerewolfConfig, WerewolfDayResult, WerewolfDiscussion, WerewolfDiscussionTurn, WerewolfTurnReminder, WerewolfEvent,
   WerewolfEventData, WerewolfNightResult, WerewolfOutcome, WerewolfPackVote, WerewolfPlayer,
@@ -41,15 +51,28 @@ export function werewolfConfig(preset: WerewolfPreset, maxDays = 10, setup?: Wer
   return { rulesVersion: 8, preset, maxDays, ...(setup ? { setup: { ...setup } } : {}) };
 }
 
+const ENVELOPE_KEYS = ["gameId", "payload", "sequence", "type"] as const;
+const TARGET_DECISION_KEYS = ["kind", "targetId", "thinking"] as const;
+const OPENING_DECISION_KEYS = ["cue", "kind", "recipientIds", "text"] as const;
+const SPEECH_DECISION_KEYS = ["cue", "kind", "text"] as const;
+
 function same(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
-  if (Array.isArray(left) || Array.isArray(right)) return Array.isArray(left) && Array.isArray(right)
-    && left.length === right.length && left.every((value, i) => same(value, right[i]));
-  const a = Object.entries(left);
-  const b = Object.entries(right);
-  return a.length === b.length && a.every(([key, value]) => Object.hasOwn(right, key)
-    && same(value, (right as Record<string, unknown>)[key]));
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) if (!same(left[i], right[i])) return false;
+    return true;
+  }
+  const aKeys = Object.keys(left);
+  if (aKeys.length !== Object.keys(right).length) return false;
+  const leftRec = left as Record<string, unknown>;
+  const rightRec = right as Record<string, unknown>;
+  for (let i = 0; i < aKeys.length; i++) {
+    const key = aKeys[i]!;
+    if (!Object.hasOwn(right, key) || !same(leftRec[key], rightRec[key])) return false;
+  }
+  return true;
 }
 
 export function assignWerewolfRoles(players: readonly WerewolfPlayer[], config: WerewolfConfig, seed: string): Record<string, WerewolfRole> {
@@ -143,6 +166,10 @@ function shuffled(ids: readonly string[], seed: string, purpose: string, day = 0
   return order;
 }
 
+export function openingOrder(players: readonly WerewolfPlayer[], seed: string): string[] {
+  return shuffled(players.map(p => p.id), seed, "opening_order");
+}
+
 /** Rotate the once-shuffled ring from the durable cursor, then omit dead seats. */
 export function werewolfDayInitiative(state: WerewolfState): string[] {
   return [...state.openingOrderIds.slice(state.openingCursor), ...state.openingOrderIds.slice(0, state.openingCursor)]
@@ -192,21 +219,28 @@ function advanceRespondent(state: WerewolfState, d: WerewolfDiscussion): void {
 }
 
 function acceptDiscussion(state: WerewolfState, action: WerewolfAcceptedAction): void {
-  const d = state.discussion;
-  if (!d || d.ended || (action.decision.kind === "target" || action.decision.kind === "speaking_priority")) throw new Error("Missing discussion turn");
+  const prevD = state.discussion;
+  if (!prevD || prevD.ended || (action.decision.kind === "target" || action.decision.kind === "speaking_priority")) throw new Error("Missing discussion turn");
+  const d = cloneDiscussion(prevD);
+  state.discussion = d;
   const { text, cue } = action.decision;
   if (action.decision.kind === "opening" && text !== null) {
     d.recipientIds = [...action.decision.recipientIds];
     d.respondentIds = [...d.recipientIds, ...shuffled(state.aliveIds.filter(id => id !== action.actorId && !d.recipientIds.includes(id)),
       state.seed, "thread_floor", state.day, d.threadIndex)];
   }
+  let publicCount = 0;
+  for (let i = 0; i < state.history.length; i++) {
+    const entry = state.history[i]!;
+    if (entry.kind !== "pack_vote" && (entry.kind !== "speech" || entry.audience === "public")) publicCount++;
+  }
   const contribution: WerewolfDiscussionTurn = { thread: d.threadIndex + 1, openerId: d.initiativeIds[d.threadIndex]!,
     stage: d.stage, recipientIds: [...d.recipientIds], turn: d.turn + 1,
     replyToTurn: d.stage === "answer" ? d.turn : null,
     nextSpeakerId: d.stage === "opening" ? d.respondentIds[0] ?? null : d.respondentIds[d.respondentIndex + 1] ?? null,
-    publicHistoryPosition: state.history.filter(entry => entry.kind !== "pack_vote" && (entry.kind !== "speech" || entry.audience === "public")).length + 1,
+    publicHistoryPosition: publicCount + 1,
     actorId: action.actorId, text, cue, unavailable: action.fallback !== null };
-  state.history.push({ kind: "discussion", day: state.day, contribution });
+  state.history = [...state.history, { kind: "discussion", day: state.day, contribution }];
   d.turn++;
   if (text !== null) d.latestStatement = { actorId: action.actorId, text };
   if (d.stage === "opening") {
@@ -293,14 +327,14 @@ export function validateWerewolfAction(request: WerewolfRequest, action: Werewol
     const nullAllowed = request.action === "vote" && (request.voteMode === "majority" || fallback === "provider_unavailable");
     if (d.kind !== "target" || typeof d.thinking !== "string" || d.thinking.length > 2000
       || !(d.targetId === null ? nullAllowed : request.legalTargetIds.includes(d.targetId))
-      || !same(Object.keys(d).sort(), ["kind", "targetId", "thinking"])) throw new Error("Illegal Werewolf target decision");
+      || !hasExactKeys(d, TARGET_DECISION_KEYS)) throw new Error("Illegal Werewolf target decision");
     if (request.action === "vote" && fallback !== null && d.targetId !== null) throw new Error("Unavailable voters must abstain");
     return;
   }
   const opening = request.action === "open_thread";
   if (d.kind !== (opening ? "opening" : "speech")
     || (d.text !== null && (typeof d.text !== "string" || !d.text.trim() || d.text.length > 300))
-    || !same(Object.keys(d).sort(), opening ? ["cue", "kind", "recipientIds", "text"] : ["cue", "kind", "text"])) throw new Error("Invalid Werewolf speech decision");
+    || !hasExactKeys(d, opening ? OPENING_DECISION_KEYS : SPEECH_DECISION_KEYS)) throw new Error("Invalid Werewolf speech decision");
   if (d.cue !== null && (typeof d.cue !== "string" || !d.cue.trim() || d.cue.length > 240)) throw new Error("Invalid Werewolf performance cue");
   if (fallback !== null && (d.text !== null || d.cue !== null)) throw new Error("Unavailable players cannot perform");
   if (request.action === "open_thread" && d.kind === "opening") {
@@ -313,7 +347,7 @@ export function validateWerewolfAction(request: WerewolfRequest, action: Werewol
 /** Validate every prefix on both the live writer and recovery reader. */
 export function applyWerewolfEvent(previous: WerewolfState | null, event: WerewolfEvent): WerewolfState {
   if (!event.gameId || !Number.isInteger(event.sequence)) throw new Error("Invalid Werewolf event identity");
-  if (!same(Object.keys(event).sort(), ["gameId", "payload", "sequence", "type"])) throw new Error("Unexpected Werewolf envelope fields");
+  if (!hasExactKeys(event, ENVELOPE_KEYS)) throw new Error("Unexpected Werewolf envelope fields");
   if (!previous) {
     if (event.sequence !== 1 || event.type !== "werewolf.started") throw new Error("Werewolf must start with one setup event");
     const { config, seed, players, roles } = event.payload;
@@ -337,34 +371,36 @@ export function applyWerewolfEvent(previous: WerewolfState | null, event: Werewo
   }
   if (retrospectiveRecord) {
     if (previous.config.rulesVersion !== 8) throw new Error("Werewolf rules v7 finishes at the competitive outcome and cannot accept retrospective events");
-    if (retrospectiveRecord.kind === "started" && !same(retrospectiveRecord.payload.speakerIds, werewolfRetrospectiveSpeakerIds(previous))) throw new Error("Werewolf retrospective speaker order differs from its canonical deaths and frozen survivor shuffle");
+    if (retrospectiveRecord.kind === "started" && !sameStringArray(retrospectiveRecord.payload.speakerIds, werewolfRetrospectiveSpeakerIds(previous))) throw new Error("Werewolf retrospective speaker order differs from its canonical deaths and frozen survivor shuffle");
     const retrospective = applyRetrospectiveRecord(previous.retrospective, retrospectiveRecord, {
       outcome: previous.retrospectiveOutcomeSource, rosterIds: previous.players.map(player => player.id), eventSequence: event.sequence,
     });
-    const state = { ...structuredClone(previous), sequence: event.sequence, retrospective,
-      phase: retrospective.completedAtEventSequence === null ? "retrospective" as const : "complete" as const };
-    if (event.type === "werewolf.retrospective_statement_recorded") state.history.push({ kind: "speech", day: state.day,
-      actorId: event.payload.actorId, audience: "public", text: event.payload.speech, cue: null, purpose: "retrospective", ordinal: event.payload.ordinal });
-    return state;
+    return {
+      ...previous,
+      sequence: event.sequence,
+      retrospective,
+      phase: retrospective.completedAtEventSequence === null ? "retrospective" as const : "complete" as const,
+      ...(event.type === "werewolf.retrospective_statement_recorded"
+        ? { history: [...previous.history, { kind: "speech", day: previous.day, actorId: event.payload.actorId, audience: "public", text: event.payload.speech, cue: null, purpose: "retrospective", ordinal: event.payload.ordinal }] }
+        : {}),
+    };
   }
   const expected = nextWerewolfStep(previous);
   if (expected.kind === "complete") throw new Error("Werewolf is already complete");
   if (expected.kind === "action") {
     if (event.type !== "werewolf.action_accepted") throw new Error("Missing Werewolf action");
     validateWerewolfAction(expected.request, event.payload);
-  } else if (!same(expected.event, { type: event.type, payload: event.payload })) throw new Error("Werewolf rule event contradicts the accepted prefix");
-  const state = structuredClone(previous);
-  state.sequence = event.sequence;
+  } else if (expected.event.type !== event.type || !same(expected.event.payload, event.payload)) throw new Error("Werewolf rule event contradicts the accepted prefix");
+  const state: WerewolfState = { ...previous, sequence: event.sequence };
   switch (event.type) {
-    case "werewolf.started": throw new Error("Duplicate Werewolf setup");
     case "werewolf.action_accepted": {
       if ((event.payload.action === "discuss" || event.payload.action === "open_thread")) { acceptDiscussion(state, event.payload); break; }
-      state.actions.push(structuredClone(event.payload));
-      if (event.payload.decision.kind === "speech" && (event.payload.decision.text !== null || event.payload.decision.cue !== null)) state.history.push({
+      state.actions = [...previous.actions, cloneAcceptedAction(event.payload)];
+      if (event.payload.decision.kind === "speech" && (event.payload.decision.text !== null || event.payload.decision.cue !== null)) state.history = [...previous.history, {
         kind: "speech", day: state.day, actorId: event.payload.actorId,
         audience: event.payload.action === "pack_talk" ? "pack" : "public", text: event.payload.decision.text,
         cue: event.payload.decision.cue,
-      });
+      }];
       break;
     }
     case "werewolf.phase_started": {
@@ -376,41 +412,41 @@ export function applyWerewolfEvent(previous: WerewolfState | null, event: Werewo
       else if (state.phase !== "night") state.pack = null;
       if (state.phase === "day") {
         if (previous.phase === "vote") {
-          if (!state.discussion) throw new Error("Missing continuing discussion");
-          state.discussion.checkpointPending = false;
+          if (!previous.discussion) throw new Error("Missing continuing discussion");
+          state.discussion = { ...previous.discussion, checkpointPending: false };
         } else state.discussion = newThread(werewolfDayInitiative(state), 0);
       } else if (state.phase !== "vote") state.discussion = null;
       // The pack and role-action stages share one public night boundary.
-      if (state.phase !== "night") state.history.push({ kind: "phase", day: state.day, phase: state.phase === "pack" ? "night" : state.phase });
+      if (state.phase !== "night") state.history = [...previous.history, { kind: "phase", day: state.day, phase: state.phase === "pack" ? "night" : state.phase }];
       break;
     }
     case "werewolf.pack_vote_resolved": {
       state.pack = { attemptsCompleted: event.payload.attempt, targetId: event.payload.targetId, ended: event.payload.endReason !== null };
       state.actions = [];
-      state.history.push({ kind: "pack_vote", day: state.day, result: structuredClone(event.payload) });
+      state.history = [...previous.history, { kind: "pack_vote", day: state.day, result: clonePackVote(event.payload) }];
       break;
     }
     case "werewolf.night_resolved": {
       state.resolved = true;
       state.previousProtection = event.payload.protectedId;
-      if (event.payload.killedId) state.aliveIds = state.aliveIds.filter((id) => id !== event.payload.killedId);
-      if (event.payload.investigation) state.investigations.push({ day: state.day, ...event.payload.investigation });
-      state.history.push({ kind: "night", day: state.day, result: structuredClone(event.payload) });
+      if (event.payload.killedId) state.aliveIds = previous.aliveIds.filter((id) => id !== event.payload.killedId);
+      if (event.payload.investigation) state.investigations = [...previous.investigations, { day: state.day, ...event.payload.investigation }];
+      state.history = [...previous.history, { kind: "night", day: state.day, result: cloneNightResult(event.payload) }];
       break;
     }
     case "werewolf.day_vote_resolved": {
       state.resolved = true;
-      if (!state.discussion) throw new Error("Missing resolved discussion");
-      state.discussion.ended = event.payload.dayEnded;
-      if (event.payload.eliminatedId) state.aliveIds = state.aliveIds.filter((id) => id !== event.payload.eliminatedId);
-      state.history.push({ kind: "vote", day: state.day, result: structuredClone(event.payload) });
+      if (!previous.discussion) throw new Error("Missing resolved discussion");
+      state.discussion = { ...previous.discussion, ended: event.payload.dayEnded };
+      if (event.payload.eliminatedId) state.aliveIds = previous.aliveIds.filter((id) => id !== event.payload.eliminatedId);
+      state.history = [...previous.history, { kind: "vote", day: state.day, result: cloneDayResult(event.payload) }];
       break;
     }
     case "werewolf.completed": {
-      state.outcome = structuredClone(event.payload);
+      state.outcome = cloneOutcome(event.payload);
       if (state.config.rulesVersion === 8) state.retrospectiveOutcomeSource = { gameId: event.gameId, gameKind: "werewolf", eventSequence: event.sequence, eventHash: hashCanonicalJson(event) };
       state.phase = state.config.rulesVersion === 8 ? "retrospective" : "complete";
-      state.history.push({ kind: "result", day: state.day, outcome: structuredClone(event.payload) });
+      state.history = [...previous.history, { kind: "result", day: state.day, outcome: cloneOutcome(event.payload) }];
     }
   }
   return state;

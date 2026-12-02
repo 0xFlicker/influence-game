@@ -8,7 +8,7 @@ import { and, desc, eq, isNull, or } from "drizzle-orm";
 import { WerewolfRulesVersionError, replayWerewolf } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { requireAuth, requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
-import { createWerewolfGame, readWerewolfEvents, readWerewolfLiveView, readWerewolfView, WerewolfGameError } from "../services/werewolf-games.js";
+import { createWerewolfGame, readWerewolfEvents, readWerewolfLiveView, readWerewolfViewWithLatest, WerewolfGameError } from "../services/werewolf-games.js";
 import { readWerewolfPresentation, resolvePublicWerewolfCharacter, readWerewolfWatch, readWerewolfWatchPosition } from "../services/werewolf-presentation.js";
 import { readWerewolfDecisions } from "../services/werewolf-decisions.js";
 import { readWerewolfThinking } from "../services/werewolf-thinking.js";
@@ -163,11 +163,10 @@ export function createWerewolfRoutes(db: DrizzleDB) {
     if (audience !== "mystery" && audience !== "omniscient") return c.json({ error: "Choose mystery or omniscient" }, 400);
     const cursor = c.req.query("cursor");
     if (cursor === undefined) {
-      const { view, voteProgress } = await readWerewolfLiveView(db, game.id, audience, game.status === "in_progress");
+      const { view, voteProgress } = await readWerewolfLiveView(db, game.id, audience, game.status === "in_progress", game.config);
       return c.json({ slug: game.slug, status: game.status, latestCursor: view.cursor, view, voteProgress });
     }
-    const view = await readWerewolfView(db, game.id, audience, Number(cursor));
-    const latestCursor = (await readWerewolfView(db, game.id, audience)).cursor;
+    const { view, latestCursor } = await readWerewolfViewWithLatest(db, game.id, audience, Number(cursor), game.config);
     return c.json({ slug: game.slug, status: game.status, latestCursor, view, voteProgress: null });
   });
   app.post("/api/werewolf/:id/stop", requireAuth(db), requirePermission("stop_game"), async (c) => {

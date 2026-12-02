@@ -1,5 +1,5 @@
 import { isPrivateEvidenceProvider } from "../lib/object-storage-config.js";
-import { and, desc, eq, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { createHash } from "crypto";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
@@ -290,21 +290,31 @@ export class PrivateTraceReadModel {
       .orderBy(desc(schema.games.createdAt))
       .limit(Math.max(1, Math.min(limit, 100)));
 
-    const result = [];
-    for (const game of games) {
-      const traceManifestIndex = await this.listManifests(game.id, { limit: 1 });
-      const traceManifestCount = traceManifestIndex.ok ? traceManifestIndex.totalCount : 0;
-      result.push({
-        id: game.id,
-        slug: game.slug,
-        status: game.status,
-        ...(game.startedAt && { startedAt: game.startedAt }),
-        ...(game.ownerStatus && { ownerStatus: game.ownerStatus }),
-        ...(game.ownerHealth && { ownerHealth: game.ownerHealth }),
-        traceManifestCount,
-      });
-    }
-    return result;
+    const gameIds = games.map((game) => game.id);
+    const countRows = gameIds.length > 0
+      ? await this.db
+          .select({
+            gameId: schema.gameEvidenceManifests.gameId,
+            count: sql<number>`count(*)::integer`,
+          })
+          .from(schema.gameEvidenceManifests)
+          .where(and(
+            inArray(schema.gameEvidenceManifests.gameId, gameIds),
+            eq(schema.gameEvidenceManifests.evidenceType, PRIVATE_TRACE_EVIDENCE_TYPE),
+          ))
+          .groupBy(schema.gameEvidenceManifests.gameId)
+      : [];
+    const countsByGameId = new Map(countRows.map((row) => [row.gameId, row.count]));
+
+    return games.map((game) => ({
+      id: game.id,
+      slug: game.slug,
+      status: game.status,
+      ...(game.startedAt && { startedAt: game.startedAt }),
+      ...(game.ownerStatus && { ownerStatus: game.ownerStatus }),
+      ...(game.ownerHealth && { ownerHealth: game.ownerHealth }),
+      traceManifestCount: countsByGameId.get(game.id) ?? 0,
+    }));
   }
 
   async inspectDurableRun(gameIdOrSlug: string): Promise<DurableRunInspectionResponse | null> {
@@ -456,17 +466,23 @@ export class PrivateTraceReadModel {
     baseConditions: SQL[],
     readThrough: ProducerIndexCursorPosition,
   ): Promise<{ totalCount: number; linkageSummary: PrivateTraceLinkageSummary }> {
-    const snapshotConditions = [...baseConditions];
-    addTraceReadThroughCondition(snapshotConditions, readThrough);
+    const emptySnapshot = readThrough.createdAt === null || readThrough.id === null;
+    const identityRowsPromise = emptySnapshot
+      ? Promise.resolve([])
+      : (() => {
+          const snapshotConditions = [...baseConditions];
+          addTraceReadThroughCondition(snapshotConditions, readThrough);
+          return db
+            .select({
+              ownerEpoch: schema.gameEvidenceManifests.ownerEpoch,
+              decisionId: schema.gameEvidenceManifests.decisionId,
+              eventSequence: schema.gameEvidenceManifests.eventSequence,
+            })
+            .from(schema.gameEvidenceManifests)
+            .where(and(...snapshotConditions));
+        })();
     const [identityRows, trustedPrefix] = await Promise.all([
-      db
-        .select({
-          ownerEpoch: schema.gameEvidenceManifests.ownerEpoch,
-          decisionId: schema.gameEvidenceManifests.decisionId,
-          eventSequence: schema.gameEvidenceManifests.eventSequence,
-        })
-        .from(schema.gameEvidenceManifests)
-        .where(and(...snapshotConditions)),
+      identityRowsPromise,
       getTrustedCanonicalEventPrefix(db, gameId),
     ]);
     return {
@@ -653,17 +669,31 @@ export class PrivateTraceReadModel {
   }
 
   async searchReasoningTraces(options: PrivateTraceSearchOptions): Promise<PrivateTraceSearchResult> {
-    const listed = await this.listManifests(options.gameIdOrSlug, { limit: MAX_TRACE_MANIFEST_LIMIT });
-    if (!listed.ok) {
+    const gameId = await this.resolveGameId(options.gameIdOrSlug);
+    if (!gameId) {
       return { gameId: options.gameIdOrSlug, matches: [] };
     }
     const query = options.query.trim().toLowerCase();
-    if (!query) return { gameId: listed.gameId, matches: [] };
+    if (!query) return { gameId, matches: [] };
+
+    const manifestRows = await this.db
+      .select()
+      .from(schema.gameEvidenceManifests)
+      .where(and(
+        eq(schema.gameEvidenceManifests.gameId, gameId),
+        eq(schema.gameEvidenceManifests.evidenceType, PRIVATE_TRACE_EVIDENCE_TYPE),
+      ))
+      .orderBy(
+        desc(schema.gameEvidenceManifests.createdAt),
+        desc(schema.gameEvidenceManifests.id),
+      )
+      .limit(MAX_TRACE_MANIFEST_LIMIT);
+    const manifests = manifestRows.map(manifestIndexEntry);
 
     const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
     const matches: PrivateTraceSearchMatch[] = [];
     const skippedManifests: PrivateTraceSearchSkippedManifest[] = [];
-    for (const manifest of listed.manifests) {
+    for (const manifest of manifests) {
       if (options.action && String(manifest.action ?? "") !== options.action) continue;
       if (options.phase && String(manifest.phase ?? "") !== options.phase) continue;
       if (options.actor) {
@@ -672,7 +702,7 @@ export class PrivateTraceReadModel {
       }
 
       const content = await this.readContent(manifest.id, {
-        gameId: listed.gameId,
+        gameId,
         purpose: "local_trace_mcp_search_reasoning_traces",
         maxBytes: options.maxBytes ?? DEFAULT_TRACE_SEARCH_SCAN_BYTES,
       });
@@ -705,11 +735,11 @@ export class PrivateTraceReadModel {
           round: manifest.round,
           preview: textPreview(record, options.query),
         });
-        if (matches.length >= limit) return searchResult(listed.gameId, matches, skippedManifests);
+        if (matches.length >= limit) return searchResult(gameId, matches, skippedManifests);
       }
     }
 
-    return searchResult(listed.gameId, matches, skippedManifests);
+    return searchResult(gameId, matches, skippedManifests);
   }
 
   private getStorage(): PrivateTraceStorageAdapter {

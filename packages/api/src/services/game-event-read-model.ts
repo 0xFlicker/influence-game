@@ -1,4 +1,4 @@
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, inArray } from "drizzle-orm";
 import {
   isSupportedCanonicalPayloadVersion,
   validateCanonicalGameEvent,
@@ -261,6 +261,42 @@ export async function getPersistedGameEvents(
     .orderBy(asc(schema.gameEvents.sequence), asc(schema.gameEvents.id));
 
   return validatePersistedGameEventRows(gameId, rows);
+}
+
+/** Batch-loads and validates persisted canonical events for multiple games in one query. */
+export async function getPersistedGameEventsByGameIds(
+  db: GameEventReadDB,
+  gameIds: readonly string[],
+): Promise<Map<string, PersistedGameEventsRead>> {
+  const uniqueIds = [...new Set(gameIds)];
+  const result = new Map<string, PersistedGameEventsRead>();
+  if (uniqueIds.length === 0) return result;
+  const rows = await db
+    .select({
+      gameId: schema.gameEvents.gameId,
+      sequence: schema.gameEvents.sequence,
+      eventType: schema.gameEvents.eventType,
+      eventHash: schema.gameEvents.eventHash,
+      ownerEpoch: schema.gameEvents.ownerEpoch,
+      visibility: schema.gameEvents.visibility,
+      payloadVersion: schema.gameEvents.payloadVersion,
+      envelope: schema.gameEvents.envelope,
+      createdAt: schema.gameEvents.createdAt,
+    })
+    .from(schema.gameEvents)
+    .where(inArray(schema.gameEvents.gameId, uniqueIds))
+    .orderBy(asc(schema.gameEvents.gameId), asc(schema.gameEvents.sequence), asc(schema.gameEvents.id));
+
+  const rowsByGameId = new Map<string, PersistedGameEventRow[]>();
+  for (const row of rows) {
+    const group = rowsByGameId.get(row.gameId);
+    if (group) group.push(row);
+    else rowsByGameId.set(row.gameId, [row]);
+  }
+  for (const gameId of uniqueIds) {
+    result.set(gameId, validatePersistedGameEventRows(gameId, rowsByGameId.get(gameId) ?? []));
+  }
+  return result;
 }
 
 /**

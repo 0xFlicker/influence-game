@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { cutFixtureReports } from "../house-cuts/fixtures";
+import { cutFixtureReports, cutInfluenceFixture } from "../house-cuts/fixtures";
+import { influenceCutSource } from "../house-cuts/influence-source";
 import { validateCutSelection } from "../house-cuts/selection";
-import { publishCutSelection } from "../house-cuts/publication";
+import { hydrateInfluencePublicationReplayHrefs, publishCutSelection } from "../house-cuts/publication";
 const reports = await cutFixtureReports();
 const selection = (report: typeof reports[number]) => ({ sourceHash: report.source.hash, windowId: "selection", candidates: [structuredClone(report.candidates[0]!.proposal)] });
 test("House can rewrite, combine, overlap and explicitly select zero", () => {
@@ -31,4 +32,34 @@ test("publication derives attribution and replay from frozen source, allowing pa
     value.candidates[0]!.sourceRefs = ["foreign-audience"];
     expect(() => publishCutSelection(report, value, "version")).toThrow();
   }
+});
+
+test("read-path hydration resolves missing Influence moment links without altering quotes or historical unanchored cuts", () => {
+  const report = reports[0]!;
+  const publication = publishCutSelection(report, selection(report), "v1");
+  expect(publication.cuts[0]!.replayHref).toBeNull();
+
+  const influence = cutInfluenceFixture();
+  const roundStart = influence.events.find(e => e.type === "round.started" && e.round === 1)!;
+  const anchoredSource = influenceCutSource(
+    influence.events,
+    influence.dialogue.map(entry => ({ ...entry, firstDurableEventSequence: roundStart.sequence })),
+    "fixture-influence",
+  );
+  const hydrated = hydrateInfluencePublicationReplayHrefs(publication, anchoredSource);
+  expect(hydrated.cuts[0]!.replayHref).toBe(`/games/fixture-influence/replay/${roundStart.sequence}?cue=classic%3A1%3Adone`);
+  expect(hydrated.cuts[0]!.quotes).toEqual(publication.cuts[0]!.quotes);
+  expect(hydrated.cuts[0]!.sourceRefs).toEqual(publication.cuts[0]!.sourceRefs);
+  expect(hydrated.cuts[0]!.participants).toEqual(publication.cuts[0]!.participants);
+
+  // Already-resolved replayHref is preserved verbatim.
+  const preserved = hydrateInfluencePublicationReplayHrefs(
+    { ...publication, cuts: [{ ...publication.cuts[0]!, replayHref: "/games/fixture-influence/replay/99" }] },
+    anchoredSource,
+  );
+  expect(preserved.cuts[0]!.replayHref).toBe("/games/fixture-influence/replay/99");
+
+  // Historical unanchored source keeps replayHref: null.
+  const unanchoredSource = influenceCutSource(influence.events, influence.dialogue, "fixture-influence");
+  expect(hydrateInfluencePublicationReplayHrefs(publication, unanchoredSource)).toBe(publication);
 });

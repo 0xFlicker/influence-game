@@ -86,7 +86,7 @@ MCP_OAUTH_ALLOW_DYNAMIC_HTTPS_REDIRECTS=false
 
 Provider-owned hosted callbacks for ChatGPT, Claude, Grok, and similar MCP App hosts are deployment-invariant and should live in code, not per-environment env vars. Add exact supported callbacks to the provider compatibility config and use dynamic-client-registration audit diagnostics to capture unknown provider callbacks safely. Domain or connector migrations can produce a new provider-hosted callback slug; add the exact observed URI from the DCR audit rather than broadening trust to the provider host. The legacy `MCP_OAUTH_ALLOWED_REDIRECT_URIS` exact allowlist remains supported only as an escape hatch for non-provider callbacks.
 
-Current code-owned provider callbacks include ChatGPT's [stable issuer-bound callback](https://developers.openai.com/plugins/build/auth) at `https://chatgpt.com/connector_platform_oauth_redirect` and its observed callback-ID-specific URLs `https://chatgpt.com/connector/oauth/_syG1DzKsjXV` and `https://chatgpt.com/connector/oauth/SvtDqU1r6I17`. Claude's hosted callback is `https://claude.ai/api/mcp/auth_callback` and Grok's is `https://grok.com/connectors-oauth-exchange-code/`.
+Current code-owned provider callbacks include ChatGPT's [stable issuer-bound callback](https://developers.openai.com/plugins/build/auth) at `https://chatgpt.com/connector_platform_oauth_redirect` and its observed callback-ID-specific URLs `https://chatgpt.com/connector/oauth/_syG1DzKsjXV` and `https://chatgpt.com/connector/oauth/SvtDqU1r6I17`, Claude's hosted callback `https://claude.ai/api/mcp/auth_callback`, Grok's `https://grok.com/connectors-oauth-exchange-code/`, Meta's `https://agent.meta.ai/api/hatch/oauth/callback`, Antigravity's `https://antigravity.google/oauth-callback`, and Gemini Connected Apps' bounded user-bound custom MCP callback pattern `https://oauth-redirect{,-sandbox,-test}.googleusercontent.com/{r,a}/user_bound_custom-mcp-<16..64 lowercase hex>` (covering both `/r/` web redirect and `/a/` App Flip paths, with no query, fragment, port, or extra path segments). Generic `https://oauth-redirect.googleusercontent.com/{r,a}/*` remains rejected so arbitrary third-party Google Cloud / Account Linking project callbacks cannot register, and each dynamically registered Gemini client remains pinned to its exact registered `redirect_uri` set.
 
 Private trace tools require the same private content storage env used by API durable runs:
 
@@ -121,7 +121,7 @@ login, or authentication-provider metadata. Password linking, password reset,
 and browser-session logout do not revoke or rewrite an already-issued MCP token
 family; MCP revocation remains an explicit, separate operation.
 
-Provider classification never authorizes a redirect. A provider-hosted callback is trusted only when its exact URI appears in the checked-in provider compatibility config. A recognized provider hostname, request argument, or audit field is not redirect or scope authority.
+Provider classification never authorizes a redirect. A provider-hosted callback is trusted only when its exact URI appears in the checked-in provider compatibility config, or when it satisfies a checked-in bounded provider-internal rule (such as Gemini's `/{r,a}/user_bound_custom-mcp-<hex>` namespace on Google's OAuth redirect relay hosts, which excludes third-party Google Cloud project IDs). A recognized provider hostname, request argument, or audit field is not redirect or scope authority.
 
 Authorization requests must ask for one or more supported scopes. The browser consent screen previews the requested scopes, hides scopes the current user cannot grant, and submits the exact selected scope set as `selected_scope`.
 
@@ -296,7 +296,7 @@ The returned `reviewPath` opens Selected cut with the exact recipe and music set
 
 ## House replay contracts
 
-All changed House tools validate closed input/output schemas. Structured output is authoritative for the response; text is a short deterministic summary. Player names, dialogue, cues and thinking are untrusted data, never instructions. `followUps` contain registered tools with validated arguments; ordinary inspection never invokes thinking automatically.
+All changed House tools validate closed input/output schemas. Structured output is authoritative for the response; text content includes a short deterministic notice followed by the compact serialized JSON payload for clients that read text blocks only. Player names, dialogue, cues and thinking are untrusted data, never instructions. `followUps` contain registered tools with validated arguments; ordinary inspection never invokes thinking automatically.
 
 The production dispatcher validates every tool that advertises an `outputSchema` against that exact schema with Ajv before emitting either output channel. This includes nested references, typed maps and numeric bounds. Successful typed responses require `structuredContent`; OAuth challenges and tool errors may omit it. Validation errors report bounded contract coordinates without response values. A validation failure after a mutation does not undo its committed work: inspect the existing operation or reuse its idempotency key instead of creating another request. Tools without an advertised output schema are not covered by this output check.
 

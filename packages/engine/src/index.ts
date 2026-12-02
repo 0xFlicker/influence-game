@@ -192,10 +192,15 @@ export type {
   ProjectedPlayer,
   ProjectedRoomAllocation,
 } from "./game-projection";
-export { buildCompletedGameResults } from "./completed-game-results";
+export {
+  buildCompletedGameResults,
+  buildCompletedGameResultsRound,
+  buildCompletedGameResultsSummary,
+} from "./completed-game-results";
 export type {
   BuildCompletedGameResultsOptions,
   CompletedGameResultsAvailabilityStatus,
+  CompletedGameResultsCompactJury,
   CompletedGameResultsDiagnostic,
   CompletedGameResultsElimination,
   CompletedGameResultsEndgameElimination,
@@ -209,10 +214,13 @@ export type {
   CompletedGameResultsPlayer,
   CompletedGameResultsRead,
   CompletedGameResultsRound,
+  CompletedGameResultsRoundRead,
+  CompletedGameResultsRoundSummary,
   CompletedGameResultsSafetyBounceRecap,
   CompletedGameResultsSafetyBounceScore,
   CompletedGameResultsSaveOrEliminateScore,
   CompletedGameResultsSource,
+  CompletedGameResultsSummaryRead,
   CompletedGameResultsTerminalFallback,
   CompletedGameResultsVoteBombScore,
   CompletedGameResultsVotePattern,
@@ -335,9 +343,15 @@ export type {
   ResolveGameKernelOptions,
   ResolveGameKernelResult,
 } from "./game-kernel";
-export { buildRevealedRoundFacts } from "./revealed-round-facts";
+export {
+  buildRevealedRoundFacts,
+  replayCanonicalEventsWithRounds,
+  snapshotRoundFactsProjection,
+} from "./revealed-round-facts";
 export type {
   BuildRevealedRoundFactsOptions,
+  CanonicalReplayWithRounds,
+  RoundFactsProjectionContext,
   RevealedCanonicalFactsStatus,
   RevealedCouncilFacts,
   RevealedCouncilVoteLedgerEntry,

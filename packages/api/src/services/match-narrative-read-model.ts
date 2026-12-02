@@ -23,6 +23,7 @@ import {
 } from "./match-access-context.js";
 import {
   getTrustedCanonicalEventPrefix,
+  type PersistedGameEventsRead,
 } from "./game-event-read-model.js";
 import {
   attachTrustedRelatedActionRefs,
@@ -66,6 +67,7 @@ import { readGameTranscriptState } from "./game-transcript-persistence.js";
 import { isCurrentTranscriptCapture } from "./transcript-capture.js";
 import {
   classifyAuthorizedTranscriptRow,
+  huddleSessionsFromTrustedEvents,
   loadTrustedHuddleSessions,
   type TranscriptAuthorizationEvidence,
   type TranscriptVisibilityClass,
@@ -390,39 +392,39 @@ async function readProducerNarrativePage(
     };
   }
 
-  const dialogueRows = await loadProductDialogueRows(db, {
-    gameId: game.id,
-    isModern,
-    readThrough: dualReadThrough.transcript,
-    filters: appliedFilters,
-    surface: "producer",
-    ownedPlayerIds: new Set(),
-    resolvePlayerId,
-    captureVersion: game.transcriptCaptureVersion,
-  });
-
-  const cognitionRows = await loadCognitionRows(db, {
-    gameId: game.id,
-    surface: "producer",
-    cognitiveCaptureVersion: game.cognitiveArtifactCaptureVersion,
-    readThrough: dualReadThrough.cognition,
-    filters: appliedFilters,
-    ownedPlayerIds: null,
-    ownedAgentProfileIds: null,
-    subjectUserId: options.subjectUserId,
-  });
+  const [dialogueRows, cognitionRows, trustedActions] = await Promise.all([
+    loadProductDialogueRows(db, {
+      gameId: game.id,
+      isModern,
+      readThrough: dualReadThrough.transcript,
+      filters: appliedFilters,
+      surface: "producer",
+      ownedPlayerIds: new Set(),
+      resolvePlayerId,
+      captureVersion: game.transcriptCaptureVersion,
+    }),
+    loadCognitionRows(db, {
+      gameId: game.id,
+      surface: "producer",
+      cognitiveCaptureVersion: game.cognitiveArtifactCaptureVersion,
+      readThrough: dualReadThrough.cognition,
+      filters: appliedFilters,
+      ownedPlayerIds: null,
+      ownedAgentProfileIds: null,
+      subjectUserId: options.subjectUserId,
+    }),
+    loadTrustedCanonicalActions(db, game.id, {
+      hasCursor: decodedCursor != null,
+      cursorPin: decodedCursor?.canonicalLastTrustedSequence ?? null,
+    }),
+  ]);
+  if (!trustedActions.ok) return trustedActions;
 
   const members = mapMembers({
     dialogueRows,
     cognitionRows,
     resolvePlayerName,
   });
-
-  const trustedActions = await loadTrustedCanonicalActions(db, game.id, {
-    hasCursor: decodedCursor != null,
-    cursorPin: decodedCursor?.canonicalLastTrustedSequence ?? null,
-  });
-  if (!trustedActions.ok) return trustedActions;
 
   return assembleNarrativePage({
     game,
@@ -605,6 +607,31 @@ async function readOwnerNarrativePage(
         };
       }
 
+      const isLegacyUnlinkedCursor = decodedCursor != null && decodedCursor.canonicalLastTrustedSequence == null;
+      const [trustedEventRead, cognitionRows] = await Promise.all([
+        isLegacyUnlinkedCursor
+          ? Promise.resolve(null)
+          : getTrustedCanonicalEventPrefix(tx, context.gameId),
+        loadCognitionRows(tx, {
+          gameId: context.gameId,
+          surface: "subject_owner",
+          cognitiveCaptureVersion,
+          readThrough: dualReadThrough.cognition,
+          filters: appliedFilters,
+          ownedPlayerIds: context.ownedPlayerIds,
+          ownedAgentProfileIds: context.ownedAgentProfileIds,
+          subjectUserId: options.subjectUserId,
+          reviewedAgentProfileId,
+          reviewedPlayerIds,
+        }),
+      ]);
+
+      const trustedActions = resolveTrustedCanonicalActionsFromRead(trustedEventRead, {
+        hasCursor: decodedCursor != null,
+        cursorPin: decodedCursor?.canonicalLastTrustedSequence ?? null,
+      });
+      if (!trustedActions.ok) return trustedActions;
+
       const dialogueRows = await loadProductDialogueRows(tx, {
         gameId: context.gameId,
         isModern,
@@ -614,19 +641,7 @@ async function readOwnerNarrativePage(
         ownedPlayerIds: context.ownedPlayerIds,
         resolvePlayerId: (nameOrId) => context.resolvePlayerId(nameOrId),
         captureVersion: context.transcriptCaptureVersion,
-      });
-
-      const cognitionRows = await loadCognitionRows(tx, {
-        gameId: context.gameId,
-        surface: "subject_owner",
-        cognitiveCaptureVersion,
-        readThrough: dualReadThrough.cognition,
-        filters: appliedFilters,
-        ownedPlayerIds: context.ownedPlayerIds,
-        ownedAgentProfileIds: context.ownedAgentProfileIds,
-        subjectUserId: options.subjectUserId,
-        reviewedAgentProfileId,
-        reviewedPlayerIds,
+        preloadedTrustedEvents: trustedEventRead ?? undefined,
       });
 
       const members = mapMembers({
@@ -634,12 +649,6 @@ async function readOwnerNarrativePage(
         cognitionRows,
         resolvePlayerName: (id) => context.resolvePlayerName(id),
       });
-
-      const trustedActions = await loadTrustedCanonicalActions(tx, context.gameId, {
-        hasCursor: decodedCursor != null,
-        cursorPin: decodedCursor?.canonicalLastTrustedSequence ?? null,
-      });
-      if (!trustedActions.ok) return trustedActions;
 
       return assembleNarrativePage({
         game: {
@@ -984,6 +993,24 @@ async function loadTrustedCanonicalActions(
   }
 
   const read = await getTrustedCanonicalEventPrefix(db, gameId);
+  return resolveTrustedCanonicalActionsFromRead(read, options);
+}
+
+function resolveTrustedCanonicalActionsFromRead(
+  read: PersistedGameEventsRead | null,
+  options: {
+    hasCursor: boolean;
+    cursorPin: number | null;
+  },
+):
+  | { ok: true; index: TrustedCanonicalActionIndex | null; pin: number | null }
+  | MatchNarrativePageError {
+  if (options.hasCursor && options.cursorPin == null) {
+    return { ok: true, index: null, pin: null };
+  }
+  if (!read) {
+    return { ok: true, index: null, pin: null };
+  }
   const lastTrusted = read.lastTrustedSequence;
 
   if (options.cursorPin != null) {
@@ -1025,46 +1052,33 @@ async function pinDualReadThrough(
   | MatchNarrativePageError
 > {
   const isModern = isCurrentTranscriptCapture(params.transcriptCaptureVersion);
-  let transcript: MatchReadThroughBoundary;
+  const [transcript, newest] = await Promise.all([
+    isModern
+      ? readGameTranscriptState(db, params.gameId).then((state): MatchReadThroughBoundary => ({
+          throughEntrySequence: state?.durableSequence ?? 0,
+          throughLegacyTimestamp: null,
+          throughLegacyId: null,
+        }))
+      : loadLegacyTerminalBoundary(db, params.gameId).then((terminal): MatchReadThroughBoundary => ({
+          throughEntrySequence: null,
+          throughLegacyTimestamp: terminal.timestamp,
+          throughLegacyId: terminal.id,
+        })),
+    params.cognitiveCaptureVersion === COGNITIVE_ARTIFACT_CAPTURE_VERSION
+      ? loadNewestCognitionBoundary(db, {
+          gameId: params.gameId,
+          surface: params.surface,
+          ownedPlayerIds: params.ownedPlayerIds,
+          ownedAgentProfileIds: params.ownedAgentProfileIds,
+          subjectUserId: params.subjectUserId,
+          filters: params.filters,
+        })
+      : Promise.resolve(null),
+  ]);
 
-  if (isModern) {
-    const state = await readGameTranscriptState(db, params.gameId);
-    const watermark = state?.durableSequence ?? 0;
-    transcript = {
-      throughEntrySequence: watermark,
-      throughLegacyTimestamp: null,
-      throughLegacyId: null,
-    };
-  } else {
-    const terminal = await loadLegacyTerminalBoundary(db, params.gameId);
-    transcript = {
-      throughEntrySequence: null,
-      throughLegacyTimestamp: terminal.timestamp,
-      throughLegacyId: terminal.id,
-    };
-  }
-
-  let cognition: MatchCognitionReadThroughBoundary = {
-    throughCreatedAt: null,
-    throughId: null,
-  };
-
-  if (params.cognitiveCaptureVersion === COGNITIVE_ARTIFACT_CAPTURE_VERSION) {
-    const newest = await loadNewestCognitionBoundary(db, {
-      gameId: params.gameId,
-      surface: params.surface,
-      ownedPlayerIds: params.ownedPlayerIds,
-      ownedAgentProfileIds: params.ownedAgentProfileIds,
-      subjectUserId: params.subjectUserId,
-      filters: params.filters,
-    });
-    if (newest) {
-      cognition = {
-        throughCreatedAt: newest.createdAt,
-        throughId: newest.id,
-      };
-    }
-  }
+  const cognition: MatchCognitionReadThroughBoundary = newest
+    ? { throughCreatedAt: newest.createdAt, throughId: newest.id }
+    : { throughCreatedAt: null, throughId: null };
 
   return { ok: true, readThrough: { transcript, cognition } };
 }
@@ -1102,11 +1116,15 @@ async function loadProductDialogueRows(
     ownedPlayerIds: ReadonlySet<string>;
     resolvePlayerId: (nameOrId: string) => string | null;
     captureVersion: number;
+    preloadedTrustedEvents?: PersistedGameEventsRead;
   },
 ): Promise<DialogueCandidateRow[]> {
+  const scopes = params.captureVersion < 1
+    ? DIALOGUE_SCOPES.filter((scope) => scope !== "system")
+    : [...DIALOGUE_SCOPES];
   const conditions: SQL[] = [
     eq(schema.transcripts.gameId, params.gameId),
-    inArray(schema.transcripts.scope, [...DIALOGUE_SCOPES]),
+    inArray(schema.transcripts.scope, scopes),
   ];
 
   if (params.isModern) {
@@ -1132,6 +1150,13 @@ async function loadProductDialogueRows(
   }
   if (params.filters.round != null) {
     conditions.push(eq(schema.transcripts.round, params.filters.round));
+  }
+  if (params.filters.playerId != null) {
+    const playerFilter = or(
+      eq(schema.transcripts.speakerPlayerId, params.filters.playerId),
+      eq(schema.transcripts.fromPlayerId, params.filters.playerId),
+    );
+    if (playerFilter) conditions.push(playerFilter);
   }
   if (params.filters.fromTimestampMs != null) {
     conditions.push(sql`${schema.transcripts.timestamp} >= ${params.filters.fromTimestampMs}`);
@@ -1167,7 +1192,15 @@ async function loadProductDialogueRows(
 
   let evidence: TranscriptAuthorizationEvidence | null = null;
   if (params.surface === "subject_owner") {
-    const trustedHuddleLoad = await loadTrustedHuddleSessions(db, params.gameId);
+    const hasHuddleRows = rawRows.some((row) => row.scope === "huddle");
+    const trustedHuddleLoad = !hasHuddleRows
+      ? { sessions: [], trustedPrefixHealthy: true }
+      : params.preloadedTrustedEvents
+        ? huddleSessionsFromTrustedEvents(params.preloadedTrustedEvents.events, {
+            trustedPrefixHealthy: params.preloadedTrustedEvents.status !== "invalid",
+            lastTrustedSequence: params.preloadedTrustedEvents.lastTrustedSequence,
+          })
+        : await loadTrustedHuddleSessions(db, params.gameId);
     evidence = {
       ownedPlayerIds: params.ownedPlayerIds,
       resolvePlayerId: params.resolvePlayerId,

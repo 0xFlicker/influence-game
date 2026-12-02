@@ -57,6 +57,18 @@ export function gameReplaySequenceHref(gameIdOrSlug: string, sequence: number): 
   return `${gameHref(gameIdOrSlug)}/replay/${encodeURIComponent(String(sequence))}`;
 }
 
+/**
+ * Deep-link into a completed Influence replay at a verified canonical event sequence,
+ * optionally targeting an exact presentation cue key within that durable boundary
+ * using R35's shared `?cue=` contract.
+ */
+export function gameReplayMomentHref(gameIdOrSlug: string, sequence: number, cueKey?: string): string {
+  if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error("Invalid replay sequence");
+  const base = gameReplaySequenceHref(gameIdOrSlug, sequence);
+  if (!cueKey) return base;
+  return `${base}?cue=${encodeURIComponent(cueKey)}`;
+}
+
 /** Parse a `/replay/[sequence]` path segment into a non-negative safe integer. */
 export function parseReplaySequenceParam(value: string | undefined | null): number | undefined {
   if (value == null || value === "") return undefined;

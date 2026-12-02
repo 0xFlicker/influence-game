@@ -505,15 +505,38 @@ export function projectViewerDecisionEvent(
   }
 }
 
+const PUBLIC_DECISION_SPEECH_ACTIONS = new Set<string>([
+  "bounce-pointer",
+  "format-tiebreak",
+  "format-two-names-tiebreak",
+  ...TWO_NAMES_PUBLIC_DECISION_ACTIONS,
+]);
+
 function viewerEventBase(event: CanonicalGameEvent): Omit<ViewerDecisionEvent, "type" | "payload"> {
+  let publicDecisionSpeech: Array<{actorId: string; action: string}> | undefined;
+  let hasSpeech = false;
+  for (let i = 0; i < event.sourcePointers.length; i++) {
+    const pointer = event.sourcePointers[i]!;
+    if (
+      pointer.kind === "agent_turn"
+      && pointer.speechRequired
+      && !pointer.engineFallback
+      && pointer.action !== undefined
+      && PUBLIC_DECISION_SPEECH_ACTIONS.has(pointer.action)
+    ) {
+      hasSpeech = true;
+      if (pointer.actorId) {
+        if (!publicDecisionSpeech) publicDecisionSpeech = [];
+        publicDecisionSpeech.push({ actorId: pointer.actorId, action: pointer.action });
+      }
+    }
+  }
   return {
     sequence: event.sequence,
     timestamp: event.timestamp,
     round: event.round,
     phase: event.phase,
-    ...(event.sourcePointers.some(pointer => pointer.kind === "agent_turn" && pointer.speechRequired && !pointer.engineFallback && ["bounce-pointer", "format-tiebreak", "format-two-names-tiebreak", ...TWO_NAMES_PUBLIC_DECISION_ACTIONS].includes(pointer.action ?? "")) && {
-      publicDecisionSpeech: event.sourcePointers.flatMap(pointer => pointer.kind === "agent_turn" && pointer.actorId && pointer.speechRequired && !pointer.engineFallback && ["bounce-pointer", "format-tiebreak", "format-two-names-tiebreak", ...TWO_NAMES_PUBLIC_DECISION_ACTIONS].includes(pointer.action ?? "") ? [{actorId: pointer.actorId, action: pointer.action!}] : []),
-    }),
+    ...(hasSpeech ? { publicDecisionSpeech: publicDecisionSpeech ?? [] } : {}),
   };
 }
 
@@ -545,18 +568,28 @@ function copyRecord<T>(record: Record<UUID, T>): Record<UUID, T> {
 export function projectFormatBallotPresentation(
   options: ProjectFormatBallotPresentationOptions,
 ): ProjectedFormatBallotPresentation {
-  const events = options.events.filter((event) => event.round === options.round);
-  const menus = eventsOfType(events, "format.menu_offered");
-  const selections = eventsOfType(events, "format.selected");
-  const ballots = eventsOfType(events, "format.ballot_cast");
-  const forfeitures = eventsOfType(events, "format.ballot_forfeited");
-  const resolutions = eventsOfType(events, "format.resolved");
+  const events: CanonicalGameEvent[] = [];
+  const menus: Array<Extract<CanonicalGameEvent, { type: "format.menu_offered" }>> = [];
+  const selections: Array<Extract<CanonicalGameEvent, { type: "format.selected" }>> = [];
+  const ballots: Array<Extract<CanonicalGameEvent, { type: "format.ballot_cast" }>> = [];
+  const forfeitures: Array<Extract<CanonicalGameEvent, { type: "format.ballot_forfeited" }>> = [];
+  const resolutions: Array<Extract<CanonicalGameEvent, { type: "format.resolved" }>> = [];
+  let rosterManifest = options.formatManifest;
+  for (let i = 0; i < options.events.length; i++) {
+    const event = options.events[i]!;
+    if (rosterManifest === undefined && event.type === "game.roster_initialized") {
+      rosterManifest = event.payload.formatManifest;
+    }
+    if (event.round !== options.round) continue;
+    events.push(event);
+    if (event.type === "format.menu_offered") menus.push(event);
+    else if (event.type === "format.selected") selections.push(event);
+    else if (event.type === "format.ballot_cast") ballots.push(event);
+    else if (event.type === "format.ballot_forfeited") forfeitures.push(event);
+    else if (event.type === "format.resolved") resolutions.push(event);
+  }
   const selected = selections.at(-1) ?? null;
   const resolved = resolutions.at(-1) ?? null;
-  const roster = options.events.find(
-    (event): event is Extract<CanonicalGameEvent, { type: "game.roster_initialized" }> =>
-      event.type === "game.roster_initialized",
-  );
 
   if (!selected && !resolved && ballots.length === 0 && forfeitures.length === 0) {
     return ballotPresentation("not_applicable");
@@ -567,7 +600,7 @@ export function projectFormatBallotPresentation(
     || !selectionMatchesMenuOrManifest(
       menus,
       selected,
-      options.formatManifest ?? roster?.payload.formatManifest,
+      rosterManifest,
       options.round,
       options.eligibleVoterIds,
     )
@@ -776,6 +809,18 @@ function validAcceptedBallots(
 ): boolean {
   const eligible = new Set(eligibleVoterIds);
   const voters = new Set<UUID>();
+  const restrictedHistory = formatId === "restricted_history"
+    ? allEvents.flatMap((event) =>
+        event.type === "format.ballot_cast"
+          ? [{
+              round: event.round,
+              voterId: event.payload.voterId,
+              targetId: event.payload.targetId,
+              polarity: event.payload.polarity,
+            }]
+          : []
+      )
+    : null;
   for (const ballot of ballots) {
     const payload = ballot.payload;
     if (
@@ -787,21 +832,12 @@ function validAcceptedBallots(
       return false;
     }
     if (
-      formatId === "restricted_history"
+      restrictedHistory !== null
       && !restrictedHistoryLegalTargets(
         payload.voterId,
         eligibleVoterIds,
         round,
-        allEvents.flatMap((event) =>
-          event.type === "format.ballot_cast"
-            ? [{
-                round: event.round,
-                voterId: event.payload.voterId,
-                targetId: event.payload.targetId,
-                polarity: event.payload.polarity,
-              }]
-            : []
-        ),
+        restrictedHistory,
       ).includes(payload.targetId)
     ) {
       return false;

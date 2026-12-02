@@ -10,11 +10,11 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
-import { getPersistedGameEvents } from "./game-event-read-model.js";
+import { getPersistedGameEvents, type PersistedGameEventsRead } from "./game-event-read-model.js";
 import { getPostgameTurningPoints } from "./postgame-analysis.js";
 
 type PublicAllianceDB = DrizzleDB;
-type GameRow = Pick<typeof schema.games.$inferSelect, "id" | "slug" | "status" | "createdAt" | "startedAt" | "endedAt">;
+type GameRow = Pick<typeof schema.games.$inferSelect, "id" | "slug" | "status" | "trackType" | "createdAt" | "startedAt" | "endedAt">;
 type GamePlayerRow = Pick<typeof schema.gamePlayers.$inferSelect, "id" | "persona" | "agentProfileId">;
 type TranscriptRow = typeof schema.transcripts.$inferSelect;
 
@@ -139,12 +139,22 @@ export async function getPublicGameAlliances(
   const game = await loadGame(db, idOrSlug);
   if (!game) return { ok: false, status: "not_found", error: "Game not found" };
 
-  const [players, eventRead, transcriptRows, consequencesByAllianceId] = await Promise.all([
+  const needsConsequences = !cutoff && game.status === "completed";
+  const [players, eventRead, transcriptRows, terminalResult] = await Promise.all([
     loadPlayers(db, game.id),
     getPersistedGameEvents(db, game.id),
     loadHuddleTranscriptRows(db, game.id),
-    cutoff ? Promise.resolve(new Map<string, PublicAllianceConsequenceRead[]>()) : loadPublicAllianceConsequences(db, idOrSlug),
+    needsConsequences
+      ? db.select({ winnerId: schema.gameResults.winnerId, roundsPlayed: schema.gameResults.roundsPlayed })
+          .from(schema.gameResults)
+          .where(eq(schema.gameResults.gameId, game.id))
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
   ]);
+  const consequencesByAllianceId = needsConsequences
+    ? await loadPublicAllianceConsequences(db, game, players, terminalResult, eventRead)
+    : new Map<string, PublicAllianceConsequenceRead[]>();
   const playerNames = playerNameMap(players);
   const facts = buildPublicAllianceFacts({
     events: eventRead.events.filter(row => !cutoff || row.sequence <= cutoff.throughEventSequence).map((row) => row.envelope),
@@ -393,9 +403,14 @@ function alliancePhasesWithEventTiming(params: {
 
 async function loadPublicAllianceConsequences(
   db: PublicAllianceDB,
-  idOrSlug: string,
+  game: GameRow,
+  players: GamePlayerRow[],
+  terminalResult: { winnerId: string | null; roundsPlayed: number } | null,
+  persistedEvents: PersistedGameEventsRead,
 ): Promise<Map<string, PublicAllianceConsequenceRead[]>> {
-  const result = await getPostgameTurningPoints(db, idOrSlug).catch(() => null);
+  const result = await getPostgameTurningPoints(db, game.id, {
+    preloaded: { game, players, terminalResult, persistedEvents },
+  }).catch(() => null);
   const byAllianceId = new Map<string, PublicAllianceConsequenceRead[]>();
   if (!result?.ok) return byAllianceId;
 
@@ -499,6 +514,7 @@ async function loadGame(db: PublicAllianceDB, idOrSlug: string): Promise<GameRow
       id: schema.games.id,
       slug: schema.games.slug,
       status: schema.games.status,
+      trackType: schema.games.trackType,
       createdAt: schema.games.createdAt,
       startedAt: schema.games.startedAt,
       endedAt: schema.games.endedAt,

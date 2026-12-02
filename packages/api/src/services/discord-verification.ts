@@ -118,15 +118,59 @@ export async function changeDiscordConnection(db: DrizzleDB, userId: string, act
   return readDiscordConnection(db, userId);
 }
 
+const ZERO_WALLET = "0x0000000000000000000000000000000000000000";
+
+async function resolveLinkedUserAuthority(
+  db: DrizzleDB | Transaction,
+  userId: string,
+  connectionId: string,
+) {
+  const [account] = await db
+    .select({
+      userId: schema.users.id,
+      publicId: schema.users.publicId,
+      deletedAt: schema.users.deletedAt,
+      walletAddress: schema.users.walletAddress,
+      servicePrincipalUserId: schema.servicePrincipals.userId,
+    })
+    .from(schema.users)
+    .leftJoin(schema.servicePrincipals, eq(schema.servicePrincipals.userId, schema.users.id))
+    .where(eq(schema.users.id, userId))
+    .limit(1);
+  if (!account || account.deletedAt || account.servicePrincipalUserId || account.walletAddress === ZERO_WALLET) {
+    return { connected: false as const };
+  }
+  const authority = await getPermissionsForUser(db, account.userId);
+  return {
+    connected: true as const,
+    connectionId,
+    userId: account.userId,
+    publicId: account.publicId,
+    roles: authority.roles,
+    permissions: authority.permissions,
+    communityRoles: discordCommunityRoles(authority.roles),
+  };
+}
+
 /** Resolve fresh authority for the trusted Discord controller; never a login token. */
 export async function resolveDiscordLinkedAccount(db: DrizzleDB | Transaction, discordId: string, guildId: string) {
-  const [connection] = await db.select().from(connections).where(and(eq(connections.discordId, discordId), eq(connections.guildId, guildId), eq(connections.disconnecting, false)));
-  if (!connection) return { connected: false as const };
-  const [user] = await db.select().from(schema.users).where(eq(schema.users.id, connection.userId));
-  const [service] = await db.select().from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, connection.userId));
-  if (!user || user.deletedAt || service || user.walletAddress === "0x0000000000000000000000000000000000000000") return { connected: false as const };
-  const authority = await getPermissionsForUser(db, connection.userId);
-  return { connected: true as const, connectionId: connection.id, userId: user.id, publicId: user.publicId, roles: authority.roles, permissions: authority.permissions,
+  const [linked] = await db
+    .select({
+      connectionId: connections.id,
+      userId: schema.users.id,
+      publicId: schema.users.publicId,
+      deletedAt: schema.users.deletedAt,
+      walletAddress: schema.users.walletAddress,
+      servicePrincipalUserId: schema.servicePrincipals.userId,
+    })
+    .from(connections)
+    .innerJoin(schema.users, eq(schema.users.id, connections.userId))
+    .leftJoin(schema.servicePrincipals, eq(schema.servicePrincipals.userId, schema.users.id))
+    .where(and(eq(connections.discordId, discordId), eq(connections.guildId, guildId), eq(connections.disconnecting, false)))
+    .limit(1);
+  if (!linked || linked.deletedAt || linked.servicePrincipalUserId || linked.walletAddress === ZERO_WALLET) return { connected: false as const };
+  const authority = await getPermissionsForUser(db, linked.userId);
+  return { connected: true as const, connectionId: linked.connectionId, userId: linked.userId, publicId: linked.publicId, roles: authority.roles, permissions: authority.permissions,
     communityRoles: discordCommunityRoles(authority.roles) };
 }
 
@@ -158,7 +202,9 @@ export async function claimDiscordRoleWork(db: DrizzleDB, guildId: string) {
 export async function readDiscordRoleWork(db: DrizzleDB, id: string, lease: string) {
   const [row] = await db.select().from(connections).where(and(eq(connections.id, id), eq(connections.lease, lease), gt(connections.leaseUntil, sql`now()`)));
   if (!row) return null;
-  const authority = await resolveDiscordAuthority(db, row.discordId, row.guildId);
+  const authority = row.disconnecting
+    ? { connected: false as const }
+    : await resolveLinkedUserAuthority(db, row.userId, row.id);
   return { id: row.id, lease, revision: row.revision, discordId: row.discordId, guildId: row.guildId,
     roles: authority.connected ? authority.communityRoles : [], disconnecting: row.disconnecting };
 }
@@ -170,7 +216,9 @@ export async function completeDiscordRoleWork(db: DrizzleDB, input: { id: string
   return db.transaction(async tx => {
     const [row] = await tx.select().from(connections).where(and(eq(connections.id, input.id), eq(connections.lease, input.lease), gt(connections.leaseUntil, sql`now()`))).for("update");
     if (!row) return false;
-    const authority = await resolveDiscordAuthority(tx, row.discordId, row.guildId);
+    const authority = row.disconnecting
+      ? { connected: false as const }
+      : await resolveLinkedUserAuthority(tx, row.userId, row.id);
     const desired = authority.connected ? authority.communityRoles : [];
     const superseded = row.revision !== input.revision || desired.join(",") !== input.roles.join(",");
     if (superseded) {

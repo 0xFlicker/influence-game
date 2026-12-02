@@ -73,11 +73,14 @@ export async function getPublicPlayerProfile(
   const player = await resolvePublicPlayer(db, identifier);
   if (!player) return PUBLIC_PLAYER_NOT_FOUND;
 
+  const recentWerewolfRead = readHouseParticipation(db, player.internalUserId, { publicOnly: true, gameKind: "werewolf", limit: 20 });
   const [competition, currentSeasonDashboard, recentResults, recentWerewolfResults, awards] = await Promise.all([
     getPublicPlayerCompetitionFacts(db, player.internalUserId),
     getCurrentPublicSeasonDashboard(db),
-    readHouseParticipation(db, player.internalUserId, { publicOnly: true, gameKind, limit: 5 }),
-    readHouseParticipation(db, player.internalUserId, { publicOnly: true, gameKind: "werewolf", limit: 20 }),
+    gameKind === "werewolf"
+      ? recentWerewolfRead.then((entries) => entries.slice(0, 5))
+      : readHouseParticipation(db, player.internalUserId, { publicOnly: true, gameKind, limit: 5 }),
+    recentWerewolfRead,
     publicAccountAwards(db, player.internalUserId),
   ]);
   const architectStanding = currentSeasonDashboard?.architectStandings

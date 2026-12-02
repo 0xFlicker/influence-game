@@ -1,7 +1,9 @@
 import type { CanonicalGameEvent } from "./canonical-events";
-import { replayCanonicalEvents, type CanonicalGameProjection } from "./game-projection";
+import type { CanonicalGameProjection } from "./game-projection";
 import {
   buildRevealedRoundFacts,
+  replayCanonicalEventsWithRounds,
+  type CanonicalReplayWithRounds,
   type RevealedFormatBallotPresentation,
   type RevealedFactsDiagnosticSeverity,
   type RevealedPlayerRef,
@@ -209,6 +211,38 @@ export interface CompletedGameResultsRead {
   votePatterns: CompletedGameResultsVotePattern[];
 }
 
+export interface CompletedGameResultsRoundSummary {
+  round: number;
+  empowered: RevealedPlayerRef | null;
+  format: LaunchFormatId | null;
+  eliminations: CompletedGameResultsElimination[];
+}
+
+export interface CompletedGameResultsCompactJury {
+  status: "available" | "unavailable";
+  voteCounts: CompletedGameResultsJuryVoteCount[];
+  winner: RevealedPlayerRef | null;
+  method: string | null;
+}
+
+export interface CompletedGameResultsSummaryRead {
+  schemaVersion: 1;
+  source: CompletedGameResultsSource;
+  availability: CompletedGameResultsRead["availability"];
+  summary: CompletedGameResultsRead["summary"];
+  players: CompletedGameResultsPlayer[];
+  eliminationOrder: CompletedGameResultsElimination[];
+  jury: CompletedGameResultsCompactJury;
+  rounds: CompletedGameResultsRoundSummary[];
+}
+
+export interface CompletedGameResultsRoundRead {
+  schemaVersion: 1;
+  source: CompletedGameResultsSource;
+  availability: CompletedGameResultsRead["availability"];
+  round: CompletedGameResultsRound | null;
+}
+
 export interface BuildCompletedGameResultsOptions {
   events: readonly CanonicalGameEvent[];
   eventLogStatus?: string;
@@ -216,19 +250,31 @@ export interface BuildCompletedGameResultsOptions {
   terminalResult?: CompletedGameResultsTerminalFallback | null;
   /** Stored-first kernel authority supplied by callers that have the game row. */
   gameKernel?: GameKernel;
+  /** Optional already-validated single-pass replay to avoid repeating canonical event replay. */
+  validatedReplay?: CanonicalReplayWithRounds;
 }
 
 type EventOf<TType extends CanonicalGameEvent["type"]> = Extract<CanonicalGameEvent, { type: TType }>;
 
-export function buildCompletedGameResults(
+interface ResolvedCompletedReplay {
+  eventLogStatus: string;
+  projectionStatus: string;
+  diagnostics: CompletedGameResultsDiagnostic[];
+  replay: CanonicalReplayWithRounds;
+}
+
+function resolveCompletedReplay(
   options: BuildCompletedGameResultsOptions,
-): CompletedGameResultsRead {
+): { ok: true; value: ResolvedCompletedReplay } | { ok: false; fallback: CompletedGameResultsRead } {
   const eventLogStatus = options.eventLogStatus ?? (options.events.length === 0 ? "empty" : "complete");
   const projectionStatus = options.projectionStatus ?? (options.events.length === 0 ? "empty" : "complete");
   const diagnostics: CompletedGameResultsDiagnostic[] = [];
 
   if (eventLogStatus === "empty" || options.events.length === 0) {
-    return terminalFallbackRead(options.terminalResult ?? null, eventLogStatus, projectionStatus, diagnostics);
+    return {
+      ok: false,
+      fallback: terminalFallbackRead(options.terminalResult ?? null, eventLogStatus, projectionStatus, diagnostics),
+    };
   }
 
   if (eventLogStatus === "invalid" || projectionStatus === "failed") {
@@ -237,21 +283,42 @@ export function buildCompletedGameResults(
       severity: "warning",
       message: "Completed-game results are unavailable from the persisted canonical event log.",
     });
-    return terminalFallbackRead(options.terminalResult ?? null, eventLogStatus, projectionStatus, diagnostics);
+    return {
+      ok: false,
+      fallback: terminalFallbackRead(options.terminalResult ?? null, eventLogStatus, projectionStatus, diagnostics),
+    };
   }
 
-  let projection: CanonicalGameProjection;
-  try {
-    projection = replayCanonicalEvents(options.events);
-  } catch {
-    diagnostics.push({
-      code: "canonical_event_replay_failed",
-      severity: "warning",
-      message: "Completed-game results could not replay the persisted canonical event log.",
-    });
-    return terminalFallbackRead(options.terminalResult ?? null, eventLogStatus, projectionStatus, diagnostics);
+  let replay: CanonicalReplayWithRounds;
+  if (options.validatedReplay) {
+    replay = options.validatedReplay;
+  } else {
+    try {
+      replay = replayCanonicalEventsWithRounds(options.events);
+    } catch {
+      diagnostics.push({
+        code: "canonical_event_replay_failed",
+        severity: "warning",
+        message: "Completed-game results could not replay the persisted canonical event log.",
+      });
+      return {
+        ok: false,
+        fallback: terminalFallbackRead(options.terminalResult ?? null, eventLogStatus, projectionStatus, diagnostics),
+      };
+    }
   }
 
+  return { ok: true, value: { eventLogStatus, projectionStatus, diagnostics, replay } };
+}
+
+export function buildCompletedGameResults(
+  options: BuildCompletedGameResultsOptions,
+): CompletedGameResultsRead {
+  const resolved = resolveCompletedReplay(options);
+  if (!resolved.ok) return resolved.fallback;
+
+  const { eventLogStatus, projectionStatus, diagnostics, replay } = resolved.value;
+  const { projection } = replay;
   const winnerEvent = latestEvent(options.events, "jury.winner_determined");
   const winnerId = winnerEvent?.payload.winnerId ?? options.terminalResult?.winnerId ?? null;
   const roundsPlayed = Math.max(options.terminalResult?.roundsPlayed ?? 0, latestRound(options.events));
@@ -264,7 +331,7 @@ export function buildCompletedGameResults(
     options.events,
     eventLogStatus,
     projectionStatus,
-    projection,
+    replay,
     gameKernel,
   );
   const winner = refOrNull(projection, winnerId);
@@ -296,6 +363,170 @@ export function buildCompletedGameResults(
     rounds,
     jury,
     votePatterns: buildVotePatterns(options.events, projection),
+  };
+}
+
+/**
+ * Compact completed-game summary reusing one validated canonical replay.
+ * Skips per-round detailed canonical facts, format recaps, endgame ledgers, jury ballot ledgers, and vote patterns.
+ */
+export function buildCompletedGameResultsSummary(
+  options: BuildCompletedGameResultsOptions,
+): CompletedGameResultsSummaryRead {
+  const resolved = resolveCompletedReplay(options);
+  if (!resolved.ok) {
+    const { schemaVersion, source, availability, summary, players, eliminationOrder, jury } = resolved.fallback;
+    return {
+      schemaVersion,
+      source,
+      availability,
+      summary,
+      players,
+      eliminationOrder,
+      jury: { status: jury.status, voteCounts: jury.voteCounts, winner: jury.winner, method: jury.method },
+      rounds: [],
+    };
+  }
+
+  const { eventLogStatus, projectionStatus, diagnostics, replay } = resolved.value;
+  const { projection } = replay;
+  const winnerEvent = latestEvent(options.events, "jury.winner_determined");
+  const winnerId = winnerEvent?.payload.winnerId ?? options.terminalResult?.winnerId ?? null;
+  const roundsPlayed = Math.max(options.terminalResult?.roundsPlayed ?? 0, latestRound(options.events));
+  const finalists = finalistsFor(projection, winnerEvent);
+  const eliminationOrder = buildEliminationOrder(options.events, projection, winnerEvent);
+  const gameKernel =
+    options.gameKernel
+    ?? resolveGameKernel({ events: options.events }).kernel;
+  const winner = refOrNull(projection, winnerId);
+  const players = buildPlayers(projection, winnerId, finalists, eliminationOrder);
+
+  const eliminationsByRound = new Map<number, CompletedGameResultsElimination[]>();
+  for (const elimination of eliminationOrder) {
+    let bucket = eliminationsByRound.get(elimination.round);
+    if (!bucket) {
+      bucket = [];
+      eliminationsByRound.set(elimination.round, bucket);
+    }
+    bucket.push(elimination);
+  }
+
+  const rounds: CompletedGameResultsRoundSummary[] = replay.roundNumbers.map((round) => {
+    const roundEvents = replay.roundEvents.get(round) ?? [];
+    const tally = latestEvent(roundEvents, "vote.empower_tally_resolved");
+    const empoweredSet = latestEvent(roundEvents, "vote.empowered_set");
+    const empowerResolved = Boolean(empoweredSet || (tally && tally.payload.tied === null));
+    const empoweredId = empowerResolved
+      ? (empoweredSet?.payload.empowered ?? tally?.payload.empowered ?? null)
+      : null;
+    const format = gameKernel === "format"
+      ? (latestEvent(roundEvents, "format.resolved")?.payload.formatId
+        ?? latestEvent(roundEvents, "format.selected")?.payload.formatId
+        ?? null)
+      : null;
+    return {
+      round,
+      empowered: refOrNull(projection, empoweredId),
+      format,
+      eliminations: eliminationsByRound.get(round) ?? [],
+    };
+  });
+
+  const jury: CompletedGameResultsCompactJury = winnerEvent
+    ? {
+        status: "available",
+        voteCounts: winnerEvent.payload.voteCounts.map((entry) => ({
+          finalist: playerRef(projection, entry.id),
+          votes: entry.votes,
+        })),
+        winner: playerRef(projection, winnerEvent.payload.winnerId),
+        method: winnerEvent.payload.method,
+      }
+    : { status: "unavailable", voteCounts: [], winner: null, method: null };
+
+  return {
+    schemaVersion: 1,
+    source: "durable_canonical_events",
+    availability: {
+      status: options.terminalResult?.winnerId && !winnerEvent ? "degraded" : "available",
+      eventLogStatus,
+      projectionStatus,
+      diagnostics,
+    },
+    summary: {
+      winner,
+      winnerMethod: winnerEvent?.payload.method ?? null,
+      roundsPlayed,
+      finalists,
+      playerCount: projection.playerOrder.length,
+      rankedPlayerIds: [...players]
+        .filter((player) => player.placement !== null)
+        .sort((left, right) => (left.placement ?? Number.MAX_SAFE_INTEGER) - (right.placement ?? Number.MAX_SAFE_INTEGER))
+        .map((player) => player.id),
+    },
+    players,
+    eliminationOrder,
+    jury,
+    rounds,
+  };
+}
+
+/**
+ * Selected-round detail builder reusing one validated canonical replay.
+ * Constructs only the requested round without materializing other rounds, vote patterns, or full jury ledgers.
+ */
+export function buildCompletedGameResultsRound(
+  options: BuildCompletedGameResultsOptions & { round: number },
+): CompletedGameResultsRoundRead {
+  const resolved = resolveCompletedReplay(options);
+  if (!resolved.ok) {
+    return {
+      schemaVersion: 1,
+      source: resolved.fallback.source,
+      availability: resolved.fallback.availability,
+      round: null,
+    };
+  }
+
+  const { eventLogStatus, projectionStatus, diagnostics, replay } = resolved.value;
+  const winnerEvent = latestEvent(options.events, "jury.winner_determined");
+  const availability: CompletedGameResultsRead["availability"] = {
+    status: options.terminalResult?.winnerId && !winnerEvent ? "degraded" : "available",
+    eventLogStatus,
+    projectionStatus,
+    diagnostics,
+  };
+
+  const roundEvents = replay.roundEvents.get(options.round);
+  if (!roundEvents || roundEvents.length === 0) {
+    return {
+      schemaVersion: 1,
+      source: "durable_canonical_events",
+      availability,
+      round: null,
+    };
+  }
+
+  const gameKernel =
+    options.gameKernel
+    ?? resolveGameKernel({ events: options.events }).kernel;
+  const endgameByRound = groupEndgameEliminations(roundEvents, replay.projection);
+  const round = buildSingleRound(
+    options.events,
+    options.round,
+    roundEvents,
+    eventLogStatus,
+    projectionStatus,
+    replay,
+    gameKernel,
+    endgameByRound.get(options.round) ?? [],
+  );
+
+  return {
+    schemaVersion: 1,
+    source: "durable_canonical_events",
+    availability,
+    round,
   };
 }
 
@@ -342,34 +573,57 @@ function terminalFallbackRead(
   };
 }
 
+function buildSingleRound(
+  events: readonly CanonicalGameEvent[],
+  round: number,
+  roundEvents: readonly CanonicalGameEvent[],
+  eventLogStatus: string,
+  projectionStatus: string,
+  replay: CanonicalReplayWithRounds,
+  gameKernel: GameKernel,
+  endgameEliminations: CompletedGameResultsEndgameElimination[],
+): CompletedGameResultsRound {
+  const canonicalFacts = buildRevealedRoundFacts({
+    events,
+    round,
+    eventLogStatus,
+    projectionStatus,
+    kernel: gameKernel,
+    latestProjection: replay.projection,
+    roundProjection: replay.monotonicRounds ? replay.roundSnapshots.get(round) : undefined,
+    roundEvents,
+  });
+  const formatRecap = gameKernel === "format"
+    ? buildFormatRecap(canonicalFacts, replay.projection)
+    : null;
+  return {
+    round,
+    canonicalFacts,
+    endgameEliminations,
+    ...(formatRecap ? { formatRecap } : {}),
+  };
+}
+
 function buildRounds(
   events: readonly CanonicalGameEvent[],
   eventLogStatus: string,
   projectionStatus: string,
-  projection: CanonicalGameProjection,
+  replay: CanonicalReplayWithRounds,
   gameKernel: GameKernel,
 ): CompletedGameResultsRound[] {
-  const roundNumbers = [...new Set(events.map((event) => event.round).filter((round) => round > 0))]
-    .sort((left, right) => left - right);
-  const endgameByRound = groupEndgameEliminations(events, projection);
-  return roundNumbers.map((round) => {
-    const canonicalFacts = buildRevealedRoundFacts({
+  const endgameByRound = groupEndgameEliminations(events, replay.projection);
+  return replay.roundNumbers.map((round) =>
+    buildSingleRound(
       events,
       round,
+      replay.roundEvents.get(round) ?? [],
       eventLogStatus,
       projectionStatus,
-      kernel: gameKernel,
-    });
-    const formatRecap = gameKernel === "format"
-      ? buildFormatRecap(canonicalFacts, projection)
-      : null;
-    return {
-      round,
-      canonicalFacts,
-      endgameEliminations: endgameByRound.get(round) ?? [],
-      ...(formatRecap ? { formatRecap } : {}),
-    };
-  });
+      replay,
+      gameKernel,
+      endgameByRound.get(round) ?? [],
+    ),
+  );
 }
 
 function buildFormatRecap(
@@ -754,7 +1008,11 @@ function finalistsFor(
 }
 
 function latestRound(events: readonly CanonicalGameEvent[]): number {
-  return Math.max(0, ...events.map((event) => event.round));
+  let max = 0;
+  for (const event of events) {
+    if (event.round > max) max = event.round;
+  }
+  return max;
 }
 
 function latestEvent<TType extends CanonicalGameEvent["type"]>(
