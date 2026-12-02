@@ -239,6 +239,11 @@ export function retrospectiveCompletionProof(state: RetrospectiveStateV1): Retro
     statementCount: state.statements.length, statementsHash: hashCanonicalJson(statementReferences(state)) };
 }
 
+function sameOutcomeSource(a: RetrospectiveOutcomeSource, b: RetrospectiveOutcomeSource): boolean {
+  return a.gameId === b.gameId && a.gameKind === b.gameKind
+    && a.eventSequence === b.eventSequence && a.eventHash === b.eventHash;
+}
+
 /** Game adapters provide outcome evidence and the original roster from their own authority. */
 export function applyRetrospectiveRecord(
   previous: RetrospectiveStateV1 | null,
@@ -252,7 +257,7 @@ export function applyRetrospectiveRecord(
   if (record.kind === "started") {
     if (previous) throw new RetrospectiveContractError("Retrospective definition is already frozen");
     const { speakerIds, outcome } = record.payload;
-    if (hashCanonicalJson(outcome) !== hashCanonicalJson(boundary.outcome)) throw new RetrospectiveContractError("Retrospective outcome source does not match canonical authority");
+    if (!sameOutcomeSource(outcome, boundary.outcome)) throw new RetrospectiveContractError("Retrospective outcome source does not match canonical authority");
     if (new Set(boundary.rosterIds).size !== boundary.rosterIds.length || speakerIds.length !== boundary.rosterIds.length
       || speakerIds.some(actorId => !boundary.rosterIds.includes(actorId))) {
       throw new RetrospectiveContractError("Retrospective order must contain every original contestant exactly once");
@@ -263,7 +268,7 @@ export function applyRetrospectiveRecord(
   if (!previous || previous.completedAtEventSequence !== null) throw new RetrospectiveContractError("Retrospective is not accepting further records");
   const lastSequence = previous.statements.at(-1)?.eventSequence ?? previous.startedAtEventSequence;
   if (boundary.eventSequence <= lastSequence) throw new RetrospectiveContractError("Retrospective event sequence must advance");
-  if (hashCanonicalJson(boundary.outcome) !== hashCanonicalJson(previous.definition.outcome)
+  if (!sameOutcomeSource(boundary.outcome, previous.definition.outcome)
     || record.payload.definitionHash !== previous.definition.definitionHash) throw new RetrospectiveContractError("Retrospective frozen definition cannot change");
   if (record.kind === "statement") {
     const request = prepareRetrospectiveRequest(previous);
@@ -274,12 +279,15 @@ export function applyRetrospectiveRecord(
     if (previous.statements.some(statement => statement.providerLogicalCallId === record.payload.providerLogicalCallId)) {
       throw new RetrospectiveContractError("Retrospective provider acceptance cannot author two statements");
     }
-    return { ...structuredClone(previous), statements: [...structuredClone(previous.statements), { ...structuredClone(record.payload), eventSequence: boundary.eventSequence }] };
+    return {
+      ...previous,
+      statements: [...previous.statements, { ...record.payload, eventSequence: boundary.eventSequence }],
+    };
   }
   if (hashCanonicalJson(record.payload) !== hashCanonicalJson(retrospectiveCompletionProof(previous))) {
     throw new RetrospectiveContractError("Retrospective completion proof does not match accepted statements");
   }
-  return { ...structuredClone(previous), completedAtEventSequence: boundary.eventSequence };
+  return { ...previous, completedAtEventSequence: boundary.eventSequence };
 }
 
 function decodeSpeech(value: unknown): StructuredDomainDecodeResult<RetrospectiveSpeechV1> {

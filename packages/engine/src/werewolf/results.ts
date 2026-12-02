@@ -1,4 +1,5 @@
 import { applyWerewolfEvent } from "./rules";
+import { cloneDayResult, cloneNightResult, cloneOutcome } from "./clone";
 import type { WerewolfConfig, WerewolfEvent, WerewolfOutcome, WerewolfState } from "./types";
 import type { WerewolfResultSource, WerewolfResultRecap, WerewolfResultPlayer, WerewolfResults } from "./results-contract";
 
@@ -91,7 +92,7 @@ export function replayWerewolfForResults(
     } else if (event.type === "werewolf.night_resolved") {
       const payload = event.payload;
       if (needFullRecap || (targetDay !== null && state.day === targetDay)) {
-        const result = structuredClone(payload);
+        const result = cloneNightResult(payload);
         recap.push({
           id: `event-${event.sequence}`,
           day: state.day,
@@ -117,7 +118,7 @@ export function replayWerewolfForResults(
     } else if (event.type === "werewolf.day_vote_resolved") {
       const payload = event.payload;
       if (needFullRecap || (targetDay !== null && state.day === targetDay)) {
-        const result = structuredClone(payload);
+        const result = cloneDayResult(payload);
         recap.push({
           id: `event-${event.sequence}`,
           day: state.day,
@@ -156,7 +157,7 @@ export function buildWerewolfResults(events: readonly WerewolfEvent[]): Werewolf
     rulesVersion: projected.state.config.rulesVersion,
     day: projected.state.day,
     maxDays: projected.state.config.maxDays,
-    outcome: structuredClone(projected.state.outcome),
+    outcome: cloneOutcome(projected.state.outcome),
     source: projected.source,
     players: projected.players,
     recap: projected.recap,
@@ -173,7 +174,7 @@ export function buildWerewolfResultsSummary(events: readonly WerewolfEvent[]): W
     rulesVersion: projected.state.config.rulesVersion,
     day: projected.state.day,
     maxDays: projected.state.config.maxDays,
-    outcome: structuredClone(projected.state.outcome),
+    outcome: cloneOutcome(projected.state.outcome),
     source: projected.source,
     players: projected.players,
     rounds: projected.rounds,
