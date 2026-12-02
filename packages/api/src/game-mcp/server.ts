@@ -292,7 +292,8 @@ export class ProductionGameMcpJsonRpcServer {
           tools: {},
         },
         serverInfo: {
-          name: "influence-game-production",
+          name: "the-house",
+          title: "The House",
           version: "0.1.0",
         },
         instructions: [
@@ -2573,6 +2574,10 @@ function postgameContent(value: unknown): { structuredContent: unknown; content:
         type: "text",
         text: summarizePostgameContent(value),
       },
+      {
+        type: "text",
+        text: JSON.stringify(value),
+      },
     ],
   };
 }
@@ -2584,7 +2589,7 @@ function summarizePostgameContent(value: unknown): string {
   }
   if (Array.isArray(root.games)) {
     const agent = asRecord(root.agent);
-    return `Returned ${root.games.length} completed game(s) for ${String(agent.name ?? "the requested agent")}. See structuredContent.games for placements and final-vote fields.`;
+    return `Returned ${root.games.length} completed game(s) for ${String(agent.name ?? "the requested agent")}. Full JSON payload includes placements and final-vote fields.`;
   }
   const postgame = asRecord(root.postgame);
   if (Object.keys(postgame).length > 0) {
@@ -2602,26 +2607,26 @@ function summarizePostgameContent(value: unknown): string {
     const executiveText = executiveSummary.length > 0
       ? ` Executive summary: ${executiveSummary.join(" ")}`
       : "";
-    return `Returned postgame brief for ${winner.name ? `winner ${String(winner.name)}` : "the completed game"}.${voteText}${executiveText} See structuredContent.postgame for round summaries, derived vote cohorts, momentum, jury facts, and turning points.`;
+    return `Returned postgame brief for ${winner.name ? `winner ${String(winner.name)}` : "the completed game"}.${voteText}${executiveText} Full JSON payload includes round summaries, derived vote cohorts, momentum, jury facts, and turning points.`;
   }
   const jury = asRecord(root.jury);
   if (Object.keys(jury).length > 0) {
     const winner = asRecord(jury.winner);
     const perJurorVotes = Array.isArray(jury.perJurorVotes) ? jury.perJurorVotes.length : 0;
-    return `Returned jury breakdown${winner.name ? ` for winner ${String(winner.name)}` : ""} with ${perJurorVotes} juror vote(s). See structuredContent.jury.perJurorVotes.`;
+    return `Returned jury breakdown${winner.name ? ` for winner ${String(winner.name)}` : ""} with ${perJurorVotes} juror vote(s). Full JSON payload includes perJurorVotes.`;
   }
   const player = asRecord(root.player);
   if (Object.keys(player).length > 0) {
     const playerRef = asRecord(player.player);
-    return `Returned player game summary for ${String(playerRef.name ?? "the requested player")}. See structuredContent.player for votes, majority alignment, risk, endgame, and jury facts.`;
+    return `Returned player game summary for ${String(playerRef.name ?? "the requested player")}. Full JSON payload includes votes, majority alignment, risk, endgame, and jury facts.`;
   }
   if (Array.isArray(root.turningPoints)) {
-    return `Returned ${root.turningPoints.length} deterministic turning point(s). See structuredContent.turningPoints for typed evidence.`;
+    return `Returned ${root.turningPoints.length} deterministic turning point(s). Full JSON payload includes typed evidence.`;
   }
   if (root.producerAnalysis) {
-    return "Returned producer-only postgame analysis with public executive summary, momentum, and private evidence index first pages. Continue structuredContent.developerEvidence.cognitiveArtifacts.nextCursor with list_cognitive_artifacts and traceManifests.nextCursor with list_trace_manifests, keeping the same game and filters until each cursor is null.";
+    return "Returned producer-only postgame analysis with public executive summary, momentum, and private evidence index first pages. Continue developerEvidence.cognitiveArtifacts.nextCursor with list_cognitive_artifacts and traceManifests.nextCursor with list_trace_manifests, keeping the same game and filters until each cursor is null.";
   }
-  return "Returned structured postgame result. See structuredContent for fields.";
+  return "Returned structured postgame result. Full JSON payload follows.";
 }
 
 function content(value: unknown): { structuredContent: unknown; content: Array<{ type: "text"; text: string }> } {

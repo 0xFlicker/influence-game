@@ -820,7 +820,16 @@ describe("/mcp Streamable HTTP route", () => {
         expect(tools.some(tool => tool.name === "resume_game_retrospective")).toBe(false);
         const listed = await rpc("tools/call",{name:"list_games",arguments:{}});
         expect((listed.structuredContent as {games:Array<{id:string}>}).games.map(game => game.id).sort()).toEqual(["mcp-influence","mcp-public-wolf"]);
+        const expectHouseContentParity = (res: Record<string, unknown>) => {
+          const blocks = res.content as Array<{ type: string; text: string }>;
+          expect(blocks).toHaveLength(2);
+          expect(blocks[0]?.type).toBe("text");
+          expect(blocks[1]?.type).toBe("text");
+          expect(JSON.parse(blocks[1]!.text)).toEqual(res.structuredContent);
+        };
+        expectHouseContentParity(listed);
         const read = await rpc("tools/call",{name:"read_game",arguments:{gameIdOrSlug:"mcp-wolf-slug",view:"replay",limit:1}});
+        expectHouseContentParity(read);
         const page = read.structuredContent as {gameKind:string;nextCursor:string|null;snapshot:{rulesVersion:number};entries:Array<{entry:{kind:string}}>;followUps:Array<{tool:HouseToolName;arguments:Record<string,unknown>}>};
         expect(page.gameKind).toBe("werewolf");expect(JSON.stringify(page)).not.toContain('"role"');
         expect(page.snapshot.rulesVersion).toBe(rulesVersion);
@@ -845,8 +854,10 @@ describe("/mcp Streamable HTTP route", () => {
         const results = await rpc("tools/call", { name: "read_game_results", arguments: { gameIdOrSlug: "mcp-wolf-slug" } });
         expect(results.isError).toBeUndefined();
         expect(results.structuredContent).toMatchObject({ gameKind: "werewolf" });
+        expectHouseContentParity(results);
         const invalid = await rpc("tools/call",{name:"read_game",arguments:{gameIdOrSlug:"mcp-wolf",limit:-1}});
         expect(invalid.structuredContent).toMatchObject({status:"invalid_input"});
+        expectHouseContentParity(invalid);
         const hidden = await db.update(schema.games).set({hiddenAt:new Date().toISOString()}).where(eq(schema.games.id,"mcp-wolf"));
         void hidden;
         for (const gameIdOrSlug of ["mcp-wolf","missing"]) expect((await rpc("tools/call",{name:"read_game",arguments:{gameIdOrSlug}})).structuredContent).toMatchObject({status:"not_accessible"});

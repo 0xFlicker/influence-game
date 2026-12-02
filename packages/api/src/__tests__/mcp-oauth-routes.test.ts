@@ -40,6 +40,19 @@ const CHATGPT_REDIRECT_URIS = [
   "https://chatgpt.com/connector_platform_oauth_redirect",
 ] as const;
 const GROK_REDIRECT_URI = "https://grok.com/connectors-oauth-exchange-code/";
+const ANTIGRAVITY_REDIRECT_URI = "https://antigravity.google/oauth-callback";
+const GEMINI_REDIRECT_URI =
+  "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419";
+const GEMINI_REDIRECT_URIS = [
+  "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+  "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+  GEMINI_REDIRECT_URI,
+  "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
+  "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
+  "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-29176efe67341fa121da5419",
+] as const;
+const GEMINI_OTHER_USER_REDIRECT_URI =
+  "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567";
 const RESOURCE_URI = "http://127.0.0.1:3000/mcp";
 const PRODUCER_RESOURCE_URI = RESOURCE_URI;
 const DEPLOYED_RESOURCE_URI = "https://influence.example/mcp";
@@ -76,7 +89,7 @@ describe("MCP OAuth routes", () => {
       authorization_servers: ["http://127.0.0.1:3000"],
       scopes_supported: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media"],
       bearer_methods_supported: ["header"],
-      resource_name: "Influence MCP",
+      resource_name: "The House",
     });
 
     const protectedResourceForPath = await app.request("/.well-known/oauth-protected-resource/mcp");
@@ -635,6 +648,75 @@ describe("MCP OAuth routes", () => {
     expect(staticToken.status).toBe(200);
   });
 
+  test("accepts Antigravity OAuth callback during registration and authorization while rejecting variants", async () => {
+    const registration = await app.request("/api/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Google Antigravity",
+        redirect_uris: [ANTIGRAVITY_REDIRECT_URI],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(registration.status).toBe(201);
+    const registrationJson = await jsonObject(registration);
+    const dynamicClientId = String(registrationJson.client_id);
+    expect(auditEvents.at(-1)?.registrationRedirectUris?.[0]).toMatchObject({
+      protocol: "https",
+      host: "antigravity.google",
+      path: "/oauth-callback",
+      hasQuery: false,
+      providerId: "antigravity",
+      matchSource: "provider_config",
+    });
+    expect(JSON.stringify(auditEvents)).not.toContain(ANTIGRAVITY_REDIRECT_URI);
+
+    const { token: sessionToken } = await createUserSession(db, NON_MCP_ADDRESS);
+    const code = await authorizeCode(sessionToken, "antigravity-verifier", "antigravity-state", {
+      clientId: dynamicClientId,
+      redirectUri: ANTIGRAVITY_REDIRECT_URI,
+      scope: MCP_OAUTH_FULL_USER_SCOPE,
+      selectedScope: MCP_OAUTH_FULL_USER_SCOPE,
+    });
+    const token = await exchangeCode(code, "antigravity-verifier", {
+      clientId: dynamicClientId,
+      redirectUri: ANTIGRAVITY_REDIRECT_URI,
+    });
+    expect(token.status).toBe(200);
+    expect(await jsonObject(token)).toMatchObject({
+      token_type: "Bearer",
+      scope: MCP_OAUTH_FULL_USER_SCOPE,
+      resource: RESOURCE_URI,
+    });
+
+    const rejectedUri = "https://antigravity.google/other-callback";
+    const rejected = await app.request("/api/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Google Antigravity probe",
+        redirect_uris: [rejectedUri],
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(rejected.status).toBe(400);
+    expect(await jsonObject(rejected)).toMatchObject({
+      error: "invalid_redirect_uri",
+    });
+    expect(auditEvents.at(-1)?.registrationRedirectUris?.[0]).toMatchObject({
+      protocol: "https",
+      host: "antigravity.google",
+      path: "/other-callback",
+      providerId: "antigravity",
+      matchSource: "rejected",
+    });
+    expect(JSON.stringify(auditEvents)).not.toContain(rejectedUri);
+  });
+
   test("accepts Meta registration and rejects callback variants", async () => {
     const callback = "https://agent.meta.ai/api/hatch/oauth/callback";
     for (const uri of [callback, callback + "/", callback + "?extra=1", callback.replace("https:", "http:"), callback.replace("agent.meta.ai", "agent.meta.ai.evil.example")]) {
@@ -1101,6 +1183,150 @@ describe("MCP OAuth routes", () => {
       result: "success",
       status: 200,
     }));
+  });
+
+  test("registers and authorizes Gemini user-bound custom MCP callbacks while pinning each client to its exact URI", async () => {
+    const registration = await app.request("/api/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Gemini Custom MCP",
+        redirect_uris: [...GEMINI_REDIRECT_URIS],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+
+    expect(registration.status).toBe(201);
+    const registrationJson = await jsonObject(registration);
+    expect(registrationJson).toMatchObject({
+      redirect_uris: [...GEMINI_REDIRECT_URIS],
+      grant_types: ["authorization_code", "refresh_token"],
+      scope: MCP_OAUTH_SUPPORTED_SCOPE,
+      token_endpoint_auth_method: "none",
+    });
+    const dynamicClientId = String(registrationJson.client_id);
+    const registerAudit = auditEvents.at(-1);
+    expect(registerAudit).toMatchObject({
+      event: "mcp.oauth.register",
+      result: "success",
+      status: 201,
+      registrationRedirectUriCount: 6,
+    });
+    expect(registerAudit?.registrationRedirectUris).toHaveLength(6);
+    expect(registerAudit?.registrationRedirectUris?.[2]).toMatchObject({
+      protocol: "https",
+      host: "oauth-redirect.googleusercontent.com",
+      path: "/r/user_bound_custom-mcp-29176efe67341fa121da5419",
+      hasQuery: false,
+      providerId: "gemini",
+      matchSource: "provider_config",
+    });
+    expect(registerAudit?.registrationRedirectUris?.[5]).toMatchObject({
+      protocol: "https",
+      host: "oauth-redirect.googleusercontent.com",
+      path: "/a/user_bound_custom-mcp-29176efe67341fa121da5419",
+      hasQuery: false,
+      providerId: "gemini",
+      matchSource: "provider_config",
+    });
+    for (const uri of GEMINI_REDIRECT_URIS) {
+      expect(JSON.stringify(auditEvents)).not.toContain(uri);
+    }
+
+    const { token: sessionToken } = await createUserSession(db, NON_MCP_ADDRESS);
+    const crossClientAttempt = await app.request("/api/oauth/mcp/authorize", {
+      method: "POST",
+      headers: jsonAuthHeaders(sessionToken),
+      body: JSON.stringify({
+        response_type: "code",
+        client_id: dynamicClientId,
+        redirect_uri: GEMINI_OTHER_USER_REDIRECT_URI,
+        scope: MCP_OAUTH_DEFAULT_READ_SCOPE,
+        state: "gemini-cross-client-state",
+        code_challenge: pkceS256("gemini-cross-client-verifier"),
+        code_challenge_method: "S256",
+        decision: "inspect",
+      }),
+    });
+    expect(crossClientAttempt.status).toBe(400);
+    expect(await jsonObject(crossClientAttempt)).toMatchObject({
+      error: "invalid_request",
+      error_description: "redirect_uri is not registered for this client",
+    });
+
+    const codeVerifier = "gemini-pkce-verifier";
+    const authorize = await app.request("/api/oauth/mcp/authorize", {
+      method: "POST",
+      headers: jsonAuthHeaders(sessionToken),
+      body: JSON.stringify({
+        response_type: "code",
+        client_id: dynamicClientId,
+        redirect_uri: GEMINI_REDIRECT_URI,
+        scope: MCP_OAUTH_FULL_USER_SCOPE,
+        selected_scope: MCP_OAUTH_FULL_USER_SCOPE,
+        state: "gemini-oauth-state",
+        code_challenge: pkceS256(codeVerifier),
+        code_challenge_method: "S256",
+        decision: "approve",
+      }),
+    });
+    expect(authorize.status).toBe(200);
+    const redirect = new URL(String((await jsonObject(authorize)).redirectTo));
+    expect(redirect.origin + redirect.pathname).toBe(GEMINI_REDIRECT_URI);
+    expect(redirect.searchParams.get("state")).toBe("gemini-oauth-state");
+    expect(redirect.searchParams.get("iss")).toBe(new URL(RESOURCE_URI).origin);
+    const code = redirect.searchParams.get("code");
+    expect(code).toBeTruthy();
+
+    const token = await app.request("/api/oauth/mcp/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: dynamicClientId,
+        redirect_uri: GEMINI_REDIRECT_URI,
+        code: code!,
+        code_verifier: codeVerifier,
+      }).toString(),
+    });
+    expect(token.status).toBe(200);
+    const tokenJson = await jsonObject(token);
+    expect(tokenJson).toMatchObject({
+      token_type: "Bearer",
+      scope: MCP_OAUTH_FULL_USER_SCOPE,
+      resource: RESOURCE_URI,
+    });
+    expect(typeof tokenJson.refresh_token).toBe("string");
+
+    const arbitraryGoogleProject =
+      "https://oauth-redirect.googleusercontent.com/r/some-third-party-gcp-project";
+    const rejected = await app.request("/api/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Arbitrary Google Account Linking project",
+        redirect_uris: [arbitraryGoogleProject],
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        scope: MCP_OAUTH_DEFAULT_READ_SCOPE,
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(rejected.status).toBe(400);
+    expect(await jsonObject(rejected)).toMatchObject({
+      error: "invalid_redirect_uri",
+    });
+    expect(auditEvents.at(-1)?.registrationRedirectUris?.[0]).toMatchObject({
+      protocol: "https",
+      host: "oauth-redirect.googleusercontent.com",
+      path: "/r/some-third-party-gcp-project",
+      hasQuery: false,
+      providerId: "gemini",
+      matchSource: "rejected",
+    });
+    expect(JSON.stringify(auditEvents)).not.toContain(arbitraryGoogleProject);
   });
 
   test("audits rejected hosted redirect URIs without logging the full callback", async () => {

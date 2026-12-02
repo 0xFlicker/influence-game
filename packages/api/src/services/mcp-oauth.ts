@@ -35,7 +35,7 @@ export const MCP_OAUTH_ISSUER = "influence-game-mcp";
 export const DEFAULT_MCP_OAUTH_RESOURCE_URI = "http://127.0.0.1:3000/mcp";
 export const MCP_OAUTH_PROTECTED_RESOURCE_METADATA_PATH =
   "/.well-known/oauth-protected-resource/mcp";
-export const MCP_OAUTH_RESOURCE_NAME = "Influence MCP";
+export const MCP_OAUTH_RESOURCE_NAME = "The House";
 export const MCP_OAUTH_CLIENT_ID =
   process.env.MCP_OAUTH_CLIENT_ID ?? "influence-game-mcp-local";
 export const MCP_OAUTH_DYNAMIC_CLIENT_ID_PREFIX = "influence-game-mcp-client-";
@@ -553,7 +553,7 @@ export function describeMcpOAuthClientRegistrationForAudit(
   return {
     registrationRedirectUriCount: redirectUris?.length,
     registrationRedirectUris: redirectUris
-      ?.slice(0, 5)
+      ?.slice(0, 10)
       .map((redirectUri) =>
         createRedirectAuditDetail(redirectUri, registeredRedirectMatchSource(redirectUri))
       ),
