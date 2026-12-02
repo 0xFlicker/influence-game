@@ -8,6 +8,10 @@ export interface ReplayShareState {
   musicVolume: number;
 }
 export const REPLAY_SHARE_KEYS = ["cue", "t", "speed", "thinking", "muted", "volume"] as const;
+export const REPLAY_SHARE_PREFERENCE_KEYS = ["thinking", "muted", "volume"] as const;
+export function hasReplaySharePreferences(search: URLSearchParams): boolean {
+  return REPLAY_SHARE_PREFERENCE_KEYS.some(key => search.has(key));
+}
 export function parseReplayShare(search: URLSearchParams): ReplayShareState | undefined {
   if (!REPLAY_SHARE_KEYS.some(key => search.has(key))) return undefined;
   for (const key of REPLAY_SHARE_KEYS) if (search.getAll(key).length > 1) throw new Error("Invalid replay link: repeated playback setting.");

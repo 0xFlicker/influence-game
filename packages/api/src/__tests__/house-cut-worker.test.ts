@@ -122,13 +122,14 @@ test("MCP advertises and reads published Cuts without extra scopes or side effec
 
 test("persisted Influence dialogue uses the same generation and publication path", async () => {
   const { events, dialogue } = cutInfluenceFixture();
-  const id = await insertGame(db, { id: events[0]!.gameId, status: "completed" });
+  const id = await insertGame(db, { id: events[0]!.gameId, slug: "influence-cut-new", status: "completed" });
   const ownerEpoch = await insertOwner(db, id);
   await insertCanonicalEventRows(db, id, ownerEpoch, events);
-  await db.insert(schema.transcripts).values(dialogue.map(entry => ({
+  const roundStart = events.find(e => e.type === "round.started" && e.round === 1)!;
+  await db.insert(schema.transcripts).values(dialogue.map((entry, index) => ({
     gameId: id, round: entry.round, phase: entry.phase, text: entry.text,
     timestamp: entry.timestamp, scope: entry.scope, speakerPlayerId: entry.speakerPlayerId,
-    entrySequence: entry.entrySequence, dialogueKind: entry.dialogueKind,
+    entrySequence: 367 + index, firstDurableEventSequence: roundStart.sequence, dialogueKind: entry.dialogueKind,
     thinking: "PRIVATE_THINKING_MUST_NOT_LEAVE",
   })));
   await queueHouseCuts(db, id);
@@ -137,12 +138,118 @@ test("persisted Influence dialogue uses the same generation and publication path
     expect(options.source.audience).toBe("public");
     expect(options.source.evidence.filter(e => e.content.kind === "dialogue")).toHaveLength(2);
     expect(JSON.stringify(options.source)).not.toContain("PRIVATE_THINKING");
-    return generate(options);
+    const report = await discoverCuts(options.source, async r => ({
+      decoded: {
+        sourceHash: options.source.hash,
+        windowId: r.window.id,
+        candidates: r.window.evidence.some(e => e.id === "i:dialogue:367") ? [{
+          id: "rumor-cut",
+          title: "The Rumor Cross-Examined",
+          context: "A tense lobby exchange.",
+          angle: "Direct questions beat rumors.",
+          payoff: null,
+          sourceRefs: ["i:dialogue:367", "i:dialogue:368"],
+          quotes: [{ sourceRef: "i:dialogue:367", excerpt: dialogue[0]!.text }],
+          rationale: "Fixture test candidate.",
+        }] : [],
+      },
+      kind: "fixture",
+      costUsd: 0,
+    }), { maxCalls: 100, maxInputBytesPerCall: 32000, maxOutputTokensPerCall: 4000 });
+    return {
+      report,
+      selection: { sourceHash: options.source.hash, windowId: "selection", candidates: report.candidates.map(c => c.proposal) },
+    };
   });
   const result = await readHouseCuts(db, id);
   expect(result?.status).toBe("ready");
   expect(result?.publication?.audience).toBe("public");
+  expect(result?.publication?.cuts[0]?.replayHref).toBe(`/games/influence-cut-new/replay/${roundStart.sequence}?cue=classic%3A367%3Adone`);
   expect(await readHouseCuts(db, id, "omniscient")).toBeNull();
+});
+
+test("existing published Influence cuts resolve verified moment links on read without rewriting storage or fabricating historical anchors", async () => {
+  const { events, dialogue } = cutInfluenceFixture();
+  const id = await insertGame(db, { id: events[0]!.gameId, slug: "influence-cut-existing", status: "completed" });
+  const ownerEpoch = await insertOwner(db, id);
+  await insertCanonicalEventRows(db, id, ownerEpoch, events);
+  const roundStart = events.find(e => e.type === "round.started" && e.round === 1)!;
+  await db.insert(schema.transcripts).values([
+    {
+      gameId: id, round: dialogue[0]!.round, phase: dialogue[0]!.phase, text: "Earlier lobby banter.",
+      timestamp: dialogue[0]!.timestamp, scope: "public", speakerPlayerId: dialogue[0]!.speakerPlayerId,
+      entrySequence: 366, firstDurableEventSequence: roundStart.sequence, dialogueKind: "public_speech",
+    },
+    {
+      gameId: id, round: dialogue[0]!.round, phase: dialogue[0]!.phase, text: dialogue[0]!.text,
+      timestamp: dialogue[0]!.timestamp + 1, scope: "public", speakerPlayerId: dialogue[0]!.speakerPlayerId,
+      entrySequence: 367, firstDurableEventSequence: roundStart.sequence, dialogueKind: "public_speech",
+    },
+    {
+      gameId: id, round: dialogue[1]!.round, phase: dialogue[1]!.phase, text: dialogue[1]!.text,
+      timestamp: dialogue[1]!.timestamp + 2, scope: "public", speakerPlayerId: dialogue[1]!.speakerPlayerId,
+      entrySequence: 368, firstDurableEventSequence: roundStart.sequence, dialogueKind: "public_speech",
+    },
+    {
+      gameId: id, round: dialogue[1]!.round, phase: dialogue[1]!.phase, text: "Historical pre-durable speech.",
+      timestamp: dialogue[1]!.timestamp + 3, scope: "public", speakerPlayerId: dialogue[1]!.speakerPlayerId,
+      entrySequence: 400, firstDurableEventSequence: null, dialogueKind: "public_speech",
+    },
+  ]);
+
+  const storedPublication = {
+    version: "existing-v1",
+    audience: "public" as const,
+    cuts: [
+      {
+        id: "existing-v1-1",
+        title: "A Rumor Gets Cross-Examined",
+        context: "Mid-lobby confrontation.",
+        angle: "Pinned published copy.",
+        payoff: null,
+        participants: [{ id: dialogue[0]!.speakerPlayerId!, name: "Lilith Voss" }],
+        sourceRefs: ["i:dialogue:367", "i:dialogue:368"],
+        replayHref: null,
+        quotes: [{ name: "Lilith Voss", text: "Pinned published quote.", sourceRef: "i:dialogue:367" }],
+      },
+      {
+        id: "existing-v1-2",
+        title: "Historical Exchange Without Anchor",
+        context: "Pre-durable dialogue.",
+        angle: "Should keep full-replay fallback.",
+        payoff: null,
+        participants: [{ id: dialogue[1]!.speakerPlayerId!, name: "Kestrel" }],
+        sourceRefs: ["i:dialogue:400"],
+        replayHref: null,
+        quotes: [{ name: "Kestrel", text: "Historical pre-durable speech.", sourceRef: "i:dialogue:400" }],
+      },
+    ],
+  };
+
+  await db.insert(schema.houseCutJobs).values(await storeFields({
+    gameId: id,
+    audience: "public" as const,
+    status: "ready" as const,
+    publication: storedPublication,
+  }, { publication: "json-gzip" }));
+
+  const app = createGameResultsRoutes(db);
+  const httpRes = await app.request("/api/games/influence-cut-existing/cuts?audience=public");
+  expect(httpRes.status).toBe(200);
+  const body = await httpRes.json() as NonNullable<Awaited<ReturnType<typeof readHouseCuts>>>;
+  houseContent("read_game_cuts", body);
+  expect(body.publication?.cuts[0]?.replayHref).toBe(`/games/influence-cut-existing/replay/${roundStart.sequence}?cue=classic%3A367%3Adone`);
+  expect(body.publication?.cuts[0]?.quotes).toEqual(storedPublication.cuts[0]!.quotes);
+  expect(body.publication?.cuts[0]?.sourceRefs).toEqual(storedPublication.cuts[0]!.sourceRefs);
+  expect(body.publication?.cuts[1]?.replayHref).toBeNull();
+
+  // Stored DB publication was never mutated on read.
+  const [persisted] = await loadPayloads(db.select().from(schema.houseCutJobs).where(eq(schema.houseCutJobs.gameId, id)));
+  expect(persisted?.publication).toEqual(storedPublication);
+
+  // Hidden/private visibility boundaries remain strictly enforced.
+  await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, id));
+  expect((await app.request("/api/games/influence-cut-existing/cuts?audience=public")).status).toBe(404);
 });
 
 for (const phase of ["before-dispatch", "accepted", "unknown"] as const) test(`shutdown preserves only replayable Cuts work: ${phase}`, async () => {

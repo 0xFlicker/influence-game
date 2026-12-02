@@ -46,11 +46,11 @@ type WerewolfViewerProps = {slug: string; title?: string; audience: WerewolfAudi
 export function WerewolfViewer(props:WerewolfViewerProps) {
   const shared = useReplayShare(props.preferenceScope !== "production");
   if (!shared.ready) return <WatchWaiting label="Preparing the player…" />;
-  return <WerewolfPrepared key={props.slug} {...props} share={{state:shared.state,error:shared.error}} />;
+  return <WerewolfPrepared key={props.slug} {...props} share={{state:shared.state,preferences:shared.preferences,error:shared.error}} />;
 }
-function WerewolfPrepared({slug, title, audience, onAudienceChange, preferenceScope = "viewer", startCursor, embedded = false, contained = false, share}:WerewolfViewerProps & {share:{state?:ReplayShareState;error?:string}}) {
+function WerewolfPrepared({slug, title, audience, onAudienceChange, preferenceScope = "viewer", startCursor, embedded = false, contained = false, share}:WerewolfViewerProps & {share:{state?:ReplayShareState;preferences?:ReplayShareState;error?:string}}) {
   const [initialShare] = useState(() => share);
-  const preferences = useWatchPreferences(preferenceScope, initialShare.state, embedded);
+  const preferences = useWatchPreferences(preferenceScope, initialShare.preferences, embedded);
   const [publication] = useState(() => new Date().toISOString());
   if (initialShare.error) return <p role="alert">{initialShare.error}</p>;
   if (!preferences.ready) return <WatchWaiting label="Preparing the player…" />;

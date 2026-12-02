@@ -13,5 +13,6 @@ test("all supported House share routes validate without becoming a general redir
 test("replay coordinates normalize deterministically and preserve settings and anchors", () => {
   const target = parseHouseShareTarget("/games/g/replay/0035?volume=0.60&muted=0&thinking=1&speed=2&t=1.250&cue=id%3A35");
   expect(target.path).toBe("/games/g/replay/35?cue=id%3A35&muted=0&speed=2&t=1.25&thinking=1&volume=0.6");
+  expect(parseHouseShareTarget("/games/g/replay/147?cue=classic%3A367%3Adone").path).toBe("/games/g/replay/147?cue=classic%3A367%3Adone");
   expect(parseHouseShareTarget("/games/g/highlights?scene=cut%3A1#scene-cut%3A1").path).toEndWith("#scene-cut%3A1");
 });

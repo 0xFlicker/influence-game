@@ -36,3 +36,32 @@ export function publishCutSelection(report: DiscoveryReport, selection: CutPropo
       }) };
   }) };
 }
+
+/**
+ * Resolve verified opening replay links on read for existing published public
+ * Influence cuts whose stored `replayHref` is null. Never mutates quotes,
+ * sourceRefs, participants, already-resolved links, or historical cuts whose
+ * cited opening evidence lacks a verified canonical anchor.
+ */
+export function hydrateInfluencePublicationReplayHrefs(
+  publication: HouseCutsPublication,
+  source: CutSource,
+): HouseCutsPublication {
+  if (source.game.kind !== "influence" || publication.audience !== "public" || source.audience !== "public") {
+    return publication;
+  }
+  if (!publication.cuts.some(cut => cut.replayHref === null && cut.sourceRefs.length > 0)) {
+    return publication;
+  }
+  const evidenceById = new Map(source.evidence.map(entry => [entry.id, entry] as const));
+  let changed = false;
+  const cuts = publication.cuts.map(cut => {
+    if (cut.replayHref !== null || cut.sourceRefs.length === 0) return cut;
+    if (cut.sourceRefs.some(ref => !evidenceById.has(ref))) return cut;
+    const opening = source.evidence.find(entry => cut.sourceRefs.includes(entry.id));
+    if (!opening?.replayHref) return cut;
+    changed = true;
+    return { ...cut, replayHref: opening.replayHref };
+  });
+  return changed ? { ...publication, cuts } : publication;
+}

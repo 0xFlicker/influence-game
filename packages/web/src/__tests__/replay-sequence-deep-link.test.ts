@@ -3,6 +3,7 @@ import { findPresentationCueIndexForSequence } from "../app/games/[slug]/compone
 import type { ClassicPresentationCue, PresentationCue } from "../app/games/[slug]/components/types";
 import {
   gameReplayHref,
+  gameReplayMomentHref,
   gameReplaySequenceHref,
   parseReplaySequenceParam,
 } from "../lib/game-links";
@@ -39,6 +40,11 @@ describe("replay sequence path deep-links", () => {
       "/games/edge%20smoke%2Fdusk/replay/7",
     );
     expect(gameReplaySequenceHref("young-ruby-isle", 42)).not.toContain("?");
+    expect(gameReplayMomentHref("young-ruby-isle", 147, "classic:367:done")).toBe(
+      "/games/young-ruby-isle/replay/147?cue=classic%3A367%3Adone",
+    );
+    expect(gameReplayMomentHref("young-ruby-isle", 42)).toBe("/games/young-ruby-isle/replay/42");
+    expect(() => gameReplayMomentHref("young-ruby-isle", -1, "classic:1:done")).toThrow();
     expect(gameReplayHref("young-ruby-isle")).toBe("/games/young-ruby-isle/replay");
   });
 

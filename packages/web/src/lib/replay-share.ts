@@ -1,6 +1,6 @@
 import type { WatchPreferences } from "@/components/watch/use-watch-preferences";
 
-export { parseReplayShare, REPLAY_SHARE_KEYS, type ReplayShareState } from "@influence/engine/replay-share-state";
+export { hasReplaySharePreferences, parseReplayShare, REPLAY_SHARE_KEYS, REPLAY_SHARE_PREFERENCE_KEYS, type ReplayShareState } from "@influence/engine/replay-share-state";
 export function replayShareHref(href: string, cue: string, elapsedMs: number, speed: number, preferences: WatchPreferences): string {
   const url = new URL(href, "https://thehouse.game");
   url.searchParams.set("cue", cue);

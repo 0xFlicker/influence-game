@@ -1,8 +1,10 @@
 import { beforeEach, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { werewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
+import { cutInfluenceFixture } from "@influence/engine/house-cuts/fixtures";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
+import { insertCanonicalEventRows, insertGame, insertOwner } from "./durable-run-test-utils";
 import { loadHouseCutSource } from "../services/house-cut-source.js";
 let db: DrizzleDB;
 beforeEach(async () => { db = await setupTestDB(); });
@@ -37,4 +39,29 @@ test("missing, active and corrupt histories fail before any discovery", async ()
   await db.update(schema.games).set({ status: "completed" }).where(eq(schema.games.id, id));
   await db.delete(schema.werewolfEvents).where(eq(schema.werewolfEvents.sequence, events.length));
   await expect(loadHouseCutSource(db, id, "omniscient")).rejects.toThrow("complete");
+});
+
+test("Influence loader resolves verified durable moment links and keeps unanchored historical entries null", async () => {
+  const { events, dialogue } = cutInfluenceFixture();
+  const gameId = await insertGame(db, { id: events[0]!.gameId, slug: "cut-influence-anchors", status: "completed" });
+  const ownerEpoch = await insertOwner(db, gameId);
+  await insertCanonicalEventRows(db, gameId, ownerEpoch, events);
+  const roundStart = events.find(event => event.type === "round.started" && event.round === 1)!;
+  await db.insert(schema.transcripts).values([
+    {
+      gameId, round: dialogue[0]!.round, phase: dialogue[0]!.phase, text: dialogue[0]!.text,
+      timestamp: dialogue[0]!.timestamp, scope: dialogue[0]!.scope, speakerPlayerId: dialogue[0]!.speakerPlayerId,
+      entrySequence: 367, firstDurableEventSequence: roundStart.sequence, dialogueKind: dialogue[0]!.dialogueKind,
+    },
+    {
+      gameId, round: dialogue[1]!.round, phase: dialogue[1]!.phase, text: dialogue[1]!.text,
+      timestamp: dialogue[1]!.timestamp, scope: dialogue[1]!.scope, speakerPlayerId: dialogue[1]!.speakerPlayerId,
+      entrySequence: 368, firstDurableEventSequence: null, dialogueKind: dialogue[1]!.dialogueKind,
+    },
+  ]);
+
+  const source = await loadHouseCutSource(db, "cut-influence-anchors", "public");
+  expect(source.evidence.find(entry => entry.id === "i:dialogue:367")?.replayHref)
+    .toBe(`/games/cut-influence-anchors/replay/${roundStart.sequence}?cue=classic%3A367%3Adone`);
+  expect(source.evidence.find(entry => entry.id === "i:dialogue:368")?.replayHref).toBeNull();
 });
