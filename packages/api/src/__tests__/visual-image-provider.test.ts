@@ -157,7 +157,41 @@ test("Google primary falls back to OpenAI on 503/429 and strips base64 from inco
   }), { preconnect: originalFetch.preconnect });
   await expect(generateVisualImage({ ...request, imageModel: "google:gemini-nano-banana-2.1" }, journal)).rejects.toThrow("google did not return exactly one image");
   expect(begins).toEqual(["google"]);
+  expect(receipts[0]?.availabilityFailure).toBe(false);
   expect(JSON.stringify(receipts[0]?.failure)).not.toContain("SECRET_BASE64_SHOULD_NOT_LEAK");
+});
+
+test("Google HTTP 200 transient failed interactions mark availabilityFailure and fall back, while safety and in_progress do not", async () => {
+  let calls = 0;
+  globalThis.fetch = Object.assign(async () => ++calls === 1
+    ? Response.json({ id: "int_busy", status: "failed", errors: [{ code: "RESOURCE_EXHAUSTED", message: "Overloaded" }] })
+    : success(), { preconnect: originalFetch.preconnect });
+  const fallbackResult = await generateVisualImage({ ...request, imageModel: "google:gemini-nano-banana-2.1" }, journal);
+  expect(begins).toEqual(["google", "openai"]);
+  expect(fallbackResult.receipt.provider).toBe("openai");
+  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: false, availabilityFailure: true });
+
+  // Safety refusal (even mentioning "internal" policy) never falls back.
+  begins = []; receipts = [];
+  globalThis.fetch = Object.assign(async () => Response.json({
+    id: "int_safety",
+    status: "failed",
+    errors: [{ code: "SAFETY", message: "Blocked by internal safety policy" }],
+  }), { preconnect: originalFetch.preconnect });
+  await expect(generateVisualImage({ ...request, imageModel: "google:gemini-nano-banana-2.1" }, journal)).rejects.toThrow("google image interaction failed");
+  expect(begins).toEqual(["google"]);
+  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: false, availabilityFailure: false });
+
+  // in_progress leaves chargeUncertain=true and never falls back.
+  begins = []; receipts = [];
+  globalThis.fetch = Object.assign(async () => Response.json({
+    id: "int_running",
+    status: "in_progress",
+    errors: [{ code: "UNAVAILABLE", message: "Still running" }],
+  }), { preconnect: originalFetch.preconnect });
+  await expect(generateVisualImage({ ...request, imageModel: "google:gemini-nano-banana-2.1" }, journal)).rejects.toThrow("google image interaction in_progress");
+  expect(begins).toEqual(["google"]);
+  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: true, availabilityFailure: false });
 });
 
 test("adapts transparent character prompts to a flat neutral studio backdrop for Google without altering OpenAI prompts", async () => {

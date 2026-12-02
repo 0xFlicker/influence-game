@@ -446,6 +446,7 @@ export const FLEX_COOLDOWN_MS = 300_000;
 export const MAX_FLEX_COOLDOWN_MS = 900_000;
 
 export function isFlexCapacityFailure(record: Pick<ProviderAttemptRecord, "preparedRequest" | "outcome">): boolean {
+  if (record.outcome.kind === "usable") return false;
   const body = asRecord(record.preparedRequest.body);
   if (body.service_tier !== "flex") return false;
   if (record.preparedRequest.providerProfileId === "openai") {
@@ -453,8 +454,11 @@ export function isFlexCapacityFailure(record: Pick<ProviderAttemptRecord, "prepa
       && ["flex_unavailable", "resource_unavailable"].includes(record.outcome.errorCode ?? "");
   }
   if (record.preparedRequest.providerProfileId === "google") {
-    return (record.outcome.kind === "service_error" && record.outcome.httpStatus === 503)
-      || (record.outcome.kind === "rate_limit" && record.outcome.httpStatus === 429)
+    const code = (record.outcome.errorCode ?? "").toLowerCase();
+    return (record.outcome.kind === "service_error"
+      && (record.outcome.httpStatus === 503 || /^(?:unavailable|service_unavailable|overloaded|capacity)$/.test(code)))
+      || (record.outcome.kind === "rate_limit"
+        && (record.outcome.httpStatus === 429 || /^(?:resource_exhausted|rate_limit|too_many_requests)$/.test(code)))
       || record.outcome.kind === "transport_timeout";
   }
   return false;

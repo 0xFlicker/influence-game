@@ -8,7 +8,12 @@ import { assertModelEntitlement } from "../game-model-routing";
 import { estimateRouteCost, modelRateCard } from "../model-route-metadata";
 import { executeModelInvocation } from "../provider-adapters";
 import { providerDeadlineSignal } from "../provider-deadline";
-import { ProviderExecutionCoordinator, type ProviderAttemptRecord } from "../provider-execution";
+import {
+  ProviderExecutionCoordinator,
+  ProviderDeferredError,
+  isProviderAvailabilityFailure,
+  type ProviderAttemptRecord,
+} from "../provider-execution";
 import type { ModelInvocation, ProviderRuntimeDescriptor } from "../model-invocation";
 import { Phase } from "../types";
 import { completedCurrentWerewolfFixture } from "../fixtures/werewolf-results";
@@ -265,6 +270,159 @@ describe("native Google (Gemini Interactions)", () => {
       }
     });
   }
+
+  test("classifies failed and cancelled Google interactions accurately even when steps are omitted", async () => {
+    const cases: Array<{
+      label: string;
+      payload: Record<string, unknown>;
+      expected: Record<string, unknown>;
+      availability: boolean;
+    }> = [
+      {
+        label: "UNAVAILABLE without steps",
+        payload: { id: "int_unavail", status: "failed", errors: [{ code: "UNAVAILABLE", message: "Backend temporarily unavailable" }] },
+        expected: { kind: "service_error", retryable: true, errorCode: "unavailable" },
+        availability: true,
+      },
+      {
+        label: "RESOURCE_EXHAUSTED without steps",
+        payload: { id: "int_quota", status: "failed", errors: [{ code: "RESOURCE_EXHAUSTED", message: "Quota exhausted" }] },
+        expected: { kind: "rate_limit", retryable: true, errorCode: "resource_exhausted" },
+        availability: true,
+      },
+      {
+        label: "INTERNAL without steps",
+        payload: { id: "int_internal", status: "failed", errors: [{ code: "INTERNAL", message: "Internal error encountered" }] },
+        expected: { kind: "service_error", retryable: true, errorCode: "internal" },
+        availability: true,
+      },
+      {
+        label: "DEADLINE_EXCEEDED without steps",
+        payload: { id: "int_timeout", status: "failed", errors: [{ code: "DEADLINE_EXCEEDED", message: "Interaction timed out" }] },
+        expected: { kind: "transport_timeout", retryable: true, timeoutSource: "provider", errorCode: "deadline_exceeded" },
+        availability: true,
+      },
+      {
+        label: "cancelled interaction without errors",
+        payload: { id: "int_cancel", status: "cancelled" },
+        expected: { kind: "service_error", retryable: true, errorCode: "cancelled" },
+        availability: true,
+      },
+      {
+        label: "UNAUTHENTICATED interaction",
+        payload: { id: "int_auth", status: "failed", errors: [{ code: "UNAUTHENTICATED", message: "Invalid API key" }] },
+        expected: { kind: "authentication", retryable: false, errorCode: "unauthenticated" },
+        availability: true,
+      },
+      {
+        label: "INVALID_ARGUMENT non-context error",
+        payload: { id: "int_invalid", status: "failed", errors: [{ code: "INVALID_ARGUMENT", message: "Invalid timeout parameter" }] },
+        expected: { kind: "configuration", retryable: false, errorCode: "invalid_argument" },
+        availability: true,
+      },
+      {
+        label: "SAFETY refusal mentioning internal policy",
+        payload: { id: "int_safety", status: "failed", errors: [{ code: "SAFETY", message: "Blocked by internal safety policy" }] },
+        expected: { kind: "refusal", retryable: false, errorCode: "safety" },
+        availability: false,
+      },
+    ];
+
+    for (const item of cases) {
+      const adapter = new GoogleProviderAdapter(mockGoogleClient(async () => Response.json(item.payload)));
+      try {
+        await adapter.dispatch(adapter.compile(invocation, runtime), { maxRetries: 0, headers: {} });
+        throw new Error(`accepted failed interaction for ${item.label}`);
+      } catch (error) {
+        const classified = adapter.classifyError(error);
+        expect(classified).toMatchObject(item.expected);
+        expect(isProviderAvailabilityFailure(classified.kind)).toBe(item.availability);
+      }
+    }
+  });
+
+  test("fails Google Flex over to Standard on HTTP 200 failed capacity interactions and defers on exhausted transient failures", async () => {
+    for (const errorEntry of [
+      { code: "UNAVAILABLE", message: "Flex capacity temporarily unavailable" },
+      { code: "RESOURCE_EXHAUSTED", message: "Flex quota exhausted" },
+      { code: "DEADLINE_EXCEEDED", message: "Flex interaction timed out" },
+    ]) {
+      const sentTiers: string[] = [];
+      const records: ProviderAttemptRecord[] = [];
+      let calls = 0;
+      const client = mockGoogleClient(async (input, init) => {
+        const req = input instanceof Request ? input : new Request(input instanceof URL ? input.toString() : input, init);
+        const body = JSON.parse(await req.text()) as { service_tier?: string };
+        sentTiers.push(body.service_tier ?? "missing");
+        calls += 1;
+        if (calls === 1) {
+          return Response.json({ id: `int_flex_${errorEntry.code}`, status: "failed", errors: [errorEntry] });
+        }
+        return Response.json(interactionResponse({ service_tier: "standard" }));
+      });
+      const adapter = new GoogleProviderAdapter(client);
+      const flexRuntime = { ...runtime, googleServiceTier: "flex" as const, adapter, position: 0, role: "primary" as const };
+      const coordinator = new ProviderExecutionCoordinator({
+        hooks: { onTerminal: (record) => { records.push(record); } },
+      });
+      const result = await executeModelInvocation({
+        call: coordinator.startCall({
+          gameId: `google-flex-failed-${errorEntry.code}`,
+          actor: { id: "p1", name: "P1", role: "player" },
+          action: "google-test",
+          phase: Phase.LOBBY,
+          semantic: { version: 1, kind: "phase_call", phase: Phase.LOBBY, round: 1, canonicalEventSequence: 1, callSlot: 1 },
+        }),
+        runtimes: [flexRuntime],
+        invocation,
+        maxAttempts: 1,
+        validate: (_outcome, structuredValue) => ({ status: "usable", value: structuredValue }),
+      });
+      expect(result.value).toEqual({ target: "a", priority: 50, text: null });
+      expect(sentTiers).toEqual(["flex", "standard"]);
+      expect(records).toHaveLength(2);
+      expect(records[0]?.outcome).toMatchObject({ errorCode: errorEntry.code.toLowerCase() });
+    }
+
+    // Exhausted HTTP 200 status="failed" INTERNAL stays retryable/deferrable without falsely tripping Flex failover.
+    const internalTiers: string[] = [];
+    const internalRecords: ProviderAttemptRecord[] = [];
+    const internalAdapter = new GoogleProviderAdapter(mockGoogleClient(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input instanceof URL ? input.toString() : input, init);
+      const body = JSON.parse(await req.text()) as { service_tier?: string };
+      internalTiers.push(body.service_tier ?? "missing");
+      return Response.json({
+        id: "int_internal_fail",
+        status: "failed",
+        errors: [{ code: "INTERNAL", message: "Internal backend failure" }],
+      });
+    }));
+    const internalCoordinator = new ProviderExecutionCoordinator({
+      wait: async () => {},
+      hooks: { onTerminal: (record) => { internalRecords.push(record); } },
+    });
+    const internalErr = await executeModelInvocation({
+      call: internalCoordinator.startCall({
+        gameId: "google-internal-deferral",
+        actor: { id: "p1", name: "P1", role: "player" },
+        action: "google-test",
+        phase: Phase.LOBBY,
+        semantic: { version: 1, kind: "phase_call", phase: Phase.LOBBY, round: 1, canonicalEventSequence: 1, callSlot: 1 },
+      }),
+      runtimes: [{ ...runtime, googleServiceTier: "flex" as const, adapter: internalAdapter, position: 0, role: "primary" as const }],
+      invocation,
+      maxAttempts: 2,
+      validate: (_outcome, structuredValue) => ({ status: "usable", value: structuredValue }),
+    }).catch((error: unknown) => error);
+    expect(internalErr).toBeInstanceOf(ProviderDeferredError);
+    expect((internalErr as ProviderDeferredError).failure.outcome).toMatchObject({
+      kind: "service_error",
+      retryable: true,
+      errorCode: "internal",
+    });
+    expect(internalTiers).toEqual(["flex", "flex"]);
+    expect(internalRecords).toHaveLength(2);
+  });
 
   test("classifies Google HTTP errors accurately", () => {
     const adapter = new GoogleProviderAdapter(mockGoogleClient(async () => Response.json(interactionResponse())));

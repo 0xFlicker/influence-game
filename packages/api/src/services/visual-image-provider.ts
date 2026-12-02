@@ -62,6 +62,7 @@ export interface VisualImageReceipt {
   usage: unknown;
   imageInputs?: number;
   chargeUncertain: boolean;
+  availabilityFailure?: boolean;
   failure?: VisualFailureEvidence;
 }
 export interface VisualImageJournal {
@@ -200,7 +201,7 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
     });
   } catch (error) {
-    await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, failure: visualFailureEvidence(error, "transport") });
+    await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, failure: visualFailureEvidence(error, "transport") });
     throw new VisualImageFailure(`${provider} image request did not return a response; payment outcome is uncertain`, false);
   }
   const receipt: VisualImageReceipt = { provider, model, requestHash, requestId: response.headers.get("x-request-id"), status: response.status,
@@ -213,24 +214,29 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
     if (!isRecord(decoded)) throw new Error("Invalid provider response");
     raw = decoded;
   } catch (error) {
+    const availability = availabilityFailure(response.status);
+    receipt.availabilityFailure = availability;
     receipt.failure = visualFailureEvidence(error, response.ok ? "response" : "http", responseBody);
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt);
-    throw new VisualImageFailure(`${provider} image response was not valid JSON (HTTP ${response.status})`, availabilityFailure(response.status));
+    throw new VisualImageFailure(`${provider} image response was not valid JSON (HTTP ${response.status})`, availability);
   }
   if (provider === "google" && !receipt.requestId && typeof raw.id === "string") receipt.requestId = raw.id;
   receipt.usage = raw.usage ?? null;
   if (!response.ok) {
+    const availability = availabilityFailure(response.status);
+    receipt.availabilityFailure = availability;
     receipt.failure = visualFailureEvidence(new Error(`${provider} HTTP ${response.status}`), "http", sanitizeRawError(raw, responseBody));
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt);
-    throw new VisualImageFailure(`${provider} image HTTP ${response.status}`, availabilityFailure(response.status));
+    throw new VisualImageFailure(`${provider} image HTTP ${response.status}`, availability);
   }
 
   let source: Buffer;
   if (provider === "openai") {
     const data = Array.isArray(raw.data) ? raw.data.filter(isRecord) : [];
     if (data.length !== 1 || typeof data[0]?.b64_json !== "string") {
+      receipt.availabilityFailure = false;
       receipt.failure = visualFailureEvidence(new Error("Expected exactly one image"), "response", JSON.stringify({ error: raw.error, dataCount: data.length, fields: Object.keys(raw) }));
       receipt.elapsedMs = Date.now() - start;
       await journal.finish(receipt);
@@ -239,8 +245,9 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
     source = Buffer.from(data[0].b64_json, "base64");
   } else {
     if (raw.status !== "completed") {
-      const transient = isGoogleTransientInteractionError(raw);
+      const transient = raw.status !== "in_progress" && isGoogleTransientInteractionError(raw);
       receipt.chargeUncertain = raw.status === "in_progress";
+      receipt.availabilityFailure = transient;
       receipt.failure = visualFailureEvidence(new Error(`Google interaction stopped with status ${String(raw.status ?? "unknown")}`), "response", JSON.stringify({ id: raw.id, status: raw.status, errors: raw.errors, error: raw.error }));
       receipt.elapsedMs = Date.now() - start;
       await journal.finish(receipt);
@@ -249,6 +256,7 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
     const images = extractGoogleModelOutputImages(raw);
     if (images.length !== 1) {
       receipt.chargeUncertain = false;
+      receipt.availabilityFailure = false;
       receipt.failure = visualFailureEvidence(new Error("Expected exactly one image"), "response", JSON.stringify({ id: raw.id, status: raw.status, imageCount: images.length, stepTypes: Array.isArray(raw.steps) ? raw.steps.map(step => isRecord(step) ? step.type : null) : null }));
       receipt.elapsedMs = Date.now() - start;
       await journal.finish(receipt);
@@ -285,6 +293,7 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
     // The provider completed its image response. Output validation cannot undo
     // that paid generation or discard the bytes and usage needed to audit it.
     receipt.chargeUncertain = false;
+    receipt.availabilityFailure = false;
     receipt.failure = visualFailureEvidence(error, "response");
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt, source);
@@ -312,7 +321,10 @@ function extractGoogleModelOutputImages(raw: Record<string, unknown>): string[] 
 
 function isGoogleTransientInteractionError(raw: Record<string, unknown>): boolean {
   const text = JSON.stringify({ errors: raw.errors, error: raw.error }).toUpperCase();
-  return /RESOURCE_EXHAUSTED|UNAVAILABLE|OVERLOADED|INTERNAL|DEADLINE_EXCEEDED|RATE_LIMIT/.test(text);
+  if (/SAFETY|POLICY|REFUS|PROHIBITED|RECITATION|BLOCKLIST|SPII|BLOCKED|UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT|NOT_FOUND/.test(text)) {
+    return false;
+  }
+  return /RESOURCE_EXHAUSTED|TOO_MANY_REQUESTS|RATE_LIMIT|UNAVAILABLE|OVERLOADED|CAPACITY|INTERNAL|SERVER_ERROR|BACKEND_ERROR|DEADLINE_EXCEEDED|TIMED_OUT|TIMEOUT/.test(text);
 }
 
 function sanitizeRawError(raw: Record<string, unknown>, fallbackBody: string): string {

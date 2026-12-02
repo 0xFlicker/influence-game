@@ -97,15 +97,42 @@ function interactionErrorMessage(interaction: GoogleGenAIInteraction): string {
 
 function classifyInteractionFailure(interaction: GoogleGenAIInteraction): ProviderAttemptFailureOutcome {
   const message = interactionErrorMessage(interaction);
-  const codes = (interaction.errors ?? []).map((entry) => (entry.code ?? "").toLowerCase()).join(" ");
-  const combined = `${codes} ${message}`.toLowerCase();
+  const rawCodes = (interaction.errors ?? [])
+    .map((entry) => entry.code?.trim().toLowerCase())
+    .filter((code): code is string => Boolean(code));
+  const errorCode = rawCodes[0];
+  const combined = `${rawCodes.join(" ")} ${message}`.toLowerCase();
   if (/context|token.*exceed|exceeds.*maximum.*tokens|prompt.*too long/.test(combined)) {
-    return { kind: "context_overflow", message, retryable: false };
+    return { kind: "context_overflow", message, retryable: false, ...(errorCode && { errorCode }) };
   }
   if (/safety|policy|refus|prohibited|recitation|blocklist|spii|blocked/.test(combined)) {
-    return { kind: "refusal", message, retryable: false };
+    return { kind: "refusal", message, retryable: false, ...(errorCode && { errorCode }) };
   }
-  return { kind: "malformed_output", message, retryable: false };
+  if (/billing|payment required|credit balance|spend (?:limit|cap)/.test(combined)) {
+    return { kind: "configuration", message: "Google billing or spend limit prevents dispatch", retryable: false, ...(errorCode && { errorCode }) };
+  }
+  if (/unauthenticated|permission_denied|api[_ ]key[_ ]invalid|api key not valid|unauthorized/.test(combined)) {
+    return { kind: "authentication", message, retryable: false, ...(errorCode && { errorCode }) };
+  }
+  if (rawCodes.some((code) => /^(?:not_found|invalid_argument|unsupported|failed_precondition|out_of_range)$/.test(code))) {
+    return { kind: "configuration", message, retryable: false, ...(errorCode && { errorCode }) };
+  }
+  if (/resource_exhausted|too_many_requests|rate[_ ]?limit|quota/.test(combined)) {
+    return { kind: "rate_limit", message, retryable: true, errorCode: errorCode ?? "resource_exhausted" };
+  }
+  if (/deadline_exceeded|timed[_ ]?out|timeout/.test(combined)) {
+    return { kind: "transport_timeout", message, retryable: true, timeoutSource: "provider", errorCode: errorCode ?? "deadline_exceeded" };
+  }
+  if (/unavailable|overloaded|capacity/.test(combined)) {
+    return { kind: "service_error", message, retryable: true, errorCode: errorCode ?? "unavailable" };
+  }
+  if (/internal(?:_error)?|server_error|backend_error|aborted|cancelled/.test(combined) || interaction.status === "cancelled") {
+    return { kind: "service_error", message, retryable: true, errorCode: errorCode ?? (interaction.status === "cancelled" ? "cancelled" : "internal") };
+  }
+  if (/not_found|invalid_argument|unsupported/.test(combined)) {
+    return { kind: "configuration", message, retryable: false, ...(errorCode && { errorCode }) };
+  }
+  return { kind: "service_error", message, retryable: true, ...(errorCode && { errorCode }) };
 }
 
 function extractThoughtSummaries(steps: readonly Interactions.Step[]): string[] {
@@ -209,17 +236,20 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
         ...(options?.headers && { headers: options.headers }),
       },
     );
+    if (!response || typeof response !== "object") {
+      throw new GoogleOutcomeError(
+        { kind: "malformed_output", message: "Google interaction response is empty", retryable: false },
+        {} as InteractionNativeResponse,
+        {},
+      );
+    }
     const { nativeResponse, requestId } = stripSdkHttpResponse(response);
-    const accounting = response?.usage ? googleAccounting(response, requestBody.service_tier) : {};
+    const accounting = response.usage ? googleAccounting(response, requestBody.service_tier) : {};
     const fail = (kind: ProviderAttemptFailureOutcome["kind"], message: string, retryable = false): never => {
       throw new GoogleOutcomeError({ kind, message, retryable }, nativeResponse, accounting, requestId);
     };
-    if (!response || !Array.isArray(response.steps)) {
-      fail("malformed_output", "Google interaction response is missing steps");
-    }
     if (response.status === "failed" || response.status === "cancelled") {
-      const classified = classifyInteractionFailure(response);
-      fail(classified.kind, classified.message, classified.retryable);
+      throw new GoogleOutcomeError(classifyInteractionFailure(response), nativeResponse, accounting, requestId);
     }
     if (
       response.status === "incomplete"
@@ -230,6 +260,9 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
     }
     if (response.status !== "completed") {
       fail("malformed_output", `Unexpected Google interaction status: ${response.status}`);
+    }
+    if (!Array.isArray(response.steps)) {
+      fail("malformed_output", "Google interaction response is missing steps");
     }
     if (!response.usage) {
       fail("malformed_output", "Google interaction response is missing usage");

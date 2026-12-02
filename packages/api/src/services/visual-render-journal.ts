@@ -181,6 +181,7 @@ export function visualImageJournal(db: DrizzleDB, operation: Operation, beforeDi
 }
 
 function isAvailabilityFailure(receipt: VisualImageReceipt): boolean {
+  if (typeof receipt.availabilityFailure === "boolean") return receipt.availabilityFailure;
   return receipt.status === 429 || receipt.status !== null && receipt.status >= 500 && receipt.status <= 599;
 }
 function unresolved(entry: Pick<Attempt, "receipt" | "reconciliation">): boolean {
