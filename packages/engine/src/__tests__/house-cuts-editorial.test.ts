@@ -37,6 +37,146 @@ const batch = (w: CutWindow = window): CutProposalBatch => ({ sourceHash: w.sour
   expect(influenceCutSource(input.events, changed, "fixture-influence").hash).not.toBe(source.hash);
  });
 
+ test("Influence adapter resolves exact verified moment links for durable Lobby, formal speech, and format decision speech", () => {
+  const roundStart = input.events.find(e => e.type === "round.started" && e.round === 1);
+  expect(roundStart).toBeDefined();
+  const durableLobby = [
+    { ...input.dialogue[0]!, entrySequence: 366, firstDurableEventSequence: roundStart!.sequence, text: "Earlier lobby remark." },
+    { ...input.dialogue[0]!, entrySequence: 367, firstDurableEventSequence: roundStart!.sequence, text: "I heard Maya planned to vote me." },
+    { ...input.dialogue[1]!, entrySequence: 368, firstDurableEventSequence: roundStart!.sequence, text: "Let us ask directly." },
+    { ...input.dialogue[0]!, entrySequence: 369, firstDurableEventSequence: null, text: "Historical unanchored remark." },
+    { ...input.dialogue[0]!, entrySequence: 370, firstDurableEventSequence: 999999, text: "Unverified out-of-range sequence." },
+  ];
+  const projected = influenceCutSource(input.events, durableLobby, "fixture-influence", { gameKernel: "format" });
+  expect(projected.evidence.find(e => e.id === "i:dialogue:366")?.replayHref)
+    .toBe(`/games/fixture-influence/replay/${roundStart!.sequence}?cue=classic%3A366%3Adone`);
+  expect(projected.evidence.find(e => e.id === "i:dialogue:367")?.replayHref)
+    .toBe(`/games/fixture-influence/replay/${roundStart!.sequence}?cue=classic%3A367%3Adone`);
+  expect(projected.evidence.find(e => e.id === "i:dialogue:368")?.replayHref)
+    .toBe(`/games/fixture-influence/replay/${roundStart!.sequence}?cue=classic%3A368%3Adone`);
+  expect(projected.evidence.find(e => e.id === "i:dialogue:369")?.replayHref).toBeNull();
+  expect(projected.evidence.find(e => e.id === "i:dialogue:370")?.replayHref).toBeNull();
+
+  // Format-kernel decisionSpeech (e.g. format-tiebreak), farewell, and unattached FORMAT_RESOLVE dialogue.
+  const roster = input.events.find(e => e.type === "game.roster_initialized")!;
+  const winner = input.events.find(e => e.type === "jury.winner_determined")!;
+  const gameId = roster.gameId;
+  const tiebreakerId = input.dialogue[0]!.speakerPlayerId!;
+  const eliminatedId = input.dialogue[1]!.speakerPlayerId!;
+  const formatResolved: import("../canonical-events").CanonicalGameEvent = {
+    gameId,
+    sequence: 2,
+    round: 1,
+    phase: "FORMAT_RESOLVE" as typeof input.dialogue[0]["phase"],
+    timestamp: roster.timestamp,
+    visibility: "public",
+    source: "engine",
+    payloadVersion: 2,
+    sourcePointers: [],
+    type: "format.resolved",
+    payload: {
+      formatId: "save_or_eliminate",
+      empoweredId: tiebreakerId,
+      eliminatedId,
+      tiebreakerId,
+      tiedPlayerIds: [eliminatedId],
+      resolutionKind: "clear",
+      aggregate: { capability: "sealed_polarity", savesReceived: {}, eliminateReceived: {}, nets: {} },
+    },
+  };
+  const twoNamesPlea: import("../canonical-events").CanonicalGameEvent = {
+    gameId,
+    sequence: 3,
+    round: 1,
+    phase: "FORMAT_RESOLVE" as typeof input.dialogue[0]["phase"],
+    timestamp: roster.timestamp,
+    visibility: "public",
+    source: "engine",
+    payloadVersion: 1,
+    sourcePointers: [],
+    type: "format.two_names_plea_recorded",
+    payload: {
+      speakerId: eliminatedId,
+      ordinal: 1,
+      status: "accepted",
+      text: "Keep me in the room.",
+      absenceReason: null,
+    },
+  };
+  const formalSpeech: import("../canonical-events").CanonicalGameEvent = {
+    gameId,
+    sequence: 4,
+    round: 1,
+    phase: "PLEA" as typeof input.dialogue[0]["phase"],
+    timestamp: roster.timestamp,
+    visibility: "public",
+    source: "engine",
+    payloadVersion: 1,
+    sourcePointers: [{ kind: "transcript_entry", actorId: tiebreakerId, sequence: 160 }],
+    type: "endgame.speech_recorded",
+    payload: {
+      speechKind: "plea",
+      playerId: tiebreakerId,
+      text: "My formal plea.",
+      provenance: "agent",
+      correlationKey: "endgame:plea:1:PLEA:lilith-voss",
+    },
+  };
+  const minimalFormatEvents = [
+    roster,
+    formatResolved,
+    twoNamesPlea,
+    formalSpeech,
+    { ...winner, sequence: 5, round: 1 },
+  ];
+  const formatSpeech = influenceCutSource(minimalFormatEvents, [{
+    ...input.dialogue[0]!,
+    round: 1,
+    phase: "FORMAT_RESOLVE" as typeof input.dialogue[0]["phase"],
+    entrySequence: 145,
+    firstDurableEventSequence: 2,
+    dialogueContext: { version: 1, decisionSpeech: { action: "format-tiebreak", actorId: tiebreakerId } },
+  }, {
+    ...input.dialogue[1]!,
+    round: 1,
+    phase: "FORMAT_RESOLVE" as typeof input.dialogue[1]["phase"],
+    entrySequence: 148,
+    firstDurableEventSequence: 3,
+    text: "Keep me in the room.",
+  }, {
+    ...input.dialogue[1]!,
+    round: 1,
+    phase: "FORMAT_RESOLVE" as typeof input.dialogue[1]["phase"],
+    entrySequence: 150,
+    firstDurableEventSequence: 2,
+    dialogueContext: { version: 1, presentationPurpose: "farewell" },
+  }, {
+    ...input.dialogue[0]!,
+    round: 1,
+    phase: "FORMAT_RESOLVE" as typeof input.dialogue[0]["phase"],
+    entrySequence: 151,
+    firstDurableEventSequence: 2,
+  }, {
+    ...input.dialogue[0]!,
+    round: 1,
+    phase: "PLEA" as typeof input.dialogue[0]["phase"],
+    entrySequence: 160,
+    firstDurableEventSequence: 4,
+    text: "My formal plea.",
+  }], "fixture-influence", { gameKernel: "format" });
+  expect(formatSpeech.evidence.find(e => e.id === "i:dialogue:145")?.replayHref)
+    .toBe(`/games/fixture-influence/replay/2?cue=${encodeURIComponent(`${gameId}:2:tiebreak`)}`);
+  expect(formatSpeech.evidence.find(e => e.id === "i:dialogue:148")?.replayHref)
+    .toBe(`/games/fixture-influence/replay/3?cue=${encodeURIComponent(`${gameId}:3:two-names-plea-1`)}`);
+  expect(formatSpeech.evidence.find(e => e.id === "i:dialogue:150")?.replayHref)
+    .toBe("/games/fixture-influence/replay/2?cue=classic%3A150%3Adone");
+  // Non-farewell FORMAT_RESOLVE public dialogue without a matching Two Names plea is not rendered as a classic cue.
+  expect(formatSpeech.evidence.find(e => e.id === "i:dialogue:151")?.replayHref).toBeNull();
+  // Formal speech with transcript_entry pointer keeps its canonical sequence link.
+  expect(formatSpeech.evidence.find(e => e.id === "i:dialogue:160")?.replayHref)
+    .toBe("/games/fixture-influence/replay/4");
+ });
+
  test("Werewolf projection keeps pack and resolved secrets out of Mystery, preserves exact cursors", () => {
   const events = cutWerewolfFixture();
   const mystery = werewolfCutSource(events, "fixture", "mystery"), omni = werewolfCutSource(events, "fixture", "omniscient");

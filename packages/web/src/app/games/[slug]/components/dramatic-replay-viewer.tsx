@@ -103,7 +103,7 @@ interface DramaticReplayViewerProps {
 
 export function DramaticReplayViewer(props: DramaticReplayViewerProps) {
   const shared = useReplayShare(props.preferenceScope !== "production");
-  const preferences = useWatchPreferences(props.preferenceScope, shared.state, props.anonymous);
+  const preferences = useWatchPreferences(props.preferenceScope, shared.preferences, props.anonymous);
   if (shared.error) return <p role="alert">{shared.error}</p>;
   if (!shared.ready || !preferences.ready) return <WatchWaiting label="Preparing the player…" />;
   return (
@@ -442,9 +442,9 @@ function DramaticReplayTheater({
       const index = shared.cue ? sharedCueIndex : startSequence === undefined ? 0 : findPresentationCueIndexForSequence(presentationCues, startSequence);
       if (index < 0) return;
       director.setSpeed(shared.speed);
-      director.setThinkingEnabled(shared.thinking);
+      director.setThinkingEnabled(showThinking);
       director.load(presentationCues, index);
-      director.seekTimeline(index, presentationCues[index]?.key === shared.cue || !shared.cue ? shared.time * 1000 : 0, shared.thinking);
+      director.seekTimeline(index, presentationCues[index]?.key === shared.cue || !shared.cue ? shared.time * 1000 : 0, showThinking);
       initialSequenceSeekAppliedRef.current = true;
       if (!followed) director.play();
       return;
@@ -494,6 +494,7 @@ function DramaticReplayTheater({
     startSequence,
     shared,
     sharedCueIndex,
+    showThinking,
   ]);
 
   useEffect(() => {

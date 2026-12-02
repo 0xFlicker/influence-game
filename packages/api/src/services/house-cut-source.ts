@@ -29,7 +29,10 @@ export async function loadHouseCutSource(db: DrizzleDB, idOrSlug: string, audien
       if (!Object.values(Phase).includes(row.phase as Phase)) throw new Error("Unknown transcript phase");
       if (!row.speakerPlayerId || !row.entrySequence) throw new Error("Public dialogue lacks stable attribution");
       return { round: row.round, phase: row.phase as Phase, timestamp: row.timestamp, from: row.speakerPlayerId,
-        scope: "public" as const, text: row.text, speakerPlayerId: row.speakerPlayerId, entrySequence: row.entrySequence };
-    }), game.slug);
+        scope: "public" as const, text: row.text, speakerPlayerId: row.speakerPlayerId, entrySequence: row.entrySequence,
+        firstDurableEventSequence: row.firstDurableEventSequence, dialogueKind: row.dialogueKind ?? undefined,
+        ...(row.safeContext?.anonymous ? { anonymous: true } : {}),
+        ...(row.safeContext ? { dialogueContext: row.safeContext } : {}) };
+    }), game.slug, { gameKernel: game.gameKernel === "classic" || game.gameKernel === "format" ? game.gameKernel : null });
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
