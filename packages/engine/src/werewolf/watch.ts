@@ -22,7 +22,7 @@ export function projectWerewolfProductionWatch(events: readonly WerewolfEvent[],
   return projectWatchHistory(events, audience, 1, Number.MAX_SAFE_INTEGER, hasWolfForms, retakes);
 }
 
-function projectWatchHistory(events: readonly WerewolfEvent[], audience: WerewolfAudience, fromCursor: number, limit: number, hasWolfForms?: (staging: WerewolfWatchStaging, cursor: number, ids: string[]) => boolean, retakes?: WerewolfRetrospectivePresentation, provenance?: Array<{cursor: number; eventSequence: number}>) {
+function projectWatchHistory(events: readonly WerewolfEvent[], audience: WerewolfAudience, fromCursor: number, limit: number, hasWolfForms?: (staging: WerewolfWatchStaging, cursor: number, ids: string[]) => boolean, retakes?: WerewolfRetrospectivePresentation) {
   let state: WerewolfState | null = null, cursor = 0;
   const moments: Array<WerewolfWatchMoment & { staging: WerewolfWatchStaging }> = [];
   const navigation: WerewolfWatchIndex[] = [];
@@ -42,7 +42,6 @@ function projectWatchHistory(events: readonly WerewolfEvent[], audience: Werewol
     state = frame.state;
     cursor = frame.cursor;
     if (entry) {
-      provenance?.push({cursor, eventSequence:event.sequence});
       chapterId = entry.kind === "result" ? "ending" : entry.day === 0 ? "introduction" : `cycle:${entry.day}`;
       if (entry.kind === "phase") {
         if (entry.phase === "introduction") { sceneId = "introduction"; chapterId = "introduction"; }
@@ -84,25 +83,24 @@ function projectWatchHistory(events: readonly WerewolfEvent[], audience: Werewol
       const appearingWolves = audience === "omniscient" ? firstPackSpeech ? staging.aliveIds.filter(id => staging.roles[id] === "werewolf") : hunt?.wolfIds ?? [] : [];
       const transformWolfIds = appearingWolves.filter(id => !introducedWolves.has(id));
       for (const id of transformWolfIds) introducedWolves.add(id);
-      const visualStaging = werewolfVisualStaging(staging, event, entry);
+      const inWindow = cursor >= fromCursor && cursor < fromCursor + limit;
+      let visualStaging: WerewolfWatchStaging | undefined;
       if (isWerewolfPlayable(entry)) {
         const durationsMs = werewolfStepDurations(entry, state.players, nightActions, state.config.rulesVersion);
-        if (transformWolfIds.length && hasWolfForms?.(visualStaging, cursor, transformWolfIds)) {
-          const step = nightActions.length ? nightSteps.findIndex(({action}) => action.kind === "hunt") : 0;
-          if (step >= 0) durationsMs[step]! += WOLF_TRANSFORM_MS + (transformWolfIds.length - 1) * WOLF_STAGGER_MS;
+        if (transformWolfIds.length && hasWolfForms) {
+          visualStaging = werewolfVisualStaging(staging, event, entry);
+          if (hasWolfForms(visualStaging, cursor, transformWolfIds)) {
+            const step = nightActions.length ? nightSteps.findIndex(({action}) => action.kind === "hunt") : 0;
+            if (step >= 0) durationsMs[step]! += WOLF_TRANSFORM_MS + (transformWolfIds.length - 1) * WOLF_STAGGER_MS;
+          }
         }
-        const key = `${state.gameId}:${audience}:${cursor}`;
-        const rank = (ballot: {targetId: string | null; unavailable: boolean}) => ballot.targetId ? 0 : ballot.unavailable ? 1 : 2;
-        const keys = entry.kind === "vote" && state.config.rulesVersion < 9 && entry.result.ballots.length
-          ? [...[...entry.result.ballots].sort((a, b) => rank(a) - rank(b)).map(ballot => `${key}:ballot:${ballot.voterId}`), `${key}:tally`, key]
-          : entry.kind === "vote" && state.config.rulesVersion >= 9 && entry.result.ballots.length ? [`${key}:tally`, key]
-          : [...nightSteps.map(({action, decision}) => `${key}:${action.kind}${decision ? ":decision" : ""}`), key];
+        const keys = buildCueKeys(state.gameId, audience, cursor, entry, state.config.rulesVersion, nightSteps);
         playback.push({cursor, steps: durationsMs.length, durationsMs, keys});
       }
-      if (cursor < fromCursor || cursor >= fromCursor + limit) continue;
+      if (!inWindow) continue;
       moments.push({ cursor, entry, ...(entry.kind === "ballot" ? {dayBallots: dayBallots.map(ballot => ({...ballot}))} : {}), ...(transformWolfIds.length ? { transformWolfIds } : {}), snapshot: projectWerewolfSnapshot(state, audience, cursor), chapterId, sceneId, mediaKey: null,
         ...(retake ? {retrospectiveRetakeId: retake.id} : {}),
-        ...(nightActions.length ? { night: { actions: nightActions, before: projectWerewolfSnapshot(staging, audience, cursor) } } : {}), staging: visualStaging });
+        ...(nightActions.length ? { night: { actions: nightActions, before: projectWerewolfSnapshot(staging, audience, cursor) } } : {}), staging: visualStaging ?? werewolfVisualStaging(staging, event, entry) });
     }
   }
   if (!state) throw new Error("Werewolf replay is empty");
@@ -110,6 +108,40 @@ function projectWatchHistory(events: readonly WerewolfEvent[], audience: Werewol
   return { gameId: state.gameId, rulesVersion: state.config.rulesVersion, latestCursor: cursor, fromCursor, throughCursor: moments.at(-1)?.cursor ?? Math.min(cursor, fromCursor - 1), players, moments, navigation, playback };
 }
 
+function buildCueKeys(
+  gameId: string,
+  audience: WerewolfAudience,
+  cursor: number,
+  entry: import("./observation").WerewolfPublicEntry,
+  rulesVersion: WerewolfState["config"]["rulesVersion"],
+  nightSteps: ReturnType<typeof werewolfNightSteps>,
+): string[] {
+  const key = `${gameId}:${audience}:${cursor}`;
+  if (entry.kind === "vote" && entry.result.ballots.length) {
+    if (rulesVersion < 9) {
+      const rank = (ballot: {targetId: string | null; unavailable: boolean}) => ballot.targetId ? 0 : ballot.unavailable ? 1 : 2;
+      return [...[...entry.result.ballots].sort((a, b) => rank(a) - rank(b)).map(ballot => `${key}:ballot:${ballot.voterId}`), `${key}:tally`, key];
+    }
+    return [`${key}:tally`, key];
+  }
+  return [...nightSteps.map(({action, decision}) => `${key}:${action.kind}${decision ? ":decision" : ""}`), key];
+}
+
+function projectNewHistoryEntry(state: WerewolfState, prevHistoryLen: number, audience: WerewolfAudience) {
+  const added = state.history.length - prevHistoryLen;
+  if (added === 0) return undefined;
+  let visible: import("./observation").WerewolfPublicEntry[];
+  if (added === 1) {
+    visible = projectWerewolfEntry(state.history[prevHistoryLen]!, audience);
+  } else {
+    visible = [];
+    for (let i = prevHistoryLen; i < state.history.length; i++) {
+      visible.push(...projectWerewolfEntry(state.history[i]!, audience));
+    }
+  }
+  if (visible.length > 1) throw new Error("Watch event requires explicit multi-entry staging");
+  return visible[0];
+}
 
 /** Internal traversal: one validated authority for audience-local source positions.
  * Frames include private reducer state and must never be serialized to clients.
@@ -118,10 +150,9 @@ export function* walkWerewolfHistory(events: readonly WerewolfEvent[], audience:
   let state: WerewolfState | null = null, cursor = 0;
   for (const event of events) {
     const before: WerewolfState | null = state;
+    const prevHistoryLen = before?.history.length ?? 0;
     state = applyWerewolfEvent(state, event);
-    const visible = state.history.slice(before?.history.length ?? 0).flatMap(entry => projectWerewolfEntry(entry, audience));
-    if (visible.length > 1) throw new Error("Watch event requires explicit multi-entry staging");
-    const entry = visible[0];
+    const entry = projectNewHistoryEntry(state, prevHistoryLen, audience);
     if (entry) cursor++;
     yield { event, before, state, entry, cursor };
   }
@@ -143,45 +174,117 @@ export function projectWerewolfProductionProvenance(events: readonly WerewolfEve
   return provenance;
 }
 
+interface AudienceCueIndex {
+  audience: WerewolfAudience;
+  cursor: number;
+  lastEntry: import("./observation").WerewolfPublicEntry | undefined;
+  events: Array<{cursor: number; eventSequence: number}>;
+  eventSequenceByCursor: Map<number, number>;
+  cursorByEventSequence: Map<number, number>;
+  playback: Array<{cursor: number; keys: string[]}>;
+  playbackByCursor: Map<number, {cursor: number; keys: string[]}>;
+}
+
+function createAudienceCueIndex(audience: WerewolfAudience): AudienceCueIndex {
+  return {
+    audience,
+    cursor: 0,
+    lastEntry: undefined,
+    events: [],
+    eventSequenceByCursor: new Map(),
+    cursorByEventSequence: new Map(),
+    playback: [],
+    playbackByCursor: new Map(),
+  };
+}
+
+function recordAudienceCueEvent(
+  index: AudienceCueIndex,
+  before: WerewolfState | null,
+  state: WerewolfState,
+  prevHistoryLen: number,
+  eventSequence: number,
+): void {
+  const entry = projectNewHistoryEntry(state, prevHistoryLen, index.audience);
+  if (!entry) return;
+  index.cursor++;
+  index.lastEntry = entry;
+  index.events.push({ cursor: index.cursor, eventSequence });
+  index.eventSequenceByCursor.set(index.cursor, eventSequence);
+  index.cursorByEventSequence.set(eventSequence, index.cursor);
+  if (isWerewolfPlayable(entry)) {
+    const nightSteps = entry.kind === "night" && index.audience === "omniscient"
+      ? werewolfNightSteps(resolvedNightActions(before ?? state, entry, index.audience))
+      : [];
+    const keys = buildCueKeys(state.gameId, index.audience, index.cursor, entry, state.config.rulesVersion, nightSteps);
+    const row = { cursor: index.cursor, keys };
+    index.playback.push(row);
+    index.playbackByCursor.set(index.cursor, row);
+  }
+}
+
 /** Map a playable audience-local cue through its canonical event without exposing
  * event sequences or private reducer state to the caller. */
 export function mapWerewolfWatchCue(events: readonly WerewolfEvent[], from: WerewolfAudience, to: WerewolfAudience, cursor: number, key: string):WerewolfWatchPosition {
   if ((from !== "mystery" && from !== "omniscient") || (to !== "mystery" && to !== "omniscient") || !Number.isSafeInteger(cursor) || cursor < 1) throw new Error("Invalid watch position");
-  // These coordinates stay server-side and are collected during the same
-  // validated walks that construct the audience projections.
-  const sourceEvents: Array<{cursor: number; eventSequence: number}> = [];
-  const destinationEvents: Array<{cursor: number; eventSequence: number}> = [];
-  const source = projectWatchHistory(events, from, 1, Number.MAX_SAFE_INTEGER, undefined, undefined, sourceEvents);
-  const destination = projectWatchHistory(events, to, 1, Number.MAX_SAFE_INTEGER, undefined, undefined, destinationEvents);
+  // Single validated reducer pass collects both audience cue indexes without
+  // materializing snapshots or staging metadata.
+  const source = createAudienceCueIndex(from);
+  const destination = from === to ? source : createAudienceCueIndex(to);
+  let state: WerewolfState | null = null;
+  let hasRetrospectiveCompleted = false;
+  for (const event of events) {
+    const before = state;
+    const prevHistoryLen = before?.history.length ?? 0;
+    state = applyWerewolfEvent(state, event);
+    if (event.type === "werewolf.retrospective_completed") hasRetrospectiveCompleted = true;
+    if (state.history.length > prevHistoryLen) {
+      recordAudienceCueEvent(source, before, state, prevHistoryLen, event.sequence);
+      if (destination !== source) {
+        recordAudienceCueEvent(destination, before, state, prevHistoryLen, event.sequence);
+      }
+    }
+  }
+  if (!state) throw new Error("Werewolf replay is empty");
+  const gameId = state.gameId;
   // A live hold may follow non-playable events, after the last cue has left
   // the client cache. Map that visible boundary without returning event IDs.
-  if (key === `${source.gameId}:${from}:${cursor}:boundary`) {
-    const sourceEvent = sourceEvents.find(item => item.cursor === cursor);
-    if (!sourceEvent) throw new Error("Unavailable watch position");
-    const boundary = destinationEvents.findLast(item => item.eventSequence <= sourceEvent.eventSequence);
-    const lastCue = boundary && destination.playback.findLast(item => item.cursor <= boundary.cursor);
+  if (key === `${gameId}:${from}:${cursor}:boundary`) {
+    const sourceEventSequence = source.eventSequenceByCursor.get(cursor);
+    if (sourceEventSequence === undefined) throw new Error("Unavailable watch position");
+    let boundary: {cursor: number; eventSequence: number} | undefined;
+    for (let i = destination.events.length - 1; i >= 0; i--) {
+      if (destination.events[i]!.eventSequence <= sourceEventSequence) { boundary = destination.events[i]!; break; }
+    }
+    let lastCue: {cursor: number; keys: string[]} | undefined;
+    if (boundary) {
+      for (let i = destination.playback.length - 1; i >= 0; i--) {
+        if (destination.playback[i]!.cursor <= boundary.cursor) { lastCue = destination.playback[i]!; break; }
+      }
+    }
     return {cursor:lastCue?.cursor ?? null, key:lastCue?.keys.at(-1) ?? null, exact:false, boundaryCursor:boundary?.cursor ?? null};
   }
-  const row = source.playback.find(item => item.cursor === cursor);
-  const sourceLast = source.moments.at(-1)?.entry;
-  const destinationLast = destination.moments.at(-1)?.entry;
-  const reprise = key === `${source.gameId}:${from}:${cursor}:reprise`
+  const row = source.playbackByCursor.get(cursor);
+  const sourceLast = source.lastEntry;
+  const destinationLast = destination.lastEntry;
+  const reprise = key === `${gameId}:${from}:${cursor}:reprise`
     && source.playback.at(-1)?.cursor === cursor
     && sourceLast?.kind === "speech" && sourceLast.purpose === "retrospective"
-    && events.some(event => event.type === "werewolf.retrospective_completed");
+    && hasRetrospectiveCompleted;
   if (!row?.keys.includes(key) && !reprise) throw new Error("Unavailable watch cue");
-  const sourceEvent = sourceEvents.find(item => item.cursor === cursor);
-  if (!sourceEvent) throw new Error("Unavailable watch position");
-  const matchingEvent = destinationEvents.find(item => item.eventSequence === sourceEvent.eventSequence);
-  const sourcePrefix = `${source.gameId}:${from}:${cursor}`;
+  const sourceEventSequence = source.eventSequenceByCursor.get(cursor);
+  if (sourceEventSequence === undefined) throw new Error("Unavailable watch position");
+  const matchingCursor = destination.cursorByEventSequence.get(sourceEventSequence);
+  const sourcePrefix = `${gameId}:${from}:${cursor}`;
   const suffix = key.slice(sourcePrefix.length);
   if (!key.startsWith(sourcePrefix) || suffix && !suffix.startsWith(":")) throw new Error("Invalid watch cue");
-  const target = matchingEvent && destination.playback.find(item => item.cursor === matchingEvent.cursor);
-  const mappedKey = target && `${destination.gameId}:${to}:${target.cursor}${suffix}`;
+  const target = matchingCursor !== undefined ? destination.playbackByCursor.get(matchingCursor) : undefined;
+  const mappedKey = target && `${gameId}:${to}:${target.cursor}${suffix}`;
   if (target && mappedKey && (target.keys.includes(mappedKey) || reprise && destination.playback.at(-1)?.cursor === target.cursor && destinationLast?.kind === "speech" && destinationLast.purpose === "retrospective")) return {cursor:target.cursor, key:mappedKey, exact:true};
-  const earlier = destinationEvents.filter(item => item.eventSequence < sourceEvent.eventSequence);
-  for (let index = earlier.length - 1; index >= 0; index--) {
-    const candidate = destination.playback.find(item => item.cursor === earlier[index]!.cursor);
+  for (let index = destination.events.length - 1; index >= 0; index--) {
+    const item = destination.events[index]!;
+    if (item.eventSequence >= sourceEventSequence) continue;
+    const candidate = destination.playbackByCursor.get(item.cursor);
     if (candidate) return {cursor:candidate.cursor, key:candidate.keys.at(-1)!, exact:false};
   }
   return {cursor:null, key:null, exact:false};

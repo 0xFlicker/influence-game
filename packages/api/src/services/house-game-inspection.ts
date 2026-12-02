@@ -120,27 +120,33 @@ export async function readHouseGame(
           "invalid_input",
           "Limit must be between 1 and 20",
         );
-      const base = {
-        schemaVersion: 1 as const,
-        game: houseGameIdentity(game),
-        audience,
-        view,
-        contentTrust: "untrusted_game_authored" as const,
-        trailer: game.status === "completed" ? { ...await getPublicPostgameMedia(tx, game.id), shareHref: gameHref(game.slug) } : null,
-      };
+      const trailerPromise = game.status === "completed"
+        ? getPublicPostgameMedia(tx, game.id).then((media) => ({ ...media, shareHref: gameHref(game.slug) }))
+        : Promise.resolve(null);
       if (game.gameKind === "werewolf" && audience !== "public") {
-        const casting = !game.startedAt
-          ? ((await readWerewolfCastingPlayers(tx, [game.id])).get(game.id) ?? []).map(
-              ({ id, name, personaKey, available }) => ({
-                id,
-                name,
-                personaKey,
-                available,
-              }),
-            )
-          : null;
-        const frames = await loadHouseWerewolfHistory(tx, game, audience),
-          c = paging(input, game, audience, [frames.length]);
+        const [trailer, casting, frames] = await Promise.all([
+          trailerPromise,
+          !game.startedAt
+            ? readWerewolfCastingPlayers(tx, [game.id]).then((map) =>
+                (map.get(game.id) ?? []).map(({ id, name, personaKey, available }) => ({
+                  id,
+                  name,
+                  personaKey,
+                  available,
+                })),
+              )
+            : Promise.resolve(null),
+          loadHouseWerewolfHistory(tx, game, audience),
+        ]);
+        const base = {
+          schemaVersion: 1 as const,
+          game: houseGameIdentity(game),
+          audience,
+          view,
+          contentTrust: "untrusted_game_authored" as const,
+          trailer,
+        };
+        const c = paging(input, game, audience, [frames.length]);
         return fitHousePage(
           (count) => {
             const entries =
@@ -186,10 +192,22 @@ export async function readHouseGame(
           Math.min(limit, c.through[0]! - c.after[0]!),
         );
       }
-      const { facts, dialogue } = await loadHouseInfluenceHistory(tx, game),
-        c = paging(input, game, audience, [facts.length, dialogue.length]);
+      const [trailer, { facts, dialogue }] = await Promise.all([
+        trailerPromise,
+        loadHouseInfluenceHistory(tx, game),
+      ]);
+      const base = {
+        schemaVersion: 1 as const,
+        game: houseGameIdentity(game),
+        audience,
+        view,
+        contentTrust: "untrusted_game_authored" as const,
+        trailer,
+      };
+      const c = paging(input, game, audience, [facts.length, dialogue.length]);
       const priorRetrospective = dialogue.slice(0, c.after[1]).findLast(entry => entry.retrospectiveSource !== null)?.retrospectiveSource;
       if (view === "replay" && priorRetrospective && priorRetrospective.eventSequence > (facts[c.after[0]! - 1]?.sequence ?? 0)) throw new HouseInspectionError("invalid_cursor", "Dialogue cursor advances beyond its canonical retrospective prefix");
+      const winnerDeterminedIndex = facts.findIndex(fact => fact.eventType === "jury.winner_determined");
       return fitHousePage(
         (count) => {
           // Two independent lanes, alternating page allocation; no invented merged chronology.
@@ -208,6 +226,7 @@ export async function readHouseGame(
             d = dialogue.length;
           }
           const snapshot = facts[f - 1] ?? null;
+          const hasResults = winnerDeterminedIndex !== -1 && winnerDeterminedIndex < f;
           return {
             ...base,
             audience: "public" as const,
@@ -228,7 +247,7 @@ export async function readHouseGame(
               d,
             ),
             capabilities: {
-              results: facts.slice(0, f).some(fact => fact.eventType === "jury.winner_determined"),
+              results: hasResults,
               thinking: true,
               manualReread:
                 game.status === "suspended" || game.status === "waiting",
@@ -241,8 +260,7 @@ export async function readHouseGame(
               replay: snapshot
                 ? gameReplaySequenceHref(game.slug, snapshot.sequence)
                 : gameReplayHref(game.slug),
-              results:
-                facts.slice(0, f).some(fact => fact.eventType === "jury.winner_determined") ? gameResultsHref(game.slug) : null,
+              results: hasResults ? gameResultsHref(game.slug) : null,
             },
           };
         },

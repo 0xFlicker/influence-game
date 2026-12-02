@@ -6,7 +6,7 @@ import {
   suppressDiscordAnnouncementClaim, type DiscordAnnouncementClaim,
 } from "./discord-announcement-jobs.js";
 import { boundStartAnnouncementLabel, readDiscordAnnouncementRoster } from "./discord-announcement-roster.js";
-import { readHouseGameResultsInTransaction } from "./house-game-results.js";
+import { readHouseGameResultsSummaryInTransaction } from "./house-game-results.js";
 
 const publicOrigin = "https://thehouse.game";
 const maxTurningPoints = 3;
@@ -34,7 +34,7 @@ async function readAnnouncementContext(db: DrizzleDB, claim: DiscordAnnouncement
     }
     const facts = { gameKind: game.gameKind, season: season ? label(season.name) : null };
 
-    const result = await readHouseGameResultsInTransaction(tx, game.id);
+    const result = await readHouseGameResultsSummaryInTransaction(tx, game.id);
     if (!result.ok) return { status: "unavailable" } as const;
     if (result.gameKind === "influence") {
       const { summary, eliminationOrder, jury } = result.results;
@@ -55,8 +55,8 @@ async function readAnnouncementContext(db: DrizzleDB, claim: DiscordAnnouncement
 
     const playerNames = new Map(result.results.players.map(player => [player.id, label(player.name)]));
     const outcome = { faction: result.results.outcome.faction, reason: result.results.outcome.reason };
-    const turningPoints = result.results.recap.map(point => {
-      const ids = point.kind === "night" ? [point.result.killedId, point.result.snipe?.killedId] : [point.result.eliminatedId];
+    const turningPoints = result.results.rounds.map(point => {
+      const ids = point.kind === "night" ? [point.eliminatedId, point.snipeKilledId] : [point.eliminatedId];
       return { kind: point.kind, day: point.day,
         eliminated: ids.flatMap(id => {
           const name = id ? playerNames.get(id) : undefined;

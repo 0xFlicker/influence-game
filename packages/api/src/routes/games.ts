@@ -332,19 +332,35 @@ export function createGameRoutes(db: DrizzleDB) {
     const formatManifest = resolveFormatManifest(
       config.formatManifest ?? LEGACY_FORMAT_MANIFEST,
     );
-    const completionSettlementState = await getGameCompletionSettlementState(db, game.id);
-
-    const result = await db
+    const resultPromise = db
       .select()
       .from(schema.gameResults)
       .where(eq(schema.gameResults.gameId, game.id));
+    const [
+      completionSettlementState,
+      result,
+      watchState,
+      competition,
+      episodeMap,
+      castLocked,
+      kernelHealth,
+    ] = await Promise.all([
+      getGameCompletionSettlementState(db, game.id),
+      resultPromise,
+      buildGameWatchState(db, game, undefined, {
+        terminalResult: resultPromise.then((rows) => rows[0] ? { winnerId: rows[0].winnerId, roundsPlayed: rows[0].roundsPlayed } : null),
+      }),
+      game.seasonId
+        ? getPublicGameCompetitionReceipts(db, game.seasonId, game.id, game)
+        : Promise.resolve(null),
+      readEpisodePresentations(db, [game]),
+      game.status === "waiting"
+        ? (game.startedAt ? Promise.resolve(true) : isChampionshipGame(db, game.id))
+        : Promise.resolve(false),
+      getRedactedKernelHealth(db, game.id),
+    ]);
 
-    const watchState = await buildGameWatchState(db, game);
-    const competition = game.seasonId
-      ? await getPublicGameCompetitionReceipts(db, game.seasonId, game.id)
-      : null;
-
-    const episode = (await readEpisodePresentations(db, [game])).get(game.id);
+    const episode = episodeMap.get(game.id);
     const detail = {
       episode,
       id: game.id,
@@ -388,12 +404,12 @@ export function createGameRoutes(db: DrizzleDB) {
           }
         : undefined,
       rated: Boolean(game.seasonId),
-      ...(game.status === "waiting" && { castLocked: Boolean(game.startedAt) || await isChampionshipGame(db, game.id) }),
+      ...(game.status === "waiting" && { castLocked }),
       competitionReceipts: competition?.receipts ?? [],
       winner: watchState.winner?.name,
       tokenUsage: result[0]?.tokenUsage ? JSON.parse(result[0].tokenUsage) : undefined,
       errorInfo: publicErrorInfo(game.status, config, completionSettlementState),
-      kernelHealth: await getRedactedKernelHealth(db, game.id),
+      kernelHealth,
       watchState,
       createdAt: game.createdAt,
       startedAt: game.startedAt ?? undefined,
@@ -589,6 +605,7 @@ export function createGameRoutes(db: DrizzleDB) {
         });
         const cast = pickHouseCast(actualSlots, { excludeNames: existingNames, excludeArchetypes: existingArchetypes });
 
+        const rowsToInsert: Array<typeof schema.gamePlayers.$inferInsert> = [];
         for (let i = 0; i < actualSlots; i++) {
           const { name, personality: archetype } = cast[i]!;
           const defaults = getHousePersonaDetails(archetype);
@@ -609,16 +626,18 @@ export function createGameRoutes(db: DrizzleDB) {
             temperature: 0.9,
           };
 
-          await tx.insert(schema.gamePlayers)
-            .values({
-              id: playerId,
-              gameId,
-              userId: null,
-              persona: JSON.stringify(persona),
-              agentConfig: JSON.stringify(agentCfg),
-            });
+          rowsToInsert.push({
+            id: playerId,
+            gameId,
+            userId: null,
+            persona: JSON.stringify(persona),
+            agentConfig: JSON.stringify(agentCfg),
+          });
 
           addedPlayers.push({ id: playerId, name, archetype });
+        }
+        if (rowsToInsert.length > 0) {
+          await tx.insert(schema.gamePlayers).values(rowsToInsert);
         }
         totalPlayers = currentPlayers.length + addedPlayers.length;
       });
@@ -999,10 +1018,13 @@ export function createGameRoutes(db: DrizzleDB) {
 
     const gameId = game.id;
 
-    const players = await db
-      .select()
-      .from(schema.gamePlayers)
-      .where(eq(schema.gamePlayers.gameId, gameId));
+    const [players, audioReady] = await Promise.all([
+      db
+        .select()
+        .from(schema.gamePlayers)
+        .where(eq(schema.gamePlayers.gameId, gameId)),
+      audioReadySequence(db, gameId, game.config),
+    ]);
 
     // Build lookup by both UUID and name: the engine stores player names (not UUIDs)
     // in transcript.from, so we need both keys to resolve fromPlayerName correctly.
@@ -1016,7 +1038,6 @@ export function createGameRoutes(db: DrizzleDB) {
       }
     }
 
-    const audioReady = await audioReadySequence(db,gameId);
     const query = db
       .select()
       .from(schema.transcripts)
@@ -1043,9 +1064,11 @@ export function createGameRoutes(db: DrizzleDB) {
       }
     };
 
-    const historicalResults = await readHistoricalHouseResults(db,gameId,rows.filter(row=>!row.safeContext?.houseResult));
-    const history = rows.some(row => row.safeContext?.sessionId && !row.safeContext.allianceName || isLabeledFormalSpeechRow(row))
-      ? await getPersistedGameEvents(db, gameId) : null;
+    const needsHistory = rows.some(row => row.safeContext?.sessionId && !row.safeContext.allianceName || isLabeledFormalSpeechRow(row));
+    const [historicalResults, history] = await Promise.all([
+      readHistoricalHouseResults(db, gameId, rows.filter(row => !row.safeContext?.houseResult)),
+      needsHistory ? getPersistedGameEvents(db, gameId) : Promise.resolve(null),
+    ]);
     const acceptedEvents = history?.status === "complete" ? history.events.map(event => event.envelope) : [];
     const formalSpeech = indexFormalSpeech(acceptedEvents);
     const entries = rows.filter(row => row.scope !== "huddle" || isSpectatorHuddleSpeech({ ...row, dialogueContext: row.safeContext })).map((row) => {

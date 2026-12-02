@@ -1,6 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import type { CanonicalGameEvent, CanonicalSourcePointer } from "../canonical-events";
-import { buildCompletedGameResults } from "../completed-game-results";
+import {
+  buildCompletedGameResults,
+  buildCompletedGameResultsRound,
+  buildCompletedGameResultsSummary,
+} from "../completed-game-results";
+import { replayCanonicalEventsWithRounds } from "../revealed-round-facts";
 import { GameState } from "../game-state";
 import { Phase } from "../types";
 
@@ -688,6 +693,184 @@ describe("buildCompletedGameResults", () => {
     expect(read.availability.status).toBe("degraded");
     expect(read.availability.diagnostics.map((diagnostic) => diagnostic.code)).toContain("canonical_event_replay_failed");
     expect(read.rounds).toEqual([]);
+  });
+
+  it("reuses one validated replay across full, compact summary, and selected-round reads for 12-player format and classic games", () => {
+    function build12PlayerCompleted(kernel: "format" | "classic"): readonly CanonicalGameEvent[] {
+      const players = Array.from({ length: 12 }, (_, index) => ({
+        id: `p${index + 1}`,
+        name: `Contestant ${index + 1}`,
+      }));
+      const state = new GameState(players, {
+        gameId: `max-cast-${kernel}`,
+        now: fixedClock(),
+      });
+      for (let roundIndex = 0; roundIndex < 8; roundIndex++) {
+        state.startRound();
+        const alive = state.getAlivePlayers();
+        const empoweredTarget = alive[0]!.id;
+        const eliminateTarget = alive[alive.length - 1]!.id;
+        for (const player of alive) {
+          state.recordVote(
+            player.id,
+            player.id === empoweredTarget ? alive[1]!.id : empoweredTarget,
+            player.id === eliminateTarget ? alive[1]!.id : eliminateTarget,
+          );
+        }
+        const { empowered } = state.tallyEmpowerVotes();
+        if (kernel === "format") {
+          state.recordFormatMenu(empowered, ["majority_elimination", "vote_bomb"]);
+          state.recordFormatSelected(empowered, "majority_elimination");
+          const totals: Record<string, number> = {};
+          for (const player of alive) totals[player.id] = 0;
+          for (const player of alive) {
+            const target = player.id === eliminateTarget ? alive[0]!.id : eliminateTarget;
+            state.recordFormatBallot({
+              formatId: "majority_elimination",
+              voterId: player.id,
+              targetId: target,
+              polarity: null,
+            });
+            totals[target] = (totals[target] ?? 0) + 1;
+          }
+          state.recordFormatResolution({
+            formatId: "majority_elimination",
+            empoweredId: empowered,
+            eliminatedId: eliminateTarget,
+            resolutionKind: "clear",
+            tiedPlayerIds: [],
+            tiebreakerId: null,
+            aggregate: {
+              capability: "sealed_elim",
+              totals,
+              eligiblePlayerIds: alive.map((player) => player.id),
+            },
+          });
+          state.eliminatePlayer(eliminateTarget);
+        } else {
+          state.setPowerAction({ action: "protect", target: alive[1]!.id });
+          const resolved = state.determineCandidates();
+          const candidates = resolved.candidates!;
+          for (const player of alive) {
+            if (candidates.includes(player.id)) continue;
+            state.recordCouncilVote(player.id, candidates[0]!);
+          }
+          const eliminated = state.tallyCouncilVotes(empowered);
+          state.eliminatePlayer(eliminated);
+        }
+      }
+      for (const stage of ["reckoning", "tribunal"] as const) {
+        state.startRound();
+        state.setEndgameStage(stage);
+        const alive = state.getAlivePlayers();
+        const target = alive[alive.length - 1]!.id;
+        for (const player of alive) {
+          state.recordEndgameEliminationVote(player.id, player.id === target ? alive[0]!.id : target);
+        }
+        const eliminated = state.tallyEndgameEliminationVotes();
+        state.eliminatePlayer(eliminated);
+      }
+      state.startRound();
+      state.setEndgameStage("judgment");
+      const finalists = state.getAlivePlayers();
+      for (const juror of state.jury) {
+        state.recordJuryVote(juror.playerId, finalists[0]!.id);
+      }
+      const { winnerId } = state.tallyJuryVotes();
+      state.eliminatePlayer(finalists.find((player) => player.id !== winnerId)!.id);
+      return state.getCanonicalEvents();
+    }
+
+    for (const kernel of ["format", "classic"] as const) {
+      const events = build12PlayerCompleted(kernel);
+      const validatedReplay = replayCanonicalEventsWithRounds(events);
+      expect(validatedReplay.monotonicRounds).toBe(true);
+      expect(validatedReplay.roundNumbers).toHaveLength(11);
+
+      const fullDirect = buildCompletedGameResults({ events, gameKernel: kernel });
+      const fullReused = buildCompletedGameResults({ events, gameKernel: kernel, validatedReplay });
+      expect(fullReused).toEqual(fullDirect);
+      expect(fullDirect.summary.playerCount).toBe(12);
+      expect(fullDirect.rounds).toHaveLength(11);
+
+      const summary = buildCompletedGameResultsSummary({ events, gameKernel: kernel, validatedReplay });
+      expect(summary).toEqual({
+        schemaVersion: 1,
+        source: fullDirect.source,
+        availability: fullDirect.availability,
+        summary: fullDirect.summary,
+        players: fullDirect.players,
+        eliminationOrder: fullDirect.eliminationOrder,
+        jury: {
+          status: fullDirect.jury.status,
+          voteCounts: fullDirect.jury.voteCounts,
+          winner: fullDirect.jury.winner,
+          method: fullDirect.jury.method,
+        },
+        rounds: fullDirect.rounds.map((round) => ({
+          round: round.round,
+          empowered: round.canonicalFacts.roundFacts.standardVote.empowered,
+          format: round.formatRecap?.selectedFormatId ?? null,
+          eliminations: fullDirect.eliminationOrder.filter((item) => item.round === round.round),
+        })),
+      });
+
+      for (const expectedRound of fullDirect.rounds) {
+        const roundRead = buildCompletedGameResultsRound({
+          events,
+          round: expectedRound.round,
+          gameKernel: kernel,
+          validatedReplay,
+        });
+        expect(roundRead.availability).toEqual(fullDirect.availability);
+        expect(roundRead.round).toEqual(expectedRound);
+        if (kernel === "format") {
+          expect(roundRead.round?.canonicalFacts.roundFacts.power).toBeUndefined();
+          expect(roundRead.round?.canonicalFacts.roundFacts.council).toBeUndefined();
+        }
+      }
+
+      const missing = buildCompletedGameResultsRound({
+        events,
+        round: 99,
+        gameKernel: kernel,
+        validatedReplay,
+      });
+      expect(missing.round).toBeNull();
+    }
+  });
+
+  it("matches degraded and unavailable handling across summary and round-detail builders", () => {
+    const emptySummary = buildCompletedGameResultsSummary({
+      events: [],
+      eventLogStatus: "empty",
+      projectionStatus: "empty",
+    });
+    const emptyRound = buildCompletedGameResultsRound({
+      events: [],
+      round: 1,
+      eventLogStatus: "empty",
+      projectionStatus: "empty",
+    });
+    expect(emptySummary.availability.status).toBe("unavailable");
+    expect(emptySummary.rounds).toEqual([]);
+    expect(emptyRound.availability.status).toBe("unavailable");
+    expect(emptyRound.round).toBeNull();
+
+    const invalidSummary = buildCompletedGameResultsSummary({
+      events: createStandardRoundEvents("invalid-summary"),
+      eventLogStatus: "invalid",
+      projectionStatus: "failed",
+    });
+    const invalidRound = buildCompletedGameResultsRound({
+      events: createStandardRoundEvents("invalid-round"),
+      round: 1,
+      eventLogStatus: "invalid",
+      projectionStatus: "failed",
+    });
+    expect(invalidSummary.availability.status).toBe("unavailable");
+    expect(invalidRound.availability.status).toBe("unavailable");
+    expect(invalidRound.round).toBeNull();
   });
 });
 

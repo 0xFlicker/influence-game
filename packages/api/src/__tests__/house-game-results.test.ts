@@ -6,7 +6,14 @@ import {schema,type DrizzleDB} from "../db/index.js";
 import {setupTestDB} from "./test-utils.js";
 import {createGameRoutes} from "../routes/games.js";
 import {createWerewolfRoutes} from "../routes/werewolf.js";
-import type {readHouseGameResults} from "../services/house-game-results.js";
+import {
+  hasHouseGameResults,
+  readHouseGameResults,
+  readHouseGameResultsRound,
+  readHouseGameResultsSummary,
+} from "../services/house-game-results.js";
+import { discordRead } from "../game-mcp/discord-reads.js";
+import type { DiscordGrant } from "../game-mcp/discord-turn.js";
 import {createCompletedCanonicalEventFixture,createCanonicalEventFixture,withJuryWinner,insertCanonicalEventRows,insertOwner} from "./durable-run-test-utils.js";
 import { Phase } from "@influence/engine";
 import { readHouseGameRetrospective } from "../services/house-game-retrospective.js";
@@ -119,3 +126,106 @@ test.each(["phase", "started", "statements"] as const)("completed Influence with
  expect(await response.json()).toMatchObject({status:"unavailable"});
  await expect(readHouseGameRetrospective(db,{gameIdOrSlug:id})).rejects.toThrow("unavailable or invalid");
 });
+
+test("compact summary, selected-round/day, link availability and paginated Discord reads match full results for Influence and Werewolf", async () => {
+  const grant: DiscordGrant = {
+    discordId: "123456789012345678",
+    guildId: "123456789012345679",
+    channelId: "123456789012345680",
+    messageId: "123456789012345681",
+    kind: "room",
+    connectionId: "conn-1",
+    userId: "user-1",
+    publicId: "pub-1",
+    lane: "room",
+    expires: Date.now() + 60_000,
+  };
+  const secret = "test-discord-secret-key-at-least-32-bytes";
+
+  // 1. Influence completed game
+  const infId = "inf-w18-parity";
+  await db.insert(schema.games).values({ id: infId, slug: infId, status: "completed", config: '{"visibility":"public"}' });
+  const owner = await insertOwner(db, infId);
+  await insertCanonicalEventRows(db, infId, owner, createCompletedCanonicalEventFixture(infId));
+
+  const infFull = await readHouseGameResults(db, infId);
+  const infSummary = await readHouseGameResultsSummary(db, infId);
+  expect(infFull.ok && infFull.gameKind === "influence").toBe(true);
+  expect(infSummary.ok && infSummary.gameKind === "influence").toBe(true);
+  expect(await hasHouseGameResults(db, infId)).toBe(true);
+  if (!infFull.ok || infFull.gameKind !== "influence" || !infSummary.ok || infSummary.gameKind !== "influence") throw new Error("Expected Influence results");
+
+  expect(infSummary.results.summary).toEqual(infFull.results.summary);
+  expect(infSummary.results.players).toEqual(infFull.results.players);
+  expect(infSummary.results.eliminationOrder).toEqual(infFull.results.eliminationOrder);
+  expect(infSummary.results.rounds).toEqual(
+    infFull.results.rounds.map((r) => ({
+      round: r.round,
+      empowered: r.canonicalFacts.roundFacts.standardVote.empowered,
+      format: r.formatRecap?.selectedFormatId ?? null,
+      eliminations: infFull.results.eliminationOrder.filter((e) => e.round === r.round),
+    })),
+  );
+  for (const expectedRound of infFull.results.rounds) {
+    const roundRead = await readHouseGameResultsRound(db, infId, expectedRound.round);
+    expect(roundRead.ok && roundRead.gameKind === "influence" && roundRead.round).toEqual(expectedRound);
+    const discordRound = await discordRead(db, grant, secret, "read_results", { game: infId, round: expectedRound.round }) as { round: unknown };
+    expect(discordRound.round).toEqual(expectedRound);
+  }
+  const discordInfSummary = await discordRead(db, grant, secret, "read_results", { game: infId }) as { rounds: unknown; summary: unknown };
+  expect(discordInfSummary.summary).toEqual(infFull.results.summary);
+  expect(discordInfSummary.rounds).toEqual(infSummary.results.rounds);
+  expect(await discordRead(db, grant, secret, "resolve_house_link", { url: `https://thehouse.game/games/${infId}/results` })).toMatchObject({
+    status: "found",
+    kind: "game",
+    reference: infId,
+  });
+
+  // 2. Werewolf multi-entry day (disagreement has 1 night + 8 vote checkpoints on day 1 -> tests pagination across 2 pages)
+  const wwId = "ww-w18-parity";
+  const wwEvents = await werewolfResultsFixture("disagreement", wwId, 1);
+  await db.insert(schema.games).values({ id: wwId, slug: wwId, gameKind: "werewolf", status: "completed", config: '{"visibility":"public"}' });
+  await db.insert(schema.werewolfEvents).values(wwEvents.map((event) => ({ gameId: wwId, sequence: event.sequence, event })));
+
+  const wwFull = await readHouseGameResults(db, wwId);
+  const wwSummary = await readHouseGameResultsSummary(db, wwId);
+  expect(wwFull.ok && wwFull.gameKind === "werewolf").toBe(true);
+  expect(wwSummary.ok && wwSummary.gameKind === "werewolf").toBe(true);
+  expect(await hasHouseGameResults(db, wwId)).toBe(true);
+  if (!wwFull.ok || wwFull.gameKind !== "werewolf" || !wwSummary.ok || wwSummary.gameKind !== "werewolf") throw new Error("Expected Werewolf results");
+
+  expect(wwSummary.results.outcome).toEqual(wwFull.results.outcome);
+  expect(wwSummary.results.players).toEqual(wwFull.results.players);
+  expect(wwSummary.results.rounds).toEqual(
+    wwFull.results.recap.map((entry) => ({
+      day: entry.day,
+      kind: entry.kind,
+      source: entry.source,
+      eliminatedId: entry.kind === "night" ? entry.result.killedId : entry.result.eliminatedId,
+      ...(entry.kind === "night" && entry.result.snipe?.killedId ? { snipeKilledId: entry.result.snipe.killedId } : {}),
+    })),
+  );
+
+  // Paginate through all day-1 entries via Discord read_results and prove zero lost entries
+  const collected: unknown[] = [];
+  let nextAfter: number | null = 0;
+  let pages = 0;
+  while (nextAfter !== null) {
+    const page = await discordRead(db, grant, secret, "read_results", {
+      game: wwId,
+      round: 1,
+      ...(nextAfter > 0 ? { after: nextAfter } : {}),
+    }) as { entries: unknown[]; nextAfter: number | null };
+    collected.push(...page.entries);
+    nextAfter = page.nextAfter;
+    pages += 1;
+  }
+  expect(pages).toBeGreaterThanOrEqual(2);
+  expect(collected).toEqual(wwFull.results.recap.filter((entry) => entry.day === 1));
+
+  // Hidden games remain denied across summary, round, and availability checks
+  await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, wwId));
+  expect(await hasHouseGameResults(db, wwId)).toBe(false);
+  expect(await readHouseGameResultsSummary(db, wwId)).toMatchObject({ ok: false, status: "not_found" });
+  expect(await readHouseGameResultsRound(db, wwId, 1)).toMatchObject({ ok: false, status: "not_found" });
+}, 30_000);

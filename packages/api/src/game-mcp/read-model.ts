@@ -37,6 +37,7 @@ import {
 } from "../services/game-event-read-model.js";
 import {
   getPersistedGameProjection,
+  replayPersistedGameProjection,
 } from "../services/game-projection-read-model.js";
 import type { PersistedGameProjectionRead } from "../services/game-projection-read-model.js";
 import { MAX_TRACE_MANIFEST_LIMIT, PrivateTraceReadModel } from "../services/private-trace-read-model.js";
@@ -564,8 +565,7 @@ export class ProductionGameMcpReadModel {
       projection: GameMcpFormatSurface<ReturnType<typeof getPersistedGameProjection>>;
     };
   }> {
-    const game = await this.requireGame(gameIdOrSlug, access);
-    const events = await getPersistedGameEvents(this.db, game.id);
+    const { game, events } = await this.requireGameWithEvents(gameIdOrSlug, access);
     const projection = getPersistedGameProjection(events);
     return {
       schemaVersion: 2,
@@ -591,9 +591,10 @@ export class ProductionGameMcpReadModel {
     // This is an operator read: acceptedBallots is immediate sanitized transport
     // state, while ballotPresentation is the resolution/UI lifecycle projected
     // by the engine. Participating-agent prompt context is a separate lane.
-    const game = await this.requireGame(options.gameIdOrSlug, access);
-    const events = await getPersistedGameEvents(this.db, game.id);
-    const projection = getPersistedGameProjection(events);
+    const { game, events } = await this.requireGameWithEvents(options.gameIdOrSlug, access);
+    const replayed = replayPersistedGameProjection(events, { collectRoundSnapshots: true });
+    const roundReplay = replayed.roundReplay;
+    const targetRound = options.round ?? replayed.projection?.round;
     return {
       schemaVersion: 3,
       game,
@@ -602,7 +603,14 @@ export class ProductionGameMcpReadModel {
         kernel: game.gameKernel,
         round: options.round,
         eventLogStatus: events.status,
-        projectionStatus: projection.status,
+        projectionStatus: replayed.status,
+        latestProjection: replayed.projection ?? undefined,
+        roundProjection: targetRound !== undefined && roundReplay?.monotonicRounds
+          ? roundReplay.roundSnapshots.get(targetRound)
+          : undefined,
+        roundEvents: targetRound !== undefined && targetRound > 0 && roundReplay
+          ? (roundReplay.roundEvents.get(targetRound) ?? [])
+          : undefined,
       })),
     };
   }
@@ -611,10 +619,10 @@ export class ProductionGameMcpReadModel {
     options: ProductionGameMcpAgentAlliancesOptions,
     access: ProductionGameMcpAccess,
   ): Promise<ProductionGameMcpAgentAlliancesRead> {
-    const game = await this.requireGame(options.gameIdOrSlug, access);
+    const { game, events: eventRead, matchAccess } = await this.requireGameWithEvents(options.gameIdOrSlug, access);
     const players = await this.loadGamePlayers(game.id);
     const playerNames = playerNameMap(players);
-    const selectablePlayers = await this.selectableAlliancePlayers(game.id, players, access);
+    const selectablePlayers = await this.selectableAlliancePlayers(game.id, players, access, matchAccess);
     const selected = selectAlliancePlayer(players, selectablePlayers, options);
     if (selected.status !== "available") {
       return {
@@ -633,12 +641,15 @@ export class ProductionGameMcpReadModel {
     }
 
     const detailLevel = options.detailLevel ?? "compact";
-    const eventRead = await getPersistedGameEvents(this.db, game.id);
+    const envelopes = eventRead.events.map((row) => row.envelope);
+    const transcriptRows = playerHasCompletedHuddle(envelopes, selected.player.id)
+      ? await this.loadHuddleTranscriptRows(game.id)
+      : [];
     const fullFacts = buildAgentAllianceFacts({
-      events: eventRead.events.map((row) => row.envelope),
+      events: envelopes,
       player: selected.player,
       playerNames,
-      transcriptRows: await this.loadHuddleTranscriptRows(game.id),
+      transcriptRows,
     });
     const facts = detailLevel === "full" ? fullFacts : compactAgentAllianceFacts(fullFacts);
 
@@ -681,10 +692,7 @@ export class ProductionGameMcpReadModel {
     };
     diagnostics: unknown[];
   }> {
-    const game = await this.requireGame(options.gameIdOrSlug, access);
-    const players = await this.loadGamePlayers(game.id);
-    const playerNames = playerNameMap(players);
-    const eventRead = await getPersistedGameEvents(this.db, game.id);
+    const { game, events: eventRead, matchAccess } = await this.requireGameWithEvents(options.gameIdOrSlug, access);
     if (isGamesSubjectAccess(access) && options.visibilityMode === "producer") {
       throw new Error("producer visibility requires MCP scope: producer");
     }
@@ -698,16 +706,20 @@ export class ProductionGameMcpReadModel {
     const eventType = normalizeEventType(options.eventType);
     const limit = clamp(options.limit ?? DEFAULT_EVENT_LIMIT, 1, MAX_EVENT_LIMIT);
     const actor = options.actor?.trim();
-    const allianceContext = actor
-      ? await this.compactAllianceContextForActor({
-          game,
-          players,
-          playerNames,
-          events: eventRead.events.map((row) => row.envelope),
-          actor,
-          access,
-        })
-      : undefined;
+    let allianceContext: ProductionGameMcpAllianceContextRead | undefined;
+    if (actor) {
+      const players = await this.loadGamePlayers(game.id);
+      const playerNames = playerNameMap(players);
+      allianceContext = await this.compactAllianceContextForActor({
+        game,
+        players,
+        playerNames,
+        events: eventRead.events.map((row) => row.envelope),
+        actor,
+        access,
+        matchAccess,
+      });
+    }
 
     const events: ProductionGameEventResult[] = [];
     for (const row of eventRead.events) {
@@ -793,12 +805,19 @@ export class ProductionGameMcpReadModel {
     options: ProductionGameMcpPostgameOptions,
     access: ProductionGameMcpAccess,
   ) {
-    const game = await this.requireGame(options.gameIdOrSlug, access);
-    const result = await getPostgameAnalysis(this.db, game.id, {
+    const { row } = await this.requireGameRow(options.gameIdOrSlug, access);
+    const result = await getPostgameAnalysis(this.db, row.id, {
       detailLevel: options.detailLevel,
       includeEvidence: options.includeEvidence,
     });
     if (!result.ok) return result;
+    const storedKernel = row.gameKernel === "classic" || row.gameKernel === "format" ? row.gameKernel : null;
+    const resolvedKernel = storedKernel
+      ? { kernel: storedKernel, source: "stored" as const }
+      : resolveGameKernel({
+          stored: row.gameKernel,
+          events: (await getPersistedGameEvents(this.db, row.id)).events.map((event) => event.envelope),
+        });
     const postgame = toGameMcpFormatSurface(
       buildCompactPostgameBrief(result.analysis, options.detailLevel ?? "standard"),
     );
@@ -807,8 +826,8 @@ export class ProductionGameMcpReadModel {
       ok: true,
       game: {
         ...result.game,
-        gameKernel: game.gameKernel,
-        gameKernelSource: game.gameKernelSource,
+        gameKernel: resolvedKernel.kernel,
+        gameKernelSource: resolvedKernel.source,
       },
       postgame: {
         ...postgame,
@@ -821,8 +840,8 @@ export class ProductionGameMcpReadModel {
     options: ProductionGameMcpPostgameOptions,
     access: ProductionGameMcpAccess,
   ): Promise<Awaited<ReturnType<typeof getPostgameJuryBreakdown>>> {
-    const game = await this.requireGame(options.gameIdOrSlug, access);
-    return getPostgameJuryBreakdown(this.db, game.id, {
+    const { row } = await this.requireGameRow(options.gameIdOrSlug, access);
+    return getPostgameJuryBreakdown(this.db, row.id, {
       detailLevel: options.detailLevel,
       includeEvidence: options.includeEvidence,
     });
@@ -832,8 +851,8 @@ export class ProductionGameMcpReadModel {
     options: ProductionGameMcpPlayerGameSummaryOptions,
     access: ProductionGameMcpAccess,
   ) {
-    const game = await this.requireGame(options.gameIdOrSlug, access);
-    const result = await getPostgamePlayerSummary(this.db, game.id, options.player, {
+    const { row } = await this.requireGameRow(options.gameIdOrSlug, access);
+    const result = await getPostgamePlayerSummary(this.db, row.id, options.player, {
       detailLevel: options.detailLevel,
       includeEvidence: options.includeEvidence,
     });
@@ -849,8 +868,8 @@ export class ProductionGameMcpReadModel {
     options: ProductionGameMcpPostgameOptions,
     access: ProductionGameMcpAccess,
   ) {
-    const game = await this.requireGame(options.gameIdOrSlug, access);
-    const result = await getPostgameTurningPoints(this.db, game.id, {
+    const { row } = await this.requireGameRow(options.gameIdOrSlug, access);
+    const result = await getPostgameTurningPoints(this.db, row.id, {
       detailLevel: options.detailLevel,
       includeEvidence: options.includeEvidence,
     });
@@ -876,18 +895,18 @@ export class ProductionGameMcpReadModel {
     };
   } | PostgameAnalysisError> {
     requireProducerAccess(access);
-    const game = await this.requireGame(options.gameIdOrSlug, access);
-    const result = await getPostgameAnalysis(this.db, game.id, {
+    const { row } = await this.requireGameRow(options.gameIdOrSlug, access);
+    const result = await getPostgameAnalysis(this.db, row.id, {
       detailLevel: options.detailLevel ?? "full",
       includeEvidence: options.includeEvidence ?? true,
     });
     if (!result.ok) return result;
     const [cognitiveArtifacts, traceManifests] = await Promise.all([
       this.cognitiveArtifacts.listArtifacts({
-        gameIdOrSlug: game.id,
+        gameIdOrSlug: row.id,
         limit: 50,
       }, this.producerCognitiveAccessor(access)),
-      this.privateTrace.listManifests(game.id, {
+      this.privateTrace.listManifests(row.id, {
         limit: 50,
         cursorBinding: producerTraceCursorBinding(access),
       }),
@@ -944,13 +963,13 @@ export class ProductionGameMcpReadModel {
     };
   }> {
     requireProducerAccess(access);
-    const providerHealth = await listProviderHealth(this.db);
+    const [providerHealth, manifest] = await Promise.all([
+      listProviderHealth(this.db),
+      resolveDailyFreeProviderManifest(this.db),
+    ]);
     return {
       schemaVersion: 1,
-      ...projectDailyProviderAdmissionImpact(
-        providerHealth,
-        await resolveDailyFreeProviderManifest(this.db),
-      ),
+      ...projectDailyProviderAdmissionImpact(providerHealth, manifest),
       providerHealth,
       evidenceAccess: {
         manifestTool: "list_trace_manifests",
@@ -1127,31 +1146,81 @@ export class ProductionGameMcpReadModel {
     };
   }
 
-  private async requireGame(
+  private async requireGameRow(
     gameIdOrSlug: string,
     access: ProductionGameMcpAccess,
-  ): Promise<ProductionGameMcpGameIdentity> {
-    await guardInfluenceInspection(this.db,gameIdOrSlug,{userId:access.userId,producer:!isGamesSubjectAccess(access)});
+  ): Promise<{
+    row: {
+      id: string;
+      slug: string;
+      gameKind: string;
+      status: string;
+      trackType: string;
+      seasonId: string | null;
+      gameKernel: string | null;
+      createdAt: string;
+      startedAt: string | null;
+      endedAt: string | null;
+    };
+    matchAccess: MatchAccessContext | null;
+  }> {
+    const row = (await this.db
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        trackType: schema.games.trackType,
+        seasonId: schema.games.seasonId,
+        gameKernel: schema.games.gameKernel,
+        createdAt: schema.games.createdAt,
+        startedAt: schema.games.startedAt,
+        endedAt: schema.games.endedAt,
+      })
+      .from(schema.games)
+      .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
+      .limit(1))[0];
+    if (row?.gameKind === "werewolf") {
+      await guardInfluenceInspection(this.db, gameIdOrSlug, {
+        userId: access.userId,
+        producer: !isGamesSubjectAccess(access),
+      });
+    }
     if (isGamesSubjectAccess(access)) {
       // MatchAccessContext makes unknown and inaccessible games indistinguishable.
+      if (!row || row.gameKind !== "influence") {
+        throw new Error("Game is not accessible for MCP scope: games:read");
+      }
       const resolution = await resolveMatchAccessContext(this.db, {
         subjectUserId: access.userId,
-        gameIdOrSlug,
+        gameIdOrSlug: row.id,
       });
       if (resolution.status !== "resolved") {
         throw new Error("Game is not accessible for MCP scope: games:read");
       }
-      const game = await this.resolveGame(resolution.context.gameId);
-      if (!game) {
-        throw new Error("Game is not accessible for MCP scope: games:read");
-      }
-      return game;
+      return { row, matchAccess: resolution.context };
     }
-    const game = await this.resolveGame(gameIdOrSlug);
-    if (!game) {
+    if (!row || row.gameKind !== "influence") {
       throw new Error(`Unknown game: ${gameIdOrSlug}`);
     }
-    return game;
+    return { row, matchAccess: null };
+  }
+
+  private async requireGameWithEvents(
+    gameIdOrSlug: string,
+    access: ProductionGameMcpAccess,
+  ): Promise<{
+    game: ProductionGameMcpGameIdentity;
+    events: Awaited<ReturnType<typeof getPersistedGameEvents>>;
+    matchAccess: MatchAccessContext | null;
+  }> {
+    const { row, matchAccess } = await this.requireGameRow(gameIdOrSlug, access);
+    const events = await getPersistedGameEvents(this.db, row.id);
+    return {
+      game: gameIdentity(row, events.events.map((rowEvent) => rowEvent.envelope)),
+      events,
+      matchAccess,
+    };
   }
 
   /**
@@ -1188,15 +1257,15 @@ export class ProductionGameMcpReadModel {
     gameId: string,
     players: readonly GamePlayerRow[],
     access: ProductionGameMcpAccess,
+    preloadedMatchAccess?: MatchAccessContext | null,
   ): Promise<GamePlayerRow[]> {
     if (!isGamesSubjectAccess(access)) return [...players];
-    const resolution = await resolveMatchAccessContext(this.db, {
-      subjectUserId: access.userId,
-      gameIdOrSlug: gameId,
-    });
-    if (resolution.status !== "resolved") return [];
-    const owned = resolution.context.ownedPlayerIds;
-    const ownedProfiles = resolution.context.ownedAgentProfileIds;
+    const context = preloadedMatchAccess !== undefined
+      ? preloadedMatchAccess
+      : await this.resolveSubjectMatchAccess(gameId, access);
+    if (!context) return [];
+    const owned = context.ownedPlayerIds;
+    const ownedProfiles = context.ownedAgentProfileIds;
     return players.filter((player) =>
       owned.has(player.id) ||
       Boolean(player.agentProfileId && ownedProfiles.has(player.agentProfileId))
@@ -1221,24 +1290,41 @@ export class ProductionGameMcpReadModel {
     events: readonly CanonicalGameEvent[];
     actor: string;
     access: ProductionGameMcpAccess;
+    matchAccess?: MatchAccessContext | null;
   }): Promise<ProductionGameMcpAllianceContextRead | undefined> {
-    const selectablePlayers = await this.selectableAlliancePlayers(params.game.id, params.players, params.access);
+    const selectablePlayers = await this.selectableAlliancePlayers(
+      params.game.id,
+      params.players,
+      params.access,
+      params.matchAccess,
+    );
     const exactPlayerId = params.players.some((player) => player.id === params.actor);
     const selected = selectAlliancePlayer(params.players, selectablePlayers, exactPlayerId
       ? { gameIdOrSlug: params.game.id, playerId: params.actor }
       : { gameIdOrSlug: params.game.id, player: params.actor });
     if (selected.status !== "available") return undefined;
+    const transcriptRows = playerHasCompletedHuddle(params.events, selected.player.id)
+      ? await this.loadHuddleTranscriptRows(params.game.id)
+      : [];
     const fullFacts = buildAgentAllianceFacts({
       events: params.events,
       player: selected.player,
       playerNames: params.playerNames,
-      transcriptRows: await this.loadHuddleTranscriptRows(params.game.id),
+      transcriptRows,
     });
     return {
       player: playerRead(selected.player, params.playerNames),
       ...compactAgentAllianceFacts(fullFacts),
     };
   }
+}
+
+function playerHasCompletedHuddle(events: readonly CanonicalGameEvent[], playerId: string): boolean {
+  return events.some(
+    (event) =>
+      event.type === "alliance.huddle_completed"
+      && event.payload.session.speakerIds.includes(playerId),
+  );
 }
 
 function selectAlliancePlayer(

@@ -102,19 +102,33 @@ export async function readEpisodePresentations(db: Pick<DrizzleDB, "select" | "s
   if (!games.length) return new Map();
   const ids = games.map(g => g.id);
   const influenceIds = games.filter(game => game.gameKind === "influence").map(game => game.id);
+  const seasonIds = options.includeEpisodeNumbers === false
+    ? []
+    : [...new Set(games.flatMap(g => g.seasonId ? [g.seasonId] : []))];
   const [rows, castByGame, seasons, covers, publications] = await Promise.all([
     db.select().from(table).where(inArray(table.gameId, ids)),
     readEpisodeCast(db, games),
-    options.includeEpisodeNumbers === false ? Promise.resolve([]) : db.select({ id: schema.games.id, seasonId: schema.games.seasonId }).from(schema.games).where(inArray(schema.games.seasonId, [...new Set(games.flatMap(g => g.seasonId ? [g.seasonId] : [])), "__none__"])).orderBy(asc(schema.games.createdAt), asc(schema.games.id)),
-    db.selectDistinctOn([schema.visualScenes.gameId], { id: schema.visualScenes.id, gameId: schema.visualScenes.gameId, artifact: schema.visualScenes.imageArtifactId, plan: schema.visualScenes.plan }).from(schema.visualScenes).where(and(inArray(schema.visualScenes.gameId, influenceIds), eq(schema.visualScenes.roomId, "lobby"), eq(schema.visualScenes.status, "ready"))).orderBy(asc(schema.visualScenes.gameId), asc(schema.visualScenes.boundarySequence)),
-    db.selectDistinctOn([schema.visualMediaPublications.sceneId], {
-      sceneId: schema.visualMediaPublications.sceneId,
-      artifact: schema.visualMediaVersions.imageArtifactId,
-      plan: schema.visualMediaVersions.plan,
-    }).from(schema.visualMediaPublications)
-      .innerJoin(schema.visualMediaVersions, eq(schema.visualMediaVersions.id, schema.visualMediaPublications.versionId))
-      .where(inArray(schema.visualMediaPublications.gameId, influenceIds))
-      .orderBy(asc(schema.visualMediaPublications.sceneId), desc(schema.visualMediaPublications.revision)),
+    seasonIds.length
+      ? db.select({ id: schema.games.id, seasonId: schema.games.seasonId }).from(schema.games).where(inArray(schema.games.seasonId, seasonIds)).orderBy(asc(schema.games.createdAt), asc(schema.games.id))
+      : Promise.resolve([]),
+    influenceIds.length
+      ? db.selectDistinctOn([schema.visualScenes.gameId], { id: schema.visualScenes.id, gameId: schema.visualScenes.gameId, artifact: schema.visualScenes.imageArtifactId, plan: schema.visualScenes.plan }).from(schema.visualScenes).where(and(inArray(schema.visualScenes.gameId, influenceIds), eq(schema.visualScenes.roomId, "lobby"), eq(schema.visualScenes.status, "ready"))).orderBy(asc(schema.visualScenes.gameId), asc(schema.visualScenes.boundarySequence))
+      : Promise.resolve([]),
+    influenceIds.length
+      ? db.selectDistinctOn([schema.visualMediaPublications.sceneId], {
+          sceneId: schema.visualMediaPublications.sceneId,
+          artifact: schema.visualMediaVersions.imageArtifactId,
+          plan: schema.visualMediaVersions.plan,
+        }).from(schema.visualMediaPublications)
+          .innerJoin(schema.visualScenes, eq(schema.visualScenes.id, schema.visualMediaPublications.sceneId))
+          .innerJoin(schema.visualMediaVersions, eq(schema.visualMediaVersions.id, schema.visualMediaPublications.versionId))
+          .where(and(
+            inArray(schema.visualMediaPublications.gameId, influenceIds),
+            eq(schema.visualScenes.roomId, "lobby"),
+            eq(schema.visualScenes.status, "ready"),
+          ))
+          .orderBy(asc(schema.visualMediaPublications.sceneId), desc(schema.visualMediaPublications.revision))
+      : Promise.resolve([]),
   ]);
   const published = new Map(publications.map(p => [p.sceneId, p]));
   const selectedCovers = covers.map(c => { const p = published.get(c.id); return p ? { ...c, artifact: p.artifact, plan: p.plan } : c; });
@@ -130,12 +144,16 @@ export async function readEpisodePresentations(db: Pick<DrizzleDB, "select" | "s
 }
 
 export async function readEpisodePreview(db: DrizzleDB, game: EpisodeGame) {
-  const episode = (await readEpisodePresentations(db, [game])).get(game.id)!;
-  const media = await getPublicPostgameMedia(db, game.id);
+  const [episodeMap, media, visual, alliances] = await Promise.all([
+    readEpisodePresentations(db, [game]),
+    getPublicPostgameMedia(db, game.id),
+    game.gameKind === "influence" ? readViewerMedia(db, game.id) : Promise.resolve(null),
+    game.gameKind === "influence" ? getPersistedGameEvents(db, game.id) : Promise.resolve(null),
+  ]);
+  const episode = episodeMap.get(game.id)!;
   const frames: EpisodeFrame[] = [];
   // Werewolf previews never inspect pack scenes or the surviving village.
-  if (game.gameKind === "influence") {
-    const [visual, alliances] = await Promise.all([readViewerMedia(db, game.id), getPersistedGameEvents(db, game.id)]);
+  if (game.gameKind === "influence" && visual && alliances) {
     // Full original cast and lobby only: later, smaller casts reveal eliminations.
     for (const scene of visual.scenes.filter(s => s.roomId === "lobby" && s.participantIds.length === episode.cast.length && episode.cast.every(p => s.participantIds.includes(p.id))).slice(0, 4)) frames.push({ id: scene.id, kind: "scene", label: "Inside the House", imageUrl: scene.imageUrl });
     // Activation-time membership, before any elimination. Never use latest alliance membership.

@@ -1,10 +1,10 @@
 import { canonicalJson } from "@influence/prompt-lab-protocol";
-import { createRetrospectiveDefinition, RetrospectiveContractError, type RetrospectiveInputV1 } from "../retrospective";
+import { createRetrospectiveDefinition, RetrospectiveContractError, type RetrospectiveInputV1, type RetrospectiveOutcomeSource } from "../retrospective";
 import { appendRetrospectiveSection, freezeRetrospectiveGame, type RetrospectiveCapacityPolicy } from "../retrospective-context";
 import { werewolfRetrospectivePerspective } from "./retrospective-perspective";
 import { werewolfRetrospectiveSpeakerIds } from "./retrospective-order";
-import { applyWerewolfEvent, replayWerewolf } from "./rules";
-import type { WerewolfEvent, WerewolfState } from "./types";
+import { applyWerewolfEvent } from "./rules";
+import type { WerewolfEvent, WerewolfPhase, WerewolfState } from "./types";
 
 function werewolfFact(event: WerewolfEvent, projectionVersion: 1 | 2 | 3): unknown {
   switch (event.type) {
@@ -43,36 +43,68 @@ function werewolfFact(event: WerewolfEvent, projectionVersion: 1 | 2 | 3): unkno
   throw new RetrospectiveContractError(`Unsupported retrospective event: ${String(unhandled)}`);
 }
 
+interface ReplayedWerewolfRetrospective {
+  final: WerewolfState;
+  outcome: RetrospectiveOutcomeSource;
+  prefix: readonly WerewolfEvent[];
+  original: WerewolfState;
+  speakerIds: string[];
+  wolfIds: string[];
+  dayByIndex: number[];
+  phaseByIndex: WerewolfPhase[];
+}
+
+function replayForRetrospective(events: readonly WerewolfEvent[]): ReplayedWerewolfRetrospective {
+  let state: WerewolfState | null = null;
+  let original: WerewolfState | null = null;
+  const dayByIndex: number[] = [];
+  const phaseByIndex: WerewolfPhase[] = [];
+  for (const event of events) {
+    state = applyWerewolfEvent(state, event);
+    if (!original) {
+      dayByIndex.push(state.day);
+      phaseByIndex.push(state.phase);
+      if (state.retrospectiveOutcomeSource && event.sequence === state.retrospectiveOutcomeSource.eventSequence) {
+        original = state;
+      }
+    }
+  }
+  if (!state) throw new Error("Werewolf event history is empty");
+  const outcome = state.retrospectiveOutcomeSource;
+  if (!outcome || !original) throw new RetrospectiveContractError("Werewolf retrospective requires its canonical outcome");
+  const prefix = events.slice(0, outcome.eventSequence);
+  const speakerIds = werewolfRetrospectiveSpeakerIds(original);
+  const wolfIds = original.players.filter(player => original.roles[player.id] === "werewolf").map(player => player.id);
+  return { final: state, outcome, prefix, original, speakerIds, wolfIds, dayByIndex, phaseByIndex };
+}
+
 export function compileWerewolfRetrospective(events: readonly WerewolfEvent[]) {
-  const current = compileProjection(events, 3);
+  const replayed = replayForRetrospective(events);
+  const current = compileProjection(replayed, 3);
   if (!current.definition || canonicalJson(createRetrospectiveDefinition(current.input, current.speakerIds)) === canonicalJson(current.definition)) return current;
-  const preItems = compileProjection(events, 2);
+  const preItems = compileProjection(replayed, 2);
   if (canonicalJson(createRetrospectiveDefinition(preItems.input, preItems.speakerIds)) === canonicalJson(preItems.definition)) return preItems;
   // Frozen inputs and prepared speaker contexts predate solo-target provenance.
   // Adopt that exact original contract only when its complete definition matches.
-  const historical = compileProjection(events, 1);
+  const historical = compileProjection(replayed, 1);
   if (canonicalJson(createRetrospectiveDefinition(historical.input, historical.speakerIds)) === canonicalJson(historical.definition)) return historical;
   throw new RetrospectiveContractError("Retrospective source/order differs from the already frozen definition");
 }
 
-function compileProjection(events: readonly WerewolfEvent[], projectionVersion: 1 | 2 | 3) {
-  const final = replayWerewolf(events), outcome = final.retrospectiveOutcomeSource;
-  if (!outcome) throw new RetrospectiveContractError("Werewolf retrospective requires its canonical outcome");
-  const prefix = events.slice(0, outcome.eventSequence), original = replayWerewolf(prefix);
-  const speakerIds = werewolfRetrospectiveSpeakerIds(original);
+function compileProjection(replayed: ReplayedWerewolfRetrospective, projectionVersion: 1 | 2 | 3) {
+  const { final, outcome, prefix, original, speakerIds, wolfIds, dayByIndex, phaseByIndex } = replayed;
   const input: RetrospectiveInputV1 = { version: 1, outcome, sections: [], dialogue: [] };
-  let state: WerewolfState | null = null;
-  for (const event of prefix) {
-    state = applyWerewolfEvent(state, event);
+  for (let i = 0; i < prefix.length; i++) {
+    const event = prefix[i]!;
     if (event.type === "werewolf.action_accepted" && event.payload.action === "speaking_priority") continue;
-    appendRetrospectiveSection(input.sections, `day:${state.day}/${state.phase}`, event.sequence,
+    appendRetrospectiveSection(input.sections, `day:${dayByIndex[i]!}/${phaseByIndex[i]!}`, event.sequence,
       `${event.type} ${canonicalJson(werewolfFact(event, projectionVersion))}`);
     if (event.type === "werewolf.action_accepted" && event.payload.decision.kind !== "target" && event.payload.decision.kind !== "speaking_priority" && event.payload.decision.text !== null) {
       const packOnly = event.payload.action === "pack_talk" || event.payload.action === "pack_propose";
       const privateAside = projectionVersion >= 2 && (event.payload.decision.kind === "solo_target" || event.payload.decision.kind === "item_use");
       input.dialogue.push({ eventSequence: event.sequence, source: { kind: "canonical_event", sequence: event.sequence },
         actorId: event.payload.actorId, scope: privateAside ? "private" : packOnly ? "pack" : "public",
-        audiencePlayerIds: privateAside ? [event.payload.actorId] : packOnly ? original.players.filter(player => original.roles[player.id] === "werewolf").map(player => player.id) : [],
+        audiencePlayerIds: privateAside ? [event.payload.actorId] : packOnly ? [...wolfIds] : [],
         text: event.payload.decision.text });
     }
   }

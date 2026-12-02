@@ -146,17 +146,6 @@ export function createEmptyProjection(gameId: UUID): CanonicalGameProjection {
   };
 }
 
-function cloneVoteTally(tally: VoteTally): VoteTally {
-  return {
-    empowerVotes: { ...tally.empowerVotes },
-    exposeVotes: { ...tally.exposeVotes },
-  };
-}
-
-function cloneCouncilTally(tally: CouncilVoteTally): CouncilVoteTally {
-  return { votes: { ...tally.votes } };
-}
-
 function cloneEndgameTally(tally: EndgameEliminationTally): EndgameEliminationTally {
   return { votes: { ...tally.votes } };
 }
@@ -295,20 +284,27 @@ export function applyCanonicalEvent(
       break;
     }
     case "vote.cast": {
-      projection.currentVoteTally.empowerVotes[event.payload.voterId] = event.payload.empowerTarget;
+      const empowerVotes = { ...projection.currentVoteTally.empowerVotes, [event.payload.voterId]: event.payload.empowerTarget };
+      const exposeVotes = { ...projection.currentVoteTally.exposeVotes };
       if (event.payload.exposeTarget) {
-        projection.currentVoteTally.exposeVotes[event.payload.voterId] = event.payload.exposeTarget;
+        exposeVotes[event.payload.voterId] = event.payload.exposeTarget;
       } else {
-        delete projection.currentVoteTally.exposeVotes[event.payload.voterId];
+        delete exposeVotes[event.payload.voterId];
       }
+      projection.currentVoteTally = { empowerVotes, exposeVotes };
       break;
     }
     case "vote.empower_vote_cleared": {
-      delete projection.currentVoteTally.empowerVotes[event.payload.voterId];
+      const empowerVotes = { ...projection.currentVoteTally.empowerVotes };
+      delete empowerVotes[event.payload.voterId];
+      projection.currentVoteTally = { empowerVotes, exposeVotes: { ...projection.currentVoteTally.exposeVotes } };
       break;
     }
     case "vote.empower_revote_cast": {
-      projection.currentVoteTally.empowerVotes[event.payload.voterId] = event.payload.target;
+      projection.currentVoteTally = {
+        empowerVotes: { ...projection.currentVoteTally.empowerVotes, [event.payload.voterId]: event.payload.target },
+        exposeVotes: { ...projection.currentVoteTally.exposeVotes },
+      };
       break;
     }
     case "vote.empower_tally_resolved": {
@@ -415,7 +411,9 @@ export function applyCanonicalEvent(
       break;
     }
     case "council.vote_cast": {
-      projection.currentCouncilTally.votes[event.payload.voterId] = event.payload.target;
+      projection.currentCouncilTally = {
+        votes: { ...projection.currentCouncilTally.votes, [event.payload.voterId]: event.payload.target },
+      };
       break;
     }
     case "council.elimination_resolved": {
@@ -502,8 +500,6 @@ export function applyCanonicalEvent(
     }
   }
 
-  projection.currentVoteTally = cloneVoteTally(projection.currentVoteTally);
-  projection.currentCouncilTally = cloneCouncilTally(projection.currentCouncilTally);
   return projection;
 }
 

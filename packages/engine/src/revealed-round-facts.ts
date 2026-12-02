@@ -1,7 +1,13 @@
 import type { CanonicalGameEvent } from "./canonical-events";
 import { formatResolutionAggregate, type LaunchFormatId } from "./formats";
 import { resolveGameKernel, type GameKernel } from "./game-kernel";
-import { replayCanonicalEvents, type CanonicalGameProjection } from "./game-projection";
+import {
+  applyCanonicalEvent,
+  createEmptyProjection,
+  replayCanonicalEvents,
+  type CanonicalGameProjection,
+  type ProjectedPlayer,
+} from "./game-projection";
 import { PlayerStatus, type Phase, type PowerActionType, type UUID } from "./types";
 import {
   projectFormatBallotPresentation,
@@ -272,6 +278,104 @@ export interface RevealedRoundFactsRead {
   availability: RevealedRoundFactsAvailability;
 }
 
+export type RoundFactsProjectionContext = Pick<
+  CanonicalGameProjection,
+  "round" | "phase" | "playerOrder" | "players" | "formatManifest" | "lastEmpoweredFromRegularRounds"
+>;
+
+export interface CanonicalReplayWithRounds {
+  projection: CanonicalGameProjection;
+  monotonicRounds: boolean;
+  roundNumbers: number[];
+  roundEvents: Map<number, CanonicalGameEvent[]>;
+  roundSnapshots: Map<number, RoundFactsProjectionContext>;
+}
+
+export function snapshotRoundFactsProjection(
+  projection: CanonicalGameProjection,
+): RoundFactsProjectionContext {
+  const players: Record<UUID, ProjectedPlayer> = {};
+  for (const id of projection.playerOrder) {
+    const player = projection.players[id];
+    if (player) {
+      players[id] = {
+        id: player.id,
+        name: player.name,
+        status: player.status,
+        shielded: player.shielded,
+      };
+    }
+  }
+  return {
+    round: projection.round,
+    phase: projection.phase,
+    playerOrder: [...projection.playerOrder],
+    players,
+    formatManifest: [...projection.formatManifest],
+    lastEmpoweredFromRegularRounds: projection.lastEmpoweredFromRegularRounds,
+  };
+}
+
+/**
+ * Single-pass canonical replay that groups per-round events and captures lightweight
+ * round-boundary player/phase snapshots whenever event rounds are monotonic.
+ * Non-monotonic logs fall back cleanly to filtered prefix replay without altering semantics.
+ */
+export function replayCanonicalEventsWithRounds(
+  events: readonly CanonicalGameEvent[],
+): CanonicalReplayWithRounds {
+  const first = events[0];
+  if (!first) {
+    throw new Error("Cannot replay an empty canonical event log");
+  }
+
+  const projection = createEmptyProjection(first.gameId);
+  const roundEvents = new Map<number, CanonicalGameEvent[]>();
+  const roundSnapshots = new Map<number, RoundFactsProjectionContext>();
+  let maxRound = -Infinity;
+  let monotonicRounds = true;
+  let activePositiveRound = 0;
+
+  for (const event of events) {
+    if (event.round < maxRound) {
+      monotonicRounds = false;
+      roundSnapshots.clear();
+    } else {
+      if (monotonicRounds && activePositiveRound > 0 && event.round > activePositiveRound) {
+        roundSnapshots.set(activePositiveRound, snapshotRoundFactsProjection(projection));
+      }
+      maxRound = event.round;
+    }
+
+    applyCanonicalEvent(projection, event);
+
+    if (event.round > 0) {
+      let bucket = roundEvents.get(event.round);
+      if (!bucket) {
+        bucket = [];
+        roundEvents.set(event.round, bucket);
+      }
+      bucket.push(event);
+      if (monotonicRounds) {
+        activePositiveRound = event.round;
+      }
+    }
+  }
+
+  if (monotonicRounds && activePositiveRound > 0) {
+    roundSnapshots.set(activePositiveRound, snapshotRoundFactsProjection(projection));
+  }
+
+  const roundNumbers = [...roundEvents.keys()].sort((left, right) => left - right);
+  return {
+    projection,
+    monotonicRounds,
+    roundNumbers,
+    roundEvents,
+    roundSnapshots,
+  };
+}
+
 export interface BuildRevealedRoundFactsOptions {
   events: readonly CanonicalGameEvent[];
   round?: number;
@@ -282,6 +386,12 @@ export interface BuildRevealedRoundFactsOptions {
    * Callers with a stored column should pass the resolved kernel from resolveGameKernel.
    */
   kernel?: GameKernel;
+  /** Optional already-validated projection over all events to avoid replaying history again. */
+  latestProjection?: RoundFactsProjectionContext;
+  /** Optional validated projection through the target round (events where event.round <= round). */
+  roundProjection?: RoundFactsProjectionContext;
+  /** Optional pre-filtered events for the target round. */
+  roundEvents?: readonly CanonicalGameEvent[];
 }
 
 type EventOf<TType extends CanonicalGameEvent["type"]> = Extract<CanonicalGameEvent, { type: TType }>;
@@ -315,16 +425,20 @@ export function buildRevealedRoundFacts(options: BuildRevealedRoundFactsOptions)
     return unavailableFactsRead(round, eventLogStatus, projectionStatus, includeClassicPowerCouncil);
   }
 
-  let latestProjection: CanonicalGameProjection;
-  try {
-    latestProjection = replayCanonicalEvents(options.events);
-  } catch {
-    const round = options.round ?? latestRound(options.events);
-    return unavailableFactsRead(round, eventLogStatus, projectionStatus, includeClassicPowerCouncil);
+  let latestProjection: RoundFactsProjectionContext;
+  if (options.latestProjection) {
+    latestProjection = options.latestProjection;
+  } else {
+    try {
+      latestProjection = replayCanonicalEvents(options.events);
+    } catch {
+      const round = options.round ?? latestRound(options.events);
+      return unavailableFactsRead(round, eventLogStatus, projectionStatus, includeClassicPowerCouncil);
+    }
   }
 
   const round = options.round ?? latestProjection.round;
-  const roundEvents = options.events.filter((event) => event.round === round);
+  const roundEvents = options.roundEvents ?? options.events.filter((event) => event.round === round);
   if (roundEvents.length === 0) {
     return {
       roundFacts: emptyRoundFacts(
@@ -344,11 +458,15 @@ export function buildRevealedRoundFacts(options: BuildRevealedRoundFactsOptions)
     };
   }
 
-  let roundProjection = latestProjection;
-  try {
-    roundProjection = replayCanonicalEvents(options.events.filter((event) => event.round <= round));
-  } catch {
-    // Fall back to the latest trusted projection for player refs while reporting the replay issue.
+  let roundProjection: RoundFactsProjectionContext = latestProjection;
+  if (options.roundProjection) {
+    roundProjection = options.roundProjection;
+  } else if (options.events.some((event) => event.round > round)) {
+    try {
+      roundProjection = replayCanonicalEvents(options.events.filter((event) => event.round <= round));
+    } catch {
+      // Fall back to the latest trusted projection for player refs while reporting the replay issue.
+    }
   }
 
   const phase = roundPhase(roundEvents, round === latestProjection.round ? latestProjection.phase : roundProjection.phase);
@@ -381,7 +499,7 @@ export function buildRevealedRoundFacts(options: BuildRevealedRoundFactsOptions)
 
 function buildStandardVoteFacts(
   events: readonly CanonicalGameEvent[],
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
   includeExposeTargets: boolean,
 ): RevealedStandardVoteFacts {
   const voteEvents = eventsOfType(events, "vote.cast");
@@ -425,7 +543,7 @@ function buildStandardVoteFacts(
 
 function buildPowerFacts(
   events: readonly CanonicalGameEvent[],
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
   standardVote: RevealedStandardVoteFacts,
 ): RevealedPowerFacts {
   const actionEvent = latestEvent(events, "power.action_set");
@@ -471,7 +589,7 @@ function buildPowerFacts(
 
 function buildCouncilFacts(
   events: readonly CanonicalGameEvent[],
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
 ): RevealedCouncilFacts {
   const resolved = latestEvent(events, "council.elimination_resolved");
 
@@ -495,7 +613,7 @@ function buildCouncilFacts(
 
 function buildFormatFacts(
   events: readonly CanonicalGameEvent[],
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
 ): RevealedFormatFacts {
   const menu = latestEvent(events, "format.menu_offered");
   const selected = latestEvent(events, "format.selected");
@@ -703,7 +821,7 @@ function buildFormatFacts(
 
 function buildSafetyBounceFacts(
   events: readonly CanonicalGameEvent[],
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
   resolved: EventOf<"format.resolved"> | null,
   bounceStarted: EventOf<"format.safety_bounce_started"> | null,
   hasBouncePointers: boolean,
@@ -741,7 +859,7 @@ function buildSafetyBounceFacts(
  */
 function buildAcceptedFormatBallots(
   events: readonly CanonicalGameEvent[],
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
 ): RevealedFormatBallotEntry[] {
   const ballotEvents = eventsOfType(events, "format.ballot_cast");
   return ballotEvents.map((event) => ({
@@ -820,7 +938,7 @@ function availability(
 function buildEndgameFacts(
   roundEvents: readonly CanonicalGameEvent[],
   allEvents: readonly CanonicalGameEvent[],
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
   round: number,
 ): RevealedEndgameFacts | undefined {
   const stageSet = latestEvent(roundEvents, "endgame.stage_set");
@@ -1034,7 +1152,7 @@ function roundPhase(events: readonly CanonicalGameEvent[], fallback: Phase | nul
   return fallback;
 }
 
-function playerGroups(projection: CanonicalGameProjection): RevealedRoundFacts["players"] {
+function playerGroups(projection: RoundFactsProjectionContext): RevealedRoundFacts["players"] {
   const refs = projection.playerOrder.map((id) => ({
     player: projection.players[id],
     ref: playerRef(projection, id),
@@ -1049,14 +1167,14 @@ function playerGroups(projection: CanonicalGameProjection): RevealedRoundFacts["
   };
 }
 
-function playerRef(projection: CanonicalGameProjection, id: UUID): RevealedPlayerRef {
+function playerRef(projection: RoundFactsProjectionContext, id: UUID): RevealedPlayerRef {
   return {
     id,
     name: projection.players[id]?.name ?? id,
   };
 }
 
-function refOrNull(projection: CanonicalGameProjection, id: UUID | null | undefined): RevealedPlayerRef | null {
+function refOrNull(projection: RoundFactsProjectionContext, id: UUID | null | undefined): RevealedPlayerRef | null {
   return id ? playerRef(projection, id) : null;
 }
 
@@ -1078,14 +1196,14 @@ function latestEvent<TType extends CanonicalGameEvent["type"]>(
   return null;
 }
 
-function playerOrderIndex(projection: CanonicalGameProjection, id: UUID): number {
+function playerOrderIndex(projection: RoundFactsProjectionContext, id: UUID): number {
   const index = projection.playerOrder.indexOf(id);
   return index === -1 ? Number.MAX_SAFE_INTEGER : index;
 }
 
 function sortByPlayerOrder<T>(
   values: readonly T[],
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
   getPlayerId: (value: T) => UUID,
 ): T[] {
   return [...values].sort((left, right) => {
@@ -1096,7 +1214,7 @@ function sortByPlayerOrder<T>(
   });
 }
 
-function countsToVoteCounts(counts: Record<UUID, number>, projection: CanonicalGameProjection): RevealedVoteCount[] {
+function countsToVoteCounts(counts: Record<UUID, number>, projection: RoundFactsProjectionContext): RevealedVoteCount[] {
   return Object.entries(counts)
     .map(([playerId, votes]) => ({ player: playerRef(projection, playerId), votes }))
     .sort((left, right) => {
@@ -1107,7 +1225,7 @@ function countsToVoteCounts(counts: Record<UUID, number>, projection: CanonicalG
 
 function exposureScoresFromStandardVote(
   standardVote: RevealedStandardVoteFacts,
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
 ): RevealedVoteCount[] {
   if (standardVote.status !== "available") return [];
   const counts: Record<UUID, number> = {};
@@ -1119,7 +1237,7 @@ function exposureScoresFromStandardVote(
   return countsToVoteCounts(counts, projection);
 }
 
-function sortCouncilVotes(votes: Record<UUID, UUID>, projection: CanonicalGameProjection): Array<[UUID, UUID]> {
+function sortCouncilVotes(votes: Record<UUID, UUID>, projection: RoundFactsProjectionContext): Array<[UUID, UUID]> {
   return Object.entries(votes).sort(([leftVoter], [rightVoter]) => {
     const leftIndex = playerOrderIndex(projection, leftVoter);
     const rightIndex = playerOrderIndex(projection, rightVoter);
@@ -1130,7 +1248,7 @@ function sortCouncilVotes(votes: Record<UUID, UUID>, projection: CanonicalGamePr
 
 function sanitizeExposureResolution(
   value: Record<string, unknown> | undefined,
-  projection: CanonicalGameProjection,
+  projection: RoundFactsProjectionContext,
 ): RevealedExposureResolutionSummary {
   if (!value) return emptyExposureResolution("unavailable");
   return {

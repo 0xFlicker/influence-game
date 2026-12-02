@@ -99,15 +99,6 @@ Status legend:
 
 The [current list](../TODO.md) distinguishes implementation from remaining verification.
 
-### W18. Reuse validated projections for compact and detailed game results
-
-- Status: `ready` — promoted by operator request on 2026-11-30, superseding the earlier decision to wait for a latency signal.
-- Evidence: Discord's compact results reduce the model-facing payload, but the API still builds the full results first. Influence's completed-results builder replays the event history and builds every round's facts, each of which replays history again. Werewolf results also replay the history at multiple read layers. The actual latency and CPU impact have not yet been measured.
-- Scope: measure representative completed 12-player Influence and supported Werewolf games, including an older accepted game for each kind. Profile summary and selected-round/day reads, event validation, projection, serialization and repeated requests. Record baseline and after measurements under comparable conditions.
-- Implementation: reuse validated canonical state and game-specific result projections across the shared results readers; build the summary or the requested round/day without constructing every detailed round and vote pattern. Prefer a single-pass or incrementally reused projection when it preserves the existing semantics. Preserve the existing full results and MCP contracts and full detail on demand. Do not add a persisted snapshot or cache without measured need and an explicit validity, versioning and invalidation design.
-- Authority and access: retain canonical event integrity and lifecycle validation, historical version-specific reducers, completed and paused outcome semantics, visibility checks, Werewolf audience boundaries, and the distinction between public results and private reasoning. Keep Influence format `power`/`council` omission and sealed-ballot scoping; never infer results from dialogue or rewrite history.
-- Verification: compare summary, all round/day details and the existing full results against the current projection for current and historical games of both kinds, including corruption, unavailable outcomes, partial/paused retrospectives and denied access. Add representative multi-round and maximum-supported-cast regression fixtures, prove detail pagination does not lose entries, and report performance and correctness evidence before and after. Preserve normal game continuity; no size-only game failure.
-
 ### R35. Share the current replay moment across House game players
 
 - Status: `core implemented; validation follow-ups retained`
@@ -335,6 +326,19 @@ The [current workspace](agent-content-submissions.md) uses durable artwork jobs.
 - Format selection, Save or Eliminate and Safety Bounce still have distinct validation and fallback code in `InfluenceAgent`. Revisit extraction when a new format repeats one of those decisions. [Agent call sites](../packages/engine/src/agent.ts) · [Shared format surface](../packages/engine/src/formats/agent-surface.ts) · [Format integration tests](../packages/engine/src/__tests__/format-kernel-integration.test.ts)
 
 ## Closed / Removed
+
+### W18. Reuse validated projections for compact and detailed game results
+
+- Status: `closed` (2026-12-01).
+- Implemented:
+  - Influence: added single-pass `replayCanonicalEventsWithRounds` / `replayPersistedGameProjection`, extended `buildRevealedRoundFacts` to reuse validated `latestProjection`, per-round snapshots (`roundProjection`), and pre-grouped `roundEvents` (with automatic fallback for non-monotonic round logs), and added `buildCompletedGameResultsSummary` and `buildCompletedGameResultsRound` so compact summary, selected-round, and link-availability reads never construct unneeded round facts, format recaps, or vote patterns. Updated `completed-game-results.ts`, `house-game-results.ts`, `discord-reads.ts`, `discord-announcement-context.ts`, `postgame-analysis.ts`, `public-watch-intelligence.ts`, and `game-mcp/read-model.ts` (also removing the duplicate `games` table lookup on Influence results).
+  - Werewolf: added single-pass `replayWerewolfForResults`, `buildWerewolfResultsSummary`, and `buildWerewolfResultsDay` preserving v7–v14 reducers and omniscient cursor progression while eliminating the double replay in `house-game-results.ts`, avoiding `projectWerewolfEntry` cloning during results walks, and skipping full night/vote payload clones on compact summary, unrelated-day, and availability reads.
+- Measured before/after (50 iterations, median, provider-free local Bun benchmark):
+  - 12-player Influence format (214 events, 11 rounds): full results `1.049ms -> 0.228ms` (4.6x), Discord summary `0.949ms -> 0.061ms` (15.6x), Discord round-5 `0.878ms -> 0.062ms` (14.2x), link availability `1.049ms -> 0.043ms` (24.4x).
+  - 12-player Influence classic (198 events, 11 rounds): full results `0.930ms -> 0.142ms` (6.5x), Discord summary `0.846ms -> 0.054ms` (15.7x), Discord round-5 `0.789ms -> 0.051ms` (15.5x).
+  - 8-player Werewolf v14 (92 events): full/summary/day `9.452ms -> 4.593ms` (~2.06x).
+  - 8-player Werewolf v8 (48 events): full/summary/day `2.352ms -> 1.162ms` (~2.02x).
+- Verification: added 12-player format/classic and 8-player v8/v13–v14 parity tests, degraded/corrupt/denied-access assertions, and paginated multi-entry Werewolf Discord detail tests in [completed-game-results.test.ts](../packages/engine/src/__tests__/completed-game-results.test.ts), [werewolf-results.test.ts](../packages/engine/src/__tests__/werewolf-results.test.ts), and [house-game-results.test.ts](../packages/api/src/__tests__/house-game-results.test.ts). Verified `bun run check`, `bun run mcp:schemas:check`, `bun run test`, and `bun run test:postgres`.
 
 ### R34. Normalize literal null only for nullable structured response fields
 

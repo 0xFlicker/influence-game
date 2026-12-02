@@ -27,18 +27,22 @@ async function findPublicStartedWerewolf(db: Pick<DrizzleDB, "select">, id: stri
 /** One audience-safe prefix, plus an exact public version; no producer DTO escapes. */
 export async function readWerewolfPresentation(db: DrizzleDB, id: string, audience: WerewolfAudience, cursor?: number, publicationCutoff = new Date().toISOString()) {
   const game = await findPublicStartedWerewolf(db, id);
-  const ready = await audioReadySequence(db,game.id);
-  const events = (await readWerewolfNarratedEvents(db, game.id, audience)).filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
+  const [ready, rawEvents, rows] = await Promise.all([
+    audioReadySequence(db, game.id, game.config),
+    readWerewolfNarratedEvents(db, game.id, audience),
+    publishedWerewolfScenes(db, game.id, publicationCutoff, false, game.config),
+  ]);
+  const events = rawEvents.filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
   const awaitingOpening = JSON.parse(game.config).houseNarrationVersion === 1 && events.length === 1 && !events[0]?.houseNarrationCallIds;
   const frame = projectWerewolfPresentation(events, audience, ready === 0 || awaitingOpening ? 1 : cursor);
   if (ready === 0 || awaitingOpening) {frame.view={...frame.view,entries:[],cursor:0};frame.latestCursor=0;}
-  const rows = await publishedWerewolfScenes(db, game.id, publicationCutoff);
   const references = await werewolfReferenceMetadata(db, game.id, events.find(event => event.type === "werewolf.started")?.payload.players);
+  const referenceByPlayer = new Map(references.map(ref => [ref.profile.id, ref]));
   const { scene, permitted } = bindWerewolfScene(rows, game.id, audience, frame.view.cursor, publicationCutoff, frame);
   const root = `/api/werewolf/${encodeURIComponent(game.id)}`;
   const query = `audience=${audience}&cursor=${frame.view.cursor}&publishedBefore=${encodeURIComponent(publicationCutoff)}`;
   const view = { ...frame.view, players: frame.view.players.map(player => {
-    const reference = references.find(ref => ref.profile.id === player.id);
+    const reference = referenceByPlayer.get(player.id);
     return { ...player, avatarUrl: `${root}/characters/${encodeURIComponent(player.id)}?${query}`,
       fullBodyReferenceUrl: reference?.kind === "full_body" ? reference.transparentUrl ?? `${root}/characters/${encodeURIComponent(player.id)}?${query}&image=body` : null,
       ...(reference?.profile.headPosition ? { headRectangle: reference.profile.headPosition.rect } : {}) };
@@ -97,9 +101,17 @@ async function resolveFrozenWerewolfCharacter(db: Pick<DrizzleDB, "select">, gam
   return image === "portrait" && ref.bundled ? { url: null, profile: ref.profile } : null;
 }
 
-export async function publishedWerewolfScenes(db: Pick<DrizzleDB, "select">, gameId: string, publicationCutoff: string, strictCutoff = false) {
-  const [game] = await db.select({config:schema.games.config}).from(schema.games).where(eq(schema.games.id,gameId));
-  const recoveryIds: string[] = game ? JSON.parse(game.config).visualRecoveryPublications ?? [] : [];
+export async function publishedWerewolfScenes(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+  publicationCutoff: string,
+  strictCutoff = false,
+  gameConfig?: string,
+) {
+  const configText = gameConfig !== undefined
+    ? gameConfig
+    : (await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId)))[0]?.config;
+  const recoveryIds: string[] = configText ? JSON.parse(configText).visualRecoveryPublications ?? [] : [];
   const before = lte(schema.visualMediaPublications.createdAt, publicationCutoff);
 
   const rows = await db.select({ scene: schema.visualScenes, publication: schema.visualMediaPublications, version: schema.visualMediaVersions })
@@ -126,22 +138,35 @@ export function bindWerewolfScene(rows: Awaited<ReturnType<typeof publishedWerew
   const root = productionSnapshot ? `/api/admin/production/games/${encodeURIComponent(gameId)}/source` : `/api/werewolf/${encodeURIComponent(gameId)}`;
   const query = productionSnapshot ? `snapshot=${encodeURIComponent(JSON.stringify(productionSnapshot))}` : `audience=${audience}&cursor=${cursor}&publishedBefore=${encodeURIComponent(publicationCutoff)}`;
   const mediaUrl = (asset: string) => `${root}/media/${encodeURIComponent(asset)}?${query}`;
+  const participantSet = new Set(frame.participantIds);
   // Membership must match exactly: never substitute a future or pre-death cast.
-  const eligible = rows.filter(row => row.scene.roomId === frame.roomId && row.scene.boundarySequence <= frame.boundary
-    && (frame.purpose === "hunt" ? row.version.plan.direction?.purpose === "werewolf-hunt" && (row.version.plan.direction.doctorSaved === true) === ("doctorSaved" in frame && frame.doctorSaved === true)
-      : !row.version.plan.direction || row.version.plan.direction.purpose === `werewolf-${frame.purpose}`));
-  const latest = eligible.filter((row, index) => eligible.findIndex(other => other.scene.id === row.scene.id) === index);
-  const selected = latest.find(row => row.version.plan.cast.length === frame.participantIds.length && row.version.plan.cast.every(p => frame.participantIds.includes(p.id)));
+  const latest: typeof rows = [];
+  const seenLatest = new Set<string>();
+  for (const row of rows) {
+    if (seenLatest.has(row.scene.id)) continue;
+    if (row.scene.roomId !== frame.roomId || row.scene.boundarySequence > frame.boundary) continue;
+    if (frame.purpose === "hunt"
+      ? !(row.version.plan.direction?.purpose === "werewolf-hunt" && (row.version.plan.direction.doctorSaved === true) === ("doctorSaved" in frame && frame.doctorSaved === true))
+      : !(!row.version.plan.direction || row.version.plan.direction.purpose === `werewolf-${frame.purpose}`)) continue;
+    seenLatest.add(row.scene.id);
+    latest.push(row);
+  }
+  const selected = latest.find(row => row.version.plan.cast.length === frame.participantIds.length && row.version.plan.cast.every(p => participantSet.has(p.id)));
   const permitted = new Set<string>();
   const wolfForms: Record<string, string> = {};
   if (audience === "omniscient" && (frame.purpose === "pack" || frame.purpose === "hunt")) {
     // A missing hunt composite can still reuse forms from an earlier published pack.
     // Prefer the selected composition's forms, then the latest permitted version per scene.
-    const earlier = rows.filter(row => row.scene.boundarySequence <= frame.boundary);
-    const published = earlier.filter((row, index) => earlier.findIndex(other => other.scene.id === row.scene.id) === index);
+    const published: typeof rows = [];
+    const seenPublished = new Set<string>();
+    for (const row of rows) {
+      if (row.scene.boundarySequence > frame.boundary || seenPublished.has(row.scene.id)) continue;
+      seenPublished.add(row.scene.id);
+      published.push(row);
+    }
     for (const row of [...(selected ? [selected] : []), ...published]) {
       if (!["werewolf-pack", "werewolf-hunt"].includes(row.version.plan.direction?.purpose ?? "")) continue;
-      for (const member of row.version.plan.cast) if (frame.participantIds.includes(member.id) && !wolfForms[member.id] && member.variant?.kind === "werewolf" && member.variant.resolved) {
+      for (const member of row.version.plan.cast) if (participantSet.has(member.id) && !wolfForms[member.id] && member.variant?.kind === "werewolf" && member.variant.resolved) {
         permitted.add(member.referenceArtifactId);
         wolfForms[member.id] = mediaUrl(member.referenceArtifactId);
       }
@@ -168,18 +193,24 @@ export async function readWerewolfWatch(db: DrizzleDB, id: string, audience: Wer
   const [game] = await db.select().from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
   if (!game || !isViewerGame(game)) throw new WerewolfGameError("Game not found", 404);
   if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
-  const ready = await audioReadySequence(db,game.id);
-  const events = (await readWerewolfNarratedEvents(db, game.id, audience)).filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
-  const rows = await publishedWerewolfScenes(db, game.id, publicationCutoff);
-  const retakes = await readRetrospectivePresentation(db, game.id, events, publicationCutoff);
+  const [ready, rawEvents, rows, seats] = await Promise.all([
+    audioReadySequence(db, game.id, game.config),
+    readWerewolfNarratedEvents(db, game.id, audience),
+    publishedWerewolfScenes(db, game.id, publicationCutoff, false, game.config),
+    db.select({ id: schema.werewolfLobbySeats.id, modelPreference: schema.werewolfLobbySeats.modelPreference })
+      .from(schema.werewolfLobbySeats).where(eq(schema.werewolfLobbySeats.gameId, game.id)),
+  ]);
+  const events = rawEvents.filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
+  const openingPlayers = events.find(event => event.type === "werewolf.started")?.payload.players;
+  const [retakes, references] = await Promise.all([
+    readRetrospectivePresentation(db, game.id, events, publicationCutoff),
+    werewolfReferenceMetadata(db, game.id, openingPlayers),
+  ]);
   const projection = projectWerewolfWatch(events, audience, fromCursor, limit, (staging, cursor, ids) => {
     const {wolfForms} = bindWerewolfScene(rows, game.id, audience, cursor, publicationCutoff, staging);
     return ids.some(id => Boolean(wolfForms[id]));
   }, retakes);
-  const references = await werewolfReferenceMetadata(db, game.id, events.find(event => event.type === "werewolf.started")?.payload.players);
   const config = JSON.parse(game.config);
-  const seats = await db.select({ id: schema.werewolfLobbySeats.id, modelPreference: schema.werewolfLobbySeats.modelPreference })
-    .from(schema.werewolfLobbySeats).where(eq(schema.werewolfLobbySeats.gameId, game.id));
   const preferences = new Map(seats.map(seat => [seat.id, seat.modelPreference]));
   const watch = materializeWerewolfWatch(projection, { id: game.id, slug: game.slug, status: game.status, visualPaused: game.status === "suspended" && Boolean(werewolfVisualPause(config)) }, audience, publicationCutoff, rows, references);
   const awaitingOpening = config.houseNarrationVersion === 1 && events.length === 1 && !events[0]?.houseNarrationCallIds;
@@ -191,8 +222,11 @@ export async function readWerewolfWatchPosition(db: DrizzleDB, id: string, from:
   const [game] = await db.select().from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
   if (!game || !isViewerGame(game)) throw new WerewolfGameError("Game not found", 404);
   if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
-  const ready = await audioReadySequence(db, game.id);
-  const events = (await readWerewolfNarratedEvents(db, game.id)).filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
+  const [ready, rawEvents] = await Promise.all([
+    audioReadySequence(db, game.id, game.config),
+    readWerewolfNarratedEvents(db, game.id),
+  ]);
+  const events = rawEvents.filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
   if (ready === 0) throw new WerewolfGameError("This replay moment is not available.", 400);
   try { return mapWerewolfWatchCue(events, from, to, cursor, key); }
   catch (error) {

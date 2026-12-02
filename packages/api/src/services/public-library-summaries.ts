@@ -28,9 +28,10 @@ export function publicErrorInfo(
 
 /** Enrich only the already-selected Influence rows; selection and visibility are caller responsibilities. */
 export async function readPublicInfluenceSummaries(db: Pick<DrizzleDB, "select" | "selectDistinctOn">, rows: Array<typeof schema.games.$inferSelect>, options: { includeEpisodeNumbers: boolean; includeKernelHealth?: boolean }) {
-  const episodes = await readEpisodePresentations(db, rows, { includeEpisodeNumbers: options.includeEpisodeNumbers });
+  if (!rows.length) return [];
   const gameIds = rows.map((game) => game.id);
-  const [kernelHealthByGameId, watchSummaryReadsByGameId, seasonById, settlementStateByGameId] = await Promise.all([
+  const [episodes, kernelHealthByGameId, watchSummaryReadsByGameId, seasonById, settlementStateByGameId] = await Promise.all([
+    readEpisodePresentations(db, rows, { includeEpisodeNumbers: options.includeEpisodeNumbers }),
     options.includeKernelHealth === false ? Promise.resolve(new Map<string, RedactedKernelHealth>()) : getRedactedKernelHealthByGameId(db, gameIds),
     getGameWatchStateSummaryReadsByGameIds(db, gameIds),
     getGameSeasonIdentityMap(db, rows.map((game) => game.seasonId)),
@@ -98,10 +99,14 @@ type WerewolfSummaryRow = Pick<typeof schema.games.$inferSelect, "id" | "slug" |
 
 /** Enrich only selected Werewolf rows; selection and visibility are caller responsibilities. */
 export async function readPublicWerewolfSummaries(db: Pick<DrizzleDB, "select" | "selectDistinctOn">, rows: WerewolfSummaryRow[], options: { includeEpisodeNumbers: boolean }) {
-  const seats = rows.length ? await db.select({ gameId: schema.werewolfLobbySeats.gameId, total: count() }).from(schema.werewolfLobbySeats)
-    .where(inArray(schema.werewolfLobbySeats.gameId, rows.map(game => game.id))).groupBy(schema.werewolfLobbySeats.gameId) : [];
+  if (!rows.length) return [];
+  const waitingIds = rows.filter(game => game.status === "waiting").map(game => game.id);
+  const [seats, episodes] = await Promise.all([
+    waitingIds.length ? db.select({ gameId: schema.werewolfLobbySeats.gameId, total: count() }).from(schema.werewolfLobbySeats)
+      .where(inArray(schema.werewolfLobbySeats.gameId, waitingIds)).groupBy(schema.werewolfLobbySeats.gameId) : Promise.resolve([]),
+    readEpisodePresentations(db, rows, { includeEpisodeNumbers: options.includeEpisodeNumbers }),
+  ]);
   const joined = new Map(seats.map(row => [row.gameId, row.total]));
-  const episodes = await readEpisodePresentations(db, rows, { includeEpisodeNumbers: options.includeEpisodeNumbers });
   return rows.flatMap(({ config, endedAt, ...game }) => {
     try {
       return [{ ...game, completedAt: endedAt ?? undefined, episode: episodes.get(game.id), gameKind: "werewolf" as const, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.playerCount, modelLabel: modelLabelFromConfig(JSON.parse(config)) }];
