@@ -37,6 +37,7 @@ import {
 } from "../services/game-event-read-model.js";
 import {
   getPersistedGameProjection,
+  replayPersistedGameProjection,
 } from "../services/game-projection-read-model.js";
 import type { PersistedGameProjectionRead } from "../services/game-projection-read-model.js";
 import { MAX_TRACE_MANIFEST_LIMIT, PrivateTraceReadModel } from "../services/private-trace-read-model.js";
@@ -593,7 +594,9 @@ export class ProductionGameMcpReadModel {
     // by the engine. Participating-agent prompt context is a separate lane.
     const game = await this.requireGame(options.gameIdOrSlug, access);
     const events = await getPersistedGameEvents(this.db, game.id);
-    const projection = getPersistedGameProjection(events);
+    const replayed = replayPersistedGameProjection(events, { collectRoundSnapshots: true });
+    const roundReplay = replayed.roundReplay;
+    const targetRound = options.round ?? replayed.projection?.round;
     return {
       schemaVersion: 3,
       game,
@@ -602,7 +605,14 @@ export class ProductionGameMcpReadModel {
         kernel: game.gameKernel,
         round: options.round,
         eventLogStatus: events.status,
-        projectionStatus: projection.status,
+        projectionStatus: replayed.status,
+        latestProjection: replayed.projection ?? undefined,
+        roundProjection: targetRound !== undefined && roundReplay?.monotonicRounds
+          ? roundReplay.roundSnapshots.get(targetRound)
+          : undefined,
+        roundEvents: targetRound !== undefined && targetRound > 0 && roundReplay
+          ? (roundReplay.roundEvents.get(targetRound) ?? [])
+          : undefined,
       })),
     };
   }

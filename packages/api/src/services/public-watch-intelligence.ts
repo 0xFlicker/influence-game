@@ -22,7 +22,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
-import { getPersistedGameProjection } from "./game-projection-read-model.js";
+import { replayPersistedGameProjection } from "./game-projection-read-model.js";
 import { getGameWatchState } from "./game-watch-state.js";
 
 type PublicWatchIntelligenceDB = Pick<DrizzleDB, "select">;
@@ -259,12 +259,16 @@ async function buildPublicReceipts(
 ): Promise<PublicWatchIntelligenceReceipts> {
   const full = await getPersistedGameEvents(db, gameId);
   const events = throughEventSequence === undefined ? full : {...full, events: full.events.filter(event => event.sequence <= throughEventSequence)};
-  const projection = getPersistedGameProjection(events);
+  const replayed = replayPersistedGameProjection(events, { collectRoundSnapshots: true });
+  const roundReplay = replayed.roundReplay;
   const canonicalGameFacts = buildRevealedRoundFacts({
     events: events.events.map((event) => event.envelope),
     round,
     eventLogStatus: events.status,
-    projectionStatus: projection.status,
+    projectionStatus: replayed.status,
+    latestProjection: replayed.projection ?? undefined,
+    roundProjection: roundReplay?.monotonicRounds ? roundReplay.roundSnapshots.get(round) : undefined,
+    roundEvents: round > 0 && roundReplay ? (roundReplay.roundEvents.get(round) ?? []) : undefined,
   });
   const available = canonicalGameFacts.availability.canonicalFactsStatus === "available";
   return {

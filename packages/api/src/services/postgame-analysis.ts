@@ -14,7 +14,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
-import { getPersistedGameProjection } from "./game-projection-read-model.js";
+import { replayPersistedGameProjection } from "./game-projection-read-model.js";
 
 const DEFAULT_AGENT_GAME_LIMIT = 20;
 const MAX_AGENT_GAME_LIMIT = 100;
@@ -428,12 +428,14 @@ async function loadPostgameAnalysis(
     loadTerminalResult(db, game.id),
     getPersistedGameEvents(db, game.id),
   ]);
-  const persistedProjection = getPersistedGameProjection(persistedEvents);
+  const persistedProjection = replayPersistedGameProjection(persistedEvents, { collectRoundSnapshots: true });
   const playerNames = playerNameMap(players);
+  const events = persistedEvents.events.map((event) => event.envelope);
   const completedResults = buildCompletedGameResults({
-    events: persistedEvents.events.map((event) => event.envelope),
+    events,
     eventLogStatus: persistedEvents.status,
     projectionStatus: persistedProjection.status,
+    validatedReplay: persistedProjection.roundReplay ?? undefined,
     terminalResult: terminalResult
       ? {
           winnerId: terminalResult.winnerId,
@@ -453,7 +455,7 @@ async function loadPostgameAnalysis(
 
   const analysis = buildPostgameAnalysisProjection({
     completedResults,
-    events: persistedEvents.events.map((event) => event.envelope),
+    events,
     includeEvidence: options.includeEvidence,
   });
 

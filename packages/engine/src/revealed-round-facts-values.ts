@@ -4,7 +4,7 @@ import type {
 } from "./revealed-round-facts";
 import type { UUID } from "./types";
 
-export function exposureBenchEntries(value: unknown, projection: CanonicalGameProjection): RevealedExposureBenchEntry[] {
+export function exposureBenchEntries(value: unknown, projection: Pick<CanonicalGameProjection, "players">): RevealedExposureBenchEntry[] {
   if (!Array.isArray(value)) return [];
   const entries: RevealedExposureBenchEntry[] = [];
   for (const item of value) {

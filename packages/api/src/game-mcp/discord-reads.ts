@@ -7,7 +7,11 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { HouseInspectionError, houseGameIdentity, houseOwnedGameIds } from "../services/house-game-access.js";
 import { readHouseGame } from "../services/house-game-inspection.js";
-import { readHouseGameResults } from "../services/house-game-results.js";
+import {
+  hasHouseGameResults,
+  readHouseGameResultsRound,
+  readHouseGameResultsSummary,
+} from "../services/house-game-results.js";
 import { fitHousePage } from "../services/house-read-cursor.js";
 import { isViewerGame, storedGameVisibility } from "../services/game-visibility.js";
 import { resolveMatchAccessContext } from "../services/match-access-context.js";
@@ -279,7 +283,7 @@ export async function resolveDiscordHouseLink(db: DrizzleDB, grant: DiscordGrant
   const game = { status: found, kind: "game" as const, reference, gameKind, audience };
   if (mode === undefined) return { ...game, url: publicOrigin + gameHref(slug) };
   if (mode === "results") {
-    return (await readHouseGameResults(db, reference)).ok
+    return (await hasHouseGameResults(db, reference))
       ? { ...game, url: publicOrigin + gameResultsHref(slug) }
       : linkNotFound;
   }
@@ -426,36 +430,31 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
   const id = match.row.id;
   if (name === "read_results") {
     if (input.after !== undefined && input.round === undefined) throw new HouseInspectionError("invalid_input", "A round is required for continuation");
-    const read = await readHouseGameResults(db, id);
-    if (!read.ok) throw new HouseInspectionError(read.status === "not_found" ? "not_accessible" : read.status, read.error);
-    const result = { game: read.game, gameKind: read.gameKind };
-    if (read.gameKind === "influence") {
-      if (input.round !== undefined) {
-        if (input.after !== undefined) throw new HouseInspectionError("invalid_input", "Influence round details do not have a continuation");
-        const round = read.results.rounds.find(item => item.round === input.round);
-        if (!round) throw new HouseInspectionError("invalid_input", "Round not found");
-        return withoutArt({ schemaVersion: 1, result, round });
-      }
-      const { summary, players, eliminationOrder, jury, availability, source, rounds } = read.results;
-      return withoutArt({ schemaVersion: 1, result, source, availability, summary, players, eliminationOrder,
-        jury: { status: jury.status, voteCounts: jury.voteCounts, winner: jury.winner, method: jury.method },
-        rounds: rounds.map(round => ({ round: round.round, empowered: round.canonicalFacts.roundFacts.standardVote.empowered,
-          format: round.formatRecap?.selectedFormatId ?? null,
-          eliminations: eliminationOrder.filter(item => item.round === round.round) })) });
-    }
-    const { results } = read;
     if (input.round !== undefined) {
-      const entries = results.recap.filter(item => item.day === input.round);
+      const read = await readHouseGameResultsRound(db, id, Number(input.round));
+      if (!read.ok) throw new HouseInspectionError(read.status === "not_found" ? "not_accessible" : read.status, read.error);
+      const result = { game: read.game, gameKind: read.gameKind };
+      if (read.gameKind === "influence") {
+        if (input.after !== undefined) throw new HouseInspectionError("invalid_input", "Influence round details do not have a continuation");
+        if (!read.round) throw new HouseInspectionError("invalid_input", "Round not found");
+        return withoutArt({ schemaVersion: 1, result, round: read.round });
+      }
+      const entries = read.entries;
       if (!entries.length || after >= entries.length) throw new HouseInspectionError("invalid_input", "Day or continuation not found");
       return fitHousePage(count => withoutArt({ schemaVersion: 1, result, day: input.round,
         entries: entries.slice(after, after + count), nextAfter: after + count < entries.length ? after + count : null }),
       Math.min(5, entries.length - after));
     }
+    const read = await readHouseGameResultsSummary(db, id);
+    if (!read.ok) throw new HouseInspectionError(read.status === "not_found" ? "not_accessible" : read.status, read.error);
+    const result = { game: read.game, gameKind: read.gameKind };
+    if (read.gameKind === "influence") {
+      const { summary, players, eliminationOrder, jury, availability, source, rounds } = read.results;
+      return withoutArt({ schemaVersion: 1, result, source, availability, summary, players, eliminationOrder, jury, rounds });
+    }
+    const { results } = read;
     return withoutArt({ schemaVersion: 1, result, availability: { status: "available" }, outcome: results.outcome, rulesVersion: results.rulesVersion,
-      day: results.day, maxDays: results.maxDays, source: results.source, players: results.players,
-      rounds: results.recap.map(entry => ({ day: entry.day, kind: entry.kind, source: entry.source,
-        eliminatedId: entry.kind === "night" ? entry.result.killedId : entry.result.eliminatedId,
-        ...(entry.kind === "night" && entry.result.snipe?.killedId ? { snipeKilledId: entry.result.snipe.killedId } : {}) })) });
+      day: results.day, maxDays: results.maxDays, source: results.source, players: results.players, rounds: results.rounds });
   }
   if (name === "read_game") {
     const read = await readHouseGame(db, { gameIdOrSlug: id, audience: discordWatchAudience(grant, match, input.audience), cursor, view: "replay", limit: 8 });

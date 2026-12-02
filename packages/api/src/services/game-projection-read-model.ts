@@ -1,8 +1,11 @@
 import {
   applyCanonicalEvent,
   type CanonicalGameProjection,
+  type CanonicalReplayWithRounds,
   createEmptyProjection,
   retrospectiveProgress, type RetrospectiveProgress,
+  type RoundFactsProjectionContext,
+  snapshotRoundFactsProjection,
 } from "@influence/engine";
 import type {
   PersistedEventDiagnostic,
@@ -180,9 +183,22 @@ export function summarizeCanonicalProjection(
   };
 }
 
-export function getPersistedGameProjection(
+export interface PersistedGameProjectionReplay {
+  status: ProjectionReplayStatus;
+  projection: CanonicalGameProjection | null;
+  roundReplay: CanonicalReplayWithRounds | null;
+  replayedEventCount: number;
+  diagnostics: Array<PersistedEventDiagnostic | ProjectionReplayDiagnostic>;
+}
+
+/**
+ * Single-pass canonical replay over persisted events returning the validated projection
+ * (and optional per-round snapshots/event buckets) so callers never replay history again.
+ */
+export function replayPersistedGameProjection(
   persistedEvents: PersistedGameEventsRead,
-): PersistedGameProjectionRead {
+  options?: { collectRoundSnapshots?: boolean },
+): PersistedGameProjectionReplay {
   const diagnostics: Array<PersistedEventDiagnostic | ProjectionReplayDiagnostic> = [
     ...persistedEvents.diagnostics,
   ];
@@ -190,7 +206,8 @@ export function getPersistedGameProjection(
   if (persistedEvents.status === "empty") {
     return {
       status: "empty",
-      summary: null,
+      projection: null,
+      roundReplay: null,
       replayedEventCount: 0,
       diagnostics,
     };
@@ -199,23 +216,71 @@ export function getPersistedGameProjection(
   if (persistedEvents.events.length === 0) {
     return {
       status: "failed",
-      summary: null,
+      projection: null,
+      roundReplay: null,
       replayedEventCount: 0,
       diagnostics,
     };
   }
 
-  let projection = createEmptyProjection(persistedEvents.gameId);
+  const collectRoundSnapshots = Boolean(options?.collectRoundSnapshots);
+  const projection = createEmptyProjection(persistedEvents.gameId);
+  const roundEvents = collectRoundSnapshots ? new Map<number, typeof persistedEvents.events[number]["envelope"][]>() : null;
+  const roundSnapshots = collectRoundSnapshots ? new Map<number, RoundFactsProjectionContext>() : null;
+  let maxRound = -Infinity;
+  let monotonicRounds = true;
+  let activePositiveRound = 0;
   let replayedEventCount = 0;
 
   try {
-    for (const event of persistedEvents.events) {
-      projection = applyCanonicalEvent(projection, event.envelope);
+    for (const row of persistedEvents.events) {
+      const event = row.envelope;
+      if (collectRoundSnapshots) {
+        if (event.round < maxRound) {
+          monotonicRounds = false;
+          roundSnapshots!.clear();
+        } else {
+          if (monotonicRounds && activePositiveRound > 0 && event.round > activePositiveRound) {
+            roundSnapshots!.set(activePositiveRound, snapshotRoundFactsProjection(projection));
+          }
+          maxRound = event.round;
+        }
+      }
+
+      applyCanonicalEvent(projection, event);
       replayedEventCount += 1;
+
+      if (collectRoundSnapshots && event.round > 0) {
+        let bucket = roundEvents!.get(event.round);
+        if (!bucket) {
+          bucket = [];
+          roundEvents!.set(event.round, bucket);
+        }
+        bucket.push(event);
+        if (monotonicRounds) {
+          activePositiveRound = event.round;
+        }
+      }
     }
+
+    if (collectRoundSnapshots && monotonicRounds && activePositiveRound > 0) {
+      roundSnapshots!.set(activePositiveRound, snapshotRoundFactsProjection(projection));
+    }
+
+    const roundReplay: CanonicalReplayWithRounds | null = collectRoundSnapshots
+      ? {
+          projection,
+          monotonicRounds,
+          roundNumbers: [...roundEvents!.keys()].sort((left, right) => left - right),
+          roundEvents: roundEvents!,
+          roundSnapshots: roundSnapshots!,
+        }
+      : null;
+
     return {
       status: persistedEvents.status === "complete" ? "complete" : "incomplete",
-      summary: summarizeCanonicalProjection(projection),
+      projection,
+      roundReplay,
       replayedEventCount,
       diagnostics,
     };
@@ -229,11 +294,24 @@ export function getPersistedGameProjection(
     });
     return {
       status: "failed",
-      summary: null,
+      projection: null,
+      roundReplay: null,
       replayedEventCount,
       diagnostics,
     };
   }
+}
+
+export function getPersistedGameProjection(
+  persistedEvents: PersistedGameEventsRead,
+): PersistedGameProjectionRead {
+  const replayed = replayPersistedGameProjection(persistedEvents);
+  return {
+    status: replayed.status,
+    summary: replayed.projection ? summarizeCanonicalProjection(replayed.projection) : null,
+    replayedEventCount: replayed.replayedEventCount,
+    diagnostics: replayed.diagnostics,
+  };
 }
 
 /**
