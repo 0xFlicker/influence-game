@@ -18,7 +18,7 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
-import { getPersistedGameEvents } from "./game-event-read-model.js";
+import { getPersistedGameEvents, type PersistedGameEventsRead } from "./game-event-read-model.js";
 import { replayPersistedGameProjection } from "./game-projection-read-model.js";
 
 type CompletedResultsDB = Pick<DrizzleDB, "select">;
@@ -102,13 +102,17 @@ interface ValidatedInfluenceResultsState {
 async function loadValidatedInfluenceResultsState(
   db: CompletedResultsDB,
   idOrSlug: string,
-  options: { collectRoundSnapshots: boolean; preloadedGame?: CompletedGameRow },
+  options: {
+    collectRoundSnapshots: boolean;
+    preloadedGame?: CompletedGameRow;
+    preloadedEvents?: PersistedGameEventsRead;
+  },
 ): Promise<{ ok: true; state: ValidatedInfluenceResultsState } | { ok: false; status: CompletedGameResultsReadStatus; error: string }> {
   const game = options.preloadedGame ?? await loadGame(db, idOrSlug);
   if (!game) {
     return { ok: false, status: "not_found", error: "Game not found" };
   }
-  const persistedEvents = await getPersistedGameEvents(db, game.id);
+  const persistedEvents = options.preloadedEvents ?? await getPersistedGameEvents(db, game.id);
   const replayed = replayPersistedGameProjection(persistedEvents, {
     collectRoundSnapshots: options.collectRoundSnapshots,
   });
@@ -205,10 +209,12 @@ export async function getCompletedGameResultsSummary(
   db: CompletedResultsDB,
   idOrSlug: string,
   preloadedGame?: CompletedGameRow,
+  preloadedEvents?: PersistedGameEventsRead,
 ): Promise<CompletedGameResultsSummaryServiceResult> {
   const loaded = await loadValidatedInfluenceResultsState(db, idOrSlug, {
     collectRoundSnapshots: true,
     preloadedGame,
+    preloadedEvents,
   });
   if (!loaded.ok) return loaded;
 

@@ -74,7 +74,9 @@ export async function buildWerewolfProductionSourceSnapshot(tx: DrizzleDB | Visu
   validateOptions(options);
   // Validate the old pin before requesting newer published visuals. Narrative
   // source history remains exactly the old accepted boundary.
-  if (options.refreshVisuals) await buildWerewolfProductionSourceSnapshot(tx, id, { ...options, refreshVisuals: false });
+  const original: { catalog: ProductionCatalog } | null = options.refreshVisuals
+    ? await buildWerewolfProductionSourceSnapshot(tx, id, { ...options, refreshVisuals: false })
+    : null;
   const [game] = await tx.select().from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
   if (!game || !isViewerGame({ ...game, hiddenAt: null })) throw new WerewolfGameError("Game not found", 404);
   if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
@@ -89,24 +91,36 @@ export async function buildWerewolfProductionSourceSnapshot(tx: DrizzleDB | Visu
   if (!allEvents.some(event => event.sequence === throughEventSequence)) throw new WerewolfGameError("Production source prefix is unavailable");
   const events = allEvents.filter(event => event.sequence <= throughEventSequence);
   const publicationCutoff = options.refreshVisuals ? new Date().toISOString() : options.snapshot?.publicationCutoff ?? new Date().toISOString();
-  const retakes = await readRetrospectivePresentation(tx, game.id, events, publicationCutoff);
-  const rows = (await publishedWerewolfScenes(tx, game.id, publicationCutoff, true)).filter(row => row.scene.boundarySequence <= throughEventSequence);
+  const [retakes, publishedRows] = await Promise.all([
+    readRetrospectivePresentation(tx, game.id, events, publicationCutoff),
+    publishedWerewolfScenes(tx, game.id, publicationCutoff, true, game.config),
+  ]);
+  const rows = publishedRows.filter(row => row.scene.boundarySequence <= throughEventSequence);
   rows.sort((a, b) => b.scene.boundarySequence - a.scene.boundarySequence || b.publication.revision - a.publication.revision || a.scene.id.localeCompare(b.scene.id) || a.publication.id.localeCompare(b.publication.id));
   const projection = projectWerewolfProductionWatch(events, options.audience, (staging, cursor, ids) => {
     const {wolfForms} = bindWerewolfScene(rows, game.id, options.audience, cursor, publicationCutoff, staging);
     return ids.some(id => Boolean(wolfForms[id]));
   }, retakes);
   if (options.snapshot && options.snapshot.throughCursor !== projection.latestCursor) throw new WerewolfGameError("Production source cursor changed", 409);
-  let references = await werewolfReferenceMetadata(tx, game.id, events.find(event => event.type === "werewolf.started")?.payload.players,
-    { availableHashes: options.refreshVisuals ? undefined : options.snapshot?.availableCharacterAssets });
+  const [references, thinkingResult] = await Promise.all([
+    werewolfReferenceMetadata(tx, game.id, events.find(event => event.type === "werewolf.started")?.payload.players,
+      { availableHashes: options.refreshVisuals ? undefined : options.snapshot?.availableCharacterAssets }),
+    options.thinking
+      ? readWerewolfProductionThinking(tx, game.id, options.audience, projection.latestCursor, {
+          throughEventSequence,
+          includeHidden: true,
+          preloadedGame: game,
+          preloadedEvents: allEvents,
+        })
+      : Promise.resolve(null),
+  ]);
   const availableCharacterAssets = [...new Set(references.flatMap(ref => [ref.bodyHash, ref.portraitHash].filter((hash): hash is string => hash !== null)))].sort();
   const provenance = projectWerewolfProductionProvenance(events, options.audience);
-  const thoughts = options.thinking ? (await readWerewolfProductionThinking(tx, game.id, options.audience, projection.latestCursor, { throughEventSequence, includeHidden: true })).entries : [];
+  const thoughts = thinkingResult?.entries ?? [];
   const sourceInput = { gameId: game.id, audience: options.audience, moments: projection.moments, provenance, thoughts, opening: true };
   const sources = buildWerewolfProductionSources(sourceInput);
   const assemble = (werewolfCatalogVersion: 1 | 2 | 3, legacyPassThoughts = false) => assembleProductionCatalog({gameId:game.id, gameKind:"werewolf", audience:options.audience,
     sources:legacyPassThoughts ? buildWerewolfProductionSources({...sourceInput,legacyPassThoughts:true}) : sources, werewolfCatalogVersion});
-  const original: {catalog:ProductionCatalog} | null = options.refreshVisuals ? await buildWerewolfProductionSourceSnapshot(tx, id, {...options,refreshVisuals:false}) : null;
   let catalogVersion: 1 | 2 | 3 = original?.catalog.werewolfCatalogVersion ?? options.snapshot?.catalogVersion ?? 3;
   let legacyPassThoughts = original?.catalog.werewolfLegacyPassThoughts ?? options.snapshot?.legacyPassThoughts ?? false;
   let catalog = assemble(catalogVersion,legacyPassThoughts);

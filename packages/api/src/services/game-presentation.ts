@@ -6,7 +6,12 @@ import { audioReadySequence } from "./audio-frontier.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { indexFormalSpeech } from "./formal-speech-presentation.js";
 import { publicTranscriptEntry } from "./game-publications.js";
-import { buildGameWatchState, getGameWatchReplayFrames } from "./game-watch-state.js";
+import {
+  buildGameWatchState,
+  getGameWatchReplayFrames,
+  loadGameWatchPlayerIdentities,
+  loadGameWatchTerminalResult,
+} from "./game-watch-state.js";
 import { isViewerGame } from "./game-visibility.js";
 import { isDialogueTranscriptScope } from "./transcript-capture.js";
 
@@ -19,10 +24,16 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
     if (persisted.status === "invalid") throw new Error("Presentation canonical history is invalid");
     const events = persisted.events.map(row => row.envelope);
     if (resolveGameKernel({stored:game.gameKernel,events}).kernel !== "format") return null;
-    const publications = await tx.select().from(schema.gamePublications).where(eq(schema.gamePublications.gameId, game.id)).orderBy(asc(schema.gamePublications.publicationSequence));
-    const transcript = (await tx.select().from(schema.transcripts).where(eq(schema.transcripts.gameId, game.id)).orderBy(asc(schema.transcripts.id)))
+    const shouldLoadResult = game.status === "completed" || game.status === "cancelled";
+    const [publications, rawTranscript, audioReady, players, terminalResult] = await Promise.all([
+      tx.select().from(schema.gamePublications).where(eq(schema.gamePublications.gameId, game.id)).orderBy(asc(schema.gamePublications.publicationSequence)),
+      tx.select().from(schema.transcripts).where(eq(schema.transcripts.gameId, game.id)).orderBy(asc(schema.transcripts.id)),
+      audioReadySequence(tx, game.id, game.config),
+      loadGameWatchPlayerIdentities(tx, game.id, game.config),
+      shouldLoadResult ? loadGameWatchTerminalResult(tx, game.id) : Promise.resolve(null),
+    ]);
+    const transcript = rawTranscript
       .filter(row => row.scope === "huddle" ? isSpectatorHuddleSpeech({ ...row, dialogueContext: row.safeContext }) : row.scope === "diary" || isDialogueTranscriptScope(row.scope));
-    const audioReady = await audioReadySequence(tx, game.id);
     const now = Date.now();
     let dueHead = 0;
     for (const row of publications) {
@@ -90,8 +101,21 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
       ? finished && afterSequence === 0
       : row.firstDurableEventSequence > afterSequence && row.firstDurableEventSequence <= throughSequence)
       .map(row => ({ id: row.id, entry: publicTranscriptEntry(row, events, formalSpeech(row)) }));
-    const frames = await getGameWatchReplayFrames(tx, game.id, { afterSequence, throughSequence, presentationOnly: true });
-    const watchState = await buildGameWatchState(tx, game, throughSequence);
+    const [frames, watchState] = await Promise.all([
+      getGameWatchReplayFrames(
+        tx,
+        game.id,
+        { afterSequence, throughSequence, presentationOnly: true },
+        false,
+        { game, players, persistedEvents: persisted, audioReady },
+      ),
+      buildGameWatchState(tx, game, throughSequence, {
+        players,
+        terminalResult,
+        persistedEvents: persisted,
+        audioReady,
+      }),
+    ]);
     return { gameId: game.id, throughSequence, phaseStartSequence, status: game.status, finished, watchState, frames: frames ?? [], messages };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }

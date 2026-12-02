@@ -75,22 +75,28 @@ export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibr
   const permission = (name: string) => access.permissions.includes(name);
   const episodeRead = permission("view_admin") || permission("manage_roles");
   const episodeEdit = permission("manage_postgame_media") || permission("manage_roles");
+  // Canonical validation is confined to this bounded page. Run suspended pause
+  // checks concurrently while preserving exact page ordering and error behavior.
+  const recoveries = await Promise.all(candidates.map(async (row): Promise<"influence" | "scene" | "form" | null> => {
+    if (row.status !== "suspended") return null;
+    try {
+      if (row.gameKind === "werewolf") return (await readWerewolfVisualPause(db, row.id))?.work.kind ?? null;
+      return (await readInfluenceVisualPause(db, row.id)) ? "influence" : null;
+    } catch (error) {
+      if (!(error instanceof Error) || ![
+        "Paused visual boundary changed", "Paused scene is not at the canonical frontier", "Paused wolf form is not at the canonical frontier",
+      ].includes(error.message)) throw error;
+      return null;
+    }
+  }));
   const items = [];
   let skippedInvalidPauses = 0;
-  for (const row of candidates) {
-    let recovery: "influence" | "scene" | "form" | null = null;
-    if (row.status === "suspended") {
-      // Canonical validation is confined to this bounded page. Never return its private work descriptor.
-      try {
-        if (row.gameKind === "werewolf") recovery = (await readWerewolfVisualPause(db, row.id))?.work.kind ?? null;
-        else if (await readInfluenceVisualPause(db, row.id)) recovery = "influence";
-      } catch (error) {
-        if (!(error instanceof Error) || ![
-          "Paused visual boundary changed", "Paused scene is not at the canonical frontier", "Paused wolf form is not at the canonical frontier",
-        ].includes(error.message)) throw error;
-        recovery = null;
-      }
-      if (!recovery && !(query.id && row.gameKind === "influence" && permission("view_admin"))) { skippedInvalidPauses++; continue; }
+  for (let i = 0; i < candidates.length; i++) {
+    const row = candidates[i]!;
+    const recovery = recoveries[i]!;
+    if (row.status === "suspended" && !recovery && !(query.id && row.gameKind === "influence" && permission("view_admin"))) {
+      skippedInvalidPauses++;
+      continue;
     }
     const influence = row.gameKind === "influence", completed = row.status === "completed";
     items.push({ id: row.id, slug: row.slug, gameKind: row.gameKind, status: row.status, createdAt: row.createdAt,

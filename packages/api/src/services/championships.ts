@@ -71,41 +71,53 @@ export async function readChampionship(db: DrizzleDB, idOrSlug: string, producer
     producer ? undefined : eq(schema.championshipEvents.published, true),
   ));
   if (!event) return null;
-  const [season] = await db.select({ id: schema.seasons.id, slug: schema.seasons.slug, name: schema.seasons.name, status: schema.seasons.status }).from(schema.seasons).where(eq(schema.seasons.id, event.sourceSeasonId));
-  const frozenEntries = await db.select({ build: schema.championshipEntries.build, agentId: schema.championshipEntries.agentId, name: schema.championshipEntries.name,
-    rank: schema.championshipEntries.qualificationRank, seasonPoints: schema.championshipEntries.seasonPoints })
-    .from(schema.championshipEntries).where(eq(schema.championshipEntries.eventId, event.id)).orderBy(asc(schema.championshipEntries.qualificationRank));
+  const [seasonRows, frozenEntries, matches, standings, roleSchedule, producerExtras] = await Promise.all([
+    db.select({ id: schema.seasons.id, slug: schema.seasons.slug, name: schema.seasons.name, status: schema.seasons.status }).from(schema.seasons).where(eq(schema.seasons.id, event.sourceSeasonId)),
+    db.select({ build: schema.championshipEntries.build, agentId: schema.championshipEntries.agentId, name: schema.championshipEntries.name,
+      rank: schema.championshipEntries.qualificationRank, seasonPoints: schema.championshipEntries.seasonPoints })
+      .from(schema.championshipEntries).where(eq(schema.championshipEntries.eventId, event.id)).orderBy(asc(schema.championshipEntries.qualificationRank)),
+    db.select({ ordinal: schema.championshipMatches.ordinal, gameKind: schema.championshipMatches.gameKind,
+      scheduledAt: schema.championshipMatches.scheduledAt, status: schema.championshipMatches.status, gameSlug: schema.games.slug, ...(producer ? { gameStatus: schema.games.status, gameId: schema.games.id, resultRevision: schema.championshipMatches.resultRevision } : {}) })
+      .from(schema.championshipMatches).leftJoin(schema.games, eq(schema.games.id, schema.championshipMatches.gameId))
+      .where(eq(schema.championshipMatches.eventId, event.id)).orderBy(asc(schema.championshipMatches.ordinal)),
+    championshipStandings(db, event.id),
+    event.roleSchedule ? readJson(event.roleSchedule) : Promise.resolve(null),
+    producer
+      ? Promise.all([
+          db.select({ ordinal: schema.championshipMatches.ordinal, revision: schema.championshipResults.revision,
+            gameId: schema.championshipResults.gameId, entryId: schema.championshipResults.entryId, outcome: schema.championshipResults.outcome, points: schema.championshipResults.points,
+            policyVersion: schema.championshipResults.policyVersion, canonicalSequence: schema.championshipResults.canonicalSequence })
+            .from(schema.championshipResults).innerJoin(schema.championshipMatches, eq(schema.championshipResults.matchId, schema.championshipMatches.id))
+            .where(eq(schema.championshipMatches.eventId, event.id)).orderBy(asc(schema.championshipMatches.ordinal), asc(schema.championshipResults.revision)),
+          db.select().from(schema.competitionAudit).where(eq(schema.competitionAudit.eventId, event.id)).orderBy(asc(schema.competitionAudit.createdAt)),
+          db.select({ id: schema.championshipArtwork.id, agentId: schema.championshipArtwork.agentId, rank: schema.championshipArtwork.qualificationRank,
+            selected: schema.championshipArtwork.selected, status: schema.championshipArtwork.status, error: schema.championshipArtwork.lastError,
+            avatarUrl: schema.championshipArtwork.avatarUrl, bodyUrl: schema.championshipArtwork.bodyUrl }).from(schema.championshipArtwork).where(eq(schema.championshipArtwork.eventId, event.id)).orderBy(asc(schema.championshipArtwork.qualificationRank)),
+        ])
+      : Promise.resolve(null),
+  ]);
+  const [season] = seasonRows;
   // Resolve only public visual fields from the competition build, never the mutable profile.
   const builds = await Promise.all(frozenEntries.map(entry => readJson(entry.build)));
   const hashFor = (build: FrozenCompetitionBuild) => build.artwork?.bodyHash ?? savedCharacterArtHash(build.character.fullBodyReferenceUrl);
   const bodyHashes = builds.flatMap(build => { const hash = hashFor(build); return hash ? [hash] : []; });
   const assets = bodyHashes.length ? await db.select({ hash: schema.agentContentAssets.hash, transparentUrl: schema.agentContentAssets.transparentUrl })
     .from(schema.agentContentAssets).where(inArray(schema.agentContentAssets.hash, bodyHashes)) : [];
+  const transparentUrlByHash = new Map(assets.map(asset => [asset.hash, asset.transparentUrl]));
   const entries = frozenEntries.map(({ build: _build, ...entry }, index) => ({ ...entry,
     avatarUrl: builds[index]!.character.avatarUrl,
     bodyUrl: builds[index]!.character.fullBodyReferenceUrl,
-    transparentBodyUrl: assets.find(asset => asset.hash === hashFor(builds[index]!))?.transparentUrl ?? null,
+    transparentBodyUrl: (() => { const hash = hashFor(builds[index]!); return hash ? transparentUrlByHash.get(hash) ?? null : null; })(),
   }));
-  const matches = await db.select({ ordinal: schema.championshipMatches.ordinal, gameKind: schema.championshipMatches.gameKind,
-    scheduledAt: schema.championshipMatches.scheduledAt, status: schema.championshipMatches.status, gameSlug: schema.games.slug, ...(producer ? { gameStatus: schema.games.status, gameId: schema.games.id, resultRevision: schema.championshipMatches.resultRevision } : {}) })
-    .from(schema.championshipMatches).leftJoin(schema.games, eq(schema.games.id, schema.championshipMatches.gameId))
-    .where(eq(schema.championshipMatches.eventId, event.id)).orderBy(asc(schema.championshipMatches.ordinal));
-  const standings = await championshipStandings(db, event.id);
   return {
     standings: standings ? { ...standings, series: standings.series.map(({ ownerId: _owner, ...row }) => row) } : null,
     id: event.id, slug: event.slug, name: event.name, status: event.status, season, entries, matches,
-    lineups: event.roleSchedule ? publicRoleLineups(await readJson(event.roleSchedule)) : [],
+    lineups: roleSchedule ? publicRoleLineups(roleSchedule) : [],
     policies: event.policies, startDate: event.startDate,
-    ...(producer ? { resultHistory: await db.select({ ordinal: schema.championshipMatches.ordinal, revision: schema.championshipResults.revision,
-      gameId: schema.championshipResults.gameId, entryId: schema.championshipResults.entryId, outcome: schema.championshipResults.outcome, points: schema.championshipResults.points,
-      policyVersion: schema.championshipResults.policyVersion, canonicalSequence: schema.championshipResults.canonicalSequence })
-      .from(schema.championshipResults).innerJoin(schema.championshipMatches, eq(schema.championshipResults.matchId, schema.championshipMatches.id))
-      .where(eq(schema.championshipMatches.eventId, event.id)).orderBy(asc(schema.championshipMatches.ordinal), asc(schema.championshipResults.revision)),
+    ...(producer && producerExtras ? { resultHistory: producerExtras[0],
       unresolvedPolicies: unresolvedChampionshipPolicies(event.policies), published: event.published,
-      audit: await db.select().from(schema.competitionAudit).where(eq(schema.competitionAudit.eventId, event.id)).orderBy(asc(schema.competitionAudit.createdAt)),
-      artwork: await db.select({ id: schema.championshipArtwork.id, agentId: schema.championshipArtwork.agentId, rank: schema.championshipArtwork.qualificationRank,
-        selected: schema.championshipArtwork.selected, status: schema.championshipArtwork.status, error: schema.championshipArtwork.lastError,
-        avatarUrl: schema.championshipArtwork.avatarUrl, bodyUrl: schema.championshipArtwork.bodyUrl }).from(schema.championshipArtwork).where(eq(schema.championshipArtwork.eventId, event.id)).orderBy(asc(schema.championshipArtwork.qualificationRank)),
+      audit: producerExtras[1],
+      artwork: producerExtras[2],
       executionAvailable: Boolean(event.execution), executionNote: event.execution ? "Explicit activation required; exact-match durable execution" : "Lock the roster to freeze execution configuration" } : {}),
   };
 }

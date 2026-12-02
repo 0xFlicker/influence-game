@@ -13,7 +13,11 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
-import { getPersistedGameEvents } from "./game-event-read-model.js";
+import {
+  getPersistedGameEvents,
+  getPersistedGameEventsByGameIds,
+  type PersistedGameEventsRead,
+} from "./game-event-read-model.js";
 import { replayPersistedGameProjection } from "./game-projection-read-model.js";
 
 const DEFAULT_AGENT_GAME_LIMIT = 20;
@@ -32,6 +36,12 @@ export type PostgameReadStatus =
 export interface PostgameGameReadOptions {
   detailLevel?: PostgameAnalysisDetailLevel;
   includeEvidence?: boolean;
+  preloaded?: {
+    game?: GameRow;
+    players?: Array<Pick<PlayerRow, "id" | "persona">>;
+    terminalResult?: ResultRow | null;
+    persistedEvents?: PersistedGameEventsRead;
+  };
 }
 
 export interface PostgameGameMetadata {
@@ -263,21 +273,68 @@ export async function listPostgameAgentGames(
 
   const diagnostics: Array<{ code: string; severity: "info" | "warning" | "error"; message: string }> = [];
   const gameIds = [...new Set(matches.map((match) => match.gameId))];
-  const receiptRows = gameIds.length === 0
-    ? []
-    : await db.select({
-      gameId: schema.competitionReceipts.gameId,
-      agentProfileId: schema.competitionReceipts.agentProfileId,
-      accountRatingDelta: schema.competitionReceipts.accountRatingDelta,
-    }).from(schema.competitionReceipts)
-      .where(inArray(schema.competitionReceipts.gameId, gameIds));
+  const [receiptRows, gameRows, playerRows, resultRows, eventsByGameId] = gameIds.length === 0
+    ? [[], [], [], [], new Map<string, PersistedGameEventsRead>()]
+    : await Promise.all([
+        db.select({
+          gameId: schema.competitionReceipts.gameId,
+          agentProfileId: schema.competitionReceipts.agentProfileId,
+          accountRatingDelta: schema.competitionReceipts.accountRatingDelta,
+        }).from(schema.competitionReceipts)
+          .where(inArray(schema.competitionReceipts.gameId, gameIds)),
+        db.select({
+          id: schema.games.id,
+          slug: schema.games.slug,
+          status: schema.games.status,
+          trackType: schema.games.trackType,
+          startedAt: schema.games.startedAt,
+          endedAt: schema.games.endedAt,
+        }).from(schema.games).where(inArray(schema.games.id, gameIds)),
+        db.select({
+          id: schema.gamePlayers.id,
+          gameId: schema.gamePlayers.gameId,
+          persona: schema.gamePlayers.persona,
+        }).from(schema.gamePlayers).where(inArray(schema.gamePlayers.gameId, gameIds)),
+        db.select({
+          gameId: schema.gameResults.gameId,
+          winnerId: schema.gameResults.winnerId,
+          roundsPlayed: schema.gameResults.roundsPlayed,
+        }).from(schema.gameResults).where(inArray(schema.gameResults.gameId, gameIds)),
+        getPersistedGameEventsByGameIds(db, gameIds),
+      ]);
   const ratingDeltaByGameAgent = new Map(receiptRows.map((receipt) => [
     `${receipt.gameId}:${receipt.agentProfileId}`,
     receipt.accountRatingDelta,
   ]));
+  const gameById = new Map(gameRows.map((game) => [game.id, game]));
+  const playersByGameId = new Map<string, Array<Pick<PlayerRow, "id" | "persona">>>();
+  for (const player of playerRows) {
+    const group = playersByGameId.get(player.gameId);
+    if (group) group.push(player);
+    else playersByGameId.set(player.gameId, [player]);
+  }
+  const resultByGameId = new Map<string, ResultRow>();
+  for (const row of resultRows) {
+    if (!resultByGameId.has(row.gameId)) {
+      resultByGameId.set(row.gameId, { winnerId: row.winnerId, roundsPlayed: row.roundsPlayed });
+    }
+  }
+  const analysisByGameId = new Map<string, PostgameGameAnalysisResult>();
   const games: PostgameAgentGameRow[] = [];
   for (const row of matches) {
-    const analysis = await getPostgameAnalysis(db, row.gameId);
+    let analysis = analysisByGameId.get(row.gameId);
+    if (!analysis) {
+      const preloadedGame = gameById.get(row.gameId);
+      analysis = await getPostgameAnalysis(db, row.gameId, preloadedGame ? {
+        preloaded: {
+          game: preloadedGame,
+          players: playersByGameId.get(row.gameId) ?? [],
+          terminalResult: resultByGameId.get(row.gameId) ?? null,
+          persistedEvents: eventsByGameId.get(row.gameId),
+        },
+      } : {});
+      analysisByGameId.set(row.gameId, analysis);
+    }
     if (!analysis.ok) {
       diagnostics.push({
         code: `postgame_${analysis.status}`,
@@ -411,7 +468,7 @@ async function loadPostgameAnalysis(
   idOrSlug: string,
   options: PostgameGameReadOptions,
 ): Promise<PostgameGameAnalysisResult> {
-  const game = await loadGame(db, idOrSlug);
+  const game = options.preloaded?.game ?? await loadGame(db, idOrSlug);
   if (!game) {
     return { ok: false, status: "not_found", error: "Game not found" };
   }
@@ -424,9 +481,9 @@ async function loadPostgameAnalysis(
   }
 
   const [players, terminalResult, persistedEvents] = await Promise.all([
-    loadPlayers(db, game.id),
-    loadTerminalResult(db, game.id),
-    getPersistedGameEvents(db, game.id),
+    options.preloaded?.players !== undefined ? Promise.resolve(options.preloaded.players) : loadPlayers(db, game.id),
+    options.preloaded?.terminalResult !== undefined ? Promise.resolve(options.preloaded.terminalResult) : loadTerminalResult(db, game.id),
+    options.preloaded?.persistedEvents !== undefined ? Promise.resolve(options.preloaded.persistedEvents) : getPersistedGameEvents(db, game.id),
   ]);
   const persistedProjection = replayPersistedGameProjection(persistedEvents, { collectRoundSnapshots: true });
   const playerNames = playerNameMap(players);

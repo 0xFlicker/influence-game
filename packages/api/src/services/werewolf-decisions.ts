@@ -15,10 +15,19 @@ export async function readWerewolfDecisions(db: DrizzleDB, id: string, audience:
   const result = projectWerewolfDecisions(events, audience, cursor, actorId);
   // Never read private evidence for Mystery, including at the ending.
   if (audience === "omniscient" && result.entries.length) {
-    const thinking = await readWerewolfThinking(db, game.id, audience, result.cursor);
+    const thinking = await readWerewolfThinking(db, game.id, audience, result.cursor, {
+      actorId,
+      preloadedGame: game,
+      preloadedEvents: events,
+    });
+    const byKey = new Map<string, string>();
+    for (const item of thinking.entries) {
+      const key = `${item.cursor}:${item.action}`;
+      if (!byKey.has(key)) byKey.set(key, item.thinking);
+    }
     for (const entry of result.entries) {
-      const recorded = thinking.entries.find(item => item.actorId === actorId && item.cursor === entry.cursor && item.action === entry.action);
-      if (recorded) entry.thinking = recorded.thinking;
+      const recorded = byKey.get(`${entry.cursor}:${entry.action}`);
+      if (recorded !== undefined) entry.thinking = recorded;
     }
   }
   return result;

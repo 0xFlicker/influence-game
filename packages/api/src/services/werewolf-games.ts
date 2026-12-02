@@ -58,10 +58,11 @@ export async function readWerewolfNarratedEvents(db: Pick<DrizzleDB, "select">, 
   if (!ids.length) return events;
   const calls = await db.select({id: schema.providerLogicalCalls.id, gameId: schema.providerLogicalCalls.gameId, acceptedValue: schema.providerLogicalCalls.acceptedValue, hash: schema.providerLogicalCalls.acceptedValueSha256})
     .from(schema.providerLogicalCalls).where(and(eq(schema.providerLogicalCalls.gameId, gameId), inArray(schema.providerLogicalCalls.id, ids)));
+  const callsById = new Map(calls.map(row => [row.id, row]));
   const bindings = events.flatMap((event,index) => audiences.flatMap(audience => narrationBindings(event,audience).map(({id,part}) => {
     const input = werewolfHouseNarrationInput(events.slice(0,index+1),audience,part);
     if (!input || providerLogicalCallId(gameId,houseNarrationCoordinate(gameId,event.sequence,audience,input.day,part)) !== id) throw new Error("Invalid Werewolf House narration binding");
-    const call = calls.find(row => row.id === id);
+    const call = callsById.get(id);
     if (!call?.acceptedValue) throw new Error("Missing accepted Werewolf House narration");
     return {event,audience,input,ref:call.acceptedValue,hash:call.hash};
   })));
@@ -365,9 +366,18 @@ export async function releaseWerewolfOwner(db: DrizzleDB, gameId: string, ownerE
 
 /** Counts only durable accepted decisions, without loading choices or private reasoning.
  * Keep this beside the spectator view, never inside a contestant observation or replay. */
-export async function readWerewolfLiveView(db: DrizzleDB, gameId: string, audience: WerewolfAudience, running: boolean) {
-  const ready = await audioReadySequence(db,gameId);
-  const state = replayWerewolf((await readWerewolfEvents(db, gameId)).filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started"));
+export async function readWerewolfLiveView(
+  db: DrizzleDB,
+  gameId: string,
+  audience: WerewolfAudience,
+  running: boolean,
+  gameConfig?: string,
+) {
+  const [ready, rawEvents] = await Promise.all([
+    audioReadySequence(db, gameId, gameConfig),
+    readWerewolfEvents(db, gameId),
+  ]);
+  const state = replayWerewolf(rawEvents.filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started"));
   const view = projectWerewolfView(state, audience);
   if (ready === 0) return {view:{...view,entries:[],cursor:0},voteProgress:null};
   let voteProgress: WerewolfVoteProgress | null = null;
@@ -394,9 +404,18 @@ export async function readWerewolfLiveView(db: DrizzleDB, gameId: string, audien
 }
 
 /** Replay positions are public-entry counts, never private event sequences. */
-export async function readWerewolfView(db: DrizzleDB, gameId: string, audience: WerewolfAudience, cursor?: number) {
-  const ready = await audioReadySequence(db,gameId);
-  const events = (await readWerewolfEvents(db, gameId)).filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
+export async function readWerewolfView(
+  db: DrizzleDB,
+  gameId: string,
+  audience: WerewolfAudience,
+  cursor?: number,
+  gameConfig?: string,
+) {
+  const [ready, rawEvents] = await Promise.all([
+    audioReadySequence(db, gameId, gameConfig),
+    readWerewolfEvents(db, gameId),
+  ]);
+  const events = rawEvents.filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
   if (!events.length) throw new WerewolfGameError("Werewolf game not found", 404);
   if (ready === 0) return {...projectWerewolfView(replayWerewolf(events),audience),entries:[],cursor:0};
   if (cursor === undefined) return projectWerewolfView(replayWerewolf(events), audience);
@@ -411,4 +430,37 @@ export async function readWerewolfView(db: DrizzleDB, gameId: string, audience: 
     view = next;
   }
   return view;
+}
+
+/** Single-pass cursor view plus latest cursor without reading or replaying events twice. */
+export async function readWerewolfViewWithLatest(
+  db: DrizzleDB,
+  gameId: string,
+  audience: WerewolfAudience,
+  cursor: number,
+  gameConfig?: string,
+) {
+  const [ready, rawEvents] = await Promise.all([
+    audioReadySequence(db, gameId, gameConfig),
+    readWerewolfEvents(db, gameId),
+  ]);
+  const events = rawEvents.filter(event => ready === null || event.sequence <= ready || ready === 0 && event.type === "werewolf.started");
+  if (!events.length) throw new WerewolfGameError("Werewolf game not found", 404);
+  if (ready === 0) {
+    return { view: { ...projectWerewolfView(replayWerewolf(events), audience), entries: [], cursor: 0 }, latestCursor: 0 };
+  }
+  if (!Number.isSafeInteger(cursor) || cursor < 0) throw new WerewolfGameError("Invalid replay position", 400);
+  let state = replayWerewolf([events[0]!]);
+  let selectedView = projectWerewolfView(state, audience);
+  let locked = cursor < selectedView.cursor;
+  for (let i = 1; i < events.length; i++) {
+    state = applyWerewolfEvent(state, events[i]!);
+    if (!locked) {
+      const next = projectWerewolfView(state, audience);
+      if (next.cursor > cursor) locked = true;
+      else selectedView = next;
+    }
+  }
+  const latestCursor = locked ? projectWerewolfView(state, audience).cursor : selectedView.cursor;
+  return { view: selectedView, latestCursor };
 }

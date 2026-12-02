@@ -21,9 +21,13 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
-import { getPersistedGameEvents } from "./game-event-read-model.js";
+import { getPersistedGameEvents, type PersistedGameEventsRead } from "./game-event-read-model.js";
 import { replayPersistedGameProjection } from "./game-projection-read-model.js";
-import { getGameWatchState } from "./game-watch-state.js";
+import {
+  buildGameWatchState,
+  loadGameWatchPlayerIdentities,
+  loadGameWatchTerminalResult,
+} from "./game-watch-state.js";
 
 type PublicWatchIntelligenceDB = Pick<DrizzleDB, "select">;
 type ArtifactRow = Hydrated<typeof schema.gameCognitiveArtifacts.$inferSelect>;
@@ -146,8 +150,18 @@ export async function getPublicWatchIntelligence(
   db: PublicWatchIntelligenceDB,
   params: PublicWatchIntelligenceParams,
 ): Promise<PublicWatchIntelligenceResult> {
-  const watchState = await getGameWatchState(db, params.gameIdOrSlug);
-  if (!watchState) {
+  const game = (await db
+    .select({
+      id: schema.games.id,
+      slug: schema.games.slug,
+      config: schema.games.config,
+      status: schema.games.status,
+      gameKernel: schema.games.gameKernel,
+    })
+    .from(schema.games)
+    .where(or(eq(schema.games.id, params.gameIdOrSlug), eq(schema.games.slug, params.gameIdOrSlug)))
+    .limit(1))[0];
+  if (!game) {
     return {
       ok: false,
       status: "not_found",
@@ -155,7 +169,20 @@ export async function getPublicWatchIntelligence(
     };
   }
 
-  const audioReady = await audioReadySequence(db,watchState.gameId);
+  const shouldLoadResult = game.status === "completed" || game.status === "cancelled";
+  const [players, terminalResult, persistedEvents, audioReady] = await Promise.all([
+    loadGameWatchPlayerIdentities(db, game.id, game.config),
+    shouldLoadResult ? loadGameWatchTerminalResult(db, game.id) : Promise.resolve(null),
+    getPersistedGameEvents(db, game.id),
+    audioReadySequence(db, game.id, game.config),
+  ]);
+  const watchState = await buildGameWatchState(db, game, undefined, {
+    players,
+    terminalResult,
+    persistedEvents,
+    audioReady,
+  });
+
   if (audioReady !== null) params = {...params,throughEventSequence:Math.min(params.throughEventSequence ?? audioReady,audioReady)};
 
   const selectedPlayer = params.actorPlayerId
@@ -171,10 +198,10 @@ export async function getPublicWatchIntelligence(
     source: watchState.source,
   };
 
-  const receipts = await buildPublicReceipts(db, watchState.gameId, contextRound, params.throughEventSequence);
   const limit = normalizeLimit(params.limit);
 
   if (!params.actorPlayerId) {
+    const receipts = buildPublicReceiptsFromEvents(persistedEvents, contextRound, params.throughEventSequence);
     return {
       ok: true,
       schemaVersion: 1,
@@ -189,6 +216,7 @@ export async function getPublicWatchIntelligence(
   }
 
   if (!selectedPlayer) {
+    const receipts = buildPublicReceiptsFromEvents(persistedEvents, contextRound, params.throughEventSequence);
     const reason = "Selected player is not in this game.";
     return {
       ok: true,
@@ -203,7 +231,7 @@ export async function getPublicWatchIntelligence(
     };
   }
 
-  const [artifactCards, transcriptCards] = await Promise.all([
+  const cardsPromise = Promise.all([
     loadArtifactCards(db, {
       gameId: watchState.gameId,
       actorPlayerId: params.actorPlayerId,
@@ -223,6 +251,8 @@ export async function getPublicWatchIntelligence(
       throughTranscriptSequence: params.throughTranscriptSequence,
     }),
   ]);
+  const receipts = buildPublicReceiptsFromEvents(persistedEvents, contextRound, params.throughEventSequence);
+  const [artifactCards, transcriptCards] = await cardsPromise;
 
   const thinkingCards = rankCards(
     [
@@ -251,13 +281,11 @@ export async function getPublicWatchIntelligence(
   };
 }
 
-async function buildPublicReceipts(
-  db: PublicWatchIntelligenceDB,
-  gameId: string,
+function buildPublicReceiptsFromEvents(
+  full: PersistedGameEventsRead,
   round: number,
   throughEventSequence?: number,
-): Promise<PublicWatchIntelligenceReceipts> {
-  const full = await getPersistedGameEvents(db, gameId);
+): PublicWatchIntelligenceReceipts {
   const events = throughEventSequence === undefined ? full : {...full, events: full.events.filter(event => event.sequence <= throughEventSequence)};
   const replayed = replayPersistedGameProjection(events, { collectRoundSnapshots: true });
   const roundReplay = replayed.roundReplay;

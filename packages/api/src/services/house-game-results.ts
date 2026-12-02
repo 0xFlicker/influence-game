@@ -15,16 +15,24 @@ import {
   getCompletedGameResultsSummary,
   hasCompletedGameResults,
 } from "./completed-game-results.js";
+import type { PersistedGameEventsRead } from "./game-event-read-model.js";
 import { isViewerGame } from "./game-visibility.js";
 
 type ResultsTx = Pick<DrizzleDB, "select" | "selectDistinctOn">;
+
+export interface PreloadedHouseResultsInputs {
+  game?: typeof schema.games.$inferSelect;
+  influenceEvents?: PersistedGameEventsRead;
+  werewolfEventRows?: Array<typeof schema.werewolfEvents.$inferSelect>;
+}
 
 async function loadWerewolfValidated(
   tx: ResultsTx,
   game: typeof schema.games.$inferSelect,
   mode: WerewolfResultsProjectionMode,
+  preloadedRows?: Array<typeof schema.werewolfEvents.$inferSelect>,
 ) {
-  const rows = await tx.select().from(schema.werewolfEvents).where(eq(schema.werewolfEvents.gameId, game.id)).orderBy(asc(schema.werewolfEvents.sequence));
+  const rows = preloadedRows ?? await tx.select().from(schema.werewolfEvents).where(eq(schema.werewolfEvents.gameId, game.id)).orderBy(asc(schema.werewolfEvents.sequence));
   try {
     const events = new Array<typeof rows[number]["event"]>(rows.length);
     for (let i = 0; i < rows.length; i++) {
@@ -119,15 +127,20 @@ export async function readHouseGameResultsSummary(db: DrizzleDB, idOrSlug: strin
   return db.transaction(tx => readHouseGameResultsSummaryInTransaction(tx, idOrSlug), { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
-export async function readHouseGameResultsSummaryInTransaction(tx: ResultsTx, idOrSlug: string, episode?: EpisodePresentation) {
-  const [game] = await tx.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))).limit(1);
+export async function readHouseGameResultsSummaryInTransaction(
+  tx: ResultsTx,
+  idOrSlug: string,
+  episode?: EpisodePresentation,
+  preloaded?: PreloadedHouseResultsInputs,
+) {
+  const game = preloaded?.game ?? (await tx.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))).limit(1))[0];
   if (!game || !isViewerGame(game)) return { ok: false as const, status: "not_found" as const, error: "Game not found" };
   if (game.gameKind === "influence") {
-    const result = await getCompletedGameResultsSummary(tx, game.id, game);
+    const result = await getCompletedGameResultsSummary(tx, game.id, game, preloaded?.influenceEvents);
     return result.ok ? { ...result, gameKind: "influence" as const } : result;
   }
   if (game.gameKind !== "werewolf") return { ok: false as const, status: "unavailable" as const, error: "Unsupported game kind" };
-  const loaded = await loadWerewolfValidated(tx, game, { kind: "summary" });
+  const loaded = await loadWerewolfValidated(tx, game, { kind: "summary" }, preloaded?.werewolfEventRows);
   if (!loaded.ok) return loaded;
   const { state, projected } = loaded;
   const source = projected.source!;

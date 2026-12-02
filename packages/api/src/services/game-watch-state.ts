@@ -22,6 +22,7 @@ import type { GameStatus } from "../db/schema.js";
 import {
   getPersistedGameEvents,
   type PersistedEventDiagnostic,
+  type PersistedGameEventsRead,
 } from "./game-event-read-model.js";
 import {
   getPersistedGamePublicProjection,
@@ -182,7 +183,7 @@ interface GameRow {
   gameKernel: GameKernel | null;
 }
 
-interface PlayerIdentity {
+export interface GameWatchPlayerIdentity {
   modelPreference?: ModelPreference;
   id: string;
   name: string;
@@ -192,9 +193,27 @@ interface PlayerIdentity {
   currentAgent: PublicReplayAgentPreview | null;
 }
 
-interface TerminalResult {
+type PlayerIdentity = GameWatchPlayerIdentity;
+
+export interface GameWatchTerminalResult {
   winnerId: string | null;
   roundsPlayed: number;
+}
+
+type TerminalResult = GameWatchTerminalResult;
+
+export interface GameWatchPreloaded {
+  players?: GameWatchPlayerIdentity[] | Promise<GameWatchPlayerIdentity[]>;
+  terminalResult?: GameWatchTerminalResult | null | Promise<GameWatchTerminalResult | null>;
+  persistedEvents?: PersistedGameEventsRead | Promise<PersistedGameEventsRead>;
+  audioReady?: number | null | Promise<number | null>;
+}
+
+export interface GameWatchReplayPreloaded {
+  game?: Pick<GameRow, "id" | "slug" | "config" | "status">;
+  players?: GameWatchPlayerIdentity[] | Promise<GameWatchPlayerIdentity[]>;
+  persistedEvents?: PersistedGameEventsRead | Promise<PersistedGameEventsRead>;
+  audioReady?: number | null | Promise<number | null>;
 }
 
 interface GameWatchPlayerPressure {
@@ -234,21 +253,30 @@ export async function buildGameWatchState(
   db: GameWatchDB,
   game: GameRow,
   throughSequence?: number,
+  preloaded?: GameWatchPreloaded,
 ): Promise<GameWatchState> {
+  const config = parseConfig(game.config);
   const shouldLoadResult = game.status === "completed" || game.status === "cancelled";
-  let [players, result, persistedEvents] = await Promise.all([
-    loadPlayerIdentities(db, game.id, parseConfig(game.config)),
-    shouldLoadResult ? loadTerminalResult(db, game.id) : Promise.resolve(null),
-    getPersistedGameEvents(db, game.id),
+  let [players, result, persistedEvents, audioHead] = await Promise.all([
+    preloaded?.players !== undefined
+      ? preloaded.players
+      : loadPlayerIdentities(db, game.id, config),
+    preloaded?.terminalResult !== undefined
+      ? preloaded.terminalResult
+      : shouldLoadResult ? loadTerminalResult(db, game.id) : Promise.resolve(null),
+    preloaded?.persistedEvents !== undefined
+      ? preloaded.persistedEvents
+      : getPersistedGameEvents(db, game.id),
+    preloaded?.audioReady !== undefined
+      ? preloaded.audioReady
+      : audioReadySequence(db, game.id, config),
   ]);
-  const audioHead = await audioReadySequence(db, game.id);
   const audioReady = throughSequence === undefined ? audioHead : Math.min(throughSequence, audioHead ?? Infinity);
   if (audioReady !== null && persistedEvents.events.some(event => event.sequence > audioReady)) {
     const events = persistedEvents.events.filter(event => event.sequence <= audioReady);
     persistedEvents = {...persistedEvents, events, eventCount:events.length, validPrefixLength:events.length, lastTrustedSequence:events.at(-1)?.sequence ?? 0, persistedHead:events.at(-1)};
     result = null; game = {...game,status:game.status === "completed" ? "in_progress" : game.status};
   }
-  const config = parseConfig(game.config);
   const maxRounds = numberFromConfig(config.maxRounds, 10);
   const kernel = resolveGameKernel({
     stored: game.gameKernel,
@@ -326,13 +354,14 @@ export async function getGameWatchReplayFrames(
   idOrSlug: string,
   options: GameWatchReplayFrameOptions = {},
   acceptedLivePrefix = false,
+  preloaded?: GameWatchReplayPreloaded,
 ): Promise<GameWatchReplayFrame[] | null> {
   const afterSequence = options.afterSequence ?? 0;
   if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 256)) throw new Error("limit must be an integer from 1 to 256");
   if (!Number.isInteger(afterSequence) || afterSequence < 0) {
     throw new Error("afterSequence must be a non-negative integer");
   }
-  const game = (await db
+  const game = preloaded?.game ?? (await db
     .select({
       id: schema.games.id,
       slug: schema.games.slug,
@@ -345,20 +374,30 @@ export async function getGameWatchReplayFrames(
 
   if (!game) return null;
 
-  const [players, persistedEvents] = await Promise.all([
-    loadPlayerIdentities(db, game.id, parseConfig(game.config)),
-    getPersistedGameEvents(db, game.id),
+  const parsedConfig = parseConfig(game.config);
+  const [players, persistedEvents, audioReady] = await Promise.all([
+    preloaded?.players !== undefined
+      ? preloaded.players
+      : loadPlayerIdentities(db, game.id, parsedConfig),
+    preloaded?.persistedEvents !== undefined
+      ? preloaded.persistedEvents
+      : getPersistedGameEvents(db, game.id),
+    acceptedLivePrefix
+      ? Promise.resolve(null)
+      : preloaded?.audioReady !== undefined
+        ? preloaded.audioReady
+        : audioReadySequence(db, game.id, parsedConfig),
   ]);
-  const audioReady = acceptedLivePrefix ? null : await audioReadySequence(db,game.id);
-  if (options.throughSequence !== undefined) persistedEvents.events = persistedEvents.events.filter(event => event.sequence <= options.throughSequence!);
-  if (audioReady !== null) persistedEvents.events = persistedEvents.events.filter(event => event.sequence <= audioReady);
-  if (persistedEvents.events.length === 0) return [];
+  let events = persistedEvents.events;
+  if (options.throughSequence !== undefined) events = events.filter(event => event.sequence <= options.throughSequence!);
+  if (audioReady !== null) events = events.filter(event => event.sequence <= audioReady);
+  if (events.length === 0) return [];
 
   const frames: GameWatchReplayFrame[] = [];
   let projection = createEmptyProjection(game.id);
-  const lastPersistedSequence = persistedEvents.events.at(-1)?.sequence;
+  const lastPersistedSequence = events.at(-1)?.sequence;
 
-  for (const event of persistedEvents.events) {
+  for (const event of events) {
     projection = applyCanonicalEvent(projection, event.envelope);
     if (event.sequence <= afterSequence) continue;
 
@@ -395,6 +434,21 @@ export async function getGameWatchReplayFrames(
   }
 
   return frames;
+}
+
+export async function loadGameWatchPlayerIdentities(
+  db: GameWatchDB,
+  gameId: string,
+  rawConfig: string | Record<string, unknown>,
+): Promise<GameWatchPlayerIdentity[]> {
+  return loadPlayerIdentities(db, gameId, typeof rawConfig === "string" ? parseConfig(rawConfig) : rawConfig);
+}
+
+export async function loadGameWatchTerminalResult(
+  db: GameWatchDB,
+  gameId: string,
+): Promise<GameWatchTerminalResult | null> {
+  return loadTerminalResult(db, gameId);
 }
 
 async function loadPlayerIdentities(
