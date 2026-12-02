@@ -98,7 +98,9 @@ import {
 } from "./public-player-tool-schema.js";
 import {
   createGameMcpEligibilityResolver,
+  gameMcpToolNeedsModerationRole,
   gameMcpToolNeedsProducerRole,
+  gameMcpToolNeedsRetrospectiveRecoveryAccess,
   isGameMcpToolName,
   resolveGameMcpToolAccess,
   resolveGameMcpToolInvocation,
@@ -797,6 +799,10 @@ export class ProductionGameMcpJsonRpcServer {
         resource: auth.resource,
         needsProducerRole: request.method === "tools/list" ||
           (toolName !== undefined && gameMcpToolNeedsProducerRole(toolName)),
+        needsModerationRole: request.method === "tools/list" ||
+          (toolName !== undefined && gameMcpToolNeedsModerationRole(toolName)),
+        needsRetrospectiveRecoveryAccess: request.method === "tools/list" ||
+          (toolName !== undefined && gameMcpToolNeedsRetrospectiveRecoveryAccess(toolName)),
       });
     } catch (error) {
       throw new GameMcpEligibilityDependencyError(error);

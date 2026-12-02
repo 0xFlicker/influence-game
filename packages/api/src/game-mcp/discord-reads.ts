@@ -5,7 +5,7 @@ import { parseHouseShareTarget, SHARE_CODE_PATTERN } from "@influence/engine/hou
 import { replayWerewolf } from "@influence/engine/werewolf";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { HouseInspectionError, houseGameIdentity, houseOwnedGameIds } from "../services/house-game-access.js";
+import { HouseInspectionError, houseGameIdentity } from "../services/house-game-access.js";
 import { readHouseGame } from "../services/house-game-inspection.js";
 import {
   hasHouseGameResults,
@@ -82,17 +82,114 @@ function ref(value: unknown) {
   return value;
 }
 
-async function findDiscordGame(db: DrizzleDB, grant: DiscordGrant, selector: string) {
+function discordViewerGameFilter(publicOnly: boolean) {
+  const config = sql`(CASE WHEN ${schema.games.config} IS JSON OBJECT THEN ${schema.games.config}::jsonb END)`;
+  const visibility = publicOnly
+    ? sql`(NOT (${config} ? 'visibility') OR ${config}->'visibility' = '"public"'::jsonb)`
+    : sql`(NOT (${config} ? 'visibility') OR ${config}->'visibility' IN ('"public"'::jsonb, '"unlisted"'::jsonb))`;
+  return and(isNull(schema.games.hiddenAt), visibility);
+}
+
+async function discordOwnedGameIds(db: DrizzleDB, userId: string): Promise<Set<string>> {
+  const [playerRows, profileRows] = await Promise.all([
+    db.selectDistinct({ gameId: schema.gamePlayers.gameId })
+      .from(schema.gamePlayers)
+      .leftJoin(schema.agentProfiles, eq(schema.gamePlayers.agentProfileId, schema.agentProfiles.id))
+      .where(or(eq(schema.gamePlayers.userId, userId), eq(schema.agentProfiles.userId, userId))),
+    db.select({ id: schema.agentProfiles.id })
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.userId, userId)),
+  ]);
+  const gameIds = new Set(playerRows.map(row => row.gameId));
+  const profileIds = profileRows.map(row => row.id);
+  if (profileIds.length === 0) return gameIds;
+
+  const [seatRows, startedRows] = await Promise.all([
+    db.selectDistinct({ gameId: schema.werewolfLobbySeats.gameId })
+      .from(schema.werewolfLobbySeats)
+      .where(inArray(schema.werewolfLobbySeats.agentProfileId, profileIds)),
+    db.execute<{ gameId: string }>(sql`
+      SELECT DISTINCT ${schema.werewolfEvents.gameId} AS "gameId"
+      FROM ${schema.werewolfEvents}
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(${schema.werewolfEvents.event}->'payload'->'players') = 'array'
+          THEN ${schema.werewolfEvents.event}->'payload'->'players' ELSE '[]'::jsonb END
+      ) seat(player)
+      WHERE ${schema.werewolfEvents.sequence} = 1
+        AND ${schema.werewolfEvents.event}->>'type' = 'werewolf.started'
+        AND jsonb_typeof(seat.player->'agentProfileId') = 'string'
+        AND ${inArray(sql<string>`seat.player->>'agentProfileId'`, profileIds)}
+    `),
+  ]);
+  for (const row of seatRows) gameIds.add(row.gameId);
+  for (const row of startedRows) gameIds.add(row.gameId);
+  return gameIds;
+}
+
+async function discordUserOwnsGame(
+  db: DrizzleDB,
+  userId: string,
+  game: { id: string; gameKind: string },
+): Promise<boolean> {
+  if (game.gameKind === "influence") {
+    const [seat] = await db.select({ id: schema.gamePlayers.id })
+      .from(schema.gamePlayers)
+      .leftJoin(schema.agentProfiles, eq(schema.gamePlayers.agentProfileId, schema.agentProfiles.id))
+      .where(and(
+        eq(schema.gamePlayers.gameId, game.id),
+        or(eq(schema.gamePlayers.userId, userId), eq(schema.agentProfiles.userId, userId)),
+      ))
+      .limit(1);
+    return Boolean(seat);
+  }
+  const [owned] = await db.execute<{ owned: boolean }>(sql`
+    SELECT (
+      EXISTS (
+        SELECT 1 FROM ${schema.gamePlayers} gp
+        LEFT JOIN ${schema.agentProfiles} ap ON ap.id = gp.agent_profile_id
+        WHERE gp.game_id = ${game.id} AND (gp.user_id = ${userId} OR ap.user_id = ${userId})
+      )
+      OR EXISTS (
+        SELECT 1 FROM ${schema.werewolfLobbySeats} s
+        INNER JOIN ${schema.agentProfiles} ap ON ap.id = s.agent_profile_id
+        WHERE s.game_id = ${game.id} AND ap.user_id = ${userId}
+      )
+      OR EXISTS (
+        SELECT 1 FROM ${schema.werewolfEvents} e
+        CROSS JOIN LATERAL jsonb_array_elements(
+          CASE WHEN jsonb_typeof(e.event->'payload'->'players') = 'array'
+            THEN e.event->'payload'->'players' ELSE '[]'::jsonb END
+        ) seat(player)
+        INNER JOIN ${schema.agentProfiles} ap ON ap.id = seat.player->>'agentProfileId'
+        WHERE e.game_id = ${game.id} AND e.sequence = 1
+          AND e.event->>'type' = 'werewolf.started'
+          AND jsonb_typeof(seat.player->'agentProfileId') = 'string'
+          AND ap.user_id = ${userId}
+      )
+    ) AS owned
+  `);
+  return Boolean(owned?.owned);
+}
+
+async function findDiscordGame(
+  db: DrizzleDB,
+  grant: DiscordGrant,
+  selector: string,
+  options: { needAudience?: boolean } = {},
+) {
   const [row] = await db.select().from(schema.games)
     .where(or(eq(schema.games.id, selector), eq(schema.games.slug, selector))).limit(1);
   if (!row || !isViewerGame(row)) return null;
   if (grant.lane === "room" && storedGameVisibility(row.config) !== "public") return null;
-  if (grant.lane === "owner" && !(await houseOwnedGameIds(db, grant.userId, false)).has(row.id)) return null;
+  if (grant.lane === "owner" && !(await discordUserOwnsGame(db, grant.userId, row))) return null;
   if (row.gameKind === "influence") return { row, audience: "public" as const, events: [] };
+  const granted = grant.spoilerGame === row.id || grant.spoilerGame === row.slug;
+  const needAudience = options.needAudience ?? true;
+  if (!needAudience) return { row, audience: "mystery" as const, events: [], granted };
+  if (granted && grant.lane !== "owner") return { row, audience: "omniscient" as const, events: [], granted };
   const events = await readWerewolfEvents(db, row.id);
   const completed = events.length > 0 && Boolean(replayWerewolf(events).outcome);
-  const granted = grant.spoilerGame === row.id || grant.spoilerGame === row.slug;
-  const audience = completed || (granted && grant.lane !== "owner") ? "omniscient" as const : "mystery" as const;
+  const audience = completed ? "omniscient" as const : "mystery" as const;
   return { row, audience, events, granted };
 }
 
@@ -119,7 +216,14 @@ function imageRef(art: Art, grant: DiscordGrant, secret: string) {
 async function frozenRoster(db: DrizzleDB, match: Awaited<ReturnType<typeof discordGame>>) {
   if (!match.row.startedAt) return [];
   if (match.row.gameKind === "werewolf") {
-    const start = match.events[0];
+    let start = match.events[0];
+    if (!start) {
+      const [row] = await db.select({ event: schema.werewolfEvents.event })
+        .from(schema.werewolfEvents)
+        .where(and(eq(schema.werewolfEvents.gameId, match.row.id), eq(schema.werewolfEvents.sequence, 1)))
+        .limit(1);
+      start = row?.event;
+    }
     if (start?.type !== "werewolf.started") return [];
     return start.payload.players.map(p => ({
       id: p.id, name: p.name, agentId: p.agentProfileId, revisionId: p.contentRevisionId,
@@ -148,7 +252,8 @@ export async function discordImage(db: DrizzleDB, grant: DiscordGrant, secret: s
     const latest = await portrait(db, grant, art.agent, art.private);
     if (latest?.avatarUrl !== profile.avatarUrl || latest.ownerId !== profile.ownerId) return discordUnavailable();
   } else {
-    const match = await discordGame(db, grant, art.game);
+    const needAudience = art.kind !== "frozen" && grant.lane !== "owner";
+    const match = await findDiscordGame(db, grant, art.game, { needAudience }) ?? discordUnavailable();
     if (art.kind === "frozen") {
       const actor = (await frozenRoster(db, match)).find(p => p.id === art.actor);
       if (!actor) return discordUnavailable();
@@ -179,7 +284,7 @@ export async function discordImage(db: DrizzleDB, grant: DiscordGrant, secret: s
         .where(and(eq(schema.gameAssets.id, art.asset), isNull(schema.gameAssets.deletedAt)));
       if (current?.revision !== art.revision) return discordUnavailable();
     }
-    await discordGame(db, grant, art.game);
+    if (!(await findDiscordGame(db, grant, art.game, { needAudience: false }))) return discordUnavailable();
   }
   const png = await sharp(bytes, { limitInputPixels: 32_000_000 }).resize(768, 768, { fit: "inside", withoutEnlargement: true }).png().toBuffer();
   return { mimeType: "image/png", data: png.toString("base64") };
@@ -208,14 +313,21 @@ async function scenes(db: DrizzleDB, grant: DiscordGrant, match: Awaited<ReturnT
 }
 
 async function discordAgent(db: DrizzleDB, grant: DiscordGrant, secret: string, agentId: string, revisionId?: string) {
-  const publicProfile = await getPublicAgentProfile(db, agentId);
-  const publicArt = await readPublicAgentIdentity(db, agentId);
   const p = schema.agentProfiles;
-  const [profile] = grant.lane === "room" ? [] : await db.select({
-    id: p.id, name: p.name, backstory: p.backstory, personality: p.personality, strategyStyle: p.strategyStyle,
-    werewolfStrategyStyle: p.werewolfStrategyStyle, visualDesign: p.visualDesign, gender: p.gender,
-    performanceInstructions: p.performanceInstructions, modelPreference: p.modelPreference, avatarUrl: p.avatarUrl, revisionId: p.currentRevisionId,
-  }).from(p).innerJoin(schema.users, eq(schema.users.id, p.userId)).where(and(eq(p.id, agentId), isNull(schema.users.deletedAt), grant.lane === "owner" ? eq(p.userId, grant.userId) : undefined));
+  const [publicProfile, publicArt, profileRows] = await Promise.all([
+    getPublicAgentProfile(db, agentId),
+    readPublicAgentIdentity(db, agentId),
+    grant.lane === "room"
+      ? Promise.resolve([])
+      : db.select({
+          id: p.id, name: p.name, backstory: p.backstory, personality: p.personality, strategyStyle: p.strategyStyle,
+          werewolfStrategyStyle: p.werewolfStrategyStyle, visualDesign: p.visualDesign, gender: p.gender,
+          performanceInstructions: p.performanceInstructions, modelPreference: p.modelPreference, avatarUrl: p.avatarUrl,
+          revisionId: p.currentRevisionId, contentRevisionId: p.contentRevisionId,
+        }).from(p).innerJoin(schema.users, eq(schema.users.id, p.userId))
+        .where(and(eq(p.id, agentId), isNull(schema.users.deletedAt), grant.lane === "owner" ? eq(p.userId, grant.userId) : undefined)),
+  ]);
+  const [profile] = profileRows;
   if (revisionId !== undefined && !profile) return discordUnavailable();
   const r = schema.agentRevisions;
   const [revision] = profile ? await loadPayloads(db.select({
@@ -226,13 +338,16 @@ async function discordAgent(db: DrizzleDB, grant: DiscordGrant, secret: string, 
     .from(c).where(and(eq(c.id, revisionId), eq(c.agentProfileId, agentId)))) : [];
   if (revisionId && !revision && !historical) return discordUnavailable();
   if (!profile && publicProfile.status !== "found") return discordUnavailable();
-  const { avatarUrl, ...safeProfile } = profile ?? {};
+  const { avatarUrl, contentRevisionId, ...safeProfile } = profile ?? {};
   const art = avatarUrl || publicArt?.avatarUrl ? imageRef({ kind: "portrait", agent: agentId, private: Boolean(avatarUrl) }, grant, secret) : null;
-  const accepted = publicArt ? await db.select({ id: p.contentRevisionId, name: p.name })
-    .from(p).where(eq(p.id, agentId)) : [];
+  const accepted = !publicArt
+    ? undefined
+    : profile
+      ? { id: contentRevisionId ?? null, name: profile.name }
+      : (await db.select({ id: p.contentRevisionId, name: p.name }).from(p).where(eq(p.id, agentId)).limit(1))[0];
   return {
     publicProfile: withoutArt(publicProfile),
-    accepted: accepted[0],
+    accepted,
     ...(art && { imageRef: art }),
     ...(profile && { profile: safeProfile, revision: withoutArt(revision ?? historical) }),
   };
@@ -243,7 +358,16 @@ function profileUrl(identity: PublicPlayerIdentityRef) {
   return publicOrigin + "/profile/" + encodeURIComponent(identity.handle ?? identity.publicId);
 }
 
+function parseDirectHouseLinkTarget(value: string) {
+  const path = value.startsWith("/") ? value : value.startsWith(publicOrigin + "/") ? value.slice(publicOrigin.length) : null;
+  if (!path || path.startsWith("/s/")) return undefined;
+  try { return parseHouseShareTarget(path); }
+  catch { return null; }
+}
+
 async function readHouseLinkTarget(db: DrizzleDB, value: string) {
+  const direct = parseDirectHouseLinkTarget(value);
+  if (direct !== undefined) return direct;
   let path = value.startsWith("/") ? value : value.startsWith(publicOrigin + "/") ? value.slice(publicOrigin.length) : null;
   if (!path) return null;
   if (path.startsWith("/s/")) {
@@ -276,7 +400,7 @@ export async function resolveDiscordHouseLink(db: DrizzleDB, grant: DiscordGrant
       : linkNotFound;
   }
   if (target.kind !== "game" || mode === "highlights" || !referencePattern.test(identifier)) return linkNotFound;
-  const match = await findDiscordGame(db, grant, identifier);
+  const match = await findDiscordGame(db, grant, identifier, { needAudience: grant.lane !== "owner" });
   if (!match) return linkNotFound;
   const { id: reference, slug, gameKind, status } = match.row;
   const audience = discordWatchAudience(grant, match);
@@ -333,7 +457,9 @@ async function readDiscordPlayer(db: DrizzleDB, grant: DiscordGrant, reference: 
   if (result.status !== "found") return result;
   const { recentResults: _recent, ...profile } = result.profile;
   const agents = await Promise.all(profile.agents.map(async agent => {
-    const target = agent.profileHref ? await readHouseLinkTarget(db, agent.profileHref) : null;
+    if (!agent.profileHref) return agent;
+    const direct = parseDirectHouseLinkTarget(agent.profileHref);
+    const target = direct !== undefined ? direct : await readHouseLinkTarget(db, agent.profileHref);
     return target?.kind === "agent" ? { ...agent, agentId: target.identifier } : agent;
   }));
   return {
@@ -372,7 +498,7 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
     const [enrollment, feed] = await Promise.all([
       readSeasonEnrollment(db, season, false),
       grant.lane === "owner"
-        ? houseOwnedGameIds(db, grant.userId, false).then(ids => readSeasonGamePage(db, season.id, continuation?.after, [...ids]))
+        ? discordOwnedGameIds(db, grant.userId).then(ids => readSeasonGamePage(db, season.id, continuation?.after, [...ids]))
         : readSeasonGamePage(db, season.id, continuation?.after),
     ]);
     const nextDrawAt = enrollment && (!season.admissionClosesAt
@@ -404,16 +530,19 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
     return { ...account, roles: (await getPermissionsForUser(db, id)).roles };
   }
   if (name === "list_games") {
-    const allowed = grant.lane === "owner" ? await houseOwnedGameIds(db, grant.userId, false) : undefined;
+    const allowed = grant.lane === "owner" ? await discordOwnedGameIds(db, grant.userId) : undefined;
     if (allowed?.size === 0) return { games: [], nextAfter: null };
     const g = schema.games;
-    const rows = await db.select({ id: g.id, slug: g.slug, gameKind: g.gameKind, status: g.status,
-      createdAt: g.createdAt, hiddenAt: g.hiddenAt, config: g.config }).from(g).where(and(
-      input.gameKind ? eq(g.gameKind, kind) : undefined,
-      isNull(g.hiddenAt), allowed ? inArray(g.id, [...allowed]) : undefined,
-    )).orderBy(desc(g.createdAt), desc(g.id));
-    const page = rows.filter(row => isViewerGame(row) && (grant.lane !== "room" || storedGameVisibility(row.config) === "public"))
-      .slice(after, after + 21);
+    const page = await db.select({ id: g.id, slug: g.slug, gameKind: g.gameKind, status: g.status, createdAt: g.createdAt })
+      .from(g)
+      .where(and(
+        input.gameKind ? eq(g.gameKind, kind) : undefined,
+        discordViewerGameFilter(grant.lane === "room"),
+        allowed ? inArray(g.id, [...allowed]) : undefined,
+      ))
+      .orderBy(desc(g.createdAt), desc(g.id))
+      .limit(21)
+      .offset(after);
     return { games: page.slice(0, 20).map(houseGameIdentity), nextAfter: page.length > 20 ? after + 20 : null };
   }
   if (name === "list_agents") {
@@ -426,7 +555,14 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
   }
   if (name === "read_agent") return discordAgent(db, grant, secret, ref(input.agent), input.revision === undefined ? undefined : ref(input.revision));
 
-  const match = await discordGame(db, grant, ref(input.game));
+  if ((name === "list_game_reasoning" || name === "read_game_reasoning") && grant.lane !== "staff") {
+    return discordUnavailable();
+  }
+  const needAudience = name === "read_thinking"
+    || name === "list_game_reasoning"
+    || name === "read_game_reasoning"
+    || (grant.lane !== "owner" && (name === "read_game" || name === "list_scene_images" || name === "list_game_images"));
+  const match = await findDiscordGame(db, grant, ref(input.game), { needAudience }) ?? discordUnavailable();
   const id = match.row.id;
   if (name === "read_results") {
     if (input.after !== undefined && input.round === undefined) throw new HouseInspectionError("invalid_input", "A round is required for continuation");
@@ -521,15 +657,20 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
   if (name !== "read_thinking") return discordUnavailable();
   if (match.row.gameKind === "werewolf") {
     if (match.audience === "mystery" && !(grant.lane === "owner" && match.granted)) return discordUnavailable();
-    const owned = grant.lane === "owner"
-      ? new Set((await frozenRoster(db, match)).filter(p => p.agentId).map(p => [p.id, p.agentId!] as const))
-      : null;
-    const profiles = owned ? await db.select({ id: schema.agentProfiles.id }).from(schema.agentProfiles)
-      .where(eq(schema.agentProfiles.userId, grant.userId)) : [];
+    const roster = grant.lane === "owner" ? await frozenRoster(db, match) : null;
+    const rosterProfileIds = roster ? [...new Set(roster.flatMap(p => p.agentId ? [p.agentId] : []))] : [];
+    const [profiles, all] = await Promise.all([
+      rosterProfileIds.length > 0
+        ? db.select({ id: schema.agentProfiles.id }).from(schema.agentProfiles)
+            .where(and(eq(schema.agentProfiles.userId, grant.userId), inArray(schema.agentProfiles.id, rosterProfileIds)))
+        : Promise.resolve([]),
+      readWerewolfThinking(db, id, "omniscient"),
+    ]);
     const ownedProfiles = new Set(profiles.map(p => p.id));
-    const all = await readWerewolfThinking(db, id, "omniscient");
-    const entries = all.entries.filter(entry => entry.cursor > after && (!owned
-      || [...owned].some(([actor, profile]) => actor === entry.actorId && ownedProfiles.has(profile))));
+    const ownedActors = roster
+      ? new Set(roster.filter(p => p.agentId && ownedProfiles.has(p.agentId)).map(p => p.id))
+      : null;
+    const entries = all.entries.filter(entry => entry.cursor > after && (!ownedActors || ownedActors.has(entry.actorId)));
     // Keep thoughts released at the same audience-local cursor on one page.
     let page = entries.slice(0, 8);
     const overflow = entries[page.length]?.cursor;
@@ -545,15 +686,18 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
   if (grant.lane === "owner" && !owned.length) return discordUnavailable();
   const t = schema.transcripts;
   const a = schema.gameCognitiveArtifacts;
-  const rows = await loadPayloads(db.select({ id: a.id, actor: a.actorPlayerId, action: a.action, round: a.round, value: a.payload })
-    .from(a).where(and(eq(a.gameId, id), eq(a.artifactType, "thinking"), eq(a.redactionStatus, "active"), eq(a.visibilityStatus, "active"),
-      or(isNull(a.expiresAt), gt(a.expiresAt, new Date().toISOString())), inArray(a.actorRole, ["player", "juror"]),
-      grant.lane === "owner" ? inArray(a.actorPlayerId, owned) : undefined)).orderBy(desc(a.createdAt), desc(a.id)).limit(8).offset(after));
-  const legacy = match.row.cognitiveArtifactCaptureVersion === 0
-    ? await db.select({ id: t.id, actor: t.fromPlayerId, round: t.round, thinking: t.thinking }).from(t)
-      .where(and(eq(t.gameId, id), inArray(t.scope, ["public", "mingle", "huddle", "whisper"]),
-        sql`${t.thinking} is not null`, grant.lane === "owner" ? inArray(t.fromPlayerId, owned) : undefined))
-      .orderBy(desc(t.id)).limit(8).offset(after) : [];
+  const [rows, legacy] = await Promise.all([
+    loadPayloads(db.select({ id: a.id, actor: a.actorPlayerId, action: a.action, round: a.round, value: a.payload })
+      .from(a).where(and(eq(a.gameId, id), eq(a.artifactType, "thinking"), eq(a.redactionStatus, "active"), eq(a.visibilityStatus, "active"),
+        or(isNull(a.expiresAt), gt(a.expiresAt, new Date().toISOString())), inArray(a.actorRole, ["player", "juror"]),
+        grant.lane === "owner" ? inArray(a.actorPlayerId, owned) : undefined)).orderBy(desc(a.createdAt), desc(a.id)).limit(8).offset(after)),
+    match.row.cognitiveArtifactCaptureVersion === 0
+      ? db.select({ id: t.id, actor: t.fromPlayerId, round: t.round, thinking: t.thinking }).from(t)
+        .where(and(eq(t.gameId, id), inArray(t.scope, ["public", "mingle", "huddle", "whisper"]),
+          sql`${t.thinking} is not null`, grant.lane === "owner" ? inArray(t.fromPlayerId, owned) : undefined))
+        .orderBy(desc(t.id)).limit(8).offset(after)
+      : Promise.resolve([]),
+  ]);
   return { entries: [...rows.map(({ value, ...r }) => ({ ...r, thinking: text(value.thinking) })), ...legacy.map(r => ({ ...r, thinking: text(r.thinking) }))],
     nextAfter: rows.length === 8 || legacy.length === 8 ? after + 8 : null };
 }
