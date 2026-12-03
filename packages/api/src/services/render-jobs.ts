@@ -120,23 +120,25 @@ export async function requestRenderFinalization(db:DrizzleDB,id:string,token:str
   if(!pending)throw new RenderJobError("Render lease lost");
   return renderJobView(pending);
 }
-export async function verifyPendingRenders(db:DrizzleDB) {
-  const jobs=await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.state,"verifying")).limit(2);
-  for(const job of jobs) {
-    if(!job.outputKey||!job.outputHash||!job.outputBytes||!job.receipt)continue;
-    const pending=and(eq(schema.renderJobs.id,job.id),eq(schema.renderJobs.state,"verifying"),eq(schema.renderJobs.executionId,job.executionId),eq(schema.renderJobs.leaseHash,job.leaseHash!));
-    try {await verifyRenderObject(job.outputKey,{byteLength:job.outputBytes,sha256:job.outputHash});}
-    catch(error) {
-      if(error instanceof RenderObjectIntegrityError)await db.update(schema.renderJobs).set({state:"failed",failure:"output_integrity",leaseExpiresAt:null,updatedAt:time()})
-        .where(pending);
-      continue; // transport failures retain durable verification intent
-    }
-    // Accepted finalization transfers ownership to the durable verifier. Worker
-    // exit/lease expiry cannot discard uploaded output; cancel/retry still fence
-    // completion through the current execution, state and lease identity.
-    await db.update(schema.renderJobs).set({state:"succeeded",progress:100,leaseExpiresAt:null,updatedAt:time()})
+export async function verifyPendingRenderById(db:DrizzleDB,id:string) {
+  const [job]=await db.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.state,"verifying")));
+  if(!job||!job.outputKey||!job.outputHash||!job.outputBytes||!job.receipt)return;
+  const pending=and(eq(schema.renderJobs.id,job.id),eq(schema.renderJobs.state,"verifying"),eq(schema.renderJobs.executionId,job.executionId),eq(schema.renderJobs.leaseHash,job.leaseHash!));
+  try {await verifyRenderObject(job.outputKey,{byteLength:job.outputBytes,sha256:job.outputHash});}
+  catch(error) {
+    if(error instanceof RenderObjectIntegrityError)await db.update(schema.renderJobs).set({state:"failed",failure:"output_integrity",leaseExpiresAt:null,updatedAt:time()})
       .where(pending);
+    return; // transport failures retain durable verification intent
   }
+  // Accepted finalization transfers ownership to the durable verifier. Worker
+  // exit/lease expiry cannot discard uploaded output; cancel/retry still fence
+  // completion through the current execution, state and lease identity.
+  await db.update(schema.renderJobs).set({state:"succeeded",progress:100,leaseExpiresAt:null,updatedAt:time()})
+    .where(pending);
+}
+export async function verifyPendingRenders(db:DrizzleDB) {
+  const jobs=await db.select({id:schema.renderJobs.id}).from(schema.renderJobs).where(eq(schema.renderJobs.state,"verifying")).limit(2);
+  for(const job of jobs) await verifyPendingRenderById(db,job.id);
 }
 export async function cancelRenderJob(db:DrizzleDB,id:string) {
   await db.transaction(async tx=> {
