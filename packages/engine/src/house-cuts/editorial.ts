@@ -54,6 +54,8 @@ export interface DiscoveryPlan {
   maxOutputTokensPerCall: number;
 }
 
+export const CUT_DISCOVERY_LIMITS = { maxCalls: 64, maxInputBytesPerCall: 32_000, maxOutputTokensPerCall: 4_000 };
+
 /** Byte ceiling is conservative transport/input sizing, not a claimed tokenizer count. */
 export function planCutDiscovery(source: CutSource, limits = { maxCalls: 12, maxInputBytesPerCall: 32_000, maxOutputTokensPerCall: 4_000 }): DiscoveryPlan {
   const { hash, version: _version, ...input } = source;
@@ -61,17 +63,47 @@ export function planCutDiscovery(source: CutSource, limits = { maxCalls: 12, max
   if (Object.values(limits).some(n => !Number.isSafeInteger(n) || n < 1)) throw new Error("Invalid discovery budget");
   const groups = new Map<string, CutEvidence[]>();
   for (const entry of source.evidence) groups.set(entry.group, [...(groups.get(entry.group) ?? []), entry]);
+  const promptOverhead = Buffer.byteLength(CUT_EDITORIAL_PROMPT + JSON.stringify(CUT_PROPOSAL_SCHEMA));
+  const windowBytes = (window: CutWindow) => Buffer.byteLength(JSON.stringify(window)) + promptOverhead;
+  const buildWindow = (evidence: CutEvidence[]): CutWindow => ({
+    id: `window-${windows.length + 1}`,
+    sourceHash: hash,
+    game: source.game,
+    audience: source.audience,
+    cast: source.cast,
+    evidence,
+  });
   const windows: CutWindow[] = [];
-  // One complete conversation/outcome group per call. Preflight all calls before any execution.
+  // One complete conversation/outcome group per call. For non-mystery audiences,
+  // split oversized groups into consecutive byte-bounded chunks rather than failing
+  // long high-cast lobbies or jury Q&As. Mystery preserves exact group boundaries.
   for (const evidence of groups.values()) {
-    const window: CutWindow = { id: `window-${windows.length + 1}`, sourceHash: hash, game: source.game,
-      audience: source.audience, cast: source.cast, evidence };
-    if (Buffer.byteLength(JSON.stringify(window) + CUT_EDITORIAL_PROMPT + JSON.stringify(CUT_PROPOSAL_SCHEMA)) > limits.maxInputBytesPerCall) throw new Error(`Discovery group exceeds input budget: ${evidence[0]!.group}`);
-    windows.push(window);
+    const candidate = buildWindow(evidence);
+    if (windowBytes(candidate) <= limits.maxInputBytesPerCall) {
+      windows.push(candidate);
+      continue;
+    }
+    if (source.audience === "mystery" || evidence.length <= 1) {
+      throw new Error(`Discovery group exceeds input budget: ${evidence[0]!.group}`);
+    }
+    let chunk: CutEvidence[] = [];
+    for (const entry of evidence) {
+      const next = [...chunk, entry];
+      if (windowBytes(buildWindow(next)) <= limits.maxInputBytesPerCall) {
+        chunk = next;
+        continue;
+      }
+      if (!chunk.length) throw new Error(`Discovery group exceeds input budget: ${entry.group}`);
+      windows.push(buildWindow(chunk));
+      const single = buildWindow([entry]);
+      if (windowBytes(single) > limits.maxInputBytesPerCall) throw new Error(`Discovery group exceeds input budget: ${entry.group}`);
+      chunk = [entry];
+    }
+    if (chunk.length) windows.push(buildWindow(chunk));
   }
   if (windows.length > limits.maxCalls) throw new Error(`Discovery needs ${windows.length} calls; budget allows ${limits.maxCalls}. No calls started.`);
   return { windows, coverage: { totalEntries: source.evidence.length, includedEntries: windows.reduce((n, w) => n + w.evidence.length, 0), groups: groups.size,
-    inputBytes: windows.reduce((n, w) => n + Buffer.byteLength(JSON.stringify(w) + CUT_EDITORIAL_PROMPT + JSON.stringify(CUT_PROPOSAL_SCHEMA)), 0) },
+    inputBytes: windows.reduce((n, w) => n + windowBytes(w), 0) },
     maxOutputTokensPerCall: limits.maxOutputTokensPerCall };
 }
 

@@ -1049,7 +1049,7 @@ export function createAdminRoutes(
       c.header("Cache-Control", "private, no-store");
       c.header("Pragma", "no-cache");
     }
-    const [kernelHealthByGameId, costSummaryByGameId, seasonById, settlementByGameId, providerFailureResult, episodes] = await Promise.all([
+    const [kernelHealthByGameId, costSummaryByGameId, seasonById, settlementByGameId, providerFailureResult, episodes, houseCutJobRows] = await Promise.all([
       getRedactedKernelHealthByGameId(db, gameIds),
       getGameCostSummaryMap(db, gameIds),
       getGameSeasonIdentityMap(db, rows.map((game) => game.seasonId)),
@@ -1060,7 +1060,24 @@ export function createAdminRoutes(
           .catch(() => ({ ok: false as const }))
         : Promise.resolve({ ok: false as const }),
       readEpisodePresentations(db, rows),
+      gameIds.length > 0
+        ? db.select({
+            gameId: schema.houseCutJobs.gameId,
+            audience: schema.houseCutJobs.audience,
+            status: schema.houseCutJobs.status,
+          }).from(schema.houseCutJobs).where(inArray(schema.houseCutJobs.gameId, gameIds))
+        : Promise.resolve([]),
     ]);
+
+    const houseCutsByGameId = new Map<string, Map<string, string>>();
+    for (const row of houseCutJobRows) {
+      let byAudience = houseCutsByGameId.get(row.gameId);
+      if (!byAudience) {
+        byAudience = new Map();
+        houseCutsByGameId.set(row.gameId, byAudience);
+      }
+      byAudience.set(row.audience, row.status);
+    }
 
     const summaries = await Promise.all(rows.map(async (game) => {
       const config = JSON.parse(game.config);
@@ -1091,6 +1108,20 @@ export function createAdminRoutes(
       const winnerPersona = winnerPlayer
         ? JSON.parse(winnerPlayer.persona)
         : null;
+
+      const houseCuts = game.status === "completed" && !game.hiddenAt ? (() => {
+        const expected = game.gameKind === "werewolf" ? ["mystery", "omniscient"] : ["public"];
+        const statuses = houseCutsByGameId.get(game.id);
+        let ready = 0, failed = 0, pending = 0, missing = 0;
+        for (const audience of expected) {
+          const status = statuses?.get(audience);
+          if (status === "ready") ready += 1;
+          else if (status === "failed") failed += 1;
+          else if (status === "queued" || status === "running") pending += 1;
+          else missing += 1;
+        }
+        return { ready, failed, pending, missing };
+      })() : undefined;
 
       return {
         id: game.id,
@@ -1127,6 +1158,7 @@ export function createAdminRoutes(
         kernelHealth: kernelHealthByGameId.get(game.id),
         cost: costSummaryByGameId.get(game.id) ?? null,
         completionSettlement,
+        ...(houseCuts && { houseCuts }),
         ...((canReadProviderFailures || providerFailureAccessUnavailable) && {
           providerFailures: providerFailureResult.ok
             ? providerFailureResult.summaries.get(game.id) ?? emptyProviderFailureSummary()

@@ -28,7 +28,7 @@ test("Studio Cuts backfills, retries exact unknown requests, and refreshes statu
     return Response.json([{ audience: "public", status, action, budgetUsd: 1, spentUsd: .1, expectedUpdatedAt: "2026-11-01T00:00:00.000Z" }]);
   }, { preconnect: originalFetch.preconnect }) as typeof fetch;
   const { AdminSessionProvider } = await import("../app/admin/admin-session");
-  const { HouseCutsPanel } = await import("../app/admin/production/house-cuts-panel");
+  const { AdminHouseCutsDialog, AdminHouseCutsPill, HouseCutsPanel } = await import("../app/admin/production/house-cuts-panel");
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   try {
     const view = render(<QueryClientProvider client={client}><AdminSessionProvider scope="test"><HouseCutsPanel gameId="game" slug="slug" /></AdminSessionProvider></QueryClientProvider>);
@@ -48,6 +48,58 @@ test("Studio Cuts backfills, retries exact unknown requests, and refreshes statu
     await client.invalidateQueries();
     expect((await view.findByRole("link", { name: "View Cuts" })).getAttribute("href")).toBe("/games/slug/highlights?audience=public");
     expect(view.queryByRole("button", { name: "Generate missing Cuts" })).toBeNull();
+    view.unmount();
+
+    // AdminHouseCutsPill renders actionable labels for completed visible games and hides for in-progress/hidden games.
+    const onClick = () => {};
+    const pillFailed = render(<AdminHouseCutsPill game={{ slug: "wild-fawn-vale", status: "completed", hidden: false, houseCuts: { ready: 0, failed: 1, pending: 0, missing: 0 } }} onClick={onClick} />);
+    expect(pillFailed.getByRole("button", { name: "Manage House Cuts for game wild-fawn-vale" }).textContent).toBe("Cuts failed");
+    pillFailed.unmount();
+
+    const pillMissing = render(<AdminHouseCutsPill game={{ slug: "missing-cuts", status: "completed", hidden: false, houseCuts: { ready: 0, failed: 0, pending: 0, missing: 1 } }} onClick={onClick} />);
+    expect(pillMissing.getByRole("button", { name: "Manage House Cuts for game missing-cuts" }).textContent).toBe("Cuts missing");
+    pillMissing.unmount();
+
+    const pillRunning = render(<AdminHouseCutsPill game={{ slug: "running-cuts", status: "completed", hidden: false, houseCuts: { ready: 0, failed: 0, pending: 1, missing: 0 } }} onClick={onClick} />);
+    expect(pillRunning.getByRole("button", { name: "Manage House Cuts for game running-cuts" }).textContent).toBe("Cuts running");
+    pillRunning.unmount();
+
+    const pillReady = render(<AdminHouseCutsPill game={{ slug: "ready-cuts", status: "completed", hidden: false, houseCuts: { ready: 1, failed: 0, pending: 0, missing: 0 } }} onClick={onClick} />);
+    expect(pillReady.getByRole("button", { name: "Manage House Cuts for game ready-cuts" }).textContent).toBe("House Cuts");
+    pillReady.unmount();
+
+    const pillHidden = render(<AdminHouseCutsPill game={{ slug: "hidden-cuts", status: "completed", hidden: true, houseCuts: { ready: 0, failed: 1, pending: 0, missing: 0 } }} onClick={onClick} />);
+    expect(pillHidden.container.innerHTML).toBe("");
+    pillHidden.unmount();
+
+    const pillLive = render(<AdminHouseCutsPill game={{ slug: "live-game", status: "in_progress", hidden: false }} onClick={onClick} />);
+    expect(pillLive.container.innerHTML).toBe("");
+    pillLive.unmount();
+
+    // AdminHouseCutsDialog embeds HouseCutsPanel, forwards recovery updates, and closes on Escape/button.
+    status = "failed"; action = "recover"; failRecovery = false;
+    let updatedCount = 0;
+    let closedCount = 0;
+    const dialogView = render(
+      <QueryClientProvider client={client}>
+        <AdminSessionProvider scope="test">
+          <AdminHouseCutsDialog
+            game={{ id: "game", slug: "wild-fawn-vale" }}
+            onClose={() => { closedCount++; }}
+            onUpdated={() => { updatedCount++; }}
+          />
+        </AdminSessionProvider>
+      </QueryClientProvider>,
+    );
+    expect(dialogView.getByRole("dialog")).toBeTruthy();
+    fireEvent.click(await dialogView.findByRole("button", { name: "Retry failed Cuts" }));
+    await dialogView.findByText("Queued");
+    await waitFor(() => expect(updatedCount).toBeGreaterThanOrEqual(1));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(closedCount).toBe(1);
+    fireEvent.click(dialogView.getByRole("button", { name: "Close House Cuts dialog" }));
+    expect(closedCount).toBe(2);
+    dialogView.unmount();
   } finally {
     cleanup(); client.clear(); globalThis.fetch = originalFetch;
     for (const key of keys) { const value = saved.get(key); if (value) Object.defineProperty(globalThis, key, value); else Reflect.deleteProperty(globalThis, key); }

@@ -2,6 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePermissions } from "@/hooks/use-permissions";
+import { HouseCutsPanel } from "../production/house-cuts-panel";
 import { RetryGameButton } from "../retry-game-button";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
@@ -51,7 +52,8 @@ export function GameList() {
 
 export function GameWorkspace({ gameId, children }: { gameId: string; children: React.ReactNode }) {
   const path = usePathname(), params = useSearchParams();
-  const { hasPermission } = usePermissions();
+  const { hasPermission, roles } = usePermissions();
+  const canManageHouseCuts = roles.includes("admin") || roles.includes("sysop");
   const [replacementId, setReplacementId] = useState<string | null>(null);
   const suffix = path.slice(`/admin/werewolf/${gameId}`.length).replace(/^\//, "");
   const valid = suffix === "" || sections.includes(suffix as Section);
@@ -152,6 +154,7 @@ export function GameWorkspace({ gameId, children }: { gameId: string; children: 
           {confirm && <div className={styles.notice}><p>Stop this game? Accepted history is retained. A stopped game cannot resume.</p><button disabled={busy} onClick={() => void action("stop")}>Confirm stop</button><button onClick={() => setConfirm(false)}>Keep running</button></div>}
           <p className={styles.footnote}>Hiding removes public discovery and direct viewing. Admin records remain available.</p></section>
           <section className={styles.surface}><h2>Cast</h2><p className={styles.small}>Omniscient operations view · original roles</p><div className={styles.cast}>{data.snapshot.players.map(p => <div key={p.id}><strong>{p.name}</strong><span>{title(p.role ?? "unknown")} · {p.alive ? "Alive" : "Eliminated"}</span></div>)}</div></section>
+          {data.status === "completed" && !data.hidden && canManageHouseCuts && <section className={styles.surface}><h2>House Cuts</h2><HouseCutsPanel gameId={data.id} slug={data.slug} /></section>}
 
           </>}
           {displayed === "activity" && <Activity gameId={data.id} currentCursor={data.snapshot.cursor} />}

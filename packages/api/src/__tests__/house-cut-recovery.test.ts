@@ -3,9 +3,13 @@ import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { cutSource } from "@influence/engine/house-cuts/source";
-import { newCutTrialJournal } from "@influence/engine/house-cuts/trial";
+import { cutTrialSpend, newCutTrialJournal } from "@influence/engine/house-cuts/trial";
+import { cutInfluenceFixture } from "@influence/engine/house-cuts/fixtures";
+import { discoverCuts } from "@influence/engine/house-cuts/editorial";
 import { loadPayloads, storeFields } from "../services/payload-storage.js";
 import { readCutDiagnostics, recoverHouseCuts } from "../services/house-cut-recovery.js";
+import { runHouseCutJob } from "../services/house-cut-worker.js";
+import { insertCanonicalEventRows, insertGame, insertOwner } from "./durable-run-test-utils.js";
 let db: DrizzleDB;
 beforeEach(async () => { db = await setupTestDB(); });
 async function fixture() {
@@ -98,4 +102,186 @@ test("backfill requires a completed visible game and keeps Werewolf audiences in
   await expect(backfillHouseCuts(db, "cuts-wolf", { audience: "omniscient" }, "cuts-operator")).rejects.toThrow("Completed game");
   await db.update(schema.games).set({ status: "completed", hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, "cuts-wolf"));
   await expect(backfillHouseCuts(db, "cuts-wolf", { audience: "omniscient" }, "cuts-operator")).rejects.toThrow("Completed game");
+});
+
+async function completedInfluenceFixture(slug: string) {
+  const { events, dialogue } = cutInfluenceFixture();
+  const gameId = await insertGame(db, { id: events[0]!.gameId, slug, status: "completed" });
+  const ownerEpoch = await insertOwner(db, gameId);
+  await insertCanonicalEventRows(db, gameId, ownerEpoch, events);
+  await db.insert(schema.transcripts).values(dialogue.map(entry => ({
+    gameId,
+    round: entry.round,
+    phase: entry.phase,
+    text: entry.text,
+    timestamp: entry.timestamp,
+    scope: entry.scope,
+    speakerPlayerId: entry.speakerPlayerId,
+    entrySequence: entry.entrySequence,
+    dialogueKind: entry.dialogueKind,
+  })));
+  return { gameId, slug };
+}
+
+const emptyGenerate: NonNullable<Parameters<typeof runHouseCutJob>[1]> = async ({ source }) => ({
+  report: await discoverCuts(
+    source,
+    async r => ({ decoded: { sourceHash: source.hash, windowId: r.window.id, candidates: [] }, kind: "fixture", costUsd: 0 }),
+    { maxCalls: 64, maxInputBytesPerCall: 32_000, maxOutputTokensPerCall: 4_000 },
+  ),
+  selection: { sourceHash: source.hash, windowId: "selection", candidates: [] },
+});
+
+test("pre-dispatch failed jobs (no saved source or journal) can be recovered and run to ready", async () => {
+  await fixture();
+  const { gameId, slug } = await completedInfluenceFixture("cuts-pre-dispatch");
+  const [failedJob] = await db.insert(schema.houseCutJobs).values({
+    gameId,
+    audience: "public",
+    status: "failed",
+    failure: "Discovery needs 45 calls; budget allows 40. No calls started.",
+  }).returning();
+
+  const [diag] = await readCutDiagnostics(db, slug, "cuts-operator");
+  expect(diag).toMatchObject({
+    status: "failed",
+    action: "recover",
+    blockedReason: null,
+    spentUsd: 0,
+    budgetUsd: 1,
+    failure: "Discovery needs 45 calls; budget allows 40. No calls started.",
+  });
+
+  const input = { audience: "public" as const, expectedUpdatedAt: failedJob!.updatedAt.toISOString(), idempotencyKey: "pre-dispatch-retry" };
+  expect((await recoverHouseCuts(db, slug, input, "cuts-operator")).status).toBe("queued");
+  // Idempotent repeat with the same key returns queued without error.
+  expect((await recoverHouseCuts(db, slug, input, "cuts-operator")).status).toBe("queued");
+
+  const [queued] = await loadPayloads(db.select().from(schema.houseCutJobs).where(eq(schema.houseCutJobs.id, failedJob!.id)));
+  expect(queued!.source).not.toBeNull();
+  expect(queued!.journal!.recovery).toMatchObject({
+    key: "pre-dispatch-retry",
+    previous: null,
+    failure: "Discovery needs 45 calls; budget allows 40. No calls started.",
+    requestedBy: "cuts-operator",
+  });
+  expect(cutTrialSpend(queued!.journal!)).toBe(0);
+
+  expect(await runHouseCutJob(db, emptyGenerate)).toBe(true);
+  const [ready] = await loadPayloads(db.select().from(schema.houseCutJobs).where(eq(schema.houseCutJobs.id, failedJob!.id)));
+  expect(ready!.status).toBe("ready");
+  expect(ready!.publication).not.toBeNull();
+});
+
+test("half-missing source/journal state stays blocked from automatic recovery", async () => {
+  const { job, input } = await fixture();
+  await db.update(schema.houseCutJobs).set(await storeFields({ journal: null }, { journal: "json-gzip" })).where(eq(schema.houseCutJobs.id, job.id));
+  const [diagMissingJournal] = await readCutDiagnostics(db, "cuts-recovery", "cuts-operator");
+  expect(diagMissingJournal!.action).toBeNull();
+  expect(diagMissingJournal!.blockedReason).toContain("missing");
+  await expect(recoverHouseCuts(db, "cuts-recovery", input, "cuts-operator")).rejects.toThrow("missing");
+});
+
+test("recovering a failed job with a stale source snapshot refreshes the source while preserving prior spend", async () => {
+  await fixture();
+  const { gameId, slug } = await completedInfluenceFixture("cuts-stale-source");
+  const staleSource = cutSource({
+    game: { id: gameId, slug, kind: "influence" },
+    audience: "public",
+    cast: [{ id: "stale", name: "Stale" }],
+    evidence: [],
+    limitations: [],
+  });
+  const priorJournal = newCutTrialJournal(staleSource, 1);
+  priorJournal.attempts.push({
+    windowId: "window-1",
+    reservedUsd: 0.05,
+    intent: {
+      coordinate: {
+        actor: { name: "House", role: "producer" },
+        action: "house_cut_discovery",
+        semantic: { version: 1, kind: "house_cut_discovery", sourceHash: staleSource.hash, windowId: "window-1", editorialVersion: "old" },
+      },
+      attemptId: "prior-attempt",
+      attemptOrdinal: 1,
+      startedAt: "2026-11-01T00:00:00.000Z",
+      preparedRequest: { transport: "openai.responses", providerProfileId: "openai", model: "gpt-6-luna", body: {} },
+    },
+    terminal: {
+      coordinate: {
+        actor: { name: "House", role: "producer" },
+        action: "house_cut_discovery",
+        semantic: { version: 1, kind: "house_cut_discovery", sourceHash: staleSource.hash, windowId: "window-1", editorialVersion: "old" },
+      },
+      attemptId: "prior-attempt",
+      attemptOrdinal: 1,
+      startedAt: "2026-11-01T00:00:00.000Z",
+      completedAt: "2026-11-01T00:00:01.000Z",
+      latencyMs: 1000,
+      preparedRequest: { transport: "openai.responses", providerProfileId: "openai", model: "gpt-6-luna", body: {} },
+      outcome: { kind: "rate_limit", retryable: true, message: "capacity" },
+      disposition: "exhausted",
+    },
+  });
+  const [staleJob] = await loadPayloads(db.insert(schema.houseCutJobs).values(await storeFields({
+    gameId,
+    audience: "public" as const,
+    status: "failed" as const,
+    failure: "Editorial source changed",
+    source: staleSource,
+    journal: priorJournal,
+  }, { source: "json-gzip", journal: "json-gzip" })).returning());
+
+  const input = { audience: "public" as const, expectedUpdatedAt: staleJob!.updatedAt.toISOString(), idempotencyKey: "refresh-stale-source" };
+  expect((await recoverHouseCuts(db, slug, input, "cuts-operator")).status).toBe("queued");
+
+  const [refreshed] = await loadPayloads(db.select().from(schema.houseCutJobs).where(eq(schema.houseCutJobs.id, staleJob!.id)));
+  expect(refreshed!.source!.hash).not.toBe(staleSource.hash);
+  expect(refreshed!.journal!.recovery!.previous).toEqual(priorJournal);
+  expect(cutTrialSpend(refreshed!.journal!)).toBeCloseTo(0.05, 6);
+
+  expect(await runHouseCutJob(db, emptyGenerate)).toBe(true);
+  const [ready] = await loadPayloads(db.select().from(schema.houseCutJobs).where(eq(schema.houseCutJobs.id, staleJob!.id)));
+  expect(ready!.status).toBe("ready");
+});
+
+test("GET /api/admin/games returns House Cuts status summary for completed visible games", async () => {
+  await fixture();
+  const { createAdminRoutes } = await import("../routes/admin");
+  const { createSessionToken } = await import("../middleware/auth");
+  const { seedRBAC } = await import("../db/rbac-seed");
+  await seedRBAC(db);
+  const [adminRole] = await db.select().from(schema.roles).where(eq(schema.roles.name, "admin"));
+  await db.insert(schema.userRoles).values({ userId: "cuts-operator", roleId: adminRole!.id }).onConflictDoNothing();
+
+  await db.insert(schema.games).values([
+    { id: "admin-ready", slug: "admin-ready", gameKind: "influence", status: "completed", config: '{"visibility":"public"}' },
+    { id: "admin-missing", slug: "admin-missing", gameKind: "influence", status: "completed", config: '{"visibility":"public"}' },
+    { id: "admin-queued", slug: "admin-queued", gameKind: "influence", status: "completed", config: '{"visibility":"public"}' },
+    { id: "admin-hidden", slug: "admin-hidden", gameKind: "influence", status: "completed", hiddenAt: new Date().toISOString(), config: '{"visibility":"public"}' },
+    { id: "admin-live", slug: "admin-live", gameKind: "influence", status: "in_progress", config: '{"visibility":"public"}' },
+  ]);
+  await db.insert(schema.houseCutJobs).values([
+    { gameId: "admin-ready", audience: "public", status: "ready" },
+    { gameId: "admin-queued", audience: "public", status: "queued" },
+  ]);
+
+  const previous = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = "cuts-admin-list-test-secret";
+  try {
+    const app = createAdminRoutes(db);
+    const token = await createSessionToken("cuts-operator", { roles: ["admin"] });
+    const res = await app.request("/api/admin/games?limit=20", { headers: { authorization: `Bearer ${token}` } });
+    expect(res.status).toBe(200);
+    const games = await res.json() as Array<{ id: string; houseCuts?: { ready: number; failed: number; pending: number; missing: number } }>;
+    const byId = new Map(games.map(g => [g.id, g]));
+    expect(byId.get("cuts-recovery")?.houseCuts).toEqual({ ready: 0, failed: 1, pending: 0, missing: 0 });
+    expect(byId.get("admin-ready")?.houseCuts).toEqual({ ready: 1, failed: 0, pending: 0, missing: 0 });
+    expect(byId.get("admin-missing")?.houseCuts).toEqual({ ready: 0, failed: 0, pending: 0, missing: 1 });
+    expect(byId.get("admin-queued")?.houseCuts).toEqual({ ready: 0, failed: 0, pending: 1, missing: 0 });
+    expect(byId.get("admin-hidden")?.houseCuts).toBeUndefined();
+    expect(byId.get("admin-live")?.houseCuts).toBeUndefined();
+  } finally {
+    if (previous === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = previous;
+  }
 });

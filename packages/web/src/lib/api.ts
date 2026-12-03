@@ -651,11 +651,19 @@ export function listRecentlyFinishedGames(signal?: AbortSignal): Promise<Recentl
   return apiFetch("/api/games/recently-finished", { cache: "no-store", signal });
 }
 
+export interface AdminHouseCutsSummary {
+  ready: number;
+  failed: number;
+  pending: number;
+  missing: number;
+}
+
 export interface AdminGameSummary extends GameSummary {
   hidden: boolean;
   hiddenAt?: string;
   cost?: AdminGameCostSummary | null;
   completionSettlement: GameCompletionSettlementSummary;
+  houseCuts?: AdminHouseCutsSummary;
   providerFailures?: AdminProviderFailureSummary | AdminProviderFailureSummaryUnavailable;
 }
 
