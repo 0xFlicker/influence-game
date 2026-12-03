@@ -1,0 +1,365 @@
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import {
+  extractSeatMemoryRecord,
+  GEMINI_EMBEDDING_2_RATE_CARD,
+  GeminiMemoryEmbedder,
+  MEMORY_EMBEDDING_CATALOG_ID,
+  MEMORY_EMBEDDING_MODEL,
+  rankSeatMemoryCandidates,
+  tokenizeMemoryLexemes,
+  toPostgresTsVectorLiteral,
+  type GeminiMemoryEmbedderOptions,
+  type MemoryEmbedder,
+  type MemoryEmbeddingReceipt,
+  type ScoredSeatMemoryCandidate,
+  type SeatMemoryDialogueScope,
+  type SeatMemoryRecord,
+  type SeatMemoryRosterPlayer,
+  type SeatMemorySearchQuery,
+} from "@influence/engine";
+import type { Phase, TranscriptEntry, UUID } from "@influence/engine";
+import type { DrizzleDB } from "../db/index.js";
+import { schema } from "../db/index.js";
+import { recordProviderSpendForAttempt } from "./provider-cost-accounting.js";
+import { sha256StableJson } from "./stable-hash.js";
+
+type DbOrTx = Pick<DrizzleDB, "select" | "insert" | "delete" | "execute">;
+
+export interface IndexGameDialogueOptions {
+  readonly db: DrizzleDB;
+  readonly gameId: string;
+  readonly ownerEpoch?: string | null;
+  readonly entries: readonly TranscriptEntry[];
+  readonly roster: readonly SeatMemoryRosterPlayer[];
+  readonly embedder?: MemoryEmbedder;
+  readonly signal?: AbortSignal;
+}
+
+export interface SearchGameMemoryOptions {
+  readonly db: DrizzleDB;
+  readonly gameId: string;
+  readonly ownerEpoch?: string | null;
+  readonly roster: readonly SeatMemoryRosterPlayer[];
+  readonly query: SeatMemorySearchQuery;
+  readonly embedder?: MemoryEmbedder;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Create a House-owned Gemini embedder wired into `game_provider_spend_entries` cost accounting.
+ */
+export function createHouseGameMemoryEmbedder(params: {
+  db: DrizzleDB;
+  gameId: string;
+  ownerEpoch?: string | null;
+  round?: number | null;
+  phase?: string | null;
+  apiKey?: string;
+  client?: GeminiMemoryEmbedderOptions["client"];
+}): GeminiMemoryEmbedder {
+  let callCounter = 0;
+  const allowImplicitEnvKey =
+    process.env.NODE_ENV !== "test"
+    || process.env.INFLUENCE_ENABLE_LIVE_MEMORY_EMBEDDINGS === "true";
+  const effectiveApiKey =
+    params.apiKey !== undefined
+      ? params.apiKey
+      : params.client !== undefined || allowImplicitEnvKey
+        ? undefined
+        : "";
+  return new GeminiMemoryEmbedder({
+    ...(effectiveApiKey !== undefined && { apiKey: effectiveApiKey }),
+    ...(params.client !== undefined && { client: params.client }),
+    onReceipt: async (receipt: MemoryEmbeddingReceipt) => {
+      const ordinal = ++callCounter;
+      const logicalCallId = sha256StableJson({
+        domain: "influence.memory-embedding.call.v1",
+        gameId: params.gameId,
+        ownerEpoch: params.ownerEpoch ?? null,
+        round: params.round ?? null,
+        phase: params.phase ?? null,
+        task: receipt.task,
+        ordinal,
+      });
+      const attemptId = sha256StableJson({
+        domain: "influence.memory-embedding.attempt.v1",
+        logicalCallId,
+        attemptOrdinal: 1,
+      });
+      await recordProviderSpendForAttempt(params.db, {
+        id: attemptId,
+        logicalCallId,
+        gameId: params.gameId,
+        ownerEpoch: params.ownerEpoch ?? null,
+        attemptOrdinal: 1,
+        actorName: "House",
+        actorRole: "house",
+        action: `memory-embedding-${receipt.task}`,
+        phase: params.phase ?? null,
+        round: params.round ?? null,
+        transport: "google.embed_content",
+        providerProfileId: "google",
+        catalogId: MEMORY_EMBEDDING_CATALOG_ID,
+        modelName: receipt.model,
+        rateCard: GEMINI_EMBEDDING_2_RATE_CARD,
+        completedAt: new Date().toISOString(),
+        latencyMs: receipt.usage.latencyMs,
+        outcomeKind: receipt.outcome,
+        accounting: {
+          usage: {
+            promptTokens: receipt.usage.promptTokens,
+            cachedTokens: 0,
+            completionTokens: 0,
+            reasoningTokens: 0,
+            totalTokens: receipt.usage.promptTokens,
+          },
+          effectiveServiceTier: "standard",
+        },
+      });
+    },
+  });
+}
+
+/**
+ * Index accepted dialogue entries into `game_memory_index` (relational facets + tsvector + optional halfvec(256)).
+ * Stores zero dialogue bodies in `game_memory_index`; text stays in `transcripts` / canonical storage.
+ */
+export async function indexGameDialogueEntries(
+  options: IndexGameDialogueOptions,
+): Promise<{ indexedCount: number; embeddedCount: number }> {
+  const { db, gameId, entries, roster, signal } = options;
+  const extracted: SeatMemoryRecord[] = [];
+  for (const entry of entries) {
+    const record = extractSeatMemoryRecord(entry, roster, null);
+    if (record) extracted.push(record);
+  }
+  if (extracted.length === 0) {
+    return { indexedCount: 0, embeddedCount: 0 };
+  }
+
+  const latest = extracted.at(-1)!;
+  const embedder =
+    options.embedder
+    ?? createHouseGameMemoryEmbedder({
+      db,
+      gameId,
+      ownerEpoch: options.ownerEpoch ?? null,
+      round: latest.round,
+      phase: latest.phase,
+    });
+
+  const texts = extracted.map(
+    (rec) => `[R${rec.round}/${rec.phase}] ${rec.speakerLabel}: ${rec.dialogueText}`,
+  );
+  const embedResult = await embedder.embedBatch(texts, "document", signal);
+
+  let indexedCount = 0;
+  let embeddedCount = 0;
+
+  for (let i = 0; i < extracted.length; i++) {
+    const rec = extracted[i]!;
+    const vector = embedResult.vectors[i] ?? null;
+    const embeddingModel = vector ? embedResult.model || MEMORY_EMBEDDING_MODEL : null;
+    const tsVectorLiteral = toPostgresTsVectorLiteral(`${rec.speakerLabel} ${rec.dialogueText}`);
+
+    try {
+      await db
+        .insert(schema.gameMemoryIndex)
+        .values({
+          gameId,
+          entrySequence: rec.entrySequence,
+          round: rec.round,
+          phase: rec.phase,
+          scope: rec.scope,
+          speakerPlayerId: rec.speakerPlayerId,
+          audiencePlayerIds: rec.audiencePlayerIds ? [...rec.audiencePlayerIds] : null,
+          mentionedPlayerIds: [...rec.mentionedPlayerIds],
+          lexicalTokens: sql`${tsVectorLiteral}::tsvector` as unknown as string,
+          embedding: vector ? [...vector] : null,
+          embeddingModel,
+        })
+        .onConflictDoUpdate({
+          target: [schema.gameMemoryIndex.gameId, schema.gameMemoryIndex.entrySequence],
+          set: {
+            round: rec.round,
+            phase: rec.phase,
+            scope: rec.scope,
+            speakerPlayerId: rec.speakerPlayerId,
+            audiencePlayerIds: rec.audiencePlayerIds ? [...rec.audiencePlayerIds] : null,
+            mentionedPlayerIds: [...rec.mentionedPlayerIds],
+            lexicalTokens: sql`${tsVectorLiteral}::tsvector` as unknown as string,
+            ...(vector
+              ? {
+                  embedding: [...vector],
+                  embeddingModel,
+                }
+              : {}),
+          },
+        });
+      indexedCount += 1;
+      if (vector) embeddedCount += 1;
+    } catch (err: unknown) {
+      const pgCode =
+        (err as { code?: string }).code
+        ?? (err as { cause?: { code?: string } }).cause?.code;
+      // Ignore concurrent game deletion / test truncation FK violation
+      if (pgCode === "23503") continue;
+      throw err;
+    }
+  }
+
+  return { indexedCount, embeddedCount };
+}
+
+/**
+ * Seat-fenced hybrid search over `game_memory_index` joined with `transcripts`.
+ * Enforces audience membership in SQL before reading or scoring any row, uses pgvector
+ * cosine distance when embeddings exist, and fuses via shared RRF ranking.
+ */
+export async function searchGameMemoryIndex(
+  options: SearchGameMemoryOptions,
+): Promise<ScoredSeatMemoryCandidate[]> {
+  const { db, gameId, roster, query, signal } = options;
+  let queryEmbedding: readonly number[] | null = query.queryEmbedding ?? null;
+
+  if (queryEmbedding === null && query.queryText.trim().length > 0 && options.embedder) {
+    const batch = await options.embedder.embedBatch([query.queryText], "query", signal);
+    queryEmbedding = batch.vectors[0] ?? null;
+  }
+
+  const actorId = query.actorId;
+  const conditions = [
+    eq(schema.gameMemoryIndex.gameId, gameId),
+    // Hard SQL seat-visibility fence: public OR actorId in snapshot audience
+    sql`(
+      ${schema.gameMemoryIndex.scope} = 'public'
+      OR (
+        ${schema.gameMemoryIndex.scope} IN ('mingle', 'huddle')
+        AND ${actorId} = ANY(${schema.gameMemoryIndex.audiencePlayerIds})
+      )
+    )`,
+  ];
+
+  if (query.filterRound !== undefined) {
+    conditions.push(eq(schema.gameMemoryIndex.round, query.filterRound));
+  }
+  if (query.filterScopes && query.filterScopes.length > 0) {
+    conditions.push(inArray(schema.gameMemoryIndex.scope, [...query.filterScopes]));
+  }
+  if (query.filterSpeakerPlayerId) {
+    conditions.push(eq(schema.gameMemoryIndex.speakerPlayerId, query.filterSpeakerPlayerId));
+  }
+  if (query.filterMentionedPlayerIds && query.filterMentionedPlayerIds.length > 0) {
+    const mentionArraySql = sql`ARRAY[${sql.join(
+      query.filterMentionedPlayerIds.map((id) => sql`${id}`),
+      sql`, `,
+    )}]::text[]`;
+    conditions.push(sql`${schema.gameMemoryIndex.mentionedPlayerIds} && ${mentionArraySql}`);
+  }
+
+  const vectorLiteral = queryEmbedding ? `[${queryEmbedding.join(",")}]` : null;
+
+  const rows = await db
+    .select({
+      entrySequence: schema.gameMemoryIndex.entrySequence,
+      round: schema.gameMemoryIndex.round,
+      phase: schema.gameMemoryIndex.phase,
+      scope: schema.gameMemoryIndex.scope,
+      speakerPlayerId: schema.gameMemoryIndex.speakerPlayerId,
+      audiencePlayerIds: schema.gameMemoryIndex.audiencePlayerIds,
+      mentionedPlayerIds: schema.gameMemoryIndex.mentionedPlayerIds,
+      embedding: schema.gameMemoryIndex.embedding,
+      pgCosineSimilarity: vectorLiteral
+        ? sql<number | null>`CASE WHEN ${schema.gameMemoryIndex.embedding} IS NULL THEN NULL ELSE (1 - (${schema.gameMemoryIndex.embedding} <=> ${vectorLiteral}::halfvec(256)))::double precision END`
+        : sql<number | null>`NULL`,
+      fromPlayerId: schema.transcripts.fromPlayerId,
+      dialogueText: schema.transcripts.text,
+    })
+    .from(schema.gameMemoryIndex)
+    .innerJoin(
+      schema.transcripts,
+      and(
+        eq(schema.transcripts.gameId, schema.gameMemoryIndex.gameId),
+        eq(schema.transcripts.entrySequence, schema.gameMemoryIndex.entrySequence),
+      ),
+    )
+    .where(and(...conditions))
+    .orderBy(asc(schema.gameMemoryIndex.entrySequence));
+
+  if (rows.length === 0) return [];
+
+  const nameById = new Map(roster.map((p) => [p.id, p.name] as const));
+  const records: SeatMemoryRecord[] = [];
+
+  for (const row of rows) {
+    if (row.scope !== "public" && row.scope !== "mingle" && row.scope !== "huddle") continue;
+    const speakerLabel =
+      (row.speakerPlayerId ? nameById.get(row.speakerPlayerId) : undefined)
+      ?? (row.fromPlayerId ? (nameById.get(row.fromPlayerId) ?? row.fromPlayerId) : "Unknown");
+    records.push({
+      entrySequence: row.entrySequence,
+      round: row.round,
+      phase: row.phase as Phase,
+      scope: row.scope as SeatMemoryDialogueScope,
+      speakerPlayerId: row.speakerPlayerId as UUID | null,
+      speakerLabel,
+      dialogueText: row.dialogueText,
+      audiencePlayerIds: row.audiencePlayerIds,
+      mentionedPlayerIds: row.mentionedPlayerIds ?? [],
+      lexicalTerms: tokenizeMemoryLexemes(row.dialogueText),
+      embedding: row.embedding ?? null,
+    });
+  }
+
+  const rosterEntityStems = roster.flatMap((p) => tokenizeMemoryLexemes(p.name));
+  return rankSeatMemoryCandidates(records, {
+    ...query,
+    entityNameTerms: [...(query.entityNameTerms ?? []), ...rosterEntityStems],
+    queryEmbedding,
+  });
+}
+
+/**
+ * Load all persisted embeddings for a game by `entrySequence` so an active runner's
+ * in-memory index can compile RecallPlans synchronously with full dense-vector support.
+ */
+export async function loadGameMemoryEmbeddingsBySequence(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+): Promise<Map<number, readonly number[]>> {
+  const rows = await db
+    .select({
+      entrySequence: schema.gameMemoryIndex.entrySequence,
+      embedding: schema.gameMemoryIndex.embedding,
+    })
+    .from(schema.gameMemoryIndex)
+    .where(
+      and(
+        eq(schema.gameMemoryIndex.gameId, gameId),
+        sql`${schema.gameMemoryIndex.embedding} IS NOT NULL`,
+      ),
+    )
+    .orderBy(asc(schema.gameMemoryIndex.entrySequence));
+
+  const out = new Map<number, readonly number[]>();
+  for (const row of rows) {
+    if (row.embedding) out.set(row.entrySequence, row.embedding);
+  }
+  return out;
+}
+
+/**
+ * Purge transient per-game operational search index and legacy agent_memories rows.
+ * Invoked on terminal completion settlement (`retrospective.completed`) and game cancellation.
+ */
+export async function purgeGameMemoryIndex(
+  dbOrTx: Pick<DbOrTx, "delete">,
+  gameId: string,
+): Promise<void> {
+  await dbOrTx
+    .delete(schema.gameMemoryIndex)
+    .where(eq(schema.gameMemoryIndex.gameId, gameId));
+  await dbOrTx
+    .delete(schema.agentMemories)
+    .where(eq(schema.agentMemories.gameId, gameId));
+}

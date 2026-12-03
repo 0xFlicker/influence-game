@@ -849,3 +849,4 @@ export * from "./model-route-metadata";
 
 export * from "./model-routing-report";
 export { ContextSourceConflictError, contextSourceHash } from "./context-adaptation";
+export * from "./seat-memory-index";

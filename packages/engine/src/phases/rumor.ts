@@ -23,7 +23,8 @@ export async function runRumorPhase(
   const rumors = await drainProviderCalls(
     alivePlayers.map(async (player) => {
       const agent = agents.get(player.id)!;
-      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.RUMOR, "ordinary_speech");
+      const rumorRecallClass = gameState.round >= 2 ? "strategic_decision" : "ordinary_speech";
+      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.RUMOR, rumorRecallClass);
       const response = await agent.getRumorMessage(phaseCtx);
       return { playerId: player.id, ...response };
     }),

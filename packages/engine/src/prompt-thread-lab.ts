@@ -456,6 +456,7 @@ export async function capturePromptThreadReplay(
         mingleIntent: summarizeIntent(intents.get(actorId)!),
         totalBeats: validated.config.mingleSessionsPerRound,
         conversationHistory,
+        promptClass: "ordinary_speech",
       });
       collectedBeatTurns.push(collected);
       turns.push({

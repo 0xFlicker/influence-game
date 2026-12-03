@@ -1282,6 +1282,13 @@
       "when": 1796083200000,
       "tag": "0182_visual_google_provider",
       "breakpoints": true
+    },
+    {
+      "idx": 183,
+      "version": "7",
+      "when": 1796169600000,
+      "tag": "0183_game_memory_index",
+      "breakpoints": true
     }
   ]
 }

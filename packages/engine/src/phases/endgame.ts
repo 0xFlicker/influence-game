@@ -104,7 +104,7 @@ export async function runReckoningPlea(
   const generated = await drainProviderCalls(
     alivePlayers.map(async (player) => {
       const agent = agents.get(player.id)!;
-      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.PLEA, "ordinary_speech");
+      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.PLEA, "strategic_decision");
       const timed = await withEndgameActionTimeout(
         ctx,
         Phase.PLEA,
@@ -175,7 +175,7 @@ export async function runTribunalAccusation(
   const generated = await drainProviderCalls(
     alivePlayers.map(async (player) => {
       const agent = agents.get(player.id)!;
-      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.ACCUSATION, "ordinary_speech");
+      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.ACCUSATION, "strategic_decision");
       const houseAccusation = "";
       const timed = await withEndgameActionTimeout<StrategicDecisionMetadata & {
         targetId: UUID;
@@ -331,7 +331,7 @@ export async function runTribunalDefense(
     accused.map(async (player) => {
       const accusation = accusations.get(player.id)!;
       const agent = agents.get(player.id)!;
-      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.DEFENSE, "ordinary_speech");
+      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.DEFENSE, "strategic_decision");
       const timed = await withEndgameActionTimeout(
         ctx,
         Phase.DEFENSE,
@@ -420,7 +420,7 @@ export async function runJudgmentOpening(
   const generated = await drainProviderCalls(
     finalists.map(async (player) => {
       const agent = agents.get(player.id)!;
-      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.OPENING_STATEMENTS, "ordinary_speech");
+      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.OPENING_STATEMENTS, "strategic_decision");
       const timed = await withEndgameActionTimeout(
         ctx,
         Phase.OPENING_STATEMENTS,
@@ -492,7 +492,7 @@ export async function runJudgmentJuryQuestions(
     const jurorAgent = agents.get(juror.playerId);
     if (!jurorAgent) continue;
 
-    const jurorCtx = prepareAgentPhaseContext(ctx, jurorAgent, juror.playerId, Phase.JURY_QUESTIONS, "ordinary_speech");
+    const jurorCtx = prepareAgentPhaseContext(ctx, jurorAgent, juror.playerId, Phase.JURY_QUESTIONS, "strategic_decision");
     const houseQuestion = "";
     const questionTimed = await withEndgameActionTimeout<{ targetFinalistId: UUID; question: string; thinking?: string; reasoningContext?: string }>(
       ctx,
@@ -553,7 +553,7 @@ export async function runJudgmentJuryQuestions(
     const finalistAgent = agents.get(targetFinalistId);
     if (finalistAgent) {
       const houseAnswer = "I played the best game I could.";
-      const finalistCtx = prepareAgentPhaseContext(ctx, finalistAgent, targetFinalistId, Phase.JURY_QUESTIONS, "ordinary_speech");
+      const finalistCtx = prepareAgentPhaseContext(ctx, finalistAgent, targetFinalistId, Phase.JURY_QUESTIONS, "strategic_decision");
       const answerTimed = await withEndgameActionTimeout(
         ctx,
         Phase.JURY_QUESTIONS,
@@ -628,7 +628,7 @@ export async function runJudgmentClosing(
   const generated = await drainProviderCalls(
     finalists.map(async (player) => {
       const agent = agents.get(player.id)!;
-      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.CLOSING_ARGUMENTS, "ordinary_speech");
+      const phaseCtx = prepareAgentPhaseContext(ctx, agent, player.id, Phase.CLOSING_ARGUMENTS, "strategic_decision");
       const timed = await withEndgameActionTimeout(
         ctx,
         Phase.CLOSING_ARGUMENTS,

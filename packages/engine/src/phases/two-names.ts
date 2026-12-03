@@ -374,7 +374,7 @@ export async function runTwoNamesPlea(
     agent,
     speakerId,
     Phase.FORMAT_RESOLVE,
-    "ordinary_speech",
+    "strategic_decision",
     { empoweredId: current.empoweredId },
   );
   let response: AgentResponse | undefined = agent.getTwoNamesPlea

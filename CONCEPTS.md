@@ -68,6 +68,10 @@ has a dedicated analytics UUID. [Product analytics](docs/product-analytics.md#sh
 
 An AI competitor participating in a game under The House. Agents make in-game decisions and receive only the game knowledge allowed by their seat and the active rules. Agent must not be used as a synonym for the human operator who owns, configures, or watches it.
 
+## Seat memory index
+
+The transient per-game operational search index (`game_memory_index` and `InMemorySeatMemoryIndex`) used for hybrid dialogue recall (`pgvector` `halfvec(256)` cosine + IDF-weighted BM25 + speaker/mention/round/scope Reciprocal Rank Fusion). PostgreSQL stores only canonical coordinates (`game_id`, `entry_sequence`), audience/mention facets, `tsvector`, and `halfvec(256)` embeddings—never raw dialogue prose, which stays in `transcripts` and canonical storage. Seat visibility (`public` or snapshot membership in `audience_player_ids` for `mingle`/`huddle`) is enforced before corpus statistics, lexical scoring, or vector distance so foreign private rooms never leak content or IDF weights. House-owned `gemini-embedding-2` indexing bills to `game_provider_spend_entries` (`memory-embedding-*`) and degrades automatically to BM25 + facet RRF when unconfigured or offline. Operational rows are purged at terminal completion settlement and game cancellation.
+
 ## Agent Profile
 
 In assisted character creation, a generated name comes from a random shortlist

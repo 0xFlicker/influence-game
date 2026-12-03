@@ -107,6 +107,10 @@ export class ContextBuilder {
    * Cache loss on restart is benign: plan recompiles from hydrated inputs.
    */
   private readonly recallPlanCache = new Map<string, { boundaryKey: string; plan: RecallPlan }>();
+  /** Optional dense embeddings indexed by canonical dialogue `entrySequence` (hybrid vector RRF). */
+  private readonly memoryEmbeddings = new Map<number, readonly number[]>();
+  /** Optional actor-scoped query embeddings for the active turn. */
+  private readonly actorQueryEmbeddings = new Map<UUID, readonly number[]>();
 
   constructor(
     private readonly gameState: GameState,
@@ -122,6 +126,22 @@ export class ContextBuilder {
   /** Drop process-local recall selection cache (tests / simulated restart). */
   clearRecallPlanCache(): void {
     this.recallPlanCache.clear();
+  }
+
+  /** Hydrate or append dense embeddings by canonical `entrySequence` for hybrid recall. */
+  setMemoryEmbeddings(embeddingsBySequence: ReadonlyMap<number, readonly number[]>): void {
+    for (const [seq, vec] of embeddingsBySequence.entries()) {
+      this.memoryEmbeddings.set(seq, vec);
+    }
+    this.recallPlanCache.clear();
+  }
+
+  /** Set or clear an actor's dense query embedding before compiling their turn's RecallPlan. */
+  setActorQueryEmbedding(actorId: UUID, embedding: readonly number[] | null): void {
+    if (embedding) this.actorQueryEmbeddings.set(actorId, embedding);
+    else this.actorQueryEmbeddings.delete(actorId);
+    this.recallPlanCache.delete(`${actorId}::strategic_decision`);
+    this.recallPlanCache.delete(`${actorId}::ordinary_speech`);
   }
 
   /**
@@ -203,7 +223,7 @@ export class ContextBuilder {
   }
 
   /** Speech is authorized against the accepted session roster, never current membership. */
-  private huddleRecallTranscript(agentId: UUID): TranscriptEntry[] {
+  private actorAuthorizedRecallEntries(agentId: UUID): TranscriptEntry[] {
     const schedules = this.gameState.getAllianceHuddleSchedules();
     const sessions = Object.values(this.gameState.getDomainProjection().allianceHuddleSessions);
     return this.logger.transcript.filter(entry => {
@@ -219,10 +239,30 @@ export class ContextBuilder {
         && context.sessionAudiencePlayerIds?.length === audience.length
         && new Set(context.sessionAudiencePlayerIds).size === audience.length
         && context.sessionAudiencePlayerIds.every(id => audience.includes(id)));
-    }).filter(entry => isActorAuthorizedDialogueCandidate(entry, agentId))
-      // Actor-local references cannot reveal gaps caused by a foreign conversation.
-      // The original accepted coordinates remain in the immutable transcript/evidence.
-      .map((entry, index) => ({ ...entry, entrySequence: index + 1 }));
+    }).filter(entry => isActorAuthorizedDialogueCandidate(entry, agentId));
+  }
+
+  private actorRecallTranscriptAndEmbeddings(agentId: UUID): {
+    transcript: TranscriptEntry[];
+    embeddingsByLocalSequence: Map<number, readonly number[]>;
+  } {
+    const authorized = this.actorAuthorizedRecallEntries(agentId);
+    const embeddingsByLocalSequence = new Map<number, readonly number[]>();
+    // Actor-local references cannot reveal gaps caused by a foreign conversation.
+    // Remap original canonical entrySequence embeddings onto the contiguous actor-local index.
+    const transcript = authorized.map((entry, index) => {
+      const localSequence = index + 1;
+      if (entry.entrySequence !== undefined) {
+        const vec = this.memoryEmbeddings.get(entry.entrySequence);
+        if (vec) embeddingsByLocalSequence.set(localSequence, vec);
+      }
+      return { ...entry, entrySequence: localSequence };
+    });
+    return { transcript, embeddingsByLocalSequence };
+  }
+
+  private huddleRecallTranscript(agentId: UUID): TranscriptEntry[] {
+    return this.actorRecallTranscriptAndEmbeddings(agentId).transcript;
   }
 
   private recentHuddleDialogue(agentId: UUID): Array<{ round: number; from: string; text: string }> {
@@ -1050,30 +1090,40 @@ export class ContextBuilder {
       phase: params.phase,
       phaseContext: base,
     });
-    this.privateRecallSelectionSink?.({
-      actorId: params.agentId,
-      promptClass,
-      explanation: explainRecallPlanSelectionForPlan({
+    if (this.privateRecallSelectionSink) {
+      const { transcript, embeddingsByLocalSequence } =
+        this.actorRecallTranscriptAndEmbeddings(params.agentId);
+      this.privateRecallSelectionSink({
         actorId: params.agentId,
         promptClass,
-        continuity,
-        phaseContext: base,
-        transcript: this.huddleRecallTranscript(params.agentId),
-      }, plan),
-      laneSummary: {
-        protectedCount: plan.receipt.selectedLaneCounts.protected,
-        hotCount: plan.receipt.selectedLaneCounts.hot,
-        authorizedHistoryCount: plan.receipt.eventBoundary.authorizedCandidateCount,
-        selectedHistoryCount: plan.receipt.selectedLaneCounts.history,
-      },
-      budget: {
-        envelopeChars: plan.budget.envelopeChars,
-        historyBudgetChars: plan.budget.historyBudgetChars,
-        protectedChars: plan.budget.protectedChars,
-        hotChars: plan.budget.hotChars,
-        historyChars: plan.budget.historyChars,
-      },
-    });
+        explanation: explainRecallPlanSelectionForPlan({
+          actorId: params.agentId,
+          promptClass,
+          continuity,
+          phaseContext: base,
+          transcript,
+          ...(embeddingsByLocalSequence.size > 0 && {
+            embeddingsBySequence: embeddingsByLocalSequence,
+          }),
+          ...(this.actorQueryEmbeddings.has(params.agentId) && {
+            queryEmbedding: this.actorQueryEmbeddings.get(params.agentId),
+          }),
+        }, plan),
+        laneSummary: {
+          protectedCount: plan.receipt.selectedLaneCounts.protected,
+          hotCount: plan.receipt.selectedLaneCounts.hot,
+          authorizedHistoryCount: plan.receipt.eventBoundary.authorizedCandidateCount,
+          selectedHistoryCount: plan.receipt.selectedLaneCounts.history,
+        },
+        budget: {
+          envelopeChars: plan.budget.envelopeChars,
+          historyBudgetChars: plan.budget.historyBudgetChars,
+          protectedChars: plan.budget.protectedChars,
+          hotChars: plan.budget.hotChars,
+          historyChars: plan.budget.historyChars,
+        },
+      });
+    }
     return {
       ...base,
       recallPromptClass: promptClass,
@@ -1103,7 +1153,8 @@ export class ContextBuilder {
       params.isEliminated,
       params.roomInfo,
     );
-    const transcript = this.huddleRecallTranscript(params.agentId);
+    const { transcript, embeddingsByLocalSequence } =
+      this.actorRecallTranscriptAndEmbeddings(params.agentId);
     const boundaryKey = buildRecallEvidenceBoundaryKey({
       actorId: params.agentId,
       promptClass: params.promptClass,
@@ -1113,7 +1164,7 @@ export class ContextBuilder {
     });
     const cacheSlot = `${params.agentId}::${params.promptClass}`;
     const cached = this.recallPlanCache.get(cacheSlot);
-    if (cached && cached.boundaryKey === boundaryKey) {
+    if (cached && cached.boundaryKey === boundaryKey && embeddingsByLocalSequence.size === 0) {
       // Structured clone so callers cannot mutate the process-local cache entry.
       return structuredClone(cached.plan);
     }
@@ -1124,6 +1175,12 @@ export class ContextBuilder {
       continuity: params.continuity,
       phaseContext,
       transcript,
+      ...(embeddingsByLocalSequence.size > 0 && {
+        embeddingsBySequence: embeddingsByLocalSequence,
+      }),
+      ...(this.actorQueryEmbeddings.has(params.agentId) && {
+        queryEmbedding: this.actorQueryEmbeddings.get(params.agentId),
+      }),
     });
     this.recallPlanCache.set(cacheSlot, {
       boundaryKey,

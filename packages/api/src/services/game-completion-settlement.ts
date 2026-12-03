@@ -15,6 +15,7 @@ import {
   completeCompetitionGameInTransaction,
 } from "./competition-completion.js";
 import { ensureWaitingPostgameMediaRow } from "./postgame-media-coordinator.js";
+import { purgeGameMemoryIndex } from "./game-memory-index.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { serializeTranscriptEntry } from "./transcript-serialization.js";
 import {
@@ -1177,6 +1178,7 @@ export async function settleCapturedGameCompletion(
         );
       }
 
+      await purgeGameMemoryIndex(tx, gameId);
       await enqueueDiscordAnnouncement(tx, gameId, "finish");
       await queueHouseCuts(tx, gameId);
       await releaseHeldTerminalPublications(tx, {

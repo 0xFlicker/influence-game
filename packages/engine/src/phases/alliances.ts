@@ -649,9 +649,10 @@ export async function advanceHuddleConversation(ctx: PhaseRunnerContext, prior: 
   if (!agent) throw new Error("Missing huddle participant");
   const history = ctx.logger.transcript.filter(e => e.scope === "huddle" && e.dialogueContext?.sessionId === sessionId)
     .map(e => ({ from: e.from, text: e.text }));
-  const phaseCtx = prepareAgentPhaseContext(ctx, agent, speakerId, phase, "ordinary_speech");
+  const huddleRoomMates = schedule.memberIds.map(id => ctx.gameState.getPlayerName(id));
+  const phaseCtx = prepareAgentPhaseContext(ctx, agent, speakerId, phase, "strategic_decision", undefined, undefined, { roomMates: huddleRoomMates });
   phaseCtx.conversation = conversationPrompt(conversation, schedule.memberIds.map(id => ({ id, name: ctx.gameState.getPlayerName(id) })), history);
-  phaseCtx.roomMates = schedule.memberIds.map(id => ctx.gameState.getPlayerName(id));
+  phaseCtx.roomMates = huddleRoomMates;
   delete phaseCtx.currentRoomId;
   delete phaseCtx.roomCounts;
   delete phaseCtx.roomCount;

@@ -256,6 +256,8 @@ export class GameRunner {
   private houseNarrativeContinuity: HouseNarrativeContinuityV2;
   /** Mingle room messages keyed by recipient */
   private mingleInbox = new Map<UUID, Array<{ from: string; text: string }>>();
+  /** Optional dense embeddings keyed by dialogue entrySequence */
+  private readonly memoryEmbeddings = new Map<number, readonly number[]>();
   /** Ordered list of eliminated player names */
   private readonly eliminationOrder: string[] = [];
   /** Canonical player IDs in elimination order, independent of display names. */
@@ -416,6 +418,14 @@ export class GameRunner {
   setStreamListener(listener: (event: GameStreamEvent) => void): void {
     this.streamListener = listener;
     this.logger.setStreamListener(listener);
+  }
+
+  /** Attach or refresh dense dialogue embeddings keyed by transcript `entrySequence`. */
+  setMemoryEmbeddings(embeddingsBySequence: ReadonlyMap<number, readonly number[]>): void {
+    for (const [seq, vec] of embeddingsBySequence) {
+      this.memoryEmbeddings.set(seq, vec);
+    }
+    this.contextBuilder.setMemoryEmbeddings(embeddingsBySequence);
   }
 
   /**
@@ -1281,6 +1291,9 @@ export class GameRunner {
         } : {}),
       }];
     }));
+    if (this.memoryEmbeddings.size > 0) {
+      contextBuilder.setMemoryEmbeddings(this.memoryEmbeddings);
+    }
   }
 
   private durableMingleTranscript(snapshot: DurableGameTurnSnapshotV1): readonly TranscriptEntry[] {

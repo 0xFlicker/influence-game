@@ -1,6 +1,6 @@
 import { beginConversation, conversationPrompt, type ConversationPrompt } from "./open-conversation";
 import { createUUID } from "./game-state";
-import type { MingleTurnAction, MingleIntentSummary } from "./game-runner.types";
+import type { MingleTurnAction, MingleIntentSummary, RecallPromptClass } from "./game-runner.types";
 import {
   assertCanAcceptCommit,
   prepareAgentPhaseContext,
@@ -109,6 +109,7 @@ export async function executeMingleTurn(input: {
   totalBeats: number;
   conversationHistory: Array<{ from: string; text: string }>;
   conversation?: ConversationPrompt;
+  promptClass?: RecallPromptClass;
 }): Promise<CollectedMingleTurn> {
   const {
     ctx,
@@ -131,12 +132,16 @@ export async function executeMingleTurn(input: {
   const recipientIds = room.playerIds.filter((id) => id !== playerId);
   const recipientNames = recipientIds.map((id) => gameState.getPlayerName(id));
   const roomMates = room.playerIds.map((id) => gameState.getPlayerName(id));
+  const defaultPromptClass: RecallPromptClass =
+    gameState.round >= 2 || phase === Phase.FORMAT_MINGLE || phase === Phase.POST_VOTE_MINGLE
+      ? "strategic_decision"
+      : "ordinary_speech";
   const phaseCtx = prepareAgentPhaseContext(
     ctx,
     agent,
     playerId,
     phase,
-    "ordinary_speech",
+    input.promptClass ?? defaultPromptClass,
     undefined,
     undefined,
     {

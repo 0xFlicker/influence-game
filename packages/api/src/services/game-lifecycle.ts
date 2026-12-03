@@ -31,6 +31,7 @@ import { createVisualGameRuntime } from "./visual-game-runtime.js";
 import { and, eq } from "drizzle-orm";
 import {
   GameRunner,
+  GeminiMemoryEmbedder,
   InfluenceAgent,
   LEGACY_FORMAT_MANIFEST,
   LLMHouseInterviewer,
@@ -97,6 +98,10 @@ import { tryReconcileAcceptedActionCorrelations } from "./accepted-action-correl
 import { createApiProviderExecutionHooks } from "./provider-call-journal.js";
 import { checkDailyProviderAdmission } from "./provider-health.js";
 import { createDurableGameRunnerStore } from "./durable-game-runner-store.js";
+import {
+  indexGameDialogueEntries,
+  loadGameMemoryEmbeddingsBySequence,
+} from "./game-memory-index.js";
 import { settleDurableTerminalGame } from "./durable-game-terminal.js";
 import { getDueGamePublicationHead } from "./game-publications.js";
 
@@ -839,6 +844,11 @@ async function startGameWithOwner(
   houseInterviewer?.setTokenTracker(tokenTracker);
 
   // Create runner
+  const seatMemoryRoster = players.map((player) => {
+    const persona = JSON.parse(player.persona) as { name: string };
+    return { id: player.id, name: persona.name };
+  });
+  let runnerRef: GameRunner | undefined;
   const runner = new GameRunner(agents, engineConfig, houseInterviewer, {
     gameId,
     ...(gameConfig.visualMode === true && createVisualGameRuntime(db, gameId, ownerEpoch)),
@@ -849,7 +859,40 @@ async function startGameWithOwner(
     tokenTracker,
     durableTurnStore: createDurableGameRunnerStore(db, { gameId, ownerEpoch }, {
       ...(gameConfig.audioMode === true && { requiredAfterCommit: () => ensureLiveAudio(db, gameId, ownerEpoch) }),
-      onCommitted: async (result) => {
+      onCommitted: async (result, snapshot) => {
+        if (result.dialogueSequences.length > 0 && snapshot) {
+          try {
+            const committedSequences = new Set(result.dialogueSequences);
+            const newEntries = snapshot.transcriptEntries.filter(
+              (entry) =>
+                entry.entrySequence !== undefined
+                && committedSequences.has(entry.entrySequence),
+            );
+            if (newEntries.length > 0) {
+              const { embeddedCount } = await indexGameDialogueEntries({
+                db,
+                gameId,
+                ownerEpoch,
+                entries: newEntries,
+                roster: seatMemoryRoster,
+                ...(useTestMockRunner && {
+                  embedder: new GeminiMemoryEmbedder({ apiKey: "" }),
+                }),
+              });
+              if (embeddedCount > 0 && runnerRef) {
+                const refreshedEmbeddings = await loadGameMemoryEmbeddingsBySequence(db, gameId);
+                if (refreshedEmbeddings.size > 0) {
+                  runnerRef.setMemoryEmbeddings(refreshedEmbeddings);
+                }
+              }
+            }
+          } catch (indexError) {
+            console.warn(
+              `[game-memory-index] Dialogue indexing skipped for ${gameId}:`,
+              indexError instanceof Error ? indexError.message : String(indexError),
+            );
+          }
+        }
         await reconcileAcceptedActionsForLifecycle(db, {
           gameId,
           ownerEpoch,
@@ -872,12 +915,24 @@ async function startGameWithOwner(
     }),
     beforeAcceptedCommit: () => assertOwnerActive(db, gameId, ownerEpoch),
   });
+  runnerRef = runner;
 
   // Close the owner-claim-to-runner-init crash window before returning to the
   // request or startup reconciler. This is idempotent for adopted games and
   // commits the explicit roster bootstrap for a new game.
   if (gameConfig.audioMode === true) await freezeLiveAudio(db, gameId);
   await runner.prepareDurableExecution();
+  try {
+    const initialEmbeddings = await loadGameMemoryEmbeddingsBySequence(db, gameId);
+    if (initialEmbeddings.size > 0) {
+      runner.setMemoryEmbeddings(initialEmbeddings);
+    }
+  } catch (indexError) {
+    console.warn(
+      `[game-memory-index] Initial embedding hydration skipped for ${gameId}:`,
+      indexError instanceof Error ? indexError.message : String(indexError),
+    );
+  }
 
   // Run game asynchronously
   const heartbeat = ownerEpoch
