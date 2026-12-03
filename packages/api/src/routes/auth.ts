@@ -9,7 +9,8 @@ import { createHmac } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import {
-  admitSignup, CAMPAIGN_COOKIE, issueCampaignSession, SignupAdmissionError,
+  admitSignup, CAMPAIGN_COOKIE, createLocalDevSignupProofDigest,
+  isLocalDevTurnstileDisabled, issueCampaignSession, SignupAdmissionError,
   signupAvailability, verifySignupHuman,
 } from "../services/signup-admission.js";
 import type { DrizzleDB } from "../db/index.js";
@@ -139,6 +140,8 @@ export function createAuthRoutes(
         if (!(error instanceof SignupAdmissionError)) throw error;
         result = error;
       }
+    } else if (!dependencies.verifySignupHuman && isLocalDevTurnstileDisabled()) {
+      result = createLocalDevSignupProofDigest();
     }
     type SignupTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
     return {

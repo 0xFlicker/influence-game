@@ -28,14 +28,19 @@ session issued during that window can bypass the bucket once in the following
 still opens its landing page after the campaign ends. Campaign attribution and
 its consent rules are independent of signup admission.
 
-All new accounts require Cloudflare Turnstile. Configure a Managed widget per
+All new accounts require Cloudflare Turnstile in deployed environments. Configure a Managed widget per
 environment and allow the hostname from the API's existing `WEB_BASE_URL`.
 Set `NEXT_PUBLIC_TURNSTILE_SITE_KEY` in the web runtime and
 `TURNSTILE_SECRET_KEY` in the API. The API checks that same hostname and the
 `house_signup` action. With separate browser and API origins, use same-site HTTPS
 and include the exact web origin in `CORS_ORIGINS`. The default same-origin
 proxy works for campaign cookies. Keep the site key public and the secret
-restricted to the API environment.
+restricted to the API environment. In loopback local development (`bun run dev:api` /
+`INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE=true`, or `DOPPLER_CONFIG=dev` without
+`TURNSTILE_SECRET_KEY` when `WEB_BASE_URL` and `DATABASE_URL` target loopback
+and `NODE_ENV` / `INFLUENCE_DEPLOYMENT_ENVIRONMENT` are non-staging/non-production),
+the API mints a local one-use proof digest on the initial signup request so localhost
+account creation does not require a Cloudflare Turnstile widget.
 
 ## Account support
 

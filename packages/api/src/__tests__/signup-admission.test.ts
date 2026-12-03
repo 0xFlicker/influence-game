@@ -274,3 +274,81 @@ test("Siteverify requires the expected signup action and hostname without sendin
     else process.env.WEB_BASE_URL = webBaseUrl;
   }
 });
+
+test("local dev Turnstile opt-out admits loopback signups and fails closed outside loopback local dev", async () => {
+  const { isLocalDevTurnstileDisabled } = await import("../services/signup-admission.js");
+  expect(isLocalDevTurnstileDisabled({
+    INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE: "true",
+    NODE_ENV: "development",
+    WEB_BASE_URL: "http://localhost:3001",
+    DATABASE_URL: "postgresql://influence:influence@127.0.0.1:54320/influence_dev",
+  })).toBe(true);
+  expect(isLocalDevTurnstileDisabled({
+    DOPPLER_CONFIG: "dev",
+    WEB_BASE_URL: "http://127.0.0.1:3001",
+    DATABASE_URL: "postgresql://influence:influence@127.0.0.1:54320/influence_dev",
+  })).toBe(true);
+  // Fails closed in staging/production or against non-loopback URLs:
+  expect(isLocalDevTurnstileDisabled({
+    INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE: "true",
+    NODE_ENV: "production",
+    WEB_BASE_URL: "http://localhost:3001",
+    DATABASE_URL: "postgresql://influence:influence@127.0.0.1:54320/influence_dev",
+  })).toBe(false);
+  expect(isLocalDevTurnstileDisabled({
+    INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE: "true",
+    INFLUENCE_DEPLOYMENT_ENVIRONMENT: "staging",
+    WEB_BASE_URL: "http://localhost:3001",
+    DATABASE_URL: "postgresql://influence:influence@127.0.0.1:54320/influence_dev",
+  })).toBe(false);
+  expect(isLocalDevTurnstileDisabled({
+    INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE: "true",
+    WEB_BASE_URL: "https://thehouse.game",
+    DATABASE_URL: "postgresql://influence:influence@127.0.0.1:54320/influence_dev",
+  })).toBe(false);
+  expect(isLocalDevTurnstileDisabled({
+    INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE: "true",
+    WEB_BASE_URL: "http://localhost:3001",
+    DATABASE_URL: "postgresql://user:pass@managed-db.linode.test:5432/influence_prod",
+  })).toBe(false);
+
+  const db = await setupTestDB();
+  const prevFlag = process.env.INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE;
+  const prevWeb = process.env.WEB_BASE_URL;
+  const prevDb = process.env.DATABASE_URL;
+  process.env.JWT_SECRET = "local-dev-turnstile-optout-test";
+  process.env.INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE = "true";
+  process.env.WEB_BASE_URL = "http://localhost:3001";
+  process.env.DATABASE_URL = "postgresql://influence:influence@127.0.0.1:54320/influence_test";
+  try {
+    const app = new Hono().route("/", createAuthRoutes(db, {
+      managedAuthMode: "disabled",
+      farcasterAuthDomain: "localhost",
+      farcasterVerifier: {
+        provider: "farcaster",
+        verify: async (token) => ({
+          status: "verified",
+          evidence: {
+            provider: "farcaster",
+            subject: token,
+            owner: { kind: "farcaster", fid: Number(token) },
+            productWalletAddress: null,
+          },
+        }),
+      },
+    }));
+    const res = await app.request("/api/auth/farcaster/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "77" }),
+    });
+    expect(res.status).toBe(200);
+  } finally {
+    if (prevFlag === undefined) delete process.env.INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE;
+    else process.env.INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE = prevFlag;
+    if (prevWeb === undefined) delete process.env.WEB_BASE_URL;
+    else process.env.WEB_BASE_URL = prevWeb;
+    if (prevDb === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDb;
+  }
+});

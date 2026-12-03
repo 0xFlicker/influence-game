@@ -128,6 +128,38 @@ export async function pruneSignupCredentials(db: Executor) {
   ]);
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function urlHasLoopbackHost(raw: string | undefined): boolean {
+  if (!raw?.trim()) return true;
+  const parsed = URL.parse(raw.trim());
+  if (!parsed) return false;
+  return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+}
+
+export function isLocalDevTurnstileDisabled(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (env.INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE === "false") return false;
+  if (env.NODE_ENV === "production" || env.NODE_ENV === "staging") return false;
+  if (
+    env.INFLUENCE_DEPLOYMENT_ENVIRONMENT
+    && env.INFLUENCE_DEPLOYMENT_ENVIRONMENT !== "local"
+    && env.INFLUENCE_DEPLOYMENT_ENVIRONMENT !== "development"
+  ) {
+    return false;
+  }
+  if (!urlHasLoopbackHost(env.WEB_BASE_URL) || !urlHasLoopbackHost(env.DATABASE_URL)) {
+    return false;
+  }
+  if (env.INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE === "true") return true;
+  return env.DOPPLER_CONFIG === "dev" && !env.TURNSTILE_SECRET_KEY?.trim();
+}
+
+export function createLocalDevSignupProofDigest(): string {
+  return digest(`local-dev-signup:${randomBytes(32).toString("hex")}`);
+}
+
 export async function verifySignupHuman(token: string): Promise<string> {
   const secret = process.env.TURNSTILE_SECRET_KEY;
   const webUrl = URL.parse(process.env.WEB_BASE_URL ?? "");
