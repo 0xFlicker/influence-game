@@ -186,9 +186,9 @@ export async function claimWerewolfGame(db: DrizzleDB, gameId: string, processId
   return db.transaction(async (tx) => {
     const admission = await checkRecoveryAdmissionInTransaction(tx);
     if (!admission.ok) return { ok: false as const, error: admission.error };
-    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
+    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("no key update");
     if (!game || game.gameKind !== "werewolf" || (game.status !== "in_progress" || providerRetryPending(game.config))) return { ok: false as const, error: "Game is not running" };
-    const [owner] = await tx.select().from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.status, "active"))).for("update");
+    const [owner] = await tx.select().from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.status, "active"))).for("no key update");
     const now = new Date();
     if (owner && (!owner.expiresAt || new Date(owner.expiresAt) > now)) return { ok: false as const, error: "A worker already owns this game" };
     let state;
@@ -210,8 +210,8 @@ export async function claimWerewolfGame(db: DrizzleDB, gameId: string, processId
 }
 
 export async function lockWerewolfOwner(tx: Tx, gameId: string, ownerEpoch: string) {
-  const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
-  const [owner] = await tx.select().from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.ownerEpoch, ownerEpoch))).for("update");
+  const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("no key update");
+  const [owner] = await tx.select().from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.ownerEpoch, ownerEpoch))).for("no key update");
   if (!game || game.gameKind !== "werewolf" || game.status !== "in_progress" || !owner || owner.status !== "active"
     || !owner.expiresAt || new Date(owner.expiresAt).getTime() <= Date.now()) throw new Error("Werewolf owner is stale");
   return owner;
@@ -357,7 +357,7 @@ export async function assertWerewolfProviderTurn(tx: Tx, gameId: string, coordin
 
 export async function releaseWerewolfOwner(db: DrizzleDB, gameId: string, ownerEpoch: string, failed = false, failureDetails?: Record<string, unknown>) {
   await db.transaction(async (tx) => {
-    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
+    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("no key update");
     const owners = await tx.update(schema.gameRunOwners).set({ status: "expired", closedAt: new Date().toISOString(), failureReason: failed ? "werewolf_execution_failed" : "process_shutdown", ...(failed && failureDetails ? { failureDetails } : {}) })
       .where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.ownerEpoch, ownerEpoch), eq(schema.gameRunOwners.status, "active"))).returning();
     if (failed && owners.length && game?.status === "in_progress") await tx.update(schema.games).set({ status: "suspended" }).where(eq(schema.games.id, gameId));

@@ -1,5 +1,5 @@
 import { WerewolfVisualBlocked, pauseWerewolfForVisuals, readPublishedWerewolfRepair, type WerewolfVisualWork } from "./werewolf-visual-policy.js";
-import { visualFailurePolicy } from "./visual-policy.js";
+import { readGameVisualImageModel, visualFailurePolicy } from "./visual-policy.js";
 import { randomUUID } from "node:crypto";
 import { desc, eq, sql } from "drizzle-orm";
 import { werewolfConversationScene, werewolfHuntScene, werewolfSceneSignature, type WerewolfSceneDescriptor } from "@influence/engine/werewolf/visual-scenes";
@@ -68,7 +68,8 @@ export function createWerewolfVisualPreparation(db: DrizzleDB, gameId: string, o
         const participants = ids.map(id => ({ id, name: state.players.find(p => p.id === id)!.name }));
         const { cast } = await freezeWerewolfReferences(db, gameId, participants);
         const unresolved = await planWerewolfScene(db, gameId, descriptor, cast);
-        const plan = await resolveVariants(db, gameId, unresolved, { signal, guard });
+        const imageModel = await readGameVisualImageModel(db, gameId);
+        const plan = await resolveVariants(db, gameId, unresolved, { signal, guard, imageModel });
         scene = await prepareVisualScene(db, { gameId, boundarySequence: descriptor.boundarySequence, afterDialogueSequence: descriptor.boundarySequence, plan, assertBoundary: guard });
       }
       if (!scene) throw new Error("Werewolf scene preparation did not produce a plan");
@@ -107,7 +108,8 @@ export function createWerewolfVisualPreparation(db: DrizzleDB, gameId: string, o
         const player = state.players.find(player => player.id === request.actorId)!;
         const original = await freezeWerewolfReferences(db, gameId, [{ id: player.id, name: player.name }]);
         const cast = await werewolfVariantCast(db, gameId, [player.id], original.cast);
-        await resolveVariants(db, gameId, planVisualScene({ roomId: "mingle-1", backgroundArtifactId: null, cast }), { signal, guard });
+        const imageModel = await readGameVisualImageModel(db, gameId);
+        await resolveVariants(db, gameId, planVisualScene({ roomId: "mingle-1", backgroundArtifactId: null, cast }), { signal, guard, imageModel });
         prepared.set(key, "verified");
       } catch (error) {
         await failed(state, { kind: "form", playerId: request.actorId }, error);

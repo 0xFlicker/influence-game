@@ -825,7 +825,7 @@ describe("prompt thread panel", () => {
         runtimeHash: harnessDigest,
         actionSchemaHash,
         estimatedInputTokensPerCall: 50_000,
-        maximumOutputTokensPerCall: 10_000,
+        maximumOutputTokensPerCall: 65_536,
         actorIds: ["a", "b"],
       }), {
         inspectCheckout: async () => ({

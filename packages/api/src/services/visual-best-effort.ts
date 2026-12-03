@@ -19,7 +19,10 @@ export async function renderVisualSceneBestEffort(db: DrizzleDB, initial: Stored
         .where(and(eq(schema.visualRenderOperations.gameId, scene.gameId), like(schema.visualRenderOperations.operationKey, `${scene.id}:%`))));
       // A fallback consumes the repair allowance. Interrupted/uncertain paid calls are never repeated.
       const [current] = await db.select().from(schema.visualScenes).where(eq(schema.visualScenes.id, scene.id));
-      if (scene.renderRevision >= 1 || current?.repairBudgetUsed || records.some(({ attempt }) => attempt.provider === "xai" || !attempt.receipt || attempt.receipt.chargeUncertain)) return null;
+      const fallbackAttempted = records.some(({ attempt }) => attempt.provider === "xai")
+        || new Set(records.map(({ attempt }) => `${attempt.operationId}:${attempt.generation}:${attempt.provider}`)).size
+          > new Set(records.map(({ attempt }) => `${attempt.operationId}:${attempt.generation}`)).size;
+      if (scene.renderRevision >= 1 || current?.repairBudgetUsed || fallbackAttempted || records.some(({ attempt }) => !attempt.receipt || attempt.receipt.chargeUncertain)) return null;
       const repaired = await db.transaction(async (tx) => {
         await guard(tx);
         return tx.update(schema.visualScenes).set({ status: "preparing", failure: null, renderRevision: 1, repairBudgetUsed: true })

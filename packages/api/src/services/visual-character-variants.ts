@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import { DEFAULT_VISUAL_IMAGE_MODEL, type VisualImageModelId } from "@influence/engine/visual-mode";
 import type { VisualScenePlan } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
@@ -7,10 +8,11 @@ import { readVisualArtifact, storeVisualArtifact } from "./visual-scene-store.js
 import { renderDurableVisualImage, localizeDurableVisualScene } from "./visual-render-journal.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { CUTOUT_RECIPE } from "./character-cutouts.js";
+import { hasCharacterTransparency } from "./character-transparency.js";
 
 /** Shared renderer prerequisite; durable journal reservations prevent duplicate paid dispatches. */
 export async function resolveCharacterVariants(db: DrizzleDB, gameId: string, plan: VisualScenePlan, options: {
-  signal?: AbortSignal; guard?: VisualBoundaryGuard; sceneId?: string; jobId?: string; onStep?: (step: string) => Promise<void>;
+  signal?: AbortSignal; guard?: VisualBoundaryGuard; sceneId?: string; jobId?: string; onStep?: (step: string) => Promise<void>; imageModel?: VisualImageModelId;
 } = {}, providers = { render: renderDurableVisualImage, localize: localizeDurableVisualScene }): Promise<VisualScenePlan> {
   if (!plan.cast.some(member => member.variant && !member.variant.resolved)) return plan;
   const cast = [];
@@ -32,6 +34,7 @@ export async function resolveCharacterVariants(db: DrizzleDB, gameId: string, pl
       const key = `wolf-form:${sha256StableJson([member.id, variant.sourceArtifactId, variant.revision, variant.generation])}`;
       const common = { gameId, sceneId: options.sceneId, repairJobId: options.jobId, signal: options.signal, beforeDispatch: options.guard };
       const { image } = await providers.render(db, { ...common, operationKey: key, allowFallback: false, request: { operation: "edit", background: "transparent", width: 1024, height: 1536, references: [original],
+        ...(options.imageModel && options.imageModel !== DEFAULT_VISUAL_IMAGE_MODEL ? { imageModel: options.imageModel } : {}),
         prompt: `Create a full-body werewolf form of this exact character, ${member.name}. Preserve recognizable clothing, colors, accessories, physique and silhouette while giving them a clearly lupine head, ears, fur and paws. Preserve the source rendering style: realistic sources remain realistic; anime, illustration and stylized 3D remain in that style. An existing nonhuman character retains its distinctive visual identity in a lupine interpretation. Exactly one character, neutral front or three-quarter standing pose, entire head, body and feet visible, transparent background with real alpha, no scenery or floor. No blood, injuries, text, labels or extra figures.` } });
       const localization = await providers.localize(db, { ...common, operationKey: `${key}:verify`, scene: image,
         apiKey: process.env.OPENAI_API_KEY ?? "", transformation: "werewolf",
@@ -41,12 +44,15 @@ export async function resolveCharacterVariants(db: DrizzleDB, gameId: string, pl
       const head = localization.anchors.find(anchor => anchor.playerId === member.id && anchor.confidence === "clear")?.head;
       if (!head) throw new Error(`Wolf form for ${member.name} has no verified head position`);
       const artifactId = await storeVisualArtifact(db, gameId, image);
+      const alreadyTransparent = await hasCharacterTransparency(image);
       await db.transaction(async tx => {
         await options.guard?.(tx);
         await tx.insert(schema.visualCharacterVariants).values({ id: randomUUID(), gameId, playerId: member.id,
           sourceArtifactId: variant.sourceArtifactId, artifactId, revision: variant.revision, generation: variant.generation, head }).onConflictDoNothing();
-        await tx.insert(schema.characterCutoutDemands).values({ id: randomUUID(), gameId, playerId: member.id,
-          sourceKey: `/api/games/${gameId}/visual/artifacts/${artifactId}`, recipe: CUTOUT_RECIPE }).onConflictDoNothing();
+        if (!alreadyTransparent) {
+          await tx.insert(schema.characterCutoutDemands).values({ id: randomUUID(), gameId, playerId: member.id,
+            sourceKey: `/api/games/${gameId}/visual/artifacts/${artifactId}`, recipe: CUTOUT_RECIPE }).onConflictDoNothing();
+        }
       });
       [saved] = await db.select().from(schema.visualCharacterVariants).where(identity);
     }

@@ -24,6 +24,11 @@ function outputLimit(body: unknown): number {
     const value = record[key];
     if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
   }
+  const generationConfig = record.generation_config;
+  if (generationConfig && typeof generationConfig === "object" && !Array.isArray(generationConfig)) {
+    const value = (generationConfig as Record<string, unknown>).max_output_tokens;
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+  }
   throw new Error("Budget guard requires an explicit provider output-token limit");
 }
 

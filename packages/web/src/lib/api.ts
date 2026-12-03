@@ -10,6 +10,7 @@ import { getStoredCampaignAttribution } from "@/lib/campaign-attribution";
 import { getFirstShareOpen, hasShareOpenTicket, removeShareOpenTicket, retainFirstShareOpen } from "@/lib/share-attribution";
 import type { HouseParticipation } from "@influence/engine/house-participation";
 import type { AgentCreationTraitId } from "@influence/engine/agent-creation-traits";
+import type { VisualImageModelId } from "@influence/engine/visual-mode";
 /**
  * Influence API client.
  * All API calls go through apiFetch so the base URL and auth headers are consistent.
@@ -511,6 +512,7 @@ export interface CreateGameParams {
   audioMode?: boolean;
   visualMode?: boolean;
   visualFailurePolicy?: "best_effort" | "require_visuals";
+  visualImageModel?: VisualImageModelId;
   playerCount: CreateGamePlayerCount;
   providerManifest?: GameProviderManifestEntry[];
   personaPool: PersonaKey[];
@@ -578,6 +580,7 @@ export interface GameSummary {
   audioMode?: boolean;
   visualMode?: boolean;
   visualFailurePolicy?: "best_effort" | "require_visuals";
+  visualImageModel?: VisualImageModelId;
   visualPaused?: boolean;
   id: string;
   slug: string;
@@ -3001,6 +3004,7 @@ export interface GameDetail {
   audioMode?: boolean;
   visualMode?: boolean;
   visualFailurePolicy?: "best_effort" | "require_visuals";
+  visualImageModel?: VisualImageModelId;
   visualPaused?: boolean;
   id: string;
   slug: string;

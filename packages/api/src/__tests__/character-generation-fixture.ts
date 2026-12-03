@@ -10,10 +10,10 @@ export async function processMockCharacterReference(
   beforeImageResponse?: () => Promise<void>,
 ) {
   const fetchBefore = globalThis.fetch;
-  const keys = ["OPENAI_API_KEY", "XAI_API_KEY"] as const;
+  const keys = ["OPENAI_API_KEY", "GEMINI_API_KEY"] as const;
   const previous = keys.map((key) => process.env[key]);
   process.env.OPENAI_API_KEY = "provider-free-openai";
-  process.env.XAI_API_KEY = "provider-free-xai";
+  process.env.GEMINI_API_KEY = "provider-free-gemini";
   let images = 0;
   globalThis.fetch = Object.assign(
     async (input: string | URL | Request) => {
@@ -26,6 +26,16 @@ export async function processMockCharacterReference(
         return Response.json({
           data: [{ b64_json: Buffer.from(image).toString("base64") }],
           usage: { images: 1 },
+        });
+      }
+      if (url.includes("/v1/interactions")) {
+        images++;
+        await beforeImageResponse?.();
+        return Response.json({
+          id: "int_fallback",
+          status: "completed",
+          steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: Buffer.from(image).toString("base64") }] }],
+          usage: { total_input_tokens: 100, output_tokens_by_modality: [{ modality: "image", tokens: 1680 }] },
         });
       }
       if (url.endsWith("/responses") && detectHead) {

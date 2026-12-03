@@ -2,7 +2,7 @@ import {and,desc,eq,isNull,sql} from "drizzle-orm";
 import {replayWerewolf} from "@influence/engine/werewolf";
 import {schema,type DrizzleDB} from "../db/index.js";
 import {readWerewolfVisualPause} from "./werewolf-visual-policy.js";
-import {visualFailurePolicy} from "./visual-policy.js";
+import {visualFailurePolicy,visualImageModel} from "./visual-policy.js";
 import {readWerewolfEvents} from "./werewolf-games.js";
 import {readVisualRenderAccounting} from "./visual-render-journal.js";
 import {ReplayVisualError} from "./visual-replay-production.js";
@@ -21,7 +21,8 @@ export async function readProductionRecovery(db:DrizzleDB,gameId:string,offset=0
   const [unresolvedForm] = pause?.work.kind === "form" ? await db.select({id:attempts.id}).from(attempts).innerJoin(operations,eq(attempts.operationId,operations.id))
     .where(and(eq(operations.gameId,gameId),sql`${operations.operationKey} LIKE 'wolf-form:%'`,isNull(attempts.reconciliation),sql`(${attempts.receipt} IS NULL OR (${attempts.receipt}->>'chargeUncertain')::boolean = true)`)).limit(1) : [];
   const page = await readVisualRenderAccounting(db,gameId,{offset,limit:limit+1,withoutScene:true});
-  return {gameId,status:game.status,recovery:pause ? {pauseId:pause.id,reason:pause.reason,kind:pause.work.kind,playerName:formPlayer?.name,policy:visualFailurePolicy(JSON.parse(game.config))} : null,
+  const config = JSON.parse(game.config) as Record<string, unknown>;
+  return {gameId,status:game.status,visualImageModel:visualImageModel(config),recovery:pause ? {pauseId:pause.id,reason:pause.reason,kind:pause.work.kind,playerName:formPlayer?.name,policy:visualFailurePolicy(config)} : null,
     formJob:formJob ?? null,unresolvedForm:Boolean(unresolvedForm),nextOffset:page.attempts.length > limit ? offset+limit : null,
     attempts:page.attempts.slice(0,limit).map(attempt => ({id:attempt.id,operationKey:attempt.operationKey,provider:attempt.provider,model:attempt.model,status:attempt.status,costMicrousd:attempt.costMicrousd,reconciliation:attempt.reconciliation,
       receipt:attempt.receipt ? {status:attempt.receipt.status,chargeUncertain:attempt.receipt.chargeUncertain,...(attempt.receipt.failure ? {failure:{kind:attempt.receipt.failure.kind,message:attempt.receipt.failure.message}} : {})} : null}))};

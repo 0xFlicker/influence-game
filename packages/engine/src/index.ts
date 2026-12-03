@@ -660,15 +660,19 @@ export {
   createLlmClientFromEnv,
   createLlmProviderRuntimesFromEnv,
   describeLlmProvider,
+  listLlmClientModelIds,
   normalizeOpenAIRequestServiceTier,
   resolveOpenAIReasoningSummaryMode,
 } from "./llm-client";
+export { GoogleProviderAdapter, googleAccounting } from "./google-provider-adapter";
 export type {
   FlexProcessingFetchOptions,
   FlexProcessingObserver,
   FlexTransportDispatchIntent,
   FlexTransportTerminalOutcome,
+  GoogleRequestServiceTier,
   LlmClientConfig,
+  LlmNativeClient,
   LlmProviderRuntime,
   OpenAIReasoningSummaryMode,
   OpenAIRequestServiceTier,
@@ -721,6 +725,12 @@ export type {
   ProviderNativeRequest,
   ProviderRuntimeDescriptor,
 } from "./model-invocation";
+export {
+  REASONING_OUTPUT_TOKEN_FLOORS,
+  DEFAULT_REASONING_OUTPUT_TOKEN_FLOOR,
+  reasoningOutputTokenFloor,
+  resolveProviderOutputTokenLimit,
+} from "./reasoning-output-budget";
 export type {
   ExecuteProviderCallOptions,
   ExecuteProviderManifestCallOptions,

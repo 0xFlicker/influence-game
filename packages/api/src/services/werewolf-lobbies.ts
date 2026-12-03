@@ -12,6 +12,7 @@ import { and, asc, eq, isNull, or } from "drizzle-orm";
 import { startWerewolf, werewolfConfig, WEREWOLF_PRESETS, type WerewolfPreset } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
+import { parseVisualImageModelId } from "@influence/engine/visual-mode";
 import { generateUniqueSlug } from "../lib/slug.js";
 import { modelLabelFromConfig } from "../lib/model-label.js";
 import { checkGameStartAdmissionInTransaction } from "./deployment-admission.js";
@@ -20,7 +21,7 @@ import { hasEligibleAgentContent, hasFullBodyAgentArt } from "./agent-content-el
 import { createWerewolfHousePlayers, freezeWerewolfRoster, WerewolfGameError } from "./werewolf-games.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
-export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown }) {
+export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown; visualImageModel?: unknown }) {
   let visibility;
   try { visibility = parseGameVisibility(input.visibility); } catch { throw new WerewolfGameError("Game visibility must be public or unlisted", 400); }
   if (!enabledGameKinds().includes("werewolf")) throw new WerewolfGameError("Werewolf creation is unavailable.", 403);
@@ -31,12 +32,15 @@ export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: 
   if (input.visualFailurePolicy !== undefined && input.visualFailurePolicy !== "best_effort" && input.visualFailurePolicy !== "require_visuals") throw new WerewolfGameError("Invalid visual failure policy", 400);
   if (input.audioMode !== undefined && typeof input.audioMode !== "boolean") throw new WerewolfGameError("Audio Mode must be on or off", 400);
   if (input.visualMode !== undefined && typeof input.visualMode !== "boolean") throw new WerewolfGameError("Visual Mode must be on or off", 400);
+  let visualImageModel;
+  try { visualImageModel = parseVisualImageModelId(input.visualImageModel); }
+  catch (error) { throw new WerewolfGameError(error instanceof Error ? error.message : "Invalid visual image model", 400); }
   const modelRouting = await creationModelRouting(db, userId, { modelRouting: input.modelRouting, providerManifest: input.providerManifest });
   const id = randomUUID();
   const slug = await generateUniqueSlug(async candidate => (await db.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.slug, candidate))).length > 0);
   const count = rules.setup?.playerCount ?? WEREWOLF_PRESETS[input.preset].players;
   await db.insert(schema.games).values({ id, slug, gameKind: "werewolf", gameKernel: null, createdById: userId, status: "waiting", trackType: "custom", minPlayers: count, maxPlayers: count,
-    config: JSON.stringify({ houseNarrationVersion: 1, preset: input.preset, setup: rules.setup, ...casting, audioMode: input.audioMode ?? false, visualMode: input.visualMode ?? false, visualFailurePolicy: input.visualFailurePolicy ?? "best_effort", maxDays: rules.maxDays, rulesVersion: rules.rulesVersion, discussionPolicy: rules.discussionPolicy, modelRouting, serviceTier: "flex", visibility }) });
+    config: JSON.stringify({ houseNarrationVersion: 1, preset: input.preset, setup: rules.setup, ...casting, audioMode: input.audioMode ?? false, visualMode: input.visualMode ?? false, visualFailurePolicy: input.visualFailurePolicy ?? "best_effort", ...(visualImageModel ? { visualImageModel } : {}), maxDays: rules.maxDays, rulesVersion: rules.rulesVersion, discussionPolicy: rules.discussionPolicy, modelRouting, serviceTier: "flex", visibility }) });
   return { id, slug };
 }
 

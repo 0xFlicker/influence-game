@@ -2737,7 +2737,7 @@ describe("InfluenceAgent structured output mode", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({
       model: "grok-4-3",
-      max_tokens: 8192,
+      max_tokens: 65_536,
       reasoning_effort: "high",
     });
     expect(requests[0]).not.toHaveProperty("max_completion_tokens");
@@ -3046,7 +3046,7 @@ describe("InfluenceAgent structured output mode", () => {
       strategyDelta: null,
     });
     expect(requests[0]?.tool_choice).toBeUndefined();
-    expect(requests[0]?.max_tokens).toBe(8192);
+    expect(requests[0]?.max_tokens).toBe(16_384);
     expect("parallel_tool_calls" in requests[0]!).toBe(false);
     const tools = [schemaFormat(requests[0])] as unknown as Array<{
         schema: {
@@ -3089,8 +3089,8 @@ describe("InfluenceAgent structured output mode", () => {
     expect(requests).toHaveLength(2);
     expect(requests[0]?.response_format).toBeDefined();
     expect(requests[0]?.tools).toBeUndefined();
-    expect(requests[0]?.max_tokens).toBe(8192);
-    expect(requests[1]?.max_tokens).toBe(12288);
+    expect(requests[0]?.max_tokens).toBe(16_384);
+    expect(requests[1]?.max_tokens).toBe(24_576);
   });
 
   it("rejects free-form decisionLog prose and does not replay it into the next prompt", async () => {

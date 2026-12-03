@@ -1134,6 +1134,62 @@ describe("provider cost accounting", () => {
     expect(row).toMatchObject({costSource: "unavailable", estimatedCostMicrousd: null, promptTokens: 1000, completionTokens: 100});
   });
 
+  test("prices native Google Standard and Flex attempts and rejects unexpected Google tiers", async () => {
+    const db = await setupTestDB(), gameId = await insertGame(db), ownerEpoch = await insertOwner(db, gameId);
+    await recordProviderSpendForAttempt(db, {
+      ...attemptSpendInput(gameId, ownerEpoch, "native-google-standard", {
+        usage: { promptTokens: 1_000_000, cachedTokens: 400_000, completionTokens: 200_000, reasoningTokens: 150_000, totalTokens: 1_200_000 },
+        effectiveServiceTier: "standard",
+      }),
+      transport: "google.interactions",
+      providerProfileId: "google",
+      catalogId: "google:gemini-4-hydrogen",
+      modelName: "gemini-4-hydrogen",
+    });
+    await recordProviderSpendForAttempt(db, {
+      ...attemptSpendInput(gameId, ownerEpoch, "native-google-flex", {
+        usage: { promptTokens: 1_000_000, cachedTokens: 400_000, completionTokens: 200_000, reasoningTokens: 150_000, totalTokens: 1_200_000 },
+        effectiveServiceTier: "flex",
+      }),
+      transport: "google.interactions",
+      providerProfileId: "google",
+      catalogId: "google:gemini-4-neon",
+      modelName: "gemini-4-neon",
+    });
+    await recordProviderSpendForAttempt(db, {
+      ...attemptSpendInput(gameId, ownerEpoch, "native-google-priority", {
+        usage: { promptTokens: 1000, completionTokens: 100 },
+        effectiveServiceTier: "priority",
+      }),
+      transport: "google.interactions",
+      providerProfileId: "google",
+      catalogId: "google:gemini-4-hydrogen",
+      modelName: "gemini-4-hydrogen",
+      rateCard: { version: "2026-11-30", catalogId: "google:gemini-4-hydrogen", serviceTier: "standard", source: "fixture", rates: { inputPer1M: 1.5, cachedInputPer1M: 0.075, outputPer1M: 7.5 } },
+    });
+    const rows = await db.select().from(schema.gameProviderSpendEntries).where(eq(schema.gameProviderSpendEntries.gameId, gameId));
+    expect(rows.find((row) => row.sourceKey.endsWith("native-google-standard"))).toMatchObject({
+      costSource: "static_estimate",
+      estimatedCostMicrousd: 2_430_000,
+      promptTokens: 1_000_000,
+      cachedTokens: 400_000,
+      completionTokens: 200_000,
+      reasoningTokens: 150_000,
+    });
+    expect(rows.find((row) => row.sourceKey.endsWith("native-google-flex"))).toMatchObject({
+      costSource: "static_estimate",
+      estimatedCostMicrousd: 2_430_000,
+      promptTokens: 1_000_000,
+      cachedTokens: 400_000,
+      completionTokens: 200_000,
+      reasoningTokens: 150_000,
+    });
+    expect(rows.find((row) => row.sourceKey.endsWith("native-google-priority"))).toMatchObject({
+      costSource: "unavailable",
+      estimatedCostMicrousd: null,
+    });
+  });
+
   test("prices Katana Grok 4.5 and GLM 5.2 attempts when router cost is absent", async () => {
     const db = await setupTestDB();
     const gameId = await insertGame(db);

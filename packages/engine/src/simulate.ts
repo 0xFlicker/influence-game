@@ -911,7 +911,7 @@ const FULL_CAST = HOUSE_CAST;
 function selectCast(
   count: number,
   requestedPersonas: string[] | null,
-  openai: OpenAI | import("@anthropic-ai/sdk").default,
+  openai: OpenAI | import("@anthropic-ai/sdk").default | import("@google/genai").GoogleGenAI,
   modelRuntime: SimulationModelRuntime,
   openAIReasoningSummary?: OpenAIReasoningSummaryMode,
   privateTraceSink?: import("./game-runner").PrivateTraceSink,

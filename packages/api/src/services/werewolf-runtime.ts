@@ -11,7 +11,7 @@ import { pauseRetrospectiveExecution } from "./game-retrospective-recovery.js";
 import { WerewolfVisualBlocked } from "./werewolf-visual-policy.js";
 import { createWerewolfVisualPreparation } from "./werewolf-visual-runtime.js";
 import { and, eq } from "drizzle-orm";
-import { createLlmProviderRuntimesFromEnv, resolveProviderManifestFromGameConfig } from "@influence/engine";
+import { createLlmProviderRuntimesFromEnv, normalizeOpenAIRequestServiceTier, resolveProviderManifestFromGameConfig } from "@influence/engine";
 import { runWerewolf, replayWerewolf, WerewolfModelAgent, withEvaluationBudget, type WerewolfAgent } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createApiProviderExecutionHooks } from "./provider-call-journal.js";
@@ -50,7 +50,10 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
     return request.legalTargetIds.length ? { kind: "target", targetId: request.legalTargetIds[0]!, thinking: "Fixture choice" }
       : { kind: "speech", cue: null, text: "I will compare the claims with today's vote." };
   } };
-  const runtimeOptions = { openAIServiceTier: "flex" as const, timeout: providerRequestTimeoutMs(process.env) };
+  const runtimeOptions = {
+    openAIServiceTier: normalizeOpenAIRequestServiceTier(config.serviceTier) ?? "flex",
+    timeout: providerRequestTimeoutMs(process.env),
+  };
   const contestantRuntimes = new Map(Object.keys((config.modelRouting as GameModelRouting | undefined)?.contestants ?? {}).map(id => [id,
     createLlmProviderRuntimesFromEnv(actorProviderManifest(config, { id, role: "player" }), process.env, runtimeOptions) ?? []]));
   const agent = agentOverride ?? (process.env.INFLUENCE_API_TEST_MOCK_RUNNER === "true" ? mockAgent : new WerewolfModelAgent({

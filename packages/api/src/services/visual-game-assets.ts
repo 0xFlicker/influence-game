@@ -7,7 +7,8 @@ import type { VisualBoundaryGuard, VisualTransaction } from "./visual-execution-
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
-import { VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type FrozenVisualProfile } from "@influence/engine/visual-mode";
+import { DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type FrozenVisualProfile } from "@influence/engine/visual-mode";
+import { readGameVisualImageModel } from "./visual-policy.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getHousePortraitKey, HOUSE_PORTRAIT_KEYS } from "@influence/engine";
 import { bundledHouseBody } from "@influence/engine/house-character-art";
@@ -90,6 +91,8 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
   if (!assets) throw new Error("Visual profiles were not frozen");
   
   if (assets.status === "ready") return assets;
+  const gameImageModel = await readGameVisualImageModel(db, gameId);
+  const imageModelOption = gameImageModel !== DEFAULT_VISUAL_IMAGE_MODEL ? { imageModel: gameImageModel } : {};
   const save = async () => {
     await assertBoundary();
     await write((tx) => tx.update(schema.visualGameAssets).set({ cast: assets!.cast, portraits: assets!.portraits, backgrounds: assets!.backgrounds }).where(eq(schema.visualGameAssets.gameId, gameId)));
@@ -103,7 +106,7 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       const preparedReference = profile.fullBodyReferenceUrl
         ? await readVisualProfileImage(profile.fullBodyReferenceUrl, profile)
         : (await renderVisualAssetBestEffort(db, { gameId, operationKey: `profile:${profile.id}:full-body:v1`, beforeDispatch: assertBoundary,
-            request: { operation: "edit", background: "transparent", width: 1024, height: 1536, references: [await readVisualArtifact(db, gameId, portraitId)],
+            request: { operation: "edit", background: "transparent", width: 1024, height: 1536, references: [await readVisualArtifact(db, gameId, portraitId)], ...imageModelOption,
               prompt: `Create a photorealistic full-body character reference of this exact contestant, ${profile.name}. Preserve their face, hair and distinguishing features. Neutral standing pose, entire body and shoes visible, simple contemporary clothing with a distinct reproducible silhouette and color palette, transparent background with real alpha, no scenery or floor. No labels or text. Performance direction: ${profile.performanceInstructions}` } }))?.image;
       const reference = preparedReference ?? await readVisualArtifact(db, gameId, portraitId);
       const head = profile.headPosition;
@@ -121,7 +124,7 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       if (assets.backgrounds[room.id]) continue;
       const [saved] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, room.version))));
       const image = saved?.image ?? (await renderVisualAssetBestEffort(db, { gameId, operationKey: `background:${room.id}:v${room.version}`, beforeDispatch: assertBoundary,
-        request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], prompt: `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.` } }))?.image;
+        request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], ...imageModelOption, prompt: `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.` } }))?.image;
       if (!image) continue;
       await assertBoundary();
       await write(async (tx) => tx.insert(schema.visualRoomLibrary).values(await storeFields({ roomId: room.id, version: room.version, image: Buffer.from(image) }, {"image":"image"})).onConflictDoNothing());

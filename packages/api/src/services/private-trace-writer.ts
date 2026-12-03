@@ -185,7 +185,7 @@ export function buildTraceMetadata(trace: PrivateDecisionTrace, body: string, cr
   const rawResponse = trace.response.raw && typeof trace.response.raw === "object" && !Array.isArray(trace.response.raw)
     ? trace.response.raw as Record<string, unknown>
     : undefined;
-  const effectiveServiceTier = trace.model.provider === "openai" && typeof rawResponse?.service_tier === "string"
+  const effectiveServiceTier = (trace.model.provider === "openai" || trace.model.provider === "google") && typeof rawResponse?.service_tier === "string"
     ? rawResponse.service_tier
     : undefined;
   return {

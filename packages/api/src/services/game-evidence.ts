@@ -153,6 +153,13 @@ export async function createEvidenceManifest(
         sourcePointers: input.sourcePointers,
         metadata: input.metadata ?? {},
       } as const;
+      // Pin games FOR KEY SHARE before INSERT so FK checks on games and
+      // game_run_owners follow the global games -> game_run_owners order.
+      await tx.select({ id: schema.games.id })
+        .from(schema.games)
+        .where(eq(schema.games.id, input.gameId))
+        .for("key share");
+
       const inserted = await tx.insert(schema.gameEvidenceManifests)
         .values({
           ...values,

@@ -18,6 +18,7 @@ import { getPersistedGameProjection } from "../services/game-projection-read-mod
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import { createEpisodeRoutes } from "./episodes.js";
 import { readEpisodePresentations } from "../services/episode-presentation.js";
+import { parseVisualImageModelId, resolveVisualImageModelId } from "@influence/engine/visual-mode";
 import { publicErrorInfo, readPublicInfluenceSummaries } from "../services/public-library-summaries.js";
 /**
  * Game REST API routes.
@@ -157,6 +158,7 @@ export function createGameRoutes(db: DrizzleDB) {
       audioMode = false,
       visualMode = false,
       visualFailurePolicy = "best_effort",
+      visualImageModel,
     } = body;
 
     if (
@@ -190,6 +192,9 @@ export function createGameRoutes(db: DrizzleDB) {
     if (!["best_effort", "require_visuals"].includes(visualFailurePolicy)) return c.json({ error: "Invalid visualFailurePolicy" }, 400);
     if (typeof audioMode !== "boolean") return c.json({ error: "audioMode must be a boolean" }, 400);
     if (typeof visualMode !== "boolean") return c.json({ error: "visualMode must be a boolean" }, 400);
+    let parsedVisualImageModel;
+    try { parsedVisualImageModel = parseVisualImageModelId(visualImageModel); }
+    catch (error) { return c.json({ error: error instanceof Error ? error.message : "Invalid visualImageModel" }, 400); }
     const minPlayers = MIN_NEW_GAME_PLAYERS;
     const maxPlayers = playerCount ?? MAX_NEW_GAME_PLAYERS;
 
@@ -229,6 +234,7 @@ export function createGameRoutes(db: DrizzleDB) {
       audioMode,
       visualMode,
       visualFailurePolicy,
+      ...(parsedVisualImageModel ? { visualImageModel: parsedVisualImageModel } : {}),
       formatManifest: frozenFormatManifest,
       empowerRevoteVersion: CURRENT_EMPOWER_REVOTE_VERSION,
       decisionContractVersion: CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION,
@@ -391,6 +397,7 @@ export function createGameRoutes(db: DrizzleDB) {
       audioMode: config.audioMode === true,
       visualMode: config.visualMode === true,
       visualFailurePolicy: config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort",
+      visualImageModel: resolveVisualImageModelId(config.visualImageModel),
       visualPaused: game.status === "suspended" && Boolean(config.visualPause),
       formatManifest,
       empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion),

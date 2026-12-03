@@ -5,7 +5,10 @@ import { audioDeliveryGuidance } from "./audio-delivery";
 import { THINKING_CONTENT_GUIDANCE } from "./thinking-guidance";
 import type OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
 import { AnthropicProviderAdapter } from "./anthropic-provider-adapter";
+import { GoogleProviderAdapter } from "./google-provider-adapter";
+import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { DEFAULT_LM_STUDIO_TIMEOUT_MS } from "./local-inference";
 import type {
   ChatCompletion,
@@ -210,10 +213,13 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
             adapterRuntime,
           );
           compiledByAttempt.delete(key);
+          const dispatched = serviceTier ? { ...prepared, body: { ...(prepared.body as Record<string, unknown>), service_tier: serviceTier } } : prepared;
+          const isGoogleFlexDispatch = runtime.providerProfileId === "google"
+            && (dispatched.body as Record<string, unknown> | null)?.service_tier === "flex";
           const requestSignal = runtime.providerProfileId === "lm-studio"
             ? providerDeadlineSignal(runtime.localRequestTimeoutMs ?? DEFAULT_LM_STUDIO_TIMEOUT_MS)
-            : options.requestSignalFactory?.();
-          const dispatched = serviceTier ? { ...prepared, body: { ...(prepared.body as Record<string, unknown>), service_tier: serviceTier } } : prepared;
+            : options.requestSignalFactory?.()
+              ?? (isGoogleFlexDispatch ? providerDeadlineSignal(300_000) : undefined);
           const outcome = await adapterRuntime.adapter.dispatch(dispatched, {
             ...requestOptions,
             ...((requestOptions.signal || requestSignal) && {
@@ -636,9 +642,11 @@ export function compileMetaMuseResponsesRequest(
   runtime: ProviderRuntimeDescriptor,
 ): ResponseCreateParamsNonStreaming {
   const body = compileOpenAIResponsesRequest(invocation, runtime) as unknown as Record<string, unknown>;
-  if (typeof body.max_output_tokens === "number" && body.max_output_tokens < META_MUSE_MIN_OUTPUT_TOKENS) {
-    body.max_output_tokens = META_MUSE_MIN_OUTPUT_TOKENS;
-  }
+  const effort = requestedReasoningEffort(invocation, runtime);
+  body.max_output_tokens = resolveProviderOutputTokenLimit(invocation, runtime, effort, {
+    minFloor: META_MUSE_MIN_OUTPUT_TOKENS,
+    reasoningActive: runtime.modelCapabilities.supportsReasoningEffort,
+  });
   return body as unknown as ResponseCreateParamsNonStreaming;
 }
 
@@ -710,13 +718,18 @@ class ProviderNativeDecodeError extends Error {
 
 export function createProviderAdapter(
   providerProfileId: ProviderRuntimeDescriptor["providerProfileId"],
-  client: OpenAI | Anthropic,
+  client: OpenAI | Anthropic | GoogleGenAI,
 ): LlmProviderAdapter {
   if (client instanceof Anthropic) {
     if (providerProfileId !== "anthropic") throw new Error("Native Anthropic client requires the Anthropic profile");
     return new AnthropicProviderAdapter(client);
   }
+  if (client instanceof GoogleGenAI) {
+    if (providerProfileId !== "google") throw new Error("Native Google client requires the Google profile");
+    return new GoogleProviderAdapter(client);
+  }
   if (providerProfileId === "anthropic") throw new Error("Anthropic requires its native SDK client");
+  if (providerProfileId === "google") throw new Error("Google requires its native SDK client");
   if (providerProfileId === "openai") return new OpenAIProviderAdapter(client);
   if (providerProfileId === "katana") return new KatanaProviderAdapter(client);
   if (providerProfileId === "meta-muse") return new MetaMuseProviderAdapter(client);
@@ -725,7 +738,7 @@ export function createProviderAdapter(
 }
 
 export function isLlmProviderAdapter(
-  value: OpenAI | Anthropic | LlmProviderAdapter,
+  value: OpenAI | Anthropic | GoogleGenAI | LlmProviderAdapter,
 ): value is LlmProviderAdapter {
   const candidate = value as Partial<LlmProviderAdapter>;
   return (
@@ -759,11 +772,14 @@ export function compileOpenAIResponsesRequest(
   const reasoningEffort = requestedReasoningEffort(invocation, runtime);
   const summary = runtime.modelCapabilities.supportsReasoningEffort
     ? invocation.reasoning?.summary ?? runtime.openAIReasoningSummary : undefined;
+  const maxOutputTokens = resolveProviderOutputTokenLimit(invocation, runtime, reasoningEffort, {
+    reasoningActive: runtime.modelCapabilities.supportsReasoningEffort,
+  });
   const body: Record<string, unknown> = {
     model: runtime.modelId,
     input,
     ...(instructions && { instructions }),
-    max_output_tokens: invocation.outputTokenLimit,
+    max_output_tokens: maxOutputTokens,
     store: false,
     ...(runtime.openAIServiceTier && { service_tier: runtime.openAIServiceTier }),
     ...(invocation.promptCache && {
@@ -809,19 +825,21 @@ export function compileChatCompletionsRequest(
     model: runtime.modelId,
     messages: invocation.messages.map(chatMessage),
   };
+  const reasoningEffort = requestedReasoningEffort(
+    invocation,
+    runtime,
+  );
   body[runtime.modelCapabilities.usesMaxCompletionTokens
     ? "max_completion_tokens"
-    : "max_tokens"] = invocation.outputTokenLimit;
+    : "max_tokens"] = resolveProviderOutputTokenLimit(invocation, runtime, reasoningEffort, {
+    reasoningActive: runtime.modelCapabilities.supportsReasoningEffort,
+  });
   if (
     invocation.temperature !== undefined &&
     runtime.modelCapabilities.supportsTemperature
   ) {
     body.temperature = invocation.temperature;
   }
-  const reasoningEffort = requestedReasoningEffort(
-    invocation,
-    runtime,
-  );
   if (reasoningEffort) body.reasoning_effort = reasoningEffort;
 
   if (invocation.result.kind === "structured") {

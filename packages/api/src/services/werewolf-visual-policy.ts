@@ -128,7 +128,7 @@ export async function resumeWerewolfVisualGame(db: DrizzleDB, gameId: string, op
   });
 }
 /** Form-only jobs use the existing leased media worker without inventing a meeting scene. */
-export async function queueWerewolfFormRepair(db: DrizzleDB, gameId: string, operatorId: string, pauseId: string, requestId: string) {
+export async function queueWerewolfFormRepair(db: DrizzleDB, gameId: string, operatorId: string, pauseId: string, requestId: string, imageModel?: import("@influence/engine/visual-mode").VisualImageModelId) {
   const pause = await readWerewolfVisualPause(db, gameId);
   if (!pause || pause.id !== pauseId || pause.work.kind !== "form")
     throw new Error("Wolf-form repair is no longer current");
@@ -150,7 +150,7 @@ export async function queueWerewolfFormRepair(db: DrizzleDB, gameId: string, ope
     const [active] = await loadPayloads(tx.select().from(schema.visualRepairJobs).where(and(eq(schema.visualRepairJobs.gameId, gameId), sql`${schema.visualRepairJobs.status} IN ('queued','rendering','verifying')`)));
     if (active)
       throw new Error("A repair is already running for this game");
-    await tx.insert(schema.visualRepairJobs).values(await storeFields({ id: requestId, gameId, sceneId: null, reusePrefix: pause.id, version: 1, operatorId, mode: "forms", plan, renderContext: { style: "", roomName: "Wolf form", roomDirection: "" }, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
+    await tx.insert(schema.visualRepairJobs).values(await storeFields({ id: requestId, gameId, sceneId: null, reusePrefix: pause.id, version: 1, operatorId, mode: "forms", plan, renderContext: { style: "", roomName: "Wolf form", roomDirection: "", ...(imageModel ? { imageModel } : {}) }, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
     return { jobId: requestId, status: "queued" };
   });
 }

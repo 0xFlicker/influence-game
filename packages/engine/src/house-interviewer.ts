@@ -1,4 +1,5 @@
 import { providerDeadlineSignal } from "./provider-deadline";
+import { reasoningOutputTokenFloor } from "./reasoning-output-budget";
 import { ContextSpans } from "./context-adaptation";
 import { ALLIANCE_INTRODUCTION_INSTRUCTIONS, allianceIntroductionArtifact,
   type AllianceIntroductionContext, type AllianceIntroductionResult } from "./alliance-introductions";
@@ -738,7 +739,7 @@ export class LLMHouseInterviewer implements IHouseInterviewer {
   private tokenTracker: TokenTracker | null = null;
   private durableProviderTurnBindings = new Map<string, DurableProviderTurnBinding>();
 
-  constructor(provider: OpenAI | import("@anthropic-ai/sdk").default | LlmProviderAdapter, model = DEFAULT_MODEL_ID, options: LLMHouseInterviewerOptions = {}) {
+  constructor(provider: OpenAI | import("@anthropic-ai/sdk").default | import("@google/genai").GoogleGenAI | LlmProviderAdapter, model = DEFAULT_MODEL_ID, options: LLMHouseInterviewerOptions = {}) {
     this.model = model;
     this.providerProfileId = options.providerProfileId ?? "openai";
     this.catalogId = options.catalogId;
@@ -1175,7 +1176,7 @@ export class LLMHouseInterviewer implements IHouseInterviewer {
   }
 
   private applyStructuredTokenFloor(maxTokens: number): number {
-    return Math.max(maxTokens, 8192);
+    return Math.max(maxTokens, reasoningOutputTokenFloor(this.requestedReasoningEffort()));
   }
 
   private structuredOutputSignalFactory(): (() => AbortSignal) | undefined {

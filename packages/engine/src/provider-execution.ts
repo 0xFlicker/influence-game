@@ -446,10 +446,22 @@ export const FLEX_COOLDOWN_MS = 300_000;
 export const MAX_FLEX_COOLDOWN_MS = 900_000;
 
 export function isFlexCapacityFailure(record: Pick<ProviderAttemptRecord, "preparedRequest" | "outcome">): boolean {
+  if (record.outcome.kind === "usable") return false;
   const body = asRecord(record.preparedRequest.body);
-  return record.preparedRequest.providerProfileId === "openai" && body.service_tier === "flex"
-    && record.outcome.kind === "rate_limit" && record.outcome.httpStatus === 429
-    && ["flex_unavailable", "resource_unavailable"].includes(record.outcome.errorCode ?? "");
+  if (body.service_tier !== "flex") return false;
+  if (record.preparedRequest.providerProfileId === "openai") {
+    return record.outcome.kind === "rate_limit" && record.outcome.httpStatus === 429
+      && ["flex_unavailable", "resource_unavailable"].includes(record.outcome.errorCode ?? "");
+  }
+  if (record.preparedRequest.providerProfileId === "google") {
+    const code = (record.outcome.errorCode ?? "").toLowerCase();
+    return (record.outcome.kind === "service_error"
+      && (record.outcome.httpStatus === 503 || /^(?:unavailable|service_unavailable|overloaded|capacity)$/.test(code)))
+      || (record.outcome.kind === "rate_limit"
+        && (record.outcome.httpStatus === 429 || /^(?:resource_exhausted|rate_limit|too_many_requests)$/.test(code)))
+      || record.outcome.kind === "transport_timeout";
+  }
+  return false;
 }
 
 export function isProviderAvailabilityFailure(kind: string | null): boolean {
@@ -526,7 +538,7 @@ export interface ExecuteProviderCallOptions<TResponse, TValue> {
     attemptOrdinal: number;
     attemptId: string;
     requestOptions: ProviderDispatchRequestOptions;
-    serviceTier?: "default";
+    serviceTier?: "default" | "standard";
   }): Promise<TResponse>;
   validate(response: TResponse): ProviderCandidateValidation<TValue>;
   validateAcceptedValue?(value: unknown): ProviderAcceptedValueValidation<TValue>;
@@ -946,12 +958,15 @@ export class ProviderLogicalCallExecution {
           ? options.preparedRequest(attemptOrdinal)
           : options.preparedRequest;
       const body = asRecord(preparedRequest.body);
-      const flex = preparedRequest.providerProfileId === "openai" && body.service_tier === "flex";
-      const catalogId = preparedRequest.catalogId ?? `openai:${preparedRequest.model}`;
+      const isOpenAIFlex = preparedRequest.providerProfileId === "openai" && body.service_tier === "flex";
+      const isGoogleFlex = preparedRequest.providerProfileId === "google" && body.service_tier === "flex";
+      const flex = isOpenAIFlex || isGoogleFlex;
+      const standardServiceTier: "default" | "standard" = isGoogleFlex ? "standard" : "default";
+      const catalogId = preparedRequest.catalogId ?? `${preparedRequest.providerProfileId}:${preparedRequest.model}`;
       if (flex && (forceStandard || (this.cooldowns.get(`${catalogId}:flex`) ?? 0) > this.now()
         || await this.hooks?.onResolveOpenAIServiceTier?.(catalogId) === "default")) {
         forceStandard = true;
-        preparedRequest = { ...preparedRequest, body: { ...body, service_tier: "default" } };
+        preparedRequest = { ...preparedRequest, body: { ...body, service_tier: standardServiceTier } };
       }
       const transportCapture: MutableTransportCapture = {
         credentialValues: preparedRequest.credentialValues ?? [],
@@ -995,7 +1010,7 @@ export class ProviderLogicalCallExecution {
         const response = await options.dispatch({
           attemptOrdinal,
           attemptId,
-          ...(forceStandard && { serviceTier: "default" as const }),
+          ...(forceStandard && { serviceTier: standardServiceTier }),
           requestOptions: {
             maxRetries: 0,
             ...(options.cancellationSignal && {
@@ -1763,7 +1778,7 @@ function classifyProviderFailureDetails(input: {
   const lowerMessage = input.message.toLowerCase();
   if (["context_length_exceeded", "context_window_exceeded", "prompt_too_long", "input_too_long"].includes(code)
     || ((input.status === 400 || input.status === 413) && (
-      /maximum context length|exceeds? (?:the )?(?:model.s? )?context (?:window|length)|prompt is too long|input tokens exceed/.test(lowerMessage)
+      /maximum context length|exceeds? (?:the )?(?:model.s? )?context (?:window|length)|prompt is too long|input tokens exceed|input token count.*exceeds|exceeds (?:the )?maximum number of tokens/.test(lowerMessage)
     ))) return { kind: "context_overflow", message: input.message, retryable: false };
 
   if (

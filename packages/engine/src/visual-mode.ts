@@ -196,3 +196,52 @@ export function hasCompleteVisualHeads(scene: { anchors: readonly VisualPlayerAn
   const visible = new Set(shots.flatMap(s => s.anchors.map(a => a.playerId)));
   return ids.every(id => visible.has(id));
 }
+
+export type VisualImageModelId =
+  | "openai:gpt-image-2.6"
+  | "google:gemini-nano-banana-2.1"
+  | "google:gemini-3-pro-image";
+
+export const DEFAULT_VISUAL_IMAGE_MODEL: VisualImageModelId = "openai:gpt-image-2.6";
+
+export interface VisualImageModelOption {
+  id: VisualImageModelId;
+  provider: "openai" | "google";
+  label: string;
+  description: string;
+}
+
+export const VISUAL_IMAGE_MODEL_OPTIONS: readonly VisualImageModelOption[] = [
+  {
+    id: "openai:gpt-image-2.6",
+    provider: "openai",
+    label: "OpenAI GPT Image 2.6 (Flare / Sunburst)",
+    description: "Native alpha support; default House scene and character model.",
+  },
+  {
+    id: "google:gemini-nano-banana-2.1",
+    provider: "google",
+    label: "Google Gemini Nano Banana 2.1",
+    description: "Fast 2K Gemini scene & harmonization model (uses BiRefNet cutout for transparent character variants).",
+  },
+  {
+    id: "google:gemini-3-pro-image",
+    provider: "google",
+    label: "Google Gemini 3 Pro Image (Nano Banana Pro)",
+    description: "Higher-cost Gemini model for complex multi-character scenes and harmonization.",
+  },
+];
+
+export function isVisualImageModelId(value: unknown): value is VisualImageModelId {
+  return typeof value === "string" && VISUAL_IMAGE_MODEL_OPTIONS.some((option) => option.id === value);
+}
+
+export function parseVisualImageModelId(value: unknown): VisualImageModelId | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (!isVisualImageModelId(value)) throw new Error("Choose a supported visual image model");
+  return value;
+}
+
+export function resolveVisualImageModelId(value: unknown): VisualImageModelId {
+  return isVisualImageModelId(value) ? value : DEFAULT_VISUAL_IMAGE_MODEL;
+}

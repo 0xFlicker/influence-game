@@ -147,8 +147,9 @@ export function providerHealthEntryScope(
   };
 }
 
-export function providerHealthFlexScope(catalogId: string): ProviderHealthScope {
-  return { ...providerHealthEntryScope("openai", catalogId), scopeKey: `entry:${catalogId}:tier:flex` };
+export function providerHealthFlexScope(catalogId: string, providerProfileId?: string): ProviderHealthScope {
+  const provider = providerProfileId ?? (catalogId.includes(":") ? catalogId.slice(0, catalogId.indexOf(":")) : "openai");
+  return { ...providerHealthEntryScope(provider, catalogId), scopeKey: `entry:${catalogId}:tier:flex` };
 }
 
 export async function resolveOpenAIServiceTier(db: DrizzleDB, catalogId: string): Promise<"flex" | "default"> {
@@ -169,7 +170,9 @@ export async function assertProviderDispatchHealthInTransaction(
   const scopes = [
     providerHealthProviderScope(input.providerProfileId),
     providerHealthEntryScope(input.providerProfileId, input.catalogId),
-    ...(input.providerProfileId === "openai" && input.serviceTier === "flex" ? [providerHealthFlexScope(input.catalogId)] : []),
+    ...((input.providerProfileId === "openai" || input.providerProfileId === "google") && input.serviceTier === "flex"
+      ? [providerHealthFlexScope(input.catalogId, input.providerProfileId)]
+      : []),
   ];
   for (const scope of scopes) {
     const row = await loadDispatchState(tx, scope);
@@ -247,10 +250,11 @@ export async function recordProviderHealthOutcomeInTransaction(
 
   // Our patience is not evidence of a provider outage. Preserve the failed attempt,
   // but do not open a shared circuit and displace other contestants' chosen models.
-  if (input.outcome.kind === "transport_timeout" && input.outcome.timeoutSource === "client_deadline") return {};
+  // Flex-only timeouts still cool the Flex lane so subsequent turns switch to Standard.
+  if (!input.flexCapacity && input.outcome.kind === "transport_timeout" && input.outcome.timeoutSource === "client_deadline") return {};
   const reason = input.outcome.kind === "rate_limit" && (input.outcome.retryAfterMs || input.flexCapacity) ? "rate_limit" : breakerReason(input.outcome.kind);
   if (!reason) return {};
-  const scope = input.flexCapacity && input.catalogId ? providerHealthFlexScope(input.catalogId)
+  const scope = input.flexCapacity && input.catalogId ? providerHealthFlexScope(input.catalogId, input.providerProfileId)
     : reason !== "authentication" && input.catalogId
     ? providerHealthEntryScope(input.providerProfileId, input.catalogId)
     : providerHealthProviderScope(input.providerProfileId);
@@ -341,7 +345,7 @@ export async function getProviderCircuitForOutcomeInTransaction(
   if (input.outcome.kind === "usable") return undefined;
   const reason = input.outcome.kind === "rate_limit" && (input.outcome.retryAfterMs || input.flexCapacity) ? "rate_limit" : breakerReason(input.outcome.kind);
   if (!reason) return undefined;
-  const scope = input.flexCapacity && input.catalogId ? providerHealthFlexScope(input.catalogId)
+  const scope = input.flexCapacity && input.catalogId ? providerHealthFlexScope(input.catalogId, input.providerProfileId)
     : reason !== "authentication" && input.catalogId
     ? providerHealthEntryScope(input.providerProfileId, input.catalogId)
     : providerHealthProviderScope(input.providerProfileId);

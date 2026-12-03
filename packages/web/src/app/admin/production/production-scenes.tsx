@@ -7,6 +7,7 @@ import { useAdminRead, useAdminSession } from "../admin-session";
 import { useMissingProductionScene, ReconcileAttempt } from "../production-recovery-tools";
 import { SceneRepairPanel, isActiveMediaJob, type MediaRecords, type MediaAttempt } from "../games/[id]/visual/scene-repair-panel";
 import { EvidenceImage } from "../games/[id]/visual/visual-operations";
+import { DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_IMAGE_MODEL_OPTIONS, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { productionGameRoot, type LoadedProductionSource, type ProductionLibraryGame } from "@/lib/production-studio";
 import styles from "./studio.module.css";
 import {StudioSelect} from "./studio-select";
@@ -17,7 +18,7 @@ interface SceneSummary {
   available: boolean; originalFailed: boolean; latestVersion: number | null; publishedVersion: number | null; activeJob: {id: string; status: string; step: string; version: number} | null; attention: boolean;
 }
 interface SceneIndex {gameId: string; items: SceneSummary[]; nextOffset: number | null; total: number}
-interface SceneDetail {scene: SceneSummary; media: MediaRecords; attempts: (MediaAttempt & {imageEvidenceUrl?: string})[]; pages: {nextVersionOffset: number | null; nextJobOffset: number | null; nextPublicationOffset: number | null; nextRequestOffset: number | null; nextAttemptOffset: number | null}}
+interface SceneDetail {scene: SceneSummary; visualImageModel?: VisualImageModelId; media: MediaRecords; attempts: (MediaAttempt & {imageEvidenceUrl?: string})[]; pages: {nextVersionOffset: number | null; nextJobOffset: number | null; nextPublicationOffset: number | null; nextRequestOffset: number | null; nextAttemptOffset: number | null}}
 
 /** Reads are bounded to one scene; repair, review and publication retain their existing owner. */
 export function ProductionSceneInspector({game, source, audience, contextSceneId, onOpenGameTools}: {game: ProductionLibraryGame; source?: LoadedProductionSource; audience: "public" | "mystery" | "omniscient"; contextSceneId?: string | null; onOpenGameTools: () => void}) {
@@ -49,6 +50,7 @@ function SelectedScene({game, source, audience, sceneKey, versionId, onOpen, onV
   const refresh = useCallback(async () => {await refetch();}, [refetch]);
   const {operation, render} = useMissingProductionScene(game.id, refresh);
   const [confirm, setConfirm] = useState(false), [notice, setNotice] = useState<string | null>(null);
+  const [missingImageModel, setMissingImageModel] = useState<VisualImageModelId | null>(null);
   const active = detail.data?.media.jobs.some(isActiveMediaJob);
   useEffect(() => {if (!active) return; const interval = setInterval(() => void refetch(), 3000); return () => clearInterval(interval);}, [active, refetch]);
   const sceneId = detail.data?.scene.sceneId;
@@ -58,17 +60,17 @@ function SelectedScene({game, source, audience, sceneKey, versionId, onOpen, onV
     return sceneId && picture.kind === "influence" && picture.beat?.kind === "scene" && picture.beat.sceneId === sceneId;
   })).length, [source?.presentation, sceneId]);
   if (!detail.data) return detail.error ? <p role="alert" className={styles.warning}>{detail.error}</p> : <p role="status">Loading selected scene versions…</p>;
-  const {scene, media, attempts} = detail.data;
+  const {scene, media, attempts, visualImageModel} = detail.data;
   const mediaPrefix = game.gameKind === "influence" && game.status !== "completed" ? "/api/admin/games" : "/api/admin/production/games";
   const readPrefix = "/api/admin/production/games";
   const busy = operation?.phase === "submitting" || !!active, unknown = operation?.phase === "unknown";
   async function renderMissing() {
     try {
-      await render(scene); setConfirm(false);
+      await render({ ...scene, ...(missingImageModel ? { imageModel: missingImageModel } : {}) }); setConfirm(false);
     } catch (error) {setNotice(error instanceof Error ? error.message : "Render request failed");}
   }
   return <div><h3>{scene.roomName}</h3><p className={styles.hint}>{scene.participants.map(person => person.name).join(" · ")}<br />{uses === undefined ? "Source moment usage is unavailable until the accepted source loads." : `Used by ${uses} source moments.`} Publishing changes their shared visual; gameplay remains separate.</p><button onClick={() => void refresh()}>Refresh selected scene</button>
-    {!scene.sceneId ? game.gameKind === "influence" && game.status !== "completed" ? <p className={styles.hint}>This accepted boundary uses game-owned visual recovery. <button onClick={onOpenGameTools}>Open game production and recovery</button> to repair it.</p> : canRepair && <><button disabled={busy || unknown} onClick={() => setConfirm(true)}>Render missing image</button>{confirm && <div className={styles.warning}><p>This requests a new paid image from the existing production service. Review the candidate before publication.</p><button disabled={busy} onClick={() => void renderMissing()}>Confirm render for this scene</button><button onClick={() => setConfirm(false)}>Cancel</button></div>}{unknown && <button disabled={busy} onClick={() => void renderMissing()}>Check exact render request</button>}</> : <SceneRepairPanel key={`${scene.sceneId}:${versionId ?? "latest"}`} gameId={game.id} sceneId={scene.sceneId} originalFailed={scene.originalFailed} media={media} attempts={attempts} versionId={versionId} onVersionChange={onVersionChange} canOperate={canRepair && offset === 0} apiPrefix={mediaPrefix} readApiPrefix={readPrefix} publicationAudience="viewers" requirePublication={game.gameKind === "werewolf"} refresh={refresh} refreshError={detail.error} onOpen={onOpen} />}
+    {!scene.sceneId ? game.gameKind === "influence" && game.status !== "completed" ? <p className={styles.hint}>This accepted boundary uses game-owned visual recovery. <button onClick={onOpenGameTools}>Open game production and recovery</button> to repair it.</p> : canRepair && <><button disabled={busy || unknown} onClick={() => setConfirm(true)}>Render missing image</button>{confirm && <div className={styles.warning}><p>This requests a new paid image from the existing production service. Review the candidate before publication.</p><StudioSelect label="Image model" value={missingImageModel ?? visualImageModel ?? DEFAULT_VISUAL_IMAGE_MODEL} disabled={busy} onChange={value => setMissingImageModel(value as VisualImageModelId)} options={VISUAL_IMAGE_MODEL_OPTIONS.map(option => ({value: option.id, label: option.label}))} /><button disabled={busy} onClick={() => void renderMissing()}>Confirm render for this scene</button><button onClick={() => setConfirm(false)}>Cancel</button></div>}{unknown && <button disabled={busy} onClick={() => void renderMissing()}>Check exact render request</button>}</> : <SceneRepairPanel key={`${scene.sceneId}:${versionId ?? "latest"}`} gameId={game.id} sceneId={scene.sceneId} originalFailed={scene.originalFailed} media={media} attempts={attempts} versionId={versionId} onVersionChange={onVersionChange} canOperate={canRepair && offset === 0} defaultImageModel={visualImageModel} apiPrefix={mediaPrefix} readApiPrefix={readPrefix} publicationAudience="viewers" requirePublication={game.gameKind === "werewolf"} refresh={refresh} refreshError={detail.error} onOpen={onOpen} />}
     {notice && <p role="alert" className={styles.warning}>{notice}</p>}{detail.error && <p role="alert" className={styles.warning}>{detail.error}</p>}
     <div className={styles.tagActions}>{offset > 0 && <button onClick={() => setOffset(Math.max(0, offset - 25))}>Newer scene records</button>}{detail.data.pages && Object.values(detail.data.pages).some(next => next !== null) && <button onClick={() => setOffset(offset + 25)}>Older scene records</button>}</div>{offset > 0 && <p className={styles.hint}>Open the newest scene records to run repair or publication.</p>}
     <details id="provider-attempts"><summary>Selected-scene receipts · {attempts.length}</summary>{attempts.map(attempt => <details key={attempt.id}><summary>{attempt.id} · {attempt.status} · {attempt.costMicrousd === null ? "Unpriced" : `$${(attempt.costMicrousd / 1_000_000).toFixed(4)}`}</summary><pre className={styles.receipt}>{JSON.stringify(attempt, null, 2)}</pre>{attempt.imageEvidenceUrl && <EvidenceImage gameId={game.id} id={attempt.id} kind="attempt" apiPrefix={readPrefix} onOpen={url => onOpen(url, `Attempt ${attempt.id}`)} />}{attempt.status === "needs_reconciliation" && canRepair && <ReconcileAttempt gameId={game.id} attemptId={attempt.id} refresh={refresh} apiPrefix={mediaPrefix} readAttempt={async () => (await session.read<SceneDetail>(detailUrl)).attempts.find(row => row.id === attempt.id)} />}</details>)}</details>

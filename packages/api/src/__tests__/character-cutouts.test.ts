@@ -12,6 +12,8 @@ import sharp from "sharp";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { acceptCutout, claimCutout, CUTOUT_RECIPE, enqueueCutout, expireCutoutLeases, reserveCutout, prepareCutoutDemands, savePendingCharacterArt } from "../services/character-cutouts.js";
+import { startCharacterCutoutDispatcher } from "../services/character-cutout-dispatcher.js";
+import { prepareTransparentCharacterImage } from "../services/transparent-character-image.js";
 import { loadPayloads, storeBinary, storeJson } from "../services/payload-storage.js";
 import { saveReadyCharacterArt, isSavedCharacterArt } from "../services/character-art-save.js";
 import { createVisualRoutes } from "../routes/visual.js";
@@ -242,4 +244,28 @@ test("finished save retries do not starve behind sixteen persistently failing im
   await db.update(schema.characterCutouts).set({ image }).where(eq(schema.characterCutouts.id, failed[0]!.id));
   for (let tick = 0; tick < 2; tick++) await savePendingCharacterArt(db);
   expect((await db.select().from(schema.characterCutouts).where(eq(schema.characterCutouts.id, failed[0]!.id)))[0]!.artSavedAt).not.toBeNull();
+});
+
+test("local cutout dispatcher claims pending opaque character jobs and resolves prepareTransparentCharacterImage", async () => {
+  const dispatched: Array<{ jobId: string; apiUrl: string; image: string }> = [];
+  const dispatcher = startCharacterCutoutDispatcher(db, () => true, {
+    pollMs: 50,
+    localRunner: {
+      async run({ jobId, token, apiUrl, image }) {
+        dispatched.push({ jobId, apiUrl, image });
+        const claimed = await claimCutout(db, jobId, token, CUTOUT_RECIPE);
+        expect(claimed).toBeDefined();
+        expect(await acceptCutout(db, jobId, token, cutout)).toBe(true);
+        return 0;
+      },
+    },
+  });
+  try {
+    const result = await prepareTransparentCharacterImage(db, source);
+    expect((await sharp(result).stats()).isOpaque).toBe(false);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]!.apiUrl).toBe("http://localhost:3018");
+  } finally {
+    await dispatcher.stop();
+  }
 });

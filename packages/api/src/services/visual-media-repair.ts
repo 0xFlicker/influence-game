@@ -1,6 +1,6 @@
 import { loadPayloads, storeFields } from "./payload-storage.js";
 import { decodeVisualShotReview, saveReviewedShots, type VisualShotReview } from "./visual-shot-review.js";
-import { assertVisualShot, VISUAL_HOUSE_STYLE, VISUAL_ROOMS } from "@influence/engine/visual-mode";
+import { assertVisualShot, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { randomUUID } from "node:crypto";
 import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -12,8 +12,12 @@ import { visualSceneOperationScope, visualUncertainAttemptScope } from "./visual
 
 const jobs = schema.visualRepairJobs, versions = schema.visualMediaVersions, publications = schema.visualMediaPublications;
 export type MediaControl = { requestId: string; sceneId: string; expectedVersion: number; previewKey?: string; previewHash?: string } & (
-  { action: "review"; review: VisualShotReview } | { action: "regenerate"; regenerateForms?: boolean } | { action: "harmonize" | "verify"; sourceVersionId: string } | { action: "continue"; sourceJobId?: string } |
-  { action: "publish"; versionId: string; expectedPublication: number; audience?: "public" | "private" }
+  { action: "review"; review: VisualShotReview }
+  | { action: "regenerate"; regenerateForms?: boolean; imageModel?: VisualImageModelId }
+  | { action: "harmonize"; sourceVersionId: string; imageModel?: VisualImageModelId }
+  | { action: "verify"; sourceVersionId: string }
+  | { action: "continue"; sourceJobId?: string; imageModel?: VisualImageModelId }
+  | { action: "publish"; versionId: string; expectedPublication: number; audience?: "public" | "private" }
 );
 class Rejected extends Error { constructor(readonly code: string, message: string) { super(message); } }
 const reject = (code: string, message: string): never => { throw new Rejected(code, message); };
@@ -140,7 +144,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
             .where(and(visualSceneOperationScope(gameId, scene.id), visualUncertainAttemptScope())).limit(1);
           if (uncertain) return reject("needs_reconciliation", "Reconcile uncertain requests before continuing the old repair");
         }
-        let renderContext = { style: VISUAL_HOUSE_STYLE, roomName: VISUAL_ROOMS[scene.roomId].name, roomDirection: VISUAL_ROOMS[scene.roomId].direction };
+        let renderContext: { style: string; roomName: string; roomDirection: string; imageModel?: VisualImageModelId } = { style: VISUAL_HOUSE_STYLE, roomName: VISUAL_ROOMS[scene.roomId].name, roomDirection: VISUAL_ROOMS[scene.roomId].direction };
         let plan = regeneratedPlan ?? scene.plan, sourceImageId: string | null = null, sourceVersionId: string | null = null, reusePrefix: string | null = null;
         if (input.action === "harmonize") {
           const [source] = await tx.select().from(versions).where(and(eq(versions.id, input.sourceVersionId), eq(versions.sceneId, scene.id), eq(versions.gameId, gameId)));
@@ -170,7 +174,8 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           plan = source?.plan ?? scene.plan; sourceImageId = source?.sourceImageId ?? null;
           sourceVersionId = source?.sourceVersionId ?? null;
         }
-        if (plan.direction) renderContext = plan.direction;
+        if (plan.direction) renderContext = { ...plan.direction, ...(renderContext.imageModel ? { imageModel: renderContext.imageModel } : {}) };
+        if ("imageModel" in input && input.imageModel) renderContext = { ...renderContext, imageModel: input.imageModel };
         const id = randomUUID(), version = input.expectedVersion + 1;
         await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
         receipt = { accepted: true, code: "queued", message: sourceVersionId ? `Version ${version} queued to harmonize saved panels. Review and publish when ready.` : `Version ${version} queued for rendering`, jobId: id, versionId: id, version };

@@ -862,8 +862,8 @@ describe("LLMHouseInterviewer structured Mingle assignment", () => {
     await house.assignMingleRooms(makeAssignmentContext());
 
     expect(requests).toHaveLength(2);
-    expect(requests[0]?.max_tokens).toBe(8192);
-    expect(requests[1]?.max_tokens).toBe(12288);
+    expect(requests[0]?.max_tokens).toBe(16_384);
+    expect(requests[1]?.max_tokens).toBe(24_576);
   });
 
   it("falls back cleanly after repeated malformed responses", async () => {
@@ -1311,7 +1311,7 @@ describe("LLMHouseInterviewer structured Mingle assignment", () => {
 
     await house.assignMingleRooms(makeAssignmentContext());
 
-    expect(requests[0]?.max_tokens).toBe(8192);
+    expect(requests[0]?.max_tokens).toBe(16_384);
   });
 
   it("uses Katana Grok reasoning effort without OpenAI max-completion params", async () => {
@@ -1446,7 +1446,7 @@ describe("LLMHouseInterviewer authored House summaries", () => {
       expect(sent).toContain(JSON.stringify(genders).slice(1, -1));
       expect(sent).toContain("Never infer gender from a name");
       expect(requests[0]?.params).toMatchObject({
-        max_output_tokens: 8192,
+        max_output_tokens: 32_768,
         reasoning: { effort: "medium" },
         text: { format: { strict: true, schema: { properties: {
           publicSummary: { description: `At most ${beatClass === "ordinary" ? 180 : 360} UTF-16 code units. At most ${beatClass === "ordinary" ? 180 : 360} visible characters, excluding delivery tags.` },

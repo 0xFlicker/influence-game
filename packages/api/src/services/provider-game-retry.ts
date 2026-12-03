@@ -23,13 +23,13 @@ export async function deferProviderGame(
 ): Promise<void> {
   await db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games)
-      .where(eq(schema.games.id, gameId)).for("update");
+      .where(eq(schema.games.id, gameId)).for("no key update");
     if (!game || game.status !== "in_progress") return;
     const [owner] = await tx.select().from(schema.gameRunOwners).where(and(
       eq(schema.gameRunOwners.gameId, gameId),
       eq(schema.gameRunOwners.ownerEpoch, ownerEpoch),
       eq(schema.gameRunOwners.status, "active"),
-    )).for("update");
+    )).for("no key update");
     if (!owner || (owner.expiresAt && Date.parse(owner.expiresAt) <= Date.now())) return;
 
     const config = JSON.parse(game.config) as Record<string, unknown> & { providerRetry?: ProviderRetry };

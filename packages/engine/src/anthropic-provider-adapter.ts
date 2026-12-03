@@ -2,6 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import type { Message, MessageCreateParamsNonStreaming, MessageParam, ImageBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import { compileAnthropicOutputSchema } from "./anthropic-output-schema";
 import type { LlmProviderAdapter, ModelInvocation, ProviderNativeRequest, ProviderModelOutcome, ProviderRuntimeDescriptor } from "./model-invocation";
+import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { classifyProviderError, type ProviderAttemptAccountingFacts, type ProviderAttemptFailureOutcome } from "./provider-execution";
 
 class AnthropicOutcomeError extends Error {
@@ -60,8 +61,9 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
     if (!messages.length || messages.at(-1)?.role !== "user") throw new Error("Anthropic requires a final user turn; assistant prefilling is unsupported");
     const codec = invocation.result.kind === "structured" ? compileAnthropicOutputSchema(invocation.result.artifact.providerSchema) : undefined;
     const effort = runtime.reasoningPolicy === "action-policy" ? invocation.reasoning?.effort ?? "low" : runtime.reasoningPolicy;
+    const maxTokens = resolveProviderOutputTokenLimit(invocation, runtime, native.thinking === "adaptive" ? effort : undefined);
     const body: MessageCreateParamsNonStreaming = {
-      model: runtime.modelId, max_tokens: invocation.outputTokenLimit, messages, stream: false,
+      model: runtime.modelId, max_tokens: maxTokens, messages, stream: false,
       ...(system.length && { system: system.join("\n\n") }),
       thinking: native.thinking === "adaptive" ? { type: "adaptive", display: "summarized" } : { type: "disabled" },
       output_config: { ...(native.thinking === "adaptive" && { effort }), ...(codec && { format: { type: "json_schema", schema: codec.schema } }) },

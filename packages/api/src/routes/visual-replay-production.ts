@@ -1,4 +1,5 @@
 import { loadPayloads } from "../services/payload-storage.js";
+import { isVisualImageModelId } from "@influence/engine/visual-mode";
 import { readWerewolfVisualPause, queueWerewolfFormRepair } from "../services/werewolf-visual-policy.js";
 import { setVisualFailurePolicy, resumeVisualGame } from "../services/visual-policy.js";
 import { requirePermission } from "../middleware/auth.js";
@@ -67,17 +68,22 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
     let body: unknown;
     try { body = await c.req.json(); } catch { return c.json({error:"Invalid JSON"},400); }
     const value = body as Record<string, unknown> | null;
-    if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 2 || typeof value.pauseId !== "string" || typeof value.requestId !== "string" || !value.requestId.trim() || value.requestId.length > 200) return c.json({error:"Pause and request IDs required"},400);
-    try { return c.json({accepted:true,...await queueWerewolfFormRepair(db,c.req.param("id"),c.get("user").id,value.pauseId,value.requestId)}); }
+    const f = value as Record<string, unknown> | null;
+    if (!f || typeof f !== "object" || Array.isArray(f) || Object.keys(f).some(key => !["pauseId", "requestId", "imageModel"].includes(key))
+      || typeof f.pauseId !== "string" || typeof f.requestId !== "string" || !f.requestId.trim() || f.requestId.length > 200
+      || (f.imageModel !== undefined && !isVisualImageModelId(f.imageModel))) return c.json({error:"Pause and request IDs required"},400);
+    try { return c.json({accepted:true,...await queueWerewolfFormRepair(db,c.req.param("id"),c.get("user").id,f.pauseId,f.requestId,f.imageModel)}); }
     catch(error) { return c.json({error:error instanceof Error ? error.message : "Wolf form repair failed"},409); }
   });
   app.post(`${root}/games/:id/visual/missing`, async c => {
     let value: unknown;
     try { value = await c.req.json(); } catch { return c.json({ error: "Invalid JSON" }, 400); }
     const b = value as Record<string, unknown> | null;
-    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).length !== 3 || !("key" in b) || typeof b.key !== "string" || !("previewHash" in b) || typeof b.previewHash !== "string"
-      || !("requestId" in b) || typeof b.requestId !== "string" || !b.requestId.trim() || b.requestId.length > 200) return c.json({ error: "Scene key, preview hash and request ID are required" }, 400);
-    const receipt = await renderMissingReplayScene(db, c.req.param("id"), c.get("user").id, { key: b.key, previewHash: b.previewHash, requestId: b.requestId });
+    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).some(key => !["key", "previewHash", "requestId", "imageModel"].includes(key))
+      || !("key" in b) || typeof b.key !== "string" || !("previewHash" in b) || typeof b.previewHash !== "string"
+      || !("requestId" in b) || typeof b.requestId !== "string" || !b.requestId.trim() || b.requestId.length > 200
+      || (b.imageModel !== undefined && !isVisualImageModelId(b.imageModel))) return c.json({ error: "Scene key, preview hash and request ID are required" }, 400);
+    const receipt = await renderMissingReplayScene(db, c.req.param("id"), c.get("user").id, { key: b.key, previewHash: b.previewHash, requestId: b.requestId, ...(b.imageModel ? { imageModel: b.imageModel } : {}) });
     return c.json({ ...receipt, ...(!receipt.accepted && { error: receipt.message }) }, receipt.accepted ? 200 : 409);
   });
   app.post(`${root}/games/:id/visual/media`, async c => {

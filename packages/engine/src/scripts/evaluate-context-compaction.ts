@@ -3,7 +3,7 @@
 import { mkdir, writeFile, rename } from "node:fs/promises";
 import { resolve } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
-import { createLlmClientFromEnv, type LlmProviderRuntime } from "../llm-client";
+import { createLlmClientFromEnv, listLlmClientModelIds, type LlmProviderRuntime } from "../llm-client";
 import { modelCatalogEntryById } from "../model-catalog";
 import { createProviderAdapter } from "../provider-adapters";
 import { estimateCostForKnownModel } from "../token-tracker";
@@ -45,8 +45,8 @@ modelRuns: for (const catalogId of models) {
   const config = createLlmClientFromEnv(process.env, { providerProfileId: template.providerProfileId, maxRetries: 0, timeout: 90_000, flexProcessing: false });
   if (!config) { unavailable.push({ catalogId, reason: "credentials unavailable" }); await save(); continue; }
   try {
-    const listed = await config.client.models.list();
-    if (!listed.data.some(model => model.id === modelId)) { unavailable.push({ catalogId, reason: "not in provider model listing" }); await save(); continue; }
+    const listed = await listLlmClientModelIds(config.client);
+    if (!listed.includes(modelId)) { unavailable.push({ catalogId, reason: "not in provider model listing" }); await save(); continue; }
   } catch { unavailable.push({ catalogId, reason: "model discovery failed" }); await save(); continue; }
   const runtime: LlmProviderRuntime = { adapter: createProviderAdapter(template.providerProfileId, config.client),
     catalogId, providerProfileId: template.providerProfileId, modelId, modelCapabilities: template.capabilities,

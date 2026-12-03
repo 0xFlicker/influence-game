@@ -178,7 +178,7 @@ export async function adoptDurableGameRunOwner(
       .select({ status: schema.games.status, config: schema.games.config })
       .from(schema.games)
       .where(eq(schema.games.id, gameId))
-      .for("update"))[0];
+      .for("no key update"))[0];
     if (!game) {
       return {
         ok: false,
@@ -232,7 +232,7 @@ export async function adoptDurableGameRunOwner(
         eq(schema.gameRunOwners.gameId, gameId),
         eq(schema.gameRunOwners.status, "active"),
       ))
-      .for("update"))[0];
+      .for("no key update"))[0];
     if (activeOwner && ownerLeaseIsHealthy(activeOwner, now)) {
       return {
         ok: false,
@@ -317,7 +317,7 @@ export async function adoptUninitializedDurableGameRunOwner(
     const game = (await tx.select({ status: schema.games.status, config: schema.games.config })
       .from(schema.games)
       .where(eq(schema.games.id, gameId))
-      .for("update"))[0];
+      .for("no key update"))[0];
     if (!game) {
       return {
         ok: false,
@@ -392,7 +392,7 @@ export async function adoptUninitializedDurableGameRunOwner(
         eq(schema.gameRunOwners.gameId, gameId),
         eq(schema.gameRunOwners.status, "active"),
       ))
-      .for("update"))[0];
+      .for("no key update"))[0];
     if (activeOwner && ownerLeaseIsHealthy(activeOwner, now)) {
       return {
         ok: false,
@@ -455,7 +455,7 @@ export async function adoptPreDurableGameRunOwner(
     const game = (await tx.select({ status: schema.games.status, config: schema.games.config })
       .from(schema.games)
       .where(eq(schema.games.id, gameId))
-      .for("update"))[0];
+      .for("no key update"))[0];
     if (!game) {
       return { ok: false, error: "Game not found", statusCode: 404, code: "game_not_running" };
     }
@@ -520,7 +520,7 @@ export async function adoptPreDurableGameRunOwner(
         eq(schema.gameRunOwners.gameId, gameId),
         eq(schema.gameRunOwners.status, "active"),
       ))
-      .for("update"))[0];
+      .for("no key update"))[0];
     if (activeOwner && ownerLeaseIsHealthy(activeOwner, now)) {
       return {
         ok: false,
@@ -575,7 +575,7 @@ export async function relinquishDurableGameRunOwner(
       .select({ status: schema.games.status })
       .from(schema.games)
       .where(eq(schema.games.id, gameId))
-      .for("update"))[0];
+      .for("no key update"))[0];
     if (!game || game.status !== "in_progress") return false;
 
     const execution = (await tx
@@ -632,7 +632,7 @@ async function transitionWaitingGameToInProgress(
         })
         .from(schema.games)
         .where(eq(schema.games.id, gameId))
-        .for("update"))[0];
+        .for("no key update"))[0];
       if (!game) {
         return { ok: false as const, error: "Game not found", statusCode: 404 as const };
       }
@@ -932,7 +932,7 @@ export async function acquireRecoveryGameRunOwner(
         .select({ status: schema.games.status })
         .from(schema.games)
         .where(eq(schema.games.id, gameId))
-        .for("update"))[0];
+        .for("no key update"))[0];
 
       if (!game) {
         return { ok: false as const, error: "Game not found", statusCode: 404 as const };
@@ -1001,7 +1001,7 @@ export async function markOwnerStartupFailed(
   const now = new Date().toISOString();
   await db.transaction(async (tx) => {
     const game = (await tx.select({ status: schema.games.status, config: schema.games.config }).from(schema.games)
-      .where(eq(schema.games.id, gameId)).for("update"))[0];
+      .where(eq(schema.games.id, gameId)).for("no key update"))[0];
     if (!game || game.status !== "in_progress") {
       throw new GameOwnerTransitionError(
         "The game is no longer in an owned startup state.",
@@ -1015,7 +1015,7 @@ export async function markOwnerStartupFailed(
     }).from(schema.gameRunOwners).where(and(
       eq(schema.gameRunOwners.gameId, gameId),
       eq(schema.gameRunOwners.ownerEpoch, ownerEpoch),
-    )).for("update"))[0];
+    )).for("no key update"))[0];
     if (owner?.status !== "active" || owner.lastPersistedEventSequence !== 0) {
       throw new GameOwnerTransitionError(
         `Owner epoch ${ownerEpoch} is no longer the active pre-play startup owner.`,

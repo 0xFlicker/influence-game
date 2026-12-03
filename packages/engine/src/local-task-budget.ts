@@ -5,7 +5,7 @@ import { lock } from "proper-lockfile";
 import { modelRateCard } from "./model-route-metadata";
 import type { ProviderAttemptIntent, ProviderAttemptRecord, ProviderExecutionHooks } from "./provider-execution";
 
-type Currency = "openaiUsd" | "katanaCredits" | "xaiUsd" | "metaUsd" | "anthropicUsd";
+type Currency = "openaiUsd" | "katanaCredits" | "xaiUsd" | "metaUsd" | "anthropicUsd" | "googleUsd";
 type Entry = { id: string; currency: Currency; reserved: number; charged: number; state: "reserved" | "settled" | "not_dispatched"; catalogId: string; gameId?: string; inputRate?: number; outputRate?: number };
 export interface LocalTaskLedger { version: 1; limits: Record<Currency, number>; prior: Record<Currency, number>; allowedGameIds: string[]; entries: Entry[]; perGameLimits?: Record<string,Partial<Record<Currency,number>>> }
 const queues = new Map<string, Promise<void>>();
@@ -40,7 +40,9 @@ export async function updateLocalTaskLedger(path: string, mutate: (ledger: Local
       ledger.prior.metaUsd ??= 0;
       ledger.limits.anthropicUsd ??= 0;
       ledger.prior.anthropicUsd ??= 0;
-      for (const currency of ["openaiUsd", "katanaCredits", "xaiUsd", "metaUsd", "anthropicUsd"] as const) {
+      ledger.limits.googleUsd ??= 0;
+      ledger.prior.googleUsd ??= 0;
+      for (const currency of ["openaiUsd", "katanaCredits", "xaiUsd", "metaUsd", "anthropicUsd", "googleUsd"] as const) {
         if (!finite(ledger.limits[currency]) || !finite(ledger.prior[currency])) throw new Error("Invalid task budget amount");
       }
       if (ledger.entries.some(e => !finite(e.reserved) || !finite(e.charged) || !(e.currency in ledger.limits))) throw new Error("Invalid task budget entry");
@@ -94,18 +96,21 @@ function textReservation(intent: ProviderAttemptIntent): Entry {
   // xAI's visible-output cap does not bound billable reasoning. Until a native
   // total-token ceiling is verified, never pretend a finite task budget is safe.
   if (provider === "xai") throw new Error("Local xAI evaluation requires a verified total reasoning-token spending bound");
-  if (!["openai", "katana", "anthropic"].includes(provider!) && catalogId !== "meta-muse:muse-spark-1.3-contributor") throw new Error(`Task budget rejects provider ${provider}`);
+  if (!["openai", "katana", "anthropic", "google"].includes(provider!) && catalogId !== "meta-muse:muse-spark-1.3-contributor") throw new Error(`Task budget rejects provider ${provider}`);
   const card = modelRateCard(catalogId);
   if (!card) throw new Error(`Task budget rejects unpriced model ${catalogId}`);
   const rows = [card.rates, ...(card.rates.tiers ?? [])];
   // Twice the most expensive documented tier; no cache or Flex discount.
   const inputRate = 2 * Math.max(...rows.flatMap(r => [r.inputPer1M, r.cachedInputPer1M, r.cacheWriteInputPer1M ?? 0]));
   const outputRate = 2 * Math.max(...rows.map(r => r.outputPer1M));
-  const output = body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens;
+  const generationConfig = body.generation_config && typeof body.generation_config === "object" && !Array.isArray(body.generation_config)
+    ? body.generation_config as Record<string, unknown>
+    : undefined;
+  const output = body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens ?? generationConfig?.max_output_tokens;
   if (typeof output !== "number" || !Number.isSafeInteger(output) || output <= 0) throw new Error("Task budget requires an explicit output token limit");
   const input = Buffer.byteLength(JSON.stringify(body)) + 16_384;
   const usd = Math.max(card.minimumUsd ?? 0, (input * inputRate + output * outputRate) / 1_000_000) + (card.roundingUsd ?? 0);
-  const currency = provider === "katana" ? "katanaCredits" : provider === "meta-muse" ? "metaUsd" : provider === "anthropic" ? "anthropicUsd" : "openaiUsd";
+  const currency = provider === "katana" ? "katanaCredits" : provider === "meta-muse" ? "metaUsd" : provider === "anthropic" ? "anthropicUsd" : provider === "google" ? "googleUsd" : "openaiUsd";
   const amount = currency === "katanaCredits" ? Math.ceil(usd / CREDIT_USD * 10) / 10 : usd;
   return { id: intent.attemptId, currency, reserved: amount, charged: amount, state: "reserved", catalogId,
     gameId: intent.coordinate.gameId, inputRate, outputRate };

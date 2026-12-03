@@ -134,6 +134,97 @@ describe("durable visual render journal", () => {
     expect((await renderDurableVisualImage(db, { gameId: "visual-game", operationKey: operation.operationKey, request })).receipt.provider).toBe("xai");
   });
 
+  test("persists Google Nano Banana primary attempts and allows OpenAI fallback only after Google availability failure", async () => {
+    const googleRequest = { ...request, imageModel: "google:gemini-nano-banana-2.1" as const };
+    const operation = await reserveVisualRender(db, "visual-game", "scene-google:1", googleRequest);
+    const journal = visualImageJournal(db, operation);
+    const googlePrimary = { provider: "google" as const, model: "gemini-nano-banana-2.1", requestHash: "google-req" };
+    const openaiFallback = { provider: "openai" as const, model: "gpt-image-2.6-flare", requestHash: "openai-fb" };
+    await expect(journal.begin(openaiFallback)).rejects.toThrow("fallback");
+    await journal.begin(googlePrimary);
+    await journal.finish({ ...receipt, ...googlePrimary, requestId: null, status: 503, chargeUncertain: true });
+    await journal.begin(openaiFallback);
+    await journal.finish({ ...receipt, ...openaiFallback, status: 200, chargeUncertain: false }, await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer());
+    expect((await renderDurableVisualImage(db, { gameId: "visual-game", operationKey: operation.operationKey, request: googleRequest })).receipt.provider).toBe("openai");
+  });
+
+  test("permits OpenAI fallback after an HTTP 200 transient Google interaction failure and blocks fallback after safety refusal", async () => {
+    const prevOpenai = process.env.OPENAI_API_KEY;
+    const prevGemini = process.env.GEMINI_API_KEY;
+    process.env.OPENAI_API_KEY = "test-openai";
+    process.env.GEMINI_API_KEY = "test-gemini";
+    try {
+      const png = (await sharp({ create: { width: 16, height: 16, channels: 3, background: "#446688" } }).png().toBuffer()).toString("base64");
+      const googleRequest = { ...request, imageModel: "google:gemini-nano-banana-2.1" as const };
+      let calls = 0;
+      globalThis.fetch = Object.assign(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return Response.json({
+            id: "int_google_transient",
+            status: "failed",
+            errors: [{ code: "RESOURCE_EXHAUSTED", message: "Capacity temporarily exhausted" }],
+          });
+        }
+        return Response.json({ data: [{ b64_json: png }], usage: { output_tokens: 10 } });
+      }, { preconnect: originalFetch.preconnect });
+
+      const result = await renderDurableVisualImage(db, {
+        gameId: "visual-game",
+        operationKey: "scene-google-http200-transient:1",
+        request: googleRequest,
+      });
+      expect(calls).toBe(2);
+      expect(result.receipt.provider).toBe("openai");
+
+      const transientRows = await loadPayloads(db.select().from(schema.visualRenderAttempts));
+      const googleAttempt = transientRows.find((entry) => entry.provider === "google");
+      expect(googleAttempt?.receipt).toMatchObject({
+        provider: "google",
+        status: 200,
+        chargeUncertain: false,
+        availabilityFailure: true,
+      });
+
+      // Replaying the completed operation reuses the OpenAI image without redispatching.
+      const replayed = await renderDurableVisualImage(db, {
+        gameId: "visual-game",
+        operationKey: "scene-google-http200-transient:1",
+        request: googleRequest,
+      });
+      expect(calls).toBe(2);
+      expect(replayed.receipt.provider).toBe("openai");
+
+      // A non-transient HTTP 200 safety failure blocks OpenAI fallback in both provider and journal layers.
+      let safetyCalls = 0;
+      globalThis.fetch = Object.assign(async () => {
+        safetyCalls += 1;
+        return Response.json({
+          id: "int_google_safety",
+          status: "failed",
+          errors: [{ code: "SAFETY", message: "Blocked by safety policy" }],
+        });
+      }, { preconnect: originalFetch.preconnect });
+
+      await expect(renderDurableVisualImage(db, {
+        gameId: "visual-game",
+        operationKey: "scene-google-http200-safety:1",
+        request: googleRequest,
+      })).rejects.toThrow("google image interaction failed");
+      expect(safetyCalls).toBe(1);
+
+      const safetyOperation = await reserveVisualRender(db, "visual-game", "scene-google-http200-safety:1", googleRequest);
+      await expect(visualImageJournal(db, safetyOperation).begin({
+        provider: "openai",
+        model: "gpt-image-2.6-flare",
+        requestHash: "openai-disallowed-fallback",
+      })).rejects.toThrow("fallback");
+    } finally {
+      if (prevOpenai === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenai;
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGemini;
+    }
+  });
+
   test("blocks configuration-error fallback and allows an explicit retry with a fresh generation", async () => {
     const operation = await reserve();
     const journal = visualImageJournal(db, operation);
@@ -176,7 +267,7 @@ test("portrait model migration preserves accepted evidence and blocks uncertain 
   globalThis.fetch = Object.assign(async (_url: string | URL | Request, init?: RequestInit) => {
     calls++;
     const body = JSON.parse(String(init?.body));
-    expect(body.model).toBe("gpt-6-sol");
+    expect(body.model).toBe("gpt-6.2-sol");
     expect(body.text.format.strict).toBe(true);
     if (fail) throw new Error("Interrupted provider transport");
     return Response.json({ status: "completed", usage: { input_tokens: 1000, output_tokens: 100 }, output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(accepted) }] }] });
@@ -185,9 +276,9 @@ test("portrait model migration preserves accepted evidence and blocks uncertain 
   const result = await localizeOwnedVisualReference(db, input);
   expect(result.anchors).toEqual(accepted.anchors);
   const [attempt] = await loadPayloads(db.select().from(schema.visualRenderAttempts));
-  expect(attempt?.model).toBe("gpt-6-sol");
-  // Simulate previously accepted GPT-5.6 evidence at this immutable boundary.
-  await db.update(schema.visualRenderAttempts).set({ model: "gpt-5.6-sol", receipt: { ...attempt!.receipt!, model: "gpt-5.6-sol" } }).where(eq(schema.visualRenderAttempts.id, attempt!.id));
+  expect(attempt?.model).toBe("gpt-6.2-sol");
+  // Simulate previously accepted GPT-6 evidence at this immutable boundary.
+  await db.update(schema.visualRenderAttempts).set({ model: "gpt-6-sol", receipt: { ...attempt!.receipt!, model: "gpt-6-sol" } }).where(eq(schema.visualRenderAttempts.id, attempt!.id));
   expect(await localizeOwnedVisualReference(db, input)).toEqual(accepted);
   expect(calls).toBe(1);
   fail = true;

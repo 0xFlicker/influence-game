@@ -622,3 +622,31 @@ test("Werewolf uses shared model/casting controls and submits configurable roles
   expect((calls[0]!.body.personaPool as string[]).length).toBeGreaterThan(1);
   expect(calls[0]!.body).not.toHaveProperty("formatManifest");
 });
+
+test.each([
+  ["influence", "/api/games", "google:gemini-nano-banana-2.1"],
+  ["werewolf", "/api/werewolf/lobbies", "google:gemini-3-pro-image"],
+] as const)("visual image model picker submits selected model only when Visual Mode is enabled (%s)", async (initialKind, expectedPath, selectedModel) => {
+  installDom();
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (request, init) => {
+    if (String(request).endsWith("/api/provider-models")) return jsonResponse(providerInventory());
+    calls.push({ url: String(request), body: JSON.parse(String(init?.body)) });
+    return jsonResponse({ id: "vis", slug: `vis-${initialKind}` }, 201);
+  }) as typeof fetch;
+
+  const mounted = render(<CreateGameForm initialKind={initialKind} />);
+  await waitFor(() => expect(mounted.getByRole("combobox", { name: "Primary model" })).not.toBeNull());
+  expect(mounted.queryByLabelText("Visual image model")).toBeNull();
+
+  fireEvent.click(mounted.getByRole("checkbox", { name: /Visual Mode/ }));
+  const picker = mounted.getByLabelText("Visual image model") as HTMLSelectElement;
+  expect(picker.value).toBe("openai:gpt-image-2.6");
+  fireEvent.change(picker, { target: { value: selectedModel } });
+  expect(picker.value).toBe(selectedModel);
+
+  fireEvent.click(mounted.getByRole("button", { name: /Create .* Game/ }));
+  await waitFor(() => expect(pushed).toEqual([`/games/vis-${initialKind}`]));
+  expect(calls[0]!.url).toContain(expectedPath);
+  expect(calls[0]!.body).toMatchObject({ visualMode: true, visualImageModel: selectedModel });
+});

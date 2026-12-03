@@ -106,6 +106,36 @@ describe("provider health circuit authority", () => {
     expect(await checkDailyProviderAdmission(db, resolveProviderManifestFromGameConfig({ providerManifest: [{ catalogId: route.catalogId }] }))).toEqual({ ok: true });
   });
 
+  test("Google Flex capacity cooldown scopes under google, admits standard, and expires cleanly", async () => {
+    const route = { providerProfileId: "google", catalogId: "google:gemini-4-neon" };
+    await db.transaction(tx => recordProviderHealthOutcomeInTransaction(tx, {
+      ...route,
+      flexCapacity: true,
+      outcome: { kind: "service_error", retryable: true, message: "UNAVAILABLE", httpStatus: 503 },
+    }));
+    expect(await resolveOpenAIServiceTier(db, route.catalogId)).toBe("default");
+    await expect(db.transaction(tx => assertProviderDispatchHealthInTransaction(tx, { ...route, serviceTier: "standard" }))).resolves.toBeUndefined();
+    await expect(db.transaction(tx => assertProviderDispatchHealthInTransaction(tx, { ...route, serviceTier: "flex" }))).rejects.toBeInstanceOf(ProviderCircuitOpenError);
+    const scope = providerHealthFlexScope(route.catalogId);
+    expect(scope).toMatchObject({ providerProfileId: "google", scopeKey: "entry:google:gemini-4-neon:tier:flex" });
+    const row = (await listProviderHealth(db)).find(entry => entry.scopeKey === scope.scopeKey)!;
+    expect(row.providerProfileId).toBe("google");
+    expect(Date.parse(row.cooldownUntil!) - Date.parse(row.openedAt!)).toBe(300_000);
+    await db.update(schema.providerHealthStates).set({ cooldownUntil: new Date(0).toISOString() }).where(eq(schema.providerHealthStates.scopeKey, scope.scopeKey));
+    expect(await resolveOpenAIServiceTier(db, route.catalogId)).toBe("flex");
+    expect(await checkDailyProviderAdmission(db, resolveProviderManifestFromGameConfig({ providerManifest: [{ catalogId: route.catalogId }] }))).toEqual({ ok: true });
+
+    // A 5-minute client-deadline timeout on Google Flex also cools only the Flex lane while Standard stays open.
+    await db.transaction(tx => recordProviderHealthOutcomeInTransaction(tx, {
+      ...route,
+      flexCapacity: true,
+      outcome: { kind: "transport_timeout", retryable: true, message: "Our 300-second deadline expired", timeoutSource: "client_deadline", timeoutMs: 300_000 },
+    }));
+    expect(await resolveOpenAIServiceTier(db, route.catalogId)).toBe("default");
+    await expect(db.transaction(tx => assertProviderDispatchHealthInTransaction(tx, { ...route, serviceTier: "standard" }))).resolves.toBeUndefined();
+    await expect(db.transaction(tx => assertProviderDispatchHealthInTransaction(tx, { ...route, serviceTier: "flex" }))).rejects.toBeInstanceOf(ProviderCircuitOpenError);
+  });
+
   test.each(["service_error", "rate_limit"] as const)("%s Retry-After cools only GLM across actors and reopens after the deadline", async kind => {
     const glm = { providerProfileId: "katana", catalogId: "katana:glm-5-3-flash-private" };
     const result = await db.transaction(tx => recordProviderHealthOutcomeInTransaction(tx, { ...glm,

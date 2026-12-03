@@ -188,10 +188,10 @@ async function freezeReplayReferences(db: DrizzleDB, gameId: string, participant
   return { cast };
 }
 
-export async function renderMissingReplayScene(db: DrizzleDB, gameId: string, operatorId: string, input: { key: string; previewHash: string; requestId: string }) {
+export async function renderMissingReplayScene(db: DrizzleDB, gameId: string, operatorId: string, input: { key: string; previewHash: string; requestId: string; imageModel?: import("@influence/engine/visual-mode").VisualImageModelId }) {
   const [prior] = await loadPayloads(db.select().from(schema.visualMediaRequests).where(and(eq(schema.visualMediaRequests.gameId, gameId), eq(schema.visualMediaRequests.operatorId, operatorId), eq(schema.visualMediaRequests.requestId, input.requestId))));
   if (prior) {
-    if (prior.input.previewKey !== input.key || prior.input.previewHash !== input.previewHash) throw new ReplayVisualError("Request ID belongs to another scene preview", "request_conflict");
+    if (prior.input.previewKey !== input.key || prior.input.previewHash !== input.previewHash || prior.input.imageModel !== input.imageModel) throw new ReplayVisualError("Request ID belongs to another scene preview", "request_conflict");
     return prior.receipt;
   }
   const inventory = await readReplayVisualProduction(db, gameId);
@@ -219,5 +219,6 @@ export async function renderMissingReplayScene(db: DrizzleDB, gameId: string, op
     return stored;
   });
   return controlVisualMedia(db, gameId, operatorId, { sceneId: scene.id, requestId: input.requestId, expectedVersion: 0, action: "regenerate",
+    ...(input.imageModel ? { imageModel: input.imageModel } : {}),
     previewKey: input.key, previewHash: input.previewHash }, { oneAtATime: true });
 }

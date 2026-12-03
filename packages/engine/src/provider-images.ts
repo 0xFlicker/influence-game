@@ -69,6 +69,11 @@ export class ProviderImageAttachments {
         if (parseProviderImageUri(object.data)) return object;
         return { ...object, data: await this.store(object.data, object.media_type) };
       }
+      // Google Interactions inline image content has no data-URL prefix.
+      if (object.type === "image" && typeof object.mime_type === "string" && object.mime_type.startsWith("image/") && typeof object.data === "string") {
+        if (parseProviderImageUri(object.data)) return object;
+        return { ...object, data: await this.store(object.data, object.mime_type) };
+      }
       return Object.fromEntries(await Promise.all(Object.entries(object).map(async ([key, field]) => [key, await visit(field)])));
     };
     return await visit(value) as T;
@@ -100,6 +105,14 @@ export class ProviderImageAttachments {
         const source = object.source as Record<string, unknown>;
         const uri = source.type === "base64" ? source.data : source.url;
         if (typeof uri === "string" && parseProviderImageUri(uri)) return { ...object, source: { type: "url", url: await this.url(uri) } };
+      }
+      if (object.type === "image" && !object.source) {
+        const uri = typeof object.data === "string" ? object.data : typeof object.uri === "string" ? object.uri : undefined;
+        const ref = uri ? parseProviderImageUri(uri) : undefined;
+        if (uri && ref) {
+          const { data: _data, ...rest } = object;
+          return { ...rest, uri: await this.url(uri), mime_type: typeof object.mime_type === "string" ? object.mime_type : ref.mediaType };
+        }
       }
       const result = Object.fromEntries(await Promise.all(Object.entries(object).map(async ([key, field]) => [key, await visit(field)])));
       if (object.type === "input_image" || object.type === "image_url") {

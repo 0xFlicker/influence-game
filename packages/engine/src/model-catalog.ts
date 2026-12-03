@@ -2,12 +2,13 @@ import { normalizeGameModelRouting, type GameModelRouting } from "./game-model-r
 import { modelRouteMetadata } from "./model-route-metadata";
 import type { OpenAIReasoningSummaryMode } from "./llm-client";
 import anthropic from "./anthropic-catalog-snapshot.json";
+import google from "./google-catalog-snapshot.json";
 import katana from "./katana-catalog-snapshot.json";
 import { XAI_MODEL_FACTS } from "./xai-model-facts";
 
 export { DEFAULT_MODEL_CATALOG_ID, DEFAULT_MODEL_ID } from "./model-defaults";
 
-export type ProviderProfileId = "openai" | "anthropic" | "xai" | "lm-studio" | "katana" | "meta-muse" | "custom-openai-compatible";
+export type ProviderProfileId = "openai" | "anthropic" | "google" | "xai" | "lm-studio" | "katana" | "meta-muse" | "custom-openai-compatible";
 export type ModelReasoningEffort = "low" | "medium" | "high";
 export type ModelReasoningPolicy = "action-policy" | ModelReasoningEffort;
 export type ModelEvaluationStatus = "game-ready" | "evaluation-candidate" | "disabled";
@@ -26,6 +27,8 @@ export interface ModelRequestCapabilities {
   supportsFlexProcessing?: boolean;
   /** Native controls frozen with the route, never inferred again on recovery. */
   anthropic?: { apiVersion: "2026-10-21"; thinking: "adaptive" | "disabled" };
+  /** Native Google Interactions controls frozen with the route. */
+  google?: { apiVersion: "v1"; transport: "interactions"; thinking: "level" };
 }
 
 export interface ProviderProfile {
@@ -90,6 +93,7 @@ export const MODEL_REASONING_POLICIES = ["action-policy", ...MODEL_REASONING_EFF
 export const PROVIDER_PROFILES: Record<ProviderProfileId, ProviderProfile> = {
   xai: { id: "xai", label: "xAI", baseURL: "https://api.x.ai/v1", isLocal: false },
   anthropic: { id: "anthropic", label: "Anthropic", isLocal: false },
+  google: { id: "google", label: "Google", isLocal: false },
   openai: {
     id: "openai",
     label: "OpenAI",
@@ -208,6 +212,12 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     evaluationStatus: modelId === "claude-haiku-5-5" ? "game-ready" : "evaluation-candidate",
     defaultReasoningPolicy: facts.adaptive ? "low" : "action-policy",
     ...(modelId === "claude-fable-5-2" && { notes: "Anthropic requires 30-day data retention for this model." }),
+  })),
+  ...Object.entries(google.models).map(([modelId, facts]): ModelDefinition => ({
+    id: `google:${modelId}`, providerProfileId: "google", modelId,
+    displayName: facts.displayName,
+    evaluationStatus: "evaluation-candidate",
+    defaultReasoningPolicy: "action-policy",
   })),
   ...(["gpt-6.2-sol", "gpt-6.2-astra"] as const).map((modelId): ModelDefinition => ({
     id: `openai:${modelId}`, providerProfileId: "openai", modelId,
@@ -395,13 +405,14 @@ const MODEL_BY_PROVIDER_AND_MODEL = new Map(
 // Discovery lists every provider product, not just game decision models. Apply
 // this at catalog resolution so exact IDs cannot bypass the same restriction.
 // Image-input text models remain eligible; these are non-decision model families.
-const NON_DECISION_MODEL_ID = /(?:embedding|whisper|dall-e|tts|segmentation|(?:^|\/)sam-|muse-image|muse-video|muse-voice|(?:chat)?gpt-image|image-gen|realtime|audio|transcribe|moderation|search-api|(?:^|\/)sora(?:-|$)|(?:^|\/)gpt-live(?:-|$))/i;
+const NON_DECISION_MODEL_ID = /(?:embedding|whisper|dall-e|tts|segmentation|(?:^|\/)sam-|muse-image|muse-video|muse-voice|(?:chat)?gpt-image|image-gen|realtime|audio|transcribe|moderation|search-api|(?:^|\/)sora(?:-|$)|(?:^|\/)gpt-live(?:-|$)|imagen|veo|lyria|nano-banana|genie-|gemini-decision|gemini-omni|aqa)/i;
 
 function dynamicOpenAICompatibleCatalogEntry(catalogId: string): ModelCatalogEntry | undefined {
   const [profileId, ...modelParts] = catalogId.split(":");
   if (
     profileId !== "openai"
     && profileId !== "anthropic"
+    && profileId !== "google"
     && profileId !== "xai"
     && profileId !== "katana"
     && profileId !== "lm-studio"
@@ -414,8 +425,8 @@ function dynamicOpenAICompatibleCatalogEntry(catalogId: string): ModelCatalogEnt
   if (!modelId || modelId.includes(":") || modelId.length > 200 || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(modelId) || NON_DECISION_MODEL_ID.test(modelId)) return undefined;
   const providerProfileId = profileId;
   // Native request controls are frozen from audited facts, never guessed from
-  // a newly discovered name. Add a snapshot entry before enabling a new Claude.
-  if (providerProfileId === "anthropic" || providerProfileId === "xai") return undefined;
+  // a newly discovered name. Add a snapshot entry before enabling a new native model.
+  if (providerProfileId === "anthropic" || providerProfileId === "google" || providerProfileId === "xai") return undefined;
   const label = providerProfileId === "openai"
     ? "OpenAI"
     : providerProfileId === "katana"

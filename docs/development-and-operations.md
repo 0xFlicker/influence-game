@@ -373,6 +373,9 @@ Hosted-provider secrets are injected via Doppler (`doppler run -- <command>`). L
 | `API_KAT_IMGNAI_KEY` | Required for Katana profile | -- | Katana / IMGNAI router API key, used only for explicit Katana model selections |
 | `API_KAT_IMGNAI_SECRET` | Required for Katana profile | -- | Katana / IMGNAI router API secret |
 | `META_MUSE_API_KEY` | Required for Meta Muse profile | -- | Meta Model API key for explicit `meta-muse:` selections (Doppler `dev`; add to `stg`/`prd` only at promotion) |
+| `ANTHROPIC_API_KEY` | Required for Anthropic profile | -- | Hosted Anthropic Messages API key for `anthropic:` selections |
+| `XAI_API_KEY` | Required for xAI profile | -- | Hosted xAI Responses API key for `xai:` selections (also used for visual/audio generation) |
+| `GEMINI_API_KEY` | Required for Google profile | -- | Hosted Google Gemini Interactions API key for `google:` selections |
 | `INFLUENCE_AVATAR_GENERATION_ASSET_HOSTS` | No | `imgnai.com` | Comma-separated HTTPS host allowlist for downloading completed Katana avatar assets before copying them into Influence storage |
 | `INFLUENCE_LLM_PREFLIGHT` | No | enabled | API game start validates selected provider/model metadata before claiming the run; set `off` only for incompatible local providers |
 | `INFLUENCE_LLM_PREFLIGHT_TIMEOUT_MS` | No | `10000` | Timeout for API start provider/model preflight |

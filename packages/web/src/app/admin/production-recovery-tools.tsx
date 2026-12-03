@@ -5,6 +5,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useAdminRead, useAdminSession, useAdminValue, type Operation } from "./admin-session";
 
 import { useEffect, useRef, useState } from "react";
+import { DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_IMAGE_MODEL_OPTIONS, type VisualImageModelId } from "@influence/engine/visual-mode";
 import type { MediaAttempt } from "./games/[id]/visual/scene-repair-panel";
 
 
@@ -16,8 +17,12 @@ export function useMissingProductionScene(gameId: string, refresh: () => Promise
   const session = useAdminSession(), client = useQueryClient();
   const resource = `${root}/${gameId}/visual`, key = `operation:${resource}/missing`;
   const [operation] = useAdminValue<Operation | undefined>(key, undefined);
-  const render = async (scene?: {key: string; previewHash: string}) => {
-    const body = operation?.phase === "unknown" ? operation.body : scene ? {key: scene.key, previewHash: scene.previewHash, requestId: crypto.randomUUID()} : null;
+  const render = async (scene?: {key: string; previewHash: string; imageModel?: VisualImageModelId}) => {
+    const body = operation?.phase === "unknown"
+      ? operation.body
+      : scene
+        ? {key: scene.key, previewHash: scene.previewHash, ...(scene.imageModel ? {imageModel: scene.imageModel} : {}), requestId: crypto.randomUUID()}
+        : null;
     if (!body) return;
     await session.execute(key, `${resource}/missing`, body);
     await client.invalidateQueries({queryKey: ["admin", session.scope, `/api/admin/werewolf/${gameId}/costs`]});
@@ -27,7 +32,7 @@ export function useMissingProductionScene(gameId: string, refresh: () => Promise
 }
 
 export type ProductionRecovery = {
-  gameId:string;status:string;nextOffset:number|null;unresolvedForm:boolean;
+  gameId:string;status:string;visualImageModel?:VisualImageModelId;nextOffset:number|null;unresolvedForm:boolean;
   recovery:{pauseId:string;reason:string;kind:"scene"|"form";playerName?:string;policy:"best_effort"|"require_visuals"}|null;
   formJob:{id:string;status:string;step:string;failure:string|null}|null;
   attempts:Array<MediaAttempt & {provider:string;model:string}>;
@@ -39,15 +44,17 @@ export function GameProductionRecovery({gameId}:{gameId:string}) {
   const resource=`${root}/${gameId}/visual`,key=`operation:${resource}/recovery`;
   const [operation]=useAdminValue<Operation|undefined>(key,undefined);
   const [offset,setOffset]=useState(0),[checking,setChecking]=useState(false),[checkError,setCheckError]=useState<string|null>(null);
+  const [selectedImageModel,setSelectedImageModel]=useState<VisualImageModelId|null>(null);
   const url=`${root}/${gameId}/recovery?limit=25&offset=${offset}`;
   const {data,error,denied,refresh}=useAdminRead<ProductionRecovery>(url);
   const recovery=data?.recovery;
+  const imageModel=selectedImageModel ?? data?.visualImageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
   const busy=operation?.phase==="submitting" || Boolean(data?.formJob && ["queued","rendering","verifying"].includes(data.formJob.status));
   const unknown=operation?.phase==="unknown",resumed=operation?.phase==="accepted" && operation.body.action==="resume";
   useEffect(()=>{if (!busy) return;const timer=setInterval(()=>void refresh(),3000);return ()=>clearInterval(timer);},[busy,refresh]);
   async function act(action:"policy"|"resume"|"forms",policy?:"best_effort"|"require_visuals") {
     if(!recovery) return;
-    const body=action==="forms" ? {pauseId:recovery.pauseId,requestId:crypto.randomUUID()} : action==="policy" ? {action,policy} : {action};
+    const body=action==="forms" ? {pauseId:recovery.pauseId,...(selectedImageModel ? {imageModel:selectedImageModel} : {}),requestId:crypto.randomUUID()} : action==="policy" ? {action,policy} : {action};
     try {
       await session.execute(key,`${resource}/${action==="forms" ? "forms" : "control"}`,body,false);
       await client.invalidateQueries({queryKey:["admin",session.scope,`/api/admin/werewolf/${gameId}`]});await refresh();
@@ -75,6 +82,13 @@ export function GameProductionRecovery({gameId}:{gameId:string}) {
       : recovery && <section aria-label="Visual recovery" className="space-y-3 rounded-lg border border-amber-300/40 p-4"><h3>Paused for visuals</h3><p>{recovery.reason}</p>
         <VisualFailurePolicyControl value={recovery.policy} disabled={busy||unknown||!hasPermission("start_game")} onChange={policy=>void act("policy",policy)} />
         {recovery.kind==="form" ? <><p>Wolf form for {recovery.playerName}</p>{data.formJob && <p role="status">{data.formJob.step} · {data.formJob.status}{data.formJob.failure ? `: ${data.formJob.failure}` : ""}</p>}
+          <label className="block text-sm text-white/75">Image model
+            <select aria-label="Image model" value={imageModel} disabled={busy||unknown||data.formJob?.status==="ready"||data.unresolvedForm}
+              onChange={event=>setSelectedImageModel(event.target.value as VisualImageModelId)}
+              className="mt-1 block w-full max-w-md rounded-lg border border-white/20 bg-black/40 px-3 py-2 text-sm text-white">
+              {VISUAL_IMAGE_MODEL_OPTIONS.map(option=><option key={option.id} value={option.id}>{option.label}</option>)}
+            </select>
+          </label>
           <button className={button} disabled={busy||unknown||data.formJob?.status==="ready"||data.unresolvedForm} onClick={()=>void act("forms")}>Repair wolf form</button><p>Creates a verified reusable form. Provider charges may apply.</p></> : <p>Repair and publish in the scene inspector, then resume. To continue with portraits, choose Best effort and resume.</p>}
         {hasPermission("start_game") && <button className={button} disabled={busy||unknown} onClick={()=>void act("resume")}>Resume game</button>}
       </section>}

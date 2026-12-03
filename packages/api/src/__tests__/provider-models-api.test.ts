@@ -36,12 +36,13 @@ describe("provider model inventory", () => {
     ]);
     expect(inventory.models.some(model => model.catalogId === "katana:deepseek-v4-flash")).toBe(true);
   });
-  test("ordinary users receive free Haiku and Ember alongside existing choices, without premium Claude or GLM", async () => {
-    const inventory = await providerModelInventory({ ANTHROPIC_API_KEY: "fixture", OPENAI_API_KEY: "fixture", API_KAT_IMGNAI_KEY: "fixture", API_KAT_IMGNAI_SECRET: "fixture", META_MUSE_API_KEY: "fixture" }, false,
-      async provider => provider === "anthropic" ? ["claude-haiku-5-5", "claude-sonnet-5-5"] : provider === "openai" ? ["gpt-6-luna"] : provider === "katana" ? ["glm-5-3-flash-private", "deepseek-v4-flash"] : ["muse-spark-1.3-contributor", "muse-ember-1.0"]);
+  test("ordinary users receive free Haiku, Ember, and Google Flash-Lite alongside existing choices, without premium Claude or GLM", async () => {
+    const inventory = await providerModelInventory({ ANTHROPIC_API_KEY: "fixture", OPENAI_API_KEY: "fixture", API_KAT_IMGNAI_KEY: "fixture", API_KAT_IMGNAI_SECRET: "fixture", META_MUSE_API_KEY: "fixture", GEMINI_API_KEY: "fixture" }, false,
+      async provider => provider === "anthropic" ? ["claude-haiku-5-5", "claude-sonnet-5-5"] : provider === "openai" ? ["gpt-6-luna"] : provider === "katana" ? ["glm-5-3-flash-private", "deepseek-v4-flash"] : provider === "google" ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-carbon"] : ["muse-spark-1.3-contributor", "muse-ember-1.0"]);
     expect(inventory.models.map(model => model.catalogId).sort()).toEqual([
-      "anthropic:claude-haiku-5-5", "katana:deepseek-v4-flash", "meta-muse:muse-ember-1.0", "meta-muse:muse-spark-1.3-contributor", "openai:gpt-6-luna",
+      "anthropic:claude-haiku-5-5", "google:gemini-3.1-flash-lite", "google:gemini-3.5-flash-lite", "katana:deepseek-v4-flash", "meta-muse:muse-ember-1.0", "meta-muse:muse-spark-1.3-contributor", "openai:gpt-6-luna",
     ]);
+    expect(inventory.models.find(model => model.catalogId === "google:gemini-3.5-flash-lite")).toMatchObject({ configured: true, available: true, experimental: true });
     expect(inventory.models.find(model => model.catalogId === "meta-muse:muse-ember-1.0")).toMatchObject({ configured: true, available: true, experimental: true });
     expect(inventory.models.find(model => model.catalogId === "anthropic:claude-haiku-5-5")).toMatchObject({ configured: true, available: true, metadata: { rateCard: { rates: { inputPer1M: 0.1, outputPer1M: 0.5 } } } });
   });
@@ -195,6 +196,60 @@ describe("provider model inventory", () => {
     expect(body.models.some((model) => model.catalogId === "meta-muse:sam-3.1")).toBe(false);
     expect(body.models.some((model) => model.catalogId === "meta-muse:muse-voice-transcribe-1.0")).toBe(false);
     expect(body.models.some((model) => model.catalogId === "meta-muse:muse-spark-1.2")).toBe(true);
+  });
+
+  test("lists audited native Google models for sysops and exposes Flash-Lite choices to free users", async () => {
+    const db = await setupTestDB();
+    await db.insert(schema.users).values({
+      id: USER_ID,
+      walletAddress: "0x9999999999999999999999999999999999999999",
+      displayName: "Provider Inventory User",
+    });
+    const app = new Hono().route("/", createProviderModelRoutes(
+      db,
+      { GEMINI_API_KEY: "configured-gemini" } as NodeJS.ProcessEnv,
+      {
+        async listModelIds(providerProfileId) {
+          if (providerProfileId !== "google") throw new Error("unexpected provider");
+          return ["gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-unlisted-preview", "imagen-4"];
+        },
+      },
+    ));
+    await seedRBAC(db);
+    const freeToken = await createSessionToken(USER_ID, { roles: ["user"], permissions: [] });
+    const freeResponse = await app.request("/api/provider-models", {
+      headers: { Authorization: `Bearer ${freeToken}` },
+    });
+    expect(freeResponse.status).toBe(200);
+    const freeBody = (await freeResponse.json()) as {
+      models: Array<{ catalogId: string; configured: boolean; available: boolean | null }>;
+    };
+    expect(freeBody.models.find((model) => model.catalogId === "google:gemini-3.5-flash-lite")).toMatchObject({ configured: true, available: true });
+    expect(freeBody.models.find((model) => model.catalogId === "google:gemini-3.1-flash-lite")).toMatchObject({ configured: true, available: true });
+    expect(freeBody.models.some((model) => model.catalogId === "google:gemini-4-carbon")).toBe(false);
+
+    const [role] = await db.select().from(schema.roles).where(eq(schema.roles.name, "sysop"));
+    await db.insert(schema.userRoles).values({ userId: USER_ID, roleId: role!.id });
+    const sysopToken = await createSessionToken(USER_ID, { roles: ["sysop"], permissions: [] });
+    const sysopResponse = await app.request("/api/provider-models", {
+      headers: { Authorization: `Bearer ${sysopToken}` },
+    });
+    expect(sysopResponse.status).toBe(200);
+    const sysopBody = (await sysopResponse.json()) as {
+      status: string;
+      models: Array<{ catalogId: string; configured: boolean; available: boolean | null; experimental?: boolean; capabilityEvidence?: string }>;
+    };
+    expect(sysopBody.status).toBe("complete");
+    for (const id of ["google:gemini-4-carbon", "google:gemini-4-neon", "google:gemini-4-argon", "google:gemini-4-hydrogen", "google:gemini-3.5-flash-lite", "google:gemini-3.1-flash-lite"]) {
+      expect(sysopBody.models.find((model) => model.catalogId === id)).toMatchObject({
+        configured: true,
+        available: true,
+        experimental: true,
+        capabilityEvidence: "documented",
+      });
+    }
+    expect(sysopBody.models.some((model) => model.catalogId === "google:gemini-unlisted-preview")).toBe(false);
+    expect(sysopBody.models.some((model) => model.catalogId === "google:imagen-4")).toBe(false);
   });
 
   test("returns a partial inventory with provider-specific failures and retains working listings", async () => {

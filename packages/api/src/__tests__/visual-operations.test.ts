@@ -26,10 +26,10 @@ let db: DrizzleDB, snapshot: DurableGameTurnSnapshotV1, ownerEpoch: string, png:
 let calls: number;
 const originalFetch = globalThis.fetch;
 const originalKey = process.env.OPENAI_API_KEY;
-const originalXai = process.env.XAI_API_KEY;
+const originalGemini = process.env.GEMINI_API_KEY;
 beforeEach(async () => {
   db = await setupTestDB();
-  process.env.OPENAI_API_KEY = "test"; process.env.XAI_API_KEY = "test"; calls = 0;
+  process.env.OPENAI_API_KEY = "test"; process.env.GEMINI_API_KEY = "test"; calls = 0;
   await db.insert(schema.games).values({ id: "visual-ops", slug: "visual-ops", status: "in_progress", config: JSON.stringify({ visualMode: true }) });
   ownerEpoch = await insertOwner(db, "visual-ops", { expiresAt: "2099-01-01T00:00:00.000Z" });
   await db.insert(schema.gameTranscriptStates).values(initialGameTranscriptStateValues("visual-ops"));
@@ -45,7 +45,7 @@ beforeEach(async () => {
 afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = originalKey;
-  if (originalXai === undefined) delete process.env.XAI_API_KEY; else process.env.XAI_API_KEY = originalXai;
+  if (originalGemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = originalGemini;
 });
 const runtime = () => createVisualGameRuntime(db, "visual-ops", ownerEpoch);
 

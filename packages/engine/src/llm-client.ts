@@ -1,5 +1,6 @@
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
 import { lmStudioTimeoutMs } from "./local-inference";
 import {
   PROVIDER_PROFILES,
@@ -15,8 +16,10 @@ import type { LlmProviderAdapter } from "./model-invocation";
 
 export type OpenAIReasoningSummaryMode = "auto" | "concise" | "detailed";
 export type OpenAIRequestServiceTier = "flex" | "auto";
+export type GoogleRequestServiceTier = "flex" | "standard";
+export type LlmNativeClient = OpenAI | Anthropic | GoogleGenAI;
 
-export interface LlmClientConfig<Client extends OpenAI | Anthropic = OpenAI | Anthropic> {
+export interface LlmClientConfig<Client extends LlmNativeClient = LlmNativeClient> {
   client: Client;
   apiKeySource: string;
   baseURL?: string;
@@ -24,10 +27,12 @@ export interface LlmClientConfig<Client extends OpenAI | Anthropic = OpenAI | An
   providerLabel: string;
   providerProfileId: ProviderProfileId;
   openAIReasoningSummary?: OpenAIReasoningSummaryMode;
-  /** True when this client adds Flex tiering and retry/fallback handling to OpenAI requests. */
+  /** True when this client defaults to Flex processing on supported routes. */
   flexProcessingEnabled: boolean;
   /** Requested game capacity lane. Present only for hosted OpenAI. */
   openAIServiceTier?: OpenAIRequestServiceTier;
+  /** Requested game capacity lane. Present only for native Google. */
+  googleServiceTier?: GoogleRequestServiceTier;
 }
 
 /** One credential-free sealed manifest entry paired with its runtime client. */
@@ -43,6 +48,7 @@ export interface LlmProviderRuntime {
   allowedReasoningEfforts?: readonly ModelReasoningEffort[];
   openAIReasoningSummary?: OpenAIReasoningSummaryMode;
   openAIServiceTier?: OpenAIRequestServiceTier;
+  googleServiceTier?: GoogleRequestServiceTier;
   position: number;
   role: "primary" | "fallback";
   maxCallsPerGame?: number;
@@ -54,10 +60,12 @@ export interface CreateLlmClientOptions {
   timeout?: number;
   maxRetries?: number;
   providerProfileId?: ProviderProfileId;
-  /** Use OpenAI Flex processing for supported request routes. Hosted OpenAI only. */
+  /** Use Flex processing for supported hosted routes (OpenAI and Google). */
   flexProcessing?: boolean;
   /** Explicit hosted OpenAI capacity lane. Defaults to Flex. */
   openAIServiceTier?: OpenAIRequestServiceTier;
+  /** Explicit native Google capacity lane. Defaults to Flex. */
+  googleServiceTier?: GoogleRequestServiceTier;
 }
 
 const FLEX_429_RETRY_LIMIT = 3;
@@ -316,14 +324,43 @@ export function normalizeOpenAIRequestServiceTier(value: unknown): OpenAIRequest
   return null;
 }
 
-export function createLlmClientFromEnv(env?: NodeJS.ProcessEnv, options?: Omit<CreateLlmClientOptions, "providerProfileId"> & { providerProfileId?: Exclude<ProviderProfileId, "anthropic"> }): LlmClientConfig<OpenAI> | null;
+export function createLlmClientFromEnv(env?: NodeJS.ProcessEnv, options?: Omit<CreateLlmClientOptions, "providerProfileId"> & { providerProfileId?: Exclude<ProviderProfileId, "anthropic" | "google"> }): LlmClientConfig<OpenAI> | null;
 export function createLlmClientFromEnv(env: NodeJS.ProcessEnv, options: CreateLlmClientOptions & { providerProfileId: "anthropic" }): LlmClientConfig<Anthropic> | null;
+export function createLlmClientFromEnv(env: NodeJS.ProcessEnv, options: CreateLlmClientOptions & { providerProfileId: "google" }): LlmClientConfig<GoogleGenAI> | null;
 export function createLlmClientFromEnv(env: NodeJS.ProcessEnv, options: CreateLlmClientOptions): LlmClientConfig | null;
 export function createLlmClientFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   options: CreateLlmClientOptions = {},
 ): LlmClientConfig | null {
   const explicitProfileId = options.providerProfileId;
+  if (explicitProfileId === "google") {
+    const apiKey = env.GEMINI_API_KEY?.trim();
+    if (!apiKey) return null;
+    const googleServiceTier: GoogleRequestServiceTier = options.googleServiceTier
+      ?? (options.flexProcessing === false || options.openAIServiceTier === "auto"
+        ? "standard"
+        : "flex");
+    const timeout = options.timeout ?? (googleServiceTier === "flex" ? 300_000 : 600_000);
+    return {
+      client: new GoogleGenAI({
+        apiKey,
+        vertexai: false,
+        apiVersion: "v1",
+        httpOptions: {
+          baseUrl: "https://generativelanguage.googleapis.com",
+          apiVersion: "v1",
+          timeout,
+          retryOptions: { attempts: 1 },
+          fetch: createProviderEvidenceFetch(fetch, [apiKey], timeout),
+        },
+      }),
+      apiKeySource: "GEMINI_API_KEY",
+      providerLabel: "Google",
+      providerProfileId: "google",
+      flexProcessingEnabled: googleServiceTier === "flex",
+      googleServiceTier,
+    };
+  }
   if (explicitProfileId === "xai") {
     const apiKey = env.XAI_API_KEY?.trim();
     if (!apiKey) return null;
@@ -486,6 +523,12 @@ export function createLlmProviderRuntimesFromEnv(
             || !entry.model.capabilities.supportsReasoningEffort) ? "auto"
           : config.openAIServiceTier,
       }),
+      ...(config.googleServiceTier && {
+        googleServiceTier: config.googleServiceTier === "flex"
+          && entry.model.capabilities.supportsFlexProcessing === false
+          ? "standard"
+          : config.googleServiceTier,
+      }),
       position: entry.position,
       role: entry.role,
       ...(entry.maxCallsPerGame !== undefined && {
@@ -494,6 +537,21 @@ export function createLlmProviderRuntimesFromEnv(
     });
   }
   return runtimes;
+}
+
+export async function listLlmClientModelIds(client: LlmNativeClient): Promise<string[]> {
+  if (client instanceof GoogleGenAI) {
+    const pager = await client.models.list();
+    const ids: string[] = [];
+    for await (const model of pager) {
+      const name = model.name?.trim();
+      if (name) ids.push(name.replace(/^models\//, ""));
+    }
+    return ids;
+  }
+  const ids: string[] = [];
+  for await (const model of client.models.list()) ids.push(model.id);
+  return ids;
 }
 
 export function describeLlmProvider(config: LlmClientConfig): string {

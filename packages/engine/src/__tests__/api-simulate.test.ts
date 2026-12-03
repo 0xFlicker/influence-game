@@ -21,6 +21,12 @@ describe("API-backed simulation config", () => {
     expect(catalogIdFromProviderAndModel(args.provider, args.model)).toBe("anthropic:claude-haiku-5-5");
     expect(catalogIdFromProviderAndModel("anthropic", "claude-sonnet-5-5")).toBe("anthropic:claude-sonnet-5-5");
   });
+  it("routes the Google convenience flag to native Gemini 3.5 Flash-Lite", () => {
+    const args = parseArgs(["--provider", "google"], {});
+    expect(args.provider).toBe("google");
+    expect(catalogIdFromProviderAndModel(args.provider, args.model)).toBe("google:gemini-3.5-flash-lite");
+    expect(catalogIdFromProviderAndModel("google", "gemini-4-hydrogen")).toBe("google:gemini-4-hydrogen");
+  });
 
   it("defaults new API simulation games to the shared six-player minimum", () => {
     const args = parseArgs([], {});

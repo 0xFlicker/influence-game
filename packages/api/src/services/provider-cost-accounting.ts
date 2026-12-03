@@ -805,6 +805,7 @@ export async function recordProviderSpendForAttempt(
   const frozenCard = input.rateCard === undefined ? modelRateCard(input.catalogId ?? `${input.providerProfileId}:${input.modelName}`, input.accounting?.effectiveServiceTier) : input.rateCard;
   const unknownTier = input.accounting?.effectiveServiceTier
     && ((input.providerProfileId === "anthropic" && input.accounting.effectiveServiceTier !== "standard")
+      || (input.providerProfileId === "google" && !["default", "standard", "flex"].includes(input.accounting.effectiveServiceTier))
       || (input.providerProfileId === "xai" && input.accounting.effectiveServiceTier !== "default"));
   const card = unknownTier ? null : frozenCard;
   const actualCostMicrousd = input.accounting?.actualCostMicrousd;
