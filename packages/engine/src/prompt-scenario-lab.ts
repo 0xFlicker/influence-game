@@ -18,30 +18,42 @@ import {
   estimateTokensFromChars,
   toStructuralRecallPlanReceipt,
 } from "./context-recall-plan";
-import type {
-  CompactStrategyApplicationResult,
-  CompactStrategyState,
-  PhaseContext,
-  PrivateDecisionTrace,
-  PromptReuseReceipt,
-  RecallContinuitySnapshot,
-  RecallPlanReceipt,
-  RecallPromptClass,
-  TranscriptEntry,
+import {
+  PLAYER_CONTINUITY_CAPSULE_VERSION,
+  type PhaseContext,
+  type PrivateDecisionTrace,
+  type PromptReuseReceipt,
+  type RecallContinuitySnapshot,
+  type RecallPlanReceipt,
+  type RecallPromptClass,
+  type TranscriptEntry,
 } from "./game-runner.types";
+import type {
+  CognitionTurnApplicationResult,
+  PlayerBeliefLedger,
+  SceneTacticalNote,
+} from "./player-belief-ledger";
 import { Phase, type UUID } from "./types";
 
 export type PromptScenarioAction =
   | {
       readonly kind: "plea";
-      readonly response: { readonly message: string; readonly thinking?: string };
+      readonly response: {
+        readonly message: string;
+        readonly thinking?: string;
+        readonly posture?: unknown;
+        readonly tacticalNote?: unknown;
+        readonly beliefUpdates?: unknown;
+      };
     }
   | {
       readonly kind: "vote";
       readonly response: {
         readonly empower: string;
         readonly thinking?: string;
-        readonly strategyDelta?: unknown;
+        readonly posture?: unknown;
+        readonly tacticalNote?: unknown;
+        readonly beliefUpdates?: unknown;
       };
     };
 
@@ -110,8 +122,9 @@ export interface PromptScenarioComparison {
 export interface PromptScenarioDiaryResponse {
   readonly message: string;
   readonly thinking?: string;
-  readonly strategy?: unknown;
-  readonly strategyDelta?: unknown;
+  readonly posture?: unknown;
+  readonly tacticalNote?: unknown;
+  readonly beliefUpdates?: unknown;
 }
 
 export interface PromptScenarioSourceDecision {
@@ -183,14 +196,15 @@ export interface PromptScenarioChain {
     readonly response: {
       readonly empower: string;
       readonly thinking?: string;
-      readonly strategy?: unknown;
-      readonly strategyDelta?: unknown;
+      readonly posture?: unknown;
+      readonly tacticalNote?: unknown;
+      readonly beliefUpdates?: unknown;
     };
   };
 }
 
 export interface PromptScenarioChainStructuralReport {
-  readonly version: 2;
+  readonly version: 3;
   readonly scenarioKey: string;
   readonly comparisonKey: string;
   readonly model: string;
@@ -201,28 +215,27 @@ export interface PromptScenarioChainStructuralReport {
   };
   readonly diary: {
     readonly firstMessageAccepted: true;
-    readonly firstStrategyStatus: CompactStrategyApplicationResult["status"];
+    readonly firstCognitionStatus: CognitionTurnApplicationResult["status"];
     readonly followUpPresent: boolean;
-    readonly followUpStrategyStatus?: CompactStrategyApplicationResult["status"];
+    readonly followUpCognitionStatus?: CognitionTurnApplicationResult["status"];
   };
   readonly nextEligibleDecision: {
     readonly action: "lobby";
     readonly modelActionAccepted: true;
-    readonly strategyStatus: CompactStrategyApplicationResult["status"];
+    readonly cognitionStatus: CognitionTurnApplicationResult["status"];
   };
   readonly choiceDecision: {
     readonly action: "vote";
     readonly legalChoiceCount: number;
     readonly modelActionAccepted: true;
     readonly selectedTargetWasLiving: true;
-    readonly strategyStatus: CompactStrategyApplicationResult["status"];
+    readonly cognitionStatus: CognitionTurnApplicationResult["status"];
   };
-  readonly finalStrategy: {
-    readonly lifecycle: CompactStrategyState["lifecycle"];
+  readonly finalCognition: {
     readonly revision: number;
-    readonly hasBaseline: boolean;
-    readonly deltaCount: number;
-    readonly priorEpochRetained: boolean;
+    readonly hasPosture: boolean;
+    readonly beliefEntryCount: number;
+    readonly tacticalNoteCount: number;
   };
   readonly renderedPrompts: ReadonlyArray<{
     readonly action: "diary" | "lobby" | "vote";
@@ -240,14 +253,15 @@ export interface PromptScenarioChainPrivatePack {
   readonly providerRequests: ReadonlyArray<Record<string, unknown>>;
   readonly decisionTraces: readonly PrivateDecisionTrace[];
   readonly firstDiaryResponse: Awaited<ReturnType<InfluenceAgent["getDiaryEntry"]>>;
-  readonly firstStrategyResult: CompactStrategyApplicationResult;
+  readonly firstCognitionResult: CognitionTurnApplicationResult;
   readonly followUpDiaryResponse?: Awaited<ReturnType<InfluenceAgent["getDiaryEntry"]>>;
-  readonly followUpStrategyResult?: CompactStrategyApplicationResult;
+  readonly followUpCognitionResult?: CognitionTurnApplicationResult;
   readonly nextLobbyResponse: Awaited<ReturnType<InfluenceAgent["getLobbyMessage"]>>;
-  readonly nextLobbyStrategyResult: CompactStrategyApplicationResult;
+  readonly nextLobbyCognitionResult: CognitionTurnApplicationResult;
   readonly nextVoteResponse: Awaited<ReturnType<InfluenceAgent["getVotes"]>>;
-  readonly nextVoteStrategyResult: CompactStrategyApplicationResult;
-  readonly finalStrategy: CompactStrategyState;
+  readonly nextVoteCognitionResult: CognitionTurnApplicationResult;
+  readonly finalBeliefLedger: PlayerBeliefLedger;
+  readonly finalTacticalNotes: readonly SceneTacticalNote[];
 }
 
 export interface PromptScenarioChainRun {
@@ -274,22 +288,62 @@ function seedContinuity(
   const continuity = scenario.continuity;
   agent.restoreContinuityCapsule(
     {
-      version: 2,
+      version: PLAYER_CONTINUITY_CAPSULE_VERSION,
       playerId: scenario.actor.id,
       playerName: scenario.actor.name,
-      compactStrategy: continuity.compactStrategy,
-      notes: [],
-      relationships: {
-        allies: [],
-        threats: [],
-      },
-      powerActionMemory: [],
-      roundHistory: [],
+      beliefLedger: continuity.beliefLedger,
+      sceneTacticalNotes: [...continuity.sceneTacticalNotes],
     },
     {
       livingPlayerNames: scenario.phaseContext.alivePlayers.map((player) => player.name),
     },
   );
+}
+
+function defaultCognitionFields(step: {
+  readonly posture?: unknown;
+  readonly tacticalNote?: unknown;
+  readonly beliefUpdates?: unknown;
+}): {
+  posture: unknown;
+  tacticalNote: unknown;
+  beliefUpdates: unknown;
+} {
+  return {
+    posture: step.posture !== undefined ? step.posture : null,
+    tacticalNote: step.tacticalNote !== undefined ? step.tacticalNote : null,
+    beliefUpdates: step.beliefUpdates !== undefined ? step.beliefUpdates : [],
+  };
+}
+
+function schemaPropertiesFromRequest(
+  params: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const text = params.text;
+  if (!text || typeof text !== "object") return null;
+  const format = (text as Record<string, unknown>).format;
+  if (!format || typeof format !== "object") return null;
+  const schema = (format as Record<string, unknown>).schema;
+  if (!schema || typeof schema !== "object") return null;
+  const properties = (schema as Record<string, unknown>).properties;
+  return properties && typeof properties === "object" && !Array.isArray(properties)
+    ? (properties as Record<string, unknown>)
+    : null;
+}
+
+function shapeVoteResponse(
+  params: Record<string, unknown>,
+  response: { readonly empower: string; readonly thinking?: string; readonly posture?: unknown; readonly tacticalNote?: unknown; readonly beliefUpdates?: unknown },
+): Record<string, unknown> {
+  const props = schemaPropertiesFromRequest(params);
+  return {
+    ...(!props || "thinking" in props
+      ? { thinking: response.thinking ?? "Fixture vote reasoning." }
+      : {}),
+    ...(!props || "message" in props ? { message: response.empower } : {}),
+    empower: response.empower,
+    ...defaultCognitionFields(response),
+  };
 }
 
 function makeReplayOpenAIStub(
@@ -301,14 +355,11 @@ function makeReplayOpenAIStub(
       create: async (params: Record<string, unknown>) => {
         requests.push(params);
         return action.kind === "vote"
-          ? fakeResponsesText({
-              message: action.response.empower,
-              empower: action.response.empower,
-              strategyDelta: action.response.strategyDelta ?? null,
-            })
+          ? fakeResponsesText(shapeVoteResponse(params, action.response))
           : fakeResponsesText({
               thinking: action.response.thinking ?? "Fixture plea reasoning.",
               message: action.response.message,
+              ...defaultCognitionFields(action.response),
             });
       },
     },
@@ -333,32 +384,21 @@ function makeChainReplayOpenAIStub(
         stepIndex += 1;
         if (!step) throw new Error("Prompt scenario chain received an unexpected provider retry or extra call.");
         if (step.kind === "lobby") return fakeResponsesText({
-          ...step.response, thinking: step.response.thinking ?? "Fixture lobby reasoning.",
-          noReply: false, recipientId: null, replyToContributionId: null,
+          ...step.response,
+          thinking: step.response.thinking ?? "Fixture lobby reasoning.",
+          noReply: false,
+          recipientId: null,
+          replyToContributionId: null,
+          ...defaultCognitionFields(step.response),
         });
         if (step.kind === "diary") {
           return fakeResponsesText({
             thinking: step.response.thinking ?? "Fixture diary reasoning.",
             message: step.response.message,
-            ...(Object.prototype.hasOwnProperty.call(step.response, "strategy") && {
-              strategy: step.response.strategy,
-            }),
-            ...(Object.prototype.hasOwnProperty.call(step.response, "strategyDelta") && {
-              strategyDelta: step.response.strategyDelta,
-            }),
+            ...defaultCognitionFields(step.response),
           });
         }
-        return fakeResponsesText({
-            message: step.response.empower,
-            empower: step.response.empower,
-            ...(Object.prototype.hasOwnProperty.call(step.response, "strategy") && {
-              strategy: step.response.strategy,
-            }),
-            ...(Object.prototype.hasOwnProperty.call(step.response, "strategyDelta") && {
-              strategyDelta: step.response.strategyDelta,
-            }),
-          },
-        );
+        return fakeResponsesText(shapeVoteResponse(params, step.response));
       },
     },
   } as unknown as OpenAI;
@@ -505,18 +545,10 @@ function buildChainPhaseContext(
   return { ...base, recallPlan };
 }
 
-function compactStrategyBoundaryForNextAction(
-  state: CompactStrategyState,
-): "ordinary_action" | "action_repair" {
-  return state.lifecycle === "reconciliation_required" || state.lifecycle === "repair_required"
-    ? "action_repair"
-    : "ordinary_action";
-}
-
 /**
  * Runs the provider-free multi-step contract used by the replacement gate.
  * The structural report is safe to share; the separate private pack deliberately
- * retains complete prompts, model proposals, strategy prose, and provenance.
+ * retains complete prompts, model proposals, belief updates, and provenance.
  */
 export async function runPromptScenarioChain(
   scenario: PromptScenarioChain,
@@ -572,7 +604,6 @@ export async function runPromptScenarioChain(
     throw new Error("Prompt scenario chain eliminated player is not in the frozen roster.");
   }
   gameState.eliminatePlayer(scenario.eliminatedPlayerId);
-  agent.markCompactStrategyReconciliationRequired();
 
   const canonicalEvents = gameState.getCanonicalEvents();
   const eliminationEvent = [...canonicalEvents]
@@ -586,13 +617,14 @@ export async function runPromptScenarioChain(
     scenario.diary.firstQuestion,
     [],
   );
-  const firstStrategyResult = agent.commitCompactStrategyCandidate(
-    "post_eviction_diary",
-    firstDiaryResponse,
-  );
+  const firstCognitionResult = agent.commitCognitionCandidate(firstDiaryResponse, {
+    round: gameState.round,
+    phase: Phase.DIARY_ROOM,
+    action: "diary",
+  });
 
   let followUpDiaryResponse: Awaited<ReturnType<InfluenceAgent["getDiaryEntry"]>> | undefined;
-  let followUpStrategyResult: CompactStrategyApplicationResult | undefined;
+  let followUpCognitionResult: CognitionTurnApplicationResult | undefined;
   if (scenario.diary.followUp) {
     const followUpContext = buildChainPhaseContext(scenario, agent, gameState, Phase.DIARY_ROOM);
     followUpDiaryResponse = await agent.getDiaryEntry(
@@ -600,13 +632,11 @@ export async function runPromptScenarioChain(
       scenario.diary.followUp.question,
       [{ question: scenario.diary.firstQuestion, answer: firstDiaryResponse.message }],
     );
-    const followUpBoundary = agent.getCompactStrategyState().lifecycle === "repair_required"
-      ? "diary_repair"
-      : "diary_follow_up";
-    followUpStrategyResult = agent.commitCompactStrategyCandidate(
-      followUpBoundary,
-      followUpDiaryResponse,
-    );
+    followUpCognitionResult = agent.commitCognitionCandidate(followUpDiaryResponse, {
+      round: gameState.round,
+      phase: Phase.DIARY_ROOM,
+      action: "diary-followup",
+    });
   }
 
   gameState.startRound();
@@ -622,10 +652,11 @@ export async function runPromptScenarioChain(
   if (!nextLobbyResponse.message.trim()) {
     throw new Error("Prompt scenario chain requires a model-authored next-lobby message.");
   }
-  const nextLobbyStrategyResult = agent.commitCompactStrategyCandidate(
-    compactStrategyBoundaryForNextAction(agent.getCompactStrategyState()),
-    nextLobbyResponse,
-  );
+  const nextLobbyCognitionResult = agent.commitCognitionCandidate(nextLobbyResponse, {
+    round: gameState.round,
+    phase: Phase.LOBBY,
+    action: "lobby",
+  });
 
   const nextVoteContext = buildChainPhaseContext(
     scenario,
@@ -653,11 +684,13 @@ export async function runPromptScenarioChain(
   if (!selectedTargetWasLiving) {
     throw new Error("Prompt scenario chain next action selected a non-living or self target.");
   }
-  const nextVoteStrategyResult = agent.commitCompactStrategyCandidate(
-    compactStrategyBoundaryForNextAction(agent.getCompactStrategyState()),
-    nextVoteResponse,
-  );
-  const finalStrategy = agent.getCompactStrategyState();
+  const nextVoteCognitionResult = agent.commitCognitionCandidate(nextVoteResponse, {
+    round: gameState.round,
+    phase: Phase.VOTE,
+    action: "vote",
+  });
+  const finalBeliefLedger = agent.getBeliefLedger();
+  const finalTacticalNotes = agent.getSceneTacticalNotes();
 
   const actionByRequest = providerSteps.map((step) => step.kind);
   const renderedPrompts = providerRequests.map((request, index) => {
@@ -673,7 +706,7 @@ export async function runPromptScenarioChain(
     .filter((receipt): receipt is NonNullable<typeof receipt> => receipt !== undefined);
 
   const report: PromptScenarioChainStructuralReport = {
-    version: 2,
+    version: 3,
     scenarioKey: scenario.reportKey,
     comparisonKey: scenario.comparisonKey,
     model: scenario.model,
@@ -684,28 +717,27 @@ export async function runPromptScenarioChain(
     },
     diary: {
       firstMessageAccepted: true,
-      firstStrategyStatus: firstStrategyResult.status,
+      firstCognitionStatus: firstCognitionResult.status,
       followUpPresent: scenario.diary.followUp !== undefined,
-      ...(followUpStrategyResult && { followUpStrategyStatus: followUpStrategyResult.status }),
+      ...(followUpCognitionResult && { followUpCognitionStatus: followUpCognitionResult.status }),
     },
     nextEligibleDecision: {
       action: "lobby",
       modelActionAccepted: true,
-      strategyStatus: nextLobbyStrategyResult.status,
+      cognitionStatus: nextLobbyCognitionResult.status,
     },
     choiceDecision: {
       action: "vote",
       legalChoiceCount,
       modelActionAccepted: true,
       selectedTargetWasLiving: true,
-      strategyStatus: nextVoteStrategyResult.status,
+      cognitionStatus: nextVoteCognitionResult.status,
     },
-    finalStrategy: {
-      lifecycle: finalStrategy.lifecycle,
-      revision: finalStrategy.revision,
-      hasBaseline: finalStrategy.baseline !== null,
-      deltaCount: finalStrategy.deltas.length,
-      priorEpochRetained: finalStrategy.priorEpoch !== null,
+    finalCognition: {
+      revision: finalBeliefLedger.revision,
+      hasPosture: finalBeliefLedger.posture !== null,
+      beliefEntryCount: finalBeliefLedger.entries.length,
+      tacticalNoteCount: finalTacticalNotes.length,
     },
     renderedPrompts,
     requestFingerprints,
@@ -719,14 +751,15 @@ export async function runPromptScenarioChain(
       providerRequests,
       decisionTraces,
       firstDiaryResponse,
-      firstStrategyResult,
+      firstCognitionResult,
       ...(followUpDiaryResponse && { followUpDiaryResponse }),
-      ...(followUpStrategyResult && { followUpStrategyResult }),
+      ...(followUpCognitionResult && { followUpCognitionResult }),
       nextLobbyResponse,
-      nextLobbyStrategyResult,
+      nextLobbyCognitionResult,
       nextVoteResponse,
-      nextVoteStrategyResult,
-      finalStrategy,
+      nextVoteCognitionResult,
+      finalBeliefLedger,
+      finalTacticalNotes,
     },
   };
 }

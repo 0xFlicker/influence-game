@@ -325,12 +325,6 @@ export async function runPowerPhase(
     text: `${gameState.getPlayerName(empoweredId)} power action: ${powerAction.action} -> ${gameState.getPlayerName(powerAction.target)}`,
   });
 
-  if (powerAction.action === "protect") {
-    empoweredAgent.updateAlly(gameState.getPlayerName(powerAction.target));
-  } else if (powerAction.action === "eliminate") {
-    empoweredAgent.updateThreat(gameState.getPlayerName(powerAction.target));
-  }
-
   await assertCanAcceptCommit(ctx);
   const { candidates, autoEliminated, shieldGranted } = gameState.determineCandidates(replacementCandidateIds);
   contextBuilder.currentPostVotePressure = null;

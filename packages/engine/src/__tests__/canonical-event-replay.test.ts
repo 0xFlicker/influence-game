@@ -789,13 +789,13 @@ describe("GameRunner canonical events", () => {
     const logger = new TranscriptLogger(resumed);
     const builder = new ContextBuilder(resumed, logger, new Map(), 3);
     const emptyContinuity = {
-      compactStrategy: {
-        lifecycle: "opening" as const,
-        baseline: null,
-        deltas: [],
-        priorEpoch: null,
+      beliefLedger: {
+        version: 1 as const,
+        posture: null,
+        entries: [],
         revision: 0,
       },
+      sceneTacticalNotes: [],
     };
     const alicePlan = compileRecallPlan({
       actorId: "alice" as UUID,
@@ -838,13 +838,13 @@ describe("GameRunner canonical events", () => {
       actorId: "alice" as UUID,
       promptClass: "strategic_decision",
       continuity: {
-        compactStrategy: {
-          lifecycle: "active",
-          baseline: "Keep Bob close while checking Cara's public commitments.",
-          deltas: ["Ask Bob for one concrete vote promise."],
-          priorEpoch: null,
+        beliefLedger: {
+          version: 1,
+          posture: "Keep Bob close while checking Cara's public commitments.",
+          entries: [],
           revision: 2,
         },
+        sceneTacticalNotes: [],
       },
       phaseContext: context,
       transcript: [],

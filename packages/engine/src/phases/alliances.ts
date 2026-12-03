@@ -368,9 +368,9 @@ function emitAllianceActionTurn(
   const playerName = player?.name ?? playerId;
   const operatorContext = resolveAllianceActionOperatorContext(ctx, action);
   const {
-    strategy: _strategy,
-    strategyDelta: _strategyDelta,
-    strategyCandidateProposed: _strategyCandidateProposed,
+    posture: _posture,
+    tacticalNote: _tacticalNote,
+    beliefUpdates: _beliefUpdates,
     ...normalizedAction
   } = action;
   ctx.logger.emitAgentTurn({

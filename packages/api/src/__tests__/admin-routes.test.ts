@@ -2266,20 +2266,20 @@ describe("admin route RBAC", () => {
       capsule.playerContinuityCapsules ?? []
     ).map((playerCapsule, index) => ({
       ...playerCapsule,
-      compactStrategy: {
-        lifecycle: "active",
-        baseline: `${privateStrategyBaseline} ${playerCapsule.playerName}`,
-        deltas: [`private refinement ${index}`],
-        priorEpoch: null,
+      beliefLedger: {
+        version: 1,
+        posture: `${privateStrategyBaseline} ${playerCapsule.playerName}`,
+        entries: [],
         revision: 1,
       },
-      notes: [
+      sceneTacticalNotes: [
         {
-          subject: "continuity",
-          note: `${privatePlayerNote} ${playerCapsule.playerName}`,
+          round: capsule.round,
+          phase: Phase.VOTE,
+          action: "vote",
+          note: `${privatePlayerNote} ${playerCapsule.playerName} ${index}`,
         },
       ],
-      roundHistory: [{ round: capsule.round, myVotes: { empower: "Mira" } }],
     }));
     capsule.houseNarrativeContinuityCapsule = {
       ...capsule.houseNarrativeContinuityCapsule!,
@@ -2381,7 +2381,8 @@ describe("admin route RBAC", () => {
     expect(serialized).not.toContain("storageBucket");
     expect(serialized).not.toContain("storageKey");
     expect(serialized).not.toContain("sourcePointers");
-    expect(serialized).not.toContain("compactStrategy");
+    expect(serialized).not.toContain("beliefLedger");
+    expect(serialized).not.toContain("sceneTacticalNotes");
     expect(serialized).not.toContain(privatePlayerNote);
     expect(serialized).not.toContain(privateStrategyBaseline);
     expect(serialized).not.toContain(privateHouseSummary);

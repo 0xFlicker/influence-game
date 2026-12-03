@@ -389,6 +389,32 @@ export async function getDeploymentAdmissionStatus(
 }
 
 /**
+ * Operator engine-cutover drain gate: requires zero in-progress games and zero
+ * active game owners before switching to a drained single-engine runtime.
+ */
+export async function assertDrainedForEngineCutover(
+  db: DrizzleDB,
+): Promise<{ ok: true } | DeploymentAdmissionFailure> {
+  try {
+    return await db.transaction(async (tx) => {
+      await lockAdmissionState(tx);
+      const activeGames = await loadActiveGames(tx);
+      const activeOwners = await countActiveGameOwners(tx);
+      if (activeGames.length > 0 || activeOwners > 0) {
+        return failure(
+          "active_games_remaining",
+          `Engine cutover requires activeGameCount === 0 (found ${activeGames.length} active games, ${activeOwners} active owners)`,
+          true,
+        );
+      }
+      return { ok: true as const };
+    });
+  } catch {
+    return unavailableFailure();
+  }
+}
+
+/**
  * Activation is valid only after the host has accepted routing ownership for
  * this exact fence. Post-switch leases do not expire operationally, so the
  * successful check cannot be displaced by a newer lease before completion.

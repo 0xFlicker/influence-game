@@ -125,46 +125,59 @@ describe("prompt scenario lab", () => {
     expect(report.canonicalElimination.survivorCount).toBe(10);
     expect(report.diary).toEqual({
       firstMessageAccepted: true,
-      firstStrategyStatus: "accepted",
+      firstCognitionStatus: "updated",
       followUpPresent: true,
-      followUpStrategyStatus: "accepted",
+      followUpCognitionStatus: "updated",
     });
     expect(report.nextEligibleDecision).toMatchObject({
       action: "lobby",
       modelActionAccepted: true,
-      strategyStatus: "no_change",
+      cognitionStatus: "no_change",
     });
     expect(report.choiceDecision).toMatchObject({
       action: "vote",
       modelActionAccepted: true,
       selectedTargetWasLiving: true,
-      strategyStatus: "accepted",
+      cognitionStatus: "updated",
     });
     expect(report.choiceDecision.legalChoiceCount).toBe(9);
-    expect(report.finalStrategy).toEqual({
-      lifecycle: "active",
-      revision: privatePack.finalStrategy.revision,
-      hasBaseline: true,
-      deltaCount: 2,
-      priorEpochRetained: false,
+    expect(report.finalCognition).toEqual({
+      revision: privatePack.finalBeliefLedger.revision,
+      hasPosture: true,
+      beliefEntryCount: privatePack.finalBeliefLedger.entries.length,
+      tacticalNoteCount: 1,
     });
-    expect(privatePack.finalStrategy).toMatchObject({
-      lifecycle: "active",
-      baseline: expect.stringContaining("Treat Luna as a consequential"),
-      deltas: [
-        expect.stringContaining("Audit Riven"),
-        expect.stringContaining("Treat Zara as the pivotal swing"),
-      ],
+    expect(privatePack.finalBeliefLedger).toMatchObject({
+      version: 1,
+      posture: expect.stringContaining("Treat Luna as a consequential"),
     });
+    expect(privatePack.finalBeliefLedger.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          targetPlayerName: "Riven",
+          stance: "suspect",
+          trust: -1,
+        }),
+        expect.objectContaining({
+          targetPlayerName: "Zara",
+          stance: "working_ally",
+          trust: 1,
+        }),
+      ]),
+    );
     expect(privatePack.canonicalEvents.some((event) => event.type === "player.eliminated")).toBe(true);
     expect(privatePack.canonicalEvents.filter((event) => event.type === "player.eliminated")).toHaveLength(2);
     expect(privatePack.providerRequests).toHaveLength(4);
+    const firstSystemPrompt = privatePack.providerRequests[0]?.instructions;
+    expect(firstSystemPrompt).toBeString();
+    // Thinking-schema calls (diary, follow-up diary, lobby) share the exact same Block A system prompt:
+    for (const request of privatePack.providerRequests.slice(0, 3)) {
+      expect(request.instructions).toBe(firstSystemPrompt);
+    }
     for (const request of privatePack.providerRequests) {
-      const systemPrompt = request.instructions;
-      expect(systemPrompt).toBeString();
-      expect(systemPrompt).toContain("## Strategy Carry-Forward");
-      expect(systemPrompt).toContain("material, actionable change");
-      expect(systemPrompt).toContain("Do not summarize the action");
+      expect(request.instructions).toContain(
+        "## Private Belief Ledger, Tactical Continuity & Seat Tools",
+      );
     }
 
     for (const request of privatePack.providerRequests.slice(1, 2)) {
@@ -175,25 +188,24 @@ describe("prompt scenario lab", () => {
           };
         };
       };
-      const description = text.format?.schema?.properties?.strategyDelta?.description;
-      expect(description).toContain("material, actionable change");
-      expect(description).toContain("Do not summarize the action");
+      expect(text.format?.schema?.properties?.posture?.description).toContain("win-path");
+      expect(text.format?.schema?.properties?.tacticalNote?.description).toContain("tactical handoff");
+      expect(text.format?.schema?.properties?.beliefUpdates?.description).toContain("Contestants whose");
     }
     const voteText = privatePack.providerRequests[3]?.text as {
       format: { schema: { properties: Record<string, { description?: unknown }> } };
     };
-    const voteDescription = voteText.format.schema.properties.strategyDelta?.description;
-    expect(voteDescription).toContain("material, actionable change");
-    expect(voteDescription).toContain("Do not summarize the action");
+    expect(voteText.format.schema.properties.posture?.description).toContain("win-path");
+    expect(voteText.format.schema.properties.tacticalNote?.description).toContain("tactical handoff");
     expect(privatePack.decisionTraces.map((trace) => trace.action)).toEqual(["diary", "diary", "lobby", "vote"]);
     expect(privatePack.nextLobbyResponse.message).toContain("judge what we do now");
     expect(privatePack.nextVoteResponse.empowerTarget).toBe("1e846a8f-4df7-4cc4-a94e-c74452769080");
-    expect(JSON.stringify(privatePack.providerRequests[2])).toContain("Audit Riven");
+    expect(JSON.stringify(privatePack.providerRequests[2])).toContain("Plausible consensus-cover voter");
     expect(JSON.stringify(privatePack.providerRequests[3])).toContain("Treat Luna as a consequential");
-    expect(JSON.stringify(privatePack.providerRequests[3])).toContain("Audit Riven");
+    expect(JSON.stringify(privatePack.providerRequests[3])).toContain("Plausible consensus-cover voter");
     expect(JSON.stringify(privatePack.providerRequests[3])).toContain("Zara has my support for empower");
     expect(JSON.stringify(privatePack.providerRequests[3])).toContain("my provisional target is **Sage**");
-    expect(JSON.stringify(privatePack.providerRequests[0])).toContain("Own Atlas as a provisional");
+    expect(JSON.stringify(privatePack.providerRequests[0])).toContain("Preserve Thane as a trusted barometer");
     expect(JSON.stringify(privatePack.providerRequests[1])).toContain("Treat Luna as a consequential");
     expect(privatePack.scenario.source).toMatchObject({
       acceptedAt: "2026-08-15",

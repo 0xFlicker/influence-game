@@ -1,56 +1,38 @@
 /**
- * Versioned private player continuity validation for supported checkpoint recovery.
- * Capsules are the only restart authority for private strategy; never invent from
- * transcript prose or operational MemoryStore rows.
+ * Versioned private player continuity validation for V2 engine checkpoint recovery.
+ *
+ * Pre-cutover V1/V2 capsules fail closed explicitly (`legacy_engine_drained_cutover`)
+ * under the drained single-engine cutover contract.
  */
 
 import {
   PLAYER_CONTINUITY_CAPSULE_VERSION,
   type PlayerContinuityCapsule,
-  type PlayerPowerActionMemoryEntry,
-  type PlayerRoundHistoryEntry,
 } from "./game-runner.types";
 import {
-  cloneCompactStrategyState,
-  isValidCompactStrategyState,
-} from "./strategy-state";
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+  isValidPlayerBeliefLedger,
+  isValidSceneTacticalNote,
+} from "./player-belief-ledger";
+
+export const LEGACY_ENGINE_DRAINED_CUTOVER_CODE = "legacy_engine_drained_cutover" as const;
+
+export class LegacyEngineDrainedCutoverError extends Error {
+  readonly code = LEGACY_ENGINE_DRAINED_CUTOVER_CODE;
+
+  constructor(message = "Pre-cutover in-progress game continuity is unsupported after drained V2 engine cutover.") {
+    super(message);
+    this.name = "LegacyEngineDrainedCutoverError";
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
-}
-
 function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
   return Object.keys(value).every((key) => allowed.has(key));
-}
-
-const POWER_ACTION_MEMORY_KEYS = new Set(["round", "action", "target"]);
-const ROUND_HISTORY_KEYS = new Set(["round", "eliminated", "empowered", "myVotes"]);
-const VOTE_MEMORY_KEYS = new Set(["empower"]);
-const NOTE_KEYS = new Set(["subject", "note"]);
-const RELATIONSHIP_KEYS = new Set(["allies", "threats"]);
-
-function isPowerActionMemoryEntry(value: unknown): value is PlayerPowerActionMemoryEntry {
-  if (!isRecord(value)) return false;
-  return hasOnlyKeys(value, POWER_ACTION_MEMORY_KEYS) &&
-    Number.isInteger(value.round) &&
-    (value.round as number) >= 0 &&
-    (value.action === "eliminate" || value.action === "protect" || value.action === "pass") &&
-    typeof value.target === "string";
-}
-
-function isRoundHistoryEntry(value: unknown): value is PlayerRoundHistoryEntry {
-  if (!isRecord(value) || !isRecord(value.myVotes)) return false;
-  return hasOnlyKeys(value, ROUND_HISTORY_KEYS) &&
-    hasOnlyKeys(value.myVotes, VOTE_MEMORY_KEYS) &&
-    Number.isInteger(value.round) &&
-    (value.round as number) >= 0 &&
-    typeof value.myVotes.empower === "string" &&
-    (value.eliminated === undefined || typeof value.eliminated === "string") &&
-    (value.empowered === undefined || typeof value.empowered === "string");
 }
 
 function hasForbiddenPrivateFields(value: unknown): boolean {
@@ -59,18 +41,15 @@ function hasForbiddenPrivateFields(value: unknown): boolean {
   for (const [key, child] of Object.entries(value)) {
     const lower = key.toLowerCase();
     if (
-      lower === "thinking" ||
-      lower === "reasoningcontext" ||
-      lower === "prompt" ||
-      lower === "response" ||
-      lower === "rawprompt" ||
-      lower === "rawresponse" ||
-      lower === "strategypacket" ||
-      lower === "reflectionsummary" ||
-      lower === "recentstrategicdecisions" ||
-      lower === "strategypacketrevisioncounter" ||
-      lower === "strategicevidenceversion" ||
-      lower === "decisionlog"
+      lower === "thinking"
+      || lower === "reasoningcontext"
+      || lower === "prompt"
+      || lower === "response"
+      || lower === "rawprompt"
+      || lower === "rawresponse"
+      || lower === "strategypacket"
+      || lower === "compactstrategy"
+      || lower === "decisionlog"
     ) {
       return true;
     }
@@ -83,45 +62,29 @@ const PLAYER_CONTINUITY_KEYS = new Set([
   "version",
   "playerId",
   "playerName",
-  "compactStrategy",
-  "notes",
-  "relationships",
-  "powerActionMemory",
-  "roundHistory",
+  "beliefLedger",
+  "sceneTacticalNotes",
 ]);
 
-function hasOnlyPlayerContinuityKeys(value: Record<string, unknown>): boolean {
-  return hasOnlyKeys(value, PLAYER_CONTINUITY_KEYS);
+export function isLegacyPreCutoverContinuityCapsule(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return value.version === 1 || value.version === 2 || "compactStrategy" in value;
 }
 
 /**
- * Structural validation for a single versioned player continuity capsule.
- * Does not check roster coverage — use validatePlayerContinuitySetForRecovery for that.
+ * Structural validation for a single V2 (`version: 3`) player continuity capsule.
  */
 export function parsePlayerContinuityCapsule(value: unknown): PlayerContinuityCapsule | null {
   if (!isRecord(value)) return null;
   if (value.version !== PLAYER_CONTINUITY_CAPSULE_VERSION) return null;
-  if (!hasOnlyPlayerContinuityKeys(value)) return null;
+  if (!hasOnlyKeys(value, PLAYER_CONTINUITY_KEYS)) return null;
   if (typeof value.playerId !== "string" || value.playerId.length === 0) return null;
   if (typeof value.playerName !== "string" || value.playerName.length === 0) return null;
-  if (!isValidCompactStrategyState(value.compactStrategy)) return null;
-  if (!Array.isArray(value.notes) || !value.notes.every((note) =>
-    isRecord(note)
-    && hasOnlyKeys(note, NOTE_KEYS)
-    && typeof note.subject === "string"
-    && typeof note.note === "string"
-  )) {
-    return null;
-  }
-  if (!isRecord(value.relationships)) return null;
-  if (!hasOnlyKeys(value.relationships, RELATIONSHIP_KEYS)) return null;
-  if (!isStringArray(value.relationships.allies) || !isStringArray(value.relationships.threats)) {
-    return null;
-  }
-  if (!Array.isArray(value.powerActionMemory) || !value.powerActionMemory.every(isPowerActionMemoryEntry)) {
-    return null;
-  }
-  if (!Array.isArray(value.roundHistory) || !value.roundHistory.every(isRoundHistoryEntry)) {
+  if (!isValidPlayerBeliefLedger(value.beliefLedger)) return null;
+  if (
+    !Array.isArray(value.sceneTacticalNotes)
+    || !value.sceneTacticalNotes.every(isValidSceneTacticalNote)
+  ) {
     return null;
   }
   if (hasForbiddenPrivateFields(value)) return null;
@@ -130,26 +93,8 @@ export function parsePlayerContinuityCapsule(value: unknown): PlayerContinuityCa
     version: PLAYER_CONTINUITY_CAPSULE_VERSION,
     playerId: value.playerId,
     playerName: value.playerName,
-    compactStrategy: cloneCompactStrategyState(value.compactStrategy),
-    notes: value.notes.map((note) => {
-      const entry = note as { subject: string; note: string };
-      return { subject: entry.subject, note: entry.note };
-    }),
-    relationships: {
-      allies: [...value.relationships.allies],
-      threats: [...value.relationships.threats],
-    },
-    powerActionMemory: value.powerActionMemory.map((entry) => ({
-      round: entry.round,
-      action: entry.action,
-      target: entry.target,
-    })),
-    roundHistory: value.roundHistory.map((entry) => ({
-      round: entry.round,
-      ...(entry.eliminated !== undefined && { eliminated: entry.eliminated }),
-      ...(entry.empowered !== undefined && { empowered: entry.empowered }),
-      myVotes: { empower: entry.myVotes.empower },
-    })),
+    beliefLedger: cloneBeliefLedger(value.beliefLedger),
+    sceneTacticalNotes: cloneSceneTacticalNotes(value.sceneTacticalNotes),
   };
 }
 
@@ -159,6 +104,7 @@ export type PlayerContinuitySetValidation =
 
 /**
  * Fail-closed validation of the complete active-player continuity set for recovery admission.
+ * Pre-cutover V1/V2 capsules fail explicitly with `legacy_engine_drained_cutover`.
  */
 export function validatePlayerContinuitySetForRecovery(params: {
   capsules: unknown;
@@ -174,6 +120,9 @@ export function validatePlayerContinuitySetForRecovery(params: {
   const parsed: PlayerContinuityCapsule[] = [];
   const seenIds = new Set<string>();
   for (const raw of params.capsules) {
+    if (isLegacyPreCutoverContinuityCapsule(raw)) {
+      return { ok: false, reason: LEGACY_ENGINE_DRAINED_CUTOVER_CODE };
+    }
     if (isRecord(raw) && "version" in raw && raw.version !== PLAYER_CONTINUITY_CAPSULE_VERSION) {
       return { ok: false, reason: "player_continuity_unsupported_version" };
     }
@@ -182,25 +131,19 @@ export function validatePlayerContinuitySetForRecovery(params: {
       return { ok: false, reason: "player_continuity_malformed" };
     }
     if (seenIds.has(capsule.playerId)) {
-      return { ok: false, reason: "player_continuity_duplicate" };
+      return { ok: false, reason: "player_continuity_duplicate_player" };
     }
     seenIds.add(capsule.playerId);
     parsed.push(capsule);
   }
 
-  const expectedIds = new Set(params.expectedPlayers.map((player) => player.id));
-  if (parsed.length !== expectedIds.size) {
-    return { ok: false, reason: "player_continuity_coverage_mismatch" };
-  }
-
-  const byId = new Map(params.expectedPlayers.map((player) => [player.id, player]));
-  for (const capsule of parsed) {
-    const expected = byId.get(capsule.playerId);
-    if (!expected) {
-      return { ok: false, reason: "player_continuity_extra" };
+  for (const expected of params.expectedPlayers) {
+    const matched = parsed.find((c) => c.playerId === expected.id);
+    if (!matched) {
+      return { ok: false, reason: `player_continuity_missing_player:${expected.id}` };
     }
-    if (expected.name !== capsule.playerName) {
-      return { ok: false, reason: "player_continuity_identity_mismatch" };
+    if (matched.playerName !== expected.name) {
+      return { ok: false, reason: `player_continuity_name_mismatch:${expected.id}` };
     }
   }
 

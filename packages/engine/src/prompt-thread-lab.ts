@@ -327,6 +327,7 @@ export async function capturePromptThreadReplay(
         ...(roster.strategyInstructions
           ? { strategyInstructions: roster.strategyInstructions }
           : {}),
+        seatToolsEnabled: false,
         ...(generatedCell
           ? {
               promptCacheLineage: generatedCell.promptCacheKey,

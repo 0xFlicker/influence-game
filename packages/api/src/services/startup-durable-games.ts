@@ -29,6 +29,7 @@ export type DurableGameStartupSkipReason =
   | "start_backoff"
   | "missing_execution_state"
   | "repair_required"
+  | "legacy_engine_drained_cutover"
   | "adoption_conflict"
   | "start_failed";
 
@@ -173,9 +174,11 @@ export async function adoptInProgressDurableGamesOnStartup(
         gameId: row.gameId,
         reason: claim.code === "missing_execution_state"
           ? "missing_execution_state"
-          : claim.code === "invalid_execution_state"
-            ? "repair_required"
-            : "adoption_conflict",
+          : claim.code === "legacy_engine_drained_cutover"
+            ? "legacy_engine_drained_cutover"
+            : claim.code === "invalid_execution_state"
+              ? "repair_required"
+              : "adoption_conflict",
         detail: claim.error,
       });
       continue;

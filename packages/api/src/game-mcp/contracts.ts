@@ -1504,14 +1504,32 @@ const thinkingProseSchema = closedObject(
   },
 );
 
+const beliefUpdateDtoSchema = closedObject(
+  ["playerName", "stance", "trust", "commitment", "threatRead"],
+  {
+    playerName: { type: "string" },
+    stance: {
+      type: "string",
+      enum: ["trusted_ally", "working_ally", "neutral", "suspect", "primary_target"],
+    },
+    trust: { type: "integer", enum: [-2, -1, 0, 1, 2] },
+    commitment: nullableStringSchema,
+    threatRead: nullableStringSchema,
+  },
+);
+
 const strategyProseSchema = closedObject(
   ["contentTrust"],
   {
     contentTrust: contentTrustSchema,
-    stage: { type: "string", const: "proposal" },
+    stage: { type: "string", enum: ["proposal", "belief_update"] },
     operation: { type: "string", enum: ["replace", "delta"] },
     submission: { type: "string", enum: ["value", "no_change", "mechanically_invalid"] },
     value: nullableStringSchema,
+    posture: nullableStringSchema,
+    tacticalNote: nullableStringSchema,
+    beliefUpdates: { type: "array", items: beliefUpdateDtoSchema },
+    toolCalls: { type: "array", items: { type: "string" } },
   },
 );
 
@@ -1661,10 +1679,14 @@ const narrativeMemberFieldsSchema = closedObject(
     // Thinking allowlist
     thinking: { type: "string" },
     // Strategy allowlist
-    strategyStage: { type: "string", const: "proposal" },
+    strategyStage: { type: "string", enum: ["proposal", "belief_update"] },
     strategyOperation: { type: "string", enum: ["replace", "delta"] },
     strategySubmission: { type: "string", enum: ["value", "no_change", "mechanically_invalid"] },
     strategyValue: { type: "string" },
+    posture: nullableStringSchema,
+    tacticalNote: nullableStringSchema,
+    beliefUpdates: { type: "array", items: beliefUpdateDtoSchema },
+    toolCalls: { type: "array", items: { type: "string" } },
   },
 );
 

@@ -15,8 +15,8 @@ import { insertGame, insertOwner } from "./durable-run-test-utils.js";
 import { setupTestDB } from "./test-utils.js";
 
 for (const value of [
-  { empower: "mira-id", thinking: "Keep my ally in control.", strategyDelta: null },
-  { empower: "mira-id", message: "Mira.", strategyDelta: null },
+  { empower: "mira-id", thinking: "Keep my ally in control.", posture: null, tacticalNote: null, beliefUpdates: [] },
+  { empower: "mira-id", message: "Mira.", posture: null, tacticalNote: null, beliefUpdates: [] },
 ]) test(`replays a persisted v1 decision in its planned slot: ${JSON.stringify(value)}`, async () => {
   const db = await setupTestDB();
   const gameId = await insertGame(db, { status: "in_progress", config: {} });

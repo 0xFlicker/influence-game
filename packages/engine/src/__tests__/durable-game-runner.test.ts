@@ -27,7 +27,7 @@ import type {
 } from "../game-runner.types";
 import { createUUID, GameState } from "../game-state";
 import { seededRandom } from "../seeded-random";
-import { createOpeningStrategyState } from "../strategy-state";
+import { createOpeningBeliefLedger } from "../player-belief-ledger";
 import { Phase } from "../types";
 import { replayCanonicalEvents } from "../game-projection";
 import type { RetrospectiveInputV1 } from "../retrospective";
@@ -315,27 +315,81 @@ class DurableNarrativeHouse extends TemplateHouseInterviewer {
 class SelfMutatingLobbyAgent extends ObservedAgent {
   liveAllies: string[] = [];
 
+  getBeliefLedger() {
+    return {
+      ...createOpeningBeliefLedger(),
+      entries: this.liveAllies.map((name) => ({
+        targetPlayerId: name.toLowerCase(),
+        targetPlayerName: name,
+        stance: "trusted_ally" as const,
+        trust: 2 as const,
+        commitment: null,
+        threatRead: null,
+        updatedRound: 1,
+      })),
+    };
+  }
+
   getContinuityCapsule() {
     return {
-      version: 2 as const,
-      compactStrategy: createOpeningStrategyState(),
-      notes: [],
-      relationships: { allies: [...this.liveAllies], threats: [] },
-      powerActionMemory: [],
-      roundHistory: [],
+      version: 3 as const,
+      beliefLedger: this.getBeliefLedger(),
+      sceneTacticalNotes: [],
     };
   }
 
   restoreContinuityCapsule(capsule: Parameters<NonNullable<import("../game-runner.types").IAgent["restoreContinuityCapsule"]>>[0]): void {
-    this.liveAllies = [...capsule.relationships.allies];
+    this.liveAllies = capsule.beliefLedger.entries.map((entry) => entry.targetPlayerName);
   }
 
-  override updateAlly(name: string): void {
-    if (!this.liveAllies.includes(name)) this.liveAllies.push(name);
+  commitCognitionCandidate(
+    ...args: Parameters<NonNullable<import("../game-runner.types").IAgent["commitCognitionCandidate"]>>
+  ): ReturnType<NonNullable<import("../game-runner.types").IAgent["commitCognitionCandidate"]>> {
+    const [candidate] = args;
+    const updates = Array.isArray(candidate.beliefUpdates) ? candidate.beliefUpdates : [];
+    for (const u of updates) {
+      if (
+        u
+        && typeof u === "object"
+        && "stance" in u
+        && "player" in u
+        && u.stance === "trusted_ally"
+        && typeof u.player === "string"
+        && !this.liveAllies.includes(u.player)
+      ) {
+        this.liveAllies.push(u.player);
+      }
+    }
+    const ledger = this.getBeliefLedger();
+    return {
+      status: "updated",
+      previousRevision: 0,
+      resultingRevision: 1,
+      updatedPosture: null,
+      addedTacticalNote: null,
+      appliedBeliefUpdates: ledger.entries,
+      ledger,
+      sceneTacticalNotes: [],
+    };
   }
 
   override async getLobbyMessage(ctx: PhaseContext) {
-    this.updateAlly("Beta");
+    this.commitCognitionCandidate(
+      {
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [
+          {
+            player: "Beta",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: null,
+            threatRead: null,
+          },
+        ],
+      },
+      { round: ctx.round, phase: ctx.phase, action: "lobby", roster: ctx.alivePlayers },
+    );
     return super.getLobbyMessage(ctx);
   }
 }

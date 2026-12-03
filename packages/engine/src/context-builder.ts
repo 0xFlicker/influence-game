@@ -1,3 +1,4 @@
+import { compileCompletedRoundDigests } from "./round-digest";
 import { huddleSessionId } from "./open-conversation";
 /**
  * Influence Game - Context Builder
@@ -256,9 +257,24 @@ export class ContextBuilder {
         const vec = this.memoryEmbeddings.get(entry.entrySequence);
         if (vec) embeddingsByLocalSequence.set(localSequence, vec);
       }
-      return { ...entry, entrySequence: localSequence };
+      return { ...entry, entrySequence: localSequence, timestamp: 0 };
     });
     return { transcript, embeddingsByLocalSequence };
+  }
+
+  private actorCanonicalEventsSnapshot(agentId: UUID): CanonicalGameEvent[] {
+    const events = this.gameState.getCanonicalEvents();
+    const resolvedFormats = new Map(
+      events
+        .filter(
+          (event): event is Extract<CanonicalGameEvent, { type: "format.resolved" }> =>
+            event.type === "format.resolved",
+        )
+        .map((event) => [`${event.round}:${event.payload.formatId}`, event.sequence] as const),
+    );
+    return events
+      .filter((event) => this.canonicalEventVisibleToAgent(event, agentId, resolvedFormats))
+      .map((event, index) => ({ ...event, sequence: index + 1 }));
   }
 
   private huddleRecallTranscript(agentId: UUID): TranscriptEntry[] {
@@ -1002,6 +1018,12 @@ export class ContextBuilder {
       twoNamesBoard: this.buildTwoNamesBoard(agentId, phase, extra?.twoNamesReplacementRemovedId),
       restrictedHistoryLegality: this.buildRestrictedHistoryLegality(agentId, formatPressure),
       revealedVoteLedger: this.revealedVoteLedger.map((entry) => ({ ...entry })),
+      completedRoundDigests: compileCompletedRoundDigests({
+        events: this.gameState.getCanonicalEvents(),
+        transcript: this.logger.transcript,
+        selfId: agentId,
+        currentRound: this.gameState.round,
+      }),
       gameEventRecord: this.buildGameEventRecord(agentId),
       publicTranscriptContext: this.buildPublicTranscriptContext(),
       judgmentQuestionHistory: this.buildJudgmentQuestionHistory(),
@@ -1090,9 +1112,9 @@ export class ContextBuilder {
       phase: params.phase,
       phaseContext: base,
     });
+    const { transcript, embeddingsByLocalSequence } =
+      this.actorRecallTranscriptAndEmbeddings(params.agentId);
     if (this.privateRecallSelectionSink) {
-      const { transcript, embeddingsByLocalSequence } =
-        this.actorRecallTranscriptAndEmbeddings(params.agentId);
       this.privateRecallSelectionSink({
         actorId: params.agentId,
         promptClass,
@@ -1128,6 +1150,11 @@ export class ContextBuilder {
       ...base,
       recallPromptClass: promptClass,
       recallPlan: plan,
+      seatAuthorizedTranscript: transcript,
+      canonicalEventsSnapshot: this.actorCanonicalEventsSnapshot(params.agentId),
+      ...(embeddingsByLocalSequence.size > 0 && {
+        seatMemoryEmbeddings: embeddingsByLocalSequence,
+      }),
     };
   }
 

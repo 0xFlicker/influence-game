@@ -146,6 +146,17 @@ function extractThoughtSummaries(steps: readonly Interactions.Step[]): string[] 
   return parts;
 }
 
+function safeGoogleArgs(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 export class GoogleProviderAdapter implements LlmProviderAdapter {
   readonly id = "google";
   constructor(private readonly client: GoogleGenAI) {}
@@ -163,14 +174,28 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
     const steps: Interactions.Step[] = [];
     const system: string[] = [];
     for (const message of invocation.messages) {
-      if (message.toolCalls?.length || message.role === "tool" || message.toolCallId) {
-        throw new Error("Google decision adapter does not accept tool history");
-      }
       if (message.images?.length && (message.role !== "user" || !runtime.modelCapabilities.supportsImageInput)) {
         throw new Error("Images require a vision-capable user message");
       }
       if (message.role === "system" || message.role === "developer") {
         if (message.content) system.push(message.content);
+        continue;
+      }
+      if (message.role === "tool") {
+        const prevStepType = steps.at(-1)?.type;
+        if (
+          typeof message.toolCallId !== "string"
+          || message.toolCallId.trim().length === 0
+          || (prevStepType !== "function_call" && prevStepType !== "function_result")
+        ) {
+          throw new Error("Google function_result requires a preceding function_call step and call_id");
+        }
+        steps.push({
+          type: "function_result",
+          name: message.name ?? "tool",
+          call_id: message.toolCallId,
+          result: message.content ?? "",
+        } as Interactions.Step);
         continue;
       }
       if (message.role === "user") {
@@ -179,15 +204,40 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
           ...(message.images?.map((image) => imageContent(image.url)) ?? []),
         ];
         steps.push({ type: "user_input", content });
-      } else {
-        steps.push({
-          type: "model_output",
-          content: message.content ? [{ type: "text", text: message.content }] : [],
-        });
+        continue;
       }
+      if (
+        message.nativeAssistantTurn?.transport === "google.interactions"
+        && Array.isArray(message.nativeAssistantTurn.payload)
+      ) {
+        steps.push(...(message.nativeAssistantTurn.payload as Interactions.Step[]));
+        continue;
+      }
+      if (message.toolCalls?.length) {
+        if (message.content) {
+          steps.push({
+            type: "model_output",
+            content: [{ type: "text", text: message.content }],
+          });
+        }
+        for (const [idx, call] of message.toolCalls.entries()) {
+          steps.push({
+            type: "function_call",
+            id: call.id ?? `fc_${idx}`,
+            name: call.name,
+            arguments: safeGoogleArgs(call.arguments),
+          } as Interactions.Step);
+        }
+        continue;
+      }
+      steps.push({
+        type: "model_output",
+        content: message.content ? [{ type: "text", text: message.content }] : [],
+      });
     }
-    if (!steps.length || steps.at(-1)?.type !== "user_input") {
-      throw new Error("Google requires a final user turn; assistant prefilling is unsupported");
+    const lastType = steps.at(-1)?.type;
+    if (!steps.length || (lastType !== "user_input" && lastType !== "function_result")) {
+      throw new Error("Google requires a final user or function_result turn; assistant prefilling is unsupported");
     }
     const effort = runtime.reasoningPolicy === "action-policy"
       ? invocation.reasoning?.effort ?? "low"
@@ -205,6 +255,14 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
       background: false,
       service_tier: runtime.googleServiceTier ?? "standard",
       ...(system.length && { system_instruction: system.join("\n\n") }),
+      ...(invocation.tools?.length && {
+        tools: invocation.tools.map((tool) => ({
+          type: "function" as const,
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters,
+        })),
+      }),
       generation_config: {
         max_output_tokens: outputTokenLimit,
         ...(native.thinking === "level" && {
@@ -258,7 +316,7 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
     ) {
       fail("undecodable_structured_output", `Google interaction stopped with status ${response.status}`, true);
     }
-    if (response.status !== "completed") {
+    if (response.status !== "completed" && response.status !== "requires_action") {
       fail("malformed_output", `Unexpected Google interaction status: ${response.status}`);
     }
     if (!Array.isArray(response.steps)) {
@@ -267,8 +325,54 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
     if (!response.usage) {
       fail("malformed_output", "Google interaction response is missing usage");
     }
-    if (response.steps.some((step) => step.type !== "thought" && step.type !== "model_output")) {
+    if (
+      response.steps.some(
+        (step) =>
+          step.type !== "thought"
+          && step.type !== "model_output"
+          && step.type !== "function_call",
+      )
+    ) {
       fail("malformed_output", "Unexpected Google interaction step");
+    }
+    const thoughtParts = extractThoughtSummaries(response.steps);
+    const functionCallSteps = response.steps.filter(
+      (step): step is Extract<Interactions.Step, { type: "function_call" }> =>
+        step.type === "function_call",
+    );
+    const toolsConfigured = Array.isArray(requestBody.tools) && requestBody.tools.length > 0;
+    if (functionCallSteps.length > 0) {
+      if (!toolsConfigured) {
+        fail("malformed_output", "Unexpected Google function_call step when no tools were configured");
+      }
+      const toolCalls = functionCallSteps.map((step, idx) => ({
+        id: step.id ?? `fc_${idx}`,
+        name: step.name ?? "",
+        arguments: JSON.stringify(step.arguments ?? {}),
+      }));
+      return {
+        transport: request.transport,
+        nativeResponse,
+        responseId: response.id,
+        ...(requestId && { requestId }),
+        toolCalls,
+        stopReason: response.status,
+        accounting,
+        serviceTier: accounting.effectiveServiceTier,
+        nativeAssistantTurn: {
+          transport: request.transport,
+          payload: response.steps,
+        },
+        ...(thoughtParts.length && {
+          reasoning: {
+            summary: {
+              mode: "auto",
+              text: thoughtParts.join("\n\n"),
+              parts: thoughtParts,
+            },
+          },
+        }),
+      };
     }
     const texts: string[] = [];
     for (const step of response.steps) {
@@ -282,7 +386,6 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
     if (!text) {
       fail("empty_output", "Expected a complete Google text response");
     }
-    const thoughtParts = extractThoughtSummaries(response.steps);
     return {
       transport: request.transport,
       nativeResponse,

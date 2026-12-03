@@ -2,14 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { ContextBuilder } from "../context-builder";
 import { GameState } from "../game-state";
 import type {
-  CompactStrategyApplicationResult,
-  CompactStrategyCandidate,
-  CompactStrategyDecisionBoundary,
-  CompactStrategyState,
+  CognitionTurnApplicationResult,
+  CognitionTurnCandidate,
   IAgent,
   MingleTurnAction,
   PhaseContext,
+  PlayerBeliefLedger,
   RecallContinuitySnapshot,
+  SceneTacticalNote,
 } from "../game-runner.types";
 import {
   commitMingleTurnMovements,
@@ -24,10 +24,11 @@ import { MockAgent } from "./mock-agent";
 import { beginMingleWindow, advanceMingleWindow, finishMingleWindow, type MingleWindowState } from "../phases/mingle";
 import { emptyRecallContinuitySnapshot } from "../context-recall-plan";
 import {
-  applyStrategyCandidate,
-  cloneCompactStrategyState,
-  createOpeningStrategyState,
-} from "../strategy-state";
+  applyCognitionTurnUpdate,
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+  createOpeningBeliefLedger,
+} from "../player-belief-ledger";
 
 const PLAYERS = [
   { id: "a", name: "A" },
@@ -40,7 +41,8 @@ const PLAYERS = [
 class TurnAgent {
   readonly histories: Array<Array<{ from: string; text: string }>> = [];
   readonly contexts: PhaseContext[] = [];
-  private compactStrategyState = createOpeningStrategyState();
+  private beliefLedger = createOpeningBeliefLedger();
+  private tacticalNotes: SceneTacticalNote[] = [];
 
   constructor(
     readonly id: UUID,
@@ -53,15 +55,25 @@ class TurnAgent {
   getRecallContinuitySnapshot(): RecallContinuitySnapshot {
     return emptyRecallContinuitySnapshot();
   }
-  getCompactStrategyState(): CompactStrategyState {
-    return cloneCompactStrategyState(this.compactStrategyState);
+  getBeliefLedger(): PlayerBeliefLedger {
+    return cloneBeliefLedger(this.beliefLedger);
   }
-  commitCompactStrategyCandidate(
-    boundary: CompactStrategyDecisionBoundary,
-    candidate: CompactStrategyCandidate,
-  ): CompactStrategyApplicationResult {
-    const result = applyStrategyCandidate(this.compactStrategyState, boundary, candidate);
-    this.compactStrategyState = result.state;
+  getSceneTacticalNotes(): SceneTacticalNote[] {
+    return cloneSceneTacticalNotes(this.tacticalNotes);
+  }
+  commitCognitionCandidate(
+    candidate: CognitionTurnCandidate,
+  ): CognitionTurnApplicationResult {
+    const result = applyCognitionTurnUpdate(this.beliefLedger, this.tacticalNotes, {
+      selfId: this.id,
+      round: 1,
+      phase: Phase.MINGLE_I,
+      action: "mingle-turn",
+      roster: PLAYERS,
+      candidate,
+    });
+    this.beliefLedger = result.ledger;
+    this.tacticalNotes = result.sceneTacticalNotes;
     return result;
   }
   async takeMingleTurn(
@@ -105,7 +117,7 @@ function harness() {
     gotoRoomId: 3,
     gotoPlayerName: null,
     thinking: "move later",
-    strategyDelta: "Use movement to test whether B follows.",
+    tacticalNote: "Use movement to test whether B follows.",
   }]);
   const b = new TurnAgent("b", "B", [{
     message: "B answers",
@@ -113,7 +125,7 @@ function harness() {
     gotoRoomId: null,
     gotoPlayerName: null,
     thinking: "stay",
-    strategyDelta: "Hold the room and make A reveal the plan.",
+    tacticalNote: "Hold the room and make A reveal the plan.",
   }]);
   const agents = new Map<UUID, IAgent>([
     ["a", a as unknown as IAgent],
@@ -220,14 +232,14 @@ describe("shared Mingle turn execution", () => {
     expect(mingleInbox.get("b")).toEqual([{ from: "A", text: "A opens" }]);
     expect(logger.transcript.filter((entry) => entry.scope === "mingle").map((entry) => entry.text))
       .toEqual(["A opens", "B answers"]);
-    expect(a.getCompactStrategyState()).toMatchObject({
-      revision: 1,
-      deltas: ["Use movement to test whether B follows."],
-    });
-    expect(b.getCompactStrategyState()).toMatchObject({
-      revision: 1,
-      deltas: ["Hold the room and make A reveal the plan."],
-    });
+    expect(a.getBeliefLedger().revision).toBe(1);
+    expect(a.getSceneTacticalNotes().map((n) => n.note)).toEqual([
+      "Use movement to test whether B follows.",
+    ]);
+    expect(b.getBeliefLedger().revision).toBe(1);
+    expect(b.getSceneTacticalNotes().map((n) => n.note)).toEqual([
+      "Hold the room and make A reveal the plan.",
+    ]);
 
     const frozenRooms = new Map<UUID, number>([["a", 2], ["b", 2]]);
     const frozen = commitMingleTurnMovements({
@@ -324,6 +336,7 @@ describe("shared Mingle turn execution", () => {
       conversationHistory: [],
     })).rejects.toThrow("stale execution owner");
 
-    expect(a.getCompactStrategyState()).toEqual(createOpeningStrategyState());
+    expect(a.getBeliefLedger()).toEqual(createOpeningBeliefLedger());
+    expect(a.getSceneTacticalNotes()).toEqual([]);
   });
 });

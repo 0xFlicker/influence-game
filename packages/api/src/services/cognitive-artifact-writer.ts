@@ -73,6 +73,16 @@ function extractStrategyPayload(
   trace: PrivateDecisionTrace,
   capture: Record<string, unknown>,
 ): Record<string, unknown> | null {
+  if (trace.cognitionCandidate) {
+    return {
+      capture,
+      stage: "belief_update",
+      cognitionCandidate: trace.cognitionCandidate,
+      ...(trace.toolExchangeHistory?.length
+        ? { toolExchangeHistory: trace.toolExchangeHistory }
+        : {}),
+    };
+  }
   if (!trace.strategyCandidate) return null;
   return {
     capture,
@@ -89,6 +99,9 @@ export function extractCognitiveArtifactDrafts(
   const reasoningContext = nonEmptyText(trace.reasoningContext);
   const providerReasoningSummary = nonEmptyText(trace.providerReasoningSummary?.text);
   const thinking = nonEmptyText(trace.emittedThinking);
+  const toolExchangeHistory = trace.toolExchangeHistory?.length
+    ? trace.toolExchangeHistory
+    : undefined;
 
   if (reasoningContext || providerReasoningSummary) {
     drafts.push({
@@ -96,6 +109,10 @@ export function extractCognitiveArtifactDrafts(
       payload: {
         ...(reasoningContext && { reasoningContext }),
         ...(providerReasoningSummary && { reasoningSummary: providerReasoningSummary }),
+        ...(toolExchangeHistory && {
+          toolCallCount: toolExchangeHistory.length,
+          toolNames: toolExchangeHistory.map((step) => step.toolName),
+        }),
         capture,
       },
     });

@@ -1,8 +1,9 @@
 import { randomUUID } from "crypto";
 import {
   GameState,
+  PLAYER_CONTINUITY_CAPSULE_VERSION,
   Phase,
-  createOpeningStrategyState,
+  createOpeningBeliefLedger,
   replayCanonicalEvents,
   buildActorWitness,
   buildPhaseAccumulatorRegistry,
@@ -302,14 +303,11 @@ export function buildPositivePlayerContinuityCapsules(_capsule: GameCheckpointCa
     { playerId: "mira", playerName: "Mira" },
     { playerId: "nyx", playerName: "Nyx" },
   ].map((player) => ({
-    version: 2 as const,
+    version: PLAYER_CONTINUITY_CAPSULE_VERSION,
     playerId: player.playerId,
     playerName: player.playerName,
-    compactStrategy: createOpeningStrategyState(),
-    notes: [],
-    relationships: { allies: [], threats: [] },
-    powerActionMemory: [],
-    roundHistory: [],
+    beliefLedger: createOpeningBeliefLedger(),
+    sceneTacticalNotes: [],
   }));
 }
 

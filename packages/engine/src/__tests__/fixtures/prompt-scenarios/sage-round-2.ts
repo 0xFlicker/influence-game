@@ -235,22 +235,40 @@ export const ACCEPTED_SAGE_ROUND_2_SCENARIO = {
     ],
   },
   continuity: {
-    compactStrategy: {
-      lifecycle: "active",
-      baseline: "Own Atlas as a provisional, evidence-based anchor rather than a personal vendetta; preserve Thane as a trusted barometer, audit the six-person bloc after the public empower receipts, and quietly identify who profited from the first cut.",
-      deltas: [
-        "Set Lyra as a provisional target and move to Room 1 to gather another signal; preserve flexibility rather than lock the bloc prematurely.",
-        "Hold Lyra as the provisional target; defend Thane without overcommitting, and use Room 2 to test whether the broader vote bloc supports Lyra.",
-        "Survival posture: frame the Sage vote as a coordinated pile-on after an answered receipt, consolidate the existing Lyra counterbloc, and preserve Luna as the tie-break audience.",
-        "Formalize the four-person Lyra counterbloc while maintaining a single evidence-based pivot condition.",
-        "Consolidate the five-person Lyra bloc through ballot lock, while preserving the agreed single-pivot condition if the count fails or materially stronger evidence emerges.",
-        "Hold the Lyra bloc through ballot lock, while watching whether the opposing Sage votes consolidate enough to make Luna’s tiebreak decisive.",
-        "Formalize the four-person Lyra bloc through ballot lock, while preserving the single-pivot condition if the count fails or materially stronger evidence emerges.",
-        "Maintain Lyra as the pressure target while treating the Sage pile-on and Luna's tiebreak posture as the immediate survival risk.",
-      ],
-      priorEpoch: null,
+    beliefLedger: {
+      version: 1,
+      posture:
+        "Preserve Thane as a trusted barometer, audit the six-person bloc after public empower receipts, and consolidate a counterbloc if pressure returns.",
+      entries: [
+        {
+          targetPlayerId: players.Thane.id,
+          targetPlayerName: players.Thane.name,
+          stance: "trusted_ally" as const,
+          trust: 2 as const,
+          commitment: "Mutual reality check",
+          threatRead: "Reliable barometer",
+          updatedRound: 2,
+        },
+        {
+          targetPlayerId: players.Lyra.id,
+          targetPlayerName: players.Lyra.name,
+          stance: "primary_target" as const,
+          trust: -1 as const,
+          commitment: null,
+          threatRead: "Repeatedly auditing my Round 1 vote",
+          updatedRound: 2,
+        },
+      ].sort((a, b) => a.targetPlayerId.localeCompare(b.targetPlayerId)),
       revision: 18,
     },
+    sceneTacticalNotes: [
+      {
+        round: 2,
+        phase: Phase.FORMAT_MINGLE,
+        action: "mingle-turn",
+        note: "Hold the Lyra counterbloc while watching Luna's tiebreak posture.",
+      },
+    ],
   },
   transcript: baseTranscript,
   eliminatedPlayerId: players.Lyra.id,
@@ -259,14 +277,34 @@ export const ACCEPTED_SAGE_ROUND_2_SCENARIO = {
     firstResponse: {
       message: "I still see Luna as a genuine barometer—but a barometer can be calibrated by the weather around it. She did make the call, and I respect that she put her name behind an accountability test; at the same time, the room’s smooth agreement gave her very little resistance to measure herself against, and Lyra’s warning is still ringing in my ears. I’m not planning revenge on Luna, but I am watching who keeps borrowing her certainty—and quietly building connections outside that current.",
       thinking: "Luna was not merely carried by consensus: she made a consequential call, but the smooth agreement may have made that call easier and less independently tested. Her vote against me matters, yet I should distinguish a principled accountability test from a personal threat. Lyra’s warning reinforces my need to audit the coalition and build relationships beyond the obvious bloc, without rushing into revenge.",
-      strategy: "Treat Luna as a consequential, potentially principled swing rather than a protected ally; preserve the relationship while auditing who shaped her consensus and expanding beyond the current bloc.",
+      posture: "Treat Luna as a consequential swing rather than a protected ally; audit who shaped her consensus and expand beyond the current bloc.",
+      tacticalNote: null,
+      beliefUpdates: [
+        {
+          player: players.Luna.name,
+          stance: "neutral",
+          trust: 0,
+          commitment: null,
+          threatRead: "Principled swing whose consensus needs independent testing",
+        },
+      ],
     },
     followUp: {
       question: "You say you’re watching who keeps borrowing Luna’s certainty and building connections outside her current, but you voted to empower Luna alongside nearly everyone else; which specific player—Vera, Thane, or someone quieter—do you suspect is using that consensus as cover?",
       response: {
         message: "The quieter player I’m watching is Riven. Vera at least announces her discomfort theatrically, and Thane has been plain with me; Riven’s vote for me was wrapped in such warm language that it could be either genuine accountability or very elegant cover. My next move is to ask Riven what evidence would actually change their mind—and to keep Luna close enough that I can tell whether she is making her own weather or merely reporting it.",
         thinking: "Riven is the quieter player whose language feels most consensus-compatible: warm, reasonable, and able to turn a trust vote into an accountability test. Vera is more transparent because she announces her theatrical discomfort, while Thane has been direct and remains a useful reality check. I should not overcommit to suspicion; I need to test Riven privately and keep Luna engaged without treating her as safe.",
-        strategyDelta: "Audit Riven as the most plausible consensus-cover player; preserve Thane and cautiously maintain Luna while testing her independence.",
+        posture: null,
+        tacticalNote: "Test Riven privately on what evidence would change their mind.",
+        beliefUpdates: [
+          {
+            player: players.Riven.name,
+            stance: "suspect",
+            trust: -1,
+            commitment: null,
+            threatRead: "Plausible consensus-cover voter",
+          },
+        ],
       },
     },
   },
@@ -274,7 +312,9 @@ export const ACCEPTED_SAGE_ROUND_2_SCENARIO = {
     response: {
       thinking: "I need to survive the apparent accountability pile-on without sounding desperate. Frame the Thane vote as answered, distinguish current conduct from historical receipt, and place Lyra's repeated auditing as the live pressure point while respecting Zara's likely empowerment.",
       message: "I answered for Thane. Lyra, repeating the audit is not new evidence. Zara, judge what we do now rather than inheriting someone else’s verdict.",
-      strategyDelta: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
     },
   },
   nextVote: {
@@ -283,7 +323,17 @@ export const ACCEPTED_SAGE_ROUND_2_SCENARIO = {
     response: {
       thinking: "Zara is the strongest chooser seat this round. She has broad support, has explicitly resisted inheriting a script, and—unlike Thane or Orion—has not publicly committed to making me the target. Empowering her gives the stated independence a real test while preserving a relationship I may still need regardless of tonight’s format.",
       empower: players.Zara.name,
-      strategyDelta: "Treat Zara as the pivotal swing: support her independence, but prepare for the possibility that her current-standard language still resolves against me.",
+      posture: null,
+      tacticalNote: "Support Zara's independence while watching whether her current-standard language resolves against me.",
+      beliefUpdates: [
+        {
+          player: players.Zara.name,
+          stance: "working_ally",
+          trust: 1,
+          commitment: "Empowered for independent chooser test",
+          threatRead: "Pivotal swing",
+        },
+      ],
     },
   },
 } satisfies PromptScenarioChain;

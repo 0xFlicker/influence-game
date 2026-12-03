@@ -20,9 +20,10 @@ import type {
   TranscriptEntry,
 } from "./game-runner.types";
 import {
-  cloneCompactStrategyState,
-  createOpeningStrategyState,
-} from "./strategy-state";
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+  createOpeningBeliefLedger,
+} from "./player-belief-ledger";
 import {
   formatAllianceHuddleFact,
   formatAllianceHuddleFacts,
@@ -76,7 +77,8 @@ export const RECALL_BUDGET_ENVELOPES: Readonly<Record<RecallPromptClass, RecallB
 /** Empty continuity when an agent does not implement the snapshot accessor (e.g. mocks). */
 export function emptyRecallContinuitySnapshot(): RecallContinuitySnapshot {
   return {
-    compactStrategy: createOpeningStrategyState(),
+    beliefLedger: createOpeningBeliefLedger(),
+    sceneTacticalNotes: [],
   };
 }
 
@@ -108,7 +110,8 @@ export function buildRecallEvidenceBoundaryKey(params: {
   const payload = {
     actorId,
     promptClass,
-    compactStrategy: cloneCompactStrategyState(continuity.compactStrategy),
+    beliefLedger: cloneBeliefLedger(continuity.beliefLedger),
+    sceneTacticalNotes: cloneSceneTacticalNotes(continuity.sceneTacticalNotes),
     board: {
       round: phaseContext.round,
       phase: phaseContext.phase,
@@ -236,9 +239,8 @@ export const RECALL_PROMOTION_TOKEN_REDUCTION_TARGET = 0.5;
 export interface RecallProtectedCoverageExpectation {
   /** Board Contract is always required on every compiled plan. */
   requireBoardContract: boolean;
-  /** Engine-owned compact strategy revision and lifecycle. */
-  strategyRevision: number;
-  strategyLifecycle: RecallContinuitySnapshot["compactStrategy"]["lifecycle"];
+  /** Engine-owned belief ledger revision. */
+  beliefRevision: number;
   /** Official huddle outcome ids that must remain in the protected lane. */
   huddleOutcomeIds: readonly string[];
 }
@@ -350,10 +352,7 @@ function checkProtectedCoverage(
       return false;
     }
   }
-  if (
-    plan.protected.compactStrategy.revision !== expected.strategyRevision
-    || plan.protected.compactStrategy.lifecycle !== expected.strategyLifecycle
-  ) {
+  if (plan.protected.beliefLedger.revision !== expected.beliefRevision) {
     return false;
   }
   const presentHuddleIds = new Set(plan.protected.huddleOutcomes.map((o) => o.id));
@@ -380,8 +379,7 @@ export function expectedProtectedCoverageFromInputs(params: {
   );
   return {
     requireBoardContract: true,
-    strategyRevision: params.continuity.compactStrategy.revision,
-    strategyLifecycle: params.continuity.compactStrategy.lifecycle,
+    beliefRevision: params.continuity.beliefLedger.revision,
     huddleOutcomeIds,
   };
 }
@@ -711,6 +709,13 @@ function compileRecallPrioritySpeakerTokens(params: {
   for (const player of params.phaseContext.alivePlayers) {
     if (!typedIds.has(player.id)) continue;
     addNameTokens(priority, player.name);
+  }
+  const aliveSet = new Set(params.phaseContext.alivePlayers.map((p) => p.id));
+  for (const entry of params.continuity.beliefLedger.entries) {
+    if (!aliveSet.has(entry.targetPlayerId)) continue;
+    if (entry.stance === "primary_target" || entry.stance === "trusted_ally") {
+      addNameTokens(priority, entry.targetPlayerName);
+    }
   }
   const selfLower = params.phaseContext.selfName.trim().toLowerCase();
   for (const mateName of params.phaseContext.roomMates ?? []) {
@@ -1087,7 +1092,8 @@ export function compileRecallPlan(params: CompileRecallPlanParams): RecallPlan {
 
   const boardContract = projectBoardContractFacts(phaseContext);
   const huddleOutcomes = projectProtectedHuddleOutcomes(phaseContext);
-  const compactStrategy = cloneCompactStrategyState(continuity.compactStrategy);
+  const beliefLedger = cloneBeliefLedger(continuity.beliefLedger);
+  const sceneTacticalNotes = cloneSceneTacticalNotes(continuity.sceneTacticalNotes);
   const currentReceipts = {
     recentDecisions: (phaseContext.recentDecisions ?? []).map((d) => ({ ...d })),
     revealedVoteLedger: (phaseContext.revealedVoteLedger ?? []).map((e) => ({ ...e })),
@@ -1095,7 +1101,8 @@ export function compileRecallPlan(params: CompileRecallPlanParams): RecallPlan {
 
   const protectedLane = {
     boardContract,
-    compactStrategy,
+    beliefLedger,
+    sceneTacticalNotes,
     huddleOutcomes,
     currentReceipts,
   };

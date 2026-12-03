@@ -1,0 +1,841 @@
+import Anthropic from "@anthropic-ai/sdk";
+import type { Message } from "@anthropic-ai/sdk/resources/messages";
+import type { GoogleGenAI, GoogleGenAIInteraction } from "@google/genai";
+import { describe, expect, it } from "bun:test";
+import type OpenAI from "openai";
+import { InfluenceAgent } from "../agent";
+import { AnthropicProviderAdapter } from "../anthropic-provider-adapter";
+import { GameState } from "../game-state";
+import type { PhaseContext, PrivateDecisionTrace, TranscriptEntry } from "../game-runner.types";
+import { GoogleProviderAdapter } from "../google-provider-adapter";
+import type { LlmProviderRuntime } from "../llm-client";
+import { MODEL_CATALOG, modelCatalogEntryById } from "../model-catalog";
+import type { ModelInvocation, ProviderModelOutcome } from "../model-invocation";
+import { createOpeningBeliefLedger } from "../player-belief-ledger";
+import { createProviderAdapter, executeModelInvocation } from "../provider-adapters";
+import { ProviderExecutionCoordinator } from "../provider-execution";
+import { createSeatToolBridge } from "../seat-tool-bridge";
+import { Phase } from "../types";
+
+const CAST = [
+  { id: "atlas-id", name: "Atlas" },
+  { id: "mira-id", name: "Mira" },
+  { id: "vera-id", name: "Vera" },
+  { id: "sage-id", name: "Sage" },
+  { id: "nyx-id", name: "Nyx" },
+] as const;
+
+describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", () => {
+  it("fences search_memory, lookup_player_dossier, and lookup_round_facts strictly to selfId", () => {
+    const gs = new GameState([...CAST], {
+      gameId: "seat-fence-game",
+      now: () => 1_700_000_000_000,
+    });
+    gs.startRound();
+    gs.recordVote("atlas-id", "mira-id");
+    gs.recordVote("mira-id", "atlas-id");
+    gs.recordVote("vera-id", "mira-id");
+    gs.recordVote("sage-id", "mira-id");
+    gs.recordVote("nyx-id", "vera-id");
+    gs.setEmpowered("mira-id", "initial");
+
+    gs.recordFormatMenu("mira-id", ["vote_bomb", "majority_elimination"]);
+    gs.recordFormatSelected("mira-id", "vote_bomb");
+    // Sealed Vote Bomb ballots: Atlas must see ONLY Atlas's own ballot, never Mira's or Vera's!
+    gs.recordFormatBallot({ formatId: "vote_bomb", voterId: "atlas-id", targetId: "vera-id" });
+    gs.recordFormatBallot({ formatId: "vote_bomb", voterId: "mira-id", targetId: "sage-id" });
+    gs.recordFormatBallot({ formatId: "vote_bomb", voterId: "vera-id", targetId: "sage-id" });
+    gs.recordFormatBallot({ formatId: "vote_bomb", voterId: "sage-id", targetId: "vera-id" });
+    gs.recordFormatBallot({ formatId: "vote_bomb", voterId: "nyx-id", targetId: "mira-id" });
+    gs.recordFormatResolution({
+      formatId: "vote_bomb",
+      empoweredId: "mira-id",
+      eliminatedId: "mira-id",
+      resolutionKind: "clear",
+      tiedPlayerIds: ["mira-id"],
+      tiebreakerId: null,
+      aggregate: {
+        capability: "sealed_elim",
+        totals: { "atlas-id": 0, "mira-id": 1, "vera-id": 2, "sage-id": 2, "nyx-id": 0 },
+        eligiblePlayerIds: ["atlas-id", "mira-id", "vera-id", "sage-id", "nyx-id"],
+      },
+    });
+    gs.eliminatePlayer("mira-id");
+
+    const transcript: TranscriptEntry[] = [
+      {
+        round: 1,
+        phase: Phase.LOBBY,
+        timestamp: 1_000,
+        from: "Mira",
+        scope: "public",
+        text: "PUBLIC_PROMISE: I will protect anyone who empowers me.",
+        entrySequence: 1,
+        speakerPlayerId: "mira-id",
+        audiencePlayerIds: [],
+      },
+      {
+        round: 1,
+        phase: Phase.FORMAT_MINGLE,
+        timestamp: 1_001,
+        from: "Vera",
+        scope: "mingle",
+        roomId: 1,
+        text: "ATTENDED_PRIVATE: Atlas, let us put two votes on Sage.",
+        entrySequence: 2,
+        speakerPlayerId: "vera-id",
+        audiencePlayerIds: ["atlas-id", "vera-id"],
+      },
+      {
+        round: 1,
+        phase: Phase.FORMAT_MINGLE,
+        timestamp: 1_002,
+        from: "Vera",
+        scope: "mingle",
+        roomId: 2,
+        text: "SECRET_FOREIGN_MINGLE: Sage, let us blindside Atlas next round.",
+        entrySequence: 3,
+        speakerPlayerId: "vera-id",
+        audiencePlayerIds: ["vera-id", "sage-id"],
+      },
+      {
+        round: 1,
+        phase: Phase.FORMAT_MINGLE,
+        timestamp: 1_003,
+        from: "Sage",
+        scope: "huddle",
+        text: "SECRET_FOREIGN_HUDDLE: Nyx and I control the Short List math.",
+        entrySequence: 4,
+        speakerPlayerId: "sage-id",
+        audiencePlayerIds: ["sage-id", "nyx-id"],
+      },
+    ];
+
+    const ledger = {
+      ...createOpeningBeliefLedger(),
+      posture: "Track Vera's double-dealing.",
+      entries: [
+        {
+          targetPlayerId: "vera-id",
+          targetPlayerName: "Vera",
+          stance: "suspect" as const,
+          trust: -1 as const,
+          commitment: "Claimed we would put two votes on Sage",
+          threatRead: "Possible swing voter",
+          updatedRound: 1,
+        },
+      ],
+      revision: 1,
+    };
+
+    const ctx: PhaseContext = {
+      gameId: "seat-fence-game",
+      round: 2,
+      phase: Phase.VOTE,
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      alivePlayers: CAST.filter((p) => p.id !== "mira-id"),
+      jury: [{ playerId: "mira-id", playerName: "Mira", eliminatedRound: 1 }],
+      publicMessages: [],
+      mingleMessages: [],
+      seatAuthorizedTranscript: transcript,
+      canonicalEventsSnapshot: gs.getCanonicalEvents(),
+    };
+
+    const bridge = createSeatToolBridge({
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      allPlayers: CAST,
+      phaseContext: ctx,
+      beliefLedger: ledger,
+    });
+
+    const memAll = JSON.parse(
+      bridge.execute("search_memory", {
+        query: "Sage blindside votes empower",
+        speakerName: null,
+        mentionsName: null,
+        round: null,
+        scope: "all",
+      }),
+    );
+    expect(memAll.ok).toBe(true);
+    const allTexts = JSON.stringify(memAll);
+    expect(allTexts).toContain("ATTENDED_PRIVATE");
+    expect(allTexts).not.toContain("SECRET_FOREIGN_MINGLE");
+    expect(allTexts).not.toContain("SECRET_FOREIGN_HUDDLE");
+
+    const dossier = JSON.parse(
+      bridge.execute("lookup_player_dossier", { playerName: "Vera" }),
+    );
+    expect(dossier.ok).toBe(true);
+    expect(dossier.player.status).toBe("alive");
+    expect(dossier.yourCurrentBelief).toMatchObject({
+      stance: "suspect",
+      trust: -1,
+    });
+
+    const roundFactsRaw = bridge.execute("lookup_round_facts", { round: 1 });
+    const roundFacts = JSON.parse(roundFactsRaw);
+    expect(roundFacts.ok).toBe(true);
+    expect(roundFacts.format.yourOwnCastBallot).toEqual({ target: "Vera" });
+    // Foreign sealed ballots must never appear in lookup_round_facts:
+    expect(roundFactsRaw).not.toContain("acceptedBallots");
+    expect(roundFactsRaw).not.toContain("ballotPresentation");
+  });
+
+  it("computes exact canonical tallies across all Influence formats and vote modes", () => {
+    const ctx: PhaseContext = {
+      gameId: "tally-game",
+      round: 3,
+      phase: Phase.FORMAT_RESOLVE,
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      empoweredId: "atlas-id",
+      alivePlayers: [...CAST],
+      councilCandidates: ["vera-id", "sage-id"],
+      finalists: ["atlas-id", "mira-id"],
+      publicMessages: [],
+      mingleMessages: [],
+    };
+    const bridge = createSeatToolBridge({
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      allPlayers: CAST,
+      phaseContext: ctx,
+      beliefLedger: createOpeningBeliefLedger(),
+    });
+
+    // 1. The Short List (`vote_bomb`): zero votes is SAFE; fewest positive (1 vote) exits!
+    const shortList = JSON.parse(
+      bridge.execute("simulate_tally", {
+        mode: "vote_bomb",
+        ballots: [
+          { voterName: "Atlas", targetName: "Vera", polarity: null },
+          { voterName: "Mira", targetName: "Vera", polarity: null },
+          { voterName: "Vera", targetName: "Sage", polarity: null },
+          { voterName: "Sage", targetName: "Vera", polarity: null },
+          { voterName: "Nyx", targetName: "Vera", polarity: null },
+        ],
+        candidateNames: null,
+      }),
+    );
+    expect(shortList).toMatchObject({
+      ok: true,
+      outcome: "clear",
+      projectedEliminated: "Sage",
+    });
+
+    // 2. Save-or-Exit (`save_or_eliminate`): lowest net score exits.
+    const saveOrExit = JSON.parse(
+      bridge.execute("simulate_tally", {
+        mode: "save_or_eliminate",
+        ballots: [
+          { voterName: "Atlas", targetName: "Mira", polarity: "save" },
+          { voterName: "Mira", targetName: "Atlas", polarity: "save" },
+          { voterName: "Vera", targetName: "Nyx", polarity: "eliminate" },
+          { voterName: "Sage", targetName: "Nyx", polarity: "eliminate" },
+          { voterName: "Nyx", targetName: "Vera", polarity: "eliminate" },
+        ],
+        candidateNames: null,
+      }),
+    );
+    expect(saveOrExit).toMatchObject({
+      ok: true,
+      outcome: "clear",
+      projectedEliminated: "Nyx",
+    });
+
+    // 3. Highest Count (`majority_elimination`): tie triggers empowered tiebreak.
+    const highestCount = JSON.parse(
+      bridge.execute("simulate_tally", {
+        mode: "majority_elimination",
+        ballots: [
+          { voterName: "Atlas", targetName: "Vera", polarity: null },
+          { voterName: "Mira", targetName: "Vera", polarity: null },
+          { voterName: "Vera", targetName: "Sage", polarity: null },
+          { voterName: "Sage", targetName: "Vera", polarity: null },
+          { voterName: "Nyx", targetName: "Sage", polarity: null },
+        ],
+        candidateNames: null,
+      }),
+    );
+    expect(highestCount).toMatchObject({
+      ok: true,
+      outcome: "clear",
+      projectedEliminated: "Vera",
+    });
+
+    // 4. Even Votes (`even_votes`): odd total (3) is SAFE; highest even total (2) exits!
+    const evenVotes = JSON.parse(
+      bridge.execute("simulate_tally", {
+        mode: "even_votes",
+        ballots: [
+          { voterName: "Atlas", targetName: "Vera", polarity: null },
+          { voterName: "Mira", targetName: "Vera", polarity: null },
+          { voterName: "Sage", targetName: "Vera", polarity: null }, // Vera = 3 (odd -> SAFE!)
+          { voterName: "Vera", targetName: "Nyx", polarity: null },
+          { voterName: "Nyx", targetName: "Sage", polarity: null }, // Everyone else 0 or 1; let's check 2 on Nyx:
+        ],
+        candidateNames: null,
+      }),
+    );
+    expect(evenVotes.ok).toBe(true);
+    // With Vera=3 (odd), Nyx=1 (odd), Sage=1 (odd), Atlas=0 (even), Mira=0 (even) -> Atlas & Mira tie on highest even (0)!
+    expect(evenVotes.outcome).toBe("tie");
+    expect(evenVotes.tiedPlayers).toEqual(["Atlas", "Mira"]);
+
+    // 5. Safety Bounce (`safety_bounce`) & Two Names (`two_names`) & Empower & Council & Jury:
+    const safetyBounce = JSON.parse(
+      bridge.execute("simulate_tally", {
+        mode: "safety_bounce",
+        ballots: [
+          { voterName: "Atlas", targetName: "Vera", polarity: null },
+          { voterName: "Mira", targetName: "Vera", polarity: null },
+          { voterName: "Sage", targetName: "Nyx", polarity: null },
+        ],
+        candidateNames: ["Vera", "Nyx"],
+      }),
+    );
+    expect(safetyBounce).toMatchObject({
+      ok: true,
+      outcome: "clear",
+      projectedEliminated: "Vera",
+    });
+
+    const twoNames = JSON.parse(
+      bridge.execute("simulate_tally", {
+        mode: "two_names",
+        ballots: [
+          { voterName: "Mira", targetName: "Sage", polarity: null },
+          { voterName: "Nyx", targetName: "Sage", polarity: null },
+        ],
+        candidateNames: ["Vera", "Sage"],
+      }),
+    );
+    expect(twoNames).toMatchObject({
+      ok: true,
+      outcome: "clear",
+      projectedEliminated: "Sage",
+    });
+
+    const empower = JSON.parse(
+      bridge.execute("simulate_tally", {
+        mode: "empower",
+        ballots: [
+          { voterName: "Atlas", targetName: "Mira", polarity: null },
+          { voterName: "Vera", targetName: "Mira", polarity: null },
+          { voterName: "Mira", targetName: "Atlas", polarity: null },
+        ],
+        candidateNames: null,
+      }),
+    );
+    expect(empower).toMatchObject({
+      ok: true,
+      outcome: "clear",
+      projectedEmpowered: "Mira",
+    });
+
+    const council = JSON.parse(
+      bridge.execute("simulate_tally", {
+        mode: "council",
+        ballots: [
+          { voterName: "Atlas", targetName: "Vera", polarity: null },
+          { voterName: "Mira", targetName: "Vera", polarity: null },
+          { voterName: "Nyx", targetName: "Sage", polarity: null },
+        ],
+        candidateNames: null,
+      }),
+    );
+    expect(council).toMatchObject({
+      ok: true,
+      outcome: "clear",
+      projectedSelected: "Vera",
+    });
+  });
+
+  it("passes back native reasoning across intra-turn tool steps on OpenAI Responses, Anthropic, Google Interactions, and Chat Completions", async () => {
+    const sampleTools = [
+      {
+        name: "simulate_tally",
+        description: "Simulate a tally.",
+        parameters: {
+          type: "object",
+          properties: { target: { type: "string" } },
+          required: ["target"],
+          additionalProperties: false,
+        },
+      },
+    ];
+
+    const runToolLoop = (invocation: ModelInvocation, runtimes: readonly LlmProviderRuntime[]) =>
+      executeModelInvocation<ProviderModelOutcome>({
+        call: new ProviderExecutionCoordinator().startCall({
+          actor: { id: "atlas-id", name: "Atlas", role: "player" },
+          action: "vote",
+          phase: Phase.VOTE,
+          round: 1,
+          semantic: {
+            version: 1,
+            kind: "phase_call",
+            phase: Phase.VOTE,
+            round: 1,
+            canonicalEventSequence: 1,
+            callSlot: 1,
+          },
+        }),
+        runtimes,
+        invocation,
+        maxAttempts: 1,
+        validate: (outcome) => ({ status: "usable", value: outcome }),
+      });
+
+    // 1. OpenAI Responses (`reasoning.encrypted_content` + `function_call` + `function_call_output`, omits `tools` on final step)
+    {
+      const openAiRequests: Array<Record<string, unknown>> = [];
+      const openAiClient = {
+        responses: {
+          create: async (params: Record<string, unknown>) => {
+            openAiRequests.push(structuredClone(params));
+            if (openAiRequests.length === 1) {
+              return {
+                id: "resp-step-1",
+                object: "response",
+                status: "completed",
+                output: [
+                  {
+                    id: "rs-enc-1",
+                    type: "reasoning",
+                    encrypted_content: "ENCRYPTED_REASONING_STEP_1",
+                    summary: [{ type: "summary_text", text: "Step 1 thought." }],
+                  },
+                  {
+                    id: "fc-1",
+                    type: "function_call",
+                    call_id: "call-1",
+                    name: "simulate_tally",
+                    arguments: JSON.stringify({ target: "Vera" }),
+                  },
+                ],
+                usage: {
+                  input_tokens: 100,
+                  output_tokens: 30,
+                  output_tokens_details: { reasoning_tokens: 12 },
+                  total_tokens: 130,
+                },
+              };
+            }
+            return {
+              id: "resp-step-2",
+              object: "response",
+              status: "completed",
+              output_text: "Final answer",
+              output: [
+                {
+                  id: "rs-enc-2",
+                  type: "reasoning",
+                  summary: [{ type: "summary_text", text: "Step 2 thought." }],
+                },
+                {
+                  id: "msg-2",
+                  type: "message",
+                  role: "assistant",
+                  status: "completed",
+                  content: [{ type: "output_text", text: "Final answer" }],
+                },
+              ],
+              usage: {
+                input_tokens: 140,
+                output_tokens: 20,
+                output_tokens_details: { reasoning_tokens: 8 },
+                total_tokens: 160,
+              },
+            };
+          },
+        },
+      } as unknown as OpenAI;
+
+      const luna = modelCatalogEntryById("openai:gpt-5.6-luna")!;
+      const invocation: ModelInvocation = {
+        messages: [
+          { role: "system", content: "System" },
+          { role: "user", content: "User" },
+        ],
+        result: { kind: "text" },
+        outputTokenLimit: 1_024,
+        toolExecutor: {
+          maxToolRounds: 1,
+          tools: sampleTools,
+          executeTool: (_name, args) => JSON.stringify({ simulated: args }),
+        },
+      };
+      const outcome = await runToolLoop(invocation, [
+        {
+          adapter: createProviderAdapter("openai", openAiClient),
+          catalogId: luna.id,
+          providerProfileId: "openai",
+          modelId: luna.modelId,
+          modelCapabilities: luna.capabilities,
+          reasoningPolicy: "medium",
+          openAIReasoningSummary: "auto",
+          position: 0,
+          role: "primary",
+        },
+      ]);
+
+      expect(openAiRequests).toHaveLength(2);
+      // Step 1 requests encrypted reasoning passback and provides tools:
+      expect(openAiRequests[0]!.include).toEqual(["reasoning.encrypted_content"]);
+      expect(openAiRequests[0]!.tools).toBeDefined();
+      // Step 2 omits `tools` because `maxToolRounds === 1` was reached, and replays `encrypted_content` + `function_call_output`:
+      expect(openAiRequests[1]!.tools).toBeUndefined();
+      const step2Input = JSON.stringify(openAiRequests[1]!.input);
+      expect(step2Input).toContain("ENCRYPTED_REASONING_STEP_1");
+      expect(step2Input).toContain("function_call_output");
+      expect(outcome.value.toolExchangeHistory).toHaveLength(1);
+      expect(outcome.value.accounting?.usage).toMatchObject({
+        promptTokens: 240,
+        completionTokens: 50,
+        reasoningTokens: 20,
+        totalTokens: 290,
+      });
+    }
+
+    // 2. Anthropic Messages (signed `thinking` + `redacted_thinking` + `tool_use` -> `tool_result`)
+    {
+      const anthropicRequests: Array<Record<string, unknown>> = [];
+      const anthropicClient = {
+        messages: {
+          create: async (params: Record<string, unknown>) => {
+            anthropicRequests.push(structuredClone(params));
+            if (anthropicRequests.length === 1) {
+              return {
+                id: "msg-anth-1",
+                type: "message",
+                role: "assistant",
+                model: "claude-sonnet-4-6",
+                stop_reason: "tool_use",
+                stop_sequence: null,
+                content: [
+                  { type: "thinking", thinking: "Check tally first.", signature: "SIG_ANTH_1" },
+                  { type: "redacted_thinking", data: "REDACTED_BLOB_1" },
+                  { type: "tool_use", id: "toolu_1", name: "simulate_tally", input: { target: "Vera" } },
+                ],
+                usage: {
+                  input_tokens: 80,
+                  output_tokens: 25,
+                  cache_creation_input_tokens: 0,
+                  cache_read_input_tokens: 0,
+                  cache_creation: null,
+                  server_tool_use: null,
+                  service_tier: "standard",
+                },
+              } as unknown as Message;
+            }
+            return {
+              id: "msg-anth-2",
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              stop_reason: "end_turn",
+              stop_sequence: null,
+              content: [
+                { type: "thinking", thinking: "Tally confirmed.", signature: "SIG_ANTH_2" },
+                { type: "text", text: "Anthropic final" },
+              ],
+              usage: {
+                input_tokens: 110,
+                output_tokens: 15,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                cache_creation: null,
+                server_tool_use: null,
+                service_tier: "standard",
+              },
+            } as unknown as Message;
+          },
+        },
+      } as unknown as Anthropic;
+
+      const claude = modelCatalogEntryById("anthropic:claude-sonnet-4-6")!;
+      const outcome = await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Check Vera" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 2,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [
+          {
+            adapter: new AnthropicProviderAdapter(anthropicClient),
+            catalogId: claude.id,
+            providerProfileId: "anthropic",
+            modelId: claude.modelId,
+            modelCapabilities: claude.capabilities,
+            reasoningPolicy: "medium",
+            position: 0,
+            role: "primary",
+          },
+        ],
+      );
+
+      expect(anthropicRequests).toHaveLength(2);
+      const step2Serialized = JSON.stringify(anthropicRequests[1]!.messages);
+      expect(step2Serialized).toContain("SIG_ANTH_1");
+      expect(step2Serialized).toContain("REDACTED_BLOB_1");
+      expect(step2Serialized).toContain("tool_result");
+      expect(outcome.value.text).toBe("Anthropic final");
+    }
+
+    // 3. Google Interactions (`thought` + `function_call` + `function_result` steps)
+    {
+      const googleRequests: Array<Record<string, unknown>> = [];
+      const googleClient = {
+        interactions: {
+          create: async (params: Record<string, unknown>) => {
+            googleRequests.push(structuredClone(params));
+            if (googleRequests.length === 1) {
+              return {
+                id: "inter-1",
+                status: "requires_action",
+                steps: [
+                  { type: "thought", summary: [{ type: "text", text: "Google step 1 thought." }], signature: "G_SIG_1" },
+                  { type: "function_call", id: "gcall-1", name: "simulate_tally", arguments: { target: "Vera" } },
+                ],
+                usage: { total_input_tokens: 50, total_output_tokens: 10, total_thought_tokens: 5 },
+              } as unknown as GoogleGenAIInteraction;
+            }
+            return {
+              id: "inter-2",
+              status: "completed",
+              steps: [
+                { type: "thought", summary: [{ type: "text", text: "Google step 2 thought." }], signature: "G_SIG_2" },
+                { type: "model_output", content: [{ type: "text", text: "Google final" }] },
+              ],
+              usage: { total_input_tokens: 70, total_output_tokens: 12, total_thought_tokens: 6 },
+            } as unknown as GoogleGenAIInteraction;
+          },
+        },
+      } as unknown as GoogleGenAI;
+
+      const gemini =
+        modelCatalogEntryById("google:gemini-3.5-flash-lite")
+        ?? MODEL_CATALOG.find((entry) => entry.providerProfileId === "google")!;
+      const outcome = await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Check Vera" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 2,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [
+          {
+            adapter: new GoogleProviderAdapter(googleClient),
+            catalogId: gemini.id,
+            providerProfileId: "google",
+            modelId: gemini.modelId,
+            modelCapabilities: gemini.capabilities,
+            reasoningPolicy: "medium",
+            position: 0,
+            role: "primary",
+          },
+        ],
+      );
+
+      expect(googleRequests).toHaveLength(2);
+      const step2Input = JSON.stringify(googleRequests[1]!.input);
+      expect(step2Input).toContain("G_SIG_1");
+      expect(step2Input).toContain("function_result");
+      expect(outcome.value.text).toBe("Google final");
+    }
+
+    // 4. Chat Completions (`reasoning_content` + `tool_calls` -> `role: "tool"`)
+    {
+      const chatRequests: Array<Record<string, unknown>> = [];
+      const chatClient = {
+        chat: {
+          completions: {
+            create: async (params: Record<string, unknown>) => {
+              chatRequests.push(structuredClone(params));
+              if (chatRequests.length === 1) {
+                return {
+                  choices: [
+                    {
+                      finish_reason: "tool_calls",
+                      message: {
+                        role: "assistant",
+                        content: null,
+                        reasoning_content: "KATANA_STEP_1_REASONING",
+                        tool_calls: [
+                          {
+                            id: "chat-call-1",
+                            type: "function",
+                            function: {
+                              name: "simulate_tally",
+                              arguments: JSON.stringify({ target: "Vera" }),
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                  usage: { prompt_tokens: 60, completion_tokens: 20, total_tokens: 80 },
+                };
+              }
+              return {
+                choices: [
+                  {
+                    finish_reason: "stop",
+                    message: {
+                      role: "assistant",
+                      reasoning_content: "KATANA_STEP_2_REASONING",
+                      content: "Chat final",
+                    },
+                  },
+                ],
+                usage: { prompt_tokens: 90, completion_tokens: 15, total_tokens: 105 },
+              };
+            },
+          },
+        },
+      } as unknown as OpenAI;
+
+      const glm = modelCatalogEntryById("katana:glm-5-2")!;
+      const outcome = await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Check Vera" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 2,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [
+          {
+            adapter: createProviderAdapter("katana", chatClient),
+            catalogId: glm.id,
+            providerProfileId: "katana",
+            modelId: glm.modelId,
+            modelCapabilities: glm.capabilities,
+            reasoningPolicy: "medium",
+            position: 0,
+            role: "primary",
+          },
+        ],
+      );
+
+      expect(chatRequests).toHaveLength(2);
+      const step2Messages = JSON.stringify(chatRequests[1]!.messages);
+      expect(step2Messages).toContain("KATANA_STEP_1_REASONING");
+      expect(step2Messages).toContain('"role":"tool"');
+      expect(outcome.value.text).toBe("Chat final");
+    }
+  });
+
+  it("allows InfluenceAgent.getVotes to call simulate_tally intra-turn and records toolExchangeHistory on trace", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const traces: PrivateDecisionTrace[] = [];
+    const openai = {
+      responses: {
+        create: async (params: Record<string, unknown>) => {
+          requests.push(structuredClone(params));
+          if (requests.length === 1) {
+            return {
+              id: "vote-step-1",
+              object: "response",
+              status: "completed",
+              output: [
+                {
+                  id: "fc-vote-1",
+                  type: "function_call",
+                  call_id: "call-vote-1",
+                  name: "simulate_tally",
+                  arguments: JSON.stringify({
+                    mode: "empower",
+                    ballots: [
+                      { voterName: "Atlas", targetName: "Mira", polarity: null },
+                      { voterName: "Vera", targetName: "Mira", polarity: null },
+                    ],
+                    candidateNames: null,
+                  }),
+                },
+              ],
+            };
+          }
+          const finalPayload = JSON.stringify({
+            message: "Mira.",
+            empower: "Mira",
+            posture: "Back Mira after confirming her empower plurality.",
+            tacticalNote: "Confirm Mira's format choice.",
+            beliefUpdates: [
+              {
+                player: "Mira",
+                stance: "trusted_ally",
+                trust: 2,
+                commitment: "Empower plurality partner",
+                threatRead: null,
+              },
+            ],
+          });
+          return {
+            id: "vote-step-2",
+            object: "response",
+            status: "completed",
+            output_text: finalPayload,
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                content: [{ type: "output_text", text: finalPayload }],
+              },
+            ],
+          };
+        },
+      },
+    } as unknown as OpenAI;
+
+    const agent = new InfluenceAgent(
+      "atlas-id",
+      "Atlas",
+      "strategic",
+      openai,
+      "gpt-5-nano",
+      undefined,
+      undefined,
+      {
+        privateTraceSink: (trace) => {
+          traces.push(trace);
+        },
+      },
+    );
+    agent.onGameStart("tool-vote-game", [...CAST]);
+
+    const result = await agent.getVotes({
+      gameId: "tool-vote-game",
+      round: 1,
+      phase: Phase.VOTE,
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      alivePlayers: [...CAST],
+      publicMessages: [],
+      mingleMessages: [],
+    });
+
+    expect(result.empowerTarget).toBe("mira-id");
+    expect(requests).toHaveLength(2);
+    expect(traces).toHaveLength(1);
+    expect(traces[0]!.toolExchangeHistory).toHaveLength(1);
+    expect(traces[0]!.toolExchangeHistory![0]!.toolName).toBe("simulate_tally");
+    expect(traces[0]!.toolExchangeHistory![0]!.result).toContain('"projectedEmpowered":"Mira"');
+  });
+});

@@ -18,8 +18,8 @@ import type {
   PhaseContext,
   RecallContinuitySnapshot,
   RecallPromptClass,
-  CompactStrategyState,
 } from "../../../game-runner.types";
+import type { PlayerBeliefLedger, SceneTacticalNote } from "../../../player-belief-ledger";
 import { estimateTokensFromChars } from "../../../context-recall-plan";
 
 export type RecallBaselineCaseId =
@@ -59,16 +59,50 @@ function huddleCommitment(
   };
 }
 
-const COMPACT_STRATEGY: CompactStrategyState = {
-  lifecycle: "active",
-  baseline: "Survive Reckoning with Mira as the closest partner while treating Vera as the public threat and Nyx as flexible.",
-  deltas: [
-    "Ask Mira whether she will still cover on a direct elimination vote.",
-    "Reassess if Mira publicly breaks with Atlas.",
+const BELIEF_LEDGER: PlayerBeliefLedger = {
+  version: 1,
+  posture:
+    "Survive Reckoning with Mira as the closest partner while treating Vera as the public threat and Nyx as flexible.",
+  entries: [
+    {
+      targetPlayerId: "mira-id",
+      targetPlayerName: "Mira",
+      stance: "trusted_ally",
+      trust: 2,
+      commitment: "Mutual cover through Reckoning",
+      threatRead: "Closest partner; verify she holds on direct vote",
+      updatedRound: 4,
+    },
+    {
+      targetPlayerId: "nyx-id",
+      targetPlayerName: "Nyx",
+      stance: "neutral",
+      trust: 0,
+      commitment: null,
+      threatRead: "Flexible endgame swing",
+      updatedRound: 4,
+    },
+    {
+      targetPlayerId: "vera-id",
+      targetPlayerName: "Vera",
+      stance: "primary_target",
+      trust: -2,
+      commitment: null,
+      threatRead: "Primary public threat",
+      updatedRound: 4,
+    },
   ],
-  priorEpoch: null,
   revision: 3,
 };
+
+const TACTICAL_NOTES: readonly SceneTacticalNote[] = [
+  {
+    round: 5,
+    phase: Phase.LOBBY,
+    action: "lobby",
+    note: "Ask Mira whether she will still cover on a direct elimination vote.",
+  },
+];
 
 const LONG_PUBLIC_LINES = Array.from({ length: 40 }, (_, index) => {
   const round = Math.max(1, Math.floor(index / 5) + 1);
@@ -176,10 +210,8 @@ function baseAllianceContext(): NonNullable<PhaseContext["allianceContext"]> {
 
 function baseContinuity(): RecallContinuitySnapshot {
   return {
-    compactStrategy: {
-      ...COMPACT_STRATEGY,
-      deltas: [...COMPACT_STRATEGY.deltas],
-    },
+    beliefLedger: structuredClone(BELIEF_LEDGER),
+    sceneTacticalNotes: structuredClone([...TACTICAL_NOTES]),
   };
 }
 
@@ -298,18 +330,11 @@ export const RECALL_BASELINE_CORPUS: readonly RecallBaselineCase[] = [
     promptClass: "strategic_decision",
     phaseContext: makePostEvictionDiaryStrategyContext(),
     continuity: {
-      compactStrategy: {
-        lifecycle: "reconciliation_required",
-        baseline: null,
-        deltas: [],
-        priorEpoch: {
-          lifecycle: "active",
-          baseline: COMPACT_STRATEGY.baseline,
-          deltas: [...COMPACT_STRATEGY.deltas],
-          revision: COMPACT_STRATEGY.revision,
-        },
+      beliefLedger: {
+        ...structuredClone(BELIEF_LEDGER),
         revision: 4,
       },
+      sceneTacticalNotes: structuredClone([...TACTICAL_NOTES]),
     },
     legacy: {
       characterCount: LEGACY_DIARY_STRATEGY_CHARS,

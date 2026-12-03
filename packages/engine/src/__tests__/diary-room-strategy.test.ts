@@ -6,13 +6,13 @@ import { DiaryRoom } from "../diary-room";
 import { GameState, createUUID } from "../game-state";
 import type {
   AgentResponse,
-  CompactStrategyApplicationResult,
-  CompactStrategyCandidate,
-  CompactStrategyDecisionBoundary,
-  CompactStrategyState,
+  CognitionTurnApplicationResult,
+  CognitionTurnCandidate,
   GameStreamEvent,
   IAgent,
   PhaseContext,
+  PlayerBeliefLedger,
+  SceneTacticalNote,
 } from "../game-runner.types";
 import {
   TemplateHouseInterviewer,
@@ -20,51 +20,78 @@ import {
   type FollowUpResult,
 } from "../house-interviewer";
 import {
-  applyStrategyCandidate,
-  cloneCompactStrategyState,
-  markStrategyReconciliationRequired,
-} from "../strategy-state";
+  applyCognitionTurnUpdate,
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+} from "../player-belief-ledger";
 import { TranscriptLogger } from "../transcript-logger";
 import { DEFAULT_CONFIG, Phase, type UUID } from "../types";
-import type { PhaseRunnerContext } from "../phases";
-import { handleElimination } from "../phases/elimination";
 import { ProviderUnavailableError } from "../provider-execution";
 import { MockAgent } from "./mock-agent";
 
 class ScriptedDiaryAgent extends MockAgent {
-  private compactState: CompactStrategyState;
+  private ledger: PlayerBeliefLedger;
+  private tacticalNotes: SceneTacticalNote[];
   readonly answers: AgentResponse[] = [];
   readonly contexts: PhaseContext[] = [];
-  readonly statesAtAnswer: CompactStrategyState[] = [];
-  readonly boundaries: CompactStrategyDecisionBoundary[] = [];
+  readonly ledgersAtAnswer: PlayerBeliefLedger[] = [];
+  readonly notesAtAnswer: SceneTacticalNote[][] = [];
+  readonly committedActions: string[] = [];
 
-  constructor(id: UUID, name: string, state: CompactStrategyState) {
+  constructor(
+    id: UUID,
+    name: string,
+    ledger: PlayerBeliefLedger,
+    notes: readonly SceneTacticalNote[] = [],
+  ) {
     super(id, name);
-    this.compactState = cloneCompactStrategyState(state);
+    this.ledger = cloneBeliefLedger(ledger);
+    this.tacticalNotes = cloneSceneTacticalNotes(notes);
   }
 
-  getCompactStrategyState(): CompactStrategyState {
-    return cloneCompactStrategyState(this.compactState);
+  override getBeliefLedger(): PlayerBeliefLedger {
+    return cloneBeliefLedger(this.ledger);
   }
 
-  commitCompactStrategyCandidate(
-    boundary: CompactStrategyDecisionBoundary,
-    candidate: CompactStrategyCandidate,
-  ): CompactStrategyApplicationResult {
-    this.boundaries.push(boundary);
-    const result = applyStrategyCandidate(this.compactState, boundary, candidate);
-    this.compactState = result.state;
+  override getSceneTacticalNotes(): SceneTacticalNote[] {
+    return cloneSceneTacticalNotes(this.tacticalNotes);
+  }
+
+  override getRecallContinuitySnapshot() {
+    return {
+      beliefLedger: this.getBeliefLedger(),
+      sceneTacticalNotes: this.getSceneTacticalNotes(),
+    };
+  }
+
+  override commitCognitionCandidate(
+    candidate: CognitionTurnCandidate,
+    context?: { round?: number; phase?: Phase; action?: string },
+  ): CognitionTurnApplicationResult {
+    const action = context?.action ?? "diary";
+    this.committedActions.push(action);
+    const result = applyCognitionTurnUpdate(this.ledger, this.tacticalNotes, {
+      selfId: this.id,
+      round: context?.round ?? 1,
+      phase: context?.phase ?? Phase.DIARY_ROOM,
+      action,
+      roster: [
+        { id: this.id, name: this.name },
+        { id: "vera-id", name: "Vera" },
+        { id: "mira-id", name: "Mira" },
+        { id: "atlas-id", name: "Atlas" },
+      ],
+      candidate,
+    });
+    this.ledger = result.ledger;
+    this.tacticalNotes = result.sceneTacticalNotes;
     return result;
-  }
-
-  markCompactStrategyReconciliationRequired(): CompactStrategyState {
-    this.compactState = markStrategyReconciliationRequired(this.compactState);
-    return this.getCompactStrategyState();
   }
 
   override async getDiaryEntry(context: PhaseContext): Promise<AgentResponse> {
     this.contexts.push(context);
-    this.statesAtAnswer.push(this.getCompactStrategyState());
+    this.ledgersAtAnswer.push(this.getBeliefLedger());
+    this.notesAtAnswer.push(this.getSceneTacticalNotes());
     const answer = this.answers.shift();
     if (!answer) throw new Error("scripted diary answer missing");
     return answer;
@@ -89,23 +116,33 @@ class ScriptedHouse extends TemplateHouseInterviewer {
   }
 }
 
-const ACTIVE_STATE: CompactStrategyState = {
-  lifecycle: "active",
-  baseline: "Keep Vera close while watching Atlas.",
-  deltas: ["Test whether Mira repeats the same voting story."],
-  priorEpoch: null,
+const ACTIVE_LEDGER: PlayerBeliefLedger = {
+  version: 1,
+  posture: "Keep Vera close while watching Atlas.",
+  entries: [
+    {
+      targetPlayerId: "mira-id",
+      targetPlayerName: "Mira",
+      stance: "suspect",
+      trust: -1,
+      commitment: null,
+      threatRead: "Test whether Mira repeats the same voting story.",
+      updatedRound: 1,
+    },
+  ],
   revision: 2,
 };
 
 function createDiaryHarness(options: {
-  state?: CompactStrategyState;
+  ledger?: PlayerBeliefLedger;
   maxFollowUps?: number;
   house?: ScriptedHouse;
   beforeAcceptedCommit?: () => Promise<void> | void;
 } = {}) {
   const playerId = createUUID();
-  const agent = new ScriptedDiaryAgent(playerId, "Sage", options.state ?? ACTIVE_STATE);
+  const agent = new ScriptedDiaryAgent(playerId, "Sage", options.ledger ?? ACTIVE_LEDGER);
   const gameState = new GameState([{ id: playerId, name: agent.name }]);
+  gameState.startRound();
   const logger = new TranscriptLogger(gameState);
   const contextBuilder = new ContextBuilder(gameState, logger, new Map(), 1);
   const house = options.house ?? new ScriptedHouse();
@@ -126,10 +163,10 @@ function createDiaryHarness(options: {
   return { agent, diary, house, logger, playerId, gameState };
 }
 
-describe("post-eviction diary compact strategy", () => {
+describe("diary V2 belief ledger and tactical notes", () => {
   it("rehydrates accepted prior Q&A from typed transcript coordinates", () => {
     const playerId = createUUID();
-    const agent = new ScriptedDiaryAgent(playerId, "Sage", ACTIVE_STATE);
+    const agent = new ScriptedDiaryAgent(playerId, "Sage", ACTIVE_LEDGER);
     const gameState = new GameState([{ id: playerId, name: agent.name }]);
     const logger = new TranscriptLogger(gameState);
     logger.logSystem("Lobby complete", Phase.LOBBY);
@@ -181,11 +218,13 @@ describe("post-eviction diary compact strategy", () => {
       [atlasId, [{ from: "Nyx", text: "FOREIGN_PRIVATE_CANARY" }]],
     ]);
     const contextBuilder = new ContextBuilder(gameState, logger, mingleInbox, 3);
-    const sage = new ScriptedDiaryAgent(sageId, "Sage", ACTIVE_STATE);
+    const sage = new ScriptedDiaryAgent(sageId, "Sage", ACTIVE_LEDGER);
     sage.answers.push({
       message: "I still trust Atlas.",
       thinking: "Keep the relationship warm.",
-      strategyDelta: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
     });
     const house = new ScriptedHouse();
     const diary = new DiaryRoom(
@@ -251,11 +290,13 @@ describe("post-eviction diary compact strategy", () => {
     const runInterviews = async (gameState: GameState) => {
       const agents = new Map<UUID, IAgent>();
       for (const player of players) {
-        const agent = new ScriptedDiaryAgent(player.id, player.name, ACTIVE_STATE);
+        const agent = new ScriptedDiaryAgent(player.id, player.name, ACTIVE_LEDGER);
         agent.answers.push({
           message: `${player.name} is recalibrating.`,
           thinking: "Reassessing the board.",
-          strategyDelta: null,
+          posture: null,
+          tacticalNote: null,
+          beliefUpdates: [],
         });
         agents.set(player.id, agent);
       }
@@ -299,10 +340,10 @@ describe("post-eviction diary compact strategy", () => {
     expect(afterReconstruction).toEqual(beforeReconstruction);
   });
 
-  it("uses delta, full-replacement, and no-strategy schemas for living, repair, and juror diary calls", () => {
+  it("uses V2 cognition schema for living player diary calls and omits it for jurors", () => {
     const agent = new InfluenceAgent(createUUID(), "Sage", "strategic", {} as OpenAI);
     const schemaProbe = agent as unknown as {
-      strategySchemaFragment(options: {
+      cognitionSchemaFragment(options: {
         privateTrace: {
           action: string;
           actor: { id: UUID; name: string; role: "player" | "juror" };
@@ -316,16 +357,13 @@ describe("post-eviction diary compact strategy", () => {
       },
     };
 
-    const ordinaryFragment = schemaProbe.strategySchemaFragment(playerTrace);
-    expect(ordinaryFragment?.properties).toHaveProperty("strategyDelta");
-    expect(ordinaryFragment?.properties).not.toHaveProperty("strategy");
-    expect(ordinaryFragment?.required).toEqual(["strategyDelta"]);
-    agent.markCompactStrategyReconciliationRequired();
-    const repairFragment = schemaProbe.strategySchemaFragment(playerTrace);
-    expect(repairFragment?.properties).toHaveProperty("strategy");
-    expect(repairFragment?.properties).not.toHaveProperty("strategyDelta");
-    expect(repairFragment?.required).toEqual(["strategy"]);
-    expect(schemaProbe.strategySchemaFragment({
+    const livingFragment = schemaProbe.cognitionSchemaFragment(playerTrace);
+    expect(livingFragment?.properties).toHaveProperty("posture");
+    expect(livingFragment?.properties).toHaveProperty("tacticalNote");
+    expect(livingFragment?.properties).toHaveProperty("beliefUpdates");
+    expect(livingFragment?.required).toEqual(["posture", "tacticalNote", "beliefUpdates"]);
+
+    expect(schemaProbe.cognitionSchemaFragment({
       privateTrace: {
         action: "diary",
         actor: { id: agent.id, name: agent.name, role: "juror" },
@@ -333,78 +371,65 @@ describe("post-eviction diary compact strategy", () => {
     })).toBeNull();
   });
 
-  it("marks only living survivors for reconciliation at canonical elimination", async () => {
-    const eliminatedId = createUUID();
-    const survivorId = createUUID();
-    const eliminated = new ScriptedDiaryAgent(eliminatedId, "Nova", ACTIVE_STATE);
-    const survivor = new ScriptedDiaryAgent(survivorId, "Sage", ACTIVE_STATE);
-    const gameState = new GameState([
-      { id: eliminatedId, name: eliminated.name },
-      { id: survivorId, name: survivor.name },
-    ]);
-    gameState.startRound();
-    const logger = new TranscriptLogger(gameState);
-    const mingleInbox = new Map();
-    const contextBuilder = new ContextBuilder(gameState, logger, mingleInbox, 2);
-    const prc: PhaseRunnerContext = {
-      gameState,
-      agents: new Map([[eliminatedId, eliminated], [survivorId, survivor]]),
-      config: { ...DEFAULT_CONFIG, agentActionTimeoutMs: 1_000 },
-      logger,
-      contextBuilder,
-      diaryRoom: { lastEliminatedName: null } as PhaseRunnerContext["diaryRoom"],
-      houseInterviewer: new TemplateHouseInterviewer(),
-      mingleInbox,
-      formatKernelState: {
-        offeredFormats: null,
-        selectedFormat: null,
-        pressure: null,
-        lastSelectedFormat: null,
-      },
-      eliminationOrder: [],
-    };
-
-    await handleElimination(prc, eliminatedId, Phase.COUNCIL, {
-      mode: "council",
-      voteDisclosure: { visibility: "public", votesReceived: 1, voterNames: [survivor.name] },
-    });
-
-    expect(survivor.getCompactStrategyState().lifecycle).toBe("reconciliation_required");
-    expect(eliminated.getCompactStrategyState()).toEqual(ACTIVE_STATE);
-    expect(gameState.getAlivePlayerIds()).toEqual([survivorId]);
-  });
-
-  it("commits a diary replacement only after the accepted-commit guard", async () => {
-    let readState: (() => CompactStrategyState) | undefined;
-    const statesAtGuard: CompactStrategyState[] = [];
+  it("commits a diary cognition update only after the accepted-commit guard", async () => {
+    let readLedger: (() => PlayerBeliefLedger) | undefined;
+    const ledgersAtGuard: PlayerBeliefLedger[] = [];
     const { agent, diary } = createDiaryHarness({
       maxFollowUps: 0,
       beforeAcceptedCommit: () => {
-        if (readState) statesAtGuard.push(readState());
+        if (readLedger) ledgersAtGuard.push(readLedger());
       },
     });
-    readState = () => agent.getCompactStrategyState();
-    agent.markCompactStrategyReconciliationRequired();
+    readLedger = () => agent.getBeliefLedger();
     agent.answers.push({
       message: "I have a new plan.",
       thinking: "Reset.",
-      strategy: "Keep Vera close and pressure Atlas only after comparing notes.",
+      posture: "Keep Vera close and pressure Atlas only after comparing notes.",
+      tacticalNote: null,
+      beliefUpdates: [],
     });
 
     await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
 
-    expect(statesAtGuard).toHaveLength(1);
-    expect(statesAtGuard[0]!.lifecycle).toBe("reconciliation_required");
-    expect(agent.getCompactStrategyState().lifecycle).toBe("active");
+    expect(ledgersAtGuard).toHaveLength(1);
+    expect(ledgersAtGuard[0]!.posture).toBe(ACTIVE_LEDGER.posture);
+    expect(agent.getBeliefLedger().posture).toBe(
+      "Keep Vera close and pressure Atlas only after comparing notes.",
+    );
   });
 
-  it("replaces the prior epoch, then applies an optional follow-up delta with fresh context", async () => {
+  it("updates posture and tactical notes across follow-ups with fresh context without leaking to House", async () => {
     const { agent, diary, house } = createDiaryHarness({ maxFollowUps: 2 });
-    agent.markCompactStrategyReconciliationRequired();
     agent.answers.push(
-      { message: "Nova leaving changes the middle.", thinking: "Rebuild.", strategy: "Work with Vera, test Mira, and keep Atlas as the visible shield." },
-      { message: "I will test Mira first.", thinking: "Refine.", strategyDelta: "Ask Mira to name her preferred final four before the next vote." },
-      { message: "Then I will compare stories.", thinking: "Refine again.", strategyDelta: "Compare Mira's answer with Vera before committing power." },
+      {
+        message: "Nova leaving changes the middle.",
+        thinking: "Rebuild.",
+        posture: "Work with Vera, test Mira, and keep Atlas as the visible shield.",
+        tacticalNote: null,
+        beliefUpdates: [
+          {
+            player: "Vera",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: "Mutual midgame cover",
+            threatRead: null,
+          },
+        ],
+      },
+      {
+        message: "I will test Mira first.",
+        thinking: "Refine.",
+        posture: null,
+        tacticalNote: "Ask Mira to name her preferred final four before the next vote.",
+        beliefUpdates: [],
+      },
+      {
+        message: "Then I will compare stories.",
+        thinking: "Refine again.",
+        posture: null,
+        tacticalNote: "Compare Mira's answer with Vera before committing power.",
+        beliefUpdates: [],
+      },
     );
     house.followUps.push(
       { type: "question", question: "What is your first test?" },
@@ -413,117 +438,82 @@ describe("post-eviction diary compact strategy", () => {
 
     await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
 
-    expect(agent.boundaries).toEqual(["post_eviction_diary", "diary_follow_up", "diary_follow_up"]);
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "active",
-      baseline: "Work with Vera, test Mira, and keep Atlas as the visible shield.",
-      deltas: [
-        "Ask Mira to name her preferred final four before the next vote.",
-        "Compare Mira's answer with Vera before committing power.",
-      ],
-      priorEpoch: null,
-    });
+    expect(agent.committedActions).toEqual(["diary", "diary", "diary"]);
+    expect(agent.getBeliefLedger().posture).toBe(
+      "Work with Vera, test Mira, and keep Atlas as the visible shield.",
+    );
+    expect(agent.getBeliefLedger().entries).toContainEqual(
+      expect.objectContaining({
+        targetPlayerName: "Vera",
+        stance: "trusted_ally",
+        trust: 2,
+      }),
+    );
+    expect(agent.getSceneTacticalNotes().map((n) => n.note)).toEqual([
+      "Ask Mira to name her preferred final four before the next vote.",
+      "Compare Mira's answer with Vera before committing power.",
+    ]);
     expect(agent.contexts).toHaveLength(3);
     expect(agent.contexts[1]).not.toBe(agent.contexts[0]);
     expect(agent.contexts[2]).not.toBe(agent.contexts[1]);
-    expect(agent.statesAtAnswer[1]).toMatchObject({
-      lifecycle: "active",
-      baseline: "Work with Vera, test Mira, and keep Atlas as the visible shield.",
-      deltas: [],
-    });
-    expect(agent.statesAtAnswer[2]).toMatchObject({
-      lifecycle: "active",
-      deltas: ["Ask Mira to name her preferred final four before the next vote."],
-    });
+    expect(agent.ledgersAtAnswer[1]?.posture).toBe(
+      "Work with Vera, test Mira, and keep Atlas as the visible shield.",
+    );
+    expect(agent.notesAtAnswer[2]?.map((n) => n.note)).toEqual([
+      "Ask Mira to name her preferred final four before the next vote.",
+    ]);
     expect(JSON.stringify(house.followUpContexts)).not.toContain("Work with Vera");
     expect(JSON.stringify(house.followUpContexts)).not.toContain("Ask Mira to name");
   });
 
-  it("allows a nullable optional follow-up delta without changing the new baseline", async () => {
+  it("allows a no-change follow-up without changing posture and strips cognition fields from response", async () => {
     const { agent, diary, house, logger } = createDiaryHarness();
     const events: GameStreamEvent[] = [];
     logger.setStreamListener((event) => events.push(event));
-    agent.markCompactStrategyReconciliationRequired();
     agent.answers.push(
-      { message: "I have reset my board.", thinking: "Reset.", strategy: "Keep Vera close and observe Atlas." },
-      { message: "Nothing else yet.", thinking: "No refinement.", strategyDelta: null },
+      {
+        message: "I have reset my board.",
+        thinking: "Reset.",
+        posture: "Keep Vera close and observe Atlas.",
+        tacticalNote: null,
+        beliefUpdates: [],
+      },
+      {
+        message: "Nothing else yet.",
+        thinking: "No refinement.",
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
+      },
     );
     house.followUps.push({ type: "question", question: "Anything else?" });
 
     await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
 
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "active",
-      baseline: "Keep Vera close and observe Atlas.",
-      deltas: [],
-      revision: 4,
+    expect(agent.getBeliefLedger()).toMatchObject({
+      posture: "Keep Vera close and observe Atlas.",
+      revision: 3,
     });
     const diaryTurns = events.filter(
       (event): event is Extract<GameStreamEvent, { type: "agent_turn" }> =>
         event.type === "agent_turn" && event.action === "diary-answer",
     );
-    expect(diaryTurns[0]?.strategyResult).toMatchObject({ status: "accepted", operation: "replace" });
-    expect(diaryTurns[1]?.strategyResult).toMatchObject({
-      status: "no_change",
-      operation: "delta",
-      reason: "optional_value_absent",
-    });
-    expect(diaryTurns[1]?.response).not.toHaveProperty("strategyDelta");
-  });
-
-  it("repairs an invalid first strategy through an optional full-strategy follow-up", async () => {
-    const { agent, diary, house, logger } = createDiaryHarness();
-    const events: GameStreamEvent[] = [];
-    logger.setStreamListener((event) => events.push(event));
-    agent.markCompactStrategyReconciliationRequired();
-    agent.answers.push(
-      { message: "I need to rethink everything.", thinking: "Bad first update.", strategy: "x".repeat(1_601) },
-      { message: "Here is the actual reset.", thinking: "Repair.", strategy: "Protect Vera socially, test Mira privately, and avoid giving Atlas direct power." },
-    );
-    house.followUps.push({ type: "question", question: "Give me the real plan." });
-
-    await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
-
-    expect(agent.boundaries).toEqual(["post_eviction_diary", "diary_repair"]);
-    expect(agent.statesAtAnswer[1]!.lifecycle).toBe("repair_required");
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "active",
-      baseline: "Protect Vera socially, test Mira privately, and avoid giving Atlas direct power.",
-    });
-    expect(logger.transcript.some((entry) => entry.text === "I need to rethink everything.")).toBe(true);
-    const diaryTurns = events.filter(
-      (event): event is Extract<GameStreamEvent, { type: "agent_turn" }> =>
-        event.type === "agent_turn" && event.action === "diary-answer",
-    );
-    expect(diaryTurns[0]?.strategyResult).toMatchObject({
-      status: "rejected",
-      reason: "value_too_long",
-    });
-    expect(diaryTurns[1]?.strategyResult).toMatchObject({
-      status: "accepted",
-      operation: "replace",
-    });
-  });
-
-  it("keeps repair required when the House closes after an invalid first strategy", async () => {
-    const { agent, diary } = createDiaryHarness();
-    agent.markCompactStrategyReconciliationRequired();
-    agent.answers.push({ message: "I am still processing.", thinking: "Incomplete.", strategy: "   " });
-
-    await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
-
-    expect(agent.boundaries).toEqual(["post_eviction_diary"]);
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "repair_required",
-      baseline: null,
-      priorEpoch: expect.objectContaining({ baseline: ACTIVE_STATE.baseline }),
-    });
+    expect(diaryTurns[0]?.cognitionResult).toMatchObject({ status: "updated" });
+    expect(diaryTurns[1]?.cognitionResult).toMatchObject({ status: "no_change" });
+    expect(diaryTurns[1]?.response).not.toHaveProperty("posture");
+    expect(diaryTurns[1]?.response).not.toHaveProperty("tacticalNote");
+    expect(diaryTurns[1]?.response).not.toHaveProperty("beliefUpdates");
   });
 
   it("does not require a follow-up and does not buy an answer after House close", async () => {
     const { agent, diary, house } = createDiaryHarness();
-    agent.markCompactStrategyReconciliationRequired();
-    agent.answers.push({ message: "My reset is clear.", thinking: "Reset.", strategy: "Build quietly with Vera and watch Atlas." });
+    agent.answers.push({
+      message: "My reset is clear.",
+      thinking: "Reset.",
+      posture: "Build quietly with Vera and watch Atlas.",
+      tacticalNote: null,
+      beliefUpdates: [],
+    });
 
     await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
 
@@ -532,20 +522,25 @@ describe("post-eviction diary compact strategy", () => {
     expect(agent.answers).toHaveLength(0);
   });
 
-  it("accepts a delta in a non-post-eviction diary", async () => {
+  it("accepts tactical notes in a non-post-eviction diary", async () => {
     const { agent, diary } = createDiaryHarness({ maxFollowUps: 0 });
-    agent.answers.push({ message: "The opening confirmed my read.", thinking: "Refine.", strategyDelta: "Approach Mira before Atlas does." });
+    agent.answers.push({
+      message: "The opening confirmed my read.",
+      thinking: "Refine.",
+      posture: null,
+      tacticalNote: "Approach Mira before Atlas does.",
+      beliefUpdates: [],
+    });
 
     await diary.runDiaryRoom(Phase.INTRODUCTION);
 
-    expect(agent.boundaries).toEqual(["diary_follow_up"]);
-    expect(agent.getCompactStrategyState().deltas).toEqual([
-      ...ACTIVE_STATE.deltas,
+    expect(agent.committedActions).toEqual(["diary"]);
+    expect(agent.getSceneTacticalNotes().map((n) => n.note)).toEqual([
       "Approach Mira before Atlas does.",
     ]);
   });
 
-  it("omits an exhausted diary answer without writing transcript, strategy, turn, or history", async () => {
+  it("omits an exhausted diary answer without writing transcript, cognition, or turn", async () => {
     const { agent, diary, logger } = createDiaryHarness({ maxFollowUps: 0 });
     const turns: GameStreamEvent[] = [];
     logger.setStreamListener((event) => {
@@ -560,25 +555,31 @@ describe("post-eviction diary compact strategy", () => {
     await diary.runDiaryRoom(Phase.INTRODUCTION);
 
     expect(diary.diaryEntries).toEqual([]);
-    expect(agent.boundaries).toEqual([]);
+    expect(agent.committedActions).toEqual([]);
     expect(turns).toEqual([]);
     expect(logger.transcript.some((entry) => entry.from === agent.name)).toBe(false);
   });
 
-  it("does not mutate survivor strategy during a juror interview", async () => {
+  it("does not mutate survivor cognition during a juror interview", async () => {
     const { agent, diary, playerId, gameState } = createDiaryHarness({ maxFollowUps: 0 });
-    agent.answers.push({ message: "From jury, Vera has the best case.", thinking: "Jury read.", strategy: "This must be ignored." });
+    agent.answers.push({
+      message: "From jury, Vera has the best case.",
+      thinking: "Jury read.",
+      posture: "This must be ignored.",
+      tacticalNote: "Ignored juror note.",
+      beliefUpdates: [],
+    });
     gameState.eliminatePlayer(playerId);
     gameState.setEndgameStage("judgment");
 
     await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
 
-    expect(agent.boundaries).toEqual([]);
-    expect(agent.getCompactStrategyState()).toEqual(ACTIVE_STATE);
+    expect(agent.committedActions).toEqual([]);
+    expect(agent.getBeliefLedger()).toEqual(ACTIVE_LEDGER);
     expect(agent.contexts[0]?.isEliminated).toBe(true);
   });
 
-  it("moves failed post-eviction interviews to repair required without hiding prior strategy", async () => {
+  it("preserves prior beliefLedger when House question or first answer fails due to provider unavailability", async () => {
     class FailingHouse extends ScriptedHouse {
       override async generateQuestion(): Promise<string> {
         throw new ProviderUnavailableError("question unavailable", "service_error");
@@ -586,7 +587,6 @@ describe("post-eviction diary compact strategy", () => {
     }
     const house = new FailingHouse();
     const { agent, diary } = createDiaryHarness({ house });
-    agent.markCompactStrategyReconciliationRequired();
     const originalError = console.error;
     console.error = mock(() => undefined);
     try {
@@ -595,29 +595,8 @@ describe("post-eviction diary compact strategy", () => {
       console.error = originalError;
     }
 
-    expect(agent.boundaries).toEqual(["post_eviction_diary"]);
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "repair_required",
-      priorEpoch: expect.objectContaining({ baseline: ACTIVE_STATE.baseline }),
-    });
-  });
-
-  it("moves a failed first answer to repair required", async () => {
-    const { agent, diary } = createDiaryHarness();
-    agent.markCompactStrategyReconciliationRequired();
-    agent.getDiaryEntry = async () => {
-      throw new ProviderUnavailableError("answer unavailable", "service_error");
-    };
-    const originalError = console.error;
-    console.error = mock(() => undefined);
-    try {
-      await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
-    } finally {
-      console.error = originalError;
-    }
-
-    expect(agent.boundaries).toEqual(["post_eviction_diary"]);
-    expect(agent.getCompactStrategyState().lifecycle).toBe("repair_required");
+    expect(agent.committedActions).toEqual([]);
+    expect(agent.getBeliefLedger()).toEqual(ACTIVE_LEDGER);
   });
 
   it("propagates non-provider diary defects instead of disguising them as absence", async () => {
@@ -628,24 +607,6 @@ describe("post-eviction diary compact strategy", () => {
 
     await expect(diary.runDiaryRoom(Phase.FORMAT_RESOLVE))
       .rejects.toThrow("diary invariant failed");
-    expect(agent.boundaries).toEqual([]);
-  });
-
-  it("preserves repair and the prior epoch after a failed repair follow-up", async () => {
-    const { agent, diary, house } = createDiaryHarness();
-    agent.markCompactStrategyReconciliationRequired();
-    agent.answers.push(
-      { message: "I do not have the reset yet.", thinking: "Incomplete.", strategy: null },
-      { message: "Still not there.", thinking: "Incomplete repair.", strategy: 42 },
-    );
-    house.followUps.push({ type: "question", question: "Try once more." });
-
-    await diary.runDiaryRoom(Phase.FORMAT_RESOLVE);
-
-    expect(agent.boundaries).toEqual(["post_eviction_diary", "diary_repair"]);
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "repair_required",
-      priorEpoch: expect.objectContaining({ baseline: ACTIVE_STATE.baseline }),
-    });
+    expect(agent.committedActions).toEqual([]);
   });
 });

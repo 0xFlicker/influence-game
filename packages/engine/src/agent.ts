@@ -61,10 +61,6 @@ import {
   type FormatSurfaceId,
 } from "./format-vocabulary";
 import type {
-  CompactStrategyApplicationResult,
-  CompactStrategyCandidate,
-  CompactStrategyDecisionBoundary,
-  CompactStrategyState,
   DurableProviderTurnBinding,
   FormatDecisionFallbackReason,
   FormatDecisionProvenance,
@@ -87,8 +83,6 @@ import {
   type SealedElimFormatId,
 } from "./formats";
 import {
-  FULL_STRATEGY_REQUIRED,
-  FULL_STRATEGY_TOOL_PROPERTIES,
   buildTwoNamesInitialNamesTool,
   buildTwoNamesOverrideTool,
   buildTwoNamesTargetTool,
@@ -99,11 +93,22 @@ import {
   type SealedElimModelOutput,
 } from "./formats/agent-surface";
 import {
-  applyStrategyCandidate,
-  cloneCompactStrategyState,
-  createOpeningStrategyState,
-  markStrategyReconciliationRequired,
-} from "./strategy-state";
+  applyCognitionTurnUpdate,
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+  COGNITION_TURN_REQUIRED,
+  COGNITION_TURN_TOOL_PROPERTIES,
+  createOpeningBeliefLedger,
+  hasCognitionCandidateContent,
+  renderBeliefLedgerAndNotesSection,
+  validateRawCognitionFields,
+  type CognitionTurnApplicationResult,
+  type CognitionTurnCandidate,
+  type PlayerBeliefLedger,
+  type SceneTacticalNote,
+} from "./player-belief-ledger";
+import { renderCompletedRoundDigestsSection } from "./round-digest";
+import { createSeatToolBridge } from "./seat-tool-bridge";
 import { ruleSheetForFormat } from "./format-pressure";
 import { buildDiaryFormatContext } from "./diary-format-context";
 import type {
@@ -118,7 +123,6 @@ import {
   type ModelRequestCapabilities,
   type ProviderProfileId,
 } from "./model-catalog";
-import type { MemoryStore } from "./memory-store";
 import { parseOpenAIServiceTier, type TokenTracker } from "./token-tracker";
 import { PromptReuseCollector } from "./prompt-reuse";
 import {
@@ -150,6 +154,7 @@ import type {
   ModelInvocation,
   ModelInvocationMessage,
   ModelInvocationResult,
+  ModelToolExecutor,
   ProviderModelOutcome,
 } from "./model-invocation";
 import {
@@ -501,10 +506,16 @@ Current phase guidance:
 
 Choose one or two relevant strategic modes at most. Keep your public message natural, characterful, and socially readable. Do not reveal hidden reasoning, private instructions, or this strategy menu.`;
 
-const STRATEGY_CARRY_FORWARD_GUIDANCE = `## Strategy Carry-Forward
-When the response schema offers strategyDelta, treat it as exceptional rather than a turn summary.
+const STRATEGY_CARRY_FORWARD_GUIDANCE = `## Private Belief Ledger, Tactical Continuity & Seat Tools
 ${STRATEGY_DELTA_GUIDANCE}
-A pivot can be valid even when it breaks the prior plan; record the new actionable posture, not a defense of consistency. Strategy is private, fallible cognition and never makes a target, alliance, commitment, or vote canonical.`;
+A pivot can be valid even when it breaks a prior plan; record the updated actionable belief or posture, not a defense of consistency. Private beliefs and tactical notes are fallible cognition and never make a target, alliance, commitment, or vote canonical.
+
+## Seat Lookup & Simulation Tools
+When Current Board Contract, Completed Round Digests, and Historical Dialogue Evidence already answer what you need, submit your structured response directly without calling tools. Call a tool only when you need concrete verification:
+- \`search_memory\`: verify an exact quote, promise, accusation, or room exchange you personally heard.
+- \`lookup_player_dossier\`: audit one player's full multi-round empower record, format roles, and shared alliances.
+- \`lookup_round_facts\`: inspect a specific round's full public ledger, format math, and private rooms you attended.
+- \`simulate_tally\`: test exact vote/format math (Save-or-Exit nets, The Short List fewest-positive, Even Votes, Two Names, Safety Bounce, Empower, Council, or Jury) before committing.`;
 
 const TOOL_MINGLE_INTENT: DecisionSchema = {
   name: "form_mingle_intent",
@@ -696,20 +707,11 @@ function allianceActionAcceptedDomainSchema(input: {
   }
   const properties = providerProperties as Record<string, unknown>;
   const required = providerRequired as string[];
-  const strategyKeys = ["strategy", "strategyDelta"].filter((key) =>
-    Object.prototype.hasOwnProperty.call(properties, key)
-  );
-  const requiredStrategyKeys = required.filter((key) =>
-    key === "strategy" || key === "strategyDelta"
-  );
-  if (
-    strategyKeys.length !== 1
-    || requiredStrategyKeys.length !== 1
-    || strategyKeys[0] !== requiredStrategyKeys[0]
-  ) {
-    throw new Error("Alliance action provider schema must require exactly one strategy field.");
+  for (const key of COGNITION_TURN_REQUIRED) {
+    if (!Object.prototype.hasOwnProperty.call(properties, key) || !required.includes(key)) {
+      throw new Error(`Alliance action provider schema must require cognition field ${key}.`);
+    }
   }
-  const strategyKey = strategyKeys[0]!;
   return {
     type: "object",
     properties: {
@@ -728,7 +730,9 @@ function allianceActionAcceptedDomainSchema(input: {
           enum: [null, ...input.allianceIds],
         },
       }),
-      [strategyKey]: properties[strategyKey],
+      posture: properties.posture,
+      tacticalNote: properties.tacticalNote,
+      beliefUpdates: properties.beliefUpdates,
     },
     required: [
       "thinking",
@@ -738,7 +742,7 @@ function allianceActionAcceptedDomainSchema(input: {
       "purpose",
       "timebox",
       ...(input.opportunity.kind === "proposer" ? ["allianceId"] : []),
-      strategyKey,
+      ...COGNITION_TURN_REQUIRED,
     ],
     additionalProperties: false,
   };
@@ -1246,42 +1250,43 @@ function normalizeAllianceActionKind(value: unknown): AllianceAction["action"] |
 
 function normalizeStrategicDecisionMetadata(record: Record<string, unknown>): StrategicDecisionMetadata {
   const decisionId = normalizeNullableString(record.decisionId);
+  const posture =
+    typeof record.posture === "string"
+      ? record.posture.trim()
+      : record.posture === null
+        ? null
+        : undefined;
+  const tacticalNote =
+    typeof record.tacticalNote === "string"
+      ? record.tacticalNote.trim()
+      : record.tacticalNote === null
+        ? null
+        : undefined;
+  const beliefUpdates = Array.isArray(record.beliefUpdates)
+    ? record.beliefUpdates.map((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+        const entry = item as Record<string, unknown>;
+        return {
+          ...entry,
+          ...(typeof entry.player === "string" ? { player: entry.player.trim() } : {}),
+          ...(typeof entry.commitment === "string" ? { commitment: entry.commitment.trim() } : {}),
+          ...(typeof entry.threatRead === "string" ? { threatRead: entry.threatRead.trim() } : {}),
+        };
+      })
+    : undefined;
   return {
     ...(Object.prototype.hasOwnProperty.call(record, "cue") ? { cue: optionalPerformanceCue(record.cue) } : {}),
-    ...(Object.prototype.hasOwnProperty.call(record, "strategyDelta")
-      ? { strategyDelta: record.strategyDelta }
+    ...(Object.prototype.hasOwnProperty.call(record, "posture")
+      ? { posture }
       : {}),
-    ...(Object.prototype.hasOwnProperty.call(record, "strategy")
-      ? { strategy: record.strategy }
+    ...(Object.prototype.hasOwnProperty.call(record, "tacticalNote")
+      ? { tacticalNote }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(record, "beliefUpdates")
+      ? { beliefUpdates }
       : {}),
     ...(decisionId ? { decisionId } : {}),
   };
-}
-
-// ---------------------------------------------------------------------------
-// Agent memory
-// ---------------------------------------------------------------------------
-
-interface AgentMemory {
-  /** Who this agent has made alliances with */
-  allies: Set<string>;
-  /** Who has betrayed or threatened this agent */
-  threats: Set<string>;
-  /** Notes about each player */
-  notes: Map<string, string>;
-  /** Previous round results */
-  roundHistory: Array<{
-    round: number;
-    eliminated?: string;
-    empowered?: string;
-    myVotes: { empower: string };
-  }>;
-  /** Previous empowered actions taken by this agent */
-  powerActions: Array<{
-    round: number;
-    action: PowerAction["action"];
-    target: string;
-  }>;
 }
 
 export interface InfluenceAgentOptions {
@@ -1308,6 +1313,8 @@ export interface InfluenceAgentOptions {
   /** Evaluation requires the Responses API rather than silently selecting Chat Completions. */
   /** Fail rather than producing game fallback dialogue after a provider/tool error. */
   evaluationFailFast?: boolean;
+  /** Enable in-process SeatToolBridge (`search_memory`, `lookup_*`, `simulate_tally`). Defaults to true. */
+  seatToolsEnabled?: boolean;
   /** Maximum structured provider attempts. Production retains the existing retry behavior. */
   structuredCallMaxAttempts?: number;
   /** Observable provider-attempt hooks used by durable API and simulation adapters. */
@@ -1333,6 +1340,7 @@ type LlmCallOptions = {
   reasoningSummary?: OpenAIReasoningSummaryMode | false;
   signal?: AbortSignal;
   privateTrace?: PrivateDecisionTraceContext;
+  phaseContext?: PhaseContext;
 };
 
 export const AGENT_TOOL_SEMANTIC_ACTION_IDS = [
@@ -1466,8 +1474,9 @@ type AgentToolPlayerRef = { id: UUID; name: string };
 interface AgentToolStrategyFields {
   message?: string;
   thinking?: string;
-  strategy?: unknown;
-  strategyDelta?: unknown;
+  posture?: unknown;
+  tacticalNote?: unknown;
+  beliefUpdates?: unknown;
   reasoningContext?: string;
 }
 
@@ -1731,6 +1740,7 @@ export class InfluenceAgent implements IAgent {
   private readonly temperature: number;
   private readonly promptCacheLineage?: string;
   private readonly evaluationFailFast: boolean;
+  private readonly seatToolsEnabled: boolean;
   private readonly structuredCallMaxAttempts?: number;
   private readonly decisionContractVersion: InfluenceDecisionContractVersion;
   private readonly providerExecution: ProviderExecutionCoordinator;
@@ -1744,15 +1754,17 @@ export class InfluenceAgent implements IAgent {
   private durableProviderTurnBinding: DurableProviderTurnBinding | null = null;
   private gameId: UUID = "";
   private allPlayers: Array<Pick<import("./types").Player, "id" | "name" | "gender">> = [];
-  private memoryStore: MemoryStore | null = null;
-  private memory: AgentMemory = {
-    allies: new Set(),
-    threats: new Set(),
-    notes: new Map(),
-    roundHistory: [],
-    powerActions: [],
+  private beliefLedger: PlayerBeliefLedger = createOpeningBeliefLedger();
+  private sceneTacticalNotes: SceneTacticalNote[] = [];
+  private latestTurnMeta: { round: number; phase: Phase; action: string } = {
+    round: 1,
+    phase: Phase.INIT,
+    action: "turn",
   };
-  private compactStrategyState = createOpeningStrategyState();
+  private readonly candidateTurnMeta = new WeakMap<
+    object,
+    { round: number; phase: Phase; action: string }
+  >();
 
   constructor(
     id: UUID,
@@ -1761,9 +1773,16 @@ export class InfluenceAgent implements IAgent {
     provider: OpenAI | import("@anthropic-ai/sdk").default | import("@google/genai").GoogleGenAI | LlmProviderAdapter,
     model = DEFAULT_MODEL_ID,
     backstory?: string,
-    memoryStore?: MemoryStore,
-    options: InfluenceAgentOptions = {},
+    legacyMemoryOrOptions?: InfluenceAgentOptions | null,
+    maybeOptions?: InfluenceAgentOptions,
   ) {
+    const options: InfluenceAgentOptions =
+      maybeOptions
+      ?? (legacyMemoryOrOptions
+        && typeof legacyMemoryOrOptions === "object"
+        && !("save" in (legacyMemoryOrOptions as Record<string, unknown>))
+        ? legacyMemoryOrOptions
+        : {});
     this.id = id;
     this.name = name;
     this.gender = options.gender ?? null;
@@ -1776,6 +1795,7 @@ export class InfluenceAgent implements IAgent {
     this.privateTraceSink = options.privateTraceSink;
     this.promptCacheLineage = options.promptCacheLineage;
     this.evaluationFailFast = options.evaluationFailFast ?? false;
+    this.seatToolsEnabled = options.seatToolsEnabled ?? true;
     this.structuredCallMaxAttempts = options.structuredCallMaxAttempts;
     this.decisionContractVersion = options.decisionContractVersion ?? CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION;
     this.providerExecution = new ProviderExecutionCoordinator({
@@ -1803,7 +1823,6 @@ export class InfluenceAgent implements IAgent {
           role: "primary",
         }];
     this.backstory = backstory ?? AGENT_BACKSTORIES[name] ?? "";
-    this.memoryStore = memoryStore ?? null;
   }
 
   getLastPrivateDecisionId(): string | undefined {
@@ -1814,25 +1833,42 @@ export class InfluenceAgent implements IAgent {
     this.durableProviderTurnBinding = binding ? structuredClone(binding) : null;
   }
 
-  getCompactStrategyState(): CompactStrategyState {
-    return cloneCompactStrategyState(this.compactStrategyState);
+  getBeliefLedger(): PlayerBeliefLedger {
+    return cloneBeliefLedger(this.beliefLedger);
   }
 
-  commitCompactStrategyCandidate(
-    boundary: CompactStrategyDecisionBoundary,
-    candidate: CompactStrategyCandidate,
-  ): CompactStrategyApplicationResult {
-    const result = applyStrategyCandidate(this.compactStrategyState, boundary, candidate);
-    this.compactStrategyState = result.state;
-    return {
-      ...result,
-      state: cloneCompactStrategyState(result.state),
-    };
+  getSceneTacticalNotes(): SceneTacticalNote[] {
+    return cloneSceneTacticalNotes(this.sceneTacticalNotes);
   }
 
-  markCompactStrategyReconciliationRequired(): CompactStrategyState {
-    this.compactStrategyState = markStrategyReconciliationRequired(this.compactStrategyState);
-    return this.getCompactStrategyState();
+  commitCognitionCandidate(
+    candidate: CognitionTurnCandidate,
+    context?: {
+      round?: number;
+      phase?: Phase;
+      action?: string;
+      roster?: ReadonlyArray<{ id: UUID; name: string }>;
+    },
+  ): CognitionTurnApplicationResult {
+    const bound =
+      candidate && typeof candidate === "object"
+        ? this.candidateTurnMeta.get(candidate as object)
+        : undefined;
+    const round = context?.round ?? bound?.round ?? this.latestTurnMeta.round;
+    const phase = context?.phase ?? bound?.phase ?? this.latestTurnMeta.phase;
+    const action = context?.action ?? bound?.action ?? this.latestTurnMeta.action;
+    const roster = context?.roster?.length ? context.roster : this.allPlayers;
+    const result = applyCognitionTurnUpdate(this.beliefLedger, this.sceneTacticalNotes, {
+      selfId: this.id,
+      round,
+      phase,
+      action,
+      roster,
+      candidate,
+    });
+    this.beliefLedger = cloneBeliefLedger(result.ledger);
+    this.sceneTacticalNotes = cloneSceneTacticalNotes(result.sceneTacticalNotes);
+    return result;
   }
 
   /** Attach a token tracker to record LLM usage. */
@@ -2023,42 +2059,25 @@ export class InfluenceAgent implements IAgent {
    */
   getRecallContinuitySnapshot(): RecallContinuitySnapshot {
     return {
-      compactStrategy: this.getCompactStrategyState(),
+      beliefLedger: this.getBeliefLedger(),
+      sceneTacticalNotes: this.getSceneTacticalNotes(),
     };
   }
 
   getContinuityCapsule(): Omit<PlayerContinuityCapsule, "playerId" | "playerName"> | null {
-    const m = this.memory;
     return {
       version: PLAYER_CONTINUITY_CAPSULE_VERSION,
-      compactStrategy: this.getCompactStrategyState(),
-      notes: Array.from(m.notes.entries()).map(([subject, note]) => ({ subject, note })),
-      relationships: {
-        allies: Array.from(m.allies),
-        threats: Array.from(m.threats),
-      },
-      powerActionMemory: m.powerActions.map((entry) => ({
-        round: entry.round,
-        action: entry.action,
-        target: entry.target,
-      })),
-      roundHistory: m.roundHistory.map((entry) => ({
-        round: entry.round,
-        ...(entry.eliminated !== undefined && { eliminated: entry.eliminated }),
-        ...(entry.empowered !== undefined && { empowered: entry.empowered }),
-        myVotes: { empower: entry.myVotes.empower },
-      })),
+      beliefLedger: this.getBeliefLedger(),
+      sceneTacticalNotes: this.getSceneTacticalNotes(),
     };
   }
 
   /**
-   * Restore a validated versioned continuity capsule after onGameStart roster setup.
-   * Scrubs eliminated players from actionable relationship memory while
-   * preserving capsule-authored compact strategy prose exactly as historical cognition.
+   * Restore a validated V2 (`version: 3`) continuity capsule after onGameStart roster setup.
    */
   restoreContinuityCapsule(
     capsule: PlayerContinuityCapsule,
-    options: { livingPlayerNames?: readonly string[] } = {},
+    _options: { livingPlayerNames?: readonly string[] } = {},
   ): void {
     if (capsule.version !== PLAYER_CONTINUITY_CAPSULE_VERSION) {
       throw new Error(`Unsupported player continuity capsule version: ${String(capsule.version)}`);
@@ -2068,36 +2087,8 @@ export class InfluenceAgent implements IAgent {
         `Player continuity identity mismatch for agent ${this.name}: capsule ${capsule.playerName}/${capsule.playerId}`,
       );
     }
-
-    this.memory = {
-      allies: new Set(capsule.relationships.allies),
-      threats: new Set(capsule.relationships.threats),
-      notes: new Map(capsule.notes.map((entry) => [entry.subject, entry.note])),
-      roundHistory: capsule.roundHistory.map((entry) => ({
-        round: entry.round,
-        ...(entry.eliminated !== undefined && { eliminated: entry.eliminated }),
-        ...(entry.empowered !== undefined && { empowered: entry.empowered }),
-        myVotes: { empower: entry.myVotes.empower },
-      })),
-      powerActions: capsule.powerActionMemory.map((entry) => ({
-        round: entry.round,
-        action: entry.action,
-        target: entry.target,
-      })),
-    };
-    this.compactStrategyState = cloneCompactStrategyState(capsule.compactStrategy);
-
-    const living = options.livingPlayerNames
-      ?? this.allPlayers.map((player) => player.name);
-    const livingSet = new Set(living);
-    const eliminatedNames = [
-      ...this.memory.allies,
-      ...this.memory.threats,
-      ...this.memory.notes.keys(),
-    ].filter((name) => !livingSet.has(name));
-    for (const name of new Set(eliminatedNames)) {
-      this.removeFromMemory(name);
-    }
+    this.beliefLedger = cloneBeliefLedger(capsule.beliefLedger);
+    this.sceneTacticalNotes = cloneSceneTacticalNotes(capsule.sceneTacticalNotes);
   }
 
   private strategicDecisionMetadata(
@@ -2106,12 +2097,14 @@ export class InfluenceAgent implements IAgent {
   ): StrategicDecisionMetadata {
     const record = value as Record<string, unknown>;
     const metadata = normalizeStrategicDecisionMetadata(record);
-    if (decisionSpeechPolicy(action) && typeof record.message === "string") metadata.decisionMessage = record.message;
-    return InfluenceAgent.STRATEGIC_ACTIONS.has(action)
-      && !Object.prototype.hasOwnProperty.call(metadata, "strategy")
-      && !Object.prototype.hasOwnProperty.call(metadata, "strategyDelta")
-      ? { ...metadata, strategyCandidateProposed: true }
-      : metadata;
+    if (decisionSpeechPolicy(action) && typeof record.message === "string") {
+      metadata.decisionMessage = record.message;
+    }
+    this.candidateTurnMeta.set(metadata, {
+      ...this.latestTurnMeta,
+      action,
+    });
+    return metadata;
   }
 
   private privateTraceContext(ctx: PhaseContext, action: string): PrivateDecisionTraceContext {
@@ -2144,6 +2137,7 @@ export class InfluenceAgent implements IAgent {
 
   private traceOptions(ctx: PhaseContext, options: LlmCallOptions): LlmCallOptions {
     const action = options.action ?? "unknown";
+    this.latestTurnMeta = { round: ctx.round, phase: ctx.phase, action };
     let visual = ctx.visual;
     if (visual?.room) {
       const roomId = action === "alliance-huddle-turn" ? visual.room.scene.roomId
@@ -2165,6 +2159,7 @@ export class InfluenceAgent implements IAgent {
     }
     return {
       ...options,
+      phaseContext: ctx,
       ...(visual && { visual }),
       privateTrace: options.privateTrace ?? this.privateTraceContext(ctx, action),
     };
@@ -2277,11 +2272,23 @@ export class InfluenceAgent implements IAgent {
         ? ""
         : outputReasoningContext) ||
       response.reasoning?.content;
-    const strategyCandidate = Object.prototype.hasOwnProperty.call(outputRecord, "strategy")
-      ? { operation: "replace" as const, submittedValue: outputRecord.strategy }
-      : Object.prototype.hasOwnProperty.call(outputRecord, "strategyDelta")
-        ? { operation: "delta" as const, submittedValue: outputRecord.strategyDelta }
+    const cognitionCandidate: CognitionTurnCandidate | undefined =
+      Object.prototype.hasOwnProperty.call(outputRecord, "posture")
+      || Object.prototype.hasOwnProperty.call(outputRecord, "tacticalNote")
+      || Object.prototype.hasOwnProperty.call(outputRecord, "beliefUpdates")
+        ? {
+            ...(Object.prototype.hasOwnProperty.call(outputRecord, "posture") && {
+              posture: outputRecord.posture,
+            }),
+            ...(Object.prototype.hasOwnProperty.call(outputRecord, "tacticalNote") && {
+              tacticalNote: outputRecord.tacticalNote,
+            }),
+            ...(Object.prototype.hasOwnProperty.call(outputRecord, "beliefUpdates") && {
+              beliefUpdates: outputRecord.beliefUpdates,
+            }),
+          }
         : undefined;
+    const hasNonEmptyCognition = hasCognitionCandidateContent(cognitionCandidate);
     const traceContext = params.options.privateTrace;
     const runtime = this.runtimeForResponse(response);
     const requestedReasoningEffort = this.requestedReasoningEffortFor(
@@ -2343,7 +2350,10 @@ export class InfluenceAgent implements IAgent {
       ...(params.providerReasoningSummary && { providerReasoningSummary: params.providerReasoningSummary }),
       ...(params.toolName && { toolName: params.toolName }),
       ...(params.toolArguments !== undefined && { toolArguments: params.toolArguments }),
-      ...(strategyCandidate && { strategyCandidate }),
+      ...(hasNonEmptyCognition && cognitionCandidate && { cognitionCandidate }),
+      ...(response.toolExchangeHistory?.length && {
+        toolExchangeHistory: response.toolExchangeHistory,
+      }),
       ...(traceContext.boundary && { boundary: traceContext.boundary }),
     };
 
@@ -2631,8 +2641,9 @@ Return the form_mingle_intent JSON response.`;
         openingAsk?: unknown;
         strategicLens?: unknown;
         strategicLensRationale?: unknown;
-        strategy?: unknown;
-        strategyDelta?: unknown;
+        posture?: unknown;
+        tacticalNote?: unknown;
+        beliefUpdates?: unknown;
         reasoningContext?: string;
       };
       type MingleIntentDomainValue = Omit<
@@ -2844,8 +2855,9 @@ ${opportunity.kind === "proposer"
     type AllianceActionProviderValue = {
         thinking?: string;
         decision?: unknown;
-        strategy?: unknown;
-        strategyDelta?: unknown;
+        posture?: unknown;
+        tacticalNote?: unknown;
+        beliefUpdates?: unknown;
       };
     type AllianceActionFlatProviderValue = {
         thinking?: string;
@@ -2855,8 +2867,9 @@ ${opportunity.kind === "proposer"
         purpose?: unknown;
         timebox?: unknown;
         allianceHandle?: unknown;
-        strategy?: unknown;
-        strategyDelta?: unknown;
+        posture?: unknown;
+        tacticalNote?: unknown;
+        beliefUpdates?: unknown;
         reasoningContext?: string;
       };
     type AllianceActionDomainValue = Omit<AllianceActionFlatProviderValue, "memberNames" | "allianceHandle"> & {
@@ -2949,11 +2962,14 @@ ${opportunity.kind === "proposer"
           ...(opportunity.kind === "proposer" && {
             allianceHandle: action === "amend" ? decision.allianceHandle : null,
           }),
-          ...(Object.prototype.hasOwnProperty.call(value, "strategy") && {
-            strategy: value.strategy,
+          ...(Object.prototype.hasOwnProperty.call(value, "posture") && {
+            posture: value.posture,
           }),
-          ...(Object.prototype.hasOwnProperty.call(value, "strategyDelta") && {
-            strategyDelta: value.strategyDelta,
+          ...(Object.prototype.hasOwnProperty.call(value, "tacticalNote") && {
+            tacticalNote: value.tacticalNote,
+          }),
+          ...(Object.prototype.hasOwnProperty.call(value, "beliefUpdates") && {
+            beliefUpdates: value.beliefUpdates,
           }),
         },
       };
@@ -2998,11 +3014,14 @@ ${opportunity.kind === "proposer"
             }),
           }
           : { action },
-        ...(Object.prototype.hasOwnProperty.call(rest, "strategy") && {
-          strategy: rest.strategy,
+        ...(Object.prototype.hasOwnProperty.call(rest, "posture") && {
+          posture: rest.posture,
         }),
-        ...(Object.prototype.hasOwnProperty.call(rest, "strategyDelta") && {
-          strategyDelta: rest.strategyDelta,
+        ...(Object.prototype.hasOwnProperty.call(rest, "tacticalNote") && {
+          tacticalNote: rest.tacticalNote,
+        }),
+        ...(Object.prototype.hasOwnProperty.call(rest, "beliefUpdates") && {
+          beliefUpdates: rest.beliefUpdates,
         }),
       };
       const providerExact = validateExactStructuredValue(
@@ -3217,8 +3236,9 @@ Return the spread_rumor JSON response.`;
         message?: unknown;
         strategicLens?: unknown;
         strategicLensRationale?: unknown;
-        strategy?: unknown;
-        strategyDelta?: unknown;
+        posture?: unknown;
+        tacticalNote?: unknown;
+        beliefUpdates?: unknown;
         reasoningContext?: string;
       }>(
         prompt,
@@ -3292,25 +3312,6 @@ Return the cast_votes JSON response. The empower field must be exactly one name 
       );
 
       const empowerTarget = result.empower;
-      const empowerName = others.find((player) => player.id === empowerTarget)!.name;
-
-      const voteEntry = {
-        round: ctx.round,
-        myVotes: {
-          empower: empowerName,
-        },
-      };
-      const existingRoundIndex = this.memory.roundHistory.findIndex((entry) => entry.round === ctx.round);
-      if (existingRoundIndex >= 0) {
-        this.memory.roundHistory[existingRoundIndex] = {
-          ...this.memory.roundHistory[existingRoundIndex]!,
-          ...voteEntry,
-        };
-      } else {
-        this.memory.roundHistory.push(voteEntry);
-      }
-      this.persistMemory("vote_history", null, JSON.stringify(voteEntry));
-
       const metadata = this.strategicDecisionMetadata(result, "vote");
       return {
         empowerTarget,
@@ -3496,7 +3497,6 @@ Keep it to 1-2 sentences.`;
     const freshPowerLobbyRecord = currentPowerLobbyMessages
       .map((m) => `- ${m.from}: ${m.text}`)
       .join("\n");
-    const lastPowerAction = this.memory.powerActions.at(-1);
     const shieldReplacementRequests = options.shieldReplacementRequests ?? [];
     const shieldReplacementByProtectedId = new Map<UUID, CandidateChoiceRequest>();
     for (const request of shieldReplacementRequests) {
@@ -3537,7 +3537,6 @@ You have three choices:
 
 Council candidates: ${candidateNames.join(" and ")}
 Other remaining contestants: ${otherAlive.map((p) => p.name).join(", ")}
-${lastPowerAction ? `Your last empowered action: R${lastPowerAction.round} ${lastPowerAction.action === "eliminate" ? "exit" : lastPowerAction.action} -> ${lastPowerAction.target}.` : "You have not used empowered power before."}
 
 ## Protect Replacement Preview
 ${shieldReplacementPreview}
@@ -3666,14 +3665,8 @@ Return the use_power JSON response to declare your final hidden action.`;
 
       const validAction = result.action;
       const targetId = result.targetId;
-      const targetPlayer = ctx.alivePlayers.find((player) => player.id === targetId)!;
       const shieldPullUpCandidateIds = result.shieldPullUpCandidateIds;
       const metadata = this.strategicDecisionMetadata(result, "power");
-      this.memory.powerActions.push({
-        round: ctx.round,
-        action: validAction,
-        target: targetPlayer.name,
-      });
       return {
         action: validAction,
         target: targetId,
@@ -4929,21 +4922,19 @@ Return the jury_vote JSON response to cast your vote.`;
   // ---------------------------------------------------------------------------
 
   /**
-   * Build the static system prompt (identity + personality + phase behavior).
-   * This content is identical across calls for the same agent in the same phase,
-   * enabling OpenAI's automatic prompt prefix caching (~90% input cost savings).
+   * Build the static system prompt (Block A: rules + cast identity + persona + strategy guidance).
+   * Phase/round guidelines live in Block C of the user prompt so Block A stays 100% invariant
+   * across every phase and round of the game for automatic provider prefix caching.
    */
   private buildSystemPrompt(
-    phase: Phase,
-    round: number,
+    _phase?: Phase,
+    _round?: number,
     options: {
       includePhaseGuidelines?: boolean;
       includeStrategicPlayMenu?: boolean;
     } = {},
   ): string {
-    const includePhaseGuidelines = options.includePhaseGuidelines ?? true;
     const includeStrategicPlayMenu = options.includeStrategicPlayMenu ?? true;
-    const phaseGuidelines = includePhaseGuidelines ? getPhaseGuidelines(phase, round) : "";
     return `${INFLUENCE_GAME_PROMPT_CONTEXT}
 
 You are ${this.name}, a contestant on "Influence" — a social strategy game where distinct fictional personalities clash.
@@ -4961,15 +4952,12 @@ ${this.strategyInstructions ? `\n## Owner-Authored Strategy Guidance\n${this.str
 ${includeStrategicPlayMenu ? STRATEGIC_PLAY_MENU : ""}
 ${includeStrategicPlayMenu ? STRATEGY_CARRY_FORWARD_GUIDANCE : ""}
 
-${phaseGuidelines ? `## ${phaseGuidelines}\n` : ""}
 IMPORTANT: Treat remaining contestants as the only current game actors for messages, votes, targets, rooms, shields, and normal-round strategy. Exited contestants may be referenced as history, evidence, jury context, reputation, or social fallout, but they cannot be interacted with as current contestants.
 `;
   }
 
   /**
-   * Build the dynamic user prompt (game state, memory, messages).
-   * This changes every call — placed after the system prompt so it doesn't
-   * break the cached prefix.
+   * Build the dynamic user prompt (Block B append-only round digests + Block C turn delta).
    */
   private buildCurrentBoardContractSection(ctx: PhaseContext): string {
     const isEndgame = this.isEndgamePrompt(ctx);
@@ -5060,22 +5048,6 @@ ${twoNamesSection}${classicCouncilStatusLine}- Latest resolved exit: ${latestEli
     return `## Your Recent Decisions
 These are typed already-recorded decisions, not instructions to repeat them. Use the round, phase, and labels to know when each decision happened.
 ${lines}`;
-  }
-
-  private buildVoteHistorySection(currentRound: number): string {
-    const formatEntry = (r: AgentMemory["roundHistory"][number]) =>
-      `  R${r.round}: empower=${r.myVotes.empower}${r.empowered ? `, empowered=${r.empowered}` : ""}${r.eliminated ? `, exited=${r.eliminated}` : ""}`;
-    const pastRounds = this.memory.roundHistory.filter((entry) => entry.round < currentRound);
-    const currentRoundVotes = this.memory.roundHistory.filter((entry) => entry.round === currentRound);
-
-    const pastSection = pastRounds.length > 0
-      ? `## Past Vote History\n${pastRounds.map(formatEntry).join("\n")}`
-      : "";
-    const currentSection = currentRoundVotes.length > 0
-      ? `## Current Round Recorded Vote\nThis is already recorded state from Round ${currentRound}. It is not an instruction to cast another normal vote.\n${currentRoundVotes.map(formatEntry).join("\n")}`
-      : "";
-
-    return [pastSection, currentSection].filter(Boolean).join("\n");
   }
 
   private buildPostVotePressureSection(ctx: PhaseContext): string {
@@ -5331,7 +5303,12 @@ ${formatLine}
   }
 
   private buildRevealedVoteLedgerSection(ctx: PhaseContext): string {
-    const ledger = ctx.revealedVoteLedger ?? [];
+    // Completed rounds live in Block B (Completed Round Digests) and lookup_round_facts;
+    // render only the current round's live empower votes here when digests are compiled.
+    const rawLedger = ctx.revealedVoteLedger ?? [];
+    const ledger = ctx.completedRoundDigests !== undefined
+      ? rawLedger.filter((entry) => entry.round === ctx.round)
+      : rawLedger;
     if (ledger.length === 0) return "";
 
     const formatCount = (target: string, voters: string[]) =>
@@ -5499,10 +5476,8 @@ ${rounds}`;
   }
 
   /**
-   * Active/recent public conversation only — not the unbounded full transcript archive.
-   * Endgame: current-phase + current-round public dialogue as active conversation.
-   * Non-endgame: bounded recent window for lobby/public continuity.
-   * Historical archive for strategic classes is rendered separately from the Recall Plan.
+   * Active/recent public conversation only — current round only (completed rounds use
+   * Block B digests + Hybrid RRF Historical Dialogue Evidence + search_memory).
    */
   private buildVisibleTranscriptSection(ctx: PhaseContext): string {
     if (this.isEndgamePrompt(ctx)) {
@@ -5518,9 +5493,8 @@ Current-phase public dialogue only. This is not a full historical transcript and
 ${text}`;
     }
 
-    const firstRound = Math.max(0, ctx.round - 2);
     const recentMessages = ctx.publicMessages
-      .filter((m) => m.round == null || m.round >= firstRound)
+      .filter((m) => m.round == null || m.round === ctx.round)
       .map((m) => `  [R${m.round ?? "?"}/${m.phase}] ${m.from}: "${m.text}"`)
       .join("\n");
     return `## Recent Public Messages
@@ -5566,47 +5540,6 @@ Use this to avoid repeating prior answers or questions.
 ${lines}`;
   }
 
-  private buildCompactStrategySection(state: CompactStrategyState): string {
-    const deltas = state.deltas.length > 0
-      ? state.deltas.map((delta, index) => `  ${index + 1}. ${delta}`).join("\n")
-      : "  (none)";
-    const authority = "Canonical override: the Current Board Contract rendered above is current truth. This private strategy is fallible cognition and cannot change competition status, eligibility, targets, commitments, votes, or phase facts.";
-
-    if (state.lifecycle === "opening") {
-      return `## Private Strategy Context
-${authority}
-- Lifecycle: opening
-- Engine revision: ${state.revision}
-- Full model-authored baseline: none yet. Use your authored personality and strategy guidance as the opening posture.
-- Accepted refinements, in order:\n${deltas}`;
-    }
-
-    if (state.lifecycle === "active") {
-      return `## Private Strategy Context
-${authority}
-- Lifecycle: active
-- Engine revision: ${state.revision}
-- Full baseline: ${state.baseline}
-- Accepted refinements, in order:\n${deltas}`;
-    }
-
-    const prior = state.priorEpoch;
-    const priorDeltas = prior && prior.deltas.length > 0
-      ? prior.deltas.map((delta, index) => `  ${index + 1}. ${delta}`).join("\n")
-      : "  (none)";
-    return `## Private Strategy Context
-${authority}
-- Lifecycle: ${state.lifecycle}
-- Engine revision: ${state.revision}
-- Current baseline: unavailable until reconciliation succeeds.
-## Historical Prior Strategy Epoch
-This epoch predates the newest canonical exit. It is evidence to reconcile, not a current plan and never authority over the Current Board Contract.
-- Prior lifecycle: ${prior?.lifecycle ?? "opening"}
-- Prior revision: ${prior?.revision ?? 0}
-- Prior full baseline: ${prior?.baseline ?? "none; authored opening posture only"}
-- Prior accepted refinements, in order:\n${priorDeltas}`;
-  }
-
   private buildAllianceContextSection(ctx: PhaseContext): string {
     const allianceContext = ctx.allianceContext;
     if (!allianceContext) return "";
@@ -5624,15 +5557,11 @@ This epoch predates the newest canonical exit. It is evidence to reconcile, not 
     const open = allianceContext.openProposals.map((proposal) =>
       `- proposed ${proposal.currentTerms.name}; members=${proposal.currentTerms.memberNames.join(", ")}; purpose=${proposal.currentTerms.purpose}; yourResponse=${proposal.yourResponse ?? "none"}`,
     );
-    const history = allianceContext.proposalHistory.map((proposal) =>
-      `- status=${proposal.status}; ${proposal.currentTerms.name}; members=${proposal.currentTerms.memberNames.join(", ")}; purpose=${proposal.currentTerms.purpose}; yourResponse=${proposal.yourResponse ?? "none"}`,
-    );
-    if (active.length === 0 && open.length === 0 && history.length === 0) return "";
+    if (active.length === 0 && open.length === 0) return "";
     return `## Your Official Alliance Context
-These are member-safe official alliance facts only for alliances/proposals you participated in. Do not infer hidden alliance facts for non-members.
+These are member-safe official alliance facts only for alliances/proposals you participated in. Closed/historical proposals live in Completed Round Digests and tool lookups; do not infer hidden alliance facts for non-members.
 ${active.length > 0 ? `Active alliances:\n${active.join("\n")}` : "Active alliances: none"}
-${open.length > 0 ? `\nOpen proposals:\n${open.join("\n")}` : "\nOpen proposals: none"}
-${history.length > 0 ? `\nProposal history:\n${history.join("\n")}` : ""}`;
+${open.length > 0 ? `\nOpen proposals:\n${open.join("\n")}` : "\nOpen proposals: none"}`;
   }
 
   private readonly contextSpans = new ContextSpans();
@@ -5644,6 +5573,13 @@ ${history.length > 0 ? `\nProposal history:\n${history.join("\n")}` : ""}`;
       .map((p) => p.name);
     const isEndgame = this.isEndgamePrompt(ctx);
     const recallPlan = this.resolveRecallPlan(ctx);
+    // Block B: deterministic append-only per-round digests (stable prefix across the round)
+    const completedDigestsSection = renderCompletedRoundDigestsSection(ctx.completedRoundDigests);
+    const completedDigestsPrefix = completedDigestsSection ? `${completedDigestsSection}\n\n` : "";
+
+    // Block C: turn-specific delta (phase guidelines, current board, belief ledger, active conversation)
+    const phaseGuidelines = getPhaseGuidelines(ctx.phase, ctx.round);
+    const phaseGuidelinesSection = phaseGuidelines ? `## ${phaseGuidelines}\n\n` : "";
     const visibleTranscriptSection = this.buildVisibleTranscriptSection(ctx) + (ctx.recentHuddleDialogue?.length
       ? `\n## Recent private conversations you attended\nThese are statements you heard, not certified truth or official promises. You retain them even after leaving an alliance. Interpret them when making your next decision.\n${JSON.stringify(ctx.recentHuddleDialogue)}\n` : "");
     const historicalEvidenceSection = renderHistoricalEvidenceSection(recallPlan);
@@ -5674,17 +5610,24 @@ ${history.length > 0 ? `\nProposal history:\n${history.join("\n")}` : ""}`;
       roomSection = `\n## Mingle Room Context\n${countLines}${localLine}`;
     }
 
-    const memoryNotes = Array.from(this.memory.notes.entries())
-      .map(([name, note]) => `  ${name}: ${note}`)
-      .join("\n");
-
-    const allies = Array.from(this.memory.allies).join(", ") || "none";
-    const threats = Array.from(this.memory.threats).join(", ") || "none";
-    const voteHistorySection = this.buildVoteHistorySection(ctx.round);
     const recentDecisionsSection = this.buildRecentDecisionsSection(ctx);
-    const compactStrategySection = this.buildCompactStrategySection(
-      recallPlan.protected.compactStrategy,
-    );
+    const activeBeliefLedger =
+      recallPlan.protected.beliefLedger.revision > 0
+      || recallPlan.protected.beliefLedger.posture !== null
+      || recallPlan.protected.beliefLedger.entries.length > 0
+        ? recallPlan.protected.beliefLedger
+        : this.beliefLedger;
+    const activeSceneTacticalNotes =
+      recallPlan.protected.sceneTacticalNotes.length > 0
+        ? recallPlan.protected.sceneTacticalNotes
+        : this.sceneTacticalNotes;
+    const beliefLedgerSection = renderBeliefLedgerAndNotesSection({
+      ledger: activeBeliefLedger,
+      sceneTacticalNotes: activeSceneTacticalNotes,
+      currentRound: ctx.round,
+      alivePlayerIds: new Set(ctx.alivePlayers.map((p) => p.id)),
+      juryPlayerIds: new Set((ctx.jury ?? []).map((j) => j.playerId)),
+    });
     const gameRulesSection = this.buildGameRulesSection(ctx);
     const formatPressureSection = this.buildFormatPressureSection(ctx);
     const restrictedHistoryLegalitySection = this.buildRestrictedHistoryLegalitySection(ctx);
@@ -5713,14 +5656,15 @@ ${history.length > 0 ? `\nProposal history:\n${history.join("\n")}` : ""}`;
       }
     }
 
-    for (const text of [visibleTranscriptSection, historicalEvidenceSection, hotRoomSection,
-      planHuddleSection, memoryNotes, voteHistorySection, recentDecisionsSection,
-      compactStrategySection, revealedVoteLedgerSection, allianceContextSection]) this.contextSpans.add(text);
+    for (const text of [completedDigestsSection, visibleTranscriptSection, historicalEvidenceSection, hotRoomSection,
+      planHuddleSection, recentDecisionsSection, beliefLedgerSection, revealedVoteLedgerSection, allianceContextSection]) {
+      if (text) this.contextSpans.add(text);
+    }
 
     if (isEndgame) {
       const endgameRulesSection = this.buildEndgameRulesSection(ctx);
       const judgmentQuestionHistorySection = this.buildJudgmentQuestionHistorySection(ctx);
-      return `## Game State
+      return `${completedDigestsPrefix}${phaseGuidelinesSection}## Game State
 - Round: ${ctx.round}
 - Phase: ${ctx.phase}
 - Remaining contestants (ONLY these contestants are still in the game): ${ctx.alivePlayers.map((p) => p.name + (p.id === this.id ? " (YOU)" : "")).join(", ")}
@@ -5733,19 +5677,14 @@ ${endgameRulesSection}
 
 ${judgmentQuestionHistorySection ? `${judgmentQuestionHistorySection}\n` : ""}
 ${allianceContextSection ? `${allianceContextSection}\n` : ""}${planHuddleSection ? `${planHuddleSection}\n` : ""}
-## Your Memory
-- Known allies: ${allies}
-- Known threats: ${threats}
-${memoryNotes ? `- Notes:\n${memoryNotes}` : ""}
+${beliefLedgerSection}
 ${recentDecisionsSection ? `${recentDecisionsSection}\n` : ""}
-${voteHistorySection ? `${voteHistorySection}\n` : ""}
-${compactStrategySection}
 ${revealedVoteLedgerSection ? `${revealedVoteLedgerSection}\n` : ""}
 ${visibleTranscriptSection ? `${visibleTranscriptSection}\n` : ""}${historicalEvidenceSection ? `${historicalEvidenceSection}\n` : ""}
 ${hotRoomSection ? `${hotRoomSection}\n` : ""}`;
     }
 
-    return `## Game State
+    return `${completedDigestsPrefix}${phaseGuidelinesSection}## Game State
 - Round: ${ctx.round}
 - Phase: ${ctx.phase}
 - Remaining contestants (ONLY these contestants are still in the game): ${ctx.alivePlayers.map((p) => p.name + (p.id === this.id ? " (YOU)" : "")).join(", ")}
@@ -5761,13 +5700,8 @@ ${restrictedHistoryLegalitySection ? `${restrictedHistoryLegalitySection}\n` : "
 ${currentStakesSection}
 
 ${allianceContextSection ? `${allianceContextSection}\n` : ""}${planHuddleSection ? `${planHuddleSection}\n` : ""}
-## Your Memory
-- Known allies: ${allies}
-- Known threats: ${threats}
-${memoryNotes ? `- Notes:\n${memoryNotes}` : ""}
+${beliefLedgerSection}
 ${recentDecisionsSection ? `${recentDecisionsSection}\n` : ""}
-${voteHistorySection ? `${voteHistorySection}\n` : ""}
-${compactStrategySection}
 ${revealedVoteLedgerSection ? `${revealedVoteLedgerSection}\n` : ""}
 ${visibleTranscriptSection}
 ${historicalEvidenceSection ? `${historicalEvidenceSection}\n` : ""}${postVotePressureSection}
@@ -5798,20 +5732,6 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     return options?.reasoningEffort;
   }
 
-  /**
-   * Default reasoning overhead added to max_completion_tokens for reasoning models.
-   * GPT-5 reasoning models consume completion tokens for internal reasoning before
-   * producing visible output. Without sufficient headroom the entire budget is
-   * consumed by reasoning, the API returns an empty response or throws a length error,
-   * and the call is classified as provider exhaustion.
-   *
-   * With reasoning_effort parameter support (low/medium/high), overheads vary by
-   * prompt complexity: low-effort uses ~256-1000 reasoning tokens for simple prompts,
-   * medium ~1000-2500 for game prompts, high ~3000-4000+ for complex decisions.
-   * Per-action overrides allow tighter budgets for simple outputs (introductions,
-   * lobby chat) and more headroom for complex decisions (votes and format actions).
-   * Structured output (JSON schema) adds ~200-400 tokens of formatting overhead.
-   */
   private static REASONING_TOKEN_OVERHEAD = REASONING_OUTPUT_TOKEN_FLOORS.medium;
   private static REASONING_OVERHEAD_HIGH = REASONING_OUTPUT_TOKEN_FLOORS.high;
   private static REASONING_OVERHEAD_LOW = REASONING_OUTPUT_TOKEN_FLOORS.low;
@@ -5878,27 +5798,21 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     "diary",
   ]);
 
-  private strategyBoundaryForCall(
-    options?: LlmCallOptions,
-  ): "ordinary_action" | "action_repair" | null {
+  private hasCognitionBoundaryForCall(options?: LlmCallOptions): boolean {
     const trace = options?.privateTrace;
-    if (!trace || trace.actor.role !== "player") return null;
-    if (!InfluenceAgent.STRATEGIC_ACTIONS.has(trace.action)) return null;
-    return this.compactStrategyState.lifecycle === "reconciliation_required"
-      || this.compactStrategyState.lifecycle === "repair_required"
-      ? "action_repair"
-      : "ordinary_action";
+    if (!trace || trace.actor.role !== "player") return false;
+    return InfluenceAgent.STRATEGIC_ACTIONS.has(trace.action);
   }
 
-  private strategySchemaFragment(options?: LlmCallOptions): {
+  private cognitionSchemaFragment(options?: LlmCallOptions): {
     properties: Record<string, unknown>;
     required: readonly string[];
   } | null {
-    const boundary = this.strategyBoundaryForCall(options);
-    if (!boundary) return null;
-    return boundary === "action_repair"
-      ? { properties: FULL_STRATEGY_TOOL_PROPERTIES, required: FULL_STRATEGY_REQUIRED }
-      : { properties: STRATEGIC_DECISION_TOOL_PROPERTIES, required: STRATEGIC_DECISION_REQUIRED };
+    if (!this.hasCognitionBoundaryForCall(options)) return null;
+    return {
+      properties: COGNITION_TURN_TOOL_PROPERTIES,
+      required: COGNITION_TURN_REQUIRED,
+    };
   }
 
   private withStrategyCandidateSchema(
@@ -5906,17 +5820,25 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     options?: LlmCallOptions,
     requireStrategy = true,
   ): Record<string, unknown> {
-    const fragment = this.strategySchemaFragment(options);
+    const fragment = this.cognitionSchemaFragment(options);
+    const strippedKeys = new Set([
+      "posture",
+      "tacticalNote",
+      "beliefUpdates",
+      "strategy",
+      "strategyDelta",
+      "decisionLog",
+    ]);
     const currentProperties = schema.properties && typeof schema.properties === "object"
       && !Array.isArray(schema.properties)
       ? schema.properties as Record<string, unknown>
       : {};
     const properties = Object.fromEntries(
       Object.entries(currentProperties)
-        .filter(([key]) => key !== "strategy" && key !== "strategyDelta" && key !== "decisionLog"),
+        .filter(([key]) => !strippedKeys.has(key)),
     );
     const required = Array.isArray(schema.required)
-      ? schema.required.filter((key) => key !== "strategy" && key !== "strategyDelta" && key !== "decisionLog")
+      ? schema.required.filter((key) => !strippedKeys.has(key))
       : [];
     return {
       ...schema,
@@ -6019,6 +5941,49 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     return result;
   }
 
+  private static readonly NO_SEAT_TOOL_ACTIONS = new Set([
+    "introduction",
+    "elimination-message",
+    "retrospective-statement",
+  ]);
+
+  private static readonly CONVERSATIONAL_SEAT_TOOL_ACTIONS = new Set([
+    "lobby",
+    "mingle-turn",
+    "room-message",
+    "alliance-huddle-turn",
+    "rumor",
+    "power-lobby",
+    "whispers",
+  ]);
+
+  private maxToolRoundsForCall(options?: LlmCallOptions): number {
+    const action = options?.privateTrace?.action ?? options?.action;
+    if (!action || InfluenceAgent.NO_SEAT_TOOL_ACTIONS.has(action)) return 0;
+    if (InfluenceAgent.CONVERSATIONAL_SEAT_TOOL_ACTIONS.has(action)) return 1;
+    return 2;
+  }
+
+  private buildSeatToolExecutor(options?: LlmCallOptions): ModelToolExecutor | undefined {
+    if (!this.seatToolsEnabled) return undefined;
+    const ctx = options?.phaseContext;
+    if (!ctx) return undefined;
+    const maxToolRounds = this.maxToolRoundsForCall(options);
+    if (maxToolRounds <= 0) return undefined;
+    const bridge = createSeatToolBridge({
+      selfId: this.id,
+      selfName: this.name,
+      allPlayers: this.allPlayers,
+      phaseContext: ctx,
+      beliefLedger: this.beliefLedger,
+    });
+    return {
+      maxToolRounds,
+      tools: bridge.tools,
+      executeTool: (toolName, rawArguments) => bridge.execute(toolName, rawArguments),
+    };
+  }
+
   private semanticInvocationWithMessages<TStructuredValue = unknown>(
     messages: readonly ModelInvocationMessage[],
     effectiveMaxTokens: number,
@@ -6029,10 +5994,11 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     for (const text of [this.backstory, this.personalityPrompt, this.strategyInstructions]) if (text) this.contextSpans.add(text);
     const effort = options?.reasoningEffort;
     const summary = this.resolvedReasoningSummaryMode(options);
+    const toolExecutor = this.buildSeatToolExecutor(options);
     return {
       messages: this.buildInvocationMessages(messages, options),
       contextSpans: this.contextSpans.snapshot(),
-      compactionCharacter: { personality: this.personalityPrompt ?? PERSONALITY_PROMPTS[this.personality], backstory: this.backstory ?? "", strategy: this.strategyInstructions ?? "", currentStrategy: JSON.stringify(this.getCompactStrategyState()) },
+      compactionCharacter: { personality: this.personalityPrompt ?? PERSONALITY_PROMPTS[this.personality], backstory: this.backstory ?? "", strategy: this.strategyInstructions ?? "", currentStrategy: JSON.stringify(this.getBeliefLedger()) },
       result,
       outputTokenLimit: effectiveMaxTokens,
       ...(effort || summary ? {
@@ -6046,6 +6012,7 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
         key: this.responsePromptCacheKey(),
         ttl: "30m",
       },
+      ...(toolExecutor && { toolExecutor }),
     };
   }
 
@@ -6084,14 +6051,11 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     if (typeof record.message !== "string" || !record.message.trim()) {
       return { status: "invalid", message: "AgentResponse message must be non-empty." };
     }
-    const boundary = this.strategyBoundaryForCall(options);
-    if (boundary) {
-      const strategyIssue = boundary === "action_repair"
-        ? requireNonEmptyString(record.strategy, "strategy")
-        : record.strategyDelta === null
-          ? null
-          : requireNonEmptyString(record.strategyDelta, "strategyDelta");
-      if (strategyIssue) return { status: "invalid", message: strategyIssue };
+    if (this.hasCognitionBoundaryForCall(options)) {
+      const cognitionCheck = validateRawCognitionFields(record);
+      if (cognitionCheck.status === "invalid") {
+        return { status: "invalid", message: cognitionCheck.message };
+      }
     }
     let cue: import("./visual-mode").PerformanceCue | null | undefined;
     if (options?.visual) {
@@ -6117,12 +6081,12 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
       return { status: "invalid", message: "Accepted AgentResponse must be an object." };
     }
     const record = value as Record<string, unknown>;
-    const boundary = this.strategyBoundaryForCall(options);
+    const hasCognition = this.hasCognitionBoundaryForCall(options);
     const allowed = new Set([
       "thinking",
       "message",
       ...(options?.visual ? ["cue"] : []),
-      ...(boundary === "action_repair" ? ["strategy"] : boundary ? ["strategyDelta"] : []),
+      ...(hasCognition ? ["posture", "tacticalNote", "beliefUpdates"] : []),
     ]);
     const unsupported = Object.keys(record).find((key) => !allowed.has(key));
     if (unsupported) {
@@ -6143,23 +6107,24 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     ),
   ): AgentResponse {
     const {
-      strategy: _strategy,
-      strategyDelta: _strategyDelta,
-      strategyCandidateProposed: _strategyCandidateProposed,
+      posture: _posture,
+      tacticalNote: _tacticalNote,
+      beliefUpdates: _beliefUpdates,
       strategyGameplayAccepted: _strategyGameplayAccepted,
       ...base
     } = response;
-    if (!this.strategyBoundaryForCall(options)) {
+    if (!this.hasCognitionBoundaryForCall(options)) {
       return base;
     }
-    return {
+    const result: AgentResponse = {
       ...base,
       ...metadata,
-      ...(!Object.prototype.hasOwnProperty.call(metadata, "strategy")
-        && !Object.prototype.hasOwnProperty.call(metadata, "strategyDelta")
-        ? { strategyCandidateProposed: true }
-        : {}),
     };
+    this.candidateTurnMeta.set(result, {
+      ...this.latestTurnMeta,
+      action: options?.action ?? this.latestTurnMeta.action,
+    });
+    return result;
   }
 
   private static readStringField(value: unknown): string {
@@ -6321,18 +6286,14 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
           ? measureLengthFeedback(message, "message", policy.maxBytes, "utf8_bytes") : undefined;
         return { status: "invalid", message: speechIssue, ...(feedback && { feedback }) };
       }
-      const boundary = this.strategyBoundaryForCall(options);
-      if (boundary) {
+      if (this.hasCognitionBoundaryForCall(options)) {
         if (!value || typeof value !== "object" || Array.isArray(value)) {
           return { status: "invalid", message: "Agent tool strategy value must be an object." };
         }
-        const record = value as Record<string, unknown>;
-        const strategyIssue = boundary === "action_repair"
-          ? requireNonEmptyString(record.strategy, "strategy")
-          : record.strategyDelta === null
-            ? null
-            : requireNonEmptyString(record.strategyDelta, "strategyDelta");
-        if (strategyIssue) return { status: "invalid", message: strategyIssue };
+        const cognitionCheck = validateRawCognitionFields(value as Record<string, unknown>);
+        if (cognitionCheck.status === "invalid") {
+          return { status: "invalid", message: cognitionCheck.message };
+        }
       }
       return { status: "valid", value };
     };
@@ -6455,48 +6416,6 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
       ...(decisionId ? { decisionId } : {}),
     };
   }
-
-  // ---------------------------------------------------------------------------
-  // Memory updates (called externally by GameRunner after phase events)
-  // ---------------------------------------------------------------------------
-
-  updateThreat(playerName: string): void {
-    this.memory.threats.add(playerName);
-    this.memory.allies.delete(playerName);
-    this.persistMemory("threat", playerName, playerName);
-  }
-
-  updateAlly(playerName: string): void {
-    this.memory.allies.add(playerName);
-    this.memory.threats.delete(playerName);
-    this.persistMemory("ally", playerName, playerName);
-  }
-
-  addNote(playerName: string, note: string): void {
-    this.memory.notes.set(playerName, note);
-    this.persistMemory("note", playerName, note);
-  }
-
-  removeFromMemory(playerName: string): void {
-    this.memory.allies.delete(playerName);
-    this.memory.threats.delete(playerName);
-    this.memory.notes.delete(playerName);
-  }
-
-  private persistMemory(type: "ally" | "threat" | "note" | "vote_history", subject: string | null, content: string): void {
-    if (!this.memoryStore || !this.gameId) return;
-    const round = this.memory.roundHistory.length > 0
-      ? this.memory.roundHistory[this.memory.roundHistory.length - 1]!.round
-      : 0;
-    this.memoryStore.save({
-      gameId: this.gameId,
-      agentId: this.id,
-      round,
-      memoryType: type,
-      subject,
-      content,
-    });
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -6506,11 +6425,10 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
 export function createAgentCast(
   openaiClient: OpenAI,
   model = DEFAULT_MODEL_ID,
-  memoryStore?: MemoryStore,
   options: InfluenceAgentOptions = {},
 ): InfluenceAgent[] {
   return HOUSE_CAST.map(({ name, personality, gender }) => {
     const id: UUID = require("crypto").randomUUID();
-    return new InfluenceAgent(id, name, personality, openaiClient, model, undefined, memoryStore, { ...options, gender });
+    return new InfluenceAgent(id, name, personality, openaiClient, model, undefined, { ...options, gender });
   });
 }

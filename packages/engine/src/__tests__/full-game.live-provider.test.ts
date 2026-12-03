@@ -28,7 +28,6 @@ describe("Full Influence Game (live provider)", () => {
       const agents = createAgentCast(
         llmConfig.client,
         model,
-        undefined,
         {  },
       ).slice(0, 6);
       const runner = new GameRunner(

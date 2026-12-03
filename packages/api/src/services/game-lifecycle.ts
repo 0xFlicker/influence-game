@@ -34,11 +34,14 @@ import {
   GeminiMemoryEmbedder,
   InfluenceAgent,
   LEGACY_FORMAT_MANIFEST,
+  LegacyEngineDrainedCutoverError,
   LLMHouseInterviewer,
+  PLAYER_CONTINUITY_CAPSULE_VERSION,
   Phase,
   TokenTracker,
   createLlmClientFromEnv,
   createLlmProviderRuntimesFromEnv,
+  createOpeningBeliefLedger,
   normalizeOpenAIRequestServiceTier,
   resolveProviderManifestFromGameConfig,
   resolveFormatManifest,
@@ -63,7 +66,6 @@ import type {
 } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
-import { PgMemoryStore } from "../db/memory-store.js";
 import {
   broadcastRaw,
   broadcastViewerDecisionEvent,
@@ -345,18 +347,9 @@ export class ApiTestMockAgent implements IAgent {
   async onPhaseStart() {}
   getContinuityCapsule(): Omit<PlayerContinuityCapsule, "playerId" | "playerName"> {
     return {
-      version: 2,
-      compactStrategy: {
-        lifecycle: "opening",
-        baseline: null,
-        deltas: [],
-        priorEpoch: null,
-        revision: 0,
-      },
-      notes: [],
-      relationships: { allies: [], threats: [] },
-      powerActionMemory: [],
-      roundHistory: [],
+      version: PLAYER_CONTINUITY_CAPSULE_VERSION,
+      beliefLedger: createOpeningBeliefLedger(),
+      sceneTacticalNotes: [],
     };
   }
   restoreContinuityCapsule(_capsule: PlayerContinuityCapsule): void {
@@ -437,10 +430,6 @@ export class ApiTestMockAgent implements IAgent {
   async getJuryVote(_ctx: PhaseContext, finalistIds: [UUID, UUID]): Promise<TargetDecision> {
     return { target: finalistIds[0], thinking: "api route test jury vote" };
   }
-  updateAlly(_playerName: string): void {}
-  updateThreat(_playerName: string): void {}
-  addNote(_playerName: string, _note: string): void {}
-  removeFromMemory(_playerName: string): void {}
 }
 
 // ---------------------------------------------------------------------------
@@ -791,7 +780,6 @@ async function startGameWithOwner(
     );
     const model = resolvedModelSelection.modelId;
 
-    const memoryStore = new PgMemoryStore(db);
     const agent = new InfluenceAgent(
       player.id,
       persona.name,
@@ -799,7 +787,6 @@ async function startGameWithOwner(
       primaryRuntime.adapter,
       model,
       persona.backstory,
-      memoryStore,
       {
         gender: persona.gender,
         ...(primaryRuntime.openAIReasoningSummary && { openAIReasoningSummary: primaryRuntime.openAIReasoningSummary }),
@@ -957,6 +944,12 @@ export function classifyGameRunFailure(error: unknown): {
   failureDetails: Record<string, unknown>;
 } {
   const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof LegacyEngineDrainedCutoverError) {
+    return {
+      failureReason: error.code,
+      failureDetails: { message },
+    };
+  }
   if (error instanceof CompetitionSettlementRepairRequiredError) {
     return {
       failureReason: error.code,
@@ -1054,7 +1047,6 @@ async function runGameAsync(
   ownerEpoch?: string,
   heartbeat?: OwnerHeartbeat,
 ): Promise<void> {
-  let clearMemoryOnExit = false;
   try {
     if (gameConfig.audioMode === true && ownerEpoch) await ensureLiveAudio(db, gameId, ownerEpoch);
     await runner.run();
@@ -1064,7 +1056,6 @@ async function runGameAsync(
     await reconcileAcceptedActionsForLifecycle(db, { gameId, ownerEpoch });
     await settleDurableTerminalGame(db, { gameId, ownerEpoch });
     await notifyChampionshipGameCompletion(db, gameId);
-    clearMemoryOnExit = true;
     const refresh = await tryRefreshGameWatchStateSummary(db, gameId, "completion");
     await publishCurrentWatchState(db, gameId, "completion", refresh?.watchState);
     await reconcilePostgameMediaAfterCompletion(db, gameId);
@@ -1109,7 +1100,6 @@ async function runGameAsync(
         const settlement = await getGameCompletionSettlementSummary(db, gameId);
         if (settlement.state === "completed") {
           await notifyChampionshipGameCompletion(db, gameId);
-          clearMemoryOnExit = true;
           const refresh = await tryRefreshGameWatchStateSummary(db, gameId, "completion_confirmed");
           await publishCurrentWatchState(db, gameId, "completion confirmed", refresh?.watchState);
           await reconcilePostgameMediaAfterCompletion(db, gameId);
@@ -1139,7 +1129,6 @@ async function runGameAsync(
       // runner. Every other abort is process/ownership lifecycle: preserve the
       // committed game and let a current or replacement runtime adopt it.
       if (currentGame?.status === "in_progress") {
-        clearMemoryOnExit = false;
         await relinquishInterruptedGame(db, gameId, ownerEpoch);
       }
       return;
@@ -1153,14 +1142,6 @@ async function runGameAsync(
     }
   } finally {
     heartbeat?.stop();
-    // Clear operational memories — they exist only for game duration
-    if (clearMemoryOnExit) {
-      try {
-        await new PgMemoryStore(db).clear(gameId);
-      } catch (err) {
-        console.warn(`[game-lifecycle] memory cleanup failed for game=${gameId}:`, err instanceof Error ? err.message : err);
-      }
-    }
     activeGames.delete(gameId);
   }
 }

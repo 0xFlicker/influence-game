@@ -74,13 +74,25 @@ export interface MatchCognitionThinkingProse {
   contentTrust: typeof UNTRUSTED_GAME_AUTHORED;
 }
 
+export interface MatchCognitionBeliefUpdateDto {
+  playerName: string;
+  stance: "trusted_ally" | "working_ally" | "neutral" | "suspect" | "primary_target";
+  trust: -2 | -1 | 0 | 1 | 2;
+  commitment: string | null;
+  threatRead: string | null;
+}
+
 /** Allowlisted strategy prose fields — never raw payload dump. */
 export interface MatchCognitionStrategyProse {
   contentTrust: typeof UNTRUSTED_GAME_AUTHORED;
-  stage?: "proposal";
+  stage?: "proposal" | "belief_update";
   operation?: "replace" | "delta";
   submission?: "value" | "no_change" | "mechanically_invalid";
   value?: string | null;
+  posture?: string | null;
+  tacticalNote?: string | null;
+  beliefUpdates?: MatchCognitionBeliefUpdateDto[];
+  toolCalls?: string[];
 }
 
 /**
@@ -730,10 +742,75 @@ function extractThinkingProse(payload: Record<string, unknown>): MatchCognitionT
   };
 }
 
+const VALID_BELIEF_STANCES = new Set<MatchCognitionBeliefUpdateDto["stance"]>([
+  "trusted_ally",
+  "working_ally",
+  "neutral",
+  "suspect",
+  "primary_target",
+]);
+
+function isValidBeliefTrust(value: unknown): value is MatchCognitionBeliefUpdateDto["trust"] {
+  return value === -2 || value === -1 || value === 0 || value === 1 || value === 2;
+}
+
 function extractStrategyProse(payload: Record<string, unknown>): MatchCognitionStrategyProse {
   const prose: MatchCognitionStrategyProse = {
     contentTrust: UNTRUSTED_GAME_AUTHORED,
   };
+  if (payload.stage === "belief_update" && isRecord(payload.cognitionCandidate)) {
+    prose.stage = "belief_update";
+    const candidate = payload.cognitionCandidate;
+    prose.posture =
+      typeof candidate.posture === "string"
+        ? candidate.posture
+        : candidate.posture === null
+          ? null
+          : undefined;
+    prose.tacticalNote =
+      typeof candidate.tacticalNote === "string"
+        ? candidate.tacticalNote
+        : candidate.tacticalNote === null
+          ? null
+          : undefined;
+    if (Array.isArray(candidate.beliefUpdates)) {
+      prose.beliefUpdates = candidate.beliefUpdates
+        .filter((item): item is Record<string, unknown> => isRecord(item))
+        .flatMap((item): MatchCognitionBeliefUpdateDto[] => {
+          const playerLabel =
+            typeof item.player === "string"
+              ? item.player
+              : typeof item.playerName === "string"
+                ? item.playerName
+                : null;
+          if (
+            !playerLabel
+            || typeof item.stance !== "string"
+            || !VALID_BELIEF_STANCES.has(item.stance as MatchCognitionBeliefUpdateDto["stance"])
+            || !isValidBeliefTrust(item.trust)
+          ) {
+            return [];
+          }
+          return [{
+            playerName: playerLabel,
+            stance: item.stance as MatchCognitionBeliefUpdateDto["stance"],
+            trust: item.trust,
+            commitment: typeof item.commitment === "string" ? item.commitment : null,
+            threatRead: typeof item.threatRead === "string" ? item.threatRead : null,
+          }];
+        });
+    }
+    if (Array.isArray(payload.toolExchangeHistory)) {
+      const toolCalls = payload.toolExchangeHistory
+        .filter((step): step is Record<string, unknown> => isRecord(step))
+        .map((step) => (typeof step.toolName === "string" ? step.toolName : null))
+        .filter((name): name is string => name !== null);
+      if (toolCalls.length > 0) {
+        prose.toolCalls = toolCalls;
+      }
+    }
+    return prose;
+  }
   if (payload.stage !== "proposal" || !isRecord(payload.strategyCandidate)) return prose;
   const operation = payload.strategyCandidate.operation;
   if (operation !== "replace" && operation !== "delta") return prose;

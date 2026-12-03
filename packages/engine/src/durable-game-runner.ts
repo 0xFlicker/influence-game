@@ -27,10 +27,12 @@ import type {
 } from "./game-runner.types";
 import { PLAYER_CONTINUITY_CAPSULE_VERSION } from "./game-runner.types";
 import {
-  applyStrategyCandidate,
-  markStrategyReconciliationRequired,
-} from "./strategy-state";
+  applyCognitionTurnUpdate,
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+} from "./player-belief-ledger";
 import type { UUID } from "./types";
+import { Phase } from "./types";
 import { projectViewerDecisionEvent } from "./viewer-decision-events";
 import { durableProviderLogicalCallId } from "./provider-execution";
 
@@ -186,61 +188,52 @@ function stagedAgent(
   visual?: { prepare: NonNullable<GameRunnerOptions["prepareVisualTurn"]>; committed: DurableGameTurnSnapshotV1; recordVisualContext?: (context: PhaseContext) => void; recordCue?: (context: PhaseContext, turnId: string, cue: import("./visual-mode").PerformanceCue) => void },
 ): { agent: IAgent; readCapsule: () => PlayerContinuityCapsule | null } {
   let capsule = initial ? structuredClone(initial) : null;
-  let compactStrategy = capsule
-    ? structuredClone(capsule.compactStrategy)
-    : agent.getCompactStrategyState?.();
+  let beliefLedger = capsule
+    ? cloneBeliefLedger(capsule.beliefLedger)
+    : agent.getBeliefLedger?.();
+  let sceneTacticalNotes = capsule
+    ? cloneSceneTacticalNotes(capsule.sceneTacticalNotes)
+    : agent.getSceneTacticalNotes?.();
+  let lastTurnContext: { round: number; phase: Phase; roster: Array<{ id: UUID; name: string }> } | null = null;
   const overrides: Partial<IAgent> = {
     getContinuityCapsule: () => capsule ? structuredClone({
       version: PLAYER_CONTINUITY_CAPSULE_VERSION,
-      compactStrategy: capsule.compactStrategy,
-      notes: capsule.notes,
-      relationships: capsule.relationships,
-      powerActionMemory: capsule.powerActionMemory,
-      roundHistory: capsule.roundHistory,
+      beliefLedger: capsule.beliefLedger,
+      sceneTacticalNotes: capsule.sceneTacticalNotes,
     }) : null,
-    updateAlly: (name) => {
-      if (!capsule || capsule.relationships.allies.includes(name)) return;
-      capsule.relationships.allies.push(name);
-    },
-    updateThreat: (name) => {
-      if (!capsule || capsule.relationships.threats.includes(name)) return;
-      capsule.relationships.threats.push(name);
-    },
-    addNote: (subject, note) => {
-      if (!capsule) return;
-      capsule.notes.push({ subject, note });
-    },
-    removeFromMemory: (name) => {
-      if (!capsule) return;
-      capsule.relationships.allies = capsule.relationships.allies.filter((entry) => entry !== name);
-      capsule.relationships.threats = capsule.relationships.threats.filter((entry) => entry !== name);
-      capsule.notes = capsule.notes.filter((entry) => entry.subject !== name);
-    },
   };
-  if (compactStrategy) {
-    overrides.getCompactStrategyState = () => {
-      if (!compactStrategy) throw new Error(`Agent ${agent.id} lost staged strategy`);
-      return structuredClone(compactStrategy);
+  if (beliefLedger) {
+    overrides.getBeliefLedger = () => {
+      if (!beliefLedger) throw new Error(`Agent ${agent.id} lost staged belief ledger`);
+      return cloneBeliefLedger(beliefLedger);
     };
-    overrides.commitCompactStrategyCandidate = (boundary, candidate) => {
-      if (!compactStrategy) throw new Error(`Agent ${agent.id} lost staged strategy`);
-      const result = applyStrategyCandidate(compactStrategy, boundary, candidate);
-      compactStrategy = structuredClone(result.state);
-      if (capsule) capsule.compactStrategy = structuredClone(result.state);
+    overrides.getSceneTacticalNotes = () => cloneSceneTacticalNotes(sceneTacticalNotes ?? []);
+    overrides.commitCognitionCandidate = (candidate, context) => {
+      if (!beliefLedger) throw new Error(`Agent ${agent.id} lost staged belief ledger`);
+      const round = context?.round ?? lastTurnContext?.round ?? 1;
+      const phase = context?.phase ?? lastTurnContext?.phase ?? Phase.INIT;
+      const action = context?.action ?? "turn";
+      const roster = context?.roster ?? lastTurnContext?.roster ?? [];
+      const result = applyCognitionTurnUpdate(beliefLedger, sceneTacticalNotes ?? [], {
+        selfId: agent.id,
+        round,
+        phase,
+        action,
+        roster,
+        candidate,
+      });
+      beliefLedger = cloneBeliefLedger(result.ledger);
+      sceneTacticalNotes = cloneSceneTacticalNotes(result.sceneTacticalNotes);
+      if (capsule) {
+        capsule.beliefLedger = cloneBeliefLedger(result.ledger);
+        capsule.sceneTacticalNotes = cloneSceneTacticalNotes(result.sceneTacticalNotes);
+      }
       return result;
     };
-    overrides.markCompactStrategyReconciliationRequired = () => {
-      if (!compactStrategy) throw new Error(`Agent ${agent.id} lost staged strategy`);
-      compactStrategy = markStrategyReconciliationRequired(compactStrategy);
-      if (capsule) capsule.compactStrategy = structuredClone(compactStrategy);
-      return structuredClone(compactStrategy);
-    };
-    if (agent.getRecallContinuitySnapshot) {
-      overrides.getRecallContinuitySnapshot = () => ({
-        ...structuredClone(agent.getRecallContinuitySnapshot!()),
-        compactStrategy: structuredClone(compactStrategy!),
-      });
-    }
+    overrides.getRecallContinuitySnapshot = () => ({
+      beliefLedger: cloneBeliefLedger(beliefLedger!),
+      sceneTacticalNotes: cloneSceneTacticalNotes(sceneTacticalNotes ?? []),
+    });
   }
   let providerBindingIndex = 0;
   let proxy: IAgent;
@@ -253,6 +246,14 @@ function stagedAgent(
       if (!STAGED_AGENT_METHODS.has(property)) return value.bind(target);
       return async (...args: unknown[]) => {
         if (!isActive()) throw new Error("Durable scratch turn is no longer active");
+        const maybeCtx = args[0] as PhaseContext | undefined;
+        if (maybeCtx && typeof maybeCtx.round === "number" && Array.isArray(maybeCtx.alivePlayers)) {
+          lastTurnContext = {
+            round: maybeCtx.round,
+            phase: maybeCtx.phase,
+            roster: maybeCtx.alivePlayers.map((p) => ({ id: p.id, name: p.name })),
+          };
+        }
         const providerBinding = providerBindings[providerBindingIndex++] ?? null;
         if (visual && property !== "getRetrospectiveStatement") {
           const context = args[0] as PhaseContext | undefined;

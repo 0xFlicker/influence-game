@@ -74,20 +74,16 @@ const realWorkerRoster = [
 
 function realWorkerContinuity(playerId: string, playerName: string) {
   return {
-    version: 2,
+    version: 3,
     playerId,
     playerName,
-    compactStrategy: {
-      lifecycle: "opening",
-      baseline: null,
-      deltas: [],
-      priorEpoch: null,
+    beliefLedger: {
+      version: 1,
+      posture: null,
+      entries: [],
       revision: 0,
     },
-    notes: [],
-    relationships: { allies: [], threats: [] },
-    powerActionMemory: [],
-    roundHistory: [],
+    sceneTacticalNotes: [],
   };
 }
 
@@ -119,7 +115,9 @@ function realWorkerIntent(actorId: string, other: string, round: number) {
         openingAsk: `Ask ${other} what changed`,
         strategicLens: "broad_read",
         strategicLensRationale: "Use the room to compare reads.",
-        strategyDelta: `Keep ${other} close for this vote.`,
+        posture: null,
+        tacticalNote: `Keep ${other} close for this vote.`,
+        beliefUpdates: [],
         thinking: "fixture intent",
       },
     },
@@ -1100,7 +1098,9 @@ function generatedSpeechOutput(message: string) {
     replyToContributionId: null,
     gotoRoomId: null,
     gotoPlayerName: null,
-    strategyDelta: `Recorded ${message}`,
+    posture: null,
+    tacticalNote: `Recorded ${message}`,
+    beliefUpdates: [],
     thinking: `Thinking about ${message}`,
   };
 }

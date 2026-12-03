@@ -165,9 +165,6 @@ export async function handleElimination(
 
   await assertCanAcceptCommit(ctx);
   gameState.eliminatePlayer(eliminatedId);
-  for (const survivor of gameState.getAlivePlayers()) {
-    agents.get(survivor.id)?.markCompactStrategyReconciliationRequired?.();
-  }
   logger.logSystem(`ELIMINATED: ${eliminated.name}`, phase);
   ctx.diaryRoom.lastEliminatedName = eliminated.name;
   ctx.eliminationOrder.push(eliminated.name);
@@ -200,9 +197,6 @@ export async function handleElimination(
     eliminationMessageContext,
   );
   if (messageResponse.providerAbsence || !messageResponse.message.trim()) {
-    for (const agent of agents.values()) {
-      agent.removeFromMemory?.(eliminated.name);
-    }
     return;
   }
   await assertCanAcceptCommit(ctx);
@@ -232,8 +226,4 @@ export async function handleElimination(
     scope: "public",
     text: messageResponse.message,
   });
-
-  for (const agent of agents.values()) {
-    agent.removeFromMemory?.(eliminated.name);
-  }
 }

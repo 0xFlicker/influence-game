@@ -11,12 +11,12 @@ import type { IHouseInterviewer, DiaryRoomContext } from "./house-interviewer";
 import type { UUID, GameConfig } from "./types";
 import { Phase } from "./types";
 import type {
-  CompactStrategyApplicationResult,
-  CompactStrategyDecisionBoundary,
   IAgent,
   PhaseContext,
   RecallPromptClass,
+  StrategicDecisionMetadata,
 } from "./game-runner.types";
+import type { CognitionTurnApplicationResult } from "./player-belief-ledger";
 import { emptyRecallContinuitySnapshot } from "./context-recall-plan";
 import { transcriptThinkingFor } from "./phases/phase-runner-context";
 import { isProviderFallbackEligible, withProviderAdmissionGuard } from "./provider-execution";
@@ -134,12 +134,6 @@ export class DiaryRoom {
             stopDispatch(error);
             throw error;
           }
-          try {
-            await this.markFailedReconciliationOpportunity(agent);
-          } catch (error) {
-            stopDispatch(error);
-            throw error;
-          }
           console.error(`[DiaryRoom] Interview failed for ${player.name}, skipping:`, error);
         }
       }),
@@ -226,7 +220,7 @@ export class DiaryRoom {
       firstResponse,
     );
     this.logger.logDiary(label, firstResponse.message, firstTranscriptThinking.thinking, firstTranscriptThinking.reasoningContext);
-    const firstStrategyResult = this.commitDiaryStrategy(agent, firstResponse, isJuror);
+    const firstCognitionResult = this.commitDiaryCognition(agent, firstResponse, isJuror);
     this.logger.emitAgentTurn({
       phase: Phase.DIARY_ROOM,
       action: "diary-answer",
@@ -239,7 +233,7 @@ export class DiaryRoom {
         followUpIndex: 0,
       },
       ...(firstTranscriptThinking.decisionId && { decisionId: firstTranscriptThinking.decisionId }),
-      ...(firstStrategyResult && { strategyResult: firstStrategyResult }),
+      ...(firstCognitionResult && { cognitionResult: firstCognitionResult }),
       thinking: firstResponse.thinking,
       reasoningContext: firstResponse.reasoningContext,
       scope: "diary",
@@ -284,7 +278,7 @@ export class DiaryRoom {
         followUpResponse,
       );
       this.logger.logDiary(label, followUpResponse.message, followUpTranscriptThinking.thinking, followUpTranscriptThinking.reasoningContext);
-      const followUpStrategyResult = this.commitDiaryStrategy(agent, followUpResponse, isJuror);
+      const followUpCognitionResult = this.commitDiaryCognition(agent, followUpResponse, isJuror);
       this.logger.emitAgentTurn({
         phase: Phase.DIARY_ROOM,
         action: "diary-answer",
@@ -297,7 +291,7 @@ export class DiaryRoom {
           followUpIndex: i,
         },
         ...(followUpTranscriptThinking.decisionId && { decisionId: followUpTranscriptThinking.decisionId }),
-        ...(followUpStrategyResult && { strategyResult: followUpStrategyResult }),
+        ...(followUpCognitionResult && { cognitionResult: followUpCognitionResult }),
         thinking: followUpResponse.thinking,
         reasoningContext: followUpResponse.reasoningContext,
         scope: "diary",
@@ -349,39 +343,18 @@ export class DiaryRoom {
     });
   }
 
-  private diaryStrategyBoundary(
+  private commitDiaryCognition(
     agent: IAgent,
+    response: StrategicDecisionMetadata,
     isJuror: boolean,
-  ): CompactStrategyDecisionBoundary | null {
-    if (isJuror) return null;
-    const state = agent.getCompactStrategyState?.();
-    if (!state) return null;
-    if (state.lifecycle === "reconciliation_required") return "post_eviction_diary";
-    if (state.lifecycle === "repair_required") return "diary_repair";
-    return "diary_follow_up";
-  }
-
-  private commitDiaryStrategy(
-    agent: IAgent,
-    response: { strategy?: unknown; strategyDelta?: unknown },
-    isJuror: boolean,
-  ): CompactStrategyApplicationResult | undefined {
-    const boundary = this.diaryStrategyBoundary(agent, isJuror);
-    if (!boundary) return undefined;
-    return agent.commitCompactStrategyCandidate?.(boundary, response);
-  }
-
-  /** A failed post-eviction interview consumes the diary repair opportunity. */
-  private async markFailedReconciliationOpportunity(agent: IAgent): Promise<void> {
-    const state = agent.getCompactStrategyState?.();
-    if (!state || (state.lifecycle !== "reconciliation_required" && state.lifecycle !== "repair_required")) {
-      return;
-    }
-    await this.beforeAcceptedCommit?.();
-    agent.commitCompactStrategyCandidate?.(
-      state.lifecycle === "reconciliation_required" ? "post_eviction_diary" : "diary_repair",
-      {},
-    );
+  ): CognitionTurnApplicationResult | undefined {
+    if (isJuror) return undefined;
+    return agent.commitCognitionCandidate?.(response, {
+      round: this.gameState.round,
+      phase: Phase.DIARY_ROOM,
+      action: "diary",
+      roster: this.gameState.getAllPlayers().map((p) => ({ id: p.id, name: p.name })),
+    });
   }
 
   /**

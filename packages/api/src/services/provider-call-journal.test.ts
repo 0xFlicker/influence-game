@@ -46,7 +46,7 @@ import { backfillGameCostAccounting } from "./provider-cost-accounting.js";
 import { appendGameEvents } from "./game-events.js";
 import { createEvidenceManifest } from "./game-evidence.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { cloneCompactStrategyState, createOpeningStrategyState, contextSourceHash, executeModelInvocation,
+import { cloneBeliefLedger, createOpeningBeliefLedger, contextSourceHash, executeModelInvocation,
   modelCatalogEntryById, classifyProviderError, type LlmProviderRuntime, type ModelInvocation } from "@influence/engine";
 
 class FakeProviderEvidenceStorage implements PrivateTraceStorageAdapter {
@@ -422,11 +422,11 @@ describe("provider call journal", () => {
     ] }) }).where(eq(schema.games.id, gameId));
     const binding = await insertPlannedDurableTurn(db, { gameId, ownerEpoch });
     const coordinate = bindDurableTurn(makeIntent(gameId, ownerEpoch), binding).coordinate;
-    const state = createOpeningStrategyState();
+    const state = createOpeningBeliefLedger();
     const makeInvocation = (strategy: typeof state): ModelInvocation => ({
       messages: [{ role: "user", content: "same frozen turn" }], contextSpans: [{ text: "same frozen turn", format: "text" }],
       compactionCharacter: { personality: "Patient", backstory: "Teacher", strategy: "Listen",
-        currentStrategy: JSON.stringify(cloneCompactStrategyState(strategy)) },
+        currentStrategy: JSON.stringify(cloneBeliefLedger(strategy)) },
       result: { kind: "text" }, outputTokenLimit: 100,
     });
     let dispatches = 0, recovered = false;

@@ -2,7 +2,7 @@ import { fixtureInfluenceRetrospective, fixtureInfluenceRetrospectiveSetup, fixt
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
   DEFAULT_CONFIG,
-  createOpeningStrategyState,
+  createOpeningBeliefLedger,
   GameRunner,
   Phase,
   TemplateHouseInterviewer,
@@ -67,12 +67,9 @@ class PassportProofAgent implements IAgent {
   getContinuityCapsule(): Omit<PlayerContinuityCapsule, "playerId" | "playerName"> | null {
     if (!this.started) return null;
     return {
-      version: 2,
-      compactStrategy: createOpeningStrategyState(),
-      notes: [],
-      relationships: { allies: [], threats: [] },
-      powerActionMemory: [],
-      roundHistory: [],
+      version: 3,
+      beliefLedger: createOpeningBeliefLedger(),
+      sceneTacticalNotes: [],
     };
   }
 
@@ -169,12 +166,6 @@ class PassportProofAgent implements IAgent {
   async getJuryVote(_ctx: PhaseContext, finalistIds: [UUID, UUID]): Promise<TargetDecision> {
     return { target: finalistIds[0], thinking: "passport proof jury vote" };
   }
-
-
-  updateAlly(_playerName: string): void {}
-  updateThreat(_playerName: string): void {}
-  addNote(_playerName: string, _note: string): void {}
-  removeFromMemory(_playerName: string): void {}
 }
 
 function deriveInput(
