@@ -10,6 +10,7 @@ import { usePermissions } from "@/hooks/use-permissions";
 import { TruncatedAddress } from "@/components/truncated-address";
 import { AdminCostPanel, AdminCostPill } from "./admin-cost-view";
 import { AdminHighlightsDiagnosticsPanel, AdminHighlightsPill } from "./admin-highlights-diagnostics";
+import { AdminHouseCutsDialog, AdminHouseCutsPill } from "./production/house-cuts-panel";
 import { AdminPostgameMediaPill } from "./admin-postgame-media";
 import { AdminDeploymentAdmission } from "./admin-deployment-admission";
 import {
@@ -412,10 +413,12 @@ function RecentGameRow({
   canHide,
   canStop,
   canRetrySettlement,
+  canManageHouseCuts,
   onRefresh,
   onGameRetried,
   onOpenCosts,
   onOpenHighlights,
+  onOpenHouseCuts,
   onOpenProviderFailures,
   onOpenRetry,
 }: {
@@ -423,10 +426,12 @@ function RecentGameRow({
   canHide: boolean;
   canStop: boolean;
   canRetrySettlement: boolean;
+  canManageHouseCuts: boolean;
   onRefresh: () => void;
   onGameRetried: (gameId: string) => void;
   onOpenCosts: () => void;
   onOpenHighlights: () => void;
+  onOpenHouseCuts: () => void;
   onOpenProviderFailures: () => void;
   onOpenRetry: () => void;
 }) {
@@ -512,6 +517,7 @@ function RecentGameRow({
             ariaLabel={`Open cost details for game ${game.slug}`}
           />
           <AdminHighlightsPill game={game} onClick={onOpenHighlights} />
+          {canManageHouseCuts && <AdminHouseCutsPill game={game} onClick={onOpenHouseCuts} />}
           <AdminPostgameMediaPill game={game} onClick={()=>router.push(`/admin/production/games/${game.id}`)} />
           <AdminProviderFailuresPill
             summary={game.providerFailures}
@@ -619,12 +625,14 @@ export function AdminPanel() {
   const canFillGame = hasPermission("fill_game");
   const canHideGame = hasPermission("hide_game");
   const canRetrySettlement = hasPermission("retry_game_settlement");
+  const canManageHouseCuts = roles.some(role => role === "admin" || role === "sysop");
 
   const [games, setGames] = useState<AdminGameSummary[]>([]);
   const [filters, setFilters] = useState<AdminGameFilters>(DEFAULT_ADMIN_GAME_FILTERS);
   const [recentLimit, setRecentLimit] = useState(5);
   const [costGame, setCostGame] = useState<AdminGameSummary | null>(null);
   const [highlightsGame, setHighlightsGame] = useState<AdminGameSummary | null>(null);
+  const [houseCutsGame, setHouseCutsGame] = useState<AdminGameSummary | null>(null);
   const [providerFailuresGame, setProviderFailuresGame] = useState<AdminGameSummary | null>(null);
   const [retryGame, setRetryGame] = useState<AdminGameSummary | null>(null);
   const [retriedGameId, setRetriedGameId] = useState<string | null>(null);
@@ -779,8 +787,10 @@ export function AdminPanel() {
                     canHide={canHideGame}
                     canStop={canStopGame}
                     canRetrySettlement={canRetrySettlement}
+                    canManageHouseCuts={canManageHouseCuts}
                     onOpenCosts={() => setCostGame(g)}
                     onOpenHighlights={() => setHighlightsGame(g)}
+                    onOpenHouseCuts={() => setHouseCutsGame(g)}
                     onOpenProviderFailures={() => setProviderFailuresGame(g)}
                     onOpenRetry={() => setRetryGame(g)}
                   />
@@ -861,10 +871,12 @@ export function AdminPanel() {
                     canHide={canHideGame}
                     canStop={canStopGame}
                     canRetrySettlement={canRetrySettlement}
+                    canManageHouseCuts={canManageHouseCuts}
                     onRefresh={fetchGames}
                     onGameRetried={setRetriedGameId}
                     onOpenCosts={() => setCostGame(g)}
                     onOpenHighlights={() => setHighlightsGame(g)}
+                    onOpenHouseCuts={() => setHouseCutsGame(g)}
                     onOpenProviderFailures={() => setProviderFailuresGame(g)}
                     onOpenRetry={() => setRetryGame(g)}
                   />
@@ -888,6 +900,9 @@ export function AdminPanel() {
       )}
       {highlightsGame && (
         <AdminHighlightsDiagnosticsPanel key={highlightsGame.id} game={highlightsGame} onClose={() => setHighlightsGame(null)} />
+      )}
+      {houseCutsGame && (
+        <AdminHouseCutsDialog key={houseCutsGame.id} game={houseCutsGame} onClose={() => setHouseCutsGame(null)} onUpdated={fetchGames} />
       )}
       {providerFailuresGame && (
         <AdminProviderFailuresPanel

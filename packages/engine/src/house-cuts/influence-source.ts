@@ -142,6 +142,29 @@ function resolveInfluenceDialogueReplayHref(
   return null;
 }
 
+function influenceDialogueGroup(round: number, phase: Phase, tribunalRounds: ReadonlySet<number>): string {
+  switch (phase) {
+    case Phase.INTRODUCTION:
+      return `round:${round}:introduction`;
+    case Phase.LOBBY:
+    case Phase.RUMOR:
+      return `round:${round}:lobby`;
+    case Phase.ACCUSATION:
+    case Phase.DEFENSE:
+      return `round:${round}:tribunal`;
+    case Phase.OPENING_STATEMENTS:
+    case Phase.JURY_QUESTIONS:
+    case Phase.CLOSING_ARGUMENTS:
+      return `round:${round}:judgment`;
+    case Phase.RETROSPECTIVE:
+      return `round:${round}:retrospective`;
+    default:
+      return tribunalRounds.has(round) && phase === Phase.VOTE
+        ? `round:${round}:tribunal`
+        : `round:${round}:resolution`;
+  }
+}
+
 /** Public dialogue only in v1. Private Mingle/huddle policy is deliberately not inferred. */
 export function influenceCutSource(
   events: readonly CanonicalGameEvent[],
@@ -156,6 +179,11 @@ export function influenceCutSource(
   const kernel = resolveGameKernel({ stored: options?.gameKernel, events }).kernel;
   const eventBySequence = new Map(events.map(event => [event.sequence, event] as const));
   const cast = roster.payload.players.map(p => ({ id: p.id, name: p.name }));
+  const tribunalRounds = new Set(
+    transcript
+      .filter(entry => entry.scope === "public" && (entry.phase === Phase.ACCUSATION || entry.phase === Phase.DEFENSE))
+      .map(entry => entry.round),
+  );
   const evidence: CutEvidence[] = [];
   for (const entry of transcript) {
     if (entry.scope !== "public") continue;
@@ -169,7 +197,7 @@ export function influenceCutSource(
       kernel,
       slug,
     });
-    evidence.push({ id: `i:dialogue:${entry.entrySequence}`, group: `round:${entry.round}:${entry.phase}`, label: `Round ${entry.round}`,
+    evidence.push({ id: `i:dialogue:${entry.entrySequence}`, group: influenceDialogueGroup(entry.round, entry.phase, tribunalRounds), label: `Round ${entry.round}`,
       position: entry.entrySequence, participantIds: [entry.speakerPlayerId],
       replayHref,
       content: { kind: "dialogue", speakerId: entry.speakerPlayerId, text: entry.text } });
@@ -178,7 +206,12 @@ export function influenceCutSource(
   for (const event of events) {
     if (event.type !== "player.eliminated" && event.type !== "jury.winner_determined") continue;
     const actorId = event.type === "player.eliminated" ? event.payload.playerId : event.payload.winnerId;
-    evidence.push({ id: `i:event:${event.sequence}`, group: `round:${event.round}:outcome`, label: `Round ${event.round}`,
+    const group = event.type === "jury.winner_determined"
+      ? `round:${event.round}:judgment`
+      : tribunalRounds.has(event.round)
+        ? `round:${event.round}:tribunal`
+        : `round:${event.round}:resolution`;
+    evidence.push({ id: `i:event:${event.sequence}`, group, label: `Round ${event.round}`,
       position: event.sequence, participantIds: [actorId], replayHref: gameReplaySequenceHref(slug, event.sequence),
       content: { kind: "fact", value: { type: event.type, playerId: actorId } } });
   }

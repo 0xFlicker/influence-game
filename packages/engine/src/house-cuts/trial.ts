@@ -6,11 +6,11 @@ import { executeModelInvocation } from "../provider-adapters";
 import { ProviderAttemptError, ProviderExecutionCoordinator, isFlexCapacityFailure, type ProviderAttemptIntent, type ProviderAttemptRecord } from "../provider-execution";
 import { createExactStructuredOutputArtifact, type StructuredDomainDecodeResult } from "../structured-output";
 import { estimateCostForKnownModel, estimateTierAwareOpenAICost } from "../token-tracker";
-import { CUT_EDITORIAL_MODEL, CUT_EDITORIAL_VERSION, CUT_EDITORIAL_PROMPT, CUT_PROPOSAL_SCHEMA, discoverCuts, planCutDiscovery } from "./editorial";
+import { CUT_DISCOVERY_LIMITS, CUT_EDITORIAL_MODEL, CUT_EDITORIAL_VERSION, CUT_EDITORIAL_PROMPT, CUT_PROPOSAL_SCHEMA, discoverCuts, planCutDiscovery } from "./editorial";
 import { CUT_SELECTION_PROMPT, CUT_SELECTION_SCHEMA, cutSelectionWindow, validateCutSelection } from "./selection";
 import type { CutSource } from "./source";
 
-export const CUT_TRIAL_LIMITS = { maxCalls: 40, maxInputBytesPerCall: 32_000, maxOutputTokensPerCall: 4_000 };
+export const CUT_TRIAL_LIMITS = CUT_DISCOVERY_LIMITS;
 export interface CutTrialAttempt {
   windowId: string;
   reservedUsd: number;
@@ -24,7 +24,7 @@ export interface CutTrialJournal {
   budgetUsd: number;
   attempts: CutTrialAttempt[];
   /** Explicit recovery keeps every previous receipt and charges it to the same audience budget. */
-  recovery?: { key: string; previous: CutTrialJournal; failure: string | null; requestedBy: string; requestedAt: string };
+  recovery?: { key: string; previous: CutTrialJournal | null; failure: string | null; requestedBy: string; requestedAt: string };
 }
 function binding(source: CutSource) {
   return createHash("sha256").update(JSON.stringify({ source, version: CUT_EDITORIAL_VERSION, model: CUT_EDITORIAL_MODEL, prompt: CUT_EDITORIAL_PROMPT, schema: CUT_PROPOSAL_SCHEMA, selectionPrompt: CUT_SELECTION_PROMPT, selectionSchema: CUT_SELECTION_SCHEMA, limits: CUT_TRIAL_LIMITS })).digest("hex");
@@ -37,7 +37,7 @@ export function newCutTrialJournal(source: CutSource, budgetUsd: number): CutTri
 
 /** Unknown/failed transport usage retains the full reservation; never call it free. */
 export function cutTrialSpend(journal: CutTrialJournal): number {
-  return (journal.recovery ? cutTrialSpend(journal.recovery.previous) : 0)
+  return (journal.recovery?.previous ? cutTrialSpend(journal.recovery.previous) : 0)
     + journal.attempts.reduce((n, a) => n + (a.estimatedCostUsd ?? a.reservedUsd), 0);
 }
 function reserveCost(inputBytes: number, outputTokens: number) {

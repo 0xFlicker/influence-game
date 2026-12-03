@@ -12,9 +12,12 @@ test("Mystery discovery excludes post-outcome retrospective evidence while Omnis
   expect(omni.evidence.filter(entry => entry.group === "retrospective")).toHaveLength(6);
   expect(omni.evidence.filter(entry => entry.group === "retrospective").every(entry => entry.label === "Retrospective" && entry.replayHref?.includes("cursor="))).toBeTrue();
 });
-import { discoverCuts, editCutSelection, planCutDiscovery, validateCutProposals, type CutWindow, type CutProposalBatch } from "../house-cuts/editorial";
+import { CUT_DISCOVERY_LIMITS, discoverCuts, editCutSelection, planCutDiscovery, validateCutProposals, type CutWindow, type CutProposalBatch } from "../house-cuts/editorial";
 import { renderCutReview } from "../house-cuts/review-html";
 import { projectWerewolfWatch } from "../werewolf/watch";
+import { Phase, PlayerStatus } from "../types";
+import type { CanonicalGameEvent } from "../canonical-events";
+import type { InfluenceCutDialogueEntry } from "../house-cuts/influence-source";
 
 const input = cutInfluenceFixture();
 const source = influenceCutSource(input.events, input.dialogue, "fixture-influence");
@@ -320,4 +323,160 @@ const batch = (w: CutWindow = window): CutProposalBatch => ({ sourceHash: w.sour
   const candidate = { ...batch().candidates[0]!, title: "Everyone made it to morning", sourceRefs: [fact.id], quotes: [] };
   expect(validateCutProposals({ sourceHash: packet.sourceHash, windowId: packet.id, candidates: [candidate] }, packet).candidates).toHaveLength(1);
   expect(validateCutProposals({ sourceHash: packet.sourceHash, windowId: packet.id, candidates: [candidate] }, packet).candidates[0]!.quotes).toHaveLength(0);
+ });
+
+ test("12-player 10-round Influence game groups into coherent chapter windows well under CUT_DISCOVERY_LIMITS", () => {
+  const gameId = "twelve-player-game";
+  const timestamp = "2026-11-28T00:00:00.000Z";
+  const players = Array.from({ length: 12 }, (_, index) => ({
+    id: `p${index + 1}`,
+    name: `Player ${index + 1}`,
+    status: PlayerStatus.ALIVE,
+    shielded: false,
+  }));
+  const events: CanonicalGameEvent[] = [
+    {
+      gameId,
+      sequence: 1,
+      round: 0,
+      phase: Phase.INTRODUCTION,
+      timestamp,
+      visibility: "public",
+      source: "engine",
+      payloadVersion: 1,
+      sourcePointers: [],
+      type: "game.roster_initialized",
+      payload: { players },
+    },
+  ];
+  const dialogue: InfluenceCutDialogueEntry[] = [];
+  let seq = 2;
+  let entrySeq = 1;
+  const pushDialogue = (round: number, phase: Phase, speakerPlayerId: string, text: string) => {
+    dialogue.push({
+      entrySequence: entrySeq++,
+      round,
+      phase,
+      timestamp: Date.now(),
+      speakerPlayerId,
+      from: speakerPlayerId,
+      scope: "public",
+      text,
+    });
+  };
+  for (const player of players) pushDialogue(0, Phase.INTRODUCTION, player.id, `Hello from ${player.name}.`);
+  for (let round = 1; round <= 9; round++) {
+    const eliminatedId = players[12 - round]!.id;
+    pushDialogue(round, Phase.LOBBY, players[0]!.id, `Round ${round} lobby pitch.`);
+    pushDialogue(round, Phase.LOBBY, players[1]!.id, `Round ${round} lobby counter.`);
+    if (round === 9) {
+      pushDialogue(round, Phase.ACCUSATION, players[0]!.id, "Tribunal accusation.");
+      pushDialogue(round, Phase.DEFENSE, eliminatedId, "Tribunal defense.");
+      pushDialogue(round, Phase.VOTE, eliminatedId, "Tribunal farewell.");
+    } else {
+      pushDialogue(round, Phase.FORMAT_PICK, players[0]!.id, `Round ${round} format pick announcement.`);
+      pushDialogue(round, Phase.FORMAT_RESOLVE, eliminatedId, `Round ${round} elimination farewell.`);
+    }
+    events.push({
+      gameId,
+      sequence: seq++,
+      round,
+      phase: round === 9 ? Phase.VOTE : Phase.FORMAT_RESOLVE,
+      timestamp,
+      visibility: "public",
+      source: "engine",
+      payloadVersion: 1,
+      sourcePointers: [],
+      type: "player.eliminated",
+      payload: {
+        playerId: eliminatedId,
+        playerName: players[12 - round]!.name,
+        eliminatedRound: round,
+        juryMember: { playerId: eliminatedId, playerName: players[12 - round]!.name, eliminatedRound: round },
+      },
+    });
+  }
+  pushDialogue(10, Phase.OPENING_STATEMENTS, players[0]!.id, "Final opening statement.");
+  pushDialogue(10, Phase.JURY_QUESTIONS, players[3]!.id, "Final jury question.");
+  pushDialogue(10, Phase.CLOSING_ARGUMENTS, players[1]!.id, "Final closing argument.");
+  events.push({
+    gameId,
+    sequence: seq++,
+    round: 10,
+    phase: Phase.JURY_VOTE,
+    timestamp,
+    visibility: "public",
+    source: "engine",
+    payloadVersion: 1,
+    sourcePointers: [],
+    type: "jury.winner_determined",
+    payload: {
+      winnerId: players[0]!.id,
+      method: "majority",
+      tally: { votes: {} },
+      voteCounts: [
+        { id: players[0]!.id, name: players[0]!.name, votes: 5 },
+        { id: players[1]!.id, name: players[1]!.name, votes: 4 },
+      ],
+    },
+  });
+  pushDialogue(10, Phase.RETROSPECTIVE, players[0]!.id, "Postgame reflection.");
+
+  const projected = influenceCutSource(events, dialogue, "twelve-player-slug");
+  const plan = planCutDiscovery(projected, CUT_DISCOVERY_LIMITS);
+  expect(plan.windows.length).toBeLessThan(CUT_DISCOVERY_LIMITS.maxCalls);
+  expect(plan.windows.length).toBe(21);
+  expect(plan.coverage.includedEntries).toBe(projected.evidence.length);
+
+  // FORMAT_PICK, FORMAT_RESOLVE dialogue, and player.eliminated stay paired in round:1:resolution.
+  const r1Resolution = projected.evidence.filter(e => e.group === "round:1:resolution");
+  expect(r1Resolution.some(e => e.content.kind === "dialogue" && e.content.text.includes("format pick"))).toBe(true);
+  expect(r1Resolution.some(e => e.content.kind === "dialogue" && e.content.text.includes("farewell"))).toBe(true);
+  expect(r1Resolution.some(e => e.content.kind === "fact" && "type" in e.content.value && e.content.value.type === "player.eliminated")).toBe(true);
+
+  // Tribunal accusation, defense, farewell, and elimination stay paired in round:9:tribunal.
+  const r9Tribunal = projected.evidence.filter(e => e.group === "round:9:tribunal");
+  expect(r9Tribunal).toHaveLength(4);
+  expect(r9Tribunal.some(e => e.content.kind === "fact" && "type" in e.content.value && e.content.value.type === "player.eliminated")).toBe(true);
+
+  // Judgment speeches and jury.winner_determined stay paired in round:10:judgment.
+  const r10Judgment = projected.evidence.filter(e => e.group === "round:10:judgment");
+  expect(r10Judgment).toHaveLength(4);
+  expect(r10Judgment.some(e => e.content.kind === "fact" && "type" in e.content.value && e.content.value.type === "jury.winner_determined")).toBe(true);
+ });
+
+ test("planCutDiscovery auto-chunks oversized non-Mystery groups while preserving strict Mystery and single-entry limits", () => {
+  const { hash: _h, version: _v, ...base } = source;
+  const manyEntries = Array.from({ length: 18 }, (_, i) => ({
+    id: `i:dialogue:${i + 1}`,
+    group: "round:1:lobby",
+    label: "Round 1",
+    position: i + 1,
+    participantIds: [source.cast[0]!.id],
+    replayHref: null,
+    content: { kind: "dialogue" as const, speakerId: source.cast[0]!.id, text: `Turn ${i + 1}: ${"strategy ".repeat(60)}` },
+  }));
+  const largePublic = cutSource({ ...base, evidence: manyEntries });
+  const tightLimits = { maxCalls: 20, maxInputBytesPerCall: 8_000, maxOutputTokensPerCall: 4_000 };
+  const plan = planCutDiscovery(largePublic, tightLimits);
+  expect(plan.windows.length).toBeGreaterThan(1);
+  expect(plan.coverage.includedEntries).toBe(manyEntries.length);
+  expect(plan.windows.flatMap(w => w.evidence.map(e => e.id))).toEqual(manyEntries.map(e => e.id));
+
+  // A single entry exceeding the per-call input budget still fails closed.
+  const hugeEntry = cutSource({
+    ...base,
+    evidence: [{ ...manyEntries[0]!, content: { kind: "dialogue", speakerId: source.cast[0]!.id, text: "x".repeat(9_000) } }],
+  });
+  expect(() => planCutDiscovery(hugeEntry, tightLimits)).toThrow("Discovery group exceeds input budget");
+
+  // Mystery audience never splits across a group boundary.
+  const mysteryEvents = cutWerewolfFixture();
+  const mysterySource = werewolfCutSource(mysteryEvents, "fixture", "mystery");
+  const mysteryGroups = new Map<string, number>();
+  for (const e of mysterySource.evidence) mysteryGroups.set(e.group, (mysteryGroups.get(e.group) ?? 0) + 1);
+  const largestGroup = [...mysteryGroups.entries()].sort((a, b) => b[1] - a[1])[0]![0];
+  const mysteryGroupBytes = Buffer.byteLength(JSON.stringify(mysterySource.evidence.filter(e => e.group === largestGroup)));
+  expect(() => planCutDiscovery(mysterySource, { maxCalls: 64, maxInputBytesPerCall: Math.max(100, mysteryGroupBytes), maxOutputTokensPerCall: 4_000 }))
+    .toThrow("Discovery group exceeds input budget");
  });

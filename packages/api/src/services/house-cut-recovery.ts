@@ -6,6 +6,7 @@ import { userHasAnyRole } from "../db/rbac.js";
 import { HouseInspectionError } from "./house-game-access.js";
 import { isViewerGame } from "./game-visibility.js";
 import { loadPayloads, storeFields } from "./payload-storage.js";
+import { loadHouseCutSourceInTx } from "./house-cut-source.js";
 
 export interface CutRecoveryInput { audience: "public" | "mystery" | "omniscient"; expectedUpdatedAt: string; idempotencyKey: string }
 const validate = new Ajv().compile<CutRecoveryInput>({ type: "object", additionalProperties: false,
@@ -28,9 +29,13 @@ export async function readCutDiagnostics(db: DrizzleDB, gameIdOrSlug: string, us
   return audiences.map(audience => {
     const job = jobs.find(job => job.audience === audience);
     if (!job) return { audience, status: "missing" as const, budgetUsd: 1, spentUsd: 0, action: game.status === "completed" ? "backfill" as const : null };
-    const blockedReason = !job.source || !job.journal ? "Saved source or journal is missing. Operator inspection is required."
-      : job.journal.attempts.some(a => !a.terminal) ? "A provider request has an unknown outcome. Operator inspection is required."
-      : job.journal.budgetUsd > 1 || cutTrialSpend(job.journal) >= job.journal.budgetUsd ? "The audience budget is exhausted or invalid." : null;
+    const blockedReason = (Boolean(job.source) !== Boolean(job.journal))
+      ? "Saved source or journal is missing. Operator inspection is required."
+      : job.journal && job.journal.attempts.some(a => !a.terminal)
+        ? "A provider request has an unknown outcome. Operator inspection is required."
+        : job.journal && (job.journal.budgetUsd > 1 || cutTrialSpend(job.journal) >= job.journal.budgetUsd)
+          ? "The audience budget is exhausted or invalid."
+          : null;
     return { id: job.id, audience: job.audience, status: job.status, failure: job.failure,
     action: game.status === "completed" && job.status === "failed" && !job.publication && !blockedReason ? "recover" as const : null,
     blockedReason: job.status === "failed" ? blockedReason : null, cardCount: job.publication?.cuts.length,
@@ -67,14 +72,30 @@ export async function recoverHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inpu
     if (!job) throw new HouseInspectionError("invalid_input", "Cuts job not found");
     if (job.journal?.recovery?.key === input.idempotencyKey) return { id: job.id, status: job.status };
     if (job.status !== "failed" || job.publication || job.updatedAt.toISOString() !== input.expectedUpdatedAt) throw new HouseInspectionError("conflict", "Cuts job changed; inspect it again");
-    if (!job.source || !job.journal) throw new HouseInspectionError("conflict", "Cuts source or journal missing; inspect before recovery");
-    if (job.journal.attempts.some(a => !a.terminal)) throw new HouseInspectionError("conflict", "Unknown paid dispatch; inspect before recovery");
-    if (job.journal.budgetUsd > 1 || cutTrialSpend(job.journal) >= job.journal.budgetUsd) throw new HouseInspectionError("conflict", "Audience budget exhausted or invalid");
-    const journal = newCutTrialJournal(job.source, job.journal.budgetUsd);
-    journal.recovery = { key: input.idempotencyKey, previous: job.journal, failure: job.failure,
+    if (Boolean(job.source) !== Boolean(job.journal)) throw new HouseInspectionError("conflict", "Cuts source or journal missing; inspect before recovery");
+    if (job.journal?.attempts.some(a => !a.terminal)) throw new HouseInspectionError("conflict", "Unknown paid dispatch; inspect before recovery");
+    if (job.journal && (job.journal.budgetUsd > 1 || cutTrialSpend(job.journal) >= job.journal.budgetUsd)) throw new HouseInspectionError("conflict", "Audience budget exhausted or invalid");
+    const hasPersistedEvents = game.gameKind === "werewolf"
+      ? (await tx.select({ sequence: schema.werewolfEvents.sequence }).from(schema.werewolfEvents).where(eq(schema.werewolfEvents.gameId, game.id)).limit(1)).length > 0
+      : (await tx.select({ sequence: schema.gameEvents.sequence }).from(schema.gameEvents).where(eq(schema.gameEvents.gameId, game.id)).limit(1)).length > 0;
+    let source = job.source;
+    if (!source || hasPersistedEvents) {
+      try {
+        source = await loadHouseCutSourceInTx(tx, game.id, input.audience);
+      } catch (error) {
+        throw new HouseInspectionError("conflict", error instanceof Error ? error.message : "Could not prepare Cuts source for recovery");
+      }
+    }
+    let journal;
+    try {
+      journal = newCutTrialJournal(source, job.journal?.budgetUsd ?? 1);
+    } catch (error) {
+      throw new HouseInspectionError("conflict", error instanceof Error ? error.message : "Could not plan Cuts discovery for recovery");
+    }
+    journal.recovery = { key: input.idempotencyKey, previous: job.journal ?? null, failure: job.failure,
       requestedBy: userId, requestedAt: new Date().toISOString() };
-    await tx.update(schema.houseCutJobs).set(await storeFields({ journal, status: "queued" as const, failure: null,
-      leaseToken: null, leaseUntil: null, updatedAt: new Date() }, { journal: "json-gzip" })).where(eq(schema.houseCutJobs.id, job.id));
+    await tx.update(schema.houseCutJobs).set(await storeFields({ source, journal, status: "queued" as const, failure: null,
+      leaseToken: null, leaseUntil: null, updatedAt: new Date() }, { source: "json-gzip", journal: "json-gzip" })).where(eq(schema.houseCutJobs.id, job.id));
     return { id: job.id, status: "queued" as const };
   });
 }
