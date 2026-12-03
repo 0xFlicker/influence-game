@@ -1,4 +1,4 @@
-import { planCutDiscovery, type CutProposalBatch, type DiscoveryReport } from "./editorial";
+import { CUT_DISCOVERY_LIMITS, planCutDiscovery, type CutProposalBatch, type DiscoveryReport } from "./editorial";
 import { validateCutSelection } from "./selection";
 import type { CutSource } from "./source";
 export interface PublishedHouseCut {
@@ -15,7 +15,7 @@ export interface HouseCutsResponse {
   status: "not_prepared" | "pending" | "ready" | "failed"; publication: HouseCutsPublication | null;
 }
 export function publishCutSelection(report: DiscoveryReport, selection: CutProposalBatch, version: string): HouseCutsPublication {
-  const plan = planCutDiscovery(report.source, { maxCalls: 40, maxInputBytesPerCall: 32000, maxOutputTokensPerCall: 4000 });
+  const plan = planCutDiscovery(report.source, CUT_DISCOVERY_LIMITS);
   // Final cards bind directly to frozen source, never cached candidate context or URLs.
   const batch = validateCutSelection(selection, report);
   return { version, audience: report.source.audience, cuts: batch.candidates.map((c, i) => {

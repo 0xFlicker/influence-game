@@ -116,6 +116,13 @@ test("explicit recovery retains previous spending", async () => {
   next.recovery = { key: "recovery", previous, failure: "fixture", requestedBy: "operator", requestedAt: new Date().toISOString() };
   expect(cutTrialSpend(previous)).toBeGreaterThan(0);
   expect(cutTrialSpend(next)).toBe(cutTrialSpend(previous));
+
+  // Pre-dispatch recovery has no prior journal; spend starts at 0 and tracks new attempts cleanly.
+  const preDispatch = newCutTrialJournal(source, 1);
+  preDispatch.recovery = { key: "pre-dispatch", previous: null, failure: "preflight failed", requestedBy: "operator", requestedAt: new Date().toISOString() };
+  expect(cutTrialSpend(preDispatch)).toBe(0);
+  await runCutTrial({ source, journal: preDispatch, runtimes: [runtime().value], save: async () => {} });
+  expect(cutTrialSpend(preDispatch)).toBeGreaterThan(0);
 });
 
 for (const rejection of ["malformed", "refusal"] as const) test(`a ${rejection} window does not stop later cards or redispatch on restart`, async () => {
