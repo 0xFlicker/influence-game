@@ -395,17 +395,22 @@ export async function renderVisualAssetBestEffort(db: DrizzleDB, input: Paramete
   const completed = prior.find((entry) => entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain);
   if (completed?.image && completed.receipt) return { image: input.request.background === "transparent" ? await prepareTransparentCharacterImage(db, completed.image, input.signal) : completed.image, receipt: completed.receipt };
   const budgetAttempts = prior.filter((entry) => entry.generation >= operation.budgetStartGeneration);
-  if (prior.some(unresolved) || budgetAttempts.length >= 2) return null;
+  if (
+    prior.some(unresolved)
+    || budgetAttempts.length >= 2
+    || budgetAttempts.some((entry) => isNonRetryableVisualReceipt(entry.receipt))
+  ) return null;
   try {
     if (budgetAttempts.some((entry) => entry.generation === operation.generation)) await retryVisualRender(db, operation.id, operation.generation);
     return await renderDurableVisualImage(db, { ...input, allowFallback: budgetAttempts.length === 0 });
   } catch (error) {
     await recordVisualOperationEvent(db, input.gameId, `${operation.id}:${operation.generation}:asset-failure`, { operationId: operation.id, kind: "failure", outcome: "failed", message: "Asset generation failed" }, visualFailureEvidence(error, "internal"));
     const after = await loadPayloads(db.select().from(attempts).where(eq(attempts.operationId, operation.id)));
+    const afterBudget = after.filter((entry) => entry.generation >= operation.budgetStartGeneration);
     if (
-      after.filter((entry) => entry.generation >= operation.budgetStartGeneration).length === 1
+      afterBudget.length === 1
       && !after.some(unresolved)
-      && !after.some((entry) => isNonRetryableVisualReceipt(entry.receipt))
+      && !afterBudget.some((entry) => isNonRetryableVisualReceipt(entry.receipt))
     ) {
       await retryVisualRender(db, operation.id, operation.generation);
       try { return await renderDurableVisualImage(db, { ...input, allowFallback: false }); }

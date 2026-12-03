@@ -7,7 +7,7 @@ import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import {
-  readVisualRenderAccounting, reconcileVisualAttempt, renderDurableVisualImage,
+  readVisualRenderAccounting, reconcileVisualAttempt, renderDurableVisualImage, renderVisualAssetBestEffort,
   reserveVisualRender, retryVisualRender, visualImageJournal, localizeOwnedVisualReference, renderOwnedVisualReference, retryOwnedVisualReference,
 } from "../services/visual-render-journal.js";
 import type { VisualImageReceipt } from "../services/visual-image-provider.js";
@@ -281,6 +281,61 @@ describe("durable visual render journal", () => {
     expect(retained?.generation).toBe(1);
     expect(next.generation).toBe(2);
     expect(await readVisualRenderAccounting(db, "visual-game")).toMatchObject({ knownCostMicrousd: 123_000, unpricedAttempts: 0, uncertainAttempts: 0 });
+  });
+
+  test("asset best-effort blocks re-entry after a non-retryable 4xx failure until explicit repair resets budgetStartGeneration", async () => {
+    const prevGemini = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "test-gemini";
+    try {
+      const png = (await sharp({ create: { width: 16, height: 16, channels: 3, background: "#446688" } }).png().toBuffer()).toString("base64");
+      const googleRequest = { ...request, imageModel: "google:gemini-nano-banana-2.1" as const };
+      let calls = 0;
+      let mode: "moderation" | "malformed-then-ok" = "moderation";
+      globalThis.fetch = Object.assign(async () => {
+        calls += 1;
+        if (mode === "moderation") {
+          return Response.json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "prohibited_content" } }, { status: 400 });
+        }
+        if (calls === 2) {
+          return Response.json({ id: "int_empty", status: "completed", steps: [], usage: { total_input_tokens: 10 } });
+        }
+        return Response.json({
+          id: "int_ok",
+          status: "completed",
+          steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: png }] }],
+          usage: { total_input_tokens: 10, output_tokens_by_modality: [{ modality: "image", tokens: 100 }] },
+        });
+      }, { preconnect: originalFetch.preconnect });
+
+      const assetInput = {
+        gameId: "visual-game",
+        operationKey: "background:mingle-1:v1",
+        request: googleRequest,
+        fallback: { model: "none" as const, trigger: "availability_only" as const },
+      };
+
+      expect(await renderVisualAssetBestEffort(db, assetInput)).toBeNull();
+      expect(calls).toBe(1);
+
+      // Re-entry within the same budget must not resend the rejected 400 request.
+      expect(await renderVisualAssetBestEffort(db, assetInput)).toBeNull();
+      expect(calls).toBe(1);
+
+      // Advancing generation + budgetStartGeneration (explicit operator repair) grants a fresh budget,
+      // and prior non-retryable attempts from older generations do not block retries in the new budget.
+      const [op] = await loadPayloads(db.select().from(schema.visualRenderOperations).where(eq(schema.visualRenderOperations.operationKey, assetInput.operationKey)));
+      await db.update(schema.visualRenderOperations).set({
+        generation: op!.generation + 1,
+        budgetStartGeneration: op!.generation + 1,
+      }).where(eq(schema.visualRenderOperations.id, op!.id));
+
+      mode = "malformed-then-ok";
+      const repaired = await renderVisualAssetBestEffort(db, assetInput);
+      expect(repaired?.receipt.provider).toBe("google");
+      expect(calls).toBe(3);
+    } finally {
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGemini;
+    }
   });
 });
 
