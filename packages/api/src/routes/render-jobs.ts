@@ -13,7 +13,7 @@ import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker
 import {parseJsonBody} from "../lib/parse-json-body.js";
 import {parseRenderMonitorQuery,readRenderMonitor} from "../services/render-job-monitor.js";
 import { cancelRenderJob, claimRenderJob, failRenderJob, heartbeatRenderJob,
-  inputTargets, outputTarget, queueRenderJob, renderExecutionToken, renderJob, RenderJobError, renderJobView,retryRenderJob,requestRenderFinalization } from "../services/render-jobs.js";
+  inputTargets, outputTarget, queueRenderJob, renderExecutionToken, renderJob, RenderJobError, renderJobView,retryRenderJob,requestRenderFinalization,verifyPendingRenderById } from "../services/render-jobs.js";
 
 export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExecution}={}) {
   const app=new Hono<AuthEnv>();
@@ -85,7 +85,11 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   app.post("/api/internal/renders/:id/finalize",async c=> {
     const b=await c.req.json();
     if(!b.receipt||typeof b.receipt!=="object"||Array.isArray(b.receipt))throw new RenderJobError("Encoded output receipt required",400);
-    return c.json(await requestRenderFinalization(db,c.req.param("id"),String(b.leaseToken),b.receipt),202);
+    const id=c.req.param("id");
+    await requestRenderFinalization(db,id,String(b.leaseToken),b.receipt);
+    await verifyPendingRenderById(db,id);
+    const current=renderJobView(await renderJob(db,id));
+    return c.json(current,current.state==="succeeded"?200:202);
   });
   app.post("/api/internal/renders/:id/status",async c=>c.json(renderJobView(await renderJob(db,c.req.param("id")))));
   app.post("/api/internal/renders/:id/failure",async c=> {
