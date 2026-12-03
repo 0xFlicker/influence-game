@@ -331,3 +331,56 @@ test("a fully marked published correction repairs a failed required scene at the
   expect(result.room?.scene.visibleParticipantIds).toEqual(["p1"]);
   expect((await db.select().from(schema.visualScenes))[0]?.status).toBe("failed");
 });
+
+test("visual control updates fallback configuration, rejects same-provider fallback, and exports saved values", async () => {
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = "visual-ops-fallback-test";
+  try {
+    await db.insert(schema.users).values({ id: "fallback-operator", displayName: "Operator" });
+    await grantTestAuthority(db, "fallback-operator", ["view_admin", "start_game"]);
+    const token = await createSessionToken("fallback-operator", { roles: ["admin"], permissions: ["view_admin", "start_game"] });
+    const app = createVisualRoutes(db);
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+    expect(await readVisualProductionExport(db, "visual-ops")).toMatchObject({
+      visualImageModel: "openai:gpt-image-2.6",
+      visualFallbackImageModel: "google:gemini-nano-banana-2.1",
+      visualFallbackTrigger: "availability_and_moderation",
+    });
+
+    // Reject same-provider fallback (primary is openai:gpt-image-2.6).
+    const sameProvider = await app.request("/api/admin/games/visual-ops/visual/control", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "fallback", model: "openai:gpt-image-2.6" }),
+    });
+    expect(sameProvider.status).toBe(409);
+
+    // Update to Gemini 3 Pro fallback on outages only.
+    const updated = await app.request("/api/admin/games/visual-ops/visual/control", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "fallback", model: "google:gemini-3-pro-image", trigger: "availability_only" }),
+    });
+    expect(updated.status).toBe(200);
+    expect(await readVisualProductionExport(db, "visual-ops")).toMatchObject({
+      visualFallbackImageModel: "google:gemini-3-pro-image",
+      visualFallbackTrigger: "availability_only",
+    });
+
+    // Disable fallback explicitly with "none".
+    const disabled = await app.request("/api/admin/games/visual-ops/visual/control", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "fallback", model: "none" }),
+    });
+    expect(disabled.status).toBe(200);
+    expect(await readVisualProductionExport(db, "visual-ops")).toMatchObject({
+      visualFallbackImageModel: "none",
+      visualFallbackTrigger: "availability_only",
+    });
+    expect((await readVisualOperationEvents(db, "visual-ops")).some((row) => row.event.message.includes("set visual fallback"))).toBe(true);
+  } finally {
+    if (previousSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = previousSecret;
+  }
+});

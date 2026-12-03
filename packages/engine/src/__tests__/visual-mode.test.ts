@@ -1,6 +1,20 @@
 import { describe, expect, it } from "bun:test";
 import { Phase } from "../types";
-import { VISUAL_ROOMS, assertVisualAnchors, latestSceneCues, mingleVisualRoom, visualRoomForPhase, type AcceptedVisualScene, type VisualPlayerAnchor } from "../visual-mode";
+import {
+  DEFAULT_VISUAL_FALLBACK_TRIGGER,
+  VISUAL_ROOMS,
+  assertVisualAnchors,
+  defaultVisualFallbackImageModel,
+  latestSceneCues,
+  mingleVisualRoom,
+  parseVisualFallbackImageModelId,
+  parseVisualFallbackTrigger,
+  resolveVisualFallbackConfig,
+  visualFallbackImageModelOptions,
+  visualRoomForPhase,
+  type AcceptedVisualScene,
+  type VisualPlayerAnchor,
+} from "../visual-mode";
 
 const anchor: VisualPlayerAnchor = { playerId: "a", label: 1, confidence: "clear", head: { x: .2, y: .3, width: .1, height: .1 } };
 
@@ -44,6 +58,65 @@ describe("visual scenes", () => {
       { sceneId: "scene-2", playerId: "a", turnId: "4", cue },
     ];
     expect(latestSceneCues(scene, records)).toEqual([records[3]!]);
+  });
+
+  it("avoids moderation-prone phrasing in room directions and validates cross-provider fallback config", () => {
+    for (const room of Object.values(VISUAL_ROOMS)) {
+      expect(room.direction.toLowerCase()).not.toContain("intimate");
+    }
+
+    expect(defaultVisualFallbackImageModel("openai:gpt-image-2.6")).toBe("google:gemini-nano-banana-2.1");
+    expect(defaultVisualFallbackImageModel("google:gemini-nano-banana-2.1")).toBe("openai:gpt-image-2.6");
+    expect(defaultVisualFallbackImageModel("google:gemini-3-pro-image")).toBe("openai:gpt-image-2.6");
+
+    expect(visualFallbackImageModelOptions("openai:gpt-image-2.6").map((option) => option.id)).toEqual([
+      "google:gemini-nano-banana-2.1",
+      "google:gemini-3-pro-image",
+      "none",
+    ]);
+    expect(visualFallbackImageModelOptions("google:gemini-nano-banana-2.1").map((option) => option.id)).toEqual([
+      "openai:gpt-image-2.6",
+      "none",
+    ]);
+
+    expect(parseVisualFallbackImageModelId(undefined, "google:gemini-nano-banana-2.1")).toBeUndefined();
+    expect(parseVisualFallbackImageModelId("none", "google:gemini-nano-banana-2.1")).toBe("none");
+    expect(parseVisualFallbackImageModelId("openai:gpt-image-2.6", "google:gemini-nano-banana-2.1")).toBe("openai:gpt-image-2.6");
+    expect(parseVisualFallbackImageModelId("google:gemini-3-pro-image", "openai:gpt-image-2.6")).toBe("google:gemini-3-pro-image");
+    expect(() => parseVisualFallbackImageModelId("google:gemini-3-pro-image", "google:gemini-nano-banana-2.1")).toThrow("different provider");
+    expect(() => parseVisualFallbackImageModelId("xai:grok", "openai:gpt-image-2.6")).toThrow("supported fallback visual image model");
+
+    expect(parseVisualFallbackTrigger("availability_only")).toBe("availability_only");
+    expect(parseVisualFallbackTrigger("availability_and_moderation")).toBe("availability_and_moderation");
+    expect(() => parseVisualFallbackTrigger("always")).toThrow("supported visual fallback trigger");
+
+    expect(resolveVisualFallbackConfig({ visualImageModel: "google:gemini-nano-banana-2.1" })).toEqual({
+      model: "openai:gpt-image-2.6",
+      trigger: DEFAULT_VISUAL_FALLBACK_TRIGGER,
+    });
+    expect(resolveVisualFallbackConfig({
+      visualImageModel: "openai:gpt-image-2.6",
+      visualFallbackImageModel: "google:gemini-3-pro-image",
+      visualFallbackTrigger: "availability_only",
+    })).toEqual({
+      model: "google:gemini-3-pro-image",
+      trigger: "availability_only",
+    });
+    expect(resolveVisualFallbackConfig({
+      visualImageModel: "google:gemini-nano-banana-2.1",
+      visualFallbackImageModel: "none",
+    })).toEqual({
+      model: "none",
+      trigger: DEFAULT_VISUAL_FALLBACK_TRIGGER,
+    });
+    // Switching primary model to match an old stored fallback model resolves cleanly to the opposite provider.
+    expect(resolveVisualFallbackConfig({
+      visualImageModel: "openai:gpt-image-2.6",
+      visualFallbackImageModel: "openai:gpt-image-2.6",
+    })).toEqual({
+      model: "google:gemini-nano-banana-2.1",
+      trigger: DEFAULT_VISUAL_FALLBACK_TRIGGER,
+    });
   });
 });
 

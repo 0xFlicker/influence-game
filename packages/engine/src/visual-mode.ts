@@ -18,13 +18,13 @@ export const VISUAL_ROOMS: Readonly<Record<VisualRoomId, VisualRoomDefinition>> 
     { id: "bar", furniture: "pale kitchen counter and three oak stools", positions: ["left stool", "middle stool", "right stool", "behind counter left", "behind counter right", "standing beside counter"] },
     seating("window", "green window bench and cream chairs"),
   ]),
-  "mingle-1": room("mingle-1", "Garden nook", "Muted green upholstery, pale stone and garden windows. Quiet, intimate daylight softened by warm lamps.", [seating("garden", "green bench and pale armchairs")]),
+  "mingle-1": room("mingle-1", "Garden nook", "Muted green upholstery, pale stone and garden windows. Quiet, tucked-away corner in soft daylight and warm lamp light.", [seating("garden", "green bench and pale armchairs")]),
   "mingle-2": room("mingle-2", "Kitchen corner", "Terracotta accents, oak cabinetry, pale counter and warm pendant lights. A lived-in but uncluttered kitchen.", [
     { id: "kitchen", furniture: "pale counter and stools", positions: ["left stool", "middle stool", "right stool", "behind counter left", "behind counter right", "standing beside counter"] },
   ]),
   "mingle-3": room("mingle-3", "Reading lounge", "Muted blue upholstery, dark wood and sparse shelving. Warm reading lamps, no busy wall of books.", [seating("reading", "blue couch and dark wood armchairs")]),
   "mingle-4": room("mingle-4", "Music room", "Ochre upholstery, warm wood and one upright piano as a background landmark. Soft architectural lighting.", [seating("music", "ochre settee and wood-framed chairs")]),
-  "mingle-5": room("mingle-5", "Den", "Muted plum upholstery, warm grey plaster and walnut furniture. A low coffee table, simple wall sconces and soft warm lighting; intimate and uncluttered.", [seating("den", "plum sofa, walnut-framed armchairs and a low coffee table")]),
+  "mingle-5": room("mingle-5", "Den", "Muted plum upholstery, warm grey plaster and walnut furniture. A low coffee table, simple wall sconces and soft warm lighting; quiet and uncluttered.", [seating("den", "plum sofa, walnut-framed armchairs and a low coffee table")]),
   tribunal: room("tribunal", "Tribunal", "Charcoal walls, dark wood and restrained overhead lighting. A tense contemporary house setting, never a courtroom.", [
     seating("address", "separate chairs for the person addressing the room and the responding player"),
     seating("listeners", "dark upholstered listener benches"),
@@ -244,4 +244,100 @@ export function parseVisualImageModelId(value: unknown): VisualImageModelId | un
 
 export function resolveVisualImageModelId(value: unknown): VisualImageModelId {
   return isVisualImageModelId(value) ? value : DEFAULT_VISUAL_IMAGE_MODEL;
+}
+
+export type VisualFallbackImageModelId = VisualImageModelId | "none";
+export type VisualFallbackTrigger = "availability_only" | "availability_and_moderation";
+
+export interface VisualFallbackConfig {
+  model: VisualFallbackImageModelId;
+  trigger: VisualFallbackTrigger;
+}
+
+export interface VisualFallbackImageModelOption {
+  id: VisualFallbackImageModelId;
+  provider: "openai" | "google" | null;
+  label: string;
+  description: string;
+}
+
+export const DEFAULT_VISUAL_FALLBACK_TRIGGER: VisualFallbackTrigger = "availability_and_moderation";
+
+export const VISUAL_FALLBACK_NONE_OPTION: VisualFallbackImageModelOption = {
+  id: "none",
+  provider: null,
+  label: "None (no automatic fallback)",
+  description: "Stay on the primary model only; do not switch providers when rendering fails.",
+};
+
+export function visualImageModelProvider(model: VisualImageModelId): "openai" | "google" {
+  return model.startsWith("google:") ? "google" : "openai";
+}
+
+export function defaultVisualFallbackImageModel(primary: VisualImageModelId): VisualImageModelId {
+  return visualImageModelProvider(primary) === "openai"
+    ? "google:gemini-nano-banana-2.1"
+    : "openai:gpt-image-2.6";
+}
+
+export function visualFallbackImageModelOptions(primary: VisualImageModelId): readonly VisualFallbackImageModelOption[] {
+  const primaryProvider = visualImageModelProvider(primary);
+  return [
+    ...VISUAL_IMAGE_MODEL_OPTIONS.filter((option) => option.provider !== primaryProvider),
+    VISUAL_FALLBACK_NONE_OPTION,
+  ];
+}
+
+export function isVisualFallbackImageModelId(value: unknown): value is VisualFallbackImageModelId {
+  return value === "none" || isVisualImageModelId(value);
+}
+
+export function parseVisualFallbackImageModelId(
+  value: unknown,
+  primary: VisualImageModelId,
+): VisualFallbackImageModelId | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (value === "none") return "none";
+  if (!isVisualImageModelId(value)) throw new Error("Choose a supported fallback visual image model");
+  if (visualImageModelProvider(value) === visualImageModelProvider(primary)) {
+    throw new Error("Fallback image model must use a different provider than the primary image model");
+  }
+  return value;
+}
+
+export function resolveVisualFallbackImageModelId(
+  value: unknown,
+  primary: VisualImageModelId,
+): VisualFallbackImageModelId {
+  if (value === "none") return "none";
+  if (isVisualImageModelId(value) && visualImageModelProvider(value) !== visualImageModelProvider(primary)) {
+    return value;
+  }
+  return defaultVisualFallbackImageModel(primary);
+}
+
+export function isVisualFallbackTrigger(value: unknown): value is VisualFallbackTrigger {
+  return value === "availability_only" || value === "availability_and_moderation";
+}
+
+export function parseVisualFallbackTrigger(value: unknown): VisualFallbackTrigger | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (!isVisualFallbackTrigger(value)) throw new Error("Choose a supported visual fallback trigger");
+  return value;
+}
+
+export function resolveVisualFallbackTrigger(value: unknown): VisualFallbackTrigger {
+  return isVisualFallbackTrigger(value) ? value : DEFAULT_VISUAL_FALLBACK_TRIGGER;
+}
+
+export function resolveVisualFallbackConfig(config: {
+  visualImageModel?: unknown;
+  visualFallbackImageModel?: unknown;
+  visualFallbackTrigger?: unknown;
+}): VisualFallbackConfig {
+  const primary = resolveVisualImageModelId(config.visualImageModel);
+  return {
+    model: resolveVisualFallbackImageModelId(config.visualFallbackImageModel, primary),
+    trigger: resolveVisualFallbackTrigger(config.visualFallbackTrigger),
+  };
 }

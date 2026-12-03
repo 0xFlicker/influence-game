@@ -18,7 +18,14 @@ import { getPersistedGameProjection } from "../services/game-projection-read-mod
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import { createEpisodeRoutes } from "./episodes.js";
 import { readEpisodePresentations } from "../services/episode-presentation.js";
-import { parseVisualImageModelId, resolveVisualImageModelId } from "@influence/engine/visual-mode";
+import {
+  DEFAULT_VISUAL_IMAGE_MODEL,
+  parseVisualFallbackImageModelId,
+  parseVisualFallbackTrigger,
+  parseVisualImageModelId,
+  resolveVisualFallbackConfig,
+  resolveVisualImageModelId,
+} from "@influence/engine/visual-mode";
 import { publicErrorInfo, readPublicInfluenceSummaries } from "../services/public-library-summaries.js";
 /**
  * Game REST API routes.
@@ -159,6 +166,8 @@ export function createGameRoutes(db: DrizzleDB) {
       visualMode = false,
       visualFailurePolicy = "best_effort",
       visualImageModel,
+      visualFallbackImageModel,
+      visualFallbackTrigger,
     } = body;
 
     if (
@@ -195,6 +204,17 @@ export function createGameRoutes(db: DrizzleDB) {
     let parsedVisualImageModel;
     try { parsedVisualImageModel = parseVisualImageModelId(visualImageModel); }
     catch (error) { return c.json({ error: error instanceof Error ? error.message : "Invalid visualImageModel" }, 400); }
+    let parsedVisualFallbackImageModel;
+    let parsedVisualFallbackTrigger;
+    try {
+      parsedVisualFallbackImageModel = parseVisualFallbackImageModelId(
+        visualFallbackImageModel,
+        parsedVisualImageModel ?? DEFAULT_VISUAL_IMAGE_MODEL,
+      );
+      parsedVisualFallbackTrigger = parseVisualFallbackTrigger(visualFallbackTrigger);
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : "Invalid visual fallback configuration" }, 400);
+    }
     const minPlayers = MIN_NEW_GAME_PLAYERS;
     const maxPlayers = playerCount ?? MAX_NEW_GAME_PLAYERS;
 
@@ -235,6 +255,8 @@ export function createGameRoutes(db: DrizzleDB) {
       visualMode,
       visualFailurePolicy,
       ...(parsedVisualImageModel ? { visualImageModel: parsedVisualImageModel } : {}),
+      ...(parsedVisualFallbackImageModel ? { visualFallbackImageModel: parsedVisualFallbackImageModel } : {}),
+      ...(parsedVisualFallbackTrigger ? { visualFallbackTrigger: parsedVisualFallbackTrigger } : {}),
       formatManifest: frozenFormatManifest,
       empowerRevoteVersion: CURRENT_EMPOWER_REVOTE_VERSION,
       decisionContractVersion: CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION,
@@ -398,6 +420,8 @@ export function createGameRoutes(db: DrizzleDB) {
       visualMode: config.visualMode === true,
       visualFailurePolicy: config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort",
       visualImageModel: resolveVisualImageModelId(config.visualImageModel),
+      visualFallbackImageModel: resolveVisualFallbackConfig(config).model,
+      visualFallbackTrigger: resolveVisualFallbackConfig(config).trigger,
       visualPaused: game.status === "suspended" && Boolean(config.visualPause),
       formatManifest,
       empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion),
