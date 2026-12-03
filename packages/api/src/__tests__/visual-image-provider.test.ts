@@ -161,7 +161,7 @@ test("Google primary falls back to OpenAI on 503/429 and strips base64 from inco
   expect(JSON.stringify(receipts[0]?.failure)).not.toContain("SECRET_BASE64_SHOULD_NOT_LEAK");
 });
 
-test("Google HTTP 200 transient failed interactions mark availabilityFailure and fall back, while safety and in_progress do not", async () => {
+test("Google HTTP 200 transient failed interactions mark availabilityFailure and fall back, while safety and in_progress follow fallback policy", async () => {
   let calls = 0;
   globalThis.fetch = Object.assign(async () => ++calls === 1
     ? Response.json({ id: "int_busy", status: "failed", errors: [{ code: "RESOURCE_EXHAUSTED", message: "Overloaded" }] })
@@ -169,18 +169,74 @@ test("Google HTTP 200 transient failed interactions mark availabilityFailure and
   const fallbackResult = await generateVisualImage({ ...request, imageModel: "google:gemini-nano-banana-2.1" }, journal);
   expect(begins).toEqual(["google", "openai"]);
   expect(fallbackResult.receipt.provider).toBe("openai");
-  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: false, availabilityFailure: true });
+  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: false, availabilityFailure: true, moderationBlocked: false });
 
-  // Safety refusal (even mentioning "internal" policy) never falls back.
+  // Under availability_only, safety refusal (even mentioning "internal" policy) never falls back.
   begins = []; receipts = [];
   globalThis.fetch = Object.assign(async () => Response.json({
     id: "int_safety",
     status: "failed",
     errors: [{ code: "SAFETY", message: "Blocked by internal safety policy" }],
   }), { preconnect: originalFetch.preconnect });
-  await expect(generateVisualImage({ ...request, imageModel: "google:gemini-nano-banana-2.1" }, journal)).rejects.toThrow("google image interaction failed");
+  await expect(generateVisualImage(
+    { ...request, imageModel: "google:gemini-nano-banana-2.1" },
+    journal,
+    undefined,
+    true,
+    { model: "openai:gpt-image-2.6", trigger: "availability_only" },
+  )).rejects.toThrow("google image interaction failed");
   expect(begins).toEqual(["google"]);
-  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: false, availabilityFailure: false });
+  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: false, availabilityFailure: false, moderationBlocked: true });
+
+  // Under availability_and_moderation (default), Google HTTP 400 prohibited_content falls back once to OpenAI.
+  begins = []; receipts = []; calls = 0;
+  globalThis.fetch = Object.assign(async () => ++calls === 1
+    ? Response.json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "Request rejected: prohibited_content" } }, { status: 400 })
+    : success(), { preconnect: originalFetch.preconnect });
+  const moderationFallback = await generateVisualImage(
+    { ...request, imageModel: "google:gemini-nano-banana-2.1" },
+    journal,
+    undefined,
+    true,
+    { model: "openai:gpt-image-2.6", trigger: "availability_and_moderation" },
+  );
+  expect(begins).toEqual(["google", "openai"]);
+  expect(moderationFallback.receipt.provider).toBe("openai");
+  expect(receipts[0]).toMatchObject({ provider: "google", status: 400, chargeUncertain: false, availabilityFailure: false, moderationBlocked: true });
+
+  // Non-moderation HTTP 400 INVALID_ARGUMENT never falls back, even under availability_and_moderation.
+  begins = []; receipts = [];
+  globalThis.fetch = Object.assign(async () => Response.json({
+    error: { code: 400, status: "INVALID_ARGUMENT", message: "Unsupported response_format parameter" },
+  }, { status: 400 }), { preconnect: originalFetch.preconnect });
+  await expect(generateVisualImage(
+    { ...request, imageModel: "google:gemini-nano-banana-2.1" },
+    journal,
+    undefined,
+    true,
+    { model: "openai:gpt-image-2.6", trigger: "availability_and_moderation" },
+  )).rejects.toThrow("google image HTTP 400");
+  expect(begins).toEqual(["google"]);
+  expect(receipts[0]).toMatchObject({ provider: "google", status: 400, availabilityFailure: false, moderationBlocked: false });
+
+  // fallback model "none" disables fallback even on 503 outages; explicit google:gemini-3-pro-image fallback uses that model.
+  begins = []; receipts = [];
+  globalThis.fetch = Object.assign(async () => new Response("Service unavailable", { status: 503 }), { preconnect: originalFetch.preconnect });
+  await expect(generateVisualImage(request, journal, undefined, true, { model: "none" })).rejects.toThrow("openai image response was not valid JSON (HTTP 503)");
+  expect(begins).toEqual(["openai"]);
+
+  begins = []; receipts = []; calls = 0;
+  let googleModelSent: string | undefined;
+  globalThis.fetch = Object.assign(async (_url: unknown, init?: RequestInit) => {
+    if (++calls === 1) return Response.json({ error: { code: "moderation_blocked", message: "Rejected by the safety system" } }, { status: 400 });
+    googleModelSent = (JSON.parse(String(init?.body)) as { model?: string }).model;
+    return googleSuccess();
+  }, { preconnect: originalFetch.preconnect });
+  const customFallback = await generateVisualImage(request, journal, undefined, true, { model: "google:gemini-3-pro-image", trigger: "availability_and_moderation" });
+  expect(begins).toEqual(["openai", "google"]);
+  expect(googleModelSent).toBe("gemini-3-pro-image");
+  expect(customFallback.receipt.model).toBe("gemini-3-pro-image");
+  expect(receipts[0]).toMatchObject({ provider: "openai", status: 400, moderationBlocked: true });
 
   // in_progress leaves chargeUncertain=true and never falls back.
   begins = []; receipts = [];
@@ -191,7 +247,7 @@ test("Google HTTP 200 transient failed interactions mark availabilityFailure and
   }), { preconnect: originalFetch.preconnect });
   await expect(generateVisualImage({ ...request, imageModel: "google:gemini-nano-banana-2.1" }, journal)).rejects.toThrow("google image interaction in_progress");
   expect(begins).toEqual(["google"]);
-  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: true, availabilityFailure: false });
+  expect(receipts[0]).toMatchObject({ provider: "google", status: 200, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false });
 });
 
 test("adapts transparent character prompts to a flat neutral studio backdrop for Google without altering OpenAI prompts", async () => {

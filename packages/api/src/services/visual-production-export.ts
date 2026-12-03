@@ -2,7 +2,7 @@ import { loadPayloads } from "./payload-storage.js";
 import { readVisualMedia } from "./visual-media-repair.js";
 import { readViewerMedia } from "./visual-media-viewer.js";
 import { readVisualOperationEvents } from "./visual-diagnostics.js";
-import { visualFailurePolicy, visualImageModel } from "./visual-policy.js";
+import { visualFailurePolicy, visualFallbackConfig, visualImageModel } from "./visual-policy.js";
 import { and, asc, eq, or } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readVisualRenderAccounting } from "./visual-render-journal.js";
@@ -32,7 +32,8 @@ export async function readVisualProductionExport(db: DrizzleDB, gameIdOrSlug: st
     try { rebuildPreview = await previewFinalsRebuild(db, game.id, currentFinals.id); }
     catch (error) { rebuildError = error instanceof Error ? error.message : "Rebuild preview unavailable"; }
   }
-  return { version: 1, gameId: game.id, gameStatus: game.status, policy: visualFailurePolicy(config), visualImageModel: visualImageModel(config), pause: config.visualPause ?? null, events, metrics,
+  const fallback = visualFallbackConfig(config);
+  return { version: 1, gameId: game.id, gameStatus: game.status, policy: visualFailurePolicy(config), visualImageModel: visualImageModel(config), visualFallbackImageModel: fallback.model, visualFallbackTrigger: fallback.trigger, pause: config.visualPause ?? null, events, metrics,
     rebuildPreview, rebuildError, contextFailures: events.filter((row) => row.evidence?.context),
     media: await readVisualMedia(db, game.id),
     selectedViewerMedia: await readViewerMedia(db, game.id),

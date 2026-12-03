@@ -195,7 +195,7 @@ describe("durable visual render journal", () => {
       expect(calls).toBe(2);
       expect(replayed.receipt.provider).toBe("openai");
 
-      // A non-transient HTTP 200 safety failure blocks OpenAI fallback in both provider and journal layers.
+      // Under availability_only, an HTTP 200 safety failure blocks OpenAI fallback in both provider and journal layers.
       let safetyCalls = 0;
       globalThis.fetch = Object.assign(async () => {
         safetyCalls += 1;
@@ -210,15 +210,42 @@ describe("durable visual render journal", () => {
         gameId: "visual-game",
         operationKey: "scene-google-http200-safety:1",
         request: googleRequest,
+        fallback: { model: "openai:gpt-image-2.6", trigger: "availability_only" },
       })).rejects.toThrow("google image interaction failed");
       expect(safetyCalls).toBe(1);
 
       const safetyOperation = await reserveVisualRender(db, "visual-game", "scene-google-http200-safety:1", googleRequest);
-      await expect(visualImageJournal(db, safetyOperation).begin({
+      await expect(visualImageJournal(db, safetyOperation, undefined, { model: "openai:gpt-image-2.6", trigger: "availability_only" }).begin({
         provider: "openai",
         model: "gpt-image-2.6-flare",
         requestHash: "openai-disallowed-fallback",
       })).rejects.toThrow("fallback");
+
+      // Under availability_and_moderation, Google HTTP 400 prohibited_content permits OpenAI fallback through the journal.
+      let moderationCalls = 0;
+      globalThis.fetch = Object.assign(async () => {
+        moderationCalls += 1;
+        if (moderationCalls === 1) {
+          return Response.json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "Blocked: prohibited_content" } }, { status: 400 });
+        }
+        return Response.json({ data: [{ b64_json: png }], usage: { output_tokens: 10 } });
+      }, { preconnect: originalFetch.preconnect });
+
+      const moderationResult = await renderDurableVisualImage(db, {
+        gameId: "visual-game",
+        operationKey: "scene-google-http400-moderation:1",
+        request: googleRequest,
+        fallback: { model: "openai:gpt-image-2.6", trigger: "availability_and_moderation" },
+      });
+      expect(moderationCalls).toBe(2);
+      expect(moderationResult.receipt.provider).toBe("openai");
+
+      // When fallback model is "none", even a 503 outage blocks fallback in the journal.
+      const disabledOp = await reserveVisualRender(db, "visual-game", "scene-google-no-fallback:1", googleRequest);
+      const disabledJournal = visualImageJournal(db, disabledOp, undefined, { model: "none", trigger: "availability_and_moderation" });
+      await disabledJournal.begin({ provider: "google", model: "gemini-nano-banana-2.1", requestHash: "g-none" });
+      await disabledJournal.finish({ ...receipt, provider: "google", model: "gemini-nano-banana-2.1", requestHash: "g-none", requestId: null, status: 503, chargeUncertain: true, availabilityFailure: true });
+      await expect(disabledJournal.begin({ provider: "openai", model: "gpt-image-2.6-flare", requestHash: "o-none" })).rejects.toThrow("fallback");
     } finally {
       if (prevOpenai === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenai;
       if (prevGemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGemini;

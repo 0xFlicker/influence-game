@@ -176,10 +176,31 @@ test("creation validates and persists both policy choices", async () => {
   }
   await expect(createWerewolfLobby(db, "operator", { preset: "one_wolf", visualFailurePolicy: "ignore" })).rejects.toThrow("Invalid visual");
 
-  const geminiGame = await createWerewolfLobby(db, "operator", { preset: "one_wolf", visualMode: true, visualImageModel: "google:gemini-nano-banana-2.1" });
+  const geminiGame = await createWerewolfLobby(db, "operator", {
+    preset: "one_wolf",
+    visualMode: true,
+    visualImageModel: "google:gemini-nano-banana-2.1",
+    visualFallbackImageModel: "openai:gpt-image-2.6",
+    visualFallbackTrigger: "availability_only",
+  });
   const [geminiRow] = await db.select().from(schema.games).where(eq(schema.games.id, geminiGame.id));
-  expect(JSON.parse(geminiRow!.config).visualImageModel).toBe("google:gemini-nano-banana-2.1");
+  expect(JSON.parse(geminiRow!.config)).toMatchObject({
+    visualImageModel: "google:gemini-nano-banana-2.1",
+    visualFallbackImageModel: "openai:gpt-image-2.6",
+    visualFallbackTrigger: "availability_only",
+  });
   await expect(createWerewolfLobby(db, "operator", { preset: "one_wolf", visualMode: true, visualImageModel: "xai:grok-imagine-image" })).rejects.toThrow("supported visual image model");
+  await expect(createWerewolfLobby(db, "operator", {
+    preset: "one_wolf",
+    visualMode: true,
+    visualImageModel: "google:gemini-nano-banana-2.1",
+    visualFallbackImageModel: "google:gemini-3-pro-image",
+  })).rejects.toThrow("different provider");
+  await expect(createWerewolfLobby(db, "operator", {
+    preset: "one_wolf",
+    visualMode: true,
+    visualFallbackTrigger: "always",
+  })).rejects.toThrow("supported visual fallback trigger");
 });
 
 test("wolf-form repair forwards explicit imageModel override to variant resolution", async () => {

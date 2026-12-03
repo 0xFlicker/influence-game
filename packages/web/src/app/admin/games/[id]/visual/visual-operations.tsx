@@ -1,5 +1,5 @@
 "use client";
-import { VisualFailurePolicyControl } from "../../../visual-failure-policy-control";
+import { VisualFailurePolicyControl, VisualFallbackConfigControl } from "../../../visual-failure-policy-control";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { resolveApiUrl } from "@/lib/api";
@@ -7,14 +7,14 @@ import { useAdminRead, useAdminSession, useAdminValue,type Operation } from "../
 import {ReconcileAttempt} from "../../../production-recovery-tools";
 import { usePermissions } from "@/hooks/use-permissions";
 
-import { VISUAL_IMAGE_MODEL_OPTIONS, type VisualImageModelId } from "@influence/engine/visual-mode";
+import { VISUAL_IMAGE_MODEL_OPTIONS, type VisualFallbackImageModelId, type VisualFallbackTrigger, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { SceneRepairPanel, type MediaRecords } from "./scene-repair-panel";
 
 type Policy = "best_effort" | "require_visuals";
 interface Failure { kind: string; name: string; message: string; stack?: string; responseBody?: string; truncated?: boolean }
 interface VisualExport {
   media: MediaRecords;
-  gameId: string; gameStatus: string; policy: Policy; visualImageModel?: VisualImageModelId; pause: { reason: string; boundarySequence: number } | null;
+  gameId: string; gameStatus: string; policy: Policy; visualImageModel?: VisualImageModelId; visualFallbackImageModel?: VisualFallbackImageModelId; visualFallbackTrigger?: VisualFallbackTrigger; pause: { reason: string; boundarySequence: number } | null;
   assets: { status: string; failure: string | null } | null;
   rebuildPreview: { sceneId: string; roomId: string; boundarySequence: number; expectedRevision: number; previewHash: string;
     expectedParticipants: Array<{ id: string; name: string }>; sceneParticipants: Array<{ id: string; name: string }>; missingIds: string[]; extraIds: string[] } | null;
@@ -98,7 +98,9 @@ export function VisualOperations({ gameId,hideIndependentMedia=false }: { gameId
       const saved=await session.read<VisualExport>(resource);
       if(session.get(key)!==operation) return;
       const body=operation.body;
-      const accepted=body.action==="policy" ? saved.policy===body.policy : body.action==="resume" ? ["in_progress","completed"].includes(saved.gameStatus) && !saved.pause
+      const accepted=body.action==="policy" ? saved.policy===body.policy
+        : body.action==="fallback" ? (body.model === undefined || saved.visualFallbackImageModel === body.model) && (body.trigger === undefined || saved.visualFallbackTrigger === body.trigger)
+        : body.action==="resume" ? ["in_progress","completed"].includes(saved.gameStatus) && !saved.pause
         : body.action==="repair_assets" ? saved.assets?.status==="preparing"
         : saved.scenes.some(scene=>scene.id===body.sceneId && scene.status==="preparing" && scene.renderRevision===Number(body.expectedRevision)+1);
       session.set<Operation>(key,{...operation,phase:accepted ? "accepted" : "rejected",error:accepted ? undefined : "No saved change is recorded. Review the current recovery state before trying again."});
@@ -120,6 +122,13 @@ export function VisualOperations({ gameId,hideIndependentMedia=false }: { gameId
         <p>Game: {data.gameStatus} · Assets: {data.assets?.status ?? "Not prepared"}</p>
         {data.visualImageModel && <p className="text-sm text-white/60">Image model: {VISUAL_IMAGE_MODEL_OPTIONS.find(option => option.id === data.visualImageModel)?.label ?? data.visualImageModel}</p>}
         <VisualFailurePolicyControl value={data.policy} disabled={!canOperate || busy} onChange={policy => void control({action:"policy",policy},"Policy saved. It applies at visual preparation boundaries.")} />
+        <VisualFallbackConfigControl
+          primaryModel={data.visualImageModel}
+          fallbackModel={data.visualFallbackImageModel}
+          fallbackTrigger={data.visualFallbackTrigger}
+          disabled={!canOperate || busy || !["waiting", "in_progress", "suspended"].includes(data.gameStatus)}
+          onChange={(next) => void control({ action: "fallback", ...next }, "Fallback settings saved. They apply to future visual renders.")}
+        />
         {data.pause && <div className="space-y-3 border-t border-white/15 pt-3"><p className="text-amber-200">Paused at boundary {data.pause.boundarySequence}: {data.pause.reason}</p>
           {canOperate && <div className="flex flex-wrap gap-3">{data.assets?.status !== "ready" && <button className={button} disabled={busy} onClick={() => void control({ action: "repair_assets" }, "Asset repair prepared. Resume when ready to run it.")}>Prepare game recovery</button>}<button className={button} disabled={busy} onClick={() => void control({ action: "resume" }, "Resume queued for the game worker at the committed boundary.")}>Resume game</button></div>}
           <p className="text-sm text-white/60">Prepare game recovery below, then resume. Independent media repairs do not repair agent execution. Repairs may incur provider charges. Reconcile uncertain attempts first. To continue with portraits, select Best effort and resume.</p>

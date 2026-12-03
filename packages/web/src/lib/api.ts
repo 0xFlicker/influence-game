@@ -10,7 +10,7 @@ import { getStoredCampaignAttribution } from "@/lib/campaign-attribution";
 import { getFirstShareOpen, hasShareOpenTicket, removeShareOpenTicket, retainFirstShareOpen } from "@/lib/share-attribution";
 import type { HouseParticipation } from "@influence/engine/house-participation";
 import type { AgentCreationTraitId } from "@influence/engine/agent-creation-traits";
-import type { VisualImageModelId } from "@influence/engine/visual-mode";
+import type { VisualFallbackImageModelId, VisualFallbackTrigger, VisualImageModelId } from "@influence/engine/visual-mode";
 /**
  * Influence API client.
  * All API calls go through apiFetch so the base URL and auth headers are consistent.
@@ -513,6 +513,8 @@ export interface CreateGameParams {
   visualMode?: boolean;
   visualFailurePolicy?: "best_effort" | "require_visuals";
   visualImageModel?: VisualImageModelId;
+  visualFallbackImageModel?: VisualFallbackImageModelId;
+  visualFallbackTrigger?: VisualFallbackTrigger;
   playerCount: CreateGamePlayerCount;
   providerManifest?: GameProviderManifestEntry[];
   personaPool: PersonaKey[];
@@ -581,6 +583,8 @@ export interface GameSummary {
   visualMode?: boolean;
   visualFailurePolicy?: "best_effort" | "require_visuals";
   visualImageModel?: VisualImageModelId;
+  visualFallbackImageModel?: VisualFallbackImageModelId;
+  visualFallbackTrigger?: VisualFallbackTrigger;
   visualPaused?: boolean;
   id: string;
   slug: string;
@@ -3005,6 +3009,8 @@ export interface GameDetail {
   visualMode?: boolean;
   visualFailurePolicy?: "best_effort" | "require_visuals";
   visualImageModel?: VisualImageModelId;
+  visualFallbackImageModel?: VisualFallbackImageModelId;
+  visualFallbackTrigger?: VisualFallbackTrigger;
   visualPaused?: boolean;
   id: string;
   slug: string;

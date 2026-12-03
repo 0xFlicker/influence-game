@@ -3,7 +3,13 @@ import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { hasCharacterTransparency } from "./character-transparency.js";
 import type { VisualLocalization } from "@influence/engine/visual-localization";
-import { DEFAULT_VISUAL_IMAGE_MODEL, type VisualImageModelId } from "@influence/engine/visual-mode";
+import {
+  DEFAULT_VISUAL_IMAGE_MODEL,
+  resolveVisualFallbackConfig,
+  visualImageModelProvider,
+  type VisualFallbackConfig,
+  type VisualImageModelId,
+} from "@influence/engine/visual-mode";
 
 export type VisualImageProvider = "openai" | "xai" | "google";
 export const GOOGLE_FALLBACK_IMAGE_MODEL = "gemini-nano-banana-2.1" as const;
@@ -63,6 +69,7 @@ export interface VisualImageReceipt {
   imageInputs?: number;
   chargeUncertain: boolean;
   availabilityFailure?: boolean;
+  moderationBlocked?: boolean;
   failure?: VisualFailureEvidence;
 }
 export interface VisualImageJournal {
@@ -73,14 +80,20 @@ export interface VisualImageJournal {
 }
 
 export class VisualImageFailure extends Error {
-  constructor(message: string, readonly availabilityFailure: boolean) {
+  constructor(message: string, readonly availabilityFailure: boolean, readonly moderationBlocked = false) {
     super(message);
     this.name = "VisualImageFailure";
   }
 }
 
 /** One attempt per provider. The caller owns durable retries and uncertain-attempt recovery. */
-export async function generateVisualImage(request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal, allowFallback = true) {
+export async function generateVisualImage(
+  request: VisualImageRequest,
+  journal: VisualImageJournal,
+  signal?: AbortSignal,
+  allowFallback = true,
+  fallback?: Partial<VisualFallbackConfig>,
+) {
   if (!["create", "edit"].includes(request.operation) || !["opaque", "transparent"].includes(request.background)
     || (request.operation === "edit" && !request.references.length) || !request.prompt.trim() || request.references.length > 5
     || ![request.width, request.height].every((v) => Number.isInteger(v) && v >= 16 && v <= 3840 && v % 16 === 0)
@@ -88,13 +101,25 @@ export async function generateVisualImage(request: VisualImageRequest, journal: 
     || Math.max(request.width, request.height) > 3 * Math.min(request.width, request.height)) {
     throw new VisualImageFailure("Invalid visual image request", false);
   }
-  const primary: "openai" | "google" = request.imageModel?.startsWith("google:") ? "google" : "openai";
-  const fallback: "openai" | "google" = primary === "openai" ? "google" : "openai";
-  for (const provider of [primary, fallback] as const) {
+  const primaryModel: VisualImageModelId = request.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
+  const fallbackConfig = resolveVisualFallbackConfig({
+    visualImageModel: primaryModel,
+    visualFallbackImageModel: fallback?.model,
+    visualFallbackTrigger: fallback?.trigger,
+  });
+  const targets: VisualImageModelId[] = !allowFallback || fallbackConfig.model === "none"
+    ? [primaryModel]
+    : [primaryModel, fallbackConfig.model];
+  for (const [index, targetModel] of targets.entries()) {
     try {
-      return await attempt(provider, request, journal, signal);
+      return await attempt(targetModel, request, journal, signal);
     } catch (error) {
-      if (!allowFallback || provider !== primary || !(error instanceof VisualImageFailure) || !error.availabilityFailure || signal?.aborted) throw error;
+      const canFallback = index === 0
+        && targets.length > 1
+        && !signal?.aborted
+        && error instanceof VisualImageFailure
+        && (error.availabilityFailure || (fallbackConfig.trigger === "availability_and_moderation" && error.moderationBlocked));
+      if (!canFallback) throw error;
     }
   }
   throw new VisualImageFailure("Image providers unavailable", true);
@@ -136,17 +161,18 @@ function detectImageMimeType(bytes: Uint8Array): "image/png" | "image/jpeg" | "i
   return "image/png";
 }
 
-function modelForProvider(provider: "openai" | "google", request: VisualImageRequest): string {
+function modelForProvider(provider: "openai" | "google", targetModel: VisualImageModelId, request: VisualImageRequest): string {
   if (provider === "openai") return request.operation === "edit" ? "gpt-image-2.6-sunburst" : "gpt-image-2.6-flare";
-  if (request.imageModel?.startsWith("google:")) return request.imageModel.slice("google:".length);
+  if (targetModel.startsWith("google:")) return targetModel.slice("google:".length);
   return GOOGLE_FALLBACK_IMAGE_MODEL;
 }
 
-async function attempt(provider: "openai" | "google", request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal) {
+async function attempt(targetModel: VisualImageModelId, request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal) {
+  const provider = visualImageModelProvider(targetModel);
   const key = process.env[provider === "openai" ? "OPENAI_API_KEY" : "GEMINI_API_KEY"]?.trim();
   if (!key) throw new VisualImageFailure(`Missing ${provider} image credential`, false);
-  const settings = visualImageSettings(request);
-  const model = modelForProvider(provider, request);
+  const settings = visualImageSettings({ ...request, imageModel: targetModel });
+  const model = modelForProvider(provider, targetModel, request);
   const requestHash = createHash("sha256").update(JSON.stringify({ ...request, ...settings, provider, model,
     references: request.references.map((image) => createHash("sha256").update(image).digest("hex")),
   })).digest("hex");
@@ -201,7 +227,7 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
     });
   } catch (error) {
-    await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, failure: visualFailureEvidence(error, "transport") });
+    await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false, failure: visualFailureEvidence(error, "transport") });
     throw new VisualImageFailure(`${provider} image request did not return a response; payment outcome is uncertain`, false);
   }
   const receipt: VisualImageReceipt = { provider, model, requestHash, requestId: response.headers.get("x-request-id"), status: response.status,
@@ -216,6 +242,7 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
   } catch (error) {
     const availability = availabilityFailure(response.status);
     receipt.availabilityFailure = availability;
+    receipt.moderationBlocked = false;
     receipt.failure = visualFailureEvidence(error, response.ok ? "response" : "http", responseBody);
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt);
@@ -225,11 +252,14 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
   receipt.usage = raw.usage ?? null;
   if (!response.ok) {
     const availability = availabilityFailure(response.status);
+    const sanitizedError = sanitizeRawError(raw, responseBody);
+    const moderation = response.status === 400 && isModerationBlockPayload(raw, sanitizedError);
     receipt.availabilityFailure = availability;
-    receipt.failure = visualFailureEvidence(new Error(`${provider} HTTP ${response.status}`), "http", sanitizeRawError(raw, responseBody));
+    receipt.moderationBlocked = moderation;
+    receipt.failure = visualFailureEvidence(new Error(`${provider} HTTP ${response.status}`), "http", sanitizedError);
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt);
-    throw new VisualImageFailure(`${provider} image HTTP ${response.status}`, availability);
+    throw new VisualImageFailure(`${provider} image HTTP ${response.status}`, availability, moderation);
   }
 
   let source: Buffer;
@@ -237,6 +267,7 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
     const data = Array.isArray(raw.data) ? raw.data.filter(isRecord) : [];
     if (data.length !== 1 || typeof data[0]?.b64_json !== "string") {
       receipt.availabilityFailure = false;
+      receipt.moderationBlocked = false;
       receipt.failure = visualFailureEvidence(new Error("Expected exactly one image"), "response", JSON.stringify({ error: raw.error, dataCount: data.length, fields: Object.keys(raw) }));
       receipt.elapsedMs = Date.now() - start;
       await journal.finish(receipt);
@@ -246,17 +277,20 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
   } else {
     if (raw.status !== "completed") {
       const transient = raw.status !== "in_progress" && isGoogleTransientInteractionError(raw);
+      const moderation = raw.status !== "in_progress" && !transient && isModerationBlockPayload(raw);
       receipt.chargeUncertain = raw.status === "in_progress";
       receipt.availabilityFailure = transient;
+      receipt.moderationBlocked = moderation;
       receipt.failure = visualFailureEvidence(new Error(`Google interaction stopped with status ${String(raw.status ?? "unknown")}`), "response", JSON.stringify({ id: raw.id, status: raw.status, errors: raw.errors, error: raw.error }));
       receipt.elapsedMs = Date.now() - start;
       await journal.finish(receipt);
-      throw new VisualImageFailure(`google image interaction ${String(raw.status ?? "unknown")}`, transient);
+      throw new VisualImageFailure(`google image interaction ${String(raw.status ?? "unknown")}`, transient, moderation);
     }
     const images = extractGoogleModelOutputImages(raw);
     if (images.length !== 1) {
       receipt.chargeUncertain = false;
       receipt.availabilityFailure = false;
+      receipt.moderationBlocked = false;
       receipt.failure = visualFailureEvidence(new Error("Expected exactly one image"), "response", JSON.stringify({ id: raw.id, status: raw.status, imageCount: images.length, stepTypes: Array.isArray(raw.steps) ? raw.steps.map(step => isRecord(step) ? step.type : null) : null }));
       receipt.elapsedMs = Date.now() - start;
       await journal.finish(receipt);
@@ -294,6 +328,7 @@ async function attempt(provider: "openai" | "google", request: VisualImageReques
     // that paid generation or discard the bytes and usage needed to audit it.
     receipt.chargeUncertain = false;
     receipt.availabilityFailure = false;
+    receipt.moderationBlocked = false;
     receipt.failure = visualFailureEvidence(error, "response");
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt, source);
@@ -317,6 +352,11 @@ function extractGoogleModelOutputImages(raw: Record<string, unknown>): string[] 
     }
   }
   return images;
+}
+
+function isModerationBlockPayload(raw: Record<string, unknown>, fallbackText = ""): boolean {
+  const text = `${JSON.stringify({ errors: raw.errors, error: raw.error })} ${fallbackText}`.toUpperCase();
+  return /PROHIBITED_CONTENT|IMAGE_SAFETY|SAFETY_POLICY|HARM_CATEGORY|MODERATION_BLOCKED|CONTENT_POLICY_VIOLATION|SAFETY_SYSTEM|CONTENT_FILTER|BLOCKLIST|RECITATION|SPII|"CODE"\s*:\s*"SAFETY"|BLOCKED BY (?:INTERNAL )?SAFETY|SAFETY POLICY|CONTENT POLICY|REJECTED BY THE SAFETY SYSTEM/.test(text);
 }
 
 function isGoogleTransientInteractionError(raw: Record<string, unknown>): boolean {

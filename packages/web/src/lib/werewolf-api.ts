@@ -19,6 +19,8 @@ export interface CreateWerewolfParams {
   maxDays: number; modelRouting?: import("@influence/engine/game-model-routing").GameModelRouting; providerManifest?: import("./api").GameProviderManifestEntry[];
   personaPool: import("./api").PersonaKey[]; fillStrategy: "balanced" | "random"; audioMode?: boolean; visualMode: boolean; visualFailurePolicy?: "best_effort" | "require_visuals";
   visualImageModel?: import("@influence/engine/visual-mode").VisualImageModelId;
+  visualFallbackImageModel?: import("@influence/engine/visual-mode").VisualFallbackImageModelId;
+  visualFallbackTrigger?: import("@influence/engine/visual-mode").VisualFallbackTrigger;
 }
 export const createWerewolfLobby = (params: CreateWerewolfParams) =>
   apiFetch<{ id: string; slug: string }>("/api/werewolf/lobbies", { method: "POST", body: JSON.stringify(params) });

@@ -8,6 +8,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { stableJson } from "./stable-hash.js";
+import {
+  resolveVisualFallbackConfig,
+  resolveVisualImageModelId,
+  visualImageModelProvider,
+  type VisualFallbackConfig,
+} from "@influence/engine/visual-mode";
 import { generateVisualImage, visualImageSettings, visualPrimaryProvider, type VisualImageJournal, type VisualImageReceipt, type VisualImageRequest } from "./visual-image-provider.js";
 import { prepareTransparentCharacterImage } from "./transparent-character-image.js";
 
@@ -94,7 +100,7 @@ async function reserveVisualOperation(db: Pick<DrizzleDB, "select" | "insert">, 
 
 /** No transaction is held while either image provider runs. */
 export async function renderDurableVisualImage(db: DrizzleDB, input: {
-  gameId: string; operationKey: string; request: VisualImageRequest; signal?: AbortSignal; allowFallback?: boolean; sceneId?: string;
+  gameId: string; operationKey: string; request: VisualImageRequest; signal?: AbortSignal; allowFallback?: boolean; fallback?: Partial<VisualFallbackConfig>; sceneId?: string;
   beforeDispatch?: VisualBoundaryGuard; repairJobId?: string; reuseOperationKey?: string;
 }) {
   const operation = await reserveVisualRender(db, input.gameId, input.operationKey, input.request, input.sceneId, input.repairJobId);
@@ -106,12 +112,17 @@ export async function renderDurableVisualImage(db: DrizzleDB, input: {
   const completed = prior.find((entry) => entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain);
   if (completed?.image && completed.receipt) return prepared(completed.image, completed.receipt);
   if (prior.length) throw new VisualRenderRecoveryRequired(operation.id, "Visual rendering needs recovery before another paid request");
-  const result = await generateVisualImage(request, visualImageJournal(db, operation, input.beforeDispatch), input.signal, input.allowFallback);
+  const result = await generateVisualImage(request, visualImageJournal(db, operation, input.beforeDispatch, input.fallback), input.signal, input.allowFallback, input.fallback);
   return prepared(result.image, result.receipt);
 }
 
 /** Attempt identity and generation fence both reservation and completion. */
-export function visualImageJournal(db: DrizzleDB, operation: Operation, beforeDispatch?: VisualBoundaryGuard): VisualImageJournal {
+export function visualImageJournal(
+  db: DrizzleDB,
+  operation: Operation,
+  beforeDispatch?: VisualBoundaryGuard,
+  fallback?: Partial<VisualFallbackConfig>,
+): VisualImageJournal {
   return {
     async begin(input) {
       await beforeDispatch?.();
@@ -143,11 +154,27 @@ export function visualImageJournal(db: DrizzleDB, operation: Operation, beforeDi
         const [current] = await loadPayloads(tx.select().from(operations).where(eq(operations.id, operation.id)).for("update"));
         if (!current || current.generation !== operation.generation) throw new Error("Stale visual render generation");
         const prior = await loadPayloads(tx.select().from(attempts).where(and(eq(attempts.operationId, operation.id), eq(attempts.generation, operation.generation))));
-        // A fallback provider is allowed only after a recorded primary availability failure.
+        // A fallback provider is allowed only after an eligible recorded primary failure.
         const primary = prior.find((entry) => entry.provider === primaryProvider);
+        const primaryModel = resolveVisualImageModelId(operation.request?.imageModel);
+        const resolvedFallback = resolveVisualFallbackConfig({
+          visualImageModel: primaryModel,
+          visualFallbackImageModel: fallback?.model,
+          visualFallbackTrigger: fallback?.trigger,
+        });
+        const allowedFallbackProvider = !fallback?.model
+          ? null
+          : resolvedFallback.model === "none"
+            ? "none"
+            : visualImageModelProvider(resolvedFallback.model);
         if (prior.some((entry) => entry.provider === input.provider || (entry.image !== null || entry.localization !== null) && !entry.receipt?.failure)
           || (!isFallback && prior.length > 0)
-          || (isFallback && (!primary?.receipt || !isAvailabilityFailure(primary.receipt)))) {
+          || (isFallback && (
+            !primary?.receipt
+            || resolvedFallback.model === "none"
+            || (allowedFallbackProvider !== null && input.provider !== allowedFallbackProvider)
+            || !isFallbackPermitted(primary.receipt, resolvedFallback)
+          ))) {
           throw new VisualRenderRecoveryRequired(operation.id, "Visual request already dispatched or fallback is not permitted");
         }
         await tx.insert(attempts).values(await storeFields({ id: randomUUID(), operationId: operation.id, generation: operation.generation, ...input }, {"image":"image"}));
@@ -183,6 +210,19 @@ export function visualImageJournal(db: DrizzleDB, operation: Operation, beforeDi
 function isAvailabilityFailure(receipt: VisualImageReceipt): boolean {
   if (typeof receipt.availabilityFailure === "boolean") return receipt.availabilityFailure;
   return receipt.status === 429 || receipt.status !== null && receipt.status >= 500 && receipt.status <= 599;
+}
+function isModerationBlocked(receipt: VisualImageReceipt): boolean {
+  return !receipt.chargeUncertain && receipt.moderationBlocked === true;
+}
+function isFallbackPermitted(receipt: VisualImageReceipt, fallback: VisualFallbackConfig): boolean {
+  if (fallback.model === "none") return false;
+  if (isAvailabilityFailure(receipt)) return true;
+  return fallback.trigger === "availability_and_moderation" && isModerationBlocked(receipt);
+}
+export function isNonRetryableVisualReceipt(receipt: VisualImageReceipt | null | undefined): boolean {
+  if (!receipt) return false;
+  if (receipt.moderationBlocked === true) return true;
+  return receipt.status !== null && receipt.status >= 400 && receipt.status < 500 && receipt.status !== 429;
 }
 function unresolved(entry: Pick<Attempt, "receipt" | "reconciliation">): boolean {
   return !entry.reconciliation && (!entry.receipt || entry.receipt.chargeUncertain);
@@ -362,7 +402,11 @@ export async function renderVisualAssetBestEffort(db: DrizzleDB, input: Paramete
   } catch (error) {
     await recordVisualOperationEvent(db, input.gameId, `${operation.id}:${operation.generation}:asset-failure`, { operationId: operation.id, kind: "failure", outcome: "failed", message: "Asset generation failed" }, visualFailureEvidence(error, "internal"));
     const after = await loadPayloads(db.select().from(attempts).where(eq(attempts.operationId, operation.id)));
-    if (after.filter((entry) => entry.generation >= operation.budgetStartGeneration).length === 1 && !after.some(unresolved)) {
+    if (
+      after.filter((entry) => entry.generation >= operation.budgetStartGeneration).length === 1
+      && !after.some(unresolved)
+      && !after.some((entry) => isNonRetryableVisualReceipt(entry.receipt))
+    ) {
       await retryVisualRender(db, operation.id, operation.generation);
       try { return await renderDurableVisualImage(db, { ...input, allowFallback: false }); }
       catch (repairError) { await recordVisualOperationEvent(db, input.gameId, `${operation.id}:${operation.generation}:asset-repair-failure`, { operationId: operation.id, kind: "failure", outcome: "failed", message: "Asset repair failed; use portrait or room description" }, visualFailureEvidence(repairError, "internal")); }

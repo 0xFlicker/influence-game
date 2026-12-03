@@ -50,8 +50,8 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = originalKey;
 });
-async function scene(size: number) {
-  const plan = planVisualScene({ roomId: "lobby", backgroundArtifactId: artifactId, cast: Array.from({ length: size }, (_, i) => ({ id: `p${i}`, name: `Player ${i}`, referenceArtifactId: artifactId, performanceInstructions: "Calm" })) });
+async function scene(size: number, roomId: import("@influence/engine/visual-mode").VisualRoomId = "lobby") {
+  const plan = planVisualScene({ roomId, backgroundArtifactId: artifactId, cast: Array.from({ length: size }, (_, i) => ({ id: `p${i}`, name: `Player ${i}`, referenceArtifactId: artifactId, performanceInstructions: "Calm" })) });
   return prepareVisualScene(db, { gameId: "game", boundarySequence: 1, plan });
 }
 
@@ -525,4 +525,63 @@ test("automatic stitching rejects missing identities and retains the verified so
   expect(ready.shots?.mode).toBe("groups");
   expect(ready.shots?.overview).toBeNull();
   expect(ready.shots?.groups.flatMap(shot => shot.visibleParticipantIds)).toHaveLength(12);
+});
+
+test("best effort honors visual fallback config on Google prohibited_content and skips duplicate 4xx repairs", async () => {
+  const { renderVisualSceneBestEffort } = await import("../services/visual-best-effort.js");
+  const savedGemini = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test";
+  try {
+    // 1. With moderation fallback enabled (default), Google HTTP 400 prohibited_content falls back to OpenAI and reaches ready.
+    await db.update(schema.games).set({
+      config: JSON.stringify({
+        visualMode: true,
+        visualImageModel: "google:gemini-nano-banana-2.1",
+        visualFallbackImageModel: "openai:gpt-image-2.6",
+        visualFallbackTrigger: "availability_and_moderation",
+      }),
+    }).where(eq(schema.games.id, "game"));
+    const mock = globalThis.fetch;
+    let googleCalls = 0, openaiCalls = 0;
+    const prompts: string[] = [];
+    globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes("generativelanguage.googleapis.com")) {
+        googleCalls++;
+        const body = JSON.parse(String(init?.body)) as { input?: Array<{ content?: Array<{ text?: string }> }> };
+        const text = body.input?.[0]?.content?.[0]?.text;
+        if (text) prompts.push(text);
+        return Response.json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "prohibited_content" } }, { status: 400 });
+      }
+      if (String(url).includes("/v1/images/")) openaiCalls++;
+      return mock(url, init);
+    }, { preconnect: originalFetch.preconnect });
+
+    const planned = await scene(2, "mingle-1");
+    const recovered = await renderVisualSceneBestEffort(db, planned, async () => {});
+    expect(recovered?.status).toBe("ready");
+    expect([googleCalls, openaiCalls]).toEqual([1, 1]);
+    expect(prompts[0]?.toLowerCase()).not.toContain("intimate");
+    expect(prompts[0]?.toLowerCase()).not.toContain("candid");
+    expect(prompts[0]?.toLowerCase()).not.toContain("clothing and body");
+
+    // 2. With availability_only (or fallback "none"), HTTP 400 prohibited_content does NOT resend the identical request on revision 1.
+    await db.update(schema.games).set({
+      config: JSON.stringify({
+        visualMode: true,
+        visualImageModel: "google:gemini-nano-banana-2.1",
+        visualFallbackImageModel: "openai:gpt-image-2.6",
+        visualFallbackTrigger: "availability_only",
+      }),
+    }).where(eq(schema.games.id, "game"));
+    googleCalls = 0; openaiCalls = 0;
+    const blockedPlan = await scene(2, "mingle-5");
+    const failed = await renderVisualSceneBestEffort(db, blockedPlan, async () => {});
+    expect(failed).toBeNull();
+    expect([googleCalls, openaiCalls]).toEqual([1, 0]);
+    const stored = (await readCurrentVisualScene(db, "game", "mingle-5"))!;
+    expect(stored.renderRevision).toBe(0);
+    expect(stored.status).toBe("failed");
+  } finally {
+    if (savedGemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedGemini;
+  }
 });
