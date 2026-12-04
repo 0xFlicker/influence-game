@@ -748,4 +748,114 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
     const seatIdentityIdx = baseInstructions.indexOf("## Your Frozen Contestant Identity & Assigned Role");
     expect(seatIdentityIdx).toBeGreaterThan(2_000);
   });
+
+  it("replaces 36-char player UUIDs with p1..pN short IDs in Werewolf V2 prompts and resolves short IDs back to canonical UUIDs", async () => {
+    const uuidCast: WerewolfPlayer[] = [
+      { id: "c4bcb29e-3394-41c6-be29-ce9d6aae585f", name: "Atlas", gender: "male", personality: "Methodical", backstory: "", strategy: "", avatarUrl: null },
+      { id: "e0c89ba1-dad0-4b8f-829e-29f8effcd689", name: "Mira", gender: "female", personality: "Warm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "257a0ed1-7458-4cc8-8bbe-34ba5911e670", name: "Vera", gender: "female", personality: "Sharp", backstory: "", strategy: "", avatarUrl: null },
+      { id: "0c5d9304-241c-4567-870d-b0c889bf8dc2", name: "Sage", gender: "non-binary", personality: "Calm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "e80f9be6-d389-4c1f-8018-44b8e706e1e8", name: "Kael", gender: "male", personality: "Direct", backstory: "", strategy: "", avatarUrl: null },
+      { id: "54ec1d59-ea27-44b8-9720-8f126d587070", name: "Lyra", gender: "female", personality: "Observant", backstory: "", strategy: "", avatarUrl: null },
+    ];
+    const started = startWerewolf("ww-uuid-short-ids", uuidCast, werewolfConfig("one_wolf"), "uuid-seed");
+    const state = replayWerewolf([started]);
+    const actorId = state.aliveIds[0]!;
+    const legalRecipientCanonical = state.aliveIds.find((id) => id !== actorId)!;
+    const recipientOrdinal = uuidCast.findIndex((p) => p.id === legalRecipientCanonical) + 1;
+    const recipientShortId = `p${recipientOrdinal}`;
+    const obsDay1 = structuredClone(observeWerewolf(state, actorId));
+    obsDay1.board.day = 1;
+    obsDay1.board.phase = "day";
+    obsDay1.board.conversation = {
+      totalBytes: 2400,
+      remainingBytes: 2400,
+      messageBytes: 320,
+      mustRedirect: false,
+      finalRecipientMustRedirect: false,
+      voterIds: uuidCast.map((p) => p.id),
+    };
+
+    const seenRequests: Array<Record<string, unknown>> = [];
+    const fakeOpenAI = {
+      responses: {
+        create: async (params: Record<string, unknown>) => {
+          seenRequests.push(params);
+          const jsonText = JSON.stringify({
+            text: "Let us hear from you next.",
+            cue: null,
+            thinking: "Direct a question using short player ID.",
+            recipientId: recipientShortId,
+            replyToContributionId: null,
+            posture: "Test reactions.",
+            tacticalNote: null,
+            beliefUpdates: [],
+          });
+          return {
+            id: "resp-short-id",
+            object: "response",
+            status: "completed",
+            output_text: jsonText,
+            output: [
+              {
+                type: "message",
+                id: "msg-short-id",
+                status: "completed",
+                role: "assistant",
+                content: [{ type: "output_text", text: jsonText, annotations: [] }],
+              },
+            ],
+            usage: { input_tokens: 800, output_tokens: 40, total_tokens: 840 },
+          };
+        },
+      },
+    } as unknown as OpenAI;
+
+    const catalogEntry = modelCatalogEntryById("openai:gpt-5-nano")!;
+    const runtime: LlmProviderRuntime = {
+      adapter: createProviderAdapter("openai", fakeOpenAI),
+      catalogId: catalogEntry.id,
+      providerProfileId: "openai",
+      modelId: catalogEntry.modelId,
+      modelCapabilities: catalogEntry.capabilities,
+      reasoningPolicy: "low",
+      position: 0,
+      role: "primary",
+    };
+
+    const agent = new WerewolfModelAgent({
+      runtimes: [runtime],
+      ownerEpoch: "epoch-short-id",
+      v2Engine: { enabled: true },
+    });
+
+    const decision = await agent.decide({
+      gameId: state.gameId,
+      actionSlot: 15,
+      observation: obsDay1,
+      request: {
+        action: "conversation",
+        actorId,
+        legalTargetIds: [],
+        legalRecipientIds: state.aliveIds.filter((id) => id !== actorId),
+        legalReplyIds: [],
+        messageBytes: 320,
+      },
+    });
+
+    expect(decision.kind).toBe("conversation");
+    if (decision.kind === "conversation") {
+      expect(decision.recipientId).toBe(legalRecipientCanonical);
+    }
+
+    const serializedPrompt = JSON.stringify({
+      instructions: seenRequests[0]?.instructions,
+      input: seenRequests[0]?.input,
+    });
+    expect(serializedPrompt).toContain("[p1] Atlas: gender male");
+    expect(serializedPrompt).toContain(recipientShortId);
+    for (const player of uuidCast) {
+      expect(serializedPrompt).not.toContain(player.id);
+    }
+  });
 });

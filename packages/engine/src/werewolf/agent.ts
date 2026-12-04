@@ -72,9 +72,69 @@ function audioDeliveryPolicy(request: WerewolfRequest) {
   return { fields: ["text", "thinking"], nighttime: ["pack_talk", "pack_propose", "attack", "protect", "investigate", "snipe"].includes(request.action) };
 }
 
+export interface WerewolfPlayerShortIdMaps {
+  readonly toShortId: ReadonlyMap<string, string>;
+  readonly toCanonicalId: ReadonlyMap<string, string>;
+}
+
+export function buildWerewolfPlayerShortIdMaps(
+  players: ReadonlyArray<{ id: string }>,
+): WerewolfPlayerShortIdMaps {
+  const candidates: string[] = [];
+  for (const player of players) {
+    if (player.id && !candidates.includes(player.id)) candidates.push(player.id);
+  }
+  const toShortId = new Map<string, string>();
+  const toCanonicalId = new Map<string, string>();
+  for (const canonicalId of candidates) {
+    const normalized = canonicalId.trim().toLowerCase();
+    if (/^p\d+$/.test(normalized) && !toCanonicalId.has(normalized)) {
+      toShortId.set(canonicalId, normalized);
+      toCanonicalId.set(normalized, canonicalId);
+    }
+  }
+  let nextOrdinal = 1;
+  for (const canonicalId of candidates) {
+    if (toShortId.has(canonicalId)) continue;
+    while (toCanonicalId.has(`p${nextOrdinal}`)) {
+      nextOrdinal += 1;
+    }
+    const shortId = `p${nextOrdinal}`;
+    toShortId.set(canonicalId, shortId);
+    toCanonicalId.set(shortId, canonicalId);
+    nextOrdinal += 1;
+  }
+  return { toShortId, toCanonicalId };
+}
+
+function resolveWerewolfShortPlayerId(
+  rawId: string,
+  legalCanonicalIds: readonly string[],
+  shortIds: WerewolfPlayerShortIdMaps,
+  field: string,
+  nullableField = false,
+): { ok: true; canonicalId: string } | { ok: false; message: string } {
+  const legalSet = new Set(legalCanonicalIds);
+  const normalized = rawId.trim().toLowerCase();
+  const mappedCanonical = shortIds.toCanonicalId.get(normalized);
+  if (mappedCanonical !== undefined) {
+    if (legalSet.has(mappedCanonical)) {
+      return { ok: true, canonicalId: mappedCanonical };
+    }
+  } else if (legalSet.has(rawId)) {
+    return { ok: true, canonicalId: rawId };
+  }
+  const legalShortIds = legalCanonicalIds.map((id) => shortIds.toShortId.get(id) ?? id);
+  return {
+    ok: false,
+    message: `${field} must be ${nullableField ? "null or " : ""}one of the legal short player IDs (${legalShortIds.join(", ") || "none"}).`,
+  };
+}
+
 export interface WerewolfDecisionArtifactOptions {
   includeCognition?: boolean;
   peerNames?: readonly string[];
+  playerShortIds?: WerewolfPlayerShortIdMaps;
 }
 
 /** Model evidence is journaled separately from the rules decision and never enters player observations. */
@@ -262,6 +322,7 @@ function soloDecisionArtifact(
 ) {
   const includeCognition = options?.includeCognition === true;
   const peerNames = options?.peerNames;
+  const playerShortIds = options?.playerShortIds;
   const baseRequired = ["targetId", "text", "cue"];
   const allowedAcceptedKeys = new Set(["kind", ...baseRequired, ...WEREWOLF_COGNITION_REQUIRED]);
   const decode = (value: unknown, accepted = false): StructuredDomainDecodeResult<WerewolfModelDecision> => {
@@ -269,6 +330,11 @@ function soloDecisionArtifact(
     const record = value as Record<string, unknown>;
     if (accepted && !hasOnlyAllowedKeys(record, allowedAcceptedKeys)) return { status: "invalid", message: "Accepted solo decision contains unsupported field" };
     const candidate = (accepted ? record : {...record, kind: "solo_target"}) as WerewolfModelDecision;
+    if (!accepted && playerShortIds && candidate.kind === "solo_target" && typeof candidate.targetId === "string") {
+      const resolved = resolveWerewolfShortPlayerId(candidate.targetId, request.legalTargetIds, playerShortIds, "targetId", false);
+      if (!resolved.ok) return { status: "invalid", message: resolved.message };
+      candidate.targetId = resolved.canonicalId;
+    }
     try {
       const gameplay = werewolfGameplayDecision(candidate) as Extract<WerewolfDecision, {kind: "solo_target"}>;
       for (const [field, allowed, unit] of [["text", request.messageBytes, "utf8_bytes"], ["cue", 240, "utf16_code_units"]] as const) {
@@ -287,7 +353,9 @@ function soloDecisionArtifact(
     action: `werewolf.${request.action}.solo.v10`, name: `werewolf_${request.action}`,
     audioDelivery: audioDeliveryPolicy(request),
     schema: {type: "object", additionalProperties: false, required: includeCognition ? [...baseRequired, ...WEREWOLF_COGNITION_REQUIRED] : baseRequired, properties: {
-      targetId: {type: "string", enum: request.legalTargetIds},
+      targetId: includeCognition
+        ? { type: "string", description: 'Legal short target player ID (for example "p2") for this action.' }
+        : { type: "string", enum: request.legalTargetIds },
       text: {type: "string", minLength: 1, description: `Explain your chosen move in one short spoken message, at most ${request.messageBytes} UTF-8 bytes. ${speechDraftingGuidance(request.messageBytes)} This private aside is shown only to omniscient spectators, never other contestants. ${SPEECH_GUIDANCE}`},
       cue: {type: ["string", "null"], minLength: 1, description: "Optional observable acting cue, at most 240 UTF-16 code units. No extra speech."},
       ...(includeCognition ? buildWerewolfCognitionSchemaProperties(peerNames ?? []) : {}),
@@ -302,6 +370,7 @@ function itemDecisionArtifact(
 ) {
   const includeCognition = options?.includeCognition === true;
   const peerNames = options?.peerNames;
+  const playerShortIds = options?.playerShortIds;
   const baseRequired = ["itemId", "targetId", "text", "cue"];
   const allowedAcceptedKeys = new Set(["kind", ...baseRequired, ...WEREWOLF_COGNITION_REQUIRED]);
   const decode = (value: unknown, accepted = false): StructuredDomainDecodeResult<WerewolfModelDecision> => {
@@ -309,6 +378,11 @@ function itemDecisionArtifact(
     const record = value as Record<string, unknown>;
     if (accepted && !hasOnlyAllowedKeys(record, allowedAcceptedKeys)) return { status: "invalid", message: "Accepted item decision contains unsupported field" };
     const candidate = (accepted ? record : { ...record, kind: "item_use" }) as WerewolfModelDecision;
+    if (!accepted && playerShortIds && candidate.kind === "item_use" && typeof candidate.targetId === "string") {
+      const resolved = resolveWerewolfShortPlayerId(candidate.targetId, request.legalTargetIds, playerShortIds, "targetId", true);
+      if (!resolved.ok) return { status: "invalid", message: resolved.message };
+      candidate.targetId = resolved.canonicalId;
+    }
     try {
       const gameplay = werewolfGameplayDecision(candidate) as Extract<WerewolfDecision, { kind: "item_use" }>;
       for (const [field, allowed, unit] of [["text", request.messageBytes, "utf8_bytes"], ["cue", 240, "utf16_code_units"]] as const) {
@@ -328,7 +402,9 @@ function itemDecisionArtifact(
     audioDelivery: audioDeliveryPolicy(request),
     schema: { type: "object", additionalProperties: false, required: includeCognition ? [...baseRequired, ...WEREWOLF_COGNITION_REQUIRED] : baseRequired, properties: {
       itemId: { type: ["string", "null"], enum: [...request.usableItemIds, null], description: "Short id of the item to use tonight, or null to hold all items. Only listed usable items may be fired." },
-      targetId: { type: ["string", "null"], enum: [...request.legalTargetIds, null], description: "Player to remove with the item. Required when itemId is set; must be null when holding." },
+      targetId: includeCognition
+        ? { type: ["string", "null"], description: 'Short ID of the player to remove with the item (for example "p2"). Required when itemId is set; must be null when holding.' }
+        : { type: ["string", "null"], enum: [...request.legalTargetIds, null], description: "Player to remove with the item. Required when itemId is set; must be null when holding." },
       text: { type: "string", minLength: 1, description: `Explain your choice in one short spoken message, grounded in your item knowledge: what you hold, what item uses you have seen, and why holding or firing now serves your faction. At most ${request.messageBytes} UTF-8 bytes. This private aside is shown only to omniscient spectators, never other contestants. ${SPEECH_GUIDANCE}` },
       cue: { type: ["string", "null"], minLength: 1, description: "Optional observable acting cue, at most 240 UTF-16 code units. No extra speech." },
       ...(includeCognition ? buildWerewolfCognitionSchemaProperties(peerNames ?? []) : {}),
@@ -343,6 +419,7 @@ function currentDecisionArtifact(
 ) {
   const includeCognition = options?.includeCognition === true;
   const peerNames = options?.peerNames;
+  const playerShortIds = options?.playerShortIds;
   const conversation = request.action === "conversation";
   const nullable = (ids: string[]) =>
     includeCognition ? { type: ["string", "null"] } : { type: ["string", "null"], enum: [...ids, null] };
@@ -356,7 +433,9 @@ function currentDecisionArtifact(
       ? {
           recipientId: {
             ...nullable(request.legalRecipientIds),
-            description: "Other living participant ID to address next, or null.",
+            description: includeCognition
+              ? 'Other living participant short ID (for example "p2") to address next, or null.'
+              : "Other living participant ID to address next, or null.",
           },
           replyToContributionId: includeCognition
             ? {
@@ -374,11 +453,12 @@ function currentDecisionArtifact(
             request.action === "public_vote"
               ? {
                   ...nullable(request.legalTargetIds),
-                  description:
-                    "ID of the player you want ELIMINATED. This is a vote against them, never support or endorsement. Null abstains. Any spoken vote announcement must name this same player.",
+                  description: includeCognition
+                    ? 'Short ID of the player you want ELIMINATED (for example "p2"). This is a vote against them, never support or endorsement. Null abstains. Any spoken vote announcement must name this same player.'
+                    : "ID of the player you want ELIMINATED. This is a vote against them, never support or endorsement. Null abstains. Any spoken vote announcement must name this same player.",
                 }
               : includeCognition
-                ? { type: "string", description: "Legal target player ID for this action." }
+                ? { type: "string", description: 'Legal short target player ID (for example "p2") for this action.' }
                 : { type: "string", enum: request.legalTargetIds },
         }),
     ...(includeCognition ? buildWerewolfCognitionSchemaProperties(peerNames ?? []) : {}),
@@ -396,6 +476,23 @@ function currentDecisionArtifact(
       }
     }
     const candidate = (accepted ? record : { ...record, kind: conversation ? "conversation" : "spoken_target" }) as WerewolfModelDecision;
+    if (!accepted && playerShortIds) {
+      if (candidate.kind === "conversation" && request.action === "conversation" && typeof candidate.recipientId === "string") {
+        const resolved = resolveWerewolfShortPlayerId(candidate.recipientId, request.legalRecipientIds, playerShortIds, "recipientId", true);
+        if (!resolved.ok) return { status: "invalid", message: resolved.message };
+        candidate.recipientId = resolved.canonicalId;
+      } else if (candidate.kind === "spoken_target" && typeof candidate.targetId === "string") {
+        const resolved = resolveWerewolfShortPlayerId(
+          candidate.targetId,
+          request.legalTargetIds,
+          playerShortIds,
+          "targetId",
+          request.action === "public_vote",
+        );
+        if (!resolved.ok) return { status: "invalid", message: resolved.message };
+        candidate.targetId = resolved.canonicalId;
+      }
+    }
     if (!accepted && references && candidate.kind === "conversation" && candidate.replyToContributionId !== null) {
       const canonical = references.get(candidate.replyToContributionId);
       if (canonical === undefined) return {status: "invalid", message: "Reply must reference visible speech"};
@@ -567,9 +664,11 @@ export class WerewolfModelAgent implements WerewolfAgent {
    * so automatic provider prefix caching keeps the character, rules, and coaching warm.
    */
   private buildV2SystemPrompt(observation: WerewolfObservation): string {
+    const { toShortId } = buildWerewolfPlayerShortIdMaps(observation.board.players);
+    const shortId = (id: string) => toShortId.get(id) ?? id;
     const selfPlayer = observation.board.players.find((p) => p.id === observation.self.id)!;
     const castGenderLines = observation.board.players
-      .map((p) => `- ${p.name} (id: ${p.id}): gender ${p.gender ?? "unspecified"}`)
+      .map((p) => `- [${shortId(p.id)}] ${p.name}: gender ${p.gender ?? "unspecified"}`)
       .join("\n");
     const roleCoaching = werewolfRoleCoaching(observation.self.role, observation.board.rulesVersion);
 
@@ -592,7 +691,7 @@ ${OUTPUT_LANGUAGE_GUIDANCE}
 
 ${audioDeliveryGuidance()}`,
       `## Your Frozen Contestant Identity & Assigned Role
-You are ${selfPlayer.name} (player id: ${selfPlayer.id}). Speak and choose only for yourself, never another player.
+You are ${selfPlayer.name} (player id: ${shortId(selfPlayer.id)}). Speak and choose only for yourself, never another player.
 - Assigned secret role: ${observation.self.role}
 - Assigned faction: ${observation.self.faction}
 ${observation.self.personality ? `- Personality: ${observation.self.personality}` : ""}
@@ -617,10 +716,12 @@ ${roleCoaching}`,
     spans: ContextSpans;
   }): string {
     const { observation, request, visibleRequest, continuity, recalledCandidates, instruction, spans } = params;
+    const { toShortId } = buildWerewolfPlayerShortIdMaps(observation.board.players);
+    const shortId = (id: string) => toShortId.get(id) ?? id;
     const playerName = (id: string | null | undefined) =>
       id ? (observation.board.players.find((p) => p.id === id)?.name ?? id) : "nobody";
     const named = (id: string) => ({
-      id,
+      id: shortId(id),
       name: observation.board.players.find((p) => p.id === id)?.name ?? id,
     });
 
@@ -692,8 +793,8 @@ ${roleCoaching}`,
     const boardContractSection = [
       "## Current Board Contract",
       "Canonical live board facts override stale private beliefs and any player claims.",
-      `- Day: ${observation.board.day} of ${observation.board.maxDays} | Phase: ${observation.board.phase} | Acting seat: ${playerName(request.actorId)} (${request.actorId})`,
-      `- Living players (${livingPlayers.length}): ${livingPlayers.map((p) => `${p.name}${p.id === request.actorId ? " (YOU)" : ""} [${p.id}]`).join(", ")}`,
+      `- Day: ${observation.board.day} of ${observation.board.maxDays} | Phase: ${observation.board.phase} | Acting seat: ${playerName(request.actorId)} (${shortId(request.actorId)})`,
+      `- Living players (${livingPlayers.length}): ${livingPlayers.map((p) => `${p.name}${p.id === request.actorId ? " (YOU)" : ""} [${shortId(p.id)}]`).join(", ")}`,
       `- Eliminated players (${eliminatedPlayers.length}): ${eliminatedPlayers.length > 0 ? eliminatedPlayers.map((p) => `${p.name}${p.alignment ? ` [confirmed ${p.alignment}]` : ""}`).join(", ") : "none"}`,
       wolfCountLine,
       ...(todayDawnLine ? [todayDawnLine] : []),
@@ -710,7 +811,7 @@ ${roleCoaching}`,
         .filter((id) => id !== observation.self.id)
         .map((id) => {
           const p = observation.board.players.find((pl) => pl.id === id);
-          return p ? `${p.name} (${p.alive ? "alive" : "eliminated"}) [${p.id}]` : id;
+          return p ? `${p.name} (${p.alive ? "alive" : "eliminated"}) [${shortId(p.id)}]` : shortId(id);
         });
       dossierLines.push(
         `- Packmates: ${partners.length > 0 ? partners.join(", ") : "none (you are a solo wolf)"}`,
@@ -811,13 +912,30 @@ ${roleCoaching}`,
         : [],
     );
 
+    const shortVisibleRequest = {
+      ...visibleRequest,
+      actorId: shortId(visibleRequest.actorId),
+      legalTargetIds: visibleRequest.legalTargetIds.map(shortId),
+      ...("legalRecipientIds" in visibleRequest && {
+        legalRecipientIds: visibleRequest.legalRecipientIds.map(shortId),
+      }),
+      ...("packTurn" in visibleRequest && visibleRequest.packTurn && {
+        packTurn: {
+          ...visibleRequest.packTurn,
+          lockedTargetId: visibleRequest.packTurn.lockedTargetId
+            ? shortId(visibleRequest.packTurn.lockedTargetId)
+            : null,
+        },
+      }),
+    };
+
     const turnDetails: Record<string, unknown> = {
       actingPlayer: {
         ...named(request.actorId),
         role: observation.self.role,
         faction: observation.self.faction,
       },
-      request: visibleRequest,
+      request: shortVisibleRequest,
       ...(request.legalTargetIds.length > 0 && {
         legalTargetsNamed: request.legalTargetIds.map(named),
       }),
@@ -850,7 +968,18 @@ ${roleCoaching}`,
         : {}),
       ...(request.action === "pack_propose" && observation.packNegotiation
         ? {
-            packNegotiation: observation.packNegotiation,
+            packNegotiation: {
+              ...observation.packNegotiation,
+              speakerIds: observation.packNegotiation.speakerIds.map(shortId),
+              ...(observation.packNegotiation.packTurn && {
+                packTurn: {
+                  ...observation.packNegotiation.packTurn,
+                  lockedTargetId: observation.packNegotiation.packTurn.lockedTargetId
+                    ? shortId(observation.packNegotiation.packTurn.lockedTargetId)
+                    : null,
+                },
+              }),
+            },
           }
         : {}),
     };
@@ -1327,9 +1456,11 @@ ${roleCoaching}`,
       { role: "system", content: systemContent },
       { role: "user", content: userContent },
     ];
+    const playerShortIds = buildWerewolfPlayerShortIdMaps(observation.board.players);
     const artifact = werewolfDecisionArtifact(request, references, {
       includeCognition: true,
       peerNames,
+      playerShortIds,
     });
     const toolExecutor = this.buildV2SeatToolExecutor(request, observation, continuity, input.signal);
 

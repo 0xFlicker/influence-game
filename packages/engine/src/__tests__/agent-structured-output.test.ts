@@ -7183,4 +7183,75 @@ describe("KV-cache prefix and conversation_turn schema invariance", () => {
       expect(accepted.replyToContributionId).toBe(1);
     }
   });
+
+  it("replaces 36-char player GUIDs with p1..pN short IDs in conversation prompts and resolves short IDs back to canonical UUIDs", async () => {
+    const atlasUuid = "c4bcb29e-3394-41c6-be29-ce9d6aae585f";
+    const miraUuid = "e0c89ba1-dad0-4b8f-829e-29f8effcd689";
+    const veraUuid = "257a0ed1-7458-4cc8-8bbe-34ba5911e670";
+    const uuidCast = [
+      { id: atlasUuid, name: "Atlas", gender: "female" as const },
+      { id: miraUuid, name: "Mira", gender: "male" as const },
+      { id: veraUuid, name: "Vera", gender: "non-binary" as const },
+    ];
+    const state = {
+      ...beginConversation([atlasUuid, miraUuid, veraUuid], "uuid-short-id-test"),
+      nextActorId: atlasUuid,
+    };
+    const ctx: PhaseContext = {
+      ...makeContext(Phase.FORMAT_MINGLE),
+      gameId: "4960d14e-3bd0-4cb0-9160-dd3334833c16",
+      selfId: atlasUuid,
+      selfName: "Atlas",
+      alivePlayers: uuidCast,
+      roomCount: 2,
+      conversation: conversationPrompt(
+        state,
+        uuidCast.map(({ id, name }) => ({ id, name })),
+        [{ from: "Mira", text: "Who do we back?" }],
+        "optional",
+      ),
+    };
+
+    const requests: Array<Record<string, unknown>> = [];
+    const baseDecision = {
+      thinking: "Check in with Vera before committing.",
+      message: "Vera, are you open to coordinating?",
+      noReply: false,
+      replyToContributionId: 1,
+      gotoRoomId: null,
+      gotoPlayerName: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
+    };
+
+    const agent = new InfluenceAgent(
+      atlasUuid,
+      "Atlas",
+      "strategic",
+      makeToolSequenceOpenAIStub(requests, [
+        // Attempt 1: self short ID "p1" is excluded -> triggers semantic retry with short IDs
+        { toolName: "conversation_turn", args: { ...baseDecision, recipientId: "p1" } },
+        // Attempt 2: legal short ID "p3" resolves cleanly to veraUuid
+        { toolName: "conversation_turn", args: { ...baseDecision, recipientId: "p3" } },
+      ]),
+      "gpt-5-nano",
+    );
+    agent.onGameStart(ctx.gameId, uuidCast);
+
+    const accepted = await agent.takeMingleTurn(ctx);
+    expect(requests).toHaveLength(2);
+    expect(accepted.recipientId).toBe(veraUuid);
+
+    const promptJson = JSON.stringify(requests[0]?.messages);
+    // Prompt presents p1..p3 and contains zero raw player UUIDs
+    expect(promptJson).toContain("[p1] Atlas: gender female");
+    expect(promptJson).toContain("[p2] Mira: gender male");
+    expect(promptJson).toContain("[p3] Vera: gender non-binary");
+    expect(promptJson).toContain('\\"id\\":\\"p1\\",\\"name\\":\\"Atlas\\"');
+    expect(promptJson).toContain('Legal recipientId values: [\\"p2\\",\\"p3\\"]');
+    expect(promptJson).not.toContain(atlasUuid);
+    expect(promptJson).not.toContain(miraUuid);
+    expect(promptJson).not.toContain(veraUuid);
+  });
 });
