@@ -1,7 +1,7 @@
 import { hashCanonicalJson } from "@influence/prompt-lab-protocol";
 import { seededRandom } from "../seeded-random";
 import { applyRetrospectiveRecord, type RetrospectiveRecordV1 } from "../retrospective";
-import { werewolfRetrospectiveSpeakerIds } from "./retrospective-order";
+import { isValidWerewolfRetrospectiveSpeakerOrder } from "./retrospective-order";
 import * as legacy from "./legacy-rules";
 import { initialWerewolfItems, isWerewolfItemId } from "./items";
 import {
@@ -12,7 +12,6 @@ import {
   cloneOutcome,
   clonePackVote,
   hasExactKeys,
-  sameStringArray,
 } from "./clone";
 import type { WerewolfAcceptedAction, WerewolfConfig, WerewolfEvent, WerewolfRequest, WerewolfState, WerewolfStep, WerewolfPlayer, WerewolfDayResult, WerewolfPackVote, WerewolfOutcome } from "./types";
 
@@ -237,7 +236,7 @@ export function applyEvent(previous: WerewolfState | null, event: WerewolfEvent)
   if (event.type === "werewolf.retrospective_statement_recorded") record = { kind: "statement", payload: event.payload };
   if (event.type === "werewolf.retrospective_completed") record = { kind: "completed", payload: event.payload };
   if (record) {
-    if (record.kind === "started" && !sameStringArray(record.payload.speakerIds, werewolfRetrospectiveSpeakerIds(previous))) throw new Error("Invalid retrospective speaker order");
+    if (record.kind === "started" && !isValidWerewolfRetrospectiveSpeakerOrder(previous, record.payload.speakerIds)) throw new Error("Invalid retrospective speaker order");
     const retrospective = applyRetrospectiveRecord(previous.retrospective, record, { outcome: previous.retrospectiveOutcomeSource, rosterIds: previous.players.map(p => p.id), eventSequence: event.sequence });
     return {
       ...previous,

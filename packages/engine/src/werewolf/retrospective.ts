@@ -3,6 +3,7 @@ import { createRetrospectiveDefinition, RetrospectiveContractError, type Retrosp
 import { appendRetrospectiveSection, freezeRetrospectiveGame, type RetrospectiveCapacityPolicy } from "../retrospective-context";
 import { werewolfRetrospectivePerspective } from "./retrospective-perspective";
 import { werewolfRetrospectiveSpeakerIds } from "./retrospective-order";
+import { sameStringArray } from "./clone";
 import { applyWerewolfEvent } from "./rules";
 import type { WerewolfEvent, WerewolfPhase, WerewolfState } from "./types";
 
@@ -73,7 +74,11 @@ function replayForRetrospective(events: readonly WerewolfEvent[]): ReplayedWerew
   const outcome = state.retrospectiveOutcomeSource;
   if (!outcome || !original) throw new RetrospectiveContractError("Werewolf retrospective requires its canonical outcome");
   const prefix = events.slice(0, outcome.eventSequence);
-  const speakerIds = werewolfRetrospectiveSpeakerIds(original);
+  const existingSpeakerIds = state.retrospective?.definition.speakerIds;
+  const legacySpeakerIds = werewolfRetrospectiveSpeakerIds(original, 1);
+  const speakerIds = existingSpeakerIds && sameStringArray(existingSpeakerIds, legacySpeakerIds)
+    ? legacySpeakerIds
+    : werewolfRetrospectiveSpeakerIds(original, 2);
   const wolfIds = original.players.filter(player => original.roles[player.id] === "werewolf").map(player => player.id);
   return { final: state, outcome, prefix, original, speakerIds, wolfIds, dayByIndex, phaseByIndex };
 }
