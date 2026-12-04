@@ -67,7 +67,7 @@ export const ANTHROPIC_MODEL_FACTS: Readonly<Record<string, ProviderModelFacts>>
     ...("deprecation" in row && { deprecation: row.deprecation }),
     contextTokens: row.contextTokens, outputTokens: row.outputTokens,
     pricing: row.pricing, allowedReasoningEfforts: row.adaptive ? ["low", "medium", "high"] : [],
-    parameters: ["max_tokens", "output_config", "thinking", "cache_control"],
+    parameters: ["max_tokens", "output_config", "thinking", "cache_control", "tools", "tool_choice"],
     capabilities: { supportsImageInput: true, supportsStructuredOutput: true, supportsTools: true,
       supportsReasoningEffort: row.adaptive, supportsToolReasoningEffort: false,
       usesMaxCompletionTokens: false, supportsTemperature: false, supportsOpenAIResponses: false,
@@ -81,6 +81,9 @@ const museCapabilities: ModelRequestCapabilities = {
   usesMaxCompletionTokens: true, supportsTemperature: true, supportsOpenAIResponses: false,
   supportsPromptCacheRetention: false, supportsStructuredOutput: true, supportsTools: true,
 };
+// Meta Muse Responses accepts `tools` under implicit/explicit `"auto"` tool choice only;
+// `"none"`, `"required"`, and named function choices return HTTP 400 (`invalid_request_error`),
+// so `"tool_choice"` is intentionally omitted from `parameters`.
 const museFacts = (id: string): ProviderModelFacts => ({
   source: id === "muse-wonder-1.0" ? "https://dev.meta.ai/docs/muse-wonder" : "https://dev.meta.ai/docs/muse-spark",
   checkedAt: "2026-11-24", capabilities: museCapabilities,

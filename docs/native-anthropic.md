@@ -21,18 +21,28 @@ inference requests. See [catalog research](research/2026-10-25-anthropic-native-
   validation, durable acceptance, context adaptation, and private bucket evidence.
   SDK automatic retries are disabled. No direct House calls or `as any` shortcuts.
 - System/developer instructions become native `system`; user/assistant turns and
-  supported images retain their roles. Tool history and assistant prefilling are
-  rejected by this decision adapter. No temperature, top-p, or top-k is sent.
+  supported images retain their roles. Seat function tools (`tools` with
+  nullable-enum `input_schema` normalization, `tool_choice`, and intra-turn
+  `tool_use` / `tool_result` blocks with preserved `thinking` /
+  `redacted_thinking` blocks) are supported; orphaned tool results and assistant
+  prefilling are rejected. No temperature, top-p, or top-k is sent.
 - Adaptive models use the frozen effort and request available summarized thinking.
   Models without adaptive support use disabled thinking and action policy. The
   owning invocation's output cap includes reasoning; the adapter never increases it.
 - Native structured output uses `output_config.format`. Nullable nonempty text
   uses an empty wire string for null; nullable enums use exact string choices
-  with the same explicit null encoding. Bounded integers become exact enums; bounded collections become
-  closed objects with numbered item properties and decode back to ordered arrays.
-  Unit coordinates have an explicit decimal-string wire encoding. String length
-  constraints become patterns. Unsupported transformations fail closed. The wire
-  value and original schema are both validated before semantic acceptance.
+  with the same explicit null encoding. Bounded integers become exact enums;
+  exact-count and small bounded collections become closed objects with numbered
+  item properties (`item_1`, `item_2`, …) and decode back to ordered arrays,
+  while variable-length upper-bounded lists (`minItems <= 1` and `maxItems - minItems > 3`)
+  remain flat native JSON arrays so Haiku's grammar compiler does not explode on
+  combinatorial `anyOf` object branches. Unit coordinates have an explicit
+  decimal-string wire encoding. Non-empty required strings enforce at least one
+  character via `(.|[\n\r\u2028\u2029])` without `{min,max}` range quantifiers
+  (which Anthropic's regex engine rejects), while finite `minLength`/`maxLength`
+  and `maxItems` bounds are surfaced in `description` and validated locally
+  against the original schema before semantic acceptance. Unsupported
+  transformations fail closed.
 - Never repair JSON, change enum casing, invent fields, or accept native thinking
   as a game decision. HTTP 200 refusal, truncation, malformed output, and native
   context overflow remain typed outcomes. Schema/request configuration failures

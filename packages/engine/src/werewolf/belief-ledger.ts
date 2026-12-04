@@ -97,9 +97,8 @@ export function buildWerewolfCognitionSchemaProperties(peerNames: readonly strin
     },
     beliefUpdates: {
       type: "array",
-      maxItems: MAX_WEREWOLF_BELIEF_UPDATES_PER_TURN,
       description:
-        "Zero or more updates to your private reads on other contestants. Leave empty [] when no read changed on this turn.",
+        `Zero or more updates (at most ${MAX_WEREWOLF_BELIEF_UPDATES_PER_TURN}) to your private reads on other contestants. Leave empty [] when no read changed on this turn.`,
       items: {
         type: "object",
         additionalProperties: false,

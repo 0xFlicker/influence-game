@@ -990,6 +990,96 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
       expect(fableRequests[2]).not.toHaveProperty("tool_choice");
       expect(fableLoop.value.text).toBe("Fable final");
     }
+
+    // 7. Meta Muse (`meta-muse:muse-spark-1.3-contributor`) supports `"auto"` tool choice only; never emits `"none"`
+    {
+      const museRequests: Array<Record<string, unknown>> = [];
+      const museClient = {
+        responses: {
+          create: async (params: Record<string, unknown>) => {
+            museRequests.push(structuredClone(params));
+            if (museRequests.length === 2) {
+              return {
+                id: "muse-step-1",
+                status: "completed",
+                output: [
+                  {
+                    id: "muse-fc-1",
+                    type: "function_call",
+                    call_id: "muse-call-1",
+                    name: "simulate_tally",
+                    arguments: JSON.stringify({ target: "Vera" }),
+                  },
+                ],
+                usage: { input_tokens: 60, output_tokens: 20, total_tokens: 80 },
+              };
+            }
+            return {
+              id: "muse-final",
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: "Muse final" }],
+                },
+              ],
+              usage: { input_tokens: 75, output_tokens: 15, total_tokens: 90 },
+            };
+          },
+        },
+      } as unknown as OpenAI;
+
+      const muse = modelCatalogEntryById("meta-muse:muse-spark-1.3-contributor")!;
+      const museRuntime = {
+        adapter: createProviderAdapter("meta-muse", museClient),
+        catalogId: muse.id,
+        providerProfileId: "meta-muse" as const,
+        modelId: muse.modelId,
+        modelCapabilities: muse.capabilities,
+        reasoningPolicy: "medium" as const,
+        position: 0,
+        role: "primary" as const,
+      };
+
+      // Single-shot (`maxToolRounds: 0`, e.g. `introduction` / `speaking_priority`): omits static `tools` and `tool_choice`.
+      await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Introduce yourself" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 0,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [museRuntime],
+      );
+      expect(museRequests[0]).not.toHaveProperty("tools");
+      expect(museRequests[0]).not.toHaveProperty("tool_choice");
+
+      // Multi-step (`maxToolRounds: 1`): sends `tools` with implicit `"auto"` on step 1, then omits `tools` and `tool_choice` on synthesis.
+      const museLoop = await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Check Vera" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 1,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [museRuntime],
+      );
+      expect(museRequests).toHaveLength(3);
+      expect(museRequests[1]!.tools).toBeDefined();
+      expect(museRequests[1]).not.toHaveProperty("tool_choice");
+      expect(museRequests[2]).not.toHaveProperty("tools");
+      expect(museRequests[2]).not.toHaveProperty("tool_choice");
+      expect(museLoop.value.text).toBe("Muse final");
+    }
   });
 
   it("allows InfluenceAgent.getVotes to call simulate_tally intra-turn and records toolExchangeHistory on trace", async () => {

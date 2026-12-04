@@ -121,6 +121,10 @@ test("known input, tool, sampling and reasoning restrictions supersede family gu
     expect(modelCatalogEntryById(id)?.capabilities.supportsTools).toBe(true);
   }
   expect(modelCatalogEntryById("meta-muse:muse-spark-1.2-contributor")?.metadata.rateCard?.rates).toMatchObject({ inputPer1M: .1, outputPer1M: .2 });
+  expect(providerModelFacts("meta-muse", "muse-spark-1.3-contributor")?.parameters).not.toContain("tool_choice");
+  expect(providerModelFacts("anthropic", "claude-haiku-5-5")?.parameters).toEqual(
+    expect.arrayContaining(["tools", "tool_choice"]),
+  );
   for (const id of ["openai:gpt-4o-2024-05-13", "openai:gpt-5.4-pro", "openai:o3-deep-research", "katana:qwen3-coder-480b-a35b-private"]) {
     expect(() => normalizeProviderManifest([{ catalogId: id }])).toThrow("incompatible");
   }

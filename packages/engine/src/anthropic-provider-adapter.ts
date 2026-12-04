@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { Message, MessageCreateParamsNonStreaming, MessageParam, ImageBlockParam } from "@anthropic-ai/sdk/resources/messages";
-import { compileAnthropicOutputSchema } from "./anthropic-output-schema";
+import { claudeEnumSchema, compileAnthropicOutputSchema } from "./anthropic-output-schema";
 import type { LlmProviderAdapter, ModelInvocation, ProviderNativeRequest, ProviderModelOutcome, ProviderRuntimeDescriptor } from "./model-invocation";
 import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { classifyProviderError, type ProviderAttemptAccountingFacts, type ProviderAttemptFailureOutcome } from "./provider-execution";
@@ -125,7 +125,7 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
         tools: invocation.tools.map((tool) => ({
           name: tool.name,
           description: tool.description,
-          input_schema: tool.parameters as Anthropic.Tool.InputSchema,
+          input_schema: claudeEnumSchema(tool.parameters) as Anthropic.Tool.InputSchema,
         })),
         ...(invocation.toolChoice && { tool_choice: { type: invocation.toolChoice } }),
       }),

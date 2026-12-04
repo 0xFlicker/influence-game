@@ -7,8 +7,9 @@ import type OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import { GoogleGenAI } from "@google/genai";
 import { AnthropicProviderAdapter } from "./anthropic-provider-adapter";
+import { claudeEnumSchema } from "./anthropic-output-schema";
 import { GoogleProviderAdapter } from "./google-provider-adapter";
-import { KATANA_MODEL_FACTS } from "./provider-model-facts";
+import { providerModelFacts } from "./provider-model-facts";
 import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { DEFAULT_LM_STUDIO_TIMEOUT_MS } from "./local-inference";
 import type {
@@ -771,46 +772,6 @@ export class KatanaProviderAdapter extends OpenAICompatibleAdapter {
   }
 }
 
-/** Preserve exact enum membership while giving each branch a single type. */
-function claudeEnumSchema(schema: Readonly<Record<string, unknown>>): Record<string, unknown> {
-  const result: Record<string, unknown> = structuredClone(schema);
-  // Traverse schema positions only; enum/default/const values are data.
-  for (const key of ["properties", "$defs", "definitions", "patternProperties"]) {
-    const children = result[key];
-    if (children && typeof children === "object" && !Array.isArray(children)) {
-      result[key] = Object.fromEntries(Object.entries(children).map(([name, child]) => [name,
-        child && typeof child === "object" && !Array.isArray(child) ? claudeEnumSchema(child) : child]));
-    }
-  }
-  for (const key of ["items", "additionalProperties"]) {
-    const child = result[key];
-    if (child && typeof child === "object" && !Array.isArray(child)) result[key] = claudeEnumSchema(child as Record<string, unknown>);
-  }
-  for (const key of ["anyOf", "oneOf", "allOf"]) {
-    if (Array.isArray(result[key])) result[key] = result[key].map(child => claudeEnumSchema(child));
-  }
-  if (Array.isArray(result.type) && result.type.includes("null") && Array.isArray(result.enum)) {
-    const types = result.type as string[];
-    const values = result.enum;
-    const branches = types.flatMap(type => {
-      const allowed = values.filter(value => type === "null" ? value === null
-        : type === "integer" ? typeof value === "number" && Number.isInteger(value)
-        : type === "array" ? Array.isArray(value)
-        : type === "object" ? value !== null && typeof value === "object" && !Array.isArray(value)
-        : typeof value === type && value !== null);
-      return allowed.length ? [{ type, enum: allowed }] : [];
-    });
-    if (branches.length) {
-      delete result.type;
-      delete result.enum;
-      // Existing anyOf still applies conjunctively with this enum restriction.
-      if (result.anyOf) result.allOf = [...(Array.isArray(result.allOf) ? result.allOf : []), { anyOf: branches }];
-      else result.anyOf = branches;
-    }
-  }
-  return result;
-}
-
 /**
  * Meta Model API (Muse Spark / Wonder) via its Responses endpoint.
  * Decisions use native JSON-schema responses, just like the other adapters.
@@ -1022,7 +983,9 @@ export function compileOpenAIResponsesRequest(
         parameters: tool.parameters,
         strict: true,
       })),
-      ...(invocation.toolChoice && { tool_choice: invocation.toolChoice }),
+      ...(invocation.toolChoice
+        && (invocation.toolChoice === "auto" || supportsRuntimeToolChoice(runtime))
+        && { tool_choice: invocation.toolChoice }),
     }),
     ...(runtime.openAIServiceTier && { service_tier: runtime.openAIServiceTier }),
     ...(invocation.promptCache && {
@@ -1096,7 +1059,10 @@ export function compileChatCompletionsRequest(
         strict: true,
       },
     }));
-    if (invocation.toolChoice && supportsRuntimeToolChoice(runtime)) {
+    if (
+      invocation.toolChoice
+      && (invocation.toolChoice === "auto" || supportsRuntimeToolChoice(runtime))
+    ) {
       body.tool_choice = invocation.toolChoice;
     }
   }
@@ -1121,9 +1087,13 @@ function chatJsonSchemaFormat(
 
 function supportsRuntimeToolChoice(runtime: ProviderRuntimeDescriptor): boolean {
   if (!runtime.modelCapabilities.supportsTools) return false;
-  if (runtime.providerProfileId === "katana") {
-    const facts = KATANA_MODEL_FACTS[runtime.modelId];
-    if (facts && !facts.parameters.includes("tool_choice")) return false;
+  if (runtime.providerProfileId === "meta-muse") return false;
+  const facts = providerModelFacts(runtime.providerProfileId, runtime.modelId);
+  if (facts && facts.parameters.length > 0) {
+    return (
+      facts.parameters.includes("tool_choice")
+      || facts.parameters.includes("generation_config.tool_choice")
+    );
   }
   return true;
 }
