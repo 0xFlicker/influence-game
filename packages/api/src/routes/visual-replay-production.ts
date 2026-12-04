@@ -1,7 +1,7 @@
 import { loadPayloads } from "../services/payload-storage.js";
-import { isVisualImageModelId } from "@influence/engine/visual-mode";
+import { isVisualFallbackImageModelId, isVisualFallbackTrigger, isVisualImageModelId } from "@influence/engine/visual-mode";
 import { readWerewolfVisualPause, queueWerewolfFormRepair } from "../services/werewolf-visual-policy.js";
-import { setVisualFailurePolicy, resumeVisualGame } from "../services/visual-policy.js";
+import { setVisualFailurePolicy, setVisualFallbackConfig, resumeVisualGame } from "../services/visual-policy.js";
 import { requirePermission } from "../middleware/auth.js";
 import { readVisualReviewSources } from "../services/visual-shot-review.js";
 import { Hono } from "hono";
@@ -59,6 +59,18 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
     const value = body as Record<string, unknown>;
     try {
       if (value.action === "policy" && Object.keys(value).length === 2 && (value.policy === "best_effort" || value.policy === "require_visuals")) await setVisualFailurePolicy(db,c.req.param("id"),value.policy,c.get("user").id);
+      else if (
+        value.action === "fallback"
+        && Object.keys(value).every(key => ["action", "model", "trigger"].includes(key))
+        && (value.model !== undefined || value.trigger !== undefined)
+        && (value.model === undefined || isVisualFallbackImageModelId(value.model))
+        && (value.trigger === undefined || isVisualFallbackTrigger(value.trigger))
+      ) {
+        await setVisualFallbackConfig(db, c.req.param("id"), {
+          ...(value.model !== undefined ? { model: value.model } : {}),
+          ...(value.trigger !== undefined ? { trigger: value.trigger } : {}),
+        }, c.get("user").id);
+      }
       else if (value.action === "resume" && Object.keys(value).length === 1) await resumeVisualGame(db,c.req.param("id"),c.get("user").id);
       else return c.json({error:"Invalid visual control"},400);
       return c.json({accepted:true});

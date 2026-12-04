@@ -626,7 +626,7 @@ test("Werewolf uses shared model/casting controls and submits configurable roles
 test.each([
   ["influence", "/api/games", "google:gemini-nano-banana-2.1"],
   ["werewolf", "/api/werewolf/lobbies", "google:gemini-3-pro-image"],
-] as const)("visual image model picker submits selected model only when Visual Mode is enabled (%s)", async (initialKind, expectedPath, selectedModel) => {
+] as const)("visual image model and fallback controls submit selected configuration only when Visual Mode is enabled (%s)", async (initialKind, expectedPath, selectedModel) => {
   installDom();
   const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
   globalThis.fetch = (async (request, init) => {
@@ -638,15 +638,47 @@ test.each([
   const mounted = render(<CreateGameForm initialKind={initialKind} />);
   await waitFor(() => expect(mounted.getByRole("combobox", { name: "Primary model" })).not.toBeNull());
   expect(mounted.queryByLabelText("Visual image model")).toBeNull();
+  expect(mounted.queryByLabelText("Fallback image model")).toBeNull();
 
   fireEvent.click(mounted.getByRole("checkbox", { name: /Visual Mode/ }));
   const picker = mounted.getByLabelText("Visual image model") as HTMLSelectElement;
+  const fallbackPicker = mounted.getByLabelText("Fallback image model") as HTMLSelectElement;
   expect(picker.value).toBe("openai:gpt-image-2.6");
+  expect(fallbackPicker.value).toBe("google:gemini-nano-banana-2.1");
+
+  // Switching primary to Google automatically selects OpenAI as cross-provider fallback.
   fireEvent.change(picker, { target: { value: selectedModel } });
   expect(picker.value).toBe(selectedModel);
+  expect(fallbackPicker.value).toBe("openai:gpt-image-2.6");
+  expect([...fallbackPicker.options].map((option) => option.value)).toEqual(["openai:gpt-image-2.6", "none"]);
+
+  // Choosing "Outages only" updates the fallback trigger.
+  fireEvent.click(mounted.getByRole("button", { name: /Outages only/ }));
 
   fireEvent.click(mounted.getByRole("button", { name: /Create .* Game/ }));
   await waitFor(() => expect(pushed).toEqual([`/games/vis-${initialKind}`]));
   expect(calls[0]!.url).toContain(expectedPath);
-  expect(calls[0]!.body).toMatchObject({ visualMode: true, visualImageModel: selectedModel });
+  expect(calls[0]!.body).toMatchObject({
+    visualMode: true,
+    visualImageModel: selectedModel,
+    visualFallbackImageModel: "openai:gpt-image-2.6",
+    visualFallbackTrigger: "availability_only",
+  });
+
+  // Choosing "none" hides fallback trigger and omits visualFallbackTrigger on submit.
+  mounted.unmount();
+  const second = render(<CreateGameForm initialKind={initialKind} />);
+  await waitFor(() => expect(second.getByRole("combobox", { name: "Primary model" })).not.toBeNull());
+  fireEvent.click(second.getByRole("checkbox", { name: /Visual Mode/ }));
+  fireEvent.change(second.getByLabelText("Visual image model"), { target: { value: selectedModel } });
+  fireEvent.change(second.getByLabelText("Fallback image model"), { target: { value: "none" } });
+  expect(second.queryByText("Fallback trigger")).toBeNull();
+  fireEvent.click(second.getByRole("button", { name: /Create .* Game/ }));
+  await waitFor(() => expect(calls).toHaveLength(2));
+  expect(calls[1]!.body).toMatchObject({
+    visualMode: true,
+    visualImageModel: selectedModel,
+    visualFallbackImageModel: "none",
+  });
+  expect(calls[1]!.body).not.toHaveProperty("visualFallbackTrigger");
 });

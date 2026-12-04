@@ -7,7 +7,8 @@ import { readViewerMedia } from "../services/visual-media-viewer.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
 import { decodeVisualMediaControl } from "../services/visual-media-control.js";
 import { prepareVisualRepair, prepareVisualAssetRepair } from "../services/visual-repair.js";
-import { setVisualFailurePolicy, resumeVisualGame } from "../services/visual-policy.js";
+import { isVisualFallbackImageModelId, isVisualFallbackTrigger } from "@influence/engine/visual-mode";
+import { setVisualFailurePolicy, setVisualFallbackConfig, resumeVisualGame } from "../services/visual-policy.js";
 import { Hono } from "hono";
 import { and, asc, eq, or } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -134,6 +135,19 @@ export function createVisualRoutes(db: DrizzleDB) {
     const gameId = c.req.param("id"), operatorId = c.get("user").id;
     try {
       if (body.action === "policy" && "policy" in body && (body.policy === "best_effort" || body.policy === "require_visuals")) await setVisualFailurePolicy(db, gameId, body.policy, operatorId);
+      else if (body.action === "fallback") {
+        const model = "model" in body ? body.model : undefined;
+        const trigger = "trigger" in body ? body.trigger : undefined;
+        if (
+          (model === undefined && trigger === undefined)
+          || (model !== undefined && !isVisualFallbackImageModelId(model))
+          || (trigger !== undefined && !isVisualFallbackTrigger(trigger))
+        ) return c.json({ error: "Invalid visual fallback control" }, 400);
+        await setVisualFallbackConfig(db, gameId, {
+          ...(model !== undefined ? { model } : {}),
+          ...(trigger !== undefined ? { trigger } : {}),
+        }, operatorId);
+      }
       else if (body.action === "resume") await resumeVisualGame(db, gameId, operatorId);
       else if (body.action === "repair_assets") await prepareVisualAssetRepair(db, gameId, operatorId);
       else if (body.action === "repair_scene" && "sceneId" in body && typeof body.sceneId === "string" && "expectedRevision" in body && typeof body.expectedRevision === "number" && Number.isSafeInteger(body.expectedRevision) && "mode" in body && (body.mode === "verify" || body.mode === "regenerate" || body.mode === "rebuild")) {

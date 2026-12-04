@@ -497,19 +497,64 @@ describe("Game REST API", () => {
       for (const route of Object.values(config.modelRouting.contestants)) expect(route).toEqual(providerManifest);
     });
 
-    test("validates, persists, and exposes visualImageModel on game creation", async () => {
+    test("validates, persists, and exposes visualImageModel and fallback settings on game creation", async () => {
       const invalid = await app.request("/api/games", json({ playerCount: 6, visualMode: true, visualImageModel: "xai:grok-imagine-image" }, adminToken));
       expect(invalid.status).toBe(400);
 
-      const created = await app.request("/api/games", json({ playerCount: 6, visualMode: true, visualImageModel: "google:gemini-nano-banana-2.1" }, adminToken));
+      const sameProvider = await app.request("/api/games", json({
+        playerCount: 6,
+        visualMode: true,
+        visualImageModel: "google:gemini-nano-banana-2.1",
+        visualFallbackImageModel: "google:gemini-3-pro-image",
+      }, adminToken));
+      expect(sameProvider.status).toBe(400);
+
+      const badTrigger = await app.request("/api/games", json({
+        playerCount: 6,
+        visualMode: true,
+        visualImageModel: "google:gemini-nano-banana-2.1",
+        visualFallbackTrigger: "always",
+      }, adminToken));
+      expect(badTrigger.status).toBe(400);
+
+      const created = await app.request("/api/games", json({
+        playerCount: 6,
+        visualMode: true,
+        visualImageModel: "google:gemini-nano-banana-2.1",
+        visualFallbackImageModel: "openai:gpt-image-2.6",
+        visualFallbackTrigger: "availability_only",
+      }, adminToken));
       expect(created.status).toBe(201);
       const { id } = await created.json() as { id: string };
       const [row] = await db.select().from(schema.games).where(eq(schema.games.id, id));
-      expect(JSON.parse(row!.config).visualImageModel).toBe("google:gemini-nano-banana-2.1");
+      expect(JSON.parse(row!.config)).toMatchObject({
+        visualImageModel: "google:gemini-nano-banana-2.1",
+        visualFallbackImageModel: "openai:gpt-image-2.6",
+        visualFallbackTrigger: "availability_only",
+      });
 
       const detail = await app.request(`/api/games/${id}`);
       expect(detail.status).toBe(200);
-      expect(await detail.json()).toMatchObject({ visualMode: true, visualImageModel: "google:gemini-nano-banana-2.1" });
+      expect(await detail.json()).toMatchObject({
+        visualMode: true,
+        visualImageModel: "google:gemini-nano-banana-2.1",
+        visualFallbackImageModel: "openai:gpt-image-2.6",
+        visualFallbackTrigger: "availability_only",
+      });
+
+      const noFallback = await app.request("/api/games", json({
+        playerCount: 6,
+        visualMode: true,
+        visualImageModel: "openai:gpt-image-2.6",
+        visualFallbackImageModel: "none",
+      }, adminToken));
+      expect(noFallback.status).toBe(201);
+      const { id: noneId } = await noFallback.json() as { id: string };
+      expect(await (await app.request(`/api/games/${noneId}`)).json()).toMatchObject({
+        visualImageModel: "openai:gpt-image-2.6",
+        visualFallbackImageModel: "none",
+        visualFallbackTrigger: "availability_and_moderation",
+      });
     });
 
     test("rejects malformed provider manifests with an actionable error", async () => {

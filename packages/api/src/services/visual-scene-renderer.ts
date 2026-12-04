@@ -6,12 +6,21 @@ import { schema } from "../db/index.js";
 import { loadPayloads } from "./payload-storage.js";
 import { annotateVisualScene, VISUAL_LOCALIZATION_VERSION } from "./visual-scene-localization.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
-import { assertVisualShot, DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type StoredVisualShot, type VisualImageModelId, type VisualShotPresentation } from "@influence/engine/visual-mode";
+import {
+  assertVisualShot,
+  DEFAULT_VISUAL_IMAGE_MODEL,
+  resolveVisualFallbackConfig,
+  VISUAL_HOUSE_STYLE,
+  VISUAL_ROOMS,
+  type StoredVisualShot,
+  type VisualImageModelId,
+  type VisualShotPresentation,
+} from "@influence/engine/visual-mode";
 import { cropVisualScene, splitVisualBackground } from "./visual-scene-crops.js";
 import { visualRoomCropGroups } from "@influence/engine/visual-scene-plan";
 import type { DrizzleDB } from "../db/index.js";
 import { localizeDurableVisualScene, renderDurableVisualImage } from "./visual-render-journal.js";
-import { readGameVisualImageModel } from "./visual-policy.js";
+import { readGameVisualImageConfig } from "./visual-policy.js";
 import { acceptVisualScene, failVisualScene, readVisualArtifact, storeVisualArtifact, type StoredVisualScene } from "./visual-scene-store.js";
 
 /** All external work occurs between short durable reservations and acceptance. */
@@ -52,7 +61,8 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) throw new Error("Missing OpenAI scene verification credential");
     const { plan, gameId } = scene;
-    const imageModel = options.renderContext?.imageModel ?? await readGameVisualImageModel(db, gameId);
+    const gameVisualConfig = await readGameVisualImageConfig(db, gameId);
+    const imageModel = options.renderContext?.imageModel ?? gameVisualConfig.imageModel;
     const renderKey = options.operationPrefix ?? `${scene.id}:render:${scene.renderRevision}`;
     const reuse = (suffix: string) => options.reusePrefix ? `${options.reusePrefix}:${suffix}` : undefined;
     // A deployment may change this template after a paid scene operation was
@@ -65,8 +75,14 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
       const prompt = reserved?.request?.prompt;
       if (reserved && (typeof prompt !== "string" || !prompt.trim())) throw new Error("Reserved scene image prompt is unavailable");
       const effectiveModel = input.request.imageModel ?? (imageModel !== DEFAULT_VISUAL_IMAGE_MODEL ? imageModel : undefined);
+      const effectiveFallback = resolveVisualFallbackConfig({
+        visualImageModel: effectiveModel ?? DEFAULT_VISUAL_IMAGE_MODEL,
+        visualFallbackImageModel: gameVisualConfig.fallback.model,
+        visualFallbackTrigger: gameVisualConfig.fallback.trigger,
+      });
       return renderDurableVisualImage(db, {
         ...input,
+        fallback: input.fallback ?? effectiveFallback,
         request: {
           ...input.request,
           ...(effectiveModel ? { imageModel: effectiveModel } : {}),
@@ -90,7 +106,7 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
     });
     const room = VISUAL_ROOMS[plan.roomId];
     const direction = plan.direction ?? options.renderContext;
-    const common = `${direction?.style ?? VISUAL_HOUSE_STYLE}\nSetting: ${direction?.roomName ?? room.name}.\n${plan.direction ? `Staging direction: ${plan.direction.roomDirection}\n` : ""}One continuous room photographed from one camera, with consistent perspective and lighting. Preserve the room's architecture and each character's face, hair, clothing and body. Stage a candid scene, not a posed group photo. In conversations, characters look at and react to each other rather than the camera. Allow natural head turns, side profiles, leaning and gestures. Keep every entire head visible, separated, in frame and recognizable from the references. Do not require eye contact with the camera. No extra people, reflections of people, repeated furniture, panels, borders, labels or text.`;
+    const common = `${direction?.style ?? VISUAL_HOUSE_STYLE}\nSetting: ${direction?.roomName ?? room.name}.\n${plan.direction ? `Staging direction: ${plan.direction.roomDirection}\n` : ""}One continuous room photographed from one camera, with consistent perspective and lighting. Preserve the room's architecture and each character's face, hair, outfit and overall proportions. Stage a natural unposed conversation scene, not a posed group photo. In conversations, characters look at and react to each other rather than the camera. Allow natural head turns, side profiles, leaning and gestures. Keep every entire head visible, separated, in frame and recognizable from the references. Do not require eye contact with the camera. No extra people, reflections of people, repeated furniture, panels, borders, labels or text.`;
     const ids = references.map(r => r.member.id);
     // Both automatic and producer-requested stitching reuse immutable verified views.
     const harmonize = async (sourcePanels: StoredVisualShot[]) => {
@@ -120,7 +136,7 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
               common,
               "Create one uninterrupted wide photograph from a single camera. The first reference is the panel assembly. The remaining references show each panel in left-to-right order.",
               `Rebuild the room across the joins at x = ${joins} pixels in the ${width}-pixel-wide assembly. Carry ceiling lines, floor lines, windows, and furniture continuously through each join in one perspective and consistent lighting. Resolve repeated parts of the same furniture into a single object.`,
-              `Required contestant order from image left to right, grouped by panel: ${JSON.stringify(panelOrder)}. Keep that order of head centers across the full image and show exactly ${ids.length} distinct contestants, each once. Preserve recognizable faces, hair, and clothing. Keep heads fully visible and poses natural. Adjust limbs, seating, and nearby furniture as needed to make the joins disappear.`,
+              `Required contestant order from image left to right, grouped by panel: ${JSON.stringify(panelOrder)}. Keep that order of head centers across the full image and show exactly ${ids.length} distinct contestants, each once. Preserve recognizable faces, hair, and clothing. Keep heads fully visible and poses natural. Adjust posture, seating, and nearby furniture as needed to make the joins disappear.`,
             ].join("\n") },
         });
         await options.onImage?.(await storeVisualArtifact(db, gameId, rendered.image));

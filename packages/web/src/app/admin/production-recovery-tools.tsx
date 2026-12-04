@@ -1,11 +1,11 @@
 "use client";
 import { usePermissions } from "@/hooks/use-permissions";
-import { VisualFailurePolicyControl } from "./visual-failure-policy-control";
+import { VisualFailurePolicyControl, VisualFallbackConfigControl } from "./visual-failure-policy-control";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAdminRead, useAdminSession, useAdminValue, type Operation } from "./admin-session";
 
 import { useEffect, useRef, useState } from "react";
-import { DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_IMAGE_MODEL_OPTIONS, type VisualImageModelId } from "@influence/engine/visual-mode";
+import { DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_IMAGE_MODEL_OPTIONS, type VisualFallbackImageModelId, type VisualFallbackTrigger, type VisualImageModelId } from "@influence/engine/visual-mode";
 import type { MediaAttempt } from "./games/[id]/visual/scene-repair-panel";
 
 
@@ -32,7 +32,7 @@ export function useMissingProductionScene(gameId: string, refresh: () => Promise
 }
 
 export type ProductionRecovery = {
-  gameId:string;status:string;visualImageModel?:VisualImageModelId;nextOffset:number|null;unresolvedForm:boolean;
+  gameId:string;status:string;visualImageModel?:VisualImageModelId;visualFallbackImageModel?:VisualFallbackImageModelId;visualFallbackTrigger?:VisualFallbackTrigger;nextOffset:number|null;unresolvedForm:boolean;
   recovery:{pauseId:string;reason:string;kind:"scene"|"form";playerName?:string;policy:"best_effort"|"require_visuals"}|null;
   formJob:{id:string;status:string;step:string;failure:string|null}|null;
   attempts:Array<MediaAttempt & {provider:string;model:string}>;
@@ -52,9 +52,12 @@ export function GameProductionRecovery({gameId}:{gameId:string}) {
   const busy=operation?.phase==="submitting" || Boolean(data?.formJob && ["queued","rendering","verifying"].includes(data.formJob.status));
   const unknown=operation?.phase==="unknown",resumed=operation?.phase==="accepted" && operation.body.action==="resume";
   useEffect(()=>{if (!busy) return;const timer=setInterval(()=>void refresh(),3000);return ()=>clearInterval(timer);},[busy,refresh]);
-  async function act(action:"policy"|"resume"|"forms",policy?:"best_effort"|"require_visuals") {
+  async function act(action:"policy"|"fallback"|"resume"|"forms",payload?:{policy?:"best_effort"|"require_visuals";model?:VisualFallbackImageModelId;trigger?:VisualFallbackTrigger}) {
     if(!recovery) return;
-    const body=action==="forms" ? {pauseId:recovery.pauseId,...(selectedImageModel ? {imageModel:selectedImageModel} : {}),requestId:crypto.randomUUID()} : action==="policy" ? {action,policy} : {action};
+    const body=action==="forms" ? {pauseId:recovery.pauseId,...(selectedImageModel ? {imageModel:selectedImageModel} : {}),requestId:crypto.randomUUID()}
+      : action==="policy" ? {action,policy:payload?.policy}
+      : action==="fallback" ? {action,...(payload?.model !== undefined ? {model:payload.model} : {}),...(payload?.trigger !== undefined ? {trigger:payload.trigger} : {})}
+      : {action};
     try {
       await session.execute(key,`${resource}/${action==="forms" ? "forms" : "control"}`,body,false);
       await client.invalidateQueries({queryKey:["admin",session.scope,`/api/admin/werewolf/${gameId}`]});await refresh();
@@ -66,7 +69,10 @@ export function GameProductionRecovery({gameId}:{gameId:string}) {
     try {
       const saved=await session.read<ProductionRecovery>(url);
       if(session.get(key)!==operation) return;
-      const accepted=operation.body.action==="resume" ? ["in_progress","completed"].includes(saved.status) : operation.body.action==="policy" ? saved.recovery?.policy===operation.body.policy : Boolean(saved.formJob && saved.formJob.id===operation.body.requestId && saved.recovery?.pauseId===operation.body.pauseId);
+      const accepted=operation.body.action==="resume" ? ["in_progress","completed"].includes(saved.status)
+        : operation.body.action==="policy" ? saved.recovery?.policy===operation.body.policy
+        : operation.body.action==="fallback" ? (operation.body.model === undefined || saved.visualFallbackImageModel === operation.body.model) && (operation.body.trigger === undefined || saved.visualFallbackTrigger === operation.body.trigger)
+        : Boolean(saved.formJob && saved.formJob.id===operation.body.requestId && saved.recovery?.pauseId===operation.body.pauseId);
       if(accepted) session.set<Operation>(key,{...operation,phase:"accepted",error:undefined});
       else if("pauseId" in operation.body) await session.execute(key,operation.url,operation.body);
       else session.set<Operation>(key,{...operation,phase:"rejected",error:"No saved change is recorded. Review the current state before trying again."});
@@ -80,7 +86,14 @@ export function GameProductionRecovery({gameId}:{gameId:string}) {
     {error && <p role="alert">{error}</p>}{!data && !error && <p role="status">Loading recovery and receipt page…</p>}
     {resumed ? <p role="status">Resume accepted. The preview retains its pinned accepted prefix. <a href={`/admin/werewolf/${gameId}`}>Open game operations</a></p>
       : recovery && <section aria-label="Visual recovery" className="space-y-3 rounded-lg border border-amber-300/40 p-4"><h3>Paused for visuals</h3><p>{recovery.reason}</p>
-        <VisualFailurePolicyControl value={recovery.policy} disabled={busy||unknown||!hasPermission("start_game")} onChange={policy=>void act("policy",policy)} />
+        <VisualFailurePolicyControl value={recovery.policy} disabled={busy||unknown||!hasPermission("start_game")} onChange={policy=>void act("policy",{policy})} />
+        <VisualFallbackConfigControl
+          primaryModel={data.visualImageModel}
+          fallbackModel={data.visualFallbackImageModel}
+          fallbackTrigger={data.visualFallbackTrigger}
+          disabled={busy||unknown||!hasPermission("start_game")}
+          onChange={next=>void act("fallback",next)}
+        />
         {recovery.kind==="form" ? <><p>Wolf form for {recovery.playerName}</p>{data.formJob && <p role="status">{data.formJob.step} · {data.formJob.status}{data.formJob.failure ? `: ${data.formJob.failure}` : ""}</p>}
           <label className="block text-sm text-white/75">Image model
             <select aria-label="Image model" value={imageModel} disabled={busy||unknown||data.formJob?.status==="ready"||data.unresolvedForm}

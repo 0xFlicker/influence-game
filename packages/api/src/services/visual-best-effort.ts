@@ -4,6 +4,7 @@ import { and, eq, like } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { renderPlannedVisualScene } from "./visual-scene-renderer.js";
+import { isNonRetryableVisualReceipt } from "./visual-render-journal.js";
 import { failVisualScene, type StoredVisualScene } from "./visual-scene-store.js";
 
 export const VISUAL_ATTEMPT_TIMEOUT_MS = 600_000;
@@ -22,7 +23,8 @@ export async function renderVisualSceneBestEffort(db: DrizzleDB, initial: Stored
       const fallbackAttempted = records.some(({ attempt }) => attempt.provider === "xai")
         || new Set(records.map(({ attempt }) => `${attempt.operationId}:${attempt.generation}:${attempt.provider}`)).size
           > new Set(records.map(({ attempt }) => `${attempt.operationId}:${attempt.generation}`)).size;
-      if (scene.renderRevision >= 1 || current?.repairBudgetUsed || fallbackAttempted || records.some(({ attempt }) => !attempt.receipt || attempt.receipt.chargeUncertain)) return null;
+      const nonRetryable = records.some(({ attempt }) => isNonRetryableVisualReceipt(attempt.receipt));
+      if (scene.renderRevision >= 1 || current?.repairBudgetUsed || fallbackAttempted || nonRetryable || records.some(({ attempt }) => !attempt.receipt || attempt.receipt.chargeUncertain)) return null;
       const repaired = await db.transaction(async (tx) => {
         await guard(tx);
         return tx.update(schema.visualScenes).set({ status: "preparing", failure: null, renderRevision: 1, repairBudgetUsed: true })

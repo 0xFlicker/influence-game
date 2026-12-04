@@ -24,8 +24,14 @@ import {
   isFormatEligibleForSelection,
 } from "@influence/engine/format-selection-policy";
 import {
+  DEFAULT_VISUAL_FALLBACK_TRIGGER,
   DEFAULT_VISUAL_IMAGE_MODEL,
   VISUAL_IMAGE_MODEL_OPTIONS,
+  defaultVisualFallbackImageModel,
+  resolveVisualFallbackImageModelId,
+  visualFallbackImageModelOptions,
+  type VisualFallbackImageModelId,
+  type VisualFallbackTrigger,
   type VisualImageModelId,
 } from "@influence/engine/visual-mode";
 import {
@@ -162,6 +168,8 @@ interface FormState {
   visualMode: boolean;
   visualFailurePolicy: "best_effort" | "require_visuals";
   visualImageModel: VisualImageModelId;
+  visualFallbackImageModel: VisualFallbackImageModelId;
+  visualFallbackTrigger: VisualFallbackTrigger;
   playerCount: CreateGameParams["playerCount"];
   formatManifest: LaunchFormatId[];
   providerRoute: ProviderRouteEntry[];
@@ -176,6 +184,8 @@ const DEFAULT_STATE: FormState = {
   visualMode: false,
   visualFailurePolicy: "best_effort",
   visualImageModel: DEFAULT_VISUAL_IMAGE_MODEL,
+  visualFallbackImageModel: defaultVisualFallbackImageModel(DEFAULT_VISUAL_IMAGE_MODEL),
+  visualFallbackTrigger: DEFAULT_VISUAL_FALLBACK_TRIGGER,
   playerCount: 6,
   formatManifest: [...LAUNCH_FORMAT_IDS],
   providerRoute: DEFAULT_PROVIDER_MANIFEST.map(providerRouteEntry),
@@ -741,7 +751,8 @@ export function CreateGameForm({ initialKind }: { initialKind?: HouseGameKind } 
     });
   }
 
-  const { providerRoute, visualImageModel, ...gameParams } = form;
+  const { providerRoute, visualImageModel, visualFallbackImageModel, visualFallbackTrigger, ...gameParams } = form;
+  const visualFallbackOptions = visualFallbackImageModelOptions(form.visualImageModel);
   const hasContestantVisuals = form.visualMode && !isWerewolf;
   const cleanRoute = (entries: GameProviderManifestEntry[]) => entries.map(({ catalogId, reasoningPolicy, maxCallsPerGame }) => ({ catalogId, reasoningPolicy, ...(maxCallsPerGame !== undefined && { maxCallsPerGame }) }));
 
@@ -774,15 +785,22 @@ export function CreateGameForm({ initialKind }: { initialKind?: HouseGameKind } 
     setError(null);
     setSubmitting(true);
     try {
+      const visualModelFields = form.visualMode
+        ? {
+            visualImageModel,
+            visualFallbackImageModel,
+            ...(visualFallbackImageModel !== "none" ? { visualFallbackTrigger } : {}),
+          }
+        : {};
       const params: CreateGameParams = {
         ...gameParams,
-        ...(form.visualMode ? { visualImageModel } : {}),
+        ...visualModelFields,
         modelRouting: { version: 1, defaultManifest: cleanRoute(providerRoute), defaultModelMaxFallbackCalls, houseManifest: cleanRoute(houseRoute), excludedCatalogIds: exclusions, overrides: {} },
       };
       if (isWerewolf) {
         const { slug } = await createWerewolfLobby({ preset: village.wolves === 1 ? "one_wolf" : "two_wolves", setup: village, maxDays,
           visibility: form.visibility, modelRouting: params.modelRouting!, personaPool: form.personaPool, fillStrategy: form.fillStrategy, audioMode: form.audioMode, visualMode: form.visualMode, visualFailurePolicy: form.visualFailurePolicy,
-          ...(form.visualMode ? { visualImageModel } : {}) });
+          ...visualModelFields });
         router.push(`/games/${slug}`);
       } else {
         const { slug } = await createGame(params);
@@ -945,24 +963,70 @@ export function CreateGameForm({ initialKind }: { initialKind?: HouseGameKind } 
         {form.visualMode && <RadioGroup label="Visual failure policy" value={form.visualFailurePolicy}
           options={[{ value: "best_effort" as const, label: "Best effort", sublabel: "Continue with portraits when rendering fails" }, { value: "require_visuals" as const, label: "Require visuals", sublabel: "Pause for admin repair if required visuals are unavailable" }]}
           onChange={(value) => set("visualFailurePolicy", value as FormState["visualFailurePolicy"])} />}
-        {form.visualMode && <label className="block text-sm text-white/60">
-          Visual image model
-          <select
-            aria-label="Visual image model"
-            value={form.visualImageModel}
-            onChange={(event) => set("visualImageModel", event.target.value as VisualImageModelId)}
-            className="mt-2 block w-full max-w-md rounded-lg border border-white/15 bg-[#09090c] px-3 py-2 text-sm text-white outline-none transition-colors focus:border-indigo-500"
-          >
-            {VISUAL_IMAGE_MODEL_OPTIONS.map((option) => (
-              <option key={option.id} value={option.id}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-          <span className="mt-1.5 block text-xs text-white/45">
-            {VISUAL_IMAGE_MODEL_OPTIONS.find((option) => option.id === form.visualImageModel)?.description}
-          </span>
-        </label>}
+        {form.visualMode && <div className="space-y-4">
+          <label className="block text-sm text-white/60">
+            Visual image model
+            <select
+              aria-label="Visual image model"
+              value={form.visualImageModel}
+              onChange={(event) => {
+                const nextPrimary = event.target.value as VisualImageModelId;
+                setForm((prev) => ({
+                  ...prev,
+                  visualImageModel: nextPrimary,
+                  visualFallbackImageModel: resolveVisualFallbackImageModelId(prev.visualFallbackImageModel, nextPrimary),
+                }));
+              }}
+              className="mt-2 block w-full max-w-md rounded-lg border border-white/15 bg-[#09090c] px-3 py-2 text-sm text-white outline-none transition-colors focus:border-indigo-500"
+            >
+              {VISUAL_IMAGE_MODEL_OPTIONS.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <span className="mt-1.5 block text-xs text-white/45">
+              {VISUAL_IMAGE_MODEL_OPTIONS.find((option) => option.id === form.visualImageModel)?.description}
+            </span>
+          </label>
+          <label className="block text-sm text-white/60">
+            Fallback image model
+            <select
+              aria-label="Fallback image model"
+              value={form.visualFallbackImageModel}
+              onChange={(event) => set("visualFallbackImageModel", event.target.value as VisualFallbackImageModelId)}
+              className="mt-2 block w-full max-w-md rounded-lg border border-white/15 bg-[#09090c] px-3 py-2 text-sm text-white outline-none transition-colors focus:border-indigo-500"
+            >
+              {visualFallbackOptions.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <span className="mt-1.5 block text-xs text-white/45">
+              {visualFallbackOptions.find((option) => option.id === form.visualFallbackImageModel)?.description}
+            </span>
+          </label>
+          {form.visualFallbackImageModel !== "none" && (
+            <RadioGroup
+              label="Fallback trigger"
+              value={form.visualFallbackTrigger}
+              options={[
+                {
+                  value: "availability_and_moderation" as const,
+                  label: "Outages & moderation",
+                  sublabel: "Fall back on 429/5xx outages and content blocks (e.g. Gemini prohibited_content)",
+                },
+                {
+                  value: "availability_only" as const,
+                  label: "Outages only",
+                  sublabel: "Fall back only on 429/5xx or transient provider availability errors",
+                },
+              ]}
+              onChange={(value) => set("visualFallbackTrigger", value as FormState["visualFallbackTrigger"])}
+            />
+          )}
+        </div>}
       </SectionCard>
 
       {/* Game length */}

@@ -1,6 +1,15 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { DurableGameTurnSnapshotV1 } from "@influence/engine";
-import { resolveVisualImageModelId, type VisualImageModelId } from "@influence/engine/visual-mode";
+import {
+  parseVisualFallbackImageModelId,
+  parseVisualFallbackTrigger,
+  resolveVisualFallbackConfig,
+  resolveVisualImageModelId,
+  type VisualFallbackConfig,
+  type VisualFallbackImageModelId,
+  type VisualFallbackTrigger,
+  type VisualImageModelId,
+} from "@influence/engine/visual-mode";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualExecutionBoundaryGuard } from "./visual-execution-boundary.js";
@@ -9,12 +18,25 @@ import { readGameExecutionState } from "./game-turn-commit.js";
 export type VisualFailurePolicy = "best_effort" | "require_visuals";
 export const visualFailurePolicy = (config: Record<string, unknown>): VisualFailurePolicy => config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort";
 export const visualImageModel = (config: Record<string, unknown>): VisualImageModelId => resolveVisualImageModelId(config.visualImageModel);
+export const visualFallbackConfig = (config: Record<string, unknown>): VisualFallbackConfig => resolveVisualFallbackConfig(config);
+
+export async function readGameVisualImageConfig(db: Pick<DrizzleDB, "select">, gameId: string): Promise<{ imageModel: VisualImageModelId; fallback: VisualFallbackConfig }> {
+  const [game] = await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId));
+  if (!game) {
+    const imageModel = resolveVisualImageModelId(undefined);
+    return { imageModel, fallback: resolveVisualFallbackConfig({ visualImageModel: imageModel }) };
+  }
+  try {
+    const config = JSON.parse(game.config) as Record<string, unknown>;
+    return { imageModel: visualImageModel(config), fallback: visualFallbackConfig(config) };
+  } catch {
+    const imageModel = resolveVisualImageModelId(undefined);
+    return { imageModel, fallback: resolveVisualFallbackConfig({ visualImageModel: imageModel }) };
+  }
+}
 
 export async function readGameVisualImageModel(db: Pick<DrizzleDB, "select">, gameId: string): Promise<VisualImageModelId> {
-  const [game] = await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId));
-  if (!game) return resolveVisualImageModelId(undefined);
-  try { return visualImageModel(JSON.parse(game.config) as Record<string, unknown>); }
-  catch { return resolveVisualImageModelId(undefined); }
+  return (await readGameVisualImageConfig(db, gameId)).imageModel;
 }
 
 /** Discovery validates the saved Influence pause against its committed execution head. */
@@ -72,6 +94,40 @@ export async function setVisualFailurePolicy(db: DrizzleDB, gameId: string, poli
     if (visualFailurePolicy(config) === policy) return;
     await tx.update(schema.games).set({ config: JSON.stringify({ ...config, visualFailurePolicy: policy }) }).where(eq(schema.games.id, gameId));
     await recordVisualOperationEvent(tx, gameId, `policy:${crypto.randomUUID()}`, { kind: "policy", outcome: "success", message: `${operatorId} selected ${policy}` });
+  });
+}
+
+export async function setVisualFallbackConfig(
+  db: DrizzleDB,
+  gameId: string,
+  input: { model?: VisualFallbackImageModelId; trigger?: VisualFallbackTrigger },
+  operatorId: string,
+): Promise<VisualFallbackConfig> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('influence.game-turn'), hashtext(${gameId}))`);
+    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
+    if (!game || JSON.parse(game.config).visualMode !== true) throw new Error("Visual game not found");
+    if (!["waiting", "in_progress", "suspended"].includes(game.status)) throw new Error("Game has ended");
+    const config = JSON.parse(game.config) as Record<string, unknown>;
+    const primary = visualImageModel(config);
+    const current = visualFallbackConfig(config);
+    const nextModel = input.model !== undefined ? parseVisualFallbackImageModelId(input.model, primary)! : current.model;
+    const nextTrigger = input.trigger !== undefined ? parseVisualFallbackTrigger(input.trigger)! : current.trigger;
+    const next: VisualFallbackConfig = { model: nextModel, trigger: nextTrigger };
+    if (current.model === next.model && current.trigger === next.trigger) return current;
+    await tx.update(schema.games).set({
+      config: JSON.stringify({
+        ...config,
+        visualFallbackImageModel: next.model,
+        visualFallbackTrigger: next.trigger,
+      }),
+    }).where(eq(schema.games.id, gameId));
+    await recordVisualOperationEvent(tx, gameId, `fallback:${crypto.randomUUID()}`, {
+      kind: "policy",
+      outcome: "success",
+      message: `${operatorId} set visual fallback to ${next.model} (${next.trigger})`,
+    });
+    return next;
   });
 }
 
