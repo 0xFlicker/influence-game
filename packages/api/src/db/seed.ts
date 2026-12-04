@@ -78,7 +78,7 @@ const defaultConfig = {
   maxPlayers: 12,
   modelSelection: {
     catalogId: DEFAULT_MODEL_CATALOG_ID,
-    reasoningPolicy: "action-policy",
+    reasoningPolicy: "medium",
   },
 };
 

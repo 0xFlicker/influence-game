@@ -241,7 +241,6 @@ export function createGameRoutes(db: DrizzleDB) {
 
     const config = {
       conversationPolicy: { ...DEFAULT_CONVERSATION_POLICY },
-      mingleSessionsPerRound: 2,
       maxRounds: computedMaxRounds,
       minPlayers,
       maxPlayers,

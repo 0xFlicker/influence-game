@@ -22,7 +22,7 @@ async function runLobbyMessages(
 }
 
 export function beginLobbyConversation(ctx: PhaseRunnerContext): ConversationState {
-  return beginConversation(ctx.gameState.getAlivePlayerIds(), `${ctx.gameState.gameId}:lobby:${ctx.gameState.round}`, ctx.config.conversationPolicy);
+  return beginConversation(ctx.gameState.getAlivePlayerIds(), `${ctx.gameState.gameId}:lobby:${ctx.gameState.round}`, ctx.config.conversationPolicy, "lobby");
 }
 
 /** One contribution and its private evidence; the durable runner commits this unit. */

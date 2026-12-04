@@ -1653,12 +1653,12 @@ describe("admin route RBAC", () => {
     expect(JSON.parse(game!.config)).toEqual({
       modelSelection: {
         catalogId: "openai:gpt-5.6-luna",
-        reasoningPolicy: "action-policy",
+        reasoningPolicy: "medium",
       },
       providerManifest: [
         {
           catalogId: "openai:gpt-5.6-luna",
-          reasoningPolicy: "action-policy",
+          reasoningPolicy: "medium",
         },
       ],
       maxRounds: 5,

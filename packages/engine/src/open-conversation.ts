@@ -19,6 +19,8 @@ export interface ConversationState {
   unavailableIds: string[];
   ended: boolean;
 }
+export type ConversationRoomScale = "linear" | "lobby" | "mingle";
+
 /** Actor-safe view: never includes private offers, passes, or foreign-room progress. */
 export interface ConversationPrompt {
   participants: Array<{ id: string; name: string }>;
@@ -29,6 +31,7 @@ export interface ConversationPrompt {
   warnFinalHandoff: boolean;
   messages: Array<{ id: number; from: string; text: string }>;
   movement: "none" | "optional" | "only";
+  queuedMovement?: { gotoRoomId: number | null; gotoPlayerName: string | null };
 }
 export interface ConversationResponse {
   message?: string | null;
@@ -43,22 +46,52 @@ export function conversationPolicy(value: ConversationPolicy = DEFAULT_CONVERSAT
     || value.messageBytes > 4096 || value.bytesPerParticipant > 10000 || value.maxHandoffs !== 3) throw new Error("Invalid conversation policy");
   return { ...value };
 }
-export function beginConversation(ids: readonly string[], seed: string, policy?: ConversationPolicy): ConversationState {
+export function computeConversationTotalBytes(
+  participantCount: number,
+  policy: ConversationPolicy = DEFAULT_CONVERSATION_POLICY,
+  scale: ConversationRoomScale = "linear",
+): number {
+  if (participantCount <= 0) return 0;
+  const ratio = policy.bytesPerParticipant / DEFAULT_CONVERSATION_POLICY.bytesPerParticipant;
+  if (scale === "lobby") {
+    const baseLobby = Math.round((180 * participantCount + 340 * Math.sqrt(participantCount)) / 10) * 10;
+    return Math.max(0, Math.round(baseLobby * ratio));
+  }
+  if (scale === "mingle") {
+    const baseMingle = 280 + 190 * participantCount;
+    return Math.max(0, Math.round(baseMingle * ratio));
+  }
+  return policy.bytesPerParticipant * participantCount;
+}
+
+export function beginConversation(
+  ids: readonly string[],
+  seed: string,
+  policy?: ConversationPolicy,
+  scale: ConversationRoomScale = "linear",
+): ConversationState {
   const p = conversationPolicy(policy);
   if (!ids.length || new Set(ids).size !== ids.length) throw new Error("Conversation requires distinct participants");
   const rank = (id: string) => createHash("sha256").update(JSON.stringify([seed, id])).digest("hex");
   const order = [...ids].sort((a,b) => rank(a).localeCompare(rank(b)));
-  return { order, remainingBytes: p.bytesPerParticipant * ids.length, messageBytes: p.messageBytes, maxHandoffs: p.maxHandoffs,
+  const totalBytes = computeConversationTotalBytes(ids.length, p, scale);
+  return { order, remainingBytes: totalBytes, messageBytes: p.messageBytes, maxHandoffs: p.maxHandoffs,
     offers: 0, lastOffered: {}, nextActorId: order[0]!, previousSpeakerId: null, handoffs: 0,
-    silentIds: [], unavailableIds: [], ended: ids.length < 2 || p.bytesPerParticipant * ids.length < p.messageBytes };
+    silentIds: [], unavailableIds: [], ended: ids.length < 2 || totalBytes < p.messageBytes };
 }
-export function conversationPrompt(state: ConversationState, participants: ConversationPrompt["participants"],
-  messages: Array<{ from: string; text: string }>, movement: ConversationPrompt["movement"] = "none"): ConversationPrompt {
+export function conversationPrompt(
+  state: ConversationState,
+  participants: ConversationPrompt["participants"],
+  messages: Array<{ from: string; text: string }>,
+  movement: ConversationPrompt["movement"] = "none",
+  queuedMovement?: ConversationPrompt["queuedMovement"],
+): ConversationPrompt {
   const redirect = state.order.length > 2 && state.handoffs === state.maxHandoffs;
   return { participants, remainingBytes: state.remainingBytes, messageBytes: state.messageBytes,
     legalRecipientIds: state.order.filter(id => id !== state.nextActorId && !(redirect && id === state.previousSpeakerId)),
     redirect, warnFinalHandoff: state.order.length > 2 && state.handoffs === state.maxHandoffs - 1,
-    messages: messages.map((m,i) => ({ id: i + 1, ...m })), movement };
+    messages: messages.map((m,i) => ({ id: i + 1, ...m })), movement,
+    ...(queuedMovement && { queuedMovement }) };
 }
 export function advanceConversation(previous: ConversationState, actorId: string, response: ConversationResponse): ConversationState {
   if (previous.ended || actorId !== previous.nextActorId) throw new Error("Conversation actor does not match its accepted cursor");

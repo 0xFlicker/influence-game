@@ -2145,14 +2145,15 @@ function resolveLegacySimulationModel(
   args: SimArgs,
   providerProfileId: ProviderProfileId,
 ): SimulationModelRuntime {
+  const capabilities = inferModelCapabilities(args.model, providerProfileId);
   return {
     modelId: args.model,
     providerProfileId,
     ...(resolveCatalogIdForModel(args.model, providerProfileId) && {
       catalogId: resolveCatalogIdForModel(args.model, providerProfileId),
     }),
-    capabilities: inferModelCapabilities(args.model, providerProfileId),
-    reasoningPolicy: args.reasoningPolicy ?? "action-policy",
+    capabilities,
+    reasoningPolicy: args.reasoningPolicy ?? (capabilities.supportsReasoningEffort ? "medium" : "action-policy"),
   };
 }
 

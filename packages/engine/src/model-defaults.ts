@@ -4,6 +4,6 @@ export const DEFAULT_MODEL_CATALOG_ID = `openai:${DEFAULT_MODEL_ID}`;
 
 /** Ordered economical native routes, frozen when a new game is created. */
 export const DEFAULT_GAME_FALLBACKS = [
-  { catalogId: "anthropic:claude-haiku-5-5", reasoningPolicy: "action-policy", maxCallsPerGame: 1000 },
-  { catalogId: "xai:grok-4.3", reasoningPolicy: "action-policy", maxCallsPerGame: 1000 },
+  { catalogId: "anthropic:claude-haiku-5-5", reasoningPolicy: "low", maxCallsPerGame: 1000 },
+  { catalogId: "xai:grok-4.3", reasoningPolicy: "medium", maxCallsPerGame: 1000 },
 ] as const;

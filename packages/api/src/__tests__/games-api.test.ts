@@ -467,7 +467,7 @@ describe("Game REST API", () => {
     });
 
     test.each(["best_effort", "require_visuals"])("visual input is optional through creation, enrollment and startup (%s)", async visualFailurePolicy => {
-      const providerManifest = [{ catalogId: "katana:deepseek-v4-flash", reasoningPolicy: "action-policy" },
+      const providerManifest = [{ catalogId: "katana:deepseek-v4-flash", reasoningPolicy: "medium" },
         { catalogId: "katana:deepseek-v4-pro", reasoningPolicy: "action-policy", maxCallsPerGame: 7 }];
       const created = await app.request("/api/games", json({ playerCount: 6, visualMode: true,
         visualFailurePolicy, providerManifest }, adminToken));
@@ -787,7 +787,7 @@ describe("Game REST API", () => {
       const game = (await db.select().from(schema.games).where(eq(schema.games.id, body.id)))[0]!;
       expect(JSON.parse(game.config).modelRouting.defaultManifest[0]).toEqual({
         catalogId: "openai:gpt-5.6-luna",
-        reasoningPolicy: "action-policy",
+        reasoningPolicy: "medium",
       });
     });
 

@@ -664,7 +664,7 @@ export interface GameConfig {
   maxDiaryFollowUps?: number;
   /** If set, only run diary rooms after these phases. If unset, diary rooms run after every phase. */
   diaryRoomAfterPhases?: Phase[];
-  /** Number of open-room conversation rounds (default 2; movement between rounds). */
+  /** Number of open-room conversation rounds (defaults to 3 with 7+ alive players, 2 with 5-6 alive players). */
   mingleSessionsPerRound?: number;
   /** Max milliseconds to wait for a single endgame agent action before using a House fallback. */
   agentActionTimeoutMs?: number;
@@ -678,7 +678,6 @@ export interface GameConfig {
 
 export const DEFAULT_CONFIG: GameConfig = {
   conversationPolicy: { ...DEFAULT_CONVERSATION_POLICY },
-  mingleSessionsPerRound: 2,
   maxRounds: 10,
   minPlayers: MIN_NEW_GAME_PLAYERS,
   maxPlayers: MAX_NEW_GAME_PLAYERS,

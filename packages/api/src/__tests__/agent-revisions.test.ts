@@ -60,7 +60,7 @@ describe("agent revision persistence", () => {
       strategyInstructions: "Build trust before acting.",
       model: "gpt-6-luna",
       providerProfileId: "openai",
-      reasoningPolicy: "action-policy",
+      reasoningPolicy: "medium",
     });
     expect((await db.select().from(schema.agentProfiles)
       .where(eq(schema.agentProfiles.id, profile.id)))[0]?.currentRevisionId).toBe(revision?.id);

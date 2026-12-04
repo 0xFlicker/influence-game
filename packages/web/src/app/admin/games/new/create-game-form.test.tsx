@@ -344,7 +344,7 @@ describe("new game form", () => {
     expect(createBody).not.toHaveProperty("slotType");
     expect(createBody).not.toHaveProperty("modelSelection");
     expect((createBody.modelRouting as { defaultManifest: unknown }).defaultManifest).toEqual([
-      { catalogId: "anthropic:claude-haiku-5-5", reasoningPolicy: "action-policy" },
+      { catalogId: "anthropic:claude-haiku-5-5", reasoningPolicy: "low" },
       { catalogId: "openai:gpt-6-luna", reasoningPolicy: "medium", maxCallsPerGame: 12 },
       DEFAULT_GAME_FALLBACKS[1],
     ]);

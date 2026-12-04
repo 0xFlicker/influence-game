@@ -27,6 +27,15 @@ export type MingleExecutionPhase =
 
 export type MingleMovementMode = "live" | "evaluation_frozen_schedule";
 export const DEFAULT_MINGLE_BEATS = 2;
+export const MIN_THREE_BEAT_MINGLE_PLAYERS = 7;
+
+export function resolveMingleBeatsForRoster(
+  aliveCount: number,
+  explicitSessionsPerRound?: number,
+): number {
+  if (explicitSessionsPerRound !== undefined) return explicitSessionsPerRound;
+  return aliveCount >= MIN_THREE_BEAT_MINGLE_PLAYERS ? 3 : DEFAULT_MINGLE_BEATS;
+}
 
 export interface InitializedMingleExecution {
   alivePlayers: Array<{ id: UUID; name: string }>;
@@ -153,7 +162,7 @@ export async function executeMingleTurn(input: {
     },
   );
   phaseCtx.conversation = input.conversation ?? conversationPrompt(
-    { ...beginConversation(room.playerIds, `${gameState.gameId}:room:${room.roomId}:${room.beat}`, ctx.config.conversationPolicy), nextActorId: playerId },
+    { ...beginConversation(room.playerIds, `${gameState.gameId}:room:${room.roomId}:${room.beat}`, ctx.config.conversationPolicy, "mingle"), nextActorId: playerId },
     room.playerIds.map(id => ({ id, name: gameState.getPlayerName(id) })), conversationHistory, room.beat < totalBeats ? "optional" : "none");
   phaseCtx.mingleBeat = room.beat;
   phaseCtx.mingleTotalBeats = totalBeats;

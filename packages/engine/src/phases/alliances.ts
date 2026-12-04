@@ -634,7 +634,7 @@ export async function advanceHuddleConversation(ctx: PhaseRunnerContext, prior: 
   const phase = schedule.window === "format" ? Phase.FORMAT_MINGLE : schedule.window === "pre_vote" ? Phase.PRE_VOTE_HUDDLE : Phase.PRE_COUNCIL_HUDDLE;
   const sessionId = huddleSessionId(schedule.id);
   if (!progress.conversation) {
-    progress.conversation = beginConversation(schedule.memberIds, sessionId, ctx.config.conversationPolicy);
+    progress.conversation = beginConversation(schedule.memberIds, sessionId, ctx.config.conversationPolicy, "lobby");
     return progress;
   }
   const conversation = progress.conversation;

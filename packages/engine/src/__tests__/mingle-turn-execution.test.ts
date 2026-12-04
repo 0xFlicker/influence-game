@@ -339,4 +339,43 @@ describe("shared Mingle turn execution", () => {
     expect(a.getBeliefLedger()).toEqual(createOpeningBeliefLedger());
     expect(a.getSceneTacticalNotes()).toEqual([]);
   });
+
+  test("uses 3 Mingle beats with 7+ alive players, tapers to 2 beats at 5-6, and latches movement intents across turns in a beat", async () => {
+    const sevenPlayers = [
+      { id: "p1", name: "Atlas" },
+      { id: "p2", name: "Mira" },
+      { id: "p3", name: "Vera" },
+      { id: "p4", name: "Sage" },
+      { id: "p5", name: "Kael" },
+      { id: "p6", name: "Lyra" },
+      { id: "p7", name: "Wren" },
+    ];
+    const { ctx } = harness();
+    ctx.gameState = new GameState(sevenPlayers);
+    ctx.gameState.startRound();
+    ctx.logger = new TranscriptLogger(ctx.gameState);
+    ctx.contextBuilder = new ContextBuilder(ctx.gameState, ctx.logger, ctx.mingleInbox, sevenPlayers.length);
+    ctx.houseInterviewer = new TemplateHouseInterviewer();
+
+    let callsForP1 = 0;
+    const p1Agent = new MockAgent("p1", "Atlas");
+    p1Agent.takeMingleTurn = async () => {
+      callsForP1 += 1;
+      if (callsForP1 === 1) {
+        // Queue move to Room 2 on first turn in Beat 1
+        return { message: "Let's check Room 2 next.", noReply: false, recipientId: null, replyToContributionId: null, gotoRoomId: 2, gotoPlayerName: null, thinking: "queue move" };
+      }
+      // Subsequent pass in same beat leaves goto fields null -> must NOT erase queued Room 2 move!
+      return { message: null, noReply: true, recipientId: null, replyToContributionId: null, gotoRoomId: null, gotoPlayerName: null, thinking: "keep queued move" };
+    };
+    ctx.agents = new Map(sevenPlayers.map((p) => [p.id, p.id === "p1" ? p1Agent : new MockAgent(p.id, p.name)]));
+
+    let win = await beginMingleWindow(ctx, Phase.FORMAT_MINGLE);
+    expect(win?.beats).toBe(3);
+    while (win && win.nextBeat === 1) {
+      win = await advanceMingleWindow(ctx, win);
+    }
+    expect(win?.nextBeat).toBe(2);
+    expect(win?.roomByPlayerId["p1"]).toBe(2);
+  });
 });

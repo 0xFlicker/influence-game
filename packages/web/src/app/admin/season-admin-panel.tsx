@@ -5,7 +5,7 @@ import { PermissionGate } from "@/components/admin-gate";
 import { SeasonEnrollmentPanel } from "@/app/seasons/season-enrollment";
 import { ProviderRouteEditor, type ProviderRouteEntry } from "@/app/admin/games/new/create-game-form";
 import { DEFAULT_GAME_FALLBACKS } from "@influence/engine/model-defaults";
-import { DEFAULT_MODEL_CATALOG_ID, normalizeProviderManifest, type GameProviderManifest } from "@influence/engine/model-catalog";
+import { DEFAULT_MODEL_CATALOG_ID, modelCatalogEntryById, normalizeProviderManifest, type GameProviderManifest } from "@influence/engine/model-catalog";
 import {
   closeAdminSeason,
   createAdminSeason,
@@ -310,7 +310,7 @@ function SeasonModelManifestPanel({ season }: { season: SeasonIdentity }) {
       setSavedManifest(nextManifest);
       setEntries(activeManifest.map((entry, index) => ({
         ...entry,
-        reasoningPolicy: entry.reasoningPolicy ?? "action-policy",
+        reasoningPolicy: entry.reasoningPolicy ?? modelCatalogEntryById(entry.catalogId)?.defaultReasoningPolicy ?? "medium",
         uiId: "season-route-" + season.id + "-" + index,
       })));
     }).catch(cause => {
@@ -352,7 +352,7 @@ function SeasonModelManifestPanel({ season }: { season: SeasonIdentity }) {
       setSavedManifest(saved);
       setEntries(sharedManifest.map((entry, index) => ({
         ...entry,
-        reasoningPolicy: entry.reasoningPolicy ?? "action-policy",
+        reasoningPolicy: entry.reasoningPolicy ?? modelCatalogEntryById(entry.catalogId)?.defaultReasoningPolicy ?? "medium",
         uiId: "season-route-" + season.id + "-default-" + index,
       })));
       setNotice("This season now follows the shared model route.");

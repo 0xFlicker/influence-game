@@ -449,7 +449,9 @@ export function buildEngineConfigFromGameRecord(
 ): GameConfig {
   return {
     conversationPolicy: conversationPolicy(gameConfig.conversationPolicy as GameConfig["conversationPolicy"]),
-    mingleSessionsPerRound: typeof gameConfig.mingleSessionsPerRound === "number" ? gameConfig.mingleSessionsPerRound : 2,
+    ...(typeof gameConfig.mingleSessionsPerRound === "number" && {
+      mingleSessionsPerRound: gameConfig.mingleSessionsPerRound,
+    }),
     maxRounds: (gameConfig.maxRounds as number) ?? 10,
     minPlayers,
     maxPlayers,
