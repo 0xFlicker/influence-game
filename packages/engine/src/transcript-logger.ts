@@ -155,11 +155,11 @@ export class TranscriptLogger {
   emitAgentTurn(input: AgentTurnInput): void {
     const {
       decisionId: responseDecisionId,
-      strategyResult: responseStrategyResult,
+      cognitionResult: responseCognitionResult,
       ...response
     } = input.response as Record<string, unknown> & {
       decisionId?: AgentTurnEvent["decisionId"];
-      strategyResult?: AgentTurnEvent["strategyResult"];
+      cognitionResult?: AgentTurnEvent["cognitionResult"];
     };
     const event: AgentTurnEvent = {
       type: "agent_turn",
@@ -170,8 +170,8 @@ export class TranscriptLogger {
       ...(input.decisionId ?? responseDecisionId
         ? { decisionId: input.decisionId ?? responseDecisionId }
         : {}),
-      ...(input.strategyResult ?? responseStrategyResult
-        ? { strategyResult: input.strategyResult ?? responseStrategyResult }
+      ...(input.cognitionResult ?? responseCognitionResult
+        ? { cognitionResult: input.cognitionResult ?? responseCognitionResult }
         : {}),
     };
     this.emitStream(event);

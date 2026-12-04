@@ -18,6 +18,7 @@ import { getPersistedGameProjection } from "../services/game-projection-read-mod
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import { createEpisodeRoutes } from "./episodes.js";
 import { readEpisodePresentations } from "../services/episode-presentation.js";
+import { purgeGameMemoryIndex } from "../services/game-memory-index.js";
 import {
   DEFAULT_VISUAL_IMAGE_MODEL,
   parseVisualFallbackImageModelId,
@@ -240,7 +241,6 @@ export function createGameRoutes(db: DrizzleDB) {
 
     const config = {
       conversationPolicy: { ...DEFAULT_CONVERSATION_POLICY },
-      mingleSessionsPerRound: 2,
       maxRounds: computedMaxRounds,
       minPlayers,
       maxPlayers,
@@ -803,6 +803,7 @@ export function createGameRoutes(db: DrizzleDB) {
       await tx.update(schema.games)
         .set({ status: "cancelled", endedAt })
         .where(eq(schema.games.id, gameId));
+      await purgeGameMemoryIndex(tx, gameId);
       return { outcome: "cancelled" as const, wasSuspended, reasonCode };
     });
 

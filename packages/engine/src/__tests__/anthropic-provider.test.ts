@@ -12,6 +12,11 @@ import { completedCurrentWerewolfFixture } from "../fixtures/werewolf-results";
 import { werewolfDecisionArtifact } from "../werewolf/agent";
 import { retrospectiveSpeechArtifact } from "../retrospective";
 import { contextSummaryArtifact } from "../context-adaptation";
+import { HOUSE_SUMMARY_ARTIFACTS } from "../house-interviewer";
+import { HOUSE_LONG_FORM_SUMMARY_SCHEMA } from "../house-long-form";
+import { allianceIntroductionArtifact } from "../alliance-introductions";
+import { CUT_PROPOSAL_SCHEMA } from "../house-cuts/editorial";
+import { SEAT_TOOL_DEFINITIONS } from "../seat-tool-bridge";
 
 const schema = { type: "object", properties: { target: { type: "string", enum: ["a", "b"] },
   priority: { type: "integer", minimum: 1, maximum: 100 },
@@ -111,6 +116,80 @@ describe("native Anthropic", () => {
     for (const bad of ['{"targets":["a","b"]}', '{"targets":{"item_1":"a"}}', '{"targets":{"item_1":"a","item_2":"b","item_3":"a"}}']) expect(() => codec.decode(bad)).toThrow();
     expect(() => compileAnthropicOutputSchema({ type: "integer", minimum: 0 })).toThrow("exact encoding");
     expect(() => compileAnthropicOutputSchema({ type: "array", maxItems: 2, items: { type: "string" }, const: ["a"] })).toThrow("whole-array");
+  });
+
+  test("compiles House summary, long-form, alliance, editorial, and V2 cognition schemas without range quantifiers or array explosion", () => {
+    for (const houseSummary of [HOUSE_SUMMARY_ARTIFACTS.ordinary, HOUSE_SUMMARY_ARTIFACTS.milestone]) {
+      const codec = compileAnthropicOutputSchema(houseSummary.providerSchema);
+      const wireJson = JSON.stringify(codec.schema);
+      expect(wireJson).not.toMatch(/\{\d+,\d*\}/);
+      expect(wireJson).not.toContain('"allOf"');
+      expect(wireJson).not.toContain('"maxLength"');
+      expect(wireJson).not.toContain('"minLength"');
+      // Empty wire strings still bijectively decode to null, while overlong values fail original schema validation.
+      expect(JSON.parse(codec.decode('{"publicSummary":"Kael takes Empower.","privateNarrativeNotebook":""}'))).toEqual({
+        publicSummary: "Kael takes Empower.",
+        privateNarrativeNotebook: null,
+      });
+      expect(() => codec.decode(JSON.stringify({
+        publicSummary: "ok",
+        privateNarrativeNotebook: "x".repeat(1_201),
+      }))).toThrow("original decision schema");
+    }
+
+    for (const extraSchema of [
+      HOUSE_LONG_FORM_SUMMARY_SCHEMA,
+      allianceIntroductionArtifact(["s1", "s2"]).providerSchema,
+      CUT_PROPOSAL_SCHEMA,
+    ]) {
+      const codec = compileAnthropicOutputSchema(extraSchema);
+      const wireJson = JSON.stringify(codec.schema);
+      expect(wireJson).not.toMatch(/\\u2028\\u2029\]\)\{\d+,\d*\}/);
+      expect(wireJson).not.toContain('"maxLength"');
+      expect(wireJson).not.toContain('"minLength"');
+      expect(wireJson).not.toContain('"maxItems"');
+    }
+
+    // V2 Werewolf `beliefUpdates` stays a flat native array (`[]` when unchanged) rather than numbered `item_N` object branches.
+    const v2Vote = werewolfDecisionArtifact(
+      {
+        action: "public_vote",
+        actorId: "p1",
+        legalTargetIds: ["p2", "p3"],
+        messageBytes: 320,
+      },
+      undefined,
+      {
+        includeCognition: true,
+        peerNames: ["Atlas", "Vera"],
+      },
+    );
+    const v2Codec = compileAnthropicOutputSchema(v2Vote.providerSchema);
+    const props = v2Codec.schema.properties as Record<string, Record<string, unknown>>;
+    expect(props.beliefUpdates?.type).toBe("array");
+    expect(JSON.parse(v2Codec.decode(JSON.stringify({
+      targetId: "p2",
+      text: "Atlas.",
+      cue: "",
+      thinking: "Press Atlas.",
+      posture: "",
+      tacticalNote: "",
+      beliefUpdates: [],
+    })))).toMatchObject({ targetId: "p2", beliefUpdates: [] });
+
+    // `tools[].input_schema` normalizes heterogeneous nullable enums (`type: ["string", "null"]` + `enum`) for Claude's gateway.
+    const adapter = new AnthropicProviderAdapter(new Anthropic({ apiKey: "fixture" }));
+    const compiled = adapter.compile(
+      { ...invocation, tools: SEAT_TOOL_DEFINITIONS },
+      runtime,
+    ).body as { tools: Array<{ name: string; input_schema: Record<string, unknown> }> };
+    const searchTool = compiled.tools.find((tool) => tool.name === "search_memory")!;
+    const scopeProp = (searchTool.input_schema.properties as Record<string, Record<string, unknown>>).scope!;
+    expect(scopeProp.type).toBeUndefined();
+    expect(scopeProp.anyOf).toEqual([
+      { type: "string", enum: ["all", "public", "private"] },
+      { type: "null", enum: [null] },
+    ]);
   });
 
   test("prices each request including cached input at the exact 100K boundary", () => {

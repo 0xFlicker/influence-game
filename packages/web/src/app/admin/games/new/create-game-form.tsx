@@ -467,7 +467,10 @@ export function ProviderRouteEditor({
       catalogId,
       reasoningPolicy: model?.allowedReasoningPolicies.includes(currentPolicy)
         ? currentPolicy
-        : model?.defaultReasoningPolicy ?? "action-policy",
+        : model?.defaultReasoningPolicy
+          ?? (model?.allowedReasoningPolicies.includes("medium")
+            ? "medium"
+            : model?.allowedReasoningPolicies.find((p) => p !== "action-policy") ?? "action-policy"),
     });
   }
 
@@ -722,7 +725,10 @@ export function CreateGameForm({ initialKind }: { initialKind?: HouseGameKind } 
             && !isHouseModelCutoffActive(inventory.cutoffs?.[model.catalogId]))
           .map((model) => model.catalogId),
       );
-      const recommendedRoute = inventory.defaultManifest?.map(entry => ({ ...entry, reasoningPolicy: entry.reasoningPolicy ?? "action-policy" })) ?? [
+      const recommendedRoute = inventory.defaultManifest?.map(entry => ({
+        ...entry,
+        reasoningPolicy: entry.reasoningPolicy ?? modelCatalogEntryById(entry.catalogId)?.defaultReasoningPolicy ?? "medium",
+      })) ?? [
         ...DEFAULT_PROVIDER_MANIFEST,
         ...RECOMMENDED_PROVIDER_FALLBACKS.filter(entry => configuredModelIds.has(entry.catalogId)),
       ];

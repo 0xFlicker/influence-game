@@ -142,7 +142,6 @@ export async function runCouncilPhase(
     );
 
     const votedAgainstName = gameState.getPlayerName(vote);
-    agent.addNote(votedAgainstName, `Voted against in council R${gameState.round}`);
 
     const transcriptThinking = transcriptThinkingFor(agent, voteResult.thinking, voteResult.reasoningContext, voteResult);
     logger.logSystem(

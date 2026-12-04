@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { advanceConversation, beginConversation, conversationPrompt, validateConversationState } from "../open-conversation";
+import { advanceConversation, beginConversation, computeConversationTotalBytes, conversationPrompt, validateConversationState } from "../open-conversation";
 
 const participants = ["a", "b", "c"].map(id => ({id, name: id.toUpperCase()}));
 const speech = (recipientId: string | null = null, message = "A useful answer.") => ({message, noReply: false, recipientId});
@@ -100,5 +100,16 @@ describe("bounded open conversation", () => {
     expect(advanceConversation(state,state.nextActorId,speech())).toEqual(advanceConversation(JSON.parse(JSON.stringify(state)),state.nextActorId,speech()));
     expect(validateConversationState({...state,nextActorId:"outsider"})).not.toEqual([]);
     expect(validateConversationState({...state,remainingBytes:0})).not.toEqual([]);
+  });
+  test("scales lobby and mingle room byte budgets sublinearly without a hard cap", () => {
+    expect(computeConversationTotalBytes(2, undefined, "lobby")).toBe(840);
+    expect(computeConversationTotalBytes(6, undefined, "lobby")).toBe(1910);
+    expect(computeConversationTotalBytes(10, undefined, "lobby")).toBe(2880);
+    expect(computeConversationTotalBytes(12, undefined, "lobby")).toBe(3340);
+
+    expect(computeConversationTotalBytes(2, undefined, "mingle")).toBe(660);
+    expect(computeConversationTotalBytes(3, undefined, "mingle")).toBe(850);
+    expect(computeConversationTotalBytes(5, undefined, "mingle")).toBe(1230);
+    expect(computeConversationTotalBytes(10, undefined, "mingle")).toBe(2180);
   });
 });

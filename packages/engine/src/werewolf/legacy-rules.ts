@@ -1,7 +1,7 @@
 import { seededRandom } from "../seeded-random";
 import { hashCanonicalJson } from "@influence/prompt-lab-protocol";
 import { applyRetrospectiveRecord, type RetrospectiveRecordV1 } from "../retrospective";
-import { werewolfRetrospectiveSpeakerIds } from "./retrospective-order";
+import { isValidWerewolfRetrospectiveSpeakerOrder } from "./retrospective-order";
 import {
   cloneAcceptedAction,
   cloneDayResult,
@@ -10,7 +10,6 @@ import {
   cloneOutcome,
   clonePackVote,
   hasExactKeys,
-  sameStringArray,
 } from "./clone";
 import type {
   WerewolfAcceptedAction, WerewolfConfig, WerewolfDayResult, WerewolfDiscussion, WerewolfDiscussionTurn, WerewolfTurnReminder, WerewolfEvent,
@@ -371,7 +370,7 @@ export function applyWerewolfEvent(previous: WerewolfState | null, event: Werewo
   }
   if (retrospectiveRecord) {
     if (previous.config.rulesVersion !== 8) throw new Error("Werewolf rules v7 finishes at the competitive outcome and cannot accept retrospective events");
-    if (retrospectiveRecord.kind === "started" && !sameStringArray(retrospectiveRecord.payload.speakerIds, werewolfRetrospectiveSpeakerIds(previous))) throw new Error("Werewolf retrospective speaker order differs from its canonical deaths and frozen survivor shuffle");
+    if (retrospectiveRecord.kind === "started" && !isValidWerewolfRetrospectiveSpeakerOrder(previous, retrospectiveRecord.payload.speakerIds)) throw new Error("Werewolf retrospective speaker order differs from its canonical deaths and frozen survivor shuffle");
     const retrospective = applyRetrospectiveRecord(previous.retrospective, retrospectiveRecord, {
       outcome: previous.retrospectiveOutcomeSource, rosterIds: previous.players.map(player => player.id), eventSequence: event.sequence,
     });

@@ -11,8 +11,8 @@ import {
 } from "../context-recall-plan";
 import { GameState, createUUID } from "../game-state";
 import type {
-  CompactStrategyState,
   PhaseContext,
+  PlayerBeliefLedger,
   RecallContinuitySnapshot,
   RecallPromptClass,
 } from "../game-runner.types";
@@ -22,18 +22,27 @@ import { Phase } from "../types";
 import type { UUID } from "../types";
 import { MockAgent } from "./mock-agent";
 
-function activeStrategy(): CompactStrategyState {
+function activeStrategy(): PlayerBeliefLedger {
   return {
-    lifecycle: "active",
-    baseline: "Keep Bob close while checking Charlie's story.",
-    deltas: ["Ask Bob whether the vote promise still holds."],
-    priorEpoch: null,
+    version: 1,
+    posture: "Keep Bob close while checking Charlie's story.",
+    entries: [
+      {
+        targetPlayerId: "bob",
+        targetPlayerName: "Bob",
+        stance: "trusted_ally",
+        trust: 2,
+        commitment: "Ask Bob whether the vote promise still holds.",
+        threatRead: null,
+        updatedRound: 1,
+      },
+    ],
     revision: 2,
   };
 }
 
-function continuity(state: CompactStrategyState = activeStrategy()): RecallContinuitySnapshot {
-  return { compactStrategy: state };
+function continuity(state: PlayerBeliefLedger = activeStrategy()): RecallContinuitySnapshot {
+  return { beliefLedger: state, sceneTacticalNotes: [] };
 }
 
 function openAIStub(): OpenAI {
@@ -69,7 +78,7 @@ describe("Recall Plan prompt-class wiring", () => {
       continuity: continuity(),
     });
 
-    expect(ctx.recallPlan?.protected.compactStrategy).toEqual(activeStrategy());
+    expect(ctx.recallPlan?.protected.beliefLedger).toEqual(activeStrategy());
     expect(ctx.recallPlan?.history.dialogueEvidence).toEqual([]);
     expect(ctx.recallPlan?.budget.historyCeilingChars).toBe(0);
   });
@@ -136,7 +145,7 @@ describe("Recall Plan prompt-class wiring", () => {
       "strategic_decision",
     );
 
-    expect(ctx.recallPlan?.protected.compactStrategy).toEqual(activeStrategy());
+    expect(ctx.recallPlan?.protected.beliefLedger).toEqual(activeStrategy());
   });
 });
 
@@ -156,18 +165,19 @@ describe("compact continuity and Recall Plan cache boundaries", () => {
     mingleMessages: [],
   };
 
-  it("InfluenceAgent exposes only one cloned compact-strategy lane", () => {
+  it("InfluenceAgent exposes cloned beliefLedger and sceneTacticalNotes lanes", () => {
     const agent = new InfluenceAgent(aliceId, "Alice", "strategic", openAIStub(), "gpt-test");
     const snapshot = agent.getRecallContinuitySnapshot();
 
-    expect(Object.keys(snapshot)).toEqual(["compactStrategy"]);
-    expect(snapshot.compactStrategy).toEqual(emptyRecallContinuitySnapshot().compactStrategy);
-    snapshot.compactStrategy.deltas.push("caller mutation");
-    expect(agent.getRecallContinuitySnapshot().compactStrategy.deltas).toEqual([]);
+    expect(Object.keys(snapshot)).toEqual(["beliefLedger", "sceneTacticalNotes"]);
+    expect(snapshot.beliefLedger).toEqual(emptyRecallContinuitySnapshot().beliefLedger);
+    snapshot.sceneTacticalNotes.push({ round: 1, phase: Phase.LOBBY, action: "lobby", note: "caller mutation" });
+    expect(agent.getRecallContinuitySnapshot().sceneTacticalNotes).toEqual([]);
   });
 
-  it("accepted compact revisions change the deterministic evidence boundary", () => {
+  it("accepted cognition revisions change the deterministic evidence boundary", () => {
     const agent = new InfluenceAgent(aliceId, "Alice", "strategic", openAIStub(), "gpt-test");
+    agent.onGameStart("game-recall", baseContext.alivePlayers);
     const before = agent.getRecallContinuitySnapshot();
     const beforeKey = buildRecallEvidenceBoundaryKey({
       actorId: aliceId,
@@ -177,9 +187,14 @@ describe("compact continuity and Recall Plan cache boundaries", () => {
       transcript: [],
     });
 
-    agent.commitCompactStrategyCandidate("ordinary_action", {
-      strategyDelta: "Test whether Bob repeats the promise publicly.",
-    });
+    agent.commitCognitionCandidate(
+      {
+        posture: "Test whether Bob repeats the promise publicly.",
+        tacticalNote: null,
+        beliefUpdates: [],
+      },
+      { round: 2, phase: Phase.VOTE, action: "vote" },
+    );
     const after = agent.getRecallContinuitySnapshot();
     const afterKey = buildRecallEvidenceBoundaryKey({
       actorId: aliceId,
@@ -189,7 +204,7 @@ describe("compact continuity and Recall Plan cache boundaries", () => {
       transcript: [],
     });
 
-    expect(after.compactStrategy.revision).toBe(1);
+    expect(after.beliefLedger.revision).toBe(1);
     expect(afterKey).not.toBe(beforeKey);
   });
 

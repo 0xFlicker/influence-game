@@ -31,21 +31,21 @@ function createAgents() {
     purpose: "Coordinate the empower vote, then branch under the locked format.",
     timebox: null,
     thinking: "mock: propose a three-person named alliance before Vote",
-    strategyDelta: "mock: test named-alliance formation in a complete round",
+    tacticalNote: "mock: test named-alliance formation in a complete round",
   });
   bob.allianceActions.push({
     action: "accept",
     lineageId: "glass-table-lineage",
     versionId: "glass-table-v1",
     thinking: "mock: accept the exact Glass Table version",
-    strategyDelta: "mock: consent to the same version",
+    tacticalNote: "mock: consent to the same version",
   });
   charlie.allianceActions.push({
     action: "accept",
     lineageId: "glass-table-lineage",
     versionId: "glass-table-v1",
     thinking: "mock: unselected invitee accepts the exact Glass Table version",
-    strategyDelta: "mock: consent to the same version without proposer access",
+    tacticalNote: "mock: consent to the same version without proposer access",
   });
 
   return [alice, bob, charlie, dana, echo];

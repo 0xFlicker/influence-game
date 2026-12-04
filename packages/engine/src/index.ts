@@ -35,14 +35,13 @@ export {
 } from "./house-summary-frontier";
 export type { HouseSummaryActorCoordinate } from "./house-summary-frontier";
 export {HOUSE_RESULT_EVENTS,selectHouseResultEvent} from "./house-summary-frontier";
+export * from "./player-belief-ledger";
+export * from "./round-digest";
 export {
-  COMPACT_STRATEGY_LIMITS,
-  applyStrategyCandidate,
-  cloneCompactStrategyState,
-  compactStrategyAggregateCharacters,
-  createOpeningStrategyState,
-  markStrategyReconciliationRequired,
-} from "./strategy-state";
+  LEGACY_ENGINE_DRAINED_CUTOVER_CODE,
+  LegacyEngineDrainedCutoverError,
+  isLegacyPreCutoverContinuityCapsule,
+} from "./player-continuity";
 
 // Game state
 export { GameState, createUUID } from "./game-state";
@@ -428,7 +427,7 @@ export type {
 
 // Game runner
 export { GameRunner } from "./game-runner";
-export type { ActorWitnessV1, AgentResponse, AgentTurnEvent, AllianceAction, AllianceActionBase, AllianceActionKind, AllianceActionOpportunity, AllianceActionOpportunityTerms, AllianceAmendAction, AllianceCounterAction, AlliancePassAction, AllianceProposalAction, AllianceProposalResponseAction, CheckpointBoundaryIdentityV1, CurrentAccusationRecordV1, CurrentAccusationsAccumulatorV1, EmpowerRevoteAction, FormatDecisionFallbackReason, FormatDecisionProvenance, GameCheckpointCapsule, GameCheckpointKind, GameRunnerOptions, IAgent, MingleInboxReplay, MingleIntentAction, MingleIntentSummary, MinglePreferredRoomSize, MingleTurnAction, PhaseAccumulatorRegistryV1, PhaseContext, PlayerContinuityCapsule, PlayerPowerActionMemoryEntry, PlayerRoundHistoryEntry, PowerLobbyExposure, PrivateDecisionTrace, PrivateDecisionTraceActor, PrivateDecisionTraceActorRole, PrivateDecisionTraceBoundary, PrivateDecisionTraceContext, PrivateDecisionTraceMessage, PrivateDecisionTraceToolCall, PrivateTraceSink, PromptReuseReceipt, ProviderReasoningSummary, ProviderReasoningSummaryMode, RuntimeSnapshotV1, StrategicLens, StrategicDecisionMetadata, TargetDecision, TokenCostCursor, TranscriptDialogueContext, TranscriptDialogueContextV1, TranscriptDialogueKind, TranscriptEntry, TranscriptWatermarkV1, RecallPromptClass, RecallContinuitySnapshot, RecallBoardContractFacts, RecallProtectedHuddleOutcome, RecallHotMessage, RecallHistoryDialogueEvidence, RecallPlanBudgetLedger, RecallPlanProtectedLane, RecallPlanHotLane, RecallPlanHistoryLane, RecallPlanReceipt, RecallPlan, GameStreamEvent, GameStateSnapshot } from "./game-runner";
+export type { ActorWitnessV1, AgentResponse, AgentTurnEvent, AllianceAction, AllianceActionBase, AllianceActionKind, AllianceActionOpportunity, AllianceActionOpportunityTerms, AllianceAmendAction, AllianceCounterAction, AlliancePassAction, AllianceProposalAction, AllianceProposalResponseAction, CheckpointBoundaryIdentityV1, CurrentAccusationRecordV1, CurrentAccusationsAccumulatorV1, EmpowerRevoteAction, FormatDecisionFallbackReason, FormatDecisionProvenance, GameCheckpointCapsule, GameCheckpointKind, GameRunnerOptions, IAgent, MingleInboxReplay, MingleIntentAction, MingleIntentSummary, MinglePreferredRoomSize, MingleTurnAction, PhaseAccumulatorRegistryV1, PhaseContext, PlayerContinuityCapsule, PowerLobbyExposure, PrivateDecisionTrace, PrivateDecisionTraceActor, PrivateDecisionTraceActorRole, PrivateDecisionTraceBoundary, PrivateDecisionTraceContext, PrivateDecisionTraceMessage, PrivateDecisionTraceToolCall, PrivateTraceSink, PromptReuseReceipt, ProviderReasoningSummary, ProviderReasoningSummaryMode, RuntimeSnapshotV1, StrategicLens, StrategicDecisionMetadata, TargetDecision, TokenCostCursor, TranscriptDialogueContext, TranscriptDialogueContextV1, TranscriptDialogueKind, TranscriptEntry, TranscriptWatermarkV1, RecallPromptClass, RecallContinuitySnapshot, RecallBoardContractFacts, RecallProtectedHuddleOutcome, RecallHotMessage, RecallHistoryDialogueEvidence, RecallPlanBudgetLedger, RecallPlanProtectedLane, RecallPlanHotLane, RecallPlanHistoryLane, RecallPlanReceipt, RecallPlan, GameStreamEvent, GameStateSnapshot } from "./game-runner";
 export type {
   DurableGameTurnCommittedV1,
   DurableGameTurnInitializationV1,
@@ -472,19 +471,6 @@ export {
   decodeAcceptedHouseLongForm,
   decodeHouseLongFormProvider,
 } from "./house-long-form";
-export type {
-  CompactStrategyAccepted,
-  CompactStrategyApplicationResult,
-  CompactStrategyCandidate,
-  CompactStrategyDecisionBoundary,
-  CompactStrategyLifecycle,
-  CompactStrategyNoChange,
-  CompactStrategyOperation,
-  CompactStrategyPriorEpoch,
-  CompactStrategyRejected,
-  CompactStrategyRejectionReason,
-  CompactStrategyState,
-} from "./game-runner.types";
 export {
   DURABLE_GAME_TURN_CONTRACT_VERSION,
   HOUSE_OPERATIONS_V1,
@@ -693,6 +679,7 @@ export {
   ProviderExecutionCoordinator,
   createProviderEvidenceFetch,
   classifyProviderError,
+  mergeProviderAccounting,
   providerAcceptedDecisionId,
   sanitizeProviderEvidence,
 } from "./provider-execution";
@@ -745,6 +732,8 @@ export type {
   ProviderAttemptRecord,
   LengthFeedback,
   ProviderAttemptUsageFacts,
+  ProviderAttemptCheckpoint,
+  ProviderAttemptContinuationIntent,
   ProviderAcceptedResult,
   ProviderAcceptedValueValidation,
   ProviderCandidateValidation,
@@ -758,6 +747,7 @@ export type {
   ProviderUnavailableKind,
   SanitizedProviderRequestEvidence,
   SanitizedProviderResponseEvidence,
+  SanitizedProviderTransportExchange,
 } from "./provider-execution";
 export {
   assertProviderSemanticCoordinate,
@@ -808,10 +798,6 @@ export type {
   ResolvedProviderManifestEntry,
 } from "./model-catalog";
 
-// Memory store
-export { InMemoryMemoryStore } from "./memory-store";
-export type { MemoryStore, MemoryRecord, MemoryType } from "./memory-store";
-
 // Token tracking
 export {
   TokenTracker,
@@ -838,8 +824,19 @@ export { mingleWindowRooms } from "./phases/mingle";
 export { DEFAULT_CONVERSATION_POLICY } from "./conversation-policy";
 export { conversationPolicy, beginConversation, isSpectatorHuddleSpeech, huddleSessionId } from "./open-conversation";
 
-export { withEvaluationBudget } from "./evaluation-budget";
-export { withLocalTaskBudget, localTaskBudgetPath, localTaskBudgetIdentity, reserveLocalTaskAudio } from "./local-task-budget";
+export {
+  EvaluationBudget,
+  withEvaluationBudget,
+  createEvaluationEmbeddingBudgetGuard,
+} from "./evaluation-budget";
+export {
+  withLocalTaskBudget,
+  localTaskBudgetPath,
+  localTaskBudgetIdentity,
+  reserveLocalTaskAudio,
+  reserveLocalTaskEmbedding,
+  settleLocalTaskEmbedding,
+} from "./local-task-budget";
 
 export * from "./game-model-routing";
 export * from "./claude-routing";
@@ -849,3 +846,5 @@ export * from "./model-route-metadata";
 
 export * from "./model-routing-report";
 export { ContextSourceConflictError, contextSourceHash } from "./context-adaptation";
+export * from "./seat-memory-index";
+export * from "./seat-tool-bridge";

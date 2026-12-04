@@ -346,6 +346,9 @@ function applyDetail(
       "strategyOperation",
       "strategySubmission",
       "strategyValue",
+      "posture",
+      "tacticalNote",
+      "toolCalls",
     ] as const) {
       if (prose[key] !== undefined) compact[key] = prose[key];
     }

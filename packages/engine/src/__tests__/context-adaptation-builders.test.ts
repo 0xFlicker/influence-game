@@ -46,13 +46,13 @@ function phase(): PhaseContext {
 }
 
 test("Influence vote compacts rendered recall without changing current legal action or strategy state", async () => {
-  const p = provider({ message: "Mira.", empower: "Mira", strategyDelta: null });
+  const p = provider({ message: "Mira.", empower: "Mira", posture: null, tacticalNote: null, beliefUpdates: [] });
   const agent = new InfluenceAgent("atlas", "Atlas", "strategic", p.adapter, p.runtime.modelId, "Former teacher", undefined, { providerManifest: [p.runtime], personalityPrompt: "Patient and observant", strategyInstructions: "Protect Mira" });
   const context = phase(); agent.onGameStart(context.gameId!, context.alivePlayers);
-  const before = agent.getCompactStrategyState();
+  const before = agent.getBeliefLedger();
   const result = await agent.getVotes(context);
-  expect(result.empowerTarget).toBe("mira"); expect(agent.getCompactStrategyState()).toEqual(before);
-  expect(agent.getContinuityCapsule()!.roundHistory).toEqual([{ round: 1, myVotes: { empower: "Mira" } }]);
+  expect(result.empowerTarget).toBe("mira"); expect(agent.getBeliefLedger()).toEqual(before);
+  expect(agent.getContinuityCapsule()!.beliefLedger).toEqual(before);
   expect(p.requests.some(r => r.result.kind === "structured" && r.result.artifact.name === "context_summary")).toBe(true);
   const final = p.requests.at(-1)!;
   expect(JSON.stringify(final.messages)).toContain("Current Board Contract");

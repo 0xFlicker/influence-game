@@ -109,8 +109,13 @@ describe("model catalog", () => {
     expect(selection.modelId).toBe("gpt-6-luna");
     const entry = modelCatalogEntryById(DEFAULT_MODEL_CATALOG_ID);
     expect(entry?.evaluationStatus).toBe("game-ready");
-    expect(entry?.defaultReasoningPolicy).toBe("action-policy");
+    expect(entry?.defaultReasoningPolicy).toBe("medium");
     expect(entry?.allowedReasoningEfforts).toEqual(["low", "medium", "high"]);
+    for (const catalogEntry of MODEL_CATALOG) {
+      if (catalogEntry.allowedReasoningEfforts.length > 0) {
+        expect(catalogEntry.defaultReasoningPolicy).not.toBe("action-policy");
+      }
+    }
     expect(entry?.capabilities).toMatchObject({
       supportsOpenAIResponses: true,
       supportsReasoningEffort: true,
@@ -356,7 +361,7 @@ describe("model catalog", () => {
       { catalogId: "openai:gpt-5.7-test" },
       { catalogId: "katana:deepseek-v3", maxCallsPerGame: 3 },
     ])).toEqual([
-      { catalogId: "openai:gpt-5.7-test", reasoningPolicy: "action-policy" },
+      { catalogId: "openai:gpt-5.7-test", reasoningPolicy: "medium" },
       {
         catalogId: "katana:deepseek-v3",
         reasoningPolicy: "action-policy",

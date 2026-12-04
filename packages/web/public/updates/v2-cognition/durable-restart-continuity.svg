@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1240 560" role="graphics-document document" aria-labelledby="durable-restart-continuity-title" aria-describedby="durable-restart-continuity-desc" style="max-width: 1240px; background-color: transparent;">
+  <title id="durable-restart-continuity-title">Crash-safe replay, spend fencing, and frozen recall determinism</title>
+  <desc id="durable-restart-continuity-desc">Pre-commit turn hooks freeze passive query embeddings in Influence Continuity Capsules and recalled event sequences in Werewolf turns so mid-turn crashes or 429/503 deferrals resume with bit-identical contextSourceHash, while receipt persistence errors fence further paid dispatch.</desc>
+  <defs>
+    <pattern id="durable-restart-continuity-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.32"/>
+    </pattern>
+    <marker id="durable-restart-continuity-arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8"/></marker><marker id="durable-restart-continuity-arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#60a5fa"/></marker><marker id="durable-restart-continuity-arrow-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#22d3ee"/></marker><marker id="durable-restart-continuity-arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4ade80"/></marker><marker id="durable-restart-continuity-arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#facc15"/></marker><marker id="durable-restart-continuity-arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#c084fc"/></marker><marker id="durable-restart-continuity-arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#fb923c"/></marker><marker id="durable-restart-continuity-arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#f87171"/></marker>
+  </defs>
+  <rect x="2" y="2" width="1236" height="556" rx="18" fill="#070a12" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1236" height="556" rx="18" fill="url(#durable-restart-continuity-grid)"/>
+  <text x="32" y="38" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Crash-Safe Replay, Spend Fencing &amp; Frozen Recall Determinism</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13">How mid-turn worker restarts and 429/503 deferrals resume without ContextSourceConflictError or untracked spend</text>
+  <rect x="30" y="96" width="360" height="206" rx="10" fill="#101e42" stroke="#60a5fa" stroke-width="1.6"/>
+  <rect x="44.0" y="108.0" width="58.0" height="19" rx="5" fill="#1e3a8a" stroke="#60a5fa" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="73.0" y="121.5" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">FREEZE</text>
+  <text x="44" y="145.0" fill="#eff6ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">1. Freeze Recall Inputs Before Dispatch</text>
+  <text x="44" y="166.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Influence (prepareCommitContinuity):</text>
+  <text x="44" y="183.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Embeds passive queries at commit boundary</text>
+  <text x="44" y="201.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  -&gt; saved in bucket PlayerContinuityCapsule</text>
+  <text x="44" y="218.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Werewolf (resolveWerewolfTurnRecall):</text>
+  <text x="44" y="236.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Saves recalled_mode + integer[] sequences</text>
+  <text x="44" y="253.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  on werewolf_turns (zero prose in Postgres)</text>
+  <rect x="30" y="324" width="360" height="206" rx="10" fill="#360e17" stroke="#f87171" stroke-width="1.6"/>
+  <rect x="44.0" y="336.0" width="93.0" height="19" rx="5" fill="#7f1d1d" stroke="#f87171" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="90.5" y="349.5" text-anchor="middle" fill="#fca5a5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">SPEND FENCE</text>
+  <text x="44" y="373.0" fill="#fef2f2" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">2. Spend Accounting Fence</text>
+  <text x="44" y="394.0" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Gemini API offline / 503 -&gt; degrades cleanly</text>
+  <text x="44" y="411.5" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  to lexical BM25 + facet RRF (vectors: null)</text>
+  <text x="44" y="429.0" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Local DB receipt write fails -&gt; throws</text>
+  <text x="44" y="446.5" fill="#fca5a5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">  MemoryReceiptPersistenceError</text>
+  <text x="44" y="464.0" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  bypasses failover &amp; marks repair_required</text>
+  <rect x="436" y="96" width="360" height="206" rx="10" fill="#381509" stroke="#fb923c" stroke-width="1.6"/>
+  <rect x="450.0" y="108.0" width="79.0" height="19" rx="5" fill="#7c2d12" stroke="#fb923c" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="489.5" y="121.5" text-anchor="middle" fill="#fdba74" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">INTERRUPT</text>
+  <text x="450" y="145.0" fill="#fff7ed" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">3. onReserve &amp; Mid-Turn Interruption</text>
+  <text x="450" y="166.0" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• ProviderExecutionCoordinator hashes full</text>
+  <text x="450" y="183.5" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  messages + spans + schema -&gt; contextSourceHash</text>
+  <text x="450" y="201.0" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Locked on provider_logical_calls before I/O</text>
+  <text x="450" y="218.5" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Upstream 429/503 (ProviderDeferredError)</text>
+  <text x="450" y="236.0" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  or worker restart interrupts unfinished turn</text>
+  <rect x="436" y="324" width="360" height="206" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="450.0" y="336.0" width="65.0" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="482.5" y="349.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">HYDRATE</text>
+  <text x="450" y="373.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">4. Bounded Recovery Hydration</text>
+  <text x="450" y="394.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Startup checks loadIndexedGameMemorySequences</text>
+  <text x="450" y="411.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Backfills ONLY unindexed dialogue rows;</text>
+  <text x="450" y="429.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  never overwrites prior degraded/null vectors</text>
+  <text x="450" y="446.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Loads embeddings bounded &lt;= dialogueSequence</text>
+  <rect x="842" y="96" width="368" height="434" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="856.0" y="108.0" width="100.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="906.0" y="121.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">EXACT REPLAY</text>
+  <text x="856" y="145.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">5. Bit-Identical Worker Adoption</text>
+  <text x="856" y="166.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Replacement worker adopts owner epoch:</text>
+  <text x="856" y="193.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">✓ Restores exact 256-float query vector</text>
+  <text x="856" y="211.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  from PlayerContinuityCapsule (Influence)</text>
+  <text x="856" y="228.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">✓ Hydrates exact recalled_event_sequences</text>
+  <text x="856" y="246.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  from werewolf_events (Werewolf)</text>
+  <text x="856" y="263.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">✓ Zero live Gemini calls needed to rebuild</text>
+  <text x="856" y="281.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  the interrupted prompt!</text>
+  <text x="856" y="308.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Result:</text>
+  <text x="856" y="326.0" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">rebuiltHash === savedContextSourceHash</text>
+  <text x="856" y="353.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Completed seat calls replay from journal</text>
+  <text x="856" y="371.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Unfinished seat call continues attempt N+1</text>
+  <text x="856" y="388.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Zero ContextSourceConflictError stalls</text>
+  <path d="M 390.0 198.0 L 436.0 198.0" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-restart-continuity-arrow-blue)"/>
+  <path d="M 616.0 302.0 L 616.0 324.0" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-restart-continuity-arrow-cyan)"/>
+  <path d="M 796.0 198.0 L 842.0 198.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-restart-continuity-arrow-green)"/>
+  <path d="M 796.0 426.0 L 842.0 426.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-restart-continuity-arrow-green)"/>
+  <path d="M 390.0 426.0 L 436.0 426.0" fill="none" stroke="#f87171" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#durable-restart-continuity-arrow-red)"/>
+</svg>

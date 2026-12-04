@@ -20,9 +20,9 @@ import {
 import {
   commitMingleTurnMovements,
   computeMingleRoomCount,
-  DEFAULT_MINGLE_BEATS,
   executeMingleTurn,
   initializeMingleExecution,
+  resolveMingleBeatsForRoster,
   type CollectedMingleTurn,
 } from "../mingle-turn-execution";
 
@@ -393,7 +393,7 @@ export async function beginMingleWindow(
     return null;
   }
 
-  const beats = config.mingleSessionsPerRound ?? DEFAULT_MINGLE_BEATS;
+  const beats = resolveMingleBeatsForRoster(alivePlayers.length, config.mingleSessionsPerRound);
   const pressure = ctx.formatKernelState.pressure;
   const houseAssignment = await ctx.houseInterviewer.assignMingleRooms({
     round: gameState.round,
@@ -451,7 +451,7 @@ export async function beginMingleWindow(
 
   return { phase, alivePlayers: alivePlayers.map(({ id, name }) => ({ id, name })), roomCount, beats, nextBeat: 1, initialAllocation,
     roomByPlayerId: Object.fromEntries(roomByPlayerId), allRooms: [],
-    conversations: initialAllocation.rooms.map(room => room.playerIds.length < 2 ? null : beginConversation(room.playerIds, `${gameState.gameId}:mingle:${gameState.round}:1:${room.roomId}`, config.conversationPolicy)),
+    conversations: initialAllocation.rooms.map(room => room.playerIds.length < 2 ? null : beginConversation(room.playerIds, `${gameState.gameId}:mingle:${gameState.round}:1:${room.roomId}`, config.conversationPolicy, "mingle")),
     opened: false, movementIntents: {} };
 }
 
@@ -490,13 +490,23 @@ export async function advanceMingleWindow(ctx: PhaseRunnerContext, prior: Mingle
     const lastAllocationIndex = logger.transcript.findLastIndex(e => e.roomMetadata !== undefined);
     const history = logger.transcript.slice(lastAllocationIndex + 1).filter(e => e.scope === "mingle" && e.roomId === room.roomId)
       .map(e => ({ from: e.from, text: e.text }));
-    const turn = await executeMingleTurn({ ctx, phase: state.phase, room, playerId: conversation.nextActorId,
+    const actorId = conversation.nextActorId;
+    const queuedMovement = state.nextBeat < state.beats ? state.movementIntents[actorId] : undefined;
+    const turn = await executeMingleTurn({ ctx, phase: state.phase, room, playerId: actorId,
       roomCount: state.roomCount, roomCounts: counts, mingleIntent: null, totalBeats: state.beats, conversationHistory: history,
       conversation: conversationPrompt(conversation, room.playerIds.map(id => ({id, name: gameState.getPlayerName(id)})), history,
-        movementOnlyId ? "only" : state.nextBeat < state.beats ? "optional" : "none") });
+        movementOnlyId ? "only" : state.nextBeat < state.beats ? "optional" : "none", queuedMovement) });
     if (roomIndex >= 0) state.conversations[roomIndex] = advanceConversation(conversation, turn.playerId, turn.action);
-    if (state.nextBeat < state.beats && (!turn.action.providerAbsence || movementOnlyId)) state.movementIntents[turn.playerId] = {
-      gotoRoomId: turn.action.gotoRoomId ?? null, gotoPlayerName: turn.action.gotoPlayerName ?? null };
+    if (state.nextBeat < state.beats && (!turn.action.providerAbsence || movementOnlyId)) {
+      const nextRoomId = turn.action.gotoRoomId ?? null;
+      const nextPlayer = turn.action.gotoPlayerName ?? null;
+      if (nextRoomId !== null || nextPlayer !== null || !Object.hasOwn(state.movementIntents, turn.playerId)) {
+        state.movementIntents[turn.playerId] = {
+          gotoRoomId: nextRoomId,
+          gotoPlayerName: nextPlayer,
+        };
+      }
+    }
     return state;
   }
   await assertCanAcceptCommit(ctx);
@@ -511,7 +521,7 @@ export async function advanceMingleWindow(ctx: PhaseRunnerContext, prior: Mingle
   state.opened = false;
   state.movementIntents = {};
   state.conversations = mingleWindowRooms(state).map(room => room.playerIds.length < 2 ? null : beginConversation(room.playerIds,
-    `${gameState.gameId}:mingle:${gameState.round}:${state.nextBeat}:${room.roomId}`, ctx.config.conversationPolicy));
+    `${gameState.gameId}:mingle:${gameState.round}:${state.nextBeat}:${room.roomId}`, ctx.config.conversationPolicy, "mingle"));
   return state;
 }
 

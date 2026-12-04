@@ -18,6 +18,7 @@ import {
   ProviderCircuitOpenError,
 } from "@influence/engine";
 import type {
+  ProviderAttemptCheckpoint,
   ProviderAttemptIntent,
   ProviderAttemptRecord,
   ProviderExecutionHooks,
@@ -423,7 +424,14 @@ async function allocateAttemptOrdinal(
       status: "indeterminate",
       indeterminateAt: now,
       indeterminateReason: "owner_lost_before_terminal",
-      evidenceState: "not_required",
+      evidenceState: sql`CASE
+        WHEN EXISTS (
+          SELECT 1
+          FROM provider_attempt_evidence_outbox outbox
+          WHERE outbox.attempt_id = ${schema.providerCallAttempts.id}
+        ) THEN 'pending'
+        ELSE 'not_required'
+      END`,
       spendProjectionState: "pending",
       spendProjectionError: null,
       updatedAt: now,
@@ -753,7 +761,7 @@ async function terminalizeAttempt(
     }
 
     if (preparedEvidence) {
-      await tx.insert(schema.providerAttemptEvidenceOutbox).values(await storeFields({
+      const outboxValues = await storeFields({
         attemptId,
         logicalCallId: callId,
         gameId: options.gameId,
@@ -766,7 +774,21 @@ async function terminalizeAttempt(
         manifestId: preparedEvidence.manifestId,
         manifestMetadata: preparedEvidence.metadata as unknown as Record<string, unknown>,
         updatedAt: record.completedAt,
-      }, {"body":"text-gzip"}));
+      }, {"body":"text-gzip"});
+      await tx.insert(schema.providerAttemptEvidenceOutbox)
+        .values(outboxValues)
+        .onConflictDoUpdate({
+          target: schema.providerAttemptEvidenceOutbox.attemptId,
+          set: {
+            body: outboxValues.body,
+            bodySha256: outboxValues.bodySha256,
+            byteLength: outboxValues.byteLength,
+            storageKey: outboxValues.storageKey,
+            manifestId: outboxValues.manifestId,
+            manifestMetadata: outboxValues.manifestMetadata,
+            updatedAt: outboxValues.updatedAt,
+          },
+        });
     }
 
     if (record.outcome.kind === "usable") {
@@ -833,6 +855,94 @@ async function terminalizeAttempt(
   });
 }
 
+async function checkpointAttempt(
+  db: DrizzleDB,
+  options: CreateApiProviderExecutionHooksOptions,
+  checkpoint: ProviderAttemptCheckpoint,
+): Promise<void> {
+  assertCoordinate(checkpoint, options);
+  const callId = logicalCallId(checkpoint.coordinate, options);
+  const attemptId = attemptJournalId(callId, checkpoint.attemptOrdinal);
+  const latestExchange = checkpoint.rawExchanges.at(-1);
+  const startedAtMs = Date.parse(checkpoint.startedAt);
+  const updatedAtMs = Date.parse(checkpoint.updatedAt);
+  const checkpointRecord: ProviderAttemptRecord = {
+    coordinate: checkpoint.coordinate,
+    ...(checkpoint.context && { context: checkpoint.context }),
+    attemptOrdinal: checkpoint.attemptOrdinal,
+    attemptId: checkpoint.attemptId,
+    preparedRequest: checkpoint.preparedRequest,
+    startedAt: checkpoint.startedAt,
+    completedAt: checkpoint.updatedAt,
+    latencyMs:
+      Number.isFinite(startedAtMs) && Number.isFinite(updatedAtMs)
+        ? Math.max(0, Math.round(updatedAtMs - startedAtMs))
+        : 0,
+    outcome: {
+      kind: "transport_timeout",
+      message: `Checkpointed after tool round ${checkpoint.round}; continuation pending`,
+      retryable: true,
+    },
+    disposition: "retry_scheduled",
+    ...(checkpoint.accounting && { accounting: checkpoint.accounting }),
+    ...(checkpoint.requestId && { requestId: checkpoint.requestId }),
+    rawRequest: latestExchange?.request ?? checkpoint.preparedRequest,
+    ...(latestExchange?.response && { rawResponse: latestExchange.response }),
+    ...(checkpoint.rawExchanges.length > 0 && { rawExchanges: checkpoint.rawExchanges }),
+  };
+  const preparedEvidence = prepareProviderAttemptEvidence({
+    gameId: options.gameId,
+    ownerEpoch: options.ownerEpoch,
+    logicalCallId: callId,
+    attemptJournalId: attemptId,
+    record: checkpointRecord,
+  });
+  const outboxValues = await storeFields({
+    attemptId,
+    logicalCallId: callId,
+    gameId: options.gameId,
+    ownerEpoch: options.ownerEpoch,
+    authorityKind: options.episodeLease ? "episode_copy" : "game",
+    body: preparedEvidence.body,
+    bodySha256: preparedEvidence.bodySha256,
+    byteLength: preparedEvidence.byteLength,
+    storageKey: preparedEvidence.storageKey,
+    manifestId: preparedEvidence.manifestId,
+    manifestMetadata: preparedEvidence.metadata as unknown as Record<string, unknown>,
+    updatedAt: checkpoint.updatedAt,
+  }, {"body":"text-gzip"});
+
+  await db.transaction(async (tx) => {
+    await assertActiveOwner(tx, options);
+    const updated = await tx.update(schema.providerCallAttempts).set({
+      accounting: checkpoint.accounting ?? null,
+      providerRequestId: checkpoint.requestId ?? null,
+      updatedAt: checkpoint.updatedAt,
+    }).where(and(
+      eq(schema.providerCallAttempts.id, attemptId),
+      eq(schema.providerCallAttempts.status, "reserved"),
+      eq(schema.providerCallAttempts.ownerEpoch, options.ownerEpoch),
+    )).returning({ id: schema.providerCallAttempts.id });
+    if (updated.length === 0) {
+      throw new Error("Provider attempt checkpoint lost its active reservation");
+    }
+    await tx.insert(schema.providerAttemptEvidenceOutbox)
+      .values(outboxValues)
+      .onConflictDoUpdate({
+        target: schema.providerAttemptEvidenceOutbox.attemptId,
+        set: {
+          body: outboxValues.body,
+          bodySha256: outboxValues.bodySha256,
+          byteLength: outboxValues.byteLength,
+          storageKey: outboxValues.storageKey,
+          manifestId: outboxValues.manifestId,
+          manifestMetadata: outboxValues.manifestMetadata,
+          updatedAt: outboxValues.updatedAt,
+        },
+      });
+  });
+}
+
 async function defaultProjectSpend(
   db: DrizzleDB,
   attempt: AttemptRow,
@@ -863,6 +973,12 @@ async function defaultProjectSpend(
       outcomeKind: "indeterminate",
       attemptStatus: "indeterminate",
       indeterminateReason: attempt.indeterminateReason,
+      ...(attempt.providerRequestId !== null && {
+        providerRequestId: attempt.providerRequestId,
+      }),
+      ...(attempt.accounting !== null && {
+        accounting: attempt.accounting,
+      }),
     });
   }
   if (attempt.status !== "terminal" || !attempt.completedAt || attempt.latencyMs == null || !attempt.outcomeKind) {
@@ -936,6 +1052,12 @@ async function loadEvidenceOutboxRows(
       input.attemptId
         ? eq(schema.providerAttemptEvidenceOutbox.attemptId, input.attemptId)
         : undefined,
+      sql`EXISTS (
+        SELECT 1
+        FROM provider_call_attempts pca
+        WHERE pca.id = ${schema.providerAttemptEvidenceOutbox.attemptId}
+          AND pca.status <> 'reserved'
+      )`,
       lte(schema.providerAttemptEvidenceOutbox.nextReconciliationAt, now.toISOString()),
       or(
         isNull(schema.providerAttemptEvidenceOutbox.claimExpiresAt),
@@ -1430,6 +1552,7 @@ export function createApiProviderExecutionHooks(
     onAllocateAttemptOrdinal: (coordinate) =>
       allocateAttemptOrdinal(db, options, coordinate),
     onReserve: (intent) => reserveAttempt(db, options, intent),
+    onCheckpoint: (checkpoint) => checkpointAttempt(db, options, checkpoint),
     onTerminal: async (record) => {
       const journaled = await terminalizeAttempt(db, options, record);
       if (journaled.attempt.spendProjectionState !== "projected") {

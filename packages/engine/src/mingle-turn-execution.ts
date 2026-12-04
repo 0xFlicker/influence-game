@@ -1,6 +1,6 @@
 import { beginConversation, conversationPrompt, type ConversationPrompt } from "./open-conversation";
 import { createUUID } from "./game-state";
-import type { MingleTurnAction, MingleIntentSummary } from "./game-runner.types";
+import type { MingleTurnAction, MingleIntentSummary, RecallPromptClass } from "./game-runner.types";
 import {
   assertCanAcceptCommit,
   prepareAgentPhaseContext,
@@ -27,6 +27,15 @@ export type MingleExecutionPhase =
 
 export type MingleMovementMode = "live" | "evaluation_frozen_schedule";
 export const DEFAULT_MINGLE_BEATS = 2;
+export const MIN_THREE_BEAT_MINGLE_PLAYERS = 7;
+
+export function resolveMingleBeatsForRoster(
+  aliveCount: number,
+  explicitSessionsPerRound?: number,
+): number {
+  if (explicitSessionsPerRound !== undefined) return explicitSessionsPerRound;
+  return aliveCount >= MIN_THREE_BEAT_MINGLE_PLAYERS ? 3 : DEFAULT_MINGLE_BEATS;
+}
 
 export interface InitializedMingleExecution {
   alivePlayers: Array<{ id: UUID; name: string }>;
@@ -109,6 +118,7 @@ export async function executeMingleTurn(input: {
   totalBeats: number;
   conversationHistory: Array<{ from: string; text: string }>;
   conversation?: ConversationPrompt;
+  promptClass?: RecallPromptClass;
 }): Promise<CollectedMingleTurn> {
   const {
     ctx,
@@ -131,12 +141,16 @@ export async function executeMingleTurn(input: {
   const recipientIds = room.playerIds.filter((id) => id !== playerId);
   const recipientNames = recipientIds.map((id) => gameState.getPlayerName(id));
   const roomMates = room.playerIds.map((id) => gameState.getPlayerName(id));
+  const defaultPromptClass: RecallPromptClass =
+    gameState.round >= 2 || phase === Phase.FORMAT_MINGLE || phase === Phase.POST_VOTE_MINGLE
+      ? "strategic_decision"
+      : "ordinary_speech";
   const phaseCtx = prepareAgentPhaseContext(
     ctx,
     agent,
     playerId,
     phase,
-    "ordinary_speech",
+    input.promptClass ?? defaultPromptClass,
     undefined,
     undefined,
     {
@@ -145,10 +159,12 @@ export async function executeMingleTurn(input: {
       currentRoomId: room.roomId,
       roomMates,
       mingleIntent,
+      mingleBeat: room.beat,
+      mingleTotalBeats: totalBeats,
     },
   );
   phaseCtx.conversation = input.conversation ?? conversationPrompt(
-    { ...beginConversation(room.playerIds, `${gameState.gameId}:room:${room.roomId}:${room.beat}`, ctx.config.conversationPolicy), nextActorId: playerId },
+    { ...beginConversation(room.playerIds, `${gameState.gameId}:room:${room.roomId}:${room.beat}`, ctx.config.conversationPolicy, "mingle"), nextActorId: playerId },
     room.playerIds.map(id => ({ id, name: gameState.getPlayerName(id) })), conversationHistory, room.beat < totalBeats ? "optional" : "none");
   phaseCtx.mingleBeat = room.beat;
   phaseCtx.mingleTotalBeats = totalBeats;

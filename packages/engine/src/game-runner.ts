@@ -47,7 +47,7 @@ import {
 import { resolveFormatManifest } from "./formats";
 
 // Re-export types from the extracted module for backward compatibility
-export type { ActorWitnessV1, AgentCallOptions, AgentResponse, AgentTurnEvent, AllianceAction, AllianceActionBase, AllianceActionKind, AllianceActionOpportunity, AllianceActionOpportunityTerms, AllianceAmendAction, AllianceCounterAction, AllianceHuddlePromptContext, AllianceHuddleTurnAction, AlliancePassAction, AllianceProposalAction, AllianceProposalResponseAction, BoundaryCertificate, CandidateChoiceRequest, CandidateSelectionDecision, CheckpointBoundaryIdentityV1, CurrentAccusationRecordV1, CurrentAccusationsAccumulatorV1, EliminationContext, EliminationVoteDisclosure, EmpowerRevoteAction, FormatDecisionFallbackReason, FormatDecisionProvenance, GameCheckpointCapsule, GameCheckpointKind, GameRunnerOptions, GameStreamEvent, GameStateSnapshot, HouseGameplaySummaryContext, HouseGameplaySummaryResult, HouseSummaryKind, IAgent, MingleInboxReplay, MingleIntentAction, MingleIntentSummary, MinglePreferredRoomSize, MingleTurnAction, PhaseAccumulatorRegistryV1, PhaseContext, PlayerAllianceContext, PlayerAllianceContextAlliance, PlayerAllianceContextProposal, PlayerAllianceContextTerms, PlayerContinuityCapsule, PlayerPowerActionMemoryEntry, PlayerRoundHistoryEntry, PowerActionDecision, PowerActionOptions, PowerLobbyExposure, PrivateDecisionTrace, PrivateDecisionTraceActor, PrivateDecisionTraceActorRole, PrivateDecisionTraceBoundary, PrivateDecisionTraceContext, PrivateDecisionTraceMessage, PrivateDecisionTraceToolCall, PrivateTraceSink, PromptReuseReceipt, ProviderReasoningSummary, ProviderReasoningSummaryMode, RecentDecisionContextEntry, RuntimeSnapshotV1, StrategicLens, StrategicDecisionMetadata, TargetDecision, TokenCostCursor, TranscriptDialogueContext, TranscriptDialogueContextV1, TranscriptDialogueKind, TranscriptEntry, TranscriptWatermarkV1, RecallPromptClass, RecallContinuitySnapshot, RecallBoardContractFacts, RecallProtectedHuddleOutcome, RecallHotMessage, RecallHistoryDialogueEvidence, RecallPlanBudgetLedger, RecallPlanProtectedLane, RecallPlanHotLane, RecallPlanHistoryLane, RecallPlanReceipt, RecallPlan, TwoNamesInitialNamesDecision, TwoNamesOverrideDecision, TwoNamesTargetDecision } from "./game-runner.types";
+export type { ActorWitnessV1, AgentCallOptions, AgentResponse, AgentTurnEvent, AllianceAction, AllianceActionBase, AllianceActionKind, AllianceActionOpportunity, AllianceActionOpportunityTerms, AllianceAmendAction, AllianceCounterAction, AllianceHuddlePromptContext, AllianceHuddleTurnAction, AlliancePassAction, AllianceProposalAction, AllianceProposalResponseAction, BoundaryCertificate, CandidateChoiceRequest, CandidateSelectionDecision, CheckpointBoundaryIdentityV1, CurrentAccusationRecordV1, CurrentAccusationsAccumulatorV1, EliminationContext, EliminationVoteDisclosure, EmpowerRevoteAction, FormatDecisionFallbackReason, FormatDecisionProvenance, GameCheckpointCapsule, GameCheckpointKind, GameRunnerOptions, GameStreamEvent, GameStateSnapshot, HouseGameplaySummaryContext, HouseGameplaySummaryResult, HouseSummaryKind, IAgent, MingleInboxReplay, MingleIntentAction, MingleIntentSummary, MinglePreferredRoomSize, MingleTurnAction, PhaseAccumulatorRegistryV1, PhaseContext, PlayerAllianceContext, PlayerAllianceContextAlliance, PlayerAllianceContextProposal, PlayerAllianceContextTerms, PlayerContinuityCapsule, PowerActionDecision, PowerActionOptions, PowerLobbyExposure, PrivateDecisionTrace, PrivateDecisionTraceActor, PrivateDecisionTraceActorRole, PrivateDecisionTraceBoundary, PrivateDecisionTraceContext, PrivateDecisionTraceMessage, PrivateDecisionTraceToolCall, PrivateTraceSink, PromptReuseReceipt, ProviderReasoningSummary, ProviderReasoningSummaryMode, RecentDecisionContextEntry, RuntimeSnapshotV1, StrategicLens, StrategicDecisionMetadata, TargetDecision, TokenCostCursor, TranscriptDialogueContext, TranscriptDialogueContextV1, TranscriptDialogueKind, TranscriptEntry, TranscriptWatermarkV1, RecallPromptClass, RecallContinuitySnapshot, RecallBoardContractFacts, RecallProtectedHuddleOutcome, RecallHotMessage, RecallHistoryDialogueEvidence, RecallPlanBudgetLedger, RecallPlanProtectedLane, RecallPlanHotLane, RecallPlanHistoryLane, RecallPlanReceipt, RecallPlan, TwoNamesInitialNamesDecision, TwoNamesOverrideDecision, TwoNamesTargetDecision } from "./game-runner.types";
 export type {
   HouseNarrativeTurnContext,
   HouseSummaryAttemptResult,
@@ -240,6 +240,7 @@ export class GameRunner {
   private readonly durableTurnStore?: DurableGameTurnStore;
   private readonly prepareVisualTurn?: GameRunnerOptions["prepareVisualTurn"];
   private readonly prepareVisualBoundary?: GameRunnerOptions["prepareVisualBoundary"];
+  private readonly prepareCommitContinuity?: GameRunnerOptions["prepareCommitContinuity"];
   private durableTurnSnapshot: DurableGameTurnSnapshotV1 | null = null;
   private frozenRetrospective: FrozenRetrospectiveGame | null = null;
   private readonly retrospectiveCancellation = new AbortController();
@@ -256,6 +257,12 @@ export class GameRunner {
   private houseNarrativeContinuity: HouseNarrativeContinuityV2;
   /** Mingle room messages keyed by recipient */
   private mingleInbox = new Map<UUID, Array<{ from: string; text: string }>>();
+  /** Optional dense embeddings keyed by dialogue entrySequence */
+  private readonly memoryEmbeddings = new Map<number, readonly number[]>();
+  /** Optional dense query embeddings keyed by contestant actorId for passive RecallPlan ranking */
+  private readonly actorQueryEmbeddings = new Map<UUID, readonly number[]>();
+  /** Optional frozen document-vector sequence allowlists keyed by contestant actorId */
+  private readonly actorAllowedEmbeddedSequences = new Map<UUID, readonly number[]>();
   /** Ordered list of eliminated player names */
   private readonly eliminationOrder: string[] = [];
   /** Canonical player IDs in elimination order, independent of display names. */
@@ -324,6 +331,7 @@ export class GameRunner {
     }
     this.prepareVisualTurn = options.prepareVisualTurn;
     this.prepareVisualBoundary = options.prepareVisualBoundary;
+    this.prepareCommitContinuity = options.prepareCommitContinuity;
     this.durableEventSink = options.durableEventSink;
     this.durableCheckpointSink = options.durableCheckpointSink;
     this.beforeAcceptedCommit = options.beforeAcceptedCommit;
@@ -416,6 +424,129 @@ export class GameRunner {
   setStreamListener(listener: (event: GameStreamEvent) => void): void {
     this.streamListener = listener;
     this.logger.setStreamListener(listener);
+  }
+
+  /** Attach or refresh dense dialogue embeddings keyed by transcript `entrySequence`. */
+  setMemoryEmbeddings(embeddingsBySequence: ReadonlyMap<number, readonly number[]>): void {
+    for (const [seq, vec] of embeddingsBySequence) {
+      this.memoryEmbeddings.set(seq, vec);
+    }
+    this.contextBuilder.setMemoryEmbeddings(embeddingsBySequence);
+  }
+
+  /** Sorted canonical `entrySequence` IDs currently backed by dense document vectors in memory. */
+  getMemoryEmbeddingSequences(): number[] {
+    return [...this.memoryEmbeddings.keys()].sort((a, b) => a - b);
+  }
+
+  /** Union of canonical `entrySequence` IDs required by restored continuity capsules for the active turn. */
+  getRequiredPassiveEmbeddedSequences(): Set<number> {
+    const out = new Set<number>();
+    for (const seqs of this.actorAllowedEmbeddedSequences.values()) {
+      for (const seq of seqs) out.add(seq);
+    }
+    return out;
+  }
+
+  /** Attach or clear an actor's frozen document-vector sequence allowlist. */
+  setActorAllowedEmbeddedSequences(
+    actorId: UUID,
+    sequences: readonly number[] | null | undefined,
+  ): void {
+    if (Array.isArray(sequences)) {
+      this.actorAllowedEmbeddedSequences.set(actorId, [...sequences]);
+    } else {
+      this.actorAllowedEmbeddedSequences.delete(actorId);
+    }
+    this.contextBuilder.setActorAllowedEmbeddedSequences(actorId, sequences);
+  }
+
+  /** Attach or clear an actor's dense query embedding for passive `RecallPlan` hybrid scoring. */
+  setActorQueryEmbedding(actorId: UUID, embedding: readonly number[] | null): void {
+    if (embedding) this.actorQueryEmbeddings.set(actorId, embedding);
+    else this.actorQueryEmbeddings.delete(actorId);
+    this.contextBuilder.setActorQueryEmbedding(actorId, embedding);
+  }
+
+  /**
+   * Build deterministic, typed passive-recall query strings for each active contestant/juror
+   * from board roles, shared alliances, typed belief stances, and recent room/public dialogue.
+   */
+  getPassiveRecallQueriesByActor(): ReadonlyMap<
+    UUID,
+    { round: number; phase: Phase; queryText: string }
+  > {
+    return this.buildPassiveRecallQueriesForContext(
+      this.gameState,
+      this.logger,
+      this.contextBuilder,
+      this.agents,
+    );
+  }
+
+  private buildPassiveRecallQueriesForContext(
+    gameState: GameState,
+    logger: TranscriptLogger,
+    contextBuilder: ContextBuilder,
+    agents: ReadonlyMap<UUID, IAgent>,
+  ): ReadonlyMap<UUID, { round: number; phase: Phase; queryText: string }> {
+    const out = new Map<UUID, { round: number; phase: Phase; queryText: string }>();
+    const activeIds = new Set<UUID>([
+      ...gameState.getAlivePlayerIds(),
+      ...contextBuilder.getActiveJury().map((j) => j.playerId),
+    ]);
+    const phase = logger.transcript.at(-1)?.phase ?? Phase.LOBBY;
+    const round = gameState.round;
+    const aliveIds = new Set<UUID>(gameState.getAlivePlayerIds());
+
+    const finalistIds =
+      gameState.endgameStage === "judgment" ? gameState.getAlivePlayerIds() : [];
+
+    for (const actorId of activeIds) {
+      const agent = agents.get(actorId);
+      const continuity = agent?.getRecallContinuitySnapshot?.();
+      const baseCtx = contextBuilder.buildPassiveRecallContextInputs(actorId);
+      const segments: string[] = [`R${round} ${phase}`];
+
+      if (baseCtx.empoweredId) {
+        segments.push(`empowered ${gameState.getPlayerName(baseCtx.empoweredId)}`);
+      }
+      for (const cid of baseCtx.councilCandidates ?? []) {
+        segments.push(`council ${gameState.getPlayerName(cid)}`);
+      }
+      for (const fid of finalistIds) {
+        segments.push(`finalist ${gameState.getPlayerName(fid)}`);
+      }
+      if (baseCtx.allianceContext) {
+        for (const alliance of baseCtx.allianceContext.activeAlliances) {
+          segments.push(`alliance ${alliance.name} ${alliance.memberNames.join(" ")}`);
+        }
+      }
+      if (continuity) {
+        if (continuity.beliefLedger.posture) {
+          segments.push(`posture ${continuity.beliefLedger.posture}`);
+        }
+        for (const entry of continuity.beliefLedger.entries) {
+          if (!aliveIds.has(entry.targetPlayerId)) continue;
+          if (entry.stance !== "neutral") {
+            segments.push(`${entry.stance} ${entry.targetPlayerName}`);
+          }
+        }
+      }
+      for (const hot of (baseCtx.mingleMessages ?? []).slice(-3)) {
+        segments.push(`${hot.from}: ${hot.text}`);
+      }
+      for (const pub of (baseCtx.publicTranscriptContext ?? []).slice(-3)) {
+        segments.push(`${pub.from}: ${pub.text}`);
+      }
+      segments.push("promise deal commitment alliance target vote");
+
+      const queryText = segments.join(" | ").slice(0, 1200).trim();
+      if (queryText.length > 0) {
+        out.set(actorId, { round, phase, queryText });
+      }
+    }
+    return out;
   }
 
   /**
@@ -1163,12 +1294,20 @@ export class GameRunner {
     );
 
     const livingPlayerNames = this.gameState.getAlivePlayers().map((player) => player.name);
+    this.actorQueryEmbeddings.clear();
+    this.actorAllowedEmbeddedSequences.clear();
     for (const capsule of snapshot.execution.playerContinuityCapsules) {
       const agent = this.agents.get(capsule.playerId);
       if (!agent?.restoreContinuityCapsule) {
         throw new Error(`Missing agent for durable continuity ${capsule.playerName}/${capsule.playerId}`);
       }
       agent.restoreContinuityCapsule(capsule, { livingPlayerNames });
+      if (capsule.passiveQueryEmbedding && capsule.passiveQueryEmbedding.length > 0) {
+        this.setActorQueryEmbedding(capsule.playerId, capsule.passiveQueryEmbedding);
+      } else {
+        this.contextBuilder.setActorQueryEmbedding(capsule.playerId, null);
+      }
+      this.setActorAllowedEmbeddedSequences(capsule.playerId, capsule.passiveEmbeddedSequences);
     }
     this.houseNarrativeContinuity = snapshot.execution.houseNarrativeContinuity
       ? structuredClone(snapshot.execution.houseNarrativeContinuity)
@@ -1281,6 +1420,15 @@ export class GameRunner {
         } : {}),
       }];
     }));
+    if (this.memoryEmbeddings.size > 0) {
+      contextBuilder.setMemoryEmbeddings(this.memoryEmbeddings);
+    }
+    for (const [actorId, vec] of this.actorQueryEmbeddings) {
+      contextBuilder.setActorQueryEmbedding(actorId, vec);
+    }
+    for (const [actorId, seqs] of this.actorAllowedEmbeddedSequences) {
+      contextBuilder.setActorAllowedEmbeddedSequences(actorId, seqs);
+    }
   }
 
   private durableMingleTranscript(snapshot: DurableGameTurnSnapshotV1): readonly TranscriptEntry[] {
@@ -1348,6 +1496,17 @@ export class GameRunner {
       gameState,
       base.canonicalEvents,
     );
+    for (const capsule of base.execution.playerContinuityCapsules) {
+      if (capsule.passiveQueryEmbedding && capsule.passiveQueryEmbedding.length > 0) {
+        contextBuilder.setActorQueryEmbedding(capsule.playerId, capsule.passiveQueryEmbedding);
+      } else {
+        contextBuilder.setActorQueryEmbedding(capsule.playerId, null);
+      }
+      contextBuilder.setActorAllowedEmbeddedSequences(
+        capsule.playerId,
+        capsule.passiveEmbeddedSequences,
+      );
+    }
     const formatKernelState = buildFormatKernelStateForResume({
       actorCoordinate,
       canonicalEvents: base.canonicalEvents,
@@ -1473,6 +1632,28 @@ export class GameRunner {
         );
       }
       await this.tickPhaseActor();
+      if (
+        this.prepareCommitContinuity
+        && nextCursor.kind !== "retrospective"
+        && nextCursor.kind !== "terminal"
+      ) {
+        const queriesByActor = this.buildPassiveRecallQueriesForContext(
+          scratch.context.gameState,
+          scratch.context.logger,
+          scratch.context.contextBuilder,
+          scratch.context.agents,
+        );
+        await this.prepareCommitContinuity({
+          turnSequence: intent.turnSequence,
+          baseDialogueSequence: base.execution.heads.dialogueSequence,
+          committedTranscriptEntries: base.transcriptEntries,
+          stagedTranscriptEntries: scratch.context.logger.transcript.slice(
+            base.transcriptEntries.length,
+          ),
+          queriesByActor,
+          agents: scratch.context.agents,
+        });
+      }
       effects = scratch.readEffects();
       xstateSnapshot = toDurableJsonObject(scratch.actor.getPersistedSnapshot());
     } finally {

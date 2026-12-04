@@ -331,7 +331,7 @@ describe("free queue season admission", () => {
     expect(gameConfig.maxPlayers).toBe(12);
     expect(gameConfig.modelRouting.defaultManifest[0]).toEqual({
       catalogId: "openai:gpt-6-luna",
-      reasoningPolicy: "action-policy",
+      reasoningPolicy: "medium",
     });
     expect(gameConfig.modelRouting.defaultManifest).toEqual([
       gameConfig.modelRouting.defaultManifest[0],

@@ -2,14 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { ContextBuilder } from "../context-builder";
 import { GameState } from "../game-state";
 import type {
-  CompactStrategyApplicationResult,
-  CompactStrategyCandidate,
-  CompactStrategyDecisionBoundary,
-  CompactStrategyState,
+  CognitionTurnApplicationResult,
+  CognitionTurnCandidate,
   IAgent,
   MingleTurnAction,
   PhaseContext,
+  PlayerBeliefLedger,
   RecallContinuitySnapshot,
+  SceneTacticalNote,
 } from "../game-runner.types";
 import {
   commitMingleTurnMovements,
@@ -24,10 +24,11 @@ import { MockAgent } from "./mock-agent";
 import { beginMingleWindow, advanceMingleWindow, finishMingleWindow, type MingleWindowState } from "../phases/mingle";
 import { emptyRecallContinuitySnapshot } from "../context-recall-plan";
 import {
-  applyStrategyCandidate,
-  cloneCompactStrategyState,
-  createOpeningStrategyState,
-} from "../strategy-state";
+  applyCognitionTurnUpdate,
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+  createOpeningBeliefLedger,
+} from "../player-belief-ledger";
 
 const PLAYERS = [
   { id: "a", name: "A" },
@@ -40,7 +41,8 @@ const PLAYERS = [
 class TurnAgent {
   readonly histories: Array<Array<{ from: string; text: string }>> = [];
   readonly contexts: PhaseContext[] = [];
-  private compactStrategyState = createOpeningStrategyState();
+  private beliefLedger = createOpeningBeliefLedger();
+  private tacticalNotes: SceneTacticalNote[] = [];
 
   constructor(
     readonly id: UUID,
@@ -53,15 +55,25 @@ class TurnAgent {
   getRecallContinuitySnapshot(): RecallContinuitySnapshot {
     return emptyRecallContinuitySnapshot();
   }
-  getCompactStrategyState(): CompactStrategyState {
-    return cloneCompactStrategyState(this.compactStrategyState);
+  getBeliefLedger(): PlayerBeliefLedger {
+    return cloneBeliefLedger(this.beliefLedger);
   }
-  commitCompactStrategyCandidate(
-    boundary: CompactStrategyDecisionBoundary,
-    candidate: CompactStrategyCandidate,
-  ): CompactStrategyApplicationResult {
-    const result = applyStrategyCandidate(this.compactStrategyState, boundary, candidate);
-    this.compactStrategyState = result.state;
+  getSceneTacticalNotes(): SceneTacticalNote[] {
+    return cloneSceneTacticalNotes(this.tacticalNotes);
+  }
+  commitCognitionCandidate(
+    candidate: CognitionTurnCandidate,
+  ): CognitionTurnApplicationResult {
+    const result = applyCognitionTurnUpdate(this.beliefLedger, this.tacticalNotes, {
+      selfId: this.id,
+      round: 1,
+      phase: Phase.MINGLE_I,
+      action: "mingle-turn",
+      roster: PLAYERS,
+      candidate,
+    });
+    this.beliefLedger = result.ledger;
+    this.tacticalNotes = result.sceneTacticalNotes;
     return result;
   }
   async takeMingleTurn(
@@ -105,7 +117,7 @@ function harness() {
     gotoRoomId: 3,
     gotoPlayerName: null,
     thinking: "move later",
-    strategyDelta: "Use movement to test whether B follows.",
+    tacticalNote: "Use movement to test whether B follows.",
   }]);
   const b = new TurnAgent("b", "B", [{
     message: "B answers",
@@ -113,7 +125,7 @@ function harness() {
     gotoRoomId: null,
     gotoPlayerName: null,
     thinking: "stay",
-    strategyDelta: "Hold the room and make A reveal the plan.",
+    tacticalNote: "Hold the room and make A reveal the plan.",
   }]);
   const agents = new Map<UUID, IAgent>([
     ["a", a as unknown as IAgent],
@@ -220,14 +232,14 @@ describe("shared Mingle turn execution", () => {
     expect(mingleInbox.get("b")).toEqual([{ from: "A", text: "A opens" }]);
     expect(logger.transcript.filter((entry) => entry.scope === "mingle").map((entry) => entry.text))
       .toEqual(["A opens", "B answers"]);
-    expect(a.getCompactStrategyState()).toMatchObject({
-      revision: 1,
-      deltas: ["Use movement to test whether B follows."],
-    });
-    expect(b.getCompactStrategyState()).toMatchObject({
-      revision: 1,
-      deltas: ["Hold the room and make A reveal the plan."],
-    });
+    expect(a.getBeliefLedger().revision).toBe(1);
+    expect(a.getSceneTacticalNotes().map((n) => n.note)).toEqual([
+      "Use movement to test whether B follows.",
+    ]);
+    expect(b.getBeliefLedger().revision).toBe(1);
+    expect(b.getSceneTacticalNotes().map((n) => n.note)).toEqual([
+      "Hold the room and make A reveal the plan.",
+    ]);
 
     const frozenRooms = new Map<UUID, number>([["a", 2], ["b", 2]]);
     const frozen = commitMingleTurnMovements({
@@ -324,6 +336,156 @@ describe("shared Mingle turn execution", () => {
       conversationHistory: [],
     })).rejects.toThrow("stale execution owner");
 
-    expect(a.getCompactStrategyState()).toEqual(createOpeningStrategyState());
+    expect(a.getBeliefLedger()).toEqual(createOpeningBeliefLedger());
+    expect(a.getSceneTacticalNotes()).toEqual([]);
+  });
+
+  test("uses 3 Mingle beats with 7+ alive players, tapers to 2 beats at 5-6, and latches movement intents across turns in a beat", async () => {
+    const sevenPlayers = [
+      { id: "p1", name: "Atlas" },
+      { id: "p2", name: "Mira" },
+      { id: "p3", name: "Vera" },
+      { id: "p4", name: "Sage" },
+      { id: "p5", name: "Kael" },
+      { id: "p6", name: "Lyra" },
+      { id: "p7", name: "Wren" },
+    ];
+    const { ctx } = harness();
+    ctx.gameState = new GameState(sevenPlayers);
+    ctx.gameState.startRound();
+    ctx.logger = new TranscriptLogger(ctx.gameState);
+    ctx.contextBuilder = new ContextBuilder(ctx.gameState, ctx.logger, ctx.mingleInbox, sevenPlayers.length);
+    ctx.houseInterviewer = new TemplateHouseInterviewer();
+
+    let callsForP1 = 0;
+    const p1Agent = new MockAgent("p1", "Atlas");
+    p1Agent.takeMingleTurn = async () => {
+      callsForP1 += 1;
+      if (callsForP1 === 1) {
+        // Queue move to Room 2 on first turn in Beat 1
+        return { message: "Let's check Room 2 next.", noReply: false, recipientId: null, replyToContributionId: null, gotoRoomId: 2, gotoPlayerName: null, thinking: "queue move" };
+      }
+      // Subsequent pass in same beat leaves goto fields null -> must NOT erase queued Room 2 move!
+      return { message: null, noReply: true, recipientId: null, replyToContributionId: null, gotoRoomId: null, gotoPlayerName: null, thinking: "keep queued move" };
+    };
+    ctx.agents = new Map(sevenPlayers.map((p) => [p.id, p.id === "p1" ? p1Agent : new MockAgent(p.id, p.name)]));
+
+    let win = await beginMingleWindow(ctx, Phase.FORMAT_MINGLE);
+    expect(win?.beats).toBe(3);
+    while (win && win.nextBeat === 1) {
+      win = await advanceMingleWindow(ctx, win);
+    }
+    expect(win?.nextBeat).toBe(2);
+    expect(win?.roomByPlayerId["p1"]).toBe(2);
+  });
+
+  test("preserves strict room privacy across Mingle beats and tags inbox messages with beat, room, and occupants", async () => {
+    const fivePlayers = [
+      { id: "nyx", name: "Nyx" },
+      { id: "kael", name: "Kael" },
+      { id: "vera", name: "Vera" },
+      { id: "vex", name: "Vex" },
+      { id: "rune", name: "Rune" },
+    ];
+    const { ctx } = harness();
+    ctx.gameState = new GameState(fivePlayers);
+    ctx.gameState.startRound();
+    ctx.logger = new TranscriptLogger(ctx.gameState);
+    ctx.mingleInbox.clear();
+    ctx.contextBuilder = new ContextBuilder(ctx.gameState, ctx.logger, ctx.mingleInbox, fivePlayers.length);
+    ctx.houseInterviewer = new (class extends TemplateHouseInterviewer {
+      override async assignMingleRooms() {
+        return {
+          rooms: [
+            { roomId: 1, playerIds: ["nyx", "kael"] },
+            { roomId: 2, playerIds: ["vera", "vex"] },
+            { roomId: 3, playerIds: ["rune"] },
+          ],
+        };
+      }
+    })();
+
+    const pass = (gotoRoomId: number | null = null): MingleTurnAction => ({
+      thinking: "pass",
+      message: null,
+      noReply: true,
+      recipientId: null,
+      replyToContributionId: null,
+      gotoRoomId,
+      gotoPlayerName: null,
+    });
+    const say = (message: string, gotoRoomId: number | null = null): MingleTurnAction => ({
+      thinking: "speak",
+      message,
+      noReply: false,
+      recipientId: null,
+      replyToContributionId: null,
+      gotoRoomId,
+      gotoPlayerName: null,
+    });
+
+    const nyx = new TurnAgent("nyx", "Nyx", [
+      pass(), // Beat 1 Room 1
+      pass(), // Beat 1 Room 1 reply pass
+      say("ROOM1_BEAT2_GREETING"), // Beat 2 Room 1
+      pass(),
+      pass(),
+    ]);
+    const kael = new TurnAgent("kael", "Kael", [
+      say("ROOM1_BEAT1_ATLAS_PLAN"), // Beat 1 Room 1 (Vera not present!)
+      pass(),
+      pass(),
+      pass(),
+    ]);
+    const vera = new TurnAgent("vera", "Vera", [
+      say("Let's check Room 1 next.", 1), // Beat 1 Room 2 -> queues move to Room 1
+      pass(), // Beat 1 pass keeps queued move to Room 1
+      pass(), // Beat 2 Room 1
+      pass(),
+    ]);
+    const vex = new TurnAgent("vex", "Vex", [
+      say("ROOM2_BEAT1_MIRA_PLAN"), // Beat 1 Room 2 (Nyx & Kael not present!)
+      pass(),
+      pass(),
+      pass(),
+    ]);
+    const rune = new TurnAgent("rune", "Rune", [pass(), pass(), pass()]);
+
+    ctx.agents = new Map<UUID, IAgent>([
+      ["nyx", nyx as unknown as IAgent],
+      ["kael", kael as unknown as IAgent],
+      ["vera", vera as unknown as IAgent],
+      ["vex", vex as unknown as IAgent],
+      ["rune", rune as unknown as IAgent],
+    ]);
+
+    let win = await beginMingleWindow(ctx, Phase.FORMAT_MINGLE);
+    expect(win?.beats).toBe(2);
+    while (win && win.nextBeat <= win.beats) {
+      win = await advanceMingleWindow(ctx, win);
+    }
+    if (win) await finishMingleWindow(ctx, win);
+
+    // Vera moved to Room 1 in Beat 2
+    const veraBeat2Contexts = vera.contexts.filter((c) => c.mingleBeat === 2);
+    expect(veraBeat2Contexts.length).toBeGreaterThan(0);
+    const veraLatestBeat2 = veraBeat2Contexts.at(-1)!;
+    expect(veraLatestBeat2.currentRoomId).toBe(1);
+
+    // Vera retains Vex's Beat 1 Room 2 message with exact beat/room/occupant provenance,
+    // and NEVER receives Kael's Beat 1 Room 1 message before she entered Room 1.
+    expect(veraLatestBeat2.mingleMessages).toContainEqual({
+      from: "Vex",
+      text: "ROOM2_BEAT1_MIRA_PLAN",
+      beat: 1,
+      roomId: 2,
+      roomParticipants: ["Vera", "Vex"],
+    });
+    expect(JSON.stringify(veraLatestBeat2)).not.toContain("ROOM1_BEAT1_ATLAS_PLAN");
+
+    // Nyx and Kael NEVER receive Vex's Room 2 message even after Vera joins Room 1 in Beat 2.
+    for (const outsiderCtx of [...nyx.contexts, ...kael.contexts, ...rune.contexts]) {
+      expect(JSON.stringify(outsiderCtx)).not.toContain("ROOM2_BEAT1_MIRA_PLAN");
+    }
   });
 });

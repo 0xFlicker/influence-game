@@ -308,13 +308,13 @@ describe("named alliance member-safe context", () => {
       actorId: "alice" as UUID,
       promptClass: "strategic_decision",
       continuity: {
-        compactStrategy: {
-          lifecycle: "opening",
-          baseline: null,
-          deltas: [],
-          priorEpoch: null,
+        beliefLedger: {
+          version: 1,
+          posture: null,
+          entries: [],
           revision: 0,
         },
+        sceneTacticalNotes: [],
       },
       phaseContext: aliceContext,
       transcript: [],
@@ -394,13 +394,13 @@ describe("named alliance member-safe context", () => {
     ).toEqual([]);
 
     const emptyContinuity = {
-      compactStrategy: {
-        lifecycle: "opening" as const,
-        baseline: null,
-        deltas: [],
-        priorEpoch: null,
+      beliefLedger: {
+        version: 1 as const,
+        posture: null,
+        entries: [],
         revision: 0,
       },
+      sceneTacticalNotes: [],
     };
     const alicePlan = compileRecallPlan({
       actorId: "alice" as UUID,

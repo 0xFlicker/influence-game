@@ -394,10 +394,42 @@ function artifactCardsFromRow(
   },
 ): PublicWatchIntelligenceCard[] {
   if (row.artifactType === "strategy") {
-    // Capture stores proposals, not the post-guard strategy application result.
+    if (row.eventSequence === null) return [];
+    if (
+      row.payload.stage === "belief_update"
+      && row.payload.cognitionCandidate
+      && typeof row.payload.cognitionCandidate === "object"
+      && !Array.isArray(row.payload.cognitionCandidate)
+    ) {
+      const candidate = row.payload.cognitionCandidate as Record<string, unknown>;
+      const tacticalNote = normalizeText(candidate.tacticalNote);
+      const posture = normalizeText(candidate.posture);
+      const text =
+        tacticalNote && tacticalNote !== "null"
+          ? tacticalNote
+          : posture && posture !== "null"
+            ? posture
+            : null;
+      if (!text) return [];
+      return [{
+        id: row.id,
+        kind: "strategy",
+        source: "cognitive_artifact",
+        actorPlayerId: context.actorPlayerId,
+        title: `Tactical shift · ${actionTitle(row.action, "Decision")}`,
+        text,
+        context: contextPrecision(row.round, row.phase, context.round, context.phase),
+        ...(row.round !== null && { round: row.round }),
+        ...(row.phase && { phase: row.phase }),
+        action: row.action,
+        eventSequence: row.eventSequence,
+        createdAt: row.createdAt,
+      }];
+    }
+    // Legacy historical capture stores proposals, not the post-guard strategy application result.
     // Only project the delta text; never expose the private state or trace.
     const candidate = row.payload.strategyCandidate;
-    if (row.eventSequence === null || row.payload.stage !== "proposal"
+    if (row.payload.stage !== "proposal"
       || !candidate || typeof candidate !== "object" || Array.isArray(candidate)
       || !("operation" in candidate) || candidate.operation !== "delta"
       || !("submittedValue" in candidate)) return [];

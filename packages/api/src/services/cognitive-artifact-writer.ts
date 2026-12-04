@@ -65,6 +65,9 @@ function captureMetadata(trace: PrivateDecisionTrace): Record<string, unknown> {
     ...(trace.phase && { phase: trace.phase }),
     ...(trace.round !== undefined && { round: trace.round }),
     ...(trace.decisionId && { decisionId: trace.decisionId }),
+    ...(trace.boundary?.finalEventSequence !== undefined && {
+      eventSequence: trace.boundary.finalEventSequence,
+    }),
     traceCreatedAt: trace.createdAt,
   };
 }
@@ -73,6 +76,16 @@ function extractStrategyPayload(
   trace: PrivateDecisionTrace,
   capture: Record<string, unknown>,
 ): Record<string, unknown> | null {
+  if (trace.cognitionCandidate) {
+    return {
+      capture,
+      stage: "belief_update",
+      cognitionCandidate: trace.cognitionCandidate,
+      ...(trace.toolExchangeHistory?.length
+        ? { toolExchangeHistory: trace.toolExchangeHistory }
+        : {}),
+    };
+  }
   if (!trace.strategyCandidate) return null;
   return {
     capture,
@@ -89,6 +102,9 @@ export function extractCognitiveArtifactDrafts(
   const reasoningContext = nonEmptyText(trace.reasoningContext);
   const providerReasoningSummary = nonEmptyText(trace.providerReasoningSummary?.text);
   const thinking = nonEmptyText(trace.emittedThinking);
+  const toolExchangeHistory = trace.toolExchangeHistory?.length
+    ? trace.toolExchangeHistory
+    : undefined;
 
   if (reasoningContext || providerReasoningSummary) {
     drafts.push({
@@ -96,6 +112,10 @@ export function extractCognitiveArtifactDrafts(
       payload: {
         ...(reasoningContext && { reasoningContext }),
         ...(providerReasoningSummary && { reasoningSummary: providerReasoningSummary }),
+        ...(toolExchangeHistory && {
+          toolCallCount: toolExchangeHistory.length,
+          toolNames: toolExchangeHistory.map((step) => step.toolName),
+        }),
         capture,
       },
     });
@@ -144,11 +164,32 @@ async function loadActorMetadata(
       eq(schema.gamePlayers.gameId, gameId),
     )))[0];
 
-  if (!player) return {};
+  if (player) {
+    return {
+      actorPlayerId: player.id,
+      ...(player.userId && { actorUserId: player.userId }),
+      ...(player.agentProfileId && { actorAgentProfileId: player.agentProfileId }),
+    };
+  }
+
+  // Werewolf seats live in werewolf_lobby_seats (no FK row in game_players).
+  const [werewolfSeat] = await db
+    .select({
+      agentProfileId: schema.werewolfLobbySeats.agentProfileId,
+    })
+    .from(schema.werewolfLobbySeats)
+    .where(and(
+      eq(schema.werewolfLobbySeats.id, actorId),
+      eq(schema.werewolfLobbySeats.gameId, gameId),
+    ));
+  if (!werewolfSeat?.agentProfileId) return {};
+  const [profile] = await db
+    .select({ userId: schema.agentProfiles.userId })
+    .from(schema.agentProfiles)
+    .where(eq(schema.agentProfiles.id, werewolfSeat.agentProfileId));
   return {
-    actorPlayerId: player.id,
-    ...(player.userId && { actorUserId: player.userId }),
-    ...(player.agentProfileId && { actorAgentProfileId: player.agentProfileId }),
+    actorAgentProfileId: werewolfSeat.agentProfileId,
+    ...(profile?.userId && { actorUserId: profile.userId }),
   };
 }
 
@@ -188,7 +229,10 @@ export async function writeCognitiveArtifactsForTrace(
 
   try {
     const actorMetadata = await loadActorMetadata(db, input.gameId, input.trace);
-    const eventSequence = input.eventSequence ?? input.trace.boundary?.finalEventSequence;
+    const isWerewolfTrace = input.trace.action.startsWith("werewolf.");
+    const eventSequence = isWerewolfTrace
+      ? undefined
+      : (input.eventSequence ?? input.trace.boundary?.finalEventSequence);
     const artifactIds: string[] = [];
     const degradedArtifactIds: string[] = [];
 

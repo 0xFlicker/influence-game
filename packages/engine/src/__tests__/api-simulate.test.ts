@@ -127,7 +127,7 @@ describe("API-backed simulation config", () => {
 
     expect(args.providerManifest).toBeUndefined();
     expect(buildGameCreateBody(args).providerManifest).toEqual([
-      { catalogId: "openai:gpt-5-nano", reasoningPolicy: "action-policy" },
+      { catalogId: "openai:gpt-5-nano", reasoningPolicy: "medium" },
     ]);
   });
 

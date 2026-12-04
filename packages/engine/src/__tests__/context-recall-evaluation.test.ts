@@ -64,11 +64,8 @@ function makeTextOpenAIStub(requests: Array<Record<string, unknown>>): OpenAI {
               text: JSON.stringify({
                 thinking: "Stay with Mira; pressure Vera.",
                 message: "I ask the jury to remember the pair.",
-                ...(Object.prototype.hasOwnProperty.call(properties, "strategy")
-                  ? { strategy: "Keep Mira close and make Vera the accountable endgame threat." }
-                  : {}),
-                ...(Object.prototype.hasOwnProperty.call(properties, "strategyDelta")
-                  ? { strategyDelta: null }
+                ...(Object.prototype.hasOwnProperty.call(properties, "posture")
+                  ? { posture: null, tacticalNote: null, beliefUpdates: [] }
                   : {}),
               }),
               annotations: [],
@@ -82,24 +79,13 @@ function makeTextOpenAIStub(requests: Array<Record<string, unknown>>): OpenAI {
 
 function seedAgentContinuity(agent: InfluenceAgent, entry: RecallBaselineCase): void {
   const continuity = entry.continuity;
-  agent.restoreContinuityCapsule(
-    {
-      version: 2,
-      playerId: agent.id,
-      playerName: agent.name,
-      compactStrategy: continuity.compactStrategy,
-      notes: [],
-      relationships: {
-        allies: ["Mira"],
-        threats: ["Vera", "Nyx"],
-      },
-      powerActionMemory: [],
-      roundHistory: [],
-    },
-    {
-      livingPlayerNames: entry.phaseContext.alivePlayers.map((player) => player.name),
-    },
-  );
+  agent.restoreContinuityCapsule({
+    version: 3,
+    playerId: agent.id,
+    playerName: agent.name,
+    beliefLedger: continuity.beliefLedger,
+    sceneTacticalNotes: continuity.sceneTacticalNotes,
+  });
 }
 
 function compileCasePlan(entry: RecallBaselineCase, transcript: readonly TranscriptEntry[] = []): RecallPlan {
@@ -228,7 +214,7 @@ describe("U5 structural Recall Plan receipt serialization", () => {
     expect(serialized).not.toContain("Coalition geometry");
     expect(serialized).not.toContain("Atlas");
     expect(serialized).not.toContain("Mira");
-    expect(serialized).not.toContain(entry.continuity.compactStrategy.baseline ?? "___baseline___");
+    expect(serialized).not.toContain(entry.continuity.beliefLedger.posture ?? "___posture___");
 
     expect(structural.eventBoundary).toEqual(plan.receipt.eventBoundary);
     expect(structural.eventBoundary.maxAuthorizedEntrySequence).toBe(11);
@@ -387,13 +373,13 @@ describe("U5 promotion failures", () => {
       ...plan,
       protected: {
         ...plan.protected,
-        compactStrategy: {
-          lifecycle: "opening",
-          baseline: null,
-          deltas: [],
-          priorEpoch: null,
+        beliefLedger: {
+          version: 1,
+          posture: null,
+          entries: [],
           revision: 0,
         },
+        sceneTacticalNotes: [],
         huddleOutcomes: [],
       },
       receipt: {

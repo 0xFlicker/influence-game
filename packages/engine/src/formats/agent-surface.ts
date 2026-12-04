@@ -6,6 +6,12 @@ import type {
   StrategicDecisionMetadata,
 } from "../game-runner.types";
 import { displayNameForFormat } from "../format-presentation-metadata";
+import { formatSurfaceId } from "../format-vocabulary";
+import {
+  COGNITION_GUIDANCE,
+  COGNITION_TURN_REQUIRED,
+  COGNITION_TURN_TOOL_PROPERTIES,
+} from "../player-belief-ledger";
 import type { UUID } from "../types";
 import {
   requireSealedElimRegistration,
@@ -19,26 +25,9 @@ export const STRATEGIC_THINKING_TOOL_PROPERTIES = {
   },
 };
 
-export const STRATEGY_DELTA_GUIDANCE = "Treat strategyDelta as an exceptional private carry-forward update. Set it only for a material, actionable change to targets, alliance posture, commitments, threat assessment, priorities, or contingencies that should guide future decisions. Use JSON null, never the string \"null\", when the current strategy still applies; omit the field when the response format permits omission. Do not summarize the action, repeat the baseline, narrate unchanged intent, or use the field merely to prove strategic consideration.";
-
-export const STRATEGY_DELTA_TOOL_PROPERTIES = {
-  strategyDelta: {
-    type: ["string", "null"],
-    description: STRATEGY_DELTA_GUIDANCE,
-  },
-};
-
-export const FULL_STRATEGY_TOOL_PROPERTIES = {
-  strategy: {
-    type: "string",
-    description: "Your concise but complete private strategy after reconciling the current remaining field, material commitments, coalition posture, target posture, and important uncertainty.",
-  },
-};
-
-/** Ordinary strategic surfaces retain their historical import name during U1. */
-export const STRATEGIC_DECISION_TOOL_PROPERTIES = STRATEGY_DELTA_TOOL_PROPERTIES;
-export const STRATEGIC_DECISION_REQUIRED = ["strategyDelta"] as const;
-export const FULL_STRATEGY_REQUIRED = ["strategy"] as const;
+export const STRATEGY_DELTA_GUIDANCE = COGNITION_GUIDANCE;
+export const STRATEGIC_DECISION_TOOL_PROPERTIES = COGNITION_TURN_TOOL_PROPERTIES;
+export const STRATEGIC_DECISION_REQUIRED = COGNITION_TURN_REQUIRED;
 
 export interface SealedElimTargetPlayer {
   id: UUID;
@@ -49,8 +38,9 @@ export interface SealedElimModelOutput {
   message?: string;
   thinking?: string;
   targetId: UUID;
-  strategyDelta?: unknown;
-  strategy?: unknown;
+  posture?: unknown;
+  tacticalNote?: unknown;
+  beliefUpdates?: unknown;
   decisionId?: UUID;
   reasoningContext?: string;
 }
@@ -206,17 +196,15 @@ function strategicDecisionMetadata(output: SealedElimModelOutput): StrategicDeci
   const decisionId = typeof output.decisionId === "string"
     ? output.decisionId.trim()
     : "";
-  const hasStrategyCandidate = Object.prototype.hasOwnProperty.call(output, "strategyDelta")
-    || Object.prototype.hasOwnProperty.call(output, "strategy");
   return {
-    ...(Object.prototype.hasOwnProperty.call(output, "strategyDelta")
-      ? { strategyDelta: output.strategyDelta }
+    ...(Object.prototype.hasOwnProperty.call(output, "posture")
+      ? { posture: output.posture }
       : {}),
-    ...(Object.prototype.hasOwnProperty.call(output, "strategy")
-      ? { strategy: output.strategy }
+    ...(Object.prototype.hasOwnProperty.call(output, "tacticalNote")
+      ? { tacticalNote: output.tacticalNote }
       : {}),
-    ...(!hasStrategyCandidate
-      ? { strategyCandidateProposed: true }
+    ...(Object.prototype.hasOwnProperty.call(output, "beliefUpdates")
+      ? { beliefUpdates: output.beliefUpdates }
       : {}),
     ...(decisionId ? { decisionId } : {}),
     ...(output.message ? { decisionMessage: output.message } : {}),
@@ -279,6 +267,7 @@ Your ballot is sealed until the House reveal. Cast one sealed vote for exactly o
 Legal targets: ${legalTargets.map((player) => player.name).join(", ")}
 
 ${surface.strategyGuidance}
+If vote splits, parity, or tie consequences are uncertain, call \`simulate_tally\` with \`format: "${formatSurfaceId(input.formatId)}"\` and hypothetical ballots before locking your choice.
 
 Return the ${surface.toolName} JSON response.`;
 

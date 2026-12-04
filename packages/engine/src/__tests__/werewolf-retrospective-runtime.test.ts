@@ -5,6 +5,7 @@ import { fixtureRetrospectiveCapacity, RetrospectiveStatementFixture } from "../
 import { advanceWerewolf, runWerewolf, werewolfExecutionFinished, type WerewolfAgent, type WerewolfStore } from "../werewolf/runner";
 import { applyWerewolfEvent, replayWerewolf } from "../werewolf/rules";
 import { werewolfRetrospectivePerspective } from "../werewolf/retrospective-perspective";
+import { werewolfRetrospectiveSpeakerIds } from "../werewolf/retrospective-order";
 import { compileWerewolfRetrospective } from "../werewolf/retrospective";
 import { projectWerewolfView } from "../werewolf/observation";
 import { ProviderUnavailableError } from "../provider-execution";
@@ -94,4 +95,37 @@ test("a validly hashed reordered roster cannot replace the canonical death and s
   const reversed = createRetrospectiveDefinition(source.input, [...source.speakerIds].reverse());
   expect(() => applyWerewolfEvent(state, { gameId: state.gameId, sequence: state.sequence + 1, type: "werewolf.retrospective_started", payload: reversed })).toThrow("speaker order");
   expect(state.retrospective).toBeNull();
+});
+
+test("wolf parity orders surviving non-winners before surviving winners while preserving historical v1 definitions", async () => {
+  let sawShuffledDifference = false;
+  for (let i = 0; i < 12; i++) {
+    const events = await werewolfResultsFixture("wolves", `rt05-parity-${i}`);
+    const state = replayWerewolf(events);
+    expect(state.outcome?.faction).toBe("wolves");
+    const winners = new Set(state.outcome!.winnerIds);
+    const v1Order = werewolfRetrospectiveSpeakerIds(state, 1);
+    const v2Order = werewolfRetrospectiveSpeakerIds(state, 2);
+    if (JSON.stringify(v1Order) !== JSON.stringify(v2Order)) sawShuffledDifference = true;
+
+    const survivorTail = v2Order.slice(v2Order.length - state.aliveIds.length);
+    const firstWinnerIndex = survivorTail.findIndex(id => winners.has(id));
+    const lastNonWinnerIndex = survivorTail.findLastIndex(id => !winners.has(id));
+    expect(firstWinnerIndex).toBeGreaterThan(lastNonWinnerIndex);
+    expect(winners.has(v2Order.at(-1)!)).toBeTrue();
+    expect(compileWerewolfRetrospective(events).speakerIds).toEqual(v2Order);
+
+    // Historical games whose `werewolf.retrospective_started` was frozen under v1 still validate and resume cleanly.
+    const source = compileWerewolfRetrospective(events);
+    const legacyDefinition = createRetrospectiveDefinition(source.input, v1Order);
+    const historicalEvents = [...events, {
+      gameId: state.gameId,
+      sequence: state.sequence + 1,
+      type: "werewolf.retrospective_started" as const,
+      payload: legacyDefinition,
+    }];
+    expect(replayWerewolf(historicalEvents).retrospective?.definition).toEqual(legacyDefinition);
+    expect(compileWerewolfRetrospective(historicalEvents).speakerIds).toEqual(v1Order);
+  }
+  expect(sawShuffledDifference).toBeTrue();
 });

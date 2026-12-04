@@ -46,7 +46,7 @@ import { backfillGameCostAccounting } from "./provider-cost-accounting.js";
 import { appendGameEvents } from "./game-events.js";
 import { createEvidenceManifest } from "./game-evidence.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { cloneCompactStrategyState, createOpeningStrategyState, contextSourceHash, executeModelInvocation,
+import { cloneBeliefLedger, createOpeningBeliefLedger, contextSourceHash, executeModelInvocation,
   modelCatalogEntryById, classifyProviderError, type LlmProviderRuntime, type ModelInvocation } from "@influence/engine";
 
 class FakeProviderEvidenceStorage implements PrivateTraceStorageAdapter {
@@ -422,11 +422,11 @@ describe("provider call journal", () => {
     ] }) }).where(eq(schema.games.id, gameId));
     const binding = await insertPlannedDurableTurn(db, { gameId, ownerEpoch });
     const coordinate = bindDurableTurn(makeIntent(gameId, ownerEpoch), binding).coordinate;
-    const state = createOpeningStrategyState();
+    const state = createOpeningBeliefLedger();
     const makeInvocation = (strategy: typeof state): ModelInvocation => ({
       messages: [{ role: "user", content: "same frozen turn" }], contextSpans: [{ text: "same frozen turn", format: "text" }],
       compactionCharacter: { personality: "Patient", backstory: "Teacher", strategy: "Listen",
-        currentStrategy: JSON.stringify(cloneCompactStrategyState(strategy)) },
+        currentStrategy: JSON.stringify(cloneBeliefLedger(strategy)) },
       result: { kind: "text" }, outputTokenLimit: 100,
     });
     let dispatches = 0, recovered = false;
@@ -2212,5 +2212,102 @@ describe("provider call journal", () => {
     const manifests = await db.select().from(schema.gameEvidenceManifests)
       .where(eq(schema.gameEvidenceManifests.gameId, gameId));
     expect(manifests).toHaveLength(22);
+  });
+
+  test("persists intra-turn tool checkpoint evidence and spend before continuation and recovers them on mid-loop owner loss", async () => {
+    const gameId = await insertGame(db);
+    const owner1 = await insertOwner(db, gameId);
+
+    const storage = new FakeProviderEvidenceStorage();
+    const hooks1 = createApiProviderExecutionHooks(db, {
+      gameId,
+      ownerEpoch: owner1,
+      evidenceStorage: storage,
+    });
+    const intent = makeIntent(gameId, owner1, 1);
+    await allocateAndReserve(hooks1, intent);
+
+    const checkpointedAt = new Date().toISOString();
+    await hooks1.onCheckpoint?.({
+      ...intent,
+      round: 1,
+      updatedAt: checkpointedAt,
+      requestId: "req-round-1",
+      accounting: {
+        usage: {
+          promptTokens: 500,
+          completionTokens: 50,
+          totalTokens: 550,
+        },
+      },
+      rawExchanges: [
+        {
+          round: 1,
+          request: intent.preparedRequest,
+          response: {
+            status: 200,
+            body: { id: "resp-round-1", tool_calls: [{ name: "search_memory" }] },
+          },
+        },
+      ],
+    });
+
+    // Background evidence reconciler MUST NOT prematurely consume an active `reserved` outbox row!
+    const whileReserved = await reconcileProviderAttemptEvidence(db, {
+      evidenceStorage: storage,
+      limit: 10,
+    });
+    expect(whileReserved.stored).toBe(0);
+    expect(storage.puts).toHaveLength(0);
+
+    // Simulate owner-1 crashing during Round 2 and owner-2 adopting the game:
+    await db
+      .update(schema.gameRunOwners)
+      .set({ status: "closed" })
+      .where(eq(schema.gameRunOwners.ownerEpoch, owner1));
+    const owner2 = await insertOwner(db, gameId);
+
+    const hooks2 = createApiProviderExecutionHooks(db, {
+      gameId,
+      ownerEpoch: owner2,
+      evidenceStorage: storage,
+    });
+    const nextOrdinal = await hooks2.onAllocateAttemptOrdinal?.({
+      ...intent.coordinate,
+      ownerEpoch: owner2,
+    });
+    expect(nextOrdinal).toBe(2);
+
+    // Attempt 1 is now indeterminate with `evidenceState = "pending"` and Round 1's accounting intact!
+    const [indeterminateAttempt] = await db
+      .select()
+      .from(schema.providerCallAttempts)
+      .where(
+        and(
+          eq(schema.providerCallAttempts.gameId, gameId),
+          eq(schema.providerCallAttempts.attemptOrdinal, 1),
+        ),
+      );
+    expect(indeterminateAttempt?.status).toBe("indeterminate");
+    expect(indeterminateAttempt?.evidenceState).toBe("pending");
+    expect(indeterminateAttempt?.accounting?.usage?.promptTokens).toBe(500);
+
+    // Reconciling spend + evidence preserves Round 1's paid tokens AND raw Round 1 HTTP exchange!
+    const spendRes = await reconcileProviderAttemptSpend(db, 10);
+    expect(spendRes.projected).toBeGreaterThanOrEqual(1);
+    const evRes = await reconcileProviderAttemptEvidence(db, {
+      evidenceStorage: storage,
+      limit: 10,
+    });
+    expect(evRes.stored).toBe(1);
+    expect(storage.puts).toHaveLength(1);
+    expect(storage.puts[0]!.body).toContain("resp-round-1");
+
+    const [spendEntry] = await db
+      .select()
+      .from(schema.gameProviderSpendEntries)
+      .where(eq(schema.gameProviderSpendEntries.gameId, gameId));
+    expect(spendEntry?.promptTokens).toBe(500);
+    expect(spendEntry?.completionTokens).toBe(50);
   });
 });

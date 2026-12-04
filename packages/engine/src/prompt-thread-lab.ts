@@ -327,6 +327,7 @@ export async function capturePromptThreadReplay(
         ...(roster.strategyInstructions
           ? { strategyInstructions: roster.strategyInstructions }
           : {}),
+        seatToolsEnabled: false,
         ...(generatedCell
           ? {
               promptCacheLineage: generatedCell.promptCacheKey,
@@ -456,6 +457,7 @@ export async function capturePromptThreadReplay(
         mingleIntent: summarizeIntent(intents.get(actorId)!),
         totalBeats: validated.config.mingleSessionsPerRound,
         conversationHistory,
+        promptClass: "ordinary_speech",
       });
       collectedBeatTurns.push(collected);
       turns.push({

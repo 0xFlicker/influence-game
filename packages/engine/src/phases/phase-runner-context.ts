@@ -18,16 +18,12 @@ import type { IHouseInterviewer } from "../house-interviewer";
 import type { createPhaseMachine } from "../phase-machine";
 import type { UUID, GameConfig, Phase } from "../types";
 import type {
-  CompactStrategyApplicationResult,
   IAgent,
   PhaseContext,
   RecallPromptClass,
   StrategicDecisionMetadata,
 } from "../game-runner.types";
-import {
-  discardUnacceptedStrategyCandidate,
-  hasCompactStrategyCandidate,
-} from "../strategy-state";
+import type { CognitionTurnApplicationResult } from "../player-belief-ledger";
 import type { FormatPressureProjection } from "../format-pressure";
 import type { LaunchFormatId } from "../formats";
 
@@ -97,7 +93,7 @@ export function transcriptThinkingFor(
   };
 }
 
-const strategyResultsByCandidate = new WeakMap<object, CompactStrategyApplicationResult>();
+const cognitionResultsByCandidate = new WeakMap<object, CognitionTurnApplicationResult>();
 
 export function strategicDecisionResponse(
   metadata?: StrategicDecisionMetadata,
@@ -105,44 +101,32 @@ export function strategicDecisionResponse(
   message?: string;
   decisionId?: UUID;
   engineFallback?: StrategicDecisionMetadata["engineFallback"];
-  strategyResult?: CompactStrategyApplicationResult;
+  cognitionResult?: CognitionTurnApplicationResult;
 } {
   if (!metadata) return {};
-  const strategyResult = strategyResultsByCandidate.get(metadata);
+  const cognitionResult = cognitionResultsByCandidate.get(metadata);
   return {
     ...(metadata.decisionMessage && !metadata.engineFallback ? { message: metadata.decisionMessage } : {}),
     ...(metadata.decisionId ? { decisionId: metadata.decisionId } : {}),
     ...(metadata.engineFallback ? { engineFallback: metadata.engineFallback } : {}),
-    ...(strategyResult ? { strategyResult } : {}),
+    ...(cognitionResult ? { cognitionResult } : {}),
   };
 }
 
 /**
- * The only active-game strategy mutation seam. Call after the existing
+ * The only active-game private cognition mutation seam. Call after the existing
  * ownership guard and mechanic acceptance decision, never from model decoding.
  */
 export function resolveActionStrategyCandidate(
   agent: IAgent,
   candidate: StrategicDecisionMetadata,
   gameplayAccepted: boolean,
-): CompactStrategyApplicationResult | undefined {
-  const state = agent.getCompactStrategyState?.();
-  if (!state) return undefined;
-  if (!gameplayAccepted) {
-    if (!hasCompactStrategyCandidate(candidate)) return undefined;
-    const result = discardUnacceptedStrategyCandidate(state, candidate) ?? undefined;
-    if (result) strategyResultsByCandidate.set(candidate, result);
-    return result;
-  }
-  if (!hasCompactStrategyCandidate(candidate) && candidate.strategyCandidateProposed !== true) {
+): CognitionTurnApplicationResult | undefined {
+  if (!gameplayAccepted || candidate.engineFallback) {
     return undefined;
   }
-  const boundary = state.lifecycle === "reconciliation_required"
-    || state.lifecycle === "repair_required"
-    ? "action_repair"
-    : "ordinary_action";
-  const result = agent.commitCompactStrategyCandidate?.(boundary, candidate);
-  if (result) strategyResultsByCandidate.set(candidate, result);
+  const result = agent.commitCognitionCandidate?.(candidate);
+  if (result) cognitionResultsByCandidate.set(candidate, result);
   return result;
 }
 

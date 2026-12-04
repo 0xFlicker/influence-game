@@ -20,14 +20,20 @@ import type {
   TranscriptEntry,
 } from "./game-runner.types";
 import {
-  cloneCompactStrategyState,
-  createOpeningStrategyState,
-} from "./strategy-state";
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+  createOpeningBeliefLedger,
+} from "./player-belief-ledger";
 import {
   formatAllianceHuddleFact,
   formatAllianceHuddleFacts,
   type AllianceHuddlePlayerName,
 } from "./alliance-huddle-outcome";
+import {
+  cosineSimilarity,
+  normalizeEmbeddingVector,
+  normalizeMemoryStem,
+} from "./seat-memory-index";
 
 // ---------------------------------------------------------------------------
 // Budget envelopes (fixture-calibrated character ceilings per prompt class)
@@ -71,7 +77,8 @@ export const RECALL_BUDGET_ENVELOPES: Readonly<Record<RecallPromptClass, RecallB
 /** Empty continuity when an agent does not implement the snapshot accessor (e.g. mocks). */
 export function emptyRecallContinuitySnapshot(): RecallContinuitySnapshot {
   return {
-    compactStrategy: createOpeningStrategyState(),
+    beliefLedger: createOpeningBeliefLedger(),
+    sceneTacticalNotes: [],
   };
 }
 
@@ -103,7 +110,8 @@ export function buildRecallEvidenceBoundaryKey(params: {
   const payload = {
     actorId,
     promptClass,
-    compactStrategy: cloneCompactStrategyState(continuity.compactStrategy),
+    beliefLedger: cloneBeliefLedger(continuity.beliefLedger),
+    sceneTacticalNotes: cloneSceneTacticalNotes(continuity.sceneTacticalNotes),
     board: {
       round: phaseContext.round,
       phase: phaseContext.phase,
@@ -130,6 +138,11 @@ export function buildRecallEvidenceBoundaryKey(params: {
     hotMingle: (phaseContext.mingleMessages ?? []).map((message) => ({
       from: message.from,
       text: message.text,
+      ...(message.beat !== undefined ? { beat: message.beat } : {}),
+      ...(message.roomId !== undefined ? { roomId: message.roomId } : {}),
+      ...(message.roomParticipants !== undefined
+        ? { roomParticipants: [...message.roomParticipants] }
+        : {}),
     })),
     authorizedBoundary: {
       maxAuthorizedEntrySequence,
@@ -231,9 +244,8 @@ export const RECALL_PROMOTION_TOKEN_REDUCTION_TARGET = 0.5;
 export interface RecallProtectedCoverageExpectation {
   /** Board Contract is always required on every compiled plan. */
   requireBoardContract: boolean;
-  /** Engine-owned compact strategy revision and lifecycle. */
-  strategyRevision: number;
-  strategyLifecycle: RecallContinuitySnapshot["compactStrategy"]["lifecycle"];
+  /** Engine-owned belief ledger revision. */
+  beliefRevision: number;
   /** Official huddle outcome ids that must remain in the protected lane. */
   huddleOutcomeIds: readonly string[];
 }
@@ -345,10 +357,7 @@ function checkProtectedCoverage(
       return false;
     }
   }
-  if (
-    plan.protected.compactStrategy.revision !== expected.strategyRevision
-    || plan.protected.compactStrategy.lifecycle !== expected.strategyLifecycle
-  ) {
+  if (plan.protected.beliefLedger.revision !== expected.beliefRevision) {
     return false;
   }
   const presentHuddleIds = new Set(plan.protected.huddleOutcomes.map((o) => o.id));
@@ -375,8 +384,7 @@ export function expectedProtectedCoverageFromInputs(params: {
   );
   return {
     requireBoardContract: true,
-    strategyRevision: params.continuity.compactStrategy.revision,
-    strategyLifecycle: params.continuity.compactStrategy.lifecycle,
+    beliefRevision: params.continuity.beliefLedger.revision,
     huddleOutcomeIds,
   };
 }
@@ -486,6 +494,8 @@ export interface ProjectedRecallCandidate {
   sourceClass: "public" | "mingle" | "huddle";
   /** Stable source order for tie-break: public before mingle. */
   sourceOrder: number;
+  /** Optional L2-normalized dense embedding for hybrid vector + BM25 RRF. */
+  embedding?: readonly number[] | null;
 }
 
 /**
@@ -495,6 +505,7 @@ export interface ProjectedRecallCandidate {
  */
 export function projectAuthorizedCandidate(
   entry: TranscriptEntry,
+  embedding?: readonly number[] | null,
 ): ProjectedRecallCandidate | null {
   if (typeof entry.entrySequence !== "number" || !Number.isFinite(entry.entrySequence)) {
     return null;
@@ -511,17 +522,23 @@ export function projectAuthorizedCandidate(
     dialogueText: entry.text,
     sourceClass,
     sourceOrder: sourceClass === "public" ? 0 : 1,
+    ...(embedding !== undefined ? { embedding } : {}),
   };
 }
 
 export function collectAuthorizedCandidates(
   transcript: readonly TranscriptEntry[],
   actorId: UUID,
+  embeddingsBySequence?: ReadonlyMap<number, readonly number[] | null>,
 ): ProjectedRecallCandidate[] {
   const out: ProjectedRecallCandidate[] = [];
   for (const entry of transcript) {
     if (!isActorAuthorizedDialogueCandidate(entry, actorId)) continue;
-    const projected = projectAuthorizedCandidate(entry);
+    const embedding =
+      embeddingsBySequence && typeof entry.entrySequence === "number"
+        ? embeddingsBySequence.get(entry.entrySequence)
+        : undefined;
+    const projected = projectAuthorizedCandidate(entry, embedding);
     if (projected) out.push(projected);
   }
   return out;
@@ -542,8 +559,8 @@ function collectAliveNameTokens(phaseContext: PhaseContext): Set<string> {
 
 /**
  * Compile non-stopword seed terms from canonical board facts and typed current
- * receipts. Free-form compact strategy is intentionally not parsed into recall
- * seeds, targets, or ranking signals.
+ * receipts/room context. Free-form compact strategy is intentionally not parsed
+ * into recall seeds, targets, or ranking signals.
  */
 export function compileRecallSeedTerms(params: {
   promptClass: RecallPromptClass;
@@ -578,6 +595,24 @@ export function compileRecallSeedTerms(params: {
       const player = phaseContext.alivePlayers.find((p) => p.id === id);
       if (player) addNameTokens(seeds, player.name);
     }
+  }
+  if (phaseContext.twoNamesBoard) {
+    const boardIds = [
+      ...(phaseContext.twoNamesBoard.initialNomineeIds ?? []),
+      ...phaseContext.twoNamesBoard.currentNomineeIds,
+      ...(phaseContext.twoNamesBoard.overrideHolderId ? [phaseContext.twoNamesBoard.overrideHolderId] : []),
+    ];
+    for (const id of boardIds) {
+      const player = phaseContext.alivePlayers.find((p) => p.id === id);
+      if (player) addNameTokens(seeds, player.name);
+    }
+  }
+  for (const mateName of phaseContext.roomMates ?? []) {
+    addNameTokens(seeds, mateName);
+  }
+  // Active hot room conversation provides immediate topical anchors for private Mingle recall.
+  for (const hotMessage of (phaseContext.mingleMessages ?? []).slice(-6)) {
+    addTokens(seeds, hotMessage.text);
   }
   // Latest elimination is a board fact (historical anchor), not a live target seed from strategy.
   if (phaseContext.latestEliminatedPlayerName) {
@@ -624,28 +659,43 @@ export function compileRecallSeedTerms(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Scoring + ranking
+// Hybrid Scoring + RRF Ranking (IDF-weighted BM25 + Dense Cosine + Facets)
 // ---------------------------------------------------------------------------
 
 export interface ScoredRecallCandidate extends ProjectedRecallCandidate {
   overlapCount: number;
-  /** Lexical overlap score before bounded strategic/recency signals. */
+  /** Hybrid BM25 + semantic vector relevance score before strategic/recency signals. */
   relevanceScore: number;
+  vectorSimilarity?: number | null;
   prioritySpeakerMatch: boolean;
   currentRoundMatch: boolean;
   rankingScore: number;
 }
 
-interface RecallRankingContext {
+export interface RecallRankingContext {
   currentRound: number;
   prioritySpeakerTokens: ReadonlySet<string>;
+  queryEmbedding?: readonly number[] | null;
 }
 
 const PRIORITY_SPEAKER_SCORE_BONUS = 125;
 const CURRENT_ROUND_SCORE_BONUS = 100;
+const BM25_K1 = 1.2;
+const BM25_B = 0.75;
+const RRF_K = 60;
+const VECTOR_SIMILARITY_ADMISSION_FLOOR = 0.22;
+
+const RECALL_SALIENCE_STEMS = new Set([
+  "promis", "promise", "swear", "swore", "deal", "pact", "allianc", "alliance",
+  "ally", "trust", "betray", "flip", "lie", "save", "protect", "shield",
+  "target", "expos", "expose", "overrid", "override", "bounc", "bounce",
+  "vulner", "vulnerable", "parit", "parity", "tie", "tiebreak", "split",
+  "bloc", "commit", "commitment", "ballot", "elimin", "eliminate", "exit",
+  "cover", "threat", "jury", "plea", "accus", "accuse",
+]);
 
 /**
- * Typed current-board and official alliance facts may prioritize speakers.
+ * Typed current-board, active-roommate, and Two Names facts may prioritize speakers.
  * Free-form compact strategy is never parsed into a ranking signal.
  */
 function compileRecallPrioritySpeakerTokens(params: {
@@ -657,42 +707,124 @@ function compileRecallPrioritySpeakerTokens(params: {
   if (params.phaseContext.empoweredId) typedIds.add(params.phaseContext.empoweredId);
   for (const id of params.phaseContext.councilCandidates ?? []) typedIds.add(id);
   for (const id of params.phaseContext.finalists ?? []) typedIds.add(id);
+  for (const id of params.phaseContext.twoNamesBoard?.currentNomineeIds ?? []) typedIds.add(id);
+  if (params.phaseContext.twoNamesBoard?.overrideHolderId) {
+    typedIds.add(params.phaseContext.twoNamesBoard.overrideHolderId);
+  }
   for (const player of params.phaseContext.alivePlayers) {
     if (!typedIds.has(player.id)) continue;
     addNameTokens(priority, player.name);
+  }
+  const aliveSet = new Set(params.phaseContext.alivePlayers.map((p) => p.id));
+  for (const entry of params.continuity.beliefLedger.entries) {
+    if (!aliveSet.has(entry.targetPlayerId)) continue;
+    if (entry.stance === "primary_target" || entry.stance === "trusted_ally") {
+      addNameTokens(priority, entry.targetPlayerName);
+    }
+  }
+  const selfLower = params.phaseContext.selfName.trim().toLowerCase();
+  for (const mateName of params.phaseContext.roomMates ?? []) {
+    if (mateName.trim().toLowerCase() === selfLower) continue;
+    addNameTokens(priority, mateName);
   }
   return priority;
 }
 
 /**
- * Score candidates: zero non-stopword seed overlap → rejected.
- * Recency cannot rescue a zero-match row.
+ * Score candidates via IDF-weighted Okapi BM25 + optional dense cosine similarity + RRF.
+ * Zero seed overlap AND no semantic vector match → rejected (recency cannot rescue noise).
  */
 export function scoreAndRankCandidates(
   candidates: readonly ProjectedRecallCandidate[],
   seeds: ReadonlySet<string>,
   rankingContext?: RecallRankingContext,
 ): ScoredRecallCandidate[] {
-  const scored: ScoredRecallCandidate[] = [];
-  const prioritySpeakerMatches = new Map<string, boolean>();
+  if (candidates.length === 0) return [];
+
+  const stemmedSeeds = new Set<string>();
+  for (const seed of seeds) {
+    stemmedSeeds.add(seed);
+    stemmedSeeds.add(normalizeMemoryStem(seed));
+  }
+
+  // Compute corpus IDF strictly over the actor-authorized candidate set.
+  const docCount = candidates.length;
+  const tokenizedDocs: string[][] = [];
+  const docFreq = new Map<string, number>();
+  let totalTerms = 0;
+
   for (const candidate of candidates) {
-    const tokens = tokenizeRecallText(candidate.dialogueText);
+    const rawTokens = tokenizeRecallText(candidate.dialogueText);
+    const stemmed = rawTokens.map((t) => normalizeMemoryStem(t));
+    tokenizedDocs.push(stemmed);
+    totalTerms += stemmed.length;
+    for (const uniqueTerm of new Set(stemmed)) {
+      docFreq.set(uniqueTerm, (docFreq.get(uniqueTerm) ?? 0) + 1);
+    }
+  }
+  const avgDocLen = Math.max(1, totalTerms / docCount);
+  const normalizedQueryVec = rankingContext?.queryEmbedding
+    ? normalizeEmbeddingVector(rankingContext.queryEmbedding)
+    : null;
+
+  type PreRrfCandidate = {
+    candidate: ProjectedRecallCandidate;
+    overlapCount: number;
+    bm25Score: number;
+    vectorSimilarity: number | null;
+    prioritySpeakerMatch: boolean;
+    currentRoundMatch: boolean;
+    privateInterlocutorBonus: number;
+  };
+
+  const admitted: PreRrfCandidate[] = [];
+  const prioritySpeakerMatches = new Map<string, boolean>();
+
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const candidate = candidates[idx]!;
+    const stemmedTokens = tokenizedDocs[idx]!;
+    const tfMap = new Map<string, number>();
     let overlapCount = 0;
-    const seen = new Set<string>();
-    for (const token of tokens) {
-      if (seeds.has(token) && !seen.has(token)) {
-        seen.add(token);
+    const seenMatched = new Set<string>();
+    let salienceHits = 0;
+
+    for (const term of stemmedTokens) {
+      tfMap.set(term, (tfMap.get(term) ?? 0) + 1);
+      if (stemmedSeeds.has(term) && !seenMatched.has(term)) {
+        seenMatched.add(term);
         overlapCount += 1;
       }
+      if (RECALL_SALIENCE_STEMS.has(term)) {
+        salienceHits += 1;
+      }
     }
-    if (overlapCount === 0) continue;
 
-    // Lexical relevance: unique seed overlap; light boost for denser short messages.
-    const density = overlapCount / Math.max(tokens.length, 1);
-    const relevanceScore = overlapCount * 10 + density;
-    let prioritySpeakerMatch = prioritySpeakerMatches.get(
-      candidate.speakerLabel,
-    );
+    const rawCosine =
+      normalizedQueryVec && candidate.embedding
+        ? cosineSimilarity(normalizedQueryVec, candidate.embedding)
+        : null;
+    const vectorSimilarity =
+      rawCosine !== null && rawCosine >= VECTOR_SIMILARITY_ADMISSION_FLOOR
+        ? rawCosine
+        : null;
+
+    if (overlapCount === 0 && vectorSimilarity === null) continue;
+
+    let bm25Score = 0;
+    const docLen = Math.max(1, stemmedTokens.length);
+    for (const matchedTerm of seenMatched) {
+      const tf = tfMap.get(matchedTerm) ?? 0;
+      if (tf === 0) continue;
+      const df = docFreq.get(matchedTerm) ?? 0;
+      const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
+      const denom = tf + BM25_K1 * (1 - BM25_B + BM25_B * (docLen / avgDocLen));
+      bm25Score += idf * ((tf * (BM25_K1 + 1)) / denom);
+    }
+    if (salienceHits > 0 && overlapCount > 0) {
+      bm25Score += Math.min(1.2, salienceHits * 0.3);
+    }
+
+    let prioritySpeakerMatch = prioritySpeakerMatches.get(candidate.speakerLabel);
     if (prioritySpeakerMatch === undefined) {
       prioritySpeakerMatch = Boolean(
         rankingContext
@@ -702,26 +834,79 @@ export function scoreAndRankCandidates(
       );
       prioritySpeakerMatches.set(candidate.speakerLabel, prioritySpeakerMatch);
     }
-    const currentRoundMatch =
-      rankingContext?.currentRound === candidate.round;
-    const rankingScore =
-      relevanceScore
-      + (prioritySpeakerMatch ? PRIORITY_SPEAKER_SCORE_BONUS : 0)
-      + (currentRoundMatch ? CURRENT_ROUND_SCORE_BONUS : 0);
+    const currentRoundMatch = rankingContext?.currentRound === candidate.round;
+    const privateInterlocutorBonus =
+      prioritySpeakerMatch && (candidate.sourceClass === "mingle" || candidate.sourceClass === "huddle")
+        ? 8
+        : candidate.sourceClass === "huddle"
+          ? 4
+          : 0;
 
-    scored.push({
-      ...candidate,
+    admitted.push({
+      candidate,
       overlapCount,
-      relevanceScore,
+      bm25Score,
+      vectorSimilarity,
       prioritySpeakerMatch,
       currentRoundMatch,
-      rankingScore,
+      privateInterlocutorBonus,
     });
   }
 
-  // Target-speaker and current-round signals may overcome roughly 12.5 and
-  // 10 lexical terms respectively. Within the same current-round target, the
-  // latest statement wins; zero-overlap candidates never enter the ranking.
+  if (admitted.length === 0) return [];
+
+  // Reciprocal Rank Fusion over BM25 rank and dense vector cosine rank
+  const bm25Order = admitted
+    .filter((item) => item.bm25Score > 0)
+    .slice()
+    .sort((a, b) => b.bm25Score - a.bm25Score || b.candidate.entrySequence - a.candidate.entrySequence);
+  const bm25Rank = new Map<number, number>(
+    bm25Order.map((item, i) => [item.candidate.entrySequence, i + 1]),
+  );
+
+  const vecOrder = admitted
+    .filter((item) => item.vectorSimilarity !== null)
+    .slice()
+    .sort(
+      (a, b) =>
+        (b.vectorSimilarity ?? -1) - (a.vectorSimilarity ?? -1)
+        || b.candidate.entrySequence - a.candidate.entrySequence,
+    );
+  const vecRank = new Map<number, number>(
+    vecOrder.map((item, i) => [item.candidate.entrySequence, i + 1]),
+  );
+
+  const scored: ScoredRecallCandidate[] = admitted.map((item) => {
+    const seq = item.candidate.entrySequence;
+    const rBm25 = bm25Rank.get(seq);
+    const rVec = vecRank.get(seq);
+    const rrfComponent =
+      (rBm25 !== undefined ? 600 / (RRF_K + rBm25) : 0)
+      + (rVec !== undefined ? 700 / (RRF_K + rVec) : 0);
+    // Scale relevanceScore into the ~5..90 range so priority-speaker (+125) and current-round (+100)
+    // retain bounded structural precedence while IDF-weighted BM25 + vector RRF govern topical ranking.
+    const relevanceScore = Number(
+      (item.bm25Score * 8 + (item.vectorSimilarity ?? 0) * 35 + rrfComponent + item.privateInterlocutorBonus).toFixed(6),
+    );
+    const rankingScore = Number(
+      (
+        relevanceScore
+        + (item.prioritySpeakerMatch ? PRIORITY_SPEAKER_SCORE_BONUS : 0)
+        + (item.currentRoundMatch ? CURRENT_ROUND_SCORE_BONUS : 0)
+      ).toFixed(6),
+    );
+
+    return {
+      ...item.candidate,
+      overlapCount: item.overlapCount,
+      relevanceScore,
+      ...(item.vectorSimilarity !== null ? { vectorSimilarity: item.vectorSimilarity } : {}),
+      prioritySpeakerMatch: item.prioritySpeakerMatch,
+      currentRoundMatch: item.currentRoundMatch,
+      rankingScore,
+    };
+  });
+
   scored.sort((a, b) => {
     if (
       a.prioritySpeakerMatch
@@ -748,11 +933,13 @@ function rankRecallCandidates(params: {
   phaseContext: PhaseContext;
   continuity: RecallContinuitySnapshot;
   huddleOutcomes: readonly RecallProtectedHuddleOutcome[];
+  queryEmbedding?: readonly number[] | null;
 }): ScoredRecallCandidate[] {
   const seeds = compileRecallSeedTerms(params);
   return scoreAndRankCandidates(params.candidates, seeds, {
     currentRound: params.phaseContext.round,
     prioritySpeakerTokens: compileRecallPrioritySpeakerTokens(params),
+    queryEmbedding: params.queryEmbedding,
   });
 }
 
@@ -813,6 +1000,11 @@ function projectHotMessages(phaseContext: PhaseContext): RecallHotMessage[] {
   return (phaseContext.mingleMessages ?? []).map((msg) => ({
     from: msg.from,
     text: msg.text,
+    ...(msg.beat !== undefined ? { beat: msg.beat } : {}),
+    ...(msg.roomId !== undefined ? { roomId: msg.roomId } : {}),
+    ...(msg.roomParticipants !== undefined
+      ? { roomParticipants: [...msg.roomParticipants] }
+      : {}),
   }));
 }
 
@@ -868,6 +1060,10 @@ export interface CompileRecallPlanParams {
   continuity: RecallContinuitySnapshot;
   phaseContext: PhaseContext;
   transcript: readonly TranscriptEntry[];
+  /** Optional dense embeddings indexed by dialogue `entrySequence` (hybrid vector RRF). */
+  embeddingsBySequence?: ReadonlyMap<number, readonly number[] | null>;
+  /** Optional dense embedding for the active recall query. */
+  queryEmbedding?: readonly number[] | null;
 }
 
 /**
@@ -884,7 +1080,7 @@ export interface RecallPlanCompiler {
 export const defaultRecallPlanCompiler: RecallPlanCompiler = {
   id: "production",
   protocolVersion: "1",
-  policyDigest: "compileRecallPlan/v1",
+  policyDigest: "compileRecallPlan/v2-hybrid-rrf",
   compile: compileRecallPlan,
 };
 
@@ -893,12 +1089,21 @@ export const defaultRecallPlanCompiler: RecallPlanCompiler = {
  * Given identical authorized inputs, produces a byte-stable plan, budget ledger, and receipt.
  */
 export function compileRecallPlan(params: CompileRecallPlanParams): RecallPlan {
-  const { actorId, promptClass, continuity, phaseContext, transcript } = params;
+  const {
+    actorId,
+    promptClass,
+    continuity,
+    phaseContext,
+    transcript,
+    embeddingsBySequence,
+    queryEmbedding,
+  } = params;
   const envelope = RECALL_BUDGET_ENVELOPES[promptClass];
 
   const boardContract = projectBoardContractFacts(phaseContext);
   const huddleOutcomes = projectProtectedHuddleOutcomes(phaseContext);
-  const compactStrategy = cloneCompactStrategyState(continuity.compactStrategy);
+  const beliefLedger = cloneBeliefLedger(continuity.beliefLedger);
+  const sceneTacticalNotes = cloneSceneTacticalNotes(continuity.sceneTacticalNotes);
   const currentReceipts = {
     recentDecisions: (phaseContext.recentDecisions ?? []).map((d) => ({ ...d })),
     revealedVoteLedger: (phaseContext.revealedVoteLedger ?? []).map((e) => ({ ...e })),
@@ -906,7 +1111,8 @@ export function compileRecallPlan(params: CompileRecallPlanParams): RecallPlan {
 
   const protectedLane = {
     boardContract,
-    compactStrategy,
+    beliefLedger,
+    sceneTacticalNotes,
     huddleOutcomes,
     currentReceipts,
   };
@@ -935,7 +1141,11 @@ export function compileRecallPlan(params: CompileRecallPlanParams): RecallPlan {
     : Math.max(normalHistoryBudgetChars, overflowHistoryReserveChars);
 
   // Authorize → project (foreign private rows never enter candidate set or boundary).
-  const authorizedCandidates = collectAuthorizedCandidates(transcript, actorId);
+  const authorizedCandidates = collectAuthorizedCandidates(
+    transcript,
+    actorId,
+    embeddingsBySequence,
+  );
   const maxAuthorizedEntrySequence = authorizedCandidates.reduce<number | null>(
     (max, c) => (max === null || c.entrySequence > max ? c.entrySequence : max),
     null,
@@ -949,6 +1159,7 @@ export function compileRecallPlan(params: CompileRecallPlanParams): RecallPlan {
       phaseContext,
       continuity,
       huddleOutcomes,
+      queryEmbedding,
     });
     historyEvidence = fillHistoryWithinBudget(ranked, historyBudgetChars);
   }
@@ -1040,7 +1251,11 @@ export function explainRecallPlanSelectionForPlan(
   params: CompileRecallPlanParams,
   plan: RecallPlan,
 ): RecallPlanSelectionExplanation[] {
-  const authorized = collectAuthorizedCandidates(params.transcript, params.actorId);
+  const authorized = collectAuthorizedCandidates(
+    params.transcript,
+    params.actorId,
+    params.embeddingsBySequence,
+  );
   const selected = new Set(
     plan.history.dialogueEvidence.map((entry) => entry.entrySequence),
   );
@@ -1050,6 +1265,7 @@ export function explainRecallPlanSelectionForPlan(
     phaseContext: params.phaseContext,
     continuity: params.continuity,
     huddleOutcomes: plan.protected.huddleOutcomes,
+    queryEmbedding: params.queryEmbedding,
   });
   const rankedBySequence = new Map(
     ranked.map((entry, rankSlot) => [entry.entrySequence, { entry, rankSlot }]),
@@ -1110,18 +1326,38 @@ ${lines.join("\n")}`;
  */
 export function renderHotActiveRoomSection(
   messages: readonly RecallHotMessage[],
-  options?: { endgame?: boolean },
+  options?: { endgame?: boolean; earlierBeatsOnly?: boolean },
 ): string {
   if (messages.length === 0) return "";
-  const body = messages.map((m) => `  From ${m.from}: "${m.text}"`).join("\n");
+  const body = messages
+    .map((m) => {
+      const metaParts: string[] = [];
+      if (m.beat !== undefined) metaParts.push(`Beat ${m.beat}`);
+      if (m.roomId !== undefined) metaParts.push(`Room ${m.roomId}`);
+      const occupants =
+        m.roomParticipants && m.roomParticipants.length > 0
+          ? ` — occupants: ${m.roomParticipants.join(", ")}`
+          : "";
+      const prefix =
+        metaParts.length > 0 || occupants
+          ? `[${metaParts.join(", ") || "Mingle"}${occupants}] `
+          : "";
+      return `  ${prefix}From ${m.from}: "${m.text}"`;
+    })
+    .join("\n");
   if (options?.endgame) {
     return `## Private Room Messages You Personally Heard (Mingle)
 ${body}
-These are private to rooms you occupied. You do not know private room conversations you were not present for.`;
+Only the listed occupants of each room heard those messages. You do not know private room conversations you were not present for.`;
   }
-  return `## Private Room Messages (Mingle)
+  if (options?.earlierBeatsOnly) {
+    return `## Earlier Mingle Rooms You Occupied This Phase
 ${body}
-These are private to your current room occupants only.`;
+Only the listed occupants of each earlier room heard those messages. Contestants in your current room did NOT hear conversations from other rooms unless they were also listed in that room.`;
+  }
+  return `## Private Room Messages You Personally Heard (Mingle)
+${body}
+Only the listed occupants of each room heard those messages. Contestants outside a room did not hear what was said there unless an occupant told them.`;
 }
 
 /**

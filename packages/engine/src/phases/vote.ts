@@ -400,9 +400,6 @@ export function finishEmpowerVote(
   ctx.logger.logSystem(`Empowered: ${ctx.gameState.getPlayerName(empoweredId)}`, Phase.VOTE);
   ctx.contextBuilder.currentPostVotePressure = null;
   ctx.logger.logSystem("Format kernel: empower resolved; format menu next.", Phase.VOTE);
-  for (const [voterId, targetId] of Object.entries(ctx.gameState.currentVoteTally.empowerVotes)) {
-    ctx.agents.get(voterId as UUID)?.updateAlly(ctx.gameState.getPlayerName(targetId));
-  }
 }
 
 export async function runVotePhase(
@@ -654,16 +651,6 @@ export async function runVotePhase(
     "Format kernel: empower resolved; format menu next.",
     Phase.VOTE,
   );
-
-  // Update agent memory from empower targets only.
-  const voteTally = gameState.currentVoteTally;
-  for (const [voterId, empowerTargetId] of Object.entries(voteTally.empowerVotes)) {
-    const agent = agents.get(voterId as UUID);
-    if (agent) {
-      const empowerName = gameState.getPlayerName(empowerTargetId);
-      agent.updateAlly(empowerName);
-    }
-  }
 
   actor.send({ type: "VOTES_TALLIED", empoweredId });
   actor.send({ type: "PHASE_COMPLETE" });

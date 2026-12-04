@@ -27,10 +27,12 @@ import type {
 } from "./game-runner.types";
 import { PLAYER_CONTINUITY_CAPSULE_VERSION } from "./game-runner.types";
 import {
-  applyStrategyCandidate,
-  markStrategyReconciliationRequired,
-} from "./strategy-state";
+  applyCognitionTurnUpdate,
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+} from "./player-belief-ledger";
 import type { UUID } from "./types";
+import { Phase } from "./types";
 import { projectViewerDecisionEvent } from "./viewer-decision-events";
 import { durableProviderLogicalCallId } from "./provider-execution";
 
@@ -179,6 +181,7 @@ export function capturePlayerContinuity(
 function stagedAgent(
   agent: IAgent,
   initial: PlayerContinuityCapsule | null,
+  fullRoster: ReadonlyArray<{ id: UUID; name: string }>,
   providerBindings: readonly GameTurnIntentV1["providerSubcalls"][number][],
   providerTurnId: string | null,
   acceptedProviderCallIds: Set<string>,
@@ -186,61 +189,92 @@ function stagedAgent(
   visual?: { prepare: NonNullable<GameRunnerOptions["prepareVisualTurn"]>; committed: DurableGameTurnSnapshotV1; recordVisualContext?: (context: PhaseContext) => void; recordCue?: (context: PhaseContext, turnId: string, cue: import("./visual-mode").PerformanceCue) => void },
 ): { agent: IAgent; readCapsule: () => PlayerContinuityCapsule | null } {
   let capsule = initial ? structuredClone(initial) : null;
-  let compactStrategy = capsule
-    ? structuredClone(capsule.compactStrategy)
-    : agent.getCompactStrategyState?.();
+  let beliefLedger = capsule
+    ? cloneBeliefLedger(capsule.beliefLedger)
+    : agent.getBeliefLedger?.();
+  let sceneTacticalNotes = capsule
+    ? cloneSceneTacticalNotes(capsule.sceneTacticalNotes)
+    : agent.getSceneTacticalNotes?.();
+  let lastTurnContext: { round: number; phase: Phase; roster: Array<{ id: UUID; name: string }> } | null = null;
   const overrides: Partial<IAgent> = {
     getContinuityCapsule: () => capsule ? structuredClone({
       version: PLAYER_CONTINUITY_CAPSULE_VERSION,
-      compactStrategy: capsule.compactStrategy,
-      notes: capsule.notes,
-      relationships: capsule.relationships,
-      powerActionMemory: capsule.powerActionMemory,
-      roundHistory: capsule.roundHistory,
+      beliefLedger: capsule.beliefLedger,
+      sceneTacticalNotes: capsule.sceneTacticalNotes,
+      ...(capsule.passiveQueryText !== undefined && {
+        passiveQueryText: capsule.passiveQueryText,
+      }),
+      ...(capsule.passiveQueryEmbedding !== undefined && {
+        passiveQueryEmbedding: capsule.passiveQueryEmbedding
+          ? [...capsule.passiveQueryEmbedding]
+          : null,
+      }),
+      ...(capsule.passiveEmbeddedSequences !== undefined && {
+        passiveEmbeddedSequences: capsule.passiveEmbeddedSequences
+          ? [...capsule.passiveEmbeddedSequences]
+          : null,
+      }),
     }) : null,
-    updateAlly: (name) => {
-      if (!capsule || capsule.relationships.allies.includes(name)) return;
-      capsule.relationships.allies.push(name);
+    getPassiveQueryState: () => {
+      const baseState = agent.getPassiveQueryState?.();
+      const embeddedSeqs =
+        capsule?.passiveEmbeddedSequences !== undefined
+          ? capsule.passiveEmbeddedSequences
+          : baseState?.embeddedSequences;
+      return {
+        queryText: capsule?.passiveQueryText ?? baseState?.queryText ?? null,
+        embedding: capsule?.passiveQueryEmbedding
+          ? [...capsule.passiveQueryEmbedding]
+          : (baseState?.embedding ?? null),
+        ...(embeddedSeqs !== undefined && {
+          embeddedSequences: embeddedSeqs ? [...embeddedSeqs] : null,
+        }),
+      };
     },
-    updateThreat: (name) => {
-      if (!capsule || capsule.relationships.threats.includes(name)) return;
-      capsule.relationships.threats.push(name);
-    },
-    addNote: (subject, note) => {
-      if (!capsule) return;
-      capsule.notes.push({ subject, note });
-    },
-    removeFromMemory: (name) => {
-      if (!capsule) return;
-      capsule.relationships.allies = capsule.relationships.allies.filter((entry) => entry !== name);
-      capsule.relationships.threats = capsule.relationships.threats.filter((entry) => entry !== name);
-      capsule.notes = capsule.notes.filter((entry) => entry.subject !== name);
+    setPassiveQueryState: (queryText, embedding, embeddedSequences) => {
+      if (capsule) {
+        capsule.passiveQueryText = queryText;
+        capsule.passiveQueryEmbedding = embedding ? [...embedding] : null;
+        if (embeddedSequences !== undefined) {
+          capsule.passiveEmbeddedSequences = embeddedSequences ? [...embeddedSequences] : null;
+        }
+      } else {
+        agent.setPassiveQueryState?.(queryText, embedding, embeddedSequences);
+      }
     },
   };
-  if (compactStrategy) {
-    overrides.getCompactStrategyState = () => {
-      if (!compactStrategy) throw new Error(`Agent ${agent.id} lost staged strategy`);
-      return structuredClone(compactStrategy);
+  if (beliefLedger) {
+    overrides.getBeliefLedger = () => {
+      if (!beliefLedger) throw new Error(`Agent ${agent.id} lost staged belief ledger`);
+      return cloneBeliefLedger(beliefLedger);
     };
-    overrides.commitCompactStrategyCandidate = (boundary, candidate) => {
-      if (!compactStrategy) throw new Error(`Agent ${agent.id} lost staged strategy`);
-      const result = applyStrategyCandidate(compactStrategy, boundary, candidate);
-      compactStrategy = structuredClone(result.state);
-      if (capsule) capsule.compactStrategy = structuredClone(result.state);
+    overrides.getSceneTacticalNotes = () => cloneSceneTacticalNotes(sceneTacticalNotes ?? []);
+    overrides.commitCognitionCandidate = (candidate, context) => {
+      if (!beliefLedger) throw new Error(`Agent ${agent.id} lost staged belief ledger`);
+      const round = context?.round ?? lastTurnContext?.round ?? 1;
+      const phase = context?.phase ?? lastTurnContext?.phase ?? Phase.INIT;
+      const action = context?.action ?? "turn";
+      const roster = context?.roster ?? lastTurnContext?.roster ?? [...fullRoster];
+      const result = applyCognitionTurnUpdate(beliefLedger, sceneTacticalNotes ?? [], {
+        selfId: agent.id,
+        round,
+        phase,
+        action,
+        roster,
+        candidate,
+      });
+      beliefLedger = cloneBeliefLedger(result.ledger);
+      sceneTacticalNotes = cloneSceneTacticalNotes(result.sceneTacticalNotes);
+      if (capsule) {
+        capsule.beliefLedger = cloneBeliefLedger(result.ledger);
+        capsule.sceneTacticalNotes = cloneSceneTacticalNotes(result.sceneTacticalNotes);
+      }
       return result;
     };
-    overrides.markCompactStrategyReconciliationRequired = () => {
-      if (!compactStrategy) throw new Error(`Agent ${agent.id} lost staged strategy`);
-      compactStrategy = markStrategyReconciliationRequired(compactStrategy);
-      if (capsule) capsule.compactStrategy = structuredClone(compactStrategy);
-      return structuredClone(compactStrategy);
-    };
-    if (agent.getRecallContinuitySnapshot) {
-      overrides.getRecallContinuitySnapshot = () => ({
-        ...structuredClone(agent.getRecallContinuitySnapshot!()),
-        compactStrategy: structuredClone(compactStrategy!),
-      });
-    }
+    overrides.getRecallContinuitySnapshot = () => ({
+      beliefLedger: cloneBeliefLedger(beliefLedger!),
+      sceneTacticalNotes: cloneSceneTacticalNotes(sceneTacticalNotes ?? []),
+    });
   }
   let providerBindingIndex = 0;
   let proxy: IAgent;
@@ -253,6 +287,18 @@ function stagedAgent(
       if (!STAGED_AGENT_METHODS.has(property)) return value.bind(target);
       return async (...args: unknown[]) => {
         if (!isActive()) throw new Error("Durable scratch turn is no longer active");
+        const maybeCtx = args[0] as PhaseContext | undefined;
+        if (maybeCtx && typeof maybeCtx.round === "number" && Array.isArray(maybeCtx.alivePlayers)) {
+          const rosterById = new Map<UUID, string>();
+          for (const p of fullRoster) rosterById.set(p.id, p.name);
+          for (const p of maybeCtx.alivePlayers) rosterById.set(p.id, p.name);
+          for (const j of maybeCtx.jury ?? []) rosterById.set(j.playerId, j.playerName);
+          lastTurnContext = {
+            round: maybeCtx.round,
+            phase: maybeCtx.phase,
+            roster: Array.from(rosterById, ([id, name]) => ({ id, name })),
+          };
+        }
         const providerBinding = providerBindings[providerBindingIndex++] ?? null;
         if (visual && property !== "getRetrospectiveStatement") {
           const context = args[0] as PhaseContext | undefined;
@@ -322,10 +368,15 @@ export function createStagedAgents(
   const acceptedProviderCallIds = new Set<string>();
   const readers: Array<() => PlayerContinuityCapsule | null> = [];
   const staged = new Map<UUID, IAgent>();
+  const fullRoster = Array.from(agents.values(), (entry) => ({
+    id: entry.id,
+    name: entry.name,
+  }));
   for (const [id, agent] of agents) {
     const wrapped = stagedAgent(
       agent,
       capsules.get(id) ?? null,
+      fullRoster,
       providerBindingsByActor.get(id) ?? [],
       providerTurnId,
       acceptedProviderCallIds,

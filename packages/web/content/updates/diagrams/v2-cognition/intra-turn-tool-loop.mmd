@@ -1,0 +1,13 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Bounded intra-turn seat tool loop and native reasoning passback
+  accDescr: Within a single logical turn, a contestant model can invoke seat-fenced tools (search_memory, lookup_player_dossier, lookup_round_facts, simulate_tally) for up to 2 rounds. Pre-continuation checkpoints save HTTP spend and native encrypted or signed reasoning blocks are replayed into the final structured decision step.
+
+  Budget["Turn Tool Budget (maxToolRounds 0 / 1 / 2)"] --> Step1["Step 1 Model Call: Native Reasoning + tool_calls"]
+  Step1 --> Bridge["In-Process SeatToolBridge (search_memory, dossier, facts, simulate_tally)"]
+  Step1 --> Checkpoint["Pre-Continuation onCheckpoint (Bucket Evidence + Spend Row)"]
+  Bridge --> Passback["Native Reasoning Passback (encrypted_content / signed thinking / thought signature) + tool_choice: none"]
+  Checkpoint --> Passback
+  Passback --> Validate["Strict JSON Schema & Rules Validation"]
+  Validate --> Canonical["Canonical Event & Unchanged Viewer Choreography"]
+  Validate --> Trace["Private Trace & Owner Cognitive Artifact"]

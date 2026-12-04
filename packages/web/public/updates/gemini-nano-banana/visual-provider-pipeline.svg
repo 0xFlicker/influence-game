@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1220 590" role="graphics-document document" aria-labelledby="visual-pipeline-title" aria-describedby="visual-pipeline-desc" style="max-width: 1220px; background-color: transparent;">
+  <title id="visual-pipeline-title">Visual Mode cross-provider scene and cutout pipeline</title>
+  <desc id="visual-pipeline-desc">Game and Studio requests route between OpenAI GPT Image 2.6 and Google Gemini Nano Banana 2.1 or Nano Banana Pro, adapting opaque cutouts via flat grey cyclorama plus BiRefNet alpha extraction before GPT-6.2 Sol head localization and bucket publication.</desc>
+  <defs>
+    <pattern id="visual-pipeline-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.32"/>
+    </pattern>
+    <marker id="visual-pipeline-arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8"/></marker><marker id="visual-pipeline-arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#60a5fa"/></marker><marker id="visual-pipeline-arrow-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#22d3ee"/></marker><marker id="visual-pipeline-arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4ade80"/></marker><marker id="visual-pipeline-arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#facc15"/></marker><marker id="visual-pipeline-arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#c084fc"/></marker><marker id="visual-pipeline-arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#fb923c"/></marker><marker id="visual-pipeline-arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#f87171"/></marker>
+  </defs>
+  <rect x="2" y="2" width="1216" height="586" rx="18" fill="#070a12" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1216" height="586" rx="18" fill="url(#visual-pipeline-grid)"/>
+  <text x="32" y="38" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Visual Mode &amp; Studio Cross-Provider Image Pipeline</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13">Primary/fallback routing across GPT Image 2.6 and Gemini Nano Banana, cyclorama + BiRefNet alpha cutouts, and GPT-6.2 Sol verification</text>
+  <rect x="28" y="84" width="256" height="476" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#60a5fa" stroke-width="1.3"/>
+  <text x="46" y="110" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">1. SCENE &amp; CUTOUT DEMAND</text>
+  <text x="46" y="128" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Match creation or Studio repair</text>
+  <rect x="46" y="144" width="220" height="122" rx="10" fill="#101e42" stroke="#60a5fa" stroke-width="1.6"/>
+  <rect x="60.0" y="156.0" width="58.0" height="19" rx="5" fill="#1e3a8a" stroke="#60a5fa" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="89.0" y="169.5" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">CONFIG</text>
+  <text x="60" y="193.0" fill="#eff6ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Match &amp; Studio Config</text>
+  <text x="60" y="214.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Primary visual model choice</text>
+  <text x="60" y="231.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Cross-provider fallback pair</text>
+  <text x="60" y="249.0" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">availability + moderation</text>
+  <rect x="46" y="286" width="220" height="114" rx="10" fill="#261042" stroke="#c084fc" stroke-width="1.6"/>
+  <rect x="60.0" y="298.0" width="58.0" height="19" rx="5" fill="#4c1d95" stroke="#c084fc" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="89.0" y="311.5" text-anchor="middle" fill="#d8b4fe" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">CUTOUT</text>
+  <text x="60" y="335.0" fill="#faf5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Character Variant</text>
+  <text x="60" y="356.0" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Full-body pose &amp; expression</text>
+  <text x="60" y="373.5" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Requires clean alpha cutout</text>
+  <rect x="46" y="420" width="220" height="118" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="60.0" y="432.0" width="52.0" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="86.0" y="445.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">SCENE</text>
+  <text x="60" y="469.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Multi-Character Room</text>
+  <text x="60" y="490.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Lobby, Mingle 1-5, Tribunal</text>
+  <text x="60" y="507.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Reference cast + room art</text>
+  <rect x="316" y="84" width="548" height="476" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#c084fc" stroke-width="1.3"/>
+  <text x="334" y="110" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">2. PROVIDER ROUTING &amp; OPAQUE-TO-ALPHA ADAPTATION</text>
+  <text x="334" y="128" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Durable attempt journal reserved before network dispatch</text>
+  <rect x="336" y="144" width="240" height="124" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="350.0" y="156.0" width="58.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="379.0" y="169.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">OPENAI</text>
+  <text x="350" y="193.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">OpenAI GPT Image 2.6</text>
+  <text x="350" y="214.0" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">gpt-image-2.6-flare (create)</text>
+  <text x="350" y="231.5" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">gpt-image-2.6-sunburst (edit)</text>
+  <text x="350" y="249.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Native transparent PNG alpha</text>
+  <rect x="604" y="144" width="240" height="124" rx="10" fill="#332107" stroke="#facc15" stroke-width="1.6"/>
+  <rect x="618.0" y="156.0" width="58.0" height="19" rx="5" fill="#713f12" stroke="#facc15" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="647.0" y="169.5" text-anchor="middle" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">GOOGLE</text>
+  <text x="618" y="193.0" fill="#fefce8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Gemini Nano Banana</text>
+  <text x="618" y="214.0" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">gemini-nano-banana-2.1 (2K)</text>
+  <text x="618" y="231.5" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">gemini-3-pro-image (Pro 2K)</text>
+  <text x="618" y="249.0" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Fast 2K multi-cast &amp; fallback</text>
+  <rect x="336" y="312" width="508" height="106" rx="10" fill="#381509" stroke="#fb923c" stroke-width="1.6"/>
+  <rect x="350.0" y="324.0" width="121.0" height="19" rx="5" fill="#7c2d12" stroke="#fb923c" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="410.5" y="337.5" text-anchor="middle" fill="#fdba74" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">BIREFNET CUTOUT</text>
+  <text x="350" y="361.0" fill="#fff7ed" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Opaque Cutout Adapter + BiRefNet Alpha</text>
+  <text x="350" y="382.0" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Replaces raw &#x27;transparent alpha&#x27; prompts (which cause fake checkerboards)</text>
+  <text x="350" y="399.5" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">with a flat #808080 studio cyclorama -&gt; BiRefNet neural alpha segmentation</text>
+  <rect x="336" y="436" width="508" height="104" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="350.0" y="448.0" width="86.0" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="393.0" y="461.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">2K STAGING</text>
+  <text x="350" y="485.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">2K Room Composition &amp; Harmonization</text>
+  <text x="350" y="506.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Stages frozen character sheets inside canonical House room architecture</text>
+  <text x="350" y="523.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Preserves lighting &amp; framing across Viewer, Studio, and MP4 export</text>
+  <rect x="896" y="84" width="296" height="476" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#4ade80" stroke-width="1.3"/>
+  <text x="914" y="110" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">3. VERIFICATION &amp; DELIVERY</text>
+  <text x="914" y="128" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Accepted assets &amp; head anchors</text>
+  <rect x="916" y="144" width="256" height="126" rx="10" fill="#261042" stroke="#c084fc" stroke-width="1.6"/>
+  <rect x="930.0" y="156.0" width="58.0" height="19" rx="5" fill="#4c1d95" stroke="#c084fc" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="959.0" y="169.5" text-anchor="middle" fill="#d8b4fe" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">VERIFY</text>
+  <text x="930" y="193.0" fill="#faf5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">GPT-6.2 Sol Verifier</text>
+  <text x="930" y="214.0" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Localizes visible cast heads</text>
+  <text x="930" y="231.5" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Normalized (x, y, w, h) anchors</text>
+  <text x="930" y="249.0" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Flags missing or extra figures</text>
+  <rect x="916" y="290" width="256" height="120" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="930.0" y="302.0" width="65.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="962.5" y="315.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">STORAGE</text>
+  <text x="930" y="339.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Immutable Bucket Asset</text>
+  <text x="930" y="360.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">SHA-256 verified object write</text>
+  <text x="930" y="377.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Attempt &amp; spend receipt logged</text>
+  <text x="930" y="395.0" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">visual_render_attempts</text>
+  <rect x="916" y="430" width="256" height="110" rx="10" fill="#111827" stroke="#94a3b8" stroke-width="1.6"/>
+  <rect x="930.0" y="442.0" width="58.0" height="19" rx="5" fill="#1e293b" stroke="#94a3b8" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="959.0" y="455.5" text-anchor="middle" fill="#cbd5e1" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">PARITY</text>
+  <text x="930" y="479.0" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Unified Presentation</text>
+  <text x="930" y="500.0" fill="#cbd5e1" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Live Viewer + Replay + Studio</text>
+  <text x="930" y="517.5" fill="#cbd5e1" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Encoded Video Export</text>
+  <text x="930" y="535.0" fill="#cbd5e1" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Multimodal Agent Context</text>
+  <path d="M 266.0 205.0 L 336.0 205.0" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#visual-pipeline-arrow-blue)"/>
+  <path d="M 540.0 290.0 L 480.0 290.0 L 480.0 268.0" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#visual-pipeline-arrow-amber)"/>
+  <path d="M 640.0 290.0 L 700.0 290.0 L 700.0 268.0" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#visual-pipeline-arrow-amber)"/>
+  <rect x="540.2" y="279.0" width="99.6" height="22" rx="11" fill="#1c1917" stroke="#facc15" stroke-width="1.15"/>
+  <text x="590.0" y="294.0" text-anchor="middle" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">fallback &lt;-&gt;</text>
+  <path d="M 266.0 344.0 L 336.0 362.0" fill="none" stroke="#fb923c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#visual-pipeline-arrow-orange)"/>
+  <path d="M 772.0 268.0 L 772.0 312.0" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#visual-pipeline-arrow-amber)"/>
+  <path d="M 266.0 480.0 L 336.0 486.0" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#visual-pipeline-arrow-cyan)"/>
+  <path d="M 844.0 486.0 L 880.0 486.0 L 880.0 206.0 L 916.0 206.0" fill="none" stroke="#c084fc" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#visual-pipeline-arrow-violet)"/>
+  <path d="M 844.0 365.0 L 870.0 365.0 L 870.0 350.0 L 916.0 350.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#visual-pipeline-arrow-green)"/>
+  <path d="M 1044.0 270.0 L 1044.0 290.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#visual-pipeline-arrow-green)"/>
+  <path d="M 1044.0 410.0 L 1044.0 430.0" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#visual-pipeline-arrow-slate)"/>
+</svg>

@@ -11,6 +11,7 @@ import {
   assertGameTurnCommitDraftV1,
   assertGameTurnIntentV1,
 } from "../durable-game-turn";
+import { createStagedAgents } from "../durable-game-runner";
 import { GameRunner } from "../game-runner";
 import { TemplateHouseInterviewer } from "../house-interviewer";
 import { durableProviderLogicalCallId, ProviderDeferredError, ProviderUnavailableError } from "../provider-execution";
@@ -27,7 +28,7 @@ import type {
 } from "../game-runner.types";
 import { createUUID, GameState } from "../game-state";
 import { seededRandom } from "../seeded-random";
-import { createOpeningStrategyState } from "../strategy-state";
+import { createOpeningBeliefLedger } from "../player-belief-ledger";
 import { Phase } from "../types";
 import { replayCanonicalEvents } from "../game-projection";
 import type { RetrospectiveInputV1 } from "../retrospective";
@@ -315,27 +316,82 @@ class DurableNarrativeHouse extends TemplateHouseInterviewer {
 class SelfMutatingLobbyAgent extends ObservedAgent {
   liveAllies: string[] = [];
 
+  getBeliefLedger() {
+    return {
+      ...createOpeningBeliefLedger(),
+      entries: this.liveAllies.map((name) => ({
+        targetPlayerId: name.toLowerCase(),
+        targetPlayerName: name,
+        stance: "trusted_ally" as const,
+        trust: 2 as const,
+        commitment: null,
+        threatRead: null,
+        updatedRound: 1,
+      })),
+    };
+  }
+
   getContinuityCapsule() {
     return {
-      version: 2 as const,
-      compactStrategy: createOpeningStrategyState(),
-      notes: [],
-      relationships: { allies: [...this.liveAllies], threats: [] },
-      powerActionMemory: [],
-      roundHistory: [],
+      version: 3 as const,
+      beliefLedger: this.getBeliefLedger(),
+      sceneTacticalNotes: [],
     };
   }
 
   restoreContinuityCapsule(capsule: Parameters<NonNullable<import("../game-runner.types").IAgent["restoreContinuityCapsule"]>>[0]): void {
-    this.liveAllies = [...capsule.relationships.allies];
+    this.liveAllies = capsule.beliefLedger.entries.map((entry) => entry.targetPlayerName);
   }
 
-  override updateAlly(name: string): void {
-    if (!this.liveAllies.includes(name)) this.liveAllies.push(name);
+  commitCognitionCandidate(
+    ...args: Parameters<NonNullable<import("../game-runner.types").IAgent["commitCognitionCandidate"]>>
+  ): ReturnType<NonNullable<import("../game-runner.types").IAgent["commitCognitionCandidate"]>> {
+    const [candidate] = args;
+    const updates = Array.isArray(candidate.beliefUpdates) ? candidate.beliefUpdates : [];
+    for (const u of updates) {
+      if (
+        u
+        && typeof u === "object"
+        && "stance" in u
+        && "player" in u
+        && u.stance === "trusted_ally"
+        && typeof u.player === "string"
+        && !this.liveAllies.includes(u.player)
+      ) {
+        this.liveAllies.push(u.player);
+      }
+    }
+    const ledger = this.getBeliefLedger();
+    return {
+      status: "updated",
+      previousRevision: 0,
+      resultingRevision: 1,
+      updatedPosture: null,
+      addedTacticalNote: null,
+      appliedBeliefUpdates: ledger.entries,
+      ledger,
+      sceneTacticalNotes: [],
+    };
   }
 
   override async getLobbyMessage(ctx: PhaseContext) {
-    this.updateAlly("Beta");
+    const peerName = this.name === "Beta" ? "Alpha" : "Beta";
+    this.commitCognitionCandidate(
+      {
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [
+          {
+            player: peerName,
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: null,
+            threatRead: null,
+          },
+        ],
+      },
+      { round: ctx.round, phase: ctx.phase, action: "lobby", roster: ctx.alivePlayers },
+    );
     return super.getLobbyMessage(ctx);
   }
 }
@@ -1113,7 +1169,7 @@ describe("GameRunner durable logical turns", () => {
     expect(agents.every(a=>a.liveAllies.length===0)).toBeTrue();
     releaseCommit?.();
     await expectAborted(run);
-    expect(agents.some(a=>a.liveAllies.includes("Beta"))).toBeTrue();
+    expect(agents.some(a=>a.liveAllies.length > 0)).toBeTrue();
   });
 
   it("commits initial votes and re-votes in stable roster order", async () => {
@@ -1698,4 +1754,509 @@ it("commits alliance introductions before phase closure and resumes without reau
   expect(calls).toBe(1);
   expect(store.snapshot!.transcriptEntries.filter(entry => entry.dialogueContext?.allianceIntroduction)).toEqual(saved);
   expect(store.committedActions.indexOf("alliance-social-complete")).toBeGreaterThan(authorIndex);
+});
+
+it("freezes passiveQueryEmbedding inside playerContinuityCapsules so mid-turn restarts keep identical recallPlan and contextSourceHash", async () => {
+  const { parsePlayerContinuityCapsule } = await import("../player-continuity");
+  const { InfluenceAgent } = await import("../agent");
+  const { ProviderExecutionCoordinator } = await import("../provider-execution");
+  const { ContextSourceConflictError } = await import("../context-adaptation");
+  const { MEMORY_EMBEDDING_DIMENSIONS } = await import("../seat-memory-index");
+  const OpenAICtor = (await import("openai")).default;
+
+  const axisVector = (axis: number): number[] => {
+    const out = new Array<number>(MEMORY_EMBEDDING_DIMENSIONS).fill(0);
+    out[axis] = 1;
+    return out;
+  };
+
+  // 1. Validate capsule parser + InfluenceAgent capsule round-trip
+  const sampleCapsule = parsePlayerContinuityCapsule({
+    version: 3,
+    playerId: "seat-0",
+    playerName: "Alpha",
+    beliefLedger: createOpeningBeliefLedger(),
+    sceneTacticalNotes: [],
+    passiveQueryText: "protect Alpha at the vote",
+    passiveQueryEmbedding: axisVector(17),
+  });
+  expect(sampleCapsule?.passiveQueryText).toBe("protect Alpha at the vote");
+  expect(sampleCapsule?.passiveQueryEmbedding?.[17]).toBe(1);
+  expect(
+    parsePlayerContinuityCapsule({
+      ...sampleCapsule!,
+      passiveQueryEmbedding: [Number.NaN],
+    }),
+  ).toBeNull();
+
+  const dummyClient = new OpenAICtor({ apiKey: "test-key", baseURL: "https://example.invalid/v1" });
+  const liveAgentA = new InfluenceAgent("seat-0", "Alpha", "strategic", dummyClient);
+  liveAgentA.setPassiveQueryState("protect Alpha at the vote", axisVector(17));
+  const exportedCapsule = liveAgentA.getContinuityCapsule();
+  if (!exportedCapsule) throw new Error("expected exported capsule");
+  expect(exportedCapsule.passiveQueryText).toBe("protect Alpha at the vote");
+  expect(exportedCapsule.passiveQueryEmbedding?.[17]).toBe(1);
+
+  const liveAgentB = new InfluenceAgent("seat-0", "Alpha", "strategic", dummyClient);
+  liveAgentB.restoreContinuityCapsule({
+    playerId: "seat-0",
+    playerName: "Alpha",
+    ...exportedCapsule,
+  });
+  expect(liveAgentB.getPassiveQueryState().embedding?.[17]).toBe(1);
+
+  // 2. Full durable GameRunner mid-turn crash & adoption proof
+  const store = new MemoryDurableTurnStore();
+  const gameId = createUUID();
+  const ids = [createUUID(), createUUID(), createUUID(), createUUID(), createUUID()];
+  const names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+  const config = {
+    ...TEST_GAME_CONFIG,
+    maxRounds: 1,
+    minPlayers: 5,
+    mingleSessionsPerRound: 1,
+    diaryRoomAfterPhases: [],
+  };
+
+  const reservedSourceHashesByCall = new Map<string, string>();
+  const alphaRecallDialogueCounts: number[] = [];
+  let crashAlphaVoteOnce = true;
+  let prepareCommitEmbedCalls = 0;
+
+  const createJournaledCoordinator = () =>
+    new ProviderExecutionCoordinator({
+      wait: async () => {},
+      hooks: {
+        onReserve: (intent) => {
+          if (!intent.context) return;
+          const coordKey = canonicalJson(intent.coordinate);
+          const previousHash = reservedSourceHashesByCall.get(coordKey);
+          if (previousHash !== undefined && previousHash !== intent.context.sourceHash) {
+            throw new ContextSourceConflictError(
+              [previousHash],
+              intent.context.sourceHash,
+            );
+          }
+          reservedSourceHashesByCall.set(coordKey, intent.context.sourceHash);
+        },
+      },
+    });
+
+  class PassiveRecallCrashAgent extends MockAgent {
+    constructor(
+      id: string,
+      name: string,
+      private readonly coordinator: InstanceType<typeof ProviderExecutionCoordinator>,
+    ) {
+      super(id, name);
+    }
+
+    override async getIntroduction(ctx: PhaseContext) {
+      if (this.id === ids[1]) {
+        // Zero lexical overlap with Alpha's posture ("Focus on immunity pact") — retrievable ONLY via axis-17 passiveQueryEmbedding!
+        return {
+          thinking: "intro",
+          message: "LANTERN_PARAPHRASE_ONLY: my iron aegis covers your chair at midnight.",
+        };
+      }
+      if (this.id === ids[0]) {
+        this.commitCognitionCandidate({ posture: "Focus on immunity pact" }, { round: 1 });
+      }
+      return super.getIntroduction(ctx);
+    }
+
+    override async getVotes(ctx: PhaseContext) {
+      if (this.id === ids[0]) {
+        const evidence = ctx.recallPlan?.history.dialogueEvidence ?? [];
+        alphaRecallDialogueCounts.push(
+          evidence.filter((e) => e.dialogueText.includes("LANTERN_PARAPHRASE_ONLY")).length,
+        );
+        const sourceHash = hashCanonicalJson(ctx.recallPlan ?? null);
+        const call = this.coordinator.startCall({
+          actor: { id: this.id, name: this.name, role: "player" },
+          action: "vote",
+          phase: Phase.VOTE,
+          round: ctx.round,
+          semantic: {
+            version: 1,
+            kind: "durable_turn",
+            turnId: "vote-r1",
+            subcallSlot: 1,
+          },
+        });
+        const result = await call.execute<{ empowerTarget: string }, { empowerTarget: string }>({
+          maxAttempts: 1,
+          contextIdentity: () => ({ sourceHash, revision: 0, maxAttempts: 1 }),
+          preparedRequest: {
+            providerProfileId: "katana",
+            transport: "chat.completions",
+            catalogId: "katana:glm-5-2",
+            model: "glm-5",
+            body: {},
+          },
+          dispatch: async () => ({ empowerTarget: ids[1]! }),
+          validate: (res) => ({ status: "usable", value: res }),
+        });
+        if (crashAlphaVoteOnce) {
+          crashAlphaVoteOnce = false;
+          throw new ProviderDeferredError(
+            new ProviderUnavailableError(
+              "simulated worker crash mid-HTTP dispatch",
+              "transport_error",
+            ),
+            call.coordinate,
+          );
+        }
+        return result;
+      }
+      return super.getVotes(ctx);
+    }
+  }
+
+  const persistedDialogueEmbeddings = new Map<number, readonly number[]>();
+  const syncDialogueEmbeddings = (entries: readonly TranscriptEntry[]) => {
+    for (const entry of entries) {
+      if (entry.entrySequence === undefined || persistedDialogueEmbeddings.has(entry.entrySequence)) continue;
+      persistedDialogueEmbeddings.set(
+        entry.entrySequence,
+        entry.text.includes("LANTERN_PARAPHRASE_ONLY") ? axisVector(17) : axisVector(2),
+      );
+    }
+  };
+
+  // Worker 1: freezes passiveQueryEmbedding(axis 17) into capsules at commit boundaries,
+  // reserves Alpha's VOTE contextSourceHash, and crashes mid-turn before VOTE commits!
+  const coord1 = createJournaledCoordinator();
+  let runner1Ref: GameRunner | undefined;
+  const runner1 = new GameRunner(
+    ids.map((id, i) => new PassiveRecallCrashAgent(id, names[i]!, coord1)),
+    config,
+    new TemplateHouseInterviewer(),
+    {
+      gameId,
+      durableTurnStore: store,
+      prepareCommitContinuity: async ({ queriesByActor, agents: stagedAgents }) => {
+        prepareCommitEmbedCalls += 1;
+        for (const [actorId, item] of queriesByActor) {
+          const agent = stagedAgents.get(actorId);
+          if (!agent) continue;
+          const prev = agent.getPassiveQueryState?.();
+          if (prev?.queryText === item.queryText && prev.embedding) continue;
+          agent.setPassiveQueryState?.(item.queryText, axisVector(17));
+        }
+      },
+    },
+  );
+  runner1Ref = runner1;
+  store.onCommit = (_draft, snapshot) => {
+    syncDialogueEmbeddings(snapshot.transcriptEntries);
+    runner1Ref?.setMemoryEmbeddings(persistedDialogueEmbeddings);
+  };
+
+  await expect(runner1.run()).rejects.toBeInstanceOf(ProviderDeferredError);
+  expect(store.committedActions).not.toContain("vote");
+  expect(prepareCommitEmbedCalls).toBeGreaterThan(0);
+
+  const alphaSavedCapsule = store.snapshot!.execution.playerContinuityCapsules.find(
+    (c) => c.playerId === ids[0],
+  );
+  expect(alphaSavedCapsule?.passiveQueryText).toContain("Focus on immunity pact");
+  expect(alphaSavedCapsule?.passiveQueryEmbedding?.[17]).toBe(1);
+  expect(reservedSourceHashesByCall.size).toBe(1);
+
+  // Worker 2: adopts mid-turn from `store` with NO live query-embedding calls (`prepareCommitContinuity` no-op).
+  // Restored capsule MUST reproduce the exact same recallPlan + contextSourceHash (zero ContextSourceConflictError)!
+  const coord2 = createJournaledCoordinator();
+  const runner2 = new GameRunner(
+    ids.map((id, i) => new PassiveRecallCrashAgent(id, names[i]!, coord2)),
+    config,
+    new TemplateHouseInterviewer(),
+    {
+      gameId,
+      durableTurnStore: store,
+      prepareCommitContinuity: async () => {},
+    },
+  );
+  await runner2.prepareDurableExecution();
+  runner2.setMemoryEmbeddings(persistedDialogueEmbeddings);
+  store.onCommit = undefined;
+
+  await runner2.run();
+  expect(alphaRecallDialogueCounts).toHaveLength(2);
+  expect(alphaRecallDialogueCounts[0]).toBe(alphaRecallDialogueCounts[1]);
+});
+
+it("executes Two Names format-pick and staged round cleanly when prepareCommitContinuity is enabled", async () => {
+  const store = new MemoryDurableTurnStore();
+  const ids = Array.from({ length: 6 }, () => createUUID());
+  const config = {
+    ...TEST_GAME_CONFIG,
+    gameSchemaVersion: 2 as const,
+    maxRounds: 1,
+    minPlayers: 6,
+    formatManifest: ["two_names" as const],
+    mingleSessionsPerRound: 1,
+    diaryRoomAfterPhases: [],
+  };
+  let continuityHookCalls = 0;
+  const runner = new GameRunner(
+    ids.map((id, index) => new MockAgent(id, `Seat ${index}`)),
+    config,
+    new TemplateHouseInterviewer(),
+    {
+      gameId: createUUID(),
+      durableTurnStore: store,
+      maxRoundsMode: "exact",
+      prepareCommitContinuity: async ({ queriesByActor, agents }) => {
+        continuityHookCalls += 1;
+        for (const [actorId, item] of queriesByActor) {
+          agents.get(actorId)?.setPassiveQueryState?.(item.queryText, [1, 0, 0, 0]);
+        }
+      },
+    },
+  );
+  store.onCommit = (draft) => {
+    if (draft.canonicalEvents.some((ev) => ev.type === "format.resolved")) {
+      runner.abort();
+    }
+  };
+  await expectAborted(runner.run());
+  expect(continuityHookCalls).toBeGreaterThan(2);
+  expect(store.committedActions).toContain("format-pick");
+  expect(store.snapshot!.canonicalEvents.some((ev) => ev.type === "format.resolved")).toBe(true);
+});
+
+it("freezes document-side passiveEmbeddedSequences so post-restart embedding enrichment never shifts an unfinished turn's contextSourceHash", async () => {
+  const { ProviderExecutionCoordinator } = await import("../provider-execution");
+  const { ContextSourceConflictError } = await import("../context-adaptation");
+  const { MEMORY_EMBEDDING_DIMENSIONS } = await import("../seat-memory-index");
+
+  const store = new MemoryDurableTurnStore();
+  const gameId = createUUID();
+  const ids = [createUUID(), createUUID(), createUUID(), createUUID(), createUUID()];
+  const names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+  const config = {
+    ...TEST_GAME_CONFIG,
+    maxRounds: 1,
+    minPlayers: 5,
+    mingleSessionsPerRound: 1,
+    diaryRoomAfterPhases: [],
+  };
+  const axisVector = (axis: number): number[] => {
+    const v = new Array<number>(MEMORY_EMBEDDING_DIMENSIONS).fill(0);
+    v[axis] = 1;
+    return v;
+  };
+  const reservedSourceHashesByCall = new Map<string, string>();
+  const alphaRecallCounts: number[] = [];
+  let crashOnce = true;
+
+  const createCoordinator = () =>
+    new ProviderExecutionCoordinator({
+      wait: async () => {},
+      hooks: {
+        onReserve: (intent) => {
+          if (!intent.context) return;
+          const key = canonicalJson(intent.coordinate);
+          const prev = reservedSourceHashesByCall.get(key);
+          if (prev !== undefined && prev !== intent.context.sourceHash) {
+            throw new ContextSourceConflictError([prev], intent.context.sourceHash);
+          }
+          reservedSourceHashesByCall.set(key, intent.context.sourceHash);
+        },
+      },
+    });
+
+  class DocFreezeAgent extends MockAgent {
+    constructor(
+      id: string,
+      name: string,
+      private readonly coordinator: InstanceType<typeof ProviderExecutionCoordinator>,
+    ) {
+      super(id, name);
+    }
+
+    override async getIntroduction(ctx: PhaseContext) {
+      if (this.id === ids[1]) {
+        return {
+          thinking: "intro",
+          message: "LANTERN_PARAPHRASE_ONLY: my iron aegis covers your chair at midnight.",
+        };
+      }
+      if (this.id === ids[0]) {
+        this.commitCognitionCandidate({ posture: "Focus on immunity pact" }, { round: 1 });
+      }
+      return super.getIntroduction(ctx);
+    }
+
+    override async getVotes(ctx: PhaseContext) {
+      if (this.id === ids[0]) {
+        const evidence = ctx.recallPlan?.history.dialogueEvidence ?? [];
+        alphaRecallCounts.push(
+          evidence.filter((e) => e.dialogueText.includes("LANTERN_PARAPHRASE_ONLY")).length,
+        );
+        const sourceHash = hashCanonicalJson(ctx.recallPlan ?? null);
+        const call = this.coordinator.startCall({
+          actor: { id: this.id, name: this.name, role: "player" },
+          action: "vote",
+          phase: Phase.VOTE,
+          round: ctx.round,
+          semantic: { version: 1, kind: "durable_turn", turnId: "vote-r1", subcallSlot: 1 },
+        });
+        const result = await call.execute<{ empowerTarget: string }, { empowerTarget: string }>({
+          maxAttempts: 1,
+          contextIdentity: () => ({ sourceHash, revision: 0, maxAttempts: 1 }),
+          preparedRequest: {
+            providerProfileId: "katana",
+            transport: "chat.completions",
+            catalogId: "katana:glm-5-2",
+            model: "glm-5",
+            body: {},
+          },
+          dispatch: async () => ({ empowerTarget: ids[1]! }),
+          validate: (res) => ({ status: "usable", value: res }),
+        });
+        if (crashOnce) {
+          crashOnce = false;
+          throw new ProviderDeferredError(
+            new ProviderUnavailableError("simulated crash mid-vote", "transport_error"),
+            call.coordinate,
+          );
+        }
+        return result;
+      }
+      return super.getVotes(ctx);
+    }
+  }
+
+  // Worker 1: document indexing degraded so 0 document vectors were active (`frozenDocSequences = []`)
+  // when pre-vote turns committed, even though query vector axis-17 WAS persisted.
+  const runner1 = new GameRunner(
+    ids.map((id, i) => new DocFreezeAgent(id, names[i]!, createCoordinator())),
+    config,
+    new TemplateHouseInterviewer(),
+    {
+      gameId,
+      durableTurnStore: store,
+      prepareCommitContinuity: async ({ queriesByActor, agents }) => {
+        for (const [actorId, agent] of agents) {
+          const item = queriesByActor.get(actorId);
+          agent.setPassiveQueryState?.(item?.queryText ?? null, axisVector(17), []);
+        }
+      },
+    },
+  );
+  await expect(runner1.run()).rejects.toBeInstanceOf(ProviderDeferredError);
+  expect(alphaRecallCounts).toEqual([0]);
+
+  // Worker 2: even if `setMemoryEmbeddings` now hydrates vectors for every committed dialogue row,
+  // restored `passiveEmbeddedSequences: []` keeps the unfinished VOTE turn's recallPlan & contextSourceHash identical!
+  const enrichedEmbeddings = new Map<number, readonly number[]>();
+  for (const entry of store.snapshot!.transcriptEntries) {
+    if (entry.entrySequence !== undefined) {
+      enrichedEmbeddings.set(
+        entry.entrySequence,
+        entry.text.includes("LANTERN_PARAPHRASE_ONLY") ? axisVector(17) : axisVector(2),
+      );
+    }
+  }
+  expect(enrichedEmbeddings.size).toBeGreaterThan(0);
+
+  const runner2 = new GameRunner(
+    ids.map((id, i) => new DocFreezeAgent(id, names[i]!, createCoordinator())),
+    config,
+    new TemplateHouseInterviewer(),
+    {
+      gameId,
+      durableTurnStore: store,
+      prepareCommitContinuity: async () => {},
+    },
+  );
+  await runner2.prepareDurableExecution();
+  expect(runner2.getRequiredPassiveEmbeddedSequences().size).toBe(0);
+  runner2.setMemoryEmbeddings(enrichedEmbeddings);
+
+  await runner2.run();
+  expect(alphaRecallCounts).toEqual([0, 0]);
+});
+
+it("createStagedAgents preserves full cast so finalists can update belief ledger entries for jurors and eliminated players", async () => {
+  class FinalistCognitionAgent extends MockAgent {
+    getBeliefLedger() {
+      return createOpeningBeliefLedger();
+    }
+
+    override async getPlea(ctx: PhaseContext) {
+      (this as unknown as import("../game-runner.types").IAgent).commitCognitionCandidate?.({
+        posture: "Court Vera on the jury while addressing Nyx's early exit.",
+        beliefUpdates: [
+          {
+            player: "Vera",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: "Promised her jury vote in Round 2",
+            threatRead: null,
+          },
+          {
+            player: "Nyx",
+            stance: "suspect",
+            trust: -1,
+            commitment: null,
+            threatRead: "Pre-jury boot whose exit framed Round 1",
+          },
+        ],
+      });
+      return super.getPlea(ctx);
+    }
+  }
+
+  const agents = new Map<string, import("../game-runner.types").IAgent>([
+    ["atlas-id", new FinalistCognitionAgent("atlas-id", "Atlas")],
+    ["mira-id", new FinalistCognitionAgent("mira-id", "Mira")],
+    ["vera-id", new FinalistCognitionAgent("vera-id", "Vera")],
+    ["nyx-id", new FinalistCognitionAgent("nyx-id", "Nyx")],
+  ]);
+  const initialContinuity = [
+    {
+      version: 3 as const,
+      playerId: "atlas-id",
+      playerName: "Atlas",
+      beliefLedger: createOpeningBeliefLedger(),
+      sceneTacticalNotes: [],
+    },
+  ];
+  const staged = createStagedAgents(agents, initialContinuity);
+
+  await staged.agents.get("atlas-id")!.getPlea({
+    gameId: "staged-finale-cast",
+    round: 4,
+    phase: Phase.PLEA,
+    selfId: "atlas-id",
+    selfName: "Atlas",
+    alivePlayers: [
+      { id: "atlas-id", name: "Atlas" },
+      { id: "mira-id", name: "Mira" },
+    ],
+    finalists: ["atlas-id", "mira-id"],
+    jury: [
+      { playerId: "vera-id", playerName: "Vera", eliminatedRound: 3 },
+    ],
+    publicMessages: [],
+    mingleMessages: [],
+  });
+
+  const atlasCapsule = staged.readContinuity().find((c) => c.playerId === "atlas-id");
+  expect(atlasCapsule?.beliefLedger.posture).toBe(
+    "Court Vera on the jury while addressing Nyx's early exit.",
+  );
+  expect(
+    atlasCapsule?.beliefLedger.entries.map((e) => ({
+      id: e.targetPlayerId,
+      name: e.targetPlayerName,
+      stance: e.stance,
+    })),
+  ).toEqual([
+    { id: "nyx-id", name: "Nyx", stance: "suspect" },
+    { id: "vera-id", name: "Vera", stance: "trusted_ally" },
+  ]);
 });

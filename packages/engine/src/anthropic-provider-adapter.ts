@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { Message, MessageCreateParamsNonStreaming, MessageParam, ImageBlockParam } from "@anthropic-ai/sdk/resources/messages";
-import { compileAnthropicOutputSchema } from "./anthropic-output-schema";
+import { claudeEnumSchema, compileAnthropicOutputSchema } from "./anthropic-output-schema";
 import type { LlmProviderAdapter, ModelInvocation, ProviderNativeRequest, ProviderModelOutcome, ProviderRuntimeDescriptor } from "./model-invocation";
 import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { classifyProviderError, type ProviderAttemptAccountingFacts, type ProviderAttemptFailureOutcome } from "./provider-execution";
@@ -33,6 +33,17 @@ function imageBlock(url: string): ImageBlockParam {
   return { type: "image", source: { type: "base64", media_type: mediaType, data: match[2]! } };
 }
 
+function safeToolInput(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 export class AnthropicProviderAdapter implements LlmProviderAdapter {
   readonly id = "anthropic";
   private readonly decoders = new WeakMap<ProviderNativeRequest, (text: string) => string>();
@@ -49,14 +60,59 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
     const messages: MessageParam[] = [];
     const system: string[] = [];
     for (const message of invocation.messages) {
-      if (message.toolCalls?.length || message.role === "tool" || message.toolCallId) throw new Error("Anthropic decision adapter does not accept tool history");
       if (message.images?.length && (message.role !== "user" || !runtime.modelCapabilities.supportsImageInput)) throw new Error("Images require a vision-capable user message");
       if (message.role === "system" || message.role === "developer") { if (message.content) system.push(message.content); continue; }
-      if (message.role === "user") messages.push({ role: "user", content: [
-        ...(message.content ? [{ type: "text" as const, text: message.content }] : []),
-        ...(message.images?.map(image => imageBlock(image.url)) ?? []),
-      ] });
-      else messages.push({ role: "assistant", content: message.content ?? "" });
+      if (message.role === "tool") {
+        const block = {
+          type: "tool_result" as const,
+          tool_use_id: message.toolCallId ?? "missing-tool-use-id",
+          content: message.content ?? "",
+        };
+        const previous = messages.at(-1);
+        if (
+          previous?.role === "user"
+          && Array.isArray(previous.content)
+          && previous.content.every((item) => item.type === "tool_result")
+        ) {
+          previous.content.push(block);
+        } else {
+          messages.push({ role: "user", content: [block] });
+        }
+        continue;
+      }
+      if (message.role === "user") {
+        messages.push({ role: "user", content: [
+          ...(message.content ? [{ type: "text" as const, text: message.content }] : []),
+          ...(message.images?.map(image => imageBlock(image.url)) ?? []),
+        ] });
+        continue;
+      }
+      if (
+        message.nativeAssistantTurn?.transport === "anthropic.messages"
+        && Array.isArray(message.nativeAssistantTurn.payload)
+      ) {
+        messages.push({
+          role: "assistant",
+          content: message.nativeAssistantTurn.payload as MessageParam["content"],
+        });
+        continue;
+      }
+      if (message.toolCalls?.length) {
+        messages.push({
+          role: "assistant",
+          content: [
+            ...(message.content ? [{ type: "text" as const, text: message.content }] : []),
+            ...message.toolCalls.map((call, idx) => ({
+              type: "tool_use" as const,
+              id: call.id ?? `toolu_${idx}`,
+              name: call.name,
+              input: safeToolInput(call.arguments),
+            })),
+          ],
+        });
+        continue;
+      }
+      messages.push({ role: "assistant", content: message.content ?? "" });
     }
     if (!messages.length || messages.at(-1)?.role !== "user") throw new Error("Anthropic requires a final user turn; assistant prefilling is unsupported");
     const codec = invocation.result.kind === "structured" ? compileAnthropicOutputSchema(invocation.result.artifact.providerSchema) : undefined;
@@ -65,6 +121,14 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
     const body: MessageCreateParamsNonStreaming = {
       model: runtime.modelId, max_tokens: maxTokens, messages, stream: false,
       ...(system.length && { system: system.join("\n\n") }),
+      ...(invocation.tools?.length && {
+        tools: invocation.tools.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          input_schema: claudeEnumSchema(tool.parameters) as Anthropic.Tool.InputSchema,
+        })),
+        ...(invocation.toolChoice && { tool_choice: { type: invocation.toolChoice } }),
+      }),
       thinking: native.thinking === "adaptive" ? { type: "adaptive", display: "summarized" } : { type: "disabled" },
       output_config: { ...(native.thinking === "adaptive" && { effort }), ...(codec && { format: { type: "json_schema", schema: codec.schema } }) },
       service_tier: "standard_only",
@@ -85,6 +149,35 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
     if (response.stop_reason === "refusal") fail("refusal", "Anthropic refused the request");
     if (response.stop_reason === "model_context_window_exceeded") fail("context_overflow", "Anthropic context window exceeded");
     if (response.stop_reason === "max_tokens") fail("undecodable_structured_output", "Anthropic output token limit reached", true);
+    const parts = response.content.filter(block => block.type === "thinking").map(block => block.thinking).filter(Boolean);
+    if (response.stop_reason === "tool_use") {
+      if (response.content.some(block => !["text", "thinking", "redacted_thinking", "tool_use"].includes(block.type))) {
+        fail("malformed_output", "Unexpected Anthropic tool_use response block");
+      }
+      const toolCalls = response.content
+        .filter((block): block is Extract<(typeof response.content)[number], { type: "tool_use" }> => block.type === "tool_use")
+        .map((block) => ({
+          id: block.id,
+          name: block.name,
+          arguments: JSON.stringify(block.input ?? {}),
+        }));
+      if (toolCalls.length === 0) fail("malformed_output", "Anthropic tool_use stop reason lacked tool_use blocks");
+      return {
+        transport: request.transport,
+        nativeResponse: response,
+        responseId: response.id,
+        requestId: response._request_id ?? response.id,
+        toolCalls,
+        stopReason: response.stop_reason,
+        accounting,
+        serviceTier: accounting.effectiveServiceTier,
+        nativeAssistantTurn: {
+          transport: request.transport,
+          payload: response.content,
+        },
+        ...(parts.length && { reasoning: { summary: { mode: "auto", text: parts.join("\n\n"), parts } } }),
+      };
+    }
     if (response.stop_reason !== "end_turn") fail("malformed_output", `Unexpected Anthropic stop reason: ${response.stop_reason}`);
     const texts = response.content.filter(block => block.type === "text").map(block => block.text);
     if (texts.length !== 1 || !texts[0]?.trim()) fail("empty_output", "Expected one complete Anthropic text response");
@@ -92,7 +185,6 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
     let text = texts[0]!;
     try { text = this.decoders.get(request)?.(text) ?? text; }
     catch { fail("undecodable_structured_output", "Anthropic response failed exact schema decoding", true); }
-    const parts = response.content.filter(block => block.type === "thinking").map(block => block.thinking).filter(Boolean);
     return { transport: request.transport, nativeResponse: response, responseId: response.id, requestId: response._request_id ?? response.id,
       text, toolCalls: [], stopReason: response.stop_reason ?? undefined, accounting, serviceTier: accounting.effectiveServiceTier,
       ...(parts.length && { reasoning: { summary: { mode: "auto", text: parts.join("\n\n"), parts } } }) };

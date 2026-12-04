@@ -368,9 +368,9 @@ function emitAllianceActionTurn(
   const playerName = player?.name ?? playerId;
   const operatorContext = resolveAllianceActionOperatorContext(ctx, action);
   const {
-    strategy: _strategy,
-    strategyDelta: _strategyDelta,
-    strategyCandidateProposed: _strategyCandidateProposed,
+    posture: _posture,
+    tacticalNote: _tacticalNote,
+    beliefUpdates: _beliefUpdates,
     ...normalizedAction
   } = action;
   ctx.logger.emitAgentTurn({
@@ -634,7 +634,7 @@ export async function advanceHuddleConversation(ctx: PhaseRunnerContext, prior: 
   const phase = schedule.window === "format" ? Phase.FORMAT_MINGLE : schedule.window === "pre_vote" ? Phase.PRE_VOTE_HUDDLE : Phase.PRE_COUNCIL_HUDDLE;
   const sessionId = huddleSessionId(schedule.id);
   if (!progress.conversation) {
-    progress.conversation = beginConversation(schedule.memberIds, sessionId, ctx.config.conversationPolicy);
+    progress.conversation = beginConversation(schedule.memberIds, sessionId, ctx.config.conversationPolicy, "lobby");
     return progress;
   }
   const conversation = progress.conversation;
@@ -649,9 +649,10 @@ export async function advanceHuddleConversation(ctx: PhaseRunnerContext, prior: 
   if (!agent) throw new Error("Missing huddle participant");
   const history = ctx.logger.transcript.filter(e => e.scope === "huddle" && e.dialogueContext?.sessionId === sessionId)
     .map(e => ({ from: e.from, text: e.text }));
-  const phaseCtx = prepareAgentPhaseContext(ctx, agent, speakerId, phase, "ordinary_speech");
+  const huddleRoomMates = schedule.memberIds.map(id => ctx.gameState.getPlayerName(id));
+  const phaseCtx = prepareAgentPhaseContext(ctx, agent, speakerId, phase, "strategic_decision", undefined, undefined, { roomMates: huddleRoomMates });
   phaseCtx.conversation = conversationPrompt(conversation, schedule.memberIds.map(id => ({ id, name: ctx.gameState.getPlayerName(id) })), history);
-  phaseCtx.roomMates = schedule.memberIds.map(id => ctx.gameState.getPlayerName(id));
+  phaseCtx.roomMates = huddleRoomMates;
   delete phaseCtx.currentRoomId;
   delete phaseCtx.roomCounts;
   delete phaseCtx.roomCount;

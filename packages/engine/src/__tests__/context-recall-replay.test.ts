@@ -34,13 +34,23 @@ const CHARLIE = "charlie" as UUID;
 
 function continuity(): RecallContinuitySnapshot {
   return {
-    compactStrategy: {
-      lifecycle: "active",
-      baseline: "Hold the Alice-Bob pair through the next vote; pressure Charlie only if current evidence warrants it.",
-      deltas: ["Confirm whether Bob still honors the commitment."],
-      priorEpoch: null,
+    beliefLedger: {
+      version: 1,
+      posture: "Hold the Alice-Bob pair through the next vote; pressure Charlie only if current evidence warrants it.",
+      entries: [
+        {
+          targetPlayerId: BOB,
+          targetPlayerName: "Bob",
+          stance: "trusted_ally",
+          trust: 2,
+          commitment: "Confirm whether Bob still honors the commitment.",
+          threatRead: null,
+          updatedRound: 2,
+        },
+      ],
       revision: 2,
     },
+    sceneTacticalNotes: [],
   };
 }
 

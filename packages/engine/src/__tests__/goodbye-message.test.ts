@@ -148,7 +148,7 @@ class InvalidPassPowerProbeAgent extends GoodbyeProbeAgent {
       thinking: "model rationale must not survive repair",
       reasoningContext: "hidden model reasoning must not survive repair",
       decisionId: "invalid-power-decision",
-      strategyDelta: "commit the invalid pass target",
+      tacticalNote: "commit the invalid pass target",
     };
   }
 }
@@ -827,7 +827,9 @@ describe("goodbye message handling", () => {
     );
     expect(powerTurn?.thinking).toBeUndefined();
     expect(powerTurn?.reasoningContext).toBeUndefined();
-    expect(powerTurn?.response).not.toHaveProperty("strategyDelta");
+    expect(powerTurn?.response).not.toHaveProperty("tacticalNote");
+    expect(powerTurn?.response).not.toHaveProperty("posture");
+    expect(powerTurn?.response).not.toHaveProperty("beliefUpdates");
   });
 
   test("tribunal juror tiebreaker is skipped when live vote resolves", async () => {
@@ -1100,13 +1102,26 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
       providerAbsence: { outcome: "malformed_output" },
     });
 
-    expect(calls[0]?.tools).toBeUndefined();
+    expect(calls[0]?.tool_choice).toBeUndefined();
+    expect((calls[0]?.tools as Array<{ name: string }> | undefined)?.map((t) => t.name)).toEqual([
+      "search_memory",
+      "lookup_player_dossier",
+      "lookup_round_facts",
+      "simulate_tally",
+    ]);
     const format = (calls[0]?.text as { format: {
       strict: boolean;
       schema: { required: string[]; additionalProperties: boolean };
     } }).format;
     expect(format.strict).toBe(true);
-    expect(format.schema.required).toEqual(["thinking", "message", "pass", "strategyDelta"]);
+    expect(format.schema.required).toEqual([
+      "thinking",
+      "message",
+      "pass",
+      "posture",
+      "tacticalNote",
+      "beliefUpdates",
+    ]);
     expect(format.schema.additionalProperties).toBe(false);
   });
 
@@ -1135,7 +1150,9 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
           action: "exit",
           target: "Mira",
           shieldPullUpCandidates: [],
-          strategyDelta: null,
+          posture: null,
+          tacticalNote: null,
+          beliefUpdates: [],
         }),
       },
     ]);
@@ -1151,7 +1168,9 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
       target: "mira-id",
       thinking: "Take the shot before the council can scatter.",
       reasoningContext: undefined,
-      strategyDelta: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
     });
     expect(calls).toHaveLength(2);
     expect(calls[1]?.max_output_tokens).toBeGreaterThan(calls[0]?.max_output_tokens as number);
@@ -1176,7 +1195,8 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
     )).rejects.toThrow("Structured output failed exact schema validation");
     expect(calls.length).toBeGreaterThan(1);
     for (const call of calls) {
-      expect(call).not.toHaveProperty("tools");
+      expect(call.tool_choice).toBeUndefined();
+      expect((call.tools as Array<{ name: string }> | undefined)?.map((t) => t.name)).not.toContain("use_power");
       expect(call).toHaveProperty("text");
     }
   });
@@ -1210,7 +1230,9 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
           action: "pass",
           target: "Vera",
           shieldPullUpCandidates: [],
-          strategyDelta: null,
+          posture: null,
+          tacticalNote: null,
+          beliefUpdates: [],
         }),
       },
     ]);
@@ -1240,7 +1262,9 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
           action: "protect",
           target: "Mira",
           shieldPullUpCandidates: [],
-          strategyDelta: null,
+          posture: null,
+          tacticalNote: null,
+          beliefUpdates: [],
         }),
       },
     ]);
@@ -1263,7 +1287,7 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
     expect(getUserPrompt(freshCalls[0])).toContain("Mira: Atlas, protect me and I will expose Vera next round.");
   });
 
-  test("getPowerAction prompt carries anti-repeat power guidance and last action", async () => {
+  test("getPowerAction prompt carries anti-repeat power guidance and completed round digest", async () => {
     const { openai, calls } = makeOpenAIStub([
       {
         toolName: "use_power",
@@ -1272,7 +1296,9 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
           action: "exit",
           target: "Mira",
           shieldPullUpCandidates: [],
-          strategyDelta: null,
+          posture: null,
+          tacticalNote: null,
+          beliefUpdates: [],
         }),
       },
       {
@@ -1282,7 +1308,9 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
           action: "pass",
           target: "Vera",
           shieldPullUpCandidates: [],
-          strategyDelta: null,
+          posture: null,
+          tacticalNote: null,
+          beliefUpdates: [],
         }),
       },
     ]);
@@ -1293,10 +1321,21 @@ describe("InfluenceAgent exact JSON-schema boundary", () => {
 
     const round2Ctx = makeAgentContext(Phase.POWER);
     round2Ctx.round = 2;
+    round2Ctx.completedRoundDigests = [
+      {
+        round: 1,
+        summaryLines: [
+          "Empowered: Atlas",
+          "Power Action: Atlas used exit on Mira.",
+          "Exited: Mira",
+        ],
+      },
+    ];
     await agent.getPowerAction(round2Ctx, ["vera-id", "mira-id"]);
 
     const secondPrompt = getUserPrompt(calls[1]);
-    expect(secondPrompt).toContain("Your last empowered action: R1 exit -> Mira.");
+    expect(secondPrompt).toContain("## Completed Round Digests");
+    expect(secondPrompt).toContain("Atlas used exit on Mira.");
     expect(secondPrompt).toContain("Do not protect an ally you already protected unless this round's Power Lobby creates a new public receipt");
     expect(secondPrompt).toContain("exit is gated by fresh current-round Power Lobby evidence against that exact candidate");
     expect(secondPrompt).toContain("your hidden thinking MUST cite the speaker and evidence from this round's Power Lobby");

@@ -5,7 +5,7 @@
   "type": "module",
   "main": "src/index.ts",
   "scripts": {
-    "dev": "DRIZZLE_MIGRATIONS_DIR=./drizzle bun run --watch src/index.ts",
+    "dev": "INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE=${INFLUENCE_LOCAL_DEV_DISABLE_TURNSTILE:-true} DRIZZLE_MIGRATIONS_DIR=./drizzle bun run --watch src/index.ts",
     "start": "DRIZZLE_MIGRATIONS_DIR=./drizzle bun run src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun run test:postgres",

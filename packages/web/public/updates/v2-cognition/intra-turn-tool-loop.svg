@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1240 610" role="graphics-document document" aria-labelledby="intra-turn-tool-loop-title" aria-describedby="intra-turn-tool-loop-desc" style="max-width: 1240px; background-color: transparent;">
+  <title id="intra-turn-tool-loop-title">Bounded intra-turn seat tool loop and native reasoning passback</title>
+  <desc id="intra-turn-tool-loop-desc">Within a single logical turn, a contestant model can invoke seat-fenced tools (search_memory, lookup_player_dossier, lookup_round_facts, simulate_tally) for up to 2 rounds. Pre-continuation checkpoints save HTTP spend and native encrypted or signed reasoning blocks are replayed into the final structured decision step.</desc>
+  <defs>
+    <pattern id="intra-turn-tool-loop-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.32"/>
+    </pattern>
+    <marker id="intra-turn-tool-loop-arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8"/></marker><marker id="intra-turn-tool-loop-arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#60a5fa"/></marker><marker id="intra-turn-tool-loop-arrow-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#22d3ee"/></marker><marker id="intra-turn-tool-loop-arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4ade80"/></marker><marker id="intra-turn-tool-loop-arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#facc15"/></marker><marker id="intra-turn-tool-loop-arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#c084fc"/></marker><marker id="intra-turn-tool-loop-arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#fb923c"/></marker><marker id="intra-turn-tool-loop-arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#f87171"/></marker>
+  </defs>
+  <rect x="2" y="2" width="1236" height="606" rx="18" fill="#070a12" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1236" height="606" rx="18" fill="url(#intra-turn-tool-loop-grid)"/>
+  <text x="32" y="38" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Bounded Intra-Turn Seat Tool Loop &amp; Native Reasoning Passback</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13">Letting contestants verify quotes and vote math mid-thought without breaking encrypted reasoning chains or KV caches</text>
+  <rect x="28" y="92" width="276" height="174" rx="10" fill="#101e42" stroke="#60a5fa" stroke-width="1.6"/>
+  <rect x="42.0" y="104.0" width="58.0" height="19" rx="5" fill="#1e3a8a" stroke="#60a5fa" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="71.0" y="117.5" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">BUDGET</text>
+  <text x="42" y="141.0" fill="#eff6ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">1. Turn Tool Budget</text>
+  <text x="42" y="162.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• maxToolRounds = 0: Intros &amp;</text>
+  <text x="42" y="179.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  farewells (tool_choice: none)</text>
+  <text x="42" y="197.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• maxToolRounds = 1: Live room</text>
+  <text x="42" y="214.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  &amp; daytime speech (auto)</text>
+  <text x="42" y="232.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• maxToolRounds = 2: Votes,</text>
+  <text x="42" y="249.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Power, Reckoning, Jury (auto)</text>
+  <rect x="28" y="286" width="276" height="294" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="42.0" y="298.0" width="100.0" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="92.0" y="311.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">4 SEAT TOOLS</text>
+  <text x="42" y="335.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">2. Seat-Fenced Toolset</text>
+  <text x="42" y="356.0" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">• search_memory</text>
+  <text x="42" y="373.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Hybrid pgvector + BM25 quotes</text>
+  <text x="42" y="391.0" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">• lookup_player_dossier</text>
+  <text x="42" y="408.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Ledger + vote &amp; room history</text>
+  <text x="42" y="426.0" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">• lookup_round_facts / day</text>
+  <text x="42" y="443.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Exact tallies &amp; claim checks</text>
+  <text x="42" y="461.0" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">• simulate_tally / majority</text>
+  <text x="42" y="478.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Calls real engine resolvers:</text>
+  <text x="42" y="496.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Even Votes, Council Tiebreak,</text>
+  <text x="42" y="513.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">  Safety Bounce &amp; Two Names</text>
+  <rect x="336" y="88" width="560" height="492" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#c084fc" stroke-width="1.3"/>
+  <text x="354" y="114" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">3. MULTI-PROVIDER NATIVE REASONING CONTINUATION</text>
+  <text x="354" y="132" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Inside one logical call (executeModelInvocation)</text>
+  <rect x="356" y="148" width="520" height="106" rx="10" fill="#261042" stroke="#c084fc" stroke-width="1.6"/>
+  <rect x="370.0" y="160.0" width="65.0" height="19" rx="5" fill="#4c1d95" stroke="#c084fc" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="402.5" y="173.5" text-anchor="middle" fill="#d8b4fe" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">ROUND 1</text>
+  <text x="370" y="197.0" fill="#faf5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Step 1 Dispatch -&gt; Reasoning + tool_calls</text>
+  <text x="370" y="218.0" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Model thinks privately and calls 1+ seat tools instead of guessing</text>
+  <text x="370" y="235.5" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Usage &amp; HTTP exchange #1 captured in MutableTransportCapture</text>
+  <rect x="356" y="272" width="520" height="106" rx="10" fill="#381509" stroke="#fb923c" stroke-width="1.6"/>
+  <rect x="370.0" y="284.0" width="86.0" height="19" rx="5" fill="#7c2d12" stroke="#fb923c" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="413.0" y="297.5" text-anchor="middle" fill="#fdba74" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">CHECKPOINT</text>
+  <text x="370" y="321.0" fill="#fff7ed" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Pre-Continuation Durable onCheckpoint</text>
+  <text x="370" y="342.0" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Saves Round 1 rawExchanges to bucket + spend to Postgres</text>
+  <text x="370" y="359.5" fill="#fdba74" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">Round 1 cost is never lost if Round 2 times out or 503s</text>
+  <rect x="356" y="396" width="520" height="166" rx="10" fill="#332107" stroke="#facc15" stroke-width="1.6"/>
+  <rect x="370.0" y="408.0" width="72.0" height="19" rx="5" fill="#713f12" stroke="#facc15" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="406.0" y="421.5" text-anchor="middle" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">PASSBACK</text>
+  <text x="370" y="445.0" fill="#fefce8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Exact Native Reasoning Passback -&gt; Final Step</text>
+  <text x="370" y="466.0" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• OpenAI / xAI Responses: encrypted_content + function_call_output</text>
+  <text x="370" y="483.5" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Anthropic Messages: signed thinking + redacted_thinking</text>
+  <text x="370" y="501.0" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Google Interactions v1: thought signature + function_result</text>
+  <text x="370" y="518.5" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• Katana / OpenAI Chat: reasoning_content + tool message</text>
+  <text x="370" y="536.0" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">Final step keeps static tools[] + sets tool_choice = none</text>
+  <rect x="928" y="88" width="284" height="492" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#4ade80" stroke-width="1.3"/>
+  <text x="946" y="114" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">4. ACCEPTANCE &amp; TRACE</text>
+  <text x="946" y="132" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Engine validates final JSON</text>
+  <rect x="948" y="148" width="244" height="124" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="962.0" y="160.0" width="58.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="991.0" y="173.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">ACCEPT</text>
+  <text x="962" y="197.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Strict JSON Decision</text>
+  <text x="962" y="218.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Ajv + semantic legality check</text>
+  <text x="962" y="235.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">(eligible target, UTF-8 byte</text>
+  <text x="962" y="253.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">budget, cognition bounds)</text>
+  <rect x="948" y="294" width="244" height="124" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="962.0" y="306.0" width="58.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="991.0" y="319.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">VIEWER</text>
+  <text x="962" y="343.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Canonical Game Event</text>
+  <text x="962" y="364.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Viewer, Studio &amp; MP4 see</text>
+  <text x="962" y="381.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">one clean turn — zero tool</text>
+  <text x="962" y="399.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">chatter in public playback</text>
+  <rect x="948" y="440" width="244" height="120" rx="10" fill="#111827" stroke="#94a3b8" stroke-width="1.6"/>
+  <rect x="962.0" y="452.0" width="52.0" height="19" rx="5" fill="#1e293b" stroke="#94a3b8" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="988.0" y="465.5" text-anchor="middle" fill="#cbd5e1" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">TRACE</text>
+  <text x="962" y="489.0" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Observability Artifacts</text>
+  <text x="962" y="510.0" fill="#cbd5e1" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">toolExchangeHistory</text>
+  <text x="962" y="527.5" fill="#cbd5e1" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">saved on private trace &amp;</text>
+  <text x="962" y="545.0" fill="#cbd5e1" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">owner belief_update record</text>
+  <path d="M 304.0 180.0 L 356.0 180.0" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#intra-turn-tool-loop-arrow-blue)"/>
+  <path d="M 616.0 254.0 L 616.0 272.0" fill="none" stroke="#fb923c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#intra-turn-tool-loop-arrow-orange)"/>
+  <path d="M 356.0 224.0 L 320.0 224.0 L 320.0 396.0 L 304.0 396.0" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#intra-turn-tool-loop-arrow-cyan)"/>
+  <path d="M 304.0 456.0 L 326.0 456.0 L 326.0 480.0 L 356.0 480.0" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#intra-turn-tool-loop-arrow-amber)"/>
+  <path d="M 616.0 378.0 L 616.0 396.0" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#intra-turn-tool-loop-arrow-amber)"/>
+  <path d="M 876.0 480.0 L 908.0 480.0 L 908.0 210.0 L 948.0 210.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#intra-turn-tool-loop-arrow-green)"/>
+  <path d="M 1070.0 272.0 L 1070.0 294.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#intra-turn-tool-loop-arrow-green)"/>
+  <path d="M 1070.0 418.0 L 1070.0 440.0" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#intra-turn-tool-loop-arrow-slate)"/>
+</svg>

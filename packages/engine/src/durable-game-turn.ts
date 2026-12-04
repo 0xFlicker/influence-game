@@ -12,7 +12,11 @@ import {
   parseHouseNarrativeContinuity,
   type HouseNarrativeContinuityV2,
 } from "./house-summary-frontier";
-import { parsePlayerContinuityCapsule } from "./player-continuity";
+import {
+  isLegacyPreCutoverContinuityCapsule,
+  LegacyEngineDrainedCutoverError,
+  parsePlayerContinuityCapsule,
+} from "./player-continuity";
 import type {
   PlayerContinuityCapsule,
   TranscriptEntry,
@@ -465,6 +469,13 @@ export function validateGameExecutionStateV1(
 export function assertGameExecutionStateV1(
   value: unknown,
 ): asserts value is GameExecutionStateV1 {
+  if (
+    isRecord(value)
+    && Array.isArray(value.playerContinuityCapsules)
+    && value.playerContinuityCapsules.some(isLegacyPreCutoverContinuityCapsule)
+  ) {
+    throw new LegacyEngineDrainedCutoverError();
+  }
   const result = validateGameExecutionStateV1(value);
   if (!result.ok) throw new Error(`Invalid durable execution state: ${result.errors.join("; ")}`);
 }

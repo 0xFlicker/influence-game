@@ -5,6 +5,7 @@ import type { GameModelRouting, ModelPreference } from "@influence/engine/game-m
 import { apiFetch, getProviderModels, type ProviderModelInventoryEntry } from "@/lib/api";
 import { DefaultModelFallbackLimit, ProviderRouteEditor, type ProviderRouteEntry } from "@/app/admin/games/new/create-game-form";
 import { DEFAULT_CONTESTANT_RECOVERY_CALLS } from "@influence/engine/game-model-routing";
+import { modelCatalogEntryById } from "@influence/engine/model-catalog";
 import { ModelPreferencePicker } from "./model-preference-picker";
 import { AllowedModelsPicker } from "./allowed-models-picker";
 import type { HouseModelCutoffs } from "@influence/engine/model-route-metadata";
@@ -13,7 +14,12 @@ interface RoutingRead {
   policy: GameModelRouting; frozen: boolean;
   seats: Array<{ id: string; name?: string; preference: ModelPreference; manifest: GameModelRouting["defaultManifest"]; source: string }>;
 }
-const entries = (route: GameModelRouting["defaultManifest"]): ProviderRouteEntry[] => route.map(entry => ({ ...entry, reasoningPolicy: entry.reasoningPolicy ?? "action-policy", uiId: entry.catalogId }));
+const entries = (route: GameModelRouting["defaultManifest"]): ProviderRouteEntry[] =>
+  route.map(entry => ({
+    ...entry,
+    reasoningPolicy: entry.reasoningPolicy ?? modelCatalogEntryById(entry.catalogId)?.defaultReasoningPolicy ?? "medium",
+    uiId: entry.catalogId,
+  }));
 const clean = (route: ProviderRouteEntry[]) => route.map(({ catalogId, reasoningPolicy, maxCallsPerGame }) => ({ catalogId, reasoningPolicy, ...(maxCallsPerGame !== undefined && { maxCallsPerGame }) }));
 
 export function GameModelSettings({ gameId }: { gameId: string }) {

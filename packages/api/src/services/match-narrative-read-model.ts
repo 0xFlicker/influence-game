@@ -1610,6 +1610,64 @@ function extractCognitionProse(
     };
   }
   const prose: Record<string, unknown> = {};
+  if (payload.stage === "belief_update" && isRecord(payload.cognitionCandidate)) {
+    prose.strategyStage = "belief_update";
+    const candidate = payload.cognitionCandidate;
+    if (typeof candidate.posture === "string" || candidate.posture === null) {
+      prose.posture = candidate.posture;
+    }
+    if (typeof candidate.tacticalNote === "string" || candidate.tacticalNote === null) {
+      prose.tacticalNote = candidate.tacticalNote;
+    }
+    if (Array.isArray(candidate.beliefUpdates)) {
+      prose.beliefUpdates = candidate.beliefUpdates
+        .filter((item): item is Record<string, unknown> => isRecord(item))
+        .flatMap((item) => {
+          const playerName =
+            typeof item.player === "string"
+              ? item.player
+              : typeof item.playerName === "string"
+                ? item.playerName
+                : null;
+          if (
+            !playerName
+            || (
+              item.stance !== "trusted_ally"
+              && item.stance !== "working_ally"
+              && item.stance !== "neutral"
+              && item.stance !== "suspect"
+              && item.stance !== "primary_target"
+            )
+            || (
+              item.trust !== -2
+              && item.trust !== -1
+              && item.trust !== 0
+              && item.trust !== 1
+              && item.trust !== 2
+            )
+          ) {
+            return [];
+          }
+          return [{
+            playerName,
+            stance: item.stance,
+            trust: item.trust,
+            commitment: typeof item.commitment === "string" ? item.commitment : null,
+            threatRead: typeof item.threatRead === "string" ? item.threatRead : null,
+          }];
+        });
+    }
+    if (Array.isArray(payload.toolExchangeHistory)) {
+      const toolCalls = payload.toolExchangeHistory
+        .filter((step): step is Record<string, unknown> => isRecord(step))
+        .map((step) => (typeof step.toolName === "string" ? step.toolName : null))
+        .filter((name): name is string => name !== null);
+      if (toolCalls.length > 0) {
+        prose.toolCalls = toolCalls;
+      }
+    }
+    return prose;
+  }
   if (payload.stage !== "proposal" || !isRecord(payload.strategyCandidate)) return prose;
   const operation = payload.strategyCandidate.operation;
   if (operation !== "replace" && operation !== "delta") return prose;

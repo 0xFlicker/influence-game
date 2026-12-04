@@ -380,11 +380,11 @@ describe("Format Mingle alliance action runner", () => {
   it("binds an invited response to the current proposal instead of trusting supplied identifiers", async () => {
     const { gameState, logger, agents, ctx } = createActionHarness();
     const serializedResponses: string[] = [];
-    const strategyResults: unknown[] = [];
+    const cognitionResults: unknown[] = [];
     logger.setStreamListener((event) => {
       if (event.type === "agent_turn" && event.action === "alliance-action") {
         serializedResponses.push(JSON.stringify(event.response));
-        strategyResults.push(event.strategyResult);
+        cognitionResults.push(event.cognitionResult);
       }
     });
     agents.get("alice")!.allianceActions.push({
@@ -397,7 +397,7 @@ describe("Format Mingle alliance action runner", () => {
       purpose: "Vote together before Council.",
       timebox: "round one",
       thinking: "mock: propose to Bob",
-      strategyDelta: "Keep Bob close if he accepts this deal.",
+      tacticalNote: "Keep Bob close if he accepts this deal.",
       decisionId: "decision-propose-ab",
     });
     agents.get("bob")!.allianceActions.push({
@@ -428,11 +428,10 @@ describe("Format Mingle alliance action runner", () => {
     expect(proposal?.sourcePointers[0]?.decisionId).toBe("decision-propose-ab");
     expect(response?.sourcePointers[0]?.decisionId).toBe("decision-accept-ab");
     expect(activation?.sourcePointers).toEqual([]);
-    expect(serializedResponses.join("\n")).not.toContain("strategyDelta");
+    expect(serializedResponses.join("\n")).not.toContain("tacticalNote");
     expect(serializedResponses.join("\n")).not.toContain("Keep Bob close if he accepts this deal.");
-    expect(strategyResults).toContainEqual(expect.objectContaining({
-      status: "accepted",
-      operation: "delta",
+    expect(cognitionResults).toContainEqual(expect.objectContaining({
+      status: "updated",
       resultingRevision: 1,
     }));
   });

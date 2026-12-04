@@ -58,7 +58,10 @@ export function createDurableGameRunnerStore(
   authority: { gameId: string; ownerEpoch: string },
   options: {
     requiredAfterCommit?: () => Promise<void>;
-    onCommitted?: (result: GameTurnCommitResultV1) => Promise<void> | void;
+    onCommitted?: (
+      result: GameTurnCommitResultV1,
+      snapshot: DurableGameTurnSnapshotV1,
+    ) => Promise<void> | void;
     logger?: Pick<Console, "warn">;
   } = {},
 ): DurableGameTurnStore {
@@ -223,7 +226,7 @@ export function createDurableGameRunnerStore(
       await options.requiredAfterCommit?.();
       if (options.onCommitted) {
         try {
-          await options.onCommitted(structuredClone(result));
+          await options.onCommitted(structuredClone(result), structuredClone(snapshot));
         } catch (error) {
           logger.warn(
             `[durable-game-runner-store] Post-commit projection refresh failed for ${authority.gameId}:`,

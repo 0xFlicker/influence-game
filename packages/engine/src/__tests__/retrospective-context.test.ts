@@ -158,6 +158,11 @@ describe("frozen Werewolf account", () => {
       expect(frozen.definition.speakerIds.slice(0, deaths.length)).toEqual(deaths);
       expect(new Set(frozen.definition.speakerIds.slice(deaths.length))).toEqual(new Set(original.aliveIds));
       expect(new Set(frozen.definition.speakerIds).size).toBe(original.players.length);
+      if (scenario === "wolves") {
+        const winners = new Set(original.outcome!.winnerIds);
+        const survivorOrder = frozen.definition.speakerIds.slice(deaths.length);
+        expect(survivorOrder.findIndex(id => winners.has(id))).toBeGreaterThan(survivorOrder.findLastIndex(id => !winners.has(id)));
+      }
       const account = frozen.input.sections.map(section => section.summary).join("\n");
       for (const event of events) expect(account).toContain(`[event ${event.sequence}]`);
       expect(account).toContain(`"reason":"${original.outcome!.reason}"`);

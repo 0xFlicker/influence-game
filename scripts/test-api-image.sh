@@ -25,7 +25,7 @@ docker run --rm --network none --entrypoint bun "$image" dist/check-visual-runti
 docker run --rm --network none --entrypoint bun "$image" dist/check-audio-runtime.js
 docker run -d --name "$db" --network "$scope" \
   -e POSTGRES_USER=influence -e POSTGRES_PASSWORD=fixture-only \
-  -e POSTGRES_DB=image_check postgres:16 >/dev/null
+  -e POSTGRES_DB=image_check pgvector/pgvector:pg17 >/dev/null
 for attempt in {1..60}; do
   # The entrypoint's temporary initialization server accepts Unix sockets
   # before restarting. TCP is available only on the final server.

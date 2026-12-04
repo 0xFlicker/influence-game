@@ -7,7 +7,9 @@ import type OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import { GoogleGenAI } from "@google/genai";
 import { AnthropicProviderAdapter } from "./anthropic-provider-adapter";
+import { claudeEnumSchema } from "./anthropic-output-schema";
 import { GoogleProviderAdapter } from "./google-provider-adapter";
+import { providerModelFacts } from "./provider-model-facts";
 import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { DEFAULT_LM_STUDIO_TIMEOUT_MS } from "./local-inference";
 import type {
@@ -24,9 +26,11 @@ import type {
   LlmProviderAdapter,
   ModelInvocation,
   ModelInvocationMessage,
+  ModelToolExchangeRecord,
   ProviderModelOutcome,
   ProviderNativeRequest,
   ProviderNormalizedToolCall,
+  ProviderReasoningEvidence,
   ProviderRuntimeDescriptor,
 } from "./model-invocation";
 
@@ -40,6 +44,7 @@ import {
   classifyChatCompletionTerminalOutcome,
   classifyProviderError,
   classifyResponsesTerminalOutcome,
+  mergeProviderAccounting,
   type ProviderAttemptAccountingFacts,
   type ProviderAttemptRecord,
   type LengthFeedback,
@@ -103,9 +108,16 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
     const policy = artifact?.audioDelivery;
     const properties = artifact?.schema.properties;
     const hasThinking = properties !== null && typeof properties === "object" && Object.hasOwn(properties, "thinking");
-    const guidance = [OUTPUT_LANGUAGE_GUIDANCE, policy ? audioDeliveryGuidance(policy.nighttime) : "", hasThinking ? THINKING_CONTENT_GUIDANCE : ""].filter(Boolean).join("\n\n");
     const messages = [...value.messages];
     const index = messages.findIndex(message => message.role === "system");
+    const existingSystem = index >= 0 && typeof messages[index]!.content === "string" ? messages[index]!.content : "";
+    const deliveryGuidance = policy ? audioDeliveryGuidance(policy.nighttime) : "";
+    const guidance = [
+      !existingSystem.includes(OUTPUT_LANGUAGE_GUIDANCE) ? OUTPUT_LANGUAGE_GUIDANCE : "",
+      deliveryGuidance && !existingSystem.includes(deliveryGuidance) ? deliveryGuidance : "",
+      hasThinking && !existingSystem.includes(THINKING_CONTENT_GUIDANCE) ? THINKING_CONTENT_GUIDANCE : "",
+    ].filter(Boolean).join("\n\n");
+    if (!guidance) return value;
     if (index < 0) messages.unshift({ role: "system", content: guidance });
     else messages[index] = { ...messages[index]!, content: [messages[index]!.content, guidance].filter(Boolean).join("\n\n") };
     return { ...value, messages };
@@ -172,10 +184,31 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           },
         });
       };
+      const canControlToolChoice = supportsRuntimeToolChoice(adapterRuntime);
+      const withActiveTools = (
+        base: ModelInvocation<TStructuredValue>,
+      ): ModelInvocation<TStructuredValue> => {
+        if (!adapterRuntime.modelCapabilities.supportsTools) {
+          if (!base.tools && !base.toolChoice && !base.toolExecutor) return base;
+          const { tools: _tools, toolChoice: _toolChoice, toolExecutor: _toolExecutor, ...withoutTools } = base;
+          return withoutTools;
+        }
+        if (base.toolExecutor && base.toolExecutor.tools.length > 0 && !base.tools) {
+          if (base.toolExecutor.maxToolRounds > 0) {
+            return { ...base, tools: base.toolExecutor.tools };
+          }
+          return canControlToolChoice
+            ? { ...base, tools: base.toolExecutor.tools, toolChoice: "none" }
+            : base;
+        }
+        return base;
+      };
       const compile = (attemptOrdinal: number): ProviderNativeRequest => {
         // Thinking style and delivery policy guide this attempt, like length repair.
         // It must not change the frozen gameplay context hash during recovery.
-        const semanticCall = withRepair(withOutputGuidance(withModelImageContext(current ?? invocation(), adapterRuntime)));
+        const semanticCall = withActiveTools(
+          withRepair(withOutputGuidance(withModelImageContext(current ?? invocation(), adapterRuntime))),
+        );
         const prepared = adapterRuntime.adapter.compile(
           semanticCall,
           adapterRuntime,
@@ -192,7 +225,10 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
         contextIdentity: () => context,
         adaptContext: options.call.coordinate.semantic.kind !== "context_compaction" && Boolean(invocation().contextSpans?.length),
         compatibility: () =>
-          adapterRuntime.adapter.validate(withModelImageContext(invocation(), adapterRuntime), adapterRuntime),
+          adapterRuntime.adapter.validate(
+            withActiveTools(withModelImageContext(invocation(), adapterRuntime)),
+            adapterRuntime,
+          ),
         preparedRequest: (attemptOrdinal) => {
           const prepared = compile(attemptOrdinal);
           return {
@@ -204,37 +240,201 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           };
         },
         maxAttempts: options.maxAttempts,
-        dispatch: async ({ attemptOrdinal, requestOptions, serviceTier }) => {
+        dispatch: async ({ attemptOrdinal, requestOptions, serviceTier, checkpoint, reserveContinuation }) => {
           const key = `${runtime.catalogId}:${attemptOrdinal}`;
           const compiled = compiledByAttempt.get(key);
-          const semanticCall = compiled?.invocation ?? withRepair(withOutputGuidance(withModelImageContext(invocation(), adapterRuntime)));
-          const prepared = compiled?.request ?? adapterRuntime.adapter.compile(
-            semanticCall,
+          const initialSemanticCall =
+            compiled?.invocation
+            ?? withActiveTools(
+              withRepair(withOutputGuidance(withModelImageContext(invocation(), adapterRuntime))),
+            );
+          const initialPrepared = compiled?.request ?? adapterRuntime.adapter.compile(
+            initialSemanticCall,
             adapterRuntime,
           );
           compiledByAttempt.delete(key);
-          const dispatched = serviceTier ? { ...prepared, body: { ...(prepared.body as Record<string, unknown>), service_tier: serviceTier } } : prepared;
-          const isGoogleFlexDispatch = runtime.providerProfileId === "google"
-            && (dispatched.body as Record<string, unknown> | null)?.service_tier === "flex";
-          const requestSignal = runtime.providerProfileId === "lm-studio"
-            ? providerDeadlineSignal(runtime.localRequestTimeoutMs ?? DEFAULT_LM_STUDIO_TIMEOUT_MS)
-            : options.requestSignalFactory?.()
-              ?? (isGoogleFlexDispatch ? providerDeadlineSignal(300_000) : undefined);
-          const outcome = await adapterRuntime.adapter.dispatch(dispatched, {
-            ...requestOptions,
-            ...((requestOptions.signal || requestSignal) && {
-              signal: requestOptions.signal && requestSignal
-                ? AbortSignal.any([requestOptions.signal, requestSignal])
-                : requestOptions.signal ?? requestSignal,
-            }),
-          }).catch(error => {
-            if (!options.cancellationSignal?.aborted) throw requestDeadlineError(requestSignal, error) ?? error;
-            throw error;
-          });
-          // Traces must reflect the actual guidance/repair/context sent to the provider.
-          outcome.invocationMessages = semanticCall.messages;
+
+          const dispatchOnce = async (prepared: ProviderNativeRequest): Promise<ProviderModelOutcome> => {
+            const dispatched = serviceTier
+              ? { ...prepared, body: { ...(prepared.body as Record<string, unknown>), service_tier: serviceTier } }
+              : prepared;
+            const isGoogleFlexDispatch = runtime.providerProfileId === "google"
+              && (dispatched.body as Record<string, unknown> | null)?.service_tier === "flex";
+            const requestSignal = runtime.providerProfileId === "lm-studio"
+              ? providerDeadlineSignal(runtime.localRequestTimeoutMs ?? DEFAULT_LM_STUDIO_TIMEOUT_MS)
+              : options.requestSignalFactory?.()
+                ?? (isGoogleFlexDispatch ? providerDeadlineSignal(300_000) : undefined);
+            return adapterRuntime.adapter.dispatch(dispatched, {
+              ...requestOptions,
+              ...((requestOptions.signal || requestSignal) && {
+                signal: requestOptions.signal && requestSignal
+                  ? AbortSignal.any([requestOptions.signal, requestSignal])
+                  : requestOptions.signal ?? requestSignal,
+              }),
+            }).catch(error => {
+              if (!options.cancellationSignal?.aborted) throw requestDeadlineError(requestSignal, error) ?? error;
+              throw error;
+            });
+          };
+
+          let outcome = await dispatchOnce(initialPrepared);
+          let latestSemanticCall = initialSemanticCall;
+          const toolExecutor = initialSemanticCall.toolExecutor;
+
+          if (
+            toolExecutor
+            && toolExecutor.maxToolRounds > 0
+            && toolExecutor.tools.length > 0
+            && outcome.toolCalls.length > 0
+          ) {
+            const workingMessages: ModelInvocationMessage[] = [...initialSemanticCall.messages];
+            const toolExchangeHistory: ModelToolExchangeRecord[] = [];
+            const nativeExchangeResponses: unknown[] = [outcome.nativeResponse];
+            const hasCompleteRoundUsage = (acct?: ProviderAttemptAccountingFacts): boolean =>
+              Boolean(
+                acct?.usage
+                  && acct.usage.promptTokens !== undefined
+                  && acct.usage.completionTokens !== undefined
+                  && !acct.partialUsage,
+              );
+            let accumulatedAccounting = outcome.accounting;
+            let allDispatchedRoundsHaveUsage = hasCompleteRoundUsage(outcome.accounting);
+            let accumulatedReasoning = outcome.reasoning;
+            let toolRound = 0;
+
+            while (outcome.toolCalls.length > 0 && toolRound < toolExecutor.maxToolRounds) {
+              toolRound += 1;
+              await checkpoint({
+                round: toolRound,
+                ...(accumulatedAccounting && { accounting: accumulatedAccounting }),
+                ...(outcome.requestId && { requestId: outcome.requestId }),
+              });
+              workingMessages.push({
+                role: "assistant",
+                content: outcome.text ?? null,
+                toolCalls: outcome.toolCalls,
+                ...(outcome.nativeAssistantTurn && {
+                  nativeAssistantTurn: outcome.nativeAssistantTurn,
+                }),
+                ...(outcome.reasoning?.content && {
+                  reasoningContent: outcome.reasoning.content,
+                }),
+              });
+
+              let continuationDispatched = false;
+              try {
+                for (const [callIdx, callItem] of outcome.toolCalls.entries()) {
+                  const callId = callItem.id ?? `call_${toolRound}_${callIdx}`;
+                  const toolResult = await Promise.resolve(
+                    toolExecutor.executeTool(callItem.name, callItem.arguments),
+                  );
+                  let parsedArgs: Record<string, unknown> = {};
+                  try {
+                    const raw = JSON.parse(callItem.arguments) as unknown;
+                    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+                      parsedArgs = raw as Record<string, unknown>;
+                    }
+                  } catch {
+                    parsedArgs = {};
+                  }
+                  toolExchangeHistory.push({
+                    round: toolRound,
+                    toolCallId: callId,
+                    toolName: callItem.name,
+                    arguments: parsedArgs,
+                    result: toolResult,
+                  });
+                  workingMessages.push({
+                    role: "tool",
+                    content: toolResult,
+                    name: callItem.name,
+                    toolCallId: callId,
+                  });
+                }
+
+                // On the final permitted tool round, keep `tools` attached with `toolChoice: "none"`
+                // when the route supports `tool_choice` so the provider must emit the strict structured
+                // JSON decision without invalidating the `[instructions + tools]` KV cache prefix.
+                // Routes whose documented parameters omit `tool_choice` fall back to omitting `tools`.
+                const allowMoreTools = toolRound < toolExecutor.maxToolRounds;
+                const { tools: _prevTools, toolChoice: _prevChoice, ...withoutTools } = initialSemanticCall;
+                latestSemanticCall = {
+                  ...withoutTools,
+                  messages: [...workingMessages],
+                  ...(allowMoreTools
+                    ? { tools: toolExecutor.tools }
+                    : canControlToolChoice
+                      ? { tools: toolExecutor.tools, toolChoice: "none" as const }
+                      : {}),
+                };
+                const nextPrepared = adapterRuntime.adapter.compile(
+                  latestSemanticCall,
+                  adapterRuntime,
+                );
+                await reserveContinuation?.({
+                  round: toolRound,
+                  preparedRequest: {
+                    transport: nextPrepared.transport,
+                    providerProfileId: runtime.providerProfileId,
+                    catalogId: runtime.catalogId,
+                    model: runtime.modelId,
+                    body: nextPrepared.body,
+                  },
+                });
+                continuationDispatched = true;
+                const nextOutcome = await dispatchOnce(nextPrepared);
+                nativeExchangeResponses.push(nextOutcome.nativeResponse);
+                allDispatchedRoundsHaveUsage =
+                  allDispatchedRoundsHaveUsage && hasCompleteRoundUsage(nextOutcome.accounting);
+                accumulatedAccounting = mergeProviderAccounting(
+                  accumulatedAccounting,
+                  nextOutcome.accounting,
+                );
+                if (accumulatedAccounting && !allDispatchedRoundsHaveUsage) {
+                  accumulatedAccounting = { ...accumulatedAccounting, partialUsage: true };
+                }
+                accumulatedReasoning = mergeProviderReasoning(
+                  accumulatedReasoning,
+                  nextOutcome.reasoning,
+                );
+                outcome = nextOutcome;
+              } catch (continuationError) {
+                if (continuationError && typeof continuationError === "object") {
+                  const errTarget = continuationError as {
+                    priorAccounting?: ProviderAttemptAccountingFacts;
+                    continuationNotDispatched?: boolean;
+                    continuationDispatched?: boolean;
+                    priorRoundsHadCompleteUsage?: boolean;
+                  };
+                  if (accumulatedAccounting) {
+                    errTarget.priorAccounting = allDispatchedRoundsHaveUsage
+                      ? accumulatedAccounting
+                      : { ...accumulatedAccounting, partialUsage: true };
+                  }
+                  if (continuationDispatched) {
+                    errTarget.continuationDispatched = true;
+                    errTarget.priorRoundsHadCompleteUsage = allDispatchedRoundsHaveUsage;
+                  } else {
+                    errTarget.continuationNotDispatched = true;
+                  }
+                }
+                throw continuationError;
+              }
+            }
+
+            outcome = {
+              ...outcome,
+              ...(nativeExchangeResponses.length > 1 && { nativeExchangeResponses }),
+              ...(accumulatedAccounting && { accounting: accumulatedAccounting }),
+              ...(accumulatedReasoning && { reasoning: accumulatedReasoning }),
+              ...(toolExchangeHistory.length > 0 && { toolExchangeHistory }),
+            };
+          }
+
+          // Traces must reflect the actual guidance/repair/context/tools sent to the provider.
+          outcome.invocationMessages = latestSemanticCall.messages;
           invocationByOutcome.set(outcome, {
-            invocation: semanticCall,
+            invocation: latestSemanticCall,
           });
           return outcome;
         },
@@ -299,6 +499,36 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
   };
 }
 
+function mergeProviderReasoning(
+  first?: ProviderReasoningEvidence,
+  second?: ProviderReasoningEvidence,
+): ProviderReasoningEvidence | undefined {
+  if (!first) return second;
+  if (!second) return first;
+  const contentParts = [first.content, second.content].filter(
+    (item): item is string => Boolean(item?.trim()),
+  );
+  const summaryParts = [
+    ...(first.summary?.parts ?? []),
+    ...(second.summary?.parts ?? []),
+  ];
+  const outputItemIds = [
+    ...(first.summary?.outputItemIds ?? []),
+    ...(second.summary?.outputItemIds ?? []),
+  ];
+  return {
+    ...(contentParts.length > 0 && { content: contentParts.join("\n\n") }),
+    ...(summaryParts.length > 0 && {
+      summary: {
+        mode: second.summary?.mode ?? first.summary?.mode ?? "auto",
+        text: summaryParts.join("\n\n"),
+        parts: summaryParts,
+        ...(outputItemIds.length > 0 && { outputItemIds }),
+      },
+    }),
+  };
+}
+
 function structuredTerminalFailure(
   outcome: ProviderModelOutcome,
 ): ProviderCandidateValidation<never> | undefined {
@@ -354,6 +584,8 @@ abstract class OpenAICompatibleAdapter implements LlmProviderAdapter {
   ) {
     const imageError = imageInvocationError(invocation, runtime);
     if (imageError) return { compatible: false, reason: imageError };
+    const toolSeqError = toolMessageSequenceError(invocation.messages);
+    if (toolSeqError) return { compatible: false, reason: toolSeqError };
     if (
       invocation.result.kind === "structured" &&
       !runtime.modelCapabilities.supportsStructuredOutput
@@ -453,12 +685,7 @@ export class XaiProviderAdapter extends OpenAICompatibleAdapter {
   readonly id = "xai";
 
   override validate(invocation: ModelInvocation, runtime: ProviderRuntimeDescriptor) {
-    const base = super.validate(invocation, runtime);
-    if (!base.compatible) return base;
-    if (invocation.messages.some(message => message.role === "tool" || message.toolCalls?.length)) {
-      return { compatible: false, reason: "xAI decision calls do not accept tool history" };
-    }
-    return { compatible: true };
+    return super.validate(invocation, runtime);
   }
 
   compile(invocation: ModelInvocation, runtime: ProviderRuntimeDescriptor): ProviderNativeRequest {
@@ -472,6 +699,16 @@ export class XaiProviderAdapter extends OpenAICompatibleAdapter {
       store: false,
       include: ["reasoning.encrypted_content"],
       ...(effort && { reasoning: { effort } }),
+      ...(invocation.tools?.length && {
+        tools: invocation.tools.map((tool) => ({
+          type: "function",
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters,
+          strict: true,
+        })),
+        ...(invocation.toolChoice && { tool_choice: invocation.toolChoice }),
+      }),
       ...(invocation.result.kind === "structured" && { text: { format: {
         type: "json_schema", name: invocation.result.artifact.name, strict: true,
         schema: invocation.result.artifact.providerSchema,
@@ -486,11 +723,12 @@ export class XaiProviderAdapter extends OpenAICompatibleAdapter {
     if (terminal) throw new XaiNativeOutcomeError(terminal, response, accounting);
     try {
       if (response.status !== "completed" || !Array.isArray(response.output)
-        || response.output.some(item => item.type !== "message" && item.type !== "reasoning")) {
+        || response.output.some(item => item.type !== "message" && item.type !== "reasoning" && item.type !== "function_call")) {
         throw new Error("Unexpected xAI response envelope");
       }
       const outcome = normalizeOpenAIResponse(response, undefined, "xai.responses");
-      if (outcome.toolCalls.length) throw new Error("Unexpected xAI tool call");
+      const toolsConfigured = Array.isArray(asRecord(request.body).tools) && (asRecord(request.body).tools as unknown[]).length > 0;
+      if (outcome.toolCalls.length && !toolsConfigured) throw new Error("Unexpected xAI tool call");
       return { ...outcome, accounting };
     } catch {
       throw new XaiNativeOutcomeError({ kind: "malformed_output", message: "xai_response_decode_failed", retryable: false }, response, accounting);
@@ -547,46 +785,6 @@ export class KatanaProviderAdapter extends OpenAICompatibleAdapter {
       throw new ProviderNativeDecodeError(response);
     }
   }
-}
-
-/** Preserve exact enum membership while giving each branch a single type. */
-function claudeEnumSchema(schema: Readonly<Record<string, unknown>>): Record<string, unknown> {
-  const result: Record<string, unknown> = structuredClone(schema);
-  // Traverse schema positions only; enum/default/const values are data.
-  for (const key of ["properties", "$defs", "definitions", "patternProperties"]) {
-    const children = result[key];
-    if (children && typeof children === "object" && !Array.isArray(children)) {
-      result[key] = Object.fromEntries(Object.entries(children).map(([name, child]) => [name,
-        child && typeof child === "object" && !Array.isArray(child) ? claudeEnumSchema(child) : child]));
-    }
-  }
-  for (const key of ["items", "additionalProperties"]) {
-    const child = result[key];
-    if (child && typeof child === "object" && !Array.isArray(child)) result[key] = claudeEnumSchema(child as Record<string, unknown>);
-  }
-  for (const key of ["anyOf", "oneOf", "allOf"]) {
-    if (Array.isArray(result[key])) result[key] = result[key].map(child => claudeEnumSchema(child));
-  }
-  if (Array.isArray(result.type) && result.type.includes("null") && Array.isArray(result.enum)) {
-    const types = result.type as string[];
-    const values = result.enum;
-    const branches = types.flatMap(type => {
-      const allowed = values.filter(value => type === "null" ? value === null
-        : type === "integer" ? typeof value === "number" && Number.isInteger(value)
-        : type === "array" ? Array.isArray(value)
-        : type === "object" ? value !== null && typeof value === "object" && !Array.isArray(value)
-        : typeof value === type && value !== null);
-      return allowed.length ? [{ type, enum: allowed }] : [];
-    });
-    if (branches.length) {
-      delete result.type;
-      delete result.enum;
-      // Existing anyOf still applies conjunctively with this enum restriction.
-      if (result.anyOf) result.allOf = [...(Array.isArray(result.allOf) ? result.allOf : []), { anyOf: branches }];
-      else result.anyOf = branches;
-    }
-  }
-  return result;
 }
 
 /**
@@ -755,6 +953,7 @@ export function compileOpenAIResponsesRequest(
   runtime: ProviderRuntimeDescriptor,
 ): ResponseCreateParamsNonStreaming {
   assertImageInvocation(invocation, runtime);
+  assertToolMessageSequence(invocation.messages);
   const instructions = invocation.messages
     .filter((message) => message.role === "system")
     .map((message) => message.content ?? "")
@@ -775,12 +974,34 @@ export function compileOpenAIResponsesRequest(
   const maxOutputTokens = resolveProviderOutputTokenLimit(invocation, runtime, reasoningEffort, {
     reasoningActive: runtime.modelCapabilities.supportsReasoningEffort,
   });
+  const hasResponsesToolContinuity = Boolean(invocation.tools?.length)
+    || inputMessages.some(
+      (message) =>
+        message.nativeAssistantTurn?.transport === "openai.responses"
+        || message.nativeAssistantTurn?.transport === "meta-muse.responses"
+        || message.nativeAssistantTurn?.transport === "xai.responses",
+    );
   const body: Record<string, unknown> = {
     model: runtime.modelId,
     input,
     ...(instructions && { instructions }),
     max_output_tokens: maxOutputTokens,
     store: false,
+    ...(hasResponsesToolContinuity && runtime.modelCapabilities.supportsReasoningEffort && {
+      include: ["reasoning.encrypted_content"],
+    }),
+    ...(invocation.tools?.length && {
+      tools: invocation.tools.map((tool) => ({
+        type: "function",
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        strict: true,
+      })),
+      ...(invocation.toolChoice
+        && (invocation.toolChoice === "auto" || supportsRuntimeToolChoice(runtime))
+        && { tool_choice: invocation.toolChoice }),
+    }),
     ...(runtime.openAIServiceTier && { service_tier: runtime.openAIServiceTier }),
     ...(invocation.promptCache && {
       prompt_cache_key: invocation.promptCache.key,
@@ -821,6 +1042,7 @@ export function compileChatCompletionsRequest(
   runtime: ProviderRuntimeDescriptor,
 ): ChatCompletionCreateParamsNonStreaming {
   assertImageInvocation(invocation, runtime);
+  assertToolMessageSequence(invocation.messages);
   const body: Record<string, unknown> = {
     model: runtime.modelId,
     messages: invocation.messages.map(chatMessage),
@@ -841,6 +1063,24 @@ export function compileChatCompletionsRequest(
     body.temperature = invocation.temperature;
   }
   if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+  if (invocation.tools?.length) {
+    const normalizeToolSchema = runtime.providerProfileId === "katana" && runtime.modelId.startsWith("claude-");
+    body.tools = invocation.tools.map((tool) => ({
+      type: "function",
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: normalizeToolSchema ? claudeEnumSchema(tool.parameters) : tool.parameters,
+        strict: true,
+      },
+    }));
+    if (
+      invocation.toolChoice
+      && (invocation.toolChoice === "auto" || supportsRuntimeToolChoice(runtime))
+    ) {
+      body.tool_choice = invocation.toolChoice;
+    }
+  }
 
   if (invocation.result.kind === "structured") {
     const artifact = invocation.result.artifact;
@@ -858,6 +1098,19 @@ function chatJsonSchemaFormat(
     type: "json_schema",
     json_schema: { name, strict, schema },
   };
+}
+
+function supportsRuntimeToolChoice(runtime: ProviderRuntimeDescriptor): boolean {
+  if (!runtime.modelCapabilities.supportsTools) return false;
+  if (runtime.providerProfileId === "meta-muse") return false;
+  const facts = providerModelFacts(runtime.providerProfileId, runtime.modelId);
+  if (facts && facts.parameters.length > 0) {
+    return (
+      facts.parameters.includes("tool_choice")
+      || facts.parameters.includes("generation_config.tool_choice")
+    );
+  }
+  return true;
 }
 
 function requestedReasoningEffort(
@@ -904,9 +1157,17 @@ function chatMessage(message: ModelInvocationMessage): ChatCompletionMessagePara
     };
   }
   if (message.role === "assistant") {
+    if (
+      message.nativeAssistantTurn?.transport.endsWith(".chat_completions")
+      && message.nativeAssistantTurn.payload
+      && typeof message.nativeAssistantTurn.payload === "object"
+    ) {
+      return message.nativeAssistantTurn.payload as ChatCompletionMessageParam;
+    }
     return {
       role: "assistant",
       content: message.content,
+      ...(message.reasoningContent && { reasoning_content: message.reasoningContent }),
       ...(message.toolCalls?.length && {
         tool_calls: message.toolCalls.map((call, index) => ({
           id: call.id ?? `call_${index}`,
@@ -914,7 +1175,7 @@ function chatMessage(message: ModelInvocationMessage): ChatCompletionMessagePara
           function: { name: call.name, arguments: call.arguments },
         })),
       }),
-    };
+    } as ChatCompletionMessageParam;
   }
   return {
     role: message.role,
@@ -936,6 +1197,18 @@ function responseInputItems(message: ModelInvocationMessage): unknown[] {
       call_id: message.toolCallId ?? "missing-tool-call-id",
       output: message.content ?? "",
     }];
+  }
+  if (
+    message.role === "assistant"
+    && message.nativeAssistantTurn
+    && Array.isArray(message.nativeAssistantTurn.payload)
+    && (
+      message.nativeAssistantTurn.transport === "openai.responses"
+      || message.nativeAssistantTurn.transport === "meta-muse.responses"
+      || message.nativeAssistantTurn.transport === "xai.responses"
+    )
+  ) {
+    return message.nativeAssistantTurn.payload as unknown[];
   }
   if (message.role === "assistant" && message.toolCalls?.length) {
     return [
@@ -967,6 +1240,32 @@ function imageInvocationError(invocation: ModelInvocation, runtime: ProviderRunt
 
 function assertImageInvocation(invocation: ModelInvocation, runtime: ProviderRuntimeDescriptor): void {
   const error = imageInvocationError(invocation, runtime);
+  if (error) throw new Error(error);
+}
+
+function toolMessageSequenceError(messages: readonly ModelInvocationMessage[]): string | undefined {
+  let prevNonTool: ModelInvocationMessage | undefined;
+  for (const message of messages) {
+    if (message.role === "tool") {
+      if (typeof message.toolCallId !== "string" || message.toolCallId.trim().length === 0) {
+        return "tool messages require a non-empty toolCallId";
+      }
+      if (
+        !prevNonTool
+        || prevNonTool.role !== "assistant"
+        || (!prevNonTool.toolCalls?.length && !prevNonTool.nativeAssistantTurn)
+      ) {
+        return "tool messages require an immediately preceding assistant tool-call turn";
+      }
+      continue;
+    }
+    prevNonTool = message;
+  }
+  return undefined;
+}
+
+function assertToolMessageSequence(messages: readonly ModelInvocationMessage[]): void {
+  const error = toolMessageSequenceError(messages);
   if (error) throw new Error(error);
 }
 
@@ -1043,6 +1342,12 @@ export function normalizeOpenAIResponse(
     ...(readString((response as unknown as Record<string, unknown>).service_tier) && {
       serviceTier: readString((response as unknown as Record<string, unknown>).service_tier),
     }),
+    ...(toolCalls.length > 0 && {
+      nativeAssistantTurn: {
+        transport,
+        payload: output,
+      },
+    }),
   };
 }
 
@@ -1087,6 +1392,12 @@ export function normalizeChatCompletion(
     ...(accounting && { accounting }),
     ...(readString((response as unknown as Record<string, unknown>).service_tier) && {
       serviceTier: readString((response as unknown as Record<string, unknown>).service_tier),
+    }),
+    ...(toolCalls.length > 0 && message && {
+      nativeAssistantTurn: {
+        transport,
+        payload: message,
+      },
     }),
   };
 }

@@ -318,6 +318,15 @@ The [current workspace](agent-content-submissions.md) uses durable artwork jobs.
 - Status: `future` (audited November 25). Vote Bomb, Majority Elimination, Even Votes and Restricted History all delegate sealed ballots to the same runner. Two Names shares tool builders and one target-decision path for replacement, ballot and tiebreak.
 - Format selection, Save or Eliminate and Safety Bounce still have distinct validation and fallback code in `InfluenceAgent`. Revisit extraction when a new format repeats one of those decisions. [Agent call sites](../packages/engine/src/agent.ts) · [Shared format surface](../packages/engine/src/formats/agent-surface.ts) · [Format integration tests](../packages/engine/src/__tests__/format-kernel-integration.test.ts)
 
+### W19. Werewolf open vs. closed / semi-closed role setup visibility
+
+- Status: `future` (added 2026-12-03).
+- Sources: [agent.ts](../packages/engine/src/werewolf/agent.ts) (`resolveWerewolfRoleManifest`, `renderWerewolfRoleSetupSection`), [observation.ts](../packages/engine/src/werewolf/observation.ts) (`observeWerewolf`), [types.ts](../packages/engine/src/werewolf/types.ts) (`WerewolfConfig`), and [docs/werewolf.md](werewolf.md).
+- Signal: Werewolf matches currently run as an **Open Setup** where Block A (`## Frozen Match Role Setup (Public Rules Fact)`) tells every seat the exact frozen role counts and explicitly disabled roles (`0 — NOT IN THIS MATCH`) so agents neither assume disabled roles exist nor struggle to reason about claim space. In Mafia and Blood on the Clocktower, **Closed / Semi-Closed Setups**—where players know the candidate role pool (and optionally starting wolf count / parity rules) without knowing which exact village power roles rolled—create substantial bluffing headroom for wolves and enlarge the village's deduction space, especially once additional roles join the catalog.
+- Concrete seam: add a frozen `roleSetupVisibility: "open" | "closed"` (or `"semi_closed"`) setting on `WerewolfConfig`, surfaced at `/games/new` and `werewolf-lobbies.ts` / `werewolf-games.ts`, gated inside `observeWerewolf` so closed setups redact exact village role counts from contestant observations, `resolveWerewolfRoleManifest` / `renderWerewolfRoleSetupSection`, `WerewolfSeatToolBridge`, and Mystery spectator setup headers (while Omniscient spectator views and postgame retrospectives retain the true rolled roles).
+- Promotion trigger: new village/outcast roles expand the Werewolf role pool beyond Seer/Doctor/Hunter, or open-setup games make wolf fake-claims too mechanically constrained by instant counterclaim arithmetic.
+- Suggested slice if promoted: bump or version-gate observation serialization so existing durable `werewolf_turns.observationHash` rows stay unchanged; render candidate role pool rules instead of exact rolled counts in Block A and `Current Board Contract` when `closed`; and prove zero leakage of rolled/disabled village role counts across prompts, seat tools, and Mystery watch projections before `werewolf.completed`.
+
 ## Closed / Removed
 
 ### R36. Open a shared Influence House Cut at the quoted exchange

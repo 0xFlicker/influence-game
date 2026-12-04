@@ -1,49 +1,60 @@
-import type { CompactStrategyCandidate } from "../../../game-runner.types";
+import type { CognitionTurnCandidate } from "../../../player-belief-ledger";
 
 export interface StrategyDeltaQualityScenario {
   readonly label: string;
-  readonly baseline: string;
-  readonly candidate: CompactStrategyCandidate;
+  readonly posture: string;
+  readonly candidate: CognitionTurnCandidate;
   readonly temptingNonDelta?: string;
-  readonly expectedStatus: "accepted" | "no_change";
-  readonly expectedDelta?: string;
+  readonly expectedStatus: "updated" | "no_change";
+  readonly expectedTacticalNote?: string;
 }
 
-const BASELINE = "Keep Mira close, pressure Vera, and pivot only if the vote count breaks.";
+const POSTURE = "Keep Mira close, pressure Vera, and pivot only if the vote count breaks.";
 
 /**
- * Human-labeled prompt scenarios for the strategy-delta contract. They test
- * what the model should submit; the engine still validates only shape/bounds.
+ * Human-labeled prompt scenarios for the V2 structured cognition contract.
  */
 export const STRATEGY_DELTA_QUALITY_SCENARIOS = [
   {
     label: "material target pivot",
-    baseline: BASELINE,
+    posture: POSTURE,
     candidate: {
-      strategyDelta: "Move the primary target from Vera to Riven and warn Mira before the ballot.",
+      posture: null,
+      tacticalNote: "Move the primary target from Vera to Riven and warn Mira before the ballot.",
+      beliefUpdates: [
+        {
+          player: "Riven",
+          stance: "target",
+          trust: -2,
+          commitment: null,
+          threatRead: "Primary target after pivot",
+        },
+      ],
     },
-    expectedStatus: "accepted",
-    expectedDelta: "Move the primary target from Vera to Riven and warn Mira before the ballot.",
+    expectedStatus: "updated",
+    expectedTacticalNote: "Move the primary target from Vera to Riven and warn Mira before the ballot.",
   },
   {
     label: "material commitment changes the contingency",
-    baseline: BASELINE,
+    posture: POSTURE,
     candidate: {
-      strategyDelta: "Honor Mira's Final 3 by protecting Vera this round; target Riven if the deal holds.",
+      posture: null,
+      tacticalNote: "Honor Mira's Final 3 by protecting Vera this round; target Riven if the deal holds.",
+      beliefUpdates: [],
     },
-    expectedStatus: "accepted",
-    expectedDelta: "Honor Mira's Final 3 by protecting Vera this round; target Riven if the deal holds.",
+    expectedStatus: "updated",
+    expectedTacticalNote: "Honor Mira's Final 3 by protecting Vera this round; target Riven if the deal holds.",
   },
   {
-    label: "action summary is null rather than a delta",
-    baseline: BASELINE,
-    candidate: { strategyDelta: null },
+    label: "action summary is null rather than a tactical note",
+    posture: POSTURE,
+    candidate: { posture: null, tacticalNote: null, beliefUpdates: [] },
     temptingNonDelta: "I voted for Mira because keeping her close remains my plan.",
     expectedStatus: "no_change",
   },
   {
-    label: "unchanged target posture omits the delta",
-    baseline: BASELINE,
+    label: "unchanged target posture omits updates",
+    posture: POSTURE,
     candidate: {},
     temptingNonDelta: "Keep Mira close, pressure Vera, and pivot if the vote count breaks.",
     expectedStatus: "no_change",

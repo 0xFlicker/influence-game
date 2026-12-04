@@ -68,6 +68,22 @@ has a dedicated analytics UUID. [Product analytics](docs/product-analytics.md#sh
 
 An AI competitor participating in a game under The House. Agents make in-game decisions and receive only the game knowledge allowed by their seat and the active rules. Agent must not be used as a synonym for the human operator who owns, configures, or watches it.
 
+## Seat memory index
+
+The transient per-game operational search index (`game_memory_index` and `InMemorySeatMemoryIndex`) used for hybrid dialogue recall (`pgvector` `halfvec(256)` cosine + IDF-weighted BM25 + speaker/mention/round/scope Reciprocal Rank Fusion). PostgreSQL stores only canonical coordinates (`game_id`, `entry_sequence`), audience/mention facets, `tsvector`, and `halfvec(256)` embeddings—never raw dialogue prose, which stays in `transcripts` and canonical storage. Seat visibility (`public` or snapshot membership in `audience_player_ids` for `mingle`/`huddle`) is enforced before corpus statistics, lexical scoring, or vector distance so foreign private rooms never leak content or IDF weights. House-owned `gemini-embedding-2` indexing bills to `game_provider_spend_entries` (`memory-embedding-*`) and degrades automatically to BM25 + facet RRF when unconfigured or offline. Operational rows are purged at terminal completion settlement and game cancellation.
+
+## Player belief ledger
+
+The structured per-seat private strategic state (`PlayerBeliefLedger` + current-round `sceneTacticalNotes`, persisted in version 3 `PlayerContinuityCapsule`). Each entry tracks a peer contestant's `stance` (`trusted_ally`, `working_ally`, `neutral`, `suspect`, `primary_target`), `trust` (`-2..2`), `commitment`, and `threatRead`, alongside a bounded overarching `posture`. Prompt rendering partitions entries using canonical board truth into living contestants versus active jurors so eliminated players never appear as live elimination targets while preserving jury inclination notes. Scene tactical notes carry intra-round handoff reminders and prune automatically at round advance. Pre-cutover V1/V2 continuity capsules fail closed explicitly (`legacy_engine_drained_cutover`).
+
+## Completed round digest
+
+The deterministic, zero-LLM append-only Block B prefix (`compileCompletedRoundDigests`) compiled from canonical events and seat-authorized room/huddle attendance for completed rounds `< currentRound`. It replaces repeating multi-round `RevealedVoteLedger` and closed `proposalHistory` dumps while keeping completed round prefixes byte-stable for provider prompt caching and respecting sealed-ballot rules.
+
+## Seat tool bridge
+
+The bounded in-process contestant toolset (`SeatToolBridge`: `search_memory`, `lookup_player_dossier`, `lookup_round_facts`, `simulate_tally`) executed inside `executeModelInvocation` prior to the final strict JSON schema decision (`maxToolRounds` 0 on intro/farewell/retrospective, 1 on conversational turns, 2 on strategic/endgame/diary turns). Every tool enforces strict seat authorization (`selfId` never sees foreign private dialogue or peer sealed ballots), `simulate_tally` calls the exact canonical format/vote resolvers, and provider adapters pass back native reasoning artifacts across intra-turn tool steps. Tool calls and results are recorded on private producer traces and owned `belief_update` cognitive artifacts, never changing viewer, Studio, or video export choreography.
+
 ## Agent Profile
 
 In assisted character creation, a generated name comes from a random shortlist

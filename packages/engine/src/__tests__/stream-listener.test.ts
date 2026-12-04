@@ -135,14 +135,16 @@ describe("GameRunner stream listener", () => {
       expect(voteTurn.actor.name).toBeTruthy();
       expect(voteTurn.response).toHaveProperty("empowerTarget");
       expect(voteTurn.thinking).toBeTruthy();
-      expect(voteTurn.strategyResult).toMatchObject({
+      expect(voteTurn.cognitionResult).toMatchObject({
         status: "no_change",
-        operation: "delta",
-        reason: "optional_value_absent",
+        updatedPosture: null,
+        addedTacticalNote: null,
+        appliedBeliefUpdates: [],
       });
-      expect(voteTurn.response).not.toHaveProperty("strategy");
-      expect(voteTurn.response).not.toHaveProperty("strategyDelta");
-      expect(voteTurn.response).not.toHaveProperty("strategyResult");
+      expect(voteTurn.response).not.toHaveProperty("posture");
+      expect(voteTurn.response).not.toHaveProperty("tacticalNote");
+      expect(voteTurn.response).not.toHaveProperty("beliefUpdates");
+      expect(voteTurn.response).not.toHaveProperty("cognitionResult");
     }
 
     const mingleTurn = agentTurns.find((e) => e.type === "agent_turn" && e.action === "mingle-turn");

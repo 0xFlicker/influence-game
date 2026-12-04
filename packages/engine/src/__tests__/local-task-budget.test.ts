@@ -2,9 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { reserveLocalTaskAudio, withLocalTaskBudget, updateLocalTaskLedger, type LocalTaskLedger } from "../local-task-budget";
+import { reserveLocalTaskAudio, reserveLocalTaskEmbedding, settleLocalTaskEmbedding, withLocalTaskBudget, updateLocalTaskLedger, type LocalTaskLedger } from "../local-task-budget";
+import { GeminiMemoryEmbedder } from "../seat-memory-index";
 import type { ProviderAttemptIntent } from "../provider-execution";
-import { ProviderCircuitOpenError, ProviderCallBudgetExhaustedError, ProviderJournalEntryExhaustedError } from "../provider-execution";
+import { ProviderCircuitOpenError, ProviderCallBudgetExhaustedError, ProviderJournalEntryExhaustedError, ProviderExecutionCoordinator, createProviderEvidenceFetch } from "../provider-execution";
+import { createProviderAdapter, executeModelInvocation } from "../provider-adapters";
+import { modelCatalogEntryById } from "../model-catalog";
+import OpenAI from "openai";
 
 async function fixture(run: (path: string, env: NodeJS.ProcessEnv) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "local-task-budget-")), path = join(dir, "ledger.json");
@@ -190,3 +194,252 @@ test("crashed lock owners recover without releasing uncertain charge reservation
     expect(ledger.entries.every(entry => entry.state === "reserved" && entry.charged > 0)).toBe(true);
   } finally { child.kill(); await child.exited; }
 }), 15_000);
+
+test("memory embeddings respect googleUsd: 0 before dispatch and settle promptTokens when funded", () => fixture(async (path, env) => {
+  let embedDispatches = 0;
+  const stubClient = {
+    models: {
+      embedContent: async () => {
+        embedDispatches += 1;
+        return {
+          embeddings: [{ values: new Array(256).fill(0.0625), statistics: { tokenCount: 250 } }],
+        };
+      },
+    },
+  } as never;
+
+  const makeEmbedder = () =>
+    new GeminiMemoryEmbedder({
+      apiKey: "stub",
+      client: stubClient,
+      beforeDispatch: async (req) => {
+        await reserveLocalTaskEmbedding({
+          id: `emb-${req.ordinal}`,
+          gameId: "g",
+          catalogId: req.catalogId,
+          texts: req.texts,
+          env,
+        });
+      },
+      onReceipt: async (receipt) => {
+        await settleLocalTaskEmbedding({
+          id: `emb-${receipt.ordinal}`,
+          promptTokens: receipt.outcome === "usable" ? receipt.usage.promptTokens : undefined,
+          env,
+        });
+      },
+    });
+
+  // 1. Default fixture has googleUsd: 0 -> blocks BEFORE calling embedContent and degrades cleanly!
+  const blocked = await makeEmbedder().embedBatch(["alliance shield promise"], "query");
+  expect(embedDispatches).toBe(0);
+  expect(blocked.vectors).toEqual([null]);
+  expect(blocked.degradedReason).toContain("googleUsd allowance exhausted");
+
+  // 2. Grant googleUsd: 1 -> reserves before dispatch and settles exact 250 tokens * (2 * $0.20 / 1M) = $0.0001
+  await updateLocalTaskLedger(path, (ledger) => {
+    ledger.limits.googleUsd = 1;
+  });
+  const allowed = await makeEmbedder().embedBatch(["alliance shield promise"], "query");
+  expect(embedDispatches).toBe(1);
+  expect(allowed.vectors[0]).toHaveLength(256);
+  const ledger = JSON.parse(await readFile(path, "utf8")) as LocalTaskLedger;
+  expect(ledger.entries).toHaveLength(1);
+  expect(ledger.entries[0]).toMatchObject({
+    id: "emb-1",
+    currency: "googleUsd",
+    state: "settled",
+    inputRate: 0.4,
+    outputRate: 0,
+  });
+  expect(ledger.entries[0]!.charged).toBeCloseTo(250 * 0.4 / 1_000_000, 10);
+}));
+
+test("withLocalTaskBudget gates tool-loop continuations before Round 2 dispatch and preserves uncertain multi-round holds", () => fixture(async (path, env) => {
+  const sol = modelCatalogEntryById("openai:gpt-6-luna")!;
+  // 1. Tight openaiUsd ceiling covers Round 1 (~$0.0086), blocks Round 2 (~$0.0173 total) before fetch, and settles Round 1 usage cleanly
+  await updateLocalTaskLedger(path, ledger => {
+    ledger.limits.openaiUsd = 0.012;
+  });
+  let round1OnlyFetches = 0;
+  const makeRound1Client = () =>
+    new OpenAI({
+      apiKey: "test-key",
+      maxRetries: 0,
+      fetch: createProviderEvidenceFetch(async () => {
+        round1OnlyFetches += 1;
+        return new Response(
+          JSON.stringify({
+            id: "resp-sol-1",
+            object: "response",
+            status: "completed",
+            output: [
+              {
+                id: "fc-1",
+                type: "function_call",
+                call_id: "call_1",
+                name: "simulate_tally",
+                arguments: JSON.stringify({ target: "Vera" }),
+              },
+            ],
+            usage: { input_tokens: 200, output_tokens: 40, total_tokens: 240 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    });
+
+  const coordinator1 = new ProviderExecutionCoordinator({
+    hooks: withLocalTaskBudget({}, env),
+  });
+  const call1 = coordinator1.startCall({
+    gameId: "g",
+    ownerEpoch: "e",
+    actor: { id: "p", name: "P", role: "player" },
+    action: "vote",
+    round: 1,
+    semantic: { version: 1, kind: "werewolf_action", eventSequence: 1 },
+  });
+  await expect(
+    executeModelInvocation({
+      call: call1,
+      maxAttempts: 2,
+      runtimes: [
+        {
+          adapter: createProviderAdapter("openai", makeRound1Client()),
+          catalogId: sol.id,
+          providerProfileId: "openai",
+          modelId: sol.modelId,
+          modelCapabilities: sol.capabilities,
+          reasoningPolicy: "low",
+          position: 0,
+          role: "primary",
+        },
+      ],
+      invocation: {
+        messages: [{ role: "user", content: "Check Vera" }],
+        result: { kind: "text" },
+        outputTokenLimit: 100,
+        toolExecutor: {
+          maxToolRounds: 1,
+          tools: [
+            {
+              name: "simulate_tally",
+              description: "Simulate",
+              parameters: {
+                type: "object",
+                properties: { target: { type: "string" } },
+                required: ["target"],
+                additionalProperties: false,
+              },
+            },
+          ],
+          executeTool: () => '{"ok":true}',
+        },
+      },
+      validate: outcome => ({ status: "usable", value: outcome }),
+    }),
+  ).rejects.toThrow("Local task openaiUsd allowance exhausted before dispatch");
+  expect(round1OnlyFetches).toBe(1);
+  let ledger = JSON.parse(await readFile(path, "utf8")) as LocalTaskLedger;
+  expect(ledger.entries).toHaveLength(1);
+  expect(ledger.entries[0]!.state).toBe("settled");
+  expect(ledger.entries[0]!.continuationRounds).toBeUndefined();
+  // Settled to Round 1's actual 200 input + 40 output tokens (not double-counted and not holding Round 2):
+  expect(ledger.entries[0]!.charged).toBeCloseTo(
+    (200 * ledger.entries[0]!.inputRate! + 40 * ledger.entries[0]!.outputRate!) / 1_000_000,
+    10,
+  );
+
+  // 2. Funded ceiling admits Round 2, and if Round 2 fails mid-flight without usage, retains BOTH rounds' reservation!
+  await updateLocalTaskLedger(path, l => {
+    l.limits.openaiUsd = 2.0;
+  });
+  let timeoutFetches = 0;
+  const timeoutClient = new OpenAI({
+    apiKey: "test-key",
+    maxRetries: 0,
+    fetch: createProviderEvidenceFetch(async () => {
+      timeoutFetches += 1;
+      if (timeoutFetches === 1) {
+        return new Response(
+          JSON.stringify({
+            id: "resp-sol-t1",
+            object: "response",
+            status: "completed",
+            output: [
+              {
+                id: "fc-t1",
+                type: "function_call",
+                call_id: "call_t1",
+                name: "simulate_tally",
+                arguments: JSON.stringify({ target: "Vera" }),
+              },
+            ],
+            usage: { input_tokens: 200, output_tokens: 40, total_tokens: 240 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error("socket hang up during continuation");
+    }),
+  });
+  const coordinator2 = new ProviderExecutionCoordinator({
+    hooks: withLocalTaskBudget({}, env),
+  });
+  const call2 = coordinator2.startCall({
+    gameId: "g",
+    ownerEpoch: "e",
+    actor: { id: "p", name: "P", role: "player" },
+    action: "vote",
+    round: 1,
+    semantic: { version: 1, kind: "werewolf_action", eventSequence: 2 },
+  });
+  await expect(
+    executeModelInvocation({
+      call: call2,
+      maxAttempts: 1,
+      runtimes: [
+        {
+          adapter: createProviderAdapter("openai", timeoutClient),
+          catalogId: sol.id,
+          providerProfileId: "openai",
+          modelId: sol.modelId,
+          modelCapabilities: sol.capabilities,
+          reasoningPolicy: "low",
+          position: 0,
+          role: "primary",
+        },
+      ],
+      invocation: {
+        messages: [{ role: "user", content: "Check Vera" }],
+        result: { kind: "text" },
+        outputTokenLimit: 100,
+        toolExecutor: {
+          maxToolRounds: 1,
+          tools: [
+            {
+              name: "simulate_tally",
+              description: "Simulate",
+              parameters: {
+                type: "object",
+                properties: { target: { type: "string" } },
+                required: ["target"],
+                additionalProperties: false,
+              },
+            },
+          ],
+          executeTool: () => '{"ok":true}',
+        },
+      },
+      validate: outcome => ({ status: "usable", value: outcome }),
+    }),
+  ).rejects.toThrow();
+  expect(timeoutFetches).toBe(2);
+  ledger = JSON.parse(await readFile(path, "utf8")) as LocalTaskLedger;
+  expect(ledger.entries).toHaveLength(2);
+  const uncertainEntry = ledger.entries[1]!;
+  expect(uncertainEntry.state).toBe("reserved");
+  expect(uncertainEntry.continuationRounds).toEqual([1]);
+  expect(uncertainEntry.charged).toBeCloseTo(uncertainEntry.reserved, 10);
+}));

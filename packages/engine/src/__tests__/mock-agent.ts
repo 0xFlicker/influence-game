@@ -3,18 +3,26 @@
  * Uses simple scripted strategies to validate game mechanics.
  */
 
-import type { AgentResponse, AllianceAction, AllianceActionOpportunity, AllianceHuddlePromptContext, AllianceHuddleTurnAction, CandidateChoiceRequest, CandidateSelectionDecision, IAgent, MingleIntentAction, MingleTurnAction, PhaseContext, PowerActionDecision, PowerActionOptions, PowerLobbyExposure, RecallContinuitySnapshot, TargetDecision, TwoNamesInitialNamesDecision, TwoNamesOverrideDecision, TwoNamesTargetDecision } from "../game-runner";
-import type { CompactStrategyCandidate, CompactStrategyDecisionBoundary, FormatDecisionProvenance } from "../game-runner.types";
+import { PLAYER_CONTINUITY_CAPSULE_VERSION, type AgentResponse, type AllianceAction, type AllianceActionOpportunity, type AllianceHuddlePromptContext, type AllianceHuddleTurnAction, type CandidateChoiceRequest, type CandidateSelectionDecision, type IAgent, type MingleIntentAction, type MingleTurnAction, type PhaseContext, type PlayerContinuityCapsule, type PowerActionDecision, type PowerActionOptions, type PowerLobbyExposure, type RecallContinuitySnapshot, type StrategicDecisionMetadata, type TargetDecision, type TwoNamesInitialNamesDecision, type TwoNamesOverrideDecision, type TwoNamesTargetDecision } from "../game-runner";
+import type { FormatDecisionProvenance } from "../game-runner.types";
 import type { LaunchFormatId } from "../formats";
 import {
   TemplateHouseInterviewer,
   type HouseAllianceProposerSelectionContext,
   type HouseAllianceProposerSelectionResult,
 } from "../house-interviewer";
-import type { UUID } from "../types";
+import { Phase, type UUID } from "../types";
 import { RetrospectiveStatementFixture, fixtureInfluenceRetrospectiveSetup, fixtureInfluenceRetrospectiveSpeaker } from "../fixtures/retrospective-agent";
-import { emptyRecallContinuitySnapshot } from "../context-recall-plan";
-import { applyStrategyCandidate, cloneCompactStrategyState, createOpeningStrategyState, markStrategyReconciliationRequired } from "../strategy-state";
+import {
+  applyCognitionTurnUpdate,
+  cloneBeliefLedger,
+  cloneSceneTacticalNotes,
+  createOpeningBeliefLedger,
+  type CognitionTurnApplicationResult,
+  type CognitionTurnCandidate,
+  type PlayerBeliefLedger,
+  type SceneTacticalNote,
+} from "../player-belief-ledger";
 
 /** Assert a value is defined — throws in tests if assumption is violated */
 function defined<T>(value: T | undefined, msg = "Expected value to be defined"): T {
@@ -54,7 +62,12 @@ export class MockAgent implements IAgent {
   getRetrospectiveStatement: IAgent["getRetrospectiveStatement"] = async (_phase, context, options) => this.retrospective.emit(context, options?.signal);
   readonly id: UUID;
   readonly name: string;
-  private compactStrategy = createOpeningStrategyState();
+  private allPlayers: Array<{ id: UUID; name: string }> = [];
+  private beliefLedger: PlayerBeliefLedger = createOpeningBeliefLedger();
+  private sceneTacticalNotes: SceneTacticalNote[] = [];
+  private passiveQueryText: string | null = null;
+  private passiveQueryEmbedding: readonly number[] | null = null;
+  private passiveEmbeddedSequences: readonly number[] | null | undefined = undefined;
 
   /** Optional override for endgame elimination vote target */
   eliminationTarget?: UUID;
@@ -72,34 +85,113 @@ export class MockAgent implements IAgent {
     this.name = name;
   }
 
-  onGameStart(_gameId: UUID, _allPlayers: Array<{ id: UUID; name: string }>): void {}
+  onGameStart(_gameId: UUID, allPlayers: Array<{ id: UUID; name: string }>): void {
+    this.allPlayers = allPlayers;
+  }
 
   async onPhaseStart(_ctx: PhaseContext): Promise<void> {}
 
   getRecallContinuitySnapshot(): RecallContinuitySnapshot {
     return {
-      ...emptyRecallContinuitySnapshot(),
-      compactStrategy: cloneCompactStrategyState(this.compactStrategy),
+      beliefLedger: cloneBeliefLedger(this.beliefLedger),
+      sceneTacticalNotes: cloneSceneTacticalNotes(this.sceneTacticalNotes),
     };
   }
 
-  getCompactStrategyState() {
-    return cloneCompactStrategyState(this.compactStrategy);
+  getBeliefLedger(): PlayerBeliefLedger {
+    return cloneBeliefLedger(this.beliefLedger);
   }
 
-  commitCompactStrategyCandidate(boundary: CompactStrategyDecisionBoundary, candidate: CompactStrategyCandidate) {
-    const result = applyStrategyCandidate(this.compactStrategy, boundary, candidate);
-    this.compactStrategy = result.state;
+  getSceneTacticalNotes(): SceneTacticalNote[] {
+    return cloneSceneTacticalNotes(this.sceneTacticalNotes);
+  }
+
+  getContinuityCapsule(): Omit<PlayerContinuityCapsule, "playerId" | "playerName"> {
+    return {
+      version: PLAYER_CONTINUITY_CAPSULE_VERSION,
+      beliefLedger: cloneBeliefLedger(this.beliefLedger),
+      sceneTacticalNotes: cloneSceneTacticalNotes(this.sceneTacticalNotes),
+      ...(this.passiveQueryText !== null && { passiveQueryText: this.passiveQueryText }),
+      ...(this.passiveQueryEmbedding !== null && {
+        passiveQueryEmbedding: [...this.passiveQueryEmbedding],
+      }),
+      ...(this.passiveEmbeddedSequences !== undefined && {
+        passiveEmbeddedSequences: this.passiveEmbeddedSequences
+          ? [...this.passiveEmbeddedSequences]
+          : null,
+      }),
+    };
+  }
+
+  restoreContinuityCapsule(capsule: PlayerContinuityCapsule): void {
+    this.beliefLedger = cloneBeliefLedger(capsule.beliefLedger);
+    this.sceneTacticalNotes = cloneSceneTacticalNotes(capsule.sceneTacticalNotes);
+    this.passiveQueryText = capsule.passiveQueryText ?? null;
+    this.passiveQueryEmbedding = capsule.passiveQueryEmbedding
+      ? [...capsule.passiveQueryEmbedding]
+      : null;
+    this.passiveEmbeddedSequences =
+      capsule.passiveEmbeddedSequences === undefined
+        ? undefined
+        : capsule.passiveEmbeddedSequences
+          ? [...capsule.passiveEmbeddedSequences]
+          : null;
+  }
+
+  getPassiveQueryState(): {
+    queryText: string | null;
+    embedding: readonly number[] | null;
+    embeddedSequences?: readonly number[] | null;
+  } {
+    return {
+      queryText: this.passiveQueryText,
+      embedding: this.passiveQueryEmbedding ? [...this.passiveQueryEmbedding] : null,
+      ...(this.passiveEmbeddedSequences !== undefined && {
+        embeddedSequences: this.passiveEmbeddedSequences
+          ? [...this.passiveEmbeddedSequences]
+          : null,
+      }),
+    };
+  }
+
+  setPassiveQueryState(
+    passiveQueryText: string | null,
+    passiveQueryEmbedding: readonly number[] | null,
+    passiveEmbeddedSequences?: readonly number[] | null,
+  ): void {
+    this.passiveQueryText = passiveQueryText;
+    this.passiveQueryEmbedding = passiveQueryEmbedding ? [...passiveQueryEmbedding] : null;
+    if (passiveEmbeddedSequences !== undefined) {
+      this.passiveEmbeddedSequences = passiveEmbeddedSequences
+        ? [...passiveEmbeddedSequences]
+        : null;
+    }
+  }
+
+  commitCognitionCandidate(
+    candidate: CognitionTurnCandidate,
+    context?: {
+      round?: number;
+      phase?: Phase;
+      action?: string;
+      roster?: ReadonlyArray<{ id: UUID; name: string }>;
+    },
+  ): CognitionTurnApplicationResult {
+    const result = applyCognitionTurnUpdate(this.beliefLedger, this.sceneTacticalNotes, {
+      selfId: this.id,
+      round: context?.round ?? 1,
+      phase: context?.phase ?? Phase.LOBBY,
+      action: context?.action ?? "mock",
+      roster: context?.roster ?? this.allPlayers,
+      candidate,
+    });
+    this.beliefLedger = cloneBeliefLedger(result.ledger);
+    this.sceneTacticalNotes = cloneSceneTacticalNotes(result.sceneTacticalNotes);
     return result;
   }
 
-  markCompactStrategyReconciliationRequired() {
-    this.compactStrategy = markStrategyReconciliationRequired(this.compactStrategy);
-    return this.getCompactStrategyState();
-  }
-
-  private strategyDelta(action = "use current compact strategy"): string | undefined {
-    if (this.compactStrategy.revision === 0) return undefined;
+  private tacticalNote(action = "use current belief ledger"): string | undefined {
+    if (this.beliefLedger.revision === 0) return undefined;
     return `mock: ${action}`;
   }
 
@@ -148,7 +240,7 @@ export class MockAgent implements IAgent {
       strategicLensRationale: "mock: use Mingle rooms to compare who seeks or avoids whom",
       thinking: "mock: form hidden Mingle intent",
       reasoningContext: undefined,
-      strategyDelta: this.strategyDelta("form intent from current strategy packet"),
+      tacticalNote: this.tacticalNote("form intent from current belief ledger"),
     };
   }
 
@@ -160,7 +252,7 @@ export class MockAgent implements IAgent {
       action: "pass",
       thinking: "mock: no alliance action queued",
       reasoningContext: undefined,
-      strategyDelta: this.strategyDelta("pass alliance action"),
+      tacticalNote: this.tacticalNote("pass alliance action"),
     };
   }
 
@@ -178,7 +270,7 @@ export class MockAgent implements IAgent {
         ? null
         : `${huddle.allianceName}: I can hold the line if we keep the plan simple.`,
       noReply: alreadySpoke,
-      strategyDelta: this.strategyDelta("take alliance huddle turn"),
+      tacticalNote: this.tacticalNote("take alliance huddle turn"),
     };
   }
 
@@ -197,8 +289,8 @@ export class MockAgent implements IAgent {
   async takeMingleTurn(ctx: PhaseContext, roomMates: string[], conversationHistory?: Array<{ from: string; text: string }>): Promise<MingleTurnAction> {
     const response = await this.sendRoomMessage(ctx, roomMates, conversationHistory);
     return response
-      ? { ...response, noReply: false, gotoRoomId: null, gotoPlayerName: null, strategyDelta: this.strategyDelta("talk from current strategy packet") }
-      : { thinking: "", message: null, noReply: true, gotoRoomId: null, gotoPlayerName: null, strategyDelta: this.strategyDelta("defer current strategy packet") };
+      ? { ...response, noReply: false, gotoRoomId: null, gotoPlayerName: null, tacticalNote: this.tacticalNote("talk from current belief ledger") }
+      : { thinking: "", message: null, noReply: true, gotoRoomId: null, gotoPlayerName: null, tacticalNote: this.tacticalNote("defer current belief ledger") };
   }
 
   async getRumorMessage(ctx: PhaseContext): Promise<AgentResponse> {
@@ -214,7 +306,7 @@ export class MockAgent implements IAgent {
 
   async getVotes(
     ctx: PhaseContext,
-  ): Promise<{ empowerTarget: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<StrategicDecisionMetadata & { empowerTarget: UUID; thinking?: string; reasoningContext?: string }> {
     const others = ctx.alivePlayers.filter((p) => p.id !== this.id);
     if (others.length === 0) {
       return { empowerTarget: this.id, thinking: "No one else left", reasoningContext: undefined };
@@ -222,20 +314,20 @@ export class MockAgent implements IAgent {
 
     // Always empower the first other player (empower-only; no expose).
     const empowerTarget = defined(others[0], "Expected at least one other player to empower").id;
-    return { empowerTarget, thinking: `Empower ally`, reasoningContext: undefined, strategyDelta: this.strategyDelta("empower ally") };
+    return { empowerTarget, thinking: `Empower ally`, reasoningContext: undefined, tacticalNote: this.tacticalNote("empower ally") };
   }
 
   async getEmpowerRevote(
     ctx: PhaseContext,
     tiedCandidates: UUID[],
     _originalVote: { empowerTarget: UUID },
-  ): Promise<{ empowerTarget: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<StrategicDecisionMetadata & { empowerTarget: UUID; thinking?: string; reasoningContext?: string }> {
     const target = tiedCandidates[0] ?? ctx.alivePlayers.find((p) => p.id !== this.id)?.id ?? this.id;
     return {
       empowerTarget: target,
       thinking: "mock: empower first tied candidate in revote",
       reasoningContext: undefined,
-      strategyDelta: this.strategyDelta("revote within current strategy packet"),
+      tacticalNote: this.tacticalNote("revote within current belief ledger"),
     };
   }
 
@@ -247,7 +339,7 @@ export class MockAgent implements IAgent {
       selectedCandidateIds: request.eligibleCandidateIds.slice(0, request.requiredCount),
       thinking: "mock: select first eligible candidate choice",
       reasoningContext: undefined,
-      strategyDelta: this.strategyDelta("select first eligible candidate choice"),
+      tacticalNote: this.tacticalNote("select first eligible candidate choice"),
     };
   }
 
@@ -281,23 +373,23 @@ export class MockAgent implements IAgent {
       ...(replacementRequest ? { shieldPullUpCandidateIds: replacementRequest.eligibleCandidateIds.slice(0, replacementRequest.requiredCount) } : {}),
       thinking: "mock: pass to let council expose the field",
       reasoningContext: undefined,
-      strategyDelta: this.strategyDelta("pass to let council expose the field"),
+      tacticalNote: this.tacticalNote("pass to let council expose the field"),
     };
   }
 
-  async getCouncilVote(ctx: PhaseContext, candidates: [UUID, UUID]): Promise<{ target: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  async getCouncilVote(_ctx: PhaseContext, candidates: [UUID, UUID]): Promise<TargetDecision> {
     // Always vote for the first candidate
-    return { target: candidates[0], thinking: "mock: vote first candidate for council", reasoningContext: undefined, strategyDelta: this.strategyDelta("vote first candidate for council") };
+    return { target: candidates[0], thinking: "mock: vote first candidate for council", reasoningContext: undefined, tacticalNote: this.tacticalNote("vote first candidate for council") };
   }
 
   async pickRoundFormat(
     _ctx: PhaseContext,
     offeredFormats: [LaunchFormatId, LaunchFormatId],
-  ): Promise<FormatDecisionProvenance & { formatId: string; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & { formatId: string; thinking?: string; reasoningContext?: string }> {
     return {
       formatId: offeredFormats[0],
       thinking: `mock: pick first offered format ${offeredFormats[0]}`,
-      strategyDelta: this.strategyDelta("pick first offered format"),
+      tacticalNote: this.tacticalNote("pick first offered format"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -306,12 +398,11 @@ export class MockAgent implements IAgent {
   async getSaveOrEliminateBallot(
     ctx: PhaseContext,
     aliveIds: UUID[],
-  ): Promise<FormatDecisionProvenance & {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & {
     polarity: "save" | "eliminate";
     targetId: UUID;
     thinking?: string;
     reasoningContext?: string;
-    strategyDelta?: string | null;
   }> {
     const others = aliveIds.filter((id) => id !== this.id);
     const targetId = others[others.length - 1] ?? this.id;
@@ -322,7 +413,7 @@ export class MockAgent implements IAgent {
       polarity,
       targetId: chosen,
       thinking: `mock: ${polarity} ${chosen}`,
-      strategyDelta: this.strategyDelta("save-or-eliminate ballot"),
+      tacticalNote: this.tacticalNote("save-or-eliminate ballot"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -331,7 +422,7 @@ export class MockAgent implements IAgent {
   async getVoteBombBallot(
     ctx: PhaseContext,
     aliveIds: UUID[],
-  ): Promise<FormatDecisionProvenance & { targetId: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & { targetId: UUID; thinking?: string; reasoningContext?: string }> {
     const others = aliveIds.filter((id) => id !== this.id);
     // Spread votes: each agent votes for a different offset target to avoid pure pile-on.
     const idx = Math.max(0, ctx.alivePlayers.findIndex((p) => p.id === this.id)) % Math.max(1, others.length);
@@ -339,7 +430,7 @@ export class MockAgent implements IAgent {
     return {
       targetId,
       thinking: `mock: vote bomb → ${targetId}`,
-      strategyDelta: this.strategyDelta("vote bomb ballot"),
+      tacticalNote: this.tacticalNote("vote bomb ballot"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -348,12 +439,12 @@ export class MockAgent implements IAgent {
   async getMajorityEliminationBallot(
     _ctx: PhaseContext,
     aliveIds: UUID[],
-  ): Promise<FormatDecisionProvenance & { targetId: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & { targetId: UUID; thinking?: string; reasoningContext?: string }> {
     const targetId = aliveIds.find((id) => id !== this.id) ?? this.id;
     return {
       targetId,
       thinking: `mock: majority elimination → ${targetId}`,
-      strategyDelta: this.strategyDelta("majority elimination ballot"),
+      tacticalNote: this.tacticalNote("majority elimination ballot"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -362,7 +453,7 @@ export class MockAgent implements IAgent {
   async getEvenVotesBallot(
     ctx: PhaseContext,
     aliveIds: UUID[],
-  ): Promise<FormatDecisionProvenance & { targetId: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & { targetId: UUID; thinking?: string; reasoningContext?: string }> {
     const others = aliveIds.filter((id) => id !== this.id);
     const index = Math.max(
       0,
@@ -372,7 +463,7 @@ export class MockAgent implements IAgent {
     return {
       targetId,
       thinking: `mock: even votes → ${targetId}`,
-      strategyDelta: this.strategyDelta("even votes ballot"),
+      tacticalNote: this.tacticalNote("even votes ballot"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -381,12 +472,12 @@ export class MockAgent implements IAgent {
   async getRestrictedHistoryBallot(
     _ctx: PhaseContext,
     legalTargetIds: UUID[],
-  ): Promise<FormatDecisionProvenance & { targetId: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & { targetId: UUID; thinking?: string; reasoningContext?: string }> {
     const targetId = legalTargetIds[0] ?? this.id;
     return {
       targetId,
       thinking: `mock: restricted history → ${targetId}`,
-      strategyDelta: this.strategyDelta("restricted history ballot"),
+      tacticalNote: this.tacticalNote("restricted history ballot"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -402,7 +493,7 @@ export class MockAgent implements IAgent {
       firstNomineeId,
       secondNomineeId,
       thinking: "mock: nominate the first two legal players",
-      strategyDelta: this.strategyDelta("two names initial nominees"),
+      tacticalNote: this.tacticalNote("two names initial nominees"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -416,7 +507,7 @@ export class MockAgent implements IAgent {
       action: "decline",
       removedNomineeId: null,
       thinking: "mock: decline Override",
-      strategyDelta: this.strategyDelta("two names override"),
+      tacticalNote: this.tacticalNote("two names override"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -429,7 +520,7 @@ export class MockAgent implements IAgent {
     return {
       targetId: legalReplacementIds[0] ?? this.id,
       thinking: "mock: use the first legal replacement",
-      strategyDelta: this.strategyDelta("two names replacement"),
+      tacticalNote: this.tacticalNote("two names replacement"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -442,7 +533,7 @@ export class MockAgent implements IAgent {
     return {
       targetId: finalistIds[0],
       thinking: "mock: vote for the first finalist",
-      strategyDelta: this.strategyDelta("two names ballot"),
+      tacticalNote: this.tacticalNote("two names ballot"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -455,7 +546,7 @@ export class MockAgent implements IAgent {
     return {
       targetId: finalistIds[0],
       thinking: "mock: break the tie against the first finalist",
-      strategyDelta: this.strategyDelta("two names tiebreak"),
+      tacticalNote: this.tacticalNote("two names tiebreak"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -474,12 +565,12 @@ export class MockAgent implements IAgent {
   async getBouncePointer(
     _ctx: PhaseContext,
     board: { safe: UUID[]; vulnerable: UUID[]; unclassified: UUID[]; nextActorId: UUID | null },
-  ): Promise<FormatDecisionProvenance & { targetId: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & { targetId: UUID; thinking?: string; reasoningContext?: string }> {
     const targetId = board.unclassified[0] ?? this.id;
     return {
       targetId,
       thinking: `mock: bounce → ${targetId}`,
-      strategyDelta: this.strategyDelta("bounce pointer"),
+      tacticalNote: this.tacticalNote("bounce pointer"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -488,12 +579,12 @@ export class MockAgent implements IAgent {
   async getSafetyBounceVote(
     _ctx: PhaseContext,
     vulnerableIds: UUID[],
-  ): Promise<FormatDecisionProvenance & { targetId: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & { targetId: UUID; thinking?: string; reasoningContext?: string }> {
     const targetId = vulnerableIds[vulnerableIds.length - 1] ?? this.id;
     return {
       targetId,
       thinking: `mock: bounce vote → ${targetId}`,
-      strategyDelta: this.strategyDelta("safety bounce vote"),
+      tacticalNote: this.tacticalNote("safety bounce vote"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -502,11 +593,11 @@ export class MockAgent implements IAgent {
   async breakFormatEliminationTie(
     _ctx: PhaseContext,
     tiedSet: UUID[],
-  ): Promise<FormatDecisionProvenance & { targetId: UUID; thinking?: string; reasoningContext?: string; strategyDelta?: string | null }> {
+  ): Promise<FormatDecisionProvenance & StrategicDecisionMetadata & { targetId: UUID; thinking?: string; reasoningContext?: string }> {
     return {
       targetId: tiedSet[0] ?? this.id,
       thinking: "mock: break format tie with first tied player",
-      strategyDelta: this.strategyDelta("format tiebreak"),
+      tacticalNote: this.tacticalNote("format tiebreak"),
       decisionSource: "llm",
       fallbackReason: null,
     };
@@ -613,10 +704,4 @@ export class MockAgent implements IAgent {
       reasoningContext: undefined,
     };
   }
-
-  // Memory methods (no-ops for mock)
-  updateAlly(_playerName: string): void { /* no-op */ }
-  updateThreat(_playerName: string): void { /* no-op */ }
-  addNote(_playerName: string, _note: string): void { /* no-op */ }
-  removeFromMemory(_playerName: string): void { /* no-op */ }
 }

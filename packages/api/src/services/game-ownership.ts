@@ -28,6 +28,7 @@ import {
   checkRecoveryAdmissionInTransaction,
 } from "./deployment-admission.js";
 import {
+  LegacyEngineDrainedCutoverError,
   resolveProviderManifestFromGameConfig,
   type GameExecutionStateV1,
 } from "@influence/engine";
@@ -62,7 +63,12 @@ export type AdoptDurableGameOwnerResult =
       ok: false;
       error: string;
       statusCode: 404 | 409;
-      code: "game_not_running" | "missing_execution_state" | "invalid_execution_state" | "game_owned";
+      code:
+        | "game_not_running"
+        | "missing_execution_state"
+        | "invalid_execution_state"
+        | "legacy_engine_drained_cutover"
+        | "game_owned";
     }
   | AdoptionAdmissionFailure;
 
@@ -214,6 +220,20 @@ export async function adoptDurableGameRunOwner(
     try {
       priorState = gameExecutionStateFromRow(executionRow);
     } catch (error) {
+      if (error instanceof LegacyEngineDrainedCutoverError) {
+        await tx.update(schema.gameExecutionStates)
+          .set({ status: "repair_required", updatedAt: now.toISOString() })
+          .where(eq(schema.gameExecutionStates.gameId, gameId));
+        await tx.update(schema.games)
+          .set({ status: "suspended" })
+          .where(and(eq(schema.games.id, gameId), eq(schema.games.status, "in_progress")));
+        return {
+          ok: false,
+          error: error.message,
+          statusCode: 409,
+          code: "legacy_engine_drained_cutover",
+        };
+      }
       return {
         ok: false,
         error: error instanceof Error ? error.message : "Game execution state is invalid",

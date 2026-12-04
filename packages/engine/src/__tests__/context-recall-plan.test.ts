@@ -11,8 +11,8 @@ import { Phase } from "../types";
 import type { AllianceHuddleFactAtom, UUID } from "../types";
 import type {
   PhaseContext,
+  PlayerBeliefLedger,
   RecallContinuitySnapshot,
-  CompactStrategyState,
   TranscriptEntry,
 } from "../game-runner.types";
 import {
@@ -51,7 +51,7 @@ function huddleCommitment(factId: string, targetPlayerId: UUID = BOB): AllianceH
   };
 }
 
-function makeStrategyPacket(overrides: Record<string, unknown> = {}): CompactStrategyState {
+function makeStrategyPacket(overrides: Record<string, unknown> = {}): PlayerBeliefLedger {
   const prose = Object.values({
     objective: "Stay aligned with Bob through midgame",
     targetPosture: "Pressure Charlie if he drifts",
@@ -62,16 +62,15 @@ function makeStrategyPacket(overrides: Record<string, unknown> = {}): CompactStr
     ...overrides,
   }).filter((value): value is string => typeof value === "string").join(" ");
   return {
-    lifecycle: "active",
-    baseline: prose,
-    deltas: [],
-    priorEpoch: null,
+    version: 1,
+    posture: prose,
+    entries: [],
     revision: 1,
   };
 }
 
 type ContinuityOverrides = Partial<RecallContinuitySnapshot> & {
-  strategyPacket?: CompactStrategyState;
+  strategyPacket?: PlayerBeliefLedger;
   reflectionSummary?: unknown;
   recentStrategicDecisions?: unknown[];
   strategicEvidenceVersion?: number;
@@ -80,9 +79,10 @@ type ContinuityOverrides = Partial<RecallContinuitySnapshot> & {
 
 function makeContinuity(overrides: ContinuityOverrides = {}): RecallContinuitySnapshot {
   return {
-    compactStrategy: overrides.compactStrategy
+    beliefLedger: overrides.beliefLedger
       ?? overrides.strategyPacket
       ?? makeStrategyPacket(),
+    sceneTacticalNotes: overrides.sceneTacticalNotes ?? [],
   };
 }
 
@@ -615,7 +615,7 @@ describe("compileRecallPlan", () => {
     expect(plan.protected.huddleOutcomes[0]!.facts).toEqual([
       huddleCommitment("fact-huge"),
     ]);
-    expect(plan.protected.compactStrategy.baseline).toContain(`Alice commitment ${"x".repeat(8_000)}`);
+    expect(plan.protected.beliefLedger.posture).toContain(`Alice commitment ${"x".repeat(8_000)}`);
     expect(plan.receipt.protectedOverflow).toBe(true);
     expect(plan.receipt.selectedLaneCounts.history).toBe(1);
   });
@@ -694,7 +694,7 @@ describe("compileRecallPlan", () => {
         prioritySpeakerMatch: false,
         currentRoundMatch: false,
       });
-    expect(plan.protected.compactStrategy).toEqual(continuity.compactStrategy);
+    expect(plan.protected.beliefLedger).toEqual(continuity.beliefLedger);
   });
 
   it("hot-room saturation does not borrow the protected-overflow history reserve", () => {

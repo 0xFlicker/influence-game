@@ -14,8 +14,9 @@ import type {
   PrivateDecisionTrace,
   RecallPlan,
 } from "../game-runner";
-import type { CompactStrategyState } from "../game-runner.types";
+import type { PlayerBeliefLedger } from "../game-runner.types";
 import { parsePlayerContinuityCapsule } from "../player-continuity";
+import { COGNITION_LIMITS, COGNITION_TURN_TOOL_PROPERTIES } from "../player-belief-ledger";
 import { Phase } from "../types";
 import { modelCatalogEntryById } from "../model-catalog";
 import { ruleSheetForFormat } from "../format-pressure";
@@ -32,8 +33,6 @@ import {
 } from "./fixtures/recall-baseline/late-game-corpus";
 import { MockAgent } from "./mock-agent";
 import { resolveActionStrategyCandidate } from "../phases/phase-runner-context";
-import { COMPACT_STRATEGY_LIMITS } from "../strategy-state";
-import { STRATEGY_DELTA_GUIDANCE } from "../formats/agent-surface";
 import {
   ProviderAcceptedValueIntegrityError,
   ProviderAttemptError,
@@ -123,7 +122,7 @@ function makeOpenAIStub(requests: Array<Record<string, unknown>>): OpenAI {
   return makeToolOpenAIStub(requests, "cast_votes", {
     message: "Mira.",
     empower: "Mira",
-    strategyDelta: null,
+    posture: null, tacticalNote: null, beliefUpdates: [],
   });
 }
 
@@ -137,8 +136,21 @@ function recordResponsesRequest(
   ] });
 }
 
+const SEAT_TOOL_NAMES = new Set([
+  "search_memory",
+  "lookup_player_dossier",
+  "lookup_round_facts",
+  "simulate_tally",
+]);
+
 function schemaFormat(request: Record<string, unknown> | undefined): { name: string; strict: boolean; schema: Record<string, unknown> } {
-  expect(request?.tools).toBeUndefined();
+  if (request?.tools !== undefined) {
+    const tools = request.tools as Array<{ name?: string; function?: { name?: string } }>;
+    for (const tool of tools) {
+      const name = tool.name ?? tool.function?.name ?? "";
+      expect(SEAT_TOOL_NAMES.has(name)).toBe(true);
+    }
+  }
   expect(request?.tool_choice).toBeUndefined();
   const format = (request?.text as {format?: unknown} | undefined)?.format
     ?? (request?.response_format as {json_schema?: unknown} | undefined)?.json_schema;
@@ -377,7 +389,7 @@ function makeJsonFallbackRetryStub(requests: Array<Record<string, unknown>>): Op
           : JSON.stringify({
               message: "Mira.",
               empower: "Mira",
-              strategyDelta: null,
+              posture: null, tacticalNote: null, beliefUpdates: [],
             });
         return {
           id: `response-${requests.length}`,
@@ -420,7 +432,7 @@ function makeJsonFallbackRetryStub(requests: Array<Record<string, unknown>>): Op
                   content: JSON.stringify({
                     message: "Mira.",
                     empower: "Mira",
-                    strategyDelta: null,
+                    posture: null, tacticalNote: null, beliefUpdates: [],
                   }),
                 },
               },
@@ -509,7 +521,9 @@ describe("sealed-elim agent decision surface", () => {
       makeToolOpenAIStub(requests, "highest_count_ballot", {
         message: "Mira.",
         target: "Vera",
-        strategyDelta: "Keep Vera as the standing target after committing this vote.",
+        posture: null,
+        tacticalNote: "Keep Vera as the standing target after committing this vote.",
+        beliefUpdates: [],
       }),
       "gpt-5-nano",
       undefined,
@@ -541,7 +555,7 @@ describe("sealed-elim agent decision surface", () => {
       targetId: "vera-id",
       decisionSource: "llm",
       fallbackReason: null,
-      strategyDelta: "Keep Vera as the standing target after committing this vote.",
+      tacticalNote: "Keep Vera as the standing target after committing this vote.",
     });
     expect(typeof ballot.decisionId).toBe("string");
     expect(ballot.decisionId).toBe(traces[0]?.decisionId);
@@ -560,7 +574,7 @@ describe("sealed-elim agent decision surface", () => {
     expect(tool.strict).toBe(true);
     expect(tool.schema?.additionalProperties).toBe(false);
     expect(tool.schema?.required).toEqual(
-      expect.arrayContaining(["message", "target", "strategyDelta"]),
+      expect.arrayContaining(["message", "target", "posture", "tacticalNote", "beliefUpdates"]),
     );
     expect(tool.schema?.required).not.toContain("decisionLog");
     expect(tool.schema?.properties?.target?.enum).toEqual(["Mira", "Vera"]);
@@ -587,7 +601,9 @@ describe("sealed-elim agent decision surface", () => {
       makeToolOpenAIStub(requests, "even_votes_ballot", {
         message: "Mira.",
         target: "Vera",
-        strategyDelta: "Put Vera onto the lethal highest even total.",
+        posture: null,
+        tacticalNote: "Put Vera onto the lethal highest even total.",
+        beliefUpdates: [],
       }),
       "gpt-5-nano",
       undefined,
@@ -619,7 +635,7 @@ describe("sealed-elim agent decision surface", () => {
       targetId: "vera-id",
       decisionSource: "llm",
       fallbackReason: null,
-      strategyDelta: "Put Vera onto the lethal highest even total.",
+      tacticalNote: "Put Vera onto the lethal highest even total.",
     });
     expect(ballot.decisionId).toBe(traces[0]?.decisionId);
     expect(traces[0]?.action).toBe("format-even-votes-ballot");
@@ -628,13 +644,15 @@ describe("sealed-elim agent decision surface", () => {
       .toBe("even_votes_ballot");
     const tool = ([schemaFormat(request)] as unknown as Array<{
         schema?: {
-          properties?: { strategyDelta?: { description?: string } };
+          properties?: { tacticalNote?: { description?: string } };
           required?: string[];
         };
       }>)[0]!;
-    expect(tool.schema?.properties?.strategyDelta?.description)
-      .toBe(STRATEGY_DELTA_GUIDANCE);
-    expect(tool.schema?.required).toContain("strategyDelta");
+    expect(tool.schema?.properties?.tacticalNote?.description)
+      .toBe(COGNITION_TURN_TOOL_PROPERTIES.tacticalNote.description);
+    expect(tool.schema?.required).toEqual(
+      expect.arrayContaining(["posture", "tacticalNote", "beliefUpdates"]),
+    );
     const prompt = (request.messages as Array<{ content: string }>).at(-1)?.content ?? "";
     expect(prompt).toContain(ruleSheetForFormat("even_votes"));
     expect(prompt.toLowerCase()).toContain("parity");
@@ -642,7 +660,7 @@ describe("sealed-elim agent decision surface", () => {
     expect(prompt.toLowerCase()).toContain("entire field");
   });
 
-  it("requests full strategy repair for Even Votes and Restricted History", async () => {
+  it("includes V2 cognition fields on Even Votes and Restricted History schemas", async () => {
     const context = makeContext(Phase.FORMAT_RESOLVE);
     const scenarios = [
       {
@@ -667,12 +685,13 @@ describe("sealed-elim agent decision surface", () => {
         makeToolOpenAIStub(requests, scenario.toolName, {
           message: "Mira.",
           target: "Mira",
-          strategy: "Use Mira as a bridge while treating Vera as the next direct threat.",
+          posture: "Use Mira as a bridge while treating Vera as the next direct threat.",
+          tacticalNote: null,
+          beliefUpdates: [],
         }),
         "gpt-5-nano",
       );
       agent.onGameStart("game-1", context.alivePlayers);
-      agent.markCompactStrategyReconciliationRequired();
 
       await scenario.invoke(agent);
 
@@ -682,9 +701,13 @@ describe("sealed-elim agent decision surface", () => {
             required?: string[];
           };
         }>)[0]!;
-      expect(tool.schema?.properties).toHaveProperty("strategy");
+      expect(tool.schema?.properties).toHaveProperty("posture");
+      expect(tool.schema?.properties).toHaveProperty("tacticalNote");
+      expect(tool.schema?.properties).toHaveProperty("beliefUpdates");
       expect(tool.schema?.properties).not.toHaveProperty("strategyDelta");
-      expect(tool.schema?.required).toContain("strategy");
+      expect(tool.schema?.required).toEqual(
+        expect.arrayContaining(["posture", "tacticalNote", "beliefUpdates"]),
+      );
     }
   });
 
@@ -800,23 +823,23 @@ describe("Two Names agent decision surface", () => {
       makeToolSequenceOpenAIStub(requests, [
         {
           toolName: "two_names_initial_names",
-          args: { message: "Here is my decision.", thinking: "Name the pair.", first: "Mira", second: "Vera", strategyDelta: null },
+          args: { message: "Here is my decision.", thinking: "Name the pair.", first: "Mira", second: "Vera", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
         {
           toolName: "two_names_override",
-          args: { message: "Here is my decision.", thinking: "Use it.", useOverride: true, removed: "Vera", strategyDelta: null },
+          args: { message: "Here is my decision.", thinking: "Use it.", useOverride: true, removed: "Vera", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
         {
           toolName: "two_names_replacement",
-          args: { message: "Here is my decision.", thinking: "Bring in Nyx.", target: "Nyx", strategyDelta: null },
+          args: { message: "Here is my decision.", thinking: "Bring in Nyx.", target: "Nyx", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
         {
           toolName: "two_names_ballot",
-          args: { message: "Mira.", target: "Mira", strategyDelta: null },
+          args: { message: "Mira.", target: "Mira", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
         {
           toolName: "two_names_tiebreak",
-          args: { thinking: "End the tie.", message: "Mira.", target: "Nyx", strategyDelta: null },
+          args: { thinking: "End the tie.", message: "Mira.", target: "Nyx", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
       ]),
       "gpt-5-nano",
@@ -870,15 +893,15 @@ describe("Two Names agent decision surface", () => {
       makeToolSequenceOpenAIStub(requests, [
         {
           toolName: "two_names_initial_names",
-          args: { message: "Here is my decision.", thinking: "Duplicate.", first: "Mira", second: "Mira", strategyDelta: null },
+          args: { message: "Here is my decision.", thinking: "Duplicate.", first: "Mira", second: "Mira", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
         {
           toolName: "two_names_override",
-          args: { message: "Here is my decision.", thinking: "Contradict.", useOverride: false, removed: "Mira", strategyDelta: null },
+          args: { message: "Here is my decision.", thinking: "Contradict.", useOverride: false, removed: "Mira", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
         {
           toolName: "two_names_ballot",
-          args: { message: "Mira.", target: "Sage", strategyDelta: null },
+          args: { message: "Mira.", target: "Sage", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
       ]),
       "gpt-5-nano",
@@ -927,7 +950,7 @@ describe("Two Names agent decision surface", () => {
 });
 
 describe("InfluenceAgent structured output mode", () => {
-  it("records an explicit null ordinary delta as no change", async () => {
+  it("records explicit null V2 cognition fields as no change", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -936,7 +959,9 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "cast_votes", {
         message: "Mira.",
         empower: "Mira",
-        strategyDelta: null,
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
       }),
       "gpt-5-nano",
     );
@@ -946,22 +971,23 @@ describe("InfluenceAgent structured output mode", () => {
     const result = resolveActionStrategyCandidate(agent, votes, true);
 
     expect(votes.empowerTarget).toBe("mira-id");
-    expect(votes.strategyDelta).toBeNull();
-    expect(votes.strategyCandidateProposed).toBeUndefined();
+    expect(votes.posture).toBeNull();
+    expect(votes.tacticalNote).toBeNull();
+    expect(votes.beliefUpdates).toEqual([]);
     expect(result).toMatchObject({
       status: "no_change",
-      reason: "optional_value_absent",
       previousRevision: 0,
       resultingRevision: 0,
     });
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "opening",
+    expect(agent.getBeliefLedger()).toMatchObject({
+      version: 1,
+      posture: null,
       revision: 0,
-      deltas: [],
+      entries: [],
     });
   });
 
-  it("keeps a legal action and records no change for a literal-null delta", async () => {
+  it("keeps a legal action and records no change for literal-null cognition strings", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -970,42 +996,9 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "cast_votes", {
         message: "Mira.",
         empower: "Mira",
-        strategyDelta: "null",
-      }),
-      "gpt-5-nano",
-    );
-    agent.onGameStart("game-1", makeContext().alivePlayers);
-
-    const votes = await agent.getVotes(makeContext(Phase.VOTE));
-    const result = resolveActionStrategyCandidate(agent, votes, true);
-
-    expect(votes.empowerTarget).toBe("mira-id");
-    expect(votes.strategyDelta).toBeNull();
-    expect(votes.strategyCandidateProposed).toBeUndefined();
-    expect(requests).toHaveLength(1);
-    expect(result).toMatchObject({
-      status: "no_change",
-      reason: "optional_value_absent",
-      previousRevision: 0,
-      resultingRevision: 0,
-    });
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "opening",
-      revision: 0,
-      deltas: [],
-    });
-  });
-
-  it("keeps a legal action when its strategy delta is oversized and does not retry", async () => {
-    const requests: Array<Record<string, unknown>> = [];
-    const agent = new InfluenceAgent(
-      "atlas-id",
-      "Atlas",
-      "strategic",
-      makeToolOpenAIStub(requests, "cast_votes", {
-        message: "Mira.",
-        empower: "Mira",
-        strategyDelta: "x".repeat(COMPACT_STRATEGY_LIMITS.strategyDeltaCharacters + 1),
+        posture: "null",
+        tacticalNote: "null",
+        beliefUpdates: [],
       }),
       "gpt-5-nano",
     );
@@ -1017,19 +1010,39 @@ describe("InfluenceAgent structured output mode", () => {
     expect(votes.empowerTarget).toBe("mira-id");
     expect(requests).toHaveLength(1);
     expect(result).toMatchObject({
-      status: "rejected",
-      reason: "value_too_long",
+      status: "no_change",
       previousRevision: 0,
       resultingRevision: 0,
     });
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "opening",
-      revision: 0,
-      deltas: [],
-    });
+    expect(agent.getBeliefLedger().revision).toBe(0);
   });
 
-  it("rejects an illegal action before its strategy candidate can be accepted", async () => {
+  it("keeps a legal action when its tactical note is oversized and clamps cleanly without retrying", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const agent = new InfluenceAgent(
+      "atlas-id",
+      "Atlas",
+      "strategic",
+      makeToolOpenAIStub(requests, "cast_votes", {
+        message: "Mira.",
+        empower: "Mira",
+        posture: null,
+        tacticalNote: "x".repeat(COGNITION_LIMITS.tacticalNoteChars + 25),
+        beliefUpdates: [],
+      }),
+      "gpt-5-nano",
+    );
+    agent.onGameStart("game-1", makeContext().alivePlayers);
+
+    const votes = await agent.getVotes(makeContext(Phase.VOTE));
+    const result = resolveActionStrategyCandidate(agent, votes, true);
+
+    expect(votes.empowerTarget).toBe("mira-id");
+    expect(requests).toHaveLength(1);
+    expect(result?.addedTacticalNote?.note.length).toBe(COGNITION_LIMITS.tacticalNoteChars);
+  });
+
+  it("rejects an illegal action before its cognition candidate can be accepted", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -1038,7 +1051,9 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "cast_votes", {
         message: "Mira.",
         empower: "Atlas",
-        strategyDelta: "Keep Mira close while I control the format.",
+        posture: "Keep Mira close while I control the format.",
+        tacticalNote: null,
+        beliefUpdates: [],
       }),
       "gpt-5-nano",
       undefined,
@@ -1050,10 +1065,10 @@ describe("InfluenceAgent structured output mode", () => {
     const error = await rejectedProviderAttempt(agent.getVotes(makeContext(Phase.VOTE)));
 
     expect(error.record.outcome.kind).toBe("malformed_output");
-    expect(agent.getCompactStrategyState().revision).toBe(0);
+    expect(agent.getBeliefLedger().revision).toBe(0);
   });
 
-  it("requests and commits full strategy on the next action repair boundary", async () => {
+  it("requests and commits V2 posture and beliefUpdates on an accepted action", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -1062,39 +1077,54 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "cast_votes", {
         message: "Mira.",
         empower: "Mira",
-        strategy: "Rebuild around Mira while testing whether Vera is isolated.",
+        posture: "Rebuild around Mira while testing whether Vera is isolated.",
+        tacticalNote: null,
+        beliefUpdates: [
+          {
+            player: "Mira",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: "Reciprocal empower pact",
+            threatRead: null,
+          },
+        ],
       }),
       "gpt-5-nano",
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
-    agent.markCompactStrategyReconciliationRequired();
 
     const votes = await agent.getVotes(makeContext(Phase.VOTE));
     const requestTool = ([schemaFormat(requests[0])] as unknown as Array<{ schema?: { properties?: Record<string, unknown>; required?: string[] } }>)[0]!;
 
-    expect(requestTool.schema?.properties).toHaveProperty("strategy");
+    expect(requestTool.schema?.properties).toHaveProperty("posture");
+    expect(requestTool.schema?.properties).toHaveProperty("tacticalNote");
+    expect(requestTool.schema?.properties).toHaveProperty("beliefUpdates");
     expect(requestTool.schema?.properties).not.toHaveProperty("strategyDelta");
-    expect(requestTool.schema?.required).toContain("strategy");
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "reconciliation_required",
-      revision: 1,
-    });
+    expect(requestTool.schema?.required).toEqual(
+      expect.arrayContaining(["posture", "tacticalNote", "beliefUpdates"]),
+    );
 
     const result = resolveActionStrategyCandidate(agent, votes, true);
     expect(result).toMatchObject({
-      status: "accepted",
-      operation: "replace",
-      previousRevision: 1,
-      resultingRevision: 2,
+      status: "updated",
+      previousRevision: 0,
+      resultingRevision: 1,
     });
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "active",
-      baseline: "Rebuild around Mira while testing whether Vera is isolated.",
-      revision: 2,
+    expect(agent.getBeliefLedger()).toMatchObject({
+      version: 1,
+      posture: "Rebuild around Mira while testing whether Vera is isolated.",
+      revision: 1,
     });
+    expect(agent.getBeliefLedger().entries).toEqual([
+      expect.objectContaining({
+        targetPlayerName: "Mira",
+        stance: "trusted_ally",
+        trust: 2,
+      }),
+    ]);
   });
 
-  it("rejects a repair-boundary action when full strategy is missing", async () => {
+  it("rejects an action when required V2 cognition fields are missing", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -1110,20 +1140,15 @@ describe("InfluenceAgent structured output mode", () => {
       { structuredCallMaxAttempts: 1 },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
-    agent.markCompactStrategyReconciliationRequired();
 
     const error = await rejectedProviderAttempt(agent.getVotes(makeContext(Phase.VOTE)));
 
     expect(error.record.outcome.kind).toBe("malformed_output");
     expect(requests).toHaveLength(1);
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "reconciliation_required",
-      baseline: null,
-      revision: 1,
-    });
+    expect(agent.getBeliefLedger().revision).toBe(0);
   });
 
-  it("leaves provider-exhausted votes to the phase without changing strategy state", async () => {
+  it("leaves provider-exhausted votes to the phase without changing belief ledger", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -1136,16 +1161,11 @@ describe("InfluenceAgent structured output mode", () => {
       { structuredCallMaxAttempts: 1 },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
-    agent.markCompactStrategyReconciliationRequired();
 
     await expect(agent.getVotes(makeContext(Phase.VOTE))).rejects.toBeInstanceOf(ProviderDeferredError);
 
     expect(requests).toHaveLength(1);
-    expect(agent.getCompactStrategyState()).toMatchObject({
-      lifecycle: "reconciliation_required",
-      baseline: null,
-      revision: 1,
-    });
+    expect(agent.getBeliefLedger().revision).toBe(0);
   });
 
   it("emits the shared typed refusal contract without hidden SDK retries", async () => {
@@ -1318,7 +1338,9 @@ describe("InfluenceAgent structured output mode", () => {
           purpose: "Coordinate the next ballot.",
           timebox: null,
         },
-        strategyDelta: null,
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
       }),
       "gpt-5-nano",
       undefined,
@@ -1341,7 +1363,9 @@ describe("InfluenceAgent structured output mode", () => {
       name: "Glass Pair",
       purpose: "Coordinate the next ballot.",
       timebox: null,
-      strategyDelta: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
       memberIds: ["atlas-id", "mira-id"],
       allianceId: null,
     });
@@ -1374,7 +1398,7 @@ describe("InfluenceAgent structured output mode", () => {
     expect(replayRequests).toEqual([]);
   });
 
-  it("replays a repair-mode alliance action with the accepted full strategy", async () => {
+  it("replays an alliance action with accepted V2 posture and beliefUpdates", async () => {
     const attempts: ProviderAttemptRecord[] = [];
     const context = makeContext(Phase.FORMAT_MINGLE);
     const liveAgent = new InfluenceAgent(
@@ -1390,7 +1414,9 @@ describe("InfluenceAgent structured output mode", () => {
           purpose: "Coordinate the next ballot.",
           timebox: null,
         },
-        strategy: "Rebuild around a tight pair with Mira while testing Vera's isolation.",
+        posture: "Rebuild around a tight pair with Mira while testing Vera's isolation.",
+        tacticalNote: "Confirm Mira's ballot target next beat.",
+        beliefUpdates: [],
       }),
       "gpt-5-nano",
       undefined,
@@ -1405,13 +1431,13 @@ describe("InfluenceAgent structured output mode", () => {
       },
     );
     liveAgent.onGameStart("game-1", context.alivePlayers);
-    liveAgent.markCompactStrategyReconciliationRequired();
     const live = await liveAgent.getAllianceAction(context, { kind: "proposer" });
 
     expect(attempts[0]?.acceptedValue).toMatchObject({
       action: "propose",
       memberIds: ["atlas-id", "mira-id"],
-      strategy: "Rebuild around a tight pair with Mira while testing Vera's isolation.",
+      posture: "Rebuild around a tight pair with Mira while testing Vera's isolation.",
+      tacticalNote: "Confirm Mira's ballot target next beat.",
     });
     expect(attempts[0]?.acceptedValue).not.toHaveProperty("strategyDelta");
 
@@ -1436,7 +1462,6 @@ describe("InfluenceAgent structured output mode", () => {
       },
     );
     replayAgent.onGameStart("game-1", context.alivePlayers);
-    replayAgent.markCompactStrategyReconciliationRequired();
     const replayed = await replayAgent.getAllianceAction(context, { kind: "proposer" });
 
     expect(replayed).toEqual(live);
@@ -1469,7 +1494,7 @@ describe("InfluenceAgent structured output mode", () => {
       purpose: "Coordinate the next ballot with Vera.",
       timebox: "this round",
       allianceId: "alliance-current",
-      strategyDelta: null,
+      posture: null, tacticalNote: null, beliefUpdates: [],
     };
     const replay = async (value: Record<string, unknown>) => {
       const requests: Array<Record<string, unknown>> = [];
@@ -1517,13 +1542,13 @@ describe("InfluenceAgent structured output mode", () => {
       purpose: null,
       timebox: null,
       allianceId: null,
-      strategyDelta: null,
+      posture: null, tacticalNote: null, beliefUpdates: [],
     };
     const invalidAcceptedValues = [
       {
         thinking: canonicalPass.thinking,
         decision: { action: "pass" },
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       },
       { ...canonicalPass, name: "Terms do not belong on pass." },
       { ...canonicalPass, extraField: "unsupported" },
@@ -1564,7 +1589,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             message: "Mira.",
             formatId: "short_list",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
@@ -1573,7 +1598,7 @@ describe("InfluenceAgent structured output mode", () => {
             message: "Mira.",
             polarity: "exit",
             target: "Mira",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
@@ -1583,7 +1608,7 @@ describe("InfluenceAgent structured output mode", () => {
             action: "exit",
             target: "Mira",
             shieldPullUpCandidates: [],
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
@@ -1591,7 +1616,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             message: "Mira.",
             target: "Mira",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
@@ -1599,7 +1624,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             message: "Mira.",
             target: "Vera",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
       ]),
@@ -1670,7 +1695,7 @@ describe("InfluenceAgent structured output mode", () => {
         message: "Mira.",
         polarity: "exit",
         target: "Mira",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "gpt-5-nano",
       undefined,
@@ -1726,8 +1751,8 @@ describe("InfluenceAgent structured output mode", () => {
 
   it("rejects provider-shaped names and extra fields from accepted agent journals", async () => {
     const invalidAcceptedValues = [
-      { thinking: "Replay", empower: "Mira", strategyDelta: null },
-      { thinking: "Replay", empower: "mira-id", strategyDelta: null, extraFact: "Mira won" },
+      { thinking: "Replay", empower: "Mira", posture: null, tacticalNote: null, beliefUpdates: [] },
+      { thinking: "Replay", empower: "mira-id", posture: null, tacticalNote: null, beliefUpdates: [], extraFact: "Mira won" },
     ];
     for (const value of invalidAcceptedValues) {
       const agent = new InfluenceAgent(
@@ -1766,7 +1791,9 @@ describe("InfluenceAgent structured output mode", () => {
             value: {
               thinking: "Replay",
               message: "Hello.",
-              strategyDelta: null,
+              posture: null,
+              tacticalNote: null,
+              beliefUpdates: [],
               inventedFact: "Mira promised safety.",
             },
           }),
@@ -1790,7 +1817,9 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             message: "Mira.",
             formatId: "short_list",
-            strategyDelta: "Pick The Short List to make vote placement matter.",
+            posture: null,
+            tacticalNote: "Pick The Short List to make vote placement matter.",
+            beliefUpdates: [],
           },
         },
         {
@@ -1799,7 +1828,9 @@ describe("InfluenceAgent structured output mode", () => {
             message: "Mira.",
             polarity: "save",
             target: "Mira",
-            strategyDelta: "Save Mira to reinforce our working relationship.",
+            posture: null,
+            tacticalNote: "Save Mira to reinforce our working relationship.",
+            beliefUpdates: [],
           },
         },
         {
@@ -1807,7 +1838,9 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             message: "Mira.",
             target: "Vera",
-            strategyDelta: "Load Vera and keep Mira at zero.",
+            posture: null,
+            tacticalNote: "Load Vera and keep Mira at zero.",
+            beliefUpdates: [],
           },
         },
         {
@@ -1815,7 +1848,9 @@ describe("InfluenceAgent structured output mode", () => {
           args: { message: "Here is my decision.",
             thinking: "Point to Vera because she is the only useful unclassified target.",
             target: "Vera",
-            strategyDelta: "Make Vera vulnerable through the public bounce.",
+            posture: null,
+            tacticalNote: "Make Vera vulnerable through the public bounce.",
+            beliefUpdates: [],
           },
         },
         {
@@ -1823,7 +1858,9 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             message: "Mira.",
             target: "Mira",
-            strategyDelta: "Vote Mira out from the vulnerable pool.",
+            posture: null,
+            tacticalNote: "Vote Mira out from the vulnerable pool.",
+            beliefUpdates: [],
           },
         },
         {
@@ -1832,7 +1869,9 @@ describe("InfluenceAgent structured output mode", () => {
             thinking: "End the tie.",
             message: "Mira.",
             target: "Vera",
-            strategyDelta: "Break the tie against Vera.",
+            posture: null,
+            tacticalNote: "Break the tie against Vera.",
+            beliefUpdates: [],
           },
         },
       ]),
@@ -1935,7 +1974,7 @@ describe("InfluenceAgent structured output mode", () => {
     for (const result of [pick, saveOrEliminate, voteBomb, bouncePointer, safetyVote, tiebreak]) {
       expect(result.decisionSource).toBe("llm");
       expect(result.fallbackReason).toBeNull();
-      expect(result.strategyDelta).toBeTruthy();
+      expect(result.tacticalNote).toBeTruthy();
     }
     expect(pick.formatId).toBe("vote_bomb");
     expect(saveOrEliminate).toMatchObject({ polarity: "save", targetId: "mira-id" });
@@ -1959,7 +1998,9 @@ describe("InfluenceAgent structured output mode", () => {
       const tools = [schemaFormat(request)] as unknown as Array<{ strict?: boolean; schema?: { additionalProperties?: unknown; required?: string[] } }>;
       expect(tools[0]?.strict).toBe(true);
       expect(tools[0]?.schema?.additionalProperties).toBe(false);
-      expect(tools[0]?.schema?.required).toContain("strategyDelta");
+      expect(tools[0]?.schema?.required).toEqual(
+        expect.arrayContaining(["posture", "tacticalNote", "beliefUpdates"]),
+      );
     }
 
     const prompts = requests.map((request) => {
@@ -1990,7 +2031,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: { message: "Here is my decision.",
             thinking: "Use the stated consequence.",
             target: "Vera",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
@@ -1998,7 +2039,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: { message: "Here is my decision.",
             thinking: "Use the stated consequence.",
             target: "Vera",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
       ]),
@@ -2194,7 +2235,7 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "pick_round_format", {
         message: "Mira.",
         formatId: "short_list",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "gpt-5-nano",
     );
@@ -2243,7 +2284,7 @@ describe("InfluenceAgent structured output mode", () => {
             noReply: false,
             gotoRoomId: null,
             gotoPlayerName: null,
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           } },
         })),
       ),
@@ -2342,7 +2383,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             thinking: "Keep the current deal.",
             decision: { action: "pass" },
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
@@ -2353,12 +2394,12 @@ describe("InfluenceAgent structured output mode", () => {
             noReply: false,
             recipientId: null,
             replyToContributionId: null,
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
           toolName: "save_or_exit_ballot",
-          args: { message: "Mira.", polarity: "save", target: "Mira", strategyDelta: null },
+          args: { message: "Mira.", polarity: "save", target: "Mira", posture: null, tacticalNote: null, beliefUpdates: [] },
         },
       ]),
       "gpt-5-nano",
@@ -2411,7 +2452,7 @@ describe("InfluenceAgent structured output mode", () => {
             noReply: false,
             gotoRoomId: null,
             gotoPlayerName: null,
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           } },
         },
         {
@@ -2419,7 +2460,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             message: "Mira.",
             target: "Mira",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
       ]),
@@ -2452,13 +2493,15 @@ describe("InfluenceAgent structured output mode", () => {
 
     const ballotTool = ([schemaFormat(requests[1])] as unknown as Array<{
         schema?: {
-          properties?: { strategyDelta?: { description?: string } };
+          properties?: { tacticalNote?: { description?: string } };
           required?: string[];
         };
       }>)[0]!;
-    expect(ballotTool.schema?.properties?.strategyDelta?.description)
-      .toBe(STRATEGY_DELTA_GUIDANCE);
-    expect(ballotTool.schema?.required).toContain("strategyDelta");
+    expect(ballotTool.schema?.properties?.tacticalNote?.description)
+      .toBe(COGNITION_TURN_TOOL_PROPERTIES.tacticalNote.description);
+    expect(ballotTool.schema?.required).toEqual(
+      expect.arrayContaining(["posture", "tacticalNote", "beliefUpdates"]),
+    );
 
     const prompts = requests.map((request) => {
       const messages = request.messages as Array<{ content: string }>;
@@ -2487,7 +2530,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             thinking: "Wait for a clearer commitment.",
             decision: { action: "pass" },
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
@@ -2496,7 +2539,7 @@ describe("InfluenceAgent structured output mode", () => {
             thinking: "Coordinate The Short List placement.",
             message: "Load Vera and keep Mira at zero.",
             noReply: false,
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           } },
         },
       ]),
@@ -2590,7 +2633,7 @@ describe("InfluenceAgent structured output mode", () => {
       empowerTarget: "mira-id",
       thinking: undefined,
       decisionMessage: "Mira.",
-      strategyDelta: null,
+      posture: null, tacticalNote: null, beliefUpdates: [],
     });
     expect(schemaFormat(requests[0]).name).toBe("cast_votes");
     expect(requests[0]?.parallel_tool_calls).toBeUndefined();
@@ -2644,7 +2687,9 @@ describe("InfluenceAgent structured output mode", () => {
         {
           message: "Mira.",
           empower: "Mira",
-          strategyDelta: "Reward Mira and pressure Vera as the next coalition test.",
+          posture: null,
+          tacticalNote: "Reward Mira and pressure Vera as the next coalition test.",
+          beliefUpdates: [],
         },
         "Native hidden reasoning for vote.",
       ),
@@ -2678,9 +2723,10 @@ describe("InfluenceAgent structured output mode", () => {
         mode: "auto",
         text: "Native hidden reasoning for vote.",
       },
-      strategyCandidate: {
-        operation: "delta",
-        submittedValue: "Reward Mira and pressure Vera as the next coalition test.",
+      cognitionCandidate: {
+        posture: null,
+        tacticalNote: "Reward Mira and pressure Vera as the next coalition test.",
+        beliefUpdates: [],
       },
     });
     expect(trace.emittedThinking).toBeUndefined();
@@ -2693,7 +2739,9 @@ describe("InfluenceAgent structured output mode", () => {
     expect(trace.toolArguments).toMatchObject({
       message: "Mira.",
       empower: "mira-id",
-      strategyDelta: "Reward Mira and pressure Vera as the next coalition test.",
+      posture: null,
+      tacticalNote: "Reward Mira and pressure Vera as the next coalition test.",
+      beliefUpdates: [],
     });
   });
 
@@ -2712,7 +2760,7 @@ describe("InfluenceAgent structured output mode", () => {
         {
           message: "Mira.",
           empower: "Mira",
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
         "Native Grok reasoning for vote.",
       ),
@@ -2833,7 +2881,9 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
           message: "Mira.",
           empower: "Mira",
-          strategyDelta: "Use vote pressure to test Vera while rewarding Mira.",
+          posture: null,
+          tacticalNote: "Use vote pressure to test Vera while rewarding Mira.",
+          beliefUpdates: [],
           },
         },
       ),
@@ -2855,7 +2905,9 @@ describe("InfluenceAgent structured output mode", () => {
       empowerTarget: "mira-id",
       thinking: undefined,
       decisionMessage: "Mira.",
-      strategyDelta: "Use vote pressure to test Vera while rewarding Mira.",
+      posture: null,
+      tacticalNote: "Use vote pressure to test Vera while rewarding Mira.",
+      beliefUpdates: [],
       decisionId: expect.any(String),
       reasoningContext: "OpenAI reasoning summary (auto): OpenAI summary: Atlas weighed vote pressure against coalition risk.",
     });
@@ -2903,7 +2955,9 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "cast_votes", {
         message: "Mira.",
         empower: "Mira",
-        strategyDelta: "Use vote pressure to test Vera while rewarding Mira.",
+        posture: null,
+        tacticalNote: "Use vote pressure to test Vera while rewarding Mira.",
+        beliefUpdates: [],
       }),
       "gpt-5.4-nano-2026-03-17",
       undefined,
@@ -2928,7 +2982,7 @@ describe("InfluenceAgent structured output mode", () => {
   it("supplies the frozen cast genders in contestant prompts, including unspecified identities", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeResponsesOpenAIStub(requests,
-      JSON.stringify({ thinking: "Introduce myself.", message: "Hello everyone.", strategyDelta: null }), ""), "gpt-5-nano");
+      JSON.stringify({ thinking: "Introduce myself.", message: "Hello everyone.", posture: null, tacticalNote: null, beliefUpdates: [] }), ""), "gpt-5-nano");
     const state = new GameState([
       { id: "atlas-id", name: "Atlas", gender: "female" },
       { id: "mira-id", name: "Mira", gender: "male" },
@@ -2953,7 +3007,9 @@ describe("InfluenceAgent structured output mode", () => {
     const outputText = JSON.stringify({
       thinking: "Start curious and warm without revealing strategy.",
       message: "I am Atlas. I ask too many questions, but usually for a good reason.",
-      strategyDelta: "Open with rapport while keeping strategic intent hidden.",
+      posture: "Open with rapport while keeping strategic intent hidden.",
+      tacticalNote: null,
+      beliefUpdates: [],
     });
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -2977,7 +3033,7 @@ describe("InfluenceAgent structured output mode", () => {
     expect(introduction).toMatchObject({
       thinking: "Start curious and warm without revealing strategy.",
       message: "I am Atlas. I ask too many questions, but usually for a good reason.",
-      strategyDelta: "Open with rapport while keeping strategic intent hidden.",
+      posture: "Open with rapport while keeping strategic intent hidden.",
       reasoningContext: "OpenAI reasoning summary (concise): OpenAI summary: Atlas chose a friendly but observant introduction.",
     });
     expect(requests[0]).toMatchObject({
@@ -3006,7 +3062,7 @@ describe("InfluenceAgent structured output mode", () => {
   it("offers bounded public conversation and explains that the empowered player chooses alone", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeToolOpenAIStub(requests, "conversation_turn", {
-      thinking: "Reassure Mira.", message: "Mira, I still mean what I said.", noReply: false, recipientId: "mira-id", replyToContributionId: null, strategyDelta: null,
+      thinking: "Reassure Mira.", message: "Mira, I still mean what I said.", noReply: false, recipientId: "mira-id", replyToContributionId: null, posture: null, tacticalNote: null, beliefUpdates: [],
     }), "gpt-5-nano");
     agent.onGameStart("game-1", makeContext().alivePlayers);
     const response = await agent.getLobbyMessage(conversationContext(makeContext(Phase.LOBBY)));
@@ -3043,7 +3099,9 @@ describe("InfluenceAgent structured output mode", () => {
       empowerTarget: "mira-id",
       thinking: undefined,
       decisionMessage: "Mira.",
-      strategyDelta: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
     });
     expect(requests[0]?.tool_choice).toBeUndefined();
     expect(requests[0]?.max_tokens).toBe(16_384);
@@ -3084,11 +3142,13 @@ describe("InfluenceAgent structured output mode", () => {
       empowerTarget: "mira-id",
       thinking: undefined,
       decisionMessage: "Mira.",
-      strategyDelta: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
     });
     expect(requests).toHaveLength(2);
     expect(requests[0]?.response_format).toBeDefined();
-    expect(requests[0]?.tools).toBeUndefined();
+    expect(requests[0]?.tool_choice).toBeUndefined();
     expect(requests[0]?.max_tokens).toBe(16_384);
     expect(requests[1]?.max_tokens).toBe(24_576);
   });
@@ -3115,7 +3175,7 @@ describe("InfluenceAgent structured output mode", () => {
             action: "pass",
             target: "Mira",
             shieldPullUpCandidates: [],
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
       ]),
@@ -3149,7 +3209,7 @@ describe("InfluenceAgent structured output mode", () => {
         {
           message: "Mira.",
           empower: "Mira",
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
         "Hidden local reasoning for the empower revote.",
       ),
@@ -3171,7 +3231,7 @@ describe("InfluenceAgent structured output mode", () => {
       thinking: undefined,
       decisionMessage: "Mira.",
       reasoningContext: "Hidden local reasoning for the empower revote.",
-      strategyDelta: null,
+      posture: null, tacticalNote: null, beliefUpdates: [],
     });
     const messages = requests[0]?.messages as Array<{ content: string }>;
     const prompt = messages.at(-1)!.content;
@@ -3212,7 +3272,7 @@ describe("InfluenceAgent structured output mode", () => {
         {
           thinking: "Mira is socially expensive to choose, but the vote tie gives me cover.",
           candidates: ["Mira"],
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
         "Hidden local reasoning for candidate selection.",
       ),
@@ -3235,7 +3295,7 @@ describe("InfluenceAgent structured output mode", () => {
       selectedCandidateIds: ["mira-id"],
       thinking: "Mira is socially expensive to choose, but the vote tie gives me cover.",
       reasoningContext: "Hidden local reasoning for candidate selection.",
-      strategyDelta: null,
+      posture: null, tacticalNote: null, beliefUpdates: [],
     });
     expect(requests[0]?.tool_choice).toBeUndefined();
     const messages = requests[0]?.messages as Array<{ content: string }>;
@@ -3255,7 +3315,7 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "select_council_candidates", {
         thinking: "I want Atlas safe, but that is not legal.",
         candidates: ["Atlas", "Nobody"],
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "gpt-5-nano",
       undefined,
@@ -3288,7 +3348,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             thinking: "Try an unavailable choice.",
             candidates: ["Atlas"],
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
         {
@@ -3296,7 +3356,7 @@ describe("InfluenceAgent structured output mode", () => {
           args: {
             thinking: "Use the legal choice.",
             candidates: ["Mira"],
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           },
         },
       ]),
@@ -3333,7 +3393,7 @@ describe("InfluenceAgent structured output mode", () => {
         action: "protect",
         target: "Vera",
         shieldPullUpCandidates: [],
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "gpt-5-nano",
       undefined,
@@ -3378,7 +3438,7 @@ describe("InfluenceAgent structured output mode", () => {
           action: "protect",
           target: "Vera",
           shieldPullUpCandidates: ["Mira"],
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
         "Hidden local reasoning for bundled power action.",
       ),
@@ -3433,7 +3493,7 @@ describe("InfluenceAgent structured output mode", () => {
           openingAsk: "Ask Mira whether Vera's lobby warmth felt rehearsed.",
           strategicLens: "coalition_geometry",
           strategicLensRationale: "Atlas is testing whether Mira will join a Vera pressure lane.",
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
         "Hidden local reasoning for the Mingle intent.",
       ),
@@ -3462,7 +3522,7 @@ describe("InfluenceAgent structured output mode", () => {
       strategicLensRationale: "Atlas is testing whether Mira will join a Vera pressure lane.",
       thinking: "Mira is useful to compare notes with, while Vera is too slippery to trust yet.",
       reasoningContext: "Hidden local reasoning for the Mingle intent.",
-      strategyDelta: null,
+      posture: null, tacticalNote: null, beliefUpdates: [],
     });
 
     const messages = requests[0]?.messages as Array<{ content: string }>;
@@ -3494,7 +3554,9 @@ describe("InfluenceAgent structured output mode", () => {
             purpose: "Coordinate the first expose vote without overcommitting publicly.",
             timebox: "through council",
           },
-          strategyDelta: "propose a small early vote pact",
+          posture: null,
+          tacticalNote: "propose a small early vote pact",
+          beliefUpdates: [],
         },
         "Hidden local reasoning for the alliance action.",
       ),
@@ -3515,7 +3577,9 @@ describe("InfluenceAgent structured output mode", () => {
       timebox: "through council",
       thinking: "Mira is the cleanest early partner and Vera can stay outside this first deal.",
       reasoningContext: "Hidden local reasoning for the alliance action.",
-      strategyDelta: "propose a small early vote pact",
+      posture: null,
+      tacticalNote: "propose a small early vote pact",
+      beliefUpdates: [],
     });
     expect(schemaFormat(requests[0]).name).toBe("take_alliance_action");
     const tool = ([schemaFormat(requests[0])] as unknown as Array<{ schema: { properties: { decision: { anyOf: Array<{ properties: { action: { enum: unknown[] } } }> } } } }>)[0]!;
@@ -3537,7 +3601,7 @@ describe("InfluenceAgent structured output mode", () => {
         {
           thinking: "Accept the current proposal.",
           decision: { action: "accept" },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       ),
       "gpt-5.6-luna",
@@ -3644,7 +3708,7 @@ describe("InfluenceAgent structured output mode", () => {
         makeToolOpenAIStub(requests, "take_alliance_action", {
           thinking: `Choose ${action} for this proposal.`,
           decision: { action },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         }),
         "gpt-5.6-luna",
       );
@@ -3685,7 +3749,7 @@ describe("InfluenceAgent structured output mode", () => {
             purpose: "Coordinate the next ballot.",
             timebox: "this round",
           },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       ),
       "gpt-5.6-luna",
@@ -3739,7 +3803,9 @@ describe("InfluenceAgent structured output mode", () => {
             purpose: "Change the terms after the cap.",
             timebox: "this round",
           },
-          strategyDelta: "act as though the rejected counter became official",
+          posture: null,
+          tacticalNote: "act as though the rejected counter became official",
+          beliefUpdates: [],
         },
       ),
       "gpt-5.6-luna",
@@ -3778,7 +3844,9 @@ describe("InfluenceAgent structured output mode", () => {
         {
           thinking: "Invent an unsupported action.",
           decision: { action: "teleport" },
-          strategyDelta: "act as though the unsupported action succeeded",
+          posture: null,
+          tacticalNote: "act as though the unsupported action succeeded",
+          beliefUpdates: [],
         },
       ),
       "gpt-5.6-luna",
@@ -3839,7 +3907,7 @@ describe("InfluenceAgent structured output mode", () => {
         args: {
           thinking: "Accept while echoing the terms.",
           decision: { action: "accept", name: "Glass Table" },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       },
       {
@@ -3849,7 +3917,7 @@ describe("InfluenceAgent structured output mode", () => {
         args: {
           thinking: "Pass while trying to attach replacement terms.",
           decision: { action: "pass", purpose: "Keep the proposal unofficial." },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       },
       {
@@ -3859,7 +3927,7 @@ describe("InfluenceAgent structured output mode", () => {
         args: {
           thinking: "Counter without a complete replacement.",
           decision: { action: "counter", name: "Glass Pair" },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       },
       {
@@ -3875,7 +3943,7 @@ describe("InfluenceAgent structured output mode", () => {
             purpose: "Vote together.",
             timebox: "this round",
           },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       },
       {
@@ -3892,7 +3960,7 @@ describe("InfluenceAgent structured output mode", () => {
             timebox: "this round",
             allianceHandle: "A9",
           },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       },
       {
@@ -3902,7 +3970,7 @@ describe("InfluenceAgent structured output mode", () => {
         args: {
           thinking: "Accept with an unsupported root field.",
           decision: { action: "accept" },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
           allianceName: "Glass Table",
         },
       },
@@ -3946,7 +4014,7 @@ describe("InfluenceAgent structured output mode", () => {
             timebox: "this round",
             allianceHandle: "A1",
           },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       ),
       "gpt-5.6-luna",
@@ -4013,7 +4081,7 @@ describe("InfluenceAgent structured output mode", () => {
         {
           thinking: "No good proposal yet.",
           decision: { action: "pass" },
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         },
       ),
       "google/gemma-4-26b-a4b-qat",
@@ -4056,7 +4124,7 @@ describe("InfluenceAgent structured output mode", () => {
           noReply: true,
           gotoRoomId: null,
           gotoPlayerName,
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         } },
         "Hidden local reasoning for the Mingle turn.",
       ),
@@ -4096,7 +4164,7 @@ describe("InfluenceAgent structured output mode", () => {
       gotoRoomId: null,
       gotoPlayerName: null,
       reasoningContext: "Hidden local reasoning for the Mingle turn.",
-      strategyDelta: null,
+      posture: null, tacticalNote: null, beliefUpdates: [],
     });
     const messages = requests[0]?.messages as Array<{ content: string }>;
     const prompt = messages.at(-1)!.content;
@@ -4131,7 +4199,7 @@ describe("InfluenceAgent structured output mode", () => {
         noReply: true,
         gotoRoomId: 2,
         gotoPlayerName: "Mira",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       } }),
       "gpt-5-nano",
       undefined,
@@ -4169,7 +4237,7 @@ describe("InfluenceAgent structured output mode", () => {
         noReply: false,
         gotoRoomId: null,
         gotoPlayerName: null,
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       } }),
       "google/gemma-4-26b-a4b-qat",
       undefined,
@@ -4200,7 +4268,7 @@ describe("InfluenceAgent structured output mode", () => {
   it("final room conversation allows replies but offers no unused movement", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeToolOpenAIStub(requests, "conversation_turn", {
-      thinking: "Clarify.", message: "Mira, what would change your mind?", noReply: false, recipientId: "mira-id", replyToContributionId: null, strategyDelta: null,
+      thinking: "Clarify.", message: "Mira, what would change your mind?", noReply: false, recipientId: "mira-id", replyToContributionId: null, posture: null, tacticalNote: null, beliefUpdates: [],
     }), "gpt-5-nano");
     agent.onGameStart("game-1", makeContext().alivePlayers);
     await agent.takeMingleTurn(conversationContext(makeContext(Phase.MINGLE)));
@@ -4225,7 +4293,7 @@ describe("InfluenceAgent structured output mode", () => {
           noReply: false,
           gotoRoomId: null,
           gotoPlayerName: null,
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         } },
       ),
       "google/gemma-4-26b-a4b-qat",
@@ -4357,7 +4425,7 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "council_vote", {
         message: "Mira.",
         target: "Mira",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "gpt-5-nano",
     );
@@ -4468,7 +4536,7 @@ describe("InfluenceAgent structured output mode", () => {
           noReply: false,
           gotoRoomId: null,
           gotoPlayerName: null,
-          strategyDelta: null,
+          posture: null, tacticalNote: null, beliefUpdates: [],
         } },
       ),
       "google/gemma-4-26b-a4b-qat",
@@ -4960,23 +5028,6 @@ describe("InfluenceAgent structured output mode", () => {
     agent.onGameStart("game-1", makeContext().alivePlayers);
 
     await agent.getStrategicReflection(makeContext(Phase.VOTE));
-    agent.removeFromMemory("Mira");
-    await agent.getVotes({
-      ...makeContext(Phase.VOTE),
-      alivePlayers: [
-        { id: "atlas-id", name: "Atlas" },
-        { id: "vera-id", name: "Vera" },
-      ],
-    });
-
-    const voteMessages = requests[1]?.messages as Array<{ content: string }>;
-    const votePrompt = voteMessages.at(-1)!.content;
-    expect(votePrompt).toContain("Mira (eliminated; not an active target)");
-    expect(votePrompt.match(/Mira \(eliminated; not an active target\)/g)).toHaveLength(6);
-    expect(votePrompt).not.toContain("Mira (eliminated; not an active target) (eliminated; not an active target)");
-    expect(votePrompt).toContain("If the packet names someone marked eliminated, use that as stale history and pivot to a living replacement or explicitly no standing target.");
-  });
-
   */
   it("keeps endgame vote speech and native reasoning without structured thinking", async () => {
     const requests: Array<Record<string, unknown>> = [];
@@ -4990,7 +5041,9 @@ describe("InfluenceAgent structured output mode", () => {
         {
           message: "Mira.",
           target: "Vera",
-          strategyDelta: "Cut Vera because her endgame cover is too strong.",
+          posture: null,
+          tacticalNote: "Cut Vera because her endgame cover is too strong.",
+          beliefUpdates: [],
         },
         "Hidden local reasoning for direct elimination.",
       ),
@@ -5008,7 +5061,9 @@ describe("InfluenceAgent structured output mode", () => {
       thinking: undefined,
       decisionMessage: "Mira.",
       reasoningContext: "Hidden local reasoning for direct elimination.",
-      strategyDelta: "Cut Vera because her endgame cover is too strong.",
+      posture: null,
+      tacticalNote: "Cut Vera because her endgame cover is too strong.",
+      beliefUpdates: [],
     });
     const tools = [schemaFormat(requests[0])] as unknown as Array<{
         schema: {
@@ -5016,8 +5071,10 @@ describe("InfluenceAgent structured output mode", () => {
           required: string[];
         };
       }>;
-    expect(tools[0]!.schema.properties.strategyDelta).toBeDefined();
-    expect(tools[0]!.schema.required).toContain("strategyDelta");
+    expect(tools[0]!.schema.properties.tacticalNote).toBeDefined();
+    expect(tools[0]!.schema.required).toEqual(
+      expect.arrayContaining(["posture", "tacticalNote", "beliefUpdates"]),
+    );
   });
 
   it("uses an endgame prompt frame with Board Contract and without unbounded history", async () => {
@@ -5029,7 +5086,7 @@ describe("InfluenceAgent structured output mode", () => {
       makeToolOpenAIStub(requests, "exit_vote", {
         message: "Mira.",
         target: "Vera",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "google/gemma-4-26b-a4b-qat",
       undefined,
@@ -5298,8 +5355,9 @@ describe("InfluenceAgent structured output mode", () => {
           required: string[];
         };
       }>;
-    expect(tools[0]!.schema.properties.strategyDelta).toBeUndefined();
-    expect(tools[0]!.schema.required).not.toContain("strategyDelta");
+    expect(tools[0]!.schema.properties.posture).toBeUndefined();
+    expect(tools[0]!.schema.properties.tacticalNote).toBeUndefined();
+    expect(tools[0]!.schema.required).not.toContain("posture");
   });
 
   it("defers speech when providers are unavailable", async () => {
@@ -5331,7 +5389,9 @@ describe("InfluenceAgent structured output mode", () => {
       makeTextOpenAIStub(requests, JSON.stringify({
         thinking: "I should pivot toward Mira.",
         message: "Mira, let us compare notes.",
-        strategyDelta: "Make Mira the primary ally.",
+        posture: "Make Mira the primary ally.",
+        tacticalNote: null,
+        beliefUpdates: [],
         extraAuthority: "Mira committed to me.",
       })),
       "google/gemma-4-26b-a4b-qat",
@@ -5347,7 +5407,7 @@ describe("InfluenceAgent structured output mode", () => {
       },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
-    const beforeStrategy = agent.getCompactStrategyState();
+    const beforeLedger = agent.getBeliefLedger();
 
     const response = await agent.getIntroduction(makeContext(Phase.INTRODUCTION));
 
@@ -5361,7 +5421,7 @@ describe("InfluenceAgent structured output mode", () => {
     });
     expect(attempts.map((record) => record.outcome.kind)).toEqual(["malformed_output"]);
     expect(traces).toEqual([]);
-    expect(agent.getCompactStrategyState()).toEqual(beforeStrategy);
+    expect(agent.getBeliefLedger()).toEqual(beforeLedger);
   });
 
   it("keeps private provider evidence out of exhaustion logs", async () => {
@@ -5552,7 +5612,7 @@ describe("InfluenceAgent structured output mode", () => {
       makeTextOpenAIStub(requests, JSON.stringify({
         thinking: "",
         message: "Glad to meet everyone. I ask too many questions, but I promise most of them are useful.",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       })),
       "google/gemma-4-26b-a4b-qat",
       undefined,
@@ -5589,7 +5649,7 @@ describe("InfluenceAgent structured output mode", () => {
           content: JSON.stringify({
             thinking: "",
             message: "I notice who dodges questions, and I remember.",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           }),
           reasoningContent: "Atlas wants to sound warm while signaling observation.",
         },
@@ -5627,7 +5687,7 @@ describe("InfluenceAgent structured output mode", () => {
       makeTextSequenceOpenAIStub(requests, ["", JSON.stringify({
         thinking: "",
         message: "Second try, actual words.",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       })]),
       "google/gemma-4-26b-a4b-qat",
       undefined,
@@ -5656,7 +5716,7 @@ describe("InfluenceAgent structured output mode", () => {
           content: JSON.stringify({
             thinking: "I should build rapport while noting Finn's evasiveness.",
             message: "Finn, your stories are always so vivid.",
-            strategyDelta: null,
+            posture: null, tacticalNote: null, beliefUpdates: [],
           }),
           reasoningContent: "Deep hidden CoT: Finn is dodging; Vera might be an ally here.",
         },
@@ -5689,7 +5749,7 @@ describe("InfluenceAgent structured output mode", () => {
       JSON.stringify({
         thinking: "The first provider failed, so I will still introduce myself cleanly.",
         message: "I am Atlas, and I am here to learn how everyone plays.",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       }),
     );
     const agent = new InfluenceAgent(
@@ -5771,93 +5831,80 @@ describe("player continuity capsule capture and hydration (R12)", () => {
     return agent;
   }
 
-  it("round-trips every compact strategy lifecycle through capsule v2", () => {
-    const states: CompactStrategyState[] = [
+  it("round-trips PlayerBeliefLedger states through capsule v3", () => {
+    const ledgers: PlayerBeliefLedger[] = [
       {
-        lifecycle: "opening",
-        baseline: null,
-        deltas: ["Start by learning who trusts Mira."],
-        priorEpoch: null,
-        revision: 1,
+        version: 1,
+        posture: null,
+        entries: [],
+        revision: 0,
       },
       {
-        lifecycle: "active",
-        baseline: "Keep Mira close while testing Vera's vote commitments.",
-        deltas: ["Ask Vera for a concrete reciprocal vote."],
-        priorEpoch: null,
-        revision: 3,
-      },
-      {
-        lifecycle: "reconciliation_required",
-        baseline: null,
-        deltas: [],
-        priorEpoch: {
-          lifecycle: "active",
-          baseline: "Keep Mira close while testing Vera's vote commitments.",
-          deltas: ["Ask Vera for a concrete reciprocal vote."],
-          revision: 3,
-        },
-        revision: 4,
-      },
-      {
-        lifecycle: "repair_required",
-        baseline: null,
-        deltas: [],
-        priorEpoch: {
-          lifecycle: "opening",
-          baseline: null,
-          deltas: ["Start by learning who trusts Mira."],
-          revision: 1,
-        },
+        version: 1,
+        posture: "Keep Mira close while testing Vera's vote commitments.",
+        entries: [
+          {
+            targetPlayerId: "mira-id",
+            targetPlayerName: "Mira",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: "Reciprocal empower vote",
+            threatRead: null,
+            updatedRound: 1,
+          },
+        ],
         revision: 3,
       },
     ];
 
-    for (const compactStrategy of states) {
+    for (const beliefLedger of ledgers) {
       const parsed = parsePlayerContinuityCapsule({
-        version: 2,
+        version: 3,
         playerId: "atlas-id",
         playerName: "Atlas",
-        compactStrategy,
-        notes: [],
-        relationships: { allies: [], threats: [] },
-        powerActionMemory: [],
-        roundHistory: [],
+        beliefLedger,
+        sceneTacticalNotes: [
+          { round: 1, phase: Phase.VOTE, action: "vote", note: "Watch Vera's ballot." },
+        ],
       });
-      expect(parsed?.compactStrategy).toEqual(compactStrategy);
-      expect(parsed?.compactStrategy).not.toBe(compactStrategy);
+      expect(parsed?.beliefLedger).toEqual(beliefLedger);
+      expect(parsed?.beliefLedger).not.toBe(beliefLedger);
     }
   });
 
   it("renders the same next prompt after capsule-only recovery", async () => {
     const capsule: PlayerContinuityCapsule = {
-      version: 2,
+      version: 3,
       playerId: "atlas-id",
       playerName: "Atlas",
-      compactStrategy: {
-        lifecycle: "active",
-        baseline: "Keep Mira close and pressure Vera only when the board permits.",
-        deltas: ["Ask Mira for a specific vote promise."],
-        priorEpoch: null,
+      beliefLedger: {
+        version: 1,
+        posture: "Keep Mira close and pressure Vera only when the board permits.",
+        entries: [
+          {
+            targetPlayerId: "mira-id",
+            targetPlayerName: "Mira",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: "Made a specific vote promise",
+            threatRead: null,
+            updatedRound: 1,
+          },
+        ],
         revision: 2,
       },
-      notes: [{ subject: "Mira", note: "made a specific vote promise" }],
-      relationships: { allies: ["Mira"], threats: ["Vera"] },
-      powerActionMemory: [],
-      roundHistory: [],
+      sceneTacticalNotes: [
+        { round: 1, phase: Phase.MINGLE_I, action: "mingle-turn", note: "Ask Mira for a specific vote promise." },
+      ],
     };
     const liveRequests: Array<Record<string, unknown>> = [];
     const recoveredRequests: Array<Record<string, unknown>> = [];
     const live = makeAgent(liveRequests);
     const recovered = makeAgent(recoveredRequests);
-    live.restoreContinuityCapsule(capsule, {
-      livingPlayerNames: ["Atlas", "Mira", "Vera"],
-    });
+    live.restoreContinuityCapsule(capsule);
     const parsed = parsePlayerContinuityCapsule(JSON.parse(JSON.stringify(capsule)));
-    if (!parsed) throw new Error("Expected capsule v2 to parse");
-    recovered.restoreContinuityCapsule(parsed, {
-      livingPlayerNames: ["Atlas", "Mira", "Vera"],
-    });
+    if (!parsed) throw new Error("Expected capsule v3 to parse");
+    recovered.restoreContinuityCapsule(parsed);
 
     await live.getVotes(makeContext());
     await recovered.getVotes(makeContext());
@@ -5867,7 +5914,7 @@ describe("player continuity capsule capture and hydration (R12)", () => {
     expect(recoveredMessages.at(-1)?.content).toBe(liveMessages.at(-1)?.content);
   });
 
-  it("captures compact strategy with existing non-strategy memory", async () => {
+  it("captures V3 beliefLedger and sceneTacticalNotes without forbidden private fields", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -5879,7 +5926,9 @@ describe("player continuity capsule capture and hydration (R12)", () => {
           args: {
             message: "Mira.",
             empower: "Mira",
-            strategyDelta: null,
+            posture: null,
+            tacticalNote: null,
+            beliefUpdates: [],
           },
         },
         {
@@ -5889,127 +5938,134 @@ describe("player continuity capsule capture and hydration (R12)", () => {
             action: "protect",
             target: "Mira",
             shieldPullUpCandidates: [],
-            strategyDelta: null,
+            posture: null,
+            tacticalNote: null,
+            beliefUpdates: [],
           },
         },
       ]),
       "gpt-5-nano",
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
-    agent.updateAlly("Mira");
-    agent.updateThreat("Vera");
-    agent.addNote("Mira", "trustworthy format chooser");
 
     await agent.getVotes(makeContext(Phase.VOTE));
     await agent.getPowerAction(makeContext(Phase.POWER), ["mira-id", "vera-id"]);
 
     const capsule = agent.getContinuityCapsule();
     expect(capsule).not.toBeNull();
-    expect(capsule!.version).toBe(2);
-    expect(capsule!.compactStrategy).toEqual({
-      lifecycle: "opening",
-      baseline: null,
-      deltas: [],
-      priorEpoch: null,
+    expect(capsule!.version).toBe(3);
+    expect(capsule!.beliefLedger).toEqual({
+      version: 1,
+      posture: null,
+      entries: [],
       revision: 0,
     });
-    expect(capsule!.powerActionMemory).toEqual([
-      expect.objectContaining({ action: "protect", target: "Mira", round: 1 }),
-    ]);
-    expect(capsule!.roundHistory.some((entry) => entry.myVotes.empower === "Mira")).toBeTrue();
-    expect(capsule!.relationships.allies).toContain("Mira");
-    expect(capsule!.notes.some((note) => note.subject === "Mira")).toBeTrue();
+    expect(capsule!.sceneTacticalNotes).toEqual([]);
     expect(JSON.stringify(capsule)).not.toMatch(/"thinking"/);
     expect(JSON.stringify(capsule)).not.toMatch(/"reasoningContext"/);
-    expect(JSON.stringify(capsule)).not.toMatch(/decisionLog|strategyPacket|reflectionSummary/);
+    expect(JSON.stringify(capsule)).not.toMatch(/decisionLog|strategyPacket|reflectionSummary|compactStrategy/);
   });
 
-  it("hydrates a fresh agent with equivalent compact strategy and advances engine revision", () => {
+  it("hydrates a fresh agent with equivalent beliefLedger and advances revision", () => {
     const source = makeAgent();
-    source.updateAlly("Mira");
-    source.addNote("Vera", "watch the mid-game vote math");
     const bootstrap: PlayerContinuityCapsule = {
-      version: 2,
+      version: 3,
       playerId: "atlas-id",
       playerName: "Atlas",
-      compactStrategy: {
-        lifecycle: "active",
-        baseline: "Keep Mira close and pressure Vera only when the board permits.",
-        deltas: ["Ask Mira about Vera."],
-        priorEpoch: null,
+      beliefLedger: {
+        version: 1,
+        posture: "Keep Mira close and pressure Vera only when the board permits.",
+        entries: [
+          {
+            targetPlayerId: "mira-id",
+            targetPlayerName: "Mira",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: "Solid ally",
+            threatRead: null,
+            updatedRound: 1,
+          },
+        ],
         revision: 3,
       },
-      notes: [{ subject: "Mira", note: "solid ally" }],
-      relationships: { allies: ["Mira"], threats: ["Vera"] },
-      powerActionMemory: [{ round: 1, action: "protect", target: "Mira" }],
-      roundHistory: [{ round: 1, myVotes: { empower: "Mira" }, empowered: "Mira" }],
+      sceneTacticalNotes: [
+        { round: 1, phase: Phase.MINGLE_I, action: "mingle-turn", note: "Ask Mira about Vera." },
+      ],
     };
-    source.restoreContinuityCapsule(bootstrap, {
-      livingPlayerNames: ["Atlas", "Mira", "Vera"],
-    });
+    source.restoreContinuityCapsule(bootstrap);
 
     const sealed = source.getContinuityCapsule();
     expect(sealed).not.toBeNull();
 
     const fresh = makeAgent();
-    fresh.restoreContinuityCapsule(
-      {
-        playerId: "atlas-id",
-        playerName: "Atlas",
-        ...sealed!,
-      },
-      { livingPlayerNames: ["Atlas", "Mira", "Vera"] },
-    );
-
-    const restored = fresh.getContinuityCapsule();
-    expect(restored?.compactStrategy).toEqual(bootstrap.compactStrategy);
-    expect(restored?.powerActionMemory).toEqual([{ round: 1, action: "protect", target: "Mira" }]);
-    expect(restored?.relationships.allies).toContain("Mira");
-    expect(restored?.notes).toEqual(expect.arrayContaining([
-      expect.objectContaining({ subject: "Mira" }),
-    ]));
-
-    fresh.commitCompactStrategyCandidate("ordinary_action", {
-      strategyDelta: "Test Vera in the next lobby.",
-    });
-    expect(fresh.getCompactStrategyState().revision).toBe(4);
-  });
-
-  it("scrubs eliminated relationship memory while preserving strategy prose as history", () => {
-    const agent = makeAgent();
-    const capsule: PlayerContinuityCapsule = {
-      version: 2,
+    fresh.restoreContinuityCapsule({
       playerId: "atlas-id",
       playerName: "Atlas",
-      compactStrategy: {
-        lifecycle: "active",
-        baseline: "Work with Gone against Mira.",
-        deltas: ["Ask Gone about Mira."],
-        priorEpoch: null,
+      ...sealed!,
+    });
+
+    const restored = fresh.getContinuityCapsule();
+    expect(restored?.beliefLedger).toEqual(bootstrap.beliefLedger);
+    expect(restored?.sceneTacticalNotes).toEqual(bootstrap.sceneTacticalNotes);
+
+    fresh.commitCognitionCandidate(
+      {
+        posture: null,
+        tacticalNote: "Test Vera in the next lobby.",
+        beliefUpdates: [],
+      },
+      { round: 1, phase: Phase.VOTE, action: "vote" },
+    );
+    expect(fresh.getBeliefLedger().revision).toBe(4);
+  });
+
+  it("preserves eliminated player entries in capsule while partitioning prompt rendering by canonical status", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const agent = makeAgent(requests);
+    const capsule: PlayerContinuityCapsule = {
+      version: 3,
+      playerId: "atlas-id",
+      playerName: "Atlas",
+      beliefLedger: {
+        version: 1,
+        posture: "Work with Mira while remembering Gone's jury read.",
+        entries: [
+          {
+            targetPlayerId: "gone-id",
+            targetPlayerName: "Gone",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: null,
+            threatRead: "Sympathetic juror if respected",
+            updatedRound: 1,
+          },
+          {
+            targetPlayerId: "mira-id",
+            targetPlayerName: "Mira",
+            stance: "suspect",
+            trust: -1,
+            commitment: null,
+            threatRead: "Still dangerous in living field",
+            updatedRound: 1,
+          },
+        ],
         revision: 2,
       },
-      notes: [
-        { subject: "Gone", note: "was a strong ally" },
-        { subject: "Mira", note: "still dangerous" },
-      ],
-      relationships: { allies: ["Gone", "Mira"], threats: ["Gone"] },
-      powerActionMemory: [{ round: 1, action: "protect", target: "Gone" }],
-      roundHistory: [{ round: 1, myVotes: { empower: "Gone" }, eliminated: "Gone" }],
+      sceneTacticalNotes: [],
     };
 
-    agent.restoreContinuityCapsule(capsule, {
-      livingPlayerNames: ["Atlas", "Mira", "Vera"],
-    });
+    agent.restoreContinuityCapsule(capsule);
     const restored = agent.getContinuityCapsule();
-    expect(restored?.relationships.allies).not.toContain("Gone");
-    expect(restored?.relationships.threats).not.toContain("Gone");
-    expect(restored?.notes.some((note) => note.subject === "Gone")).toBeFalse();
-    expect(restored?.notes.some((note) => note.subject === "Mira")).toBeTrue();
-    // Historical context preserved
-    expect(restored?.roundHistory[0]?.eliminated).toBe("Gone");
-    expect(restored?.powerActionMemory[0]?.target).toBe("Gone");
-    expect(restored?.compactStrategy.baseline).toContain("Gone");
-    expect(restored?.compactStrategy.deltas[0]).toContain("Gone");
+    expect(restored?.beliefLedger.entries).toHaveLength(2);
+
+    await agent.getVotes({
+      ...makeContext(Phase.VOTE),
+      jury: [{ playerId: "gone-id", playerName: "Gone", eliminatedRound: 1 }],
+    });
+    const prompt = (requests[0]?.messages as Array<{ content: string }>).at(-1)?.content ?? "";
+    expect(prompt).toContain("Remaining contestant reads:");
+    expect(prompt).toContain("Active juror reads (exited from play; relevant for jury management/Judgment):");
+    expect(prompt).toContain("Gone");
   });
 
   it("rejects unsupported versions and forbidden private fields without hydrating", () => {
@@ -6019,35 +6075,17 @@ describe("player continuity capsule capture and hydration (R12)", () => {
         version: 99,
         playerId: "atlas-id",
         playerName: "Atlas",
-        compactStrategy: {
-          lifecycle: "opening",
-          baseline: null,
-          deltas: [],
-          priorEpoch: null,
-          revision: 0,
-        },
-        notes: [],
-        relationships: { allies: [], threats: [] },
-        powerActionMemory: [],
-        roundHistory: [],
+        beliefLedger: { version: 1, posture: null, entries: [], revision: 0 },
+        sceneTacticalNotes: [],
       } as unknown as PlayerContinuityCapsule),
     ).toThrow(/Unsupported player continuity capsule version/);
 
     expect(parsePlayerContinuityCapsule({
-      version: 2,
+      version: 3,
       playerId: "atlas-id",
       playerName: "Atlas",
-      compactStrategy: {
-        lifecycle: "opening",
-        baseline: null,
-        deltas: [],
-        priorEpoch: null,
-        revision: 0,
-      },
-      notes: [],
-      relationships: { allies: [], threats: [] },
-      powerActionMemory: [],
-      roundHistory: [],
+      beliefLedger: { version: 1, posture: null, entries: [], revision: 0 },
+      sceneTacticalNotes: [],
       thinking: "secret",
     })).toBeNull();
 
@@ -6072,7 +6110,6 @@ describe("player continuity capsule capture and hydration (R12)", () => {
         deltas: [],
         priorEpoch: null,
         revision: 0,
-        strategyPacketRevisionCounter: 0,
       },
       notes: [],
       relationships: { allies: [], threats: [] },
@@ -6182,7 +6219,7 @@ describe("U4 selective context recall rendering", () => {
       makeToolOpenAIStub(requests, "exit_vote", {
         message: "Mira.",
         target: "Vera",
-        strategyDelta: null,
+        posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "google/gemma-4-26b-a4b-qat",
       undefined,
@@ -6243,7 +6280,7 @@ describe("U4 selective context recall rendering", () => {
     expect(prompt).not.toContain("complete historical record line");
   });
 
-  it("historical compact strategy renders after the canonical board and before dialogue evidence", async () => {
+  it("belief ledger renders after the canonical board and before dialogue evidence", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(
       "atlas-id",
@@ -6252,7 +6289,9 @@ describe("U4 selective context recall rendering", () => {
       makeToolOpenAIStub(requests, "exit_vote", {
         message: "Mira.",
         target: "Vera",
-        strategyDelta: null,
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
       }),
       "google/gemma-4-26b-a4b-qat",
       undefined,
@@ -6265,22 +6304,29 @@ describe("U4 selective context recall rendering", () => {
       { id: "vera-id", name: "Vera" },
       { id: "rex-id", name: "Rex" },
     ]);
-    const recallPlan = makeMinimalStrategicRecallPlan("atlas-id", {
-      protected: {
-        ...makeMinimalStrategicRecallPlan("atlas-id").protected,
-        compactStrategy: {
-          lifecycle: "reconciliation_required",
-          baseline: null,
-          deltas: [],
-          priorEpoch: {
-            lifecycle: "active",
-            baseline: "Keep targeting Rex while holding with Mira.",
-            deltas: ["Ask Mira about Rex."],
-            revision: 2,
+    agent.restoreContinuityCapsule({
+      version: 3,
+      playerId: "atlas-id",
+      playerName: "Atlas",
+      beliefLedger: {
+        version: 1,
+        posture: "Hold with Mira through Reckoning.",
+        entries: [
+          {
+            targetPlayerId: "rex-id",
+            targetPlayerName: "Rex",
+            stance: "primary_target",
+            trust: -1,
+            commitment: null,
+            threatRead: "Exited rival watching from jury",
+            updatedRound: 2,
           },
-          revision: 3,
-        },
+        ],
+        revision: 3,
       },
+      sceneTacticalNotes: [],
+    });
+    const recallPlan = makeMinimalStrategicRecallPlan("atlas-id", {
       history: {
         dialogueEvidence: [
           {
@@ -6305,6 +6351,7 @@ describe("U4 selective context recall rendering", () => {
         { id: "mira-id", name: "Mira" },
         { id: "vera-id", name: "Vera" },
       ],
+      jury: [{ playerId: "rex-id", playerName: "Rex", eliminatedRound: 3 }],
       latestEliminatedPlayerName: "Rex",
       recallPromptClass: "strategic_decision",
       recallPlan,
@@ -6312,14 +6359,13 @@ describe("U4 selective context recall rendering", () => {
 
     const prompt = (requests[0]?.messages as Array<{ content: string }>).at(-1)!.content;
     const boardIdx = prompt.indexOf("## Current Board Contract");
-    const threadIdx = prompt.indexOf("## Private Strategy Context");
+    const threadIdx = prompt.indexOf("## Your Private Belief Ledger & Tactical Continuity");
     const historyIdx = prompt.indexOf("## Historical Dialogue Evidence");
     expect(boardIdx).toBeGreaterThanOrEqual(0);
     expect(threadIdx).toBeGreaterThan(boardIdx);
     expect(historyIdx).toBeGreaterThan(threadIdx);
-    expect(prompt).toContain("Canonical override: the Current Board Contract rendered above is current truth");
-    expect(prompt).toContain("## Historical Prior Strategy Epoch");
-    expect(prompt).toContain("Keep targeting Rex while holding with Mira.");
+    expect(prompt).toContain("Canonical override: Current Board Contract above is live truth");
+    expect(prompt).toContain("Hold with Mira through Reckoning.");
     expect(prompt).toContain("Exited contestants:");
     expect(prompt).toContain("Rex");
   });
@@ -6365,7 +6411,7 @@ describe("diary round format rules", () => {
         }),
         ...(formatId === "restricted_history" && status === "active" ? { restrictedHistoryLegality: { priorTargetIds: [], priorTargetNames: [], legalTargetIds: ["mira-id", "vera-id"], legalTargetNames: ["Mira", "Vera"] } } : {}),
       };
-      const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeTextOpenAIStub(requests, JSON.stringify({ thinking: "Consider the format.", message: "The placement mattered.", strategyDelta: null })), "gpt-5-nano");
+      const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeTextOpenAIStub(requests, JSON.stringify({ thinking: "Consider the format.", message: "The placement mattered.", posture: null, tacticalNote: null, beliefUpdates: [] })), "gpt-5-nano");
       agent.onGameStart(ctx.gameId, ctx.alivePlayers);
       await agent.getDiaryEntry(ctx, "What is your read on the round?");
       const prompt = (requests[0]?.messages as Array<{ content: string }>).map((message) => message.content).join("\n");
@@ -6384,7 +6430,7 @@ describe("diary round format rules", () => {
       formatPressure: { empoweredId: "mira-id", empoweredName: "Mira", offeredFormats: ["vote_bomb", "safety_bounce"], selectedFormat: null, ruleSheetSummary: null },
       ...(endgame ? { endgameStage: "reckoning", resolvedRoundFormatId: "vote_bomb" } : {}),
     };
-    const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeTextOpenAIStub(requests, JSON.stringify({ thinking: "Consider the moment.", message: "I am watching the room.", strategyDelta: null })), "gpt-5-nano");
+    const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeTextOpenAIStub(requests, JSON.stringify({ thinking: "Consider the moment.", message: "I am watching the room.", posture: null, tacticalNote: null, beliefUpdates: [] })), "gpt-5-nano");
     agent.onGameStart(ctx.gameId, ctx.alivePlayers);
     await agent.getDiaryEntry(ctx, "What are you thinking?");
     const prompt = (requests[0]?.messages as Array<{ content: string }>).map((message) => message.content).join("\n");
@@ -6403,10 +6449,10 @@ describe("The Short List coordination guidance", () => {
     for (const player of players) {
       const requests: Array<Record<string, unknown>> = [];
       const agent = new InfluenceAgent(player.id, player.name, "strategic", makeToolSequenceOpenAIStub(requests, [
-        { toolName: "conversation_turn", args: { recipientId: null, replyToContributionId: null, ...{ thinking: "Coordinate.", message: null, noReply: true, gotoRoomId: null, gotoPlayerName: null, strategyDelta: null } } },
-        { toolName: "take_alliance_action", args: { thinking: "Wait for a commitment.", decision: { action: "pass" }, strategyDelta: null } },
-        { toolName: "conversation_turn", args: { recipientId: null, replyToContributionId: null, ...{ thinking: "Discuss placements.", message: "Let's compare our planned votes.", noReply: false, strategyDelta: null } } },
-        { toolName: "short_list_ballot", args: { message: "Mira.", target: players.find((other) => other.id !== player.id)!.name, strategyDelta: null } },
+        { toolName: "conversation_turn", args: { recipientId: null, replyToContributionId: null, ...{ thinking: "Coordinate.", message: null, noReply: true, gotoRoomId: null, gotoPlayerName: null, posture: null, tacticalNote: null, beliefUpdates: [] } } },
+        { toolName: "take_alliance_action", args: { thinking: "Wait for a commitment.", decision: { action: "pass" }, posture: null, tacticalNote: null, beliefUpdates: [] } },
+        { toolName: "conversation_turn", args: { recipientId: null, replyToContributionId: null, ...{ thinking: "Discuss placements.", message: "Let's compare our planned votes.", noReply: false, posture: null, tacticalNote: null, beliefUpdates: [] } } },
+        { toolName: "short_list_ballot", args: { message: "Mira.", target: players.find((other) => other.id !== player.id)!.name, posture: null, tacticalNote: null, beliefUpdates: [] } },
       ]), "gpt-5-nano");
       agent.onGameStart("game-1", players);
       const ctx: PhaseContext = {
@@ -6421,7 +6467,7 @@ describe("The Short List coordination guidance", () => {
         purpose: "Coordinate placements.", window: "format", scheduleId: "schedule", pass: 1,
       }, []);
       await agent.getVoteBombBallot({ ...ctx, phase: Phase.FORMAT_RESOLVE }, players.map((other) => other.id));
-      const diaryAgent = new InfluenceAgent(player.id, player.name, "strategic", makeTextOpenAIStub(requests, JSON.stringify({ thinking: "Consider the plan.", message: "I need commitments.", strategyDelta: null })), "gpt-5-nano");
+      const diaryAgent = new InfluenceAgent(player.id, player.name, "strategic", makeTextOpenAIStub(requests, JSON.stringify({ thinking: "Consider the plan.", message: "I need commitments.", posture: null, tacticalNote: null, beliefUpdates: [] })), "gpt-5-nano");
       diaryAgent.onGameStart("game-1", players);
       await diaryAgent.getDiaryEntry({ ...ctx, phase: Phase.DIARY_ROOM }, "What is your plan?");
       expect(requests).toHaveLength(5);
@@ -6449,7 +6495,7 @@ describe("The Short List coordination guidance", () => {
     expect(ctx.formatPressure).toBeUndefined();
     expect(ctx.resolvedRoundFormatId).toBe("vote_bomb");
     const requests: Array<Record<string, unknown>> = [];
-    const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeTextOpenAIStub(requests, JSON.stringify({ thinking: "Reflect on coordination.", message: "We agreed on placements.", strategyDelta: null })), "gpt-5-nano");
+    const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeTextOpenAIStub(requests, JSON.stringify({ thinking: "Reflect on coordination.", message: "We agreed on placements.", posture: null, tacticalNote: null, beliefUpdates: [] })), "gpt-5-nano");
     agent.onGameStart(ctx.gameId, players);
     await agent.getDiaryEntry(ctx, "How did your plan work?");
     const prompt = (requests[0]?.messages as Array<{ content: string }>).map((message) => message.content).join("\n");
@@ -6480,7 +6526,7 @@ describe("Two Names canonical prompt board", () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(ctx.selfId, ctx.selfName, "strategic", makeToolOpenAIStub(requests, "conversation_turn", { recipientId: null, replyToContributionId: null, ...{
       thinking: "Consider the board.", message: null, noReply: true, gotoRoomId: null,
-      gotoPlayerName: null, strategyDelta: null,
+      gotoPlayerName: null, posture: null, tacticalNote: null, beliefUpdates: [],
     } }), "gpt-5-nano");
     agent.onGameStart(ctx.gameId, players);
     await agent.takeMingleTurn(conversationContext(ctx, true), players.map((p) => p.name), []);
@@ -6490,7 +6536,7 @@ describe("Two Names canonical prompt board", () => {
     const { builder } = harness();
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent("atlas", "Atlas", "strategic", makeToolOpenAIStub(requests, "two_names_initial_names", { message: "Here is my decision.",
-      thinking: "Select two.", first: "Mira", second: "Vera", strategyDelta: null,
+      thinking: "Select two.", first: "Mira", second: "Vera", posture: null, tacticalNote: null, beliefUpdates: [],
     }), "gpt-5-nano");
     agent.onGameStart("prompt-board", players);
     await agent.getTwoNamesInitialNames(builder.buildPhaseContext("atlas", Phase.FORMAT_PICK), ["mira", "vera", "nyx", "sage"]);
@@ -6536,7 +6582,7 @@ describe("Two Names canonical prompt board", () => {
     const ctx = builder.buildPhaseContext(holderId, Phase.FORMAT_MINGLE);
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent(holderId, ctx.selfName, "strategic", makeToolOpenAIStub(requests, "two_names_override", { message: "Here is my decision.",
-      thinking: "Consider the replacement.", useOverride: false, removed: null, strategyDelta: null,
+      thinking: "Consider the replacement.", useOverride: false, removed: null, posture: null, tacticalNote: null, beliefUpdates: [],
     }), "gpt-5-nano");
     agent.onGameStart(ctx.gameId, players);
     const decision = await agent.getTwoNamesOverride(ctx, ["mira", "vera"]);
@@ -6553,7 +6599,7 @@ describe("Two Names canonical prompt board", () => {
       const pending = builder.buildPhaseContext("atlas", Phase.FORMAT_MINGLE, { twoNamesReplacementRemovedId: removedId });
       const requests: Array<Record<string, unknown>> = [];
       const agent = new InfluenceAgent("atlas", "Atlas", "strategic", makeToolOpenAIStub(requests, "two_names_replacement", { message: "Here is my decision.",
-        thinking: "Name a replacement.", target: "Sage", strategyDelta: null,
+        thinking: "Name a replacement.", target: "Sage", posture: null, tacticalNote: null, beliefUpdates: [],
       }), "gpt-5-nano");
       agent.onGameStart(pending.gameId, players);
       await agent.getTwoNamesReplacement(pending, ["sage"]);
@@ -6608,7 +6654,7 @@ describe("Two Names canonical prompt board", () => {
         expect(pending.twoNamesBoard).toMatchObject({ currentNomineeIds: ["vera"], replacementPending: true, pairFinal: false, eligibleVoterIds: [] });
         const requests: Array<Record<string, unknown>> = [];
         const agent = new InfluenceAgent("atlas", "Atlas", "strategic", makeToolOpenAIStub(requests, "two_names_replacement", { message: "Here is my decision.",
-          thinking: "Replace Mira.", target: "Sage", strategyDelta: null,
+          thinking: "Replace Mira.", target: "Sage", posture: null, tacticalNote: null, beliefUpdates: [],
         }), "gpt-5-nano");
         agent.onGameStart(pending.gameId, players);
         await agent.getTwoNamesReplacement(pending, ["sage"]);
@@ -6640,7 +6686,7 @@ describe("final conversational dialogue driver", () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent("atlas-id","Atlas","strategic",makeToolOpenAIStub(requests,"conversation_turn",{
       thinking:"Bring Vera in.",message:"Vera, what do you think?",noReply:false,
-      recipientId:"vera-id",replyToContributionId:null,strategyDelta:null,
+      recipientId:"vera-id",replyToContributionId:null,posture:null,tacticalNote:null,beliefUpdates:[],
     }),"gpt-5.6-luna");
     agent.onGameStart(ctx.gameId,ctx.alivePlayers);
     const response = await agent.getLobbyMessage(ctx);
@@ -6650,7 +6696,7 @@ describe("final conversational dialogue driver", () => {
     expect(advanceConversation(state,ctx.selfId,response).nextActorId).toBe("vera-id");
   });
   const heading = "# CONSTITUTION.md";
-  const speech = { thinking: "Keep the pitch direct.", message: "Mira, back my vote and I'll back yours.", strategyDelta: null };
+  const speech = { thinking: "Keep the pitch direct.", message: "Mira, back my vote and I'll back yours.", posture: null, tacticalNote: null, beliefUpdates: [] };
   const mingle = { ...speech, noReply: false, gotoRoomId: null, gotoPlayerName: null };
   const huddle = {
     sessionId: "session", allianceId: "glass", allianceName: "Glass Table",
@@ -6766,18 +6812,19 @@ describe("Visual Mode performance cues", () => {
   }
   it("accepts a free-form cue alongside speech without changing game strategy", async () => {
     const requests: Array<Record<string, unknown>> = [];
-    const agent = visualAgent(JSON.stringify({ thinking: "Make a good introduction.", message: "Good to meet you.", strategyDelta: null, cue }), requests);
+    const agent = visualAgent(JSON.stringify({ thinking: "Make a good introduction.", message: "Good to meet you.", posture: null, tacticalNote: null, beliefUpdates: [], cue }), requests);
     const result = await agent.getIntroduction({ ...makeContext(Phase.INTRODUCTION), visual: { performanceInstructions: "Use restrained open-handed gestures." } });
     expect(result.message).toBe("Good to meet you.");
     expect(result.cue).toEqual(cue);
-    expect(result.strategyDelta).toBeNull();
+    expect(result.posture).toBeNull();
+    expect(result.tacticalNote).toBeNull();
     expect(requests).toHaveLength(1);
   });
   it("accepts huddle imagery without borrowing an ordinary Mingle room coordinate", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeToolOpenAIStub(requests, "conversation_turn", {
       thinking: "Consider the offer", message: "Let's compare our options.", noReply: false,
-      recipientId: null, replyToContributionId: null, strategyDelta: null, cue: null,
+      recipientId: null, replyToContributionId: null, posture: null, tacticalNote: null, beliefUpdates: [], cue: null,
     }), "gpt-5.6-luna");
     agent.onGameStart("game-1", makeContext().alivePlayers);
     const ctx = conversationContext({...makeContext(Phase.FORMAT_MINGLE), roomMates: ["Atlas", "Mira"], visual: {
@@ -6805,7 +6852,7 @@ describe("Visual Mode performance cues", () => {
   });
   it("keeps diary cues but omits room imagery even when the enclosing phase is Lobby", async () => {
     const requests: Array<Record<string, unknown>> = [];
-    const agent = visualAgent(JSON.stringify({ thinking: "Reflect.", message: "I am listening carefully.", strategyDelta: null, cue }), requests);
+    const agent = visualAgent(JSON.stringify({ thinking: "Reflect.", message: "I am listening carefully.", posture: null, tacticalNote: null, beliefUpdates: [], cue }), requests);
     const result = await agent.getDiaryEntry({ ...makeContext(Phase.LOBBY), visual: {
       performanceInstructions: "Quiet delivery.", room: { scene: { id: "room-scene", roomId: "lobby", version: 1,
         imageUrl: "https://example.com/clean.png", annotatedImageUrl: "https://example.com/private-room.png", participantIds: [], anchors: [] }, cues: [] },
@@ -6817,7 +6864,7 @@ describe("Visual Mode performance cues", () => {
   it("only trims cue edges while preserving valid speech", async () => {
     for (const authored of ["37", "  37  ", "", "  ", "0", "false", null]) {
       const requests: Array<Record<string, unknown>> = [];
-      const agent = visualAgent(JSON.stringify({ thinking: "test", message: "Valid gameplay speech.", strategyDelta: null, cue: authored }), requests);
+      const agent = visualAgent(JSON.stringify({ thinking: "test", message: "Valid gameplay speech.", posture: null, tacticalNote: null, beliefUpdates: [], cue: authored }), requests);
       const result = await agent.getIntroduction({ ...makeContext(Phase.INTRODUCTION), visual: { performanceInstructions: "Quiet delivery." } });
       expect(result.providerAbsence).toBeUndefined();
       expect(result.message).toBe("Valid gameplay speech.");
@@ -6828,7 +6875,7 @@ describe("Visual Mode performance cues", () => {
   it("preserves long and free-text cues without judging the performance", async () => {
     for (const value of ["Cartwheels through the room.", "Whispers. ".repeat(100), "Dramatically slumps into the chair."]) {
       const requests: Array<Record<string, unknown>> = [];
-      const agent = visualAgent(JSON.stringify({ thinking: "test", message: "Hello.", strategyDelta: null, cue: value }), requests);
+      const agent = visualAgent(JSON.stringify({ thinking: "test", message: "Hello.", posture: null, tacticalNote: null, beliefUpdates: [], cue: value }), requests);
       const result = await agent.getIntroduction({ ...makeContext(Phase.INTRODUCTION), visual: { performanceInstructions: "" } });
       expect(result.message).toBe("Hello.");
       expect(result.cue).toEqual(value.trim());
@@ -6838,7 +6885,7 @@ describe("Visual Mode performance cues", () => {
   it("non-string optional metadata cannot reject otherwise valid gameplay", async () => {
     for (const cue of [undefined, 37, false, [], { behavior: "Smiles" }]) {
       const requests: Array<Record<string, unknown>> = [];
-      const agent = visualAgent(JSON.stringify({ thinking: "test", message: "Hello.", strategyDelta: null, cue }), requests);
+      const agent = visualAgent(JSON.stringify({ thinking: "test", message: "Hello.", posture: null, tacticalNote: null, beliefUpdates: [], cue }), requests);
       const result = await agent.getIntroduction({ ...makeContext(Phase.INTRODUCTION), visual: { performanceInstructions: "" } });
       expect(result.message).toBe("Hello.");
       expect(result.cue).toBeNull();
@@ -6848,7 +6895,7 @@ describe("Visual Mode performance cues", () => {
   });
   it("opaque optional cues never repair malformed gameplay fields", async () => {
     const requests: Array<Record<string, unknown>> = [];
-    const agent = visualAgent(JSON.stringify({ thinking: "test", message: 42, strategyDelta: null, cue: "Smiles" }), requests);
+    const agent = visualAgent(JSON.stringify({ thinking: "test", message: 42, posture: null, tacticalNote: null, beliefUpdates: [], cue: "Smiles" }), requests);
     const result = await agent.getIntroduction({ ...makeContext(Phase.INTRODUCTION), visual: { performanceInstructions: "" } });
     expect(result.providerAbsence?.kind).toBe("provider_exhausted");
     expect(result.message).toBe("");
@@ -6864,8 +6911,8 @@ function conversationContext(ctx: PhaseContext, moving = false): PhaseContext {
 
 
 describe("Influence decision delivery boundary", () => {
-  const historicalThinkingVote = { empower: "mira-id", thinking: "Keep my ally in control.", strategyDelta: null };
-  const historicalSpeechVote = { empower: "mira-id", message: "Mira.", strategyDelta: null };
+  const historicalThinkingVote = { empower: "mira-id", thinking: "Keep my ally in control.", posture: null, tacticalNote: null, beliefUpdates: [] };
+  const historicalSpeechVote = { empower: "mira-id", message: "Mira.", posture: null, tacticalNote: null, beliefUpdates: [] };
   for (const value of [historicalThinkingVote, historicalSpeechVote]) {
     it(`replays an exact historical accepted shape without dispatch: ${JSON.stringify(value)}`, async () => {
       const requests: Array<Record<string, unknown>> = [];
@@ -6883,8 +6930,8 @@ describe("Influence decision delivery boundary", () => {
     });
   }
   for (const [version, value] of [
-    [2, historicalThinkingVote], [2, { empower: "mira-id", strategyDelta: null }],
-    [1, { empower: "mira-id", strategyDelta: null }],
+    [2, historicalThinkingVote], [2, { empower: "mira-id", posture: null, tacticalNote: null, beliefUpdates: [] }],
+    [1, { empower: "mira-id", posture: null, tacticalNote: null, beliefUpdates: [] }],
     [1, { ...historicalThinkingVote, extra: true }],
     [1, { ...historicalThinkingVote, empower: "unknown-id" }],
     [1, { ...historicalThinkingVote, message: "" }],
@@ -6914,8 +6961,8 @@ describe("Influence decision delivery boundary", () => {
     const attempts: ProviderAttemptRecord[] = [];
     const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic",
       makeToolSequenceOpenAIStub(requests, [
-        { toolName: "cast_votes", args: { empower: "Mira", message: `<soft>${draft}</soft>`, strategyDelta: null } },
-        { toolName: "cast_votes", args: { empower: "Mira", message: "Mira.", strategyDelta: null } },
+        { toolName: "cast_votes", args: { empower: "Mira", message: `<soft>${draft}</soft>`, posture: null, tacticalNote: null, beliefUpdates: [] } },
+        { toolName: "cast_votes", args: { empower: "Mira", message: "Mira.", posture: null, tacticalNote: null, beliefUpdates: [] } },
       ]), "gpt-5-nano", undefined, undefined, {
         providerExecutionHooks: { onTerminal: record => { attempts.push(record); } },
       });
@@ -6923,7 +6970,7 @@ describe("Influence decision delivery boundary", () => {
     expect(await agent.getVotes(makeContext())).toMatchObject({ empowerTarget: "mira-id", decisionMessage: "Mira." });
     expect(attempts[0]?.lengthFeedback).toMatchObject({ field: "message", draft,
       measured: Buffer.byteLength(draft, "utf8"), allowed: 320, unit: "utf8_bytes",
-      rejectedDecision: { empower: "Mira", message: draft, strategyDelta: null },
+      rejectedDecision: { empower: "Mira", message: draft, posture: null, tacticalNote: null, beliefUpdates: [] },
     });
     const retry = JSON.stringify(requests[1]!.messages);
     expect(retry).toContain("Your previous draft for message was rejected");
@@ -6934,7 +6981,7 @@ describe("Influence decision delivery boundary", () => {
   for (const extra of [{}, { message: "" }, { message: "   " }, { message: "界".repeat(107) }, { message: "Mira", thinking: "Unrequested thought" }, { message: "Mira", extra: true }]) {
     it(`rejects invalid ballot speech before acceptance: ${JSON.stringify(extra)}`, async () => {
       const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic",
-        makeToolOpenAIStub([], "cast_votes", { empower: "Mira", strategyDelta: null, ...extra }),
+        makeToolOpenAIStub([], "cast_votes", { empower: "Mira", posture: null, tacticalNote: null, beliefUpdates: [], ...extra }),
         "gpt-5-nano", undefined, undefined, { structuredCallMaxAttempts: 1 });
       agent.onGameStart("game-1", makeContext().alivePlayers);
       await expect(agent.getVotes(makeContext())).rejects.toBeInstanceOf(ProviderAttemptError);
@@ -6964,7 +7011,7 @@ it("keeps annotated jury speech private while accepting clean dialogue and think
     .toBe("<higher-pitch>Check her promise.</higher-pitch>");
   expect(JSON.stringify(records[0]!.rawResponse)).toContain("<emphasis>");
   const messages = requests[0]!.messages as Array<{ role: string; content: string }>;
-  expect(messages.find(message => message.role === "system")?.content).toContain("Prefer <higher-pitch>");
+  expect(messages.find(message => message.role === "system")?.content).toContain("Delivery tags are optional production notes");
 });
 
 it("asks for a Tribunal accusation spoken directly to its structured target", async () => {
@@ -6972,7 +7019,7 @@ it("asks for a Tribunal accusation spoken directly to its structured target", as
   const ctx = makeContext(Phase.ACCUSATION);
   const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic",
     makeToolOpenAIStub(requests, "make_accusation", {
-      target: "Vera", accusation: "Vera, you made that deal and walked away from it.", thinking: "Focus on the deal.", strategyDelta: null,
+      target: "Vera", accusation: "Vera, you made that deal and walked away from it.", thinking: "Focus on the deal.", posture: null, tacticalNote: null, beliefUpdates: [],
     }), "gpt-5-nano");
   agent.onGameStart(ctx.gameId, ctx.alivePlayers);
   expect(await agent.getAccusation(ctx)).toMatchObject({
@@ -6981,7 +7028,7 @@ it("asks for a Tribunal accusation spoken directly to its structured target", as
   const messages = requests[0]!.messages as Array<{ content: string }>;
   expect(messages.at(-1)!.content).toContain("use the name you chose in target near the start. Speak directly to that contestant using “you.”");
   expect(schemaFormat(requests[0]).schema).toMatchObject({
-    required: ["thinking", "target", "accusation", "strategyDelta"],
+    required: ["thinking", "target", "accusation", "posture", "tacticalNote", "beliefUpdates"],
     additionalProperties: false,
     properties: { accusation: { description: expect.stringContaining("Name the contestant selected in target") } },
   });
@@ -6989,7 +7036,7 @@ it("asks for a Tribunal accusation spoken directly to its structured target", as
 
 it.each([true, false])("puts the complete Safety Bounce board and personal status in the pre-Mingle prompt (safe=%s)", async safe => {
   const requests: Array<Record<string, unknown>> = [];
-  const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeToolOpenAIStub(requests, "safety_bounce_vote", {target:"Mira",message:"Mira, because her alliance controls the next round.",strategyDelta:null}), "gpt-5-nano");
+  const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeToolOpenAIStub(requests, "safety_bounce_vote", {target:"Mira",message:"Mira, because her alliance controls the next round.",posture:null,tacticalNote:null,beliefUpdates:[]}), "gpt-5-nano");
   const ctx = {...makeContext(Phase.FORMAT_MINGLE), formatPressure: {
     empoweredId:"vera-id",empoweredName:"Vera",ruleSheetSummary:ruleSheetForFormat("safety_bounce"),offeredFormats:["safety_bounce"] as ["safety_bounce"],selectedFormat:"safety_bounce" as const,
     bounceBoard:{safe:safe ? ["atlas-id","vera-id"] : ["vera-id"],vulnerable:safe ? ["mira-id"] : ["atlas-id","mira-id"],unclassified:[],nextActorId:null},
@@ -7003,4 +7050,348 @@ it.each([true, false])("puts the complete Safety Bounce board and personal statu
   expect(prompt).toContain("Safe:");
   expect(prompt).toContain("Vulnerable:");
   expect(prompt).toContain(safe ? "You are safe from elimination this round" : "You are vulnerable and can exit this round");
+});
+
+describe("KV-cache prefix and conversation_turn schema invariance", () => {
+  it("keeps conversation_turn JSON schema byte-identical across turns and seats while sharing >6000 leading system chars", async () => {
+    const baseCtx = makeContext(Phase.LOBBY);
+    const ids = baseCtx.alivePlayers.map((p) => p.id);
+    const state0 = beginConversation(ids, "handoff");
+
+    const atlasRequests: Array<Record<string, unknown>> = [];
+    const veraRequests: Array<Record<string, unknown>> = [];
+
+    const validReply = {
+      thinking: "Keep options open.",
+      message: "Let's hear everyone out first.",
+      noReply: false,
+      recipientId: null,
+      replyToContributionId: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
+    };
+
+    const atlas = new InfluenceAgent(
+      "atlas-id",
+      "Atlas",
+      "strategic",
+      makeToolOpenAIStub(atlasRequests, "conversation_turn", validReply),
+      "gpt-5-nano",
+      "Atlas grew up on a coastal ferry.",
+    );
+    const vera = new InfluenceAgent(
+      "vera-id",
+      "Vera",
+      "deceptive",
+      makeToolOpenAIStub(veraRequests, "conversation_turn", validReply),
+      "gpt-5-nano",
+      "Vera is a retired auctioneer.",
+    );
+    atlas.onGameStart(baseCtx.gameId, baseCtx.alivePlayers);
+    vera.onGameStart(baseCtx.gameId, baseCtx.alivePlayers);
+
+    // Turn 1: Atlas with 0 spoken contributions
+    const ctx1 = { ...baseCtx, conversation: conversationPrompt(state0, baseCtx.alivePlayers, []) };
+    await atlas.getLobbyMessage(ctx1);
+
+    // Turn 2: Vera with 2 spoken contributions and different legalRecipientIds
+    const state2 = advanceConversation(
+      advanceConversation(state0, "atlas-id", { message: "Opening thought.", recipientId: "mira-id" }),
+      "mira-id",
+      { message: "Second thought.", recipientId: "vera-id" },
+    );
+    const ctx2 = {
+      ...baseCtx,
+      selfId: "vera-id",
+      selfName: "Vera",
+      conversation: conversationPrompt(state2, baseCtx.alivePlayers, [
+        { from: "Atlas", text: "Opening thought." },
+        { from: "Mira", text: "Second thought." },
+      ]),
+    };
+    await vera.getLobbyMessage(ctx2);
+
+    // 1. Output JSON schema is 100% byte-identical across turns and across different seats!
+    const atlasSchemaJson = JSON.stringify(schemaFormat(atlasRequests[0]));
+    const veraSchemaJson = JSON.stringify(schemaFormat(veraRequests[0]));
+    expect(atlasSchemaJson).toBe(veraSchemaJson);
+
+    // 2. Shared game-wide system rules sit BEFORE seat-specific identity (>6,000 shared leading chars)
+    const atlasSys = (atlasRequests[0]!.messages as Array<{ role: string; content: string }>)[0]!.content;
+    const veraSys = (veraRequests[0]!.messages as Array<{ role: string; content: string }>)[0]!.content;
+    let sharedPrefixLen = 0;
+    const minLen = Math.min(atlasSys.length, veraSys.length);
+    while (sharedPrefixLen < minLen && atlasSys[sharedPrefixLen] === veraSys[sharedPrefixLen]) {
+      sharedPrefixLen += 1;
+    }
+    expect(sharedPrefixLen).toBeGreaterThan(6_000);
+    expect(atlasSys.slice(sharedPrefixLen)).toStartWith("Atlas, a contestant");
+    expect(veraSys.slice(sharedPrefixLen)).toStartWith("Vera, a contestant");
+  });
+
+  it("rejects out-of-range recipientId, replyToContributionId, gotoRoomId, and self gotoPlayerName via semantic retry", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const base = makeContext(Phase.FORMAT_MINGLE);
+    const ids = base.alivePlayers.map((p) => p.id);
+    const state = beginConversation(ids, "optional");
+    const ctx: PhaseContext = {
+      ...base,
+      roomCount: 2,
+      conversation: {
+        ...conversationPrompt(state, base.alivePlayers, [
+          { from: "Mira", text: "Are we solid?" },
+        ]),
+        movement: "optional",
+        legalRecipientIds: ["mira-id"],
+      },
+    };
+    const validMingle = {
+      thinking: "Stay aligned.",
+      message: "Yes, we're solid.",
+      noReply: false,
+      recipientId: "mira-id",
+      replyToContributionId: 1,
+      gotoRoomId: 2,
+      gotoPlayerName: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
+    };
+
+    for (const badPatch of [
+      { recipientId: "atlas-id" }, // excluded / self
+      { replyToContributionId: 99 }, // nonexistent contribution id
+      { gotoRoomId: 7 }, // room > roomCount (2)
+      { gotoRoomId: null, gotoPlayerName: "Atlas" }, // self name
+    ]) {
+      requests.length = 0;
+      const agent = new InfluenceAgent(
+        "atlas-id",
+        "Atlas",
+        "strategic",
+        makeToolSequenceOpenAIStub(requests, [
+          { toolName: "conversation_turn", args: { ...validMingle, ...badPatch } },
+          { toolName: "conversation_turn", args: validMingle },
+        ]),
+        "gpt-5-nano",
+      );
+      agent.onGameStart(ctx.gameId, ctx.alivePlayers);
+      const accepted = await agent.takeMingleTurn(ctx);
+      expect(requests).toHaveLength(2);
+      expect(accepted.recipientId).toBe("mira-id");
+      expect(accepted.replyToContributionId).toBe(1);
+    }
+  });
+
+  it("replaces 36-char player GUIDs with p1..pN short IDs in conversation prompts and resolves short IDs back to canonical UUIDs", async () => {
+    const atlasUuid = "c4bcb29e-3394-41c6-be29-ce9d6aae585f";
+    const miraUuid = "e0c89ba1-dad0-4b8f-829e-29f8effcd689";
+    const veraUuid = "257a0ed1-7458-4cc8-8bbe-34ba5911e670";
+    const uuidCast = [
+      { id: atlasUuid, name: "Atlas", gender: "female" as const },
+      { id: miraUuid, name: "Mira", gender: "male" as const },
+      { id: veraUuid, name: "Vera", gender: "non-binary" as const },
+    ];
+    const state = {
+      ...beginConversation([atlasUuid, miraUuid, veraUuid], "uuid-short-id-test"),
+      nextActorId: atlasUuid,
+    };
+    const ctx: PhaseContext = {
+      ...makeContext(Phase.FORMAT_MINGLE),
+      gameId: "4960d14e-3bd0-4cb0-9160-dd3334833c16",
+      selfId: atlasUuid,
+      selfName: "Atlas",
+      alivePlayers: uuidCast,
+      roomCount: 2,
+      conversation: conversationPrompt(
+        state,
+        uuidCast.map(({ id, name }) => ({ id, name })),
+        [{ from: "Mira", text: "Who do we back?" }],
+        "optional",
+      ),
+    };
+
+    const requests: Array<Record<string, unknown>> = [];
+    const baseDecision = {
+      thinking: "Check in with Vera before committing.",
+      message: "Vera, are you open to coordinating?",
+      noReply: false,
+      replyToContributionId: 1,
+      gotoRoomId: null,
+      gotoPlayerName: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
+    };
+
+    const agent = new InfluenceAgent(
+      atlasUuid,
+      "Atlas",
+      "strategic",
+      makeToolSequenceOpenAIStub(requests, [
+        // Attempt 1: self short ID "p1" is excluded -> triggers semantic retry with short IDs
+        { toolName: "conversation_turn", args: { ...baseDecision, recipientId: "p1" } },
+        // Attempt 2: legal short ID "p3" resolves cleanly to veraUuid
+        { toolName: "conversation_turn", args: { ...baseDecision, recipientId: "p3" } },
+      ]),
+      "gpt-5-nano",
+    );
+    agent.onGameStart(ctx.gameId, uuidCast);
+
+    const accepted = await agent.takeMingleTurn(ctx);
+    expect(requests).toHaveLength(2);
+    expect(accepted.recipientId).toBe(veraUuid);
+
+    const promptJson = JSON.stringify(requests[0]?.messages);
+    // Prompt presents p1..p3 and contains zero raw player UUIDs
+    expect(promptJson).toContain("[p1] Atlas: gender female");
+    expect(promptJson).toContain("[p2] Mira: gender male");
+    expect(promptJson).toContain("[p3] Vera: gender non-binary");
+    expect(promptJson).toContain('\\"id\\":\\"p1\\",\\"name\\":\\"Atlas\\"');
+    expect(promptJson).toContain('Legal recipientId values: [\\"p2\\",\\"p3\\"]');
+    expect(promptJson).not.toContain(atlasUuid);
+    expect(promptJson).not.toContain(miraUuid);
+    expect(promptJson).not.toContain(veraUuid);
+  });
+
+  it("separates earlier-beat Mingle room messages by beat, room, and occupants without duplicating current-beat dialogue", async () => {
+    const cast = [
+      { id: "nyx", name: "Nyx" },
+      { id: "kael", name: "Kael" },
+      { id: "vera", name: "Vera" },
+      { id: "vex", name: "Vex" },
+      { id: "rune", name: "Rune" },
+    ];
+    const gameState = new GameState(cast);
+    gameState.startRound();
+    const logger = new TranscriptLogger(gameState);
+    const mingleInbox = new Map<string, Array<{ from: string; text: string }>>();
+    const builder = new ContextBuilder(gameState, logger, mingleInbox, cast.length);
+
+    // Beat 1: Room 1 [Nyx, Kael], Room 2 [Vera, Vex], Room 3 [Rune]
+    logger.logRoomAllocation(
+      "Room conversation 1",
+      [
+        { roomId: 1, round: 1, beat: 1, playerIds: ["nyx", "kael"] },
+        { roomId: 2, round: 1, beat: 1, playerIds: ["vera", "vex"] },
+        { roomId: 3, round: 1, beat: 1, playerIds: ["rune"] },
+      ],
+      [],
+      undefined,
+      Phase.FORMAT_MINGLE,
+    );
+    logger.logMingleMessage("kael", ["nyx"], "KAEL_BEAT1_ATLAS_SECRET", 1, undefined, undefined, Phase.FORMAT_MINGLE);
+    mingleInbox.set("nyx", [{ from: "Kael", text: "KAEL_BEAT1_ATLAS_SECRET" }]);
+    logger.logMingleMessage("vex", ["vera"], "VEX_BEAT1_MIRA_PLAN", 2, undefined, undefined, Phase.FORMAT_MINGLE);
+    mingleInbox.set("vera", [{ from: "Vex", text: "VEX_BEAT1_MIRA_PLAN" }]);
+
+    // Beat 2: Vera moves into Room 1 [Nyx, Kael, Vera]
+    logger.logRoomAllocation(
+      "Room conversation 2",
+      [
+        { roomId: 1, round: 1, beat: 2, playerIds: ["nyx", "kael", "vera"] },
+        { roomId: 2, round: 1, beat: 2, playerIds: ["vex"] },
+        { roomId: 3, round: 1, beat: 2, playerIds: ["rune"] },
+      ],
+      [],
+      undefined,
+      Phase.FORMAT_MINGLE,
+    );
+    logger.logMingleMessage("nyx", ["kael", "vera"], "NYX_BEAT2_ROOM1_OPENING", 1, undefined, undefined, Phase.FORMAT_MINGLE);
+    mingleInbox.get("vera")!.push({ from: "Nyx", text: "NYX_BEAT2_ROOM1_OPENING" });
+
+    const beat2Ctx = builder.buildPhaseContextForAgentCall({
+      agentId: "vera",
+      phase: Phase.FORMAT_MINGLE,
+      promptClass: "strategic_decision",
+      roomInfo: {
+        roomCount: 3,
+        roomCounts: [
+          { roomId: 1, count: 3 },
+          { roomId: 2, count: 1 },
+          { roomId: 3, count: 1 },
+        ],
+        currentRoomId: 1,
+        roomMates: ["Nyx", "Kael", "Vera"],
+        mingleBeat: 2,
+        mingleTotalBeats: 2,
+      },
+    });
+    beat2Ctx.conversation = conversationPrompt(
+      {
+        ...beginConversation(["nyx", "kael", "vera"], "seed:b2:r1", undefined, "mingle"),
+        nextActorId: "vera",
+      },
+      [
+        { id: "nyx", name: "Nyx" },
+        { id: "kael", name: "Kael" },
+        { id: "vera", name: "Vera" },
+      ],
+      [{ from: "Nyx", text: "NYX_BEAT2_ROOM1_OPENING" }],
+      "none",
+    );
+
+    const mingleRequests: Array<Record<string, unknown>> = [];
+    const veraAgent = new InfluenceAgent(
+      "vera",
+      "Vera",
+      "strategic",
+      makeToolOpenAIStub(mingleRequests, "conversation_turn", {
+        thinking: "Keep Vex's Room 2 Mira idea distinct from Room 1.",
+        message: "Nyx, Kael, where are you leaning?",
+        noReply: false,
+        recipientId: null,
+        replyToContributionId: 1,
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
+      }),
+      "gpt-5-nano",
+    );
+    veraAgent.onGameStart(beat2Ctx.gameId, cast);
+    await veraAgent.takeMingleTurn(beat2Ctx);
+
+    const minglePrompt = JSON.stringify(mingleRequests[0]?.messages);
+    expect(minglePrompt).toContain("## Earlier Mingle Rooms You Occupied This Phase");
+    expect(minglePrompt).toContain("[Beat 1, Room 2 — occupants: Vera, Vex] From Vex: \\\"VEX_BEAT1_MIRA_PLAN\\\"");
+    expect(minglePrompt).toContain("Contestants in your current room did NOT hear conversations from other rooms");
+    expect(minglePrompt).not.toContain("These are private to your current room occupants only.");
+    expect(minglePrompt).not.toContain("KAEL_BEAT1_ATLAS_SECRET");
+    // Current-beat message appears in Current conversation, never inside Earlier Mingle Rooms
+    const earlierRoomsSection =
+      minglePrompt.split("## Earlier Mingle Rooms You Occupied This Phase")[1]?.split("## ")[0] ?? "";
+    expect(earlierRoomsSection).toContain("VEX_BEAT1_MIRA_PLAN");
+    expect(earlierRoomsSection).not.toContain("NYX_BEAT2_ROOM1_OPENING");
+    expect(minglePrompt).toContain("NYX_BEAT2_ROOM1_OPENING");
+
+    // Post-Mingle phase (VOTE) renders both Beat 1 Room 2 and Beat 2 Room 1 with full provenance
+    const voteCtx = builder.buildPhaseContextForAgentCall({
+      agentId: "vera",
+      phase: Phase.VOTE,
+      promptClass: "strategic_decision",
+    });
+    const voteRequests: Array<Record<string, unknown>> = [];
+    const veraVoteAgent = new InfluenceAgent(
+      "vera",
+      "Vera",
+      "strategic",
+      makeToolOpenAIStub(voteRequests, "cast_votes", {
+        message: "Nyx.",
+        empower: "Nyx",
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
+      }),
+      "gpt-5-nano",
+    );
+    veraVoteAgent.onGameStart(voteCtx.gameId, cast);
+    await veraVoteAgent.getVotes(voteCtx);
+
+    const votePrompt = JSON.stringify(voteRequests[0]?.messages);
+    expect(votePrompt).toContain("## Private Room Messages You Personally Heard (Mingle)");
+    expect(votePrompt).toContain("[Beat 1, Room 2 — occupants: Vera, Vex] From Vex: \\\"VEX_BEAT1_MIRA_PLAN\\\"");
+    expect(votePrompt).toContain("[Beat 2, Room 1 — occupants: Nyx, Kael, Vera] From Nyx: \\\"NYX_BEAT2_ROOM1_OPENING\\\"");
+    expect(votePrompt).not.toContain("KAEL_BEAT1_ATLAS_SECRET");
+  });
 });

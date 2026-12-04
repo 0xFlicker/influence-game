@@ -27,20 +27,16 @@ const ROSTER = [
 
 function continuity(playerId: string, playerName: string) {
   return {
-    version: 2,
+    version: 3,
     playerId,
     playerName,
-    compactStrategy: {
-      lifecycle: "opening",
-      baseline: null,
-      deltas: [],
-      priorEpoch: null,
+    beliefLedger: {
+      version: 1,
+      posture: null,
+      entries: [],
       revision: 0,
     },
-    notes: [],
-    relationships: { allies: [], threats: [] },
-    powerActionMemory: [],
-    roundHistory: [],
+    sceneTacticalNotes: [],
   };
 }
 
@@ -72,7 +68,9 @@ function intent(actorId: string, other: string, round = 1) {
         openingAsk: `Ask ${other} what changed`,
         strategicLens: "broad_read",
         strategicLensRationale: "Use the room to compare reads.",
-        strategyDelta: null,
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
         thinking: "fixture intent",
       },
     },
@@ -110,7 +108,9 @@ function speech(
         noReply: false,
         gotoRoomId,
         gotoPlayerName,
-        strategyDelta: null,
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
         thinking: `Thinking ${id}`,
       },
     },
@@ -358,9 +358,9 @@ describe("real prompt-thread replay", () => {
       .map((message) => message.content)
       .join("\n") ?? "";
 
-    expect(firstTurnUser).toContain("## Revealed Vote Ledger");
-    expect(firstTurnUser).toContain("A: empowered B");
-    expect(firstTurnUser).toContain("E: empowered B");
+    expect(firstTurnUser).toContain("## Completed Round Digests");
+    expect(firstTurnUser).toContain("### Round 1");
+    expect(firstTurnUser).toContain("- Empower: B (plurality; B=4, A=1) (your vote: empower=B)");
     expect(returningTurnUser).toContain(
       "Movement happens together after all rooms finish this conversation round.",
     );
@@ -516,7 +516,9 @@ function generatedResponse(turn: number): Record<string, unknown> {
     noReply: false,
     gotoRoomId: null,
     gotoPlayerName: null,
-    strategyDelta: null,
+    posture: null,
+    tacticalNote: null,
+    beliefUpdates: [],
   });
   return {
     id: `generated-${turn}`,

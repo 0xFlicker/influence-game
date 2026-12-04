@@ -20,12 +20,15 @@ decodes only that declared representation, and validates the original schema
 before the owning semantic validator runs. It never repairs malformed JSON or
 invents missing decisions. Unsupported schema transformations fail closed.
 
-Avoid `\\s|\\S` expansion in nonempty-string patterns: the native compiler can
-reject otherwise small conversation schemas. The compact nullable encoding
-removed the remaining live conversation grammar failures. Provider-free tests
-cover more shapes than the paid Werewolf smoke run; finite string bounds,
-Influence-only collection contracts, vision and forced compaction still need
-their own live qualification before claiming those surfaces were exercised.
+Avoid `\\s|\\S` expansion and `{min,max}` range quantifiers in string `pattern`
+fields: Anthropic's native grammar compiler rejects range quantifiers on
+`(.|[\\n\\r\\u2028\\u2029])` (`Cannot apply a range quantifier to this regex`,
+confirmed live on Haiku 5.5 `house-summary-author` `maxLength: 1200`). Enforce
+non-emptiness on the wire without range quantifiers, keep variable-length
+upper-bounded lists (`minItems <= 1`, `maxItems - minItems > 3`) as flat native
+arrays rather than dozens of numbered-object `anyOf` branches, and validate
+exact `minLength`/`maxLength`/`maxItems` against the original schema in `decode()`
+before semantic acceptance.
 
 Usage must be captured before decoding. Typed failure accounting takes precedence
 over attempts to infer usage from the raw SDK response. Native `standard_only`

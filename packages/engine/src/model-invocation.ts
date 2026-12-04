@@ -10,6 +10,37 @@ import type {
 import type { ProviderAttemptAccountingFacts } from "./provider-execution";
 import type { ExactStructuredOutputArtifact } from "./structured-output";
 
+/**
+ * Provider-native assistant turn items captured during an intra-turn tool step
+ * so native reasoning blocks (OpenAI/xAI/Meta-Muse encrypted reasoning, Anthropic
+ * signed thinking/redacted_thinking, Google Interactions thought steps, Chat Completions
+ * reasoning_content) replay losslessly into the next tool-result step of the same adapter.
+ */
+export interface ProviderNativeAssistantTurn {
+  readonly transport: string;
+  readonly payload: unknown;
+}
+
+export interface ModelToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Record<string, unknown>;
+}
+
+export interface ModelToolExchangeRecord {
+  readonly round: number;
+  readonly toolCallId?: string;
+  readonly toolName: string;
+  readonly arguments: Record<string, unknown>;
+  readonly result: string;
+}
+
+export interface ModelToolExecutor {
+  readonly maxToolRounds: number;
+  readonly tools: readonly ModelToolDefinition[];
+  executeTool(toolName: string, rawArguments: string): Promise<string> | string;
+}
+
 /** Provider-independent message passed from gameplay to a model adapter. */
 export interface ModelInvocationMessage {
   role: "system" | "developer" | "user" | "assistant" | "tool";
@@ -21,6 +52,10 @@ export interface ModelInvocationMessage {
   name?: string;
   toolCallId?: string;
   toolCalls?: readonly ModelInvocationToolCall[];
+  /** Preserved native assistant payload for lossless intra-turn tool continuation. */
+  nativeAssistantTurn?: ProviderNativeAssistantTurn;
+  /** Preserved reasoning text for OpenAI-compatible chat_completions tool continuation. */
+  reasoningContent?: string;
 }
 
 export interface ModelInvocationImage {
@@ -74,6 +109,12 @@ export interface ModelInvocation<TStructuredValue = unknown> {
     key: string;
     ttl?: "30m";
   };
+  /** Active function tools exposed on the current step. */
+  tools?: readonly ModelToolDefinition[];
+  /** Explicit tool-calling mode when `tools` is present (`"none"` preserves tool-schema KV cache on synthesis/single-shot turns). */
+  toolChoice?: "auto" | "none";
+  /** Bounded in-process tool executor owned by `executeModelInvocation`. */
+  toolExecutor?: ModelToolExecutor;
 }
 
 export interface ProviderRuntimeDescriptor {
@@ -116,6 +157,8 @@ export interface ProviderModelOutcome {
   invocationMessages?: readonly ModelInvocationMessage[];
   transport: string;
   nativeResponse: unknown;
+  /** Ordered raw provider responses across all intra-turn tool rounds when > 1 dispatch ran. */
+  nativeExchangeResponses?: readonly unknown[];
   responseId?: string;
   requestId?: string;
   text?: string;
@@ -126,6 +169,10 @@ export interface ProviderModelOutcome {
   reasoning?: ProviderReasoningEvidence;
   accounting?: ProviderAttemptAccountingFacts;
   serviceTier?: string;
+  /** Raw provider-native assistant turn for intra-turn tool continuation. */
+  nativeAssistantTurn?: ProviderNativeAssistantTurn;
+  /** Executed intra-turn tool calls and results for producer/owner observability. */
+  toolExchangeHistory?: readonly ModelToolExchangeRecord[];
 }
 
 export interface ProviderAdapterCompatibility {

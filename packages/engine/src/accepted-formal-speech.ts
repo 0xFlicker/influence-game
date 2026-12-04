@@ -19,7 +19,8 @@ import type {
 import type { GameState } from "./game-state";
 import type { TranscriptLogger } from "./transcript-logger";
 import type { Phase, UUID } from "./types";
-import type { AgentTurnEvent, CompactStrategyApplicationResult } from "./game-runner.types";
+import type { AgentTurnEvent } from "./game-runner.types";
+import type { CognitionTurnApplicationResult } from "./player-belief-ledger";
 
 export type { EndgameSpeechKind, FormalSpeechProvenance };
 
@@ -254,7 +255,7 @@ export interface FormalSpeechAgentTurnInput {
   thinking?: string;
   reasoningContext?: string;
   /** Runs after the canonical speech commit and before private turn emission. */
-  commitStrategy?: () => CompactStrategyApplicationResult | undefined;
+  commitStrategy?: () => CognitionTurnApplicationResult | undefined;
   /** Optional thinking/reasoning for transcript row (viewer-only). */
   transcriptThinking?: { thinking?: string; reasoningContext?: string; decisionId?: string };
 }
@@ -318,7 +319,7 @@ export function commitAcceptedFormalSpeech(
     );
   }
 
-  const strategyResult = agentTurn.commitStrategy?.();
+  const cognitionResult = agentTurn.commitStrategy?.();
 
   deps.logger.logPublic(speech.playerId, displayText, speech.phase, {
     ...agentTurn.transcriptThinking,
@@ -340,7 +341,7 @@ export function commitAcceptedFormalSpeech(
     ...(agentTurn.transcriptThinking?.decisionId
       ? { decisionId: agentTurn.transcriptThinking.decisionId }
       : {}),
-    ...(strategyResult ? { strategyResult } : {}),
+    ...(cognitionResult ? { cognitionResult } : {}),
     ...(agentTurn.thinking ? { thinking: agentTurn.thinking } : {}),
     ...(agentTurn.reasoningContext ? { reasoningContext: agentTurn.reasoningContext } : {}),
     scope: "public",

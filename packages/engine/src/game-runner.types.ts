@@ -42,7 +42,27 @@ import type {
   GameTurnIntentV1,
 } from "./durable-game-turn";
 import type { ProviderSemanticCoordinateV1 } from "./provider-execution";
-export type { TokenCostCursor };
+import type {
+  CognitionTurnApplicationResult,
+  CognitionTurnCandidate,
+  PlayerBeliefEntry,
+  PlayerBeliefLedger,
+  PlayerBeliefStance,
+  PlayerBeliefTrust,
+  SceneTacticalNote,
+} from "./player-belief-ledger";
+import type { CompletedRoundDigest } from "./round-digest";
+export type {
+  CognitionTurnApplicationResult,
+  CognitionTurnCandidate,
+  CompletedRoundDigest,
+  PlayerBeliefEntry,
+  PlayerBeliefLedger,
+  PlayerBeliefStance,
+  PlayerBeliefTrust,
+  SceneTacticalNote,
+  TokenCostCursor,
+};
 export type {
   ProviderAttemptFailureKind,
   ProviderAttemptFailureOutcome,
@@ -98,6 +118,15 @@ export interface GameStateSnapshot {
 export interface GameRunnerOptions {
   /** Prepare visuals at a durable boundary. Best effort continues with portraits; explicit Require visuals may request an operator pause. */
   prepareVisualBoundary?: (snapshot: DurableGameTurnSnapshotV1) => Promise<void | import("./visual-mode").VisualOperationEvent[]>;
+  /** Prepare frozen passive-recall query embeddings and document-vector sequence bounds before committing a durable turn. */
+  prepareCommitContinuity?: (input: {
+    turnSequence: number;
+    baseDialogueSequence: number;
+    committedTranscriptEntries: readonly TranscriptEntry[];
+    stagedTranscriptEntries: readonly TranscriptEntry[];
+    queriesByActor: ReadonlyMap<UUID, { round: number; phase: Phase; queryText: string }>;
+    agents: ReadonlyMap<UUID, IAgent>;
+  }) => Promise<void>;
   /** Read verified imagery when available, otherwise canonical text context. Never generates images. */
   prepareVisualTurn?: (input: {
     context: PhaseContext;
@@ -380,31 +409,26 @@ export interface RuntimeSnapshotV1 {
  * These are producer-only state for supported-boundary hydration of agent/House behavior.
  * They must not leak raw thinking or reasoningContext.
  */
-export const PLAYER_CONTINUITY_CAPSULE_VERSION = 2 as const;
-
-export interface PlayerPowerActionMemoryEntry {
-  round: number;
-  action: "eliminate" | "protect" | "pass";
-  target: string;
-}
-
-export interface PlayerRoundHistoryEntry {
-  round: number;
-  eliminated?: string;
-  empowered?: string;
-  myVotes: { empower: string };
-}
+export const PLAYER_CONTINUITY_CAPSULE_VERSION = 3 as const;
 
 export interface PlayerContinuityCapsule {
   version: typeof PLAYER_CONTINUITY_CAPSULE_VERSION;
   playerId: UUID;
   playerName: string;
-  /** The only private strategy source admitted by supported recovery. */
-  compactStrategy: CompactStrategyState;
-  notes: Array<{ subject: string; note: string }>;
-  relationships: { allies: string[]; threats: string[] };
-  powerActionMemory: PlayerPowerActionMemoryEntry[];
-  roundHistory: PlayerRoundHistoryEntry[];
+  /** Structured per-player trust/stance/commitment/threat ledger + win-path posture. */
+  beliefLedger: PlayerBeliefLedger;
+  /** Concise cross-turn tactical handoff notes within the active round. */
+  sceneTacticalNotes: SceneTacticalNote[];
+  /** Frozen query text used to compute `passiveQueryEmbedding` at the last committed turn boundary. */
+  passiveQueryText?: string | null;
+  /** Frozen dense query vector for passive `RecallPlan` ranking, restored identically on mid-turn restart. */
+  passiveQueryEmbedding?: readonly number[] | null;
+  /**
+   * Frozen canonical `entrySequence` allowlist of document vectors active when the turn boundary
+   * committed (`undefined` = legacy unconstrained). Prevents post-restart backfill or hydration
+   * drift from shifting `<recalled_verbatim_quotes>` during an unfinished turn.
+   */
+  passiveEmbeddedSequences?: readonly number[] | null;
 }
 
 export interface GameCheckpointCapsule {
@@ -603,6 +627,8 @@ export interface PrivateDecisionTrace {
     /** Exact provider-native transport used for this accepted response. */
     transport?: string;
     raw: unknown;
+    /** Ordered raw provider responses across all intra-turn tool rounds when > 1 dispatch ran. */
+    rawExchanges?: readonly unknown[];
     finishReason?: string | null;
     content?: string | null;
     toolCalls?: PrivateDecisionTraceToolCall[];
@@ -630,7 +656,17 @@ export interface PrivateDecisionTrace {
   providerReasoningSummary?: ProviderReasoningSummary;
   toolName?: string;
   toolArguments?: unknown;
-  /** Model-submitted compact strategy proposal. Acceptance is decided later. */
+  /** Bounded read/simulation tool lookups executed during this turn's agentic loop. */
+  toolExchangeHistory?: ReadonlyArray<{
+    readonly round: number;
+    readonly toolCallId?: string;
+    readonly toolName: string;
+    readonly arguments: Record<string, unknown>;
+    readonly result: string;
+  }>;
+  /** Model-submitted structured belief/tactical cognition update for this turn. */
+  cognitionCandidate?: CognitionTurnCandidate;
+  /** Legacy strategy candidate retained only for historical trace/artifact readers in tests. */
   strategyCandidate?: {
     operation: "replace" | "delta";
     submittedValue: unknown;
@@ -641,102 +677,14 @@ export interface PrivateDecisionTrace {
 export type PrivateTraceSink = (trace: PrivateDecisionTrace) => Promise<void> | void;
 
 // ---------------------------------------------------------------------------
-// Compact private strategy state
+// Structured private cognition metadata
 // ---------------------------------------------------------------------------
 
-export type CompactStrategyLifecycle =
-  | "opening"
-  | "active"
-  | "reconciliation_required"
-  | "repair_required";
-
-export type CompactStrategyDecisionBoundary =
-  | "ordinary_action"
-  | "diary_follow_up"
-  | "post_eviction_diary"
-  | "diary_repair"
-  | "action_repair";
-
-export interface CompactStrategyPriorEpoch {
-  lifecycle: "opening" | "active";
-  baseline: string | null;
-  deltas: string[];
-  revision: number;
-}
-
-/**
- * Engine-owned private cognition. Canonical board facts always override this
- * fallible strategy text when the two disagree.
- */
-export interface CompactStrategyState {
-  lifecycle: CompactStrategyLifecycle;
-  /** Null during the implicit authored opening posture and while reconciling. */
-  baseline: string | null;
-  /** Ordered, mechanically accepted refinements to the current epoch. */
-  deltas: string[];
-  /** The last valid epoch, retained only while post-eviction repair is pending. */
-  priorEpoch: CompactStrategyPriorEpoch | null;
-  /** Monotonic engine-owned revision; models never supply this value. */
-  revision: number;
-}
-
-/** Raw flat fields decoded independently from the mechanic-specific action. */
-export interface CompactStrategyCandidate {
-  strategy?: unknown;
-  strategyDelta?: unknown;
-}
-
-export type CompactStrategyOperation = "replace" | "delta";
-
-export type CompactStrategyRejectionReason =
-  | "action_not_accepted"
-  | "boundary_field_not_allowed"
-  | "lifecycle_operation_not_allowed"
-  | "required_value_missing"
-  | "value_not_string"
-  | "value_too_long"
-  | "delta_limit_reached"
-  | "aggregate_too_long";
-
-export interface CompactStrategyApplicationBase {
-  operation: CompactStrategyOperation;
-  state: CompactStrategyState;
-  previousRevision: number;
-  resultingRevision: number;
-}
-
-export interface CompactStrategyAccepted extends CompactStrategyApplicationBase {
-  status: "accepted";
-  value: string;
-}
-
-export interface CompactStrategyNoChange extends CompactStrategyApplicationBase {
-  status: "no_change";
-  reason: "optional_value_absent";
-}
-
-export interface CompactStrategyRejected extends CompactStrategyApplicationBase {
-  status: "rejected";
-  reason: CompactStrategyRejectionReason;
-  diagnostic: string;
-}
-
-export type CompactStrategyApplicationResult =
-  | CompactStrategyAccepted
-  | CompactStrategyNoChange
-  | CompactStrategyRejected;
-
-export interface StrategicDecisionMetadata extends CompactStrategyCandidate {
+export interface StrategicDecisionMetadata extends CognitionTurnCandidate {
   /** Accepted public delivery; never used to infer the decision. */
   decisionMessage?: string;
   cue?: import("./visual-mode").PerformanceCue | null;
-  /**
-   * Engine-only marker that this response came from a model-authored strategic
-   * surface even when the offered strategy field was omitted. Provider and
-   * deterministic fallbacks omit it so they cannot consume a pending repair.
-   */
-  strategyCandidateProposed?: boolean;
-  /** Engine-only mechanic validation outcome for candidate discard diagnostics. */
+  /** Engine-only mechanic validation outcome for candidate discard gating. */
   strategyGameplayAccepted?: boolean;
   /**
    * Fresh private-decision receipt minted by this exact model call.
@@ -1060,8 +1008,8 @@ export interface AgentTurnEvent {
   response: Record<string, unknown>;
   /** Exact correlation with the proposal-time private decision trace. */
   decisionId?: UUID;
-  /** Post-guard mechanical result; authorized exactly like `thinking`. */
-  strategyResult?: CompactStrategyApplicationResult;
+  /** Post-guard structured cognition update result; authorized like `thinking`. */
+  cognitionResult?: CognitionTurnApplicationResult;
   thinking?: string;
   reasoningContext?: string;
   scope?: TranscriptEntry["scope"];
@@ -1104,18 +1052,23 @@ export interface IAgent {
   getLastPrivateDecisionId?(): UUID | undefined;
   /** Bind the next provider call to an already-planned durable turn slot. */
   setDurableProviderTurnBinding?(binding: DurableProviderTurnBinding | null): void;
-  /** Current private compact-strategy state. Phase code never mutates this value directly. */
-  getCompactStrategyState?(): CompactStrategyState;
+  /** Current structured belief ledger. Phase code never mutates this value directly. */
+  getBeliefLedger?(): PlayerBeliefLedger;
+  /** Current round's tactical carry-forward notes. */
+  getSceneTacticalNotes?(): SceneTacticalNote[];
   /**
-   * Apply a strategy candidate only after the associated gameplay proposal has
-   * passed the phase's acceptance guard and canonical mechanic mutation.
+   * Apply a structured belief/tactical cognition candidate only after the associated
+   * gameplay decision has passed the phase's acceptance guard and canonical commit.
    */
-  commitCompactStrategyCandidate?(
-    boundary: CompactStrategyDecisionBoundary,
-    candidate: CompactStrategyCandidate,
-  ): CompactStrategyApplicationResult;
-  /** Canonical elimination invalidates the current strategy epoch. */
-  markCompactStrategyReconciliationRequired?(): CompactStrategyState;
+  commitCognitionCandidate?(
+    candidate: CognitionTurnCandidate,
+    context?: {
+      round?: number;
+      phase?: Phase;
+      action?: string;
+      roster?: ReadonlyArray<{ id: UUID; name: string }>;
+    },
+  ): CognitionTurnApplicationResult;
   /** Called once when the game starts */
   onGameStart(gameId: UUID, allPlayers: Array<Pick<import("./types").Player, "id" | "name" | "gender">>): void;
   /** Called at the start of each phase with current game context */
@@ -1292,22 +1245,23 @@ export interface IAgent {
 
   /**
    * Restore validated private continuity after roster initialization on supported resume.
-   * Must scrub eliminated players from actionable state while preserving historical context.
    */
   restoreContinuityCapsule?(
     capsule: PlayerContinuityCapsule,
     options?: { livingPlayerNames?: readonly string[] },
   ): void;
 
-  // --- Memory updates (called by GameRunner after phase events) ---
-  /** Record a player as an ally */
-  updateAlly(playerName: string): void;
-  /** Record a player as a threat */
-  updateThreat(playerName: string): void;
-  /** Add a note about a player */
-  addNote(playerName: string, note: string): void;
-  /** Remove a player from memory (after elimination) */
-  removeFromMemory?(playerName: string): void;
+  /** Read/write frozen passive-recall query & document-sequence state persisted inside `PlayerContinuityCapsule`. */
+  getPassiveQueryState?(): {
+    queryText: string | null;
+    embedding: readonly number[] | null;
+    embeddedSequences?: readonly number[] | null;
+  };
+  setPassiveQueryState?(
+    queryText: string | null,
+    embedding: readonly number[] | null,
+    embeddedSequences?: readonly number[] | null,
+  ): void;
 }
 
 export interface DurableProviderTurnBinding {
@@ -1374,6 +1328,17 @@ export interface TwoNamesBoard {
   eligibleVoterIds: UUID[];
 }
 
+export interface MingleReceivedMessage {
+  from: string;
+  text: string;
+  /** Optional 1-based Mingle conversation round (beat) in which this message was spoken. */
+  beat?: number;
+  /** Optional 1-based room number in which this message was spoken. */
+  roomId?: number;
+  /** Optional snapshot of occupant names in that room when this message was spoken. */
+  roomParticipants?: string[];
+}
+
 export interface PhaseContext {
   conversation?: import("./open-conversation").ConversationPrompt;
   recentHuddleDialogue?: Array<{ round: number; from: string; text: string }>;
@@ -1395,8 +1360,8 @@ export interface PhaseContext {
   selfName: string;
   alivePlayers: Array<{ id: UUID; name: string; shielded?: boolean }>;
   publicMessages: Array<{ from: string; text: string; phase: Phase; round?: number; anonymous?: boolean; displayOrder?: number }>;
-  /** Messages this agent received in the current Mingle/private room */
-  mingleMessages: Array<{ from: string; text: string }>;
+  /** Messages this agent received in Mingle rooms they personally occupied */
+  mingleMessages: MingleReceivedMessage[];
   empoweredId?: UUID;
   councilCandidates?: [UUID, UUID];
   /** Vote-derived pressure visible after empowerment is resolved. */
@@ -1410,10 +1375,18 @@ export interface PhaseContext {
   restrictedHistoryLegality?: RestrictedHistoryLegalityProjection;
   /** Public named vote record revealed to players after each standard Vote resolves. */
   revealedVoteLedger?: RevealedVoteLedgerEntry[];
-  /** Player-visible canonical event record rendered with names for endgame context. */
+  /** Deterministic append-only per-round digests for completed rounds `< round`. */
+  completedRoundDigests?: CompletedRoundDigest[];
+  /** Canonical event log lines visible to this actor (used by HouseInterviewer and diagnostics). */
   gameEventRecord?: string[];
-  /** Public/system transcript context visible to players, excluding private Mingle, diary, and thinking traces. */
+  /** Public transcript entries visible to HouseInterviewer and diagnostics. */
   publicTranscriptContext?: PublicTranscriptContextEntry[];
+  /** Seat-authorized transcript snapshot for bounded in-turn `SeatToolBridge` lookups. */
+  seatAuthorizedTranscript?: readonly TranscriptEntry[];
+  /** Canonical game events reference for bounded in-turn `SeatToolBridge` lookups (filtered by seat visibility). */
+  canonicalEventsSnapshot?: readonly CanonicalGameEvent[];
+  /** Optional dense embeddings by actor-local sequence for bounded in-turn `search_memory`. */
+  seatMemoryEmbeddings?: ReadonlyMap<number, readonly number[]>;
   /** Prior Judgment jury questions and answers visible during the finale. */
   judgmentQuestionHistory?: JudgmentQuestionHistoryEntry[];
   /** Controls whether Judgment history renders answers; juror question generation gets questions only. */
@@ -1640,8 +1613,8 @@ export type RecallPromptClass =
  * Phase runners obtain this immediately before context build (U3); pure compiler takes it as data.
  */
 export interface RecallContinuitySnapshot {
-  /** Cloned engine-owned private strategy state; free-form text is never authoritative. */
-  compactStrategy: CompactStrategyState;
+  beliefLedger: PlayerBeliefLedger;
+  sceneTacticalNotes: SceneTacticalNote[];
 }
 
 /** Canonical board facts pinned in the protected lane (structured, not rendered). */
@@ -1673,6 +1646,9 @@ export interface RecallProtectedHuddleOutcome {
 export interface RecallHotMessage {
   from: string;
   text: string;
+  beat?: number;
+  roomId?: number;
+  roomParticipants?: string[];
 }
 
 /**
@@ -1708,7 +1684,8 @@ export interface RecallPlanBudgetLedger {
 
 export interface RecallPlanProtectedLane {
   boardContract: RecallBoardContractFacts;
-  compactStrategy: CompactStrategyState;
+  beliefLedger: PlayerBeliefLedger;
+  sceneTacticalNotes: SceneTacticalNote[];
   huddleOutcomes: RecallProtectedHuddleOutcome[];
   currentReceipts: {
     recentDecisions: RecentDecisionContextEntry[];

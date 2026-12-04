@@ -204,7 +204,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
   ...Object.keys(XAI_MODEL_FACTS).map((modelId): ModelDefinition => ({
     id: `xai:${modelId}`, providerProfileId: "xai", modelId,
     displayName: `xAI Grok ${modelId.slice(5)}`, evaluationStatus: "evaluation-candidate",
-    defaultReasoningPolicy: "action-policy",
+    defaultReasoningPolicy: "medium",
   })),
   ...Object.entries(anthropic.models).map(([modelId, facts]): ModelDefinition => ({
     id: `anthropic:${modelId}`, providerProfileId: "anthropic", modelId,
@@ -217,12 +217,12 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     id: `google:${modelId}`, providerProfileId: "google", modelId,
     displayName: facts.displayName,
     evaluationStatus: "evaluation-candidate",
-    defaultReasoningPolicy: "action-policy",
+    defaultReasoningPolicy: "medium",
   })),
   ...(["gpt-6.2-sol", "gpt-6.2-astra"] as const).map((modelId): ModelDefinition => ({
     id: `openai:${modelId}`, providerProfileId: "openai", modelId,
     displayName: `OpenAI ${modelId}`, evaluationStatus: "evaluation-candidate",
-    defaultReasoningPolicy: "action-policy",
+    defaultReasoningPolicy: "medium",
   })),
   ...KATANA_EVALUATION_MODELS.map((modelId): ModelDefinition => ({
     id: `katana:${modelId}`,
@@ -230,7 +230,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     modelId,
     displayName: `Katana ${katana.models[modelId].displayName}`,
     evaluationStatus: "evaluation-candidate",
-    defaultReasoningPolicy: "action-policy",
+    defaultReasoningPolicy: "medium",
     notes: "Passed one synthetic strict JSON Schema vote. Gameplay evaluation is pending.",
   })),
   {
@@ -239,7 +239,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "glm-5-3-flash-private",
     "displayName": "GLM Flash",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "katana:deepseek-v4-flash",
@@ -247,7 +247,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "deepseek-v4-flash",
     "displayName": "DeepSeek Flash",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "openai:gpt-5-nano",
@@ -255,7 +255,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "gpt-5-nano",
     "displayName": "OpenAI gpt-5-nano",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "openai:gpt-5-mini",
@@ -263,7 +263,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "gpt-5-mini",
     "displayName": "OpenAI gpt-5-mini",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "openai:gpt-5.4-nano",
@@ -271,7 +271,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "gpt-5.4-nano",
     "displayName": "OpenAI gpt-5.4-nano",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "openai:gpt-5.4-mini",
@@ -279,7 +279,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "gpt-5.4-mini",
     "displayName": "OpenAI gpt-5.4-mini",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "openai:gpt-5.6-luna",
@@ -287,7 +287,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "gpt-5.6-luna",
     "displayName": "OpenAI gpt-5.6-luna",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "openai:gpt-6-luna",
@@ -295,7 +295,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "gpt-6-luna",
     "displayName": "OpenAI gpt-6-luna",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "openai:gpt-6.1-sol",
@@ -303,7 +303,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "gpt-6.1-sol",
     "displayName": "OpenAI gpt-6.1-sol",
     "evaluationStatus": "evaluation-candidate",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "openai:gpt-6.1-terra",
@@ -311,7 +311,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "gpt-6.1-terra",
     "displayName": "OpenAI gpt-6.1-terra",
     "evaluationStatus": "evaluation-candidate",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "katana:grok-4-6",
@@ -319,7 +319,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "grok-4-6",
     "displayName": "xAI Grok 4.6",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "katana:grok-4-3",
@@ -327,7 +327,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "grok-4-3",
     "displayName": "xAI Grok 4.3",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "katana:grok-4-5",
@@ -335,7 +335,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "grok-4-5",
     "displayName": "xAI Grok 4.5",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "katana:grok-4-20-multi-agent",
@@ -343,7 +343,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "grok-4-20-multi-agent",
     "displayName": "xAI Grok multi-agent",
     "evaluationStatus": "evaluation-candidate",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "katana:q-naifu-a3b",
@@ -360,7 +360,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "glm-5-2",
     "displayName": "Katana GLM 5.2",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "meta-muse:muse-spark-1.3",
@@ -368,7 +368,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "muse-spark-1.3",
     "displayName": "Meta Muse Spark 1.3",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "meta-muse:muse-spark-1.3-contributor",
@@ -376,7 +376,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "muse-spark-1.3-contributor",
     "displayName": "Meta Muse Spark 1.3 Contributor",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "meta-muse:muse-wonder-1.0",
@@ -384,7 +384,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "muse-wonder-1.0",
     "displayName": "Meta Muse Wonder 1.0",
     "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   },
   {
     "id": "meta-muse:muse-ember-1.0",
@@ -392,7 +392,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "modelId": "muse-ember-1.0",
     "displayName": "Meta Muse Ember 1.0",
     "evaluationStatus": "evaluation-candidate",
-    "defaultReasoningPolicy": "action-policy"
+    "defaultReasoningPolicy": "medium"
   }
 ];
 
@@ -434,18 +434,18 @@ function dynamicOpenAICompatibleCatalogEntry(catalogId: string): ModelCatalogEnt
     : providerProfileId === "lm-studio"
       ? "LM Studio"
       : "OpenAI-compatible";
+  const inferredCapabilities = inferUnlistedModelCapabilities(modelId, providerProfileId);
   return {
     id: catalogId,
     providerProfileId,
     modelId,
     displayName: `${label} ${modelId}`,
     evaluationStatus: "evaluation-candidate",
-    defaultReasoningPolicy: "action-policy",
-    allowedReasoningEfforts: inferUnlistedModelCapabilities(modelId, providerProfileId)
-      .supportsReasoningEffort
+    defaultReasoningPolicy: inferredCapabilities.supportsReasoningEffort ? "medium" : "action-policy",
+    allowedReasoningEfforts: inferredCapabilities.supportsReasoningEffort
       ? MODEL_REASONING_EFFORTS
       : [],
-    capabilities: inferUnlistedModelCapabilities(modelId, providerProfileId),
+    capabilities: inferredCapabilities,
     capabilityEvidence: "inferred",
   };
 }
@@ -601,17 +601,44 @@ export function parseProviderManifestEntry(value: string): GameProviderManifestE
   return entry;
 }
 
+function resolveNonAdaptiveDefaultPolicy(
+  requested: ModelReasoningPolicy,
+  allowedReasoningEfforts: readonly ModelReasoningEffort[],
+): ModelReasoningPolicy {
+  if (requested !== "action-policy" && allowedReasoningEfforts.includes(requested)) {
+    return requested;
+  }
+  if (allowedReasoningEfforts.includes("medium")) return "medium";
+  if (allowedReasoningEfforts.length > 0) return allowedReasoningEfforts[0]!;
+  return "action-policy";
+}
+
 /** Resolve audited facts once, before any API, UI or runtime consumer reads a model. */
 function resolveCatalogMetadata(entry: ModelDefinition & Partial<Pick<ModelCatalogEntry, "capabilities" | "allowedReasoningEfforts">>): ResolvedModelCatalogEntry {
   const metadata = modelRouteMetadata(entry.id);
   const documented = metadata.documented;
-  if (documented) return { ...entry, metadata, capabilityEvidence: "documented", capabilities: { ...documented.capabilities },
-    allowedReasoningEfforts: documented.allowedReasoningEfforts };
+  if (documented) {
+    const allowedReasoningEfforts = documented.allowedReasoningEfforts;
+    return {
+      ...entry,
+      defaultReasoningPolicy: resolveNonAdaptiveDefaultPolicy(entry.defaultReasoningPolicy, allowedReasoningEfforts),
+      metadata,
+      capabilityEvidence: "documented",
+      capabilities: { ...documented.capabilities },
+      allowedReasoningEfforts,
+    };
+  }
   if (!entry.capabilities || !entry.allowedReasoningEfforts) throw new Error(`Missing audited model facts: ${entry.id}`);
   // Unknown modalities may be attempted through the strict adapter; they are
   // not presented as documented support in the catalog.
-  return { ...entry, metadata, allowedReasoningEfforts: entry.allowedReasoningEfforts, capabilityEvidence: entry.capabilityEvidence ?? "inferred",
-    capabilities: entry.capabilityEvidence === "inferred" ? { ...entry.capabilities, supportsImageInput: true } : entry.capabilities };
+  return {
+    ...entry,
+    defaultReasoningPolicy: resolveNonAdaptiveDefaultPolicy(entry.defaultReasoningPolicy, entry.allowedReasoningEfforts),
+    metadata,
+    allowedReasoningEfforts: entry.allowedReasoningEfforts,
+    capabilityEvidence: entry.capabilityEvidence ?? "inferred",
+    capabilities: entry.capabilityEvidence === "inferred" ? { ...entry.capabilities, supportsImageInput: true } : entry.capabilities,
+  };
 }
 
 export function modelCatalogEntryById(catalogId: string): ResolvedModelCatalogEntry | undefined {

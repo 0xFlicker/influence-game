@@ -3,7 +3,11 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderAttemptIntent, ProviderAttemptRecord } from "../provider-execution";
+import { ProviderExecutionCoordinator, createProviderEvidenceFetch } from "../provider-execution";
+import { createProviderAdapter, executeModelInvocation } from "../provider-adapters";
+import { modelCatalogEntryById } from "../model-catalog";
 import { EvaluationBudget, withEvaluationBudget } from "../evaluation-budget";
+import OpenAI from "openai";
 
 async function fixture(run: (ledger: string) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "werewolf-budget-"));
@@ -118,5 +122,116 @@ describe("Shared evaluation spend guard", () => {
     expect(ledger.framingReserveTokens).toBe(16_384);
     expect(ledger.entries[0].reservedUsd).toBe(oldReserved + 15_360 * 0.25 / 1_000_000);
     expect(ledger.entries[0].framingAdjustmentUsd).toBe(15_360 * 0.25 / 1_000_000);
+  }));
+
+  test("admits intra-turn tool continuations through EvaluationBudget and aborts before Round 2 fetch when cap would be exceeded", async () => fixture(async path => {
+    const luna = modelCatalogEntryById("openai:gpt-6-luna")!;
+    let fetchCalls = 0;
+    const makeClient = () =>
+      new OpenAI({
+        apiKey: "test-key",
+        maxRetries: 0,
+        fetch: createProviderEvidenceFetch(async () => {
+          fetchCalls += 1;
+          if (fetchCalls === 1) {
+            return new Response(
+              JSON.stringify({
+                id: "resp-r1",
+                object: "response",
+                status: "completed",
+                output: [
+                  {
+                    id: "fc-1",
+                    type: "function_call",
+                    call_id: "call_1",
+                    name: "simulate_tally",
+                    arguments: JSON.stringify({ target: "Vera" }),
+                  },
+                ],
+                usage: { input_tokens: 120, output_tokens: 20, total_tokens: 140 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              id: "resp-r2",
+              object: "response",
+              status: "completed",
+              output_text: "done",
+              output: [
+                {
+                  id: "msg-2",
+                  type: "message",
+                  role: "assistant",
+                  status: "completed",
+                  content: [{ type: "output_text", text: "done" }],
+                },
+              ],
+              usage: { input_tokens: 180, output_tokens: 15, total_tokens: 195 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }),
+      });
+
+    // Cap fits Round 1 (~$0.0042) + NOT Round 2 (~$0.0085 total): Round 2 fetch must NEVER execute!
+    const tightCoordinator = new ProviderExecutionCoordinator({
+      hooks: new EvaluationBudget(path, 0.006).hooks({}),
+    });
+    const tightCall = tightCoordinator.startCall({
+      gameId: "g",
+      ownerEpoch: "e",
+      actor: { id: "p", name: "P", role: "player" },
+      action: "vote",
+      round: 1,
+      semantic: { version: 1, kind: "werewolf_action", eventSequence: 1 },
+    });
+    await expect(
+      executeModelInvocation({
+        call: tightCall,
+        maxAttempts: 2,
+        runtimes: [
+          {
+            adapter: createProviderAdapter("openai", makeClient()),
+            catalogId: luna.id,
+            providerProfileId: "openai",
+            modelId: luna.modelId,
+            modelCapabilities: luna.capabilities,
+            reasoningPolicy: "low",
+            position: 0,
+            role: "primary",
+          },
+        ],
+        invocation: {
+          messages: [{ role: "user", content: "Check Vera" }],
+          result: { kind: "text" },
+          outputTokenLimit: 100,
+          toolExecutor: {
+            maxToolRounds: 1,
+            tools: [
+              {
+                name: "simulate_tally",
+                description: "Simulate",
+                parameters: {
+                  type: "object",
+                  properties: { target: { type: "string" } },
+                  required: ["target"],
+                  additionalProperties: false,
+                },
+              },
+            ],
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        validate: outcome => ({ status: "usable", value: outcome }),
+      }),
+    ).rejects.toThrow("Evaluation budget exhausted");
+    expect(fetchCalls).toBe(1);
+    const tightLedger = JSON.parse(await readFile(path, "utf8"));
+    expect(tightLedger.entries).toHaveLength(1);
+    expect(tightLedger.entries[0].status).toBe("settled");
+    expect(tightLedger.entries[0].continuationRounds).toBeUndefined();
+    expect(tightLedger.entries[0].usageEstimateUsd).toBeCloseTo((120 * 0.25 + 20 * 0.75) / 1_000_000, 10);
   }));
 });

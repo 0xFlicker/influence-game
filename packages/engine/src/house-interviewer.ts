@@ -512,7 +512,7 @@ function createHouseSummaryArtifact(beatClass: HouseBeatClass) {
   });
 }
 
-const HOUSE_SUMMARY_ARTIFACTS = {
+export const HOUSE_SUMMARY_ARTIFACTS = {
   ordinary: createHouseSummaryArtifact("ordinary"),
   milestone: createHouseSummaryArtifact("milestone"),
 } as const satisfies Record<HouseBeatClass, ReturnType<typeof createHouseSummaryArtifact>>;

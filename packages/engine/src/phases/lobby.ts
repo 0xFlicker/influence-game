@@ -22,7 +22,7 @@ async function runLobbyMessages(
 }
 
 export function beginLobbyConversation(ctx: PhaseRunnerContext): ConversationState {
-  return beginConversation(ctx.gameState.getAlivePlayerIds(), `${ctx.gameState.gameId}:lobby:${ctx.gameState.round}`, ctx.config.conversationPolicy);
+  return beginConversation(ctx.gameState.getAlivePlayerIds(), `${ctx.gameState.gameId}:lobby:${ctx.gameState.round}`, ctx.config.conversationPolicy, "lobby");
 }
 
 /** One contribution and its private evidence; the durable runner commits this unit. */
@@ -32,7 +32,8 @@ export async function runLobbyConversationTurn(ctx: PhaseRunnerContext, conversa
   const player = gameState.getPlayer(playerId);
   const agent = agents.get(playerId);
   if (!player || !agent) throw new Error("Lobby conversation actor is unavailable");
-  const phaseCtx = prepareAgentPhaseContext(ctx, agent, playerId, Phase.LOBBY, "ordinary_speech");
+  const lobbyRecallClass = gameState.round >= 2 || Boolean(gameState.endgameStage) ? "strategic_decision" : "ordinary_speech";
+  const phaseCtx = prepareAgentPhaseContext(ctx, agent, playerId, Phase.LOBBY, lobbyRecallClass);
   phaseCtx.conversation = conversationPrompt(conversation, gameState.getAlivePlayers().map(({id,name}) => ({id,name})),
     logger.transcript.filter(e => e.round === gameState.round && e.phase === Phase.LOBBY && e.scope === "public").map(e => ({from: e.from, text: e.text})));
   const response = await agent.getLobbyMessage(phaseCtx);

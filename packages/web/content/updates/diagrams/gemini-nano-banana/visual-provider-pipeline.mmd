@@ -1,0 +1,14 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Visual Mode cross-provider scene and cutout pipeline
+  accDescr: Game and Studio requests route between OpenAI GPT Image 2.6 and Google Gemini Nano Banana 2.1 or Nano Banana Pro, adapting opaque cutouts via flat grey cyclorama plus BiRefNet alpha extraction before GPT-6.2 Sol head localization and bucket publication.
+
+  Config["Match & Studio Visual Config"] --> OpenAI["OpenAI GPT Image 2.6 (Flare / Sunburst)"]
+  OpenAI <-. "Availability / Moderation Fallback" .-> Gemini["Google Gemini Nano Banana 2.1 & Nano Banana Pro"]
+  Gemini --> Cyclorama["#808080 Studio Cyclorama + BiRefNet Alpha Cutout"]
+  OpenAI --> Scene["2K Multi-Character Room Scene"]
+  Gemini --> Scene
+  Scene --> Verifier["GPT-6.2 Sol Cast & Head Localization"]
+  Cyclorama --> Bucket["SHA-256 Verified Bucket Asset & Spend Journal"]
+  Verifier --> Bucket
+  Bucket --> Parity["Viewer, Studio, Video Export & Multimodal Agent Context"]
