@@ -743,5 +743,9 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
     expect(voteTrace?.toolExchangeHistory).toHaveLength(1);
     expect(voteTrace?.toolExchangeHistory?.[0]?.toolName).toBe("simulate_vote_majority");
     expect(voteTrace?.cognitionCandidate?.posture).toBe("Consolidate village votes onto top suspect.");
+
+    // V2 system prompt places shared rules/cast/contract BEFORE `## Your Frozen Contestant Identity`
+    const seatIdentityIdx = baseInstructions.indexOf("## Your Frozen Contestant Identity & Assigned Role");
+    expect(seatIdentityIdx).toBeGreaterThan(2_000);
   });
 });

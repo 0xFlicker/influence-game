@@ -83,7 +83,7 @@ export const MAX_WEREWOLF_BELIEF_FIELD_CHARS = 220;
 export const MAX_WEREWOLF_TACTICAL_NOTES = 6;
 export const MAX_WEREWOLF_BELIEF_UPDATES_PER_TURN = 6;
 
-export function buildWerewolfCognitionSchemaProperties(peerNames: readonly string[]): Record<string, unknown> {
+export function buildWerewolfCognitionSchemaProperties(_peerNames?: readonly string[]): Record<string, unknown> {
   return {
     posture: {
       type: ["string", "null"],
@@ -113,8 +113,7 @@ export function buildWerewolfCognitionSchemaProperties(peerNames: readonly strin
         properties: {
           player: {
             type: "string",
-            ...(peerNames.length > 0 ? { enum: [...peerNames] } : {}),
-            description: "Exact character name of the other contestant.",
+            description: "Exact character name of another contestant (validated against peer roster).",
           },
           suspectedAlignment: {
             type: "string",

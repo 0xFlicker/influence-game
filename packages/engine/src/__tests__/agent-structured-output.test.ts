@@ -7051,3 +7051,136 @@ it.each([true, false])("puts the complete Safety Bounce board and personal statu
   expect(prompt).toContain("Vulnerable:");
   expect(prompt).toContain(safe ? "You are safe from elimination this round" : "You are vulnerable and can exit this round");
 });
+
+describe("KV-cache prefix and conversation_turn schema invariance", () => {
+  it("keeps conversation_turn JSON schema byte-identical across turns and seats while sharing >6000 leading system chars", async () => {
+    const baseCtx = makeContext(Phase.LOBBY);
+    const ids = baseCtx.alivePlayers.map((p) => p.id);
+    const state0 = beginConversation(ids, "handoff");
+
+    const atlasRequests: Array<Record<string, unknown>> = [];
+    const veraRequests: Array<Record<string, unknown>> = [];
+
+    const validReply = {
+      thinking: "Keep options open.",
+      message: "Let's hear everyone out first.",
+      noReply: false,
+      recipientId: null,
+      replyToContributionId: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
+    };
+
+    const atlas = new InfluenceAgent(
+      "atlas-id",
+      "Atlas",
+      "strategic",
+      makeToolOpenAIStub(atlasRequests, "conversation_turn", validReply),
+      "gpt-5-nano",
+      "Atlas grew up on a coastal ferry.",
+    );
+    const vera = new InfluenceAgent(
+      "vera-id",
+      "Vera",
+      "deceptive",
+      makeToolOpenAIStub(veraRequests, "conversation_turn", validReply),
+      "gpt-5-nano",
+      "Vera is a retired auctioneer.",
+    );
+    atlas.onGameStart(baseCtx.gameId, baseCtx.alivePlayers);
+    vera.onGameStart(baseCtx.gameId, baseCtx.alivePlayers);
+
+    // Turn 1: Atlas with 0 spoken contributions
+    const ctx1 = { ...baseCtx, conversation: conversationPrompt(state0, baseCtx.alivePlayers, []) };
+    await atlas.getLobbyMessage(ctx1);
+
+    // Turn 2: Vera with 2 spoken contributions and different legalRecipientIds
+    const state2 = advanceConversation(
+      advanceConversation(state0, "atlas-id", { message: "Opening thought.", recipientId: "mira-id" }),
+      "mira-id",
+      { message: "Second thought.", recipientId: "vera-id" },
+    );
+    const ctx2 = {
+      ...baseCtx,
+      selfId: "vera-id",
+      selfName: "Vera",
+      conversation: conversationPrompt(state2, baseCtx.alivePlayers, [
+        { from: "Atlas", text: "Opening thought." },
+        { from: "Mira", text: "Second thought." },
+      ]),
+    };
+    await vera.getLobbyMessage(ctx2);
+
+    // 1. Output JSON schema is 100% byte-identical across turns and across different seats!
+    const atlasSchemaJson = JSON.stringify(schemaFormat(atlasRequests[0]));
+    const veraSchemaJson = JSON.stringify(schemaFormat(veraRequests[0]));
+    expect(atlasSchemaJson).toBe(veraSchemaJson);
+
+    // 2. Shared game-wide system rules sit BEFORE seat-specific identity (>6,000 shared leading chars)
+    const atlasSys = (atlasRequests[0]!.messages as Array<{ role: string; content: string }>)[0]!.content;
+    const veraSys = (veraRequests[0]!.messages as Array<{ role: string; content: string }>)[0]!.content;
+    let sharedPrefixLen = 0;
+    const minLen = Math.min(atlasSys.length, veraSys.length);
+    while (sharedPrefixLen < minLen && atlasSys[sharedPrefixLen] === veraSys[sharedPrefixLen]) {
+      sharedPrefixLen += 1;
+    }
+    expect(sharedPrefixLen).toBeGreaterThan(6_000);
+    expect(atlasSys.slice(sharedPrefixLen)).toStartWith("Atlas, a contestant");
+    expect(veraSys.slice(sharedPrefixLen)).toStartWith("Vera, a contestant");
+  });
+
+  it("rejects out-of-range recipientId, replyToContributionId, gotoRoomId, and self gotoPlayerName via semantic retry", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const base = makeContext(Phase.FORMAT_MINGLE);
+    const ids = base.alivePlayers.map((p) => p.id);
+    const state = beginConversation(ids, "optional");
+    const ctx: PhaseContext = {
+      ...base,
+      roomCount: 2,
+      conversation: {
+        ...conversationPrompt(state, base.alivePlayers, [
+          { from: "Mira", text: "Are we solid?" },
+        ]),
+        movement: "optional",
+        legalRecipientIds: ["mira-id"],
+      },
+    };
+    const validMingle = {
+      thinking: "Stay aligned.",
+      message: "Yes, we're solid.",
+      noReply: false,
+      recipientId: "mira-id",
+      replyToContributionId: 1,
+      gotoRoomId: 2,
+      gotoPlayerName: null,
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
+    };
+
+    for (const badPatch of [
+      { recipientId: "atlas-id" }, // excluded / self
+      { replyToContributionId: 99 }, // nonexistent contribution id
+      { gotoRoomId: 7 }, // room > roomCount (2)
+      { gotoRoomId: null, gotoPlayerName: "Atlas" }, // self name
+    ]) {
+      requests.length = 0;
+      const agent = new InfluenceAgent(
+        "atlas-id",
+        "Atlas",
+        "strategic",
+        makeToolSequenceOpenAIStub(requests, [
+          { toolName: "conversation_turn", args: { ...validMingle, ...badPatch } },
+          { toolName: "conversation_turn", args: validMingle },
+        ]),
+        "gpt-5-nano",
+      );
+      agent.onGameStart(ctx.gameId, ctx.alivePlayers);
+      const accepted = await agent.takeMingleTurn(ctx);
+      expect(requests).toHaveLength(2);
+      expect(accepted.recipientId).toBe("mira-id");
+      expect(accepted.replyToContributionId).toBe(1);
+    }
+  });
+});

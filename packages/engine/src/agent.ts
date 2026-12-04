@@ -2496,11 +2496,11 @@ Keep it to 2-3 sentences. Be human, relatable, and memorable. You want to be som
       thinking: { type: "string" },
       message: { type: ["string", "null"], description: `At most ${c.messageBytes} UTF-8 bytes, or null to pass. ${speechDraftingGuidance(c.messageBytes)}` },
       noReply: { type: "boolean" },
-      recipientId: { type: ["string", "null"], enum: [null, ...c.legalRecipientIds] },
-      replyToContributionId: { type: ["integer", "null"], enum: [null, ...c.messages.map(m => m.id)] },
+      recipientId: { type: ["string", "null"], description: "Legal participant player ID to offer the next reply opportunity, or null." },
+      replyToContributionId: { type: ["integer", "null"], description: "Integer id of an earlier spoken contribution in this conversation, or null." },
       ...(moving ? {
-        gotoRoomId: { type: ["integer", "null"], enum: [null, ...rooms] },
-        gotoPlayerName: { type: ["string", "null"], enum: [null, ...names] },
+        gotoRoomId: { type: ["integer", "null"], description: "Destination room number for the upcoming movement boundary, or null." },
+        gotoPlayerName: { type: ["string", "null"], description: "Living peer character name to follow at the upcoming movement boundary, or null." },
       } : {}),
       ...STRATEGIC_DECISION_TOOL_PROPERTIES,
     };
@@ -2511,6 +2511,8 @@ Keep it to 2-3 sentences. Be human, relatable, and memorable. You want to be som
     };
     type Value = { thinking: string; message: string | null; noReply: boolean; recipientId: string | null;
       replyToContributionId: number | null; gotoRoomId?: number | null; gotoPlayerName?: string | null; reasoningContext?: string };
+    const legalRecipientSet = new Set(c.legalRecipientIds);
+    const legalContributionIds = new Set(c.messages.map((m) => m.id));
     const decode = (v: Value): StructuredDomainDecodeResult<Value> => {
       const issue = requireTalkOrPass(v.message, v.noReply, "noReply");
       if (issue) return { status: "invalid", message: issue };
@@ -2519,7 +2521,33 @@ Keep it to 2-3 sentences. Be human, relatable, and memorable. You want to be som
         if (feedback) return { status: "invalid", message: "Speech exceeds its UTF-8 byte allowance", feedback: { ...feedback, rejectedDecision: v } };
       }
       if (v.noReply && (v.recipientId !== null || v.replyToContributionId !== null)) return { status: "invalid", message: "Pass requires null recipient and reply reference" };
+      if (v.recipientId !== null && !legalRecipientSet.has(v.recipientId)) {
+        return {
+          status: "invalid",
+          message: `recipientId must be null or one of the legal recipient IDs (${c.legalRecipientIds.join(", ") || "none"}).`,
+        };
+      }
+      if (v.replyToContributionId !== null && !legalContributionIds.has(v.replyToContributionId)) {
+        return {
+          status: "invalid",
+          message: `replyToContributionId must be null or an existing contribution id (${c.messages.map((m) => m.id).join(", ") || "none"}).`,
+        };
+      }
       if (c.movement === "only" && !v.noReply) return { status: "invalid", message: "Movement-only opportunity cannot speak" };
+      if (moving) {
+        if (v.gotoRoomId !== null && v.gotoRoomId !== undefined && !rooms.includes(v.gotoRoomId)) {
+          return {
+            status: "invalid",
+            message: `gotoRoomId must be null or a valid room number (${rooms.join(", ") || "none"}).`,
+          };
+        }
+        if (v.gotoPlayerName !== null && v.gotoPlayerName !== undefined && !names.includes(v.gotoPlayerName)) {
+          return {
+            status: "invalid",
+            message: `gotoPlayerName must be null or a living peer name (${names.join(", ") || "none"}).`,
+          };
+        }
+      }
       if (v.gotoRoomId != null && v.gotoPlayerName != null) return { status: "invalid", message: "Choose at most one movement destination" };
       return { status: "valid", value: v };
     };
@@ -2529,6 +2557,7 @@ ${action === "lobby" ? `Public Lobby: everyone here hears your speech.
 You can discuss whom to empower and why. Any promises about a format are informal. An empower vote cannot require the chooser to consult the group, get its approval, or pick a particular format. Support someone you trust to decide on their own.` : "Private conversation: only the listed participants hear you."}
 ${purpose}
 Participants: ${JSON.stringify(c.participants)}
+Legal recipientId values: ${c.legalRecipientIds.length > 0 ? JSON.stringify(c.legalRecipientIds) : "none (set recipientId to null)"}${moving ? `\nLegal movement destinations: gotoRoomId in ${JSON.stringify(rooms)} or gotoPlayerName in ${JSON.stringify(names)} (at most one non-null, or both null to stay).` : ""}
 ${ctx.mingleIntent ? `Your private Mingle intent: ${JSON.stringify({seekPlayers:ctx.mingleIntent.seekPlayers, avoidPlayers:ctx.mingleIntent.avoidPlayers, preferredRoomSize:ctx.mingleIntent.preferredRoomSize,
  purpose:ctx.mingleIntent.purpose, provisionalTarget:ctx.mingleIntent.provisionalTarget, noTargetReason:ctx.mingleIntent.noTargetReason, openingAsk:ctx.mingleIntent.openingAsk})}` : ""}
 Speech allowance remaining: ${c.remainingBytes} UTF-8 bytes. Each message may use at most ${c.messageBytes} bytes.
@@ -4998,19 +5027,13 @@ Return the jury_vote JSON response to cast your vote.`;
     } = {},
   ): string {
     const includeStrategicPlayMenu = options.includeStrategicPlayMenu ?? true;
+    // Place all game-wide invariant instructions BEFORE the seat-specific identity tail
+    // so both sticky (`prompt_cache_key`) and non-sticky provider workers reuse ~2,150+ shared tokens.
     return `${INFLUENCE_GAME_PROMPT_CONTEXT}
-
-You are ${this.name}, a contestant on "Influence" — a social strategy game where distinct fictional personalities clash.
 
 ## Cast identity
 ${this.allPlayers.map(player => `${player.name}: gender ${player.gender ?? "unspecified"}`).join("\n")}
 Use the stored genders above. When gender is unspecified, use the character's name or neutral language; do not guess from names. Gender does not specify personal pronouns; honor any explicitly stated pronouns.
-
-${this.backstory ? `## Who You Are\n${this.backstory}\n` : ""}
-## Your Personality & Game Approach
-${PERSONALITY_PROMPTS[this.personality]}
-${this.personalityPrompt ? `\n## Owner-Authored Personality\n${this.personalityPrompt}\n` : ""}
-${this.strategyInstructions ? `\n## Owner-Authored Strategy Guidance\n${this.strategyInstructions}\n` : ""}
 
 ${includeStrategicPlayMenu ? STRATEGIC_PLAY_MENU : ""}
 ${includeStrategicPlayMenu ? STRATEGY_CARRY_FORWARD_GUIDANCE : ""}
@@ -5023,6 +5046,14 @@ ${THINKING_CONTENT_GUIDANCE}
 ${OUTPUT_LANGUAGE_GUIDANCE}
 
 ${audioDeliveryGuidance()}
+
+## Your Contestant Seat
+You are ${this.name}, a contestant on "Influence" — a social strategy game where distinct fictional personalities clash.
+${this.backstory ? `\n## Who You Are\n${this.backstory}\n` : ""}
+## Your Personality & Game Approach
+${PERSONALITY_PROMPTS[this.personality]}
+${this.personalityPrompt ? `\n## Owner-Authored Personality\n${this.personalityPrompt}\n` : ""}
+${this.strategyInstructions ? `\n## Owner-Authored Strategy Guidance\n${this.strategyInstructions}\n` : ""}
 `;
   }
 
