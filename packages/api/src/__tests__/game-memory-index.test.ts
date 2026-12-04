@@ -12,10 +12,21 @@ import { schema } from "../db/index.js";
 import {
   createHouseGameMemoryEmbedder,
   indexGameDialogueEntries,
+  indexWerewolfDialogueEvents,
   loadGameMemoryEmbeddingsBySequence,
   purgeGameMemoryIndex,
   searchGameMemoryIndex,
+  searchWerewolfMemoryIndex,
 } from "../services/game-memory-index.js";
+import {
+  COGNITIVE_ARTIFACT_CAPTURE_VERSION,
+  writeCognitiveArtifactsForTrace,
+} from "../services/cognitive-artifact-writer.js";
+import { canReadCognitiveArtifact } from "../services/cognitive-artifact-policy.js";
+import { loadWerewolfSeatContinuity } from "../services/werewolf-runtime.js";
+import { storeJson } from "../services/payload-storage.js";
+import { sha256StableJson } from "../services/stable-hash.js";
+import { startWerewolf, werewolfConfig, werewolfEvent, replayWerewolf, type WerewolfEvent } from "@influence/engine/werewolf";
 import { insertGame, insertOwner } from "./durable-run-test-utils.js";
 import { setupTestDB } from "./test-utils.js";
 
@@ -361,5 +372,261 @@ describe("game_memory_index PostgreSQL pgvector + seat privacy + lifecycle purge
     expect(remainingA).toHaveLength(0);
     expect(remainingMemoriesA).toHaveLength(0);
     expect(remainingB).toHaveLength(1);
+  });
+
+  test("indexes Werewolf public + pack speech without solo leaks, enforces SQL wolf fence, recovers V2 belief continuity, and gates artifacts to seat owner", async () => {
+    const gameId = "gmi-werewolf-v2-1";
+    const ownerEpoch = "epoch-ww-gmi-1";
+    await insertGame(db, {
+      id: gameId,
+      slug: "gmi-werewolf-v2-1",
+      status: "in_progress",
+    });
+    await db
+      .update(schema.games)
+      .set({ gameKind: "werewolf", gameKernel: null })
+      .where(eq(schema.games.id, gameId));
+    await insertOwner(db, gameId, { ownerEpoch });
+
+    const wwPlayers = [
+      { id: "ww-0", name: "Atlas", personality: "Calm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-1", name: "Mira", personality: "Warm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-2", name: "Vera", personality: "Sharp", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-3", name: "Sage", personality: "Quiet", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-4", name: "Kael", personality: "Bold", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-5", name: "Lyra", personality: "Alert", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-6", name: "Jace", personality: "Direct", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-7", name: "Wren", personality: "Patient", backstory: "", strategy: "", avatarUrl: null },
+    ];
+    const start = startWerewolf(gameId, wwPlayers, werewolfConfig("two_wolves"), "ww-gmi-seed");
+    const base = replayWerewolf([start]);
+    const wolfIds = wwPlayers.filter((p) => base.roles[p.id] === "werewolf").map((p) => p.id);
+    const seerId = wwPlayers.find((p) => base.roles[p.id] === "seer")!.id;
+    const villagerId = wwPlayers.find((p) => base.roles[p.id] === "villager")!.id;
+
+    const events: WerewolfEvent[] = [start];
+    let cur = base;
+    const appendEv = (data: Parameters<typeof werewolfEvent>[1]) => {
+      const ev = werewolfEvent(cur, data);
+      events.push(ev);
+      cur = replayWerewolf(events);
+    };
+
+    for (const id of cur.aliveIds) {
+      appendEv({
+        type: "werewolf.action_accepted",
+        payload: {
+          actorId: id,
+          action: "introduce",
+          legalTargetIds: [],
+          decision: {
+            kind: "speech",
+            text: id === seerId ? "I watch voting patterns carefully." : null,
+            cue: null,
+          },
+          fallback: null,
+        },
+      });
+    }
+    appendEv({ type: "werewolf.phase_started", payload: { phase: "pack", day: 1 } });
+    const { nextWerewolfStep } = await import("@influence/engine/werewolf");
+    const firstPackStep = nextWerewolfStep(cur);
+    if (firstPackStep.kind !== "action" || firstPackStep.request.action !== "pack_propose") {
+      throw new Error("Expected pack_propose");
+    }
+    appendEv({
+      type: "werewolf.action_accepted",
+      payload: {
+        ...firstPackStep.request,
+        decision: {
+          kind: "spoken_target",
+          targetId: villagerId,
+          text: "SECRET_WOLF_LAIR_QUOTE: frame Atlas at dawn.",
+          cue: null,
+          thinking: "Coordinate pack push.",
+        },
+        fallback: null,
+      },
+    });
+    const packEventSeq = cur.sequence;
+
+    for (const ev of events) {
+      await db.insert(schema.werewolfEvents).values({
+        gameId,
+        sequence: ev.sequence,
+        event: ev,
+      });
+    }
+
+    const stubClient = {
+      models: {
+        embedContent: async (req: { contents: string[] }) => ({
+          embeddings: req.contents.map((c) => ({
+            values: c.includes("SECRET_WOLF_LAIR_QUOTE") ? semanticAxisVector(77) : semanticAxisVector(5),
+            statistics: { tokenCount: 18 },
+          })),
+        }),
+      },
+    } as unknown as NonNullable<GeminiMemoryEmbedderOptions["client"]>;
+
+    const embedder = createHouseGameMemoryEmbedder({
+      db,
+      gameId,
+      ownerEpoch,
+      round: 1,
+      phase: "PACK",
+      apiKey: "stub-key",
+      client: stubClient,
+    });
+
+    const indexed = await indexWerewolfDialogueEvents({
+      db,
+      gameId,
+      ownerEpoch,
+      events,
+      embedder,
+    });
+    // Only the 1 non-null public intro + 1 spoken pack proposal were indexed
+    expect(indexed).toEqual({ indexedCount: 2, embeddedCount: 2 });
+
+    const roster = wwPlayers.map((p) => ({ id: p.id, name: p.name }));
+
+    // Villager CANNOT retrieve wolf pack quote even with exact axis-77 vector + keywords
+    const villagerLeakCheck = await searchWerewolfMemoryIndex({
+      db,
+      gameId,
+      roster,
+      query: {
+        actorId: villagerId,
+        queryText: "SECRET_WOLF_LAIR_QUOTE frame Atlas",
+        queryEmbedding: semanticAxisVector(77),
+        limit: 5,
+      },
+    });
+    expect(villagerLeakCheck.some((r) => r.dialogueText.includes("SECRET_WOLF_LAIR_QUOTE"))).toBe(false);
+
+    // Both wolves CAN retrieve the pack quote
+    for (const wolfId of wolfIds) {
+      const wolfSearch = await searchWerewolfMemoryIndex({
+        db,
+        gameId,
+        roster,
+        query: {
+          actorId: wolfId,
+          queryText: "frame Atlas dawn",
+          queryEmbedding: semanticAxisVector(77),
+          filterScopes: ["huddle"],
+          limit: 5,
+        },
+      });
+      expect(wolfSearch).toHaveLength(1);
+      expect(wolfSearch[0]?.entrySequence).toBe(packEventSeq);
+      expect(wolfSearch[0]?.dialogueText).toContain("SECRET_WOLF_LAIR_QUOTE");
+    }
+
+    // Durable V2 belief continuity recovery from provider_logical_calls:
+    const acceptedPayload = {
+      kind: "spoken_target",
+      targetId: villagerId,
+      text: "SECRET_WOLF_LAIR_QUOTE: frame Atlas at dawn.",
+      cue: null,
+      thinking: "Coordinate pack push.",
+      posture: "Frame Atlas if night kill lands.",
+      tacticalNote: "Let partner speak first on Day 1.",
+      beliefUpdates: [
+        {
+          player: "Atlas",
+          suspectedAlignment: "confirmed_village",
+          claimedRole: "none",
+          trust: -2,
+          claimSummary: null,
+          evidenceRead: "Easy mislynch target for tomorrow.",
+        },
+      ],
+    };
+    const semanticCoord = { version: 1 as const, kind: "werewolf_action" as const, eventSequence: packEventSeq };
+    await db.insert(schema.providerLogicalCalls).values({
+      id: "ww-logical-call-pack-1",
+      gameId,
+      actorId: firstPackStep.request.actorId,
+      actorName: wwPlayers.find((p) => p.id === firstPackStep.request.actorId)!.name,
+      actorRole: "player",
+      action: "werewolf.pack_propose",
+      round: 1,
+      semanticCoordinate: semanticCoord,
+      semanticCoordinateHash: sha256StableJson(semanticCoord),
+      acceptedAttemptId: "ww-attempt-1",
+      acceptedCatalogId: "openai:gpt-5-nano",
+      acceptedAt: new Date().toISOString(),
+      acceptedValue: await storeJson(acceptedPayload),
+      acceptedValueSha256: sha256StableJson(acceptedPayload),
+    });
+
+    const recovered = await loadWerewolfSeatContinuity(db, gameId, events);
+    const wolfContinuity = recovered.get(firstPackStep.request.actorId);
+    expect(wolfContinuity?.beliefLedger.posture).toBe("Frame Atlas if night kill lands.");
+    expect(wolfContinuity?.tacticalNotes[0]?.note).toBe("Let partner speak first on Day 1.");
+    expect(wolfContinuity?.beliefLedger.entries[0]?.targetPlayerName).toBe("Atlas");
+
+    // Cognitive artifact write works without a game_players row and enforces owner-only read policy!
+    const writeRes = await writeCognitiveArtifactsForTrace(db, {
+      gameId,
+      captureVersion: COGNITIVE_ARTIFACT_CAPTURE_VERSION,
+      eventSequence: packEventSeq,
+      trace: {
+        version: 2,
+        gameId,
+        ownerEpoch,
+        decisionId: "ww-dec-1",
+        action: "werewolf.pack_propose",
+        actor: { id: firstPackStep.request.actorId, name: "Wolf", role: "player" },
+        round: 1,
+        createdAt: new Date().toISOString(),
+        model: { provider: "openai", providerProfileId: "openai", catalogId: "openai:gpt-5-nano", name: "gpt-5-nano" },
+        reasoningPolicy: "low",
+        prompt: { messages: [] },
+        request: { providerProfileId: "openai", catalogId: "openai:gpt-5-nano", model: "gpt-5-nano", messages: [], reasoningPolicy: "low" },
+        response: { transport: "openai.responses", raw: {}, finishReason: "completed", content: "{}" },
+        emittedThinking: "Coordinate pack push.",
+        cognitionCandidate: {
+          posture: "Frame Atlas if night kill lands.",
+          tacticalNote: "Let partner speak first on Day 1.",
+          beliefUpdates: [],
+        },
+      },
+    });
+    expect(writeRes.ok).toBe(true);
+    expect(writeRes.artifactIds.length).toBe(2); // thinking + strategy (belief_update)
+
+    // Non-owner participant in the same Werewolf match CANNOT read another seat's Werewolf strategy/thinking!
+    expect(
+      canReadCognitiveArtifact(
+        {
+          userId: "other-user",
+          authProfile: "subject",
+          surfaceCapability: "participant_web",
+          claims: {
+            joinedGameIds: new Set([gameId]),
+            playerIds: new Set([villagerId]),
+            agentProfileIds: new Set(),
+          } as unknown as import("../game-mcp/claims.js").GamesMcpClaims,
+        },
+        {
+          gameId,
+          artifactType: "strategy",
+          actorRole: "player",
+          action: "werewolf.pack_propose",
+          actorUserId: "wolf-owner-user",
+        },
+      ),
+    ).toBe(false);
+
+    // Purge cleans Werewolf game_memory_index to 0 rows
+    await purgeGameMemoryIndex(db, gameId);
+    const leftAfterPurge = await db
+      .select()
+      .from(schema.gameMemoryIndex)
+      .where(eq(schema.gameMemoryIndex.gameId, gameId));
+    expect(leftAfterPurge).toHaveLength(0);
   });
 });

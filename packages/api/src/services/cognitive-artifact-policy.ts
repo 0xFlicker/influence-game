@@ -149,6 +149,9 @@ export function canReadCognitiveArtifact(
   if (isSealedFormatBallotArtifactContext(context)) {
     return ownsCognitiveArtifactActor(accessor, context);
   }
+  if (context.action?.startsWith("werewolf.") === true) {
+    return ownsCognitiveArtifactActor(accessor, context);
+  }
   return context.artifactType === "thinking" || context.artifactType === "strategy";
 }
 

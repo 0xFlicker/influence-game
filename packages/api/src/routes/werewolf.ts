@@ -13,6 +13,7 @@ import { readWerewolfPresentation, resolvePublicWerewolfCharacter, readWerewolfW
 import { readWerewolfDecisions } from "../services/werewolf-decisions.js";
 import { readWerewolfThinking } from "../services/werewolf-thinking.js";
 import { createWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, readWerewolfLobby, startWerewolfLobby } from "../services/werewolf-lobbies.js";
+import { purgeGameMemoryIndex } from "../services/game-memory-index.js";
 import { abortWerewolf } from "../services/werewolf-runtime.js";
 
 /** Shared public selection keeps the legacy list and search fallback consistent. */
@@ -180,6 +181,9 @@ export function createWerewolfRoutes(db: DrizzleDB) {
       catch { throw new WerewolfGameError("Canonical history needs repair before changing execution", 409); }
       const status = outcome ? "suspended" as const : "cancelled" as const;
       await tx.update(schema.games).set({ status, ...(outcome ? {} : { endedAt: new Date().toISOString() }) }).where(eq(schema.games.id, id));
+      if (status === "cancelled") {
+        await purgeGameMemoryIndex(tx, id);
+      }
       await tx.update(schema.gameRunOwners).set({ status: "revoked", revokedAt: new Date().toISOString(), failureReason: outcome ? "retrospective_paused" : "operator_stop" })
         .where(and(eq(schema.gameRunOwners.gameId, id), eq(schema.gameRunOwners.status, "active")));
       return status;

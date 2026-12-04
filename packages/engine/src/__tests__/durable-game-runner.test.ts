@@ -374,13 +374,14 @@ class SelfMutatingLobbyAgent extends ObservedAgent {
   }
 
   override async getLobbyMessage(ctx: PhaseContext) {
+    const peerName = this.name === "Beta" ? "Alpha" : "Beta";
     this.commitCognitionCandidate(
       {
         posture: null,
         tacticalNote: null,
         beliefUpdates: [
           {
-            player: "Beta",
+            player: peerName,
             stance: "trusted_ally",
             trust: 2,
             commitment: null,
@@ -1167,7 +1168,7 @@ describe("GameRunner durable logical turns", () => {
     expect(agents.every(a=>a.liveAllies.length===0)).toBeTrue();
     releaseCommit?.();
     await expectAborted(run);
-    expect(agents.some(a=>a.liveAllies.includes("Beta"))).toBeTrue();
+    expect(agents.some(a=>a.liveAllies.length > 0)).toBeTrue();
   });
 
   it("commits initial votes and re-votes in stable roster order", async () => {

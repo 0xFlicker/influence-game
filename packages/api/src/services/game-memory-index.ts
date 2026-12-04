@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
+  extractMentionedPlayerIds,
   extractSeatMemoryRecord,
   GEMINI_EMBEDDING_2_RATE_CARD,
   GeminiMemoryEmbedder,
@@ -18,6 +19,7 @@ import {
   type SeatMemorySearchQuery,
 } from "@influence/engine";
 import type { Phase, TranscriptEntry, UUID } from "@influence/engine";
+import type { WerewolfEvent } from "@influence/engine/werewolf";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { recordProviderSpendForAttempt } from "./provider-cost-accounting.js";
@@ -346,6 +348,264 @@ export async function loadGameMemoryEmbeddingsBySequence(
     if (row.embedding) out.set(row.entrySequence, row.embedding);
   }
   return out;
+}
+
+/**
+ * Index spoken Werewolf canonical events into `game_memory_index` without duplicating text.
+ * Indexes only contestant-visible speech (public speeches/ballots and multi-wolf pack speech;
+ * never silent passes or omniscient-only solo night asides).
+ */
+export async function indexWerewolfDialogueEvents(options: {
+  readonly db: DrizzleDB;
+  readonly gameId: string;
+  readonly ownerEpoch?: string | null;
+  readonly events: readonly WerewolfEvent[];
+  readonly onlyEventSequences?: ReadonlySet<number>;
+  readonly embedder?: MemoryEmbedder;
+  readonly signal?: AbortSignal;
+}): Promise<{ indexedCount: number; embeddedCount: number }> {
+  const start = options.events.find((e) => e.type === "werewolf.started");
+  if (!start || start.type !== "werewolf.started") {
+    return { indexedCount: 0, embeddedCount: 0 };
+  }
+  const roster: SeatMemoryRosterPlayer[] = start.payload.players.map((p) => ({
+    id: p.id,
+    name: p.name,
+  }));
+  const nameById = new Map(roster.map((p) => [p.id, p.name] as const));
+  const wolfIds = start.payload.players
+    .filter((p) => start.payload.roles[p.id] === "werewolf")
+    .map((p) => p.id);
+
+  let currentDay = 0;
+  let currentPhase = "INTRODUCTION";
+  const candidates: Array<{
+    eventSequence: number;
+    day: number;
+    phase: string;
+    scope: "public" | "huddle";
+    speakerId: string;
+    speakerLabel: string;
+    text: string;
+    audiencePlayerIds: readonly string[] | null;
+    mentionedPlayerIds: string[];
+  }> = [];
+
+  for (const event of options.events) {
+    if (event.type === "werewolf.phase_started") {
+      currentDay = event.payload.day;
+      currentPhase = event.payload.phase.toUpperCase();
+      continue;
+    }
+    if (event.type !== "werewolf.action_accepted") continue;
+    if (options.onlyEventSequences && !options.onlyEventSequences.has(event.sequence)) continue;
+    const payload = event.payload;
+    if ("solo" in payload && payload.solo) continue;
+    const d = payload.decision;
+    if (d.kind === "solo_target" || d.kind === "item_use" || d.kind === "speaking_priority" || d.kind === "target") {
+      continue;
+    }
+    const text = typeof d.text === "string" ? d.text.trim() : "";
+    if (!text) continue;
+
+    const isPack = payload.action === "pack_propose" || payload.action === "pack_talk";
+    const speakerLabel = nameById.get(payload.actorId) ?? payload.actorId;
+    candidates.push({
+      eventSequence: event.sequence,
+      day: currentDay,
+      phase: currentPhase,
+      scope: isPack ? "huddle" : "public",
+      speakerId: payload.actorId,
+      speakerLabel,
+      text,
+      audiencePlayerIds: isPack ? wolfIds : null,
+      mentionedPlayerIds: extractMentionedPlayerIds(text, roster),
+    });
+  }
+
+  if (candidates.length === 0) {
+    return { indexedCount: 0, embeddedCount: 0 };
+  }
+
+  const latest = candidates.at(-1)!;
+  const embedder =
+    options.embedder
+    ?? createHouseGameMemoryEmbedder({
+      db: options.db,
+      gameId: options.gameId,
+      ownerEpoch: options.ownerEpoch ?? null,
+      round: latest.day,
+      phase: latest.phase,
+    });
+
+  const texts = candidates.map(
+    (c) => `[D${c.day}/${c.phase}] ${c.speakerLabel}: ${c.text}`,
+  );
+  const embedResult = await embedder.embedBatch(texts, "document", options.signal);
+
+  let indexedCount = 0;
+  let embeddedCount = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    const rec = candidates[i]!;
+    const vector = embedResult.vectors[i] ?? null;
+    const embeddingModel = vector ? embedResult.model || MEMORY_EMBEDDING_MODEL : null;
+    const tsVectorLiteral = toPostgresTsVectorLiteral(`${rec.speakerLabel} ${rec.text}`);
+
+    try {
+      await options.db
+        .insert(schema.gameMemoryIndex)
+        .values({
+          gameId: options.gameId,
+          entrySequence: rec.eventSequence,
+          round: rec.day,
+          phase: rec.phase,
+          scope: rec.scope,
+          speakerPlayerId: rec.speakerId,
+          audiencePlayerIds: rec.audiencePlayerIds ? [...rec.audiencePlayerIds] : null,
+          mentionedPlayerIds: [...rec.mentionedPlayerIds],
+          lexicalTokens: sql`${tsVectorLiteral}::tsvector` as unknown as string,
+          embedding: vector ? [...vector] : null,
+          embeddingModel,
+        })
+        .onConflictDoUpdate({
+          target: [schema.gameMemoryIndex.gameId, schema.gameMemoryIndex.entrySequence],
+          set: {
+            round: rec.day,
+            phase: rec.phase,
+            scope: rec.scope,
+            speakerPlayerId: rec.speakerId,
+            audiencePlayerIds: rec.audiencePlayerIds ? [...rec.audiencePlayerIds] : null,
+            mentionedPlayerIds: [...rec.mentionedPlayerIds],
+            lexicalTokens: sql`${tsVectorLiteral}::tsvector` as unknown as string,
+            ...(vector
+              ? {
+                  embedding: [...vector],
+                  embeddingModel,
+                }
+              : {}),
+          },
+        });
+      indexedCount += 1;
+      if (vector) embeddedCount += 1;
+    } catch (err: unknown) {
+      const pgCode =
+        (err as { code?: string }).code
+        ?? (err as { cause?: { code?: string } }).cause?.code;
+      if (pgCode === "23503") continue;
+      throw err;
+    }
+  }
+
+  return { indexedCount, embeddedCount };
+}
+
+/**
+ * Seat-fenced hybrid search over `game_memory_index` joined with `werewolf_events`.
+ * Enforces audience membership (`public` OR `actorId = ANY(audience_player_ids)`) in SQL.
+ */
+export async function searchWerewolfMemoryIndex(
+  options: SearchGameMemoryOptions,
+): Promise<ScoredSeatMemoryCandidate[]> {
+  const { db, gameId, roster, query, signal } = options;
+  let queryEmbedding: readonly number[] | null = query.queryEmbedding ?? null;
+
+  if (queryEmbedding === null && query.queryText.trim().length > 0 && options.embedder) {
+    const batch = await options.embedder.embedBatch([query.queryText], "query", signal);
+    queryEmbedding = batch.vectors[0] ?? null;
+  }
+
+  const actorId = query.actorId;
+  const conditions = [
+    eq(schema.gameMemoryIndex.gameId, gameId),
+    sql`(
+      ${schema.gameMemoryIndex.scope} = 'public'
+      OR (
+        ${schema.gameMemoryIndex.scope} = 'huddle'
+        AND ${actorId} = ANY(${schema.gameMemoryIndex.audiencePlayerIds})
+      )
+    )`,
+  ];
+
+  if (query.filterRound !== undefined) {
+    conditions.push(eq(schema.gameMemoryIndex.round, query.filterRound));
+  }
+  if (query.filterScopes && query.filterScopes.length > 0) {
+    conditions.push(inArray(schema.gameMemoryIndex.scope, [...query.filterScopes]));
+  }
+  if (query.filterSpeakerPlayerId) {
+    conditions.push(eq(schema.gameMemoryIndex.speakerPlayerId, query.filterSpeakerPlayerId));
+  }
+  if (query.filterMentionedPlayerIds && query.filterMentionedPlayerIds.length > 0) {
+    const mentionArraySql = sql`ARRAY[${sql.join(
+      query.filterMentionedPlayerIds.map((id) => sql`${id}`),
+      sql`, `,
+    )}]::text[]`;
+    conditions.push(sql`${schema.gameMemoryIndex.mentionedPlayerIds} && ${mentionArraySql}`);
+  }
+
+  const vectorLiteral = queryEmbedding ? `[${queryEmbedding.join(",")}]` : null;
+  const rows = await db
+    .select({
+      entrySequence: schema.gameMemoryIndex.entrySequence,
+      round: schema.gameMemoryIndex.round,
+      phase: schema.gameMemoryIndex.phase,
+      scope: schema.gameMemoryIndex.scope,
+      speakerPlayerId: schema.gameMemoryIndex.speakerPlayerId,
+      audiencePlayerIds: schema.gameMemoryIndex.audiencePlayerIds,
+      mentionedPlayerIds: schema.gameMemoryIndex.mentionedPlayerIds,
+      embedding: schema.gameMemoryIndex.embedding,
+      pgCosineSimilarity: vectorLiteral
+        ? sql<number | null>`CASE WHEN ${schema.gameMemoryIndex.embedding} IS NULL THEN NULL ELSE (1 - (${schema.gameMemoryIndex.embedding} <=> ${vectorLiteral}::halfvec(256)))::double precision END`
+        : sql<number | null>`NULL`,
+      event: schema.werewolfEvents.event,
+    })
+    .from(schema.gameMemoryIndex)
+    .innerJoin(
+      schema.werewolfEvents,
+      and(
+        eq(schema.werewolfEvents.gameId, schema.gameMemoryIndex.gameId),
+        eq(schema.werewolfEvents.sequence, schema.gameMemoryIndex.entrySequence),
+      ),
+    )
+    .where(and(...conditions))
+    .orderBy(asc(schema.gameMemoryIndex.entrySequence));
+
+  if (rows.length === 0) return [];
+
+  const nameById = new Map(roster.map((p) => [p.id, p.name] as const));
+  const records: SeatMemoryRecord[] = [];
+
+  for (const row of rows) {
+    if (row.scope !== "public" && row.scope !== "huddle") continue;
+    const ev = row.event;
+    if (ev.type !== "werewolf.action_accepted") continue;
+    const d = ev.payload.decision;
+    if (!("text" in d) || typeof d.text !== "string" || !d.text.trim()) continue;
+    const speakerLabel =
+      (row.speakerPlayerId ? nameById.get(row.speakerPlayerId) : undefined)
+      ?? nameById.get(ev.payload.actorId)
+      ?? ev.payload.actorId;
+    records.push({
+      entrySequence: row.entrySequence,
+      round: row.round,
+      phase: row.phase as Phase,
+      scope: row.scope as SeatMemoryDialogueScope,
+      speakerPlayerId: (row.speakerPlayerId ?? ev.payload.actorId) as UUID,
+      speakerLabel,
+      dialogueText: d.text.trim(),
+      audiencePlayerIds: row.audiencePlayerIds,
+      mentionedPlayerIds: row.mentionedPlayerIds ?? [],
+      lexicalTerms: tokenizeMemoryLexemes(d.text),
+      embedding: row.embedding ?? null,
+    });
+  }
+
+  const rosterEntityStems = roster.flatMap((p) => tokenizeMemoryLexemes(p.name));
+  return rankSeatMemoryCandidates(records, {
+    ...query,
+    entityNameTerms: [...(query.entityNameTerms ?? []), ...rosterEntityStems],
+    queryEmbedding,
+  });
 }
 
 /**

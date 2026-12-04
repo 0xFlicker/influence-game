@@ -124,7 +124,7 @@ if (values["model-catalog"]) {
   if (!runtimes) throw new Error("The selected provider is not configured");
   journalOptions.providerManifest = runtimes;
   const hooks = budgetUsd === undefined ? journal.hooks : new EvaluationBudget(resolve(values["budget-ledger"]!), budgetUsd).hooks(journal.hooks);
-  delegate = new WerewolfModelAgent({ runtimes, hooks, ownerEpoch:`local-werewolf:${events[0]!.gameId}` });
+  delegate = new WerewolfModelAgent({ runtimes, hooks, ownerEpoch:`local-werewolf:${events[0]!.gameId}`, v2Engine: true });
 }
 const agent: WerewolfAgent = { prepareRetrospectiveCapacity: signal => delegate.prepareRetrospectiveCapacity(signal), getRetrospectiveStatement: async input => {
   if (values.chatty) console.log(JSON.stringify({action:"retrospective-statement",actorId:input.context.self.id,ordinal:input.context.request.ordinal,
