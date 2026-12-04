@@ -25,6 +25,39 @@ export function setWsBase(url: string): void {
   WS_BASE = url;
 }
 
+export function isApiGatewayWebSocketBase(wsBase: string): boolean {
+  if (!wsBase) return false;
+  try {
+    const parsed = new URL(wsBase);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.startsWith("ws.")
+      || host.startsWith("ws-")
+      || host.includes(".execute-api.")
+      || parsed.pathname.replace(/\/+$/, "") === "/ws"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function buildGameWebSocketUrl(
+  wsBase: string,
+  gameLocator: string,
+  afterPublicationSequence: number,
+): { url: string; usesSubscribeFrame: boolean } {
+  const base = wsBase || browserWebSocketBase();
+  if (isApiGatewayWebSocketBase(base)) {
+    const url = new URL(base);
+    url.searchParams.set("game", gameLocator);
+    url.searchParams.set("afterPublicationSequence", String(afterPublicationSequence));
+    return { url: url.toString(), usesSubscribeFrame: true };
+  }
+  const url = new URL(`${base.replace(/\/+$/, "")}/ws/games/${gameLocator}`);
+  url.searchParams.set("afterPublicationSequence", String(afterPublicationSequence));
+  return { url: url.toString(), usesSubscribeFrame: false };
+}
+
 /**
  * Orders the overlap between reconnect catch-up and live pub/sub delivery.
  * The server may send the same publication down both lanes, or live N+1 may
@@ -141,18 +174,27 @@ export function useGameWebSocket(
     function connect() {
       if (cancelled) return;
 
-      const url = new URL(`${WS_BASE}/ws/games/${gameLocator}`);
-      url.searchParams.set(
-        "afterPublicationSequence",
-        String(publicationBuffer.cursor),
+      const { url, usesSubscribeFrame } = buildGameWebSocketUrl(
+        WS_BASE,
+        gameLocator,
+        publicationBuffer.cursor,
       );
       catchUp.begin();
-      const ws = new WebSocket(url.toString());
+      const ws = new WebSocket(url);
       wsRef.current = ws;
       setStatus("connecting");
 
       ws.onopen = () => {
         retryDelay = 1000;
+        if (usesSubscribeFrame && typeof ws.send === "function") {
+          ws.send(
+            JSON.stringify({
+              action: "subscribe",
+              game: gameLocator,
+              afterPublicationSequence: publicationBuffer.cursor,
+            }),
+          );
+        }
         // The connection is ready only after its catch-up snapshot arrives.
       };
 

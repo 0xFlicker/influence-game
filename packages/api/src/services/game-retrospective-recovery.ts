@@ -1,5 +1,6 @@
 import { loadPayloads } from "./payload-storage.js";
 import { and, desc, eq } from "drizzle-orm";
+import { withCloudGameLaunch } from "./cloud-job-dispatcher.js";
 import { assertRetrospectiveInput, durableProviderLogicalCallId, prepareRetrospectiveRequest, providerLogicalCallId, replayCanonicalEvents,
   type RetrospectiveExecutionError, type RetrospectiveFailureCode, type RetrospectiveFailureStage, type RetrospectiveOutcomeSource } from "@influence/engine";
 import { replayWerewolf } from "@influence/engine/werewolf";
@@ -96,7 +97,10 @@ export interface ResumeRetrospectiveInput { gameId: string; expectedHead: { sequ
 /** Every caller supplies a subject; recheck role/permission inside the game-lock transaction. */
 export async function resumeGameRetrospective(db: DrizzleDB, input: ResumeRetrospectiveInput, actorUserId: string) {
   if (!input.idempotencyKey || input.idempotencyKey.length > 100) throw new RetrospectiveRecoveryError("conflict", "A bounded idempotency key is required");
-  return db.transaction(async tx => {
+  return withCloudGameLaunch(
+    input.gameId,
+    "retrospective_resume",
+    () => db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, input.gameId)).for("update");
     if (!game || !isViewerGame(game) || !(await hasRetrospectiveRecoveryAccess(tx, actorUserId))) throw new RetrospectiveRecoveryError("not_accessible", "Game or retrospective recovery permission is unavailable");
     const config = JSON.parse(game.config) as Record<string, unknown>, fingerprint = sha256StableJson(input);
@@ -138,5 +142,7 @@ export async function resumeGameRetrospective(db: DrizzleDB, input: ResumeRetros
     if (game.gameKind === "influence") await tx.update(schema.gameExecutionStates).set({ status: frontier.stage === "complete" && (await tx.select().from(schema.gameExecutionStates).where(eq(schema.gameExecutionStates.gameId, game.id)))[0]?.executionCursor.kind === "terminal" ? "terminal" : "ready",
       retryState: null, updatedAt: resumedAt }).where(eq(schema.gameExecutionStates.gameId, game.id));
     return { gameId: game.id, status: "in_progress" as const, alreadyResumed: false };
-  });
+    }),
+    (res) => res.status === "in_progress",
+  );
 }

@@ -1,6 +1,7 @@
 import { closeDB, createDB } from "../db/index.js";
+import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import {
-  createEncryptedFileCheckpointStore,
+  createInventoryCheckpointStore,
   createPrivyRestPageSource,
   runAuthenticationIdentityInventory,
   type AuthenticationIdentityInventoryMode,
@@ -24,6 +25,7 @@ export function parseInventoryMode(args: string[]): AuthenticationIdentityInvent
 }
 
 async function main(): Promise<number> {
+  await loadSsmEnvironmentIfConfigured();
   const mode = parseInventoryMode(process.argv.slice(2));
   const databaseUrl = requiredEnvironment("DATABASE_URL");
   const appId = requiredEnvironment("PRIVY_APP_ID");
@@ -39,8 +41,8 @@ async function main(): Promise<number> {
   const result = await runAuthenticationIdentityInventory(createDB(databaseUrl), {
     mode,
     pageSource: createPrivyRestPageSource({ appId, appSecret }),
-    checkpointStore: createEncryptedFileCheckpointStore({
-      path: checkpointPath,
+    checkpointStore: createInventoryCheckpointStore({
+      locator: checkpointPath,
       encryptionKey: checkpointKey,
     }),
     hmacKey,

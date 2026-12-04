@@ -1,6 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import Ajv from "ajv";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { gameAssetAuth, requireAssetManager, type GameAssetEnv } from "../middleware/game-asset-auth.js";
@@ -89,7 +89,16 @@ export function createGameAssetRoutes(db: DrizzleDB, storage: GameAssetStorage =
   });
   app.get("/api/game-assets/capabilities", (c) => {
     const actor = requireAssetManager(c.get("assetActor"));
-    return c.json({ actorId: actor.id, authority: actor.authority, scope: actor.scope, permission: "manage_game_assets", resource: getMcpOAuthResourceUri(), limits: GAME_ASSET_LIMITS });
+    return c.json({
+      actorId: actor.id,
+      authority: actor.authority,
+      scope: actor.scope,
+      permission: "manage_game_assets",
+      resource: getMcpOAuthResourceUri(),
+      limits: GAME_ASSET_LIMITS,
+      directUpload: Boolean(storage.presignStageUpload),
+      directDownload: Boolean(storage.presignDownload),
+    });
   });
   app.get("/api/games/:idOrSlug/assets", async (c) => {
     const actor = c.get("assetActor");
@@ -108,8 +117,20 @@ export function createGameAssetRoutes(db: DrizzleDB, storage: GameAssetStorage =
     const rows = await db.select().from(schema.gameAssets).where(and(...where)).orderBy(schema.gameAssets.id).limit(limit + 1);
     return c.json({ assets: rows.slice(0, limit).map((asset) => assetDto(asset)), nextCursor: rows.length > limit ? encodeCursor(rows[limit - 1]!.id, binding) : null });
   });
+  app.get("/api/games/:idOrSlug/assets/:assetId/download-url", async (c) => {
+    const game = await service.game(c.req.param("idOrSlug"), c.get("assetActor"));
+    return c.json(await service.downloadUrl(game.id, c.req.param("assetId"), c.get("assetActor")));
+  });
   app.get("/api/games/:idOrSlug/assets/:assetId/content", async (c) => {
     const game = await service.game(c.req.param("idOrSlug"), c.get("assetActor"));
+    const asset = await service.read(game.id, c.req.param("assetId"));
+    if (
+      storage.presignDownload
+      && (c.req.query("redirect") === "1" || (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" && asset.byteLength > 5 * 1024 * 1024))
+    ) {
+      const { downloadUrl } = await service.downloadUrl(game.id, asset.id, c.get("assetActor"));
+      return c.redirect(downloadUrl, 307);
+    }
     const bytes = await service.content(game.id, c.req.param("assetId"), c.get("assetActor"));
     c.header("Content-Type", "image/png"); return c.body(Buffer.from(bytes));
   });
@@ -118,6 +139,56 @@ export function createGameAssetRoutes(db: DrizzleDB, storage: GameAssetStorage =
     const game = await service.game(c.req.param("idOrSlug"), actor);
     return c.json({ asset: assetDto(await service.read(game.id, c.req.param("assetId"))) });
   });
+  const handleStageUrl = async (c: Context<GameAssetEnv>) => {
+    const actor = requireAssetManager(c.get("assetActor"));
+    const game = await service.game(c.req.param("idOrSlug")!, actor, true);
+    const bytes = await readBoundedBytes(c.req.raw.body, 4096);
+    let body: unknown;
+    try { body = JSON.parse(new TextDecoder().decode(bytes)); } catch { throw new GameAssetError("asset_invalid", 400, "Stage request must be JSON"); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new GameAssetError("asset_invalid", 400, "Invalid stage request");
+    const rec = body as Record<string, unknown>;
+    const requestId = typeof rec.requestId === "string" ? rec.requestId : "";
+    const contentType = rec.contentType;
+    const byteLength = rec.byteLength;
+    const sha256 = typeof rec.sha256 === "string" ? rec.sha256.toLowerCase() : "";
+    if (
+      !requestId || requestId.length > 200
+      || (contentType !== "image/png" && contentType !== "image/jpeg" && contentType !== "image/webp")
+      || typeof byteLength !== "number" || !Number.isInteger(byteLength) || byteLength < 1 || byteLength > GAME_ASSET_LIMITS.fileBytes
+      || !/^[a-f0-9]{64}$/.test(sha256)
+    ) {
+      throw new GameAssetError("asset_invalid", 400, "Valid requestId, contentType, byteLength (1..10 MiB), and sha256 are required");
+    }
+    return c.json(await service.createStageUpload(game.id, actor, { requestId, contentType, byteLength, sha256 }));
+  };
+  const handleStageCommit = async (c: Context<GameAssetEnv>, kind: "upload" | "replace") => {
+    const actor = requireAssetManager(c.get("assetActor"));
+    const game = await service.game(c.req.param("idOrSlug")!, actor, true);
+    const bytes = await readBoundedBytes(c.req.raw.body, 8192);
+    let body: unknown;
+    try { body = JSON.parse(new TextDecoder().decode(bytes)); } catch { throw new GameAssetError("asset_invalid", 400, "Commit body must be JSON"); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new GameAssetError("asset_invalid", 400, "Invalid commit body");
+    const rec = body as Record<string, unknown>;
+    if (typeof rec.stageKey !== "string" || typeof rec.contentType !== "string" || !rec.metadata || typeof rec.metadata !== "object") {
+      throw new GameAssetError("asset_invalid", 400, "Commit requires stageKey, contentType, and metadata");
+    }
+    const parsed = parseMetadata(JSON.stringify(rec.metadata), kind);
+    const result = await service.commitStagedUpload(
+      game.id,
+      actor,
+      kind,
+      rec.stageKey,
+      rec.contentType,
+      parsed,
+      normalizeGameImage,
+      kind === "replace" ? c.req.param("assetId") : undefined,
+    );
+    return c.json(result, kind === "upload" ? 201 : 200);
+  };
+  app.post("/api/games/:idOrSlug/assets/upload-url", (c) => handleStageUrl(c));
+  app.post("/api/games/:idOrSlug/assets/commit", (c) => handleStageCommit(c, "upload"));
+  app.post("/api/games/:idOrSlug/assets/:assetId/replace-url", (c) => handleStageUrl(c));
+  app.put("/api/games/:idOrSlug/assets/:assetId/commit", (c) => handleStageCommit(c, "replace"));
   app.post("/api/games/:idOrSlug/assets", async (c) => {
     const actor = requireAssetManager(c.get("assetActor"));
     const game = await service.game(c.req.param("idOrSlug"), actor, true);

@@ -37,6 +37,7 @@ import {
 } from "./private-trace-writer.js";
 import { createPrivateTraceStorageAdapter, type PrivateTraceStorageAdapter } from "./private-trace-storage.js";
 import { sha256StableJson, stableJson } from "./stable-hash.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import {
   assertProviderDispatchHealthInTransaction,
   resolveOpenAIServiceTier,
@@ -789,6 +790,7 @@ async function terminalizeAttempt(
             updatedAt: outboxValues.updatedAt,
           },
         });
+      fireAndForgetAsyncJob("provider_evidence_outbox", attemptId, { delaySeconds: 2 });
     }
 
     if (record.outcome.kind === "usable") {

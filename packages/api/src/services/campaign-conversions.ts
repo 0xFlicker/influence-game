@@ -8,6 +8,7 @@ import { deliverTikTok, deliverX, googleAuthenticated, googleDestination, xAuthe
   type AdConversionEnv, type ConversionRow, type ConversionFetch, type FunnelEvent,
 } from "./campaign-ad-delivery.js";
 import { deliverGoogle, googleTokenProvider } from "./campaign-google-delivery.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 export { PLATFORM_EVENT_MAP } from "./campaign-ad-delivery.js";
 export type { ConversionFetch } from "./campaign-ad-delivery.js";
 
@@ -291,6 +292,9 @@ export async function recordConversion(db: DbOrTx, input: ConversionInput): Prom
       .returning({ id: schema.campaignConversionEvents.id });
     if (inserted.length && input.eventName === "signup_completed" && shareOpenId) {
       await tx.update(schema.houseShareOpens).set({ claimed: true }).where(eq(schema.houseShareOpens.id, shareOpenId));
+    }
+    if (inserted.length > 0 && (allowed || adsAllowed)) {
+      fireAndForgetAsyncJob("conversion_delivery", input.id, { delaySeconds: 2 });
     }
     return inserted.length > 0;
   });

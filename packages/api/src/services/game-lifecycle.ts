@@ -17,7 +17,7 @@ import { RetrospectiveExecutionError } from "@influence/engine";
 import { pauseRetrospectiveExecution } from "./game-retrospective-recovery.js";
 import { ContextSourceConflictError } from "@influence/engine";
 import { markDurableContextConflict } from "./durable-game-runner-store.js";
-import { abortAllWerewolf, abortWerewolf, activeWerewolfCount, isWerewolfRunning, startWerewolfRuntime } from "./werewolf-runtime.js";
+import { abortAllWerewolf, abortWerewolf, activeWerewolfCount, isWerewolfRunning, startWerewolfRuntime, waitForWerewolfCompletion } from "./werewolf-runtime.js";
 import { VisualPreparationBlocked, pauseForVisualRepair } from "./visual-policy.js";
 import { createVisualGameRuntime } from "./visual-game-runtime.js";
 /**
@@ -256,6 +256,18 @@ export async function abortAllGames(): Promise<void> {
     g.promise.catch(() => {}),
   );
   await Promise.all(promises);
+}
+
+/** Await natural completion/deferral of a single running Influence or Werewolf game. */
+export async function waitForGameCompletion(gameId: string): Promise<void> {
+  if (isWerewolfRunning(gameId)) {
+    await waitForWerewolfCompletion(gameId);
+    return;
+  }
+  const active = activeGames.get(gameId);
+  if (active) {
+    await active.promise;
+  }
 }
 
 export async function appendDurableEventsAndPublishWatchState(

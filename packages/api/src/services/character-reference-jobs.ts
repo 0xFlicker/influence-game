@@ -19,6 +19,7 @@ import { readJson, storeJson } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { generateVisualProfileReference } from "./visual-profile-generation.js";
 import { CharacterBackgroundPending } from "./transparent-character-image.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 const jobs = schema.characterReferenceJobs;
 function referenceLeaseExpired(job: { status: string; leaseUntil: string | null }) {
   return job.status === "processing" && (!job.leaseUntil || Date.parse(job.leaseUntil) <= Date.now());
@@ -82,6 +83,9 @@ export async function requestCharacterReference(
     .where(and(eq(jobs.id, id), eq(jobs.userId, userId)));
   if (!job || job.requestHash !== requestHash)
     throw new Error("This image request already has different input");
+  if (job.status === "queued") {
+    fireAndForgetAsyncJob("character_reference", id);
+  }
   return readCharacterReference(db, userId, id);
 }
 export async function readCharacterReference(
@@ -427,6 +431,9 @@ export async function retryCharacterReference(
       })
       .where(eq(jobs.id, id));
     return readCharacterReference(tx, userId, id);
+  }).then((result) => {
+    fireAndForgetAsyncJob("character_reference", id);
+    return result;
   });
 }
 

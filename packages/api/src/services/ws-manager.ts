@@ -15,6 +15,7 @@ import {
   type ViewerDecisionEvent,
 } from "@influence/engine";
 import type { GameWatchState } from "./game-watch-state.js";
+import { configuredWsPushEnv, pushToGameWsConnections } from "../lib/aws-dynamodb-ws.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -276,8 +277,14 @@ export function broadcastGameEvent(gameId: string, event: GameStreamEvent): void
 
 /** Broadcast one already-materialized durable publication. */
 export function broadcastGamePublication(event: WsPublicationEvent): void {
+  const encoded = JSON.stringify(event);
+  if (configuredWsPushEnv()) {
+    void pushToGameWsConnections(event.gameId, encoded).catch((error) => {
+      console.warn(`[ws] Cloud publication push failed for ${event.gameId}:`, error);
+    });
+  }
   if (!_server) return;
-  deliver(event.gameId, () => _server?.publish(gameTopic(event.gameId), JSON.stringify(event)));
+  deliver(event.gameId, () => _server?.publish(gameTopic(event.gameId), encoded));
 }
 
 /** Send one durable publication directly during reconnect catch-up. */
@@ -290,8 +297,14 @@ export function sendGamePublication(
 
 /** Broadcast a non-message WsOutboundEvent to all observers of a game. */
 export function broadcastRaw(gameId: string, event: WsRawOutboundEvent): void {
+  const encoded = JSON.stringify(event);
+  if (configuredWsPushEnv()) {
+    void pushToGameWsConnections(gameId, encoded).catch((error) => {
+      console.warn(`[ws] Cloud raw event push failed for ${gameId}:`, error);
+    });
+  }
   if (!_server) return;
-  deliver(gameId, () => _server?.publish(gameTopic(gameId), JSON.stringify(event)));
+  deliver(gameId, () => _server?.publish(gameTopic(gameId), encoded));
 }
 
 /** Broadcast viewer-safe watch state to all observers of a game. */

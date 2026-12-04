@@ -3,6 +3,7 @@ import { and, eq, lte, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { discordIdPattern } from "../game-mcp/discord-turn.js";
 import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
+import { fireAndForgetDiscordAnnouncement } from "./cloud-job-dispatcher.js";
 
 const jobs = schema.discordAnnouncementJobs;
 const games = schema.games;
@@ -43,6 +44,7 @@ export async function enqueueDiscordAnnouncement(tx: Pick<DrizzleDB, "select" | 
     .from(games).where(eq(games.id, gameId));
   if (!isPublicGame(game)) return;
   await tx.insert(jobs).values({ gameId, kind, channelId }).onConflictDoNothing({ target: [jobs.gameId, jobs.kind] });
+  fireAndForgetDiscordAnnouncement(gameId, kind, { delaySeconds: 2 });
 }
 
 export async function readEligibleDiscordAnnouncementGame(db: Pick<DrizzleDB, "select">, job: { gameId: string; kind: DiscordAnnouncementKind }) {
@@ -116,6 +118,11 @@ export async function completeDiscordAnnouncement(db: DrizzleDB, input: DiscordA
       const delay = Math.max(serverDelay, 15 * 2 ** job.attempts);
       await tx.update(jobs).set({ state: attempts < maxRetryFailures ? "pending" : "failed", attempts, lease: null, leaseUntil: null,
         nextAttemptAt: sql`now() + ${delay} * interval '1 second'` }).where(eq(jobs.id, input.id));
+      if (attempts < maxRetryFailures) {
+        fireAndForgetDiscordAnnouncement(input.id, "start", {
+          delaySeconds: Math.max(2, Math.min(900, Math.ceil(delay))),
+        });
+      }
       return true;
     }
     if (input.outcome !== "failed" && job.state !== "sending") return false;

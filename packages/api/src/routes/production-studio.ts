@@ -3,6 +3,7 @@ import {renderExecutionConfig,studioRenderEnabled,renderWorkerDigest,type Render
 import {orderProductionRender} from "../services/production-render-order.js";
 import {renderFile} from "@influence/engine/render-job";
 import {createRenderJob,renderJobView,RenderJobError} from "../services/render-jobs.js";
+import {fireAndForgetAsyncJob} from "../services/cloud-job-dispatcher.js";
 import {HouseInspectionError} from '../services/house-game-access.js';
 import {productionEditorial} from "../services/production-editorial.js";
 import {completeProductionSource as completeSource, ProductionEditorialInputError} from "../services/production-editorial-source.js";
@@ -233,6 +234,9 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
         input:{version:1,workload:"trailer",gameId:media.gameId,renderVersion:media.renderVersion}});
       if(job.state==="uploading_inputs")await tx.update(schema.renderJobs).set({state:"queued"}).where(eq(schema.renderJobs.id,job.id));
       return renderJobView(job.state==="uploading_inputs"?{...job,state:"queued"}:job);
+    }).then((view)=> {
+      fireAndForgetAsyncJob("render_dispatch", view.id);
+      return view;
     }),202);
   });
   app.get(`${root}/scenes`,async c => {

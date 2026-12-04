@@ -3,6 +3,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { and, eq } from "drizzle-orm";
 import { schema } from "../db/index.js";
 import { ChampionshipError } from "./championships.js";
+import { configuredGameLaunchQueueUrl, enqueueGameLaunchIfConfigured } from "./cloud-job-dispatcher.js";
 import { adoptInProgressDurableGamesOnStartup } from "./startup-durable-games.js";
 
 /** Local explicit launch; no discovery loop, unrelated game adoption, or server startup. */
@@ -36,6 +37,7 @@ export async function launchExactGameLocally(db: DrizzleDB, gameId: string, opti
 }
 
 export function assertGameLaunchConfigured() {
+  if (configuredGameLaunchQueueUrl()) return;
   if (process.env.INFLUENCE_GAME_LAUNCH_URL || process.env.INFLUENCE_GAME_LAUNCH_TOKEN) {
     if (!process.env.INFLUENCE_GAME_LAUNCH_URL || !process.env.INFLUENCE_GAME_LAUNCH_TOKEN) throw new ChampionshipError("Configure both game launcher URL and token", 503);
     const url = new URL(process.env.INFLUENCE_GAME_LAUNCH_URL);
@@ -49,6 +51,7 @@ export function assertGameLaunchConfigured() {
 /** The external receiver must durably accept this game ID before acknowledging it. */
 export async function launchExactGame(db: DrizzleDB, gameId: string) {
   assertGameLaunchConfigured();
+  if (await enqueueGameLaunchIfConfigured(gameId, "exact_launch")) return;
   const endpoint = process.env.INFLUENCE_GAME_LAUNCH_URL;
   if (!endpoint) return launchExactGameLocally(db, gameId);
   const url = new URL(endpoint);

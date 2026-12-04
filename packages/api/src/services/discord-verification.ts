@@ -4,6 +4,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { getPostgresConstraintName } from "../lib/postgres-errors.js";
 import { DiscordVerificationError, type DiscordOAuthConfig, type DiscordIdentityExchange } from "./discord-oauth.js";
+import { fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
 
 const connections = schema.discordConnections;
 const attempts = schema.discordVerificationAttempts;
@@ -91,6 +92,7 @@ export async function confirmDiscordVerification(db: DrizzleDB, userId: string, 
     if (["discord_connections_user_id_unique", "discord_connections_discord_id_unique", "discord_connections_user_id_key", "discord_connections_discord_id_key"].includes(getPostgresConstraintName(error) ?? "")) conflict();
     throw error;
   }
+  fireAndForgetDiscordRoleSync(userId);
   return readDiscordConnection(db, userId);
 }
 
@@ -115,6 +117,7 @@ export async function changeDiscordConnection(db: DrizzleDB, userId: string, act
     if (action === "disconnect") await tx.delete(attempts).where(eq(attempts.userId, userId));
     await tx.insert(schema.discordConnectionAudit).values({ userId, discordId: row.discordId, action });
   });
+  fireAndForgetDiscordRoleSync(userId);
   return readDiscordConnection(db, userId);
 }
 
@@ -223,12 +226,14 @@ export async function completeDiscordRoleWork(db: DrizzleDB, input: { id: string
     const superseded = row.revision !== input.revision || desired.join(",") !== input.roles.join(",");
     if (superseded) {
       await tx.update(connections).set({ lease: null, leaseUntil: null, nextAttemptAt: sql`now()` }).where(eq(connections.id, row.id));
+      fireAndForgetDiscordRoleSync(row.userId, { delaySeconds: 2 });
       return false;
     }
     if (input.error) {
       const delay = Math.max(input.retryAfter ?? 0, Math.min(3600, 15 * 2 ** Math.min(row.attempts, 8)));
       await tx.update(connections).set({ lease: null, leaseUntil: null, attempts: row.attempts + 1, lastError: input.error,
         nextAttemptAt: sql`now() + ${delay} * interval '1 second'` }).where(eq(connections.id, row.id));
+      fireAndForgetDiscordRoleSync(row.userId, { delaySeconds: Math.max(2, Math.min(900, Math.ceil(delay))) });
     } else if (row.disconnecting) {
       const [owner] = await tx.select({ deletedAt: schema.users.deletedAt }).from(schema.users).where(eq(schema.users.id, row.userId));
       if (!owner?.deletedAt) await tx.insert(schema.discordConnectionAudit).values({ userId: row.userId, discordId: row.discordId, action: "removed" });

@@ -9,6 +9,7 @@ import {
 } from "./private-trace-storage.js";
 import { ownerLearningFailureManifestId } from "./owner-learning-failures.js";
 import { stableJson } from "./stable-hash.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 const MAX_DIAGNOSTIC_MESSAGE_BYTES = 2_000;
 const MAX_STACK_FRAME_BYTES = 1_000;
@@ -638,6 +639,7 @@ export async function enqueueOwnerLearningFailureEvidence(
     storageKey: prepared.storageKey,
     manifestMetadata: prepared.metadata,
   }, {"body":"text-gzip"}));
+  fireAndForgetAsyncJob("owner_learning_failure_outbox", prepared.diagnostic.id, { delaySeconds: 2 });
   if (call && input.linkCall !== false) {
     const updated = await tx.update(schema.agentLearningReviewCalls).set({
       failureDiagnosticId: prepared.diagnostic.id,

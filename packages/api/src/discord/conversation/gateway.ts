@@ -700,7 +700,66 @@ setInterval(() => {
   for (const [key, value] of history) if (value.entries.every(entry => entry.expires <= now)) history.delete(key);
 }, 60_000).unref();
 
-if (announcementChannel) setInterval(() => void checkAnnouncements(announcementChannel), 5_000).unref();
+const announcementQueueUrl = process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL?.trim() || undefined;
+if (announcementChannel) {
+  if (announcementQueueUrl) {
+    // Event-driven SQS long-polling (20s WaitTimeSeconds) so HouseDiscordAgent-prod
+    // never wakes HouseApiGateway or pauses-to-zero Aurora PostgreSQL when no games run.
+    void (async () => {
+      while (!closing) {
+        try {
+          if (!readySocket || !announcementReady(readySocket) || draining || queue.length) {
+            await delay(2_000);
+            continue;
+          }
+          const proc = Bun.spawn(
+            [
+              "aws",
+              "sqs",
+              "receive-message",
+              "--queue-url",
+              announcementQueueUrl,
+              "--wait-time-seconds",
+              "20",
+              "--max-number-of-messages",
+              "1",
+              "--output",
+              "json",
+            ],
+            { stdout: "pipe", stderr: "ignore" },
+          );
+          const text = await new Response(proc.stdout).text();
+          if ((await proc.exited) !== 0 || closing) {
+            await delay(5_000);
+            continue;
+          }
+          const parsed = text.trim()
+            ? (JSON.parse(text) as { Messages?: Array<{ ReceiptHandle?: string }> })
+            : {};
+          const msg = parsed.Messages?.[0];
+          if (!msg?.ReceiptHandle) continue;
+          await checkAnnouncements(announcementChannel);
+          await Bun.spawn(
+            [
+              "aws",
+              "sqs",
+              "delete-message",
+              "--queue-url",
+              announcementQueueUrl,
+              "--receipt-handle",
+              msg.ReceiptHandle,
+            ],
+            { stdout: "ignore", stderr: "ignore" },
+          ).exited;
+        } catch {
+          await delay(5_000);
+        }
+      }
+    })();
+  } else {
+    setInterval(() => void checkAnnouncements(announcementChannel), 5_000).unref();
+  }
+}
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => {
   closing = true;

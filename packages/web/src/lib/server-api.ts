@@ -74,9 +74,11 @@ export async function serverApiFetch<T>(
   options?: RequestInit,
 ): Promise<T> {
   const isFormData = options?.body instanceof FormData;
+  const edgeSecret = process.env.HOUSE_EDGE_SECRET?.trim();
   const headers: Record<string, string> = {
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
     Accept: "application/json",
+    ...(edgeSecret ? { "X-House-Edge-Secret": edgeSecret } : {}),
     ...(options?.headers as Record<string, string> | undefined),
   };
   const timeout = timeoutSignal(options?.signal);

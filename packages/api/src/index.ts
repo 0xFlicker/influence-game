@@ -11,6 +11,14 @@ import {
 } from "./services/campaign-conversions.js";
 import { createDiscordAgentRoutes } from "./routes/discord-agent.js";
 import { createDiscordRoutes } from "./routes/discord.js";
+import {
+  createLambdaSqsEventRoutes,
+  isLocalLambdaRuntimeEventRequest,
+} from "./routes/lambda-sqs-events.js";
+import {
+  createCloudWsRoutes,
+  hasValidWsInternalToken,
+} from "./routes/ws-cloud.js";
 import { startCharacterReferenceWorker } from "./services/character-reference-jobs.js";
 import { restoreLocalChampionshipSchedules, stopLocalChampionshipTimers } from "./services/championship-scheduling.js";
 import { createGameRetryRoutes } from "./routes/game-retry.js";
@@ -134,10 +142,15 @@ import {
   type GameExecutionWorkerRuntime,
 } from "./services/game-execution-worker.js";
 import { listenBeforeRuntimeInitialization } from "./services/listening-runtime.js";
+import { timingSafeEqual } from "node:crypto";
 import {
   createServerShutdownController,
   installServerShutdownSignalHandlers,
 } from "./server-shutdown.js";
+import { loadSsmEnvironmentIfConfigured } from "./lib/ssm-env-bootstrap.js";
+
+await loadSsmEnvironmentIfConfigured();
+const isLambdaPlatform = process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda";
 
 // ---------------------------------------------------------------------------
 // Version — read from package.json so it stays in sync with releases
@@ -287,7 +300,9 @@ function getAllowedCorsOrigins(): string[] {
 // ---------------------------------------------------------------------------
 
 const databaseUrl = process.env.DATABASE_URL;
-await runMigrations(databaseUrl);
+if (!isLambdaPlatform) {
+  await runMigrations(databaseUrl);
+}
 const db = createDB(databaseUrl);
 const releaseMigrationSet = calculateMigrationSet();
 const runtimeActivation = createRuntimeActivationController({
@@ -319,6 +334,13 @@ async function startBackgroundRuntime(context: {
   fence?: { leaseId: string; fencingToken: number };
   signal: AbortSignal;
 }) {
+  if (isLambdaPlatform) {
+    // AWS Lambda gateway instances are stateless request handlers; migrations,
+    // RBAC seeding, game execution, and async job queues run out-of-band.
+    return {
+      async stop() {},
+    };
+  }
   const activationFence = context.fence;
   const assertNotAborted = () => context.signal.throwIfAborted();
   assertNotAborted();
@@ -624,6 +646,29 @@ async function finishBackgroundRuntimeStartup(
 
 const app = new Hono();
 app.use("*", requestDiagnostics);
+const expectedEdgeSecret = process.env.HOUSE_EDGE_SECRET?.trim() ?? "";
+if (expectedEdgeSecret.length > 0) {
+  const expectedBuf = Buffer.from(expectedEdgeSecret, "utf8");
+  app.use("*", async (c, next) => {
+    // Allow Lambda Web Adapter local readiness checks on /health, local SQS event pass-through,
+    // and authenticated internal WebSocket catch-up requests.
+    if (
+      (c.req.path === "/health" || c.req.path === "/api/internal/lambda-sqs-events")
+      && isLocalLambdaRuntimeEventRequest(c.req.raw.headers)
+    ) {
+      return next();
+    }
+    if (c.req.path === "/api/internal/ws/catchup" && hasValidWsInternalToken(c.req.raw.headers)) {
+      return next();
+    }
+    const provided = c.req.header("x-house-edge-secret") ?? "";
+    const providedBuf = Buffer.from(provided, "utf8");
+    if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+      return c.json({ error: "Direct origin access is forbidden" }, 403);
+    }
+    return next();
+  });
+}
 app.onError((error, c) => {
   if (error instanceof HTTPException) return error.getResponse();
   return c.json({ error: "The House API could not complete the request." }, 500);
@@ -784,6 +829,8 @@ const profileRoutes = createProfileRoutes(db);
 app.route("/", profileRoutes);
 app.route("/", createDiscordRoutes(db));
 app.route("/", createDiscordAgentRoutes(db));
+app.route("/", createLambdaSqsEventRoutes(db));
+app.route("/", createCloudWsRoutes(db));
 
 // ---------------------------------------------------------------------------
 // Start server with WebSocket support

@@ -17,6 +17,7 @@ import { authorizedModelPreference, creationModelRouting } from "./game-model-ro
 import { readSeasonFinalizationSnapshot } from "./season-finalization-snapshot.js";
 import { readChampionshipQualification } from "./season-read-model.js";
 import { freezeChampionshipExecutionConfig } from "./championship-execution-config.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export interface ChampionshipArtDependencies {
@@ -107,7 +108,11 @@ export async function requestChampionshipRosterLock(db: DrizzleDB, eventId: stri
   });
   // Preserve fast lock for complete existing artwork. Never generate paid images in this request.
   await processChampionshipArtwork(db, { eventId, existingOnly: true, limit: 8 });
-  return finishChampionshipRosterLock(db, eventId);
+  const result = await finishChampionshipRosterLock(db, eventId);
+  if (result.status === "preparing") {
+    fireAndForgetAsyncJob("championship_artwork", eventId);
+  }
+  return result;
 }
 
 export async function finishChampionshipRosterLock(db: DrizzleDB, eventId: string) {

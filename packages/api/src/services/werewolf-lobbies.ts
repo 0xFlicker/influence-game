@@ -8,6 +8,7 @@ import { enabledGameKinds } from "@influence/engine/game-availability";
 import type { WerewolfSetup } from "@influence/engine/werewolf/types";
 import { normalizeWerewolfCasting } from "./werewolf-games.js";
 import { randomUUID } from "node:crypto";
+import { withCloudGameLaunch } from "./cloud-job-dispatcher.js";
 import { and, asc, eq, isNull, or } from "drizzle-orm";
 import { startWerewolf, werewolfConfig, WEREWOLF_PRESETS, type WerewolfPreset } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -111,7 +112,9 @@ export async function fillWerewolfLobby(db: DrizzleDB, id: string) {
 }
 
 export async function startWerewolfLobby(db: DrizzleDB, id: string) {
-  return db.transaction(async tx => {
+  const [lookup] = await db.select({ id: schema.games.id }).from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
+  const targetGameId = lookup?.id ?? id;
+  return withCloudGameLaunch(targetGameId, "werewolf_lobby_start", () => db.transaction(async tx => {
     const game = await lockLobby(tx, id);
     const admission = await checkGameStartAdmissionInTransaction(tx);
     if (!admission.ok) throw new WerewolfGameError(admission.error, 503);
@@ -133,7 +136,7 @@ export async function startWerewolfLobby(db: DrizzleDB, id: string) {
     if (config.audioMode === true) await freezeLiveVoices(tx,game.id);
     await queueEpisodeCopy(tx, game.id);
     return { id: game.id, slug: game.slug };
-  });
+  }));
 }
 
 /** Public casting metadata only: no strategy, personality, private IDs or assigned roles. */

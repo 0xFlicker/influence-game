@@ -6,6 +6,7 @@ import { previewGameVoices, persistGameVoiceDefaults } from "./audio-voices.js";
 import { mapPayloadBatch, readJson, storeJson, storeBinary, readPayload } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { audioCharacters, audioEstimateUsd, generateXaiAudio, measureAudio, AudioProviderFailure, type AudioProvider } from "./audio-provider.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 const tracks = schema.gameAudioTracks, clips = schema.gameAudioClips, versions = schema.gameAudioVersions;
 export class AudioTrackConflict extends Error {}
@@ -48,6 +49,9 @@ export async function queueAudioBackfill(db: DrizzleDB, gameId: string, userId: 
       budgetUsd: preview.retryBudgetUsd, throughEventSequence: preview.source.throughEventSequence, createdById: userId }).returning();
     await tx.insert(clips).values(recipes.map(recipe => ({ ...recipe, trackId: track!.id })));
     return track!.id;
+  }).then((trackId) => {
+    fireAndForgetAsyncJob("audio_track", trackId);
+    return trackId;
   });
 }
 export async function retryAudioTrack(db: DrizzleDB, gameId: string, trackId: string) {
@@ -62,6 +66,7 @@ export async function retryAudioTrack(db: DrizzleDB, gameId: string, trackId: st
     await tx.update(tracks).set({ status: "queued", error: null, leaseId: null, leaseExpiresAt: null,
       budgetUsd: audioEstimateUsd(track.reservedCharacters + characters), updatedAt: new Date() }).where(eq(tracks.id, trackId));
   });
+  fireAndForgetAsyncJob("audio_track", trackId);
 }
 
 /** One fenced track, durable dispatch intent, three bounded attempts per clip.

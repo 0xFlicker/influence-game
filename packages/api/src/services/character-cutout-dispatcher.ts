@@ -153,3 +153,73 @@ export function startCharacterCutoutDispatcher(
     },
   };
 }
+
+/**
+ * Stateless one-shot cutout dispatcher for AWS Lambda (`HouseJobWorker`).
+ * Prepares cutout demands, expires stale leases, and submits up to 2 pending
+ * jobs to AWS Batch without starting an open-ended timer.
+ */
+export async function dispatchPendingCharacterCutoutsOnce(
+  db: DrizzleDB,
+  options: { batchClient?: BatchClient } = {},
+): Promise<{ submitted: number }> {
+  const mode = cutoutMode();
+  if (mode !== "disabled") await expireCutoutLeases(db);
+  await prepareCutoutDemands(db);
+  if (mode !== "aws-batch") return { submitted: 0 };
+
+  const ownedClient = options.batchClient ? null : new BatchClient({ region: process.env.AWS_REGION });
+  const client = options.batchClient ?? ownedClient!;
+  let submitted = 0;
+  try {
+    const maxConcurrent = 2;
+    const active = await db
+      .select({ id: schema.characterCutouts.id })
+      .from(schema.characterCutouts)
+      .where(inArray(schema.characterCutouts.status, ["submitted", "running"]));
+    const pending = await db
+      .select({ id: schema.characterCutouts.id })
+      .from(schema.characterCutouts)
+      .where(eq(schema.characterCutouts.status, "pending"))
+      .orderBy(asc(schema.characterCutouts.createdAt))
+      .limit(Math.max(0, maxConcurrent - active.length));
+    for (const row of pending) {
+      const reservation = await reserveCutout(db, row.id);
+      if (!reservation) continue;
+      try {
+        const result = await client.send(
+          new SubmitJobCommand({
+            jobName: `cutout-${row.id}-${reservation.job.attempts}`,
+            jobQueue: process.env.CUTOUT_BATCH_QUEUE!,
+            jobDefinition: process.env.CUTOUT_BATCH_JOB_DEFINITION!,
+            containerOverrides: {
+              environment: [
+                { name: "CUTOUT_API_URL", value: process.env.CUTOUT_API_URL! },
+                { name: "CUTOUT_JOB_ID", value: row.id },
+                { name: "CUTOUT_JOB_TOKEN", value: reservation.token },
+              ],
+            },
+          }),
+          { abortSignal: AbortSignal.timeout(30_000) },
+        );
+        await db
+          .update(schema.characterCutouts)
+          .set({ batchJobId: result.jobId ?? null })
+          .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+        submitted += 1;
+      } catch (error) {
+        console.error(
+          "[worker-error]",
+          operationalError("cutout-dispatcher", "batch_submission_unconfirmed", "Batch submission is unconfirmed. The job will wait for claim or expiry.", error, { job_id: row.id }),
+        );
+        await db
+          .update(schema.characterCutouts)
+          .set({ error: "Batch submission unconfirmed; waiting for claim or expiry" })
+          .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+      }
+    }
+    return { submitted };
+  } finally {
+    ownedClient?.destroy();
+  }
+}

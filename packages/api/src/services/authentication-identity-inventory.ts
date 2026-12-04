@@ -6,9 +6,11 @@ import {
   randomBytes,
 } from "node:crypto";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, type S3Client } from "@aws-sdk/client-s3";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
+import { objectStorageBucket, objectStorageClient } from "../lib/object-storage-config.js";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { isImportedSyntheticPlayer } from "./public-player-identity.js";
 import {
@@ -707,6 +709,49 @@ export function createPrivyRestPageSource(input: {
   };
 }
 
+function decryptCheckpointEnvelope(key: Buffer, contents: string): InventoryCheckpoint {
+  try {
+    const envelope = JSON.parse(contents) as {
+      version: number;
+      iv: string;
+      tag: string;
+      ciphertext: string;
+    };
+    if (envelope.version !== CHECKPOINT_VERSION) {
+      throw new Error("invalid checkpoint version");
+    }
+    const decipher = createDecipheriv(
+      "aes-256-gcm",
+      key,
+      Buffer.from(envelope.iv, "base64url"),
+    );
+    decipher.setAuthTag(Buffer.from(envelope.tag, "base64url"));
+    const plaintext = Buffer.concat([
+      decipher.update(Buffer.from(envelope.ciphertext, "base64url")),
+      decipher.final(),
+    ]).toString("utf8");
+    return validateCheckpoint(JSON.parse(plaintext));
+  } catch {
+    throw new Error("Unable to decrypt inventory checkpoint");
+  }
+}
+
+function encryptCheckpointEnvelope(key: Buffer, checkpoint: InventoryCheckpoint): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = JSON.stringify(checkpoint);
+  const ciphertext = Buffer.concat([
+    cipher.update(plaintext, "utf8"),
+    cipher.final(),
+  ]);
+  return JSON.stringify({
+    version: CHECKPOINT_VERSION,
+    iv: iv.toString("base64url"),
+    tag: cipher.getAuthTag().toString("base64url"),
+    ciphertext: ciphertext.toString("base64url"),
+  });
+}
+
 export function createEncryptedFileCheckpointStore(input: {
   path: string;
   encryptionKey: string;
@@ -722,45 +767,10 @@ export function createEncryptedFileCheckpointStore(input: {
         if (isMissingFile(error)) return null;
         throw new Error("Unable to read encrypted inventory checkpoint");
       }
-      try {
-        const envelope = JSON.parse(contents) as {
-          version: number;
-          iv: string;
-          tag: string;
-          ciphertext: string;
-        };
-        if (envelope.version !== CHECKPOINT_VERSION) {
-          throw new Error("invalid checkpoint version");
-        }
-        const decipher = createDecipheriv(
-          "aes-256-gcm",
-          key,
-          Buffer.from(envelope.iv, "base64url"),
-        );
-        decipher.setAuthTag(Buffer.from(envelope.tag, "base64url"));
-        const plaintext = Buffer.concat([
-          decipher.update(Buffer.from(envelope.ciphertext, "base64url")),
-          decipher.final(),
-        ]).toString("utf8");
-        return validateCheckpoint(JSON.parse(plaintext));
-      } catch {
-        throw new Error("Unable to decrypt inventory checkpoint");
-      }
+      return decryptCheckpointEnvelope(key, contents);
     },
     async save(checkpoint) {
-      const iv = randomBytes(12);
-      const cipher = createCipheriv("aes-256-gcm", key, iv);
-      const plaintext = JSON.stringify(checkpoint);
-      const ciphertext = Buffer.concat([
-        cipher.update(plaintext, "utf8"),
-        cipher.final(),
-      ]);
-      const envelope = JSON.stringify({
-        version: CHECKPOINT_VERSION,
-        iv: iv.toString("base64url"),
-        tag: cipher.getAuthTag().toString("base64url"),
-        ciphertext: ciphertext.toString("base64url"),
-      });
+      const envelope = encryptCheckpointEnvelope(key, checkpoint);
       const temporaryPath = `${input.path}.tmp`;
       await writeFile(temporaryPath, envelope, { mode: 0o600 });
       await rename(temporaryPath, input.path);
@@ -775,6 +785,81 @@ export function createEncryptedFileCheckpointStore(input: {
       }
     },
   };
+}
+
+export function createEncryptedS3CheckpointStore(input: {
+  objectKey: string;
+  encryptionKey: string;
+  bucket?: string;
+  client?: Pick<S3Client, "send">;
+}): InventoryCheckpointStore {
+  assertSecret("checkpoint encryption key", input.encryptionKey);
+  const objectKey = input.objectKey.trim().replace(/^\/+/, "");
+  if (!objectKey || objectKey.includes("..")) {
+    throw new Error("Invalid S3 inventory checkpoint object key");
+  }
+  const key = createHash("sha256").update(input.encryptionKey).digest();
+  const resolveConn = () => ({
+    bucket: input.bucket ?? objectStorageBucket("data"),
+    client: input.client ?? objectStorageClient("data"),
+  });
+
+  return {
+    async load() {
+      const { bucket, client } = resolveConn();
+      let contents: string;
+      try {
+        const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: objectKey }));
+        if (!res.Body) return null;
+        contents = await res.Body.transformToString("utf-8");
+      } catch (error) {
+        const code = error && typeof error === "object" && "name" in error
+          ? String((error as { name?: unknown }).name)
+          : "";
+        const status = error && typeof error === "object" && "$metadata" in error
+          ? (error.$metadata as { httpStatusCode?: number }).httpStatusCode
+          : undefined;
+        if (code === "NoSuchKey" || status === 404) return null;
+        throw new Error("Unable to read encrypted S3 inventory checkpoint");
+      }
+      return decryptCheckpointEnvelope(key, contents);
+    },
+    async save(checkpoint) {
+      const { bucket, client } = resolveConn();
+      const envelope = encryptCheckpointEnvelope(key, checkpoint);
+      const body = Buffer.from(envelope, "utf8");
+      await client.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: objectKey,
+          Body: body,
+          ContentType: "application/json",
+          ChecksumSHA256: createHash("sha256").update(body).digest("base64"),
+        }),
+      );
+    },
+    async delete() {
+      const { bucket, client } = resolveConn();
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: objectKey }));
+    },
+  };
+}
+
+export function createInventoryCheckpointStore(input: {
+  locator: string;
+  encryptionKey: string;
+}): InventoryCheckpointStore {
+  if (input.locator.startsWith("s3://")) {
+    const objectKey = input.locator.slice("s3://".length);
+    return createEncryptedS3CheckpointStore({
+      objectKey,
+      encryptionKey: input.encryptionKey,
+    });
+  }
+  return createEncryptedFileCheckpointStore({
+    path: input.locator,
+    encryptionKey: input.encryptionKey,
+  });
 }
 
 async function getPageWithRetry(

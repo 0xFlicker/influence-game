@@ -8,6 +8,7 @@ import { readJson, storeJson } from "./payload-storage.js";
 import { renderDownload, renderUpload, verifyRenderObject,RenderObjectIntegrityError } from "./render-object-storage.js";
 import { claimPostgameMedia } from "./postgame-media-worker.js";
 import { postgameMediaPublicArtifactLocations, postgameMediaPublicStorageIdentity } from "./postgame-media-uploads.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 type JobDB=Pick<DrizzleDB,"select"|"insert"|"update">;
 
 export class RenderJobError extends Error {
@@ -72,6 +73,7 @@ export async function queueRenderJob(db:DrizzleDB,id:string) {
   // This durable queued row is also the submission outbox. Adapter admission is
   // fenced by its execution identity; never mark a cloud submission delivered on timeout.
   await db.update(schema.renderJobs).set({state:"queued",updatedAt:time()}).where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.state,"uploading_inputs")));
+  fireAndForgetAsyncJob("render_dispatch", id);
   return renderJobView(await renderJob(db,id));
 }
 export async function claimRenderJob(db:DrizzleDB,id:string,workerId:string,rendererDigest:string,executionId:string) {

@@ -1,3 +1,4 @@
+import { withCloudGameLaunch } from "./cloud-job-dispatcher.js";
 import { championshipGameRoster } from "./championship-game-roster.js";
 import { providerRetryPending } from "./provider-game-retry.js";
 import {freezeLiveVoices} from "./audio-voices.js";
@@ -787,7 +788,12 @@ export async function requestGameStart(
   db: DrizzleDB,
   gameId: string,
 ): Promise<GameStartRequestResult> {
-  return transitionWaitingGameToInProgress(db, gameId);
+  return withCloudGameLaunch(
+    gameId,
+    "game_start",
+    () => transitionWaitingGameToInProgress(db, gameId),
+    (res) => res.ok,
+  );
 }
 
 /** Internal worker-only transition used by deterministic tests and simulations. */

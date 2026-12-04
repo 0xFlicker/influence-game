@@ -1,6 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
+import { fireAndForgetAsyncJob, fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
 
 /** Close the account without archiving characters or changing accepted entries. */
 type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -74,5 +75,7 @@ export async function deleteAccountInTransaction(tx: Transaction, userId: string
   await tx.update(schema.competitionReceipts).set({ ownerDisplayNameSnapshot: null }).where(eq(schema.competitionReceipts.ownerId, userId));
   await tx.update(schema.seasonHonors).set({ agentChampionOwnerNameSnapshot: null }).where(eq(schema.seasonHonors.agentChampionOwnerId, userId));
   await tx.update(schema.seasonHonors).set({ architectChampionOwnerNameSnapshot: null }).where(eq(schema.seasonHonors.architectChampionOwnerId, userId));
+  fireAndForgetAsyncJob("account_deletion", userId, { delaySeconds: 2 });
+  fireAndForgetDiscordRoleSync(userId, { delaySeconds: 2 });
   return { deletedAt };
 }

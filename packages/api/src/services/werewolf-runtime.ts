@@ -208,6 +208,13 @@ export async function abortAllWerewolf() {
   await Promise.all(games.map((game) => game.promise));
 }
 
+export async function waitForWerewolfCompletion(gameId: string): Promise<void> {
+  const running = active.get(gameId);
+  if (running) {
+    await running.promise;
+  }
+}
+
 export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerEpoch: string, agentOverride?: WerewolfAgent) {
   if (active.has(gameId)) throw new Error("Werewolf is already running");
   const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));

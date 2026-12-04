@@ -48,6 +48,19 @@ def process(session, source):
     return output.getvalue()
 
 
+def inspect_rgba_png(png_bytes):
+    from PIL import Image
+    image = Image.open(io.BytesIO(png_bytes))
+    assert image.format == "PNG" and image.mode == "RGBA"
+    alpha_min, alpha_max = image.getchannel("A").getextrema()
+    return {
+        "width": image.size[0],
+        "height": image.size[1],
+        "hasForeground": bool(alpha_max >= 250),
+        "hasTransparentBackground": bool(alpha_min == 0),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path)
@@ -95,18 +108,53 @@ def run_job(session):
             return response.read()
     phase = "claim"
     try:
-        claim = json.loads(request("/claim", json.dumps({"recipe": RECIPE}).encode(), "POST"))
+        claim = json.loads(
+            request("/claim", json.dumps({"recipe": RECIPE, "supportsDirectS3": True}).encode(), "POST")
+        )
         if not claim["claimed"]:
             return
         phase = "source"
-        source = request("/source")
+        if claim.get("directS3") and claim.get("sourceUrl"):
+            source_req = urllib.request.Request(
+                claim["sourceUrl"],
+                method="GET",
+                headers={"User-Agent": "HouseCharacterCutouts/1.0"},
+            )
+            with urllib.request.urlopen(source_req, timeout=120) as response:
+                source = response.read()
+        else:
+            source = request("/source")
         if hashlib.sha256(source).hexdigest() != claim["sourceHash"]:
             raise ValueError("Source digest mismatch")
         phase = "inference"
         started = time.monotonic()
         output = process(session, source)
+        output_sha256 = hashlib.sha256(output).hexdigest()
         phase = "result"
-        request("/result", output, "PUT", "image/png")
+        if claim.get("directS3"):
+            declaration = {
+                "sha256": output_sha256,
+                "byteLength": len(output),
+                **inspect_rgba_png(output),
+            }
+            payload = json.dumps(declaration).encode()
+            target = json.loads(request("/upload-target", payload, "POST"))
+            put_req = urllib.request.Request(
+                target["uploadUrl"],
+                data=output,
+                method="PUT",
+                headers={**target["uploadHeaders"], "User-Agent": "HouseCharacterCutouts/1.0"},
+            )
+            try:
+                with urllib.request.urlopen(put_req, timeout=120) as response:
+                    response.read()
+            except urllib.error.HTTPError as put_err:
+                # 412 PreconditionFailed means identical content-addressed bytes already exist in S3.
+                if put_err.code != 412:
+                    raise
+            request("/finalize", payload, "POST")
+        else:
+            request("/result", output, "PUT", "image/png")
     except Exception as error:
         raise CutoutFailure(phase) from error
     print(json.dumps({"job": job, "recipe": RECIPE, "seconds": time.monotonic() - started,

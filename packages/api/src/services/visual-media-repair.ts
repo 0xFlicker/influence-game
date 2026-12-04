@@ -9,6 +9,7 @@ import { VISUAL_LOCALIZATION_VERSION } from "./visual-scene-localization.js";
 import type { VisualTransaction } from "./visual-execution-boundary.js";
 import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualSceneOperationScope, visualUncertainAttemptScope } from "./visual-render-journal.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 const jobs = schema.visualRepairJobs, versions = schema.visualMediaVersions, publications = schema.visualMediaPublications;
 export type MediaControl = { requestId: string; sceneId: string; expectedVersion: number; previewKey?: string; previewHash?: string } & (
@@ -185,6 +186,16 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
       receipt = { accepted: false, code: error.code, message: error.message };
     }
     await tx.insert(schema.visualMediaRequests).values(await storeFields({ id: randomUUID(), gameId, operatorId, requestId: input.requestId, inputHash: hash, sceneId: input.sceneId, action: input.action, input, receipt, createdAt: new Date().toISOString() }, {"input":"json-gzip"}));
+    return receipt;
+  }).then((receipt) => {
+    if (
+      receipt.accepted
+      && receipt.code === "queued"
+      && "jobId" in receipt
+      && typeof receipt.jobId === "string"
+    ) {
+      fireAndForgetAsyncJob("visual_repair", receipt.jobId);
+    }
     return receipt;
   });
 }

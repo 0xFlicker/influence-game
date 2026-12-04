@@ -64,6 +64,71 @@ export class GameAssetsService {
     return bytes;
   }
 
+  async downloadUrl(gameId: string, assetId: string, actor: GameAssetActor | null) {
+    if (!this.storage.presignDownload) {
+      throw new GameAssetError("asset_direct_unsupported", 501, "Presigned downloads are not enabled for this storage adapter");
+    }
+    if (actor) {
+      const [user] = await this.db.select().from(schema.users).where(eq(schema.users.id, actor.id));
+      if (!user || user.deletedAt) notFound();
+    }
+    const currentGame = await this.game(gameId, actor);
+    const asset = await this.read(currentGame.id, assetId);
+    const signed = await this.storage.presignDownload(asset.objectKey);
+    return {
+      ...signed,
+      sha256: asset.sha256,
+      byteLength: asset.byteLength,
+      contentType: "image/png" as const,
+    };
+  }
+
+  async createStageUpload(
+    gameId: string,
+    actor: GameAssetActor,
+    input: {
+      requestId: string;
+      contentType: "image/png" | "image/jpeg" | "image/webp";
+      byteLength: number;
+      sha256: string;
+    },
+  ) {
+    requireAssetManager(actor);
+    await freshManager(this.db, actor);
+    if (!this.storage.presignStageUpload) {
+      throw new GameAssetError("asset_direct_unsupported", 501, "Presigned uploads are not enabled for this storage adapter");
+    }
+    const stageId = createHash("sha256").update(`${actor.id}:${gameId}:${input.requestId}`).digest("hex").slice(0, 32);
+    const stageKey = `game-assets-staging/${gameId}/${stageId}`;
+    const target = await this.storage.presignStageUpload(stageKey, input.contentType, input.byteLength, input.sha256);
+    return { stageKey, ...target };
+  }
+
+  async commitStagedUpload(
+    gameId: string,
+    actor: GameAssetActor,
+    kind: "upload" | "replace",
+    stageKey: string,
+    contentType: string,
+    mutation: GameAssetMutation,
+    normalize: (bytes: Uint8Array, mime: string) => Promise<NormalizedGameImage>,
+    assetId?: string,
+  ) {
+    requireAssetManager(actor);
+    const expectedStageId = createHash("sha256").update(`${actor.id}:${gameId}:${mutation.requestId}`).digest("hex").slice(0, 32);
+    const expectedStageKey = `game-assets-staging/${gameId}/${expectedStageId}`;
+    if (stageKey !== expectedStageKey) {
+      throw new GameAssetError("asset_invalid", 400, "Stage key does not match actor, game, and requestId");
+    }
+    const stagedBytes = await this.storage.get(stageKey);
+    try {
+      mutation.image = await normalize(stagedBytes, contentType);
+      return await this.mutate(gameId, actor, kind, mutation, assetId);
+    } finally {
+      await this.storage.delete(stageKey).catch(() => {});
+    }
+  }
+
   async mutate(gameId: string, actor: GameAssetActor, kind: Operation["kind"], input: GameAssetMutation, assetId?: string): Promise<{ asset?: Record<string, unknown>; operation: Record<string, unknown> }> {
     requireAssetManager(actor);
     const hash = fingerprint(kind, gameId, assetId, input);

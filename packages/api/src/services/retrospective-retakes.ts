@@ -11,6 +11,7 @@ import {sha256StableJson} from "./stable-hash.js";
 import {audioRecipe, audioSourceHash} from "./audio-source.js";
 import {audioCharacters, audioEstimateUsd} from "./audio-provider.js";
 import {AudioTrackConflict} from "./audio-tracks.js";
+import {fireAndForgetAsyncJob} from "./cloud-job-dispatcher.js";
 
 type DB = DrizzleDB | Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export interface RetrospectiveRetakeDocument {
@@ -89,6 +90,9 @@ export async function queueRetrospectiveRetake(db: DrizzleDB, input: {gameId: st
     const [retake] = await tx.insert(schema.productionRetrospectiveRetakes).values({gameId: input.gameId, actorId: input.actorId,
       sourceEventSequence: state.original.sequence, sourceEventHash: sha256StableJson(state.original), trackId: track!.id, document}).returning();
     return {retakeId: retake!.id, trackId: track!.id, reusedClips: rows.length - 1, generatedClips: 1, estimateUsd: audioEstimateUsd(characters)};
+  }).then((result) => {
+    fireAndForgetAsyncJob("audio_track", result.trackId);
+    return result;
   });
 }
 
