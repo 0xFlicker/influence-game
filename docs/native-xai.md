@@ -36,11 +36,16 @@ model entitlements are unchanged; explicit Grok preferences require admin/sysop.
 Responses requests preserve message ordering and roles, send the original exact
 schema in `text.format`, and use the frozen low/medium/high effort. They request
 available encrypted reasoning with `include`, disable provider response storage,
-and never rely on `previous_response_id`. No search/server tools, tool history,
-OpenAI Flex, summary controls or cache-retention options are sent. Native opaque
-reasoning stays in private response evidence; it is not exposed as authored
-thinking or automatically injected into another decision's context. No direct
-House-call bypasses or `as any` shortcuts.
+and never rely on `previous_response_id`. Seat function tools (`tools` /
+`tool_choice` and intra-turn `function_call` / `function_call_output` items) are
+enabled on `grok-4.3`, `grok-4.5`, `grok-4.6`, and `grok-4.7`, while
+`grok-4.20-multi-agent-0309` remains single-shot (`supportsTools: false`);
+orphaned tool messages are rejected. No search/server tools, OpenAI Flex,
+summary controls or cache-retention options are sent. Native opaque reasoning
+stays in private response evidence (re-passed only within an active intra-turn
+tool loop); it is not exposed as authored thinking or automatically injected
+into another decision's context. No direct House-call bypasses or `as any`
+shortcuts.
 
 The shared exact decoder validates the provider schema and owning semantic
 contract inside the attempt. Complete wrapped JSON may be unwrapped; broken or

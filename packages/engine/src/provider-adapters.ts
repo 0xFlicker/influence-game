@@ -8,6 +8,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { GoogleGenAI } from "@google/genai";
 import { AnthropicProviderAdapter } from "./anthropic-provider-adapter";
 import { GoogleProviderAdapter } from "./google-provider-adapter";
+import { KATANA_MODEL_FACTS } from "./provider-model-facts";
 import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { DEFAULT_LM_STUDIO_TIMEOUT_MS } from "./local-inference";
 import type {
@@ -181,6 +182,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           },
         });
       };
+      const canControlToolChoice = supportsRuntimeToolChoice(adapterRuntime);
       const withActiveTools = (
         base: ModelInvocation<TStructuredValue>,
       ): ModelInvocation<TStructuredValue> => {
@@ -190,9 +192,12 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           return withoutTools;
         }
         if (base.toolExecutor && base.toolExecutor.tools.length > 0 && !base.tools) {
-          return base.toolExecutor.maxToolRounds > 0
-            ? { ...base, tools: base.toolExecutor.tools }
-            : { ...base, tools: base.toolExecutor.tools, toolChoice: "none" };
+          if (base.toolExecutor.maxToolRounds > 0) {
+            return { ...base, tools: base.toolExecutor.tools };
+          }
+          return canControlToolChoice
+            ? { ...base, tools: base.toolExecutor.tools, toolChoice: "none" }
+            : base;
         }
         return base;
       };
@@ -330,15 +335,19 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
               }
 
               // On the final permitted tool round, keep `tools` attached with `toolChoice: "none"`
-              // so the provider must emit the strict structured JSON decision without invalidating
-              // the `[instructions + tools]` KV cache prefix written in Round 1.
+              // when the route supports `tool_choice` so the provider must emit the strict structured
+              // JSON decision without invalidating the `[instructions + tools]` KV cache prefix.
+              // Routes whose documented parameters omit `tool_choice` fall back to omitting `tools`.
               const allowMoreTools = toolRound < toolExecutor.maxToolRounds;
               const { tools: _prevTools, toolChoice: _prevChoice, ...withoutTools } = initialSemanticCall;
               latestSemanticCall = {
                 ...withoutTools,
                 messages: [...workingMessages],
-                tools: toolExecutor.tools,
-                ...(allowMoreTools ? {} : { toolChoice: "none" as const }),
+                ...(allowMoreTools
+                  ? { tools: toolExecutor.tools }
+                  : canControlToolChoice
+                    ? { tools: toolExecutor.tools, toolChoice: "none" as const }
+                    : {}),
               };
               const nextPrepared = adapterRuntime.adapter.compile(
                 latestSemanticCall,
@@ -1087,7 +1096,9 @@ export function compileChatCompletionsRequest(
         strict: true,
       },
     }));
-    if (invocation.toolChoice) body.tool_choice = invocation.toolChoice;
+    if (invocation.toolChoice && supportsRuntimeToolChoice(runtime)) {
+      body.tool_choice = invocation.toolChoice;
+    }
   }
 
   if (invocation.result.kind === "structured") {
@@ -1106,6 +1117,15 @@ function chatJsonSchemaFormat(
     type: "json_schema",
     json_schema: { name, strict, schema },
   };
+}
+
+function supportsRuntimeToolChoice(runtime: ProviderRuntimeDescriptor): boolean {
+  if (!runtime.modelCapabilities.supportsTools) return false;
+  if (runtime.providerProfileId === "katana") {
+    const facts = KATANA_MODEL_FACTS[runtime.modelId];
+    if (facts && !facts.parameters.includes("tool_choice")) return false;
+  }
+  return true;
 }
 
 function requestedReasoningEffort(

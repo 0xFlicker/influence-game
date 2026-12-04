@@ -646,7 +646,7 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
             catalogId: gemini.id,
             providerProfileId: "google",
             modelId: gemini.modelId,
-            modelCapabilities: { ...gemini.capabilities, supportsTools: true },
+            modelCapabilities: gemini.capabilities,
             reasoningPolicy: "medium",
             position: 0,
             role: "primary",
@@ -747,6 +747,248 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
       expect(step2Messages).toContain("KATANA_STEP_1_REASONING");
       expect(step2Messages).toContain('"role":"tool"');
       expect(outcome.value.text).toBe("Chat final");
+    }
+
+    // 5. Native xAI Responses (`reasoning.encrypted_content` + `function_call` -> `function_call_output`, while multi-agent stays single-shot)
+    {
+      const xaiRequests: Array<Record<string, unknown>> = [];
+      const xaiClient = {
+        responses: {
+          create: async (params: Record<string, unknown>) => {
+            xaiRequests.push(structuredClone(params));
+            if (xaiRequests.length === 1) {
+              return {
+                id: "xai-step-1",
+                status: "completed",
+                output: [
+                  {
+                    id: "xai-rs-1",
+                    type: "reasoning",
+                    encrypted_content: "XAI_ENC_1",
+                    summary: [],
+                  },
+                  {
+                    id: "xai-fc-1",
+                    type: "function_call",
+                    call_id: "xai-call-1",
+                    name: "simulate_tally",
+                    arguments: JSON.stringify({ target: "Vera" }),
+                  },
+                ],
+                usage: {
+                  input_tokens: 50,
+                  output_tokens: 20,
+                  output_tokens_details: { reasoning_tokens: 12 },
+                  total_tokens: 70,
+                },
+              };
+            }
+            return {
+              id: "xai-step-2",
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: "xAI final" }],
+                },
+              ],
+              usage: { input_tokens: 80, output_tokens: 10, total_tokens: 90 },
+            };
+          },
+        },
+      } as unknown as OpenAI;
+
+      const grok47 = modelCatalogEntryById("xai:grok-4.7")!;
+      const xaiOutcome = await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Check Vera" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 1,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [
+          {
+            adapter: createProviderAdapter("xai", xaiClient),
+            catalogId: grok47.id,
+            providerProfileId: "xai",
+            modelId: grok47.modelId,
+            modelCapabilities: grok47.capabilities,
+            reasoningPolicy: "medium",
+            position: 0,
+            role: "primary",
+          },
+        ],
+      );
+
+      expect(xaiRequests).toHaveLength(2);
+      expect(xaiRequests[1]!.tools).toEqual(xaiRequests[0]!.tools);
+      expect(xaiRequests[1]!.tool_choice).toBe("none");
+      const xaiStep2Input = JSON.stringify(xaiRequests[1]!.input);
+      expect(xaiStep2Input).toContain("XAI_ENC_1");
+      expect(xaiStep2Input).toContain("function_call_output");
+      expect(xaiOutcome.value.text).toBe("xAI final");
+
+      // Multi-agent route (`supportsTools: false`) strips tools cleanly and runs single-shot.
+      const multiAgentRequests: Array<Record<string, unknown>> = [];
+      const multiAgentClient = {
+        responses: {
+          create: async (params: Record<string, unknown>) => {
+            multiAgentRequests.push(structuredClone(params));
+            return {
+              id: "xai-ma-1",
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: "xAI multi-agent single-shot" }],
+                },
+              ],
+              usage: { input_tokens: 40, output_tokens: 10, total_tokens: 50 },
+            };
+          },
+        },
+      } as unknown as OpenAI;
+      const grokMultiAgent = modelCatalogEntryById("xai:grok-4.20-multi-agent-0309")!;
+      const maOutcome = await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Check Vera" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 1,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [
+          {
+            adapter: createProviderAdapter("xai", multiAgentClient),
+            catalogId: grokMultiAgent.id,
+            providerProfileId: "xai",
+            modelId: grokMultiAgent.modelId,
+            modelCapabilities: grokMultiAgent.capabilities,
+            reasoningPolicy: "medium",
+            position: 0,
+            role: "primary",
+          },
+        ],
+      );
+      expect(multiAgentRequests).toHaveLength(1);
+      expect(multiAgentRequests[0]).not.toHaveProperty("tools");
+      expect(multiAgentRequests[0]).not.toHaveProperty("tool_choice");
+      expect(maOutcome.value.text).toBe("xAI multi-agent single-shot");
+    }
+
+    // 6. Katana routes omitting `tool_choice` (`katana:claude-fable-5-1`) never emit `tool_choice`
+    {
+      const fableRequests: Array<Record<string, unknown>> = [];
+      const fableClient = {
+        chat: {
+          completions: {
+            create: async (params: Record<string, unknown>) => {
+              fableRequests.push(structuredClone(params));
+              if (fableRequests.length === 2) {
+                return {
+                  choices: [
+                    {
+                      finish_reason: "tool_calls",
+                      message: {
+                        role: "assistant",
+                        content: null,
+                        tool_calls: [
+                          {
+                            id: "fable-call-1",
+                            type: "function",
+                            function: {
+                              name: "simulate_tally",
+                              arguments: JSON.stringify({ target: "Vera" }),
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                  usage: { prompt_tokens: 60, completion_tokens: 20, total_tokens: 80 },
+                };
+              }
+              return {
+                choices: [
+                  {
+                    finish_reason: "stop",
+                    message: { role: "assistant", content: "Fable final" },
+                  },
+                ],
+                usage: { prompt_tokens: 70, completion_tokens: 15, total_tokens: 85 },
+              };
+            },
+          },
+        },
+      } as unknown as OpenAI;
+
+      const fableRuntime = {
+        adapter: createProviderAdapter("katana", fableClient),
+        catalogId: "katana:claude-fable-5-1",
+        providerProfileId: "katana" as const,
+        modelId: "claude-fable-5-1",
+        modelCapabilities: {
+          supportsImageInput: true,
+          supportsStructuredOutput: true,
+          supportsTools: true,
+          supportsReasoningEffort: true,
+          supportsToolReasoningEffort: true,
+          usesMaxCompletionTokens: true,
+          supportsTemperature: false,
+          supportsOpenAIResponses: false,
+          supportsPromptCacheRetention: false,
+        },
+        reasoningPolicy: "medium" as const,
+        position: 0,
+        role: "primary" as const,
+      };
+
+      // Single-shot (`maxToolRounds: 0`): omits static `tools` and `tool_choice` rather than sending unsupported `tool_choice: "none"`.
+      await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Priority bid" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 0,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [fableRuntime],
+      );
+      expect(fableRequests[0]).not.toHaveProperty("tools");
+      expect(fableRequests[0]).not.toHaveProperty("tool_choice");
+
+      // Multi-step (`maxToolRounds: 1`): sends `tools` on step 1, then omits `tools` and `tool_choice` on the final synthesis step.
+      const fableLoop = await runToolLoop(
+        {
+          messages: [{ role: "user", content: "Check Vera" }],
+          result: { kind: "text" },
+          outputTokenLimit: 2_048,
+          toolExecutor: {
+            maxToolRounds: 1,
+            tools: sampleTools,
+            executeTool: () => '{"ok":true}',
+          },
+        },
+        [fableRuntime],
+      );
+      expect(fableRequests).toHaveLength(3);
+      expect(fableRequests[1]!.tools).toBeDefined();
+      expect(fableRequests[1]).not.toHaveProperty("tool_choice");
+      expect(fableRequests[2]).not.toHaveProperty("tools");
+      expect(fableRequests[2]).not.toHaveProperty("tool_choice");
+      expect(fableLoop.value.text).toBe("Fable final");
     }
   });
 

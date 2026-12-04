@@ -44,8 +44,11 @@ and [context/thinking docs](https://aistudio.google.com/docs/thinking):
   call to `service_tier: "standard"` without consuming semantic-retry budget and
   puts `entry:<catalogId>:tier:flex` on bounded cooldown (5–15 minutes) while
   Standard stays open. System/developer instructions become `system_instruction`;
-  user/assistant messages become `user_input` / `model_output` steps. Tool history
-  and assistant prefilling are rejected.
+  user/assistant messages become `user_input` / `model_output` steps. Seat
+  function tools (`tools`, `generation_config.tool_choice`, and intra-turn
+  `function_call` / `function_result` steps with preserved `thought` step
+  signatures) are enabled across the six audited Interactions routes; orphaned
+  `function_result` steps and assistant prefilling are rejected.
 - Reasoning uses frozen `low` / `medium` / `high` `generation_config.thinking_level`
   with `thinking_summaries: "auto"`. `generation_config.max_output_tokens` uses
   the standardized reasoning effort floor (`16,384` / `32,768` / `65,536`,

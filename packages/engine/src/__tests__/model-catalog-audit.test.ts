@@ -105,6 +105,21 @@ test("known input, tool, sampling and reasoning restrictions supersede family gu
   expect(modelCatalogEntryById("katana:kimi-k3")?.capabilities).toMatchObject({ supportsTemperature: false, supportsReasoningEffort: true });
   expect(modelCatalogEntryById("katana:glm-5-3-flash-private")?.capabilities).toMatchObject({ supportsReasoningEffort: true, usesMaxCompletionTokens: true });
   expect(modelCatalogEntryById("katana:grok-4-20-multi-agent")?.capabilities.supportsTools).toBe(false);
+  expect(modelCatalogEntryById("xai:grok-4.20-multi-agent-0309")?.capabilities.supportsTools).toBe(false);
+  for (const id of [
+    "xai:grok-4.3",
+    "xai:grok-4.5",
+    "xai:grok-4.6",
+    "xai:grok-4.7",
+    "google:gemini-4-carbon",
+    "google:gemini-4-neon",
+    "google:gemini-4-argon",
+    "google:gemini-4-hydrogen",
+    "google:gemini-3.5-flash-lite",
+    "google:gemini-3.1-flash-lite",
+  ]) {
+    expect(modelCatalogEntryById(id)?.capabilities.supportsTools).toBe(true);
+  }
   expect(modelCatalogEntryById("meta-muse:muse-spark-1.2-contributor")?.metadata.rateCard?.rates).toMatchObject({ inputPer1M: .1, outputPer1M: .2 });
   for (const id of ["openai:gpt-4o-2024-05-13", "openai:gpt-5.4-pro", "openai:o3-deep-research", "katana:qwen3-coder-480b-a35b-private"]) {
     expect(() => normalizeProviderManifest([{ catalogId: id }])).toThrow("incompatible");
