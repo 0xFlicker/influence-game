@@ -976,9 +976,15 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
       });
     }
 
+    const allowedCandidateSet =
+      mode === "jury" && ctx.finalists && ctx.finalists.length > 0
+        ? new Set(ctx.finalists)
+        : aliveSet;
+
     const resolveCandidatePool = (fallbackIds: readonly UUID[]): UUID[] => {
+      const validFallback = fallbackIds.filter((id) => allowedCandidateSet.has(id));
       if (!Array.isArray(args.candidateNames) || args.candidateNames.length === 0) {
-        return [...fallbackIds];
+        return validFallback;
       }
       const ids: UUID[] = [];
       for (const cname of args.candidateNames) {
@@ -987,9 +993,17 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
           warnings.push(`Unknown candidate '${String(cname)}' ignored.`);
           continue;
         }
+        if (!allowedCandidateSet.has(found.id)) {
+          warnings.push(
+            mode === "jury"
+              ? `Candidate ${found.name} is not a finalist; ignored.`
+              : `Candidate ${found.name} is not a remaining contestant; ignored.`,
+          );
+          continue;
+        }
         if (!ids.includes(found.id)) ids.push(found.id);
       }
-      return ids.length > 0 ? ids : [...fallbackIds];
+      return ids.length > 0 ? ids : validFallback;
     };
 
     const missingLivingVoters = aliveIds
@@ -1149,6 +1163,10 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
         const empoweredId = ctx.twoNamesBoard?.empoweredId ?? ctx.empoweredId ?? null;
         const totals: Record<UUID, number> = { [firstId]: 0, [secondId]: 0 };
         for (const b of resolvedBallots) {
+          if (!aliveSet.has(b.voterId)) {
+            warnings.push(`Exited player ${b.voterName} cannot cast a Two Names ballot; ignored.`);
+            continue;
+          }
           if (b.voterId === firstId || b.voterId === secondId) {
             warnings.push(`Nominee ${b.voterName} does not cast an ordinary Two Names ballot; ignored.`);
             continue;
@@ -1254,6 +1272,10 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
         for (const id of poolIds) totals.set(id, 0);
         let empoweredTiebreakTarget: UUID | null = null;
         for (const b of resolvedBallots) {
+          if (!aliveSet.has(b.voterId)) {
+            warnings.push(`Exited player ${b.voterName} cannot cast a Council vote; ignored.`);
+            continue;
+          }
           if (poolIds.includes(b.voterId)) {
             warnings.push(`Council candidate ${b.voterName} does not cast a normal Council vote; ignored.`);
             continue;

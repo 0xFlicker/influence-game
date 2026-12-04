@@ -2126,5 +2126,82 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
     expect(exitParsed.outcome).toBe("clear");
     expect(exitParsed.projectedSelected).toBe("Mira");
     expect(exitParsed.warnings.some((w) => w.includes("Exited player Vera cannot cast an endgame exit ballot"))).toBe(true);
+
+    // Council & Two Names mid-game after Nyx has been eliminated:
+    const midGameBridge = createSeatToolBridge({
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      phaseContext: {
+        gameId: "mid-game-tally-fence",
+        round: 2,
+        phase: Phase.COUNCIL,
+        selfId: "atlas-id",
+        selfName: "Atlas",
+        empoweredId: "atlas-id",
+        alivePlayers: [
+          { id: "atlas-id", name: "Atlas" },
+          { id: "mira-id", name: "Mira" },
+          { id: "vera-id", name: "Vera" },
+          { id: "sage-id", name: "Sage" },
+        ],
+        councilCandidates: ["vera-id", "sage-id"],
+        publicMessages: [],
+        mingleMessages: [],
+      },
+      allPlayers: [...CAST],
+      beliefLedger: createOpeningBeliefLedger(),
+    });
+
+    const councilRaw = midGameBridge.execute("simulate_tally", {
+      mode: "council",
+      ballots: [
+        { voterName: "Mira", targetName: "Vera", polarity: null },
+        { voterName: "Nyx", targetName: "Sage", polarity: null },
+      ],
+      candidateNames: null,
+    });
+    const councilParsed = JSON.parse(councilRaw) as {
+      ok: boolean;
+      totals: Array<{ player: string; votes: number }>;
+      outcome: string;
+      projectedSelected: string | null;
+      warnings: string[];
+    };
+    expect(councilParsed.ok).toBe(true);
+    expect(councilParsed.totals).toEqual([
+      { player: "Vera", votes: 1 },
+      { player: "Sage", votes: 0 },
+    ]);
+    expect(councilParsed.outcome).toBe("clear");
+    expect(councilParsed.projectedSelected).toBe("Vera");
+    expect(
+      councilParsed.warnings.some((w) => w.includes("Exited player Nyx cannot cast a Council vote")),
+    ).toBe(true);
+
+    const twoNamesRaw = midGameBridge.execute("simulate_tally", {
+      mode: "two_names",
+      ballots: [
+        { voterName: "Mira", targetName: "Vera", polarity: null },
+        { voterName: "Nyx", targetName: "Sage", polarity: null },
+      ],
+      candidateNames: ["Vera", "Sage"],
+    });
+    const twoNamesParsed = JSON.parse(twoNamesRaw) as {
+      ok: boolean;
+      totals: Array<{ player: string; votes: number }>;
+      outcome: string;
+      projectedEliminated: string | null;
+      warnings: string[];
+    };
+    expect(twoNamesParsed.ok).toBe(true);
+    expect(twoNamesParsed.totals).toEqual([
+      { player: "Vera", votes: 1 },
+      { player: "Sage", votes: 0 },
+    ]);
+    expect(twoNamesParsed.outcome).toBe("clear");
+    expect(twoNamesParsed.projectedEliminated).toBe("Vera");
+    expect(
+      twoNamesParsed.warnings.some((w) => w.includes("Exited player Nyx cannot cast a Two Names ballot")),
+    ).toBe(true);
   });
 });
