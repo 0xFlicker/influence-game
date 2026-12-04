@@ -11,6 +11,7 @@ import {
   assertGameTurnCommitDraftV1,
   assertGameTurnIntentV1,
 } from "../durable-game-turn";
+import { createStagedAgents } from "../durable-game-runner";
 import { GameRunner } from "../game-runner";
 import { TemplateHouseInterviewer } from "../house-interviewer";
 import { durableProviderLogicalCallId, ProviderDeferredError, ProviderUnavailableError } from "../provider-execution";
@@ -2177,4 +2178,85 @@ it("freezes document-side passiveEmbeddedSequences so post-restart embedding enr
 
   await runner2.run();
   expect(alphaRecallCounts).toEqual([0, 0]);
+});
+
+it("createStagedAgents preserves full cast so finalists can update belief ledger entries for jurors and eliminated players", async () => {
+  class FinalistCognitionAgent extends MockAgent {
+    getBeliefLedger() {
+      return createOpeningBeliefLedger();
+    }
+
+    override async getPlea(ctx: PhaseContext) {
+      (this as unknown as import("../game-runner.types").IAgent).commitCognitionCandidate?.({
+        posture: "Court Vera on the jury while addressing Nyx's early exit.",
+        beliefUpdates: [
+          {
+            player: "Vera",
+            stance: "trusted_ally",
+            trust: 2,
+            commitment: "Promised her jury vote in Round 2",
+            threatRead: null,
+          },
+          {
+            player: "Nyx",
+            stance: "suspect",
+            trust: -1,
+            commitment: null,
+            threatRead: "Pre-jury boot whose exit framed Round 1",
+          },
+        ],
+      });
+      return super.getPlea(ctx);
+    }
+  }
+
+  const agents = new Map<string, import("../game-runner.types").IAgent>([
+    ["atlas-id", new FinalistCognitionAgent("atlas-id", "Atlas")],
+    ["mira-id", new FinalistCognitionAgent("mira-id", "Mira")],
+    ["vera-id", new FinalistCognitionAgent("vera-id", "Vera")],
+    ["nyx-id", new FinalistCognitionAgent("nyx-id", "Nyx")],
+  ]);
+  const initialContinuity = [
+    {
+      version: 3 as const,
+      playerId: "atlas-id",
+      playerName: "Atlas",
+      beliefLedger: createOpeningBeliefLedger(),
+      sceneTacticalNotes: [],
+    },
+  ];
+  const staged = createStagedAgents(agents, initialContinuity);
+
+  await staged.agents.get("atlas-id")!.getPlea({
+    gameId: "staged-finale-cast",
+    round: 4,
+    phase: Phase.PLEA,
+    selfId: "atlas-id",
+    selfName: "Atlas",
+    alivePlayers: [
+      { id: "atlas-id", name: "Atlas" },
+      { id: "mira-id", name: "Mira" },
+    ],
+    finalists: ["atlas-id", "mira-id"],
+    jury: [
+      { playerId: "vera-id", playerName: "Vera", eliminatedRound: 3 },
+    ],
+    publicMessages: [],
+    mingleMessages: [],
+  });
+
+  const atlasCapsule = staged.readContinuity().find((c) => c.playerId === "atlas-id");
+  expect(atlasCapsule?.beliefLedger.posture).toBe(
+    "Court Vera on the jury while addressing Nyx's early exit.",
+  );
+  expect(
+    atlasCapsule?.beliefLedger.entries.map((e) => ({
+      id: e.targetPlayerId,
+      name: e.targetPlayerName,
+      stance: e.stance,
+    })),
+  ).toEqual([
+    { id: "nyx-id", name: "Nyx", stance: "suspect" },
+    { id: "vera-id", name: "Vera", stance: "trusted_ally" },
+  ]);
 });

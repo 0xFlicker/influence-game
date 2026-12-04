@@ -240,7 +240,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           };
         },
         maxAttempts: options.maxAttempts,
-        dispatch: async ({ attemptOrdinal, requestOptions, serviceTier, checkpoint }) => {
+        dispatch: async ({ attemptOrdinal, requestOptions, serviceTier, checkpoint, reserveContinuation }) => {
           const key = `${runtime.catalogId}:${attemptOrdinal}`;
           const compiled = compiledByAttempt.get(key);
           const initialSemanticCall =
@@ -290,7 +290,15 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
             const workingMessages: ModelInvocationMessage[] = [...initialSemanticCall.messages];
             const toolExchangeHistory: ModelToolExchangeRecord[] = [];
             const nativeExchangeResponses: unknown[] = [outcome.nativeResponse];
+            const hasCompleteRoundUsage = (acct?: ProviderAttemptAccountingFacts): boolean =>
+              Boolean(
+                acct?.usage
+                  && acct.usage.promptTokens !== undefined
+                  && acct.usage.completionTokens !== undefined
+                  && !acct.partialUsage,
+              );
             let accumulatedAccounting = outcome.accounting;
+            let allDispatchedRoundsHaveUsage = hasCompleteRoundUsage(outcome.accounting);
             let accumulatedReasoning = outcome.reasoning;
             let toolRound = 0;
 
@@ -313,6 +321,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
                 }),
               });
 
+              let continuationDispatched = false;
               try {
                 for (const [callIdx, callItem] of outcome.toolCalls.entries()) {
                   const callId = callItem.id ?? `call_${toolRound}_${callIdx}`;
@@ -362,21 +371,52 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
                   latestSemanticCall,
                   adapterRuntime,
                 );
+                await reserveContinuation?.({
+                  round: toolRound,
+                  preparedRequest: {
+                    transport: nextPrepared.transport,
+                    providerProfileId: runtime.providerProfileId,
+                    catalogId: runtime.catalogId,
+                    model: runtime.modelId,
+                    body: nextPrepared.body,
+                  },
+                });
+                continuationDispatched = true;
                 const nextOutcome = await dispatchOnce(nextPrepared);
                 nativeExchangeResponses.push(nextOutcome.nativeResponse);
+                allDispatchedRoundsHaveUsage =
+                  allDispatchedRoundsHaveUsage && hasCompleteRoundUsage(nextOutcome.accounting);
                 accumulatedAccounting = mergeProviderAccounting(
                   accumulatedAccounting,
                   nextOutcome.accounting,
                 );
+                if (accumulatedAccounting && !allDispatchedRoundsHaveUsage) {
+                  accumulatedAccounting = { ...accumulatedAccounting, partialUsage: true };
+                }
                 accumulatedReasoning = mergeProviderReasoning(
                   accumulatedReasoning,
                   nextOutcome.reasoning,
                 );
                 outcome = nextOutcome;
               } catch (continuationError) {
-                if (accumulatedAccounting && continuationError && typeof continuationError === "object") {
-                  (continuationError as { priorAccounting?: ProviderAttemptAccountingFacts }).priorAccounting =
-                    accumulatedAccounting;
+                if (continuationError && typeof continuationError === "object") {
+                  const errTarget = continuationError as {
+                    priorAccounting?: ProviderAttemptAccountingFacts;
+                    continuationNotDispatched?: boolean;
+                    continuationDispatched?: boolean;
+                    priorRoundsHadCompleteUsage?: boolean;
+                  };
+                  if (accumulatedAccounting) {
+                    errTarget.priorAccounting = allDispatchedRoundsHaveUsage
+                      ? accumulatedAccounting
+                      : { ...accumulatedAccounting, partialUsage: true };
+                  }
+                  if (continuationDispatched) {
+                    errTarget.continuationDispatched = true;
+                    errTarget.priorRoundsHadCompleteUsage = allDispatchedRoundsHaveUsage;
+                  } else {
+                    errTarget.continuationNotDispatched = true;
+                  }
                 }
                 throw continuationError;
               }

@@ -406,6 +406,8 @@ export interface ProviderAttemptUsageFacts {
  */
 export interface ProviderAttemptAccountingFacts {
   usage?: ProviderAttemptUsageFacts;
+  /** True when at least one dispatched round in a multi-round turn did not report complete token usage. */
+  partialUsage?: boolean;
   actualCostMicrousd?: number;
   actualCostSource?: "provider_actual" | "router_actual";
   providerNativeUnit?: string;
@@ -516,12 +518,20 @@ export interface ProviderExecutionHooks {
   ): Promise<number> | number;
   /** Future durable authority hook. Throwing prevents the network dispatch. */
   onReserve?(intent: ProviderAttemptIntent): Promise<void> | void;
+  /** Budget/authority admission before dispatching an intra-turn tool continuation. */
+  onReserveContinuation?(
+    continuation: ProviderAttemptContinuationIntent,
+  ): Promise<void> | void;
   /** Persist completed intra-turn exchange evidence and spend before dispatching a tool continuation. */
   onCheckpoint?(checkpoint: ProviderAttemptCheckpoint): Promise<void> | void;
   /** Future durable terminal journal hook. */
   onTerminal?(
     record: ProviderAttemptRecord,
   ): Promise<ProviderTerminalReceipt | void> | ProviderTerminalReceipt | void;
+}
+
+export interface ProviderAttemptContinuationIntent extends ProviderAttemptIntent {
+  round: number;
 }
 
 export interface ProviderAttemptCheckpoint extends ProviderAttemptIntent {
@@ -571,6 +581,10 @@ export interface ExecuteProviderCallOptions<TResponse, TValue> {
       round: number;
       accounting?: ProviderAttemptAccountingFacts;
       requestId?: string;
+    }): Promise<void>;
+    reserveContinuation?(input: {
+      round: number;
+      preparedRequest: ProviderPreparedRequest;
     }): Promise<void>;
   }): Promise<TResponse>;
   validate(response: TResponse): ProviderCandidateValidation<TValue>;
@@ -1035,6 +1049,7 @@ export class ProviderLogicalCallExecution {
 
       let capturedRecord: Omit<ProviderAttemptRecord, "disposition">;
       let usableResult: { value: TValue } | undefined;
+      let continuationAdmissionError: unknown;
       let dispatchResult!:
         | { status: "success"; response: TResponse }
         | {
@@ -1076,6 +1091,31 @@ export class ProviderLogicalCallExecution {
               rawExchanges,
             });
           },
+          reserveContinuation: async ({ round, preparedRequest: nextRawRequest }) => {
+            providerAdmissionGuard.getStore()?.();
+            if (!this.hooks?.onReserveContinuation) return;
+            const nextBody = asRecord(nextRawRequest.body);
+            const effectiveContinuationRequest = forceStandard
+              && ((nextRawRequest.providerProfileId === "openai" && nextBody.service_tier === "flex")
+                || (nextRawRequest.providerProfileId === "google" && nextBody.service_tier === "flex"))
+              ? { ...nextRawRequest, body: { ...nextBody, service_tier: standardServiceTier } }
+              : nextRawRequest;
+            const sanitizedNextRequest = transportCapture.images
+              ? await transportCapture.images.evidence(
+                  sanitizePreparedRequest(effectiveContinuationRequest),
+                )
+              : sanitizePreparedRequest(effectiveContinuationRequest);
+            try {
+              await this.hooks.onReserveContinuation({
+                ...intent,
+                round,
+                preparedRequest: sanitizedNextRequest,
+              });
+            } catch (admissionErr) {
+              continuationAdmissionError = admissionErr;
+              throw admissionErr;
+            }
+          },
         });
         dispatchResult = { status: "success", response };
       } catch (error) {
@@ -1101,19 +1141,34 @@ export class ProviderLogicalCallExecution {
         }
         if (transportCapture.errorClass && !outcome.errorClass) outcome.errorClass = transportCapture.errorClass;
         if (transportCapture.errorCode && !outcome.errorCode) outcome.errorCode = transportCapture.errorCode;
+        const errRecord = asRecord(error);
         const priorAccounting = extractProviderAttemptAccounting(
-          asRecord(error).priorAccounting,
+          errRecord.priorAccounting,
         );
-        const terminalAccounting = extractProviderAttemptAccounting(
-          asRecord(error).accounting,
-          rawResponse.body,
-          asRecord(error).nativeResponse,
-          error,
-        );
-        const accounting = mergeProviderAccounting(
+        const continuationNotDispatched = errRecord.continuationNotDispatched === true;
+        const continuationDispatched = errRecord.continuationDispatched === true;
+        const terminalAccounting = continuationNotDispatched
+          ? undefined
+          : extractProviderAttemptAccounting(
+              errRecord.accounting,
+              rawResponse.body,
+              errRecord.nativeResponse,
+              error,
+            );
+        let accounting = mergeProviderAccounting(
           priorAccounting,
           terminalAccounting,
         );
+        if (
+          continuationDispatched &&
+          accounting &&
+          (errRecord.priorRoundsHadCompleteUsage === false ||
+            !terminalAccounting?.usage ||
+            terminalAccounting.usage.promptTokens === undefined ||
+            terminalAccounting.usage.completionTokens === undefined)
+        ) {
+          accounting = { ...accounting, partialUsage: true };
+        }
         const requestId = sanitizeProviderRequestId(
           requestIdFromError(error, transportCapture.response),
           transportCapture.credentialValues,
@@ -1237,11 +1292,13 @@ export class ProviderLogicalCallExecution {
       const flexFailover = isFlexCapacityFailure(capturedRecord);
       const contextRetry = capturedRecord.outcome.kind === "context_overflow"
         && options.adaptContext === true && (capturedRecord.context?.revision ?? 0) < 3;
-      const willRetry = flexFailover || contextRetry ||
+      const willRetry = continuationAdmissionError === undefined && (
+        flexFailover || contextRetry ||
         capturedRecord.outcome.kind !== "usable" &&
         capturedRecord.outcome.retryable &&
         !capturedRecord.outcome.retryAfterMs &&
-        localAttempt < maxAttempts;
+        localAttempt < maxAttempts
+      );
       const acceptedValue = usableResult && this.hooks?.onTerminal
         ? boundedAcceptedValue(sanitizeProviderEvidence(
             usableResult.value,
@@ -1280,6 +1337,9 @@ export class ProviderLogicalCallExecution {
         this.cooldowns.set(record.preparedRequest.catalogId, this.now() + record.outcome.retryAfterMs);
       }
       const terminalReceipt = await this.hooks?.onTerminal?.(record);
+      if (continuationAdmissionError !== undefined) {
+        throw continuationAdmissionError;
+      }
       const contextIdentity = record.context ?? (record.coordinate.semantic.kind === "context_compaction" ? record.coordinate.semantic : undefined);
       if (contextIdentity) this.contextAttempts.push({ catalogId: record.preparedRequest.catalogId!,
         sourceHash: contextIdentity.sourceHash, revision: contextIdentity.revision, outcome: record.outcome.kind });
@@ -1565,6 +1625,9 @@ export function mergeProviderAccounting(
   return {
     ...first,
     ...second,
+    ...((first.partialUsage || second.partialUsage)
+      ? { partialUsage: true }
+      : {}),
     ...(u1 || u2
       ? {
           usage: {

@@ -16,7 +16,7 @@ const PRICES: Record<string, { input: number; output: number }> = {
   "katana:grok-4-3": { input: 2.76, output: 5.50 },
   "google:gemini-embedding-2": { input: 0.20, output: 0 },
 };
-type Entry = { attemptId: string; catalogId: string; reservedUsd: number; framingAdjustmentUsd?: number; usageEstimateUsd: number | null; providerActualUsd: number | null; status: "reserved" | "settled" };
+type Entry = { attemptId: string; catalogId: string; reservedUsd: number; framingAdjustmentUsd?: number; continuationRounds?: number[]; usageEstimateUsd: number | null; providerActualUsd: number | null; status: "reserved" | "settled" };
 type Ledger = { version: 1; capUsd: number; framingReserveTokens?: number; entries: Entry[] };
 
 function outputLimit(body: unknown): number {
@@ -66,6 +66,38 @@ export class EvaluationBudget {
             framingAdjustmentUsd: 0, usageEstimateUsd: null, providerActualUsd: null, status: "reserved" });
         });
         await base.onReserve?.(intent);
+      },
+      onReserveContinuation: async continuation => {
+        const reservation = reserveFor(continuation);
+        let added = false;
+        await this.withLedger(async ledger => {
+          if (ledger.capUsd !== this.capUsd) throw new Error(`Budget ledger cap mismatch (${ledger.capUsd} vs ${this.capUsd})`);
+          const entry = ledger.entries.find(item => item.attemptId === continuation.attemptId);
+          if (!entry) throw new Error(`Missing initial evaluation budget reservation for attempt ${continuation.attemptId}`);
+          if (entry.continuationRounds?.includes(continuation.round)) return;
+          const committed = ledger.entries.reduce((sum, item) => sum + committedUsd(item), 0);
+          if (committed + reservation.usd > ledger.capUsd + 1e-12) {
+            throw new Error(
+              `Evaluation budget exhausted: $${committed.toFixed(6)} committed; $${reservation.usd.toFixed(6)} required; $${ledger.capUsd.toFixed(2)} cap`,
+            );
+          }
+          entry.reservedUsd += reservation.usd;
+          entry.continuationRounds = [...(entry.continuationRounds ?? []), continuation.round];
+          added = true;
+        });
+        try {
+          await base.onReserveContinuation?.(continuation);
+        } catch (error) {
+          if (added) {
+            await this.withLedger(async ledger => {
+              const entry = ledger.entries.find(item => item.attemptId === continuation.attemptId);
+              if (!entry || entry.status !== "reserved") return;
+              entry.reservedUsd = Math.max(0, entry.reservedUsd - reservation.usd);
+              entry.continuationRounds = (entry.continuationRounds ?? []).filter(r => r !== continuation.round);
+            });
+          }
+          throw error;
+        }
       },
       onTerminal: async record => {
         const receipt = await base.onTerminal?.(record);
@@ -140,8 +172,8 @@ export class EvaluationBudget {
       if (usage && [usage.promptTokens, usage.completionTokens, usage.reasoningTokens].some(value => value !== undefined && (!Number.isFinite(value) || value < 0))) {
         throw new Error("Invalid provider token usage in evaluation ledger");
       }
-      if (!usage || usage.promptTokens === undefined || usage.completionTokens === undefined) {
-        if (entry.providerActualUsd !== null) entry.status = "settled";
+      if (accounting?.partialUsage || !usage || usage.promptTokens === undefined || usage.completionTokens === undefined) {
+        if (!accounting?.partialUsage && entry.providerActualUsd !== null) entry.status = "settled";
         return;
       }
       const rates = PRICES[entry.catalogId]!;

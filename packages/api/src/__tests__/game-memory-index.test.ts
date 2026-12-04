@@ -569,6 +569,7 @@ describe("game_memory_index PostgreSQL pgvector + seat privacy + lifecycle purge
     const wolfContinuity = recovered.get(firstPackStep.request.actorId);
     expect(wolfContinuity?.beliefLedger.posture).toBe("Frame Atlas if night kill lands.");
     expect(wolfContinuity?.tacticalNotes[0]?.note).toBe("Let partner speak first on Day 1.");
+    expect(wolfContinuity?.tacticalNotes[0]?.phase).toBe("night");
     expect(wolfContinuity?.beliefLedger.entries[0]?.targetPlayerName).toBe("Atlas");
 
     // Cognitive artifact write works without a game_players row and enforces owner-only read policy!
@@ -1298,5 +1299,137 @@ describe("game_memory_index PostgreSQL pgvector + seat privacy + lifecycle purge
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("filters Werewolf historical recall to round < currentDay before ranking and limit truncation", async () => {
+    const { nextWerewolfStep, werewolfFallback } = await import("@influence/engine/werewolf");
+    const gameId = crypto.randomUUID();
+    const ownerEpoch = `epoch-${crypto.randomUUID()}`;
+    await insertGame(db, { id: gameId, slug: gameId, status: "in_progress" });
+    await db
+      .update(schema.games)
+      .set({ gameKind: "werewolf", gameKernel: null })
+      .where(eq(schema.games.id, gameId));
+    await insertOwner(db, gameId, { ownerEpoch });
+
+    const wwPlayers = [
+      { id: "ww-h0", name: "Atlas", personality: "Calm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-h1", name: "Mira", personality: "Warm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-h2", name: "Vera", personality: "Sharp", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-h3", name: "Sage", personality: "Quiet", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-h4", name: "Kael", personality: "Bold", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-h5", name: "Lyra", personality: "Alert", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-h6", name: "Jace", personality: "Direct", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-h7", name: "Wren", personality: "Patient", backstory: "", strategy: "", avatarUrl: null },
+    ];
+    const roster = wwPlayers.map((p) => ({ id: p.id, name: p.name }));
+    const offlineEmbedder = new GeminiMemoryEmbedder({ apiKey: "" });
+
+    const start = startWerewolf(gameId, wwPlayers, werewolfConfig("two_wolves"), "ww-hist-limit-seed");
+    let cur = replayWerewolf([start]);
+    const events: WerewolfEvent[] = [start];
+    const appendEv = (data: Parameters<typeof werewolfEvent>[1]) => {
+      const ev = werewolfEvent(cur, data);
+      events.push(ev);
+      cur = replayWerewolf(events);
+    };
+
+    // Day 0: Mira utters 1 historical public quote
+    for (const id of cur.aliveIds) {
+      appendEv({
+        type: "werewolf.action_accepted",
+        payload: {
+          actorId: id,
+          action: "introduce",
+          legalTargetIds: [],
+          decision: {
+            kind: "speech",
+            text:
+              id === "ww-h1"
+                ? "DAY0_HISTORICAL_CLAIM: Mira claims seer and clears Vera."
+                : null,
+            cue: null,
+          },
+          fallback: null,
+        },
+      });
+    }
+
+    // Advance into Day 1 discussion and emit 10 higher-scoring Day 1 speeches (> limit: 8)
+    let day1Speeches = 0;
+    while (day1Speeches < 10) {
+      const step = nextWerewolfStep(cur);
+      if (step.kind === "event") {
+        appendEv(step.event);
+      } else if (step.kind === "action") {
+        if (cur.day === 1 && cur.phase === "day" && step.request.action === "conversation") {
+          day1Speeches += 1;
+          appendEv({
+            type: "werewolf.action_accepted",
+            payload: {
+              ...step.request,
+              decision: {
+                kind: "conversation",
+                text: `DAY1_CHATTER_${day1Speeches}: Mira seer claim suspect vote Mira seer claim.`,
+                cue: null,
+                recipientId: null,
+                replyToContributionId: null,
+              },
+              fallback: null,
+            },
+          });
+        } else {
+          appendEv({
+            type: "werewolf.action_accepted",
+            payload: {
+              ...step.request,
+              decision: werewolfFallback(cur, step.request),
+              fallback: "provider_unavailable",
+            },
+          });
+        }
+      } else {
+        break;
+      }
+    }
+
+    for (const ev of events) {
+      await db.insert(schema.werewolfEvents).values({
+        gameId,
+        sequence: ev.sequence,
+        event: ev,
+      });
+    }
+
+    await indexWerewolfDialogueEvents({
+      db,
+      gameId,
+      ownerEpoch,
+      events,
+      embedder: offlineEmbedder,
+    });
+
+    const recalled = await resolveWerewolfTurnRecall({
+      db,
+      gameId,
+      ownerEpoch,
+      actionSlot: cur.sequence + 1,
+      actorId: "ww-h0",
+      currentDay: 1,
+      roster,
+      query: {
+        actorId: "ww-h0",
+        queryText: "Mira seer claim suspect vote",
+        filterScopes: ["public"],
+        maxRoundExclusive: 1,
+        limit: 8,
+      },
+      embedder: offlineEmbedder,
+    });
+
+    expect(recalled).toBeDefined();
+    expect(recalled).toHaveLength(1);
+    expect(recalled![0]!.round).toBe(0);
+    expect(recalled![0]!.dialogueText).toContain("DAY0_HISTORICAL_CLAIM");
   });
 });

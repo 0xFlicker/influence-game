@@ -124,13 +124,15 @@ export async function loadWerewolfSeatContinuity(
     const cleanAction = row.action.startsWith("werewolf.")
       ? row.action.slice("werewolf.".length)
       : row.action;
+    const rawPhase = phaseBySequence.get(row.eventSequence) ?? "day";
+    const observationPhase = rawPhase === "pack" ? "night" : rawPhase;
     const updated = applyWerewolfCognitionUpdate({
       current: prev,
       candidate: extracted.candidate,
       selfId: row.actorId,
       roster,
       day: row.round ?? 0,
-      phase: phaseBySequence.get(row.eventSequence) ?? "day",
+      phase: observationPhase,
       action: cleanAction,
       eventSequence: row.eventSequence,
     });

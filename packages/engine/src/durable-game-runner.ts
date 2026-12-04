@@ -181,6 +181,7 @@ export function capturePlayerContinuity(
 function stagedAgent(
   agent: IAgent,
   initial: PlayerContinuityCapsule | null,
+  fullRoster: ReadonlyArray<{ id: UUID; name: string }>,
   providerBindings: readonly GameTurnIntentV1["providerSubcalls"][number][],
   providerTurnId: string | null,
   acceptedProviderCallIds: Set<string>,
@@ -253,7 +254,7 @@ function stagedAgent(
       const round = context?.round ?? lastTurnContext?.round ?? 1;
       const phase = context?.phase ?? lastTurnContext?.phase ?? Phase.INIT;
       const action = context?.action ?? "turn";
-      const roster = context?.roster ?? lastTurnContext?.roster ?? [];
+      const roster = context?.roster ?? lastTurnContext?.roster ?? [...fullRoster];
       const result = applyCognitionTurnUpdate(beliefLedger, sceneTacticalNotes ?? [], {
         selfId: agent.id,
         round,
@@ -288,10 +289,14 @@ function stagedAgent(
         if (!isActive()) throw new Error("Durable scratch turn is no longer active");
         const maybeCtx = args[0] as PhaseContext | undefined;
         if (maybeCtx && typeof maybeCtx.round === "number" && Array.isArray(maybeCtx.alivePlayers)) {
+          const rosterById = new Map<UUID, string>();
+          for (const p of fullRoster) rosterById.set(p.id, p.name);
+          for (const p of maybeCtx.alivePlayers) rosterById.set(p.id, p.name);
+          for (const j of maybeCtx.jury ?? []) rosterById.set(j.playerId, j.playerName);
           lastTurnContext = {
             round: maybeCtx.round,
             phase: maybeCtx.phase,
-            roster: maybeCtx.alivePlayers.map((p) => ({ id: p.id, name: p.name })),
+            roster: Array.from(rosterById, ([id, name]) => ({ id, name })),
           };
         }
         const providerBinding = providerBindings[providerBindingIndex++] ?? null;
@@ -363,10 +368,15 @@ export function createStagedAgents(
   const acceptedProviderCallIds = new Set<string>();
   const readers: Array<() => PlayerContinuityCapsule | null> = [];
   const staged = new Map<UUID, IAgent>();
+  const fullRoster = Array.from(agents.values(), (entry) => ({
+    id: entry.id,
+    name: entry.name,
+  }));
   for (const [id, agent] of agents) {
     const wrapped = stagedAgent(
       agent,
       capsules.get(id) ?? null,
+      fullRoster,
       providerBindingsByActor.get(id) ?? [],
       providerTurnId,
       acceptedProviderCallIds,

@@ -2044,4 +2044,87 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
     ).rejects.toBeInstanceOf(MemoryReceiptPersistenceError);
     expect(fallbackCalls).toBe(0);
   });
+
+  it("restricts simulate_tally jury ballots to seated jurors and endgame_exit ballots to remaining players", () => {
+    const ctx: PhaseContext = {
+      gameId: "jury-tally-fence",
+      round: 4,
+      phase: Phase.JURY_VOTE,
+      selfId: "vera-id",
+      selfName: "Vera",
+      alivePlayers: [
+        { id: "atlas-id", name: "Atlas" },
+        { id: "mira-id", name: "Mira" },
+      ],
+      finalists: ["atlas-id", "mira-id"],
+      jury: [
+        { playerId: "vera-id", playerName: "Vera", eliminatedRound: 2 },
+        { playerId: "sage-id", playerName: "Sage", eliminatedRound: 3 },
+      ],
+      publicMessages: [],
+      mingleMessages: [],
+    };
+
+    const bridge = createSeatToolBridge({
+      selfId: "vera-id",
+      selfName: "Vera",
+      phaseContext: ctx,
+      allPlayers: [...CAST],
+      beliefLedger: createOpeningBeliefLedger(),
+    });
+    const juryRaw = bridge.execute("simulate_tally", {
+      mode: "jury",
+      ballots: [
+        { voterName: "Vera", targetName: "Atlas", polarity: null },
+        { voterName: "Sage", targetName: "Mira", polarity: null },
+        { voterName: "Atlas", targetName: "Atlas", polarity: null },
+        { voterName: "Nyx", targetName: "Atlas", polarity: null },
+      ],
+      candidateNames: null,
+    });
+    const juryParsed = JSON.parse(juryRaw) as {
+      ok: boolean;
+      eligibleTargets: string[];
+      eligibleVoters: string[];
+      totals: Array<{ player: string; votes: number }>;
+      outcome: string;
+      projectedSelected: string | null;
+      warnings: string[];
+    };
+    expect(juryParsed.ok).toBe(true);
+    expect(juryParsed.eligibleTargets).toEqual(["Atlas", "Mira"]);
+    expect(juryParsed.eligibleVoters).toEqual(["Vera", "Sage"]);
+    expect(juryParsed.totals).toEqual([
+      { player: "Atlas", votes: 1 },
+      { player: "Mira", votes: 1 },
+    ]);
+    expect(juryParsed.outcome).toBe("tie");
+    expect(juryParsed.projectedSelected).toBeNull();
+    expect(juryParsed.warnings.some((w) => w.includes("Finalist Atlas cannot cast a jury ballot"))).toBe(true);
+    expect(juryParsed.warnings.some((w) => w.includes("Voter Nyx is not an active juror"))).toBe(true);
+
+    const exitRaw = bridge.execute("simulate_tally", {
+      mode: "endgame_exit",
+      ballots: [
+        { voterName: "Atlas", targetName: "Mira", polarity: null },
+        { voterName: "Vera", targetName: "Atlas", polarity: null },
+      ],
+      candidateNames: null,
+    });
+    const exitParsed = JSON.parse(exitRaw) as {
+      ok: boolean;
+      totals: Array<{ player: string; votes: number }>;
+      outcome: string;
+      projectedSelected: string | null;
+      warnings: string[];
+    };
+    expect(exitParsed.ok).toBe(true);
+    expect(exitParsed.totals).toEqual([
+      { player: "Atlas", votes: 0 },
+      { player: "Mira", votes: 1 },
+    ]);
+    expect(exitParsed.outcome).toBe("clear");
+    expect(exitParsed.projectedSelected).toBe("Mira");
+    expect(exitParsed.warnings.some((w) => w.includes("Exited player Vera cannot cast an endgame exit ballot"))).toBe(true);
+  });
 });

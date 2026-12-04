@@ -1305,12 +1305,37 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
       case "jury": {
         const fallbackPool = mode === "jury" ? ctx.finalists ?? aliveIds : aliveIds;
         const poolIds = resolveCandidatePool(fallbackPool);
+        const eligibleJurorIds =
+          mode === "jury" ? new Set((ctx.jury ?? []).map((juror) => juror.playerId)) : null;
         const totals = new Map<UUID, number>();
         for (const id of poolIds) totals.set(id, 0);
         for (const b of resolvedBallots) {
-          if (mode === "endgame_exit" && b.voterId === b.targetId) {
-            warnings.push(`Self-vote by ${b.voterName} ignored.`);
-            continue;
+          if (mode === "jury") {
+            if (poolIds.includes(b.voterId)) {
+              warnings.push(`Finalist ${b.voterName} cannot cast a jury ballot; ignored.`);
+              continue;
+            }
+            if (!eligibleJurorIds?.has(b.voterId)) {
+              const juryList =
+                eligibleJurorIds && eligibleJurorIds.size > 0
+                  ? Array.from(eligibleJurorIds, nameOf).join(", ")
+                  : "none seated";
+              warnings.push(
+                `Voter ${b.voterName} is not an active juror (${juryList}); ignored.`,
+              );
+              continue;
+            }
+          } else {
+            if (!aliveSet.has(b.voterId)) {
+              warnings.push(
+                `Exited player ${b.voterName} cannot cast an endgame exit ballot; ignored.`,
+              );
+              continue;
+            }
+            if (b.voterId === b.targetId) {
+              warnings.push(`Self-vote by ${b.voterName} ignored.`);
+              continue;
+            }
           }
           if (!poolIds.includes(b.targetId)) {
             warnings.push(`Target ${b.targetName} is outside the eligible pool (${poolIds.map(nameOf).join(", ")}); ignored.`);
@@ -1324,6 +1349,7 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
           ok: true,
           mode,
           eligibleTargets: poolIds.map(nameOf),
+          ...(eligibleJurorIds && { eligibleVoters: Array.from(eligibleJurorIds, nameOf) }),
           totals: poolIds.map((id) => ({ player: nameOf(id), votes: totals.get(id) ?? 0 })),
           outcome: top.length === 1 ? "clear" : "tie",
           projectedSelected: top.length === 1 ? nameOf(top[0]!) : null,

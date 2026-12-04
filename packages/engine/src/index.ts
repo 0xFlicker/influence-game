@@ -733,6 +733,7 @@ export type {
   LengthFeedback,
   ProviderAttemptUsageFacts,
   ProviderAttemptCheckpoint,
+  ProviderAttemptContinuationIntent,
   ProviderAcceptedResult,
   ProviderAcceptedValueValidation,
   ProviderCandidateValidation,

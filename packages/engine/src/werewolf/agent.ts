@@ -1417,6 +1417,7 @@ ${roleCoaching}`,
         actorId: request.actorId,
         queryText: `${salientNames} ${continuity.beliefLedger.posture ?? ""} seer claim vote suspect`.trim(),
         filterScopes: observation.self.role === "werewolf" ? ["public", "huddle"] : ["public"],
+        maxRoundExclusive: observation.board.day,
         limit: 8,
       };
       if (this.v2Config.resolveTurnRecall) {

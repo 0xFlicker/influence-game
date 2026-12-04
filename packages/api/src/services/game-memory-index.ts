@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, lte, sql } from "drizzle-orm";
 import {
   createEvaluationEmbeddingBudgetGuard,
   extractMentionedPlayerIds,
@@ -315,6 +315,9 @@ export async function searchGameMemoryIndex(
 
   if (query.filterRound !== undefined) {
     conditions.push(eq(schema.gameMemoryIndex.round, query.filterRound));
+  }
+  if (query.maxRoundExclusive !== undefined) {
+    conditions.push(lt(schema.gameMemoryIndex.round, query.maxRoundExclusive));
   }
   if (query.filterScopes && query.filterScopes.length > 0) {
     conditions.push(inArray(schema.gameMemoryIndex.scope, [...query.filterScopes]));
@@ -643,6 +646,9 @@ export async function searchWerewolfMemoryIndex(
   if (query.filterRound !== undefined) {
     conditions.push(eq(schema.gameMemoryIndex.round, query.filterRound));
   }
+  if (query.maxRoundExclusive !== undefined) {
+    conditions.push(lt(schema.gameMemoryIndex.round, query.maxRoundExclusive));
+  }
   if (query.filterScopes && query.filterScopes.length > 0) {
     conditions.push(inArray(schema.gameMemoryIndex.scope, [...query.filterScopes]));
   }
@@ -827,7 +833,11 @@ export async function resolveWerewolfTurnRecall(options: {
       gameId: options.gameId,
       ownerEpoch: options.ownerEpoch,
       roster: options.roster,
-      query: options.query,
+      query: {
+        ...options.query,
+        maxRoundExclusive: options.currentDay,
+        limit,
+      },
       embedder: options.embedder,
       coordinateKey:
         options.coordinateKey

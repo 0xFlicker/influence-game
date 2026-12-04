@@ -69,6 +69,8 @@ export interface SeatMemorySearchQuery {
   readonly filterMentionedPlayerIds?: readonly UUID[];
   /** Optional hard filter: restrict to a specific round. */
   readonly filterRound?: number;
+  /** Optional hard filter: restrict to rounds strictly `< maxRoundExclusive` (e.g. completed prior days). */
+  readonly maxRoundExclusive?: number;
   /** Optional hard filter: restrict to specific scopes. */
   readonly filterScopes?: readonly SeatMemoryDialogueScope[];
   /** Maximum ranked results to return (defaults to 24). */
@@ -430,6 +432,9 @@ export function rankSeatMemoryCandidates(
 
   const filtered = authorized.filter((record) => {
     if (query.filterRound !== undefined && record.round !== query.filterRound) return false;
+    if (query.maxRoundExclusive !== undefined && record.round >= query.maxRoundExclusive) {
+      return false;
+    }
     if (scopeSet && !scopeSet.has(record.scope)) return false;
     if (query.filterSpeakerPlayerId && record.speakerPlayerId !== query.filterSpeakerPlayerId) {
       return false;

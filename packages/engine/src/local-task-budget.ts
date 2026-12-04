@@ -7,7 +7,7 @@ import { EmbeddingBudgetAdmissionError } from "./seat-memory-index";
 import type { ProviderAttemptIntent, ProviderAttemptRecord, ProviderExecutionHooks } from "./provider-execution";
 
 type Currency = "openaiUsd" | "katanaCredits" | "xaiUsd" | "metaUsd" | "anthropicUsd" | "googleUsd";
-type Entry = { id: string; currency: Currency; reserved: number; charged: number; state: "reserved" | "settled" | "not_dispatched"; catalogId: string; gameId?: string; inputRate?: number; outputRate?: number };
+type Entry = { id: string; currency: Currency; reserved: number; charged: number; state: "reserved" | "settled" | "not_dispatched"; catalogId: string; gameId?: string; inputRate?: number; outputRate?: number; continuationRounds?: number[] };
 export interface LocalTaskLedger { version: 1; limits: Record<Currency, number>; prior: Record<Currency, number>; allowedGameIds: string[]; entries: Entry[]; perGameLimits?: Record<string,Partial<Record<Currency,number>>> }
 const queues = new Map<string, Promise<void>>();
 const CREDIT_USD = 0.0052;
@@ -89,6 +89,47 @@ async function rejectAdmission(path: string, id: string) {
   });
 }
 
+async function reserveContinuation(path: string, round: number, extra: Entry) {
+  let added = false;
+  await updateLocalTaskLedger(path, ledger => {
+    const existing = ledger.entries.find(e => e.id === extra.id);
+    if (!existing || existing.state !== "reserved") {
+      throw new Error(`Missing active local task reservation for continuation attempt ${extra.id}`);
+    }
+    if (existing.currency !== extra.currency) {
+      throw new Error("Local task continuation currency mismatch");
+    }
+    if (existing.continuationRounds?.includes(round)) return;
+    const committed = ledger.prior[existing.currency] + ledger.entries.filter(e => e.currency === existing.currency).reduce((sum, e) => sum + e.charged, 0);
+    if (committed + extra.reserved > ledger.limits[existing.currency]) {
+      throw new Error(`Local task ${existing.currency} allowance exhausted before dispatch`);
+    }
+    const gameLimit = existing.gameId ? ledger.perGameLimits?.[existing.gameId]?.[existing.currency] : undefined;
+    if (gameLimit !== undefined) {
+      if (!finite(gameLimit)) throw new Error("Invalid per-game task allowance");
+      const gameCommitted = ledger.entries.filter(e => e.gameId === existing.gameId && e.currency === existing.currency).reduce((sum, e) => sum + e.charged, 0);
+      if (gameCommitted + extra.reserved > gameLimit) {
+        throw new Error(`Local game ${existing.currency} allowance exhausted before dispatch`);
+      }
+    }
+    existing.reserved += extra.reserved;
+    existing.charged += extra.reserved;
+    existing.continuationRounds = [...(existing.continuationRounds ?? []), round];
+    added = true;
+  });
+  return added;
+}
+
+async function rollbackContinuation(path: string, id: string, round: number, amount: number) {
+  await updateLocalTaskLedger(path, ledger => {
+    const entry = ledger.entries.find(e => e.id === id);
+    if (!entry || entry.state !== "reserved") throw new Error("Local task continuation reservation changed before rejection");
+    entry.reserved = Math.max(0, entry.reserved - amount);
+    entry.charged = Math.max(0, entry.charged - amount);
+    entry.continuationRounds = (entry.continuationRounds ?? []).filter(r => r !== round);
+  });
+}
+
 function textReservation(intent: ProviderAttemptIntent): Entry {
   const catalogId = intent.preparedRequest.catalogId;
   const body = intent.preparedRequest.body as Record<string, unknown>;
@@ -127,8 +168,8 @@ async function settleText(path: string, record: ProviderAttemptRecord) {
     if (!finite(actual)) throw new Error("Invalid task receipt");
     const native = entry.currency === "katanaCredits" && accounting?.providerNativeUnit === "katana_credit" ? Number(accounting.providerNativeAmount) : 0;
     if (!finite(native)) throw new Error("Invalid Katana credit receipt");
-    if (!usage || usage.promptTokens === undefined || usage.completionTokens === undefined) {
-      // Missing tokens never erase a known provider charge or release the reservation.
+    if (accounting?.partialUsage || !usage || usage.promptTokens === undefined || usage.completionTokens === undefined) {
+      // Missing or partial multi-round tokens never erase a known provider charge or release the reservation.
       entry.charged = Math.max(entry.charged, entry.currency === "katanaCredits" ? actual / CREDIT_USD : actual, native);
       return;
     }
@@ -154,6 +195,15 @@ export function withLocalTaskBudget(base: ProviderExecutionHooks, env: NodeJS.Pr
         // A pre-existing hold may describe an uncertain dispatch. Only this
         // invocation's new reservation is proven safe to release.
         if (created) await rejectAdmission(path, intent.attemptId);
+        throw error;
+      }
+    },
+    onReserveContinuation: async continuation => {
+      const extra = textReservation(continuation);
+      const added = await reserveContinuation(path, continuation.round, extra);
+      try { await base.onReserveContinuation?.(continuation); }
+      catch (error) {
+        if (added) await rollbackContinuation(path, continuation.attemptId, continuation.round, extra.reserved);
         throw error;
       }
     },
