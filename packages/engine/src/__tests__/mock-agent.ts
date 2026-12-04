@@ -65,6 +65,8 @@ export class MockAgent implements IAgent {
   private allPlayers: Array<{ id: UUID; name: string }> = [];
   private beliefLedger: PlayerBeliefLedger = createOpeningBeliefLedger();
   private sceneTacticalNotes: SceneTacticalNote[] = [];
+  private passiveQueryText: string | null = null;
+  private passiveQueryEmbedding: readonly number[] | null = null;
 
   /** Optional override for endgame elimination vote target */
   eliminationTarget?: UUID;
@@ -108,12 +110,38 @@ export class MockAgent implements IAgent {
       version: PLAYER_CONTINUITY_CAPSULE_VERSION,
       beliefLedger: cloneBeliefLedger(this.beliefLedger),
       sceneTacticalNotes: cloneSceneTacticalNotes(this.sceneTacticalNotes),
+      ...(this.passiveQueryText !== null && { passiveQueryText: this.passiveQueryText }),
+      ...(this.passiveQueryEmbedding !== null && {
+        passiveQueryEmbedding: [...this.passiveQueryEmbedding],
+      }),
     };
   }
 
   restoreContinuityCapsule(capsule: PlayerContinuityCapsule): void {
     this.beliefLedger = cloneBeliefLedger(capsule.beliefLedger);
     this.sceneTacticalNotes = cloneSceneTacticalNotes(capsule.sceneTacticalNotes);
+    this.passiveQueryText = capsule.passiveQueryText ?? null;
+    this.passiveQueryEmbedding = capsule.passiveQueryEmbedding
+      ? [...capsule.passiveQueryEmbedding]
+      : null;
+  }
+
+  getPassiveQueryState(): {
+    queryText: string | null;
+    embedding: readonly number[] | null;
+  } {
+    return {
+      queryText: this.passiveQueryText,
+      embedding: this.passiveQueryEmbedding ? [...this.passiveQueryEmbedding] : null,
+    };
+  }
+
+  setPassiveQueryState(
+    passiveQueryText: string | null,
+    passiveQueryEmbedding: readonly number[] | null,
+  ): void {
+    this.passiveQueryText = passiveQueryText;
+    this.passiveQueryEmbedding = passiveQueryEmbedding ? [...passiveQueryEmbedding] : null;
   }
 
   commitCognitionCandidate(

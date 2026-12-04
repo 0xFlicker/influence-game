@@ -246,20 +246,23 @@ export class ContextBuilder {
   private actorRecallTranscriptAndEmbeddings(agentId: UUID): {
     transcript: TranscriptEntry[];
     embeddingsByLocalSequence: Map<number, readonly number[]>;
+    canonicalToLocalSequence: Map<number, number>;
   } {
     const authorized = this.actorAuthorizedRecallEntries(agentId);
     const embeddingsByLocalSequence = new Map<number, readonly number[]>();
+    const canonicalToLocalSequence = new Map<number, number>();
     // Actor-local references cannot reveal gaps caused by a foreign conversation.
     // Remap original canonical entrySequence embeddings onto the contiguous actor-local index.
     const transcript = authorized.map((entry, index) => {
       const localSequence = index + 1;
       if (entry.entrySequence !== undefined) {
+        canonicalToLocalSequence.set(entry.entrySequence, localSequence);
         const vec = this.memoryEmbeddings.get(entry.entrySequence);
         if (vec) embeddingsByLocalSequence.set(localSequence, vec);
       }
       return { ...entry, entrySequence: localSequence, timestamp: 0 };
     });
-    return { transcript, embeddingsByLocalSequence };
+    return { transcript, embeddingsByLocalSequence, canonicalToLocalSequence };
   }
 
   private actorCanonicalEventsSnapshot(agentId: UUID): CanonicalGameEvent[] {
@@ -1112,7 +1115,7 @@ export class ContextBuilder {
       phase: params.phase,
       phaseContext: base,
     });
-    const { transcript, embeddingsByLocalSequence } =
+    const { transcript, embeddingsByLocalSequence, canonicalToLocalSequence } =
       this.actorRecallTranscriptAndEmbeddings(params.agentId);
     if (this.privateRecallSelectionSink) {
       this.privateRecallSelectionSink({
@@ -1154,6 +1157,9 @@ export class ContextBuilder {
       canonicalEventsSnapshot: this.actorCanonicalEventsSnapshot(params.agentId),
       ...(embeddingsByLocalSequence.size > 0 && {
         seatMemoryEmbeddings: embeddingsByLocalSequence,
+      }),
+      ...(canonicalToLocalSequence.size > 0 && {
+        seatCanonicalToLocalSequence: canonicalToLocalSequence,
       }),
     };
   }

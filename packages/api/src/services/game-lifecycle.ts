@@ -36,6 +36,7 @@ import {
   LEGACY_FORMAT_MANIFEST,
   LegacyEngineDrainedCutoverError,
   LLMHouseInterviewer,
+  MemoryReceiptPersistenceError,
   PLAYER_CONTINUITY_CAPSULE_VERSION,
   Phase,
   TokenTracker,
@@ -105,6 +106,7 @@ import {
   createHouseGameMemoryEmbedder,
   indexGameDialogueEntries,
   loadGameMemoryEmbeddingsBySequence,
+  loadIndexedGameMemorySequences,
   searchGameMemoryIndex,
 } from "./game-memory-index.js";
 import { settleDurableTerminalGame } from "./durable-game-terminal.js";
@@ -864,42 +866,6 @@ async function startGameWithOwner(
 
   // Create runner
   let runnerRef: GameRunner | undefined;
-  let hasHydratedDialogueEmbeddings = false;
-  const lastPassiveRecallQueryByActor = new Map<UUID, string>();
-  const refreshPassiveActorQueryEmbeddings = async (
-    targetRunner: GameRunner,
-    coordinateScope: string,
-  ): Promise<void> => {
-    if (useTestMockRunner || !hasHydratedDialogueEmbeddings) return;
-    const queries = targetRunner.getPassiveRecallQueriesByActor();
-    const pending: Array<{ actorId: UUID; round: number; phase: Phase; queryText: string }> = [];
-    for (const [actorId, item] of queries) {
-      if (lastPassiveRecallQueryByActor.get(actorId) === item.queryText) continue;
-      pending.push({ actorId, ...item });
-    }
-    if (pending.length === 0) return;
-    const latest = pending.at(-1)!;
-    const embedder = createHouseGameMemoryEmbedder({
-      db,
-      gameId,
-      ownerEpoch: ownerEpoch ?? null,
-      round: latest.round,
-      phase: "PASSIVE_RECALL",
-      coordinateKey: `passive-recall:${coordinateScope}`,
-    });
-    const batch = await embedder.embedBatch(
-      pending.map((item) => item.queryText),
-      "query",
-    );
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i]!;
-      const vector = batch.vectors[i] ?? null;
-      if (vector) {
-        targetRunner.setActorQueryEmbedding(item.actorId, vector);
-        lastPassiveRecallQueryByActor.set(item.actorId, item.queryText);
-      }
-    }
-  };
   const runner = new GameRunner(agents, engineConfig, houseInterviewer, {
     gameId,
     ...(gameConfig.visualMode === true && createVisualGameRuntime(db, gameId, ownerEpoch)),
@@ -908,6 +874,48 @@ async function startGameWithOwner(
     }),
     ...(privateTraceSink && { privateTraceSink }),
     tokenTracker,
+    ...(!useTestMockRunner && {
+      prepareCommitContinuity: async ({ turnSequence, queriesByActor, agents: stagedAgents }) => {
+        const pending: Array<{
+          actorId: UUID;
+          round: number;
+          phase: Phase;
+          queryText: string;
+        }> = [];
+        for (const [actorId, item] of queriesByActor) {
+          const prior = stagedAgents.get(actorId)?.getPassiveQueryState?.();
+          if (prior?.queryText === item.queryText && prior.embedding !== null) continue;
+          pending.push({ actorId, ...item });
+        }
+        if (pending.length === 0) return;
+        try {
+          const latest = pending.at(-1)!;
+          const embedder = createHouseGameMemoryEmbedder({
+            db,
+            gameId,
+            ownerEpoch: ownerEpoch ?? null,
+            round: latest.round,
+            phase: "PASSIVE_RECALL",
+            coordinateKey: `passive-recall:turn-${turnSequence}`,
+          });
+          const batch = await embedder.embedBatch(
+            pending.map((item) => item.queryText),
+            "query",
+          );
+          for (let i = 0; i < pending.length; i++) {
+            const item = pending[i]!;
+            const vector = batch.vectors[i] ?? null;
+            stagedAgents.get(item.actorId)?.setPassiveQueryState?.(item.queryText, vector);
+          }
+        } catch (err) {
+          if (err instanceof MemoryReceiptPersistenceError) throw err;
+          console.warn(
+            `[game-memory-index] Passive query embedding degraded on turn ${turnSequence} for ${gameId}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      },
+    }),
     durableTurnStore: createDurableGameRunnerStore(db, { gameId, ownerEpoch }, {
       ...(gameConfig.audioMode === true && { requiredAfterCommit: () => ensureLiveAudio(db, gameId, ownerEpoch) }),
       onCommitted: async (result, snapshot) => {
@@ -931,21 +939,19 @@ async function startGameWithOwner(
                 }),
               });
               if (embeddedCount > 0 && runnerRef) {
-                const refreshedEmbeddings = await loadGameMemoryEmbeddingsBySequence(db, gameId);
+                const refreshedEmbeddings = await loadGameMemoryEmbeddingsBySequence(
+                  db,
+                  gameId,
+                  snapshot.execution.heads.dialogueSequence,
+                );
                 if (refreshedEmbeddings.size > 0) {
-                  hasHydratedDialogueEmbeddings = true;
                   runnerRef.setMemoryEmbeddings(refreshedEmbeddings);
                 }
               }
             }
           }
-          if (runnerRef && hasHydratedDialogueEmbeddings) {
-            await refreshPassiveActorQueryEmbeddings(
-              runnerRef,
-              `turn-${result.turnSequence}`,
-            );
-          }
         } catch (indexError) {
+          if (indexError instanceof MemoryReceiptPersistenceError) throw indexError;
           console.warn(
             `[game-memory-index] Dialogue indexing skipped for ${gameId}:`,
             indexError instanceof Error ? indexError.message : String(indexError),
@@ -981,33 +987,41 @@ async function startGameWithOwner(
   if (gameConfig.audioMode === true) await freezeLiveAudio(db, gameId);
   await runner.prepareDurableExecution();
   try {
-    const initialEmbeddings = await loadGameMemoryEmbeddingsBySequence(db, gameId);
-    if (initialEmbeddings.size > 0) {
-      hasHydratedDialogueEmbeddings = true;
-      runner.setMemoryEmbeddings(initialEmbeddings);
-      const [activeTurnAttempt] = await db
-        .select({ id: schema.providerCallAttempts.id })
-        .from(schema.gameTurns)
-        .innerJoin(
-          schema.providerLogicalCalls,
-          eq(schema.providerLogicalCalls.gameTurnId, schema.gameTurns.id),
-        )
-        .innerJoin(
-          schema.providerCallAttempts,
-          eq(schema.providerCallAttempts.logicalCallId, schema.providerLogicalCalls.id),
-        )
-        .where(
-          and(
-            eq(schema.gameTurns.gameId, gameId),
-            eq(schema.gameTurns.status, "planned"),
-          ),
-        )
-        .limit(1);
-      if (!activeTurnAttempt) {
-        await refreshPassiveActorQueryEmbeddings(runner, "startup");
+    const committedDialogueHead = runner.transcriptLog.reduce(
+      (max, entry) => Math.max(max, entry.entrySequence ?? 0),
+      0,
+    );
+    if (!useTestMockRunner && committedDialogueHead > 0) {
+      const indexedSequences = await loadIndexedGameMemorySequences(db, gameId);
+      const unindexedEntries = runner.transcriptLog.filter(
+        (entry) =>
+          entry.entrySequence !== undefined
+          && entry.entrySequence <= committedDialogueHead
+          && !indexedSequences.has(entry.entrySequence),
+      );
+      if (unindexedEntries.length > 0) {
+        await indexGameDialogueEntries({
+          db,
+          gameId,
+          ownerEpoch,
+          entries: unindexedEntries,
+          roster: seatMemoryRoster,
+        });
       }
     }
+    const initialEmbeddings = await loadGameMemoryEmbeddingsBySequence(
+      db,
+      gameId,
+      committedDialogueHead,
+    );
+    if (initialEmbeddings.size > 0) {
+      runner.setMemoryEmbeddings(initialEmbeddings);
+    }
   } catch (indexError) {
+    if (indexError instanceof MemoryReceiptPersistenceError) {
+      await markDurableContextConflict(db, gameId, ownerEpoch).catch(() => false);
+      throw indexError;
+    }
     console.warn(
       `[game-memory-index] Initial embedding hydration skipped for ${gameId}:`,
       indexError instanceof Error ? indexError.message : String(indexError),
@@ -1162,6 +1176,16 @@ async function runGameAsync(
         await relinquishDurableGameRunOwner(db, gameId, ownerEpoch, "context_source_conflict");
         await tryRefreshGameWatchStateSummary(db, gameId, "context_source_conflict");
         broadcastRaw(gameId, { type: "error", message: "Game execution needs repair because a saved call's context changed. Committed play is preserved." });
+      }
+      return;
+    }
+    if (err instanceof MemoryReceiptPersistenceError && ownerEpoch && !runner.aborted) {
+      console.error("[worker-error]", operationalError("game-worker", "memory_receipt_persistence_failed",
+        "Provider receipt persistence failed and game execution was fenced.", err, { game_id: gameId }));
+      if (await markDurableContextConflict(db, gameId, ownerEpoch)) {
+        await relinquishDurableGameRunOwner(db, gameId, ownerEpoch, "memory_receipt_persistence_failed");
+        await tryRefreshGameWatchStateSummary(db, gameId, "memory_receipt_persistence_failed");
+        broadcastRaw(gameId, { type: "error", message: "Game execution needs repair because provider spend accounting could not be persisted. Committed play is preserved." });
       }
       return;
     }

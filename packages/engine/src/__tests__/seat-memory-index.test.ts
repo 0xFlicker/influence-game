@@ -11,6 +11,7 @@ import {
   isSeatAuthorizedForRecord,
   MEMORY_EMBEDDING_DIMENSIONS,
   MEMORY_EMBEDDING_MODEL,
+  MemoryReceiptPersistenceError,
   type MemoryEmbeddingReceipt,
 } from "../seat-memory-index";
 import type { TranscriptEntry } from "../game-runner.types";
@@ -271,6 +272,27 @@ describe("SeatMemoryIndex & GeminiMemoryEmbedder", () => {
     expect(failedBatch.vectors).toEqual([null]);
     expect(errorReceipts).toHaveLength(1);
     expect(errorReceipts[0]?.outcome).toBe("failed");
+
+    // Local receipt-persistence failure MUST throw MemoryReceiptPersistenceError (never degrade to [null])
+    const receiptFailSuccess = new GeminiMemoryEmbedder({
+      client: mockClient,
+      onReceipt: async () => {
+        throw new Error("spend ledger write ECONNRESET");
+      },
+    });
+    await expect(
+      receiptFailSuccess.embedBatch(["protect Mira"], "query"),
+    ).rejects.toBeInstanceOf(MemoryReceiptPersistenceError);
+
+    const receiptFailAfterProviderError = new GeminiMemoryEmbedder({
+      client: failingClient,
+      onReceipt: async () => {
+        throw new Error("spend ledger write ECONNRESET");
+      },
+    });
+    await expect(
+      receiptFailAfterProviderError.embedBatch(["protect Mira"], "document"),
+    ).rejects.toBeInstanceOf(MemoryReceiptPersistenceError);
   });
 
   test("ContextBuilder compiles hybrid vector recall and delivers non-starved recall on Endgame & Round 2+ turns", () => {

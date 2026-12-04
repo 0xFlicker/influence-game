@@ -39,6 +39,7 @@ import {
 } from "./revealed-round-facts";
 import {
   InMemorySeatMemoryIndex,
+  MemoryReceiptPersistenceError,
   type ScoredSeatMemoryCandidate,
   type SeatMemoryDialogueScope,
   type SeatMemorySearchQuery,
@@ -437,7 +438,11 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
     const matches = hits
       .map((hit) => {
         const entry = entryBySequence.get(hit.entrySequence);
-        if (entry) {
+        if (
+          entry
+          && entry.round === hit.round
+          && entry.text.trim() === hit.dialogueText.trim()
+        ) {
           if (!isAuthorizedForSeat(entry, selfId, selfName)) return null;
           return {
             entrySequence: hit.entrySequence,
@@ -528,14 +533,42 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
 
     return Promise.resolve(options.externalMemorySearch(selfId, searchQuery, options.signal))
       .then((externalHits) => {
-        // Merge any uncommitted local room/public entries not yet persisted in `game_memory_index`.
+        // Translate canonical DB `entrySequence` hits into the contiguous actor-local coordinate
+        // space (`ctx.seatCanonicalToLocalSequence`) BEFORE `entryBySequence` lookup and deduplication,
+        // preventing collisions with unrelated local entries and never exposing canonical sequence gaps.
+        const canonicalToLocal = ctx.seatCanonicalToLocalSequence;
+        let nextSyntheticLocalSeq = authorizedEntries.reduce(
+          (max, entry) => Math.max(max, entry.entrySequence ?? 0),
+          0,
+        );
         const localHits = getMemoryIndex().search(searchQuery);
         const mergedBySequence = new Map<number, ScoredSeatMemoryCandidate>();
+
         for (const hit of externalHits) {
-          mergedBySequence.set(hit.entrySequence, hit);
+          const externallyAuthorized =
+            hit.scope === "public"
+            || hit.speakerPlayerId === selfId
+            || (Array.isArray(hit.audiencePlayerIds) && hit.audiencePlayerIds.includes(selfId));
+          if (!externallyAuthorized) continue;
+
+          let localSeq: number;
+          if (canonicalToLocal) {
+            const mapped = canonicalToLocal.get(hit.entrySequence);
+            localSeq = mapped ?? ++nextSyntheticLocalSeq;
+          } else {
+            const candidateEntry = entryBySequence.get(hit.entrySequence);
+            const collidesWithDifferentEntry =
+              candidateEntry !== undefined
+              && (candidateEntry.round !== hit.round
+                || candidateEntry.text.trim() !== hit.dialogueText.trim());
+            localSeq = collidesWithDifferentEntry ? ++nextSyntheticLocalSeq : hit.entrySequence;
+          }
+          mergedBySequence.set(localSeq, { ...hit, entrySequence: localSeq });
         }
+
         for (const hit of localHits) {
-          if (!mergedBySequence.has(hit.entrySequence)) {
+          const existing = mergedBySequence.get(hit.entrySequence);
+          if (!existing || hit.rrfScore > existing.rrfScore) {
             mergedBySequence.set(hit.entrySequence, hit);
           }
         }
@@ -544,7 +577,10 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
           .slice(0, searchQuery.limit ?? 8);
         return formatMemoryHits(merged);
       })
-      .catch(() => formatMemoryHits(getMemoryIndex().search(searchQuery)));
+      .catch((err: unknown) => {
+        if (err instanceof MemoryReceiptPersistenceError) throw err;
+        return formatMemoryHits(getMemoryIndex().search(searchQuery));
+      });
   };
 
   const executeLookupPlayerDossier = (args: Record<string, unknown>): unknown => {

@@ -117,6 +117,17 @@ export interface MemoryEmbedder {
   ): Promise<MemoryEmbedBatchResult>;
 }
 
+/**
+ * Thrown when a paid or attempted memory-embedding receipt fails local durable persistence.
+ * Callers must stop further paid execution rather than treating persistence failure as provider degradation.
+ */
+export class MemoryReceiptPersistenceError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "MemoryReceiptPersistenceError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Tokenization, Salience & Entity Mention Extraction
 // ---------------------------------------------------------------------------
@@ -692,22 +703,27 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
         latencyMs,
       };
 
-      try {
-        await this.onReceipt?.({
-          model: this.model,
-          catalogId: `google:${this.model}`,
-          task,
-          inputCount: texts.length,
-          outcome: "usable",
-          usage,
-        });
-      } catch {
-        // Accounting hook failure must not discard valid embeddings.
+      if (this.onReceipt) {
+        try {
+          await this.onReceipt({
+            model: this.model,
+            catalogId: `google:${this.model}`,
+            task,
+            inputCount: texts.length,
+            outcome: "usable",
+            usage,
+          });
+        } catch (receiptError) {
+          throw new MemoryReceiptPersistenceError(
+            `Failed to persist usable memory embedding receipt: ${receiptError instanceof Error ? receiptError.message : String(receiptError)}`,
+            { cause: receiptError },
+          );
+        }
       }
 
       return { vectors, model: this.model, usage };
     } catch (error) {
-      if (signal?.aborted) throw error;
+      if (error instanceof MemoryReceiptPersistenceError || signal?.aborted) throw error;
       const latencyMs = Math.max(0, Date.now() - startedAt);
       const errorMessage = error instanceof Error ? error.message : String(error);
       const usage: MemoryEmbeddingUsage = {
@@ -715,18 +731,23 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
         tokenCountSource: "estimated_chars",
         latencyMs,
       };
-      try {
-        await this.onReceipt?.({
-          model: this.model,
-          catalogId: `google:${this.model}`,
-          task,
-          inputCount: texts.length,
-          outcome: "failed",
-          usage,
-          errorMessage,
-        });
-      } catch {
-        // Accounting hook failure must not stall gameplay fallback.
+      if (this.onReceipt) {
+        try {
+          await this.onReceipt({
+            model: this.model,
+            catalogId: `google:${this.model}`,
+            task,
+            inputCount: texts.length,
+            outcome: "failed",
+            usage,
+            errorMessage,
+          });
+        } catch (receiptError) {
+          throw new MemoryReceiptPersistenceError(
+            `Failed to persist failed memory embedding receipt: ${receiptError instanceof Error ? receiptError.message : String(receiptError)}`,
+            { cause: receiptError },
+          );
+        }
       }
       return {
         vectors: texts.map(() => null),

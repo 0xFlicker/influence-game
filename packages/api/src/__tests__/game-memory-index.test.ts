@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   GeminiMemoryEmbedder,
   MEMORY_EMBEDDING_DIMENSIONS,
+  MemoryReceiptPersistenceError,
   Phase,
   type GeminiMemoryEmbedderOptions,
   type TranscriptEntry,
@@ -14,6 +15,7 @@ import {
   indexGameDialogueEntries,
   indexWerewolfDialogueEvents,
   loadGameMemoryEmbeddingsBySequence,
+  loadIndexedGameMemorySequences,
   purgeGameMemoryIndex,
   searchGameMemoryIndex,
   searchWerewolfMemoryIndex,
@@ -749,5 +751,54 @@ describe("game_memory_index PostgreSQL pgvector + seat privacy + lifecycle purge
     // All 4 distinct embedding requests MUST record separate spend entries (zero ordinal-1 collisions)!
     expect(spendRows).toHaveLength(4);
     expect(spendRows.reduce((sum, r) => sum + r.promptTokens, 0)).toBe(80);
+
+    // Bounded sequence loading + indexed-sequence tracking (including degraded null-embedding rows)
+    await indexGameDialogueEntries({
+      db,
+      gameId,
+      ownerEpoch,
+      roster: ROSTER,
+      entries: [
+        {
+          entrySequence: 12,
+          round: 1,
+          phase: Phase.MINGLE,
+          scope: "mingle",
+          from: "Atlas",
+          speakerPlayerId: "atlas",
+          audiencePlayerIds: ["atlas", "mira"],
+          text: "Degraded offline entry at sequence 12.",
+          timestamp: 3000,
+        },
+      ],
+      embedder: new GeminiMemoryEmbedder({ apiKey: "" }),
+    });
+    const indexedSeqs = await loadIndexedGameMemorySequences(db, gameId);
+    expect([...indexedSeqs].sort((a, b) => a - b)).toEqual([10, 11, 12]);
+    const boundedThrough10 = await loadGameMemoryEmbeddingsBySequence(db, gameId, 10);
+    expect([...boundedThrough10.keys()]).toEqual([10]);
+
+    // Receipt persistence failure (e.g. non-existent FK gameId on spend write) MUST throw MemoryReceiptPersistenceError
+    // instead of silently degrading searchGameMemoryIndex to lexical BM25!
+    const missingFkGameId = crypto.randomUUID();
+    const brokenReceiptEmbedder = createHouseGameMemoryEmbedder({
+      db,
+      gameId: missingFkGameId,
+      ownerEpoch: "orphan-epoch",
+      round: 1,
+      phase: "SEARCH",
+      apiKey: "stub-key",
+      client: stubGoogleClient,
+    });
+    await expect(
+      searchGameMemoryIndex({
+        db,
+        gameId,
+        ownerEpoch,
+        roster: ROSTER,
+        query: { actorId: "atlas", queryText: "must fail on receipt persistence", limit: 3 },
+        embedder: brokenReceiptEmbedder,
+      }),
+    ).rejects.toBeInstanceOf(MemoryReceiptPersistenceError);
   });
 });

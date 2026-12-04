@@ -1765,6 +1765,8 @@ export class InfluenceAgent implements IAgent {
   private allPlayers: Array<Pick<import("./types").Player, "id" | "name" | "gender">> = [];
   private beliefLedger: PlayerBeliefLedger = createOpeningBeliefLedger();
   private sceneTacticalNotes: SceneTacticalNote[] = [];
+  private passiveQueryText: string | null = null;
+  private passiveQueryEmbedding: readonly number[] | null = null;
   private latestTurnMeta: { round: number; phase: Phase; action: string } = {
     round: 1,
     phase: Phase.INIT,
@@ -2079,7 +2081,23 @@ export class InfluenceAgent implements IAgent {
       version: PLAYER_CONTINUITY_CAPSULE_VERSION,
       beliefLedger: this.getBeliefLedger(),
       sceneTacticalNotes: this.getSceneTacticalNotes(),
+      ...(this.passiveQueryText !== null && { passiveQueryText: this.passiveQueryText }),
+      ...(this.passiveQueryEmbedding !== null && {
+        passiveQueryEmbedding: [...this.passiveQueryEmbedding],
+      }),
     };
+  }
+
+  getPassiveQueryState(): { queryText: string | null; embedding: readonly number[] | null } {
+    return {
+      queryText: this.passiveQueryText,
+      embedding: this.passiveQueryEmbedding ? [...this.passiveQueryEmbedding] : null,
+    };
+  }
+
+  setPassiveQueryState(queryText: string | null, embedding: readonly number[] | null): void {
+    this.passiveQueryText = queryText;
+    this.passiveQueryEmbedding = embedding ? [...embedding] : null;
   }
 
   /**
@@ -2099,6 +2117,10 @@ export class InfluenceAgent implements IAgent {
     }
     this.beliefLedger = cloneBeliefLedger(capsule.beliefLedger);
     this.sceneTacticalNotes = cloneSceneTacticalNotes(capsule.sceneTacticalNotes);
+    this.passiveQueryText = capsule.passiveQueryText ?? null;
+    this.passiveQueryEmbedding = capsule.passiveQueryEmbedding
+      ? [...capsule.passiveQueryEmbedding]
+      : null;
   }
 
   private strategicDecisionMetadata(

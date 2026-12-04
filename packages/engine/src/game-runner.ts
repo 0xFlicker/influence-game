@@ -240,6 +240,7 @@ export class GameRunner {
   private readonly durableTurnStore?: DurableGameTurnStore;
   private readonly prepareVisualTurn?: GameRunnerOptions["prepareVisualTurn"];
   private readonly prepareVisualBoundary?: GameRunnerOptions["prepareVisualBoundary"];
+  private readonly prepareCommitContinuity?: GameRunnerOptions["prepareCommitContinuity"];
   private durableTurnSnapshot: DurableGameTurnSnapshotV1 | null = null;
   private frozenRetrospective: FrozenRetrospectiveGame | null = null;
   private readonly retrospectiveCancellation = new AbortController();
@@ -328,6 +329,7 @@ export class GameRunner {
     }
     this.prepareVisualTurn = options.prepareVisualTurn;
     this.prepareVisualBoundary = options.prepareVisualBoundary;
+    this.prepareCommitContinuity = options.prepareCommitContinuity;
     this.durableEventSink = options.durableEventSink;
     this.durableCheckpointSink = options.durableCheckpointSink;
     this.beforeAcceptedCommit = options.beforeAcceptedCommit;
@@ -445,29 +447,43 @@ export class GameRunner {
     UUID,
     { round: number; phase: Phase; queryText: string }
   > {
+    return this.buildPassiveRecallQueriesForContext(
+      this.gameState,
+      this.logger,
+      this.contextBuilder,
+      this.agents,
+    );
+  }
+
+  private buildPassiveRecallQueriesForContext(
+    gameState: GameState,
+    logger: TranscriptLogger,
+    contextBuilder: ContextBuilder,
+    agents: ReadonlyMap<UUID, IAgent>,
+  ): ReadonlyMap<UUID, { round: number; phase: Phase; queryText: string }> {
     const out = new Map<UUID, { round: number; phase: Phase; queryText: string }>();
     const activeIds = new Set<UUID>([
-      ...this.gameState.getAlivePlayerIds(),
-      ...this.contextBuilder.getActiveJury().map((j) => j.playerId),
+      ...gameState.getAlivePlayerIds(),
+      ...contextBuilder.getActiveJury().map((j) => j.playerId),
     ]);
-    const phase = this.logger.transcript.at(-1)?.phase ?? Phase.LOBBY;
-    const round = this.gameState.round;
-    const aliveIds = new Set<UUID>(this.gameState.getAlivePlayerIds());
+    const phase = logger.transcript.at(-1)?.phase ?? Phase.LOBBY;
+    const round = gameState.round;
+    const aliveIds = new Set<UUID>(gameState.getAlivePlayerIds());
 
     for (const actorId of activeIds) {
-      const agent = this.agents.get(actorId);
+      const agent = agents.get(actorId);
       const continuity = agent?.getRecallContinuitySnapshot?.();
-      const baseCtx = this.contextBuilder.buildPhaseContext(actorId, phase);
+      const baseCtx = contextBuilder.buildPhaseContext(actorId, phase);
       const segments: string[] = [`R${round} ${phase}`];
 
       if (baseCtx.empoweredId) {
-        segments.push(`empowered ${this.gameState.getPlayerName(baseCtx.empoweredId)}`);
+        segments.push(`empowered ${gameState.getPlayerName(baseCtx.empoweredId)}`);
       }
       for (const cid of baseCtx.councilCandidates ?? []) {
-        segments.push(`council ${this.gameState.getPlayerName(cid)}`);
+        segments.push(`council ${gameState.getPlayerName(cid)}`);
       }
       for (const fid of baseCtx.finalists ?? []) {
-        segments.push(`finalist ${this.gameState.getPlayerName(fid)}`);
+        segments.push(`finalist ${gameState.getPlayerName(fid)}`);
       }
       if (baseCtx.allianceContext) {
         for (const alliance of baseCtx.allianceContext.activeAlliances) {
@@ -1246,12 +1262,18 @@ export class GameRunner {
     );
 
     const livingPlayerNames = this.gameState.getAlivePlayers().map((player) => player.name);
+    this.actorQueryEmbeddings.clear();
     for (const capsule of snapshot.execution.playerContinuityCapsules) {
       const agent = this.agents.get(capsule.playerId);
       if (!agent?.restoreContinuityCapsule) {
         throw new Error(`Missing agent for durable continuity ${capsule.playerName}/${capsule.playerId}`);
       }
       agent.restoreContinuityCapsule(capsule, { livingPlayerNames });
+      if (capsule.passiveQueryEmbedding && capsule.passiveQueryEmbedding.length > 0) {
+        this.setActorQueryEmbedding(capsule.playerId, capsule.passiveQueryEmbedding);
+      } else {
+        this.contextBuilder.setActorQueryEmbedding(capsule.playerId, null);
+      }
     }
     this.houseNarrativeContinuity = snapshot.execution.houseNarrativeContinuity
       ? structuredClone(snapshot.execution.houseNarrativeContinuity)
@@ -1437,6 +1459,13 @@ export class GameRunner {
       gameState,
       base.canonicalEvents,
     );
+    for (const capsule of base.execution.playerContinuityCapsules) {
+      if (capsule.passiveQueryEmbedding && capsule.passiveQueryEmbedding.length > 0) {
+        contextBuilder.setActorQueryEmbedding(capsule.playerId, capsule.passiveQueryEmbedding);
+      } else {
+        contextBuilder.setActorQueryEmbedding(capsule.playerId, null);
+      }
+    }
     const formatKernelState = buildFormatKernelStateForResume({
       actorCoordinate,
       canonicalEvents: base.canonicalEvents,
@@ -1562,6 +1591,23 @@ export class GameRunner {
         );
       }
       await this.tickPhaseActor();
+      if (
+        this.prepareCommitContinuity
+        && nextCursor.kind !== "retrospective"
+        && nextCursor.kind !== "terminal"
+      ) {
+        const queriesByActor = this.buildPassiveRecallQueriesForContext(
+          scratch.context.gameState,
+          scratch.context.logger,
+          scratch.context.contextBuilder,
+          scratch.context.agents,
+        );
+        await this.prepareCommitContinuity({
+          turnSequence: intent.turnSequence,
+          queriesByActor,
+          agents: scratch.context.agents,
+        });
+      }
       effects = scratch.readEffects();
       xstateSnapshot = toDurableJsonObject(scratch.actor.getPersistedSnapshot());
     } finally {

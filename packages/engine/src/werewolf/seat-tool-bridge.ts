@@ -12,6 +12,7 @@
  */
 
 import {
+  MemoryReceiptPersistenceError,
   rankSeatMemoryCandidates,
   tokenizeMemoryLexemes,
   type ScoredSeatMemoryCandidate,
@@ -220,7 +221,8 @@ export function createWerewolfSeatToolBridge(
     if (externalSearch) {
       try {
         candidates = await externalSearch(searchQuery);
-      } catch {
+      } catch (err) {
+        if (err instanceof MemoryReceiptPersistenceError) throw err;
         candidates = [];
       }
     }

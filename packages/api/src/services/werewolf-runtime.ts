@@ -2,7 +2,7 @@ import {generateWerewolfHouseNarration} from "@influence/engine/werewolf/house-n
 import { sanitizeOwnerLearningFailureExceptionForLog } from "./owner-learning-failure-evidence.js";
 import { notifyChampionshipGameCompletion } from "./championship-runtime.js";
 import { providerRequestTimeoutMs } from "./provider-request-timeout.js";
-import { ProviderDeferredError, type PrivateDecisionTrace } from "@influence/engine";
+import { MemoryReceiptPersistenceError, ProviderDeferredError, type PrivateDecisionTrace } from "@influence/engine";
 import { deferProviderGame } from "./provider-game-retry.js";
 import { freezeLiveAudio, ensureLiveAudio, pauseLiveAudio, LiveAudioBlocked } from "./audio-live.js";
 import { actorProviderManifest, type GameModelRouting } from "@influence/engine";
@@ -295,6 +295,7 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
           events,
           signal: controller.signal,
         }).catch((err) => {
+          if (err instanceof MemoryReceiptPersistenceError) throw err;
           console.warn(`[werewolf] Memory index recovery backfill degraded for ${gameId}:`, err);
         });
       }
@@ -328,6 +329,7 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
           onlyEventSequences: new Set([event.sequence]),
           signal: controller.signal,
         }).catch((err) => {
+          if (err instanceof MemoryReceiptPersistenceError) throw err;
           console.warn(`[werewolf] Memory index append degraded for ${gameId}:`, err);
         });
       }

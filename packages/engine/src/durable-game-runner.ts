@@ -200,7 +200,29 @@ function stagedAgent(
       version: PLAYER_CONTINUITY_CAPSULE_VERSION,
       beliefLedger: capsule.beliefLedger,
       sceneTacticalNotes: capsule.sceneTacticalNotes,
+      ...(capsule.passiveQueryText !== undefined && {
+        passiveQueryText: capsule.passiveQueryText,
+      }),
+      ...(capsule.passiveQueryEmbedding !== undefined && {
+        passiveQueryEmbedding: capsule.passiveQueryEmbedding
+          ? [...capsule.passiveQueryEmbedding]
+          : null,
+      }),
     }) : null,
+    getPassiveQueryState: () => ({
+      queryText: capsule?.passiveQueryText ?? agent.getPassiveQueryState?.().queryText ?? null,
+      embedding: capsule?.passiveQueryEmbedding
+        ? [...capsule.passiveQueryEmbedding]
+        : (agent.getPassiveQueryState?.().embedding ?? null),
+    }),
+    setPassiveQueryState: (queryText, embedding) => {
+      if (capsule) {
+        capsule.passiveQueryText = queryText;
+        capsule.passiveQueryEmbedding = embedding ? [...embedding] : null;
+      } else {
+        agent.setPassiveQueryState?.(queryText, embedding);
+      }
+    },
   };
   if (beliefLedger) {
     overrides.getBeliefLedger = () => {

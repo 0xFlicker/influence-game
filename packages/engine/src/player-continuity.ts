@@ -64,7 +64,21 @@ const PLAYER_CONTINUITY_KEYS = new Set([
   "playerName",
   "beliefLedger",
   "sceneTacticalNotes",
+  "passiveQueryText",
+  "passiveQueryEmbedding",
 ]);
+
+function isValidOptionalPassiveQueryText(value: unknown): value is string | null | undefined {
+  return value === undefined || value === null || (typeof value === "string" && value.length <= 2_000);
+}
+
+function isValidOptionalPassiveQueryEmbedding(
+  value: unknown,
+): value is readonly number[] | null | undefined {
+  if (value === undefined || value === null) return true;
+  if (!Array.isArray(value) || value.length === 0 || value.length > 1_024) return false;
+  return value.every((item) => typeof item === "number" && Number.isFinite(item));
+}
 
 export function isLegacyPreCutoverContinuityCapsule(value: unknown): boolean {
   if (!isRecord(value)) return false;
@@ -87,6 +101,8 @@ export function parsePlayerContinuityCapsule(value: unknown): PlayerContinuityCa
   ) {
     return null;
   }
+  if (!isValidOptionalPassiveQueryText(value.passiveQueryText)) return null;
+  if (!isValidOptionalPassiveQueryEmbedding(value.passiveQueryEmbedding)) return null;
   if (hasForbiddenPrivateFields(value)) return null;
 
   return {
@@ -95,6 +111,14 @@ export function parsePlayerContinuityCapsule(value: unknown): PlayerContinuityCa
     playerName: value.playerName,
     beliefLedger: cloneBeliefLedger(value.beliefLedger),
     sceneTacticalNotes: cloneSceneTacticalNotes(value.sceneTacticalNotes),
+    ...(value.passiveQueryText !== undefined && {
+      passiveQueryText: value.passiveQueryText,
+    }),
+    ...(value.passiveQueryEmbedding !== undefined && {
+      passiveQueryEmbedding: value.passiveQueryEmbedding
+        ? [...value.passiveQueryEmbedding]
+        : null,
+    }),
   };
 }
 

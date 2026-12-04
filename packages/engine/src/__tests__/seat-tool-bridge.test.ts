@@ -1706,4 +1706,342 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
     expect(failTerminals[0]!.accounting?.usage?.promptTokens).toBe(420);
     expect(failTerminals[0]!.accounting?.usage?.completionTokens).toBe(35);
   });
+
+  it("maps external canonical DB entrySequence hits to actor-local 1..K coordinates without wrong-entry substitution or merge collision", async () => {
+    const { ContextBuilder } = await import("../context-builder");
+    const { TranscriptLogger } = await import("../transcript-logger");
+
+    const gs = new GameState(
+      [
+        { id: "atlas-id", name: "Atlas" },
+        { id: "mira-id", name: "Mira" },
+        { id: "echo-id", name: "Echo" },
+        { id: "nyx-id", name: "Nyx" },
+      ],
+      { gameId: "canonical-to-local-seq-game" },
+    );
+    gs.startRound();
+    const logger = new TranscriptLogger(gs);
+
+    // Canonical #1..#3: foreign private mingles between Echo & Nyx (hidden from Mira, shifting Mira's local sequences by 3!)
+    logger.logMingleMessage("echo-id", ["nyx-id"], "Foreign secret 1");
+    logger.logMingleMessage("echo-id", ["nyx-id"], "Foreign secret 2");
+    logger.logMingleMessage("echo-id", ["nyx-id"], "Foreign secret 3");
+
+    // Canonical #4 -> Mira local #1
+    logger.logPublic("echo-id", "Good morning house.", Phase.LOBBY);
+    // Canonical #5 -> Mira local #2 (zero lexical overlap with 'weather', matched via external pgvector!)
+    logger.logMingleMessage(
+      "atlas-id",
+      ["mira-id"],
+      "PARAPHRASE_SHIELD_QUOTE: my lantern guards your seat tonight.",
+    );
+    // Canonical #6 -> Mira local #3
+    logger.logPublic("nyx-id", "Filler chat A", Phase.LOBBY);
+    // Canonical #7 -> Mira local #4
+    logger.logPublic("nyx-id", "Filler chat B", Phase.LOBBY);
+    // Canonical #8 -> Mira local #5 (NOTE: local #5 collides numerically with canonical #5!)
+    logger.logPublic(
+      "echo-id",
+      "UNRELATED_LATER_QUOTE_AT_LOCAL_FIVE: weather looks stormy tonight.",
+      Phase.LOBBY,
+    );
+
+    const builder = new ContextBuilder(gs, logger, new Map(), 4);
+    const ctx = builder.buildPhaseContextForAgentCall({
+      agentId: "mira-id",
+      phase: Phase.VOTE,
+      promptClass: "strategic_decision",
+    });
+
+    expect(ctx.seatCanonicalToLocalSequence?.get(5)).toBe(2);
+    expect(ctx.seatCanonicalToLocalSequence?.get(8)).toBe(5);
+
+    const bridge = createSeatToolBridge({
+      selfId: "mira-id",
+      selfName: "Mira",
+      allPlayers: [
+        { id: "atlas-id", name: "Atlas" },
+        { id: "mira-id", name: "Mira" },
+        { id: "echo-id", name: "Echo" },
+        { id: "nyx-id", name: "Nyx" },
+      ],
+      phaseContext: ctx,
+      beliefLedger: createOpeningBeliefLedger(),
+      externalMemorySearch: async () => [
+        {
+          // Canonical DB sequence 5 (which is Mira's local #2, NOT local #5!)
+          entrySequence: 5,
+          round: 1,
+          phase: Phase.MINGLE,
+          scope: "mingle" as const,
+          speakerPlayerId: "atlas-id",
+          speakerLabel: "Atlas",
+          audiencePlayerIds: ["atlas-id", "mira-id"],
+          mentionedPlayerIds: [],
+          lexicalTerms: [],
+          embedding: null,
+          dialogueText: "PARAPHRASE_SHIELD_QUOTE: my lantern guards your seat tonight.",
+          bm25Score: 0,
+          vectorSimilarity: 0.97,
+          facetScore: 0,
+          rrfScore: 0.04,
+          priorityInterlocutorMatch: false,
+          currentRoundMatch: true,
+        },
+        {
+          // Unmapped canonical sequence must fail closed and be dropped
+          entrySequence: 999,
+          round: 1,
+          phase: Phase.MINGLE,
+          scope: "mingle" as const,
+          speakerPlayerId: "echo-id",
+          speakerLabel: "Echo",
+          audiencePlayerIds: ["echo-id", "nyx-id"],
+          mentionedPlayerIds: [],
+          lexicalTerms: [],
+          embedding: null,
+          dialogueText: "LEAKED_UNMAPPED_ROW",
+          bm25Score: 0,
+          vectorSimilarity: 0.99,
+          facetScore: 0,
+          rrfScore: 0.05,
+          priorityInterlocutorMatch: false,
+          currentRoundMatch: true,
+        },
+      ],
+    });
+
+    const raw = await bridge.execute("search_memory", {
+      query: "weather shield",
+      speakerName: null,
+      mentionsName: null,
+      round: null,
+      scope: null,
+    });
+    const parsed = JSON.parse(raw) as {
+      ok: boolean;
+      matches: Array<{
+        entrySequence: number;
+        speaker: string;
+        scope: string;
+        to?: string[];
+        text: string;
+      }>;
+    };
+
+    expect(parsed.ok).toBe(true);
+    expect(parsed.matches.some((m) => m.text.includes("LEAKED_UNMAPPED_ROW"))).toBe(false);
+
+    const hitAtLocal2 = parsed.matches.find((m) => m.entrySequence === 2);
+    const hitAtLocal5 = parsed.matches.find((m) => m.entrySequence === 5);
+
+    // Canonical #5 MUST appear at actor-local #2 with its real Atlas->Mira mingle quote (never local #5's text!)
+    expect(hitAtLocal2).toBeDefined();
+    expect(hitAtLocal2?.speaker).toBe("Atlas");
+    expect(hitAtLocal2?.scope).toBe("mingle");
+    expect(hitAtLocal2?.text).toContain("PARAPHRASE_SHIELD_QUOTE");
+
+    // Local #5 (canonical #8) MUST NOT be overwritten or deduplicated out by canonical #5!
+    expect(hitAtLocal5).toBeDefined();
+    expect(hitAtLocal5?.speaker).toBe("Echo");
+    expect(hitAtLocal5?.text).toContain("UNRELATED_LATER_QUOTE_AT_LOCAL_FIVE");
+  });
+
+  it("propagates MemoryReceiptPersistenceError across Influence, Werewolf, and executeModelInvocation without lexical fallback or model failover", async () => {
+    const { MemoryReceiptPersistenceError } = await import("../seat-memory-index");
+    const { createWerewolfSeatToolBridge } = await import("../werewolf/seat-tool-bridge");
+    const { startWerewolf, werewolfConfig, replayWerewolf, observeWerewolf } = await import(
+      "../werewolf"
+    );
+
+    const gs = new GameState([...CAST], { gameId: "receipt-fence-game" });
+    gs.startRound();
+    const ctx: PhaseContext = {
+      gameId: "receipt-fence-game",
+      round: 1,
+      phase: Phase.VOTE,
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      alivePlayers: [...CAST],
+      publicMessages: [],
+      mingleMessages: [],
+      seatAuthorizedTranscript: [
+        {
+          entrySequence: 1,
+          round: 1,
+          phase: Phase.LOBBY,
+          timestamp: 1000,
+          from: "Mira",
+          speakerPlayerId: "mira-id",
+          audiencePlayerIds: [],
+          scope: "public",
+          text: "Atlas alliance pact.",
+        },
+      ],
+    };
+
+    const influenceBridge = createSeatToolBridge({
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      allPlayers: [...CAST],
+      phaseContext: ctx,
+      beliefLedger: createOpeningBeliefLedger(),
+      externalMemorySearch: async () => {
+        throw new MemoryReceiptPersistenceError("spend insert failed");
+      },
+    });
+    await expect(
+      influenceBridge.execute("search_memory", {
+        query: "alliance",
+        speakerName: null,
+        mentionsName: null,
+        round: null,
+        scope: null,
+      }),
+    ).rejects.toBeInstanceOf(MemoryReceiptPersistenceError);
+
+    // Werewolf seat tool bridge must also rethrow MemoryReceiptPersistenceError (never degrade to ok:true)
+    const wwPlayers = [
+      { id: "w0", name: "Atlas", personality: "Calm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "w1", name: "Mira", personality: "Warm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "w2", name: "Vera", personality: "Sharp", backstory: "", strategy: "", avatarUrl: null },
+      { id: "w3", name: "Sage", personality: "Quiet", backstory: "", strategy: "", avatarUrl: null },
+      { id: "w4", name: "Nyx", personality: "Bold", backstory: "", strategy: "", avatarUrl: null },
+      { id: "w5", name: "Kael", personality: "Alert", backstory: "", strategy: "", avatarUrl: null },
+      { id: "w6", name: "Lyra", personality: "Direct", backstory: "", strategy: "", avatarUrl: null },
+      { id: "w7", name: "Wren", personality: "Patient", backstory: "", strategy: "", avatarUrl: null },
+    ];
+    const wwStart = startWerewolf("ww-receipt-fence", wwPlayers, werewolfConfig("two_wolves"), "seed");
+    const wwState = replayWerewolf([wwStart]);
+    const wwObs = observeWerewolf(wwState, "w0");
+    const wwBridge = createWerewolfSeatToolBridge({
+      observation: wwObs,
+      beliefLedger: { version: 1, posture: "", entries: [], revision: 0 },
+      externalSearch: async () => {
+        throw new MemoryReceiptPersistenceError("ww spend insert failed");
+      },
+    });
+    await expect(
+      wwBridge.execute(
+        "search_memory",
+        JSON.stringify({
+          query: "wolf",
+          speakerName: null,
+          mentionsName: null,
+          day: null,
+          scope: null,
+        }),
+      ),
+    ).rejects.toBeInstanceOf(MemoryReceiptPersistenceError);
+
+    // executeModelInvocation must immediately rethrow MemoryReceiptPersistenceError without failing over to fallback runtime!
+    let fallbackCalls = 0;
+    const OpenAICtor = (await import("openai")).default;
+    const primaryClient = new OpenAICtor({
+      apiKey: "test-key",
+      baseURL: "https://example.invalid/v1",
+      maxRetries: 0,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            id: "chatcmpl-receipt-fence",
+            choices: [
+              {
+                index: 0,
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "call_mem_1",
+                      type: "function",
+                      function: {
+                        name: "search_memory",
+                        arguments: JSON.stringify({ query: "alliance" }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 15, total_tokens: 115 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const fallbackClient = new OpenAICtor({
+      apiKey: "test-key",
+      baseURL: "https://example.invalid/v1",
+      maxRetries: 0,
+      fetch: async () => {
+        fallbackCalls += 1;
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const entry = modelCatalogEntryById("katana:glm-5-2")!;
+    const primaryRuntime: LlmProviderRuntime = {
+      adapter: createProviderAdapter("katana", primaryClient),
+      catalogId: entry.id,
+      providerProfileId: "katana",
+      modelId: entry.modelId,
+      modelCapabilities: entry.capabilities,
+      reasoningPolicy: "low",
+      position: 0,
+      role: "primary",
+    };
+    const fallbackRuntime: LlmProviderRuntime = {
+      ...primaryRuntime,
+      adapter: createProviderAdapter("katana", fallbackClient),
+      position: 1,
+      role: "fallback",
+    };
+    const call = new ProviderExecutionCoordinator().startCall({
+      actor: { id: "atlas-id", name: "Atlas", role: "player" },
+      action: "vote",
+      phase: Phase.VOTE,
+      round: 1,
+      semantic: {
+        version: 1,
+        kind: "phase_call",
+        phase: Phase.VOTE,
+        round: 1,
+        canonicalEventSequence: 9,
+        callSlot: 1,
+      },
+    });
+    await expect(
+      executeModelInvocation({
+        call,
+        runtimes: [primaryRuntime, fallbackRuntime],
+        maxAttempts: 2,
+        invocation: {
+          messages: [{ role: "user", content: "Vote." }],
+          result: { kind: "text" },
+          outputTokenLimit: 256,
+          toolExecutor: {
+            maxToolRounds: 1,
+            tools: [
+              {
+                name: "search_memory",
+                description: "Search",
+                parameters: {
+                  type: "object",
+                  properties: { query: { type: "string" } },
+                  required: ["query"],
+                  additionalProperties: false,
+                },
+              },
+            ],
+            executeTool: async () => {
+              throw new MemoryReceiptPersistenceError("local spend write failed");
+            },
+          },
+        },
+        validate: (outcome) => ({ status: "usable", value: outcome }),
+      }),
+    ).rejects.toBeInstanceOf(MemoryReceiptPersistenceError);
+    expect(fallbackCalls).toBe(0);
+  });
 });

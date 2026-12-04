@@ -5,6 +5,7 @@ import { hashCanonicalJson } from "@influence/prompt-lab-protocol";
 import type { ProviderProfileId } from "./model-catalog";
 import { Phase, type UUID } from "./types";
 import { ProviderImageAttachments, ProviderImageStorageError, type ProviderImageStorage } from "./provider-images";
+import { MemoryReceiptPersistenceError } from "./seat-memory-index";
 import { ProviderDeadlineError } from "./provider-deadline";
 
 const providerAdmissionGuard = new AsyncLocalStorage<() => void>();
@@ -1080,6 +1081,7 @@ export class ProviderLogicalCallExecution {
       } catch (error) {
         if (transportCapture.fatalEvidenceError) throw transportCapture.fatalEvidenceError;
         if (error instanceof ProviderImageStorageError) throw error;
+        if (error instanceof MemoryReceiptPersistenceError) throw error;
         if (error instanceof ProviderAttemptError) throw error;
         const completedAtMs = this.now();
         const classified = options.classifyError?.(

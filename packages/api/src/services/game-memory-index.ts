@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lte, sql } from "drizzle-orm";
 import {
   extractMentionedPlayerIds,
   extractSeatMemoryRecord,
@@ -346,6 +346,7 @@ export async function searchGameMemoryIndex(
 export async function loadGameMemoryEmbeddingsBySequence(
   db: Pick<DrizzleDB, "select">,
   gameId: string,
+  throughSequence?: number,
 ): Promise<Map<number, readonly number[]>> {
   const rows = await db
     .select({
@@ -357,6 +358,9 @@ export async function loadGameMemoryEmbeddingsBySequence(
       and(
         eq(schema.gameMemoryIndex.gameId, gameId),
         sql`${schema.gameMemoryIndex.embedding} IS NOT NULL`,
+        ...(throughSequence !== undefined
+          ? [lte(schema.gameMemoryIndex.entrySequence, throughSequence)]
+          : []),
       ),
     )
     .orderBy(asc(schema.gameMemoryIndex.entrySequence));
@@ -366,6 +370,21 @@ export async function loadGameMemoryEmbeddingsBySequence(
     if (row.embedding) out.set(row.entrySequence, row.embedding);
   }
   return out;
+}
+
+/**
+ * Return all `entrySequence` coordinates already indexed in `game_memory_index` (including
+ * rows whose embedding degraded to NULL) so startup recovery backfills only unindexed turns.
+ */
+export async function loadIndexedGameMemorySequences(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+): Promise<Set<number>> {
+  const rows = await db
+    .select({ entrySequence: schema.gameMemoryIndex.entrySequence })
+    .from(schema.gameMemoryIndex)
+    .where(eq(schema.gameMemoryIndex.gameId, gameId));
+  return new Set(rows.map((row) => row.entrySequence));
 }
 
 /**
