@@ -7011,7 +7011,7 @@ it("keeps annotated jury speech private while accepting clean dialogue and think
     .toBe("<higher-pitch>Check her promise.</higher-pitch>");
   expect(JSON.stringify(records[0]!.rawResponse)).toContain("<emphasis>");
   const messages = requests[0]!.messages as Array<{ role: string; content: string }>;
-  expect(messages.find(message => message.role === "system")?.content).toContain("Prefer <higher-pitch>");
+  expect(messages.find(message => message.role === "system")?.content).toContain("Delivery tags are optional production notes");
 });
 
 it("asks for a Tribunal accusation spoken directly to its structured target", async () => {

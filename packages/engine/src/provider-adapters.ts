@@ -108,11 +108,13 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
     const messages = [...value.messages];
     const index = messages.findIndex(message => message.role === "system");
     const existingSystem = index >= 0 && typeof messages[index]!.content === "string" ? messages[index]!.content : "";
+    const deliveryGuidance = policy ? audioDeliveryGuidance(policy.nighttime) : "";
     const guidance = [
-      OUTPUT_LANGUAGE_GUIDANCE,
-      policy ? audioDeliveryGuidance(policy.nighttime) : "",
+      !existingSystem.includes(OUTPUT_LANGUAGE_GUIDANCE) ? OUTPUT_LANGUAGE_GUIDANCE : "",
+      deliveryGuidance && !existingSystem.includes(deliveryGuidance) ? deliveryGuidance : "",
       hasThinking && !existingSystem.includes(THINKING_CONTENT_GUIDANCE) ? THINKING_CONTENT_GUIDANCE : "",
     ].filter(Boolean).join("\n\n");
+    if (!guidance) return value;
     if (index < 0) messages.unshift({ role: "system", content: guidance });
     else messages[index] = { ...messages[index]!, content: [messages[index]!.content, guidance].filter(Boolean).join("\n\n") };
     return { ...value, messages };
@@ -181,10 +183,19 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
       };
       const withActiveTools = (
         base: ModelInvocation<TStructuredValue>,
-      ): ModelInvocation<TStructuredValue> =>
-        base.toolExecutor && base.toolExecutor.maxToolRounds > 0 && base.toolExecutor.tools.length > 0 && !base.tools
-          ? { ...base, tools: base.toolExecutor.tools }
-          : base;
+      ): ModelInvocation<TStructuredValue> => {
+        if (!adapterRuntime.modelCapabilities.supportsTools) {
+          if (!base.tools && !base.toolChoice && !base.toolExecutor) return base;
+          const { tools: _tools, toolChoice: _toolChoice, toolExecutor: _toolExecutor, ...withoutTools } = base;
+          return withoutTools;
+        }
+        if (base.toolExecutor && base.toolExecutor.tools.length > 0 && !base.tools) {
+          return base.toolExecutor.maxToolRounds > 0
+            ? { ...base, tools: base.toolExecutor.tools }
+            : { ...base, tools: base.toolExecutor.tools, toolChoice: "none" };
+        }
+        return base;
+      };
       const compile = (attemptOrdinal: number): ProviderNativeRequest => {
         // Thinking style and delivery policy guide this attempt, like length repair.
         // It must not change the frozen gameplay context hash during recovery.
@@ -318,14 +329,16 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
                 });
               }
 
-              // On the final permitted tool round, omit `tools` so the provider must
-              // emit the strict structured JSON decision rather than another tool call.
+              // On the final permitted tool round, keep `tools` attached with `toolChoice: "none"`
+              // so the provider must emit the strict structured JSON decision without invalidating
+              // the `[instructions + tools]` KV cache prefix written in Round 1.
               const allowMoreTools = toolRound < toolExecutor.maxToolRounds;
-              const { tools: _prevTools, ...withoutTools } = initialSemanticCall;
+              const { tools: _prevTools, toolChoice: _prevChoice, ...withoutTools } = initialSemanticCall;
               latestSemanticCall = {
                 ...withoutTools,
                 messages: [...workingMessages],
-                ...(allowMoreTools && { tools: toolExecutor.tools }),
+                tools: toolExecutor.tools,
+                ...(allowMoreTools ? {} : { toolChoice: "none" as const }),
               };
               const nextPrepared = adapterRuntime.adapter.compile(
                 latestSemanticCall,
@@ -669,6 +682,7 @@ export class XaiProviderAdapter extends OpenAICompatibleAdapter {
           parameters: tool.parameters,
           strict: true,
         })),
+        ...(invocation.toolChoice && { tool_choice: invocation.toolChoice }),
       }),
       ...(invocation.result.kind === "structured" && { text: { format: {
         type: "json_schema", name: invocation.result.artifact.name, strict: true,
@@ -999,6 +1013,7 @@ export function compileOpenAIResponsesRequest(
         parameters: tool.parameters,
         strict: true,
       })),
+      ...(invocation.toolChoice && { tool_choice: invocation.toolChoice }),
     }),
     ...(runtime.openAIServiceTier && { service_tier: runtime.openAIServiceTier }),
     ...(invocation.promptCache && {
@@ -1072,6 +1087,7 @@ export function compileChatCompletionsRequest(
         strict: true,
       },
     }));
+    if (invocation.toolChoice) body.tool_choice = invocation.toolChoice;
   }
 
   if (invocation.result.kind === "structured") {

@@ -144,17 +144,17 @@ test("default tag guidance produces clean canonical history and next-player cont
   const nextContext = requests[1]!.messages.filter(message => message.role !== "system").map(message => message.content).join("\n");
   expect(nextContext).toContain("Watch the votes.");
   expect(nextContext).not.toContain("<emphasis>");
-  expect(requests[0]!.messages.find(message => message.role === "system")?.content).toContain("Prefer <higher-pitch>");
+  expect(requests[0]!.messages.find(message => message.role === "system")?.content).toContain("Delivery tags are optional production notes");
 });
 
-test("night speech is optional soft while thinking has a lower-pitch fallback, and repair context is clean", () => {
+test("night speech receives deterministic soft outer envelope while thinking gets lower-pitch, and repair context is clean", () => {
   const artifact = werewolfDecisionArtifact({ actorId: "p0", action: "pack_talk", legalTargetIds: [] });
   const result = exactStructuredOutputRegistry.decodeJsonDocument(artifact, JSON.stringify({
     text: "<emphasis>Choose carefully.</emphasis>", thinking: "<soft>Stay hidden.</soft>", cue: null,
   }));
   expect(result.status).toBe("valid");
   if (result.status !== "valid") throw new Error("Expected valid speech");
-  expect(result.audioDelivery?.fields.find(field => field.path[0] === "text")?.delivery.synthesisText).toBe("<emphasis>Choose carefully.</emphasis>");
+  expect(result.audioDelivery?.fields.find(field => field.path[0] === "text")?.delivery.synthesisText).toBe("<soft><emphasis>Choose carefully.</emphasis></soft>");
   expect(result.audioDelivery?.fields.find(field => field.path[0] === "thinking")?.delivery.synthesisText).toBe("<lower-pitch><soft>Stay hidden.</soft></lower-pitch>");
   const oversized = exactStructuredOutputRegistry.decodeJsonDocument(artifact, JSON.stringify({ text: `<soft>${"A".repeat(301)}</soft>`, thinking: "Consider it.", cue: null }));
   expect(oversized).toMatchObject({ status: "invalid", feedback: { measured: 301, rejectedDecision: { text: "A".repeat(301) } } });

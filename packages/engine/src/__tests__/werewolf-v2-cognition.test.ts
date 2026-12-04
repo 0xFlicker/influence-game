@@ -353,6 +353,7 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
     expect(renderedVillagerD2).not.toContain("SECRET_DOCTOR_ASIDE");
     expect(renderedVillagerD2).not.toContain("SECRET_SEER_ASIDE");
     expect(renderedVillagerD2).toContain("[wolves]"); // v14 confirmed flip on Day 1 eliminated wolf
+    expect(renderedVillagerD2).toContain('("Voting '); // Spoken ballot rationales embedded in Block B digest!
 
     // SeatToolBridge privacy & accuracy checks:
     const villagerBridge = createWerewolfSeatToolBridge({
@@ -363,6 +364,32 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
       observation: wolfObs,
       beliefLedger: createInitialWerewolfSeatContinuity().beliefLedger,
     });
+
+    // 0. Blank-query fishing without speakerName/mentionsName is rejected cleanly,
+    // while targeted speaker lookup with query="" remains supported!
+    const blankSearch = JSON.parse(
+      await villagerBridge.execute("search_memory", JSON.stringify({
+        query: "   ",
+        speakerName: null,
+        mentionsName: null,
+        day: 1,
+        scope: "public",
+      })),
+    );
+    expect(blankSearch.ok).toBe(false);
+    expect(blankSearch.error).toContain("non-empty topic");
+
+    const speakerOnlySearch = JSON.parse(
+      await villagerBridge.execute("search_memory", JSON.stringify({
+        query: "",
+        speakerName: CAST.find((p) => p.id === seerId)!.name,
+        mentionsName: null,
+        day: 1,
+        scope: "public",
+      })),
+    );
+    expect(speakerOnlySearch.ok).toBe(true);
+    expect(speakerOnlySearch.matchCount).toBeGreaterThanOrEqual(1);
 
     // 1. Villager searching pack scope gets 0 results
     const villagerPackSearch = JSON.parse(
@@ -444,8 +471,41 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
           callOrdinal += 1;
           const formatName = (body.text as { format?: { name?: string } } | undefined)?.format?.name;
 
-          // On the public_vote call (callOrdinal === 3), first invoke simulate_vote_majority with encrypted reasoning!
-          if (formatName === "werewolf_public_vote" && callOrdinal === 3) {
+          // On the conversation call (callOrdinal === 3), invoke search_memory (maxToolRounds = 1)
+          // so Round 2 must keep `tools` attached and send `tool_choice: "none"`!
+          if (formatName === "werewolf_conversation" && callOrdinal === 3) {
+            return {
+              id: "resp-conv-tool-1",
+              object: "response",
+              status: "completed",
+              output_text: "",
+              output: [
+                {
+                  type: "function_call",
+                  id: "fc_conv_1",
+                  call_id: "call_conv_mem_1",
+                  name: "search_memory",
+                  arguments: JSON.stringify({
+                    query: "suspect",
+                    speakerName: null,
+                    mentionsName: null,
+                    day: 0,
+                    scope: "public",
+                  }),
+                },
+              ],
+              usage: {
+                input_tokens: 1100,
+                output_tokens: 40,
+                total_tokens: 1140,
+                input_tokens_details: { cached_tokens: 900 },
+                output_tokens_details: { reasoning_tokens: 15 },
+              },
+            };
+          }
+
+          // On the public_vote call (callOrdinal === 5), first invoke simulate_vote_majority with encrypted reasoning!
+          if (formatName === "werewolf_public_vote" && callOrdinal === 5) {
             return {
               id: "resp-tool-1",
               object: "response",
@@ -505,6 +565,10 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
               text: "Let us compare votes carefully.",
               cue: null,
               thinking: "Open the discussion calmly.",
+              ...(formatName === "werewolf_conversation" && {
+                recipientId: null,
+                replyToContributionId: null,
+              }),
               posture: "Gather early reads before committing.",
               tacticalNote: "See how Mira responds.",
               beliefUpdates: [],
@@ -589,6 +653,22 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
     });
     expect(prio).toEqual({ kind: "speaking_priority", priority: 82 });
 
+    // 2.5 Day 1 conversation (`maxToolRounds = 1` -> Round 2 keeps `tools` + `tool_choice: "none"`)
+    const convDecision = await agent.decide({
+      gameId: state0.gameId,
+      actionSlot: 15,
+      request: {
+        actorId,
+        action: "conversation",
+        legalTargetIds: [],
+        legalRecipientIds: [targetPlayer.id],
+        legalReplyIds: [],
+        messageBytes: 320,
+      },
+      observation: obsDay1,
+    });
+    expect(convDecision.kind).toBe("conversation");
+
     // 3. Day 1 public_vote (triggers simulate_vote_majority tool call + encrypted reasoning passback!)
     const obsVote1 = structuredClone(obsDay1);
     obsVote1.board.phase = "vote";
@@ -611,18 +691,29 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
       thinking: "Majority math checked; committing my ballot.",
     });
 
-    // Block A instructions are 100% identical across all daytime speech/ballot requests,
-    // and prompt_cache_key is 100% identical across all 4 OpenAI requests (including speaking_priority)!
-    expect(seenRequests).toHaveLength(4);
+    // Block A instructions AND tool definitions are 100% identical across ALL 6 OpenAI requests
+    // (including `introduce` [0], `speaking_priority` [1], `conversation` Round 1 [2] & Round 2 [3], and `public_vote` [4, 5])!
+    expect(seenRequests).toHaveLength(6);
     const baseInstructions = seenRequests[0]!.instructions as string;
+    const baseToolsJson = JSON.stringify(seenRequests[0]!.tools);
     const baseCacheKey = seenRequests[0]!.prompt_cache_key as string;
     expect(baseCacheKey).toStartWith("werewolf:");
+    expect((seenRequests[0]!.tools as unknown[]).length).toBe(4);
+    expect(seenRequests[0]!.tool_choice).toBe("none"); // introduce single-shot
+    expect(seenRequests[1]!.tool_choice).toBe("none"); // speaking_priority single-shot
+    expect(seenRequests[2]!.tool_choice).toBeUndefined(); // conversation Round 1 allows tools
+    expect(seenRequests[3]!.tool_choice).toBe("none"); // conversation Round 2 (maxToolRounds=1) keeps tools with tool_choice: "none"!
     // Block A explicitly lists the frozen starting role counts and disabled roles for `one_wolf`:
     expect(baseInstructions).toContain("## Frozen Match Role Setup (Public Rules Fact)");
     expect(baseInstructions).toContain("Starting cast (6 players): 1 Werewolf, 1 Seer, 4 ordinary Villagers.");
     expect(baseInstructions).toContain("Disabled roles in this match (count = 0): Doctor, Hunter.");
-    expect(seenRequests[2]!.instructions).toBe(baseInstructions);
-    expect(seenRequests[3]!.instructions).toBe(baseInstructions);
+    for (const req of seenRequests) {
+      expect(req.instructions).toBe(baseInstructions);
+      expect(JSON.stringify(req.tools)).toBe(baseToolsJson);
+      expect(req.prompt_cache_key).toBe(baseCacheKey);
+    }
+    // Zero `m0:system` breaks across every recorded PrivateDecisionTrace!
+    expect(traces.every((t) => t.promptReuse?.firstBreak !== "m0:system")).toBe(true);
 
     // Custom Hunter + Doctor setup with Seer disabled renders exact absent/enabled breakdown:
     const customStart = startWerewolf(
@@ -636,12 +727,9 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
     expect(customRendered).toContain("Starting cast (8 players): 2 Werewolves, 1 Doctor, 1 Hunter, 4 ordinary Villagers.");
     expect(customRendered).toContain("Disabled roles in this match (count = 0): Seer.");
     expect(customRendered).toContain('Snipe (item id "snipe"');
-    for (const req of seenRequests) {
-      expect(req.prompt_cache_key).toBe(baseCacheKey);
-    }
 
-    // Follow-up request after tool call passed back encrypted reasoning item + function_call_output!
-    const followUpInput = seenRequests[3]!.input as Array<Record<string, unknown>>;
+    // Follow-up request after public_vote tool call passed back encrypted reasoning item + function_call_output!
+    const followUpInput = seenRequests[5]!.input as Array<Record<string, unknown>>;
     expect(followUpInput.some((item) => item.type === "reasoning" && item.encrypted_content === "enc_ww_blob_v2")).toBe(true);
     expect(followUpInput.some((item) => item.type === "function_call_output" && item.call_id === "call_ww_sim_1")).toBe(true);
 

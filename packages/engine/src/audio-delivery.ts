@@ -2,7 +2,7 @@
  * Vocabulary checked against https://docs.x.ai/developers/model-capabilities/audio/text-to-speech
  * on 2026-10-24. Bump the version when normalization or the vocabulary changes.
  */
-export const AUDIO_DELIVERY_VERSION = 2;
+export const AUDIO_DELIVERY_VERSION = 3;
 export const AUDIO_WRAPPING_TAGS = [
   "soft", "whisper", "loud", "build-intensity", "decrease-intensity",
   "higher-pitch", "lower-pitch", "slow", "fast", "sing-song", "singing", "emphasis",
@@ -18,8 +18,8 @@ export type AudioDeliveryContext = "speech" | "night-speech" | "thinking" | "nig
 /** Explicit schema-owned field paths; * visits array items only, never arbitrary object keys. */
 export interface AudioDeliveryPolicy { fields: readonly string[]; nighttime: boolean }
 export interface AcceptedAudioDelivery {
-  /** Stored v1 evidence remains readable; new normalization emits v2. */
-  version: 1 | typeof AUDIO_DELIVERY_VERSION;
+  /** Stored v1/v2 evidence remains readable; new normalization emits v3. */
+  version: 1 | 2 | typeof AUDIO_DELIVERY_VERSION;
   fields: Array<{ path: string[]; delivery: CompiledAudioDelivery }>;
 }
 
@@ -71,7 +71,7 @@ export interface AudioDeliveryDiagnostic {
  * Only cleanText belongs in presentation or subsequent contestant context.
  */
 export interface AudioDeliveryDocument {
-  version: 1 | typeof AUDIO_DELIVERY_VERSION;
+  version: 1 | 2 | typeof AUDIO_DELIVERY_VERSION;
   sourceText: string;
   cleanText: string;
   sourceMap: AudioTextSpan[];
@@ -224,38 +224,67 @@ export function normalizeAudioDelivery(sourceText: string): AudioDeliveryDocumen
 
 export interface CompiledAudioDelivery extends AudioDeliveryDocument {
   context: AudioDeliveryContext;
-  /** Original annotations remain distinct from the compiler-added fallback. */
-  fallbackTag: "higher-pitch" | "lower-pitch" | null;
+  /** Original annotations remain distinct from the compiler-added outer envelope. */
+  fallbackTag: "higher-pitch" | "lower-pitch" | "soft" | null;
   synthesisText: string;
 }
 
-/** Context must come from canonical phase/moment metadata, never from prose.
- * Night speech is a prompt preference, not a forced soft wrapper. Thinking
- * fallback respects an authored preferred-pitch span anywhere in the text.
+/**
+ * Context comes from canonical phase/moment metadata, never from prose.
+ * Same-axis inner wrappers are stripped deterministically before applying the
+ * context's outer envelope so models can use one static modifier palette across
+ * all phases without awkward or conflicting nested delivery tags:
+ * - `speech`: strip nothing, no forced outer wrap.
+ * - `thinking`: strip inner pitch wraps (`higher-pitch`, `lower-pitch`), outer-wrap in `<higher-pitch>`.
+ * - `night-thinking`: strip inner pitch wraps (`higher-pitch`, `lower-pitch`), outer-wrap in `<lower-pitch>`.
+ * - `night-speech`: strip inner volume wraps (`soft`, `loud`), outer-wrap in `<soft>` unless already wrapped in `<whisper>`.
  */
 export function compileAudioDelivery(sourceText: string, context: AudioDeliveryContext): CompiledAudioDelivery {
   const document = normalizeAudioDelivery(sourceText);
-  const preferred = context === "thinking" ? "higher-pitch" : context === "night-thinking" ? "lower-pitch" : null;
-  const fallbackTag = preferred && document.cleanText.trim()
-    && !document.annotations.some(annotation => annotation.kind === "wrap" && annotation.tag === preferred)
-    ? preferred : null;
+  const strippedBody =
+    context === "thinking" || context === "night-thinking"
+      ? document.taggedText.replace(/<\/?(?:higher-pitch|lower-pitch)>/gu, "")
+      : context === "night-speech"
+        ? document.taggedText.replace(/<\/?(?:soft|loud)>/gu, "")
+        : document.taggedText;
+  const hasSpokenContent = Boolean(document.cleanText.trim());
+  const alreadyWhispered =
+    context === "night-speech"
+    && hasSpokenContent
+    && document.annotations.some(
+      annotation =>
+        annotation.kind === "wrap"
+        && annotation.tag === "whisper"
+        && !document.cleanText.slice(0, annotation.textStart).trim()
+        && !document.cleanText.slice(annotation.textEnd).trim(),
+    );
+  const fallbackTag: CompiledAudioDelivery["fallbackTag"] = !hasSpokenContent
+    ? null
+    : context === "thinking"
+      ? "higher-pitch"
+      : context === "night-thinking"
+        ? "lower-pitch"
+        : context === "night-speech" && !alreadyWhispered
+          ? "soft"
+          : null;
   return {
-    ...document, context, fallbackTag,
-    synthesisText: fallbackTag ? `<${fallbackTag}>${document.taggedText}</${fallbackTag}>` : document.taggedText,
+    ...document,
+    context,
+    fallbackTag,
+    synthesisText: fallbackTag ? `<${fallbackTag}>${strippedBody}</${fallbackTag}>` : strippedBody,
   };
 }
 
-/** Prepared for default generation in both audio and non-audio games. Callers
- * must persist annotations and publish clean text before enabling this guidance.
+/**
+ * Phase-invariant delivery tag palette for both audio and non-audio games so
+ * `m0:system` stays identical across day, night, and non-speech turns while
+ * `compileAudioDelivery` enforces context-appropriate pitch/volume envelopes.
  */
-export function audioDeliveryGuidance(nighttime: boolean): string {
+export function audioDeliveryGuidance(_nighttime?: boolean): string {
   return [
     "Delivery tags are optional production notes inside spoken text and thinking, never game actions.",
     `You may mix these wrapping tags around phrases: ${AUDIO_WRAPPING_TAGS.map(tag => `<${tag}>...</${tag}>`).join(", ")}.`,
     `You may insert these expression tags: ${AUDIO_INLINE_TAGS.map(tag => `[${tag}]`).join(", ")}.`,
-    nighttime
-      ? "Prefer <soft> around nighttime speech and <lower-pitch> around nighttime thinking; other tags and mixtures are welcome."
-      : "Prefer <higher-pitch> around thinking; other tags and mixtures are welcome.",
     "Use tags sparingly and only in requested speech/thinking fields. Never add a thinking field when it is absent from the schema. Preserve the exact requested JSON shape. Do not put tags in IDs, targets, votes or other machine-interpreted fields.",
     "Use only the listed delivery tags; do not invent XML tags such as <warm> or bracketed emotion labels.",
   ].join("\n");

@@ -63,18 +63,18 @@ export interface SeatToolBridge {
   execute(toolName: string, rawArgs: unknown): string;
 }
 
-const SEAT_TOOL_DEFINITIONS: readonly SeatToolDefinition[] = [
+export const SEAT_TOOL_DEFINITIONS: readonly SeatToolDefinition[] = [
   {
     name: "search_memory",
     description:
-      "Search public and private conversations YOU personally heard across the game using hybrid semantic + keyword recall. Returns exact quotes with round, phase, room, and speaker.",
+      "Search public and private conversations YOU personally heard across the game using hybrid semantic + keyword recall. Returns exact quotes with round, phase, room, and speaker. Completed round digests and recent public/room messages are ALREADY in your prompt—never call `search_memory` with an empty `query` and null `speakerName`/`mentionsName`.",
     parameters: {
       type: "object",
       properties: {
         query: {
           type: "string",
           description:
-            "Keywords, claim, promise, target name, or topic to search in dialogue you heard.",
+            "Specific keywords, claim, promise, target name, or topic to search in dialogue you heard. May be '' ONLY when `speakerName` or `mentionsName` is non-null.",
         },
         speakerName: {
           type: ["string", "null"],
@@ -413,18 +413,27 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
 
   const executeSearchMemory = (args: Record<string, unknown>): unknown => {
     const query = typeof args.query === "string" ? args.query.trim() : "";
-    const speaker = args.speakerName != null ? findPlayerByName(args.speakerName) : null;
-    if (args.speakerName != null && !speaker) {
+    const rawSpeaker = typeof args.speakerName === "string" ? args.speakerName.trim() : null;
+    const speaker = rawSpeaker ? findPlayerByName(rawSpeaker) : null;
+    if (rawSpeaker && !speaker) {
       return {
         ok: false,
-        error: `Unknown speakerName '${String(args.speakerName)}'. Valid cast names: ${rosterList.map((p) => p.name).join(", ")}.`,
+        error: `Unknown speakerName '${rawSpeaker}'. Valid cast names: ${rosterList.map((p) => p.name).join(", ")}.`,
       };
     }
-    const mentioned = args.mentionsName != null ? findPlayerByName(args.mentionsName) : null;
-    if (args.mentionsName != null && !mentioned) {
+    const rawMentioned = typeof args.mentionsName === "string" ? args.mentionsName.trim() : null;
+    const mentioned = rawMentioned ? findPlayerByName(rawMentioned) : null;
+    if (rawMentioned && !mentioned) {
       return {
         ok: false,
-        error: `Unknown mentionsName '${String(args.mentionsName)}'. Valid cast names: ${rosterList.map((p) => p.name).join(", ")}.`,
+        error: `Unknown mentionsName '${rawMentioned}'. Valid cast names: ${rosterList.map((p) => p.name).join(", ")}.`,
+      };
+    }
+    if (!query && !speaker && !mentioned) {
+      return {
+        ok: false,
+        error:
+          "Provide a non-empty topic `query`, `speakerName`, or `mentionsName`. Completed round digests and recent public/room messages are already in your prompt.",
       };
     }
     const round =

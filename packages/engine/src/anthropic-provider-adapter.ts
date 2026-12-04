@@ -127,6 +127,7 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
           description: tool.description,
           input_schema: tool.parameters as Anthropic.Tool.InputSchema,
         })),
+        ...(invocation.toolChoice && { tool_choice: { type: invocation.toolChoice } }),
       }),
       thinking: native.thinking === "adaptive" ? { type: "adaptive", display: "summarized" } : { type: "disabled" },
       output_config: { ...(native.thinking === "adaptive" && { effort }), ...(codec && { format: { type: "json_schema", schema: codec.schema } }) },

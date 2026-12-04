@@ -111,6 +111,8 @@ export interface ModelInvocation<TStructuredValue = unknown> {
   };
   /** Active function tools exposed on the current step. */
   tools?: readonly ModelToolDefinition[];
+  /** Explicit tool-calling mode when `tools` is present (`"none"` preserves tool-schema KV cache on synthesis/single-shot turns). */
+  toolChoice?: "auto" | "none";
   /** Bounded in-process tool executor owned by `executeModelInvocation`. */
   toolExecutor?: ModelToolExecutor;
 }

@@ -4,8 +4,9 @@ import type { PrivateDecisionTrace, PrivateTraceSink } from "../game-runner.type
 import type { LlmProviderRuntime } from "../llm-client";
 import type { ScoredSeatMemoryCandidate, SeatMemorySearchQuery } from "../seat-memory-index";
 import type { ModelInvocationMessage, ModelToolExecutor, ProviderModelOutcome } from "../model-invocation";
+import { audioDeliveryGuidance } from "../audio-delivery";
 import { PromptReuseCollector } from "../prompt-reuse";
-import { executeModelInvocation } from "../provider-adapters";
+import { executeModelInvocation, OUTPUT_LANGUAGE_GUIDANCE } from "../provider-adapters";
 import { providerDeadlineSignal } from "../provider-deadline";
 import {
   providerAcceptedDecisionId,
@@ -56,7 +57,7 @@ import {
   WEREWOLF_RULES_V14,
 } from "./rules";
 import type { WerewolfAgent } from "./runner";
-import { createWerewolfSeatToolBridge } from "./seat-tool-bridge";
+import { createWerewolfSeatToolBridge, WEREWOLF_SEAT_TOOL_DEFINITIONS } from "./seat-tool-bridge";
 import { werewolfRoleCoaching } from "./strategy";
 import type { WerewolfDecision, WerewolfRequest } from "./types";
 
@@ -548,7 +549,11 @@ All spoken text reaches only the active turn's audience: daytime conversation an
 ${SPEECH_GUIDANCE}
 
 When a response includes a \`thinking\` field:
-${THINKING_CONTENT_GUIDANCE}`,
+${THINKING_CONTENT_GUIDANCE}
+
+${OUTPUT_LANGUAGE_GUIDANCE}
+
+${audioDeliveryGuidance()}`,
     ].join("\n\n");
   }
 
@@ -573,10 +578,37 @@ ${THINKING_CONTENT_GUIDANCE}`,
       name: observation.board.players.find((p) => p.id === id)?.name ?? id,
     });
 
-    // 1. Block B: Append-only Completed Day & Night Digests
+    // 1. Block B: Append-only Completed Day & Night Digests + Yesterday's Verbatim Public Discussion
     const digests = compileCompletedWerewolfDayDigests(observation);
     const digestsSection = renderCompletedWerewolfDayDigestsSection(digests);
     if (digestsSection) spans.add(digestsSection);
+
+    let yesterdayDiscussionSection = "";
+    if (observation.board.day >= 1) {
+      const prevDay = observation.board.day - 1;
+      const prevLines: string[] = [];
+      for (const entry of observation.board.entries) {
+        if (entry.day !== prevDay) continue;
+        if (prevDay === 0 && entry.kind === "speech" && entry.audience === "public" && entry.text) {
+          prevLines.push(`  - ${playerName(entry.actorId)}: "${entry.text}"`);
+        } else if (entry.kind === "conversation" && entry.text !== null) {
+          const toLabel = entry.recipientId ? ` -> ${playerName(entry.recipientId)}` : "";
+          const replyLabel = entry.replyToContributionId !== null ? ` (re #${entry.replyToContributionId})` : "";
+          prevLines.push(`  - [#${entry.id}] ${playerName(entry.actorId)}${toLabel}${replyLabel}: "${entry.text}"`);
+        } else if (entry.kind === "discussion" && entry.contribution.text !== null) {
+          prevLines.push(`  - [T${entry.contribution.thread}] ${playerName(entry.contribution.actorId)}: "${entry.contribution.text}"`);
+        }
+      }
+      if (prevLines.length > 0) {
+        yesterdayDiscussionSection = [
+          prevDay === 0
+            ? "## Day 0 Public Introductions (Complete — no need to search Day 0)"
+            : `## Yesterday's Public Discussion — Day ${prevDay} (Complete — no need to search Day ${prevDay})`,
+          ...prevLines,
+        ].join("\n");
+        spans.add(yesterdayDiscussionSection);
+      }
+    }
 
     // 2. Current Day & Board Contract (static across turns of the same phase)
     const livingPlayers = observation.board.players.filter((p) => p.alive);
@@ -785,6 +817,7 @@ ${THINKING_CONTENT_GUIDANCE}`,
 
     return [
       digestsSection,
+      yesterdayDiscussionSection,
       boardContractSection,
       roleDossierSection,
       activeConversationSection,
@@ -804,8 +837,13 @@ ${THINKING_CONTENT_GUIDANCE}`,
   ): ModelToolExecutor | undefined {
     if (this.v2Config?.seatToolsEnabled === false) return undefined;
     // Day 0 introductions and start-of-day speaking_priority surveys stay single-shot
+    // (`maxToolRounds: 0` attaches static `tools` with `toolChoice: "none"` to preserve KV cache).
     if (request.action === "speaking_priority" || request.action === "introduce") {
-      return undefined;
+      return {
+        maxToolRounds: 0,
+        tools: WEREWOLF_SEAT_TOOL_DEFINITIONS,
+        executeTool: () => JSON.stringify({ ok: false, error: "Seat tools are disabled on single-shot turns." }),
+      };
     }
     const maxToolRounds =
       request.action === "conversation" || request.action === "discuss" || request.action === "open_thread"
@@ -1015,6 +1053,7 @@ ${THINKING_CONTENT_GUIDANCE}`,
         { role: "system", content: systemContent },
         { role: "user", content: userContent },
       ];
+      const toolExecutor = this.buildV2SeatToolExecutor(request, observation, continuity, input.signal);
       const result = await executeModelInvocation({
         call,
         runtimes,
@@ -1034,6 +1073,7 @@ ${THINKING_CONTENT_GUIDANCE}`,
             key: this.promptCacheKey(input.gameId, request.actorId),
             ttl: "30m",
           },
+          ...(toolExecutor && { toolExecutor }),
           result: { kind: "structured", artifact: werewolfDecisionArtifact(request) },
           outputTokenLimit,
         }),

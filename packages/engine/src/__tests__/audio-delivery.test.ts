@@ -20,11 +20,15 @@ describe("audio delivery normalization", () => {
   });
 
   for (const tag of AUDIO_WRAPPING_TAGS) {
-    test(`retains supported ${tag} delivery in thinking`, () => {
+    test(`retains supported ${tag} delivery in thinking annotations while enforcing outer pitch envelope`, () => {
       const result = compileAudioDelivery(`<${tag}>Why Ada?</${tag}>`, "thinking");
       expect(result.cleanText).toBe("Why Ada?");
       expect(result.taggedText).toBe(`<${tag}>Why Ada?</${tag}>`);
-      expect(result.synthesisText).toContain(`<${tag}>Why Ada?</${tag}>`);
+      if (tag === "higher-pitch" || tag === "lower-pitch") {
+        expect(result.synthesisText).toBe("<higher-pitch>Why Ada?</higher-pitch>");
+      } else {
+        expect(result.synthesisText).toBe(`<higher-pitch><${tag}>Why Ada?</${tag}></higher-pitch>`);
+      }
       expect(result.diagnostics).toEqual([]);
     });
   }
@@ -116,33 +120,39 @@ describe("audio delivery normalization", () => {
 describe("context-specific delivery compilation", () => {
   test.each([
     ["speech", "Plain words", null],
-    ["night-speech", "Plain words", null],
+    ["night-speech", "<soft>Plain words</soft>", "soft"],
     ["thinking", "<higher-pitch>Plain words</higher-pitch>", "higher-pitch"],
     ["night-thinking", "<lower-pitch>Plain words</lower-pitch>", "lower-pitch"],
-  ] as const)("compiles %s without confusing prompt guidance and enforced fallback", (context, expected, fallback) => {
+  ] as const)("compiles %s with deterministic outer envelopes", (context, expected, fallback) => {
     const result = compileAudioDelivery("Plain words", context);
     expect(result.synthesisText).toBe(expected);
     expect(result.fallbackTag).toBe(fallback);
     expect(result.annotations).toEqual([]);
   });
 
-  test("preserves soft and emphasis together at night", () => {
+  test("enforces hushed night-speech envelope unless already wrapped in whisper", () => {
     const source = "<soft>It was <emphasis>Ada</emphasis>.</soft>[pause]";
-    expect(compileAudioDelivery(source, "night-speech").synthesisText).toBe(source);
-    expect(compileAudioDelivery("<loud>Ada!</loud>", "night-speech").synthesisText).toBe("<loud>Ada!</loud>");
+    expect(compileAudioDelivery(source, "night-speech").synthesisText)
+      .toBe("<soft>It was <emphasis>Ada</emphasis>.[pause]</soft>");
+    expect(compileAudioDelivery("<loud>Ada!</loud>", "night-speech").synthesisText)
+      .toBe("<soft>Ada!</soft>");
+    const whispered = "<whisper>Take <emphasis>Echo</emphasis> tonight.</whisper>[sigh]";
+    const whisperResult = compileAudioDelivery(whispered, "night-speech");
+    expect(whisperResult.fallbackTag).toBeNull();
+    expect(whisperResult.synthesisText).toBe(whispered);
   });
 
-  test("respects a preferred pitch on a partial authored span", () => {
-    const source = "Maybe <higher-pitch>Ada</higher-pitch> knows.";
+  test("strips conflicting inner pitch wraps in thinking and outer-wraps full thought", () => {
+    const source = "Maybe <higher-pitch>Ada</higher-pitch> or <lower-pitch>Echo</lower-pitch> knows.";
     const result = compileAudioDelivery(source, "thinking");
-    expect(result.fallbackTag).toBeNull();
-    expect(result.synthesisText).toBe(source);
+    expect(result.fallbackTag).toBe("higher-pitch");
+    expect(result.synthesisText).toBe("<higher-pitch>Maybe Ada or Echo knows.</higher-pitch>");
   });
 
-  test("night thinking adds only its matching fallback and preserves other tags", () => {
+  test("night thinking strips conflicting inner pitch wraps while preserving non-pitch modifiers", () => {
     const source = "<higher-pitch>Why?</higher-pitch><soft>Ask Ada.</soft>[sigh]";
     const result = compileAudioDelivery(source, "night-thinking");
-    expect(result.synthesisText).toBe(`<lower-pitch>${source}</lower-pitch>`);
+    expect(result.synthesisText).toBe("<lower-pitch>Why?<soft>Ask Ada.</soft>[sigh]</lower-pitch>");
     expect(result.cleanText).toBe("Why?Ask Ada.");
     expect(result.fallbackTag).toBe("lower-pitch");
   });
@@ -155,9 +165,10 @@ describe("context-specific delivery compilation", () => {
       .toBe("<higher-pitch> Why?</higher-pitch>");
   });
 
-  test("empty thinking does not invent words or a pitch wrapper", () => {
+  test("empty speech or thinking does not invent words or an outer wrapper", () => {
     for (const source of ["", "  ", "<higher-pitch></higher-pitch>", "[pause]"]) {
       expect(compileAudioDelivery(source, "thinking").fallbackTag).toBeNull();
+      expect(compileAudioDelivery(source, "night-speech").fallbackTag).toBeNull();
     }
   });
 
@@ -165,6 +176,7 @@ describe("context-specific delivery compilation", () => {
     const examples = [
       "A", "<soft><soft>A</soft>B</soft>", "<soft>A<emphasis>B</soft>C</emphasis>",
       "<higher-pitch>A</higher-pitch>[pause]B", "<lower-pitch>[laugh]A</lower-pitch>",
+      "<whisper>Quietly <loud>now</loud>.</whisper>",
     ];
     for (const context of ["speech", "night-speech", "thinking", "night-thinking"] satisfies AudioDeliveryContext[]) {
       for (const source of examples) {
@@ -176,11 +188,13 @@ describe("context-specific delivery compilation", () => {
     }
   });
 
-  test("guidance allows mixtures and keeps machine-interpreted fields out of scope", () => {
-    expect(audioDeliveryGuidance(false)).toContain("Prefer <higher-pitch>");
-    expect(audioDeliveryGuidance(true)).toContain("Prefer <soft> around nighttime speech and <lower-pitch>");
-    expect(audioDeliveryGuidance(true)).toContain("other tags and mixtures are welcome");
-    expect(audioDeliveryGuidance(false)).toContain("Do not put tags in IDs, targets, votes");
+  test("guidance is phase-invariant across day and night and keeps machine-interpreted fields out of scope", () => {
+    expect(audioDeliveryGuidance(false)).toBe(audioDeliveryGuidance(true));
+    expect(audioDeliveryGuidance()).toBe(audioDeliveryGuidance(false));
+    expect(audioDeliveryGuidance()).not.toContain("Prefer <higher-pitch>");
+    expect(audioDeliveryGuidance()).not.toContain("Prefer <soft>");
+    expect(audioDeliveryGuidance()).toContain("<whisper>...</whisper>");
+    expect(audioDeliveryGuidance()).toContain("Do not put tags in IDs, targets, votes");
   });
 });
 

@@ -136,7 +136,14 @@ export function compileCompletedWerewolfDayDigests(
       lines.push(`- Day ${day} discussion: 0 public contributions.`);
     }
 
-    // 4. Public Day vote roll-call & elimination outcome
+    // 4. Public Day vote roll-call & elimination outcome (including concise spoken ballot rationales)
+    const ballotSpeechByVoter = new Map<string, string>();
+    for (const entry of observation.board.entries) {
+      if (entry.kind === "ballot" && entry.day === day && entry.text) {
+        const cleanSpeech = entry.text.replace(/\s+/g, " ").trim();
+        if (cleanSpeech) ballotSpeechByVoter.set(entry.actorId, cleanSpeech);
+      }
+    }
     const voteEntries = observation.board.entries.filter(
       (entry) => entry.kind === "vote" && entry.day === day,
     );
@@ -146,10 +153,14 @@ export function compileCompletedWerewolfDayDigests(
       const rollCall = res.ballots
         .map((b) => {
           const voter = playerName(observation, b.voterId);
-          if (b.targetId) return `${voter}->${playerName(observation, b.targetId)}`;
-          return b.unavailable ? `${voter}->abstain(unavailable)` : `${voter}->abstain`;
+          const speech = ballotSpeechByVoter.get(b.voterId);
+          const speechSuffix = speech ? ` ("${speech}")` : "";
+          if (b.targetId) return `${voter}->${playerName(observation, b.targetId)}${speechSuffix}`;
+          return b.unavailable
+            ? `${voter}->abstain(unavailable)`
+            : `${voter}->abstain${speechSuffix}`;
         })
-        .join(", ");
+        .join("; ");
       const tallyParts = Object.entries(res.totals)
         .filter(([, count]) => count > 0)
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -180,7 +191,7 @@ export function renderCompletedWerewolfDayDigestsSection(
   });
   return [
     "## Completed Day & Night Digests",
-    "Canonical summary of prior resolved nights, speech counts, and public ballots. Use `search_memory` or `lookup_day_facts` when you need exact historical quotes.",
+    "Canonical record of prior resolved nights, speech counts, and public ballots (including spoken ballot rationales). Yesterday's public discussion and top recalled historical quotes are already included below—do NOT call `search_memory` with an empty query just to browse a whole day; only call `search_memory` with a specific topic `query`, `speakerName`, or `mentionsName` when checking older claims (`< currentDay - 1`) or exact speaker quotes.",
     ...sections,
   ].join("\n\n");
 }

@@ -269,6 +269,9 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
           thinking_level: effort,
           thinking_summaries: "auto",
         }),
+        ...(invocation.tools?.length && invocation.toolChoice && {
+          tool_choice: invocation.toolChoice,
+        }),
       },
       ...(invocation.result.kind === "structured" && {
         response_format: {

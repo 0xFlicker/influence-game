@@ -41,7 +41,7 @@ export const WEREWOLF_SEAT_TOOL_DEFINITIONS: readonly ModelToolDefinition[] = [
   {
     name: "search_memory",
     description:
-      "Search earlier spoken statements visible to you (public introductions, daytime conversations, ballot speeches, and—if you are a werewolf—your own pack conversations) by topic, speaker, mentioned player, or day.",
+      "Search earlier spoken statements visible to you (public introductions, daytime conversations, ballot speeches, and—if you are a werewolf—your own pack conversations) by specific topic, speaker, or mentioned player. Yesterday's public discussion and all prior ballot rationales are ALREADY in your prompt—never call `search_memory` with an empty `query` and null `speakerName`/`mentionsName`.",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -49,7 +49,8 @@ export const WEREWOLF_SEAT_TOOL_DEFINITIONS: readonly ModelToolDefinition[] = [
       properties: {
         query: {
           type: "string",
-          description: "Keywords, claim, or topic to search for (e.g. 'seer check innocent', 'vote wagon').",
+          description:
+            "Specific keywords, claim, or topic to search for (e.g. 'seer check innocent', 'retaliatory switch'). May be '' ONLY when `speakerName` or `mentionsName` is non-null.",
         },
         speakerName: {
           type: ["string", "null"],
@@ -160,8 +161,29 @@ export function createWerewolfSeatToolBridge(
 
   async function executeSearchMemory(args: Record<string, unknown>): Promise<string> {
     const queryText = typeof args.query === "string" ? args.query.trim().slice(0, 300) : "";
-    const speaker = resolvePlayerByName(observation, args.speakerName as string | null);
-    const mentioned = resolvePlayerByName(observation, args.mentionsName as string | null);
+    const rawSpeakerName = typeof args.speakerName === "string" ? args.speakerName.trim() : "";
+    const rawMentionsName = typeof args.mentionsName === "string" ? args.mentionsName.trim() : "";
+    const speaker = rawSpeakerName ? resolvePlayerByName(observation, rawSpeakerName) : undefined;
+    if (rawSpeakerName && !speaker) {
+      return JSON.stringify({
+        ok: false,
+        error: `Unknown speakerName "${rawSpeakerName}". Legal names: ${observation.board.players.map((p) => p.name).join(", ")}.`,
+      });
+    }
+    const mentioned = rawMentionsName ? resolvePlayerByName(observation, rawMentionsName) : undefined;
+    if (rawMentionsName && !mentioned) {
+      return JSON.stringify({
+        ok: false,
+        error: `Unknown mentionsName "${rawMentionsName}". Legal names: ${observation.board.players.map((p) => p.name).join(", ")}.`,
+      });
+    }
+    if (!queryText && !speaker && !mentioned) {
+      return JSON.stringify({
+        ok: false,
+        error:
+          "Provide a non-empty topic `query`, `speakerName`, or `mentionsName`. Completed day digests, ballot rationales, and yesterday's public discussion are already in your prompt.",
+      });
+    }
     const day = typeof args.day === "number" && Number.isInteger(args.day) && args.day >= 0 ? args.day : undefined;
     const rawScope = args.scope === "public" || args.scope === "pack" ? args.scope : "all";
 

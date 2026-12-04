@@ -107,8 +107,9 @@ import {
   type SceneTacticalNote,
 } from "./player-belief-ledger";
 import { THINKING_CONTENT_GUIDANCE } from "./thinking-guidance";
+import { audioDeliveryGuidance } from "./audio-delivery";
 import { renderCompletedRoundDigestsSection } from "./round-digest";
-import { createSeatToolBridge } from "./seat-tool-bridge";
+import { createSeatToolBridge, SEAT_TOOL_DEFINITIONS } from "./seat-tool-bridge";
 import { ruleSheetForFormat } from "./format-pressure";
 import { buildDiaryFormatContext } from "./diary-format-context";
 import type {
@@ -148,6 +149,7 @@ import {
   createProviderAdapter,
   executeModelInvocation,
   isLlmProviderAdapter,
+  OUTPUT_LANGUAGE_GUIDANCE,
 } from "./provider-adapters";
 import type {
   LlmProviderAdapter,
@@ -4956,6 +4958,10 @@ IMPORTANT: Treat remaining contestants as the only current game actors for messa
 
 When a response includes a \`thinking\` field:
 ${THINKING_CONTENT_GUIDANCE}
+
+${OUTPUT_LANGUAGE_GUIDANCE}
+
+${audioDeliveryGuidance()}
 `;
   }
 
@@ -5970,7 +5976,13 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     const ctx = options?.phaseContext;
     if (!ctx) return undefined;
     const maxToolRounds = this.maxToolRoundsForCall(options);
-    if (maxToolRounds <= 0) return undefined;
+    if (maxToolRounds <= 0) {
+      return {
+        maxToolRounds: 0,
+        tools: SEAT_TOOL_DEFINITIONS,
+        executeTool: () => JSON.stringify({ ok: false, error: "Seat tools are disabled on single-shot turns." }),
+      };
+    }
     const bridge = createSeatToolBridge({
       selfId: this.id,
       selfName: this.name,

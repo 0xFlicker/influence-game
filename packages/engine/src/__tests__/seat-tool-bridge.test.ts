@@ -487,8 +487,10 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
       // Step 1 requests encrypted reasoning passback and provides tools:
       expect(openAiRequests[0]!.include).toEqual(["reasoning.encrypted_content"]);
       expect(openAiRequests[0]!.tools).toBeDefined();
-      // Step 2 omits `tools` because `maxToolRounds === 1` was reached, and replays `encrypted_content` + `function_call_output`:
-      expect(openAiRequests[1]!.tools).toBeUndefined();
+      // Step 2 retains `tools` with `tool_choice: "none"` because `maxToolRounds === 1` was reached
+      // (preserving the `[instructions + tools]` KV cache prefix!), and replays `encrypted_content` + `function_call_output`:
+      expect(openAiRequests[1]!.tools).toEqual(openAiRequests[0]!.tools);
+      expect(openAiRequests[1]!.tool_choice).toBe("none");
       const step2Input = JSON.stringify(openAiRequests[1]!.input);
       expect(step2Input).toContain("ENCRYPTED_REASONING_STEP_1");
       expect(step2Input).toContain("function_call_output");
@@ -564,7 +566,7 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
           result: { kind: "text" },
           outputTokenLimit: 2_048,
           toolExecutor: {
-            maxToolRounds: 2,
+            maxToolRounds: 1,
             tools: sampleTools,
             executeTool: () => '{"ok":true}',
           },
@@ -584,6 +586,8 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
       );
 
       expect(anthropicRequests).toHaveLength(2);
+      expect(anthropicRequests[1]!.tools).toEqual(anthropicRequests[0]!.tools);
+      expect(anthropicRequests[1]!.tool_choice).toEqual({ type: "none" });
       const step2Serialized = JSON.stringify(anthropicRequests[1]!.messages);
       expect(step2Serialized).toContain("SIG_ANTH_1");
       expect(step2Serialized).toContain("REDACTED_BLOB_1");
@@ -631,7 +635,7 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
           result: { kind: "text" },
           outputTokenLimit: 2_048,
           toolExecutor: {
-            maxToolRounds: 2,
+            maxToolRounds: 1,
             tools: sampleTools,
             executeTool: () => '{"ok":true}',
           },
@@ -642,7 +646,7 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
             catalogId: gemini.id,
             providerProfileId: "google",
             modelId: gemini.modelId,
-            modelCapabilities: gemini.capabilities,
+            modelCapabilities: { ...gemini.capabilities, supportsTools: true },
             reasoningPolicy: "medium",
             position: 0,
             role: "primary",
@@ -651,6 +655,8 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
       );
 
       expect(googleRequests).toHaveLength(2);
+      expect(googleRequests[1]!.tools).toEqual(googleRequests[0]!.tools);
+      expect((googleRequests[1]!.generation_config as Record<string, unknown>)?.tool_choice).toBe("none");
       const step2Input = JSON.stringify(googleRequests[1]!.input);
       expect(step2Input).toContain("G_SIG_1");
       expect(step2Input).toContain("function_result");
@@ -715,7 +721,7 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
           result: { kind: "text" },
           outputTokenLimit: 2_048,
           toolExecutor: {
-            maxToolRounds: 2,
+            maxToolRounds: 1,
             tools: sampleTools,
             executeTool: () => '{"ok":true}',
           },
@@ -735,6 +741,8 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
       );
 
       expect(chatRequests).toHaveLength(2);
+      expect(chatRequests[1]!.tools).toEqual(chatRequests[0]!.tools);
+      expect(chatRequests[1]!.tool_choice).toBe("none");
       const step2Messages = JSON.stringify(chatRequests[1]!.messages);
       expect(step2Messages).toContain("KATANA_STEP_1_REASONING");
       expect(step2Messages).toContain('"role":"tool"');

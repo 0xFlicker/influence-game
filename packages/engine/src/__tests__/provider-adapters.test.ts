@@ -264,7 +264,7 @@ describe("provider-native adapters", () => {
     const records: ProviderAttemptRecord[] = [];
     const client = { chat: { completions: { create: async (body: { messages: Array<{ content: string }> }) => {
       expect(body.messages[0]!.content).toContain(OUTPUT_LANGUAGE_GUIDANCE);
-      expect(body.messages[0]!.content.includes("Prefer <soft>")).toBe(delivery);
+      expect(body.messages[0]!.content.includes("Delivery tags are optional production notes")).toBe(delivery);
       expect(body.messages[0]!.content.includes(THINKING_CONTENT_GUIDANCE)).toBe(thinking);
       return { id: "resumed", choices: [{ finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ ...accepted, text: delivery ? "<soft>Hello</soft>" : "Hello" }) } }] };
     } } } } as unknown as OpenAI;
