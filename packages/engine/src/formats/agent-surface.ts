@@ -6,6 +6,7 @@ import type {
   StrategicDecisionMetadata,
 } from "../game-runner.types";
 import { displayNameForFormat } from "../format-presentation-metadata";
+import { formatSurfaceId } from "../format-vocabulary";
 import {
   COGNITION_GUIDANCE,
   COGNITION_TURN_REQUIRED,
@@ -266,6 +267,7 @@ Your ballot is sealed until the House reveal. Cast one sealed vote for exactly o
 Legal targets: ${legalTargets.map((player) => player.name).join(", ")}
 
 ${surface.strategyGuidance}
+If vote splits, parity, or tie consequences are uncertain, call \`simulate_tally\` with \`format: "${formatSurfaceId(input.formatId)}"\` and hypothetical ballots before locking your choice.
 
 Return the ${surface.toolName} JSON response.`;
 

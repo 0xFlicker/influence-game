@@ -99,7 +99,6 @@ import {
   COGNITION_TURN_REQUIRED,
   COGNITION_TURN_TOOL_PROPERTIES,
   createOpeningBeliefLedger,
-  hasCognitionCandidateContent,
   renderBeliefLedgerAndNotesSection,
   validateRawCognitionFields,
   type CognitionTurnApplicationResult,
@@ -107,6 +106,7 @@ import {
   type PlayerBeliefLedger,
   type SceneTacticalNote,
 } from "./player-belief-ledger";
+import { THINKING_CONTENT_GUIDANCE } from "./thinking-guidance";
 import { renderCompletedRoundDigestsSection } from "./round-digest";
 import { createSeatToolBridge } from "./seat-tool-bridge";
 import { ruleSheetForFormat } from "./format-pressure";
@@ -2288,7 +2288,6 @@ export class InfluenceAgent implements IAgent {
             }),
           }
         : undefined;
-    const hasNonEmptyCognition = hasCognitionCandidateContent(cognitionCandidate);
     const traceContext = params.options.privateTrace;
     const runtime = this.runtimeForResponse(response);
     const requestedReasoningEffort = this.requestedReasoningEffortFor(
@@ -2350,7 +2349,7 @@ export class InfluenceAgent implements IAgent {
       ...(params.providerReasoningSummary && { providerReasoningSummary: params.providerReasoningSummary }),
       ...(params.toolName && { toolName: params.toolName }),
       ...(params.toolArguments !== undefined && { toolArguments: params.toolArguments }),
-      ...(hasNonEmptyCognition && cognitionCandidate && { cognitionCandidate }),
+      ...(cognitionCandidate && { cognitionCandidate }),
       ...(response.toolExchangeHistory?.length && {
         toolExchangeHistory: response.toolExchangeHistory,
       }),
@@ -3829,6 +3828,7 @@ ${supplementalActiveFormatRule(ctx, "save_or_eliminate")}
 You have one ballot this round, sealed until the House reveal. Choose one action (SAVE for +1 net or EXIT for −1 net) and one remaining non-self contestant.
 A SAVE uses your one ballot even when the target SAVEs you back.
 Legal targets: ${legalTargets.map((player) => player.name).join(", ")}
+If SAVE/EXIT chains or lowest-net tie outcomes are uncertain, call \`simulate_tally\` with \`format: "save_or_exit"\` and hypothetical ballots before locking your choice.
 
 Return the save_or_exit_ballot JSON response.`;
     const sys = this.buildSystemPrompt(ctx.phase, ctx.round);
@@ -4953,6 +4953,9 @@ ${includeStrategicPlayMenu ? STRATEGIC_PLAY_MENU : ""}
 ${includeStrategicPlayMenu ? STRATEGY_CARRY_FORWARD_GUIDANCE : ""}
 
 IMPORTANT: Treat remaining contestants as the only current game actors for messages, votes, targets, rooms, shields, and normal-round strategy. Exited contestants may be referenced as history, evidence, jury context, reputation, or social fallout, but they cannot be interacted with as current contestants.
+
+When a response includes a \`thinking\` field:
+${THINKING_CONTENT_GUIDANCE}
 `;
   }
 
@@ -5675,12 +5678,12 @@ ${currentBoardContractSection}
 
 ${endgameRulesSection}
 
-${judgmentQuestionHistorySection ? `${judgmentQuestionHistorySection}\n` : ""}
-${allianceContextSection ? `${allianceContextSection}\n` : ""}${planHuddleSection ? `${planHuddleSection}\n` : ""}
-${beliefLedgerSection}
-${recentDecisionsSection ? `${recentDecisionsSection}\n` : ""}
 ${revealedVoteLedgerSection ? `${revealedVoteLedgerSection}\n` : ""}
-${visibleTranscriptSection ? `${visibleTranscriptSection}\n` : ""}${historicalEvidenceSection ? `${historicalEvidenceSection}\n` : ""}
+${allianceContextSection ? `${allianceContextSection}\n` : ""}${planHuddleSection ? `${planHuddleSection}\n` : ""}
+${judgmentQuestionHistorySection ? `${judgmentQuestionHistorySection}\n` : ""}
+${visibleTranscriptSection ? `${visibleTranscriptSection}\n` : ""}
+${beliefLedgerSection}
+${recentDecisionsSection ? `${recentDecisionsSection}\n` : ""}${historicalEvidenceSection ? `${historicalEvidenceSection}\n` : ""}
 ${hotRoomSection ? `${hotRoomSection}\n` : ""}`;
     }
 
@@ -5699,13 +5702,11 @@ ${formatPressureSection ? `${formatPressureSection}\n` : ""}
 ${restrictedHistoryLegalitySection ? `${restrictedHistoryLegalitySection}\n` : ""}
 ${currentStakesSection}
 
+${postVotePressureSection ? `${postVotePressureSection}\n` : ""}${revealedVoteLedgerSection ? `${revealedVoteLedgerSection}\n` : ""}
 ${allianceContextSection ? `${allianceContextSection}\n` : ""}${planHuddleSection ? `${planHuddleSection}\n` : ""}
-${beliefLedgerSection}
-${recentDecisionsSection ? `${recentDecisionsSection}\n` : ""}
-${revealedVoteLedgerSection ? `${revealedVoteLedgerSection}\n` : ""}
 ${visibleTranscriptSection}
-${historicalEvidenceSection ? `${historicalEvidenceSection}\n` : ""}${postVotePressureSection}
-
+${beliefLedgerSection}
+${recentDecisionsSection ? `${recentDecisionsSection}\n` : ""}${historicalEvidenceSection ? `${historicalEvidenceSection}\n` : ""}
 ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
 
 `;

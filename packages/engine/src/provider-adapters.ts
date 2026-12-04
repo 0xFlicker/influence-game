@@ -105,9 +105,14 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
     const policy = artifact?.audioDelivery;
     const properties = artifact?.schema.properties;
     const hasThinking = properties !== null && typeof properties === "object" && Object.hasOwn(properties, "thinking");
-    const guidance = [OUTPUT_LANGUAGE_GUIDANCE, policy ? audioDeliveryGuidance(policy.nighttime) : "", hasThinking ? THINKING_CONTENT_GUIDANCE : ""].filter(Boolean).join("\n\n");
     const messages = [...value.messages];
     const index = messages.findIndex(message => message.role === "system");
+    const existingSystem = index >= 0 && typeof messages[index]!.content === "string" ? messages[index]!.content : "";
+    const guidance = [
+      OUTPUT_LANGUAGE_GUIDANCE,
+      policy ? audioDeliveryGuidance(policy.nighttime) : "",
+      hasThinking && !existingSystem.includes(THINKING_CONTENT_GUIDANCE) ? THINKING_CONTENT_GUIDANCE : "",
+    ].filter(Boolean).join("\n\n");
     if (index < 0) messages.unshift({ role: "system", content: guidance });
     else messages[index] = { ...messages[index]!, content: [messages[index]!.content, guidance].filter(Boolean).join("\n\n") };
     return { ...value, messages };

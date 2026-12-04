@@ -3,7 +3,11 @@ import type OpenAI from "openai";
 import { InfluenceAgent } from "../agent";
 import { assertGameExecutionStateV1 } from "../durable-game-turn";
 import { GameState } from "../game-state";
-import type { PhaseContext, TranscriptEntry } from "../game-runner.types";
+import type {
+  PhaseContext,
+  PrivateDecisionTrace,
+  TranscriptEntry,
+} from "../game-runner.types";
 import {
   applyCognitionTurnUpdate,
   createOpeningBeliefLedger,
@@ -277,9 +281,14 @@ describe("V2 PlayerBeliefLedger, tactical notes, round digests, and cutover guar
     expect(r3Digests[0]).toEqual(r2Digests[0]);
   });
 
-  it("keeps Block A system prompt 100% byte-identical across phases and rounds", async () => {
+  it("keeps Block A system prompt 100% byte-identical across all turns and preserves no-op speech-ballot cognition capture", async () => {
     const { openai, requests } = makePhaseStub();
-    const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", openai, "gpt-5-nano");
+    const traces: PrivateDecisionTrace[] = [];
+    const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", openai, "gpt-5-nano", undefined, {
+      privateTraceSink: async (trace: PrivateDecisionTrace) => {
+        traces.push(trace);
+      },
+    });
     agent.onGameStart("cache-game", [...PLAYERS]);
 
     const baseCtx = (phase: Phase, round: number): PhaseContext => ({
@@ -289,8 +298,17 @@ describe("V2 PlayerBeliefLedger, tactical notes, round digests, and cutover guar
       selfId: "atlas-id",
       selfName: "Atlas",
       alivePlayers: [...PLAYERS],
-      publicMessages: [],
+      publicMessages: [{ from: "Mira", text: "Good morning everyone.", phase: Phase.LOBBY, round }],
       mingleMessages: [],
+      revealedVoteLedger: [
+        {
+          round: 1,
+          voterId: "atlas-id",
+          voterName: "Atlas",
+          empowerTargetId: "mira-id",
+          empowerTargetName: "Mira",
+        },
+      ],
     });
 
     await agent.getIntroduction(baseCtx(Phase.INTRODUCTION, 0));
@@ -301,16 +319,38 @@ describe("V2 PlayerBeliefLedger, tactical notes, round digests, and cutover guar
     await agent.getDiaryEntry(baseCtx(Phase.DIARY_ROOM, 3), "What is your read?");
 
     expect(requests).toHaveLength(6);
-    // Thinking-schema calls (Intro R0, Power R1, Plea R3, Diary R3) share the exact same Block A instructions:
+    // Every single call — both thinking-bearing and speech-ballots — shares the exact same Block A instructions:
     const introSystem = requests[0]!.instructions;
     expect(typeof introSystem).toBe("string");
     expect(introSystem!.length).toBeGreaterThan(200);
-    expect(requests[2]!.instructions).toBe(introSystem);
-    expect(requests[4]!.instructions).toBe(introSystem);
-    expect(requests[5]!.instructions).toBe(introSystem);
-    // Speech-ballot calls (Vote R1, Council R2) share the exact same Block A instructions across phases & rounds:
-    const voteSystem = requests[1]!.instructions;
-    expect(requests[3]!.instructions).toBe(voteSystem);
+    for (let i = 1; i < requests.length; i++) {
+      expect(requests[i]!.instructions).toBe(introSystem);
+    }
+
+    // Speech-ballots with no thinking field and empty belief deltas still emit cognitionCandidate for 100% correlation:
+    const voteTrace = traces.find((t) => t.action === "vote");
+    const councilTrace = traces.find((t) => t.action === "council-vote");
+    expect(voteTrace?.cognitionCandidate).toEqual({
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
+    });
+    expect(councilTrace?.cognitionCandidate).toEqual({
+      posture: null,
+      tacticalNote: null,
+      beliefUpdates: [],
+    });
+
+    // Static round sections sit above mutable Private Belief Ledger so mid-phase note updates preserve prefix cache:
+    const powerUserPrompt = String(
+      (traces.find((t) => t.action === "power")?.prompt.messages.at(-1)?.content) ?? "",
+    );
+    const revealedIdx = powerUserPrompt.indexOf("## Revealed Vote Ledger");
+    const publicIdx = powerUserPrompt.indexOf("## Recent Public Messages");
+    const ledgerIdx = powerUserPrompt.indexOf("## Your Private Belief Ledger & Tactical Continuity");
+    expect(revealedIdx).toBeGreaterThan(0);
+    expect(publicIdx).toBeGreaterThan(revealedIdx);
+    expect(ledgerIdx).toBeGreaterThan(publicIdx);
   });
 
   it("explicitly fails closed legacy V1/V2 capsules with legacy_engine_drained_cutover", () => {
