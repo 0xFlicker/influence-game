@@ -268,6 +268,7 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
             round: currentDay,
             phase: "TURN_RECALL",
             coordinateKey: recallKey,
+            evaluationGameKind: "WEREWOLF",
           }),
           signal,
         });
@@ -288,6 +289,7 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
             round: query.filterRound ?? null,
             phase: "SEARCH",
             coordinateKey: searchKey,
+            evaluationGameKind: "WEREWOLF",
           }),
           signal,
         });

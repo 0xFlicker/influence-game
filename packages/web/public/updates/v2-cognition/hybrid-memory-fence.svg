@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1240 640" role="graphics-document document" aria-labelledby="hybrid-memory-fence-title" aria-describedby="hybrid-memory-fence-desc" style="max-width: 1240px; background-color: transparent;">
+  <title id="hybrid-memory-fence-title">Zero-prose pgvector and BM25 hybrid memory index with hard seat privacy fence</title>
+  <desc id="hybrid-memory-fence-desc">Committed dialogue prose remains in transcripts or werewolf_events while game_memory_index stores only coordinates, audience arrays, tsvector, and halfvec(256) embeddings. Seat authorization filters rows before corpus statistics, BM25, or cosine similarity, followed by Reciprocal Rank Fusion and actor-local sequence remapping.</desc>
+  <defs>
+    <pattern id="hybrid-memory-fence-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.32"/>
+    </pattern>
+    <marker id="hybrid-memory-fence-arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8"/></marker><marker id="hybrid-memory-fence-arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#60a5fa"/></marker><marker id="hybrid-memory-fence-arrow-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#22d3ee"/></marker><marker id="hybrid-memory-fence-arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4ade80"/></marker><marker id="hybrid-memory-fence-arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#facc15"/></marker><marker id="hybrid-memory-fence-arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#c084fc"/></marker><marker id="hybrid-memory-fence-arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#fb923c"/></marker><marker id="hybrid-memory-fence-arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#f87171"/></marker>
+  </defs>
+  <rect x="2" y="2" width="1236" height="636" rx="18" fill="#070a12" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1236" height="636" rx="18" fill="url(#hybrid-memory-fence-grid)"/>
+  <text x="32" y="38" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Zero-Prose Hybrid Memory Index &amp; Seat-Visibility Fence</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13">Scoped semantic + lexical retrieval over public rooms and frozen private-room attendance</text>
+  <rect x="26" y="88" width="280" height="522" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#60a5fa" stroke-width="1.3"/>
+  <text x="44" y="114" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">1. SPLIT STORAGE</text>
+  <text x="44" y="132" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">No duplicate prose in index</text>
+  <rect x="42" y="148" width="248" height="114" rx="10" fill="#101e42" stroke="#60a5fa" stroke-width="1.6"/>
+  <rect x="56.0" y="160.0" width="52.0" height="19" rx="5" fill="#1e3a8a" stroke="#60a5fa" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="82.0" y="173.5" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">PROSE</text>
+  <text x="56" y="197.0" fill="#eff6ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Canonical Dialogue Store</text>
+  <text x="56" y="218.0" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">transcripts (Influence)</text>
+  <text x="56" y="235.5" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">werewolf_events (Werewolf)</text>
+  <text x="56" y="253.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Owns immutable spoken text</text>
+  <rect x="42" y="280" width="248" height="174" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="56.0" y="292.0" width="72.0" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="92.0" y="305.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">PGVECTOR</text>
+  <text x="56" y="329.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">game_memory_index</text>
+  <text x="56" y="350.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• (game_id, entry_sequence)</text>
+  <text x="56" y="367.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• scope &amp; audience_player_ids</text>
+  <text x="56" y="385.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• tsvector lexical stems</text>
+  <text x="56" y="402.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">• halfvec(256) embeddings</text>
+  <text x="56" y="420.0" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">ZERO raw text columns</text>
+  <rect x="42" y="472" width="248" height="116" rx="10" fill="#111827" stroke="#94a3b8" stroke-width="1.6"/>
+  <rect x="56.0" y="484.0" width="79.0" height="19" rx="5" fill="#1e293b" stroke="#94a3b8" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="95.5" y="497.5" text-anchor="middle" fill="#cbd5e1" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">LIFECYCLE</text>
+  <text x="56" y="521.0" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Terminal Purge</text>
+  <text x="56" y="542.0" fill="#cbd5e1" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Deleted at settlement or cancel</text>
+  <text x="56" y="559.5" fill="#cbd5e1" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">0 orphan rows postgame</text>
+  <rect x="332" y="88" width="276" height="522" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#f87171" stroke-width="1.3"/>
+  <text x="350" y="114" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">2. SEAT GATE FIRST</text>
+  <text x="350" y="132" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Enforced in SQL &amp; in-memory</text>
+  <rect x="348" y="148" width="244" height="176" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="362.0" y="160.0" width="52.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="388.0" y="173.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">ALLOW</text>
+  <text x="362" y="197.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Seat Visibility Predicate</text>
+  <text x="362" y="218.0" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">scope = &#x27;public&#x27;</text>
+  <text x="362" y="235.5" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">OR selfId = ANY(audience)</text>
+  <text x="362" y="263.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Scoped before corpus stats,</text>
+  <text x="362" y="280.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">BM25, or HNSW cosine scan</text>
+  <rect x="348" y="344" width="244" height="244" rx="10" fill="#360e17" stroke="#f87171" stroke-width="1.6"/>
+  <rect x="362.0" y="356.0" width="52.0" height="19" rx="5" fill="#7f1d1d" stroke="#f87171" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="388.0" y="369.5" text-anchor="middle" fill="#fca5a5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">DENY</text>
+  <text x="362" y="393.0" fill="#fef2f2" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Out-of-Scope Rooms</text>
+  <text x="362" y="414.0" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">✕ Unattended Mingle rooms</text>
+  <text x="362" y="431.5" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">✕ Outsider Alliance Huddles</text>
+  <text x="362" y="449.0" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">✕ Wolf Pack lair (villagers)</text>
+  <text x="362" y="466.5" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">✕ Solo night narrator asides</text>
+  <text x="362" y="484.0" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">✕ Silent discussion passes</text>
+  <text x="362" y="501.5" fill="#fca5a5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">Excluded before ranking</text>
+  <rect x="634" y="88" width="294" height="522" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#facc15" stroke-width="1.3"/>
+  <text x="652" y="114" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">3. HYBRID RRF RANKING</text>
+  <text x="652" y="132" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Paraphrases + exact receipts</text>
+  <rect x="650" y="148" width="262" height="112" rx="10" fill="#261042" stroke="#c084fc" stroke-width="1.6"/>
+  <rect x="664.0" y="160.0" width="58.0" height="19" rx="5" fill="#4c1d95" stroke="#c084fc" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="693.0" y="173.5" text-anchor="middle" fill="#d8b4fe" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">VECTOR</text>
+  <text x="664" y="197.0" fill="#faf5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Dense Semantic Lane</text>
+  <text x="664" y="218.0" fill="#d8b4fe" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">halfvec(256) cosine distance</text>
+  <text x="664" y="235.5" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Catches zero-overlap paraphrases</text>
+  <text x="664" y="253.0" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">(&#x27;lantern shields&#x27; -&gt; &#x27;save pact&#x27;)</text>
+  <rect x="650" y="274" width="262" height="114" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="664.0" y="286.0" width="52.0" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="690.0" y="299.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">BM25</text>
+  <text x="664" y="323.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Entity-Damped Okapi BM25</text>
+  <text x="664" y="344.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">IDF over authorized corpus only;</text>
+  <text x="664" y="361.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">player names damped 0.35x so</text>
+  <text x="664" y="379.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">greetings never beat real deals</text>
+  <rect x="650" y="402" width="262" height="96" rx="10" fill="#332107" stroke="#facc15" stroke-width="1.6"/>
+  <rect x="664.0" y="414.0" width="58.0" height="19" rx="5" fill="#713f12" stroke="#facc15" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="693.0" y="427.5" text-anchor="middle" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">FACETS</text>
+  <text x="664" y="451.0" fill="#fefce8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Tactical Facet Lane</text>
+  <text x="664" y="472.0" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Roommates / nominees boost</text>
+  <text x="664" y="489.5" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">+ smooth round recency</text>
+  <rect x="650" y="512" width="262" height="80" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="664.0" y="524.0" width="72.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="700.0" y="537.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">RRF k=60</text>
+  <text x="664" y="561.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Reciprocal Rank Fusion</text>
+  <text x="664" y="582.0" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">score = sum 1 / (60 + rank)</text>
+  <rect x="954" y="88" width="260" height="522" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#4ade80" stroke-width="1.3"/>
+  <text x="972" y="114" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">4. TIMELINE DELIVERY</text>
+  <text x="972" y="132" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Seat-local coordinate align</text>
+  <rect x="970" y="148" width="228" height="188" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="984.0" y="160.0" width="52.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="1010.0" y="173.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">ALIGN</text>
+  <text x="984" y="197.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Canonical -&gt; Local 1..K</text>
+  <text x="984" y="218.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Maps DB entrySequence</text>
+  <text x="984" y="235.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">into seat-local 1..K</text>
+  <text x="984" y="253.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">timeline so recalled hits</text>
+  <text x="984" y="270.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">dedup cleanly against</text>
+  <text x="984" y="288.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">active Block C messages</text>
+  <rect x="970" y="358" width="228" height="230" rx="10" fill="#101e42" stroke="#60a5fa" stroke-width="1.6"/>
+  <rect x="984.0" y="370.0" width="58.0" height="19" rx="5" fill="#1e3a8a" stroke="#60a5fa" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="1013.0" y="383.5" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">OUTPUT</text>
+  <text x="984" y="407.0" fill="#eff6ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Two Recall Consumers</text>
+  <text x="984" y="428.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">1. Passive Block C Recall</text>
+  <text x="984" y="445.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">   (auto-injected history)</text>
+  <text x="984" y="473.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">2. Active search_memory</text>
+  <text x="984" y="490.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">   seat tool (limit &lt;= 8)</text>
+  <text x="984" y="508.0" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">Offline -&gt; BM25 fallback</text>
+  <path d="M 166.0 262.0 L 166.0 280.0" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#hybrid-memory-fence-arrow-cyan)"/>
+  <path d="M 290.0 350.0 L 318.0 350.0 L 318.0 236.0 L 348.0 236.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#hybrid-memory-fence-arrow-green)"/>
+  <path d="M 290.0 382.0 L 318.0 382.0 L 318.0 456.0 L 348.0 456.0" fill="none" stroke="#f87171" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#hybrid-memory-fence-arrow-red)"/>
+  <path d="M 592.0 204.0 L 650.0 204.0" fill="none" stroke="#c084fc" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#hybrid-memory-fence-arrow-violet)"/>
+  <path d="M 592.0 236.0 L 622.0 236.0 L 622.0 330.0 L 650.0 330.0" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#hybrid-memory-fence-arrow-cyan)"/>
+  <path d="M 592.0 268.0 L 612.0 268.0 L 612.0 450.0 L 650.0 450.0" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#hybrid-memory-fence-arrow-amber)"/>
+  <path d="M 781.0 498.0 L 781.0 512.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#hybrid-memory-fence-arrow-green)"/>
+  <path d="M 912.0 552.0 L 938.0 552.0 L 938.0 242.0 L 970.0 242.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#hybrid-memory-fence-arrow-green)"/>
+  <path d="M 1084.0 336.0 L 1084.0 358.0" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#hybrid-memory-fence-arrow-blue)"/>
+</svg>

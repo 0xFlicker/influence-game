@@ -20,7 +20,7 @@ import {
   type ProviderAttemptCheckpoint,
   type ProviderAttemptRecord,
 } from "../provider-execution";
-import { createSeatToolBridge } from "../seat-tool-bridge";
+import { createSeatToolBridge, getSeatCanonicalToLocalSequence } from "../seat-tool-bridge";
 import { Phase } from "../types";
 
 const CAST = [
@@ -1754,8 +1754,8 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
       promptClass: "strategic_decision",
     });
 
-    expect(ctx.seatCanonicalToLocalSequence?.get(5)).toBe(2);
-    expect(ctx.seatCanonicalToLocalSequence?.get(8)).toBe(5);
+    expect(getSeatCanonicalToLocalSequence(ctx.seatAuthorizedTranscript)?.get(5)).toBe(2);
+    expect(getSeatCanonicalToLocalSequence(ctx.seatAuthorizedTranscript)?.get(8)).toBe(5);
 
     const bridge = createSeatToolBridge({
       selfId: "mira-id",

@@ -118,9 +118,12 @@ export interface GameStateSnapshot {
 export interface GameRunnerOptions {
   /** Prepare visuals at a durable boundary. Best effort continues with portraits; explicit Require visuals may request an operator pause. */
   prepareVisualBoundary?: (snapshot: DurableGameTurnSnapshotV1) => Promise<void | import("./visual-mode").VisualOperationEvent[]>;
-  /** Prepare frozen passive-recall query embeddings on staged continuity capsules before committing a durable turn. */
+  /** Prepare frozen passive-recall query embeddings and document-vector sequence bounds before committing a durable turn. */
   prepareCommitContinuity?: (input: {
     turnSequence: number;
+    baseDialogueSequence: number;
+    committedTranscriptEntries: readonly TranscriptEntry[];
+    stagedTranscriptEntries: readonly TranscriptEntry[];
     queriesByActor: ReadonlyMap<UUID, { round: number; phase: Phase; queryText: string }>;
     agents: ReadonlyMap<UUID, IAgent>;
   }) => Promise<void>;
@@ -420,6 +423,12 @@ export interface PlayerContinuityCapsule {
   passiveQueryText?: string | null;
   /** Frozen dense query vector for passive `RecallPlan` ranking, restored identically on mid-turn restart. */
   passiveQueryEmbedding?: readonly number[] | null;
+  /**
+   * Frozen canonical `entrySequence` allowlist of document vectors active when the turn boundary
+   * committed (`undefined` = legacy unconstrained). Prevents post-restart backfill or hydration
+   * drift from shifting `<recalled_verbatim_quotes>` during an unfinished turn.
+   */
+  passiveEmbeddedSequences?: readonly number[] | null;
 }
 
 export interface GameCheckpointCapsule {
@@ -1242,9 +1251,17 @@ export interface IAgent {
     options?: { livingPlayerNames?: readonly string[] },
   ): void;
 
-  /** Read/write frozen passive-recall query state persisted inside `PlayerContinuityCapsule`. */
-  getPassiveQueryState?(): { queryText: string | null; embedding: readonly number[] | null };
-  setPassiveQueryState?(queryText: string | null, embedding: readonly number[] | null): void;
+  /** Read/write frozen passive-recall query & document-sequence state persisted inside `PlayerContinuityCapsule`. */
+  getPassiveQueryState?(): {
+    queryText: string | null;
+    embedding: readonly number[] | null;
+    embeddedSequences?: readonly number[] | null;
+  };
+  setPassiveQueryState?(
+    queryText: string | null,
+    embedding: readonly number[] | null,
+    embeddedSequences?: readonly number[] | null,
+  ): void;
 }
 
 export interface DurableProviderTurnBinding {
@@ -1359,8 +1376,6 @@ export interface PhaseContext {
   canonicalEventsSnapshot?: readonly CanonicalGameEvent[];
   /** Optional dense embeddings by actor-local sequence for bounded in-turn `search_memory`. */
   seatMemoryEmbeddings?: ReadonlyMap<number, readonly number[]>;
-  /** Engine-internal canonical-to-actor-local `entrySequence` map for `SeatToolBridge`; never serialized into prompts. */
-  seatCanonicalToLocalSequence?: ReadonlyMap<number, number>;
   /** Prior Judgment jury questions and answers visible during the finale. */
   judgmentQuestionHistory?: JudgmentQuestionHistoryEntry[];
   /** Controls whether Judgment history renders answers; juror question generation gets questions only. */

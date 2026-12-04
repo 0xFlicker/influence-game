@@ -93,6 +93,7 @@ export interface MemoryEmbeddingUsage {
 }
 
 export interface MemoryEmbeddingReceipt {
+  readonly ordinal: number;
   readonly model: string;
   readonly catalogId: string;
   readonly task: MemoryEmbeddingTask;
@@ -100,6 +101,14 @@ export interface MemoryEmbeddingReceipt {
   readonly outcome: "usable" | "failed";
   readonly usage: MemoryEmbeddingUsage;
   readonly errorMessage?: string;
+}
+
+export interface MemoryEmbeddingDispatchIntent {
+  readonly ordinal: number;
+  readonly model: string;
+  readonly catalogId: string;
+  readonly task: MemoryEmbeddingTask;
+  readonly texts: readonly string[];
 }
 
 export interface MemoryEmbedBatchResult {
@@ -115,6 +124,13 @@ export interface MemoryEmbedder {
     task: MemoryEmbeddingTask,
     signal?: AbortSignal,
   ): Promise<MemoryEmbedBatchResult>;
+}
+
+export class EmbeddingBudgetAdmissionError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "EmbeddingBudgetAdmissionError";
+  }
 }
 
 /**
@@ -624,6 +640,7 @@ export interface GeminiMemoryEmbedderOptions {
   readonly client?: GoogleGenAI;
   readonly model?: string;
   readonly dimensions?: number;
+  readonly beforeDispatch?: (intent: MemoryEmbeddingDispatchIntent) => void | Promise<void>;
   readonly onReceipt?: (receipt: MemoryEmbeddingReceipt) => void | Promise<void>;
 }
 
@@ -631,7 +648,9 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
   private readonly client: GoogleGenAI | null;
   private readonly model: string;
   private readonly dimensions: number;
+  private readonly beforeDispatch?: (intent: MemoryEmbeddingDispatchIntent) => void | Promise<void>;
   private readonly onReceipt?: (receipt: MemoryEmbeddingReceipt) => void | Promise<void>;
+  private callOrdinal = 0;
 
   constructor(options: GeminiMemoryEmbedderOptions = {}) {
     const resolvedKey =
@@ -639,6 +658,7 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
     this.client = options.client ?? (resolvedKey.trim() ? new GoogleGenAI({ vertexai: false, apiKey: resolvedKey.trim() }) : null);
     this.model = options.model ?? MEMORY_EMBEDDING_MODEL;
     this.dimensions = options.dimensions ?? MEMORY_EMBEDDING_DIMENSIONS;
+    this.beforeDispatch = options.beforeDispatch;
     this.onReceipt = options.onReceipt;
   }
 
@@ -665,6 +685,36 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
         usage: { promptTokens: 0, tokenCountSource: "estimated_chars", latencyMs: 0 },
         degradedReason: "unconfigured",
       };
+    }
+
+    const ordinal = ++this.callOrdinal;
+    const catalogId = `google:${this.model}`;
+    if (this.beforeDispatch) {
+      try {
+        await this.beforeDispatch({
+          ordinal,
+          model: this.model,
+          catalogId,
+          task,
+          texts,
+        });
+      } catch (admissionError) {
+        if (admissionError instanceof EmbeddingBudgetAdmissionError) {
+          return {
+            vectors: texts.map(() => null),
+            model: this.model,
+            usage: { promptTokens: 0, tokenCountSource: "estimated_chars", latencyMs: 0 },
+            degradedReason: admissionError.message,
+          };
+        }
+        if (admissionError instanceof MemoryReceiptPersistenceError || signal?.aborted) {
+          throw admissionError;
+        }
+        throw new MemoryReceiptPersistenceError(
+          `Failed memory embedding budget admission before dispatch: ${admissionError instanceof Error ? admissionError.message : String(admissionError)}`,
+          { cause: admissionError },
+        );
+      }
     }
 
     const startedAt = Date.now();
@@ -706,8 +756,9 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
       if (this.onReceipt) {
         try {
           await this.onReceipt({
+            ordinal,
             model: this.model,
-            catalogId: `google:${this.model}`,
+            catalogId,
             task,
             inputCount: texts.length,
             outcome: "usable",
@@ -734,8 +785,9 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
       if (this.onReceipt) {
         try {
           await this.onReceipt({
+            ordinal,
             model: this.model,
-            catalogId: `google:${this.model}`,
+            catalogId,
             task,
             inputCount: texts.length,
             outcome: "failed",

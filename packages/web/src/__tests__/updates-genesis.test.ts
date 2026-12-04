@@ -1,7 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import matter from "gray-matter";
+import { UpdateMarkdown } from "../components/updates/update-markdown";
+import { getAllPosts, getPostBySlug } from "../lib/updates";
 
 const webRoot = join(import.meta.dir, "../..");
 const postPath = join(
@@ -65,5 +69,58 @@ describe("genesis architecture update", () => {
       expect(svg).toContain("<title");
       expect(svg).toContain("<desc");
     }
+  });
+
+  it("publishes the Gemini + Nano Banana and V2 cognition updates with verified hero art and lightbox diagrams", () => {
+    const allSlugs = getAllPosts().map((p) => p.slug);
+    expect(allSlugs[0]).toBe("2026-12-04-agent-memory-and-reasoning-engine");
+    expect(allSlugs[1]).toBe("2026-12-03-gemini-models-and-nano-banana");
+
+    const geminiPost = getPostBySlug("2026-12-03-gemini-models-and-nano-banana");
+    expect(geminiPost).not.toBeNull();
+    expect(geminiPost!.date).toBe("2026-12-03");
+    expect(existsSync(join(webRoot, "public/updates/gemini-nano-banana/hero.webp"))).toBe(true);
+
+    const v2Post = getPostBySlug("2026-12-04-agent-memory-and-reasoning-engine");
+    expect(v2Post).not.toBeNull();
+    expect(v2Post!.date).toBe("2026-12-04");
+    expect(existsSync(join(webRoot, "public/updates/v2-cognition/hero.webp"))).toBe(true);
+    expect(v2Post!.body.match(/> \*\*In plain terms:\*\*/g)).toHaveLength(5);
+    expect(v2Post!.body.match(/### Technical view/g)).toHaveLength(5);
+
+    const newDiagrams = [
+      ["gemini-nano-banana", "visual-provider-pipeline", geminiPost!.body],
+      ["v2-cognition", "prompt-cache-blocks", v2Post!.body],
+      ["v2-cognition", "belief-ledger-loop", v2Post!.body],
+      ["v2-cognition", "hybrid-memory-fence", v2Post!.body],
+      ["v2-cognition", "intra-turn-tool-loop", v2Post!.body],
+      ["v2-cognition", "durable-restart-continuity", v2Post!.body],
+    ] as const;
+
+    for (const [folder, name, body] of newDiagrams) {
+      const mmdPath = join(webRoot, `content/updates/diagrams/${folder}/${name}.mmd`);
+      const svgPath = join(webRoot, `public/updates/${folder}/${name}.svg`);
+      expect(body).toContain(`/updates/${folder}/${name}.svg`);
+      expect(existsSync(mmdPath)).toBe(true);
+      expect(existsSync(svgPath)).toBe(true);
+
+      const mmd = readFileSync(mmdPath, "utf8");
+      expect(mmd).toContain("accTitle:");
+      expect(mmd).toContain("accDescr:");
+
+      const svg = readFileSync(svgPath, "utf8");
+      expect(svg).toContain("<svg");
+      expect(svg).toContain("<title");
+      expect(svg).toContain("<desc");
+      expect(svg).not.toContain("mono:");
+    }
+
+    const geminiHtml = renderToStaticMarkup(createElement(UpdateMarkdown, { body: geminiPost!.body }));
+    expect(geminiHtml).toContain('src="/updates/gemini-nano-banana/hero.webp"');
+    expect(geminiHtml.match(/<dialog/g)).toHaveLength(1);
+
+    const v2Html = renderToStaticMarkup(createElement(UpdateMarkdown, { body: v2Post!.body }));
+    expect(v2Html).toContain('src="/updates/v2-cognition/hero.webp"');
+    expect(v2Html.match(/<dialog/g)).toHaveLength(5);
   });
 });

@@ -208,19 +208,37 @@ function stagedAgent(
           ? [...capsule.passiveQueryEmbedding]
           : null,
       }),
+      ...(capsule.passiveEmbeddedSequences !== undefined && {
+        passiveEmbeddedSequences: capsule.passiveEmbeddedSequences
+          ? [...capsule.passiveEmbeddedSequences]
+          : null,
+      }),
     }) : null,
-    getPassiveQueryState: () => ({
-      queryText: capsule?.passiveQueryText ?? agent.getPassiveQueryState?.().queryText ?? null,
-      embedding: capsule?.passiveQueryEmbedding
-        ? [...capsule.passiveQueryEmbedding]
-        : (agent.getPassiveQueryState?.().embedding ?? null),
-    }),
-    setPassiveQueryState: (queryText, embedding) => {
+    getPassiveQueryState: () => {
+      const baseState = agent.getPassiveQueryState?.();
+      const embeddedSeqs =
+        capsule?.passiveEmbeddedSequences !== undefined
+          ? capsule.passiveEmbeddedSequences
+          : baseState?.embeddedSequences;
+      return {
+        queryText: capsule?.passiveQueryText ?? baseState?.queryText ?? null,
+        embedding: capsule?.passiveQueryEmbedding
+          ? [...capsule.passiveQueryEmbedding]
+          : (baseState?.embedding ?? null),
+        ...(embeddedSeqs !== undefined && {
+          embeddedSequences: embeddedSeqs ? [...embeddedSeqs] : null,
+        }),
+      };
+    },
+    setPassiveQueryState: (queryText, embedding, embeddedSequences) => {
       if (capsule) {
         capsule.passiveQueryText = queryText;
         capsule.passiveQueryEmbedding = embedding ? [...embedding] : null;
+        if (embeddedSequences !== undefined) {
+          capsule.passiveEmbeddedSequences = embeddedSequences ? [...embeddedSequences] : null;
+        }
       } else {
-        agent.setPassiveQueryState?.(queryText, embedding);
+        agent.setPassiveQueryState?.(queryText, embedding, embeddedSequences);
       }
     },
   };

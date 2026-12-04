@@ -261,6 +261,8 @@ export class GameRunner {
   private readonly memoryEmbeddings = new Map<number, readonly number[]>();
   /** Optional dense query embeddings keyed by contestant actorId for passive RecallPlan ranking */
   private readonly actorQueryEmbeddings = new Map<UUID, readonly number[]>();
+  /** Optional frozen document-vector sequence allowlists keyed by contestant actorId */
+  private readonly actorAllowedEmbeddedSequences = new Map<UUID, readonly number[]>();
   /** Ordered list of eliminated player names */
   private readonly eliminationOrder: string[] = [];
   /** Canonical player IDs in elimination order, independent of display names. */
@@ -430,6 +432,33 @@ export class GameRunner {
       this.memoryEmbeddings.set(seq, vec);
     }
     this.contextBuilder.setMemoryEmbeddings(embeddingsBySequence);
+  }
+
+  /** Sorted canonical `entrySequence` IDs currently backed by dense document vectors in memory. */
+  getMemoryEmbeddingSequences(): number[] {
+    return [...this.memoryEmbeddings.keys()].sort((a, b) => a - b);
+  }
+
+  /** Union of canonical `entrySequence` IDs required by restored continuity capsules for the active turn. */
+  getRequiredPassiveEmbeddedSequences(): Set<number> {
+    const out = new Set<number>();
+    for (const seqs of this.actorAllowedEmbeddedSequences.values()) {
+      for (const seq of seqs) out.add(seq);
+    }
+    return out;
+  }
+
+  /** Attach or clear an actor's frozen document-vector sequence allowlist. */
+  setActorAllowedEmbeddedSequences(
+    actorId: UUID,
+    sequences: readonly number[] | null | undefined,
+  ): void {
+    if (Array.isArray(sequences)) {
+      this.actorAllowedEmbeddedSequences.set(actorId, [...sequences]);
+    } else {
+      this.actorAllowedEmbeddedSequences.delete(actorId);
+    }
+    this.contextBuilder.setActorAllowedEmbeddedSequences(actorId, sequences);
   }
 
   /** Attach or clear an actor's dense query embedding for passive `RecallPlan` hybrid scoring. */
@@ -1266,6 +1295,7 @@ export class GameRunner {
 
     const livingPlayerNames = this.gameState.getAlivePlayers().map((player) => player.name);
     this.actorQueryEmbeddings.clear();
+    this.actorAllowedEmbeddedSequences.clear();
     for (const capsule of snapshot.execution.playerContinuityCapsules) {
       const agent = this.agents.get(capsule.playerId);
       if (!agent?.restoreContinuityCapsule) {
@@ -1277,6 +1307,7 @@ export class GameRunner {
       } else {
         this.contextBuilder.setActorQueryEmbedding(capsule.playerId, null);
       }
+      this.setActorAllowedEmbeddedSequences(capsule.playerId, capsule.passiveEmbeddedSequences);
     }
     this.houseNarrativeContinuity = snapshot.execution.houseNarrativeContinuity
       ? structuredClone(snapshot.execution.houseNarrativeContinuity)
@@ -1395,6 +1426,9 @@ export class GameRunner {
     for (const [actorId, vec] of this.actorQueryEmbeddings) {
       contextBuilder.setActorQueryEmbedding(actorId, vec);
     }
+    for (const [actorId, seqs] of this.actorAllowedEmbeddedSequences) {
+      contextBuilder.setActorAllowedEmbeddedSequences(actorId, seqs);
+    }
   }
 
   private durableMingleTranscript(snapshot: DurableGameTurnSnapshotV1): readonly TranscriptEntry[] {
@@ -1468,6 +1502,10 @@ export class GameRunner {
       } else {
         contextBuilder.setActorQueryEmbedding(capsule.playerId, null);
       }
+      contextBuilder.setActorAllowedEmbeddedSequences(
+        capsule.playerId,
+        capsule.passiveEmbeddedSequences,
+      );
     }
     const formatKernelState = buildFormatKernelStateForResume({
       actorCoordinate,
@@ -1607,6 +1645,11 @@ export class GameRunner {
         );
         await this.prepareCommitContinuity({
           turnSequence: intent.turnSequence,
+          baseDialogueSequence: base.execution.heads.dialogueSequence,
+          committedTranscriptEntries: base.transcriptEntries,
+          stagedTranscriptEntries: scratch.context.logger.transcript.slice(
+            base.transcriptEntries.length,
+          ),
           queriesByActor,
           agents: scratch.context.agents,
         });

@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1220 600" role="graphics-document document" aria-labelledby="prompt-cache-blocks-title" aria-describedby="prompt-cache-blocks-desc" style="max-width: 1220px; background-color: transparent;">
+  <title id="prompt-cache-blocks-title">Three-block cache-aligned prompt architecture</title>
+  <desc id="prompt-cache-blocks-desc">Comparison between legacy sliding-window prompts that invalidate provider KV caches on every turn and the V2 three-block architecture: invariant Block A system prefix, append-only Block B round digests, and dynamic Block C frontier.</desc>
+  <defs>
+    <pattern id="prompt-cache-blocks-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.32"/>
+    </pattern>
+    <marker id="prompt-cache-blocks-arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8"/></marker><marker id="prompt-cache-blocks-arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#60a5fa"/></marker><marker id="prompt-cache-blocks-arrow-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#22d3ee"/></marker><marker id="prompt-cache-blocks-arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4ade80"/></marker><marker id="prompt-cache-blocks-arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#facc15"/></marker><marker id="prompt-cache-blocks-arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#c084fc"/></marker><marker id="prompt-cache-blocks-arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#fb923c"/></marker><marker id="prompt-cache-blocks-arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#f87171"/></marker>
+  </defs>
+  <rect x="2" y="2" width="1216" height="596" rx="18" fill="#070a12" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1216" height="596" rx="18" fill="url(#prompt-cache-blocks-grid)"/>
+  <text x="32" y="38" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Three-Block Cache-Aligned Prompt Layout (Blocks A, B, and C)</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13">Keeping identity, rules, tools, and completed round history byte-stable so provider KV prefix caches stay warm</text>
+  <rect x="28" y="86" width="336" height="484" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#f87171" stroke-width="1.3"/>
+  <text x="46" y="112" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">BEFORE: SLIDING-WINDOW PROMPT</text>
+  <text x="46" y="130" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Mutates near byte 0 on every turn</text>
+  <rect x="46" y="146" width="300" height="96" rx="10" fill="#360e17" stroke="#f87171" stroke-width="1.6"/>
+  <rect x="60.0" y="158.0" width="86.0" height="19" rx="5" fill="#7f1d1d" stroke="#f87171" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="103.0" y="171.5" text-anchor="middle" fill="#fca5a5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">CACHE MISS</text>
+  <text x="60" y="195.0" fill="#fef2f2" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Phase-Specific System String</text>
+  <text x="60" y="216.0" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Rebuilt per phase; tool schemas</text>
+  <text x="60" y="233.5" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">added and removed mid-round</text>
+  <rect x="46" y="258" width="300" height="98" rx="10" fill="#360e17" stroke="#f87171" stroke-width="1.6"/>
+  <rect x="60.0" y="270.0" width="100.0" height="19" rx="5" fill="#7f1d1d" stroke="#f87171" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="110.0" y="283.5" text-anchor="middle" fill="#fca5a5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">OFFSET SHIFT</text>
+  <text x="60" y="307.0" fill="#fef2f2" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Rolling Transcript Window</text>
+  <text x="60" y="328.0" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Oldest lines drop off every turn,</text>
+  <text x="60" y="345.5" fill="#fecaca" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">shifting every downstream token</text>
+  <rect x="46" y="372" width="300" height="96" rx="10" fill="#381509" stroke="#fb923c" stroke-width="1.6"/>
+  <rect x="60.0" y="384.0" width="93.0" height="19" rx="5" fill="#7c2d12" stroke="#fb923c" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="106.5" y="397.5" text-anchor="middle" fill="#fdba74" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">TOKEN BLOAT</text>
+  <text x="60" y="421.0" fill="#fff7ed" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Repeated Raw Ledger Dumps</text>
+  <text x="60" y="442.0" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Re-sends closed alliance offers</text>
+  <text x="60" y="459.5" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">&amp; full vote lists on every call</text>
+  <rect x="46" y="484" width="300" height="68" rx="10" fill="#111827" stroke="#94a3b8" stroke-width="1.6"/>
+  <text x="60" y="510.0" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Result: Early-Round Amnesia</text>
+  <text x="60" y="531.0" fill="#cbd5e1" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Round 1 pacts evicted by Round 4</text>
+  <rect x="444" y="86" width="748" height="484" rx="14" fill="#0b101b" fill-opacity="0.76" stroke="#4ade80" stroke-width="1.3"/>
+  <text x="462" y="112" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">V2 ENGINE: PREFIX-STABLE THREE-BLOCK STACK</text>
+  <text x="462" y="130" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Shared across Influence &amp; Werewolf on OpenAI, Anthropic, Google, xAI &amp; Katana</text>
+  <rect x="464" y="146" width="468" height="124" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="478.0" y="158.0" width="65.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="510.5" y="171.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">BLOCK A</text>
+  <text x="478" y="195.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Invariant Seat System Prefix + Static Tools</text>
+  <text x="478" y="216.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Frozen character identity, game rules, coaching &amp; output contract</text>
+  <text x="478" y="233.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Static seat tool schemas stay attached (gated via tool_choice)</text>
+  <text x="478" y="251.0" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">100% byte-identical from Round 1 Intro through Finale</text>
+  <rect x="950" y="146" width="222" height="124" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="964.0" y="158.0" width="58.0" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="993.0" y="171.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">CACHED</text>
+  <text x="964" y="195.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">KV Cache Hit</text>
+  <text x="964" y="216.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Warm prefix reused</text>
+  <text x="964" y="233.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">across phases &amp; tool</text>
+  <text x="964" y="251.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">continuation steps</text>
+  <rect x="464" y="290" width="468" height="124" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="478.0" y="302.0" width="65.0" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="510.5" y="315.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">BLOCK B</text>
+  <text x="478" y="339.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Append-Only Completed Round &amp; Day Digests</text>
+  <text x="478" y="360.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Deterministic zero-LLM compiler (compileCompletedRoundDigests)</text>
+  <text x="478" y="377.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Seals Empowered, Format, eliminations, tallies &amp; attended rooms</text>
+  <text x="478" y="395.0" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">Prior round bytes never mutate; appends once per round</text>
+  <rect x="950" y="290" width="222" height="124" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="964.0" y="302.0" width="58.0" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="993.0" y="315.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">APPEND</text>
+  <text x="964" y="339.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Prefix Growth</text>
+  <text x="964" y="360.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Append-only history</text>
+  <text x="964" y="377.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">extends cleanly at</text>
+  <text x="964" y="395.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">each round boundary</text>
+  <rect x="464" y="434" width="468" height="120" rx="10" fill="#332107" stroke="#facc15" stroke-width="1.6"/>
+  <rect x="478.0" y="446.0" width="65.0" height="19" rx="5" fill="#713f12" stroke="#facc15" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="510.5" y="459.5" text-anchor="middle" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">BLOCK C</text>
+  <text x="478" y="483.0" fill="#fefce8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Dynamic Turn Frontier (Uncached Tail Only)</text>
+  <text x="478" y="504.0" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Active room messages + partitioned Belief Ledger (living vs jury)</text>
+  <text x="478" y="521.5" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Hybrid RRF recalled verbatim quotes + active decision contract</text>
+  <text x="478" y="539.0" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">Only the compact live tail (~15-25%) is freshly tokenized</text>
+  <rect x="950" y="434" width="222" height="120" rx="10" fill="#332107" stroke="#facc15" stroke-width="1.6"/>
+  <rect x="964.0" y="446.0" width="79.0" height="19" rx="5" fill="#713f12" stroke="#facc15" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="1003.5" y="459.5" text-anchor="middle" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">LIVE TAIL</text>
+  <text x="964" y="483.0" fill="#fefce8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Fresh Compute</text>
+  <text x="964" y="504.0" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">Token budget goes</text>
+  <text x="964" y="521.5" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">to live social play</text>
+  <text x="964" y="539.0" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.2">&amp; active decision</text>
+  <path d="M 364.0 328.0 L 444.0 328.0" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#prompt-cache-blocks-arrow-slate)"/>
+  <rect x="357.6" y="291.0" width="92.8" height="22" rx="11" fill="#0b1120" stroke="#94a3b8" stroke-width="1.15"/>
+  <text x="404.0" y="306.0" text-anchor="middle" fill="#e2e8f0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">replaced by</text>
+  <path d="M 698.0 270.0 L 698.0 290.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#prompt-cache-blocks-arrow-green)"/>
+  <path d="M 698.0 414.0 L 698.0 434.0" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#prompt-cache-blocks-arrow-cyan)"/>
+</svg>

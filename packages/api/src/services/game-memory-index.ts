@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import {
+  createEvaluationEmbeddingBudgetGuard,
   extractMentionedPlayerIds,
   extractSeatMemoryRecord,
   GEMINI_EMBEDDING_2_RATE_CARD,
@@ -9,11 +10,15 @@ import {
   MEMORY_EMBEDDING_MODEL,
   MemoryReceiptPersistenceError,
   rankSeatMemoryCandidates,
+  reserveLocalTaskEmbedding,
+  settleLocalTaskEmbedding,
   tokenizeMemoryLexemes,
   toPostgresTsVectorLiteral,
   type GeminiMemoryEmbedderOptions,
   type MemoryEmbedder,
+  type MemoryEmbeddingDispatchIntent,
   type MemoryEmbeddingReceipt,
+  type MemoryEmbeddingTask,
   type ScoredSeatMemoryCandidate,
   type SeatMemoryDialogueScope,
   type SeatMemoryRecord,
@@ -61,40 +66,74 @@ export function createHouseGameMemoryEmbedder(params: {
   phase?: string | null;
   /** Caller-unique batch/request coordinate so distinct embedder instances never collide on ordinal 1. */
   coordinateKey?: string;
+  /** Selects `INFLUENCE_EVALUATION_BUDGET_*` vs `WEREWOLF_EVALUATION_BUDGET_*` when an evaluation cap is active. */
+  evaluationGameKind?: "INFLUENCE" | "WEREWOLF";
+  env?: NodeJS.ProcessEnv;
   apiKey?: string;
   client?: GeminiMemoryEmbedderOptions["client"];
 }): GeminiMemoryEmbedder {
   const coordinateKey = params.coordinateKey ?? `instance:${randomUUID()}`;
-  let callCounter = 0;
+  const env = params.env ?? process.env;
+  const evaluationGuard = createEvaluationEmbeddingBudgetGuard(
+    env,
+    params.evaluationGameKind ?? "INFLUENCE",
+  );
   const allowImplicitEnvKey =
-    process.env.NODE_ENV !== "test"
-    || process.env.INFLUENCE_ENABLE_LIVE_MEMORY_EMBEDDINGS === "true";
+    env.NODE_ENV !== "test"
+    || env.INFLUENCE_ENABLE_LIVE_MEMORY_EMBEDDINGS === "true";
   const effectiveApiKey =
     params.apiKey !== undefined
       ? params.apiKey
       : params.client !== undefined || allowImplicitEnvKey
         ? undefined
         : "";
+
+  const computeCallIds = (task: MemoryEmbeddingTask, ordinal: number) => {
+    const logicalCallId = sha256StableJson({
+      domain: "influence.memory-embedding.call.v1",
+      gameId: params.gameId,
+      ownerEpoch: params.ownerEpoch ?? null,
+      round: params.round ?? null,
+      phase: params.phase ?? null,
+      coordinateKey,
+      task,
+      ordinal,
+    });
+    const attemptId = sha256StableJson({
+      domain: "influence.memory-embedding.attempt.v1",
+      logicalCallId,
+      attemptOrdinal: 1,
+    });
+    return { logicalCallId, attemptId };
+  };
+
   return new GeminiMemoryEmbedder({
     ...(effectiveApiKey !== undefined && { apiKey: effectiveApiKey }),
     ...(params.client !== undefined && { client: params.client }),
-    onReceipt: async (receipt: MemoryEmbeddingReceipt) => {
-      const ordinal = ++callCounter;
-      const logicalCallId = sha256StableJson({
-        domain: "influence.memory-embedding.call.v1",
+    beforeDispatch: async (intent: MemoryEmbeddingDispatchIntent) => {
+      const { attemptId } = computeCallIds(intent.task, intent.ordinal);
+      const localHold = await reserveLocalTaskEmbedding({
+        id: attemptId,
         gameId: params.gameId,
-        ownerEpoch: params.ownerEpoch ?? null,
-        round: params.round ?? null,
-        phase: params.phase ?? null,
-        coordinateKey,
-        task: receipt.task,
-        ordinal,
+        catalogId: MEMORY_EMBEDDING_CATALOG_ID,
+        texts: intent.texts,
+        env,
       });
-      const attemptId = sha256StableJson({
-        domain: "influence.memory-embedding.attempt.v1",
-        logicalCallId,
-        attemptOrdinal: 1,
-      });
+      if (evaluationGuard) {
+        try {
+          await evaluationGuard.reserveEmbedding({
+            attemptId,
+            catalogId: MEMORY_EMBEDDING_CATALOG_ID,
+            texts: intent.texts,
+          });
+        } catch (evalErr) {
+          await localHold.releaseOnAdmissionReject();
+          throw evalErr;
+        }
+      }
+    },
+    onReceipt: async (receipt: MemoryEmbeddingReceipt) => {
+      const { logicalCallId, attemptId } = computeCallIds(receipt.task, receipt.ordinal);
       await recordProviderSpendForAttempt(params.db, {
         id: attemptId,
         logicalCallId,
@@ -125,6 +164,19 @@ export function createHouseGameMemoryEmbedder(params: {
           effectiveServiceTier: "standard",
         },
       });
+      const settledPromptTokens =
+        receipt.outcome === "usable" ? receipt.usage.promptTokens : undefined;
+      await settleLocalTaskEmbedding({
+        id: attemptId,
+        promptTokens: settledPromptTokens,
+        env,
+      });
+      if (evaluationGuard) {
+        await evaluationGuard.settleEmbedding({
+          attemptId,
+          promptTokens: settledPromptTokens,
+        });
+      }
     },
   });
 }
@@ -486,6 +538,7 @@ export async function indexWerewolfDialogueEvents(options: {
       round: latest.day,
       phase: latest.phase,
       coordinateKey: `index-werewolf:${first.eventSequence}-${latest.eventSequence}:${candidates.length}`,
+      evaluationGameKind: "WEREWOLF",
     });
 
   const texts = candidates.map(
@@ -569,6 +622,7 @@ export async function searchWerewolfMemoryIndex(
         round: query.filterRound ?? query.currentRound ?? null,
         phase: "SEARCH",
         coordinateKey: options.coordinateKey ?? `werewolf-search:${query.actorId}:${randomUUID()}`,
+        evaluationGameKind: "WEREWOLF",
       });
     const batch = await embedder.embedBatch([query.queryText], "query", signal);
     queryEmbedding = batch.vectors[0] ?? null;

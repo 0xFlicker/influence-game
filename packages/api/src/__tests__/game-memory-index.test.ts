@@ -1159,4 +1159,144 @@ describe("game_memory_index PostgreSQL pgvector + seat privacy + lifecycle purge
     // Zero new query embedding calls occurred on restart!
     expect(queryEmbedCallCount).toBe(1);
   });
+
+  test("enforces local task and evaluation budgets on createHouseGameMemoryEmbedder before dispatching Gemini requests", async () => {
+    const { mkdtemp, readFile, rm, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    const gameId = "gmi-embed-budget-1";
+    await insertGame(db, { id: gameId, slug: gameId, status: "in_progress" });
+
+    const dir = await mkdtemp(join(tmpdir(), "house-embed-budget-"));
+    try {
+      const taskLedgerPath = join(dir, "task-ledger.json");
+      const evalLedgerPath = join(dir, "eval-ledger.json");
+      await writeFile(
+        taskLedgerPath,
+        JSON.stringify({
+          version: 1,
+          limits: {
+            openaiUsd: 10,
+            katanaCredits: 0,
+            xaiUsd: 0,
+            metaUsd: 0,
+            anthropicUsd: 0,
+            googleUsd: 0,
+          },
+          prior: {
+            openaiUsd: 0,
+            katanaCredits: 0,
+            xaiUsd: 0,
+            metaUsd: 0,
+            anthropicUsd: 0,
+            googleUsd: 0,
+          },
+          allowedGameIds: [gameId],
+          entries: [],
+        }),
+      );
+
+      let sdkCalls = 0;
+      const stubClient = {
+        models: {
+          embedContent: async () => {
+            sdkCalls += 1;
+            const values = new Array(256).fill(0);
+            values[0] = 1;
+            return { embeddings: [{ values, statistics: { tokenCount: 500 } }] };
+          },
+        },
+      } as unknown as NonNullable<GeminiMemoryEmbedderOptions["client"]>;
+
+      // 1. googleUsd: 0 blocks SDK call before dispatch and writes zero DB spend rows
+      const zeroGoogleEmbedder = createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        round: 1,
+        phase: "LOBBY",
+        coordinateKey: "budget-zero-google",
+        apiKey: "stub-key",
+        client: stubClient,
+        env: { INFLUENCE_LOCAL_TASK_BUDGET: taskLedgerPath },
+      });
+      const blocked = await zeroGoogleEmbedder.embedBatch(["secret alliance pact"], "document");
+      expect(sdkCalls).toBe(0);
+      expect(blocked.vectors).toEqual([null]);
+      expect(blocked.degradedReason).toContain("googleUsd allowance exhausted");
+
+      const zeroSpendRows = await db
+        .select()
+        .from(schema.gameProviderSpendEntries)
+        .where(eq(schema.gameProviderSpendEntries.gameId, gameId));
+      expect(zeroSpendRows).toHaveLength(0);
+
+      // 2. Funded googleUsd + INFLUENCE_EVALUATION_BUDGET_USD reserves, dispatches, and settles both ledgers + Postgres
+      await writeFile(
+        taskLedgerPath,
+        JSON.stringify({
+          version: 1,
+          limits: {
+            openaiUsd: 10,
+            katanaCredits: 0,
+            xaiUsd: 0,
+            metaUsd: 0,
+            anthropicUsd: 0,
+            googleUsd: 1,
+          },
+          prior: {
+            openaiUsd: 0,
+            katanaCredits: 0,
+            xaiUsd: 0,
+            metaUsd: 0,
+            anthropicUsd: 0,
+            googleUsd: 0,
+          },
+          allowedGameIds: [gameId],
+          entries: [],
+        }),
+      );
+
+      const fundedEmbedder = createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        round: 1,
+        phase: "LOBBY",
+        coordinateKey: "budget-funded-google",
+        apiKey: "stub-key",
+        client: stubClient,
+        env: {
+          INFLUENCE_LOCAL_TASK_BUDGET: taskLedgerPath,
+          INFLUENCE_EVALUATION_BUDGET_LEDGER: evalLedgerPath,
+          INFLUENCE_EVALUATION_BUDGET_USD: "0.50",
+        },
+      });
+      const funded = await fundedEmbedder.embedBatch(["secret alliance pact"], "document");
+      expect(sdkCalls).toBe(1);
+      expect(funded.vectors[0]?.[0]).toBe(1);
+
+      const taskLedger = JSON.parse(await readFile(taskLedgerPath, "utf8"));
+      expect(taskLedger.entries).toHaveLength(1);
+      expect(taskLedger.entries[0]).toMatchObject({
+        currency: "googleUsd",
+        state: "settled",
+      });
+
+      const evalLedger = JSON.parse(await readFile(evalLedgerPath, "utf8"));
+      expect(evalLedger.entries).toHaveLength(1);
+      expect(evalLedger.entries[0]).toMatchObject({
+        catalogId: "google:gemini-embedding-2",
+        status: "settled",
+      });
+
+      const dbSpendRows = await db
+        .select()
+        .from(schema.gameProviderSpendEntries)
+        .where(eq(schema.gameProviderSpendEntries.gameId, gameId));
+      expect(dbSpendRows).toHaveLength(1);
+      expect(dbSpendRows[0]?.promptTokens).toBe(500);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,0 +1,15 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Zero-prose pgvector and BM25 hybrid memory index with hard seat privacy fence
+  accDescr: Committed dialogue prose remains in transcripts or werewolf_events while game_memory_index stores only coordinates, audience arrays, tsvector, and halfvec(256) embeddings. Seat authorization filters rows before corpus statistics, BM25, or cosine similarity, followed by Reciprocal Rank Fusion and actor-local sequence remapping.
+
+  Prose["transcripts / werewolf_events (Owns Prose)"] --> Index["game_memory_index: Coordinates + tsvector + halfvec(256) (Zero Text)"]
+  Index --> Fence["Hard Seat-Visibility Gate (Public or Attended Audience Only)"]
+  Fence --> Vector["256d Cosine Similarity (gemini-embedding-2)"]
+  Fence --> BM25["Entity-Damped Okapi BM25"]
+  Fence --> Facets["Interlocutor & Round Recency Facets"]
+  Vector --> RRF["Reciprocal Rank Fusion (k = 60)"]
+  BM25 --> RRF
+  Facets --> RRF
+  RRF --> Remap["Canonical-to-Actor-Local 1..K Sequence Remap"]
+  Remap --> Deliver["Block C Recall & search_memory Tool"]

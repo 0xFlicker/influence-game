@@ -1,0 +1,10 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Structured Belief Ledger and canonical board-truth partitioning
+  accDescr: Each contestant turn emits optional posture, tacticalNote, and sparse per-player beliefUpdates validated inside the provider boundary, stored in private Continuity Capsules, and partitioned on the next turn by canonical board state into Living Contestants versus Active Jury or Revealed Dead.
+
+  TurnJSON["Structured Turn Output: posture, tacticalNote, beliefUpdates"] --> Validate["Strict Schema & Roster Validation -> V3 Continuity Capsule"]
+  Validate --> Reconcile["Canonical Board-Truth Reconciler & Round Note Pruner"]
+  Reconcile --> Alive["Living Contestants Ledger (Active Targets & Allies)"]
+  Reconcile --> Jury["Influence Active Jury Ledger (Finale Juror Reads)"]
+  Reconcile --> Dead["Werewolf Eliminated & Public Alignment Ledger"]

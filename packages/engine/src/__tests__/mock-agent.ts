@@ -67,6 +67,7 @@ export class MockAgent implements IAgent {
   private sceneTacticalNotes: SceneTacticalNote[] = [];
   private passiveQueryText: string | null = null;
   private passiveQueryEmbedding: readonly number[] | null = null;
+  private passiveEmbeddedSequences: readonly number[] | null | undefined = undefined;
 
   /** Optional override for endgame elimination vote target */
   eliminationTarget?: UUID;
@@ -114,6 +115,11 @@ export class MockAgent implements IAgent {
       ...(this.passiveQueryEmbedding !== null && {
         passiveQueryEmbedding: [...this.passiveQueryEmbedding],
       }),
+      ...(this.passiveEmbeddedSequences !== undefined && {
+        passiveEmbeddedSequences: this.passiveEmbeddedSequences
+          ? [...this.passiveEmbeddedSequences]
+          : null,
+      }),
     };
   }
 
@@ -124,24 +130,42 @@ export class MockAgent implements IAgent {
     this.passiveQueryEmbedding = capsule.passiveQueryEmbedding
       ? [...capsule.passiveQueryEmbedding]
       : null;
+    this.passiveEmbeddedSequences =
+      capsule.passiveEmbeddedSequences === undefined
+        ? undefined
+        : capsule.passiveEmbeddedSequences
+          ? [...capsule.passiveEmbeddedSequences]
+          : null;
   }
 
   getPassiveQueryState(): {
     queryText: string | null;
     embedding: readonly number[] | null;
+    embeddedSequences?: readonly number[] | null;
   } {
     return {
       queryText: this.passiveQueryText,
       embedding: this.passiveQueryEmbedding ? [...this.passiveQueryEmbedding] : null,
+      ...(this.passiveEmbeddedSequences !== undefined && {
+        embeddedSequences: this.passiveEmbeddedSequences
+          ? [...this.passiveEmbeddedSequences]
+          : null,
+      }),
     };
   }
 
   setPassiveQueryState(
     passiveQueryText: string | null,
     passiveQueryEmbedding: readonly number[] | null,
+    passiveEmbeddedSequences?: readonly number[] | null,
   ): void {
     this.passiveQueryText = passiveQueryText;
     this.passiveQueryEmbedding = passiveQueryEmbedding ? [...passiveQueryEmbedding] : null;
+    if (passiveEmbeddedSequences !== undefined) {
+      this.passiveEmbeddedSequences = passiveEmbeddedSequences
+        ? [...passiveEmbeddedSequences]
+        : null;
+    }
   }
 
   commitCognitionCandidate(

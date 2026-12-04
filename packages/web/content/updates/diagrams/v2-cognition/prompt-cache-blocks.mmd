@@ -1,0 +1,7 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart TB
+  accTitle: Three-block cache-aligned prompt architecture
+  accDescr: Comparison between legacy sliding-window prompts that invalidate provider KV caches on every turn and the V2 three-block architecture: invariant Block A system prefix, append-only Block B round digests, and dynamic Block C frontier.
+
+  BlockA["Block A: Invariant Seat Identity, Rules, Coaching & Static Tool Definitions (Cached Prefix)"] --> BlockB["Block B: Zero-LLM Append-Only Completed Round & Day Digests (Stable Prefix Growth)"]
+  BlockB --> BlockC["Block C: Dynamic Frontier — Partitioned Belief Ledger, Hybrid Recalled Quotes & Active Turn Contract"]

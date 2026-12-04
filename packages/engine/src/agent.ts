@@ -1767,6 +1767,7 @@ export class InfluenceAgent implements IAgent {
   private sceneTacticalNotes: SceneTacticalNote[] = [];
   private passiveQueryText: string | null = null;
   private passiveQueryEmbedding: readonly number[] | null = null;
+  private passiveEmbeddedSequences: readonly number[] | null | undefined = undefined;
   private latestTurnMeta: { round: number; phase: Phase; action: string } = {
     round: 1,
     phase: Phase.INIT,
@@ -2085,19 +2086,40 @@ export class InfluenceAgent implements IAgent {
       ...(this.passiveQueryEmbedding !== null && {
         passiveQueryEmbedding: [...this.passiveQueryEmbedding],
       }),
+      ...(this.passiveEmbeddedSequences !== undefined && {
+        passiveEmbeddedSequences: this.passiveEmbeddedSequences
+          ? [...this.passiveEmbeddedSequences]
+          : null,
+      }),
     };
   }
 
-  getPassiveQueryState(): { queryText: string | null; embedding: readonly number[] | null } {
+  getPassiveQueryState(): {
+    queryText: string | null;
+    embedding: readonly number[] | null;
+    embeddedSequences?: readonly number[] | null;
+  } {
     return {
       queryText: this.passiveQueryText,
       embedding: this.passiveQueryEmbedding ? [...this.passiveQueryEmbedding] : null,
+      ...(this.passiveEmbeddedSequences !== undefined && {
+        embeddedSequences: this.passiveEmbeddedSequences
+          ? [...this.passiveEmbeddedSequences]
+          : null,
+      }),
     };
   }
 
-  setPassiveQueryState(queryText: string | null, embedding: readonly number[] | null): void {
+  setPassiveQueryState(
+    queryText: string | null,
+    embedding: readonly number[] | null,
+    embeddedSequences?: readonly number[] | null,
+  ): void {
     this.passiveQueryText = queryText;
     this.passiveQueryEmbedding = embedding ? [...embedding] : null;
+    if (embeddedSequences !== undefined) {
+      this.passiveEmbeddedSequences = embeddedSequences ? [...embeddedSequences] : null;
+    }
   }
 
   /**
@@ -2121,6 +2143,12 @@ export class InfluenceAgent implements IAgent {
     this.passiveQueryEmbedding = capsule.passiveQueryEmbedding
       ? [...capsule.passiveQueryEmbedding]
       : null;
+    this.passiveEmbeddedSequences =
+      capsule.passiveEmbeddedSequences === undefined
+        ? undefined
+        : capsule.passiveEmbeddedSequences
+          ? [...capsule.passiveEmbeddedSequences]
+          : null;
   }
 
   private strategicDecisionMetadata(

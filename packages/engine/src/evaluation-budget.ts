@@ -1,6 +1,7 @@
 import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ProviderAttemptIntent, ProviderAttemptRecord, ProviderExecutionHooks } from "./provider-execution";
+import { EmbeddingBudgetAdmissionError } from "./seat-memory-index";
 
 const ledgerQueues = new Map<string, Promise<void>>();
 
@@ -13,6 +14,7 @@ const PRICES: Record<string, { input: number; output: number }> = {
   // Twice Katana's published $1.38/$2.75 rates (2026-10-19), with no cache discount.
   // https://kat.imgnai.com/llms.txt — one authorized small Grok evaluation.
   "katana:grok-4-3": { input: 2.76, output: 5.50 },
+  "google:gemini-embedding-2": { input: 0.20, output: 0 },
 };
 type Entry = { attemptId: string; catalogId: string; reservedUsd: number; framingAdjustmentUsd?: number; usageEstimateUsd: number | null; providerActualUsd: number | null; status: "reserved" | "settled" };
 type Ledger = { version: 1; capUsd: number; framingReserveTokens?: number; entries: Entry[] };
@@ -71,6 +73,58 @@ export class EvaluationBudget {
         return receipt;
       },
     };
+  }
+
+  async reserveEmbedding(input: {
+    attemptId: string;
+    catalogId: string;
+    texts: readonly string[];
+  }): Promise<void> {
+    const price = PRICES[input.catalogId];
+    if (!price) {
+      throw new Error(`Budget guard rejects unpriced provider ${input.catalogId}`);
+    }
+    const inputTokens =
+      Buffer.byteLength(JSON.stringify(input.texts), "utf8") + INPUT_FRAMING_TOKEN_RESERVE;
+    const usd = (inputTokens * price.input) / MILLION;
+    await this.withLedger(async ledger => {
+      if (ledger.capUsd !== this.capUsd) {
+        throw new Error(`Budget ledger cap mismatch (${ledger.capUsd} vs ${this.capUsd})`);
+      }
+      if (ledger.entries.some(entry => entry.attemptId === input.attemptId)) return;
+      const committed = ledger.entries.reduce((sum, entry) => sum + committedUsd(entry), 0);
+      if (committed + usd > ledger.capUsd + 1e-12) {
+        throw new EmbeddingBudgetAdmissionError(
+          `Evaluation budget exhausted: $${committed.toFixed(6)} committed; $${usd.toFixed(6)} required; $${ledger.capUsd.toFixed(2)} cap`,
+        );
+      }
+      ledger.entries.push({
+        attemptId: input.attemptId,
+        catalogId: input.catalogId,
+        reservedUsd: usd,
+        framingAdjustmentUsd: 0,
+        usageEstimateUsd: null,
+        providerActualUsd: null,
+        status: "reserved",
+      });
+    });
+  }
+
+  async settleEmbedding(input: {
+    attemptId: string;
+    promptTokens?: number;
+  }): Promise<void> {
+    await this.withLedger(async ledger => {
+      const entry = ledger.entries.find(item => item.attemptId === input.attemptId);
+      if (!entry || entry.status === "settled") return;
+      if (input.promptTokens === undefined) return;
+      if (!Number.isFinite(input.promptTokens) || input.promptTokens < 0) {
+        throw new Error("Invalid provider token usage in evaluation ledger");
+      }
+      const rates = PRICES[entry.catalogId]!;
+      entry.usageEstimateUsd = (input.promptTokens * rates.input) / MILLION;
+      entry.status = "settled";
+    });
   }
 
   private async settle(record: ProviderAttemptRecord): Promise<void> {
@@ -167,4 +221,21 @@ export function withEvaluationBudget(base: ProviderExecutionHooks, env: Record<s
   if (!path?.trim() || !cap?.trim()) throw new Error(`Set both ${game}_EVALUATION_BUDGET_LEDGER and ${game}_EVALUATION_BUDGET_USD`);
   if (env.NODE_ENV === "production") throw new Error("Local evaluation ledgers cannot be used in production");
   return new EvaluationBudget(path, Number(cap)).hooks(base);
+}
+
+/** Optional embedding spend guard sharing the exact same operator evaluation ledger as `withEvaluationBudget`. */
+export function createEvaluationEmbeddingBudgetGuard(
+  env: Record<string, string | undefined>,
+  game: "WEREWOLF" | "INFLUENCE" = "INFLUENCE",
+): EvaluationBudget | null {
+  const path = env[`${game}_EVALUATION_BUDGET_LEDGER`];
+  const cap = env[`${game}_EVALUATION_BUDGET_USD`];
+  if (path === undefined && cap === undefined) return null;
+  if (!path?.trim() || !cap?.trim()) {
+    throw new Error(`Set both ${game}_EVALUATION_BUDGET_LEDGER and ${game}_EVALUATION_BUDGET_USD`);
+  }
+  if (env.NODE_ENV === "production") {
+    throw new Error("Local evaluation ledgers cannot be used in production");
+  }
+  return new EvaluationBudget(path, Number(cap));
 }

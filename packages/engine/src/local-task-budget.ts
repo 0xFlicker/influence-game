@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { lock } from "proper-lockfile";
 import { modelRateCard } from "./model-route-metadata";
+import { EmbeddingBudgetAdmissionError } from "./seat-memory-index";
 import type { ProviderAttemptIntent, ProviderAttemptRecord, ProviderExecutionHooks } from "./provider-execution";
 
 type Currency = "openaiUsd" | "katanaCredits" | "xaiUsd" | "metaUsd" | "anthropicUsd" | "googleUsd";
@@ -167,4 +168,88 @@ export async function reserveLocalTaskAudio(id: string, text: string, gameId: st
   // UTF-8 bytes conservatively cover character billing, including all delivery markup.
   const amount = Buffer.byteLength(text) * 30 / 1_000_000;
   await reserve(path, { id, gameId, catalogId: "xai:tts", currency: "xaiUsd", reserved: amount, charged: amount, state: "reserved" });
+}
+
+const KNOWN_EMBEDDING_RATES_PER_1M: Record<string, number> = {
+  "google:gemini-embedding-2": 0.20,
+};
+
+/** Reserve conservative `googleUsd` allowance before dispatching a Gemini memory-embedding batch. */
+export async function reserveLocalTaskEmbedding(input: {
+  id: string;
+  gameId: string;
+  catalogId: string;
+  texts: readonly string[];
+  env?: NodeJS.ProcessEnv;
+}): Promise<{ reserved: boolean; releaseOnAdmissionReject: () => Promise<void> }> {
+  const path = localTaskBudgetPath(input.env);
+  if (!path) {
+    return { reserved: false, releaseOnAdmissionReject: async () => {} };
+  }
+  const provider = input.catalogId.split(":")[0];
+  if (provider !== "google") {
+    throw new Error(`Task budget rejects embedding provider ${provider}`);
+  }
+  const baseInputPer1M =
+    modelRateCard(input.catalogId)?.rates.inputPer1M
+    ?? KNOWN_EMBEDDING_RATES_PER_1M[input.catalogId];
+  if (baseInputPer1M === undefined) {
+    throw new Error(`Task budget rejects unpriced embedding model ${input.catalogId}`);
+  }
+  // Twice documented input rate + framing margin, matching textReservation's safety bound.
+  const inputRate = 2 * baseInputPer1M;
+  const inputTokens = Buffer.byteLength(JSON.stringify(input.texts), "utf8") + 1_024;
+  const usd = (inputTokens * inputRate) / 1_000_000;
+  try {
+    const created = await reserve(path, {
+      id: input.id,
+      gameId: input.gameId,
+      catalogId: input.catalogId,
+      currency: "googleUsd",
+      reserved: usd,
+      charged: usd,
+      state: "reserved",
+      inputRate,
+      outputRate: 0,
+    });
+    return {
+      reserved: created,
+      releaseOnAdmissionReject: async () => {
+        if (created) await rejectAdmission(path, input.id);
+      },
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (
+      msg.includes("allowance exhausted before dispatch")
+      || msg.includes("outside the authorized local task budget")
+      || msg.includes("requires a new attempt ID")
+    ) {
+      throw new EmbeddingBudgetAdmissionError(msg, { cause: error });
+    }
+    throw error;
+  }
+}
+
+/** Settle a reserved Gemini memory-embedding batch from reported promptTokens (ambiguous failures keep full hold). */
+export async function settleLocalTaskEmbedding(input: {
+  id: string;
+  promptTokens?: number;
+  env?: NodeJS.ProcessEnv;
+}): Promise<void> {
+  const path = localTaskBudgetPath(input.env);
+  if (!path) return;
+  await updateLocalTaskLedger(path, ledger => {
+    const entry = ledger.entries.find(e => e.id === input.id);
+    if (!entry || entry.state === "settled") return;
+    if (entry.state === "not_dispatched") {
+      throw new Error("Undispatched local task attempt cannot have a provider receipt");
+    }
+    if (input.promptTokens === undefined) {
+      return;
+    }
+    if (!finite(input.promptTokens)) throw new Error("Invalid task usage");
+    entry.charged = (input.promptTokens * entry.inputRate!) / 1_000_000;
+    entry.state = "settled";
+  });
 }

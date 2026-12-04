@@ -1,0 +1,10 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Crash-safe replay, spend fencing, and frozen recall determinism
+  accDescr: Pre-commit turn hooks freeze passive query embeddings in Influence Continuity Capsules and recalled event sequences in Werewolf turns so mid-turn crashes or 429/503 deferrals resume with bit-identical contextSourceHash, while receipt persistence errors fence further paid dispatch.
+
+  Freeze["Freeze Passive Vectors (Capsule) & Recalled Sequences (werewolf_turns)"] --> Reserve["onReserve Locks contextSourceHash Before HTTP Dispatch"]
+  Reserve --> Interrupt["Mid-Turn Worker Restart or 429/503 ProviderDeferredError"]
+  Interrupt --> Hydrate["Bounded Startup Hydration (Unindexed Rows Only)"]
+  Hydrate --> Replay["Bit-Identical Prompt Rebuild & Journal Continuation (Zero Conflict)"]
+  Fence["MemoryReceiptPersistenceError -> repair_required Spend Fence"] -. "Halts Paid Dispatch on DB Failure" .-> Hydrate

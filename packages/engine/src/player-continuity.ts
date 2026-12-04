@@ -66,6 +66,7 @@ const PLAYER_CONTINUITY_KEYS = new Set([
   "sceneTacticalNotes",
   "passiveQueryText",
   "passiveQueryEmbedding",
+  "passiveEmbeddedSequences",
 ]);
 
 function isValidOptionalPassiveQueryText(value: unknown): value is string | null | undefined {
@@ -78,6 +79,14 @@ function isValidOptionalPassiveQueryEmbedding(
   if (value === undefined || value === null) return true;
   if (!Array.isArray(value) || value.length === 0 || value.length > 1_024) return false;
   return value.every((item) => typeof item === "number" && Number.isFinite(item));
+}
+
+function isValidOptionalPassiveEmbeddedSequences(
+  value: unknown,
+): value is readonly number[] | null | undefined {
+  if (value === undefined || value === null) return true;
+  if (!Array.isArray(value) || value.length > 20_000) return false;
+  return value.every((item) => typeof item === "number" && Number.isSafeInteger(item) && item >= 1);
 }
 
 export function isLegacyPreCutoverContinuityCapsule(value: unknown): boolean {
@@ -103,6 +112,7 @@ export function parsePlayerContinuityCapsule(value: unknown): PlayerContinuityCa
   }
   if (!isValidOptionalPassiveQueryText(value.passiveQueryText)) return null;
   if (!isValidOptionalPassiveQueryEmbedding(value.passiveQueryEmbedding)) return null;
+  if (!isValidOptionalPassiveEmbeddedSequences(value.passiveEmbeddedSequences)) return null;
   if (hasForbiddenPrivateFields(value)) return null;
 
   return {
@@ -117,6 +127,11 @@ export function parsePlayerContinuityCapsule(value: unknown): PlayerContinuityCa
     ...(value.passiveQueryEmbedding !== undefined && {
       passiveQueryEmbedding: value.passiveQueryEmbedding
         ? [...value.passiveQueryEmbedding]
+        : null,
+    }),
+    ...(value.passiveEmbeddedSequences !== undefined && {
+      passiveEmbeddedSequences: value.passiveEmbeddedSequences
+        ? [...value.passiveEmbeddedSequences]
         : null,
     }),
   };

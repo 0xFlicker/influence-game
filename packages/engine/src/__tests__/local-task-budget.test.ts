@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { reserveLocalTaskAudio, withLocalTaskBudget, updateLocalTaskLedger, type LocalTaskLedger } from "../local-task-budget";
+import { reserveLocalTaskAudio, reserveLocalTaskEmbedding, settleLocalTaskEmbedding, withLocalTaskBudget, updateLocalTaskLedger, type LocalTaskLedger } from "../local-task-budget";
+import { GeminiMemoryEmbedder } from "../seat-memory-index";
 import type { ProviderAttemptIntent } from "../provider-execution";
 import { ProviderCircuitOpenError, ProviderCallBudgetExhaustedError, ProviderJournalEntryExhaustedError } from "../provider-execution";
 
@@ -190,3 +191,63 @@ test("crashed lock owners recover without releasing uncertain charge reservation
     expect(ledger.entries.every(entry => entry.state === "reserved" && entry.charged > 0)).toBe(true);
   } finally { child.kill(); await child.exited; }
 }), 15_000);
+
+test("memory embeddings respect googleUsd: 0 before dispatch and settle promptTokens when funded", () => fixture(async (path, env) => {
+  let embedDispatches = 0;
+  const stubClient = {
+    models: {
+      embedContent: async () => {
+        embedDispatches += 1;
+        return {
+          embeddings: [{ values: new Array(256).fill(0.0625), statistics: { tokenCount: 250 } }],
+        };
+      },
+    },
+  } as never;
+
+  const makeEmbedder = () =>
+    new GeminiMemoryEmbedder({
+      apiKey: "stub",
+      client: stubClient,
+      beforeDispatch: async (req) => {
+        await reserveLocalTaskEmbedding({
+          id: `emb-${req.ordinal}`,
+          gameId: "g",
+          catalogId: req.catalogId,
+          texts: req.texts,
+          env,
+        });
+      },
+      onReceipt: async (receipt) => {
+        await settleLocalTaskEmbedding({
+          id: `emb-${receipt.ordinal}`,
+          promptTokens: receipt.outcome === "usable" ? receipt.usage.promptTokens : undefined,
+          env,
+        });
+      },
+    });
+
+  // 1. Default fixture has googleUsd: 0 -> blocks BEFORE calling embedContent and degrades cleanly!
+  const blocked = await makeEmbedder().embedBatch(["alliance shield promise"], "query");
+  expect(embedDispatches).toBe(0);
+  expect(blocked.vectors).toEqual([null]);
+  expect(blocked.degradedReason).toContain("googleUsd allowance exhausted");
+
+  // 2. Grant googleUsd: 1 -> reserves before dispatch and settles exact 250 tokens * (2 * $0.20 / 1M) = $0.0001
+  await updateLocalTaskLedger(path, (ledger) => {
+    ledger.limits.googleUsd = 1;
+  });
+  const allowed = await makeEmbedder().embedBatch(["alliance shield promise"], "query");
+  expect(embedDispatches).toBe(1);
+  expect(allowed.vectors[0]).toHaveLength(256);
+  const ledger = JSON.parse(await readFile(path, "utf8")) as LocalTaskLedger;
+  expect(ledger.entries).toHaveLength(1);
+  expect(ledger.entries[0]).toMatchObject({
+    id: "emb-1",
+    currency: "googleUsd",
+    state: "settled",
+    inputRate: 0.4,
+    outputRate: 0,
+  });
+  expect(ledger.entries[0]!.charged).toBeCloseTo(250 * 0.4 / 1_000_000, 10);
+}));

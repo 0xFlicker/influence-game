@@ -2024,3 +2024,157 @@ it("executes Two Names format-pick and staged round cleanly when prepareCommitCo
   expect(store.committedActions).toContain("format-pick");
   expect(store.snapshot!.canonicalEvents.some((ev) => ev.type === "format.resolved")).toBe(true);
 });
+
+it("freezes document-side passiveEmbeddedSequences so post-restart embedding enrichment never shifts an unfinished turn's contextSourceHash", async () => {
+  const { ProviderExecutionCoordinator } = await import("../provider-execution");
+  const { ContextSourceConflictError } = await import("../context-adaptation");
+  const { MEMORY_EMBEDDING_DIMENSIONS } = await import("../seat-memory-index");
+
+  const store = new MemoryDurableTurnStore();
+  const gameId = createUUID();
+  const ids = [createUUID(), createUUID(), createUUID(), createUUID(), createUUID()];
+  const names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+  const config = {
+    ...TEST_GAME_CONFIG,
+    maxRounds: 1,
+    minPlayers: 5,
+    mingleSessionsPerRound: 1,
+    diaryRoomAfterPhases: [],
+  };
+  const axisVector = (axis: number): number[] => {
+    const v = new Array<number>(MEMORY_EMBEDDING_DIMENSIONS).fill(0);
+    v[axis] = 1;
+    return v;
+  };
+  const reservedSourceHashesByCall = new Map<string, string>();
+  const alphaRecallCounts: number[] = [];
+  let crashOnce = true;
+
+  const createCoordinator = () =>
+    new ProviderExecutionCoordinator({
+      wait: async () => {},
+      hooks: {
+        onReserve: (intent) => {
+          if (!intent.context) return;
+          const key = canonicalJson(intent.coordinate);
+          const prev = reservedSourceHashesByCall.get(key);
+          if (prev !== undefined && prev !== intent.context.sourceHash) {
+            throw new ContextSourceConflictError([prev], intent.context.sourceHash);
+          }
+          reservedSourceHashesByCall.set(key, intent.context.sourceHash);
+        },
+      },
+    });
+
+  class DocFreezeAgent extends MockAgent {
+    constructor(
+      id: string,
+      name: string,
+      private readonly coordinator: InstanceType<typeof ProviderExecutionCoordinator>,
+    ) {
+      super(id, name);
+    }
+
+    override async getIntroduction(ctx: PhaseContext) {
+      if (this.id === ids[1]) {
+        return {
+          thinking: "intro",
+          message: "LANTERN_PARAPHRASE_ONLY: my iron aegis covers your chair at midnight.",
+        };
+      }
+      if (this.id === ids[0]) {
+        this.commitCognitionCandidate({ posture: "Focus on immunity pact" }, { round: 1 });
+      }
+      return super.getIntroduction(ctx);
+    }
+
+    override async getVotes(ctx: PhaseContext) {
+      if (this.id === ids[0]) {
+        const evidence = ctx.recallPlan?.history.dialogueEvidence ?? [];
+        alphaRecallCounts.push(
+          evidence.filter((e) => e.dialogueText.includes("LANTERN_PARAPHRASE_ONLY")).length,
+        );
+        const sourceHash = hashCanonicalJson(ctx.recallPlan ?? null);
+        const call = this.coordinator.startCall({
+          actor: { id: this.id, name: this.name, role: "player" },
+          action: "vote",
+          phase: Phase.VOTE,
+          round: ctx.round,
+          semantic: { version: 1, kind: "durable_turn", turnId: "vote-r1", subcallSlot: 1 },
+        });
+        const result = await call.execute<{ empowerTarget: string }, { empowerTarget: string }>({
+          maxAttempts: 1,
+          contextIdentity: () => ({ sourceHash, revision: 0, maxAttempts: 1 }),
+          preparedRequest: {
+            providerProfileId: "katana",
+            transport: "chat.completions",
+            catalogId: "katana:glm-5-2",
+            model: "glm-5",
+            body: {},
+          },
+          dispatch: async () => ({ empowerTarget: ids[1]! }),
+          validate: (res) => ({ status: "usable", value: res }),
+        });
+        if (crashOnce) {
+          crashOnce = false;
+          throw new ProviderDeferredError(
+            new ProviderUnavailableError("simulated crash mid-vote", "transport_error"),
+            call.coordinate,
+          );
+        }
+        return result;
+      }
+      return super.getVotes(ctx);
+    }
+  }
+
+  // Worker 1: document indexing degraded so 0 document vectors were active (`frozenDocSequences = []`)
+  // when pre-vote turns committed, even though query vector axis-17 WAS persisted.
+  const runner1 = new GameRunner(
+    ids.map((id, i) => new DocFreezeAgent(id, names[i]!, createCoordinator())),
+    config,
+    new TemplateHouseInterviewer(),
+    {
+      gameId,
+      durableTurnStore: store,
+      prepareCommitContinuity: async ({ queriesByActor, agents }) => {
+        for (const [actorId, agent] of agents) {
+          const item = queriesByActor.get(actorId);
+          agent.setPassiveQueryState?.(item?.queryText ?? null, axisVector(17), []);
+        }
+      },
+    },
+  );
+  await expect(runner1.run()).rejects.toBeInstanceOf(ProviderDeferredError);
+  expect(alphaRecallCounts).toEqual([0]);
+
+  // Worker 2: even if `setMemoryEmbeddings` now hydrates vectors for every committed dialogue row,
+  // restored `passiveEmbeddedSequences: []` keeps the unfinished VOTE turn's recallPlan & contextSourceHash identical!
+  const enrichedEmbeddings = new Map<number, readonly number[]>();
+  for (const entry of store.snapshot!.transcriptEntries) {
+    if (entry.entrySequence !== undefined) {
+      enrichedEmbeddings.set(
+        entry.entrySequence,
+        entry.text.includes("LANTERN_PARAPHRASE_ONLY") ? axisVector(17) : axisVector(2),
+      );
+    }
+  }
+  expect(enrichedEmbeddings.size).toBeGreaterThan(0);
+
+  const runner2 = new GameRunner(
+    ids.map((id, i) => new DocFreezeAgent(id, names[i]!, createCoordinator())),
+    config,
+    new TemplateHouseInterviewer(),
+    {
+      gameId,
+      durableTurnStore: store,
+      prepareCommitContinuity: async () => {},
+    },
+  );
+  await runner2.prepareDurableExecution();
+  expect(runner2.getRequiredPassiveEmbeddedSequences().size).toBe(0);
+  runner2.setMemoryEmbeddings(enrichedEmbeddings);
+
+  await runner2.run();
+  expect(alphaRecallCounts).toEqual([0, 0]);
+});

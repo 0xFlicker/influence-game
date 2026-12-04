@@ -1,5 +1,6 @@
 import { compileCompletedRoundDigests } from "./round-digest";
 import { huddleSessionId } from "./open-conversation";
+import { attachSeatCanonicalToLocalSequence } from "./seat-tool-bridge";
 /**
  * Influence Game - Context Builder
  *
@@ -112,6 +113,11 @@ export class ContextBuilder {
   private readonly memoryEmbeddings = new Map<number, readonly number[]>();
   /** Optional actor-scoped query embeddings for the active turn. */
   private readonly actorQueryEmbeddings = new Map<UUID, readonly number[]>();
+  /**
+   * Optional per-actor frozen allowlist of canonical `entrySequence` IDs whose document vectors
+   * were active when the prior turn committed (`undefined` = legacy unconstrained).
+   */
+  private readonly actorAllowedEmbeddedSequences = new Map<UUID, ReadonlySet<number>>();
 
   constructor(
     private readonly gameState: GameState,
@@ -135,6 +141,25 @@ export class ContextBuilder {
       this.memoryEmbeddings.set(seq, vec);
     }
     this.recallPlanCache.clear();
+  }
+
+  /** Sorted canonical `entrySequence` IDs currently backed by dense document vectors in memory. */
+  getMemoryEmbeddingSequences(): number[] {
+    return [...this.memoryEmbeddings.keys()].sort((a, b) => a - b);
+  }
+
+  /** Set or clear an actor's frozen document-vector sequence allowlist for deterministic turn replay. */
+  setActorAllowedEmbeddedSequences(
+    actorId: UUID,
+    sequences: readonly number[] | null | undefined,
+  ): void {
+    if (Array.isArray(sequences)) {
+      this.actorAllowedEmbeddedSequences.set(actorId, new Set(sequences));
+    } else {
+      this.actorAllowedEmbeddedSequences.delete(actorId);
+    }
+    this.recallPlanCache.delete(`${actorId}::strategic_decision`);
+    this.recallPlanCache.delete(`${actorId}::ordinary_speech`);
   }
 
   /** Set or clear an actor's dense query embedding before compiling their turn's RecallPlan. */
@@ -249,6 +274,7 @@ export class ContextBuilder {
     canonicalToLocalSequence: Map<number, number>;
   } {
     const authorized = this.actorAuthorizedRecallEntries(agentId);
+    const allowedEmbedded = this.actorAllowedEmbeddedSequences.get(agentId);
     const embeddingsByLocalSequence = new Map<number, readonly number[]>();
     const canonicalToLocalSequence = new Map<number, number>();
     // Actor-local references cannot reveal gaps caused by a foreign conversation.
@@ -257,8 +283,10 @@ export class ContextBuilder {
       const localSequence = index + 1;
       if (entry.entrySequence !== undefined) {
         canonicalToLocalSequence.set(entry.entrySequence, localSequence);
-        const vec = this.memoryEmbeddings.get(entry.entrySequence);
-        if (vec) embeddingsByLocalSequence.set(localSequence, vec);
+        if (!allowedEmbedded || allowedEmbedded.has(entry.entrySequence)) {
+          const vec = this.memoryEmbeddings.get(entry.entrySequence);
+          if (vec) embeddingsByLocalSequence.set(localSequence, vec);
+        }
       }
       return { ...entry, entrySequence: localSequence, timestamp: 0 };
     });
@@ -1169,6 +1197,9 @@ export class ContextBuilder {
         },
       });
     }
+    if (canonicalToLocalSequence.size > 0) {
+      attachSeatCanonicalToLocalSequence(transcript, canonicalToLocalSequence);
+    }
     return {
       ...base,
       recallPromptClass: promptClass,
@@ -1177,9 +1208,6 @@ export class ContextBuilder {
       canonicalEventsSnapshot: this.actorCanonicalEventsSnapshot(params.agentId),
       ...(embeddingsByLocalSequence.size > 0 && {
         seatMemoryEmbeddings: embeddingsByLocalSequence,
-      }),
-      ...(canonicalToLocalSequence.size > 0 && {
-        seatCanonicalToLocalSequence: canonicalToLocalSequence,
       }),
     };
   }

@@ -29,6 +29,28 @@ import {
   type SealedElimBallot,
 } from "./formats";
 import type { PhaseContext, TranscriptEntry } from "./game-runner.types";
+
+const seatCanonicalToLocalByTranscript = new WeakMap<
+  readonly TranscriptEntry[],
+  ReadonlyMap<number, number>
+>();
+
+/**
+ * Bind canonical-to-actor-local sequence mappings out-of-band on the seat transcript array
+ * so `PhaseContext` never carries foreign huddle sequence offsets on its structural fields.
+ */
+export function attachSeatCanonicalToLocalSequence(
+  transcript: readonly TranscriptEntry[],
+  canonicalToLocalSequence: ReadonlyMap<number, number>,
+): void {
+  seatCanonicalToLocalByTranscript.set(transcript, canonicalToLocalSequence);
+}
+
+export function getSeatCanonicalToLocalSequence(
+  transcript: readonly TranscriptEntry[] | undefined,
+): ReadonlyMap<number, number> | undefined {
+  return transcript ? seatCanonicalToLocalByTranscript.get(transcript) : undefined;
+}
 import type { PlayerBeliefLedger } from "./player-belief-ledger";
 import {
   buildRevealedRoundFacts,
@@ -534,9 +556,9 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
     return Promise.resolve(options.externalMemorySearch(selfId, searchQuery, options.signal))
       .then((externalHits) => {
         // Translate canonical DB `entrySequence` hits into the contiguous actor-local coordinate
-        // space (`ctx.seatCanonicalToLocalSequence`) BEFORE `entryBySequence` lookup and deduplication,
+        // space (`seatCanonicalToLocalByTranscript`) BEFORE `entryBySequence` lookup and deduplication,
         // preventing collisions with unrelated local entries and never exposing canonical sequence gaps.
-        const canonicalToLocal = ctx.seatCanonicalToLocalSequence;
+        const canonicalToLocal = getSeatCanonicalToLocalSequence(ctx.seatAuthorizedTranscript);
         let nextSyntheticLocalSeq = authorizedEntries.reduce(
           (max, entry) => Math.max(max, entry.entrySequence ?? 0),
           0,
