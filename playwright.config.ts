@@ -17,6 +17,8 @@ const chromiumUse = {
     : {}),
 };
 
+const stagingGateToken = process.env.HOUSE_STAGING_GATE_TOKEN?.trim();
+
 export default defineConfig({
   testDir: "./e2e",
   timeout: layeredAuthRun || localFormatViewerRun ? 90_000 : 30_000,
@@ -26,7 +28,10 @@ export default defineConfig({
   workers: localSerialRun ? 1 : undefined,
   retries: localSerialRun ? 0 : 1,
   use: {
-    baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "https://influence-staging.tail8a79ed.ts.net",
+    baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "https://staging.thehouse.game",
+    ...(stagingGateToken
+      ? { extraHTTPHeaders: { "x-house-staging-gate": stagingGateToken } }
+      : {}),
     trace: stagingReleaseGate
       ? {
           mode: "retain-on-failure",

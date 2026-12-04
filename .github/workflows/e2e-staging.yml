@@ -31,6 +31,10 @@ on:
       staging_receipt_digest:
         description: "SHA-256 identity of the staging receipt"
         required: true
+      staging_base_url:
+        description: "Staging origin (pass https://staging.thehouse.game for AWS edge; defaults to http://influence-staging during transition)"
+        required: false
+        default: "http://influence-staging"
 
 permissions:
   contents: read
@@ -100,7 +104,8 @@ jobs:
           echo "commit_sha=$expected_sha" >> "$GITHUB_OUTPUT"
           echo "Resolved and checked out deployed source commit $expected_sha"
 
-      - name: Connect to Tailscale
+      - name: Connect to Tailscale (legacy Linode staging only)
+        if: ${{ contains(inputs.staging_base_url, 'influence-staging') }}
         uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -108,6 +113,7 @@ jobs:
           tags: tag:ci
 
       - name: Wait for Tailscale connectivity
+        if: ${{ contains(inputs.staging_base_url, 'influence-staging') }}
         run: |
           for i in $(seq 1 30); do
             if tailscale ping --timeout 2s influence-staging 2>/dev/null; then
@@ -136,7 +142,8 @@ jobs:
         id: release-e2e
         run: bun run test:e2e:staging
         env:
-          PLAYWRIGHT_BASE_URL: https://influence-staging.tail8a79ed.ts.net
+          PLAYWRIGHT_BASE_URL: ${{ inputs.staging_base_url || 'http://influence-staging' }}
+          HOUSE_STAGING_GATE_TOKEN: ${{ secrets.HOUSE_STAGING_GATE_TOKEN }}
           STAGING_RELEASE_GATE: "1"
           STAGING_IMAGE_TAG: ${{ inputs.candidate_sha }}
           STAGING_EXPECTED_COMMIT_SHA: ${{ steps.source-identity.outputs.commit_sha }}
