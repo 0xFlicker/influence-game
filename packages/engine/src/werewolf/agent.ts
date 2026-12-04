@@ -401,9 +401,66 @@ function rulesTextForVersion(rulesVersion: number): string {
   return WEREWOLF_RULES;
 }
 
-function startingWolfCountFor(observation: WerewolfObservation): number {
-  if (observation.board.setup?.wolves) return observation.board.setup.wolves;
-  return observation.board.preset === "two_wolves" ? 2 : 1;
+export interface WerewolfStartingRoleManifest {
+  playerCount: number;
+  wolves: number;
+  seer: number;
+  doctor: number;
+  hunter: number;
+  villagers: number;
+  absentSpecialRoles: Array<"Seer" | "Doctor" | "Hunter">;
+}
+
+export function resolveWerewolfRoleManifest(
+  observation: Pick<WerewolfObservation, "board">,
+): WerewolfStartingRoleManifest {
+  const setup = observation.board.setup;
+  const playerCount = setup?.playerCount ?? observation.board.players.length;
+  const wolves = setup ? setup.wolves : observation.board.preset === "two_wolves" ? 2 : 1;
+  const seer = setup ? (setup.seer ? 1 : 0) : 1;
+  const doctor = setup ? (setup.doctor ? 1 : 0) : observation.board.preset === "two_wolves" ? 1 : 0;
+  const hunter = setup?.hunter ? 1 : 0;
+  const villagers = Math.max(0, playerCount - wolves - seer - doctor - hunter);
+  const absentSpecialRoles: Array<"Seer" | "Doctor" | "Hunter"> = [];
+  if (seer === 0) absentSpecialRoles.push("Seer");
+  if (doctor === 0) absentSpecialRoles.push("Doctor");
+  if (hunter === 0) absentSpecialRoles.push("Hunter");
+  return {
+    playerCount,
+    wolves,
+    seer,
+    doctor,
+    hunter,
+    villagers,
+    absentSpecialRoles,
+  };
+}
+
+export function renderWerewolfRoleSetupSection(
+  observation: Pick<WerewolfObservation, "board">,
+): string {
+  const m = resolveWerewolfRoleManifest(observation);
+  const roleParts: string[] = [
+    `${m.wolves} ${m.wolves === 1 ? "Werewolf" : "Werewolves"}`,
+    ...(m.seer ? ["1 Seer"] : []),
+    ...(m.doctor ? ["1 Doctor"] : []),
+    ...(m.hunter ? ["1 Hunter"] : []),
+    `${m.villagers} ordinary ${m.villagers === 1 ? "Villager" : "Villagers"}`,
+  ];
+  const absentLine =
+    m.absentSpecialRoles.length > 0
+      ? `- Disabled roles in this match (count = 0): ${m.absentSpecialRoles.join(", ")}. Nobody holds ${m.absentSpecialRoles.join(" or ")} in this game — any public claim or implied use of a disabled role is guaranteed false.`
+      : "- All special village roles (Seer, Doctor, Hunter) are enabled in this match.";
+  const itemLine =
+    m.hunter > 0
+      ? '- Match item catalog: Snipe (item id "snipe", 1 single-use item starting with the Hunter).'
+      : "- Match item catalog: none (no Hunter or items exist in this match).";
+  return [
+    "## Frozen Match Role Setup (Public Rules Fact)",
+    `- Starting cast (${m.playerCount} players): ${roleParts.join(", ")}.`,
+    absentLine,
+    itemLine,
+  ].join("\n");
 }
 
 export class WerewolfModelAgent implements WerewolfAgent {
@@ -473,6 +530,7 @@ export class WerewolfModelAgent implements WerewolfAgent {
 
     return [
       rulesTextForVersion(observation.board.rulesVersion),
+      renderWerewolfRoleSetupSection(observation),
       `## Your Frozen Contestant Identity & Assigned Role
 You are ${selfPlayer.name} (player id: ${selfPlayer.id}). Speak and choose only for yourself, never another player.
 - Assigned secret role: ${observation.self.role}
@@ -524,7 +582,8 @@ ${THINKING_CONTENT_GUIDANCE}`,
     const livingPlayers = observation.board.players.filter((p) => p.alive);
     const eliminatedPlayers = observation.board.players.filter((p) => !p.alive);
     const completedNights = observation.board.entries.filter((e) => e.kind === "night").length;
-    const startingWolves = startingWolfCountFor(observation);
+    const roleManifest = resolveWerewolfRoleManifest(observation);
+    const startingWolves = roleManifest.wolves;
     const confirmedDeadWolves = eliminatedPlayers.filter((p) => p.alignment === "wolves").length;
     const wolfCountLine =
       observation.board.rulesVersion >= 14
@@ -547,6 +606,11 @@ ${THINKING_CONTENT_GUIDANCE}`,
         : "- Today's dawn announcement: Everyone survived overnight.";
     }
 
+    const seerStatusLine =
+      roleManifest.seer > 0
+        ? `- Seer timing ceiling: ${completedNights} night(s) resolved -> a genuine Seer can hold at most ${completedNights} completed check(s) right now.`
+        : "- Seer status: Seer is disabled in this match setup (0 Seers) -> any investigation claim is false.";
+
     const boardContractSection = [
       "## Current Board Contract",
       "Canonical live board facts override stale private beliefs and any player claims.",
@@ -555,7 +619,7 @@ ${THINKING_CONTENT_GUIDANCE}`,
       `- Eliminated players (${eliminatedPlayers.length}): ${eliminatedPlayers.length > 0 ? eliminatedPlayers.map((p) => `${p.name}${p.alignment ? ` [confirmed ${p.alignment}]` : ""}`).join(", ") : "none"}`,
       wolfCountLine,
       ...(todayDawnLine ? [todayDawnLine] : []),
-      `- Seer timing ceiling: ${completedNights} night(s) resolved -> any genuine Seer can hold at most ${completedNights} completed check(s) right now.`,
+      seerStatusLine,
     ].join("\n");
 
     // 3. Verified Private Role Dossier (strictly from `observation`, invariant across the day)

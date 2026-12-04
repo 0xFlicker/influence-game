@@ -13,6 +13,7 @@ import {
   observeWerewolf,
   renderCompletedWerewolfDayDigestsSection,
   renderWerewolfBeliefLedgerSection,
+  renderWerewolfRoleSetupSection,
   replayWerewolf,
   startWerewolf,
   werewolfConfig,
@@ -616,8 +617,25 @@ describe("Werewolf V2 Belief Ledger, Digests, Seat Tools & Cache-Aligned Prompts
     const baseInstructions = seenRequests[0]!.instructions as string;
     const baseCacheKey = seenRequests[0]!.prompt_cache_key as string;
     expect(baseCacheKey).toStartWith("werewolf:");
+    // Block A explicitly lists the frozen starting role counts and disabled roles for `one_wolf`:
+    expect(baseInstructions).toContain("## Frozen Match Role Setup (Public Rules Fact)");
+    expect(baseInstructions).toContain("Starting cast (6 players): 1 Werewolf, 1 Seer, 4 ordinary Villagers.");
+    expect(baseInstructions).toContain("Disabled roles in this match (count = 0): Doctor, Hunter.");
     expect(seenRequests[2]!.instructions).toBe(baseInstructions);
     expect(seenRequests[3]!.instructions).toBe(baseInstructions);
+
+    // Custom Hunter + Doctor setup with Seer disabled renders exact absent/enabled breakdown:
+    const customStart = startWerewolf(
+      "ww-custom-setup",
+      CAST,
+      werewolfConfig("two_wolves", 10, { playerCount: 8, wolves: 2, seer: false, doctor: true, hunter: true }),
+      "custom-seed",
+    );
+    const customState = replayWerewolf([customStart]);
+    const customRendered = renderWerewolfRoleSetupSection(observeWerewolf(customState, CAST[0]!.id));
+    expect(customRendered).toContain("Starting cast (8 players): 2 Werewolves, 1 Doctor, 1 Hunter, 4 ordinary Villagers.");
+    expect(customRendered).toContain("Disabled roles in this match (count = 0): Seer.");
+    expect(customRendered).toContain('Snipe (item id "snipe"');
     for (const req of seenRequests) {
       expect(req.prompt_cache_key).toBe(baseCacheKey);
     }
