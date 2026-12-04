@@ -37,7 +37,12 @@ import {
   type RevealedFormatFacts,
   type RevealedPlayerRef,
 } from "./revealed-round-facts";
-import { InMemorySeatMemoryIndex, type SeatMemoryDialogueScope } from "./seat-memory-index";
+import {
+  InMemorySeatMemoryIndex,
+  type ScoredSeatMemoryCandidate,
+  type SeatMemoryDialogueScope,
+  type SeatMemorySearchQuery,
+} from "./seat-memory-index";
 import type { UUID } from "./types";
 
 export interface SeatToolDefinition {
@@ -50,17 +55,30 @@ export interface SeatToolDefinition {
   readonly parameters: Record<string, unknown>;
 }
 
+export type ExternalSeatMemorySearch = (
+  actorId: UUID,
+  query: SeatMemorySearchQuery,
+  signal?: AbortSignal,
+) => Promise<readonly ScoredSeatMemoryCandidate[]> | readonly ScoredSeatMemoryCandidate[];
+
 export interface SeatToolBridgeOptions {
   readonly selfId: UUID;
   readonly selfName: string;
   readonly allPlayers: ReadonlyArray<{ id: UUID; name: string }>;
   readonly phaseContext: PhaseContext;
   readonly beliefLedger: PlayerBeliefLedger;
+  readonly externalMemorySearch?: ExternalSeatMemorySearch;
+  readonly signal?: AbortSignal;
+}
+
+export interface SyncSeatToolBridge {
+  readonly tools: readonly SeatToolDefinition[];
+  execute(toolName: string, rawArgs: unknown): string;
 }
 
 export interface SeatToolBridge {
   readonly tools: readonly SeatToolDefinition[];
-  execute(toolName: string, rawArgs: unknown): string;
+  execute(toolName: string, rawArgs: unknown): Promise<string> | string;
 }
 
 export const SEAT_TOOL_DEFINITIONS: readonly SeatToolDefinition[] = [
@@ -333,6 +351,10 @@ function sanitizeContestantFormatFacts(
   };
 }
 
+export function createSeatToolBridge(
+  options: SeatToolBridgeOptions & { readonly externalMemorySearch?: undefined },
+): SyncSeatToolBridge;
+export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBridge;
 export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBridge {
   const { selfId, selfName, phaseContext: ctx, beliefLedger } = options;
 
@@ -411,7 +433,48 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
     return memoryIndex;
   };
 
-  const executeSearchMemory = (args: Record<string, unknown>): unknown => {
+  const formatMemoryHits = (hits: readonly ScoredSeatMemoryCandidate[]) => {
+    const matches = hits
+      .map((hit) => {
+        const entry = entryBySequence.get(hit.entrySequence);
+        if (entry) {
+          if (!isAuthorizedForSeat(entry, selfId, selfName)) return null;
+          return {
+            entrySequence: hit.entrySequence,
+            round: entry.round,
+            phase: entry.phase,
+            scope: entry.scope,
+            ...(entry.roomId !== undefined && { roomId: entry.roomId }),
+            speaker: nameOf((entry.speakerPlayerId ?? entry.from) as UUID),
+            text: entry.text,
+            score: Number(hit.rrfScore.toFixed(4)),
+          };
+        }
+        const externallyAuthorized =
+          hit.scope === "public"
+          || hit.speakerPlayerId === selfId
+          || (Array.isArray(hit.audiencePlayerIds) && hit.audiencePlayerIds.includes(selfId));
+        if (!externallyAuthorized) return null;
+        return {
+          entrySequence: hit.entrySequence,
+          round: hit.round,
+          phase: hit.phase,
+          scope: hit.scope,
+          speaker: hit.speakerPlayerId ? nameOf(hit.speakerPlayerId) : hit.speakerLabel,
+          text: hit.dialogueText,
+          score: Number(hit.rrfScore.toFixed(4)),
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+
+    return {
+      ok: true,
+      matchCount: matches.length,
+      matches,
+    };
+  };
+
+  const executeSearchMemory = (args: Record<string, unknown>): Promise<unknown> | unknown => {
     const query = typeof args.query === "string" ? args.query.trim() : "";
     const rawSpeaker = typeof args.speakerName === "string" ? args.speakerName.trim() : null;
     const speaker = rawSpeaker ? findPlayerByName(rawSpeaker) : null;
@@ -448,7 +511,7 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
           ? ["mingle", "huddle"]
           : undefined;
 
-    const hits = getMemoryIndex().search({
+    const searchQuery: SeatMemorySearchQuery = {
       actorId: selfId,
       queryText: query || mentioned?.name || speaker?.name || "",
       currentRound: ctx.round,
@@ -457,30 +520,31 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
       ...(round !== undefined && { filterRound: round }),
       ...(filterScopes && { filterScopes }),
       limit: 8,
-    });
-
-    const matches = hits
-      .map((hit) => {
-        const entry = entryBySequence.get(hit.entrySequence);
-        if (!entry || !isAuthorizedForSeat(entry, selfId, selfName)) return null;
-        return {
-          entrySequence: hit.entrySequence,
-          round: entry.round,
-          phase: entry.phase,
-          scope: entry.scope,
-          ...(entry.roomId !== undefined && { roomId: entry.roomId }),
-          speaker: nameOf((entry.speakerPlayerId ?? entry.from) as UUID),
-          text: entry.text,
-          score: Number(hit.rrfScore.toFixed(4)),
-        };
-      })
-      .filter((item): item is NonNullable<typeof item> => item !== null);
-
-    return {
-      ok: true,
-      matchCount: matches.length,
-      matches,
     };
+
+    if (!options.externalMemorySearch) {
+      return formatMemoryHits(getMemoryIndex().search(searchQuery));
+    }
+
+    return Promise.resolve(options.externalMemorySearch(selfId, searchQuery, options.signal))
+      .then((externalHits) => {
+        // Merge any uncommitted local room/public entries not yet persisted in `game_memory_index`.
+        const localHits = getMemoryIndex().search(searchQuery);
+        const mergedBySequence = new Map<number, ScoredSeatMemoryCandidate>();
+        for (const hit of externalHits) {
+          mergedBySequence.set(hit.entrySequence, hit);
+        }
+        for (const hit of localHits) {
+          if (!mergedBySequence.has(hit.entrySequence)) {
+            mergedBySequence.set(hit.entrySequence, hit);
+          }
+        }
+        const merged = Array.from(mergedBySequence.values())
+          .sort((a, b) => b.rrfScore - a.rrfScore || b.entrySequence - a.entrySequence)
+          .slice(0, searchQuery.limit ?? 8);
+        return formatMemoryHits(merged);
+      })
+      .catch(() => formatMemoryHits(getMemoryIndex().search(searchQuery)));
   };
 
   const executeLookupPlayerDossier = (args: Record<string, unknown>): unknown => {
@@ -1126,23 +1190,66 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
         };
       }
 
-      case "council":
+      case "council": {
+        const poolIds = resolveCandidatePool(ctx.councilCandidates ?? aliveIds);
+        const totals = new Map<UUID, number>();
+        for (const id of poolIds) totals.set(id, 0);
+        let empoweredTiebreakTarget: UUID | null = null;
+        for (const b of resolvedBallots) {
+          if (poolIds.includes(b.voterId)) {
+            warnings.push(`Council candidate ${b.voterName} does not cast a normal Council vote; ignored.`);
+            continue;
+          }
+          if (ctx.empoweredId && b.voterId === ctx.empoweredId) {
+            if (!poolIds.includes(b.targetId)) {
+              warnings.push(`Target ${b.targetName} is outside the eligible pool (${poolIds.map(nameOf).join(", ")}); ignored.`);
+            } else {
+              empoweredTiebreakTarget = b.targetId;
+              warnings.push(`Empowered player ${b.voterName} does not cast an ordinary Council vote; held for tiebreak only.`);
+            }
+            continue;
+          }
+          if (!poolIds.includes(b.targetId)) {
+            warnings.push(`Target ${b.targetName} is outside the eligible pool (${poolIds.map(nameOf).join(", ")}); ignored.`);
+            continue;
+          }
+          totals.set(b.targetId, (totals.get(b.targetId) ?? 0) + 1);
+        }
+        const maxVotes = Math.max(...Array.from(totals.values()), 0);
+        const top = poolIds.filter((id) => (totals.get(id) ?? 0) === maxVotes);
+        if (top.length > 1 && empoweredTiebreakTarget && top.includes(empoweredTiebreakTarget)) {
+          return {
+            ok: true,
+            mode,
+            eligibleTargets: poolIds.map(nameOf),
+            totals: poolIds.map((id) => ({ player: nameOf(id), votes: totals.get(id) ?? 0 })),
+            outcome: "tie_broken_by_empowered",
+            projectedSelected: nameOf(empoweredTiebreakTarget),
+            tiedTargets: top.map(nameOf),
+            ...(ctx.empoweredId && { tiebreaker: nameOf(ctx.empoweredId) }),
+            warnings,
+          };
+        }
+        return {
+          ok: true,
+          mode,
+          eligibleTargets: poolIds.map(nameOf),
+          totals: poolIds.map((id) => ({ player: nameOf(id), votes: totals.get(id) ?? 0 })),
+          outcome: top.length === 1 ? "clear" : "tie",
+          projectedSelected: top.length === 1 ? nameOf(top[0]!) : null,
+          tiedTargets: top.map(nameOf),
+          ...(ctx.empoweredId && { tiebreaker: nameOf(ctx.empoweredId) }),
+          warnings,
+        };
+      }
+
       case "endgame_exit":
       case "jury": {
-        const fallbackPool =
-          mode === "council"
-            ? ctx.councilCandidates ?? aliveIds
-            : mode === "jury"
-              ? ctx.finalists ?? aliveIds
-              : aliveIds;
+        const fallbackPool = mode === "jury" ? ctx.finalists ?? aliveIds : aliveIds;
         const poolIds = resolveCandidatePool(fallbackPool);
         const totals = new Map<UUID, number>();
         for (const id of poolIds) totals.set(id, 0);
         for (const b of resolvedBallots) {
-          if (mode === "council" && poolIds.includes(b.voterId)) {
-            warnings.push(`Council candidate ${b.voterName} does not cast a normal Council vote; ignored.`);
-            continue;
-          }
           if (mode === "endgame_exit" && b.voterId === b.targetId) {
             warnings.push(`Self-vote by ${b.voterName} ignored.`);
             continue;
@@ -1177,7 +1284,7 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
 
   return {
     tools: SEAT_TOOL_DEFINITIONS,
-    execute(toolName: string, rawArgs: unknown): string {
+    execute(toolName: string, rawArgs: unknown): Promise<string> | string {
       let parsed: Record<string, unknown> = {};
       if (typeof rawArgs === "string") {
         try {
@@ -1194,8 +1301,13 @@ export function createSeatToolBridge(options: SeatToolBridgeOptions): SeatToolBr
       }
 
       switch (toolName) {
-        case "search_memory":
-          return JSON.stringify(executeSearchMemory(parsed));
+        case "search_memory": {
+          const out = executeSearchMemory(parsed);
+          if (out && typeof (out as Promise<unknown>).then === "function") {
+            return (out as Promise<unknown>).then((resolved) => JSON.stringify(resolved));
+          }
+          return JSON.stringify(out);
+        }
         case "lookup_player_dossier":
           return JSON.stringify(executeLookupPlayerDossier(parsed));
         case "lookup_round_facts":

@@ -5,6 +5,7 @@ import { describe, expect, it } from "bun:test";
 import type OpenAI from "openai";
 import { InfluenceAgent } from "../agent";
 import { AnthropicProviderAdapter } from "../anthropic-provider-adapter";
+import { GameRunner } from "../game-runner";
 import { GameState } from "../game-state";
 import type { PhaseContext, PrivateDecisionTrace, TranscriptEntry } from "../game-runner.types";
 import { GoogleProviderAdapter } from "../google-provider-adapter";
@@ -13,7 +14,12 @@ import { MODEL_CATALOG, modelCatalogEntryById } from "../model-catalog";
 import type { ModelInvocation, ProviderModelOutcome } from "../model-invocation";
 import { createOpeningBeliefLedger } from "../player-belief-ledger";
 import { createProviderAdapter, executeModelInvocation } from "../provider-adapters";
-import { ProviderExecutionCoordinator } from "../provider-execution";
+import {
+  createProviderEvidenceFetch,
+  ProviderExecutionCoordinator,
+  type ProviderAttemptCheckpoint,
+  type ProviderAttemptRecord,
+} from "../provider-execution";
 import { createSeatToolBridge } from "../seat-tool-bridge";
 import { Phase } from "../types";
 
@@ -337,20 +343,27 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
     });
 
     const council = JSON.parse(
-      bridge.execute("simulate_tally", {
-        mode: "council",
-        ballots: [
-          { voterName: "Atlas", targetName: "Vera", polarity: null },
-          { voterName: "Mira", targetName: "Vera", polarity: null },
-          { voterName: "Nyx", targetName: "Sage", polarity: null },
-        ],
-        candidateNames: null,
-      }),
+      String(
+        bridge.execute("simulate_tally", {
+          mode: "council",
+          ballots: [
+            { voterName: "Atlas", targetName: "Vera", polarity: null },
+            { voterName: "Mira", targetName: "Vera", polarity: null },
+            { voterName: "Nyx", targetName: "Sage", polarity: null },
+          ],
+          candidateNames: null,
+        }),
+      ),
     );
     expect(council).toMatchObject({
       ok: true,
-      outcome: "clear",
+      outcome: "tie_broken_by_empowered",
       projectedSelected: "Vera",
+      tiebreaker: "Atlas",
+      totals: [
+        { player: "Vera", votes: 1 },
+        { player: "Sage", votes: 1 },
+      ],
     });
   });
 
@@ -1177,5 +1190,520 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
     expect(traces[0]!.toolExchangeHistory).toHaveLength(1);
     expect(traces[0]!.toolExchangeHistory![0]!.toolName).toBe("simulate_tally");
     expect(traces[0]!.toolExchangeHistory![0]!.result).toContain('"projectedEmpowered":"Mira"');
+    expect(traces[0]!.response.rawExchanges).toHaveLength(2);
+  });
+
+  it("separates Empowered tiebreak from ordinary Council votes in simulate_tally", () => {
+    const sixCast = [
+      ...CAST,
+      { id: "kael-id", name: "Kael" },
+    ] as const;
+    const bridge = createSeatToolBridge({
+      selfId: "vera-id",
+      selfName: "Vera",
+      allPlayers: [...sixCast],
+      phaseContext: {
+        gameId: "council-sim-game",
+        round: 2,
+        phase: Phase.COUNCIL,
+        selfId: "vera-id",
+        selfName: "Vera",
+        alivePlayers: [...sixCast],
+        empoweredId: "atlas-id",
+        councilCandidates: ["mira-id", "nyx-id"],
+        publicMessages: [],
+        mingleMessages: [],
+      },
+      beliefLedger: createOpeningBeliefLedger(),
+    });
+
+    // 1. Two ordinary voters split 1-1 while Empowered (Atlas) votes Mira -> ordinary totals stay 1-1, tie broken by Empowered!
+    const tiedBroken = JSON.parse(
+      String(
+        bridge.execute("simulate_tally", {
+          mode: "council",
+          candidateNames: null,
+          ballots: [
+            { voterName: "Vera", targetName: "Mira", polarity: null },
+            { voterName: "Sage", targetName: "Nyx", polarity: null },
+            { voterName: "Atlas", targetName: "Mira", polarity: null },
+          ],
+        }),
+      ),
+    ) as {
+      ok: boolean;
+      totals: Array<{ player: string; votes: number }>;
+      outcome: string;
+      projectedSelected: string | null;
+      tiedTargets: string[];
+      tiebreaker?: string;
+    };
+    expect(tiedBroken.ok).toBe(true);
+    expect(tiedBroken.totals).toEqual([
+      { player: "Mira", votes: 1 },
+      { player: "Nyx", votes: 1 },
+    ]);
+    expect(tiedBroken.outcome).toBe("tie_broken_by_empowered");
+    expect(tiedBroken.projectedSelected).toBe("Mira");
+    expect(tiedBroken.tiedTargets).toEqual(["Mira", "Nyx"]);
+    expect(tiedBroken.tiebreaker).toBe("Atlas");
+
+    // 2. Ordinary voters split 1-1 with NO Empowered ballot -> unresolved tie (null projectedSelected)
+    const unresolvedTie = JSON.parse(
+      String(
+        bridge.execute("simulate_tally", {
+          mode: "council",
+          candidateNames: null,
+          ballots: [
+            { voterName: "Vera", targetName: "Mira", polarity: null },
+            { voterName: "Sage", targetName: "Nyx", polarity: null },
+          ],
+        }),
+      ),
+    ) as {
+      outcome: string;
+      projectedSelected: string | null;
+      tiebreaker?: string;
+    };
+    expect(unresolvedTie.outcome).toBe("tie");
+    expect(unresolvedTie.projectedSelected).toBeNull();
+    expect(unresolvedTie.tiebreaker).toBe("Atlas");
+
+    // 3. Ordinary voters choose Mira 2-1 while Empowered votes Nyx -> ordinary clear result (2-1), NOT a 2-2 tie!
+    const clearOrdinary = JSON.parse(
+      String(
+        bridge.execute("simulate_tally", {
+          mode: "council",
+          candidateNames: null,
+          ballots: [
+            { voterName: "Vera", targetName: "Mira", polarity: null },
+            { voterName: "Sage", targetName: "Mira", polarity: null },
+            { voterName: "Kael", targetName: "Nyx", polarity: null },
+            { voterName: "Atlas", targetName: "Nyx", polarity: null },
+          ],
+        }),
+      ),
+    ) as {
+      totals: Array<{ player: string; votes: number }>;
+      outcome: string;
+      projectedSelected: string | null;
+    };
+    expect(clearOrdinary.totals).toEqual([
+      { player: "Mira", votes: 2 },
+      { player: "Nyx", votes: 1 },
+    ]);
+    expect(clearOrdinary.outcome).toBe("clear");
+    expect(clearOrdinary.projectedSelected).toBe("Mira");
+  });
+
+  it("supports async externalMemorySearch in SeatToolBridge and GameRunner.setActorQueryEmbedding for passive recall", async () => {
+    const bridge = createSeatToolBridge({
+      selfId: "atlas-id",
+      selfName: "Atlas",
+      allPlayers: [...CAST],
+      phaseContext: {
+        gameId: "async-search-game",
+        round: 3,
+        phase: Phase.VOTE,
+        selfId: "atlas-id",
+        selfName: "Atlas",
+        alivePlayers: [...CAST],
+        publicMessages: [],
+        mingleMessages: [],
+        seatAuthorizedTranscript: [
+          {
+            entrySequence: 9,
+            round: 3,
+            phase: Phase.MINGLE,
+            scope: "mingle",
+            roomId: 1,
+            from: "Mira",
+            speakerPlayerId: "mira-id",
+            audiencePlayerIds: ["atlas-id", "mira-id"],
+            text: "Uncommitted local whisper about locking Vera.",
+            timestamp: 1000,
+          },
+        ],
+      },
+      beliefLedger: createOpeningBeliefLedger(),
+      externalMemorySearch: async (actorId, query) => {
+        expect(actorId).toBe("atlas-id");
+        expect(query.queryText).toBe("immunity pact");
+        return [
+          {
+            entrySequence: 2,
+            round: 1,
+            phase: Phase.MINGLE,
+            scope: "mingle",
+            speakerPlayerId: "mira-id",
+            speakerLabel: "Mira",
+            dialogueText: "I will keep you safe until Final Four.",
+            audiencePlayerIds: ["atlas-id", "mira-id"],
+            mentionedPlayerIds: [],
+            lexicalTerms: ["keep", "safe", "final", "four"],
+            embedding: null,
+            bm25Score: 0,
+            vectorSimilarity: 0.84,
+            facetScore: 0,
+            rrfScore: 0.032,
+            priorityInterlocutorMatch: false,
+            currentRoundMatch: false,
+          },
+          {
+            // Unauthorized foreign room entry must still be rejected by SeatToolBridge defense-in-depth!
+            entrySequence: 3,
+            round: 1,
+            phase: Phase.MINGLE,
+            scope: "mingle",
+            speakerPlayerId: "vera-id",
+            speakerLabel: "Vera",
+            dialogueText: "Secret Vera-Nyx plot.",
+            audiencePlayerIds: ["vera-id", "nyx-id"],
+            mentionedPlayerIds: [],
+            lexicalTerms: ["secret"],
+            embedding: null,
+            bm25Score: 0,
+            vectorSimilarity: 0.91,
+            facetScore: 0,
+            rrfScore: 0.04,
+            priorityInterlocutorMatch: false,
+            currentRoundMatch: false,
+          },
+        ];
+      },
+    });
+
+    const rawResult = await bridge.execute("search_memory", {
+      query: "immunity pact",
+      speakerName: null,
+      mentionsName: null,
+      round: null,
+      scope: null,
+    });
+    const parsed = JSON.parse(rawResult) as {
+      ok: boolean;
+      matches: Array<{ entrySequence: number; text: string }>;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.matches.map((m) => m.entrySequence)).toContain(2);
+    expect(parsed.matches.some((m) => m.text.includes("Secret Vera-Nyx plot"))).toBe(false);
+
+    // Passive GameRunner query embedding wiring:
+    const stubAdapter = {
+      id: "stub",
+      validate: () => ({ compatible: true }),
+      compile: () => ({ transport: "stub", body: {} }),
+      dispatch: async (): Promise<ProviderModelOutcome> => ({
+        transport: "stub",
+        nativeResponse: {},
+        toolCalls: [],
+        text: "{}",
+      }),
+      classifyError: () => ({ kind: "service_error" as const, message: "err", retryable: false }),
+    };
+    const agents = CAST.slice(0, 4).map(
+      (p) => new InfluenceAgent(p.id, p.name, "strategic", stubAdapter),
+    );
+    const runner = new GameRunner(agents, {
+      maxRounds: 4,
+      minPlayers: 4,
+      maxPlayers: 4,
+    });
+    const vec = Array.from({ length: 256 }, (_, idx) => (idx === 5 ? 1 : 0));
+    runner.setMemoryEmbeddings(new Map([[1, vec]]));
+    runner.setActorQueryEmbedding("atlas-id", vec);
+    const passiveQueries = runner.getPassiveRecallQueriesByActor();
+    expect(passiveQueries.get("atlas-id")?.queryText).toContain("promise deal commitment");
+  });
+
+  it("preserves ordered HTTP rawExchanges, checkpoints before continuation, and retains Round-1 spend when Round-2 fails", async () => {
+    const checkpoints: ProviderAttemptCheckpoint[] = [];
+    const terminals: ProviderAttemptRecord[] = [];
+    let fetchCallCount = 0;
+
+    // Case 1: 2-round tool loop succeeds -> checkpoint runs before Round 2, terminal retains both rawExchanges + summed spend
+    const okEvidenceFetch = createProviderEvidenceFetch(async (input, init) => {
+      fetchCallCount += 1;
+      const rawText =
+        input instanceof Request
+          ? await input.clone().text()
+          : String(init?.body ?? "{}");
+      const reqBody = JSON.parse(rawText || "{}") as Record<string, unknown>;
+      if (fetchCallCount === 1) {
+        expect(checkpoints).toHaveLength(0);
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-round-1",
+            choices: [
+              {
+                index: 0,
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "call_mem_1",
+                      type: "function",
+                      function: {
+                        name: "search_memory",
+                        arguments: JSON.stringify({
+                          query: "alliance",
+                          speakerName: null,
+                          mentionsName: null,
+                          round: null,
+                          scope: null,
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 300, completion_tokens: 40, total_tokens: 340 },
+          }),
+          { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-r1" } },
+        );
+      }
+      // Before Round 2 HTTP executes, Round 1 checkpoint MUST already have fired!
+      expect(checkpoints).toHaveLength(1);
+      expect(checkpoints[0]!.round).toBe(1);
+      expect(checkpoints[0]!.rawExchanges).toHaveLength(1);
+      expect(checkpoints[0]!.accounting?.usage?.promptTokens).toBe(300);
+      expect(reqBody.tool_choice).toBe("none");
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl-round-2",
+          choices: [
+            {
+              index: 0,
+              finish_reason: "stop",
+              message: {
+                role: "assistant",
+                content: JSON.stringify({ choice: "mira-id" }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 360, completion_tokens: 20, total_tokens: 380 },
+        }),
+        { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-r2" } },
+      );
+    });
+
+    const OpenAICtor = (await import("openai")).default;
+    const okClient = new OpenAICtor({
+      apiKey: "test-key",
+      baseURL: "https://example.invalid/v1",
+      fetch: okEvidenceFetch,
+      maxRetries: 0,
+    });
+    const xaiEntry = modelCatalogEntryById("katana:glm-5-2")!;
+    const okRuntime: LlmProviderRuntime = {
+      adapter: createProviderAdapter("katana", okClient),
+      catalogId: xaiEntry.id,
+      providerProfileId: "katana",
+      modelId: xaiEntry.modelId,
+      modelCapabilities: xaiEntry.capabilities,
+      reasoningPolicy: "low",
+      position: 0,
+      role: "primary",
+    };
+
+    const coordinator = new ProviderExecutionCoordinator({
+      hooks: {
+        onCheckpoint: (cp) => {
+          checkpoints.push(cp);
+        },
+        onTerminal: (rec) => {
+          terminals.push(rec);
+        },
+      },
+    });
+    const { createExactStructuredOutputArtifact } = await import("../structured-output");
+    const simpleArtifact = createExactStructuredOutputArtifact<
+      { choice: string },
+      { choice: string }
+    >({
+      action: "vote",
+      name: "test_choice",
+      schema: {
+        type: "object",
+        properties: { choice: { type: "string" } },
+        required: ["choice"],
+        additionalProperties: false,
+      },
+      decodeProviderPayload: (raw) => ({ status: "valid", value: raw }),
+      decodeAcceptedValue: (raw) => {
+        const obj = raw as { choice?: unknown };
+        return typeof obj?.choice === "string"
+          ? { status: "valid", value: { choice: obj.choice } }
+          : { status: "invalid", message: "missing choice" };
+      },
+    });
+
+    const call1 = coordinator.startCall({
+      actor: { id: "atlas-id", name: "Atlas", role: "player" },
+      action: "vote",
+      phase: Phase.VOTE,
+      round: 1,
+      semantic: { version: 1, kind: "phase_call", phase: Phase.VOTE, round: 1, canonicalEventSequence: 1, callSlot: 1 },
+    });
+    const res1 = await executeModelInvocation({
+      call: call1,
+      runtimes: [okRuntime],
+      maxAttempts: 1,
+      invocation: (): ModelInvocation<{ choice: string }> => ({
+        messages: [{ role: "user", content: "Choose." }],
+        result: { kind: "structured", artifact: simpleArtifact },
+        outputTokenLimit: 512,
+        toolExecutor: {
+          maxToolRounds: 1,
+          tools: [
+            {
+              name: "search_memory",
+              description: "Search memory",
+              parameters: {
+                type: "object",
+                properties: {
+                  query: { type: "string" },
+                  speakerName: { type: ["string", "null"] },
+                  mentionsName: { type: ["string", "null"] },
+                  round: { type: ["integer", "null"] },
+                  scope: { type: ["string", "null"] },
+                },
+                required: ["query", "speakerName", "mentionsName", "round", "scope"],
+                additionalProperties: false,
+              },
+            },
+          ],
+          executeTool: () => JSON.stringify({ ok: true, matches: [] }),
+        },
+      }),
+      validate: (_outcome, val) =>
+        val ? { status: "usable", value: val } : { status: "unusable", kind: "malformed_output", message: "bad" },
+    });
+
+    expect(res1.value).toEqual({ choice: "mira-id" });
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]!.rawExchanges).toHaveLength(2);
+    expect(terminals[0]!.rawExchanges![0]!.round).toBe(1);
+    expect(terminals[0]!.rawExchanges![1]!.round).toBe(2);
+    expect(terminals[0]!.accounting?.usage?.promptTokens).toBe(660);
+    expect(terminals[0]!.accounting?.usage?.completionTokens).toBe(60);
+
+    // Case 2: Round 1 succeeds (420 prompt + 35 completion tokens), Round 2 returns HTTP 503!
+    let failFetchCount = 0;
+    const failTerminals: ProviderAttemptRecord[] = [];
+    const failEvidenceFetch = createProviderEvidenceFetch(async () => {
+      failFetchCount += 1;
+      if (failFetchCount === 1) {
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-fail-r1",
+            choices: [
+              {
+                index: 0,
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "call_mem_fail",
+                      type: "function",
+                      function: {
+                        name: "search_memory",
+                        arguments: JSON.stringify({
+                          query: "pact",
+                          speakerName: null,
+                          mentionsName: null,
+                          round: null,
+                          scope: null,
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 420, completion_tokens: 35, total_tokens: 455 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ error: { message: "Upstream overloaded", code: "service_unavailable" } }),
+        { status: 503, headers: { "content-type": "application/json" } },
+      );
+    });
+    const failClient = new OpenAICtor({
+      apiKey: "test-key",
+      baseURL: "https://example.invalid/v1",
+      fetch: failEvidenceFetch,
+      maxRetries: 0,
+    });
+    const failRuntime: LlmProviderRuntime = {
+      ...okRuntime,
+      adapter: createProviderAdapter("katana", failClient),
+    };
+    const failCoordinator = new ProviderExecutionCoordinator({
+      hooks: {
+        onTerminal: (rec) => {
+          failTerminals.push(rec);
+        },
+      },
+    });
+    const call2 = failCoordinator.startCall({
+      actor: { id: "atlas-id", name: "Atlas", role: "player" },
+      action: "vote",
+      phase: Phase.VOTE,
+      round: 1,
+      semantic: { version: 1, kind: "phase_call", phase: Phase.VOTE, round: 1, canonicalEventSequence: 2, callSlot: 1 },
+    });
+    await expect(
+      executeModelInvocation({
+        call: call2,
+        runtimes: [failRuntime],
+        maxAttempts: 1,
+        invocation: (): ModelInvocation<{ choice: string }> => ({
+          messages: [{ role: "user", content: "Choose." }],
+          result: { kind: "structured", artifact: simpleArtifact },
+          outputTokenLimit: 512,
+          toolExecutor: {
+            maxToolRounds: 1,
+            tools: [
+              {
+                name: "search_memory",
+                description: "Search memory",
+                parameters: {
+                  type: "object",
+                  properties: {
+                    query: { type: "string" },
+                    speakerName: { type: ["string", "null"] },
+                    mentionsName: { type: ["string", "null"] },
+                    round: { type: ["integer", "null"] },
+                    scope: { type: ["string", "null"] },
+                  },
+                  required: ["query", "speakerName", "mentionsName", "round", "scope"],
+                  additionalProperties: false,
+                },
+              },
+            ],
+            executeTool: () => JSON.stringify({ ok: true, matches: [] }),
+          },
+        }),
+        validate: (_outcome, val) =>
+          val ? { status: "usable", value: val } : { status: "unusable", kind: "malformed_output", message: "bad" },
+      }),
+    ).rejects.toThrow();
+
+    expect(failTerminals).toHaveLength(1);
+    expect(failTerminals[0]!.outcome.kind).toBe("service_error");
+    expect(failTerminals[0]!.rawExchanges).toHaveLength(2);
+    expect(failTerminals[0]!.rawExchanges![0]!.response?.status).toBe(200);
+    expect(failTerminals[0]!.rawExchanges![1]!.response?.status).toBe(503);
+    // Round 1's 420 prompt + 35 completion tokens MUST be preserved on the failed attempt!
+    expect(failTerminals[0]!.accounting?.usage?.promptTokens).toBe(420);
+    expect(failTerminals[0]!.accounting?.usage?.completionTokens).toBe(35);
   });
 });

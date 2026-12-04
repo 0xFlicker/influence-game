@@ -968,6 +968,9 @@ ${audioDeliveryGuidance()}`,
       response: {
         transport: outcome.transport,
         raw: outcome.nativeResponse,
+        ...(outcome.nativeExchangeResponses?.length && {
+          rawExchanges: outcome.nativeExchangeResponses,
+        }),
         finishReason: outcome.stopReason ?? outcome.status ?? null,
         content: outcome.text ?? null,
       },

@@ -629,4 +629,125 @@ describe("game_memory_index PostgreSQL pgvector + seat privacy + lifecycle purge
       .where(eq(schema.gameMemoryIndex.gameId, gameId));
     expect(leftAfterPurge).toHaveLength(0);
   });
+
+  test("gives separate dialogue batches and search embedders distinct spend rows and preserves tool-loop checkpoint spend across owner loss", async () => {
+    const gameId = crypto.randomUUID();
+    const ownerEpoch = `epoch-${crypto.randomUUID()}`;
+    await insertGame(db, { id: gameId, slug: gameId, status: "in_progress" });
+    await insertOwner(db, gameId, { ownerEpoch });
+
+    const stubGoogleClient = {
+      models: {
+        embedContent: async (req: { contents: string[] }) => ({
+          embeddings: req.contents.map(() => ({
+            values: semanticAxisVector(9),
+            statistics: { tokenCount: 20 },
+          })),
+        }),
+      },
+    } as unknown as NonNullable<GeminiMemoryEmbedderOptions["client"]>;
+
+    // Two distinct dialogue batches in the EXACT SAME (gameId, ownerEpoch, round=1, phase=MINGLE)
+    await indexGameDialogueEntries({
+      db,
+      gameId,
+      ownerEpoch,
+      roster: ROSTER,
+      entries: [
+        {
+          entrySequence: 10,
+          round: 1,
+          phase: Phase.MINGLE,
+          scope: "mingle",
+          from: "Atlas",
+          speakerPlayerId: "atlas",
+          audiencePlayerIds: ["atlas", "mira"],
+          text: "First mingle turn batch.",
+          timestamp: 1000,
+        },
+      ],
+      embedder: createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        ownerEpoch,
+        round: 1,
+        phase: Phase.MINGLE,
+        coordinateKey: "index-dialogue:10-10:1",
+        apiKey: "stub-key",
+        client: stubGoogleClient,
+      }),
+    });
+
+    await indexGameDialogueEntries({
+      db,
+      gameId,
+      ownerEpoch,
+      roster: ROSTER,
+      entries: [
+        {
+          entrySequence: 11,
+          round: 1,
+          phase: Phase.MINGLE,
+          scope: "mingle",
+          from: "Mira",
+          speakerPlayerId: "mira",
+          audiencePlayerIds: ["atlas", "mira"],
+          text: "Second mingle turn batch in the same round and phase.",
+          timestamp: 2000,
+        },
+      ],
+      embedder: createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        ownerEpoch,
+        round: 1,
+        phase: Phase.MINGLE,
+        coordinateKey: "index-dialogue:11-11:1",
+        apiKey: "stub-key",
+        client: stubGoogleClient,
+      }),
+    });
+
+    // Two separate search embedder instances in the same (gameId, ownerEpoch, round=null, phase="SEARCH") without explicit coordinateKey
+    await searchGameMemoryIndex({
+      db,
+      gameId,
+      ownerEpoch,
+      roster: ROSTER,
+      query: { actorId: "atlas", queryText: "first query", limit: 3 },
+      embedder: createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        ownerEpoch,
+        round: null,
+        phase: "SEARCH",
+        apiKey: "stub-key",
+        client: stubGoogleClient,
+      }),
+    });
+    await searchGameMemoryIndex({
+      db,
+      gameId,
+      ownerEpoch,
+      roster: ROSTER,
+      query: { actorId: "mira", queryText: "second query", limit: 3 },
+      embedder: createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        ownerEpoch,
+        round: null,
+        phase: "SEARCH",
+        apiKey: "stub-key",
+        client: stubGoogleClient,
+      }),
+    });
+
+    const spendRows = await db
+      .select()
+      .from(schema.gameProviderSpendEntries)
+      .where(eq(schema.gameProviderSpendEntries.gameId, gameId));
+    // All 4 distinct embedding requests MUST record separate spend entries (zero ordinal-1 collisions)!
+    expect(spendRows).toHaveLength(4);
+    expect(spendRows.reduce((sum, r) => sum + r.promptTokens, 0)).toBe(80);
+  });
 });

@@ -258,6 +258,8 @@ export class GameRunner {
   private mingleInbox = new Map<UUID, Array<{ from: string; text: string }>>();
   /** Optional dense embeddings keyed by dialogue entrySequence */
   private readonly memoryEmbeddings = new Map<number, readonly number[]>();
+  /** Optional dense query embeddings keyed by contestant actorId for passive RecallPlan ranking */
+  private readonly actorQueryEmbeddings = new Map<UUID, readonly number[]>();
   /** Ordered list of eliminated player names */
   private readonly eliminationOrder: string[] = [];
   /** Canonical player IDs in elimination order, independent of display names. */
@@ -426,6 +428,77 @@ export class GameRunner {
       this.memoryEmbeddings.set(seq, vec);
     }
     this.contextBuilder.setMemoryEmbeddings(embeddingsBySequence);
+  }
+
+  /** Attach or clear an actor's dense query embedding for passive `RecallPlan` hybrid scoring. */
+  setActorQueryEmbedding(actorId: UUID, embedding: readonly number[] | null): void {
+    if (embedding) this.actorQueryEmbeddings.set(actorId, embedding);
+    else this.actorQueryEmbeddings.delete(actorId);
+    this.contextBuilder.setActorQueryEmbedding(actorId, embedding);
+  }
+
+  /**
+   * Build deterministic, typed passive-recall query strings for each active contestant/juror
+   * from board roles, shared alliances, typed belief stances, and recent room/public dialogue.
+   */
+  getPassiveRecallQueriesByActor(): ReadonlyMap<
+    UUID,
+    { round: number; phase: Phase; queryText: string }
+  > {
+    const out = new Map<UUID, { round: number; phase: Phase; queryText: string }>();
+    const activeIds = new Set<UUID>([
+      ...this.gameState.getAlivePlayerIds(),
+      ...this.contextBuilder.getActiveJury().map((j) => j.playerId),
+    ]);
+    const phase = this.logger.transcript.at(-1)?.phase ?? Phase.LOBBY;
+    const round = this.gameState.round;
+    const aliveIds = new Set<UUID>(this.gameState.getAlivePlayerIds());
+
+    for (const actorId of activeIds) {
+      const agent = this.agents.get(actorId);
+      const continuity = agent?.getRecallContinuitySnapshot?.();
+      const baseCtx = this.contextBuilder.buildPhaseContext(actorId, phase);
+      const segments: string[] = [`R${round} ${phase}`];
+
+      if (baseCtx.empoweredId) {
+        segments.push(`empowered ${this.gameState.getPlayerName(baseCtx.empoweredId)}`);
+      }
+      for (const cid of baseCtx.councilCandidates ?? []) {
+        segments.push(`council ${this.gameState.getPlayerName(cid)}`);
+      }
+      for (const fid of baseCtx.finalists ?? []) {
+        segments.push(`finalist ${this.gameState.getPlayerName(fid)}`);
+      }
+      if (baseCtx.allianceContext) {
+        for (const alliance of baseCtx.allianceContext.activeAlliances) {
+          segments.push(`alliance ${alliance.name} ${alliance.memberNames.join(" ")}`);
+        }
+      }
+      if (continuity) {
+        if (continuity.beliefLedger.posture) {
+          segments.push(`posture ${continuity.beliefLedger.posture}`);
+        }
+        for (const entry of continuity.beliefLedger.entries) {
+          if (!aliveIds.has(entry.targetPlayerId)) continue;
+          if (entry.stance !== "neutral") {
+            segments.push(`${entry.stance} ${entry.targetPlayerName}`);
+          }
+        }
+      }
+      for (const hot of (baseCtx.mingleMessages ?? []).slice(-3)) {
+        segments.push(`${hot.from}: ${hot.text}`);
+      }
+      for (const pub of (baseCtx.publicTranscriptContext ?? []).slice(-3)) {
+        segments.push(`${pub.from}: ${pub.text}`);
+      }
+      segments.push("promise deal commitment alliance target vote");
+
+      const queryText = segments.join(" | ").slice(0, 1200).trim();
+      if (queryText.length > 0) {
+        out.set(actorId, { round, phase, queryText });
+      }
+    }
+    return out;
   }
 
   /**
@@ -1293,6 +1366,9 @@ export class GameRunner {
     }));
     if (this.memoryEmbeddings.size > 0) {
       contextBuilder.setMemoryEmbeddings(this.memoryEmbeddings);
+    }
+    for (const [actorId, vec] of this.actorQueryEmbeddings) {
+      contextBuilder.setActorQueryEmbedding(actorId, vec);
     }
   }
 

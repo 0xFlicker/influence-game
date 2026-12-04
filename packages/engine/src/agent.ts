@@ -109,7 +109,11 @@ import {
 import { THINKING_CONTENT_GUIDANCE } from "./thinking-guidance";
 import { audioDeliveryGuidance } from "./audio-delivery";
 import { renderCompletedRoundDigestsSection } from "./round-digest";
-import { createSeatToolBridge, SEAT_TOOL_DEFINITIONS } from "./seat-tool-bridge";
+import {
+  createSeatToolBridge,
+  SEAT_TOOL_DEFINITIONS,
+  type ExternalSeatMemorySearch,
+} from "./seat-tool-bridge";
 import { ruleSheetForFormat } from "./format-pressure";
 import { buildDiaryFormatContext } from "./diary-format-context";
 import type {
@@ -1317,6 +1321,8 @@ export interface InfluenceAgentOptions {
   evaluationFailFast?: boolean;
   /** Enable in-process SeatToolBridge (`search_memory`, `lookup_*`, `simulate_tally`). Defaults to true. */
   seatToolsEnabled?: boolean;
+  /** Optional database-backed hybrid vector+FTS search callback for `search_memory`. */
+  externalMemorySearch?: ExternalSeatMemorySearch;
   /** Maximum structured provider attempts. Production retains the existing retry behavior. */
   structuredCallMaxAttempts?: number;
   /** Observable provider-attempt hooks used by durable API and simulation adapters. */
@@ -1743,6 +1749,7 @@ export class InfluenceAgent implements IAgent {
   private readonly promptCacheLineage?: string;
   private readonly evaluationFailFast: boolean;
   private readonly seatToolsEnabled: boolean;
+  private readonly externalMemorySearch?: ExternalSeatMemorySearch;
   private readonly structuredCallMaxAttempts?: number;
   private readonly decisionContractVersion: InfluenceDecisionContractVersion;
   private readonly providerExecution: ProviderExecutionCoordinator;
@@ -1798,6 +1805,7 @@ export class InfluenceAgent implements IAgent {
     this.promptCacheLineage = options.promptCacheLineage;
     this.evaluationFailFast = options.evaluationFailFast ?? false;
     this.seatToolsEnabled = options.seatToolsEnabled ?? true;
+    this.externalMemorySearch = options.externalMemorySearch;
     this.structuredCallMaxAttempts = options.structuredCallMaxAttempts;
     this.decisionContractVersion = options.decisionContractVersion ?? CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION;
     this.providerExecution = new ProviderExecutionCoordinator({
@@ -2336,6 +2344,9 @@ export class InfluenceAgent implements IAgent {
       response: {
         transport: response.transport,
         raw: response.nativeResponse,
+        ...(response.nativeExchangeResponses?.length && {
+          rawExchanges: response.nativeExchangeResponses,
+        }),
         finishReason: responseFinishReason,
         content: responseContent,
         ...(responseToolCalls && { toolCalls: responseToolCalls }),
@@ -5989,6 +6000,8 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
       allPlayers: this.allPlayers,
       phaseContext: ctx,
       beliefLedger: this.beliefLedger,
+      ...(this.externalMemorySearch && { externalMemorySearch: this.externalMemorySearch }),
+      ...(options?.signal && { signal: options.signal }),
     });
     return {
       maxToolRounds,

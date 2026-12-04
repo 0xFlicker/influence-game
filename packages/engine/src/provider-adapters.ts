@@ -44,6 +44,7 @@ import {
   classifyChatCompletionTerminalOutcome,
   classifyProviderError,
   classifyResponsesTerminalOutcome,
+  mergeProviderAccounting,
   type ProviderAttemptAccountingFacts,
   type ProviderAttemptRecord,
   type LengthFeedback,
@@ -239,7 +240,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           };
         },
         maxAttempts: options.maxAttempts,
-        dispatch: async ({ attemptOrdinal, requestOptions, serviceTier }) => {
+        dispatch: async ({ attemptOrdinal, requestOptions, serviceTier, checkpoint }) => {
           const key = `${runtime.catalogId}:${attemptOrdinal}`;
           const compiled = compiledByAttempt.get(key);
           const initialSemanticCall =
@@ -288,12 +289,18 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           ) {
             const workingMessages: ModelInvocationMessage[] = [...initialSemanticCall.messages];
             const toolExchangeHistory: ModelToolExchangeRecord[] = [];
+            const nativeExchangeResponses: unknown[] = [outcome.nativeResponse];
             let accumulatedAccounting = outcome.accounting;
             let accumulatedReasoning = outcome.reasoning;
             let toolRound = 0;
 
             while (outcome.toolCalls.length > 0 && toolRound < toolExecutor.maxToolRounds) {
               toolRound += 1;
+              await checkpoint({
+                round: toolRound,
+                ...(accumulatedAccounting && { accounting: accumulatedAccounting }),
+                ...(outcome.requestId && { requestId: outcome.requestId }),
+              });
               workingMessages.push({
                 role: "assistant",
                 content: outcome.text ?? null,
@@ -306,68 +313,78 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
                 }),
               });
 
-              for (const [callIdx, callItem] of outcome.toolCalls.entries()) {
-                const callId = callItem.id ?? `call_${toolRound}_${callIdx}`;
-                const toolResult = await Promise.resolve(
-                  toolExecutor.executeTool(callItem.name, callItem.arguments),
-                );
-                let parsedArgs: Record<string, unknown> = {};
-                try {
-                  const raw = JSON.parse(callItem.arguments) as unknown;
-                  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-                    parsedArgs = raw as Record<string, unknown>;
+              try {
+                for (const [callIdx, callItem] of outcome.toolCalls.entries()) {
+                  const callId = callItem.id ?? `call_${toolRound}_${callIdx}`;
+                  const toolResult = await Promise.resolve(
+                    toolExecutor.executeTool(callItem.name, callItem.arguments),
+                  );
+                  let parsedArgs: Record<string, unknown> = {};
+                  try {
+                    const raw = JSON.parse(callItem.arguments) as unknown;
+                    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+                      parsedArgs = raw as Record<string, unknown>;
+                    }
+                  } catch {
+                    parsedArgs = {};
                   }
-                } catch {
-                  parsedArgs = {};
+                  toolExchangeHistory.push({
+                    round: toolRound,
+                    toolCallId: callId,
+                    toolName: callItem.name,
+                    arguments: parsedArgs,
+                    result: toolResult,
+                  });
+                  workingMessages.push({
+                    role: "tool",
+                    content: toolResult,
+                    name: callItem.name,
+                    toolCallId: callId,
+                  });
                 }
-                toolExchangeHistory.push({
-                  round: toolRound,
-                  toolCallId: callId,
-                  toolName: callItem.name,
-                  arguments: parsedArgs,
-                  result: toolResult,
-                });
-                workingMessages.push({
-                  role: "tool",
-                  content: toolResult,
-                  name: callItem.name,
-                  toolCallId: callId,
-                });
-              }
 
-              // On the final permitted tool round, keep `tools` attached with `toolChoice: "none"`
-              // when the route supports `tool_choice` so the provider must emit the strict structured
-              // JSON decision without invalidating the `[instructions + tools]` KV cache prefix.
-              // Routes whose documented parameters omit `tool_choice` fall back to omitting `tools`.
-              const allowMoreTools = toolRound < toolExecutor.maxToolRounds;
-              const { tools: _prevTools, toolChoice: _prevChoice, ...withoutTools } = initialSemanticCall;
-              latestSemanticCall = {
-                ...withoutTools,
-                messages: [...workingMessages],
-                ...(allowMoreTools
-                  ? { tools: toolExecutor.tools }
-                  : canControlToolChoice
-                    ? { tools: toolExecutor.tools, toolChoice: "none" as const }
-                    : {}),
-              };
-              const nextPrepared = adapterRuntime.adapter.compile(
-                latestSemanticCall,
-                adapterRuntime,
-              );
-              const nextOutcome = await dispatchOnce(nextPrepared);
-              accumulatedAccounting = mergeProviderAccounting(
-                accumulatedAccounting,
-                nextOutcome.accounting,
-              );
-              accumulatedReasoning = mergeProviderReasoning(
-                accumulatedReasoning,
-                nextOutcome.reasoning,
-              );
-              outcome = nextOutcome;
+                // On the final permitted tool round, keep `tools` attached with `toolChoice: "none"`
+                // when the route supports `tool_choice` so the provider must emit the strict structured
+                // JSON decision without invalidating the `[instructions + tools]` KV cache prefix.
+                // Routes whose documented parameters omit `tool_choice` fall back to omitting `tools`.
+                const allowMoreTools = toolRound < toolExecutor.maxToolRounds;
+                const { tools: _prevTools, toolChoice: _prevChoice, ...withoutTools } = initialSemanticCall;
+                latestSemanticCall = {
+                  ...withoutTools,
+                  messages: [...workingMessages],
+                  ...(allowMoreTools
+                    ? { tools: toolExecutor.tools }
+                    : canControlToolChoice
+                      ? { tools: toolExecutor.tools, toolChoice: "none" as const }
+                      : {}),
+                };
+                const nextPrepared = adapterRuntime.adapter.compile(
+                  latestSemanticCall,
+                  adapterRuntime,
+                );
+                const nextOutcome = await dispatchOnce(nextPrepared);
+                nativeExchangeResponses.push(nextOutcome.nativeResponse);
+                accumulatedAccounting = mergeProviderAccounting(
+                  accumulatedAccounting,
+                  nextOutcome.accounting,
+                );
+                accumulatedReasoning = mergeProviderReasoning(
+                  accumulatedReasoning,
+                  nextOutcome.reasoning,
+                );
+                outcome = nextOutcome;
+              } catch (continuationError) {
+                if (accumulatedAccounting && continuationError && typeof continuationError === "object") {
+                  (continuationError as { priorAccounting?: ProviderAttemptAccountingFacts }).priorAccounting =
+                    accumulatedAccounting;
+                }
+                throw continuationError;
+              }
             }
 
             outcome = {
               ...outcome,
+              ...(nativeExchangeResponses.length > 1 && { nativeExchangeResponses }),
               ...(accumulatedAccounting && { accounting: accumulatedAccounting }),
               ...(accumulatedReasoning && { reasoning: accumulatedReasoning }),
               ...(toolExchangeHistory.length > 0 && { toolExchangeHistory }),
@@ -439,48 +456,6 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
   return {
     ...result,
     ...(liveAcceptedOutcome && { liveOutcome: liveAcceptedOutcome }),
-  };
-}
-
-function mergeOptionalNumbers(a?: number, b?: number): number | undefined {
-  if (a === undefined && b === undefined) return undefined;
-  return (a ?? 0) + (b ?? 0);
-}
-
-function mergeProviderAccounting(
-  first?: ProviderAttemptAccountingFacts,
-  second?: ProviderAttemptAccountingFacts,
-): ProviderAttemptAccountingFacts | undefined {
-  if (!first) return second;
-  if (!second) return first;
-  const u1 = first.usage;
-  const u2 = second.usage;
-  const promptTokens = mergeOptionalNumbers(u1?.promptTokens, u2?.promptTokens);
-  const cachedTokens = mergeOptionalNumbers(u1?.cachedTokens, u2?.cachedTokens);
-  const cacheWriteTokens = mergeOptionalNumbers(u1?.cacheWriteTokens, u2?.cacheWriteTokens);
-  const completionTokens = mergeOptionalNumbers(u1?.completionTokens, u2?.completionTokens);
-  const reasoningTokens = mergeOptionalNumbers(u1?.reasoningTokens, u2?.reasoningTokens);
-  const totalTokens = mergeOptionalNumbers(u1?.totalTokens, u2?.totalTokens);
-  const actualCostMicrousd =
-    first.actualCostMicrousd !== undefined && second.actualCostMicrousd !== undefined
-      ? first.actualCostMicrousd + second.actualCostMicrousd
-      : second.actualCostMicrousd ?? first.actualCostMicrousd;
-  return {
-    ...first,
-    ...second,
-    ...(u1 || u2
-      ? {
-          usage: {
-            ...(promptTokens !== undefined && { promptTokens }),
-            ...(cachedTokens !== undefined && { cachedTokens }),
-            ...(cacheWriteTokens !== undefined && { cacheWriteTokens }),
-            ...(completionTokens !== undefined && { completionTokens }),
-            ...(reasoningTokens !== undefined && { reasoningTokens }),
-            ...(totalTokens !== undefined && { totalTokens }),
-          },
-        }
-      : {}),
-    ...(actualCostMicrousd !== undefined && { actualCostMicrousd }),
   };
 }
 

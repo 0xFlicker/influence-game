@@ -337,6 +337,21 @@ export interface SanitizedProviderResponseEvidence {
   body: unknown;
 }
 
+export interface SanitizedProviderTransportExchange {
+  round: number;
+  request: SanitizedProviderRequestEvidence;
+  response?: SanitizedProviderResponseEvidence;
+  timing?: {
+    dispatchedAt: string;
+    completedAt: string;
+    elapsedMs: number;
+    timeoutMs?: number;
+    responseHeadersAt?: string;
+  };
+  errorClass?: string;
+  errorCode?: string;
+}
+
 export interface ProviderAttemptUsableOutcome {
   kind: "usable";
 }
@@ -420,6 +435,8 @@ export interface ProviderAttemptRecord extends ProviderAttemptIntent {
   /** Exact sanitized HTTP request captured at the transport seam for evidence only. */
   rawRequest?: SanitizedProviderRequestEvidence;
   rawResponse?: SanitizedProviderResponseEvidence;
+  /** Ordered HTTP exchanges across intra-turn tool rounds so prior dispatches are never overwritten. */
+  rawExchanges?: readonly SanitizedProviderTransportExchange[];
   /**
    * Bounded, JSON-safe value that validation accepted for gameplay. Durable
    * authorities use this to finish the logical call after owner recovery
@@ -498,10 +515,20 @@ export interface ProviderExecutionHooks {
   ): Promise<number> | number;
   /** Future durable authority hook. Throwing prevents the network dispatch. */
   onReserve?(intent: ProviderAttemptIntent): Promise<void> | void;
+  /** Persist completed intra-turn exchange evidence and spend before dispatching a tool continuation. */
+  onCheckpoint?(checkpoint: ProviderAttemptCheckpoint): Promise<void> | void;
   /** Future durable terminal journal hook. */
   onTerminal?(
     record: ProviderAttemptRecord,
   ): Promise<ProviderTerminalReceipt | void> | ProviderTerminalReceipt | void;
+}
+
+export interface ProviderAttemptCheckpoint extends ProviderAttemptIntent {
+  round: number;
+  updatedAt: string;
+  accounting?: ProviderAttemptAccountingFacts;
+  requestId?: string;
+  rawExchanges: readonly SanitizedProviderTransportExchange[];
 }
 
 export type ProviderCandidateValidation<T> =
@@ -539,6 +566,11 @@ export interface ExecuteProviderCallOptions<TResponse, TValue> {
     attemptId: string;
     requestOptions: ProviderDispatchRequestOptions;
     serviceTier?: "default" | "standard";
+    checkpoint(input: {
+      round: number;
+      accounting?: ProviderAttemptAccountingFacts;
+      requestId?: string;
+    }): Promise<void>;
   }): Promise<TResponse>;
   validate(response: TResponse): ProviderCandidateValidation<TValue>;
   validateAcceptedValue?(value: unknown): ProviderAcceptedValueValidation<TValue>;
@@ -589,6 +621,7 @@ interface MutableTransportCapture {
   credentialValues: readonly string[];
   request?: SanitizedProviderRequestEvidence;
   response?: SanitizedProviderResponseEvidence;
+  exchanges: SanitizedProviderTransportExchange[];
   images?: ProviderImageAttachments;
   timing?: ProviderAttemptRecord["transportTiming"];
   timeoutMs?: number;
@@ -970,6 +1003,7 @@ export class ProviderLogicalCallExecution {
       }
       const transportCapture: MutableTransportCapture = {
         credentialValues: preparedRequest.credentialValues ?? [],
+        exchanges: [],
         ...(this.hooks?.images && { images: new ProviderImageAttachments(this.hooks.images) }),
       };
       const requestEvidence = transportCapture.images
@@ -1021,6 +1055,26 @@ export class ProviderLogicalCallExecution {
               "x-influence-no-flex-transport-retry": "1",
             },
           },
+          checkpoint: async ({ round, accounting, requestId }) => {
+            if (!this.hooks?.onCheckpoint) return;
+            let rawExchanges: readonly SanitizedProviderTransportExchange[] =
+              transportCapture.exchanges.map((entry) => ({ ...entry }));
+            if (transportCapture.images && rawExchanges.length > 0) {
+              rawExchanges = await transportCapture.images.evidence(rawExchanges);
+            }
+            const sanitizedRequestId = sanitizeProviderRequestId(
+              requestId ?? requestIdFromResponse(undefined, transportCapture.response),
+              transportCapture.credentialValues,
+            );
+            await this.hooks.onCheckpoint({
+              ...intent,
+              round,
+              updatedAt: new Date(this.now()).toISOString(),
+              ...(accounting && { accounting }),
+              ...(sanitizedRequestId && { requestId: sanitizedRequestId }),
+              rawExchanges,
+            });
+          },
         });
         dispatchResult = { status: "success", response };
       } catch (error) {
@@ -1045,11 +1099,18 @@ export class ProviderLogicalCallExecution {
         }
         if (transportCapture.errorClass && !outcome.errorClass) outcome.errorClass = transportCapture.errorClass;
         if (transportCapture.errorCode && !outcome.errorCode) outcome.errorCode = transportCapture.errorCode;
-        const accounting = extractProviderAttemptAccounting(
+        const priorAccounting = extractProviderAttemptAccounting(
+          asRecord(error).priorAccounting,
+        );
+        const terminalAccounting = extractProviderAttemptAccounting(
           asRecord(error).accounting,
           rawResponse.body,
           asRecord(error).nativeResponse,
           error,
+        );
+        const accounting = mergeProviderAccounting(
+          priorAccounting,
+          terminalAccounting,
         );
         const requestId = sanitizeProviderRequestId(
           requestIdFromError(error, transportCapture.response),
@@ -1061,6 +1122,9 @@ export class ProviderLogicalCallExecution {
             ...intent,
             ...(transportCapture.request && {
               rawRequest: transportCapture.request,
+            }),
+            ...(transportCapture.exchanges.length > 0 && {
+              rawExchanges: transportCapture.exchanges,
             }),
             completedAt: new Date(completedAtMs).toISOString(),
             latencyMs: Math.max(0, Math.round(completedAtMs - startedAtMs)),
@@ -1098,6 +1162,9 @@ export class ProviderLogicalCallExecution {
             ...intent,
             ...(transportCapture.request && {
               rawRequest: transportCapture.request,
+            }),
+            ...(transportCapture.exchanges.length > 0 && {
+              rawExchanges: transportCapture.exchanges,
             }),
             completedAt: new Date(completedAtMs).toISOString(),
             latencyMs: Math.max(0, Math.round(completedAtMs - startedAtMs)),
@@ -1140,6 +1207,9 @@ export class ProviderLogicalCallExecution {
             ...intent,
             ...(transportCapture.request && {
               rawRequest: transportCapture.request,
+            }),
+            ...(transportCapture.exchanges.length > 0 && {
+              rawExchanges: transportCapture.exchanges,
             }),
             completedAt: new Date(completedAtMs).toISOString(),
             latencyMs: Math.max(0, Math.round(completedAtMs - startedAtMs)),
@@ -1467,6 +1537,48 @@ function firstFiniteNumber(...values: unknown[]): number | undefined {
   return undefined;
 }
 
+function mergeOptionalAccountingNumbers(a?: number, b?: number): number | undefined {
+  if (a === undefined && b === undefined) return undefined;
+  return (a ?? 0) + (b ?? 0);
+}
+
+export function mergeProviderAccounting(
+  first?: ProviderAttemptAccountingFacts,
+  second?: ProviderAttemptAccountingFacts,
+): ProviderAttemptAccountingFacts | undefined {
+  if (!first) return second;
+  if (!second) return first;
+  const u1 = first.usage;
+  const u2 = second.usage;
+  const promptTokens = mergeOptionalAccountingNumbers(u1?.promptTokens, u2?.promptTokens);
+  const cachedTokens = mergeOptionalAccountingNumbers(u1?.cachedTokens, u2?.cachedTokens);
+  const cacheWriteTokens = mergeOptionalAccountingNumbers(u1?.cacheWriteTokens, u2?.cacheWriteTokens);
+  const completionTokens = mergeOptionalAccountingNumbers(u1?.completionTokens, u2?.completionTokens);
+  const reasoningTokens = mergeOptionalAccountingNumbers(u1?.reasoningTokens, u2?.reasoningTokens);
+  const totalTokens = mergeOptionalAccountingNumbers(u1?.totalTokens, u2?.totalTokens);
+  const actualCostMicrousd =
+    first.actualCostMicrousd !== undefined && second.actualCostMicrousd !== undefined
+      ? first.actualCostMicrousd + second.actualCostMicrousd
+      : second.actualCostMicrousd ?? first.actualCostMicrousd;
+  return {
+    ...first,
+    ...second,
+    ...(u1 || u2
+      ? {
+          usage: {
+            ...(promptTokens !== undefined && { promptTokens }),
+            ...(cachedTokens !== undefined && { cachedTokens }),
+            ...(cacheWriteTokens !== undefined && { cacheWriteTokens }),
+            ...(completionTokens !== undefined && { completionTokens }),
+            ...(reasoningTokens !== undefined && { reasoningTokens }),
+            ...(totalTokens !== undefined && { totalTokens }),
+          },
+        }
+      : {}),
+    ...(actualCostMicrousd !== undefined && { actualCostMicrousd }),
+  };
+}
+
 export function createProviderEvidenceFetch(
   baseFetch: ProviderEvidenceFetch = fetch,
   credentialValues: readonly string[] = [],
@@ -1497,12 +1609,16 @@ export function createProviderEvidenceFetch(
       outgoing = new Request(outgoing, { headers: outgoingHeaders, body: JSON.stringify(resolved) });
     }
 
+    let currentExchange: SanitizedProviderTransportExchange | undefined;
     if (capture) {
       const actualCredentialValues = uniqueCredentialValues([
         ...credentialValues,
         ...capture.credentialValues,
       ]);
       capture.credentialValues = actualCredentialValues;
+      capture.response = undefined;
+      capture.errorClass = undefined;
+      capture.errorCode = undefined;
       capture.request = {
         transport: capture.request?.transport ??
           (new URL(outgoing.url).pathname.endsWith("/responses")
@@ -1518,6 +1634,11 @@ export function createProviderEvidenceFetch(
           ? sanitizeProviderEvidence(await capture.images.evidence(JSON.parse(await outgoing.clone().text())), actualCredentialValues)
           : await sanitizeBodyText(await outgoing.clone().text(), actualCredentialValues),
       };
+      currentExchange = {
+        round: capture.exchanges.length + 1,
+        request: capture.request,
+      };
+      capture.exchanges.push(currentExchange);
     }
 
     const dispatchedAt = Date.now();
@@ -1530,6 +1651,11 @@ export function createProviderEvidenceFetch(
         capture.errorCode = readString(cause.code) || readString(asRecord(error).code);
         capture.timing = { dispatchedAt: new Date(dispatchedAt).toISOString(), completedAt: new Date().toISOString(), elapsedMs: Date.now() - dispatchedAt,
           ...(timeoutMs !== undefined && { timeoutMs }) };
+        if (currentExchange) {
+          currentExchange.errorClass = capture.errorClass;
+          currentExchange.errorCode = capture.errorCode;
+          currentExchange.timing = capture.timing;
+        }
       }
       throw error;
     }
@@ -1552,10 +1678,18 @@ export function createProviderEvidenceFetch(
         const cause = asRecord(asRecord(error).cause);
         capture.errorClass = readString(cause.name) || (error instanceof Error ? error.constructor.name : readString(asRecord(error).name));
         capture.errorCode = readString(cause.code) || readString(asRecord(error).code);
+        if (currentExchange) {
+          currentExchange.errorClass = capture.errorClass;
+          currentExchange.errorCode = capture.errorCode;
+        }
         throw error;
       } finally {
         capture.timing = { dispatchedAt: new Date(dispatchedAt).toISOString(), responseHeadersAt,
           completedAt: new Date().toISOString(), elapsedMs: Date.now() - dispatchedAt, ...(timeoutMs !== undefined && { timeoutMs }) };
+        if (currentExchange) {
+          currentExchange.response = capture.response;
+          currentExchange.timing = capture.timing;
+        }
       }
     }
     return response;

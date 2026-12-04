@@ -238,6 +238,7 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
   const initialSeatContinuity = isRealModelRun
     ? await loadWerewolfSeatContinuity(db, gameId, initialEvents)
     : undefined;
+  let memorySearchOrdinal = 0;
 
   const agent = agentOverride ?? (process.env.INFLUENCE_API_TEST_MOCK_RUNNER === "true" ? mockAgent : new WerewolfModelAgent({
     runtimes: contestantRuntimes.size ? [...new Map([...contestantRuntimes.values()].flat().map(runtime => [runtime.catalogId, runtime])).values()] : createLlmProviderRuntimesFromEnv(resolveProviderManifestFromGameConfig(config), process.env, runtimeOptions) ?? [],
@@ -246,22 +247,26 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
     v2Engine: {
       enabled: true,
       initialSeatContinuity,
-      externalMemorySearch: async (_actorId, query, signal) =>
-        searchWerewolfMemoryIndex({
+      externalMemorySearch: async (actorId, query, signal) => {
+        const searchKey = `werewolf-search:${++memorySearchOrdinal}:${actorId}`;
+        return searchWerewolfMemoryIndex({
           db,
           gameId,
           ownerEpoch,
           roster,
           query,
+          coordinateKey: searchKey,
           embedder: createHouseGameMemoryEmbedder({
             db,
             gameId,
             ownerEpoch,
             round: query.filterRound ?? null,
             phase: "SEARCH",
+            coordinateKey: searchKey,
           }),
           signal,
-        }),
+        });
+      },
       privateTraceSink: createWerewolfPrivateTraceSink(db, gameId, ownerEpoch),
     },
   }));

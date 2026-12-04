@@ -679,6 +679,7 @@ export {
   ProviderExecutionCoordinator,
   createProviderEvidenceFetch,
   classifyProviderError,
+  mergeProviderAccounting,
   providerAcceptedDecisionId,
   sanitizeProviderEvidence,
 } from "./provider-execution";
@@ -731,6 +732,7 @@ export type {
   ProviderAttemptRecord,
   LengthFeedback,
   ProviderAttemptUsageFacts,
+  ProviderAttemptCheckpoint,
   ProviderAcceptedResult,
   ProviderAcceptedValueValidation,
   ProviderCandidateValidation,
@@ -744,6 +746,7 @@ export type {
   ProviderUnavailableKind,
   SanitizedProviderRequestEvidence,
   SanitizedProviderResponseEvidence,
+  SanitizedProviderTransportExchange,
 } from "./provider-execution";
 export {
   assertProviderSemanticCoordinate,

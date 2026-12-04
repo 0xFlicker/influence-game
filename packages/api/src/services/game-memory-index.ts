@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   extractMentionedPlayerIds,
@@ -44,6 +45,7 @@ export interface SearchGameMemoryOptions {
   readonly roster: readonly SeatMemoryRosterPlayer[];
   readonly query: SeatMemorySearchQuery;
   readonly embedder?: MemoryEmbedder;
+  readonly coordinateKey?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -56,9 +58,12 @@ export function createHouseGameMemoryEmbedder(params: {
   ownerEpoch?: string | null;
   round?: number | null;
   phase?: string | null;
+  /** Caller-unique batch/request coordinate so distinct embedder instances never collide on ordinal 1. */
+  coordinateKey?: string;
   apiKey?: string;
   client?: GeminiMemoryEmbedderOptions["client"];
 }): GeminiMemoryEmbedder {
+  const coordinateKey = params.coordinateKey ?? `instance:${randomUUID()}`;
   let callCounter = 0;
   const allowImplicitEnvKey =
     process.env.NODE_ENV !== "test"
@@ -80,6 +85,7 @@ export function createHouseGameMemoryEmbedder(params: {
         ownerEpoch: params.ownerEpoch ?? null,
         round: params.round ?? null,
         phase: params.phase ?? null,
+        coordinateKey,
         task: receipt.task,
         ordinal,
       });
@@ -139,6 +145,7 @@ export async function indexGameDialogueEntries(
     return { indexedCount: 0, embeddedCount: 0 };
   }
 
+  const first = extracted[0]!;
   const latest = extracted.at(-1)!;
   const embedder =
     options.embedder
@@ -148,6 +155,7 @@ export async function indexGameDialogueEntries(
       ownerEpoch: options.ownerEpoch ?? null,
       round: latest.round,
       phase: latest.phase,
+      coordinateKey: `index-dialogue:${first.entrySequence}-${latest.entrySequence}:${extracted.length}`,
     });
 
   const texts = extracted.map(
@@ -224,8 +232,18 @@ export async function searchGameMemoryIndex(
   const { db, gameId, roster, query, signal } = options;
   let queryEmbedding: readonly number[] | null = query.queryEmbedding ?? null;
 
-  if (queryEmbedding === null && query.queryText.trim().length > 0 && options.embedder) {
-    const batch = await options.embedder.embedBatch([query.queryText], "query", signal);
+  if (queryEmbedding === null && query.queryText.trim().length > 0) {
+    const embedder =
+      options.embedder
+      ?? createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        ownerEpoch: options.ownerEpoch ?? null,
+        round: query.filterRound ?? query.currentRound ?? null,
+        phase: "SEARCH",
+        coordinateKey: options.coordinateKey ?? `search:${query.actorId}:${randomUUID()}`,
+      });
+    const batch = await embedder.embedBatch([query.queryText], "query", signal);
     queryEmbedding = batch.vectors[0] ?? null;
   }
 
@@ -427,6 +445,7 @@ export async function indexWerewolfDialogueEvents(options: {
     return { indexedCount: 0, embeddedCount: 0 };
   }
 
+  const first = candidates[0]!;
   const latest = candidates.at(-1)!;
   const embedder =
     options.embedder
@@ -436,6 +455,7 @@ export async function indexWerewolfDialogueEvents(options: {
       ownerEpoch: options.ownerEpoch ?? null,
       round: latest.day,
       phase: latest.phase,
+      coordinateKey: `index-werewolf:${first.eventSequence}-${latest.eventSequence}:${candidates.length}`,
     });
 
   const texts = candidates.map(
@@ -509,8 +529,18 @@ export async function searchWerewolfMemoryIndex(
   const { db, gameId, roster, query, signal } = options;
   let queryEmbedding: readonly number[] | null = query.queryEmbedding ?? null;
 
-  if (queryEmbedding === null && query.queryText.trim().length > 0 && options.embedder) {
-    const batch = await options.embedder.embedBatch([query.queryText], "query", signal);
+  if (queryEmbedding === null && query.queryText.trim().length > 0) {
+    const embedder =
+      options.embedder
+      ?? createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        ownerEpoch: options.ownerEpoch ?? null,
+        round: query.filterRound ?? query.currentRound ?? null,
+        phase: "SEARCH",
+        coordinateKey: options.coordinateKey ?? `werewolf-search:${query.actorId}:${randomUUID()}`,
+      });
+    const batch = await embedder.embedBatch([query.queryText], "query", signal);
     queryEmbedding = batch.vectors[0] ?? null;
   }
 

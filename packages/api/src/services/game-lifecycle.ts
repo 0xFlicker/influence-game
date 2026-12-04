@@ -49,6 +49,7 @@ import {
 import type {
   AgentResponse,
   CanonicalGameEvent,
+  ExternalSeatMemorySearch,
   IAgent,
   MingleIntentAction,
   Personality,
@@ -101,8 +102,10 @@ import { createApiProviderExecutionHooks } from "./provider-call-journal.js";
 import { checkDailyProviderAdmission } from "./provider-health.js";
 import { createDurableGameRunnerStore } from "./durable-game-runner-store.js";
 import {
+  createHouseGameMemoryEmbedder,
   indexGameDialogueEntries,
   loadGameMemoryEmbeddingsBySequence,
+  searchGameMemoryIndex,
 } from "./game-memory-index.js";
 import { settleDurableTerminalGame } from "./durable-game-terminal.js";
 import { getDueGamePublicationHead } from "./game-publications.js";
@@ -749,6 +752,34 @@ async function startGameWithOwner(
     ? withEvaluationBudget(createApiProviderExecutionHooks(db, { gameId, ownerEpoch }), process.env, "INFLUENCE")
     : undefined;
 
+  const seatMemoryRoster = players.map((player) => {
+    const persona = JSON.parse(player.persona) as { name: string };
+    return { id: player.id, name: persona.name };
+  });
+  let influenceSearchOrdinal = 0;
+  const externalMemorySearch: ExternalSeatMemorySearch | undefined = !useTestMockRunner
+    ? async (actorId, query, signal) => {
+        const searchKey = `influence-search:${++influenceSearchOrdinal}:${actorId}`;
+        return searchGameMemoryIndex({
+          db,
+          gameId,
+          ownerEpoch: ownerEpoch ?? null,
+          roster: seatMemoryRoster,
+          query,
+          coordinateKey: searchKey,
+          embedder: createHouseGameMemoryEmbedder({
+            db,
+            gameId,
+            ownerEpoch: ownerEpoch ?? null,
+            round: query.filterRound ?? query.currentRound ?? null,
+            phase: "SEARCH",
+            coordinateKey: searchKey,
+          }),
+          signal,
+        });
+      }
+    : undefined;
+
   // Construct agents from player records
   const agents: IAgent[] = players.map((player) => {
     const persona = JSON.parse(player.persona) as {
@@ -799,6 +830,7 @@ async function startGameWithOwner(
         ...(agentCfg.temperature !== undefined && { temperature: agentCfg.temperature }),
         ...(privateTraceSink && { privateTraceSink }),
         ...(providerExecutionHooks && { providerExecutionHooks }),
+        ...(externalMemorySearch && { externalMemorySearch }),
         providerManifest: providerRuntimes,
         decisionContractVersion: resolveInfluenceGameDecisionVersion(gameConfig.gameSchemaVersion, gameConfig.decisionContractVersion),
       },
@@ -831,11 +863,43 @@ async function startGameWithOwner(
   houseInterviewer?.setTokenTracker(tokenTracker);
 
   // Create runner
-  const seatMemoryRoster = players.map((player) => {
-    const persona = JSON.parse(player.persona) as { name: string };
-    return { id: player.id, name: persona.name };
-  });
   let runnerRef: GameRunner | undefined;
+  let hasHydratedDialogueEmbeddings = false;
+  const lastPassiveRecallQueryByActor = new Map<UUID, string>();
+  const refreshPassiveActorQueryEmbeddings = async (
+    targetRunner: GameRunner,
+    coordinateScope: string,
+  ): Promise<void> => {
+    if (useTestMockRunner || !hasHydratedDialogueEmbeddings) return;
+    const queries = targetRunner.getPassiveRecallQueriesByActor();
+    const pending: Array<{ actorId: UUID; round: number; phase: Phase; queryText: string }> = [];
+    for (const [actorId, item] of queries) {
+      if (lastPassiveRecallQueryByActor.get(actorId) === item.queryText) continue;
+      pending.push({ actorId, ...item });
+    }
+    if (pending.length === 0) return;
+    const latest = pending.at(-1)!;
+    const embedder = createHouseGameMemoryEmbedder({
+      db,
+      gameId,
+      ownerEpoch: ownerEpoch ?? null,
+      round: latest.round,
+      phase: "PASSIVE_RECALL",
+      coordinateKey: `passive-recall:${coordinateScope}`,
+    });
+    const batch = await embedder.embedBatch(
+      pending.map((item) => item.queryText),
+      "query",
+    );
+    for (let i = 0; i < pending.length; i++) {
+      const item = pending[i]!;
+      const vector = batch.vectors[i] ?? null;
+      if (vector) {
+        targetRunner.setActorQueryEmbedding(item.actorId, vector);
+        lastPassiveRecallQueryByActor.set(item.actorId, item.queryText);
+      }
+    }
+  };
   const runner = new GameRunner(agents, engineConfig, houseInterviewer, {
     gameId,
     ...(gameConfig.visualMode === true && createVisualGameRuntime(db, gameId, ownerEpoch)),
@@ -847,8 +911,8 @@ async function startGameWithOwner(
     durableTurnStore: createDurableGameRunnerStore(db, { gameId, ownerEpoch }, {
       ...(gameConfig.audioMode === true && { requiredAfterCommit: () => ensureLiveAudio(db, gameId, ownerEpoch) }),
       onCommitted: async (result, snapshot) => {
-        if (result.dialogueSequences.length > 0 && snapshot) {
-          try {
+        try {
+          if (result.dialogueSequences.length > 0 && snapshot) {
             const committedSequences = new Set(result.dialogueSequences);
             const newEntries = snapshot.transcriptEntries.filter(
               (entry) =>
@@ -869,16 +933,23 @@ async function startGameWithOwner(
               if (embeddedCount > 0 && runnerRef) {
                 const refreshedEmbeddings = await loadGameMemoryEmbeddingsBySequence(db, gameId);
                 if (refreshedEmbeddings.size > 0) {
+                  hasHydratedDialogueEmbeddings = true;
                   runnerRef.setMemoryEmbeddings(refreshedEmbeddings);
                 }
               }
             }
-          } catch (indexError) {
-            console.warn(
-              `[game-memory-index] Dialogue indexing skipped for ${gameId}:`,
-              indexError instanceof Error ? indexError.message : String(indexError),
+          }
+          if (runnerRef && hasHydratedDialogueEmbeddings) {
+            await refreshPassiveActorQueryEmbeddings(
+              runnerRef,
+              `turn-${result.turnSequence}`,
             );
           }
+        } catch (indexError) {
+          console.warn(
+            `[game-memory-index] Dialogue indexing skipped for ${gameId}:`,
+            indexError instanceof Error ? indexError.message : String(indexError),
+          );
         }
         await reconcileAcceptedActionsForLifecycle(db, {
           gameId,
@@ -912,7 +983,29 @@ async function startGameWithOwner(
   try {
     const initialEmbeddings = await loadGameMemoryEmbeddingsBySequence(db, gameId);
     if (initialEmbeddings.size > 0) {
+      hasHydratedDialogueEmbeddings = true;
       runner.setMemoryEmbeddings(initialEmbeddings);
+      const [activeTurnAttempt] = await db
+        .select({ id: schema.providerCallAttempts.id })
+        .from(schema.gameTurns)
+        .innerJoin(
+          schema.providerLogicalCalls,
+          eq(schema.providerLogicalCalls.gameTurnId, schema.gameTurns.id),
+        )
+        .innerJoin(
+          schema.providerCallAttempts,
+          eq(schema.providerCallAttempts.logicalCallId, schema.providerLogicalCalls.id),
+        )
+        .where(
+          and(
+            eq(schema.gameTurns.gameId, gameId),
+            eq(schema.gameTurns.status, "planned"),
+          ),
+        )
+        .limit(1);
+      if (!activeTurnAttempt) {
+        await refreshPassiveActorQueryEmbeddings(runner, "startup");
+      }
     }
   } catch (indexError) {
     console.warn(

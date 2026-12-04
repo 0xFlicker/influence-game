@@ -608,6 +608,8 @@ export interface PrivateDecisionTrace {
     /** Exact provider-native transport used for this accepted response. */
     transport?: string;
     raw: unknown;
+    /** Ordered raw provider responses across all intra-turn tool rounds when > 1 dispatch ran. */
+    rawExchanges?: readonly unknown[];
     finishReason?: string | null;
     content?: string | null;
     toolCalls?: PrivateDecisionTraceToolCall[];

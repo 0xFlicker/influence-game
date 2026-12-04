@@ -157,6 +157,8 @@ export interface ProviderModelOutcome {
   invocationMessages?: readonly ModelInvocationMessage[];
   transport: string;
   nativeResponse: unknown;
+  /** Ordered raw provider responses across all intra-turn tool rounds when > 1 dispatch ran. */
+  nativeExchangeResponses?: readonly unknown[];
   responseId?: string;
   requestId?: string;
   text?: string;
