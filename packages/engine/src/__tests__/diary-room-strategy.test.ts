@@ -197,13 +197,26 @@ describe("diary V2 belief ledger and tactical notes", () => {
     const sageId = createUUID();
     const atlasId = createUUID();
     const nyxId = createUUID();
+    const rexId = createUUID();
     const gameState = new GameState([
       { id: sageId, name: "Sage" },
       { id: atlasId, name: "Atlas" },
       { id: nyxId, name: "Nyx" },
+      { id: rexId, name: "Rex" },
     ]);
     gameState.startRound();
     gameState.recordVote(sageId, atlasId, nyxId);
+    gameState.recordRoomAllocations(
+      [
+        { roomId: 1, round: 1, beat: 1, playerIds: [sageId, atlasId] },
+        { roomId: 2, round: 1, beat: 1, playerIds: [nyxId, rexId] },
+        { roomId: 1, round: 1, beat: 2, playerIds: [sageId] },
+        { roomId: 2, round: 1, beat: 2, playerIds: [atlasId, nyxId, rexId] },
+      ],
+      [],
+      [],
+      Phase.MINGLE,
+    );
 
     const logger = new TranscriptLogger(gameState);
     logger.logPublic(atlasId, "PUBLIC_CANARY", Phase.LOBBY);
@@ -217,7 +230,7 @@ describe("diary V2 belief ledger and tactical notes", () => {
       [sageId, [{ from: "Atlas", text: "SUBJECT_HEARD_PRIVATE_CANARY" }]],
       [atlasId, [{ from: "Nyx", text: "FOREIGN_PRIVATE_CANARY" }]],
     ]);
-    const contextBuilder = new ContextBuilder(gameState, logger, mingleInbox, 3);
+    const contextBuilder = new ContextBuilder(gameState, logger, mingleInbox, 4);
     const sage = new ScriptedDiaryAgent(sageId, "Sage", ACTIVE_LEDGER);
     sage.answers.push({
       message: "I still trust Atlas.",
@@ -280,6 +293,19 @@ describe("diary V2 belief ledger and tactical notes", () => {
     expect(visibleContext).not.toContain("OTHER_PRIOR_QUESTION_CANARY");
     expect(visibleContext).not.toContain("OTHER_PRIOR_ANSWER_CANARY");
     expect(visibleContext).not.toContain("OPERATOR_TRACE_CANARY");
+    // Subject's own Mingle room occupancy + foreign room headcounts are visible; foreign pairings are never exposed
+    expect(visibleContext).toContain("Beat 1 Room 1: you, Atlas (other room counts: Room 2=2)");
+    expect(visibleContext).toContain("Beat 2 Room 1: you (solo) (other room counts: Room 2=3)");
+    expect(visibleContext).not.toContain("Mingle rooms allocated:");
+    expect(visibleContext).not.toContain("Room 2: Nyx");
+    expect(visibleContext).not.toContain("Room 2: Atlas");
+    const roomEvents = (questionContext.playerKnowledge.canonicalEventsSnapshot ?? []).filter(
+      (ev) => ev.type === "mingle.rooms_allocated",
+    );
+    expect(roomEvents).toHaveLength(1);
+    if (roomEvents[0]?.type === "mingle.rooms_allocated") {
+      expect(roomEvents[0].payload.rooms.every((r) => r.playerIds.includes(sageId))).toBe(true);
+    }
   });
 
   it("assigns stable distinct interview ordinals across concurrent reconstruction", async () => {

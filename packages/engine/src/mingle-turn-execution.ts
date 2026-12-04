@@ -159,6 +159,8 @@ export async function executeMingleTurn(input: {
       currentRoomId: room.roomId,
       roomMates,
       mingleIntent,
+      mingleBeat: room.beat,
+      mingleTotalBeats: totalBeats,
     },
   );
   phaseCtx.conversation = input.conversation ?? conversationPrompt(

@@ -7254,4 +7254,144 @@ describe("KV-cache prefix and conversation_turn schema invariance", () => {
     expect(promptJson).not.toContain(miraUuid);
     expect(promptJson).not.toContain(veraUuid);
   });
+
+  it("separates earlier-beat Mingle room messages by beat, room, and occupants without duplicating current-beat dialogue", async () => {
+    const cast = [
+      { id: "nyx", name: "Nyx" },
+      { id: "kael", name: "Kael" },
+      { id: "vera", name: "Vera" },
+      { id: "vex", name: "Vex" },
+      { id: "rune", name: "Rune" },
+    ];
+    const gameState = new GameState(cast);
+    gameState.startRound();
+    const logger = new TranscriptLogger(gameState);
+    const mingleInbox = new Map<string, Array<{ from: string; text: string }>>();
+    const builder = new ContextBuilder(gameState, logger, mingleInbox, cast.length);
+
+    // Beat 1: Room 1 [Nyx, Kael], Room 2 [Vera, Vex], Room 3 [Rune]
+    logger.logRoomAllocation(
+      "Room conversation 1",
+      [
+        { roomId: 1, round: 1, beat: 1, playerIds: ["nyx", "kael"] },
+        { roomId: 2, round: 1, beat: 1, playerIds: ["vera", "vex"] },
+        { roomId: 3, round: 1, beat: 1, playerIds: ["rune"] },
+      ],
+      [],
+      undefined,
+      Phase.FORMAT_MINGLE,
+    );
+    logger.logMingleMessage("kael", ["nyx"], "KAEL_BEAT1_ATLAS_SECRET", 1, undefined, undefined, Phase.FORMAT_MINGLE);
+    mingleInbox.set("nyx", [{ from: "Kael", text: "KAEL_BEAT1_ATLAS_SECRET" }]);
+    logger.logMingleMessage("vex", ["vera"], "VEX_BEAT1_MIRA_PLAN", 2, undefined, undefined, Phase.FORMAT_MINGLE);
+    mingleInbox.set("vera", [{ from: "Vex", text: "VEX_BEAT1_MIRA_PLAN" }]);
+
+    // Beat 2: Vera moves into Room 1 [Nyx, Kael, Vera]
+    logger.logRoomAllocation(
+      "Room conversation 2",
+      [
+        { roomId: 1, round: 1, beat: 2, playerIds: ["nyx", "kael", "vera"] },
+        { roomId: 2, round: 1, beat: 2, playerIds: ["vex"] },
+        { roomId: 3, round: 1, beat: 2, playerIds: ["rune"] },
+      ],
+      [],
+      undefined,
+      Phase.FORMAT_MINGLE,
+    );
+    logger.logMingleMessage("nyx", ["kael", "vera"], "NYX_BEAT2_ROOM1_OPENING", 1, undefined, undefined, Phase.FORMAT_MINGLE);
+    mingleInbox.get("vera")!.push({ from: "Nyx", text: "NYX_BEAT2_ROOM1_OPENING" });
+
+    const beat2Ctx = builder.buildPhaseContextForAgentCall({
+      agentId: "vera",
+      phase: Phase.FORMAT_MINGLE,
+      promptClass: "strategic_decision",
+      roomInfo: {
+        roomCount: 3,
+        roomCounts: [
+          { roomId: 1, count: 3 },
+          { roomId: 2, count: 1 },
+          { roomId: 3, count: 1 },
+        ],
+        currentRoomId: 1,
+        roomMates: ["Nyx", "Kael", "Vera"],
+        mingleBeat: 2,
+        mingleTotalBeats: 2,
+      },
+    });
+    beat2Ctx.conversation = conversationPrompt(
+      {
+        ...beginConversation(["nyx", "kael", "vera"], "seed:b2:r1", undefined, "mingle"),
+        nextActorId: "vera",
+      },
+      [
+        { id: "nyx", name: "Nyx" },
+        { id: "kael", name: "Kael" },
+        { id: "vera", name: "Vera" },
+      ],
+      [{ from: "Nyx", text: "NYX_BEAT2_ROOM1_OPENING" }],
+      "none",
+    );
+
+    const mingleRequests: Array<Record<string, unknown>> = [];
+    const veraAgent = new InfluenceAgent(
+      "vera",
+      "Vera",
+      "strategic",
+      makeToolOpenAIStub(mingleRequests, "conversation_turn", {
+        thinking: "Keep Vex's Room 2 Mira idea distinct from Room 1.",
+        message: "Nyx, Kael, where are you leaning?",
+        noReply: false,
+        recipientId: null,
+        replyToContributionId: 1,
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
+      }),
+      "gpt-5-nano",
+    );
+    veraAgent.onGameStart(beat2Ctx.gameId, cast);
+    await veraAgent.takeMingleTurn(beat2Ctx);
+
+    const minglePrompt = JSON.stringify(mingleRequests[0]?.messages);
+    expect(minglePrompt).toContain("## Earlier Mingle Rooms You Occupied This Phase");
+    expect(minglePrompt).toContain("[Beat 1, Room 2 — occupants: Vera, Vex] From Vex: \\\"VEX_BEAT1_MIRA_PLAN\\\"");
+    expect(minglePrompt).toContain("Contestants in your current room did NOT hear conversations from other rooms");
+    expect(minglePrompt).not.toContain("These are private to your current room occupants only.");
+    expect(minglePrompt).not.toContain("KAEL_BEAT1_ATLAS_SECRET");
+    // Current-beat message appears in Current conversation, never inside Earlier Mingle Rooms
+    const earlierRoomsSection =
+      minglePrompt.split("## Earlier Mingle Rooms You Occupied This Phase")[1]?.split("## ")[0] ?? "";
+    expect(earlierRoomsSection).toContain("VEX_BEAT1_MIRA_PLAN");
+    expect(earlierRoomsSection).not.toContain("NYX_BEAT2_ROOM1_OPENING");
+    expect(minglePrompt).toContain("NYX_BEAT2_ROOM1_OPENING");
+
+    // Post-Mingle phase (VOTE) renders both Beat 1 Room 2 and Beat 2 Room 1 with full provenance
+    const voteCtx = builder.buildPhaseContextForAgentCall({
+      agentId: "vera",
+      phase: Phase.VOTE,
+      promptClass: "strategic_decision",
+    });
+    const voteRequests: Array<Record<string, unknown>> = [];
+    const veraVoteAgent = new InfluenceAgent(
+      "vera",
+      "Vera",
+      "strategic",
+      makeToolOpenAIStub(voteRequests, "cast_votes", {
+        message: "Nyx.",
+        empower: "Nyx",
+        posture: null,
+        tacticalNote: null,
+        beliefUpdates: [],
+      }),
+      "gpt-5-nano",
+    );
+    veraVoteAgent.onGameStart(voteCtx.gameId, cast);
+    await veraVoteAgent.getVotes(voteCtx);
+
+    const votePrompt = JSON.stringify(voteRequests[0]?.messages);
+    expect(votePrompt).toContain("## Private Room Messages You Personally Heard (Mingle)");
+    expect(votePrompt).toContain("[Beat 1, Room 2 — occupants: Vera, Vex] From Vex: \\\"VEX_BEAT1_MIRA_PLAN\\\"");
+    expect(votePrompt).toContain("[Beat 2, Room 1 — occupants: Nyx, Kael, Vera] From Nyx: \\\"NYX_BEAT2_ROOM1_OPENING\\\"");
+    expect(votePrompt).not.toContain("KAEL_BEAT1_ATLAS_SECRET");
+  });
 });

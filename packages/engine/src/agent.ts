@@ -5771,11 +5771,32 @@ ${open.length > 0 ? `\nOpen proposals:\n${open.join("\n")}` : "\nOpen proposals:
       ? `\n## Recent private conversations you attended\nThese are statements you heard, not certified truth or official promises. You retain them even after leaving an alliance. Interpret them when making your next decision.\n${JSON.stringify(ctx.recentHuddleDialogue)}\n` : "");
     const historicalEvidenceSection = renderHistoricalEvidenceSection(recallPlan);
     // Prefer plan hot lane; fall back to ctx mingle when the plan was compiled without room traffic.
-    const hotMessages =
+    const rawHotMessages =
       recallPlan.hot.activeRoomMessages.length > 0
         ? recallPlan.hot.activeRoomMessages
-        : (ctx.mingleMessages ?? []).map((m) => ({ from: m.from, text: m.text }));
-    const hotRoomSection = renderHotActiveRoomSection(hotMessages, { endgame: isEndgame });
+        : (ctx.mingleMessages ?? []);
+    const isActiveMingleConversation =
+      Boolean(ctx.conversation)
+      && ctx.mingleBeat !== undefined
+      && (ctx.phase === Phase.MINGLE
+        || ctx.phase === Phase.MINGLE_I
+        || ctx.phase === Phase.POST_VOTE_MINGLE
+        || ctx.phase === Phase.FORMAT_MINGLE);
+    // During an active Mingle room turn, current-beat messages in the current room are already
+    // rendered in `## Current conversation` (`Earlier spoken contributions`); keep only earlier-beat
+    // room messages here with explicit room/occupant provenance so cross-room moves never blur beats.
+    const hotMessages = isActiveMingleConversation
+      ? rawHotMessages.filter(
+          (m) =>
+            m.beat === undefined
+            || m.beat !== ctx.mingleBeat
+            || (ctx.currentRoomId !== undefined && m.roomId !== undefined && m.roomId !== ctx.currentRoomId),
+        )
+      : rawHotMessages;
+    const hotRoomSection = renderHotActiveRoomSection(hotMessages, {
+      endgame: isEndgame,
+      earlierBeatsOnly: isActiveMingleConversation && hotMessages.some((m) => m.beat !== undefined),
+    });
     // Protected huddle outcomes from the plan when alliance context did not already expand them.
     const planHuddleSection =
       !ctx.allianceContext || ctx.allianceContext.activeAlliances.every((a) => a.huddleOutcomes.length === 0)

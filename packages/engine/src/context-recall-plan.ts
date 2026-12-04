@@ -138,6 +138,11 @@ export function buildRecallEvidenceBoundaryKey(params: {
     hotMingle: (phaseContext.mingleMessages ?? []).map((message) => ({
       from: message.from,
       text: message.text,
+      ...(message.beat !== undefined ? { beat: message.beat } : {}),
+      ...(message.roomId !== undefined ? { roomId: message.roomId } : {}),
+      ...(message.roomParticipants !== undefined
+        ? { roomParticipants: [...message.roomParticipants] }
+        : {}),
     })),
     authorizedBoundary: {
       maxAuthorizedEntrySequence,
@@ -995,6 +1000,11 @@ function projectHotMessages(phaseContext: PhaseContext): RecallHotMessage[] {
   return (phaseContext.mingleMessages ?? []).map((msg) => ({
     from: msg.from,
     text: msg.text,
+    ...(msg.beat !== undefined ? { beat: msg.beat } : {}),
+    ...(msg.roomId !== undefined ? { roomId: msg.roomId } : {}),
+    ...(msg.roomParticipants !== undefined
+      ? { roomParticipants: [...msg.roomParticipants] }
+      : {}),
   }));
 }
 
@@ -1316,18 +1326,38 @@ ${lines.join("\n")}`;
  */
 export function renderHotActiveRoomSection(
   messages: readonly RecallHotMessage[],
-  options?: { endgame?: boolean },
+  options?: { endgame?: boolean; earlierBeatsOnly?: boolean },
 ): string {
   if (messages.length === 0) return "";
-  const body = messages.map((m) => `  From ${m.from}: "${m.text}"`).join("\n");
+  const body = messages
+    .map((m) => {
+      const metaParts: string[] = [];
+      if (m.beat !== undefined) metaParts.push(`Beat ${m.beat}`);
+      if (m.roomId !== undefined) metaParts.push(`Room ${m.roomId}`);
+      const occupants =
+        m.roomParticipants && m.roomParticipants.length > 0
+          ? ` — occupants: ${m.roomParticipants.join(", ")}`
+          : "";
+      const prefix =
+        metaParts.length > 0 || occupants
+          ? `[${metaParts.join(", ") || "Mingle"}${occupants}] `
+          : "";
+      return `  ${prefix}From ${m.from}: "${m.text}"`;
+    })
+    .join("\n");
   if (options?.endgame) {
     return `## Private Room Messages You Personally Heard (Mingle)
 ${body}
-These are private to rooms you occupied. You do not know private room conversations you were not present for.`;
+Only the listed occupants of each room heard those messages. You do not know private room conversations you were not present for.`;
   }
-  return `## Private Room Messages (Mingle)
+  if (options?.earlierBeatsOnly) {
+    return `## Earlier Mingle Rooms You Occupied This Phase
 ${body}
-These are private to your current room occupants only.`;
+Only the listed occupants of each earlier room heard those messages. Contestants in your current room did NOT hear conversations from other rooms unless they were also listed in that room.`;
+  }
+  return `## Private Room Messages You Personally Heard (Mingle)
+${body}
+Only the listed occupants of each room heard those messages. Contestants outside a room did not hear what was said there unless an occupant told them.`;
 }
 
 /**

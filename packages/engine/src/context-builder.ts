@@ -28,6 +28,7 @@ import type {
   EliminationContext,
   JudgmentQuestionHistoryEntry,
   MingleIntentSummary,
+  MingleReceivedMessage,
   PhaseContext,
   PlayerAllianceContext,
   PlayerAllianceContextProposal,
@@ -88,6 +89,8 @@ export type PhaseContextRoomInfo = {
   roomMates?: string[];
   mingleIntent?: MingleIntentSummary | null;
   includeRoomAllocations?: boolean;
+  mingleBeat?: number;
+  mingleTotalBeats?: number;
 };
 
 export class ContextBuilder {
@@ -305,7 +308,125 @@ export class ContextBuilder {
     );
     return events
       .filter((event) => this.canonicalEventVisibleToAgent(event, agentId, resolvedFormats))
-      .map((event, index) => ({ ...event, sequence: index + 1 }));
+      .map((event, index) => {
+        if (event.type === "mingle.rooms_allocated") {
+          return {
+            ...event,
+            sequence: index + 1,
+            payload: {
+              ...event.payload,
+              rooms: event.payload.rooms
+                .filter((room) => room.playerIds.includes(agentId))
+                .map((room) => ({ ...room, playerIds: [...room.playerIds] })),
+              excluded: event.payload.excluded.includes(agentId) ? [agentId] : [],
+              lastSessionExcluded: event.payload.lastSessionExcluded.includes(agentId)
+                ? [agentId]
+                : [],
+            },
+          };
+        }
+        return { ...event, sequence: index + 1 };
+      });
+  }
+
+  /**
+   * Enrich actor-scoped `mingleInbox` messages with exact beat, room number, and room
+   * occupant snapshot from committed transcript allocations so multi-beat room moves
+   * never conflate prior-room quotes with the current room's shared history.
+   */
+  private buildMingleMessagesForAgent(agentId: UUID): MingleReceivedMessage[] {
+    const rawInbox = this.mingleInbox.get(agentId) ?? [];
+    if (rawInbox.length === 0) return [];
+
+    const selfNameLower = this.name(agentId).trim().toLowerCase();
+    const activeBeatByPhaseRound = new Map<
+      string,
+      { beat: number | undefined; participantsByRoomId: Map<number, string[]> }
+    >();
+    const candidates: Array<{
+      round: number;
+      from: string;
+      text: string;
+      beat?: number;
+      roomId?: number;
+      roomParticipants?: string[];
+    }> = [];
+
+    for (const entry of this.logger.transcript) {
+      if (entry.roomMetadata?.rooms) {
+        const participantsByRoomId = new Map<number, string[]>();
+        let beat: number | undefined;
+        for (const room of entry.roomMetadata.rooms) {
+          if (beat === undefined && typeof room.beat === "number") beat = room.beat;
+          participantsByRoomId.set(
+            room.roomId,
+            room.playerIds.map((id) => this.name(id)),
+          );
+        }
+        activeBeatByPhaseRound.set(`${entry.round}:${entry.phase}`, {
+          beat,
+          participantsByRoomId,
+        });
+        continue;
+      }
+      if (entry.scope !== "mingle") continue;
+      const isSelfSpeaker =
+        entry.speakerPlayerId === agentId
+        || entry.from.trim().toLowerCase() === selfNameLower;
+      if (isSelfSpeaker) continue;
+      const isRecipient = Array.isArray(entry.audiencePlayerIds)
+        ? entry.audiencePlayerIds.includes(agentId)
+        : Array.isArray(entry.to)
+          && entry.to.some((recipient) => recipient.trim().toLowerCase() === selfNameLower);
+      if (!isRecipient) continue;
+
+      const roomId = entry.roomId ?? entry.dialogueContext?.roomId;
+      const alloc = activeBeatByPhaseRound.get(`${entry.round}:${entry.phase}`);
+      const roomParticipants =
+        (roomId !== undefined ? alloc?.participantsByRoomId.get(roomId) : undefined)
+        ?? (entry.speakerPlayerId && Array.isArray(entry.audiencePlayerIds)
+          ? [
+              this.name(entry.speakerPlayerId),
+              ...entry.audiencePlayerIds.map((id) => this.name(id)),
+            ]
+          : undefined);
+
+      candidates.push({
+        round: entry.round,
+        from: entry.from,
+        text: entry.text,
+        ...(alloc?.beat !== undefined && { beat: alloc.beat }),
+        ...(roomId !== undefined && { roomId }),
+        ...(roomParticipants && roomParticipants.length > 0 && { roomParticipants }),
+      });
+    }
+
+    if (candidates.length === 0) {
+      return rawInbox.map((msg) => ({ from: msg.from, text: msg.text }));
+    }
+
+    const latestRound = candidates.at(-1)!.round;
+    const roundCandidates = candidates.filter((cand) => cand.round === latestRound);
+    let cursor = 0;
+
+    return rawInbox.map((msg) => {
+      for (let i = cursor; i < roundCandidates.length; i += 1) {
+        const cand = roundCandidates[i]!;
+        if (cand.from === msg.from && cand.text === msg.text) {
+          cursor = i + 1;
+          return {
+            from: msg.from,
+            text: msg.text,
+            ...(cand.beat !== undefined && { beat: cand.beat }),
+            ...(cand.roomId !== undefined && { roomId: cand.roomId }),
+            ...(cand.roomParticipants !== undefined && {
+              roomParticipants: [...cand.roomParticipants],
+            }),
+          };
+        }
+      }
+      return { from: msg.from, text: msg.text };
+    });
   }
 
   private huddleRecallTranscript(agentId: UUID): TranscriptEntry[] {
@@ -447,7 +568,7 @@ export class ContextBuilder {
     return undefined;
   }
 
-  private formatCanonicalEvent(event: CanonicalGameEvent): string {
+  private formatCanonicalEvent(event: CanonicalGameEvent, agentId?: UUID): string {
     const prefix = `R${event.round}${event.phase ? `/${event.phase}` : ""}`;
     switch (event.type) {
       case "game.roster_initialized":
@@ -463,8 +584,41 @@ export class ContextBuilder {
         return `${prefix}: Round ${event.payload.round} started.`;
       case "shields.expired":
         return `${prefix}: Shields expired: ${this.formatPlayerList(event.payload.expiredPlayerIds)}.`;
-      case "mingle.rooms_allocated":
-        return `${prefix}: Mingle rooms allocated: ${event.payload.rooms.map((room) => `Room ${room.roomId}: ${this.formatPlayerList(room.playerIds)}`).join(" | ")}.`;
+      case "mingle.rooms_allocated": {
+        if (event.payload.rooms.length === 0) {
+          return `${prefix}: Open rooms were skipped.`;
+        }
+        if (!agentId) {
+          return `${prefix}: Mingle rooms allocated (${event.payload.rooms.length} room records).`;
+        }
+        const beats = new Map<number, RoomAllocation[]>();
+        for (const room of event.payload.rooms) {
+          const beat = room.beat ?? 1;
+          const list = beats.get(beat) ?? [];
+          list.push(room);
+          beats.set(beat, list);
+        }
+        const summaries: string[] = [];
+        for (const [beat, beatRooms] of beats.entries()) {
+          const ownRoom = beatRooms.find((room) => room.playerIds.includes(agentId));
+          const otherCounts = beatRooms
+            .filter((room) => room !== ownRoom)
+            .map((room) => `Room ${room.roomId}=${room.playerIds.length}`)
+            .join(", ");
+          const beatLabel = beats.size > 1 ? `Beat ${beat} ` : "";
+          if (ownRoom) {
+            const others = ownRoom.playerIds.filter((id) => id !== agentId);
+            const occupants =
+              others.length > 0 ? `you, ${this.formatPlayerList(others)}` : "you (solo)";
+            summaries.push(
+              `${beatLabel}Room ${ownRoom.roomId}: ${occupants}${otherCounts ? ` (other room counts: ${otherCounts})` : ""}`,
+            );
+          } else if (otherCounts) {
+            summaries.push(`${beatLabel}excluded (room counts: ${otherCounts})`);
+          }
+        }
+        return `${prefix}: Your Mingle rooms: ${summaries.join(" | ")}.`;
+      }
       case "visual.operation_recorded":
       case "visual.cue_recorded":
       case "mingle.coordination_receipt_recorded":
@@ -639,7 +793,7 @@ export class ContextBuilder {
       ) {
         continue;
       }
-      records.push(this.formatCanonicalEvent(event));
+      records.push(this.formatCanonicalEvent(event, agentId));
       if (event.type === "format.resolved") {
         records.push(...this.resolvedFormatBallotRecords(events, event));
       }
@@ -1001,14 +1155,14 @@ export class ContextBuilder {
     empoweredId: UUID | undefined;
     councilCandidates: UUID[] | undefined;
     allianceContext: PlayerAllianceContext;
-    mingleMessages: Array<{ from: string; text: string }>;
+    mingleMessages: MingleReceivedMessage[];
     publicTranscriptContext: PublicTranscriptContextEntry[];
   } {
     return {
       empoweredId: this.gameState.empoweredId ?? undefined,
       councilCandidates: this.gameState.councilCandidates ?? undefined,
       allianceContext: this.buildAllianceContext(agentId),
-      mingleMessages: this.mingleInbox.get(agentId) ?? [],
+      mingleMessages: this.buildMingleMessagesForAgent(agentId),
       publicTranscriptContext: this.buildPublicTranscriptContext(),
     };
   }
@@ -1018,14 +1172,7 @@ export class ContextBuilder {
     phase: Phase,
     extra?: PhaseContextBuildExtra,
     isEliminated?: boolean,
-    roomInfo?: {
-      roomCount?: number;
-      roomCounts?: MingleRoomCount[];
-      currentRoomId?: number;
-      roomMates?: string[];
-      mingleIntent?: MingleIntentSummary | null;
-      includeRoomAllocations?: boolean;
-    },
+    roomInfo?: PhaseContextRoomInfo,
   ): PhaseContext {
     const player = this.gameState.getPlayer(agentId)!;
     const providerCallBoundaryEventSequence =
@@ -1055,7 +1202,7 @@ export class ContextBuilder {
       selfName: player.name,
       alivePlayers: this.gameState.getAlivePlayers().map((p) => ({ id: p.id, name: p.name, shielded: p.shielded })),
       publicMessages: [...this.logger.publicMessages],
-      mingleMessages: this.mingleInbox.get(agentId) ?? [],
+      mingleMessages: this.buildMingleMessagesForAgent(agentId),
       recentHuddleDialogue: this.recentHuddleDialogue(agentId),
       empoweredId: extra?.empoweredId ?? this.gameState.empoweredId ?? undefined,
       councilCandidates: extra && "councilCandidates" in extra
@@ -1087,6 +1234,10 @@ export class ContextBuilder {
       roomAllocations,
       roomMates: roomInfo?.roomMates,
       mingleIntent: roomInfo?.mingleIntent,
+      ...(roomInfo?.mingleBeat !== undefined && { mingleBeat: roomInfo.mingleBeat }),
+      ...(roomInfo?.mingleTotalBeats !== undefined && {
+        mingleTotalBeats: roomInfo.mingleTotalBeats,
+      }),
       endgameStage: this.gameState.endgameStage ?? undefined,
       jury: this.gameState.jury.length > 0 ? [...this.getActiveJury()] : undefined,
       finalists: (() => {

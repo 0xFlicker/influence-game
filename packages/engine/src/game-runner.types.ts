@@ -1328,6 +1328,17 @@ export interface TwoNamesBoard {
   eligibleVoterIds: UUID[];
 }
 
+export interface MingleReceivedMessage {
+  from: string;
+  text: string;
+  /** Optional 1-based Mingle conversation round (beat) in which this message was spoken. */
+  beat?: number;
+  /** Optional 1-based room number in which this message was spoken. */
+  roomId?: number;
+  /** Optional snapshot of occupant names in that room when this message was spoken. */
+  roomParticipants?: string[];
+}
+
 export interface PhaseContext {
   conversation?: import("./open-conversation").ConversationPrompt;
   recentHuddleDialogue?: Array<{ round: number; from: string; text: string }>;
@@ -1349,8 +1360,8 @@ export interface PhaseContext {
   selfName: string;
   alivePlayers: Array<{ id: UUID; name: string; shielded?: boolean }>;
   publicMessages: Array<{ from: string; text: string; phase: Phase; round?: number; anonymous?: boolean; displayOrder?: number }>;
-  /** Messages this agent received in the current Mingle/private room */
-  mingleMessages: Array<{ from: string; text: string }>;
+  /** Messages this agent received in Mingle rooms they personally occupied */
+  mingleMessages: MingleReceivedMessage[];
   empoweredId?: UUID;
   councilCandidates?: [UUID, UUID];
   /** Vote-derived pressure visible after empowerment is resolved. */
@@ -1635,6 +1646,9 @@ export interface RecallProtectedHuddleOutcome {
 export interface RecallHotMessage {
   from: string;
   text: string;
+  beat?: number;
+  roomId?: number;
+  roomParticipants?: string[];
 }
 
 /**

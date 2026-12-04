@@ -378,4 +378,114 @@ describe("shared Mingle turn execution", () => {
     expect(win?.nextBeat).toBe(2);
     expect(win?.roomByPlayerId["p1"]).toBe(2);
   });
+
+  test("preserves strict room privacy across Mingle beats and tags inbox messages with beat, room, and occupants", async () => {
+    const fivePlayers = [
+      { id: "nyx", name: "Nyx" },
+      { id: "kael", name: "Kael" },
+      { id: "vera", name: "Vera" },
+      { id: "vex", name: "Vex" },
+      { id: "rune", name: "Rune" },
+    ];
+    const { ctx } = harness();
+    ctx.gameState = new GameState(fivePlayers);
+    ctx.gameState.startRound();
+    ctx.logger = new TranscriptLogger(ctx.gameState);
+    ctx.mingleInbox.clear();
+    ctx.contextBuilder = new ContextBuilder(ctx.gameState, ctx.logger, ctx.mingleInbox, fivePlayers.length);
+    ctx.houseInterviewer = new (class extends TemplateHouseInterviewer {
+      override async assignMingleRooms() {
+        return {
+          rooms: [
+            { roomId: 1, playerIds: ["nyx", "kael"] },
+            { roomId: 2, playerIds: ["vera", "vex"] },
+            { roomId: 3, playerIds: ["rune"] },
+          ],
+        };
+      }
+    })();
+
+    const pass = (gotoRoomId: number | null = null): MingleTurnAction => ({
+      thinking: "pass",
+      message: null,
+      noReply: true,
+      recipientId: null,
+      replyToContributionId: null,
+      gotoRoomId,
+      gotoPlayerName: null,
+    });
+    const say = (message: string, gotoRoomId: number | null = null): MingleTurnAction => ({
+      thinking: "speak",
+      message,
+      noReply: false,
+      recipientId: null,
+      replyToContributionId: null,
+      gotoRoomId,
+      gotoPlayerName: null,
+    });
+
+    const nyx = new TurnAgent("nyx", "Nyx", [
+      pass(), // Beat 1 Room 1
+      pass(), // Beat 1 Room 1 reply pass
+      say("ROOM1_BEAT2_GREETING"), // Beat 2 Room 1
+      pass(),
+      pass(),
+    ]);
+    const kael = new TurnAgent("kael", "Kael", [
+      say("ROOM1_BEAT1_ATLAS_PLAN"), // Beat 1 Room 1 (Vera not present!)
+      pass(),
+      pass(),
+      pass(),
+    ]);
+    const vera = new TurnAgent("vera", "Vera", [
+      say("Let's check Room 1 next.", 1), // Beat 1 Room 2 -> queues move to Room 1
+      pass(), // Beat 1 pass keeps queued move to Room 1
+      pass(), // Beat 2 Room 1
+      pass(),
+    ]);
+    const vex = new TurnAgent("vex", "Vex", [
+      say("ROOM2_BEAT1_MIRA_PLAN"), // Beat 1 Room 2 (Nyx & Kael not present!)
+      pass(),
+      pass(),
+      pass(),
+    ]);
+    const rune = new TurnAgent("rune", "Rune", [pass(), pass(), pass()]);
+
+    ctx.agents = new Map<UUID, IAgent>([
+      ["nyx", nyx as unknown as IAgent],
+      ["kael", kael as unknown as IAgent],
+      ["vera", vera as unknown as IAgent],
+      ["vex", vex as unknown as IAgent],
+      ["rune", rune as unknown as IAgent],
+    ]);
+
+    let win = await beginMingleWindow(ctx, Phase.FORMAT_MINGLE);
+    expect(win?.beats).toBe(2);
+    while (win && win.nextBeat <= win.beats) {
+      win = await advanceMingleWindow(ctx, win);
+    }
+    if (win) await finishMingleWindow(ctx, win);
+
+    // Vera moved to Room 1 in Beat 2
+    const veraBeat2Contexts = vera.contexts.filter((c) => c.mingleBeat === 2);
+    expect(veraBeat2Contexts.length).toBeGreaterThan(0);
+    const veraLatestBeat2 = veraBeat2Contexts.at(-1)!;
+    expect(veraLatestBeat2.currentRoomId).toBe(1);
+
+    // Vera retains Vex's Beat 1 Room 2 message with exact beat/room/occupant provenance,
+    // and NEVER receives Kael's Beat 1 Room 1 message before she entered Room 1.
+    expect(veraLatestBeat2.mingleMessages).toContainEqual({
+      from: "Vex",
+      text: "ROOM2_BEAT1_MIRA_PLAN",
+      beat: 1,
+      roomId: 2,
+      roomParticipants: ["Vera", "Vex"],
+    });
+    expect(JSON.stringify(veraLatestBeat2)).not.toContain("ROOM1_BEAT1_ATLAS_PLAN");
+
+    // Nyx and Kael NEVER receive Vex's Room 2 message even after Vera joins Room 1 in Beat 2.
+    for (const outsiderCtx of [...nyx.contexts, ...kael.contexts, ...rune.contexts]) {
+      expect(JSON.stringify(outsiderCtx)).not.toContain("ROOM2_BEAT1_MIRA_PLAN");
+    }
+  });
 });
