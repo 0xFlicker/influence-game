@@ -965,6 +965,26 @@ export class ContextBuilder {
     };
   }
 
+  /**
+   * Phase-invariant passive-recall inputs safe to read at any turn boundary
+   * (including intermediate format stages such as Two Names before initial nominees).
+   */
+  buildPassiveRecallContextInputs(agentId: UUID): {
+    empoweredId: UUID | undefined;
+    councilCandidates: UUID[] | undefined;
+    allianceContext: PlayerAllianceContext;
+    mingleMessages: Array<{ from: string; text: string }>;
+    publicTranscriptContext: PublicTranscriptContextEntry[];
+  } {
+    return {
+      empoweredId: this.gameState.empoweredId ?? undefined,
+      councilCandidates: this.gameState.councilCandidates ?? undefined,
+      allianceContext: this.buildAllianceContext(agentId),
+      mingleMessages: this.mingleInbox.get(agentId) ?? [],
+      publicTranscriptContext: this.buildPublicTranscriptContext(),
+    };
+  }
+
   buildPhaseContext(
     agentId: UUID,
     phase: Phase,

@@ -470,10 +470,13 @@ export class GameRunner {
     const round = gameState.round;
     const aliveIds = new Set<UUID>(gameState.getAlivePlayerIds());
 
+    const finalistIds =
+      gameState.endgameStage === "judgment" ? gameState.getAlivePlayerIds() : [];
+
     for (const actorId of activeIds) {
       const agent = agents.get(actorId);
       const continuity = agent?.getRecallContinuitySnapshot?.();
-      const baseCtx = contextBuilder.buildPhaseContext(actorId, phase);
+      const baseCtx = contextBuilder.buildPassiveRecallContextInputs(actorId);
       const segments: string[] = [`R${round} ${phase}`];
 
       if (baseCtx.empoweredId) {
@@ -482,7 +485,7 @@ export class GameRunner {
       for (const cid of baseCtx.councilCandidates ?? []) {
         segments.push(`council ${gameState.getPlayerName(cid)}`);
       }
-      for (const fid of baseCtx.finalists ?? []) {
+      for (const fid of finalistIds) {
         segments.push(`finalist ${gameState.getPlayerName(fid)}`);
       }
       if (baseCtx.allianceContext) {

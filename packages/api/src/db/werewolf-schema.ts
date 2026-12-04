@@ -17,7 +17,16 @@ export const werewolfTurns = pgTable("werewolf_turns", {
   sequence: integer("sequence").notNull(),
   request: jsonb("request").notNull().$type<WerewolfRequest | RetrospectiveRequestV1>(),
   observationHash: text("observation_hash").notNull(),
-}, (table) => [primaryKey({ columns: [table.gameId, table.sequence] }), check("werewolf_turns_sequence_check", sql`${table.sequence} > 0`)]);
+  recalledMode: text("recalled_mode").$type<"external" | "local_fallback">(),
+  recalledEventSequences: integer("recalled_event_sequences").array(),
+}, (table) => [
+  primaryKey({ columns: [table.gameId, table.sequence] }),
+  check("werewolf_turns_sequence_check", sql`${table.sequence} > 0`),
+  check(
+    "werewolf_turns_recall_state_check",
+    sql`(${table.recalledMode} IS NULL) = (${table.recalledEventSequences} IS NULL) AND (${table.recalledMode} IS NULL OR ${table.recalledMode} IN ('external', 'local_fallback'))`,
+  ),
+]);
 
 export type WerewolfHouseCharacter = Pick<WerewolfPlayer, "name" | "gender" | "personality" | "backstory" | "strategy" | "avatarUrl" | "fullBodyReferenceUrl" | "personaKey">;
 

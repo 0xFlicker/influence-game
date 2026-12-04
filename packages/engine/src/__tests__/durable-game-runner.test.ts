@@ -1984,3 +1984,43 @@ it("freezes passiveQueryEmbedding inside playerContinuityCapsules so mid-turn re
   expect(alphaRecallDialogueCounts).toHaveLength(2);
   expect(alphaRecallDialogueCounts[0]).toBe(alphaRecallDialogueCounts[1]);
 });
+
+it("executes Two Names format-pick and staged round cleanly when prepareCommitContinuity is enabled", async () => {
+  const store = new MemoryDurableTurnStore();
+  const ids = Array.from({ length: 6 }, () => createUUID());
+  const config = {
+    ...TEST_GAME_CONFIG,
+    gameSchemaVersion: 2 as const,
+    maxRounds: 1,
+    minPlayers: 6,
+    formatManifest: ["two_names" as const],
+    mingleSessionsPerRound: 1,
+    diaryRoomAfterPhases: [],
+  };
+  let continuityHookCalls = 0;
+  const runner = new GameRunner(
+    ids.map((id, index) => new MockAgent(id, `Seat ${index}`)),
+    config,
+    new TemplateHouseInterviewer(),
+    {
+      gameId: createUUID(),
+      durableTurnStore: store,
+      maxRoundsMode: "exact",
+      prepareCommitContinuity: async ({ queriesByActor, agents }) => {
+        continuityHookCalls += 1;
+        for (const [actorId, item] of queriesByActor) {
+          agents.get(actorId)?.setPassiveQueryState?.(item.queryText, [1, 0, 0, 0]);
+        }
+      },
+    },
+  );
+  store.onCommit = (draft) => {
+    if (draft.canonicalEvents.some((ev) => ev.type === "format.resolved")) {
+      runner.abort();
+    }
+  };
+  await expectAborted(runner.run());
+  expect(continuityHookCalls).toBeGreaterThan(2);
+  expect(store.committedActions).toContain("format-pick");
+  expect(store.snapshot!.canonicalEvents.some((ev) => ev.type === "format.resolved")).toBe(true);
+});

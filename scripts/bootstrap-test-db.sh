@@ -17,7 +17,22 @@ fi
 if docker ps -a --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
   CURRENT_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
   if [[ "$CURRENT_IMAGE" != "$IMAGE" ]]; then
-    echo "Upgrading local Postgres container '$CONTAINER_NAME' ($CURRENT_IMAGE -> $IMAGE)..." >&2
+    if [[ "${INFLUENCE_RECREATE_DEV_DB:-0}" != "1" ]]; then
+      cat >&2 <<EOF
+Existing container '$CONTAINER_NAME' uses '$CURRENT_IMAGE', but '$IMAGE' is now required for pgvector.
+Refusing to remove '$CONTAINER_NAME' automatically so existing local data is not lost.
+
+To migrate your local database:
+  1. Start '$CONTAINER_NAME' if stopped and export a dump:
+     docker start "$CONTAINER_NAME" && docker exec "$CONTAINER_NAME" pg_dump -U "$POSTGRES_USER" -d "$DEV_DB" > /tmp/${DEV_DB}.sql
+  2. Recreate the container on '$IMAGE':
+     INFLUENCE_RECREATE_DEV_DB=1 bun run db:bootstrap
+  3. Restore your dump and run migrations:
+     docker exec -i "$CONTAINER_NAME" psql -U "$POSTGRES_USER" -d "$DEV_DB" < /tmp/${DEV_DB}.sql
+EOF
+      exit 1
+    fi
+    echo "Recreating local Postgres container '$CONTAINER_NAME' ($CURRENT_IMAGE -> $IMAGE) because INFLUENCE_RECREATE_DEV_DB=1..." >&2
     docker rm -f "$CONTAINER_NAME" >/dev/null
     docker run -d \
       --name "$CONTAINER_NAME" \

@@ -17,6 +17,7 @@ import {
   loadGameMemoryEmbeddingsBySequence,
   loadIndexedGameMemorySequences,
   purgeGameMemoryIndex,
+  resolveWerewolfTurnRecall,
   searchGameMemoryIndex,
   searchWerewolfMemoryIndex,
 } from "../services/game-memory-index.js";
@@ -800,5 +801,362 @@ describe("game_memory_index PostgreSQL pgvector + seat privacy + lifecycle purge
         embedder: brokenReceiptEmbedder,
       }),
     ).rejects.toBeInstanceOf(MemoryReceiptPersistenceError);
+  });
+
+  test("freezes Werewolf pre-turn recall coordinates on werewolf_turns so unfinished retries keep identical contextSourceHash", async () => {
+    const {
+      ContextSourceConflictError,
+      createProviderAdapter,
+      modelCatalogEntryById,
+    } = await import("@influence/engine");
+    const {
+      WerewolfModelAgent,
+      nextWerewolfStep,
+      observeWerewolf,
+      werewolfFallback,
+    } = await import("@influence/engine/werewolf");
+    const OpenAICtor = (await import("openai")).default;
+
+    const gameId = crypto.randomUUID();
+    const ownerEpoch = `epoch-${crypto.randomUUID()}`;
+    await insertGame(db, { id: gameId, slug: gameId, status: "in_progress" });
+    await db
+      .update(schema.games)
+      .set({ gameKind: "werewolf", gameKernel: null })
+      .where(eq(schema.games.id, gameId));
+    await insertOwner(db, gameId, { ownerEpoch });
+
+    const wwPlayers = [
+      { id: "ww-r0", name: "Atlas", personality: "Calm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-r1", name: "Mira", personality: "Warm", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-r2", name: "Vera", personality: "Sharp", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-r3", name: "Sage", personality: "Quiet", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-r4", name: "Kael", personality: "Bold", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-r5", name: "Lyra", personality: "Alert", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-r6", name: "Jace", personality: "Direct", backstory: "", strategy: "", avatarUrl: null },
+      { id: "ww-r7", name: "Wren", personality: "Patient", backstory: "", strategy: "", avatarUrl: null },
+    ];
+    const start = startWerewolf(gameId, wwPlayers, werewolfConfig("two_wolves"), "ww-freeze-seed");
+    let cur = replayWerewolf([start]);
+    const events: WerewolfEvent[] = [start];
+    const appendEv = (data: Parameters<typeof werewolfEvent>[1]) => {
+      const ev = werewolfEvent(cur, data);
+      events.push(ev);
+      cur = replayWerewolf(events);
+    };
+
+    // Day 0 introductions: Mira utters a zero-lexical-overlap semantic quote on axis 44
+    for (const id of cur.aliveIds) {
+      appendEv({
+        type: "werewolf.action_accepted",
+        payload: {
+          actorId: id,
+          action: "introduce",
+          legalTargetIds: [],
+          decision: {
+            kind: "speech",
+            text:
+              id === "ww-r1"
+                ? "FROZEN_SEMANTIC_QUOTE: silver owl perches on the clocktower."
+                : "Glad to meet the village.",
+            cue: null,
+          },
+          fallback: null,
+        },
+      });
+    }
+    // Advance into Day 1 conversation (past speaking_priority) so decideV2 runs resolveTurnRecall
+    while (true) {
+      const step = nextWerewolfStep(cur);
+      if (
+        cur.day >= 1
+        && cur.phase === "day"
+        && step.kind === "action"
+        && step.request.action !== "speaking_priority"
+      ) {
+        break;
+      }
+      if (step.kind === "event") {
+        appendEv(step.event);
+      } else if (step.kind === "action") {
+        appendEv({
+          type: "werewolf.action_accepted",
+          payload: {
+            ...step.request,
+            decision: werewolfFallback(cur, step.request),
+            fallback: "provider_unavailable",
+          },
+        });
+      } else {
+        break;
+      }
+    }
+
+    for (const ev of events) {
+      await db.insert(schema.werewolfEvents).values({
+        gameId,
+        sequence: ev.sequence,
+        event: ev,
+      });
+    }
+
+    let queryEmbedCallCount = 0;
+    const workingEmbedClient = {
+      models: {
+        embedContent: async (req: { contents: string[]; config?: { taskType?: string } }) => {
+          if (req.config?.taskType === "RETRIEVAL_QUERY") queryEmbedCallCount += 1;
+          return {
+            embeddings: req.contents.map((c) => ({
+              values:
+                req.config?.taskType === "RETRIEVAL_QUERY" || c.includes("FROZEN_SEMANTIC_QUOTE")
+                  ? semanticAxisVector(44)
+                  : semanticAxisVector(3),
+              statistics: { tokenCount: 15 },
+            })),
+          };
+        },
+      },
+    } as unknown as NonNullable<GeminiMemoryEmbedderOptions["client"]>;
+
+    await indexWerewolfDialogueEvents({
+      db,
+      gameId,
+      ownerEpoch,
+      events,
+      embedder: createHouseGameMemoryEmbedder({
+        db,
+        gameId,
+        ownerEpoch,
+        round: 0,
+        phase: "INTRODUCTION",
+        apiKey: "stub-key",
+        client: workingEmbedClient,
+      }),
+    });
+
+    const dayStep = nextWerewolfStep(cur);
+    if (dayStep.kind !== "action") throw new Error("Expected Day 1 action step");
+    const actionSlot = cur.sequence + 1;
+    const observation = observeWerewolf(cur, dayStep.request.actorId);
+    await db.insert(schema.werewolfTurns).values({
+      gameId,
+      sequence: actionSlot,
+      request: dayStep.request,
+      observationHash: sha256StableJson(observation),
+    });
+
+    const roster = wwPlayers.map((p) => ({ id: p.id, name: p.name }));
+    const reservedHashes = new Map<number, string>();
+    let failFirstHttpAttempt = true;
+
+    const entry = modelCatalogEntryById("katana:glm-5-2")!;
+    const makeWerewolfAgent = (embedClient: NonNullable<GeminiMemoryEmbedderOptions["client"]>) => {
+      const llmClient = new OpenAICtor({
+        apiKey: "test-key",
+        baseURL: "https://example.invalid/v1",
+        maxRetries: 0,
+        fetch: async () => {
+          if (failFirstHttpAttempt) {
+            failFirstHttpAttempt = false;
+            return new Response(
+              JSON.stringify({ error: { message: "503 Service Unavailable" } }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              id: "ww-freeze-ok",
+              choices: [
+                {
+                  index: 0,
+                  finish_reason: "stop",
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify({
+                      thinking: "pass",
+                      text: null,
+                      cue: null,
+                      recipientId: null,
+                      replyToContributionId: null,
+                      posture: null,
+                      tacticalNote: null,
+                      beliefUpdates: [],
+                    }),
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 150, completion_tokens: 20, total_tokens: 170 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+
+      return new WerewolfModelAgent({
+        runtimes: [
+          {
+            adapter: createProviderAdapter("katana", llmClient),
+            catalogId: entry.id,
+            providerProfileId: "katana",
+            modelId: entry.modelId,
+            modelCapabilities: entry.capabilities,
+            reasoningPolicy: "low",
+            position: 0,
+            role: "primary",
+          },
+        ],
+        ownerEpoch,
+        hooks: {
+          onReserve: (intent) => {
+            if (!intent.context) return;
+            const prev = reservedHashes.get(actionSlot);
+            if (prev !== undefined && prev !== intent.context.sourceHash) {
+              throw new ContextSourceConflictError([prev], intent.context.sourceHash);
+            }
+            reservedHashes.set(actionSlot, intent.context.sourceHash);
+          },
+        },
+        v2Engine: {
+          enabled: true,
+          seatToolsEnabled: false,
+          resolveTurnRecall: ({ actionSlot: slot, actorId, currentDay, query, signal }) =>
+            resolveWerewolfTurnRecall({
+              db,
+              gameId,
+              ownerEpoch,
+              roster,
+              actionSlot: slot,
+              actorId,
+              currentDay,
+              query,
+              embedder: createHouseGameMemoryEmbedder({
+                db,
+                gameId,
+                ownerEpoch,
+                round: currentDay,
+                phase: "TURN_RECALL",
+                coordinateKey: `test-recall:${slot}`,
+                apiKey: "stub-key",
+                client: embedClient,
+              }),
+              signal,
+            }),
+        },
+      });
+    };
+
+    // Attempt 1: computes recall via workingEmbedClient, freezes sequences on werewolf_turns, locks contextSourceHash, then fails HTTP 503!
+    const agent1 = makeWerewolfAgent(workingEmbedClient);
+    // Use maxAttempts=1 behaviour by exhausting 3 quick 503s on agent1:
+    failFirstHttpAttempt = false;
+    let firstAttemptCalls = 0;
+    const failingHttpAgent = new WerewolfModelAgent({
+      runtimes: [
+        {
+          adapter: createProviderAdapter(
+            "katana",
+            new OpenAICtor({
+              apiKey: "test-key",
+              baseURL: "https://example.invalid/v1",
+              maxRetries: 0,
+              fetch: async () => {
+                firstAttemptCalls += 1;
+                return new Response(JSON.stringify({ error: { message: "503" } }), {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                });
+              },
+            }),
+          ),
+          catalogId: entry.id,
+          providerProfileId: "katana",
+          modelId: entry.modelId,
+          modelCapabilities: entry.capabilities,
+          reasoningPolicy: "low",
+          position: 0,
+          role: "primary",
+        },
+      ],
+      ownerEpoch,
+      hooks: {
+        onReserve: (intent) => {
+          if (!intent.context) return;
+          const prev = reservedHashes.get(actionSlot);
+          if (prev !== undefined && prev !== intent.context.sourceHash) {
+            throw new ContextSourceConflictError([prev], intent.context.sourceHash);
+          }
+          reservedHashes.set(actionSlot, intent.context.sourceHash);
+        },
+      },
+      v2Engine: {
+        enabled: true,
+        seatToolsEnabled: false,
+        resolveTurnRecall: ({ actionSlot: slot, actorId, currentDay, query, signal }) =>
+          resolveWerewolfTurnRecall({
+            db,
+            gameId,
+            ownerEpoch,
+            roster,
+            actionSlot: slot,
+            actorId,
+            currentDay,
+            query,
+            embedder: createHouseGameMemoryEmbedder({
+              db,
+              gameId,
+              ownerEpoch,
+              round: currentDay,
+              phase: "TURN_RECALL",
+              coordinateKey: `test-recall:${slot}`,
+              apiKey: "stub-key",
+              client: workingEmbedClient,
+            }),
+            signal,
+          }),
+      },
+    });
+    void agent1;
+
+    await expect(
+      failingHttpAgent.decide({
+        gameId,
+        actionSlot,
+        request: dayStep.request,
+        observation,
+      }),
+    ).rejects.toThrow();
+    expect(firstAttemptCalls).toBeGreaterThan(0);
+    expect(queryEmbedCallCount).toBe(1);
+    expect(reservedHashes.has(actionSlot)).toBe(true);
+
+    const [persistedTurn] = await db
+      .select()
+      .from(schema.werewolfTurns)
+      .where(eq(schema.werewolfTurns.gameId, gameId));
+    expect(persistedTurn?.recalledMode).toBe("external");
+    expect((persistedTurn?.recalledEventSequences ?? []).length).toBeGreaterThan(0);
+
+    // Attempt 2 (simulating process restart): Gemini embedding API is completely down (throws 503) AND game_memory_index is wiped!
+    // Frozen `werewolf_turns.recalled_event_sequences` MUST still rebuild the exact same prompt & contextSourceHash with ZERO embed calls!
+    await db.delete(schema.gameMemoryIndex).where(eq(schema.gameMemoryIndex.gameId, gameId));
+    const brokenEmbedClient = {
+      models: {
+        embedContent: async () => {
+          queryEmbedCallCount += 1;
+          throw new Error("503 Gemini Embeddings Down");
+        },
+      },
+    } as unknown as NonNullable<GeminiMemoryEmbedderOptions["client"]>;
+
+    const resumedAgent = makeWerewolfAgent(brokenEmbedClient);
+    const decision = await resumedAgent.decide({
+      gameId,
+      actionSlot,
+      request: dayStep.request,
+      observation,
+    });
+    expect(decision.kind).toBe("conversation");
+    // Zero new query embedding calls occurred on restart!
+    expect(queryEmbedCallCount).toBe(1);
   });
 });

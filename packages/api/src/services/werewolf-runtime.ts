@@ -45,6 +45,8 @@ import { recordPromptReuseForTrace } from "./prompt-reuse-accounting.js";
 import {
   createHouseGameMemoryEmbedder,
   indexWerewolfDialogueEvents,
+  loadIndexedGameMemorySequences,
+  resolveWerewolfTurnRecall,
   searchWerewolfMemoryIndex,
 } from "./game-memory-index.js";
 
@@ -247,6 +249,29 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
     v2Engine: {
       enabled: true,
       initialSeatContinuity,
+      resolveTurnRecall: async ({ actionSlot, actorId, currentDay, query, signal }) => {
+        const recallKey = `werewolf-turn-recall:slot-${actionSlot}:${actorId}`;
+        return resolveWerewolfTurnRecall({
+          db,
+          gameId,
+          ownerEpoch,
+          roster,
+          actionSlot,
+          actorId,
+          currentDay,
+          query,
+          coordinateKey: recallKey,
+          embedder: createHouseGameMemoryEmbedder({
+            db,
+            gameId,
+            ownerEpoch,
+            round: currentDay,
+            phase: "TURN_RECALL",
+            coordinateKey: recallKey,
+          }),
+          signal,
+        });
+      },
       externalMemorySearch: async (actorId, query, signal) => {
         const searchKey = `werewolf-search:${++memorySearchOrdinal}:${actorId}`;
         return searchWerewolfMemoryIndex({
@@ -288,16 +313,25 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
     prepareIntroduction = async () => {
       const events = await store.read();
       if (events.length > 1 && !werewolfExecutionFinished(replayWerewolf(events))) {
-        await indexWerewolfDialogueEvents({
-          db,
-          gameId,
-          ownerEpoch,
-          events,
-          signal: controller.signal,
-        }).catch((err) => {
-          if (err instanceof MemoryReceiptPersistenceError) throw err;
-          console.warn(`[werewolf] Memory index recovery backfill degraded for ${gameId}:`, err);
-        });
+        const indexedSequences = await loadIndexedGameMemorySequences(db, gameId);
+        const unindexedSequences = new Set(
+          events
+            .filter((ev) => ev.type === "werewolf.action_accepted" && !indexedSequences.has(ev.sequence))
+            .map((ev) => ev.sequence),
+        );
+        if (unindexedSequences.size > 0) {
+          await indexWerewolfDialogueEvents({
+            db,
+            gameId,
+            ownerEpoch,
+            events,
+            onlyEventSequences: unindexedSequences,
+            signal: controller.signal,
+          }).catch((err) => {
+            if (err instanceof MemoryReceiptPersistenceError) throw err;
+            console.warn(`[werewolf] Memory index recovery backfill degraded for ${gameId}:`, err);
+          });
+        }
       }
       const event = events[0];
       // Only newly created games author an opening; never backfill accepted replay history.

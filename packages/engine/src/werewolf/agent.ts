@@ -2,7 +2,11 @@ import { createHash, randomUUID } from "crypto";
 import { ContextSpans } from "../context-adaptation";
 import type { PrivateDecisionTrace, PrivateTraceSink } from "../game-runner.types";
 import type { LlmProviderRuntime } from "../llm-client";
-import type { ScoredSeatMemoryCandidate, SeatMemorySearchQuery } from "../seat-memory-index";
+import {
+  MemoryReceiptPersistenceError,
+  type ScoredSeatMemoryCandidate,
+  type SeatMemorySearchQuery,
+} from "../seat-memory-index";
 import type { ModelInvocationMessage, ModelToolExecutor, ProviderModelOutcome } from "../model-invocation";
 import { audioDeliveryGuidance } from "../audio-delivery";
 import { PromptReuseCollector } from "../prompt-reuse";
@@ -389,6 +393,18 @@ export interface WerewolfV2EngineOptions {
     query: SeatMemorySearchQuery,
     signal?: AbortSignal,
   ) => Promise<readonly ScoredSeatMemoryCandidate[]>;
+  /**
+   * Durable pre-turn prompt recall keyed by `actionSlot` (`werewolf_turns.sequence`).
+   * Freezes selected event sequences before provider dispatch so unfinished retries
+   * and process restarts rebuild the exact same prompt and `contextSourceHash`.
+   */
+  resolveTurnRecall?: (input: {
+    actionSlot: number;
+    actorId: string;
+    currentDay: number;
+    query: SeatMemorySearchQuery;
+    signal?: AbortSignal,
+  }) => Promise<readonly ScoredSeatMemoryCandidate[] | undefined>;
   privateTraceSink?: PrivateTraceSink;
   promptCacheLineage?: string;
 }
@@ -1230,24 +1246,39 @@ ${audioDeliveryGuidance()}`,
     const continuity = this.ensureSeatContinuity(request.actorId);
     // Optional pre-turn pgvector hybrid recall for completed days
     let recalledCandidates: readonly ScoredSeatMemoryCandidate[] | undefined;
-    if (this.v2Config?.externalMemorySearch && observation.board.day > 0) {
+    if (
+      (this.v2Config?.resolveTurnRecall || this.v2Config?.externalMemorySearch)
+      && observation.board.day > 0
+    ) {
       const salientNames = continuity.beliefLedger.entries
         .filter((e) => e.trust <= -1 || e.claimedRole !== "none")
         .map((e) => e.targetPlayerName)
         .join(" ");
-      try {
-        recalledCandidates = await this.v2Config.externalMemorySearch(
-          request.actorId,
-          {
-            actorId: request.actorId,
-            queryText: `${salientNames} ${continuity.beliefLedger.posture ?? ""} seer claim vote suspect`.trim(),
-            filterScopes: observation.self.role === "werewolf" ? ["public", "huddle"] : ["public"],
-            limit: 8,
-          },
-          input.signal,
-        );
-      } catch {
-        recalledCandidates = undefined;
+      const query: SeatMemorySearchQuery = {
+        actorId: request.actorId,
+        queryText: `${salientNames} ${continuity.beliefLedger.posture ?? ""} seer claim vote suspect`.trim(),
+        filterScopes: observation.self.role === "werewolf" ? ["public", "huddle"] : ["public"],
+        limit: 8,
+      };
+      if (this.v2Config.resolveTurnRecall) {
+        recalledCandidates = await this.v2Config.resolveTurnRecall({
+          actionSlot: input.actionSlot,
+          actorId: request.actorId,
+          currentDay: observation.board.day,
+          query,
+          signal: input.signal,
+        });
+      } else if (this.v2Config.externalMemorySearch) {
+        try {
+          recalledCandidates = await this.v2Config.externalMemorySearch(
+            request.actorId,
+            query,
+            input.signal,
+          );
+        } catch (err) {
+          if (err instanceof MemoryReceiptPersistenceError) throw err;
+          recalledCandidates = undefined;
+        }
       }
     }
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import {
   extractMentionedPlayerIds,
   extractSeatMemoryRecord,
@@ -7,6 +7,7 @@ import {
   GeminiMemoryEmbedder,
   MEMORY_EMBEDDING_CATALOG_ID,
   MEMORY_EMBEDDING_MODEL,
+  MemoryReceiptPersistenceError,
   rankSeatMemoryCandidates,
   tokenizeMemoryLexemes,
   toPostgresTsVectorLiteral,
@@ -387,23 +388,25 @@ export async function loadIndexedGameMemorySequences(
   return new Set(rows.map((row) => row.entrySequence));
 }
 
-/**
- * Index spoken Werewolf canonical events into `game_memory_index` without duplicating text.
- * Indexes only contestant-visible speech (public speeches/ballots and multi-wolf pack speech;
- * never silent passes or omniscient-only solo night asides).
- */
-export async function indexWerewolfDialogueEvents(options: {
-  readonly db: DrizzleDB;
-  readonly gameId: string;
-  readonly ownerEpoch?: string | null;
-  readonly events: readonly WerewolfEvent[];
-  readonly onlyEventSequences?: ReadonlySet<number>;
-  readonly embedder?: MemoryEmbedder;
-  readonly signal?: AbortSignal;
-}): Promise<{ indexedCount: number; embeddedCount: number }> {
-  const start = options.events.find((e) => e.type === "werewolf.started");
+interface ExtractedWerewolfDialogueCandidate {
+  eventSequence: number;
+  day: number;
+  phase: string;
+  scope: "public" | "huddle";
+  speakerId: string;
+  speakerLabel: string;
+  text: string;
+  audiencePlayerIds: readonly string[] | null;
+  mentionedPlayerIds: string[];
+}
+
+function extractWerewolfDialogueCandidates(
+  events: readonly WerewolfEvent[],
+  onlyEventSequences?: ReadonlySet<number>,
+): ExtractedWerewolfDialogueCandidate[] {
+  const start = events.find((e) => e.type === "werewolf.started");
   if (!start || start.type !== "werewolf.started") {
-    return { indexedCount: 0, embeddedCount: 0 };
+    return [];
   }
   const roster: SeatMemoryRosterPlayer[] = start.payload.players.map((p) => ({
     id: p.id,
@@ -416,26 +419,16 @@ export async function indexWerewolfDialogueEvents(options: {
 
   let currentDay = 0;
   let currentPhase = "INTRODUCTION";
-  const candidates: Array<{
-    eventSequence: number;
-    day: number;
-    phase: string;
-    scope: "public" | "huddle";
-    speakerId: string;
-    speakerLabel: string;
-    text: string;
-    audiencePlayerIds: readonly string[] | null;
-    mentionedPlayerIds: string[];
-  }> = [];
+  const candidates: ExtractedWerewolfDialogueCandidate[] = [];
 
-  for (const event of options.events) {
+  for (const event of events) {
     if (event.type === "werewolf.phase_started") {
       currentDay = event.payload.day;
       currentPhase = event.payload.phase.toUpperCase();
       continue;
     }
     if (event.type !== "werewolf.action_accepted") continue;
-    if (options.onlyEventSequences && !options.onlyEventSequences.has(event.sequence)) continue;
+    if (onlyEventSequences && !onlyEventSequences.has(event.sequence)) continue;
     const payload = event.payload;
     if ("solo" in payload && payload.solo) continue;
     const d = payload.decision;
@@ -460,6 +453,24 @@ export async function indexWerewolfDialogueEvents(options: {
     });
   }
 
+  return candidates;
+}
+
+/**
+ * Index spoken Werewolf canonical events into `game_memory_index` without duplicating text.
+ * Indexes only contestant-visible speech (public speeches/ballots and multi-wolf pack speech;
+ * never silent passes or omniscient-only solo night asides).
+ */
+export async function indexWerewolfDialogueEvents(options: {
+  readonly db: DrizzleDB;
+  readonly gameId: string;
+  readonly ownerEpoch?: string | null;
+  readonly events: readonly WerewolfEvent[];
+  readonly onlyEventSequences?: ReadonlySet<number>;
+  readonly embedder?: MemoryEmbedder;
+  readonly signal?: AbortSignal;
+}): Promise<{ indexedCount: number; embeddedCount: number }> {
+  const candidates = extractWerewolfDialogueCandidates(options.events, options.onlyEventSequences);
   if (candidates.length === 0) {
     return { indexedCount: 0, embeddedCount: 0 };
   }
@@ -654,6 +665,180 @@ export async function searchWerewolfMemoryIndex(
     ...query,
     entityNameTerms: [...(query.entityNameTerms ?? []), ...rosterEntityStems],
     queryEmbedding,
+  });
+}
+
+async function hydrateWerewolfMemoryCandidatesBySequence(options: {
+  readonly db: DrizzleDB;
+  readonly gameId: string;
+  readonly actorId: string;
+  readonly currentDay: number;
+  readonly sequences: readonly number[];
+}): Promise<ScoredSeatMemoryCandidate[]> {
+  if (options.sequences.length === 0) return [];
+  const eventRows = await options.db
+    .select({ event: schema.werewolfEvents.event })
+    .from(schema.werewolfEvents)
+    .where(eq(schema.werewolfEvents.gameId, options.gameId))
+    .orderBy(asc(schema.werewolfEvents.sequence));
+  const events = eventRows.map((row) => row.event);
+  const extracted = extractWerewolfDialogueCandidates(events, new Set(options.sequences));
+  const bySequence = new Map(extracted.map((item) => [item.eventSequence, item] as const));
+
+  const hydrated: ScoredSeatMemoryCandidate[] = [];
+  for (let i = 0; i < options.sequences.length; i++) {
+    const seq = options.sequences[i]!;
+    const rec = bySequence.get(seq);
+    if (!rec || rec.day >= options.currentDay) continue;
+    const authorized =
+      rec.scope === "public"
+      || (rec.scope === "huddle" && Boolean(rec.audiencePlayerIds?.includes(options.actorId)));
+    if (!authorized) continue;
+    hydrated.push({
+      entrySequence: rec.eventSequence,
+      round: rec.day,
+      phase: rec.phase as Phase,
+      scope: rec.scope,
+      speakerPlayerId: rec.speakerId as UUID,
+      speakerLabel: rec.speakerLabel,
+      dialogueText: rec.text,
+      audiencePlayerIds: rec.audiencePlayerIds ? [...rec.audiencePlayerIds] : null,
+      mentionedPlayerIds: rec.mentionedPlayerIds,
+      lexicalTerms: tokenizeMemoryLexemes(rec.text),
+      embedding: null,
+      bm25Score: 0,
+      vectorSimilarity: null,
+      facetScore: 0,
+      rrfScore: Number((1 / (i + 1)).toFixed(6)),
+      priorityInterlocutorMatch: false,
+      currentRoundMatch: false,
+    });
+  }
+  return hydrated;
+}
+
+/**
+ * Resolve and durably freeze Werewolf pre-turn prompt recall coordinates on `werewolf_turns`.
+ * Ensures retries after `ProviderDeferredError` or mid-call process restarts rebuild the exact
+ * same `<recalled_verbatim_quotes>` section and `contextSourceHash` without re-querying Gemini.
+ */
+export async function resolveWerewolfTurnRecall(options: {
+  readonly db: DrizzleDB;
+  readonly gameId: string;
+  readonly ownerEpoch?: string | null;
+  readonly roster: readonly SeatMemoryRosterPlayer[];
+  readonly actionSlot: number;
+  readonly actorId: string;
+  readonly currentDay: number;
+  readonly query: SeatMemorySearchQuery;
+  readonly embedder?: MemoryEmbedder;
+  readonly coordinateKey?: string;
+  readonly signal?: AbortSignal;
+}): Promise<ScoredSeatMemoryCandidate[] | undefined> {
+  if (options.currentDay <= 0) return [];
+
+  const [existingTurn] = await options.db
+    .select({
+      sequence: schema.werewolfTurns.sequence,
+      recalledMode: schema.werewolfTurns.recalledMode,
+      recalledEventSequences: schema.werewolfTurns.recalledEventSequences,
+    })
+    .from(schema.werewolfTurns)
+    .where(
+      and(
+        eq(schema.werewolfTurns.gameId, options.gameId),
+        eq(schema.werewolfTurns.sequence, options.actionSlot),
+      ),
+    );
+
+  if (existingTurn?.recalledMode === "local_fallback") {
+    return undefined;
+  }
+  if (existingTurn?.recalledMode === "external" && existingTurn.recalledEventSequences) {
+    return hydrateWerewolfMemoryCandidatesBySequence({
+      db: options.db,
+      gameId: options.gameId,
+      actorId: options.actorId,
+      currentDay: options.currentDay,
+      sequences: existingTurn.recalledEventSequences,
+    });
+  }
+
+  let mode: "external" | "local_fallback" = "external";
+  let selectedSequences: number[] = [];
+  const limit = options.query.limit ?? 8;
+  try {
+    const searchHits = await searchWerewolfMemoryIndex({
+      db: options.db,
+      gameId: options.gameId,
+      ownerEpoch: options.ownerEpoch,
+      roster: options.roster,
+      query: options.query,
+      embedder: options.embedder,
+      coordinateKey:
+        options.coordinateKey
+        ?? `werewolf-turn-recall:slot-${options.actionSlot}:${options.actorId}`,
+      signal: options.signal,
+    });
+    selectedSequences = searchHits
+      .filter((item) => item.round < options.currentDay)
+      .slice(0, limit)
+      .map((item) => item.entrySequence);
+  } catch (err) {
+    if (err instanceof MemoryReceiptPersistenceError) throw err;
+    mode = "local_fallback";
+    selectedSequences = [];
+  }
+
+  if (existingTurn) {
+    await options.db
+      .update(schema.werewolfTurns)
+      .set({
+        recalledMode: mode,
+        recalledEventSequences: selectedSequences,
+      })
+      .where(
+        and(
+          eq(schema.werewolfTurns.gameId, options.gameId),
+          eq(schema.werewolfTurns.sequence, options.actionSlot),
+          isNull(schema.werewolfTurns.recalledMode),
+        ),
+      );
+
+    const [savedTurn] = await options.db
+      .select({
+        recalledMode: schema.werewolfTurns.recalledMode,
+        recalledEventSequences: schema.werewolfTurns.recalledEventSequences,
+      })
+      .from(schema.werewolfTurns)
+      .where(
+        and(
+          eq(schema.werewolfTurns.gameId, options.gameId),
+          eq(schema.werewolfTurns.sequence, options.actionSlot),
+        ),
+      );
+
+    if (savedTurn?.recalledMode === "local_fallback") {
+      return undefined;
+    }
+    if (savedTurn?.recalledMode === "external" && savedTurn.recalledEventSequences) {
+      return hydrateWerewolfMemoryCandidatesBySequence({
+        db: options.db,
+        gameId: options.gameId,
+        actorId: options.actorId,
+        currentDay: options.currentDay,
+        sequences: savedTurn.recalledEventSequences,
+      });
+    }
+  }
+
+  if (mode === "local_fallback") return undefined;
+  return hydrateWerewolfMemoryCandidatesBySequence({
+    db: options.db,
+    gameId: options.gameId,
+    actorId: options.actorId,
+    currentDay: options.currentDay,
+    sequences: selectedSequences,
   });
 }
 
