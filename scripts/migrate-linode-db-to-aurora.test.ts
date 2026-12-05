@@ -17,8 +17,20 @@ describe("Linode -> Aurora database cutover tooling", () => {
       awsRegion: "us-west-1",
       allowNonemptyTarget: false,
       allowActiveGames: false,
+      allowLiveRehearsal: false,
       confirmProd: false,
     });
+
+    expect(
+      parseDbCutoverArgs(["--environment", "staging", "--allow-live-rehearsal"], {}),
+    ).toMatchObject({
+      environment: "staging",
+      allowLiveRehearsal: true,
+    });
+
+    expect(() =>
+      parseDbCutoverArgs(["--environment", "prod", "--confirm-prod", "--allow-live-rehearsal"], {}),
+    ).toThrow(/only permitted on staging/);
 
     expect(() => parseDbCutoverArgs(["--environment", "prod"], {})).toThrow(
       /requires explicit --confirm-prod/,
