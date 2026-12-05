@@ -35,3 +35,15 @@ export function countryFromCloudflare(headers: Headers): string | null {
   if (!headers.get("cf-ray") || !country || !/^[A-Z]{2}$/.test(country) || country === "XX") return null;
   return country;
 }
+
+export function countryFromCloudFront(headers: Headers): string | null {
+  // CloudFront overwrites CloudFront-Viewer-Country and sets X-Amz-Cf-Id on
+  // viewer requests when country forwarding is enabled on the behavior.
+  const country = headers.get("cloudfront-viewer-country");
+  if (!headers.get("x-amz-cf-id") || !country || !/^[A-Z]{2}$/.test(country) || country === "XX") return null;
+  return country;
+}
+
+export function countryFromEdge(headers: Headers): string | null {
+  return countryFromCloudflare(headers) ?? countryFromCloudFront(headers);
+}

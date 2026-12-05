@@ -16,6 +16,7 @@ import { insertRetrospectiveInput } from "./game-retrospective-inputs.js";
 import { parseGameVisibility } from "@influence/engine/game-visibility";
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import { randomUUID } from "node:crypto";
+import { withCloudGameLaunch } from "./cloud-job-dispatcher.js";
 import { and, asc, eq, inArray, isNotNull } from "drizzle-orm";
 import { getHousePersonaDetails, pickHouseCast, restoreHouseCast, HouseCastCapacityError, HOUSE_PERSONA_KEYS, assertRetrospectiveInputBinding, materializeRetrospectiveContext, providerLogicalCallId } from "@influence/engine";
 import type { ProviderLogicalCallCoordinate } from "@influence/engine";
@@ -156,7 +157,7 @@ export async function createWerewolfGame(db: DrizzleDB, userId: string, input: {
   const providerManifest = modelRouting.defaultManifest;
   const gameId = randomUUID();
   const slug = await generateUniqueSlug(async (candidate) => (await db.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.slug, candidate))).length > 0);
-  await db.transaction(async (tx) => {
+  await withCloudGameLaunch(gameId, "werewolf_create", () => db.transaction(async (tx) => {
     const admission = await checkGameStartAdmissionInTransaction(tx);
     if (!admission.ok) throw new WerewolfGameError(admission.error, 503);
     const profiles = input.agentProfileIds.length ? await tx.select().from(schema.agentProfiles)
@@ -179,7 +180,7 @@ export async function createWerewolfGame(db: DrizzleDB, userId: string, input: {
     await enqueueDiscordAnnouncement(tx, gameId, "start");
     if (input.audioMode === true) await freezeLiveVoices(tx,gameId);
     await queueEpisodeCopy(tx, gameId);
-  });
+  }));
   return { id: gameId, slug };
 }
 

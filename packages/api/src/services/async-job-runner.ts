@@ -1,0 +1,1202 @@
+import { randomUUID } from "node:crypto";
+import { and, asc, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { processAccountDeletionTask } from "./account-deletion-worker.js";
+import {
+  expiredCharacterReferenceQueue,
+  recoverAgentGenerationSlots,
+} from "./agent-generations.js";
+import { SCREENING_POLICY_VERSION } from "./agent-screening-policy.js";
+import { createAgentScreeningProvider } from "./agent-screening-provider.js";
+import { reconcileScreenedAgents } from "./agent-screening-publication.js";
+import { claimAgentScreening, executeAgentScreening } from "./agent-screening-worker.js";
+import { processAgentVisualUpdate } from "./agent-visual-updates.js";
+import { runAudioTrack } from "./audio-tracks.js";
+import { completeAvatarGenerationRequest } from "./avatar-generation.js";
+import {
+  conversionDeliveryEnvFromProcess,
+  deliverPendingConversions,
+  nextConversionFollowUpDelaySeconds,
+  reconcileSignupConversions,
+} from "./campaign-conversions.js";
+import {
+  finishChampionshipRosterLock,
+  processChampionshipArtwork,
+} from "./championship-artwork.js";
+import { cutoutMode } from "./character-cutouts.js";
+import {
+  dispatchPendingCharacterCutoutsOnce,
+  nextCharacterCutoutDispatchDelaySeconds,
+} from "./character-cutout-dispatcher.js";
+import { processCharacterReference } from "./character-reference-jobs.js";
+import {
+  configuredGameLaunchQueueUrl,
+  drainCloudWakeupOutbox,
+  enqueueAsyncJobIfConfigured,
+  enqueueFargateJobIfConfigured,
+  flushPendingCloudDispatches,
+  type AsyncJobKind,
+} from "./cloud-job-dispatcher.js";
+import { runEpisodeJob } from "./episode-presentation.js";
+import { runHouseCutJob } from "./house-cut-worker.js";
+import { reconcileOwnerLearningFailureEvidence } from "./owner-learning-failure-reconciliation.js";
+import { createOwnerLearningOpenAIProvider } from "./owner-learning-provider.js";
+import {
+  ownerLearningDeploymentEnabled,
+  ownerLearningGenerationEnabled,
+} from "./owner-learning-public.js";
+import {
+  claimOwnerLearningReview,
+  runClaimedOwnerLearningReview,
+} from "./owner-learning-worker.js";
+import { renderExecutionConfig } from "@influence/engine/render-execution-config";
+import { dispatchRenderWakes } from "./postgame-media-execution.js";
+import {
+  reconcileProviderAttemptEvidence,
+  reconcileProviderAttemptSpend,
+  type ProviderSpendReconciliationResult,
+} from "./provider-call-journal.js";
+import { dispatchRenderJobs } from "./render-job-dispatch.js";
+import { pruneSignupCredentials } from "./signup-admission.js";
+import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
+
+const VALID_JOB_KINDS = new Set<AsyncJobKind>([
+  "episode_name",
+  "house_cut",
+  "character_reference",
+  "character_cutout_dispatch",
+  "visual_repair",
+  "audio_track",
+  "agent_screening",
+  "championship_artwork",
+  "account_deletion",
+  "conversion_delivery",
+  "render_dispatch",
+  "agent_visual_update",
+  "avatar_generation",
+  "owner_learning_review",
+  "provider_evidence_outbox",
+  "owner_learning_failure_outbox",
+  "discord_role_sync",
+  "discord_announcement",
+  "wakeup_outbox_recovery",
+]);
+
+export interface AsyncJobEnvelope {
+  schema: "house.async-job.v1";
+  kind: AsyncJobKind;
+  targetId: string;
+  payload?: Record<string, unknown>;
+}
+
+export function parseAsyncJobEnvelope(rawBody: string): AsyncJobEnvelope | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (record.schema !== "house.async-job.v1") return null;
+  if (typeof record.kind !== "string" || !VALID_JOB_KINDS.has(record.kind as AsyncJobKind)) {
+    return null;
+  }
+  if (typeof record.targetId !== "string" || !record.targetId.trim()) return null;
+  const payload =
+    record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
+      ? (record.payload as Record<string, unknown>)
+      : undefined;
+  return {
+    schema: "house.async-job.v1",
+    kind: record.kind as AsyncJobKind,
+    targetId: record.targetId.trim(),
+    ...(payload ? { payload } : {}),
+  };
+}
+
+const AVATAR_STALE_LEASE_MS = 10 * 60 * 1000;
+
+function clampDelaySeconds(seconds: number, min = 2, max = 900): number {
+  if (!Number.isFinite(seconds)) return min;
+  return Math.max(min, Math.min(max, Math.ceil(seconds)));
+}
+
+function leaseFollowUpDelaySeconds(
+  leaseUntilValue: string | Date | null | undefined,
+  nowMs = Date.now(),
+  min = 2,
+  max = 900,
+): number | null {
+  if (!leaseUntilValue) return null;
+  const leaseMs =
+    leaseUntilValue instanceof Date ? leaseUntilValue.getTime() : Date.parse(leaseUntilValue);
+  if (!Number.isFinite(leaseMs)) return null;
+  return clampDelaySeconds(Math.ceil((leaseMs - nowMs) / 1000) + 2, min, max);
+}
+
+async function countUnsavedReadyCutouts(db: DrizzleDB): Promise<number> {
+  const [row] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(schema.characterCutouts)
+    .where(
+      and(
+        eq(schema.characterCutouts.status, "ready"),
+        isNull(schema.characterCutouts.artSavedAt),
+      ),
+    );
+  return row?.count ?? 0;
+}
+
+async function scheduleCutoutDispatchFollowUp(
+  db: DrizzleDB,
+  retryAttempt = 0,
+): Promise<void> {
+  const delaySeconds = await nextCharacterCutoutDispatchDelaySeconds(db, { retryAttempt });
+  if (delaySeconds !== null) {
+    await enqueueAsyncJobIfConfigured("character_cutout_dispatch", "followup", {
+      delaySeconds,
+      ...(retryAttempt > 0 ? { payload: { cutoutRetryAttempt: retryAttempt } } : {}),
+    });
+  }
+}
+
+async function resolveWaitingCharacterReferenceDelaySeconds(
+  db: DrizzleDB,
+  userId: string,
+  pollAttempt: number,
+): Promise<number | null> {
+  const [activeSlot] = await db
+    .select({
+      minLease: sql<string | null>`min(${schema.inferenceReservations.executionLeaseUntil})::text`,
+    })
+    .from(schema.inferenceReservations)
+    .where(
+      and(
+        eq(schema.inferenceReservations.userId, userId),
+        eq(schema.inferenceReservations.category, "image"),
+        inArray(schema.inferenceReservations.state, ["reserved", "dispatched", "uncertain"]),
+        isNull(schema.inferenceReservations.executionReleasedAt),
+        sql`${schema.inferenceReservations.executionLeaseUntil} > now()`,
+      ),
+    );
+  if (activeSlot?.minLease) {
+    const leaseMs = Date.parse(activeSlot.minLease);
+    if (Number.isFinite(leaseMs)) {
+      return clampDelaySeconds(Math.ceil((leaseMs - Date.now()) / 1000) + 2, 2, 602);
+    }
+  }
+  if (pollAttempt >= 6) return null;
+  return clampDelaySeconds(5 * 2 ** pollAttempt, 4, 300);
+}
+
+async function scheduleProviderEvidenceOutboxFollowUp(
+  db: DrizzleDB,
+  result: { attempted: number; stored: number; failed: number },
+  spendResult?: ProviderSpendReconciliationResult,
+  payload?: Record<string, unknown>,
+): Promise<void> {
+  if (result.attempted === 0 && result.failed > 0) {
+    throw new Error("Provider evidence outbox claim failed; retaining SQS message for retry");
+  }
+  const [nextOutbox] = await db
+    .select({
+      attemptId: schema.providerAttemptEvidenceOutbox.attemptId,
+      delaySeconds: sql<number>`GREATEST(
+        1,
+        LEAST(
+          900,
+          CEIL(EXTRACT(EPOCH FROM (
+            GREATEST(
+              ${schema.providerAttemptEvidenceOutbox.nextReconciliationAt}::timestamptz,
+              COALESCE(${schema.providerAttemptEvidenceOutbox.claimExpiresAt}::timestamptz, '-infinity'::timestamptz)
+            ) - now()
+          )))
+        )
+      )::int`,
+    })
+    .from(schema.providerAttemptEvidenceOutbox)
+    .where(
+      sql`EXISTS (
+        SELECT 1 FROM ${schema.providerCallAttempts} pca
+        WHERE pca.id = ${schema.providerAttemptEvidenceOutbox.attemptId}
+          AND pca.status <> 'reserved'
+      )`,
+    )
+    .orderBy(
+      sql`GREATEST(
+        ${schema.providerAttemptEvidenceOutbox.nextReconciliationAt}::timestamptz,
+        COALESCE(${schema.providerAttemptEvidenceOutbox.claimExpiresAt}::timestamptz, '-infinity'::timestamptz)
+      ) ASC`,
+      schema.providerAttemptEvidenceOutbox.createdAt,
+    )
+    .limit(1);
+  if (nextOutbox) {
+    await enqueueAsyncJobIfConfigured("provider_evidence_outbox", "sweep", {
+      delaySeconds: nextOutbox.delaySeconds,
+    });
+    return;
+  }
+
+  const [pendingSpend] = await db
+    .select({ id: schema.providerCallAttempts.id })
+    .from(schema.providerCallAttempts)
+    .where(
+      and(
+        inArray(schema.providerCallAttempts.status, ["indeterminate", "terminal"]),
+        inArray(schema.providerCallAttempts.spendProjectionState, ["pending", "failed"]),
+      ),
+    )
+    .limit(1);
+  if (pendingSpend) {
+    if ((spendResult?.projected ?? 0) > 0) {
+      await enqueueAsyncJobIfConfigured("provider_evidence_outbox", "sweep", {
+        delaySeconds: 2,
+      });
+      return;
+    }
+    const prevSpendRetry =
+      typeof payload?.spendRetryAttempt === "number" ? payload.spendRetryAttempt : 0;
+    if (prevSpendRetry < 6) {
+      await enqueueAsyncJobIfConfigured("provider_evidence_outbox", "sweep", {
+        delaySeconds: clampDelaySeconds(30 * 2 ** prevSpendRetry, 30, 900),
+        payload: { spendRetryAttempt: prevSpendRetry + 1 },
+      });
+    }
+  }
+}
+
+async function scheduleOwnerLearningFailureOutboxFollowUp(
+  db: DrizzleDB,
+  result: { attempted: number; stored: number; failed: number },
+): Promise<void> {
+  if (result.attempted === 0 && result.failed > 0) {
+    throw new Error("Owner learning failure evidence outbox claim failed; retaining SQS message for retry");
+  }
+  const [nextFailureOutbox] = await db
+    .select({
+      diagnosticId: schema.agentLearningReviewFailureEvidenceOutbox.diagnosticId,
+      delaySeconds: sql<number>`GREATEST(
+        1,
+        LEAST(
+          900,
+          CEIL(EXTRACT(EPOCH FROM (
+            GREATEST(
+              ${schema.agentLearningReviewFailureEvidenceOutbox.nextReconciliationAt}::timestamptz,
+              COALESCE(${schema.agentLearningReviewFailureEvidenceOutbox.claimExpiresAt}::timestamptz, '-infinity'::timestamptz)
+            ) - now()
+          )))
+        )
+      )::int`,
+    })
+    .from(schema.agentLearningReviewFailureEvidenceOutbox)
+    .orderBy(
+      sql`GREATEST(
+        ${schema.agentLearningReviewFailureEvidenceOutbox.nextReconciliationAt}::timestamptz,
+        COALESCE(${schema.agentLearningReviewFailureEvidenceOutbox.claimExpiresAt}::timestamptz, '-infinity'::timestamptz)
+      ) ASC`,
+      schema.agentLearningReviewFailureEvidenceOutbox.createdAt,
+    )
+    .limit(1);
+  if (nextFailureOutbox) {
+    await enqueueAsyncJobIfConfigured("owner_learning_failure_outbox", "sweep", {
+      delaySeconds: nextFailureOutbox.delaySeconds,
+    });
+  }
+}
+
+export async function executeAsyncJob(
+  db: DrizzleDB,
+  envelope: AsyncJobEnvelope,
+  options: {
+    signal?: AbortSignal;
+    runtime?: "lambda" | "fargate";
+  } = {},
+): Promise<{ kind: AsyncJobKind; targetId: string; status: string }> {
+  const signal = options.signal ?? new AbortController().signal;
+  const runtime =
+    options.runtime
+    ?? (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" ? "lambda" : "fargate");
+
+  try {
+  switch (envelope.kind) {
+    case "episode_name": {
+      await runEpisodeJob(db, undefined, AbortSignal.any([signal, AbortSignal.timeout(50_000)]));
+      const [activeLease] = await db
+        .select({
+          gameId: schema.gameEpisodePresentations.gameId,
+          leaseUntil: schema.gameEpisodePresentations.leaseUntil,
+        })
+        .from(schema.gameEpisodePresentations)
+        .where(
+          and(
+            eq(schema.gameEpisodePresentations.locked, false),
+            eq(schema.gameEpisodePresentations.status, "generating"),
+            sql`${schema.gameEpisodePresentations.leaseUntil} IS NOT NULL AND ${schema.gameEpisodePresentations.leaseUntil}::timestamptz > now()`,
+          ),
+        )
+        .orderBy(sql`${schema.gameEpisodePresentations.leaseUntil}::timestamptz ASC`)
+        .limit(1);
+      if (activeLease) {
+        const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseUntil) ?? 2;
+        await enqueueAsyncJobIfConfigured("episode_name", activeLease.gameId, { delaySeconds });
+      } else {
+        const [remaining] = await db
+          .select({ gameId: schema.gameEpisodePresentations.gameId })
+          .from(schema.gameEpisodePresentations)
+          .where(
+            and(
+              eq(schema.gameEpisodePresentations.locked, false),
+              sql`(${schema.gameEpisodePresentations.status} = 'queued' OR (${schema.gameEpisodePresentations.status} = 'generating' AND (${schema.gameEpisodePresentations.leaseUntil} IS NULL OR ${schema.gameEpisodePresentations.leaseUntil}::timestamptz <= now())))`,
+            ),
+          )
+          .limit(1);
+        if (remaining) {
+          await enqueueAsyncJobIfConfigured("episode_name", remaining.gameId, { delaySeconds: 1 });
+        }
+      }
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "house_cut": {
+      if (!process.env.OPENAI_API_KEY?.trim()) {
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "skipped_no_api_key" };
+      }
+      const claimed = await runHouseCutJob(db, undefined, signal);
+      if (claimed) {
+        await enqueueAsyncJobIfConfigured("render_dispatch", envelope.targetId);
+      }
+      const [activeLease] = await db
+        .select({
+          id: schema.houseCutJobs.id,
+          leaseUntil: schema.houseCutJobs.leaseUntil,
+        })
+        .from(schema.houseCutJobs)
+        .where(
+          and(
+            eq(schema.houseCutJobs.status, "running"),
+            sql`${schema.houseCutJobs.leaseUntil} IS NOT NULL AND ${schema.houseCutJobs.leaseUntil} > now()`,
+          ),
+        )
+        .orderBy(asc(schema.houseCutJobs.leaseUntil))
+        .limit(1);
+      if (activeLease) {
+        const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseUntil) ?? 2;
+        await enqueueAsyncJobIfConfigured("house_cut", activeLease.id, { delaySeconds });
+      } else {
+        const [remaining] = await db
+          .select({ id: schema.houseCutJobs.id })
+          .from(schema.houseCutJobs)
+          .where(
+            sql`${schema.houseCutJobs.status} = 'queued' OR (${schema.houseCutJobs.status} = 'running' AND (${schema.houseCutJobs.leaseUntil} IS NULL OR ${schema.houseCutJobs.leaseUntil} <= now()))`,
+          )
+          .limit(1);
+        if (remaining) {
+          await enqueueAsyncJobIfConfigured("house_cut", remaining.id, {
+            delaySeconds: claimed ? 1 : 2,
+          });
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: claimed ? "processed" : "idle_or_busy",
+      };
+    }
+
+    case "character_cutout_dispatch": {
+      const prevRetryAttempt =
+        typeof envelope.payload?.cutoutRetryAttempt === "number"
+          ? envelope.payload.cutoutRetryAttempt
+          : 0;
+      const beforeUnsaved = await countUnsavedReadyCutouts(db);
+      const { submitted } = await dispatchPendingCharacterCutoutsOnce(db);
+      const afterUnsaved = await countUnsavedReadyCutouts(db);
+      const madeProgress = submitted > 0 || afterUnsaved < beforeUnsaved;
+      const nextRetryAttempt = madeProgress ? 0 : prevRetryAttempt + 1;
+      await scheduleCutoutDispatchFollowUp(db, nextRetryAttempt);
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: submitted > 0 ? "submitted" : "idle",
+      };
+    }
+
+    case "character_reference": {
+      await recoverAgentGenerationSlots(db);
+      await processCharacterReference(db, signal);
+      const pollAttempt =
+        typeof envelope.payload?.pollAttempt === "number" ? envelope.payload.pollAttempt : 0;
+      const [targetJob] = await db
+        .select({
+          id: schema.characterReferenceJobs.id,
+          userId: schema.characterReferenceJobs.userId,
+          status: schema.characterReferenceJobs.status,
+          stage: schema.characterReferenceJobs.stage,
+        })
+        .from(schema.characterReferenceJobs)
+        .where(
+          and(
+            eq(schema.characterReferenceJobs.id, envelope.targetId),
+            eq(schema.characterReferenceJobs.status, "queued"),
+            not(expiredCharacterReferenceQueue),
+          ),
+        )
+        .limit(1);
+      if (targetJob) {
+        let delaySeconds: number | null = null;
+        if (targetJob.stage === "background") {
+          await dispatchPendingCharacterCutoutsOnce(db);
+          await scheduleCutoutDispatchFollowUp(db);
+          if (cutoutMode() !== "disabled" || pollAttempt < 2) {
+            delaySeconds = clampDelaySeconds(10 * 2 ** Math.min(pollAttempt, 5), 10, 300);
+          }
+        } else if (targetJob.stage === "waiting") {
+          delaySeconds = await resolveWaitingCharacterReferenceDelaySeconds(
+            db,
+            targetJob.userId,
+            pollAttempt,
+          );
+        } else if (pollAttempt < 6) {
+          delaySeconds = clampDelaySeconds(5 * 2 ** pollAttempt, 4, 300);
+        }
+        if (delaySeconds !== null) {
+          await enqueueAsyncJobIfConfigured("character_reference", targetJob.id, {
+            delaySeconds,
+            payload: { pollAttempt: pollAttempt + 1 },
+          });
+        }
+      } else {
+        const [otherQueued] = await db
+          .select({
+            id: schema.characterReferenceJobs.id,
+            userId: schema.characterReferenceJobs.userId,
+            status: schema.characterReferenceJobs.status,
+            stage: schema.characterReferenceJobs.stage,
+          })
+          .from(schema.characterReferenceJobs)
+          .where(
+            or(
+              and(
+                eq(schema.characterReferenceJobs.status, "queued"),
+                not(expiredCharacterReferenceQueue),
+              ),
+              and(
+                eq(schema.characterReferenceJobs.status, "processing"),
+                sql`(${schema.characterReferenceJobs.leaseUntil} IS NULL OR ${schema.characterReferenceJobs.leaseUntil}::timestamptz <= now())`,
+              ),
+            ),
+          )
+          .orderBy(asc(sql`${schema.characterReferenceJobs.updatedAt}::timestamptz`), asc(schema.characterReferenceJobs.id))
+          .limit(1);
+        if (otherQueued) {
+          let delaySeconds: number | null = 2;
+          if (otherQueued.status === "queued" && otherQueued.stage === "waiting") {
+            delaySeconds = await resolveWaitingCharacterReferenceDelaySeconds(
+              db,
+              otherQueued.userId,
+              0,
+            );
+          } else if (otherQueued.status === "queued" && otherQueued.stage === "background") {
+            delaySeconds = 10;
+          }
+          if (delaySeconds !== null) {
+            await enqueueAsyncJobIfConfigured("character_reference", otherQueued.id, {
+              delaySeconds,
+            });
+          }
+        } else {
+          const [activeProcessing] = await db
+            .select({
+              id: schema.characterReferenceJobs.id,
+              leaseUntil: schema.characterReferenceJobs.leaseUntil,
+            })
+            .from(schema.characterReferenceJobs)
+            .where(
+              and(
+                eq(schema.characterReferenceJobs.status, "processing"),
+                sql`${schema.characterReferenceJobs.leaseUntil} IS NOT NULL AND ${schema.characterReferenceJobs.leaseUntil}::timestamptz > now()`,
+              ),
+            )
+            .orderBy(sql`${schema.characterReferenceJobs.leaseUntil}::timestamptz ASC`)
+            .limit(1);
+          if (activeProcessing) {
+            const delaySeconds = leaseFollowUpDelaySeconds(activeProcessing.leaseUntil) ?? 2;
+            await enqueueAsyncJobIfConfigured("character_reference", activeProcessing.id, {
+              delaySeconds,
+            });
+          }
+        }
+      }
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "visual_repair": {
+      const owner = randomUUID();
+      const job = await claimVisualMediaJob(db, owner);
+      if (job) {
+        const controller = new AbortController();
+        const combinedSignal = AbortSignal.any([signal, controller.signal]);
+        const expiry = () => new Date(Date.now() + 60_000).toISOString();
+        const heartbeat = setInterval(() => {
+          void db
+            .update(schema.visualRepairJobs)
+            .set({ leaseUntil: expiry() })
+            .where(
+              and(
+                eq(schema.visualRepairJobs.id, job.id),
+                eq(schema.visualRepairJobs.owner, owner),
+                sql`${schema.visualRepairJobs.leaseUntil}::timestamptz > now()`,
+              ),
+            )
+            .returning({ id: schema.visualRepairJobs.id })
+            .then((rows) => {
+              if (!rows.length) controller.abort(new Error("Media lease expired"));
+            })
+            .catch((error) => controller.abort(error));
+        }, 15_000);
+        heartbeat.unref();
+        try {
+          await executeVisualMediaJob(db, job, combinedSignal);
+        } finally {
+          clearInterval(heartbeat);
+        }
+      }
+      const [activeLease] = await db
+        .select({
+          id: schema.visualRepairJobs.id,
+          leaseUntil: schema.visualRepairJobs.leaseUntil,
+        })
+        .from(schema.visualRepairJobs)
+        .where(
+          and(
+            inArray(schema.visualRepairJobs.status, ["rendering", "verifying"]),
+            sql`${schema.visualRepairJobs.leaseUntil} IS NOT NULL AND ${schema.visualRepairJobs.leaseUntil}::timestamptz > now()`,
+          ),
+        )
+        .orderBy(sql`${schema.visualRepairJobs.leaseUntil}::timestamptz ASC`)
+        .limit(1);
+      if (activeLease) {
+        const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseUntil) ?? 2;
+        await enqueueAsyncJobIfConfigured("visual_repair", activeLease.id, { delaySeconds });
+      } else {
+        const [remaining] = await db
+          .select({ id: schema.visualRepairJobs.id })
+          .from(schema.visualRepairJobs)
+          .where(
+            sql`${schema.visualRepairJobs.status} = 'queued' OR (${schema.visualRepairJobs.status} IN ('rendering', 'verifying') AND (${schema.visualRepairJobs.leaseUntil} IS NULL OR ${schema.visualRepairJobs.leaseUntil}::timestamptz <= now()))`,
+          )
+          .limit(1);
+        if (remaining) {
+          await enqueueAsyncJobIfConfigured("visual_repair", remaining.id, {
+            delaySeconds: job ? 1 : 2,
+          });
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: job ? "processed" : "idle_or_busy",
+      };
+    }
+
+    case "audio_track": {
+      const claimed = await runAudioTrack(db, undefined, signal);
+      const [remaining] = await db
+        .select({ id: schema.gameAudioTracks.id })
+        .from(schema.gameAudioTracks)
+        .where(
+          sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
+            AND (${schema.gameAudioTracks.status} = 'queued'
+              OR (${schema.gameAudioTracks.status} = 'running'
+                AND (${schema.gameAudioTracks.leaseExpiresAt} IS NULL OR ${schema.gameAudioTracks.leaseExpiresAt} <= now())))`,
+        )
+        .limit(1);
+      if (remaining) {
+        await enqueueAsyncJobIfConfigured("audio_track", remaining.id, {
+          delaySeconds: claimed ? 1 : 2,
+        });
+      } else {
+        const [activeLease] = await db
+          .select({
+            id: schema.gameAudioTracks.id,
+            leaseExpiresAt: schema.gameAudioTracks.leaseExpiresAt,
+          })
+          .from(schema.gameAudioTracks)
+          .where(
+            sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
+              AND ${schema.gameAudioTracks.status} = 'running'
+              AND ${schema.gameAudioTracks.leaseExpiresAt} IS NOT NULL
+              AND ${schema.gameAudioTracks.leaseExpiresAt} > now()`,
+          )
+          .orderBy(asc(schema.gameAudioTracks.leaseExpiresAt))
+          .limit(1);
+        if (activeLease) {
+          const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseExpiresAt) ?? 2;
+          await enqueueAsyncJobIfConfigured("audio_track", activeLease.id, { delaySeconds });
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: claimed ? "processed" : "idle",
+      };
+    }
+
+    case "agent_screening": {
+      await reconcileScreenedAgents(db);
+      const apiKey = process.env.OPENAI_API_KEY?.trim();
+      if (!apiKey) {
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "skipped_no_api_key" };
+      }
+      const job = await claimAgentScreening(db);
+      if (job) {
+        const controller = new AbortController();
+        const combinedSignal = AbortSignal.any([signal, controller.signal]);
+        const heartbeat = setInterval(() => {
+          void db
+            .update(schema.agentScreenings)
+            .set({ leaseUntil: sql`now() + interval '5 minutes'` })
+            .where(
+              and(
+                eq(schema.agentScreenings.id, job.id),
+                eq(schema.agentScreenings.owner, job.owner!),
+                eq(schema.agentScreenings.status, "running"),
+                sql`${schema.agentScreenings.leaseUntil} > now()`,
+              ),
+            )
+            .returning({ id: schema.agentScreenings.id })
+            .then((rows) => {
+              if (!rows.length) controller.abort();
+            })
+            .catch(() => controller.abort());
+        }, 15_000);
+        heartbeat.unref();
+        try {
+          await executeAgentScreening(db, job, createAgentScreeningProvider(apiKey), combinedSignal);
+        } finally {
+          clearInterval(heartbeat);
+        }
+      }
+      const [remaining] = await db
+        .select({ id: schema.agentScreenings.id })
+        .from(schema.agentScreenings)
+        .where(
+          and(
+            eq(schema.agentScreenings.policyVersion, SCREENING_POLICY_VERSION),
+            or(
+              eq(schema.agentScreenings.status, "pending"),
+              and(
+                eq(schema.agentScreenings.status, "running"),
+                sql`(${schema.agentScreenings.leaseUntil} IS NULL OR ${schema.agentScreenings.leaseUntil} <= now())`,
+              ),
+            ),
+          ),
+        )
+        .limit(1);
+      if (remaining) {
+        await enqueueAsyncJobIfConfigured("agent_screening", remaining.id, { delaySeconds: 1 });
+      } else {
+        let scheduledVisibilityFollowUp = false;
+        if (!job && envelope.targetId !== "sweep") {
+          const visibilityAttempt =
+            typeof envelope.payload?.visibilityAttempt === "number"
+              ? envelope.payload.visibilityAttempt
+              : 0;
+          if (visibilityAttempt < 4) {
+            const [visible] = await db
+              .select({ id: schema.agentScreenings.id })
+              .from(schema.agentScreenings)
+              .where(
+                or(
+                  eq(schema.agentScreenings.contentRevisionId, envelope.targetId),
+                  eq(schema.agentScreenings.id, envelope.targetId),
+                ),
+              )
+              .limit(1);
+            if (!visible) {
+              const backoffSeconds = [2, 5, 15, 30][visibilityAttempt] ?? 15;
+              await enqueueAsyncJobIfConfigured("agent_screening", envelope.targetId, {
+                delaySeconds: backoffSeconds,
+                payload: { visibilityAttempt: visibilityAttempt + 1 },
+              });
+              scheduledVisibilityFollowUp = true;
+            }
+          }
+        }
+        if (!scheduledVisibilityFollowUp) {
+          const [activeLease] = await db
+            .select({
+              id: schema.agentScreenings.id,
+              leaseUntil: schema.agentScreenings.leaseUntil,
+            })
+            .from(schema.agentScreenings)
+            .where(
+              and(
+                eq(schema.agentScreenings.policyVersion, SCREENING_POLICY_VERSION),
+                eq(schema.agentScreenings.status, "running"),
+                sql`${schema.agentScreenings.leaseUntil} IS NOT NULL AND ${schema.agentScreenings.leaseUntil} > now()`,
+              ),
+            )
+            .orderBy(asc(schema.agentScreenings.leaseUntil))
+            .limit(1);
+          if (activeLease) {
+            const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseUntil) ?? 2;
+            await enqueueAsyncJobIfConfigured("agent_screening", activeLease.id, { delaySeconds });
+          }
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: job ? "processed" : "idle",
+      };
+    }
+
+    case "championship_artwork": {
+      const eventId = envelope.targetId !== "all" ? envelope.targetId : undefined;
+      const outcomes = await processChampionshipArtwork(db, eventId ? { eventId } : {});
+      if (eventId) {
+        await finishChampionshipRosterLock(db, eventId).catch(() => undefined);
+        await dispatchPendingCharacterCutoutsOnce(db);
+        await scheduleCutoutDispatchFollowUp(db);
+      }
+      const failedEventIds = new Set(
+        outcomes
+          .filter((outcome) => outcome.status === "retry" && (!eventId || outcome.id === eventId))
+          .map((outcome) => outcome.id),
+      );
+      const pendingArtwork = await db
+        .select({
+          id: schema.championshipArtwork.id,
+          eventId: schema.championshipArtwork.eventId,
+          status: schema.championshipArtwork.status,
+          leaseUntil: schema.championshipArtwork.leaseUntil,
+          nextAttemptAt: schema.championshipArtwork.nextAttemptAt,
+        })
+        .from(schema.championshipArtwork)
+        .innerJoin(
+          schema.championshipEvents,
+          eq(schema.championshipEvents.id, schema.championshipArtwork.eventId),
+        )
+        .where(
+          and(
+            eq(schema.championshipEvents.status, "preparing"),
+            eq(schema.championshipArtwork.selected, true),
+            inArray(schema.championshipArtwork.status, ["queued", "retry", "processing"]),
+            sql`NOT EXISTS (
+              SELECT 1
+              FROM ${schema.visualRenderOperations} vro
+              INNER JOIN ${schema.visualRenderAttempts} vra
+                ON vra.operation_id = vro.id
+              WHERE vro.user_id = ${schema.championshipArtwork.ownerId}
+                AND vro.operation_key IN (
+                  'championship-art:' || ${schema.championshipArtwork.id} || ':body',
+                  'championship-art:' || ${schema.championshipArtwork.id} || ':avatar'
+                )
+                AND vra.reconciliation IS NULL
+                AND (vra.receipt IS NULL OR vra.receipt->>'chargeUncertain' = 'true')
+            )`,
+            sql`NOT (
+              ${schema.championshipArtwork.status} = 'retry'
+              AND ${schema.championshipArtwork.nextAttemptAt} IS NOT NULL
+              AND ${schema.championshipArtwork.lastError} LIKE '%(operation %'
+            )`,
+          ),
+        );
+
+      const nowMs = Date.now();
+      let bestEventId: string | null = null;
+      let bestDelaySeconds: number | null = null;
+
+      for (const row of pendingArtwork) {
+        let candidateDelay: number | null = null;
+        if (row.status === "processing") {
+          candidateDelay = leaseFollowUpDelaySeconds(row.leaseUntil, nowMs) ?? 2;
+        } else if (failedEventIds.has(row.eventId)) {
+          // Event-level field preparation failed (e.g. fewer than 8 available qualifiers); do not tight-loop.
+          candidateDelay = null;
+        } else if (row.status === "queued") {
+          candidateDelay = 2;
+        } else if (row.status === "retry") {
+          if (!row.nextAttemptAt) {
+            candidateDelay = 2;
+          } else {
+            const nextMs = Date.parse(row.nextAttemptAt);
+            candidateDelay = Number.isFinite(nextMs)
+              ? clampDelaySeconds(Math.ceil((nextMs - nowMs) / 1000) + 1, 2, 900)
+              : 15;
+          }
+        }
+        if (
+          candidateDelay !== null
+          && (bestDelaySeconds === null || candidateDelay < bestDelaySeconds)
+        ) {
+          bestDelaySeconds = candidateDelay;
+          bestEventId = row.eventId;
+        }
+      }
+
+      if (bestEventId !== null && bestDelaySeconds !== null) {
+        await enqueueAsyncJobIfConfigured("championship_artwork", bestEventId, {
+          delaySeconds: bestDelaySeconds,
+        });
+      }
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "account_deletion": {
+      await pruneSignupCredentials(db);
+      let processed = 0;
+      while (processed < 10 && !signal.aborted) {
+        const didWork = await processAccountDeletionTask(db);
+        if (!didWork) break;
+        processed += 1;
+      }
+      const [remaining] = await db
+        .select({
+          id: schema.accountDeletionTasks.id,
+          nextAttemptAt: schema.accountDeletionTasks.nextAttemptAt,
+        })
+        .from(schema.accountDeletionTasks)
+        .where(isNull(schema.accountDeletionTasks.completedAt))
+        .orderBy(asc(schema.accountDeletionTasks.nextAttemptAt))
+        .limit(1);
+      if (remaining) {
+        const delaySeconds = clampDelaySeconds(
+          Math.ceil((remaining.nextAttemptAt.getTime() - Date.now()) / 1000),
+          2,
+          900,
+        );
+        await enqueueAsyncJobIfConfigured("account_deletion", remaining.id, {
+          delaySeconds,
+        });
+      }
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "conversion_delivery": {
+      const env = conversionDeliveryEnvFromProcess();
+      await reconcileSignupConversions(db);
+      await deliverPendingConversions(db, env);
+      const followUpSeconds = await nextConversionFollowUpDelaySeconds(db, env);
+      if (followUpSeconds !== null) {
+        await enqueueAsyncJobIfConfigured("conversion_delivery", envelope.targetId, {
+          delaySeconds: followUpSeconds,
+        });
+      }
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "render_dispatch": {
+      const prevRetryAttempt =
+        typeof envelope.payload?.retryAttempt === "number" ? envelope.payload.retryAttempt : 0;
+      await dispatchRenderJobs(db);
+      await dispatchRenderWakes(db);
+      const nowMs = Date.now();
+      const candidateDelays: number[] = [];
+      let needsRetryIncrement = false;
+
+      if (process.env.RENDER_JOB_DISPATCH_URL && process.env.RENDER_JOB_DISPATCH_SECRET) {
+        const [unsubmitted] = await db
+          .select({ id: schema.renderJobs.id })
+          .from(schema.renderJobs)
+          .where(and(eq(schema.renderJobs.state, "queued"), isNull(schema.renderJobs.batchId)))
+          .limit(1);
+        if (unsubmitted) {
+          candidateDelays.push(clampDelaySeconds(30 * 2 ** Math.min(prevRetryAttempt, 5), 15, 900));
+          needsRetryIncrement = true;
+        }
+      }
+
+      const [pendingVerify] = await db
+        .select({ id: schema.renderJobs.id })
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.state, "verifying"))
+        .limit(1);
+      if (pendingVerify) {
+        candidateDelays.push(clampDelaySeconds(5 * 2 ** Math.min(prevRetryAttempt, 4), 5, 60));
+        needsRetryIncrement = true;
+      }
+
+      const activeRenderLeases = await db
+        .select({
+          id: schema.renderJobs.id,
+          state: schema.renderJobs.state,
+          leaseExpiresAt: schema.renderJobs.leaseExpiresAt,
+        })
+        .from(schema.renderJobs)
+        .where(
+          or(
+            inArray(schema.renderJobs.state, ["rendering", "uploading"]),
+            and(
+              eq(schema.renderJobs.state, "queued"),
+              sql`${schema.renderJobs.leaseExpiresAt} IS NOT NULL`,
+            ),
+          ),
+        );
+      for (const row of activeRenderLeases) {
+        const leaseMs = row.leaseExpiresAt ? Date.parse(row.leaseExpiresAt) : NaN;
+        const leaseDelay = Number.isFinite(leaseMs)
+          ? Math.min(900, Math.max(15, Math.ceil((leaseMs - nowMs) / 1000) + 2))
+          : 15;
+        candidateDelays.push(leaseDelay);
+      }
+
+      const activeTrailerMediaLeases = await db
+        .select({
+          leaseExpiresAt: schema.gamePostgameMedia.leaseExpiresAt,
+        })
+        .from(schema.gamePostgameMedia)
+        .where(
+          and(
+            inArray(schema.gamePostgameMedia.status, [
+              "claimed",
+              "rendering",
+              "composing",
+              "uploading",
+            ]),
+            sql`${schema.gamePostgameMedia.leaseExpiresAt} IS NOT NULL`,
+          ),
+        );
+      for (const row of activeTrailerMediaLeases) {
+        const leaseMs = row.leaseExpiresAt ? Date.parse(row.leaseExpiresAt) : NaN;
+        if (Number.isFinite(leaseMs)) {
+          candidateDelays.push(
+            Math.min(900, Math.max(15, Math.ceil((leaseMs - nowMs) / 1000) + 2)),
+          );
+        }
+      }
+
+      const renderExecution = renderExecutionConfig();
+      if (
+        candidateDelays.length === 0
+        && renderExecution.mode === "remote"
+        && renderExecution.targets?.trailer !== "aws-batch"
+        && process.env.POSTGAME_MEDIA_WAKE_URL
+        && process.env.POSTGAME_MEDIA_WAKE_SECRET
+      ) {
+        const [undeliveredWake] = await db
+          .select({ id: schema.postgameMediaWakeOutbox.id })
+          .from(schema.postgameMediaWakeOutbox)
+          .where(isNull(schema.postgameMediaWakeOutbox.deliveredAt))
+          .limit(1);
+        if (undeliveredWake) {
+          candidateDelays.push(clampDelaySeconds(30 * 2 ** Math.min(prevRetryAttempt, 5), 15, 900));
+          needsRetryIncrement = true;
+        }
+      }
+
+      if (candidateDelays.length > 0) {
+        const followUpDelaySeconds = Math.min(...candidateDelays);
+        await enqueueAsyncJobIfConfigured("render_dispatch", envelope.targetId, {
+          delaySeconds: followUpDelaySeconds,
+          ...(needsRetryIncrement ? { payload: { retryAttempt: prevRetryAttempt + 1 } } : {}),
+        });
+      }
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "agent_visual_update": {
+      let userId = typeof envelope.payload?.userId === "string" ? envelope.payload.userId : null;
+      let agentId = typeof envelope.payload?.agentId === "string" ? envelope.payload.agentId : null;
+      const publicBaseUrl =
+        typeof envelope.payload?.publicBaseUrl === "string"
+          ? envelope.payload.publicBaseUrl
+          : process.env.PUBLIC_URL;
+      if (!userId || !agentId) {
+        const [job] = await db
+          .select({
+            userId: schema.agentVisualUpdates.userId,
+            agentId: schema.agentVisualUpdates.agentId,
+          })
+          .from(schema.agentVisualUpdates)
+          .where(
+            and(
+              or(
+                eq(schema.agentVisualUpdates.id, envelope.targetId),
+                eq(schema.agentVisualUpdates.agentId, envelope.targetId),
+              ),
+              inArray(schema.agentVisualUpdates.status, ["queued", "processing"]),
+            ),
+          )
+          .limit(1);
+        if (job) {
+          userId = job.userId;
+          agentId = job.agentId;
+        }
+      }
+      if (!userId || !agentId) {
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "not_found" };
+      }
+      await processAgentVisualUpdate(db, userId, agentId, undefined, publicBaseUrl);
+      await scheduleCutoutDispatchFollowUp(db);
+
+      const [claimableUpdate] = await db
+        .select({
+          id: schema.agentVisualUpdates.id,
+          userId: schema.agentVisualUpdates.userId,
+          agentId: schema.agentVisualUpdates.agentId,
+        })
+        .from(schema.agentVisualUpdates)
+        .where(
+          or(
+            eq(schema.agentVisualUpdates.status, "queued"),
+            and(
+              eq(schema.agentVisualUpdates.status, "processing"),
+              sql`(${schema.agentVisualUpdates.leaseUntil} IS NULL OR ${schema.agentVisualUpdates.leaseUntil}::timestamptz <= now())`,
+            ),
+          ),
+        )
+        .limit(1);
+      if (claimableUpdate) {
+        await enqueueAsyncJobIfConfigured("agent_visual_update", claimableUpdate.id, {
+          delaySeconds: 2,
+          payload: {
+            userId: claimableUpdate.userId,
+            agentId: claimableUpdate.agentId,
+            ...(publicBaseUrl ? { publicBaseUrl } : {}),
+          },
+        });
+      } else {
+        const [activeLease] = await db
+          .select({
+            id: schema.agentVisualUpdates.id,
+            userId: schema.agentVisualUpdates.userId,
+            agentId: schema.agentVisualUpdates.agentId,
+            leaseUntil: schema.agentVisualUpdates.leaseUntil,
+          })
+          .from(schema.agentVisualUpdates)
+          .where(
+            and(
+              eq(schema.agentVisualUpdates.status, "processing"),
+              sql`${schema.agentVisualUpdates.leaseUntil} IS NOT NULL AND ${schema.agentVisualUpdates.leaseUntil}::timestamptz > now()`,
+            ),
+          )
+          .orderBy(sql`${schema.agentVisualUpdates.leaseUntil}::timestamptz ASC`)
+          .limit(1);
+        if (activeLease) {
+          const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseUntil) ?? 2;
+          await enqueueAsyncJobIfConfigured("agent_visual_update", activeLease.id, {
+            delaySeconds,
+            payload: {
+              userId: activeLease.userId,
+              agentId: activeLease.agentId,
+              ...(publicBaseUrl ? { publicBaseUrl } : {}),
+            },
+          });
+        }
+      }
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "avatar_generation": {
+      const publicBaseUrl =
+        typeof envelope.payload?.publicBaseUrl === "string"
+          ? envelope.payload.publicBaseUrl
+          : process.env.PUBLIC_URL;
+      await completeAvatarGenerationRequest(db, envelope.targetId, { publicBaseUrl });
+      const activeAvatars = await db
+        .select({
+          id: schema.avatarGenerationRequests.id,
+          status: schema.avatarGenerationRequests.status,
+          updatedAt: schema.avatarGenerationRequests.updatedAt,
+        })
+        .from(schema.avatarGenerationRequests)
+        .where(inArray(schema.avatarGenerationRequests.status, ["queued", "processing"]))
+        .orderBy(asc(sql`${schema.avatarGenerationRequests.updatedAt}::timestamptz`))
+        .limit(5);
+      if (activeAvatars.length > 0) {
+        const nowMs = Date.now();
+        let chosen = activeAvatars[0]!;
+        let chosenDelay = 2;
+        for (const candidate of activeAvatars) {
+          let delay = 2;
+          if (candidate.status === "processing") {
+            const updatedMs = Date.parse(candidate.updatedAt);
+            const staleAtMs = Number.isFinite(updatedMs)
+              ? updatedMs + AVATAR_STALE_LEASE_MS
+              : nowMs;
+            delay = clampDelaySeconds(Math.ceil((staleAtMs - nowMs) / 1000) + 2, 2, 900);
+          }
+          if (candidate === activeAvatars[0] || delay < chosenDelay) {
+            chosen = candidate;
+            chosenDelay = delay;
+          }
+        }
+        await enqueueAsyncJobIfConfigured("avatar_generation", chosen.id, {
+          delaySeconds: chosenDelay,
+          ...(publicBaseUrl ? { payload: { publicBaseUrl } } : {}),
+        });
+      }
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "provider_evidence_outbox": {
+      const attemptId = envelope.targetId !== "sweep" ? envelope.targetId : undefined;
+      const result = await reconcileProviderAttemptEvidence(db, { attemptId, limit: 25 });
+      const spendResult = await reconcileProviderAttemptSpend(db, 25);
+      await scheduleProviderEvidenceOutboxFollowUp(db, result, spendResult, envelope.payload);
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "owner_learning_failure_outbox": {
+      const result = await reconcileOwnerLearningFailureEvidence(db, { limit: 10 });
+      await scheduleOwnerLearningFailureOutboxFollowUp(db, result);
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "owner_learning_review": {
+      if (runtime === "lambda" && configuredGameLaunchQueueUrl()) {
+        await enqueueFargateJobIfConfigured("owner_learning_review", envelope.targetId);
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: "delegated_to_fargate",
+        };
+      }
+      const apiKey = process.env.OPENAI_API_KEY?.trim();
+      if (!apiKey || !ownerLearningDeploymentEnabled() || !ownerLearningGenerationEnabled()) {
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "disabled_or_unconfigured" };
+      }
+      const provider = createOwnerLearningOpenAIProvider({ apiKey });
+      let processed = 0;
+      while (!signal.aborted) {
+        const claim = await claimOwnerLearningReview(db);
+        if (!claim) break;
+        await runClaimedOwnerLearningReview(db, claim, {
+          provider,
+          cursorSecret: process.env.JWT_SECRET,
+          signal,
+        });
+        processed += 1;
+      }
+      const failureOutboxResult = await reconcileOwnerLearningFailureEvidence(db, { limit: 10 });
+      await scheduleOwnerLearningFailureOutboxFollowUp(db, failureOutboxResult);
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: processed > 0 ? "processed" : "idle",
+      };
+    }
+
+    case "wakeup_outbox_recovery": {
+      const outbox = await drainCloudWakeupOutbox();
+      if (outbox.remaining > 0) {
+        throw new Error(`Cloud wakeup outbox has ${outbox.remaining} undelivered item(s)`);
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outbox.drained > 0 ? "recovered" : "idle",
+      };
+    }
+
+    case "discord_role_sync":
+    case "discord_announcement":
+      return { kind: envelope.kind, targetId: envelope.targetId, status: "handled_by_discord_queue" };
+  }
+  } finally {
+    await flushPendingCloudDispatches();
+  }
+}

@@ -31,7 +31,9 @@ const enabled = process.env.GAME_ASSETS_MINIO_SMOKE === "1";
   const observedKeys = new Set<string>();
   const observer = {
     async put(key: string, image: Parameters<S3GameAssetStorage["put"]>[1]) { observedKeys.add(key); return storage.put(key, image); },
-    get: (key: string) => storage.get(key), delete: (key: string) => storage.delete(key),
+    get: (key: string) => storage.get(key),
+    getIfPresent: (key: string) => storage.getIfPresent(key),
+    delete: (key: string) => storage.delete(key),
   };
   try {
     const db = testDb.db, id = randomUUID(), wallet = `0x${id.replaceAll("-", "")}`;

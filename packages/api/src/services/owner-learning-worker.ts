@@ -83,6 +83,7 @@ import {
   type PreparedOwnerLearningFailureEvidence,
 } from "./owner-learning-failure-evidence.js";
 import { reconcileOwnerLearningFailureEvidence } from "./owner-learning-failure-reconciliation.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 const OWNER_LEARNING_LEASE_DURATION_MS = 30_000;
 const OWNER_LEARNING_LEASE_MONITOR_INTERVAL_MS = 250;
@@ -1615,6 +1616,11 @@ export async function retryOwnerLearningReview(
       occurredAt: event.occurredAt,
     });
     return true;
+  }).then((retried) => {
+    if (retried) {
+      fireAndForgetAsyncJob("owner_learning_review", input.reviewId);
+    }
+    return retried;
   });
 }
 

@@ -50,9 +50,18 @@ export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:st
   return files.length ? renderJobView(job):queueRenderJob(db,job.id);
 }
 
+function binaryImageContentType(bytes:Uint8Array) {
+  return bytes[0]===0xff?"image/jpeg":Buffer.from(bytes.subarray(0,4)).toString("ascii")==="RIFF"?"image/webp":"image/png";
+}
+
 /** Collect structured media references using the renderer's typed URL traversal. */
 function mediaPaths(value:unknown,key="",parent="",found=new Set<string>()):Set<string> {
-  if(typeof value==="string"&&(/url$|^src$/i.test(key)||/wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent))&&value.startsWith("/api/"))found.add(value);
+  if(typeof value==="string"&&(/url$|^src$/i.test(key)||/wolfForms|portraits|fullBodies|fullBodyReferences|^backgroundImage$/.test(key)||/wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent))) {
+    if(value.startsWith("/api/"))found.add(value);
+    else if(/^https?:\/\//.test(value)&&URL.canParse(value)) {
+      const u=new URL(value);if(u.pathname.startsWith("/api/"))found.add(u.pathname+u.search);
+    }
+  }
   else if(Array.isArray(value))value.forEach(v=>mediaPaths(v,key,parent,found));
   else if(value&&typeof value==="object")Object.entries(value).forEach(([k,v])=>mediaPaths(v,k,key,found));
   return found;
@@ -61,7 +70,14 @@ function mediaPaths(value:unknown,key="",parent="",found=new Set<string>()):Set<
 export async function readProductionRenderMedia(db:DrizzleDB,descriptor:ProductionExportDescriptor,source:unknown,audio:unknown,path:string) {
   const allowed=mediaPaths(source);mediaPaths(audio,"","",allowed);
   if(!allowed.has(path))throw new RenderJobError("Media is outside this frozen render",404);
-  const url=new URL(path,"http://render.invalid"),root=`/api/admin/production/games/${encodeURIComponent(descriptor.gameId)}`;
+  const url=new URL(path,"http://render.invalid");
+  const agentImageHash=url.search===""?/^\/api\/agent-profiles\/images\/([a-f0-9]{64})$/.exec(url.pathname)?.[1]:undefined;
+  if(agentImageHash) {
+    const [asset]=await loadPayloads(db.select({bytes:schema.agentContentAssets.bytes}).from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash,agentImageHash)));
+    if(!asset)throw new RenderJobError("Frozen media is unavailable",404);
+    return {bytes:new Uint8Array(asset.bytes),contentType:binaryImageContentType(asset.bytes)};
+  }
+  const root=`/api/admin/production/games/${encodeURIComponent(descriptor.gameId)}`;
   if(!url.pathname.startsWith(`${root}/`))throw new RenderJobError("Media is outside this game",404);
   const relative=url.pathname.slice(root.length),id=decodeURIComponent(relative.split("/").at(-1)!);
   if(relative.startsWith("/visual/artifacts/")) {
@@ -74,6 +90,25 @@ export async function readProductionRenderMedia(db:DrizzleDB,descriptor:Producti
     const thinking=typeof descriptor.sourceSnapshot.thinking==="boolean"?descriptor.sourceSnapshot.thinking:descriptor.selection.thinking;
     const bytes=await readPublishedAudioBytes(db,descriptor.gameId,id,descriptor.audience,thinking,true);
     if(bytes)return {bytes:new Uint8Array(bytes),contentType:"audio/mpeg"};
+  }
+  throw new RenderJobError("Frozen media is unavailable",404);
+}
+
+/** Assigned trailer workers can read public character images referenced by their frozen trailer snapshot. */
+export async function readTrailerRenderMedia(db:DrizzleDB,gameId:string,sourceRenderVersion:number|null,path:string) {
+  if(sourceRenderVersion===null)throw new RenderJobError("Trailer source identity is unavailable",404);
+  const [postgame]=await loadPayloads(db.select({snapshot:schema.gamePostgameMedia.renderInputSnapshot,renderVersion:schema.gamePostgameMedia.renderVersion})
+    .from(schema.gamePostgameMedia).where(eq(schema.gamePostgameMedia.gameId,gameId)));
+  if(!postgame||postgame.renderVersion!==sourceRenderVersion||!postgame.snapshot)throw new RenderJobError("Media is outside this frozen render",404);
+  const allowed=mediaPaths(postgame.snapshot);
+  if(!allowed.has(path))throw new RenderJobError("Media is outside this frozen render",404);
+  const url=new URL(path,"http://render.invalid");
+  const agentImageHash=url.search===""?/^\/api\/agent-profiles\/images\/([a-f0-9]{64})$/.exec(url.pathname)?.[1]:undefined;
+  if(agentImageHash) {
+    const [asset]=await loadPayloads(db.select({bytes:schema.agentContentAssets.bytes,isPublic:schema.agentContentAssets.isPublic}).from(schema.agentContentAssets)
+      .where(and(eq(schema.agentContentAssets.hash,agentImageHash),eq(schema.agentContentAssets.isPublic,true))));
+    if(!asset)throw new RenderJobError("Frozen media is unavailable",404);
+    return {bytes:new Uint8Array(asset.bytes),contentType:binaryImageContentType(asset.bytes)};
   }
   throw new RenderJobError("Frozen media is unavailable",404);
 }

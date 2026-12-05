@@ -15,7 +15,8 @@ import { bundledHouseBody } from "@influence/engine/house-character-art";
 import { readLocalUpload, ownedPublicAvatarStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { renderVisualAssetBestEffort } from "./visual-render-journal.js";
 import { readVisualArtifact, storeVisualArtifact } from "./visual-scene-store.js";
-import { CUTOUT_RECIPE } from "./character-cutouts.js";
+import { CUTOUT_RECIPE, cutoutMode } from "./character-cutouts.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import sharp from "sharp";
 
 export class VisualRecoveryRequired extends Error {
@@ -116,8 +117,12 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       await save();
       if (preparedReference && (await sharp(preparedReference).stats()).isOpaque) {
         const member = assets.cast.at(-1)!;
-        await write(tx => tx.insert(schema.characterCutoutDemands).values({ id: crypto.randomUUID(), gameId, playerId: profile.id,
+        const demandId = crypto.randomUUID();
+        await write(tx => tx.insert(schema.characterCutoutDemands).values({ id: demandId, gameId, playerId: profile.id,
           sourceKey: `/api/games/${gameId}/visual/artifacts/${member.referenceArtifactId}`, recipe: CUTOUT_RECIPE }).onConflictDoNothing());
+        if (cutoutMode() !== "disabled") {
+          fireAndForgetAsyncJob("character_cutout_dispatch", demandId);
+        }
       }
     }
     for (const room of Object.values(VISUAL_ROOMS)) {

@@ -11,6 +11,7 @@ import type {
 import { AGENT_GENDER_LABELS, isAgentGender, type AgentGender } from "../lib/agent-gender.js";
 import { createOpaqueAvatarStorageKey } from "../lib/avatar-storage-keys.js";
 import { storePublicAvatarImage } from "../lib/storage.js";
+import { configuredAsyncJobsQueueUrl, fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 const AVATAR_GENERATION_PURPOSE = "agent_profile_completion";
 const KATANA_BASE_URL = "https://kat.imgnai.com";
@@ -298,6 +299,23 @@ export async function requestAndStartDraftAvatarCompletion(
   }, "Background draft avatar completion failed");
 }
 
+function dispatchBackgroundAvatarCompletion(
+  db: DrizzleDB,
+  generationRequestId: string,
+  options: AvatarCompletionStartOptions,
+  warning: string,
+): void {
+  if (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" && configuredAsyncJobsQueueUrl()) {
+    fireAndForgetAsyncJob("avatar_generation", generationRequestId, {
+      payload: options.publicBaseUrl ? { publicBaseUrl: options.publicBaseUrl } : undefined,
+    });
+    return;
+  }
+  void completeAvatarGenerationRequest(db, generationRequestId, options).catch((error) => {
+    console.warn(`[avatar-generation] ${warning}:`, error);
+  });
+}
+
 function startAcceptedAvatarCompletion(
   db: DrizzleDB,
   read: AvatarCompletionRead,
@@ -305,9 +323,7 @@ function startAcceptedAvatarCompletion(
   warning: string,
 ): AvatarCompletionRead {
   if (read.status === "accepted" && !options.processImmediately && read.generationRequestId) {
-    void completeAvatarGenerationRequest(db, read.generationRequestId, options).catch((error) => {
-      console.warn(`[avatar-generation] ${warning}:`, error);
-    });
+    dispatchBackgroundAvatarCompletion(db, read.generationRequestId, options, warning);
   }
   return read;
 }
@@ -326,9 +342,7 @@ export async function resumeOwnedDraftAvatarCompletion(
 
   if (request.status === "queued"
     || (request.status === "processing" && isStaleActiveGeneration(request, options))) {
-    void completeAvatarGenerationRequest(db, request.id, options).catch((error) => {
-      console.warn("[avatar-generation] Failed to resume draft avatar completion:", error);
-    });
+    dispatchBackgroundAvatarCompletion(db, request.id, options, "Failed to resume draft avatar completion");
   }
   return generationRead(request);
 }
@@ -347,9 +361,7 @@ export async function resumeOwnedAttachedAvatarCompletions(
   ));
   for (const request of requests) {
     if (request.status !== "queued" && !isStaleActiveGeneration(request, options)) continue;
-    void completeAvatarGenerationRequest(db, request.id, options).catch((error) => {
-      console.warn("[avatar-generation] Failed to resume attached avatar completion:", error);
-    });
+    dispatchBackgroundAvatarCompletion(db, request.id, options, "Failed to resume attached avatar completion");
   }
 }
 

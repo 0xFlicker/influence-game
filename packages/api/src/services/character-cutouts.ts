@@ -1,10 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
+import { GetObjectCommand, HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import sharp from "sharp";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { payloadHash, readPayload, storeImage } from "./payload-storage.js";
+import { objectStorageBucket, objectStorageClient, objectStorageProvider } from "../lib/object-storage-config.js";
+import { decodePayloadReference, payloadHash, readPayload, storeImage, type StoredPayload } from "./payload-storage.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
 import { saveReadyCharacterArt } from "./character-art-save.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 export const CUTOUT_RECIPE = "birefnet-general-58f621f0-rembg2.0.86-r1";
 export const CUTOUT_MAX_BYTES = 32 * 1024 * 1024;
@@ -39,6 +43,9 @@ export async function enqueueCutout(db: DrizzleDB, bytes: Buffer, privateSource 
   }).onConflictDoUpdate({ target: [jobs.sourceHash, jobs.recipe], set: { privateSource: sql`${jobs.privateSource} OR ${privateSource}` } });
   const [job] = await db.select().from(jobs).where(and(eq(jobs.sourceHash, source.sha256), eq(jobs.recipe, CUTOUT_RECIPE)));
   if (!job) throw new Error("Cutout enqueue lost its durable reference");
+  if (job.status === "pending") {
+    fireAndForgetAsyncJob("character_cutout_dispatch", job.id);
+  }
   return job;
 }
 
@@ -156,5 +163,179 @@ export async function acceptCutout(db: DrizzleDB, id: string, token: string, byt
   if (!finished) return false;
   try { await saveReadyCharacterArt(db, id); }
   catch (error) { console.error("[character-art] Finished image retained; saving will retry", { jobId: id, error }); }
+  return true;
+}
+
+export function usesDirectS3CutoutTransfer(): boolean {
+  return cutoutMode() === "aws-batch" && objectStorageProvider() === "aws_s3";
+}
+
+export async function presignCutoutSourceUrl(source: StoredPayload): Promise<string> {
+  const client = objectStorageClient("data");
+  const bucket = objectStorageBucket("data");
+  return getSignedUrl(
+    client,
+    new GetObjectCommand({ Bucket: bucket, Key: source.key }),
+    { expiresIn: 300 },
+  );
+}
+
+export interface DirectCutoutDeclaration {
+  sha256: string;
+  byteLength: number;
+  width: number;
+  height: number;
+  hasForeground: boolean;
+  hasTransparentBackground: boolean;
+}
+
+export async function createDirectCutoutUploadTarget(
+  db: DrizzleDB,
+  id: string,
+  token: string,
+  declaration: DirectCutoutDeclaration,
+) {
+  const job = await authorizedCutout(db, id, token);
+  if (!job) return null;
+  if (!/^[a-f0-9]{64}$/.test(declaration.sha256)) {
+    throw new Error("Invalid cutout SHA-256 digest");
+  }
+  if (!Number.isSafeInteger(declaration.byteLength) || declaration.byteLength <= 0 || declaration.byteLength > CUTOUT_MAX_BYTES) {
+    throw new Error("Cutout exceeds image upload limit");
+  }
+  if (declaration.width !== job.width || declaration.height !== job.height) {
+    throw new Error("Cutout must be RGBA PNG with source dimensions");
+  }
+  if (!declaration.hasForeground || !declaration.hasTransparentBackground) {
+    throw new Error("Cutout must contain foreground and transparent background");
+  }
+
+  const key = `payloads/v1/binary/${declaration.sha256}`;
+  const checksumBase64 = Buffer.from(declaration.sha256, "hex").toString("base64");
+  const uploadUrl = await getSignedUrl(
+    objectStorageClient("data"),
+    new PutObjectCommand({
+      Bucket: objectStorageBucket("data"),
+      Key: key,
+      ContentType: "image/png",
+      ContentLength: declaration.byteLength,
+      ChecksumSHA256: checksumBase64,
+      IfNoneMatch: "*",
+    }),
+    { expiresIn: 300, unhoistableHeaders: new Set(["x-amz-checksum-sha256"]) },
+  );
+  return {
+    key,
+    uploadUrl,
+    uploadHeaders: {
+      "Content-Type": "image/png",
+      "Content-Length": String(declaration.byteLength),
+      "x-amz-checksum-sha256": checksumBase64,
+      "If-None-Match": "*",
+    },
+  };
+}
+
+export interface DirectCutoutFinalizeOptions {
+  s3Client?: {
+    send(command: HeadObjectCommand): Promise<{
+      ContentLength?: number;
+      ContentType?: string;
+      ChecksumSHA256?: string;
+    }>;
+  };
+  bucket?: string;
+}
+
+export async function finalizeDirectCutoutUpload(
+  db: DrizzleDB,
+  id: string,
+  token: string,
+  declaration: DirectCutoutDeclaration,
+  options: DirectCutoutFinalizeOptions = {},
+): Promise<boolean> {
+  const job = await authorizedCutout(db, id, token);
+  if (!job) return false;
+  if (!/^[a-f0-9]{64}$/.test(declaration.sha256)) {
+    throw new Error("Invalid cutout SHA-256 digest");
+  }
+  if (!Number.isSafeInteger(declaration.byteLength) || declaration.byteLength <= 0 || declaration.byteLength > CUTOUT_MAX_BYTES) {
+    throw new Error("Cutout exceeds image upload limit");
+  }
+  if (declaration.width !== job.width || declaration.height !== job.height) {
+    throw new Error("Cutout must be RGBA PNG with source dimensions");
+  }
+  if (!declaration.hasForeground || !declaration.hasTransparentBackground) {
+    throw new Error("Cutout must contain foreground and transparent background");
+  }
+
+  const key = `payloads/v1/binary/${declaration.sha256}`;
+  const s3Client = options.s3Client ?? objectStorageClient("data");
+  const bucket = options.bucket ?? objectStorageBucket("data");
+  const head = await s3Client.send(
+    new HeadObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      ChecksumMode: "ENABLED",
+    }),
+  );
+  if (
+    typeof head.ContentLength !== "number"
+    || !Number.isSafeInteger(head.ContentLength)
+    || head.ContentLength <= 0
+    || head.ContentLength > CUTOUT_MAX_BYTES
+  ) {
+    throw new Error("Cutout exceeds image upload limit");
+  }
+  if (head.ContentLength !== declaration.byteLength) {
+    throw new Error("Cutout S3 object length mismatch");
+  }
+  const contentType = head.ContentType?.split(";")[0]?.trim().toLowerCase();
+  if (contentType !== "image/png" && contentType !== "application/octet-stream") {
+    throw new Error("Cutout S3 object must be image/png or application/octet-stream");
+  }
+  if (head.ChecksumSHA256) {
+    const actualSha256 = Buffer.from(head.ChecksumSHA256, "base64").toString("hex");
+    if (actualSha256 !== declaration.sha256) {
+      throw new Error("Cutout S3 object checksum mismatch");
+    }
+  }
+
+  const image = decodePayloadReference({
+    storage: "private-payload-v1",
+    key,
+    codec: "binary",
+    sha256: declaration.sha256,
+    byteLength: declaration.byteLength,
+    storedSha256: declaration.sha256,
+    storedByteLength: declaration.byteLength,
+  }) as StoredPayload<Buffer>;
+
+  const [finished] = await db
+    .update(jobs)
+    .set({
+      image,
+      status: "ready",
+      readyAt: sql`clock_timestamp()`,
+      artSavedAt: null,
+      tokenHash: null,
+      leaseUntil: null,
+      error: null,
+    })
+    .where(
+      and(
+        eq(jobs.id, id),
+        eq(jobs.status, "running"),
+        eq(jobs.tokenHash, cutoutTokenHash(token)),
+        sql`${jobs.leaseUntil} > now()`,
+      ),
+    )
+    .returning({ id: jobs.id });
+  if (!finished) return false;
+  try {
+    await saveReadyCharacterArt(db, id);
+  } catch (error) {
+    console.error("[character-art] Finished image retained; saving will retry", { jobId: id, error });
+  }
   return true;
 }

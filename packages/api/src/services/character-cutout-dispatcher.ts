@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { operationalError } from "@influence/engine/operational-errors";
 import { BatchClient, SubmitJobCommand } from "@aws-sdk/client-batch";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createCharacterCutoutRoutes } from "../routes/character-cutouts.js";
-import { cutoutMode, expireCutoutLeases, prepareCutoutDemands, reserveCutout } from "./character-cutouts.js";
+import { CUTOUT_RECIPE, cutoutMode, expireCutoutLeases, prepareCutoutDemands, reserveCutout } from "./character-cutouts.js";
 
 export interface LocalCutoutRunner {
   run(job: { jobId: string; token: string; apiUrl: string; image: string; containerName: string }): Promise<number>;
@@ -152,4 +152,184 @@ export function startCharacterCutoutDispatcher(
       client?.destroy();
     },
   };
+}
+
+/**
+ * Stateless one-shot cutout dispatcher for AWS Lambda (`HouseJobWorker`).
+ * Prepares cutout demands, expires stale leases, and submits up to 2 pending
+ * jobs to AWS Batch without starting an open-ended timer.
+ */
+export async function dispatchPendingCharacterCutoutsOnce(
+  db: DrizzleDB,
+  options: { batchClient?: BatchClient } = {},
+): Promise<{ submitted: number }> {
+  const mode = cutoutMode();
+  if (mode !== "disabled") await expireCutoutLeases(db);
+  await prepareCutoutDemands(db);
+  if (mode !== "aws-batch") return { submitted: 0 };
+
+  const ownedClient = options.batchClient ? null : new BatchClient({ region: process.env.AWS_REGION });
+  const client = options.batchClient ?? ownedClient!;
+  let submitted = 0;
+  try {
+    const maxConcurrent = 2;
+    const active = await db
+      .select({ id: schema.characterCutouts.id })
+      .from(schema.characterCutouts)
+      .where(inArray(schema.characterCutouts.status, ["submitted", "running"]));
+    const pending = await db
+      .select({ id: schema.characterCutouts.id })
+      .from(schema.characterCutouts)
+      .where(eq(schema.characterCutouts.status, "pending"))
+      .orderBy(asc(schema.characterCutouts.createdAt))
+      .limit(Math.max(0, maxConcurrent - active.length));
+    for (const row of pending) {
+      const reservation = await reserveCutout(db, row.id);
+      if (!reservation) continue;
+      try {
+        const result = await client.send(
+          new SubmitJobCommand({
+            jobName: `cutout-${row.id}-${reservation.job.attempts}`,
+            jobQueue: process.env.CUTOUT_BATCH_QUEUE!,
+            jobDefinition: process.env.CUTOUT_BATCH_JOB_DEFINITION!,
+            containerOverrides: {
+              environment: [
+                { name: "CUTOUT_API_URL", value: process.env.CUTOUT_API_URL! },
+                { name: "CUTOUT_JOB_ID", value: row.id },
+                { name: "CUTOUT_JOB_TOKEN", value: reservation.token },
+              ],
+            },
+          }),
+          { abortSignal: AbortSignal.timeout(30_000) },
+        );
+        await db
+          .update(schema.characterCutouts)
+          .set({ batchJobId: result.jobId ?? null })
+          .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+        submitted += 1;
+      } catch (error) {
+        console.error(
+          "[worker-error]",
+          operationalError("cutout-dispatcher", "batch_submission_unconfirmed", "Batch submission is unconfirmed. The job will wait for claim or expiry.", error, { job_id: row.id }),
+        );
+        await db
+          .update(schema.characterCutouts)
+          .set({ error: "Batch submission unconfirmed; waiting for claim or expiry" })
+          .where(and(eq(schema.characterCutouts.id, row.id), eq(schema.characterCutouts.tokenHash, reservation.job.tokenHash!)));
+      }
+    }
+    return { submitted };
+  } finally {
+    ownedClient?.destroy();
+  }
+}
+
+/**
+ * Computes the next bounded SQS delay (in seconds) required to keep cutout work
+ * progressing on scale-to-zero runtimes:
+ * - Unprepared demands or pending cutouts with open concurrency slots -> 2s (or bounded backoff if stalled)
+ * - Ready cutouts awaiting public/private character art save -> 15..300s bounded backoff, stopping once exhausted
+ * - Submitted/running cutouts -> bounded hop up to earliest `leaseUntil` (capped at 900s)
+ *   so unconfirmed Batch submissions or crashed workers always reach `expireCutoutLeases()`.
+ */
+export async function nextCharacterCutoutDispatchDelaySeconds(
+  db: DrizzleDB,
+  options: { retryAttempt?: number } = {},
+): Promise<number | null> {
+  const mode = cutoutMode();
+  if (mode === "disabled") return null;
+
+  const retryAttempt = Math.max(0, Math.floor(options.retryAttempt ?? 0));
+
+  const [unpreparedDemand] = await db
+    .select({ id: schema.characterCutoutDemands.id })
+    .from(schema.characterCutoutDemands)
+    .where(
+      and(
+        eq(schema.characterCutoutDemands.recipe, CUTOUT_RECIPE),
+        isNull(schema.characterCutoutDemands.cutoutId),
+        isNull(schema.characterCutoutDemands.error),
+      ),
+    )
+    .limit(1);
+  if (unpreparedDemand) {
+    if (retryAttempt === 0) return 2;
+    if (retryAttempt < 6) return Math.min(300, 15 * 2 ** (retryAttempt - 1));
+  }
+
+  const activeRows = await db
+    .select({
+      id: schema.characterCutouts.id,
+      delaySeconds: sql<number>`GREATEST(
+        15,
+        LEAST(
+          900,
+          CEIL(EXTRACT(EPOCH FROM (COALESCE(${schema.characterCutouts.leaseUntil}, now()) - now()))) + 2
+        )
+      )::int`,
+    })
+    .from(schema.characterCutouts)
+    .where(inArray(schema.characterCutouts.status, ["submitted", "running"]));
+
+  if (mode === "aws-batch" && activeRows.length < 2) {
+    const [pendingRow] = await db
+      .select({ id: schema.characterCutouts.id })
+      .from(schema.characterCutouts)
+      .where(
+        and(
+          eq(schema.characterCutouts.status, "pending"),
+          lt(schema.characterCutouts.attempts, 3),
+        ),
+      )
+      .limit(1);
+    if (pendingRow) {
+      if (retryAttempt === 0) return 2;
+      if (retryAttempt < 6) return Math.min(300, 15 * 2 ** (retryAttempt - 1));
+    }
+  }
+
+  const [unsavedReady] = await db
+    .select({
+      id: schema.characterCutouts.id,
+      saveError: schema.characterCutouts.saveError,
+      readyAt: schema.characterCutouts.readyAt,
+      createdAt: schema.characterCutouts.createdAt,
+      artSaveAttemptedAt: schema.characterCutouts.artSaveAttemptedAt,
+    })
+    .from(schema.characterCutouts)
+    .where(
+      and(
+        eq(schema.characterCutouts.status, "ready"),
+        isNull(schema.characterCutouts.artSavedAt),
+      ),
+    )
+    .orderBy(
+      sql`coalesce(${schema.characterCutouts.artSaveAttemptedAt}, ${schema.characterCutouts.readyAt}, ${schema.characterCutouts.createdAt}) ASC`,
+      asc(schema.characterCutouts.id),
+    )
+    .limit(1);
+  if (unsavedReady) {
+    const baseMs = (unsavedReady.readyAt ?? unsavedReady.createdAt).getTime();
+    const attemptedMs = unsavedReady.artSaveAttemptedAt?.getTime() ?? baseMs;
+    const elapsedSec = Math.max(0, (attemptedMs - baseMs) / 1000);
+    const exhaustedByAttempts = retryAttempt >= 6;
+    const exhaustedByAge = Boolean(unsavedReady.saveError) && elapsedSec >= 1800;
+    if (!exhaustedByAttempts && !exhaustedByAge) {
+      if (!unsavedReady.saveError && retryAttempt === 0) {
+        return 15;
+      }
+      const attemptBackoff = Math.min(300, 15 * 2 ** Math.min(retryAttempt, 5));
+      const ageBackoff =
+        unsavedReady.saveError && elapsedSec >= 10
+          ? Math.min(300, Math.max(30, Math.ceil(elapsedSec * 2)))
+          : 15;
+      return Math.max(attemptBackoff, ageBackoff);
+    }
+  }
+
+  if (activeRows.length > 0) {
+    return Math.min(...activeRows.map((row) => row.delaySeconds));
+  }
+
+  return null;
 }

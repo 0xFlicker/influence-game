@@ -197,16 +197,18 @@ async function loadDispatchState(tx: DrizzleTransaction, scope: ProviderHealthSc
 }
 
 async function expireRouteCooldown(tx: DrizzleTransaction, scope: ProviderHealthScope): Promise<void> {
-  if (scope.scopeKind === "entry") {
+  if (scope.scopeKind === "entry" || scope.scopeKind === "provider") {
     const now = await databaseNow(tx);
     // Conditional UPDATE before the shared read avoids lock upgrades between
     // concurrent admissions. Healthy routes retain parallel shared readers.
+    // Manual, authentication, and configuration breakers omit cooldownUntil /
+    // transient reasons and remain sticky until explicitly probed or cleared.
     const [expired] = await tx.update(schema.providerHealthStates).set({ state: "closed", reason: null,
       revision: sql`${schema.providerHealthStates.revision} + 1`, consecutiveFailureCount: 0,
       windowStartedAt: null, openedAt: null, cooldownUntil: null, updatedAt: now })
       .where(and(eq(schema.providerHealthStates.scopeKey, scope.scopeKey), eq(schema.providerHealthStates.state, "open"),
         sql`${schema.providerHealthStates.reason} IN ('service_error', 'transport_timeout', 'transport_error', 'rate_limit')`,
-        sql`${schema.providerHealthStates.cooldownUntil}::timestamptz <= ${now}::timestamptz`)).returning();
+        sql`${schema.providerHealthStates.cooldownUntil} IS NOT NULL AND ${schema.providerHealthStates.cooldownUntil}::timestamptz <= ${now}::timestamptz`)).returning();
     if (expired) await appendHealthEvent(tx, expired, "cooldown_expired", "open");
   }
 }

@@ -11,6 +11,7 @@ import { visualFailurePolicy } from "./visual-policy.js";
 import { freezeWerewolfReferences } from "./werewolf-production.js";
 import { werewolfVariantCast, WEREWOLF_FORM_REVISION } from "./werewolf-scene-plan.js";
 import type { VisualTransaction } from "./visual-execution-boundary.js";
+import { fireAndForgetAsyncJob, withCloudGameLaunch } from "./cloud-job-dispatcher.js";
 export type WerewolfVisualWork = {
   kind: "scene";
   descriptor: WerewolfSceneDescriptor;
@@ -96,36 +97,51 @@ export async function readPublishedWerewolfRepair(db: DrizzleDB | VisualTransact
   });
   return selected ? { ...selected.version, publicationId: selected.publication.id } : null;
 }
+function canExecuteGamesLocally(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    env.HOUSE_RUNTIME_PLATFORM !== "aws-lambda"
+    && env.INFLUENCE_API_ROLE === "game-worker"
+    && !env.GAME_TASKS_TABLE_NAME?.trim()
+  );
+}
+
 export async function resumeWerewolfVisualGame(db: DrizzleDB, gameId: string, operatorId: string) {
-  await db.transaction(async (tx) => {
-    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
-    const pause = await readWerewolfVisualPause(tx, gameId);
-    if (!game || !pause)
-      throw new Error("Game is not paused for visual repair");
-    const config = JSON.parse(game.config);
-    const repaired = pause.work.kind === "scene" ? await readPublishedWerewolfRepair(tx, gameId, pause.work.descriptor) : null;
-    if (visualFailurePolicy(config) === "require_visuals") {
-      if (pause.work.kind === "scene") {
-        if (!repaired)
-          throw new Error("Review and publish the required scene before resuming");
+  const runResume = () =>
+    db.transaction(async (tx) => {
+      const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
+      const pause = await readWerewolfVisualPause(tx, gameId);
+      if (!game || !pause)
+        throw new Error("Game is not paused for visual repair");
+      const config = JSON.parse(game.config);
+      const repaired = pause.work.kind === "scene" ? await readPublishedWerewolfRepair(tx, gameId, pause.work.descriptor) : null;
+      if (visualFailurePolicy(config) === "require_visuals") {
+        if (pause.work.kind === "scene") {
+          if (!repaired)
+            throw new Error("Review and publish the required scene before resuming");
+        }
+        else {
+          const [assets] = await tx.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId));
+          const source = assets?.cast.find(member => pause.work.kind === "form" && member.id === pause.work.playerId)?.referenceArtifactId;
+          if (!source)
+            throw new Error("Frozen wolf reference missing");
+          const [form] = await tx.select().from(schema.visualCharacterVariants).where(and(eq(schema.visualCharacterVariants.gameId, gameId), eq(schema.visualCharacterVariants.playerId, pause.work.playerId), eq(schema.visualCharacterVariants.sourceArtifactId, source), eq(schema.visualCharacterVariants.revision, WEREWOLF_FORM_REVISION))).limit(1);
+          if (!form)
+            throw new Error("Repair the required wolf form before resuming");
+        }
       }
-      else {
-        const [assets] = await tx.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId));
-        const source = assets?.cast.find(member => pause.work.kind === "form" && member.id === pause.work.playerId)?.referenceArtifactId;
-        if (!source)
-          throw new Error("Frozen wolf reference missing");
-        const [form] = await tx.select().from(schema.visualCharacterVariants).where(and(eq(schema.visualCharacterVariants.gameId, gameId), eq(schema.visualCharacterVariants.playerId, pause.work.playerId), eq(schema.visualCharacterVariants.sourceArtifactId, source), eq(schema.visualCharacterVariants.revision, WEREWOLF_FORM_REVISION))).limit(1);
-        if (!form)
-          throw new Error("Repair the required wolf form before resuming");
-      }
-    }
-    const [active] = await loadPayloads(tx.select().from(schema.visualRepairJobs).where(and(eq(schema.visualRepairJobs.gameId, gameId), sql`${schema.visualRepairJobs.status} IN ('queued','rendering','verifying')`)));
-    if (active)
-      throw new Error("Wait for the active repair before resuming");
-    const { visualPause: _pause, ...next } = config;
-    await tx.update(schema.games).set({ status: "in_progress", endedAt: null, config: JSON.stringify({ ...next, visualRecoveryPublications: [...new Set([...(config.visualRecoveryPublications ?? []), ...(repaired ? [repaired.publicationId] : [])])] }) }).where(eq(schema.games.id, gameId));
-    await recordVisualOperationEvent(tx, gameId, `visual-resume:${pause.id}`, { kind: "resumed", outcome: "pending", boundarySequence: pause.boundarySequence, message: `${operatorId} requested resume from the committed visual boundary` });
-  });
+      const [active] = await loadPayloads(tx.select().from(schema.visualRepairJobs).where(and(eq(schema.visualRepairJobs.gameId, gameId), sql`${schema.visualRepairJobs.status} IN ('queued','rendering','verifying')`)));
+      if (active)
+        throw new Error("Wait for the active repair before resuming");
+      const { visualPause: _pause, ...next } = config;
+      await tx.update(schema.games).set({ status: "in_progress", endedAt: null, config: JSON.stringify({ ...next, visualRecoveryPublications: [...new Set([...(config.visualRecoveryPublications ?? []), ...(repaired ? [repaired.publicationId] : [])])] }) }).where(eq(schema.games.id, gameId));
+      await recordVisualOperationEvent(tx, gameId, `visual-resume:${pause.id}`, { kind: "resumed", outcome: "pending", boundarySequence: pause.boundarySequence, message: `${operatorId} requested resume from the committed visual boundary` });
+    });
+
+  if (canExecuteGamesLocally()) {
+    await runResume();
+    return;
+  }
+  await withCloudGameLaunch(gameId, "exact_launch", runResume);
 }
 /** Form-only jobs use the existing leased media worker without inventing a meeting scene. */
 export async function queueWerewolfFormRepair(db: DrizzleDB, gameId: string, operatorId: string, pauseId: string, requestId: string, imageModel?: import("@influence/engine/visual-mode").VisualImageModelId) {
@@ -152,5 +168,8 @@ export async function queueWerewolfFormRepair(db: DrizzleDB, gameId: string, ope
       throw new Error("A repair is already running for this game");
     await tx.insert(schema.visualRepairJobs).values(await storeFields({ id: requestId, gameId, sceneId: null, reusePrefix: pause.id, version: 1, operatorId, mode: "forms", plan, renderContext: { style: "", roomName: "Wolf form", roomDirection: "", ...(imageModel ? { imageModel } : {}) }, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
     return { jobId: requestId, status: "queued" };
+  }).then((result) => {
+    if (result.status === "queued") fireAndForgetAsyncJob("visual_repair", result.jobId);
+    return result;
   });
 }

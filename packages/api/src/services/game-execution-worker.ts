@@ -6,10 +6,31 @@ import type { DeploymentAdmissionPhase } from "../db/schema.js";
 
 /**
  * Gateways serve commands, reads, and websocket delivery. Only the game-worker
- * role starts durable-game adoption and execution loops. The per-game lease in
- * game_run_owners, rather than a global worker lease, arbitrates workers.
+ * role starts durable-game adoption and execution loops. Dedicated Lambda
+ * job-workers serve SQS/EventBridge pass-through events with no background loops.
+ * The per-game lease in game_run_owners, rather than a global worker lease,
+ * arbitrates game workers.
  */
-export type ApiRuntimeRole = "gateway" | "game-worker";
+export type ApiRuntimeRole = "gateway" | "game-worker" | "job-worker";
+
+export interface ApiRuntimeRoleCapabilities {
+  httpServer: boolean;
+  gameExecution: boolean;
+  backgroundLoops: boolean;
+}
+
+export function getApiRuntimeRoleCapabilities(
+  role: ApiRuntimeRole,
+): ApiRuntimeRoleCapabilities {
+  switch (role) {
+    case "gateway":
+      return { httpServer: true, gameExecution: false, backgroundLoops: true };
+    case "game-worker":
+      return { httpServer: true, gameExecution: true, backgroundLoops: true };
+    case "job-worker":
+      return { httpServer: true, gameExecution: false, backgroundLoops: false };
+  }
+}
 
 export type GameExecutionWorkerRuntime = {
   workerId: string;
@@ -43,8 +64,10 @@ export function readApiRuntimeRole(
   env: Record<string, string | undefined> = process.env,
 ): ApiRuntimeRole {
   const value = env.INFLUENCE_API_ROLE?.trim().toLowerCase() ?? "gateway";
-  if (value === "gateway" || value === "game-worker") return value;
-  throw new Error("INFLUENCE_API_ROLE must be gateway or game-worker");
+  if (value === "gateway" || value === "game-worker" || value === "job-worker") {
+    return value;
+  }
+  throw new Error("INFLUENCE_API_ROLE must be gateway or game-worker (or job-worker)");
 }
 
 export function startGameExecutionWorkerRuntime(): GameExecutionWorkerRuntime {

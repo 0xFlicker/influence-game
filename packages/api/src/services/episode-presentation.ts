@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { actorProviderManifest, createLlmProviderRuntimesFromEnv, createExactStructuredOutputArtifact, executeModelInvocation, ProviderExecutionCoordinator, type ProviderExecutionHooks } from "@influence/engine";
 import { createApiProviderExecutionHooks } from "./provider-call-journal.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { getPublicPostgameMedia } from "./postgame-media.js";
 import { readViewerMedia } from "./visual-media-viewer.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
@@ -179,6 +180,9 @@ export async function queueEpisodeCopy(db: Pick<DrizzleDB, "insert">, gameId: st
     set: { status: "queued", revision: sql`${table.revision} + 1`, leaseToken: null, leaseUntil: null, failure: null, updatedAt: now() },
     setWhere: and(eq(table.locked, false), inArray(table.status, ["failed", "ready"]), force ? undefined : isNull(table.title)),
   }).returning({ id: table.gameId });
+  if (queued.length > 0) {
+    fireAndForgetAsyncJob("episode_name", gameId, { delaySeconds: 1 });
+  }
   return queued.length > 0;
 }
 

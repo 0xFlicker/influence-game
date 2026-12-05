@@ -7,13 +7,24 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { renderDownload } from "../services/render-object-storage.js";
 import {createPostgameMediaWorkerRoutes} from "./postgame-media-worker.js";
 import {readJson} from "../services/payload-storage.js";
-import {readProductionRenderMedia} from "../services/production-render-order.js";
+import {readProductionRenderMedia,readTrailerRenderMedia} from "../services/production-render-order.js";
+import {fireAndForgetAsyncJob} from "../services/cloud-job-dispatcher.js";
 import {renderExecutionConfig,isLocalRenderExecution,localRendererDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker-auth.js";
 import {parseJsonBody} from "../lib/parse-json-body.js";
 import {parseRenderMonitorQuery,readRenderMonitor} from "../services/render-job-monitor.js";
 import { cancelRenderJob, claimRenderJob, failRenderJob, heartbeatRenderJob,
   inputTargets, outputTarget, queueRenderJob, renderExecutionToken, renderJob, RenderJobError, renderJobView,retryRenderJob,requestRenderFinalization,verifyPendingRenderById } from "../services/render-jobs.js";
+
+const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const RENDER_EXECUTION_BEARER_RE = /^Bearer ([a-f0-9]{64})$/;
+
+export function safeUtf8TimingEqual(a: string, b: string): boolean {
+  if (Buffer.byteLength(a, "utf8") !== Buffer.byteLength(b, "utf8")) {
+    return false;
+  }
+  return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
 
 export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExecution}={}) {
   const app=new Hono<AuthEnv>();
@@ -59,11 +70,15 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     return c.json({url:await renderDownload(row.outputKey),expiresAt:new Date(Date.now()+900_000).toISOString(),sha256:row.outputHash,byteLength:row.outputBytes});
   });
   app.use("/api/internal/renders/:id/*",async(c,next)=> {
-    const row=await renderJob(db,c.req.param("id")!);
-    const provided=c.req.header("Authorization")?.replace(/^Bearer /,"") ?? "";
-    const expected=renderExecutionToken(row.id,row.executionId);
-    if(provided.length!==expected.length||!timingSafeEqual(Buffer.from(provided),Buffer.from(expected))) return c.json({error:"Execution authentication required"},401);
     c.header("Cache-Control","no-store");
+    const id=c.req.param("id") ?? "";
+    if(!CANONICAL_UUID_RE.test(id)) return c.json({error:"Invalid render job identifier"},400);
+    const authMatch=RENDER_EXECUTION_BEARER_RE.exec(c.req.header("Authorization") ?? "");
+    if(!authMatch) return c.json({error:"Execution authentication required"},401);
+    const provided=authMatch[1]!;
+    const row=await renderJob(db,id);
+    const expected=renderExecutionToken(row.id,row.executionId);
+    if(!safeUtf8TimingEqual(provided,expected)) return c.json({error:"Execution authentication required"},401);
     await next();
   });
   app.post("/api/internal/renders/:id/claim",async c=> {
@@ -72,6 +87,11 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   });
   app.get("/api/internal/renders/:id/media",async c=> {
     const row=await renderJob(db,c.req.param("id")),input=await readJson(row.input);
+    if(input.workload==="trailer") {
+      if(!["rendering","uploading"].includes(row.state)||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
+      const media=await readTrailerRenderMedia(db,row.gameId,row.sourceRenderVersion,c.req.query("path")??"");
+      c.header("Content-Type",media.contentType);return c.body(media.bytes);
+    }
     if(!("preparation" in input)||row.state!=="rendering"||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
     const media=await readProductionRenderMedia(db,input.preparation.descriptor,input.preparation.source,input.preparation.audio,c.req.query("path")??"");
     c.header("Content-Type",media.contentType);return c.body(media.bytes);
@@ -89,6 +109,7 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     await requestRenderFinalization(db,id,String(b.leaseToken),b.receipt);
     await verifyPendingRenderById(db,id);
     const current=renderJobView(await renderJob(db,id));
+    if(current.state==="verifying")fireAndForgetAsyncJob("render_dispatch",id,{delaySeconds:5});
     return c.json(current,current.state==="succeeded"?200:202);
   });
   app.post("/api/internal/renders/:id/status",async c=>c.json(renderJobView(await renderJob(db,c.req.param("id")))));

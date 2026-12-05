@@ -3,6 +3,10 @@ import { and, eq, lte, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { discordIdPattern } from "../game-mcp/discord-turn.js";
 import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
+import {
+  enqueueDiscordAnnouncementIfConfigured,
+  fireAndForgetDiscordAnnouncement,
+} from "./cloud-job-dispatcher.js";
 
 const jobs = schema.discordAnnouncementJobs;
 const games = schema.games;
@@ -43,6 +47,7 @@ export async function enqueueDiscordAnnouncement(tx: Pick<DrizzleDB, "select" | 
     .from(games).where(eq(games.id, gameId));
   if (!isPublicGame(game)) return;
   await tx.insert(jobs).values({ gameId, kind, channelId }).onConflictDoNothing({ target: [jobs.gameId, jobs.kind] });
+  fireAndForgetDiscordAnnouncement(gameId, kind, { delaySeconds: 2 });
 }
 
 export async function readEligibleDiscordAnnouncementGame(db: Pick<DrizzleDB, "select">, job: { gameId: string; kind: DiscordAnnouncementKind }) {
@@ -72,7 +77,39 @@ export async function claimDiscordAnnouncementLease(db: DrizzleDB, channelId: st
       FOR UPDATE SKIP LOCKED LIMIT 1
     )
     RETURNING id, lease, channel_id AS "channelId", game_id AS "gameId", kind`);
-  return claimed ?? null;
+  if (claimed) return claimed;
+
+  // If a pending announcement exists whose next_attempt_at (e.g. a 429 Retry-After > 900s)
+  // or active lease lies in the future, chain a bounded SQS wakeup before allowing the
+  // Discord gateway consumer to acknowledge the current wakeup message.
+  const [upcoming] = await db
+    .select({
+      gameId: jobs.gameId,
+      kind: jobs.kind,
+      delaySeconds: sql<number>`GREATEST(
+        2,
+        LEAST(
+          900,
+          CEIL(EXTRACT(EPOCH FROM (
+            GREATEST(${jobs.nextAttemptAt}, COALESCE(${jobs.leaseUntil}, '-infinity'::timestamptz)) - now()
+          )))
+        )
+      )::int`,
+    })
+    .from(jobs)
+    .where(and(eq(jobs.channelId, channelId), eq(jobs.state, "pending")))
+    .orderBy(
+      sql`GREATEST(${jobs.nextAttemptAt}, COALESCE(${jobs.leaseUntil}, '-infinity'::timestamptz)) ASC`,
+      jobs.createdAt,
+      jobs.id,
+    )
+    .limit(1);
+  if (upcoming) {
+    await enqueueDiscordAnnouncementIfConfigured(upcoming.gameId, upcoming.kind, {
+      delaySeconds: upcoming.delaySeconds,
+    });
+  }
+  return null;
 }
 
 function matchLease(input: DiscordAnnouncementLease) {
@@ -116,6 +153,11 @@ export async function completeDiscordAnnouncement(db: DrizzleDB, input: DiscordA
       const delay = Math.max(serverDelay, 15 * 2 ** job.attempts);
       await tx.update(jobs).set({ state: attempts < maxRetryFailures ? "pending" : "failed", attempts, lease: null, leaseUntil: null,
         nextAttemptAt: sql`now() + ${delay} * interval '1 second'` }).where(eq(jobs.id, input.id));
+      if (attempts < maxRetryFailures) {
+        fireAndForgetDiscordAnnouncement(input.id, "start", {
+          delaySeconds: Math.max(2, Math.min(900, Math.ceil(delay))),
+        });
+      }
       return true;
     }
     if (input.outcome !== "failed" && job.state !== "sending") return false;

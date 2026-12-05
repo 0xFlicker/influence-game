@@ -1,4 +1,4 @@
-import { CUTOUT_RECIPE } from "./character-cutouts.js";
+import { CUTOUT_RECIPE, cutoutMode } from "./character-cutouts.js";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
 import { and, asc, eq, inArray, isNull, lte, or } from "drizzle-orm";
@@ -17,6 +17,7 @@ import { authorizedModelPreference, creationModelRouting } from "./game-model-ro
 import { readSeasonFinalizationSnapshot } from "./season-finalization-snapshot.js";
 import { readChampionshipQualification } from "./season-read-model.js";
 import { freezeChampionshipExecutionConfig } from "./championship-execution-config.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export interface ChampionshipArtDependencies {
@@ -107,7 +108,11 @@ export async function requestChampionshipRosterLock(db: DrizzleDB, eventId: stri
   });
   // Preserve fast lock for complete existing artwork. Never generate paid images in this request.
   await processChampionshipArtwork(db, { eventId, existingOnly: true, limit: 8 });
-  return finishChampionshipRosterLock(db, eventId);
+  const result = await finishChampionshipRosterLock(db, eventId);
+  if (result.status === "preparing") {
+    fireAndForgetAsyncJob("championship_artwork", eventId);
+  }
+  return result;
 }
 
 export async function finishChampionshipRosterLock(db: DrizzleDB, eventId: string) {
@@ -145,6 +150,11 @@ export async function finishChampionshipRosterLock(db: DrizzleDB, eventId: strin
     const [locked] = await tx.update(schema.championshipEvents).set({ status: "locked", lockedAt: new Date().toISOString(), execution, roleSchedule }).where(eq(schema.championshipEvents.id, eventId)).returning();
     await tx.insert(schema.competitionAudit).values({ id: randomUUID(), eventId, actorId: event.lockRequestedById!, requestId: event.lockRequestId!, action: "roster_locked", reason: "Final season qualification and immutable competition builds with verified headshot and full-body artwork" });
     return locked!;
+  }).then((result) => {
+    if (result.status === "locked" && cutoutMode() !== "disabled") {
+      fireAndForgetAsyncJob("character_cutout_dispatch", eventId);
+    }
+    return result;
   });
 }
 
@@ -237,5 +247,6 @@ export async function reconcileChampionshipArtAttempt(db: DrizzleDB, input: { ev
   await db.insert(schema.competitionAudit).values({ id: randomUUID(), eventId: input.eventId, actorId: input.actorId,
     requestId: `art-reconcile:${input.attemptId}`, action: "artwork_attempt_reconciled", reason: `${input.note}; recorded cost ${input.costMicrousd} micro-USD; attempt ${input.attemptId}` }).onConflictDoNothing();
   await db.update(schema.championshipArtwork).set({ nextAttemptAt: null }).where(eq(schema.championshipArtwork.id, input.preparationId));
+  fireAndForgetAsyncJob("championship_artwork", input.eventId);
   return { reconciled: true };
 }

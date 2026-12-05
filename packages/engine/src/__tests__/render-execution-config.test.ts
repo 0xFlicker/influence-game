@@ -9,7 +9,8 @@ describe("release-owned rendering policy", () => {
     expect(renderExecutionConfig({ INFLUENCE_DEPLOYMENT_ENVIRONMENT: "prod", POSTGAME_MEDIA_EXECUTION_MODE: "remote" }).mode).toBe(resolveRenderExecution(policy, "prod").mode);
     const stage = renderExecutionConfig({ INFLUENCE_DEPLOYMENT_ENVIRONMENT: "staging" });
     expect(stage.mode).toBe(resolveRenderExecution(policy, "staging").mode);
-    expect(stage.apiOrigin).toBe("https://influence-staging.tail8a79ed.ts.net");
+    expect(stage.network).toBe("direct");
+    expect(stage.apiOrigin).toBeUndefined();
     expect(stage.configDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
   test("local releases permit inherited host bindings; remote releases require explicit bindings", () => {

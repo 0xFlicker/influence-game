@@ -21,9 +21,9 @@ export function assetDto(asset: Asset): Record<string, unknown> {
 export function operationDto(op: Operation): Record<string, unknown> {
   return { requestId: op.requestId, gameId: op.gameId, assetId: op.assetId, kind: op.kind, state: op.state, cleanup: op.cleanupPending ? "pending" : "complete", result: op.result, updatedAt: op.updatedAt };
 }
-function fingerprint(kind: Operation["kind"], gameId: string, assetId: string | undefined, input: GameAssetMutation): string {
+function fingerprint(kind: Operation["kind"], gameId: string, assetId: string | undefined, input: GameAssetMutation, imageSha256Override?: string | null): string {
   const metadata = Object.fromEntries(Object.entries(input.metadata ?? {}).sort(([a], [b]) => a.localeCompare(b)));
-  return createHash("sha256").update(JSON.stringify({ kind, gameId, assetId: assetId ?? null, expectedRevision: input.expectedRevision ?? null, metadata, image: input.image?.sha256 ?? null })).digest("hex");
+  return createHash("sha256").update(JSON.stringify({ kind, gameId, assetId: assetId ?? null, expectedRevision: input.expectedRevision ?? null, metadata, image: imageSha256Override ?? input.image?.sha256 ?? null })).digest("hex");
 }
 async function lock(db: AssetDB, key: string): Promise<void> { await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`); }
 async function freshManager(db: AssetDB, actor: GameAssetActor): Promise<void> {
@@ -62,6 +62,140 @@ export class GameAssetsService {
     const current = await this.read(currentGame.id, assetId);
     if (current.revision !== asset.revision) conflict("Image changed during download; retry");
     return bytes;
+  }
+
+  async downloadUrl(gameId: string, assetId: string, actor: GameAssetActor | null) {
+    if (!this.storage.presignDownload) {
+      throw new GameAssetError("asset_direct_unsupported", 501, "Presigned downloads are not enabled for this storage adapter");
+    }
+    if (actor) {
+      const [user] = await this.db.select().from(schema.users).where(eq(schema.users.id, actor.id));
+      if (!user || user.deletedAt) notFound();
+    }
+    const currentGame = await this.game(gameId, actor);
+    const asset = await this.read(currentGame.id, assetId);
+    const signed = await this.storage.presignDownload(asset.objectKey);
+    return {
+      ...signed,
+      sha256: asset.sha256,
+      byteLength: asset.byteLength,
+      contentType: "image/png" as const,
+    };
+  }
+
+  async createStageUpload(
+    gameId: string,
+    actor: GameAssetActor,
+    input: {
+      requestId: string;
+      contentType: "image/png" | "image/jpeg" | "image/webp";
+      byteLength: number;
+      sha256: string;
+    },
+  ) {
+    requireAssetManager(actor);
+    await freshManager(this.db, actor);
+    if (!this.storage.presignStageUpload) {
+      throw new GameAssetError("asset_direct_unsupported", 501, "Presigned uploads are not enabled for this storage adapter");
+    }
+    const stageId = createHash("sha256").update(`${actor.id}:${gameId}:${input.requestId}`).digest("hex").slice(0, 32);
+    const stageKey = `game-assets-staging/${gameId}/${stageId}`;
+    const target = await this.storage.presignStageUpload(stageKey, input.contentType, input.byteLength, input.sha256);
+    return { stageKey, ...target };
+  }
+
+  async commitStagedUpload(
+    gameId: string,
+    actor: GameAssetActor,
+    kind: "upload" | "replace",
+    stageKey: string,
+    contentType: string,
+    mutation: GameAssetMutation,
+    normalize: (bytes: Uint8Array, mime: string) => Promise<NormalizedGameImage>,
+    assetId?: string,
+  ) {
+    requireAssetManager(actor);
+    const expectedStageId = createHash("sha256").update(`${actor.id}:${gameId}:${mutation.requestId}`).digest("hex").slice(0, 32);
+    const expectedStageKey = `game-assets-staging/${gameId}/${expectedStageId}`;
+    if (stageKey !== expectedStageKey) {
+      throw new GameAssetError("asset_invalid", 400, "Stage key does not match actor, game, and requestId");
+    }
+
+    // Check for an already-applied or terminal operation receipt BEFORE reading
+    // staged bytes so retries after a lost HTTP response stay idempotent even
+    // after `stageKey` was deleted on the initial commit.
+    await freshManager(this.db, actor);
+    const [existing] = await this.db
+      .select()
+      .from(schema.gameAssetOperations)
+      .where(
+        and(
+          eq(schema.gameAssetOperations.actorId, actor.id),
+          eq(schema.gameAssetOperations.requestId, mutation.requestId),
+        ),
+      );
+    if (existing) {
+      if (existing.gameId !== gameId || existing.kind !== kind || (assetId !== undefined && existing.assetId !== assetId)) {
+        conflict("Request ID already belongs to different input");
+      }
+      if (existing.state === "applied") {
+        const appliedAsset = (existing.result as { asset?: Record<string, unknown> } | null)?.asset;
+        const appliedSha256 = typeof appliedAsset?.sha256 === "string" ? appliedAsset.sha256 : null;
+        let candidateSha256 = appliedSha256;
+        if (this.storage.getIfPresent) {
+          const restagedBytes = await this.storage.getIfPresent(stageKey);
+          if (restagedBytes !== null) {
+            try {
+              const normalizedRestaged = await normalize(restagedBytes, contentType);
+              candidateSha256 = normalizedRestaged.sha256;
+            } catch (error) {
+              if (error instanceof GameAssetError && error.status >= 400 && error.status < 500) {
+                await this.storage.delete(stageKey).catch(() => {});
+              }
+              throw error;
+            }
+          }
+        }
+        if (existing.fingerprint !== fingerprint(kind, gameId, assetId, mutation, candidateSha256)) {
+          await this.storage.delete(stageKey).catch(() => {});
+          conflict("Request ID already belongs to different input");
+        }
+        let op = existing;
+        if (op.cleanupPending) {
+          try {
+            op = await this.cleanup(actor, mutation.requestId);
+          } catch (error) {
+            if (!(error instanceof GameAssetError)) throw error;
+          }
+        }
+        await this.storage.delete(stageKey).catch(() => {});
+        return {
+          ...(op.result?.asset ? { asset: op.result.asset as Record<string, unknown> } : {}),
+          operation: operationDto(op),
+        };
+      }
+      if (existing.state === "cancelled") {
+        await this.storage.delete(stageKey).catch(() => {});
+        conflict("Operation was cleaned; use a new request ID");
+      }
+      if (existing.state === "pending" && Date.parse(existing.claimUntil) > Date.now()) {
+        throw new GameAssetError("asset_operation_pending", 409, "Operation is in progress; inspect its receipt");
+      }
+    }
+
+    const stagedBytes = await this.storage.get(stageKey);
+    try {
+      mutation.image = await normalize(stagedBytes, contentType);
+    } catch (error) {
+      if (error instanceof GameAssetError && error.status >= 400 && error.status < 500) {
+        await this.storage.delete(stageKey).catch(() => {});
+      }
+      throw error;
+    }
+
+    const committed = await this.mutate(gameId, actor, kind, mutation, assetId);
+    await this.storage.delete(stageKey).catch(() => {});
+    return committed;
   }
 
   async mutate(gameId: string, actor: GameAssetActor, kind: Operation["kind"], input: GameAssetMutation, assetId?: string): Promise<{ asset?: Record<string, unknown>; operation: Record<string, unknown> }> {

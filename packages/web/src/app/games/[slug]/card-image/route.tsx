@@ -4,7 +4,12 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { getPlayerCardGame } from "@/lib/server-player-card";
 import type { PlayerCardGame } from "@/lib/player-card";
-import { resolveServerApiUrl, serverApiFetch, ServerApiError } from "@/lib/server-api";
+import {
+  getServerApiEdgeHeaders,
+  resolveServerApiUrl,
+  serverApiFetch,
+  ServerApiError,
+} from "@/lib/server-api";
 import { createCardImageRenderQueue, CardImageRenderOverloadedError } from "../highlights/card-image/card-image-render-queue";
 
 export const dynamic = "force-dynamic";
@@ -22,7 +27,12 @@ async function portrait(slug: string, id: string, cutout: boolean): Promise<stri
   const path = `/api/game-entries/${encodeURIComponent(slug)}/card/portrait/${encodeURIComponent(id)}${cutout ? "?kind=cutout" : ""}`;
   let response: Response;
   try {
-    response = await fetch(resolveServerApiUrl(path), { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(8_000) });
+    response = await fetch(resolveServerApiUrl(path), {
+      cache: "no-store",
+      headers: getServerApiEdgeHeaders(),
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
   } catch (error) {
     throw new PortraitUnavailableError(`Portrait request failed: ${error instanceof Error ? error.message : "unknown error"}`);
   }

@@ -46,12 +46,15 @@ RUN --mount=type=secret,id=posthog_api_key \
     if [ "$POSTHOG_UPLOAD_SOURCEMAPS" = "1" ]; then \
       export POSTHOG_PERSONAL_API_KEY="$(cat /run/secrets/posthog_api_key)"; \
     fi; \
-    POSTHOG_UPLOAD_SOURCEMAPS="$POSTHOG_UPLOAD_SOURCEMAPS" bun run build
+    POSTHOG_UPLOAD_SOURCEMAPS="$POSTHOG_UPLOAD_SOURCEMAPS" bun run build; \
+    if [ "$POSTHOG_UPLOAD_SOURCEMAPS" != "1" ]; then \
+      find .next/static -type f -name '*.map' -delete; \
+    fi
 # Defense in depth: no browser source maps are served from the final image.
 RUN test -z "$(find .next/static -name '*.map' -print -quit)"
 
-# Runtime — use standalone output
-FROM base AS runtime
+# Runtime base — shared by standard container and AWS Lambda Web Adapter targets
+FROM base AS runtime-base
 WORKDIR /app
 
 LABEL org.opencontainers.image.source=https://github.com/0xFlicker/influence-game
@@ -75,4 +78,16 @@ COPY --from=build /app/docs ./docs
 
 EXPOSE 3000
 
+CMD ["bun", "run", "packages/web/server.js"]
+
+# Opt-in AWS Lambda container target (`docker build --target=lambda -f Dockerfile.web .`)
+FROM runtime-base AS lambda
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt/extensions/lambda-adapter
+ENV AWS_LWA_PORT=3000
+ENV AWS_LWA_INVOKE_MODE=response_stream
+ENV AWS_LWA_READINESS_CHECK_PATH=/runtime-config
+CMD ["bun", "run", "packages/web/server.js"]
+
+# Default runtime target remains last so standard `docker build` behavior is preserved.
+FROM runtime-base AS runtime
 CMD ["bun", "run", "packages/web/server.js"]

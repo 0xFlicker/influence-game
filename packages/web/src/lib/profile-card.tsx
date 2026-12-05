@@ -2,7 +2,7 @@
 import { ImageResponse } from "next/og";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { resolveServerApiUrl } from "./server-api";
+import { getServerApiEdgeHeaders, resolveServerApiUrl } from "./server-api";
 import type { PublicAgentProfile, PublicPlayerProfile } from "./api";
 import type { PublicAward } from "./championship";
 import { createCardImageRenderQueue } from "@/app/games/[slug]/highlights/card-image/card-image-render-queue";
@@ -19,7 +19,12 @@ export function publicAgentId(href: string | undefined): string | null {
 
 async function artwork(id: string, kind: "body" | "portrait"): Promise<string | null> {
   const url = resolveServerApiUrl(`/api/public/agents/${encodeURIComponent(id)}/art?kind=${kind}`);
-  const response = await fetch(url, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10_000) });
+  const response = await fetch(url, {
+    cache: "no-store",
+    headers: getServerApiEdgeHeaders(),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
   if (response.status === 404) return null;
   if (!response.ok || !response.headers.get("content-type")?.startsWith("image/png")) throw new Error("Public agent artwork is unavailable");
   if (Number(response.headers.get("content-length") ?? 0) > maxArtworkBytes) throw new Error("Public agent artwork exceeds card size");

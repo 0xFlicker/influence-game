@@ -5,6 +5,7 @@ import {audioCharacters, audioEstimateUsd} from "./audio-provider.js";
 import {AudioTrackConflict} from "./audio-tracks.js";
 import {readJson, readPayload, storeJson} from "./payload-storage.js";
 import {sha256StableJson} from "./stable-hash.js";
+import {fireAndForgetAsyncJob} from "./cloud-job-dispatcher.js";
 
 /** Completed-game presentation repair. Accepted player recordings and gameplay are immutable. */
 async function refreshState(db: DrizzleDB | Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0], gameId: string) {
@@ -63,5 +64,8 @@ export async function queueHouseAudioRefresh(db: DrizzleDB, gameId: string, prev
       }
     }
     return track!.id;
+  }).then((trackId) => {
+    fireAndForgetAsyncJob("audio_track", trackId);
+    return trackId;
   });
 }

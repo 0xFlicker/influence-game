@@ -11,6 +11,7 @@ import {
   type VisualImageModelId,
 } from "@influence/engine/visual-mode";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { withCloudGameLaunch } from "./cloud-job-dispatcher.js";
 import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualExecutionBoundaryGuard } from "./visual-execution-boundary.js";
 import { readGameExecutionHeads, readGameExecutionState } from "./game-turn-commit.js";
@@ -131,6 +132,14 @@ export async function setVisualFallbackConfig(
   });
 }
 
+function canExecuteGamesLocally(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    env.HOUSE_RUNTIME_PLATFORM !== "aws-lambda"
+    && env.INFLUENCE_API_ROLE === "game-worker"
+    && !env.GAME_TASKS_TABLE_NAME?.trim()
+  );
+}
+
 /** Returns the unchanged committed cursor to the existing worker adoption path. */
 export async function resumeVisualGame(db: DrizzleDB, gameId: string, operatorId: string): Promise<void> {
   const [game] = await db.select({ kind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, gameId));
@@ -139,17 +148,24 @@ export async function resumeVisualGame(db: DrizzleDB, gameId: string, operatorId
     return resumeWerewolfVisualGame(db, gameId, operatorId);
   }
 
-  await db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('influence.game-turn'), hashtext(${gameId}))`);
-    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
-    if (!game || game.status !== "suspended") throw new Error("Game is not paused for visual repair");
-    const config = JSON.parse(game.config) as Record<string, unknown>;
-    if (!config.visualPause) throw new Error("This pause is not owned by visual preparation");
-    // Validate live V2 execution continuity before clearing visualPause so pre-cutover
-    // historical pauses fail with 409 without losing Studio replay access.
-    await readGameExecutionState(tx, gameId);
-    const { visualPause: _pause, ...next } = config;
-    await tx.update(schema.games).set({ status: "in_progress", endedAt: null, config: JSON.stringify(next) }).where(eq(schema.games.id, gameId));
-    await recordVisualOperationEvent(tx, gameId, `resume:${crypto.randomUUID()}`, { kind: "resumed", outcome: "pending", message: `${operatorId} requested resume from the committed visual boundary` });
-  });
+  const runResume = () =>
+    db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('influence.game-turn'), hashtext(${gameId}))`);
+      const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
+      if (!game || game.status !== "suspended") throw new Error("Game is not paused for visual repair");
+      const config = JSON.parse(game.config) as Record<string, unknown>;
+      if (!config.visualPause) throw new Error("This pause is not owned by visual preparation");
+      // Validate live V2 execution continuity before clearing visualPause so pre-cutover
+      // historical pauses fail with 409 without losing Studio replay access.
+      await readGameExecutionState(tx, gameId);
+      const { visualPause: _pause, ...next } = config;
+      await tx.update(schema.games).set({ status: "in_progress", endedAt: null, config: JSON.stringify(next) }).where(eq(schema.games.id, gameId));
+      await recordVisualOperationEvent(tx, gameId, `resume:${crypto.randomUUID()}`, { kind: "resumed", outcome: "pending", message: `${operatorId} requested resume from the committed visual boundary` });
+    });
+
+  if (canExecuteGamesLocally()) {
+    await runResume();
+    return;
+  }
+  await withCloudGameLaunch(gameId, "exact_launch", runResume);
 }

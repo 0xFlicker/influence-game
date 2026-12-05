@@ -26,6 +26,7 @@ import {
   type OwnerLearningValidatedSelection,
 } from "./owner-learning-eligibility.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 export const OWNER_LEARNING_MODEL = "openai:gpt-6-luna";
 export const OWNER_LEARNING_MODEL_ID = "gpt-6-luna";
@@ -269,6 +270,11 @@ export async function startOwnerLearningReview(
       preflight,
       nextEligibleAt: null,
     };
+  }).then((result) => {
+    if (result.status === "started" && result.reviewId) {
+      fireAndForgetAsyncJob("owner_learning_review", result.reviewId);
+    }
+    return result;
   });
 }
 

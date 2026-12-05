@@ -41,13 +41,17 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/check-visual-runtime.ts --target=bun --external sharp --outdir=dist --sourcemap=external \
   && bun build src/scripts/check-audio-runtime.ts --target=bun --outdir=dist --sourcemap=external \
   && bun build src/db/public-browse-indexes.ts --target=bun --outdir=dist --entry-naming=public-browse-indexes.js --sourcemap=external \
-  && bun build src/db/migrate.ts --target=bun --outdir=dist --entry-naming=migrate.js --sourcemap=external
+  && bun build src/db/migrate.ts --target=bun --outdir=dist --entry-naming=migrate.js --sourcemap=external \
+  && bun build src/scripts/deploy-migrate.ts --target=bun --outdir=dist --entry-naming=deploy-migrate.js --sourcemap=external \
+  && bun build src/scripts/restore-database-from-s3.ts --target=bun --outdir=dist --entry-naming=restore-database-from-s3.js --sourcemap=external \
+  && bun build src/scripts/run-single-game.ts --target=bun --external sharp --outdir=dist --entry-naming=run-single-game.js --sourcemap=external \
+  && bun build src/scripts/run-job.ts --target=bun --external sharp --outdir=dist --entry-naming=run-job.js --sourcemap=external
 
 # Explicit isolated proof commands; ordinary image startup remains dist/index.js.
 RUN bun build src/scripts/staging-render-proof.ts src/scripts/staging-render-proof-api.ts --target=bun --external sharp --outdir=dist --sourcemap=external
 
-# Slim runtime — only Sharp needs runtime node_modules
-FROM oven/bun:1-slim AS runtime
+# Slim runtime base — shared by ECS Fargate, Docker Compose, and AWS Lambda
+FROM oven/bun:1-slim AS runtime-base
 WORKDIR /app
 
 # The game-worker uses this image; accepted audio requires ffprobe from FFmpeg.
@@ -82,18 +86,31 @@ ENV DRIZZLE_MIGRATIONS_DIR=/app/drizzle
 # Production candidates override this to validation until the fenced release
 # controller has accepted routing and activates the runtime.
 ENV INFLUENCE_API_STARTUP_MODE=active
-# The API image is a non-claiming gateway unless a dedicated game-worker
-# deployment overrides this at runtime. Render workers use a separate image.
+# The API image is a non-claiming gateway unless a dedicated game-worker or
+# job-worker deployment overrides this at runtime. Render workers use a separate image.
 ENV INFLUENCE_API_ROLE=gateway
-# Override at runtime to existing-only or full only when Doppler also injects
-# CLERK_PUBLISHABLE_KEY, CLERK_SECRET_KEY, CLERK_JWT_KEY, and
-# CLERK_AUTHORIZED_PARTIES.
-ENV MANAGED_AUTH_MODE=disabled
-# Transitional legacy adoption is enabled through inventory/backfill. Set false
-# only after a zero final delta; Privy login itself remains first-class.
-ENV PRIVY_COMPATIBILITY_BRIDGE_ENABLED=true
-# DATABASE_URL must be provided at runtime (e.g. via docker run -e or compose)
+# MANAGED_AUTH_MODE and PRIVY_COMPATIBILITY_BRIDGE_ENABLED are resolved from
+# runtime env / SSM bootstrap rather than baked into the image so SSM values
+# are never shadowed.
+# DATABASE_URL must be provided at runtime (e.g. via docker run -e, compose, or SSM)
 
 EXPOSE 3001
 
+CMD ["bun", "run", "dist/index.js"]
+
+# Opt-in AWS Lambda container target (`docker build --target=lambda -f Dockerfile.api .`)
+FROM runtime-base AS lambda
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt/extensions/lambda-adapter
+ENV HOUSE_RUNTIME_PLATFORM=aws-lambda
+ENV AWS_LWA_PORT=3001
+ENV AWS_LWA_READINESS_CHECK_PATH=/health
+CMD ["bun", "run", "dist/index.js"]
+
+# Default runtime target remains last so standard `docker build` behavior is preserved.
+# Includes PostgreSQL 17 client (`pg_restore`) for Fargate Aurora cutover tasks without bloating Lambda.
+FROM runtime-base AS runtime
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends postgresql-client-17 \
+  && rm -rf /var/lib/apt/lists/* \
+  && pg_restore --version | grep -q "17\."
 CMD ["bun", "run", "dist/index.js"]

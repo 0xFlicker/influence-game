@@ -8,6 +8,7 @@ import { prepareOwnerLearningDurableValue } from "./owner-learning-failure-evide
 import { sha256StableJson } from "./stable-hash.js";
 import { SCREENING_POLICY_VERSION, validateScreeningRecommendation } from "./agent-screening-policy.js";
 import { publishScreenedAgent, reconcileScreenedAgents } from "./agent-screening-publication.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { buildScreeningRequest, decodeScreeningResponse, ScreeningFailure, type ScreeningImage, type ScreeningProvider, type ScreeningResponse, type ScreeningStage } from "./agent-screening-provider.js";
 
 const jobs = schema.agentScreenings, attempts = schema.agentScreeningAttempts;
@@ -97,7 +98,14 @@ async function runStage(db: DrizzleDB, job: Job, stage: ScreeningStage, request:
   }
 }
 
-export async function executeAgentScreening(db: DrizzleDB, job: Job, provider: ScreeningProvider, signal: AbortSignal = new AbortController().signal) {
+export async function executeAgentScreening(
+  db: DrizzleDB,
+  job: Job,
+  provider: ScreeningProvider,
+  signal: AbortSignal = new AbortController().signal,
+  options: { publish?: typeof publishScreenedAgent } = {},
+) {
+  let finished = false;
   try {
     const [revision] = await loadPayloads(db.select().from(schema.agentContentRevisions).where(eq(schema.agentContentRevisions.id, job.contentRevisionId)));
     if (!revision) throw new ScreeningFailure("evidence_unavailable");
@@ -137,12 +145,31 @@ export async function executeAgentScreening(db: DrizzleDB, job: Job, provider: S
     const stored = await storeJson(result);
     const safetyFlagged = safety !== null && typeof safety === "object" && "results" in safety
       && Array.isArray(safety.results) && safety.results.some((entry: unknown) => entry !== null && typeof entry === "object" && "flagged" in entry && entry.flagged === true);
-    const finished = await db.update(jobs).set({ status: "completed", recommendation: refused || safetyFlagged ? "review" : result.recommendation, result: stored, finishedAt: sql`now()`, owner: null, leaseUntil: null, failureCode: null }).where(liveLease(job)).returning({ id: jobs.id });
-    if (finished.length) await publishScreenedAgent(db, job.contentRevisionId);
+    const completedRows = await db.update(jobs).set({ status: "completed", recommendation: refused || safetyFlagged ? "review" : result.recommendation, result: stored, finishedAt: sql`now()`, owner: null, leaseUntil: null, failureCode: null }).where(liveLease(job)).returning({ id: jobs.id });
+    finished = completedRows.length > 0;
   } catch (error) {
     const failureCode = error instanceof ScreeningFailure ? error.code : "evidence_or_execution_failed";
     await db.update(jobs).set({ status: "incomplete", failureCode, finishedAt: sql`now()`, owner: null, leaseUntil: null }).where(liveLease(job));
     console.warn("[agent-screening] Assessment incomplete", { screeningId: job.id, failureCode });
+    return;
+  }
+
+  if (finished) {
+    const publish = options.publish ?? publishScreenedAgent;
+    try {
+      await publish(db, job.contentRevisionId);
+    } catch (error) {
+      await db
+        .update(jobs)
+        .set({
+          failureCode: sql`coalesce(${jobs.failureCode}, 'publication_failed')`,
+        })
+        .where(eq(jobs.id, job.id));
+      fireAndForgetAsyncJob("agent_screening", job.contentRevisionId, {
+        delaySeconds: 15,
+      });
+      throw error;
+    }
   }
 }
 

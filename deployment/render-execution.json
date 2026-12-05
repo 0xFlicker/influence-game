@@ -11,8 +11,7 @@
     },
     "staging": {
       "mode": "remote",
-      "network": "tailnet",
-      "apiOrigin": "https://influence-staging.tail8a79ed.ts.net",
+      "network": "direct",
       "targets": {
         "trailer": "aws-batch",
         "studio-export": "aws-batch"

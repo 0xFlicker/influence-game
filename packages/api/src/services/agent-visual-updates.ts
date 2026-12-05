@@ -8,6 +8,7 @@ import { requireImageQueueCapacity } from "./agent-generations.js";
 import { GenerationAdmissionError } from "./generation-admission-error.js";
 import { VisualRenderRecoveryRequired } from "./visual-render-journal.js";
 import { visualUpdateRequestId, visualUpdateDependencies, visualUpdatePatch, VisualUpdateGenerationError, type VisualUpdateDependencies, type VisualUpdateSource } from "./agent-visual-update-generation.js";
+import { configuredAsyncJobsQueueUrl, fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 const jobs = schema.agentVisualUpdates;
 type Job = typeof jobs.$inferSelect;
 type Stage = Job["stage"];
@@ -100,6 +101,16 @@ export async function requestAgentVisualUpdate(db: DrizzleDB, userId: string, ag
 
 /** Resume only a previously authorized job. Reads never create a generation job. */
 export function resumeAgentVisualUpdate(db: DrizzleDB, userId: string, agentId: string, publicBaseUrl?: string) {
+  if (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" && configuredAsyncJobsQueueUrl()) {
+    fireAndForgetAsyncJob("agent_visual_update", agentId, {
+      payload: {
+        userId,
+        agentId,
+        ...(publicBaseUrl ? { publicBaseUrl } : {}),
+      },
+    });
+    return;
+  }
   void processAgentVisualUpdate(db,userId,agentId,visualUpdateDependencies,publicBaseUrl).catch(error => console.warn("[agent-visual-update] Resume deferred", {agentId,error:error instanceof Error ? error.name : "unknown"}));
 }
 export async function processAgentVisualUpdate(db: DrizzleDB, userId: string, agentId: string, deps: VisualUpdateDependencies = visualUpdateDependencies, publicBaseUrl?: string) {

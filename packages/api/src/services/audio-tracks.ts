@@ -6,6 +6,7 @@ import { previewGameVoices, persistGameVoiceDefaults } from "./audio-voices.js";
 import { mapPayloadBatch, readJson, storeJson, storeBinary, readPayload } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { audioCharacters, audioEstimateUsd, generateXaiAudio, measureAudio, AudioProviderFailure, type AudioProvider } from "./audio-provider.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 const tracks = schema.gameAudioTracks, clips = schema.gameAudioClips, versions = schema.gameAudioVersions;
 export class AudioTrackConflict extends Error {}
@@ -48,6 +49,9 @@ export async function queueAudioBackfill(db: DrizzleDB, gameId: string, userId: 
       budgetUsd: preview.retryBudgetUsd, throughEventSequence: preview.source.throughEventSequence, createdById: userId }).returning();
     await tx.insert(clips).values(recipes.map(recipe => ({ ...recipe, trackId: track!.id })));
     return track!.id;
+  }).then((trackId) => {
+    fireAndForgetAsyncJob("audio_track", trackId);
+    return trackId;
   });
 }
 export async function retryAudioTrack(db: DrizzleDB, gameId: string, trackId: string) {
@@ -62,11 +66,21 @@ export async function retryAudioTrack(db: DrizzleDB, gameId: string, trackId: st
     await tx.update(tracks).set({ status: "queued", error: null, leaseId: null, leaseExpiresAt: null,
       budgetUsd: audioEstimateUsd(track.reservedCharacters + characters), updatedAt: new Date() }).where(eq(tracks.id, trackId));
   });
+  fireAndForgetAsyncJob("audio_track", trackId);
+}
+
+class RequeueAbortedAudioTrack extends Error {
+  constructor(cause?: unknown) {
+    super(cause instanceof Error ? cause.message : "Audio synthesis aborted", { cause });
+  }
 }
 
 /** One fenced track, durable dispatch intent, three bounded attempts per clip.
- * Failed/ambiguous storage never triggers more paid work. Ready clips are reused. */
+ * SIGTERM preemptions re-queue automatically while bounded attempts (3) and
+ * pre-allocated 3x budgetUsd remain. Failed/ambiguous storage never triggers
+ * more paid work. Ready clips are reused. */
 export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = generateXaiAudio, signal?: AbortSignal, onlyTrackId?: string): Promise<boolean> {
+  if (signal?.aborted) return false;
   const track = await db.transaction(async tx => {
     const [next] = await tx.select().from(tracks).where(and(onlyTrackId ? eq(tracks.id, onlyTrackId) : undefined, sql`(${tracks.active} OR ${tracks.mode} = 'backfill') AND (${tracks.status} = 'queued' OR (${tracks.status} = 'running' AND ${tracks.leaseExpiresAt} < now()))`))
       .orderBy(asc(tracks.createdAt)).for("update", { skipLocked: true }).limit(1);
@@ -91,8 +105,9 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
       const characters = audioCharacters(recipe.synthesisText);
       let succeeded = false;
       for (let attempt = clip.attempts; attempt < 3; attempt++) {
-        signal?.throwIfAborted();
+        if (signal?.aborted) throw new RequeueAbortedAudioTrack(signal.reason);
         const requestEvidence = await storeJson({ recipeHash: clip.recipeHash, request: recipe });
+        if (signal?.aborted) throw new RequeueAbortedAudioTrack(signal.reason);
         const attemptId = await db.transaction(async tx => {
           await fence(tx);
           const [budget] = await tx.select().from(tracks).where(eq(tracks.id, track.id));
@@ -103,19 +118,58 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
           return row!.id;
         });
         let result;
-        try { await reserveLocalTaskAudio(attemptId, recipe.synthesisText, track.gameId); result = await provider(recipe, signal); }
-        catch (error) {
+        let providerDispatched = false;
+        try {
+          signal?.throwIfAborted();
+          await reserveLocalTaskAudio(attemptId, recipe.synthesisText, track.gameId);
+          signal?.throwIfAborted();
+          providerDispatched = true;
+          result = await provider(recipe, signal);
+        } catch (error) {
+          if (signal?.aborted) {
+            const exhausted = providerDispatched && attempt + 1 >= 3;
+            const evidence = await storeJson({
+              failure: error instanceof Error ? error.message : "Audio synthesis aborted",
+              aborted: true,
+              dispatched: providerDispatched,
+            });
+            await db.transaction(async tx => {
+              await fence(tx, true);
+              await tx.update(schema.gameAudioAttempts).set({
+                status: "failed",
+                billableCharacters: providerDispatched ? characters : 0,
+                evidence,
+              }).where(eq(schema.gameAudioAttempts.id, attemptId));
+              if (!providerDispatched) {
+                await tx.update(tracks).set({
+                  reservedCharacters: sql`${tracks.reservedCharacters} - ${characters}`,
+                  updatedAt: new Date(),
+                }).where(guard);
+                await tx.update(clips).set({ status: "pending", attempts: attempt, error: null }).where(eq(clips.id, clip.id));
+              } else if (!exhausted) {
+                await tx.update(clips).set({ status: "pending", error: null }).where(eq(clips.id, clip.id));
+              } else {
+                await tx.update(clips).set({ status: "failed", error: "Audio clip exhausted its attempts" }).where(eq(clips.id, clip.id));
+              }
+            });
+            if (exhausted) {
+              throw new Error("Audio clip exhausted its attempts");
+            }
+            throw new RequeueAbortedAudioTrack(error);
+          }
           const evidence = await storeJson(error instanceof AudioProviderFailure ? error.evidence : { failure: error instanceof Error ? error.message : "Audio generation failed" });
+          const canRetry = error instanceof AudioProviderFailure && error.retryable && attempt < 2;
           await db.transaction(async tx => {
             await fence(tx,true);
             await tx.update(schema.gameAudioAttempts).set({ status: "failed", evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
-            await tx.update(clips).set({ status: "failed", error: error instanceof Error ? error.message : "Audio generation failed" }).where(eq(clips.id, clip.id));
+            await tx.update(clips).set({ status: canRetry ? "pending" : "failed", error: error instanceof Error ? error.message : "Audio generation failed" }).where(eq(clips.id, clip.id));
           });
-          if (!(error instanceof AudioProviderFailure) || !error.retryable || attempt === 2) throw error;
+          if (!canRetry) throw error;
           // Backoff is abortable; the durable attempt count survives process restarts.
           await new Promise<void>((resolve, reject) => {
-            const abort = () => { clearTimeout(timer); reject(signal?.reason); };
+            const abort = () => { clearTimeout(timer); reject(new RequeueAbortedAudioTrack(signal?.reason)); };
             const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, 1000 * 2 ** attempt);
+            if (signal?.aborted) { abort(); return; }
             signal?.addEventListener("abort", abort, { once: true });
           });
           continue;
@@ -157,6 +211,11 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
         .where(and(eq(schema.productionRetrospectiveRetakes.trackId, track.id), sql`${schema.productionRetrospectiveRetakes.publishedAt} IS NULL`));
     });
   } catch (error) {
+    if (error instanceof RequeueAbortedAudioTrack) {
+      const requeued = await db.update(tracks).set({ status: "queued", leaseId: null, leaseExpiresAt: null, error: null, updatedAt: new Date() }).where(guard).returning({ id: tracks.id });
+      if (requeued.length > 0) fireAndForgetAsyncJob("audio_track", track.id, { delaySeconds: 5 });
+      return false;
+    }
     await db.update(tracks).set({ status: "failed", leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: error instanceof Error ? error.message : "Audio generation failed" }).where(guard);
   }
   return true;

@@ -68,25 +68,28 @@ async function readAnnouncementContext(db: DrizzleDB, claim: DiscordAnnouncement
 }
 
 export async function claimDiscordAnnouncement(db: DrizzleDB, channelId: string) {
-  const claim = await claimDiscordAnnouncementLease(db, channelId);
-  if (!claim) return null;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const claim = await claimDiscordAnnouncementLease(db, channelId);
+    if (!claim) return null;
 
-  let snapshot;
-  try {
-    snapshot = await readAnnouncementContext(db, claim);
-  } catch (error) {
-    await completeDiscordAnnouncement(db, { ...claim, outcome: "retry" });
-    throw error;
+    let snapshot;
+    try {
+      snapshot = await readAnnouncementContext(db, claim);
+    } catch (error) {
+      await completeDiscordAnnouncement(db, { ...claim, outcome: "retry" });
+      throw error;
+    }
+    if (snapshot.status === "suppressed") {
+      await suppressDiscordAnnouncementClaim(db, claim);
+      continue;
+    }
+    if (snapshot.status === "unavailable") {
+      await completeDiscordAnnouncement(db, { ...claim, outcome: "failed" });
+      console.warn(JSON.stringify({ event: "discord_announcement_recap_unavailable", jobId: claim.id }));
+      continue;
+    }
+    const { gameId: _gameId, ...job } = claim;
+    return { ...job, url: snapshot.url, facts: snapshot.facts };
   }
-  if (snapshot.status === "suppressed") {
-    await suppressDiscordAnnouncementClaim(db, claim);
-    return null;
-  }
-  if (snapshot.status === "unavailable") {
-    await completeDiscordAnnouncement(db, { ...claim, outcome: "failed" });
-    console.warn(JSON.stringify({ event: "discord_announcement_recap_unavailable", jobId: claim.id }));
-    return null;
-  }
-  const { gameId: _gameId, ...job } = claim;
-  return { ...job, url: snapshot.url, facts: snapshot.facts };
+  return null;
 }

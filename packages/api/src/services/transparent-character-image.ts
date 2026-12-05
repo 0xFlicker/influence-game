@@ -3,7 +3,9 @@ export { hasCharacterTransparency } from "./character-transparency.js";
 import { setTimeout } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { dispatchPendingCharacterCutoutsOnce } from "./character-cutout-dispatcher.js";
 import { cutoutMode, enqueueCutout } from "./character-cutouts.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { readPayload } from "./payload-storage.js";
 
 export class CharacterBackgroundPending extends Error {}
@@ -22,6 +24,18 @@ export async function prepareTransparentCharacterImage(
   if (await hasCharacterTransparency(bytes)) return Buffer.from(bytes);
   await onRemoval?.();
   const job = await enqueueCutout(db, Buffer.from(bytes), true);
+  if (
+    process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda"
+    && job.status === "pending"
+    && cutoutMode() !== "disabled"
+  ) {
+    await dispatchPendingCharacterCutoutsOnce(db).catch((error) => {
+      console.warn("[character-cutouts] Inline Lambda cutout dispatch deferred", {
+        jobId: job.id,
+        error: error instanceof Error ? error.message : "unknown",
+      });
+    });
+  }
   for (;;) {
     signal?.throwIfAborted();
     const [current] = await db
@@ -54,7 +68,7 @@ export async function retryCharacterCutout(db: Pick<DrizzleDB,"update">, bytes: 
   const { createHash } = await import("node:crypto");
   const { and } = await import("drizzle-orm");
   const { CUTOUT_RECIPE } = await import("./character-cutouts.js");
-  await db
+  const updated = await db
     .update(schema.characterCutouts)
     .set({
       status: "pending",
@@ -73,5 +87,9 @@ export async function retryCharacterCutout(db: Pick<DrizzleDB,"update">, bytes: 
         eq(schema.characterCutouts.recipe, CUTOUT_RECIPE),
         eq(schema.characterCutouts.status, "failed"),
       ),
-    );
+    )
+    .returning({ id: schema.characterCutouts.id });
+  if (updated[0]?.id) {
+    fireAndForgetAsyncJob("character_cutout_dispatch", updated[0].id);
+  }
 }

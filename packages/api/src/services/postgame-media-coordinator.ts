@@ -18,6 +18,7 @@ import { getPostgameHighlights } from "./postgame-highlights.js";
 import { buildStoredWerewolfTrailerSnapshot } from "./werewolf-trailer-snapshot.js";
 import { WerewolfTrailerWaitingError } from "@influence/engine/postgame-media/werewolf-trailer-manifest";
 import { isViewerGame } from "./game-visibility.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 type MediaDB = Pick<DrizzleDB, "select" | "update" | "insert">;
 
@@ -60,10 +61,14 @@ export async function reconcilePostgameMediaForGame(
   db: DrizzleDB,
   gameId: string,
 ): Promise<PostgameMediaCoordinatorResult> {
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     await tx.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     return reconcileLocked(tx, gameId);
   });
+  if (result.outcome === "queued") {
+    fireAndForgetAsyncJob("render_dispatch", gameId);
+  }
+  return result;
 }
 
 async function reconcileLocked(db: MediaDB, gameId: string): Promise<PostgameMediaCoordinatorResult> {
@@ -128,10 +133,14 @@ export async function requestPostgameMedia(
     source: string;
   },
 ): Promise<PostgameMediaCoordinatorResult> {
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     await tx.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.id, params.gameId)).for("update");
     return requestLocked(tx, params);
   });
+  if (result.outcome === "queued") {
+    fireAndForgetAsyncJob("render_dispatch", params.gameId);
+  }
+  return result;
 }
 
 async function requestLocked(db: MediaDB, params: Parameters<typeof requestPostgameMedia>[1]): Promise<PostgameMediaCoordinatorResult> {

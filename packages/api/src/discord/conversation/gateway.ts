@@ -1,12 +1,12 @@
 import { Database } from "bun:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  activeOffer, availableDmHistory, decideSpoilerTurn, destination, directReplyId, discordAnnouncementContent, discordAnnouncementPayload,
+  activeOffer, availableDmHistory, consumeAnnouncementWakeup, decideSpoilerTurn, destination, directReplyId, discordAnnouncementContent, discordAnnouncementPayload,
   discordContentLimit, discordMessageTime,
   discordReplyAttachmentByteLimit, discordReplyAttachmentLimit, discordReplyContent, discordReplyForm, discordReplyMultipartByteLimit,
   dmContext, prepareReply, readAnnouncementJob, readSpoilerTarget, ReplyValidationError, revalidateDmSubject, roomContext, snowflake, spoilerOfferContext,
   subjectKey, subjectsFromRead, validatedConsent, validatedReply, withTurnFeedback,
-  type AnnouncementJob, type DiscordMessage, type DmHistory, type ReplyValidationReason, type SpoilerOffer, type Subject, type TurnAuthority,
+  type AnnouncementCheckOutcome, type AnnouncementJob, type DiscordMessage, type DmHistory, type ReplyValidationReason, type SpoilerOffer, type Subject, type TurnAuthority,
 } from "./policy.js";
 import { runCodex } from "./sandbox.js";
 
@@ -174,40 +174,42 @@ async function writeAnnouncement(job: AnnouncementJob) {
   }
 }
 
-async function deliverAnnouncement(job: AnnouncementJob, socket: WebSocket) {
+async function deliverAnnouncement(job: AnnouncementJob, socket: WebSocket): Promise<boolean> {
   const binding = { id: job.id, lease: job.lease, channelId: job.channelId };
-  let receipt: AnnouncementReceipt | undefined = { outcome: "retry" };
+  const state: { receipt: AnnouncementReceipt | undefined } = { receipt: { outcome: "retry" } };
   let stage = "author";
-  try {
+  let acknowledged = false;
+
+  const attemptDelivery = async (): Promise<void> => {
     const content = await writeAnnouncement(job);
     if (!announcementReady(socket)) return;
     stage = "channel";
     const channel = await discord("/channels/" + job.channelId);
     if (!channel.ok) {
-      if (accessDenied(channel.status)) receipt = { outcome: "failed" };
+      if (accessDenied(channel.status)) state.receipt = { outcome: "failed" };
       return;
     }
     const destination = await channel.json() as { id?: unknown; type?: unknown; guild_id?: unknown };
     if (destination.id !== job.channelId || destination.guild_id !== guild || (destination.type !== 0 && destination.type !== 5)) {
-      receipt = { outcome: "failed" };
+      state.receipt = { outcome: "failed" };
       return;
     }
     if (!announcementReady(socket)) return;
 
     // A lost begin response can leave a durable send intent. Only a positive response permits the Discord write.
     stage = "begin";
-    receipt = { outcome: "unconfirmed" };
+    state.receipt = { outcome: "unconfirmed" };
     const begin = await api("announcement-begin", binding);
     if (!begin.ok) return;
     const approval = await begin.json() as { authorized?: unknown; nonce?: unknown };
     if (approval.authorized === false) {
-      receipt = undefined;
+      state.receipt = undefined;
       return;
     }
     if (approval.authorized !== true) return;
     const payload = discordAnnouncementPayload(content, approval.nonce);
     if (!payload) {
-      receipt = { outcome: "failed" };
+      state.receipt = { outcome: "failed" };
       return;
     }
     stage = "delivery";
@@ -218,52 +220,65 @@ async function deliverAnnouncement(job: AnnouncementJob, socket: WebSocket) {
       const header = response.headers.get("retry-after")?.trim();
       const seconds = header ? Number(header) : NaN;
       const retryAfterSeconds = Number.isFinite(seconds) && seconds >= 0 && seconds <= 86_400 ? seconds : undefined;
-      receipt = { outcome: "rate_limited", retryAfterSeconds };
+      state.receipt = { outcome: "rate_limited", retryAfterSeconds };
       return;
     }
     if (!response.ok) {
-      if (response.status >= 400 && response.status < 500 && response.status !== 408) receipt = { outcome: "failed" };
+      if (response.status >= 400 && response.status < 500 && response.status !== 408) state.receipt = { outcome: "failed" };
       return;
     }
     const posted = await response.json() as { id?: unknown; channel_id?: unknown };
     if (posted.channel_id === job.channelId && typeof posted.id === "string" && snowflake.test(posted.id)) {
-      receipt = { outcome: "posted", messageId: posted.id };
+      state.receipt = { outcome: "posted", messageId: posted.id };
     }
+  };
+
+  try {
+    await attemptDelivery();
   } catch (error) {
-    if (stage === "author" && (error instanceof ReplyValidationError || error instanceof SyntaxError)) receipt = { outcome: "failed" };
+    if (stage === "author" && (error instanceof ReplyValidationError || error instanceof SyntaxError)) state.receipt = { outcome: "failed" };
   } finally {
-    let acknowledged = false;
-    if (receipt) {
+    if (state.receipt) {
       try {
-        const completed = await api("announcement-complete", { ...binding, ...receipt });
+        const completed = await api("announcement-complete", { ...binding, ...state.receipt });
         acknowledged = completed.ok && (await completed.json() as { ok?: unknown }).ok === true;
       } catch {
         // The durable send intent still fences a post when the acknowledgement is lost.
       }
     }
-    console.log(JSON.stringify({ event: "discord_announcement", id: job.id, kind: job.kind, stage, outcome: receipt?.outcome ?? "suppressed", acknowledged }));
+    console.log(JSON.stringify({ event: "discord_announcement", id: job.id, kind: job.kind, stage, outcome: state.receipt?.outcome ?? "suppressed", acknowledged }));
   }
+  if (!state.receipt || state.receipt.outcome === "posted") return true;
+  return acknowledged;
 }
 
-async function checkAnnouncements(channelId: string) {
+async function checkAnnouncements(channelId: string): Promise<AnnouncementCheckOutcome> {
   const socket = readySocket;
-  if (!socket || !announcementReady(socket) || draining || queue.length || checkingAnnouncements) return;
+  if (!socket || !announcementReady(socket) || draining || queue.length || checkingAnnouncements) {
+    return "deferred";
+  }
   checkingAnnouncements = true;
   try {
     const response = await api("announcement-claim", { channelId });
     if (!response.ok) {
       console.log(JSON.stringify({ event: "discord_announcement_claim_failed", status: response.status }));
-      return;
+      return "failed";
     }
     const { job: value } = await response.json() as { job?: unknown };
-    if (value === null) return;
+    if (value === null) {
+      return "empty";
+    }
     const job = readAnnouncementJob(value, channelId, house.origin);
     if (!job) throw new Error("Invalid Discord announcement job");
     // An inbound turn can start while the claim request is in flight. Release this unsent claim by lease expiry.
-    if (draining || queue.length || !announcementReady(socket)) return;
-    await drain({ job, socket });
+    if (draining || queue.length || !announcementReady(socket)) {
+      return "deferred";
+    }
+    const handled = await drain({ job, socket });
+    return handled ? "handled" : "deferred";
   } catch {
     console.log(JSON.stringify({ event: "discord_announcement_claim_failed" }));
+    return "failed";
   } finally {
     checkingAnnouncements = false;
   }
@@ -611,9 +626,10 @@ function accept(m: DiscordMessage) {
   if (!draining) void drain();
 }
 
-async function drain(announcement?: { job: AnnouncementJob; socket: WebSocket }) {
+async function drain(announcement?: { job: AnnouncementJob; socket: WebSocket }): Promise<boolean> {
   draining = true;
-  if (announcement) await deliverAnnouncement(announcement.job, announcement.socket);
+  let announcementHandled = true;
+  if (announcement) announcementHandled = await deliverAnnouncement(announcement.job, announcement.socket);
   while (queue.length && !closing) {
     const m = queue.shift()!;
     const started = Date.now();
@@ -628,6 +644,7 @@ async function drain(announcement?: { job: AnnouncementJob; socket: WebSocket })
   }
   draining = false;
   if (closing) process.exit(0);
+  return announcementHandled;
 }
 
 let sequence: number | null = null;
@@ -700,7 +717,70 @@ setInterval(() => {
   for (const [key, value] of history) if (value.entries.every(entry => entry.expires <= now)) history.delete(key);
 }, 60_000).unref();
 
-if (announcementChannel) setInterval(() => void checkAnnouncements(announcementChannel), 5_000).unref();
+const announcementQueueUrl = process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL?.trim() || undefined;
+if (announcementChannel) {
+  if (announcementQueueUrl) {
+    // Event-driven SQS long-polling (20s WaitTimeSeconds) so HouseDiscordAgent-prod
+    // never wakes HouseApiGateway or pauses-to-zero Aurora PostgreSQL when no games run.
+    void (async () => {
+      while (!closing) {
+        try {
+          if (!readySocket || !announcementReady(readySocket) || draining || queue.length) {
+            await delay(2_000);
+            continue;
+          }
+          const proc = Bun.spawn(
+            [
+              "aws",
+              "sqs",
+              "receive-message",
+              "--queue-url",
+              announcementQueueUrl,
+              "--wait-time-seconds",
+              "20",
+              "--max-number-of-messages",
+              "1",
+              "--output",
+              "json",
+            ],
+            { stdout: "pipe", stderr: "ignore" },
+          );
+          const text = await new Response(proc.stdout).text();
+          if ((await proc.exited) !== 0 || closing) {
+            await delay(5_000);
+            continue;
+          }
+          const parsed = text.trim()
+            ? (JSON.parse(text) as { Messages?: Array<{ ReceiptHandle?: string }> })
+            : {};
+          const msg = parsed.Messages?.[0];
+          if (!msg?.ReceiptHandle) continue;
+          const wakeup = await consumeAnnouncementWakeup(() => checkAnnouncements(announcementChannel));
+          if (!wakeup.deleteMessage) {
+            await delay(5_000);
+            continue;
+          }
+          await Bun.spawn(
+            [
+              "aws",
+              "sqs",
+              "delete-message",
+              "--queue-url",
+              announcementQueueUrl,
+              "--receipt-handle",
+              msg.ReceiptHandle,
+            ],
+            { stdout: "ignore", stderr: "ignore" },
+          ).exited;
+        } catch {
+          await delay(5_000);
+        }
+      }
+    })();
+  } else {
+    setInterval(() => void checkAnnouncements(announcementChannel), 5_000).unref();
+  }
+}
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => {
   closing = true;

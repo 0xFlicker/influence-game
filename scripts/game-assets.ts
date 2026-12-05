@@ -121,7 +121,21 @@ export async function runGameAssets(args: string[]): Promise<unknown> {
   if (command === "download") {
     const output = required(options, "out");
     if (await Bun.file(output).exists() && !options.overwrite) throw new Error("Output exists; use --overwrite explicitly");
-    const response = await request(target, path + "/content", {}, typeof options["token-file"] === "string");
+    const authed = typeof options["token-file"] === "string";
+    let response: Response | null = null;
+    if (target.origin.startsWith("https://") || process.env.GAME_ASSETS_FORCE_PRESIGNED === "1") {
+      const headers = new Headers();
+      if (authed) headers.set("Authorization", `Bearer ${loadGameAssetToken(target)}`);
+      const presignRes = await fetch(target.origin + path + "/download-url", { headers, redirect: "error", signal: AbortSignal.timeout(15_000) });
+      if (presignRes.ok) {
+        const { downloadUrl } = (await presignRes.json()) as { downloadUrl: string };
+        response = await fetch(downloadUrl, { signal: AbortSignal.timeout(60_000) });
+        if (!response.ok) throw new Error(`Presigned asset download ${response.status}`);
+      } else if (presignRes.status !== 501 && presignRes.status !== 404) {
+        throw new Error(`Asset API ${presignRes.status}: ${await presignRes.text()}`);
+      }
+    }
+    response ??= await request(target, path + "/content", {}, authed);
     // Exclusive creation prevents a check/write race from overwriting a file.
     const { open } = await import("node:fs/promises");
     const file = await open(output, options.overwrite ? "w" : "wx", 0o600);
@@ -155,6 +169,40 @@ export async function runGameAssets(args: string[]): Promise<unknown> {
   if (command === "upload" || command === "replace") {
     const file = Bun.file(required(options, "file"));
     if (!await file.exists() || !file.size || file.size > 10 * 1024 * 1024 || !["image/png", "image/jpeg", "image/webp"].includes(file.type)) throw new Error("File must be a PNG, JPEG, or WebP between 1 byte and 10 MiB");
+    if (file.size > 4 * 1024 * 1024 || process.env.GAME_ASSETS_FORCE_PRESIGNED === "1") {
+      const rawBytes = new Uint8Array(await file.arrayBuffer());
+      const sha256 = createHash("sha256").update(rawBytes).digest("hex");
+      const stageEndpoint = path + (command === "upload" ? "/upload-url" : "/replace-url");
+      const authHeaders = { Authorization: `Bearer ${loadGameAssetToken(target)}`, "Content-Type": "application/json" };
+      const stageRes = await fetch(target.origin + stageEndpoint, {
+        method: "POST",
+        headers: authHeaders,
+        redirect: "error",
+        signal: AbortSignal.timeout(20_000),
+        body: JSON.stringify({ requestId, contentType: file.type, byteLength: rawBytes.byteLength, sha256 }),
+      });
+      if (stageRes.ok) {
+        const staged = (await stageRes.json()) as { stageKey: string; uploadUrl: string; headers: Record<string, string> };
+        const putRes = await fetch(staged.uploadUrl, {
+          method: "PUT",
+          headers: staged.headers,
+          body: rawBytes,
+          signal: AbortSignal.timeout(60_000),
+        });
+        if (!putRes.ok) throw new Error(`S3 staged upload failed (${putRes.status})`);
+        const commitPath = path + "/commit";
+        return (
+          await request(target, commitPath, {
+            method: command === "upload" ? "POST" : "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ stageKey: staged.stageKey, contentType: file.type, metadata }),
+          })
+        ).json();
+      }
+      if (stageRes.status !== 501) {
+        throw new Error(`Asset API ${stageRes.status}: ${await stageRes.text()}`);
+      }
+    }
     const form = new FormData(); form.set("file", file, file.name ?? "image.png"); form.set("metadata", JSON.stringify(metadata)); body = form; method = command === "upload" ? "POST" : "PUT";
   } else { body = JSON.stringify(metadata); method = command === "delete" ? "DELETE" : "PATCH"; }
   return (await request(target, path + (command === "replace" ? "/content" : ""), { method, body, ...(typeof body === "string" ? { headers: { "Content-Type": "application/json" } } : {}) })).json();

@@ -17,7 +17,7 @@ import { RetrospectiveExecutionError } from "@influence/engine";
 import { pauseRetrospectiveExecution } from "./game-retrospective-recovery.js";
 import { ContextSourceConflictError } from "@influence/engine";
 import { markDurableContextConflict } from "./durable-game-runner-store.js";
-import { abortAllWerewolf, abortWerewolf, activeWerewolfCount, isWerewolfRunning, startWerewolfRuntime } from "./werewolf-runtime.js";
+import { abortAllWerewolf, abortWerewolf, activeWerewolfCount, isWerewolfRunning, startWerewolfRuntime, waitForWerewolfCompletion } from "./werewolf-runtime.js";
 import { VisualPreparationBlocked, pauseForVisualRepair } from "./visual-policy.js";
 import { createVisualGameRuntime } from "./visual-game-runtime.js";
 /**
@@ -71,9 +71,11 @@ import { schema } from "../db/index.js";
 import {
   broadcastRaw,
   broadcastViewerDecisionEvent,
-  broadcastWatchState,
+  broadcastWatchStateAndFlush,
   getObserverCount,
 } from "./ws-manager.js";
+import { hasCloudWsConnections } from "../lib/aws-dynamodb-ws.js";
+import { viewerGameAvailable } from "./game-visibility.js";
 import { appendGameEvents } from "./game-events.js";
 import { getGameWatchState, type GameWatchState } from "./game-watch-state.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
@@ -258,6 +260,18 @@ export async function abortAllGames(): Promise<void> {
   await Promise.all(promises);
 }
 
+/** Await natural completion/deferral of a single running Influence or Werewolf game. */
+export async function waitForGameCompletion(gameId: string): Promise<void> {
+  if (isWerewolfRunning(gameId)) {
+    await waitForWerewolfCompletion(gameId);
+    return;
+  }
+  const active = activeGames.get(gameId);
+  if (active) {
+    await active.promise;
+  }
+}
+
 export async function appendDurableEventsAndPublishWatchState(
   db: DrizzleDB,
   params: {
@@ -304,17 +318,18 @@ export async function reconcileAcceptedActionsForLifecycle(
   }
 }
 
-async function publishCurrentWatchState(
+export async function publishCurrentWatchState(
   db: DrizzleDB,
   gameId: string,
   reason: string,
   prebuiltWatchState?: GameWatchState,
 ): Promise<void> {
-  if (getObserverCount(gameId) === 0) return;
   try {
+    if (getObserverCount(gameId) === 0 && !(await hasCloudWsConnections(gameId))) return;
+    if (!(await viewerGameAvailable(db, gameId))) return;
     const watchState = prebuiltWatchState ?? await getGameWatchState(db, gameId);
     if (watchState) {
-      broadcastWatchState(
+      await broadcastWatchStateAndFlush(
         gameId,
         watchState,
         await getDueGamePublicationHead(db, gameId),

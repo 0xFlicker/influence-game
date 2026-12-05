@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { analyticsMode, analyticsPermission, countryFromCloudflare, parseAnalyticsChoice, visitAnalyticsNotice } from "../lib/analytics-policy";
+import { analyticsMode, analyticsPermission, countryFromCloudFront, countryFromCloudflare, countryFromEdge, parseAnalyticsChoice, visitAnalyticsNotice } from "../lib/analytics-policy";
 import { GET } from "../app/analytics-region/route";
 
 test("US analytics and recordings default on; every other region requires acceptance", () => {
@@ -36,6 +36,15 @@ test("country lookup fails closed and cannot be shared by caches", async () => {
   expect(await response.json()).toEqual({ country: "US", mode: "opt-out" });
   expect(response.headers.get("cache-control")).toContain("private, no-store");
   expect(response.headers.get("cdn-cache-control")).toBe("no-store");
+  const cfResponse = GET(new Request("https://thehouse.game/analytics-region", {
+    headers: { "x-amz-cf-id": "cloudfront-req-1", "cloudfront-viewer-country": "US" },
+  }));
+  expect(await cfResponse.json()).toEqual({ country: "US", mode: "opt-out" });
+  expect(countryFromCloudFront(new Headers({ "cloudfront-viewer-country": "US" }))).toBeNull();
+  expect(countryFromEdge(new Headers({ "x-amz-cf-id": "cloudfront-req-2", "cloudfront-viewer-country": "DE" }))).toBe("DE");
+  for (const country of ["XX", "T1", "us", "US,DE", ""]) {
+    expect(countryFromCloudFront(new Headers({ "x-amz-cf-id": "edge", "cloudfront-viewer-country": country }))).toBeNull();
+  }
   expect(await GET(new Request("https://thehouse.game/analytics-region?country=US")).json()).toEqual({ country: null, mode: "opt-in" });
 });
 

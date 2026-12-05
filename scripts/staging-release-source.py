@@ -56,9 +56,10 @@ def select_release(run, request):
     require(isinstance(targets, dict) and set(targets) == {'trailer', 'studio-export'}
             and all(target in ('existing', 'aws-batch') for target in targets.values()), 'invalid staging targets')
     batch = 'aws-batch' in targets.values()
-    require(not batch or (mode == 'remote' and selected.get('network') == 'tailnet'
-                         and selected.get('apiOrigin') == 'https://influence-staging.tail8a79ed.ts.net'),
-            'Batch requires the canonical remote staging policy')
+    require(not batch or (mode == 'remote' and (
+        (selected.get('network') == 'direct' and 'apiOrigin' not in selected)
+        or (selected.get('network') == 'tailnet' and selected.get('apiOrigin') == 'https://influence-staging.tail8a79ed.ts.net')
+    )), 'Batch requires the canonical remote staging policy')
     return {'eligible': 'true', 'mode': mode, 'candidate_sha': sha, 'build_run_id': str(run['id']),
             'batch_required': str(batch).lower(), 'policy_digest': 'sha256:' + hashlib.sha256(policy_raw).hexdigest(),
             'build_run_attempt': str(run['run_attempt']), 'release_manifest_artifact': name,
