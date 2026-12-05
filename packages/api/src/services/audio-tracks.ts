@@ -72,6 +72,7 @@ export async function retryAudioTrack(db: DrizzleDB, gameId: string, trackId: st
 /** One fenced track, durable dispatch intent, three bounded attempts per clip.
  * Failed/ambiguous storage never triggers more paid work. Ready clips are reused. */
 export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = generateXaiAudio, signal?: AbortSignal, onlyTrackId?: string): Promise<boolean> {
+  if (signal?.aborted) return false;
   const track = await db.transaction(async tx => {
     const [next] = await tx.select().from(tracks).where(and(onlyTrackId ? eq(tracks.id, onlyTrackId) : undefined, sql`(${tracks.active} OR ${tracks.mode} = 'backfill') AND (${tracks.status} = 'queued' OR (${tracks.status} = 'running' AND ${tracks.leaseExpiresAt} < now()))`))
       .orderBy(asc(tracks.createdAt)).for("update", { skipLocked: true }).limit(1);
@@ -110,6 +111,19 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
         let result;
         try { await reserveLocalTaskAudio(attemptId, recipe.synthesisText, track.gameId); result = await provider(recipe, signal); }
         catch (error) {
+          if (signal?.aborted) {
+            const evidence = await storeJson({
+              failure: error instanceof Error ? error.message : "Audio synthesis aborted",
+              aborted: true,
+            });
+            await db.transaction(async tx => {
+              await fence(tx, true);
+              await tx.update(schema.gameAudioAttempts).set({ status: "failed", evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+              await tx.update(clips).set({ status: "pending", attempts: attempt, error: null }).where(eq(clips.id, clip.id));
+              await tx.update(tracks).set({ budgetUsd: sql`${tracks.budgetUsd} + ${audioEstimateUsd(characters)}`, updatedAt: new Date() }).where(guard);
+            });
+            throw error;
+          }
           const evidence = await storeJson(error instanceof AudioProviderFailure ? error.evidence : { failure: error instanceof Error ? error.message : "Audio generation failed" });
           await db.transaction(async tx => {
             await fence(tx,true);
@@ -162,6 +176,10 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
         .where(and(eq(schema.productionRetrospectiveRetakes.trackId, track.id), sql`${schema.productionRetrospectiveRetakes.publishedAt} IS NULL`));
     });
   } catch (error) {
+    if (signal?.aborted) {
+      await db.update(tracks).set({ status: "queued", leaseId: null, leaseExpiresAt: null, error: null, updatedAt: new Date() }).where(guard);
+      return false;
+    }
     await db.update(tracks).set({ status: "failed", leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: error instanceof Error ? error.message : "Audio generation failed" }).where(guard);
   }
   return true;

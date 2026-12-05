@@ -1,10 +1,15 @@
 import { schema, type DrizzleDB } from "../db/index.js";
 import { eq } from "drizzle-orm";
 import { ChampionshipError } from "./championships.js";
+import {
+  configuredGameLaunchQueueUrl,
+  enqueueGameLaunchIfConfigured,
+} from "./cloud-job-dispatcher.js";
 import { isLocalGameRuntime } from "./local-game-runtime.js";
 import { launchExactGameLocally } from "./game-launch.js";
 /** Separate from generic failed-game retry credentials/configuration. */
 export function assertChampionshipLaunchConfigured() {
+  if (configuredGameLaunchQueueUrl()) return;
   const endpoint = process.env.CHAMPIONSHIP_GAME_LAUNCH_URL, token = process.env.CHAMPIONSHIP_GAME_LAUNCH_TOKEN;
   if (!endpoint && !token && isLocalGameRuntime()) return;
   if (!endpoint || !token) throw new ChampionshipError("Configure championship launcher URL and token", 503);
@@ -19,8 +24,12 @@ export function assertChampionshipLaunchConfigured() {
 }
 export async function launchChampionshipGame(db: DrizzleDB, gameId: string) {
   assertChampionshipLaunchConfigured();
+  if (await enqueueGameLaunchIfConfigured(gameId, "exact_launch")) return;
   const endpoint = process.env.CHAMPIONSHIP_GAME_LAUNCH_URL;
-  if (!endpoint) return launchExactGameLocally(db, gameId);
+  if (!endpoint) {
+    await launchExactGameLocally(db, gameId);
+    return;
+  }
   const response = await fetch(endpoint, { method: "POST", redirect: "error", signal: AbortSignal.timeout(20_000), headers: {
     "Content-Type": "application/json", Authorization: `Bearer ${process.env.CHAMPIONSHIP_GAME_LAUNCH_TOKEN}`, "Idempotency-Key": `game:${gameId}`,
   }, body: JSON.stringify({ gameId }) });

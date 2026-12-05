@@ -176,40 +176,41 @@ async function writeAnnouncement(job: AnnouncementJob) {
 
 async function deliverAnnouncement(job: AnnouncementJob, socket: WebSocket): Promise<boolean> {
   const binding = { id: job.id, lease: job.lease, channelId: job.channelId };
-  let receipt: AnnouncementReceipt | undefined = { outcome: "retry" };
+  const state: { receipt: AnnouncementReceipt | undefined } = { receipt: { outcome: "retry" } };
   let stage = "author";
   let acknowledged = false;
-  try {
+
+  const attemptDelivery = async (): Promise<void> => {
     const content = await writeAnnouncement(job);
-    if (!announcementReady(socket)) return false;
+    if (!announcementReady(socket)) return;
     stage = "channel";
     const channel = await discord("/channels/" + job.channelId);
     if (!channel.ok) {
-      if (accessDenied(channel.status)) receipt = { outcome: "failed" };
-      return false;
+      if (accessDenied(channel.status)) state.receipt = { outcome: "failed" };
+      return;
     }
     const destination = await channel.json() as { id?: unknown; type?: unknown; guild_id?: unknown };
     if (destination.id !== job.channelId || destination.guild_id !== guild || (destination.type !== 0 && destination.type !== 5)) {
-      receipt = { outcome: "failed" };
-      return false;
+      state.receipt = { outcome: "failed" };
+      return;
     }
-    if (!announcementReady(socket)) return false;
+    if (!announcementReady(socket)) return;
 
     // A lost begin response can leave a durable send intent. Only a positive response permits the Discord write.
     stage = "begin";
-    receipt = { outcome: "unconfirmed" };
+    state.receipt = { outcome: "unconfirmed" };
     const begin = await api("announcement-begin", binding);
-    if (!begin.ok) return false;
+    if (!begin.ok) return;
     const approval = await begin.json() as { authorized?: unknown; nonce?: unknown };
     if (approval.authorized === false) {
-      receipt = undefined;
-      return true;
+      state.receipt = undefined;
+      return;
     }
-    if (approval.authorized !== true) return false;
+    if (approval.authorized !== true) return;
     const payload = discordAnnouncementPayload(content, approval.nonce);
     if (!payload) {
-      receipt = { outcome: "failed" };
-      return false;
+      state.receipt = { outcome: "failed" };
+      return;
     }
     stage = "delivery";
     const response = await discord("/channels/" + job.channelId + "/messages", {
@@ -219,35 +220,36 @@ async function deliverAnnouncement(job: AnnouncementJob, socket: WebSocket): Pro
       const header = response.headers.get("retry-after")?.trim();
       const seconds = header ? Number(header) : NaN;
       const retryAfterSeconds = Number.isFinite(seconds) && seconds >= 0 && seconds <= 86_400 ? seconds : undefined;
-      receipt = { outcome: "rate_limited", retryAfterSeconds };
-      return false;
+      state.receipt = { outcome: "rate_limited", retryAfterSeconds };
+      return;
     }
     if (!response.ok) {
-      if (response.status >= 400 && response.status < 500 && response.status !== 408) receipt = { outcome: "failed" };
-      return false;
+      if (response.status >= 400 && response.status < 500 && response.status !== 408) state.receipt = { outcome: "failed" };
+      return;
     }
     const posted = await response.json() as { id?: unknown; channel_id?: unknown };
     if (posted.channel_id === job.channelId && typeof posted.id === "string" && snowflake.test(posted.id)) {
-      receipt = { outcome: "posted", messageId: posted.id };
+      state.receipt = { outcome: "posted", messageId: posted.id };
     }
+  };
+
+  try {
+    await attemptDelivery();
   } catch (error) {
-    if (stage === "author" && (error instanceof ReplyValidationError || error instanceof SyntaxError)) receipt = { outcome: "failed" };
+    if (stage === "author" && (error instanceof ReplyValidationError || error instanceof SyntaxError)) state.receipt = { outcome: "failed" };
   } finally {
-    if (receipt) {
+    if (state.receipt) {
       try {
-        const completed = await api("announcement-complete", { ...binding, ...receipt });
+        const completed = await api("announcement-complete", { ...binding, ...state.receipt });
         acknowledged = completed.ok && (await completed.json() as { ok?: unknown }).ok === true;
       } catch {
         // The durable send intent still fences a post when the acknowledgement is lost.
       }
     }
-    console.log(JSON.stringify({ event: "discord_announcement", id: job.id, kind: job.kind, stage, outcome: receipt?.outcome ?? "suppressed", acknowledged }));
+    console.log(JSON.stringify({ event: "discord_announcement", id: job.id, kind: job.kind, stage, outcome: state.receipt?.outcome ?? "suppressed", acknowledged }));
   }
-  if (!receipt) return true;
-  if (receipt.outcome === "retry" || receipt.outcome === "rate_limited") {
-    return acknowledged;
-  }
-  return true;
+  if (!state.receipt || state.receipt.outcome === "posted") return true;
+  return acknowledged;
 }
 
 async function checkAnnouncements(channelId: string): Promise<AnnouncementCheckOutcome> {

@@ -6,7 +6,7 @@ import { readJson, storeJson } from "./payload-storage.js";
 import { audioRecipe, audioSourceHash, readAudioSource } from "./audio-source.js";
 import { audioCharacters, audioEstimateUsd } from "./audio-provider.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { fireAndForgetAsyncJob, withCloudGameLaunch } from "./cloud-job-dispatcher.js";
 
 export class LiveAudioBlocked extends Error {}
 /** Voice snapshot is established once, before the first accepted turn. */
@@ -103,13 +103,27 @@ export async function pauseLiveAudio(db: DrizzleDB, gameId: string, ownerEpoch: 
   });
 }
 
+function canExecuteGamesLocally(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    env.HOUSE_RUNTIME_PLATFORM !== "aws-lambda"
+    && env.INFLUENCE_API_ROLE === "game-worker"
+    && !env.GAME_TASKS_TABLE_NAME?.trim()
+  );
+}
+
 /** Explicit producer recovery; accepted engine state is adopted by the normal worker. */
 export async function resumeLiveAudio(db:DrizzleDB,gameId:string,expectedOwnerEpoch:string) {
-  await db.transaction(async tx => {
-    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id,gameId)).for("update");
-    const [owner] = await tx.select().from(schema.gameRunOwners).where(eq(schema.gameRunOwners.gameId,gameId)).orderBy(desc(schema.gameRunOwners.createdAt)).limit(1);
-    const [track] = await tx.select().from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.gameId,gameId),eq(schema.gameAudioTracks.mode,"live"),eq(schema.gameAudioTracks.active,true))).for("update");
-    if (!game || game.status !== "suspended" || owner?.ownerEpoch !== expectedOwnerEpoch || owner.failureReason !== "required_audio_failed" || track?.status !== "ready") throw new LiveAudioBlocked("Audio recovery state changed. Refresh before resuming.");
-    await tx.update(schema.games).set({status:"in_progress",endedAt:null}).where(eq(schema.games.id,gameId));
-  });
+  const runResume = () =>
+    db.transaction(async tx => {
+      const [game] = await tx.select().from(schema.games).where(eq(schema.games.id,gameId)).for("update");
+      const [owner] = await tx.select().from(schema.gameRunOwners).where(eq(schema.gameRunOwners.gameId,gameId)).orderBy(desc(schema.gameRunOwners.createdAt)).limit(1);
+      const [track] = await tx.select().from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.gameId,gameId),eq(schema.gameAudioTracks.mode,"live"),eq(schema.gameAudioTracks.active,true))).for("update");
+      if (!game || game.status !== "suspended" || owner?.ownerEpoch !== expectedOwnerEpoch || owner.failureReason !== "required_audio_failed" || track?.status !== "ready") throw new LiveAudioBlocked("Audio recovery state changed. Refresh before resuming.");
+      await tx.update(schema.games).set({status:"in_progress",endedAt:null}).where(eq(schema.games.id,gameId));
+    });
+  if (canExecuteGamesLocally()) {
+    await runResume();
+    return;
+  }
+  await withCloudGameLaunch(gameId, "exact_launch", runResume);
 }

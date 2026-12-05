@@ -118,7 +118,16 @@ export type GameStartRequestResult =
   | { ok: true }
   | Extract<GameOwnerClaimResult, { ok: false }>;
 
-const DEFAULT_OWNER_LEASE_MS = 10 * 60 * 1000;
+export const DEFAULT_OWNER_LEASE_MS = 10 * 60 * 1000;
+export const FARGATE_OWNER_LEASE_MS = 2 * 60 * 1000;
+
+export function resolveDefaultGameOwnerLeaseMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  return env.HOUSE_EXECUTION_PLATFORM?.trim() === "aws-fargate"
+    ? FARGATE_OWNER_LEASE_MS
+    : DEFAULT_OWNER_LEASE_MS;
+}
 
 export class GameOwnerTransitionError extends Error {
   constructor(
@@ -141,7 +150,7 @@ export type OwnerStartupFailureResult =
       };
     };
 
-function ownerExpiresAt(now: Date, leaseMs = DEFAULT_OWNER_LEASE_MS): string {
+function ownerExpiresAt(now: Date, leaseMs = resolveDefaultGameOwnerLeaseMs()): string {
   return new Date(now.getTime() + leaseMs).toISOString();
 }
 

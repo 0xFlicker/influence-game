@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gt, lt, sql } from "drizzle-orm";
+import { and, eq, gt, lt, ne, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { getPostgresConstraintName } from "../lib/postgres-errors.js";
 import { DiscordVerificationError, type DiscordOAuthConfig, type DiscordIdentityExchange } from "./discord-oauth.js";
-import { fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
+import {
+  fireAndForgetDiscordRoleSync,
+  flushPendingCloudDispatches,
+} from "./cloud-job-dispatcher.js";
 
 const connections = schema.discordConnections;
 const attempts = schema.discordVerificationAttempts;
@@ -184,6 +187,51 @@ export async function resolveDiscordAuthority(db: DrizzleDB | Transaction, disco
   return authority;
 }
 
+async function scheduleFollowUpDiscordRoleSyncIfNeeded(
+  db: DrizzleDB,
+  guildId: string,
+  excludeClaimedId?: string,
+): Promise<void> {
+  const pendingRows = await db
+    .select({
+      userId: connections.userId,
+      nextAttemptAt: connections.nextAttemptAt,
+      leaseUntil: connections.leaseUntil,
+    })
+    .from(connections)
+    .where(
+      and(
+        eq(connections.guildId, guildId),
+        sql`${connections.deliveredRevision} < ${connections.revision}`,
+        excludeClaimedId ? ne(connections.id, excludeClaimedId) : undefined,
+      ),
+    );
+
+  if (pendingRows.length === 0) return;
+
+  const nowMs = Date.now();
+  let earliestUserId = pendingRows[0]!.userId;
+  let earliestWakeMs = Infinity;
+
+  for (const row of pendingRows) {
+    const nextAttemptMs = row.nextAttemptAt.getTime();
+    const leaseExpiresMs = row.leaseUntil ? row.leaseUntil.getTime() : -Infinity;
+    const rowWakeMs =
+      leaseExpiresMs > nowMs ? Math.max(nextAttemptMs, leaseExpiresMs) : nextAttemptMs;
+    if (rowWakeMs < earliestWakeMs) {
+      earliestWakeMs = rowWakeMs;
+      earliestUserId = row.userId;
+    }
+  }
+
+  const delaySeconds = Math.min(
+    900,
+    Math.max(2, Math.ceil((earliestWakeMs - nowMs) / 1000) + 1),
+  );
+  fireAndForgetDiscordRoleSync(earliestUserId, { delaySeconds });
+  await flushPendingCloudDispatches();
+}
+
 export async function claimDiscordRoleWork(db: DrizzleDB, guildId: string) {
   // Bounded retention work also runs when there are no pending role deliveries.
   await db.execute(sql`DELETE FROM discord_verification_attempts WHERE state_hash IN
@@ -199,7 +247,9 @@ export async function claimDiscordRoleWork(db: DrizzleDB, guildId: string) {
       ORDER BY next_attempt_at FOR UPDATE SKIP LOCKED LIMIT 1)
     RETURNING id, lease`);
   const claimed = rows[0];
-  return claimed ? readDiscordRoleWork(db, claimed.id, claimed.lease) : null;
+  const work = claimed ? await readDiscordRoleWork(db, claimed.id, claimed.lease) : null;
+  await scheduleFollowUpDiscordRoleSyncIfNeeded(db, guildId, work?.id);
+  return work;
 }
 
 export async function readDiscordRoleWork(db: DrizzleDB, id: string, lease: string) {
