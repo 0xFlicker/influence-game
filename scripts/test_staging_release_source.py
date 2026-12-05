@@ -14,7 +14,7 @@ class SourceTests(unittest.TestCase):
         self.run={'repository':{'id':1183905474},'head_repository':{'id':1183905474},'path':'.github/workflows/ci.yml','head_branch':'main','status':'completed','conclusion':'success','event':'push','head_sha':'a'*40,'id':123,'run_attempt':2}
         self.manifest={'schema_version':1,'candidate_sha':'a'*40,'build_run_id':123,'build_run_attempt':2,'migration_set':'sha256:'+'b'*64,'images':{k:{'digest':'sha256:'+c*64} for k,c in [('api','c'),('web','d'),('render_worker','e')]}}
         self.name='influence-release-manifest-'+'a'*40+'-123-2'
-        self.policy={'schemaVersion':1,'environments':{'staging':{'mode':'remote','network':'tailnet','apiOrigin':'https://influence-staging.tail8a79ed.ts.net'}}}
+        self.policy={'schemaVersion':1,'environments':{'staging':{'mode':'remote','network':'direct'}}}
         self.archive_name='release-manifest.json'; self.expired=False;self.count=1;self.bad_hash=False
     def request(self,endpoint):
         stream=io.BytesIO()
