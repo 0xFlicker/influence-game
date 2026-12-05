@@ -41,10 +41,16 @@ function formatAmzDate(now: Date): { amzDate: string; dateStamp: string } {
   return { amzDate: iso, dateStamp: iso.slice(0, 8) };
 }
 
-function canonicalUriPath(pathname: string): string {
+function canonicalUriPath(pathname: string, service: string): string {
   return pathname
     .split("/")
-    .map((segment) => encodeURIComponent(decodeURIComponent(segment)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`))
+    .map((segment) => {
+      const source = service === "s3" ? decodeURIComponent(segment) : segment;
+      return encodeURIComponent(source).replace(
+        /[!'()*]/g,
+        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+      );
+    })
     .join("/");
 }
 
@@ -95,7 +101,7 @@ export function signAwsV4Request(input: SignedAwsRequestInput): {
 
   const canonicalRequest = [
     input.method,
-    canonicalUriPath(parsed.pathname || "/"),
+    canonicalUriPath(parsed.pathname || "/", input.service),
     canonicalQueryString(parsed.searchParams),
     canonicalHeaders,
     signedHeaders,

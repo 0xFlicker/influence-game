@@ -12,6 +12,7 @@ import {
   waitForDatabaseReady,
 } from "../db/index.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
+import { signAwsV4Request } from "../lib/aws-sigv4.js";
 import { sendSqsMessage } from "../lib/aws-sqs.js";
 import { createEncryptedS3CheckpointStore } from "../services/authentication-identity-inventory.js";
 import {
@@ -824,5 +825,37 @@ describe("Serverless runtime foundations", () => {
       deleteMessage: false,
       outcome: "deferred",
     });
+  });
+
+  test("signAwsV4Request double-encodes percent-escaped base64 connectionIds for execute-api while single-encoding s3", () => {
+    const fixedNow = new Date("2026-12-05T03:53:16Z");
+    const creds = {
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    };
+    const wsUrl = `https://example.execute-api.us-west-1.amazonaws.com/ws/@connections/${encodeURIComponent("L0SM9cOFvHcCIhw=")}`;
+    const wsSigned = signAwsV4Request({
+      method: "POST",
+      url: wsUrl,
+      region: "us-west-1",
+      service: "execute-api",
+      headers: { "content-type": "application/json" },
+      body: "ok",
+      credentials: creds,
+      now: fixedNow,
+    });
+    const s3Signed = signAwsV4Request({
+      method: "POST",
+      url: wsUrl,
+      region: "us-west-1",
+      service: "s3",
+      headers: { "content-type": "application/json" },
+      body: "ok",
+      credentials: creds,
+      now: fixedNow,
+    });
+    expect(wsSigned.url).toBe("https://example.execute-api.us-west-1.amazonaws.com/ws/@connections/L0SM9cOFvHcCIhw%3D");
+    // execute-api double-encodes %3D -> %253D in CanonicalURI, so its signature must differ from single-encoded S3.
+    expect(wsSigned.headers.authorization).not.toBe(s3Signed.headers.authorization);
   });
 });
