@@ -164,6 +164,7 @@ describe("Serverless runtime foundations", () => {
       },
     ];
     let pageIndex = 0;
+    let sawPointerProbe = false;
     const result = await loadSsmEnvironmentIfConfigured({
       env,
       resolveCredentials: async () => ({
@@ -173,16 +174,28 @@ describe("Serverless runtime foundations", () => {
       }),
       fetchFn: (async (url, init) => {
         expect(String(url)).toBe("https://ssm.us-west-1.amazonaws.com/");
-        expect((init?.headers as Record<string, string>)["x-amz-target"]).toBe(
-          "AmazonSSM.GetParametersByPath",
-        );
         expect((init?.headers as Record<string, string>).authorization).toContain(
           "Credential=ASIA_ROLE/",
         );
+        const target = (init?.headers as Record<string, string>)["x-amz-target"];
+        if (target === "AmazonSSM.GetParameter") {
+          sawPointerProbe = true;
+          expect(JSON.parse(String(init?.body ?? "{}"))).toEqual({
+            Name: "/house/app/staging/active-generation",
+            WithDecryption: true,
+          });
+          return new Response(
+            JSON.stringify({ __type: "ParameterNotFound" }),
+            { status: 400 },
+          );
+        }
+        expect(target).toBe("AmazonSSM.GetParametersByPath");
         const page = pages[pageIndex++]!;
         return new Response(JSON.stringify(page), { status: 200 });
       }) as typeof fetch,
     });
+
+    expect(sawPointerProbe).toBe(true);
 
     expect(result).toEqual({ loadedKeys: 3, path: "/house/app/staging" });
     expect(env.JWT_SECRET).toBe("jwt-from-chunk-0");
