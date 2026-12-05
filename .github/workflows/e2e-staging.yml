@@ -20,10 +20,10 @@ on:
         description: "Bundled migration-set identity"
         required: true
       staging_run_id:
-        description: "Trusted Linode staging workflow run ID"
+        description: "Trusted staging workflow run ID"
         required: true
       staging_run_attempt:
-        description: "Trusted Linode staging workflow run attempt"
+        description: "Trusted staging workflow run attempt"
         required: true
       staging_receipt_artifact:
         description: "Exact staging deployment receipt artifact"
@@ -32,9 +32,13 @@ on:
         description: "SHA-256 identity of the staging receipt"
         required: true
       staging_base_url:
-        description: "Staging origin (pass https://staging.thehouse.game for AWS edge; defaults to http://influence-staging during transition)"
+        description: "Staging origin (https://staging.thehouse.game for AWS edge; http://influence-staging for legacy Linode fallback)"
         required: false
-        default: "http://influence-staging"
+        default: ""
+      staging_repository:
+        description: "Staging deployment repository (falsefloor/infra for AWS or 0xFlicker/linode-iac for legacy Linode)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -57,6 +61,8 @@ jobs:
       STAGING_RECEIPT_DIGEST: ${{ inputs.staging_receipt_digest }}
       E2E_EVIDENCE_ARTIFACT: staging-e2e-evidence-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       MIN_RELEASE_CONTROL_PROTOCOL: "1"
+      RESOLVED_STAGING_BASE_URL: ${{ inputs.staging_base_url || (vars.HOUSE_STAGING_DEPLOY_TARGET == 'aws' && 'https://staging.thehouse.game' || vars.HOUSE_STAGING_BASE_URL || 'http://influence-staging') }}
+      RESOLVED_STAGING_REPOSITORY: ${{ inputs.staging_repository || ((contains(inputs.staging_base_url, 'thehouse.game') || vars.HOUSE_STAGING_DEPLOY_TARGET == 'aws') && 'falsefloor/infra' || '0xFlicker/linode-iac') }}
 
     steps:
       - name: Validate candidate evidence
@@ -79,6 +85,10 @@ jobs:
           expected_receipt="staging-deployment-receipt-${STAGING_RUN_ID}-${STAGING_RUN_ATTEMPT}"
           if [ "$STAGING_RECEIPT_ARTIFACT" != "$expected_receipt" ]; then
             echo "staging receipt artifact does not match the staging run identity" >&2
+            exit 64
+          fi
+          if [ "$RESOLVED_STAGING_REPOSITORY" != "falsefloor/infra" ] && [ "$RESOLVED_STAGING_REPOSITORY" != "0xFlicker/linode-iac" ]; then
+            echo "unsupported staging_repository: $RESOLVED_STAGING_REPOSITORY" >&2
             exit 64
           fi
 
@@ -105,7 +115,7 @@ jobs:
           echo "Resolved and checked out deployed source commit $expected_sha"
 
       - name: Connect to Tailscale (legacy Linode staging only)
-        if: ${{ contains(inputs.staging_base_url, 'influence-staging') }}
+        if: ${{ contains(env.RESOLVED_STAGING_BASE_URL, 'influence-staging') }}
         uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -113,7 +123,7 @@ jobs:
           tags: tag:ci
 
       - name: Wait for Tailscale connectivity
-        if: ${{ contains(inputs.staging_base_url, 'influence-staging') }}
+        if: ${{ contains(env.RESOLVED_STAGING_BASE_URL, 'influence-staging') }}
         run: |
           for i in $(seq 1 30); do
             if tailscale ping --timeout 2s influence-staging 2>/dev/null; then
@@ -142,7 +152,7 @@ jobs:
         id: release-e2e
         run: bun run test:e2e:staging
         env:
-          PLAYWRIGHT_BASE_URL: ${{ inputs.staging_base_url || 'http://influence-staging' }}
+          PLAYWRIGHT_BASE_URL: ${{ env.RESOLVED_STAGING_BASE_URL }}
           HOUSE_STAGING_GATE_TOKEN: ${{ secrets.HOUSE_STAGING_GATE_TOKEN }}
           STAGING_RELEASE_GATE: "1"
           STAGING_IMAGE_TAG: ${{ inputs.candidate_sha }}
@@ -152,12 +162,18 @@ jobs:
       - name: Create immutable staging E2E evidence
         id: e2e-evidence
         run: |
+          staging_workflow=".github/workflows/deploy-staging.yml"
+          if [ "$RESOLVED_STAGING_REPOSITORY" = "falsefloor/infra" ]; then
+            staging_workflow=".github/workflows/house-compute-staging-deploy.yml"
+          fi
           jq -S -n \
             --arg candidate_sha "$CANDIDATE_SHA" \
             --arg api_digest "$API_DIGEST" \
             --arg web_digest "$WEB_DIGEST" \
             --arg worker_digest "$WORKER_DIGEST" \
             --arg migration_set "$MIGRATION_SET" \
+            --arg staging_repo "$RESOLVED_STAGING_REPOSITORY" \
+            --arg staging_workflow "$staging_workflow" \
             --argjson staging_run_id "$STAGING_RUN_ID" \
             --argjson staging_run_attempt "$STAGING_RUN_ATTEMPT" \
             --arg staging_receipt_artifact "$STAGING_RECEIPT_ARTIFACT" \
@@ -182,8 +198,8 @@ jobs:
               },
               migration_set: $migration_set,
               staging: {
-                repository: "0xFlicker/linode-iac",
-                workflow: ".github/workflows/deploy-staging.yml",
+                repository: $staging_repo,
+                workflow: $staging_workflow,
                 run_id: $staging_run_id,
                 run_attempt: $staging_run_attempt,
                 receipt_artifact: $staging_receipt_artifact,
@@ -203,6 +219,7 @@ jobs:
 
       - name: Generate GitHub App token for linode-iac
         id: app-token
+        if: ${{ env.RESOLVED_STAGING_REPOSITORY == '0xFlicker/linode-iac' }}
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.GH_APP_CLIENT_ID }}
@@ -213,6 +230,7 @@ jobs:
 
       - name: Report qualified production candidate
         id: candidate-dispatch
+        if: ${{ env.RESOLVED_STAGING_REPOSITORY == '0xFlicker/linode-iac' }}
         uses: actions/github-script@v8
         with:
           github-token: ${{ steps.app-token.outputs.token }}
@@ -239,12 +257,13 @@ jobs:
             echo "## Influence staging release evidence"
             echo
             echo "- Candidate: \`$CANDIDATE_SHA\`"
+            echo "- Staging target: \`$RESOLVED_STAGING_BASE_URL\` (\`$RESOLVED_STAGING_REPOSITORY\`)"
             echo "- API digest: \`$API_DIGEST\`"
             echo "- Web digest: \`$WEB_DIGEST\`"
             echo "- Worker digest: \`$WORKER_DIGEST\`"
             echo "- Migration set: \`$MIGRATION_SET\`"
             echo "- Minimum release-control protocol: \`$MIN_RELEASE_CONTROL_PROTOCOL\`"
-            echo "- Staging receipt: [\`$STAGING_RECEIPT_ARTIFACT\`](https://github.com/0xFlicker/linode-iac/actions/runs/$STAGING_RUN_ID/attempts/$STAGING_RUN_ATTEMPT)"
+            echo "- Staging receipt: [\`$STAGING_RECEIPT_ARTIFACT\`](https://github.com/$RESOLVED_STAGING_REPOSITORY/actions/runs/$STAGING_RUN_ID/attempts/$STAGING_RUN_ATTEMPT)"
             echo "- E2E run: [\`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT)"
             echo "- Immutable evidence artifact: \`$E2E_EVIDENCE_ARTIFACT\`"
             echo "- Immutable evidence digest: \`${{ steps.e2e-evidence.outputs.evidence_digest }}\`"
@@ -260,5 +279,11 @@ jobs:
           path: |
             test-results/
             playwright-report/
+            !test-results/**/*.zip
+            !test-results/**/*.har
+            !playwright-report/**/*.zip
+            !playwright-report/**/*.har
+            !**/*.zip
+            !**/*.har
           if-no-files-found: warn
           retention-days: 14

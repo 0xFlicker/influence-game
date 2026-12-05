@@ -1,13 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { DeleteObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { closeDB, createDB, resolveDatabaseUrl, waitForDatabaseReady } from "../db/index.js";
 import { calculateMigrationSet, runMigrations } from "../db/migrate.js";
+import {
+  checkPublicBrowseIndexes,
+  ensurePublicBrowseIndexes,
+} from "../db/public-browse-indexes.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import { objectStorageBucket, objectStorageClient } from "../lib/object-storage-config.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
@@ -27,6 +31,26 @@ const MIGRATION_SEED_GROWABLE_TABLES = new Set([
   "public.permissions",
   "public.role_permissions",
 ]);
+
+const SAFE_PG_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$]*$/;
+
+/**
+ * Escapes `\` and `:` per PostgreSQL libpq `.pgpass` rules (`\\` and `\:`).
+ */
+export function escapePgpassField(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/:/g, "\\:");
+}
+
+export function isNonemptyRestoreAllowed(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return (
+    env.ALLOW_NONEMPTY_RESTORE === "true"
+    || env.ALLOW_NONEMPTY_RESTORE === "1"
+    || env.HOUSE_DB_RESTORE_ALLOW_NONEMPTY === "1"
+    || env.HOUSE_DB_RESTORE_ALLOW_NONEMPTY === "true"
+  );
+}
 
 /**
  * Strips the `SCHEMA - public` TOC entry from `pg_restore --list` output so
@@ -98,15 +122,49 @@ export function verifyRestoredTableRowCounts(
   return { verifiedTables, totalSourceRows, seedDeltaTables };
 }
 
-interface PgConnParams {
+export interface PgConnParams {
   host: string;
   port: string;
   dbName: string;
   username: string;
-  pgpassPath: string;
+  password: string;
 }
 
-function runPsql(conn: PgConnParams, sqlText: string): { stdout: string; stderr: string } {
+export type PsqlQueryRunner = (
+  conn: PgConnParams,
+  sqlCommand: string,
+) => { stdout: string; stderr: string };
+
+export function parsePgConnParams(databaseUrl: string): PgConnParams {
+  const parsedUrl = new URL(databaseUrl);
+  const host = parsedUrl.hostname;
+  const port = parsedUrl.port || "5432";
+  const dbName = decodeURIComponent(parsedUrl.pathname.replace(/^\//, ""));
+  const username = decodeURIComponent(parsedUrl.username);
+  const password = decodeURIComponent(parsedUrl.password);
+  if (!host || !dbName || !username) {
+    throw new Error("Invalid DATABASE_URL: missing host, database name, or username");
+  }
+  return { host, port, dbName, username, password };
+}
+
+export function buildPgChildEnv(
+  conn: PgConnParams,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    PGPASSWORD: conn.password,
+    PGSSLMODE: baseEnv.PGSSLMODE || "require",
+  };
+  delete childEnv.PGPASSFILE;
+  return childEnv;
+}
+
+export function runPsqlCommand(
+  conn: PgConnParams,
+  sqlCommand: string,
+): { stdout: string; stderr: string } {
   const proc = spawnSync(
     "psql",
     [
@@ -121,60 +179,143 @@ function runPsql(conn: PgConnParams, sqlText: string): { stdout: string; stderr:
       "-X",
       "-v",
       "ON_ERROR_STOP=1",
-      "-A",
-      "-t",
-      "-q",
+      "-Atqc",
+      sqlCommand,
     ],
     {
-      input: sqlText,
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
-      env: {
-        ...process.env,
-        PGPASSFILE: conn.pgpassPath,
-        PGSSLMODE: "require",
-      },
+      env: buildPgChildEnv(conn),
     },
   );
-  if (proc.status !== 0) {
-    throw new Error(`psql failed (exit ${proc.status ?? 1}): ${proc.stderr.trim()}`);
+  if (proc.error) {
+    throw new Error(`psql execution error: ${proc.error.message}`);
   }
-  return { stdout: proc.stdout, stderr: proc.stderr };
+  if (proc.status !== 0) {
+    throw new Error(`psql failed (exit ${proc.status ?? 1}): ${(proc.stderr ?? "").trim()}`);
+  }
+  return { stdout: proc.stdout ?? "", stderr: proc.stderr ?? "" };
 }
 
-function queryAllTableRowCountsViaPsql(conn: PgConnParams): Record<string, number> {
-  const sqlText = `
-ANALYZE;
-DO $$
-DECLARE
-  r RECORD;
-  cnt BIGINT;
-  result JSONB := '{}'::jsonb;
-BEGIN
-  FOR r IN
-    SELECT table_schema, table_name
-    FROM information_schema.tables
-    WHERE table_schema IN ('public', 'drizzle')
-      AND table_type = 'BASE TABLE'
-    ORDER BY table_schema, table_name
-  LOOP
-    EXECUTE format('SELECT count(*)::bigint FROM %I.%I', r.table_schema, r.table_name) INTO cnt;
-    result := result || jsonb_build_object(r.table_schema || '.' || r.table_name, cnt);
-  END LOOP;
-  RAISE NOTICE 'HOUSE_ROW_COUNTS_JSON=%', result::text;
-END $$;
-`;
-  const { stdout, stderr } = runPsql(conn, sqlText);
-  for (const line of `${stderr}\n${stdout}`.split("\n")) {
-    const idx = line.indexOf("HOUSE_ROW_COUNTS_JSON=");
-    if (idx !== -1) {
-      return JSON.parse(line.slice(idx + "HOUSE_ROW_COUNTS_JSON=".length).trim()) as Record<
-        string,
-        number
-      >;
+function quotePgIdent(ident: string): string {
+  if (!SAFE_PG_IDENTIFIER.test(ident)) {
+    throw new Error(`Refusing unsafe PostgreSQL identifier: ${JSON.stringify(ident)}`);
+  }
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Queries exact live `SELECT count(*)` row counts across all base tables in
+ * `public` and `drizzle` via `psql -Atqc` JSON output (never `RAISE NOTICE` scraping).
+ * Fails closed on any query error, empty output, or malformed JSON.
+ */
+export function queryAllTableRowCountsViaPsql(
+  conn: PgConnParams,
+  runner: PsqlQueryRunner = runPsqlCommand,
+  options: { analyzeFirst?: boolean } = {},
+): Record<string, number> {
+  if (options.analyzeFirst) {
+    runner(conn, "ANALYZE;");
+  }
+
+  const tablesRes = runner(
+    conn,
+    `SELECT coalesce(json_agg(json_build_object('schema', table_schema, 'table', table_name) ORDER BY table_schema, table_name), '[]'::json)::text FROM information_schema.tables WHERE table_schema IN ('public', 'drizzle') AND table_type = 'BASE TABLE';`,
+  );
+  const rawList = tablesRes.stdout.trim();
+  if (!rawList) {
+    throw new Error("Target table inspection returned empty output; refusing to proceed");
+  }
+
+  let parsedTables: unknown;
+  try {
+    parsedTables = JSON.parse(rawList);
+  } catch {
+    throw new Error(`Target table inspection returned non-JSON output: ${rawList.slice(0, 120)}`);
+  }
+  if (!Array.isArray(parsedTables)) {
+    throw new Error("Target table inspection did not return a JSON array");
+  }
+  if (parsedTables.length === 0) {
+    return {};
+  }
+
+  const selectPairs: string[] = [];
+  for (const entry of parsedTables) {
+    if (!entry || typeof entry !== "object") {
+      throw new Error("Malformed table entry in target table inspection");
+    }
+    const schemaName = (entry as { schema?: unknown }).schema;
+    const tableName = (entry as { table?: unknown }).table;
+    if (
+      (schemaName !== "public" && schemaName !== "drizzle")
+      || typeof tableName !== "string"
+      || !SAFE_PG_IDENTIFIER.test(tableName)
+    ) {
+      throw new Error(
+        `Unexpected schema/table identifier in target inspection: ${String(schemaName)}.${String(tableName)}`,
+      );
+    }
+    const keyLiteral = `'${schemaName}.${tableName}'`;
+    selectPairs.push(
+      `${keyLiteral}, (SELECT count(*)::bigint FROM ${quotePgIdent(schemaName)}.${quotePgIdent(tableName)})`,
+    );
+  }
+
+  const counts: Record<string, number> = {};
+  const batchSize = 40;
+  for (let i = 0; i < selectPairs.length; i += batchSize) {
+    const slice = selectPairs.slice(i, i + batchSize);
+    const countRes = runner(conn, `SELECT json_build_object(${slice.join(", ")})::text;`);
+    const rawCounts = countRes.stdout.trim();
+    if (!rawCounts) {
+      throw new Error("Live row-count query returned empty output; refusing to proceed");
+    }
+    let parsedBatch: unknown;
+    try {
+      parsedBatch = JSON.parse(rawCounts);
+    } catch {
+      throw new Error(`Live row-count query returned invalid JSON: ${rawCounts.slice(0, 120)}`);
+    }
+    if (!parsedBatch || typeof parsedBatch !== "object" || Array.isArray(parsedBatch)) {
+      throw new Error("Live row-count query did not return a JSON object");
+    }
+    for (const [k, v] of Object.entries(parsedBatch as Record<string, unknown>)) {
+      const numeric = typeof v === "number" ? v : typeof v === "string" ? Number(v) : Number.NaN;
+      if (!Number.isSafeInteger(numeric) || numeric < 0) {
+        throw new Error(`Invalid row count for ${k}: ${String(v)}`);
+      }
+      counts[k] = numeric;
     }
   }
-  throw new Error("Failed to extract HOUSE_ROW_COUNTS_JSON from target psql output");
+
+  return counts;
+}
+
+/**
+ * Fails closed before `DROP SCHEMA` whenever user tables contain live rows (or on
+ * any query/parse failure) unless `ALLOW_NONEMPTY_RESTORE=true` (or `HOUSE_DB_RESTORE_ALLOW_NONEMPTY=1`).
+ */
+export function assertTargetDatabaseSafeToOverwrite(
+  conn: PgConnParams,
+  env: Record<string, string | undefined> = process.env,
+  runner: PsqlQueryRunner = runPsqlCommand,
+): { tableCount: number; nonEmptyTables: Record<string, number> } {
+  const counts = queryAllTableRowCountsViaPsql(conn, runner, { analyzeFirst: false });
+  const nonEmptyEntries = Object.entries(counts).filter(([, count]) => count > 0);
+  const nonEmptyTables = Object.fromEntries(nonEmptyEntries);
+
+  if (nonEmptyEntries.length > 0 && !isNonemptyRestoreAllowed(env)) {
+    const summary = nonEmptyEntries
+      .slice(0, 8)
+      .map(([tbl, cnt]) => `${tbl}=${cnt}`)
+      .join(", ");
+    throw new Error(
+      `Target database is non-empty (${nonEmptyEntries.length} populated table(s): ${summary}); set ALLOW_NONEMPTY_RESTORE=true (or HOUSE_DB_RESTORE_ALLOW_NONEMPTY=1) to overwrite`,
+    );
+  }
+
+  return { tableCount: Object.keys(counts).length, nonEmptyTables };
 }
 
 async function downloadS3DumpWithSha256(
@@ -262,41 +403,11 @@ export async function runDatabaseRestoreFromS3() {
     await waitForDatabaseReady(bootstrapDb);
     await closeDB(databaseUrl);
 
-    const parsedUrl = new URL(databaseUrl);
-    const host = parsedUrl.hostname;
-    const port = parsedUrl.port || "5432";
-    const dbName = parsedUrl.pathname.replace(/^\//, "");
-    const username = decodeURIComponent(parsedUrl.username);
-    const password = decodeURIComponent(parsedUrl.password);
-
-    const pgpassPath = path.join(workDir, ".pgpass");
-    await writeFile(pgpassPath, `${host}:${port}:${dbName}:${username}:${password}\n`, "utf8");
-    await chmod(pgpassPath, 0o600);
-    const conn: PgConnParams = { host, port, dbName, username, pgpassPath };
-
-    const existingCheck = runPsql(
-      conn,
-      `DO $$
-DECLARE cnt INT := 0;
-BEGIN
-  IF to_regclass('public.games') IS NOT NULL THEN
-    EXECUTE 'SELECT count(*)::int FROM public.games' INTO cnt;
-  END IF;
-  RAISE NOTICE 'HOUSE_EXISTING_GAMES=%', cnt;
-END $$;`,
-    );
-    const matchExisting = /HOUSE_EXISTING_GAMES=(\d+)/.exec(
-      `${existingCheck.stderr}\n${existingCheck.stdout}`,
-    );
-    const existingGames = Number(matchExisting?.[1] ?? "0");
-    if (existingGames > 0 && process.env.HOUSE_DB_RESTORE_ALLOW_NONEMPTY !== "1") {
-      throw new Error(
-        `Target database already contains ${existingGames} games; set HOUSE_DB_RESTORE_ALLOW_NONEMPTY=1 to overwrite`,
-      );
-    }
+    const conn = parsePgConnParams(databaseUrl);
+    assertTargetDatabaseSafeToOverwrite(conn, process.env, runPsqlCommand);
 
     console.info("[db-restore] Resetting target public & drizzle schemas and enabling pgvector...");
-    runPsql(
+    runPsqlCommand(
       conn,
       "SET client_min_messages = warning; DROP SCHEMA IF EXISTS drizzle CASCADE; DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;",
     );
@@ -316,13 +427,13 @@ END $$;`,
       "pg_restore",
       [
         "--host",
-        host,
+        conn.host,
         "--port",
-        port,
+        conn.port,
         "--username",
-        username,
+        conn.username,
         "--dbname",
-        dbName,
+        conn.dbName,
         "--use-list",
         tocListPath,
         "--no-owner",
@@ -334,22 +445,20 @@ END $$;`,
       ],
       {
         stdio: ["ignore", "inherit", "inherit"],
-        env: {
-          ...process.env,
-          PGPASSFILE: pgpassPath,
-          PGSSLMODE: "require",
-        },
+        env: buildPgChildEnv(conn),
       },
     );
     if (restore.status !== 0) {
       throw new Error(`pg_restore exited with status ${restore.status ?? 1}`);
     }
 
-    console.info("[db-restore] Applying branch Drizzle migrations & RBAC seed...");
+    console.info("[db-restore] Applying branch Drizzle migrations, public browse indexes & RBAC seed...");
     const migratedDb = createDB(databaseUrl);
     let migrationSet = "";
     try {
       await runMigrations(databaseUrl);
+      await ensurePublicBrowseIndexes(databaseUrl);
+      await checkPublicBrowseIndexes(databaseUrl);
       await seedRBAC(migratedDb);
       migrationSet = calculateMigrationSet();
     } finally {
@@ -357,7 +466,7 @@ END $$;`,
     }
 
     console.info("[db-restore] Running ANALYZE and verifying all table row counts...");
-    const actualCounts = queryAllTableRowCountsViaPsql(conn);
+    const actualCounts = queryAllTableRowCountsViaPsql(conn, runPsqlCommand, { analyzeFirst: true });
     const verification = verifyRestoredTableRowCounts(manifest.tableRowCounts, actualCounts);
 
     if (process.env.HOUSE_DB_CUTOVER_KEEP_S3 !== "1") {

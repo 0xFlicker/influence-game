@@ -5,8 +5,10 @@
  * (`house-aurora-staging` / `house-aurora-prod`) via a temporary SSE-encrypted S3
  * staging object and an in-VPC one-shot ECS Fargate `pg_restore` + row-verifier task.
  *
- * Zero public DB exposure, zero firewall mutations, zero secret values in argv/stdout,
- * and guaranteed cleanup of temporary S3 and local dump files.
+ * Enforces source write-quiescence checks before `pg_dump --serializable-deferrable`,
+ * safe `.pgpass` / `PGPASSWORD` credential passing, and a 60-minute `ecs describe-tasks`
+ * poll loop that verifies `lastStatus === "STOPPED"` and `exitCode === 0` before
+ * cleaning up temporary S3 cutover objects.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -15,13 +17,46 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+export const DEFAULT_FARGATE_RESTORE_TIMEOUT_MS = 60 * 60 * 1000;
+export const DEFAULT_FARGATE_RESTORE_POLL_INTERVAL_MS = 10_000;
+
 export interface DbCutoverCliArgs {
   environment: "staging" | "prod";
   awsProfile: string;
   awsRegion: string;
   allowNonemptyTarget: boolean;
   allowActiveGames: boolean;
+  allowLiveRehearsal: boolean;
   confirmProd: boolean;
+}
+
+export interface SourceDbConnectionPayload {
+  host: string;
+  port: string;
+  dbName: string;
+  username: string;
+  password: string;
+}
+
+export interface SourceDatabaseInspection {
+  activeGames: number;
+  activeNonIdleClients: number;
+  tupleMutationsDuringWindow: number;
+  tableRowCounts: Record<string, number>;
+}
+
+export function escapePgpassField(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/:/g, "\\:");
+}
+
+export function formatPgpassLine(conn: SourceDbConnectionPayload): string {
+  return [
+    escapePgpassField(conn.host),
+    escapePgpassField(conn.port),
+    escapePgpassField(conn.dbName),
+    escapePgpassField(conn.username),
+    escapePgpassField(conn.password),
+  ].join(":");
 }
 
 export function parseDbCutoverArgs(
@@ -33,6 +68,7 @@ export function parseDbCutoverArgs(
   let awsRegion = env.HOUSE_SSM_REGION?.trim() || "us-west-1";
   let allowNonemptyTarget = false;
   let allowActiveGames = false;
+  let allowLiveRehearsal = false;
   let confirmProd = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -64,6 +100,8 @@ export function parseDbCutoverArgs(
       allowNonemptyTarget = true;
     } else if (arg === "--allow-active-games") {
       allowActiveGames = true;
+    } else if (arg === "--allow-live-rehearsal") {
+      allowLiveRehearsal = true;
     } else if (arg === "--confirm-prod") {
       confirmProd = true;
     } else {
@@ -77,6 +115,11 @@ export function parseDbCutoverArgs(
   if (environment === "prod" && !confirmProd) {
     throw new Error("Production DB cutover requires explicit --confirm-prod");
   }
+  if (environment === "prod" && allowLiveRehearsal) {
+    throw new Error(
+      "--allow-live-rehearsal is only permitted on staging; production cutover requires stopped writers",
+    );
+  }
 
   return {
     environment,
@@ -84,8 +127,81 @@ export function parseDbCutoverArgs(
     awsRegion,
     allowNonemptyTarget,
     allowActiveGames,
+    allowLiveRehearsal,
     confirmProd,
   };
+}
+
+export function assertSourceDatabaseQuiescent(
+  inspection: SourceDatabaseInspection,
+  args: Pick<DbCutoverCliArgs, "allowActiveGames" | "allowLiveRehearsal" | "environment">,
+): void {
+  if (inspection.activeGames > 0 && !args.allowActiveGames && !args.allowLiveRehearsal) {
+    throw new Error(
+      `Source database has ${inspection.activeGames} active game(s). Drain/fence active games first or pass --allow-active-games.`,
+    );
+  }
+  if (!args.allowLiveRehearsal) {
+    if (inspection.activeNonIdleClients > 0) {
+      throw new Error(
+        `Source database is not quiescent: ${inspection.activeNonIdleClients} active/in-transaction client session(s) detected. Stop writers first (or pass --allow-live-rehearsal for staging rehearsal).`,
+      );
+    }
+    if (inspection.tupleMutationsDuringWindow > 0) {
+      throw new Error(
+        `Source database is actively mutating (${inspection.tupleMutationsDuringWindow} tuple write(s) observed during quiescence probe). Stop writers first (or pass --allow-live-rehearsal for staging rehearsal).`,
+      );
+    }
+  }
+}
+
+export interface EcsDescribedTask {
+  lastStatus?: string;
+  stoppedReason?: string;
+  containers?: Array<{ name?: string; exitCode?: number; reason?: string }>;
+}
+
+export interface PollFargateRestoreOptions {
+  taskArn: string;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  describeTask: () => Promise<EcsDescribedTask | undefined> | EcsDescribedTask | undefined;
+  sleep?: (ms: number) => Promise<void>;
+  onStatusChange?: (status: string) => void;
+}
+
+export async function pollFargateRestoreTaskUntilStopped(
+  options: PollFargateRestoreOptions,
+): Promise<{ task: EcsDescribedTask; exitCode: number | undefined }> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FARGATE_RESTORE_TIMEOUT_MS;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_FARGATE_RESTORE_POLL_INTERVAL_MS;
+  const sleep = options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+
+  const startMs = Date.now();
+  let lastReportedStatus = "";
+
+  for (;;) {
+    const task = await options.describeTask();
+    if (!task) {
+      throw new Error(`ECS describe-tasks returned no task record for ${options.taskArn}`);
+    }
+    const status = task.lastStatus ?? "UNKNOWN";
+    if (status !== lastReportedStatus) {
+      lastReportedStatus = status;
+      options.onStatusChange?.(status);
+    }
+    if (status === "STOPPED") {
+      const container =
+        task.containers?.find((c) => c.name === "db-restore") ?? task.containers?.[0];
+      return { task, exitCode: container?.exitCode };
+    }
+    if (Date.now() - startMs >= timeoutMs) {
+      throw new Error(
+        `Timed out after ${Math.round(timeoutMs / 60_000)}m waiting for Fargate restore task ${options.taskArn} (lastStatus=${status})`,
+      );
+    }
+    await sleep(pollIntervalMs);
+  }
 }
 
 export function resolveLinodeSshHost(environment: "staging" | "prod"): string {
@@ -119,56 +235,94 @@ function getCfnExport(profile: string, region: string, name: string): string {
   return out;
 }
 
-function fetchSourceMetadataAndRowCounts(sshTarget: string, pgpassLine: string): {
-  activeGames: number;
-  tableRowCounts: Record<string, number>;
-} {
+function fetchSourceMetadataAndRowCounts(
+  sshTarget: string,
+  conn: SourceDbConnectionPayload,
+): SourceDatabaseInspection {
   const remotePy = `
-import json, os, subprocess, sys, tempfile
-line = sys.stdin.readline().strip()
-host, port, db, user, _ = line.split(':', 4)
-sql = """
-DO $$
-DECLARE
-  r RECORD;
-  cnt BIGINT;
-  result JSONB := '{}'::jsonb;
-  active_cnt INT := 0;
-BEGIN
-  IF to_regclass('public.games') IS NOT NULL THEN
-    EXECUTE 'SELECT count(*)::int FROM public.games WHERE status IN (''in_progress'', ''starting'')' INTO active_cnt;
-  END IF;
-  FOR r IN
-    SELECT table_schema, table_name
-    FROM information_schema.tables
-    WHERE table_schema IN ('public', 'drizzle')
-      AND table_type = 'BASE TABLE'
-    ORDER BY table_schema, table_name
-  LOOP
-    EXECUTE format('SELECT count(*)::bigint FROM %I.%I', r.table_schema, r.table_name) INTO cnt;
-    result := result || jsonb_build_object(r.table_schema || '.' || r.table_name, cnt);
-  END LOOP;
-  RAISE NOTICE 'HOUSE_ROW_COUNTS_JSON=%', jsonb_build_object('activeGames', active_cnt, 'tableRowCounts', result)::text;
-END $$;
-"""
-with tempfile.TemporaryDirectory() as td:
-    p = os.path.join(td, '.pgpass')
-    with open(p, 'w') as fh:
-        fh.write(line + '\\n')
-    os.chmod(p, 0o600)
+import json, os, subprocess, sys, tempfile, time
+
+cfg = json.loads(sys.stdin.read())
+host = cfg['host']
+port = cfg['port']
+db = cfg['dbName']
+user = cfg['username']
+password = cfg['password']
+
+def run_psql_scalar(sql_text, env_file):
     proc = subprocess.run([
         'docker', 'run', '--rm', '-i',
-        '-v', f'{p}:/root/.pgpass:ro',
-        '-e', 'PGSSLMODE=require',
+        '--env-file', env_file,
         'postgres:17-alpine',
-        'psql', '-h', host, '-p', port, '-U', user, '-d', db, '-X', '-q'
-    ], input=sql, text=True, capture_output=True, check=True)
-    for out_line in (proc.stderr + '\\n' + proc.stdout).splitlines():
-        idx = out_line.find('HOUSE_ROW_COUNTS_JSON=')
-        if idx != -1:
-            print(out_line[idx + len('HOUSE_ROW_COUNTS_JSON='):].strip())
-            sys.exit(0)
-raise RuntimeError('Failed to extract HOUSE_ROW_COUNTS_JSON from psql output')
+        'psql', '-h', host, '-p', port, '-U', user, '-d', db,
+        '-X', '-v', 'ON_ERROR_STOP=1', '-Atqc', sql_text
+    ], text=True, capture_output=True, check=True)
+    return proc.stdout.strip()
+
+with tempfile.TemporaryDirectory() as td:
+    env_path = os.path.join(td, 'pg.env')
+    with open(env_path, 'w', encoding='utf-8') as fh:
+        fh.write('PGSSLMODE=require\\n')
+        fh.write(f'PGPASSWORD={password}\\n')
+    os.chmod(env_path, 0o600)
+
+    mut_before = int(run_psql_scalar(
+        "SELECT coalesce(tup_inserted + tup_updated + tup_deleted, 0)::bigint FROM pg_stat_database WHERE datname = current_database();",
+        env_path,
+    ) or '0')
+    time.sleep(1.5)
+    mut_after = int(run_psql_scalar(
+        "SELECT coalesce(tup_inserted + tup_updated + tup_deleted, 0)::bigint FROM pg_stat_database WHERE datname = current_database();",
+        env_path,
+    ) or '0')
+    tuple_delta = max(0, mut_after - mut_before)
+
+    active_clients = int(run_psql_scalar(
+        """SELECT count(*)::int
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> pg_backend_pid()
+             AND backend_type = 'client backend'
+             AND (state <> 'idle' OR xact_start IS NOT NULL);""",
+        env_path,
+    ) or '0')
+
+    tables_raw = run_psql_scalar(
+        """SELECT coalesce(json_agg(json_build_object('schema', table_schema, 'table', table_name) ORDER BY table_schema, table_name), '[]'::json)::text
+           FROM information_schema.tables
+           WHERE table_schema IN ('public', 'drizzle') AND table_type = 'BASE TABLE';""",
+        env_path,
+    )
+    tables = json.loads(tables_raw)
+    counts = {}
+    batch_size = 40
+    for i in range(0, len(tables), batch_size):
+        batch = tables[i:i + batch_size]
+        pairs = []
+        for t in batch:
+            s_name, t_name = t['schema'], t['table']
+            q_s = '"' + s_name.replace('"', '""') + '"'
+            q_t = '"' + t_name.replace('"', '""') + '"'
+            pairs.append(f"'{s_name}.{t_name}', (SELECT count(*)::bigint FROM {q_s}.{q_t})")
+        batch_json = json.loads(run_psql_scalar(
+            f"BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT json_build_object({', '.join(pairs)})::text; COMMIT;",
+            env_path,
+        ).splitlines()[0])
+        counts.update(batch_json)
+
+    active_games = 0
+    if 'public.games' in counts:
+        active_games = int(run_psql_scalar(
+            "SELECT count(*)::int FROM public.games WHERE status IN ('in_progress', 'starting');",
+            env_path,
+        ) or '0')
+
+    print(json.dumps({
+        'activeGames': active_games,
+        'activeNonIdleClients': active_clients,
+        'tupleMutationsDuringWindow': tuple_delta,
+        'tableRowCounts': counts,
+    }))
 `;
   const encoded = Buffer.from(remotePy, "utf8").toString("base64");
   const ssh = spawnSync(
@@ -182,7 +336,7 @@ raise RuntimeError('Failed to extract HOUSE_ROW_COUNTS_JSON from psql output')
       `python3 -c 'import base64; exec(base64.b64decode("${encoded}"))'`,
     ],
     {
-      input: `${pgpassLine}\n`,
+      input: JSON.stringify(conn),
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
     },
@@ -190,43 +344,53 @@ raise RuntimeError('Failed to extract HOUSE_ROW_COUNTS_JSON from psql output')
   if (ssh.status !== 0) {
     throw new Error(`SSH source DB inspection failed (exit ${ssh.status}): ${ssh.stderr.trim()}`);
   }
-  return JSON.parse(ssh.stdout.trim()) as {
-    activeGames: number;
-    tableRowCounts: Record<string, number>;
-  };
+  return JSON.parse(ssh.stdout.trim()) as SourceDatabaseInspection;
+}
+
+export function buildRemotePgDumpArgs(conn: Pick<SourceDbConnectionPayload, "host" | "port" | "username" | "dbName">): string[] {
+  return [
+    "pg_dump",
+    "--host",
+    conn.host,
+    "--port",
+    conn.port,
+    "--username",
+    conn.username,
+    "--dbname",
+    conn.dbName,
+    "--format=custom",
+    "--compress=6",
+    "--serializable-deferrable",
+    "--no-owner",
+    "--no-privileges",
+    "--schema=public",
+    "--schema=drizzle",
+  ];
 }
 
 async function streamRemotePgDumpToFile(
   sshTarget: string,
-  pgpassLine: string,
+  conn: SourceDbConnectionPayload,
   destinationPath: string,
 ): Promise<{ byteLength: number; sha256: string }> {
   const remotePy = `
-import os, subprocess, sys, tempfile
-line = sys.stdin.readline().strip()
-host, port, db, user, _ = line.split(':', 4)
+import json, os, subprocess, sys, tempfile
+
+cfg = json.loads(sys.stdin.read())
+dump_cmd = [
+    'docker', 'run', '--rm',
+    '--env-file', '__ENV_FILE__',
+    'postgres:17-alpine',
+    *cfg['dumpArgs'],
+]
 with tempfile.TemporaryDirectory() as td:
-    p = os.path.join(td, '.pgpass')
-    with open(p, 'w') as fh:
-        fh.write(line + '\\n')
-    os.chmod(p, 0o600)
-    proc = subprocess.run([
-        'docker', 'run', '--rm',
-        '-v', f'{p}:/root/.pgpass:ro',
-        '-e', 'PGSSLMODE=require',
-        'postgres:17-alpine',
-        'pg_dump',
-        '--host', host,
-        '--port', port,
-        '--username', user,
-        '--dbname', db,
-        '--format=custom',
-        '--compress=6',
-        '--no-owner',
-        '--no-privileges',
-        '--schema=public',
-        '--schema=drizzle',
-    ], stdout=sys.stdout.buffer, stderr=sys.stderr)
+    env_path = os.path.join(td, 'pg.env')
+    with open(env_path, 'w', encoding='utf-8') as fh:
+        fh.write('PGSSLMODE=require\\n')
+        fh.write(f"PGPASSWORD={cfg['password']}\\n")
+    os.chmod(env_path, 0o600)
+    dump_cmd[dump_cmd.index('__ENV_FILE__')] = env_path
+    proc = subprocess.run(dump_cmd, stdout=sys.stdout.buffer, stderr=sys.stderr)
     sys.exit(proc.returncode)
 `;
   const encoded = Buffer.from(remotePy, "utf8").toString("base64");
@@ -245,7 +409,12 @@ with tempfile.TemporaryDirectory() as td:
       { stdio: ["pipe", "pipe", "pipe"] },
     );
 
-    child.stdin.write(`${pgpassLine}\n`);
+    child.stdin.write(
+      JSON.stringify({
+        password: conn.password,
+        dumpArgs: buildRemotePgDumpArgs(conn),
+      }),
+    );
     child.stdin.end();
 
     const hash = createHash("sha256");
@@ -320,35 +489,33 @@ async function main() {
     throw new Error(`Missing DATABASE_URL in Doppler config ${dopplerConfig}`);
   }
   const parsedSource = new URL(rawDbUrl);
-  const pgpassLine = [
-    parsedSource.hostname,
-    parsedSource.port || "5432",
-    parsedSource.pathname.replace(/^\//, ""),
-    decodeURIComponent(parsedSource.username),
-    decodeURIComponent(parsedSource.password),
-  ].join(":");
+  const sourceConn: SourceDbConnectionPayload = {
+    host: parsedSource.hostname,
+    port: parsedSource.port || "5432",
+    dbName: decodeURIComponent(parsedSource.pathname.replace(/^\//, "")),
+    username: decodeURIComponent(parsedSource.username),
+    password: decodeURIComponent(parsedSource.password),
+  };
 
   const workDir = await mkdtemp(path.join(tmpdir(), "house-linode-cutover-"));
   let uploadedToS3 = false;
+  let fargateTaskStarted = false;
+  let fargateTaskConfirmedStopped = false;
 
   try {
-    console.log(`[1/5] Inspecting source database via Tailscale SSH (${sshTarget})...`);
-    const sourceMeta = fetchSourceMetadataAndRowCounts(sshTarget, pgpassLine);
+    console.log(`[1/5] Inspecting source database quiescence & counts via Tailscale SSH (${sshTarget})...`);
+    const sourceMeta = fetchSourceMetadataAndRowCounts(sshTarget, sourceConn);
     const tableCount = Object.keys(sourceMeta.tableRowCounts).length;
     const totalRows = Object.values(sourceMeta.tableRowCounts).reduce((a, b) => a + b, 0);
     console.log(
-      `  Found ${tableCount} tables (${totalRows.toLocaleString()} total rows, ${sourceMeta.activeGames} active games).`,
+      `  Found ${tableCount} tables (${totalRows.toLocaleString()} total rows, ${sourceMeta.activeGames} active games, ${sourceMeta.activeNonIdleClients} active clients, ${sourceMeta.tupleMutationsDuringWindow} window writes).`,
     );
 
-    if (sourceMeta.activeGames > 0 && !args.allowActiveGames) {
-      throw new Error(
-        `Source database has ${sourceMeta.activeGames} active game(s). Drain/fence active games first or pass --allow-active-games.`,
-      );
-    }
+    assertSourceDatabaseQuiescent(sourceMeta, args);
 
     const dumpPath = path.join(workDir, "database.dump");
-    console.log("[2/5] Streaming compressed PostgreSQL 17 custom dump over Tailscale SSH...");
-    const dumpStats = await streamRemotePgDumpToFile(sshTarget, pgpassLine, dumpPath);
+    console.log("[2/5] Streaming PostgreSQL 17 custom dump (--serializable-deferrable) over Tailscale SSH...");
+    const dumpStats = await streamRemotePgDumpToFile(sshTarget, sourceConn, dumpPath);
     const localStat = await stat(dumpPath);
     if (localStat.size !== dumpStats.byteLength || localStat.size === 0) {
       throw new Error(`Unexpected dump file size: ${localStat.size}`);
@@ -394,7 +561,7 @@ async function main() {
       "AES256",
     ]);
 
-    console.log(`[4/5] Launching in-VPC Fargate pg_restore + migration + row-count verifier on house-compute-${args.environment}...`);
+    console.log(`[4/5] Launching in-VPC Fargate pg_restore + migration + index + row-count verifier on house-compute-${args.environment}...`);
     const subnetA = getCfnExport(args.awsProfile, args.awsRegion, "HouseNetwork-PublicSubnetA");
     const sgExport =
       args.environment === "prod"
@@ -414,7 +581,10 @@ async function main() {
           environment: [
             { name: "HOUSE_DB_CUTOVER_S3_PREFIX", value: s3Prefix },
             ...(args.allowNonemptyTarget
-              ? [{ name: "HOUSE_DB_RESTORE_ALLOW_NONEMPTY", value: "1" }]
+              ? [
+                  { name: "ALLOW_NONEMPTY_RESTORE", value: "true" },
+                  { name: "HOUSE_DB_RESTORE_ALLOW_NONEMPTY", value: "1" },
+                ]
               : []),
           ],
         },
@@ -440,36 +610,34 @@ async function main() {
       "--output",
       "text",
     ]);
-    console.log(`  Started Fargate restore task: ${taskArn}`);
+    fargateTaskStarted = true;
+    console.log(`  Started Fargate restore task: ${taskArn} (polling up to 60m)...`);
 
-    runAwsText(args.awsProfile, args.awsRegion, [
-      "ecs",
-      "wait",
-      "tasks-stopped",
-      "--cluster",
-      clusterName,
-      "--tasks",
+    const { task: stoppedTask, exitCode } = await pollFargateRestoreTaskUntilStopped({
       taskArn,
-    ]);
+      timeoutMs: DEFAULT_FARGATE_RESTORE_TIMEOUT_MS,
+      pollIntervalMs: DEFAULT_FARGATE_RESTORE_POLL_INTERVAL_MS,
+      onStatusChange: (status) => {
+        console.log(`  Fargate restore task status: ${status}`);
+      },
+      describeTask: () => {
+        const parsed = JSON.parse(
+          runAwsText(args.awsProfile, args.awsRegion, [
+            "ecs",
+            "describe-tasks",
+            "--cluster",
+            clusterName,
+            "--tasks",
+            taskArn,
+            "--output",
+            "json",
+          ]),
+        ) as { tasks?: EcsDescribedTask[] };
+        return parsed.tasks?.[0];
+      },
+    });
+    fargateTaskConfirmedStopped = true;
 
-    const taskDesc = JSON.parse(
-      runAwsText(args.awsProfile, args.awsRegion, [
-        "ecs",
-        "describe-tasks",
-        "--cluster",
-        clusterName,
-        "--tasks",
-        taskArn,
-        "--output",
-        "json",
-      ]),
-    ) as {
-      tasks: Array<{
-        stoppedReason?: string;
-        containers: Array<{ exitCode?: number; reason?: string }>;
-      }>;
-    };
-    const exitCode = taskDesc.tasks[0]?.containers[0]?.exitCode;
     const taskId = taskArn.split("/").pop();
     const logGroup = `/house/compute/${args.environment}/db-restore`;
 
@@ -503,12 +671,12 @@ async function main() {
 
     if (exitCode !== 0) {
       throw new Error(
-        `Fargate db-restore task exited with code ${exitCode ?? "unknown"} (${taskDesc.tasks[0]?.stoppedReason ?? ""})`,
+        `Fargate db-restore task exited with code ${exitCode ?? "unknown"} (${stoppedTask.stoppedReason ?? ""})`,
       );
     }
-    console.log(`✅ Database cutover & row-count verification succeeded for ${args.environment}!`);
+    console.log(`✅ Database cutover, public browse indexes & row-count verification succeeded for ${args.environment}!`);
   } finally {
-    if (uploadedToS3) {
+    if (uploadedToS3 && (!fargateTaskStarted || fargateTaskConfirmedStopped)) {
       spawnSync(
         "aws",
         [
