@@ -113,9 +113,31 @@ export class ApiError extends Error {
   }
 }
 
+function stagingGateHeaders(targetUrl: string): Record<string, string> {
+  if (typeof document === "undefined" || typeof window === "undefined") return {};
+  if (window.location.hostname !== "staging.thehouse.game") return {};
+  try {
+    const parsed = new URL(targetUrl, window.location.origin);
+    if (parsed.origin !== window.location.origin) return {};
+  } catch {
+    return {};
+  }
+  const match = /(?:^|;\s*)house_staging_gate=([^;]+)/.exec(document.cookie ?? "");
+  return match?.[1] ? { "x-house-staging-gate": decodeURIComponent(match[1]) } : {};
+}
+
 /** Public iframe reads never access device credentials, storage, or analytics. */
 export async function anonymousApiFetch<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(resolveApiUrl(path), {...options, credentials: "omit", headers: {Accept:"application/json"}});
+  const url = resolveApiUrl(path);
+  const response = await fetch(url, {
+    ...options,
+    credentials: "omit",
+    headers: {
+      Accept: "application/json",
+      ...stagingGateHeaders(url),
+      ...(options?.headers as Record<string, string> | undefined),
+    },
+  });
   if (!response.ok) throw apiErrorFromResponse(response, await readApiErrorBody(response, true));
   return response.json() as Promise<T>;
 }
@@ -158,6 +180,7 @@ async function unmeasuredApiFetch<T>(
     headers['Idempotency-Key']=id;
   }
   const url = resolveApiUrl(path);
+  Object.assign(headers, stagingGateHeaders(url));
   observation.stage = "transport";
   const res = await fetch(url, {
     ...options,
@@ -204,6 +227,7 @@ export async function providerAuthFetch<T>(
       ...(options?.headers as Record<string, string> | undefined),
     };
     const url = resolveApiUrl(path);
+    Object.assign(headers, stagingGateHeaders(url));
     observation.stage = "transport";
     const res = await fetch(url, {
       ...options,

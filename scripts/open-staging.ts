@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Fetch the CloudFront staging gate token from AWS SSM and open staging.thehouse.game
- * in the default browser (setting the 30-day HttpOnly `house_staging_gate` cookie)
+ * in the default browser (setting the 30-day `SameSite=Lax` `house_staging_gate` cookie)
  * without echoing the secret token to terminal output.
  *
  * Usage:

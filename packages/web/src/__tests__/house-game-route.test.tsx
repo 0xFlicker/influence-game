@@ -109,3 +109,39 @@ test("browser API errors keep structured retry codes while hiding 5xx details", 
   });
   await expect(serverApiFetch("/api/games/game")).rejects.toMatchObject(failure);
 });
+
+test("anonymousApiFetch forwards x-house-staging-gate only on same-origin staging.thehouse.game while retaining credentials: omit", async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const observed: Array<{ url: string; init?: RequestInit }> = [];
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      observed.push({ url: String(input), init });
+      return Response.json({ ok: true });
+    },
+    { preconnect: originalFetch.preconnect },
+  ) as typeof fetch;
+
+  try {
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { location: { hostname: "staging.thehouse.game", origin: "https://staging.thehouse.game" } },
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: { cookie: "other=1; house_staging_gate=gate-secret-123" },
+    });
+
+    await anonymousApiFetch("https://staging.thehouse.game/api/games/g1/audio?audience=public&thinking=off");
+    expect(observed[0]!.init?.credentials).toBe("omit");
+    expect(new Headers(observed[0]!.init?.headers).get("x-house-staging-gate")).toBe("gate-secret-123");
+
+    await anonymousApiFetch("https://thehouse.game/api/games/g1/audio?audience=public&thinking=off");
+    expect(new Headers(observed[1]!.init?.headers).get("x-house-staging-gate")).toBeNull();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+    if (savedDocument) Object.defineProperty(globalThis, "document", savedDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+});
