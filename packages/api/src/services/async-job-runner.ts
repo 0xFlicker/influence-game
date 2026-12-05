@@ -13,6 +13,7 @@ import { completeAvatarGenerationRequest } from "./avatar-generation.js";
 import {
   conversionDeliveryEnvFromProcess,
   deliverPendingConversions,
+  nextConversionFollowUpDelaySeconds,
   reconcileSignupConversions,
 } from "./campaign-conversions.js";
 import {
@@ -363,14 +364,43 @@ export async function executeAsyncJob(
     }
 
     case "conversion_delivery": {
+      const env = conversionDeliveryEnvFromProcess();
       await reconcileSignupConversions(db);
-      await deliverPendingConversions(db, conversionDeliveryEnvFromProcess());
+      await deliverPendingConversions(db, env);
+      const followUpSeconds = await nextConversionFollowUpDelaySeconds(db, env);
+      if (followUpSeconds !== null) {
+        await enqueueAsyncJobIfConfigured("conversion_delivery", envelope.targetId, {
+          delaySeconds: followUpSeconds,
+        });
+      }
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
     case "render_dispatch": {
       await dispatchRenderJobs(db);
       await dispatchRenderWakes(db);
+      let needsFollowUp = false;
+      if (process.env.RENDER_JOB_DISPATCH_URL && process.env.RENDER_JOB_DISPATCH_SECRET) {
+        const [unsubmitted] = await db
+          .select({ id: schema.renderJobs.id })
+          .from(schema.renderJobs)
+          .where(and(eq(schema.renderJobs.state, "queued"), isNull(schema.renderJobs.batchId)))
+          .limit(1);
+        if (unsubmitted) needsFollowUp = true;
+      }
+      if (!needsFollowUp && process.env.POSTGAME_MEDIA_WAKE_URL && process.env.POSTGAME_MEDIA_WAKE_SECRET) {
+        const [undeliveredWake] = await db
+          .select({ id: schema.postgameMediaWakeOutbox.id })
+          .from(schema.postgameMediaWakeOutbox)
+          .where(isNull(schema.postgameMediaWakeOutbox.deliveredAt))
+          .limit(1);
+        if (undeliveredWake) needsFollowUp = true;
+      }
+      if (needsFollowUp) {
+        await enqueueAsyncJobIfConfigured("render_dispatch", envelope.targetId, {
+          delaySeconds: 30,
+        });
+      }
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 

@@ -1,6 +1,10 @@
 import { and, asc, eq, gt, isNotNull } from "drizzle-orm";
 import { closeDB, createDB, resolveDatabaseUrl, schema, waitForDatabaseReady, type DrizzleDB } from "../db/index.js";
-import { configuredWsPushEnv, pushToGameWsConnections } from "../lib/aws-dynamodb-ws.js";
+import {
+  hasCloudWsConnections,
+  isCloudWsPushActive,
+  pushToGameWsConnections,
+} from "../lib/aws-dynamodb-ws.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { enqueueAsyncJobIfConfigured } from "../services/cloud-job-dispatcher.js";
 import { launchExactGameLocally } from "../services/game-launch.js";
@@ -10,6 +14,7 @@ import {
   readDueGamePublications,
 } from "../services/game-publications.js";
 import { viewerGameAvailable } from "../services/game-visibility.js";
+import { getGameWatchState } from "../services/game-watch-state.js";
 
 export interface SingleGameRunOutcome {
   gameId: string;
@@ -28,19 +33,38 @@ function parseGameId(argv: string[], env: NodeJS.ProcessEnv): string {
   return candidate.toLowerCase();
 }
 
-async function startSingleGamePublicationPusher(db: DrizzleDB, gameId: string) {
-  if (!configuredWsPushEnv()) {
+export async function startSingleGamePublicationPusher(db: DrizzleDB, gameId: string) {
+  if (!isCloudWsPushActive()) {
     return {
       async drainRemainingAndStop(_aborted: boolean) {},
     };
   }
 
   let cursor = await getDueGamePublicationHead(db, gameId);
+  let lastWatchStateSequence = -1;
   let stopped = false;
   let inFlight: Promise<void> | null = null;
 
+  const pushWatchStateSnapshot = async (force = false) => {
+    if (!force && lastWatchStateSequence === cursor) return;
+    if (!(await hasCloudWsConnections(gameId))) return;
+    if (!(await viewerGameAvailable(db, gameId))) return;
+    const state = await getGameWatchState(db, gameId);
+    if (!state) return;
+    await pushToGameWsConnections(
+      gameId,
+      JSON.stringify({
+        type: "watch_state",
+        state,
+        throughPublicationSequence: cursor,
+      }),
+    );
+    lastWatchStateSequence = cursor;
+  };
+
   const flushOnce = async () => {
     if (!(await viewerGameAvailable(db, gameId))) return;
+    let pushedPublications = false;
     while (!stopped) {
       const batch = await readDueGamePublications(db, gameId, {
         afterPublicationSequence: cursor,
@@ -50,8 +74,12 @@ async function startSingleGamePublicationPusher(db: DrizzleDB, gameId: string) {
       for (const publication of batch) {
         await pushToGameWsConnections(gameId, JSON.stringify(publication));
         cursor = publication.publicationSequence;
+        pushedPublications = true;
       }
       if (batch.length < 100) break;
+    }
+    if (pushedPublications) {
+      await pushWatchStateSnapshot();
     }
   };
 
@@ -99,6 +127,7 @@ async function startSingleGamePublicationPusher(db: DrizzleDB, gameId: string) {
           const waitMs = Math.min(2_000, Math.max(50, Date.parse(upcoming.availableAt) - Date.now()));
           await new Promise((resolve) => setTimeout(resolve, waitMs));
         }
+        await pushWatchStateSnapshot(true);
       }
       stopped = true;
     },

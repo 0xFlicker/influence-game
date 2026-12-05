@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import sharp from "sharp";
 import {
   isTransientDatabaseWakeError,
   resolveDatabasePoolConfig,
+  schema,
   waitForDatabaseReady,
 } from "../db/index.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
@@ -14,13 +19,21 @@ import {
   setCloudJobTransportForTests,
   withCloudGameLaunch,
 } from "../services/cloud-job-dispatcher.js";
-import { parseAsyncJobEnvelope } from "../services/async-job-runner.js";
+import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
+import { nextConversionFollowUpDelaySeconds } from "../services/campaign-conversions.js";
+import { enqueueCutout } from "../services/character-cutouts.js";
+import { storeJson } from "../services/payload-storage.js";
+import { retryCharacterCutout } from "../services/transparent-character-image.js";
+import { publishCurrentWatchState } from "../services/game-lifecycle.js";
+import { startSingleGamePublicationPusher } from "../scripts/run-single-game.js";
+import { consumeAnnouncementWakeup, type AnnouncementCheckOutcome } from "../discord/conversation/policy.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
 import {
   pushToGameWsConnections,
   setCloudWsTransportForTests,
 } from "../lib/aws-dynamodb-ws.js";
 import { createCloudWsRoutes } from "../routes/ws-cloud.js";
+import { setupTestDB } from "./test-utils.js";
 
 describe("Serverless runtime foundations", () => {
   test("resolveDatabasePoolConfig bounds Lambda pools and preserves default container pools", () => {
@@ -437,5 +450,379 @@ describe("Serverless runtime foundations", () => {
       if (oldToken === undefined) delete process.env.HOUSE_WS_INTERNAL_TOKEN;
       else process.env.HOUSE_WS_INTERNAL_TOKEN = oldToken;
     }
+  });
+
+  test("conversion_delivery schedules bounded SQS follow-ups for retryable failures and Google Ads processing polls", async () => {
+    const db = await setupTestDB();
+    await db.insert(schema.users).values({ id: "u-conv", displayName: "Conversion User" });
+    await db.insert(schema.userAnalyticsPreferences).values({
+      userId: "u-conv",
+      analytics: true,
+      advertising: true,
+    });
+    await db.insert(schema.campaignConversionEvents).values({
+      id: "signup:u-conv",
+      eventName: "signup_completed",
+      userId: "u-conv",
+      publicId: "pub-u-conv",
+      channel: "web",
+      posthogStatus: "pending",
+      posthogAttempts: 0,
+      platformStatus: "suppressed",
+    });
+
+    const sent: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    const savedEnv = {
+      HOUSE_ASYNC_JOBS_QUEUE_URL: process.env.HOUSE_ASYNC_JOBS_QUEUE_URL,
+      NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN: process.env.NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN,
+      POSTHOG_HOST: process.env.POSTHOG_HOST,
+    };
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    process.env.NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN = "phc_test_retry";
+    process.env.POSTHOG_HOST = "http://127.0.0.1:1";
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `conv-${sent.length}` };
+      },
+    });
+
+    try {
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "conversion_delivery",
+        targetId: "signup:u-conv",
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        delaySeconds: 60,
+        body: {
+          schema: "house.async-job.v1",
+          kind: "conversion_delivery",
+          targetId: "signup:u-conv",
+        },
+      });
+
+      const nowMs = Date.UTC(2026, 11, 4, 20, 0, 0);
+      await db
+        .update(schema.campaignConversionEvents)
+        .set({
+          posthogStatus: "delivered",
+          googleStatus: "processing",
+          googleNextPollAt: new Date(nowMs + 2_400_000).toISOString(),
+        })
+        .where(eq(schema.campaignConversionEvents.id, "signup:u-conv"));
+
+      const googleEnv = {
+        googleClientId: "cid",
+        googleClientSecret: "csec",
+        googleRefreshToken: "rtok",
+      };
+      // Clamped to SQS 900s maximum while asynchronous Google Ads polling continues.
+      expect(await nextConversionFollowUpDelaySeconds(db, googleEnv, nowMs)).toBe(900);
+
+      await db
+        .update(schema.campaignConversionEvents)
+        .set({
+          googleNextPollAt: new Date(nowMs + 120_000).toISOString(),
+        })
+        .where(eq(schema.campaignConversionEvents.id, "signup:u-conv"));
+      expect(await nextConversionFollowUpDelaySeconds(db, googleEnv, nowMs)).toBe(120);
+
+      await db
+        .update(schema.campaignConversionEvents)
+        .set({ googleStatus: "delivered", googleNextPollAt: null })
+        .where(eq(schema.campaignConversionEvents.id, "signup:u-conv"));
+      expect(await nextConversionFollowUpDelaySeconds(db, googleEnv, nowMs)).toBeNull();
+    } finally {
+      setCloudJobTransportForTests(null);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  test("enqueueCutout and retryCharacterCutout fire character_cutout_dispatch on SQS", async () => {
+    const db = await setupTestDB();
+    const uploadDir = await mkdtemp(join(tmpdir(), "cutout-wake-"));
+    const sent: Array<{ body: Record<string, unknown> }> = [];
+    const savedEnv = {
+      HOUSE_ASYNC_JOBS_QUEUE_URL: process.env.HOUSE_ASYNC_JOBS_QUEUE_URL,
+      INFLUENCE_STORAGE_BACKEND: process.env.INFLUENCE_STORAGE_BACKEND,
+      INFLUENCE_LOCAL_UPLOAD_DIR: process.env.INFLUENCE_LOCAL_UPLOAD_DIR,
+    };
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    process.env.INFLUENCE_STORAGE_BACKEND = "local";
+    process.env.INFLUENCE_LOCAL_UPLOAD_DIR = uploadDir;
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({ body: JSON.parse(input.body) as Record<string, unknown> });
+        return { messageId: `cutout-${sent.length}` };
+      },
+    });
+
+    try {
+      const opaquePng = await sharp({
+        create: { width: 8, height: 12, channels: 3, background: "purple" },
+      })
+        .png()
+        .toBuffer();
+
+      const job = await enqueueCutout(db, opaquePng, true);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.body).toMatchObject({
+        schema: "house.async-job.v1",
+        kind: "character_cutout_dispatch",
+        targetId: job.id,
+      });
+
+      await db
+        .update(schema.characterCutouts)
+        .set({ status: "failed", attempts: 3, error: "Batch error" })
+        .where(eq(schema.characterCutouts.id, job.id));
+
+      await retryCharacterCutout(db, opaquePng);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(sent).toHaveLength(2);
+      expect(sent[1]!.body).toMatchObject({
+        schema: "house.async-job.v1",
+        kind: "character_cutout_dispatch",
+        targetId: job.id,
+      });
+    } finally {
+      setCloudJobTransportForTests(null);
+      await rm(uploadDir, { recursive: true, force: true });
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  test("render_dispatch re-enqueues follow-up when Batch submission remains unresolved and stops once submitted", async () => {
+    const db = await setupTestDB();
+    const uploadDir = await mkdtemp(join(tmpdir(), "render-dispatch-"));
+    const savedEnv = {
+      HOUSE_ASYNC_JOBS_QUEUE_URL: process.env.HOUSE_ASYNC_JOBS_QUEUE_URL,
+      INFLUENCE_STORAGE_BACKEND: process.env.INFLUENCE_STORAGE_BACKEND,
+      INFLUENCE_LOCAL_UPLOAD_DIR: process.env.INFLUENCE_LOCAL_UPLOAD_DIR,
+      INFLUENCE_DEPLOYMENT_ENVIRONMENT: process.env.INFLUENCE_DEPLOYMENT_ENVIRONMENT,
+      NODE_ENV: process.env.NODE_ENV,
+      RENDER_JOB_DISPATCH_URL: process.env.RENDER_JOB_DISPATCH_URL,
+      RENDER_JOB_DISPATCH_SECRET: process.env.RENDER_JOB_DISPATCH_SECRET,
+      RENDER_JOB_WORKER_DIGEST: process.env.RENDER_JOB_WORKER_DIGEST,
+    };
+    const originalFetch = globalThis.fetch;
+    const sent: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    process.env.INFLUENCE_STORAGE_BACKEND = "local";
+    process.env.INFLUENCE_LOCAL_UPLOAD_DIR = uploadDir;
+    process.env.INFLUENCE_DEPLOYMENT_ENVIRONMENT = "staging";
+    process.env.NODE_ENV = "staging";
+    process.env.RENDER_JOB_DISPATCH_URL = "https://batch-dispatch.example.test/submit";
+    process.env.RENDER_JOB_DISPATCH_SECRET = "dispatch-secret-test-value-32chars";
+    process.env.RENDER_JOB_WORKER_DIGEST = `sha256:${"a".repeat(64)}`;
+
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `render-${sent.length}` };
+      },
+    });
+
+    try {
+      await db.insert(schema.games).values({
+        id: "g-render-retry",
+        slug: "g-render-retry",
+        status: "completed",
+        config: "{}",
+      });
+      const [job] = await db
+        .insert(schema.renderJobs)
+        .values({
+          gameId: "g-render-retry",
+          requestKey: "trailer:g-render-retry:1",
+          requestHash: "b".repeat(64),
+          workload: "trailer",
+          sourceRenderVersion: 1,
+          input: await storeJson({
+            version: 1 as const,
+            workload: "trailer" as const,
+            gameId: "g-render-retry",
+            renderVersion: 1,
+          }),
+          state: "queued",
+          rendererDigest: `sha256:${"a".repeat(64)}`,
+        })
+        .returning();
+
+      let shouldFailBridge = true;
+      globalThis.fetch = (async (input, init) => {
+        if (String(input) === "https://batch-dispatch.example.test/submit") {
+          if (shouldFailBridge) {
+            return new Response("bridge unavailable", { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({
+              state: "submitted",
+              batchId: "11111111-2222-3333-4444-555555555555",
+              executionStatus: "SUBMITTED",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "render_dispatch",
+        targetId: job!.id,
+      });
+      const [afterFail] = await db
+        .select()
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.id, job!.id));
+      expect(afterFail!.failure).toBe("submission_unresolved");
+      expect(afterFail!.batchId).toBeNull();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        delaySeconds: 30,
+        body: {
+          schema: "house.async-job.v1",
+          kind: "render_dispatch",
+          targetId: job!.id,
+        },
+      });
+
+      shouldFailBridge = false;
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "render_dispatch",
+        targetId: job!.id,
+      });
+      const [afterSuccess] = await db
+        .select()
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.id, job!.id));
+      expect(afterSuccess!.batchId).toBe("11111111-2222-3333-4444-555555555555");
+      expect(sent).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      setCloudJobTransportForTests(null);
+      await rm(uploadDir, { recursive: true, force: true });
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  test("publishCurrentWatchState and single-game pusher deliver watch_state to cloud spectators with zero local sockets", async () => {
+    const db = await setupTestDB();
+    await db.insert(schema.games).values({
+      id: "g-cloud-watch",
+      slug: "g-cloud-watch",
+      status: "in_progress",
+      config: JSON.stringify({ visibility: "public" }),
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: "p1",
+      gameId: "g-cloud-watch",
+      persona: JSON.stringify({ name: "Aria", personality: "strategic" }),
+      agentConfig: "{}",
+    });
+
+    const delivered: Array<{ connectionId: string; frame: Record<string, unknown> }> = [];
+    setCloudWsTransportForTests({
+      async bindConnection() {},
+      async deleteConnection() {},
+      async listConnections(gameId) {
+        return gameId === "g-cloud-watch" ? ["cloud-spec-1"] : [];
+      },
+      async postToConnection(connectionId, payload) {
+        delivered.push({
+          connectionId,
+          frame: JSON.parse(payload) as Record<string, unknown>,
+        });
+        return "delivered";
+      },
+    });
+
+    try {
+      await publishCurrentWatchState(db, "g-cloud-watch", "durable append");
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({
+        connectionId: "cloud-spec-1",
+        frame: {
+          type: "watch_state",
+          throughPublicationSequence: 0,
+          state: {
+            gameId: "g-cloud-watch",
+            status: "in_progress",
+          },
+        },
+      });
+
+      await db
+        .update(schema.games)
+        .set({ status: "completed" })
+        .where(eq(schema.games.id, "g-cloud-watch"));
+
+      const pusher = await startSingleGamePublicationPusher(db, "g-cloud-watch");
+      await pusher.drainRemainingAndStop(false);
+      expect(delivered).toHaveLength(2);
+      expect(delivered[1]).toMatchObject({
+        connectionId: "cloud-spec-1",
+        frame: {
+          type: "watch_state",
+          throughPublicationSequence: 0,
+          state: {
+            gameId: "g-cloud-watch",
+            status: "completed",
+          },
+        },
+      });
+    } finally {
+      setCloudWsTransportForTests(null);
+    }
+  });
+
+  test("consumeAnnouncementWakeup retains SQS message on claim failure or turn deferral and deletes only when empty", async () => {
+    await expect(consumeAnnouncementWakeup(async () => "failed")).resolves.toEqual({
+      deleteMessage: false,
+      outcome: "failed",
+    });
+    await expect(consumeAnnouncementWakeup(async () => "deferred")).resolves.toEqual({
+      deleteMessage: false,
+      outcome: "deferred",
+    });
+
+    const sequence: AnnouncementCheckOutcome[] = ["handled", "handled", "empty"];
+    let idx = 0;
+    await expect(
+      consumeAnnouncementWakeup(async () => sequence[idx++] ?? "empty"),
+    ).resolves.toEqual({
+      deleteMessage: true,
+      outcome: "empty",
+    });
+    expect(idx).toBe(3);
+
+    const deferredAfterFirst: AnnouncementCheckOutcome[] = ["handled", "deferred"];
+    let idx2 = 0;
+    await expect(
+      consumeAnnouncementWakeup(async () => deferredAfterFirst[idx2++] ?? "empty"),
+    ).resolves.toEqual({
+      deleteMessage: false,
+      outcome: "deferred",
+    });
   });
 });

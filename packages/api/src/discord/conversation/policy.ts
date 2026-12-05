@@ -533,3 +533,29 @@ export async function decideSpoilerTurn(
   if (intent === "direct" || (intent === "matching_offer" && matching())) return { action: "reveal", target: current };
   return outstanding() ? { action: "offer_pending" } : { action: "ask_explicitly" };
 }
+
+export type AnnouncementCheckOutcome = "empty" | "handled" | "deferred" | "failed";
+
+/**
+ * Drains ready announcements for one SQS wakeup and only permits deleting the
+ * SQS message once the announcement queue reports empty (`{ job: null }`).
+ * Transient claim failures or in-flight Discord turns retain the SQS wakeup for
+ * visibility-timeout redelivery instead of stranding the pending announcement.
+ */
+export async function consumeAnnouncementWakeup(
+  checkOnce: () => Promise<AnnouncementCheckOutcome>,
+  maxBatch = 10,
+): Promise<{ deleteMessage: boolean; outcome: AnnouncementCheckOutcome }> {
+  let last: AnnouncementCheckOutcome = "empty";
+  for (let i = 0; i < maxBatch; i++) {
+    const outcome = await checkOnce();
+    last = outcome;
+    if (outcome === "empty") {
+      return { deleteMessage: true, outcome: "empty" };
+    }
+    if (outcome === "deferred" || outcome === "failed") {
+      return { deleteMessage: false, outcome };
+    }
+  }
+  return { deleteMessage: false, outcome: last };
+}

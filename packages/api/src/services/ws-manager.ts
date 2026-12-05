@@ -15,7 +15,7 @@ import {
   type ViewerDecisionEvent,
 } from "@influence/engine";
 import type { GameWatchState } from "./game-watch-state.js";
-import { configuredWsPushEnv, pushToGameWsConnections } from "../lib/aws-dynamodb-ws.js";
+import { isCloudWsPushActive, pushToGameWsConnections } from "../lib/aws-dynamodb-ws.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -278,7 +278,7 @@ export function broadcastGameEvent(gameId: string, event: GameStreamEvent): void
 /** Broadcast one already-materialized durable publication. */
 export function broadcastGamePublication(event: WsPublicationEvent): void {
   const encoded = JSON.stringify(event);
-  if (configuredWsPushEnv()) {
+  if (isCloudWsPushActive()) {
     void pushToGameWsConnections(event.gameId, encoded).catch((error) => {
       console.warn(`[ws] Cloud publication push failed for ${event.gameId}:`, error);
     });
@@ -298,7 +298,7 @@ export function sendGamePublication(
 /** Broadcast a non-message WsOutboundEvent to all observers of a game. */
 export function broadcastRaw(gameId: string, event: WsRawOutboundEvent): void {
   const encoded = JSON.stringify(event);
-  if (configuredWsPushEnv()) {
+  if (isCloudWsPushActive()) {
     void pushToGameWsConnections(gameId, encoded).catch((error) => {
       console.warn(`[ws] Cloud raw event push failed for ${gameId}:`, error);
     });
@@ -318,6 +318,31 @@ export function broadcastWatchState(
     state,
     throughPublicationSequence,
   });
+}
+
+/**
+ * Broadcast viewer-safe watch state to local Bun sockets and await delivery to
+ * any subscribed cloud API Gateway WebSocket spectators before returning.
+ */
+export async function broadcastWatchStateAndFlush(
+  gameId: string,
+  state: GameWatchState,
+  throughPublicationSequence = 0,
+): Promise<void> {
+  const event: WsRawOutboundEvent = {
+    type: "watch_state",
+    state,
+    throughPublicationSequence,
+  };
+  const encoded = JSON.stringify(event);
+  if (_server) {
+    deliver(gameId, () => _server?.publish(gameTopic(gameId), encoded));
+  }
+  if (isCloudWsPushActive()) {
+    await pushToGameWsConnections(gameId, encoded).catch((error) => {
+      console.warn(`[ws] Cloud watch_state push failed for ${gameId}:`, error);
+    });
+  }
 }
 
 /**

@@ -8,6 +8,7 @@ import { objectStorageBucket, objectStorageClient, objectStorageProvider } from 
 import { decodePayloadReference, payloadHash, readPayload, storeImage, type StoredPayload } from "./payload-storage.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
 import { saveReadyCharacterArt } from "./character-art-save.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 export const CUTOUT_RECIPE = "birefnet-general-58f621f0-rembg2.0.86-r1";
 export const CUTOUT_MAX_BYTES = 32 * 1024 * 1024;
@@ -42,6 +43,9 @@ export async function enqueueCutout(db: DrizzleDB, bytes: Buffer, privateSource 
   }).onConflictDoUpdate({ target: [jobs.sourceHash, jobs.recipe], set: { privateSource: sql`${jobs.privateSource} OR ${privateSource}` } });
   const [job] = await db.select().from(jobs).where(and(eq(jobs.sourceHash, source.sha256), eq(jobs.recipe, CUTOUT_RECIPE)));
   if (!job) throw new Error("Cutout enqueue lost its durable reference");
+  if (job.status === "pending") {
+    fireAndForgetAsyncJob("character_cutout_dispatch", job.id);
+  }
   return job;
 }
 

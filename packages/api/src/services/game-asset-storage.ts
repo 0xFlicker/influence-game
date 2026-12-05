@@ -17,6 +17,7 @@ export interface PresignedStageUpload {
 export interface GameAssetStorage {
   put(key: string, image: NormalizedGameImage): Promise<void>;
   get(key: string): Promise<Uint8Array>;
+  getIfPresent?(key: string): Promise<Uint8Array | null>;
   delete(key: string): Promise<void>;
   presignStageUpload?(
     key: string,
@@ -167,6 +168,19 @@ export class S3GameAssetStorage implements GameAssetStorage {
       if (!result.Body || (result.ContentLength ?? 0) > GAME_ASSET_LIMITS.fileBytes) throw new Error("Invalid stored content");
       return await readBoundedBytes(result.Body.transformToWebStream(), GAME_ASSET_LIMITS.fileBytes);
     } catch { throw new GameAssetError("asset_storage_unavailable", 503, "Private image could not be read"); }
+  }
+  async getIfPresent(key: string): Promise<Uint8Array | null> {
+    const { client, bucket } = this.config();
+    try {
+      const result = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: AbortSignal.timeout(25_000) });
+      if (!result.Body || (result.ContentLength ?? 0) > GAME_ASSET_LIMITS.fileBytes) throw new Error("Invalid stored content");
+      return await readBoundedBytes(result.Body.transformToWebStream(), GAME_ASSET_LIMITS.fileBytes);
+    } catch (error) {
+      const status = error && typeof error === "object" && "$metadata" in error ? (error.$metadata as { httpStatusCode?: number }).httpStatusCode : undefined;
+      const name = error && typeof error === "object" && "name" in error ? String((error as { name?: unknown }).name) : "";
+      if (status === 404 || name === "NoSuchKey" || name === "NotFound") return null;
+      throw new GameAssetError("asset_storage_unavailable", 503, "Private image could not be read");
+    }
   }
   async delete(key: string): Promise<void> {
     const { client, bucket } = this.config();

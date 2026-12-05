@@ -763,6 +763,66 @@ export async function deliverPendingConversions(
   return summary;
 }
 
+/**
+ * Computes the next bounded SQS DelaySeconds (15..900s) needed when retryable
+ * destination failures or asynchronous Google Ads status polls remain pending.
+ * Returns `null` when all configured conversion deliveries are terminal.
+ */
+export async function nextConversionFollowUpDelaySeconds(
+  db: DrizzleDB,
+  env: ConversionDeliveryEnv,
+  nowMs = Date.now(),
+): Promise<number | null> {
+  const [retryRow] = await db
+    .select({ id: schema.campaignConversionEvents.id })
+    .from(schema.campaignConversionEvents)
+    .where(sql`
+      (posthog_status IN ('pending', 'failed') AND posthog_attempts < 5 AND ${Boolean(env.posthogProjectToken)})
+      OR (platform_status IN ('pending', 'failed') AND platform_attempts < 5 AND ${Boolean(env.metaPixelId && env.metaAccessToken)})
+      OR (google_status IN ('pending', 'failed') AND google_attempts < 5 AND ${googleAuthenticated(env)} AND (
+        google_destination IS NOT NULL OR (${Boolean(env.googleCustomerId)} AND event_name IN (
+          ${env.googleConversionActions?.signup_completed ? 'signup_completed' : ''},
+          ${env.googleConversionActions?.agent_ready ? 'agent_ready' : ''},
+          ${env.googleConversionActions?.season_entry ? 'season_entry' : ''}
+        ))
+      ))
+      OR (tiktok_status IN ('pending', 'failed') AND tiktok_attempts < 5 AND ${Boolean(env.tiktokAccessToken)}
+        AND (tiktok_pixel_id IS NOT NULL OR ${Boolean(env.tiktokPixelId)}))
+      OR (x_status IN ('pending', 'failed') AND x_attempts < 5 AND ${xAuthenticated(env)} AND (
+        (x_pixel_id IS NOT NULL AND x_event_id IS NOT NULL) OR (${Boolean(env.xPixelId)} AND event_name IN (
+          ${env.xEventIds?.signup_completed ? 'signup_completed' : ''},
+          ${env.xEventIds?.agent_ready ? 'agent_ready' : ''},
+          ${env.xEventIds?.season_entry ? 'season_entry' : ''}
+        ))
+      ))
+    `)
+    .limit(1);
+
+  if (retryRow) {
+    return 60;
+  }
+
+  if (!googleAuthenticated(env)) {
+    return null;
+  }
+
+  const [pollRow] = await db
+    .select({
+      earliest: sql<string | null>`min(coalesce(google_next_poll_at::timestamptz, now()))::text`,
+      cnt: sql<number>`count(*)::int`,
+    })
+    .from(schema.campaignConversionEvents)
+    .where(eq(schema.campaignConversionEvents.googleStatus, "processing"));
+
+  if (!pollRow || pollRow.cnt === 0) {
+    return null;
+  }
+
+  const parsedMs = pollRow.earliest ? Date.parse(pollRow.earliest) : nowMs;
+  const deltaSec = Number.isFinite(parsedMs) ? Math.ceil((parsedMs - nowMs) / 1000) : 60;
+  return Math.max(15, Math.min(900, deltaSec));
+}
+
 // ---------------------------------------------------------------------------
 // Internal reporting. Platform-reported numbers stay in the platform; this is
 // the internal source of truth. Spend is supplied by the caller from the ad

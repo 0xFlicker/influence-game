@@ -36,6 +36,10 @@ export function configuredWsPushEnv(env: NodeJS.ProcessEnv = process.env): WsPus
   };
 }
 
+export function isCloudWsPushActive(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(customWsTransport || configuredWsPushEnv(env));
+}
+
 function createAwsSigV4WsTransport(
   config: WsPushConfig,
   options: {
@@ -221,6 +225,16 @@ export async function closeCloudWsSocket(
   const transport = resolveTransport(options.env);
   if (!transport?.closeSocket) return;
   await transport.closeSocket(connectionId).catch(() => {});
+}
+
+export async function hasCloudWsConnections(
+  gameId: string,
+  options: { env?: NodeJS.ProcessEnv } = {},
+): Promise<boolean> {
+  const transport = resolveTransport(options.env);
+  if (!transport) return false;
+  const connectionIds = await transport.listConnections(gameId);
+  return connectionIds.length > 0;
 }
 
 /**

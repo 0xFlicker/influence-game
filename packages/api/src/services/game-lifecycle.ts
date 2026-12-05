@@ -71,9 +71,11 @@ import { schema } from "../db/index.js";
 import {
   broadcastRaw,
   broadcastViewerDecisionEvent,
-  broadcastWatchState,
+  broadcastWatchStateAndFlush,
   getObserverCount,
 } from "./ws-manager.js";
+import { hasCloudWsConnections } from "../lib/aws-dynamodb-ws.js";
+import { viewerGameAvailable } from "./game-visibility.js";
 import { appendGameEvents } from "./game-events.js";
 import { getGameWatchState, type GameWatchState } from "./game-watch-state.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
@@ -316,17 +318,18 @@ export async function reconcileAcceptedActionsForLifecycle(
   }
 }
 
-async function publishCurrentWatchState(
+export async function publishCurrentWatchState(
   db: DrizzleDB,
   gameId: string,
   reason: string,
   prebuiltWatchState?: GameWatchState,
 ): Promise<void> {
-  if (getObserverCount(gameId) === 0) return;
   try {
+    if (getObserverCount(gameId) === 0 && !(await hasCloudWsConnections(gameId))) return;
+    if (!(await viewerGameAvailable(db, gameId))) return;
     const watchState = prebuiltWatchState ?? await getGameWatchState(db, gameId);
     if (watchState) {
-      broadcastWatchState(
+      await broadcastWatchStateAndFlush(
         gameId,
         watchState,
         await getDueGamePublicationHead(db, gameId),

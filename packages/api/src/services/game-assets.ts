@@ -21,9 +21,9 @@ export function assetDto(asset: Asset): Record<string, unknown> {
 export function operationDto(op: Operation): Record<string, unknown> {
   return { requestId: op.requestId, gameId: op.gameId, assetId: op.assetId, kind: op.kind, state: op.state, cleanup: op.cleanupPending ? "pending" : "complete", result: op.result, updatedAt: op.updatedAt };
 }
-function fingerprint(kind: Operation["kind"], gameId: string, assetId: string | undefined, input: GameAssetMutation): string {
+function fingerprint(kind: Operation["kind"], gameId: string, assetId: string | undefined, input: GameAssetMutation, imageSha256Override?: string | null): string {
   const metadata = Object.fromEntries(Object.entries(input.metadata ?? {}).sort(([a], [b]) => a.localeCompare(b)));
-  return createHash("sha256").update(JSON.stringify({ kind, gameId, assetId: assetId ?? null, expectedRevision: input.expectedRevision ?? null, metadata, image: input.image?.sha256 ?? null })).digest("hex");
+  return createHash("sha256").update(JSON.stringify({ kind, gameId, assetId: assetId ?? null, expectedRevision: input.expectedRevision ?? null, metadata, image: imageSha256Override ?? input.image?.sha256 ?? null })).digest("hex");
 }
 async function lock(db: AssetDB, key: string): Promise<void> { await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`); }
 async function freshManager(db: AssetDB, actor: GameAssetActor): Promise<void> {
@@ -120,13 +120,82 @@ export class GameAssetsService {
     if (stageKey !== expectedStageKey) {
       throw new GameAssetError("asset_invalid", 400, "Stage key does not match actor, game, and requestId");
     }
+
+    // Check for an already-applied or terminal operation receipt BEFORE reading
+    // staged bytes so retries after a lost HTTP response stay idempotent even
+    // after `stageKey` was deleted on the initial commit.
+    await freshManager(this.db, actor);
+    const [existing] = await this.db
+      .select()
+      .from(schema.gameAssetOperations)
+      .where(
+        and(
+          eq(schema.gameAssetOperations.actorId, actor.id),
+          eq(schema.gameAssetOperations.requestId, mutation.requestId),
+        ),
+      );
+    if (existing) {
+      if (existing.gameId !== gameId || existing.kind !== kind || (assetId !== undefined && existing.assetId !== assetId)) {
+        conflict("Request ID already belongs to different input");
+      }
+      if (existing.state === "applied") {
+        const appliedAsset = (existing.result as { asset?: Record<string, unknown> } | null)?.asset;
+        const appliedSha256 = typeof appliedAsset?.sha256 === "string" ? appliedAsset.sha256 : null;
+        let candidateSha256 = appliedSha256;
+        if (this.storage.getIfPresent) {
+          const restagedBytes = await this.storage.getIfPresent(stageKey);
+          if (restagedBytes !== null) {
+            try {
+              const normalizedRestaged = await normalize(restagedBytes, contentType);
+              candidateSha256 = normalizedRestaged.sha256;
+            } catch (error) {
+              if (error instanceof GameAssetError && error.status >= 400 && error.status < 500) {
+                await this.storage.delete(stageKey).catch(() => {});
+              }
+              throw error;
+            }
+          }
+        }
+        if (existing.fingerprint !== fingerprint(kind, gameId, assetId, mutation, candidateSha256)) {
+          await this.storage.delete(stageKey).catch(() => {});
+          conflict("Request ID already belongs to different input");
+        }
+        let op = existing;
+        if (op.cleanupPending) {
+          try {
+            op = await this.cleanup(actor, mutation.requestId);
+          } catch (error) {
+            if (!(error instanceof GameAssetError)) throw error;
+          }
+        }
+        await this.storage.delete(stageKey).catch(() => {});
+        return {
+          ...(op.result?.asset ? { asset: op.result.asset as Record<string, unknown> } : {}),
+          operation: operationDto(op),
+        };
+      }
+      if (existing.state === "cancelled") {
+        await this.storage.delete(stageKey).catch(() => {});
+        conflict("Operation was cleaned; use a new request ID");
+      }
+      if (existing.state === "pending" && Date.parse(existing.claimUntil) > Date.now()) {
+        throw new GameAssetError("asset_operation_pending", 409, "Operation is in progress; inspect its receipt");
+      }
+    }
+
     const stagedBytes = await this.storage.get(stageKey);
     try {
       mutation.image = await normalize(stagedBytes, contentType);
-      return await this.mutate(gameId, actor, kind, mutation, assetId);
-    } finally {
-      await this.storage.delete(stageKey).catch(() => {});
+    } catch (error) {
+      if (error instanceof GameAssetError && error.status >= 400 && error.status < 500) {
+        await this.storage.delete(stageKey).catch(() => {});
+      }
+      throw error;
     }
+
+    const committed = await this.mutate(gameId, actor, kind, mutation, assetId);
+    await this.storage.delete(stageKey).catch(() => {});
+    return committed;
   }
 
   async mutate(gameId: string, actor: GameAssetActor, kind: Operation["kind"], input: GameAssetMutation, assetId?: string): Promise<{ asset?: Record<string, unknown>; operation: Record<string, unknown> }> {

@@ -1,7 +1,7 @@
 import { loadPayloads } from "../services/payload-storage.js";
 import { grantTestAuthority, testUserIdForWallet } from "./rbac-fixtures.js";
 import { beforeEach, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import sharp from "sharp";
@@ -24,8 +24,15 @@ export class MemoryGameAssetStorage implements GameAssetStorage {
     if (this.failPut) throw new GameAssetError("asset_storage_unavailable", 503, "Test storage failed");
     this.objects.set(key, image.bytes);
   }
-  async get(key: string) { const bytes = this.objects.get(key); if (!bytes) throw new Error("Missing test object"); return bytes; }
+  async get(key: string) { const bytes = this.objects.get(key); if (!bytes) throw new GameAssetError("asset_storage_unavailable", 503, "Missing test object"); return bytes; }
+  async getIfPresent(key: string) { return this.objects.get(key) ?? null; }
   async delete(key: string) { if (this.failDelete) throw new GameAssetError("asset_storage_unavailable", 503, "Test cleanup failed"); this.objects.delete(key); await this.afterDelete?.(); }
+  async presignStageUpload(key: string, contentType: "image/png" | "image/jpeg" | "image/webp") {
+    return { uploadUrl: `https://s3.example.test/${key}`, headers: { "content-type": contentType }, expiresInSeconds: 300 };
+  }
+  async presignDownload(key: string) {
+    return { downloadUrl: `https://s3.example.test/${key}`, expiresInSeconds: 120 };
+  }
 }
 type TestPayload = { asset: { id: string }; assets: Record<string, unknown>[]; nextCursor: string; operation: { cleanup: string; state: string } };
 async function payload(response: Response): Promise<TestPayload> { return await response.json() as TestPayload; }
@@ -210,5 +217,83 @@ describe("editorial game assets", () => {
     expect((await read("/api/game-assets/capabilities", issued.data.access_token)).status).toBe(401);
     const refresh = await app.request("/api/oauth/mcp/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", client_id: MCP_OAUTH_CLIENT_ID, resource: process.env.MCP_OAUTH_RESOURCE_URI!, refresh_token: issued.data.refresh_token! }) });
     expect(refresh.status).toBe(400);
+  });
+  test("staged upload commit retains stageKey on 5xx failure and stays idempotent after stageKey deletion", async () => {
+    const redBytes = await png("red");
+    const redSha = createHash("sha256").update(redBytes).digest("hex");
+    const stageRes = await mutation(`/api/games/${gameId}/assets/upload-url`, "POST", {
+      requestId: "staged-banner",
+      contentType: "image/png",
+      byteLength: redBytes.byteLength,
+      sha256: redSha,
+    });
+    expect(stageRes.status).toBe(200);
+    const { stageKey } = (await stageRes.json()) as { stageKey: string };
+    storage.objects.set(stageKey, redBytes);
+
+    const commitBody = {
+      stageKey,
+      contentType: "image/png",
+      metadata: {
+        requestId: "staged-banner",
+        label: "banner",
+        visibility: "spoiler",
+        altText: "Staged result teaser",
+      },
+    };
+
+    // Transient 5xx during publication preserves staged bytes so retry needs no re-upload.
+    storage.failPut = true;
+    const failedCommit = await mutation(`/api/games/${gameId}/assets/commit`, "POST", commitBody);
+    expect(failedCommit.status).toBe(503);
+    expect(storage.objects.has(stageKey)).toBe(true);
+
+    storage.failPut = false;
+    const appliedCommit = await mutation(`/api/games/${gameId}/assets/commit`, "POST", commitBody);
+    expect(appliedCommit.status).toBe(201);
+    const appliedPayload = await payload(appliedCommit);
+    expect(appliedPayload.operation.state).toBe("applied");
+    expect(storage.objects.has(stageKey)).toBe(false);
+
+    // Retrying commit after a lost response succeeds idempotently even after stageKey was deleted.
+    const replayedCommit = await mutation(`/api/games/${gameId}/assets/commit`, "POST", commitBody);
+    expect(replayedCommit.status).toBe(201);
+    const replayedPayload = await payload(replayedCommit);
+    expect(replayedPayload.asset.id).toBe(appliedPayload.asset.id);
+    expect(replayedPayload.operation.state).toBe("applied");
+
+    // Reusing the same requestId with altered metadata or altered staged image bytes conflicts (409).
+    const metadataConflict = await mutation(`/api/games/${gameId}/assets/commit`, "POST", {
+      ...commitBody,
+      metadata: { ...commitBody.metadata, altText: "Changed alt text" },
+    });
+    expect(metadataConflict.status).toBe(409);
+
+    storage.objects.set(stageKey, await png("blue"));
+    const imageConflict = await mutation(`/api/games/${gameId}/assets/commit`, "POST", commitBody);
+    expect(imageConflict.status).toBe(409);
+    expect(storage.objects.has(stageKey)).toBe(false);
+
+    // Terminal 4xx validation errors delete bad staged objects immediately.
+    const badStageRes = await mutation(`/api/games/${gameId}/assets/upload-url`, "POST", {
+      requestId: "staged-corrupt",
+      contentType: "image/png",
+      byteLength: 12,
+      sha256: "a".repeat(64),
+    });
+    const { stageKey: badStageKey } = (await badStageRes.json()) as { stageKey: string };
+    storage.objects.set(badStageKey, new TextEncoder().encode("not-an-image"));
+    const badCommit = await mutation(`/api/games/${gameId}/assets/commit`, "POST", {
+      stageKey: badStageKey,
+      contentType: "image/png",
+      metadata: {
+        requestId: "staged-corrupt",
+        label: "teaser",
+        visibility: "public",
+        altText: "Corrupt upload",
+      },
+    });
+    expect(badCommit.status).toBe(400);
+    expect(storage.objects.has(badStageKey)).toBe(false);
   });
 });
