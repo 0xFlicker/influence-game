@@ -8,7 +8,7 @@ import {createProductionGameMcpServer} from "../game-mcp/server";
 import {setupTestDB} from "./test-utils";
 import {seedProductionStudioFixture} from "./production-studio-fixtures";
 import {schema,type DrizzleDB} from "../db";
-import {readJson} from "../services/payload-storage";
+import {readJson,storeImage} from "../services/payload-storage";
 import {createRenderJob,queueRenderJob,renderExecutionToken,renderJob} from "../services/render-jobs";
 import {setRenderObjectStorageForTests} from "../services/render-object-storage";
 import {createSessionToken,type AuthEnv} from "../middleware/auth";
@@ -94,6 +94,16 @@ test("browser orders a frozen selection without local preparation; exact replay 
   expect((await request(`${root()}/render-orders`,body)).status).toBe(403);
 });
 test("assigned selection worker gets private frozen source and only referenced media while leased",async()=> {
+  const pngBytes=Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082","hex");
+  const avatarRef=await storeImage(pngBytes);
+  const unreferencedRef=await storeImage(Buffer.concat([pngBytes,Buffer.from([0])]));
+  await db.insert(schema.agentContentAssets).values([
+    {hash:avatarRef.sha256,bytes:avatarRef,isPublic:false},
+    {hash:unreferencedRef.sha256,bytes:unreferencedRef,isPublic:true},
+  ]);
+  const [seat]=await db.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.gameId,f.influence.id)).limit(1);
+  const avatarPath=`/api/agent-profiles/images/${avatarRef.sha256}`;
+  await db.update(schema.gamePlayers).set({persona:JSON.stringify({...JSON.parse(seat!.persona),avatarUrl:avatarPath})}).where(eq(schema.gamePlayers.id,seat!.id));
   const descriptor=await frozen(),job=await (await request(`${root()}/render-orders`,{descriptor,requestKey:"media",files:[]})).json() as {id:string};
   const row=await renderJob(db,job.id),bearer=renderExecutionToken(row.id,row.executionId);
   const claim=await request(`/api/internal/renders/${job.id}/claim`,{workerId:"assigned",executionId:row.executionId,rendererDigest:row.rendererDigest},bearer);
@@ -102,6 +112,10 @@ test("assigned selection worker gets private frozen source and only referenced m
   const visual=source.preparation.source.visual as {scenes:Array<{imageUrl:string}>;fullBodies:Record<string,string>;portraits:Record<string,string>};
   const path=visual.scenes[0]!.imageUrl;
   expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(path)}`,undefined,bearer)).status).toBe(200);
+  const avatarRes=await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(avatarPath)}`,undefined,bearer);
+  expect(avatarRes.status).toBe(200);
+  expect(avatarRes.headers.get("content-type")).toBe("image/png");
+  expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(`/api/agent-profiles/images/${unreferencedRef.sha256}`)}`,undefined,bearer)).status).toBe(404);
   for(const reference of [...Object.values(visual.fullBodies),...Object.values(visual.portraits)])if(reference.startsWith("/api/"))
     expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(reference)}`,undefined,bearer)).status).toBe(200);
   expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent("/api/admin/production/games/other/visual/artifacts/secret")}`,undefined,bearer)).status).toBe(404);

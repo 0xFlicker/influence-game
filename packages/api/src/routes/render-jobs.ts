@@ -7,7 +7,7 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { renderDownload } from "../services/render-object-storage.js";
 import {createPostgameMediaWorkerRoutes} from "./postgame-media-worker.js";
 import {readJson} from "../services/payload-storage.js";
-import {readProductionRenderMedia} from "../services/production-render-order.js";
+import {readProductionRenderMedia,readTrailerRenderMedia} from "../services/production-render-order.js";
 import {renderExecutionConfig,isLocalRenderExecution,localRendererDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker-auth.js";
 import {parseJsonBody} from "../lib/parse-json-body.js";
@@ -72,6 +72,11 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   });
   app.get("/api/internal/renders/:id/media",async c=> {
     const row=await renderJob(db,c.req.param("id")),input=await readJson(row.input);
+    if(input.workload==="trailer") {
+      if(!["rendering","uploading"].includes(row.state)||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
+      const media=await readTrailerRenderMedia(db,row.gameId,row.sourceRenderVersion,c.req.query("path")??"");
+      c.header("Content-Type",media.contentType);return c.body(media.bytes);
+    }
     if(!("preparation" in input)||row.state!=="rendering"||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
     const media=await readProductionRenderMedia(db,input.preparation.descriptor,input.preparation.source,input.preparation.audio,c.req.query("path")??"");
     c.header("Content-Type",media.contentType);return c.body(media.bytes);

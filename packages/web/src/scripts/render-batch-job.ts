@@ -76,11 +76,44 @@ export async function runBatchRender(env:NodeJS.ProcessEnv=process.env) {
         }
         return originalFetch(url,{...init,signal:abort.signal});
       },{preconnect:fetch.preconnect});
-      const result=await renderClaim({apiBaseUrl:api.origin,workerToken:required(env.RENDER_JOB_TOKEN),pollIntervalMs:5000,httpTimeoutMs:60_000,
-        uploadTimeoutMs:300_000,temporaryRoot:scratch,minimumFreeBytes:0,remotionOptions:remotionMediaOptions(env.POSTGAME_MEDIA_HTTP_PROXY?{...env,REMOTION_BROWSER_EXECUTABLE:"/usr/local/bin/chromium-tailnet"}:env),executionMode:"local",localExports:false,
-        ...(env.POSTGAME_MEDIA_HTTP_PROXY ? {httpProxy:env.POSTGAME_MEDIA_HTTP_PROXY}:{})},claim.trailer,scopedFetch);
-      if(result!=="completed")throw new Error("Trailer render did not complete");
-      return;
+      const capabilityMediaFetch=workerMediaFetch(api,id,required(env.RENDER_JOB_TOKEN),abort.signal,env.POSTGAME_MEDIA_HTTP_PROXY,originalFetch);
+      const mediaServer=Bun.serve({
+        hostname:"127.0.0.1",
+        port:0,
+        async fetch(request) {
+          const pathname=new URL(request.url).pathname;
+          const hash=/^\/media\/([a-f0-9]{64})$/.exec(pathname)?.[1];
+          if(!hash)return new Response("Not found",{status:404});
+          const upstream=await capabilityMediaFetch(new URL(`/api/agent-profiles/images/${hash}`,api));
+          if(!upstream.ok)return new Response("Media unavailable",{status:upstream.status});
+          return new Response(await upstream.arrayBuffer(),{status:200,headers:{"Content-Type":upstream.headers.get("Content-Type")??"image/webp","Cache-Control":"no-store"}});
+        },
+      });
+      const rewriteTrailerCapabilityUrls=<T>(value:T):T=> {
+        if(typeof value==="string") {
+          const direct=/^\/api\/agent-profiles\/images\/([a-f0-9]{64})$/.exec(value)?.[1];
+          if(direct)return `http://127.0.0.1:${mediaServer.port}/media/${direct}` as T;
+          if(/^https?:\/\//.test(value)&&URL.canParse(value)) {
+            const parsed=new URL(value);
+            const hash=parsed.origin===api.origin&&parsed.search===""?/^\/api\/agent-profiles\/images\/([a-f0-9]{64})$/.exec(parsed.pathname)?.[1]:undefined;
+            if(hash)return `http://127.0.0.1:${mediaServer.port}/media/${hash}` as T;
+          }
+          return value;
+        }
+        if(Array.isArray(value))return value.map(item=>rewriteTrailerCapabilityUrls(item)) as T;
+        if(value&&typeof value==="object")return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,rewriteTrailerCapabilityUrls(v)])) as T;
+        return value;
+      };
+      try {
+        const trailerClaim:WorkerClaim={...claim.trailer,manifest:rewriteTrailerCapabilityUrls(claim.trailer.manifest)};
+        const result=await renderClaim({apiBaseUrl:api.origin,workerToken:required(env.RENDER_JOB_TOKEN),pollIntervalMs:5000,httpTimeoutMs:60_000,
+          uploadTimeoutMs:300_000,temporaryRoot:scratch,minimumFreeBytes:0,remotionOptions:remotionMediaOptions(env.POSTGAME_MEDIA_HTTP_PROXY?{...env,REMOTION_BROWSER_EXECUTABLE:"/usr/local/bin/chromium-tailnet"}:env),executionMode:"local",localExports:false,
+          ...(env.POSTGAME_MEDIA_HTTP_PROXY ? {httpProxy:env.POSTGAME_MEDIA_HTTP_PROXY}:{})},trailerClaim,scopedFetch);
+        if(result!=="completed")throw new Error("Trailer render did not complete");
+        return;
+      } finally {
+        await mediaServer.stop(true);
+      }
     }
     if(claim.files.length!==input.files.length) throw new Error("Incomplete bundle");
     for(const file of input.files) {

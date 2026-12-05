@@ -1393,4 +1393,47 @@ describe("Serverless runtime foundations", () => {
       else process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL = oldQueue;
     }
   });
+
+  test("render_dispatch ignores legacy postgameMediaWakeOutbox rows when trailer target is aws-batch", async () => {
+    const db = await setupTestDB();
+    await db.insert(schema.postgameMediaWakeOutbox).values({});
+    const sent: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    const savedEnv = {
+      HOUSE_ASYNC_JOBS_QUEUE_URL: process.env.HOUSE_ASYNC_JOBS_QUEUE_URL,
+      RENDER_ENVIRONMENT: process.env.RENDER_ENVIRONMENT,
+      POSTGAME_MEDIA_WAKE_URL: process.env.POSTGAME_MEDIA_WAKE_URL,
+      POSTGAME_MEDIA_WAKE_SECRET: process.env.POSTGAME_MEDIA_WAKE_SECRET,
+      RENDER_JOB_DISPATCH_URL: process.env.RENDER_JOB_DISPATCH_URL,
+      RENDER_JOB_DISPATCH_SECRET: process.env.RENDER_JOB_DISPATCH_SECRET,
+    };
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    process.env.RENDER_ENVIRONMENT = "staging";
+    process.env.POSTGAME_MEDIA_WAKE_URL = "https://wake.invalid/render";
+    process.env.POSTGAME_MEDIA_WAKE_SECRET = "legacy-wake-secret-value-at-least-32-chars";
+    delete process.env.RENDER_JOB_DISPATCH_URL;
+    delete process.env.RENDER_JOB_DISPATCH_SECRET;
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `render-disp-${sent.length}` };
+      },
+    });
+    try {
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "render_dispatch",
+        targetId: "sweep",
+      });
+      expect(sent).toHaveLength(0);
+    } finally {
+      setCloudJobTransportForTests(null);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

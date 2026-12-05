@@ -43,6 +43,7 @@ import {
   claimOwnerLearningReview,
   runClaimedOwnerLearningReview,
 } from "./owner-learning-worker.js";
+import { renderExecutionConfig } from "@influence/engine/render-execution-config";
 import { dispatchRenderWakes } from "./postgame-media-execution.js";
 import { reconcileProviderAttemptEvidence } from "./provider-call-journal.js";
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
@@ -488,7 +489,14 @@ export async function executeAsyncJob(
           .limit(1);
         if (unsubmitted) needsFollowUp = true;
       }
-      if (!needsFollowUp && process.env.POSTGAME_MEDIA_WAKE_URL && process.env.POSTGAME_MEDIA_WAKE_SECRET) {
+      const renderExecution = renderExecutionConfig();
+      if (
+        !needsFollowUp &&
+        renderExecution.mode === "remote" &&
+        renderExecution.targets?.trailer !== "aws-batch" &&
+        process.env.POSTGAME_MEDIA_WAKE_URL &&
+        process.env.POSTGAME_MEDIA_WAKE_SECRET
+      ) {
         const [undeliveredWake] = await db
           .select({ id: schema.postgameMediaWakeOutbox.id })
           .from(schema.postgameMediaWakeOutbox)
