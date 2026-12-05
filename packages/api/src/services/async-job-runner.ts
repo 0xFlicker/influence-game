@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { processAccountDeletionTask } from "./account-deletion-worker.js";
 import { recoverAgentGenerationSlots } from "./agent-generations.js";
@@ -27,8 +27,10 @@ import {
 import { processCharacterReference } from "./character-reference-jobs.js";
 import {
   configuredGameLaunchQueueUrl,
+  drainCloudWakeupOutbox,
   enqueueAsyncJobIfConfigured,
   enqueueFargateJobIfConfigured,
+  flushPendingCloudDispatches,
   type AsyncJobKind,
 } from "./cloud-job-dispatcher.js";
 import { runEpisodeJob } from "./episode-presentation.js";
@@ -69,6 +71,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "owner_learning_failure_outbox",
   "discord_role_sync",
   "discord_announcement",
+  "wakeup_outbox_recovery",
 ]);
 
 export interface AsyncJobEnvelope {
@@ -211,6 +214,7 @@ export async function executeAsyncJob(
     options.runtime
     ?? (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" ? "lambda" : "fargate");
 
+  try {
   switch (envelope.kind) {
     case "episode_name": {
       await runEpisodeJob(db, undefined, AbortSignal.any([signal, AbortSignal.timeout(50_000)]));
@@ -414,6 +418,30 @@ export async function executeAsyncJob(
         .limit(1);
       if (remaining) {
         await enqueueAsyncJobIfConfigured("agent_screening", remaining.id, { delaySeconds: 1 });
+      } else if (!job && envelope.targetId !== "sweep") {
+        const visibilityAttempt =
+          typeof envelope.payload?.visibilityAttempt === "number"
+            ? envelope.payload.visibilityAttempt
+            : 0;
+        if (visibilityAttempt < 4) {
+          const [visible] = await db
+            .select({ id: schema.agentScreenings.id })
+            .from(schema.agentScreenings)
+            .where(
+              or(
+                eq(schema.agentScreenings.contentRevisionId, envelope.targetId),
+                eq(schema.agentScreenings.id, envelope.targetId),
+              ),
+            )
+            .limit(1);
+          if (!visible) {
+            const backoffSeconds = [2, 5, 15, 30][visibilityAttempt] ?? 15;
+            await enqueueAsyncJobIfConfigured("agent_screening", envelope.targetId, {
+              delaySeconds: backoffSeconds,
+              payload: { visibilityAttempt: visibilityAttempt + 1 },
+            });
+          }
+        }
       }
       return {
         kind: envelope.kind,
@@ -481,6 +509,7 @@ export async function executeAsyncJob(
       await dispatchRenderJobs(db);
       await dispatchRenderWakes(db);
       let needsFollowUp = false;
+      let followUpDelaySeconds = 30;
       if (process.env.RENDER_JOB_DISPATCH_URL && process.env.RENDER_JOB_DISPATCH_SECRET) {
         const [unsubmitted] = await db
           .select({ id: schema.renderJobs.id })
@@ -488,6 +517,15 @@ export async function executeAsyncJob(
           .where(and(eq(schema.renderJobs.state, "queued"), isNull(schema.renderJobs.batchId)))
           .limit(1);
         if (unsubmitted) needsFollowUp = true;
+      }
+      const [pendingVerify] = await db
+        .select({ id: schema.renderJobs.id })
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.state, "verifying"))
+        .limit(1);
+      if (pendingVerify) {
+        if (!needsFollowUp) followUpDelaySeconds = 5;
+        needsFollowUp = true;
       }
       const renderExecution = renderExecutionConfig();
       if (
@@ -506,7 +544,7 @@ export async function executeAsyncJob(
       }
       if (needsFollowUp) {
         await enqueueAsyncJobIfConfigured("render_dispatch", envelope.targetId, {
-          delaySeconds: 30,
+          delaySeconds: followUpDelaySeconds,
         });
       }
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
@@ -602,8 +640,23 @@ export async function executeAsyncJob(
       };
     }
 
+    case "wakeup_outbox_recovery": {
+      const outbox = await drainCloudWakeupOutbox();
+      if (outbox.remaining > 0) {
+        throw new Error(`Cloud wakeup outbox has ${outbox.remaining} undelivered item(s)`);
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outbox.drained > 0 ? "recovered" : "idle",
+      };
+    }
+
     case "discord_role_sync":
     case "discord_announcement":
       return { kind: envelope.kind, targetId: envelope.targetId, status: "handled_by_discord_queue" };
+  }
+  } finally {
+    await flushPendingCloudDispatches();
   }
 }

@@ -8,6 +8,7 @@ import { renderDownload } from "../services/render-object-storage.js";
 import {createPostgameMediaWorkerRoutes} from "./postgame-media-worker.js";
 import {readJson} from "../services/payload-storage.js";
 import {readProductionRenderMedia,readTrailerRenderMedia} from "../services/production-render-order.js";
+import {fireAndForgetAsyncJob} from "../services/cloud-job-dispatcher.js";
 import {renderExecutionConfig,isLocalRenderExecution,localRendererDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker-auth.js";
 import {parseJsonBody} from "../lib/parse-json-body.js";
@@ -94,6 +95,7 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     await requestRenderFinalization(db,id,String(b.leaseToken),b.receipt);
     await verifyPendingRenderById(db,id);
     const current=renderJobView(await renderJob(db,id));
+    if(current.state==="verifying")fireAndForgetAsyncJob("render_dispatch",id,{delaySeconds:5});
     return c.json(current,current.state==="succeeded"?200:202);
   });
   app.post("/api/internal/renders/:id/status",async c=>c.json(renderJobView(await renderJob(db,c.req.param("id")))));

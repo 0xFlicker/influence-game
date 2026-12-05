@@ -16,10 +16,26 @@ import { signAwsV4Request } from "../lib/aws-sigv4.js";
 import { sendSqsMessage } from "../lib/aws-sqs.js";
 import { createEncryptedS3CheckpointStore } from "../services/authentication-identity-inventory.js";
 import {
+  drainCloudWakeupOutbox,
   fireAndForgetAsyncJob,
+  flushPendingCloudDispatches,
   setCloudJobTransportForTests,
+  setCloudWakeupOutboxStoreForTests,
   withCloudGameLaunch,
+  type PersistedCloudWakeup,
 } from "../services/cloud-job-dispatcher.js";
+import { enqueueAgentScreening } from "../services/agent-screening-queue.js";
+import {
+  claimRenderJob,
+  createRenderJob,
+  outputTarget,
+  queueRenderJob,
+  renderExecutionToken,
+  renderJob,
+  retryRenderJob,
+} from "../services/render-jobs.js";
+import { setRenderObjectStorageForTests } from "../services/render-object-storage.js";
+import { createRenderJobRoutes } from "../routes/render-jobs.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { nextConversionFollowUpDelaySeconds } from "../services/campaign-conversions.js";
 import { enqueueCutout } from "../services/character-cutouts.js";
@@ -1429,6 +1445,334 @@ describe("Serverless runtime foundations", () => {
       });
       expect(sent).toHaveLength(0);
     } finally {
+      setCloudJobTransportForTests(null);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  test("db.transaction defers agent_screening wakeups until commit, discards rolled-back wakeups, and retries uncommitted targets", async () => {
+    const db = await setupTestDB();
+    await db.insert(schema.users).values({ id: "u-screen", displayName: "Screened Owner" });
+    await db.insert(schema.agentProfiles).values({
+      id: "agent-screen-tx",
+      userId: "u-screen",
+      name: "Screen Tx Agent",
+      personality: "Careful",
+    });
+
+    const sent: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    const oldQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    const oldOpenAi = process.env.OPENAI_API_KEY;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    process.env.OPENAI_API_KEY = "sk-test-screening-visibility";
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `screen-${sent.length}` };
+      },
+    });
+
+    try {
+      const revId = "11111111-1111-4111-8111-222222222222";
+      let insideTxCount = -1;
+      await db.transaction(async (tx) => {
+        await tx.insert(schema.agentContentRevisions).values(
+          await storeFields(
+            {
+              id: revId,
+              agentProfileId: "agent-screen-tx",
+              userId: "u-screen",
+              competitiveRevisionId: null,
+              parentRevisionId: null,
+              ancestryKnown: true,
+              fingerprint: `sha256:${"9".repeat(64)}`,
+              snapshot: { name: "Screen Tx Agent", personality: "Careful", assets: {} },
+            },
+            { snapshot: "json-gzip" },
+          ),
+        );
+        await enqueueAgentScreening(tx, revId);
+        // Savepoint rollback must discard wakeups buffered inside the savepoint
+        await tx
+          .transaction(async () => {
+            fireAndForgetAsyncJob("character_cutout_dispatch", "rolled-back-savepoint");
+            throw new Error("savepoint_failed");
+          })
+          .catch(() => undefined);
+        insideTxCount = sent.length;
+      });
+      expect(insideTxCount).toBe(0);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.body).toMatchObject({
+        kind: "agent_screening",
+        targetId: revId,
+      });
+
+      // Outer transaction rollback must discard all buffered wakeups
+      sent.length = 0;
+      await expect(
+        db.transaction(async () => {
+          fireAndForgetAsyncJob("agent_screening", "rolled-back-tx");
+          throw new Error("outer_rollback");
+        }),
+      ).rejects.toThrow("outer_rollback");
+      expect(sent).toHaveLength(0);
+
+      // Defense-in-depth: if an uncommitted revision is not yet visible, agent_screening re-enqueues
+      await db.delete(schema.agentScreenings);
+      sent.length = 0;
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "agent_screening",
+        targetId: "33333333-3333-4333-8333-444444444444",
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        delaySeconds: 2,
+        body: {
+          kind: "agent_screening",
+          targetId: "33333333-3333-4333-8333-444444444444",
+          payload: { visibilityAttempt: 1 },
+        },
+      });
+    } finally {
+      setCloudJobTransportForTests(null);
+      if (oldQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = oldQueue;
+      if (oldOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = oldOpenAi;
+    }
+  });
+
+  test("fireAndForgetAsyncJob persists exhausted SQS failures to wakeup outbox and house.wakeup-recovery drains without touching DB", async () => {
+    const outboxItems = new Map<string, PersistedCloudWakeup>();
+    const sent: Array<{ queueUrl: string; body: Record<string, unknown> }> = [];
+    let sqsAvailable = false;
+    const oldQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    const oldPlatform = process.env.HOUSE_RUNTIME_PLATFORM;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    process.env.HOUSE_RUNTIME_PLATFORM = "aws-lambda";
+
+    setCloudWakeupOutboxStoreForTests(
+      {
+        async put(entry) {
+          outboxItems.set(entry.id, entry);
+        },
+        async list() {
+          return [...outboxItems.values()];
+        },
+        async delete(id) {
+          outboxItems.delete(id);
+        },
+      },
+      { retryDelaysMs: [1, 1] },
+    );
+    setCloudJobTransportForTests({
+      async send(input) {
+        if (!sqsAvailable) {
+          throw new Error("SQS 503 ServiceUnavailable");
+        }
+        sent.push({
+          queueUrl: input.queueUrl,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `recovered-${sent.length}` };
+      },
+    });
+
+    try {
+      fireAndForgetAsyncJob("conversion_delivery", "signup:u-outbox-test", { delaySeconds: 2 });
+      await flushPendingCloudDispatches();
+      expect(sent).toHaveLength(0);
+      expect(outboxItems.size).toBe(1);
+
+      let dbTouched = false;
+      const poisonDb = new Proxy(
+        {},
+        {
+          get() {
+            dbTouched = true;
+            throw new Error("Wakeup recovery sweep must not touch PostgreSQL");
+          },
+        },
+      ) as never;
+      const app = createLambdaSqsEventRoutes(poisonDb);
+
+      // While SQS is still down, scheduled recovery returns 500 so EventBridge retries
+      const failedSweep = await app.request("http://127.0.0.1/api/internal/lambda-sqs-events", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ source: "house.wakeup-recovery" }),
+      });
+      expect(failedSweep.status).toBe(500);
+      expect(outboxItems.size).toBe(1);
+      expect(dbTouched).toBe(false);
+
+      // Once SQS recovers, scheduled recovery drains the outbox and deletes the S3 entry
+      sqsAvailable = true;
+      const recoveredSweep = await app.request("http://127.0.0.1/api/internal/lambda-sqs-events", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ source: "house.wakeup-recovery" }),
+      });
+      expect(recoveredSweep.status).toBe(200);
+      expect(await recoveredSweep.json()).toEqual({ ok: true, drained: 1, remaining: 0 });
+      expect(outboxItems.size).toBe(0);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.body).toMatchObject({
+        kind: "conversion_delivery",
+        targetId: "signup:u-outbox-test",
+      });
+      expect(dbTouched).toBe(false);
+
+      const emptyDrain = await drainCloudWakeupOutbox();
+      expect(emptyDrain).toEqual({ drained: 0, remaining: 0 });
+    } finally {
+      setCloudWakeupOutboxStoreForTests(null);
+      setCloudJobTransportForTests(null);
+      if (oldQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = oldQueue;
+      if (oldPlatform === undefined) delete process.env.HOUSE_RUNTIME_PLATFORM;
+      else process.env.HOUSE_RUNTIME_PLATFORM = oldPlatform;
+    }
+  });
+
+  test("retryRenderJob dispatches render_dispatch and verifying exports retain follow-up wakeups until verified", async () => {
+    const db = await setupTestDB();
+    await db.insert(schema.users).values({ id: "u-render-retry", displayName: "Render Producer" });
+    await db.insert(schema.games).values({
+      id: "g-render-verify",
+      slug: "g-render-verify",
+      status: "completed",
+      config: JSON.stringify({ visibility: "public" }),
+    });
+
+    const sent: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    const savedEnv = {
+      HOUSE_ASYNC_JOBS_QUEUE_URL: process.env.HOUSE_ASYNC_JOBS_QUEUE_URL,
+      RENDER_JOB_SECRET: process.env.RENDER_JOB_SECRET,
+      RENDER_JOB_WORKER_DIGEST: process.env.RENDER_JOB_WORKER_DIGEST,
+      RENDER_ENVIRONMENT: process.env.RENDER_ENVIRONMENT,
+      RENDER_JOB_DISPATCH_URL: process.env.RENDER_JOB_DISPATCH_URL,
+      RENDER_JOB_DISPATCH_SECRET: process.env.RENDER_JOB_DISPATCH_SECRET,
+    };
+    const digest = `sha256:${"d".repeat(64)}`;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    process.env.RENDER_JOB_SECRET = "render-verify-secret-at-least-32-characters";
+    process.env.RENDER_JOB_WORKER_DIGEST = digest;
+    process.env.RENDER_ENVIRONMENT = "staging";
+    delete process.env.RENDER_JOB_DISPATCH_URL;
+    delete process.env.RENDER_JOB_DISPATCH_SECRET;
+
+    let verifyShouldFailTransiently = true;
+    setRenderObjectStorageForTests({
+      upload: async () => ({ url: "https://storage.invalid/upload", headers: {} }),
+      download: async () => "https://storage.invalid/download",
+      verify: async (key) => {
+        if (key.endsWith("/video.mp4") && verifyShouldFailTransiently) {
+          throw new Error("S3 503 SlowDown");
+        }
+      },
+    });
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `rnd-${sent.length}` };
+      },
+    });
+
+    try {
+      const execution = {
+        environment: "staging" as const,
+        mode: "remote" as const,
+        network: "direct" as const,
+        configDigest: digest,
+        targets: { trailer: "aws-batch" as const, "studio-export": "aws-batch" as const },
+      };
+      const created = await createRenderJob(db, {
+        gameId: "g-render-verify",
+        userId: "u-render-retry",
+        requestKey: "verify-wakeup-order",
+        rendererDigest: digest,
+        input: {
+          version: 1,
+          workload: "studio-export",
+          selectionHash: `sha256:${"e".repeat(64)}`,
+          files: [{ path: "manifest.json", byteLength: 1, sha256: "c".repeat(64) }],
+        },
+      });
+      await queueRenderJob(db, created.id);
+      await flushPendingCloudDispatches();
+      expect(sent).toHaveLength(1);
+
+      // Fail and retry: retryRenderJob must enqueue render_dispatch
+      await db.update(schema.renderJobs).set({ state: "failed" }).where(eq(schema.renderJobs.id, created.id));
+      sent.length = 0;
+      const retried = await retryRenderJob(db, created.id, created.executionId, execution);
+      await flushPendingCloudDispatches();
+      expect(retried.state).toBe("queued");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.body).toMatchObject({ kind: "render_dispatch", targetId: created.id });
+
+      // Claim -> output -> finalize while S3 verify transiently fails: /finalize returns 202 and schedules 5s follow-up
+      const claimed = await claimRenderJob(db, created.id, "batch-worker-1", digest, retried.executionId);
+      const outputSha = "f".repeat(64);
+      await outputTarget(db, created.id, claimed.leaseToken, outputSha, 1024);
+
+      const routes = createRenderJobRoutes(db, { execution });
+      sent.length = 0;
+      const finalizeRes = await routes.request(`http://127.0.0.1/api/internal/renders/${created.id}/finalize`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${renderExecutionToken(created.id, retried.executionId)}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          leaseToken: claimed.leaseToken,
+          receipt: { schema: "house.replay-export-receipt", outputHash: outputSha, bytes: 1024 },
+        }),
+      });
+      await flushPendingCloudDispatches();
+      expect(finalizeRes.status).toBe(202);
+      expect((await renderJob(db, created.id)).state).toBe("verifying");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        delaySeconds: 5,
+        body: { kind: "render_dispatch", targetId: created.id },
+      });
+
+      // First render_dispatch pass while S3 still fails: keeps state=verifying and schedules another 5s follow-up
+      sent.length = 0;
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "render_dispatch",
+        targetId: created.id,
+      });
+      expect((await renderJob(db, created.id)).state).toBe("verifying");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.delaySeconds).toBe(5);
+
+      // Next render_dispatch pass once S3 recovers: transitions to succeeded and stops scheduling follow-ups
+      verifyShouldFailTransiently = false;
+      sent.length = 0;
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "render_dispatch",
+        targetId: created.id,
+      });
+      expect((await renderJob(db, created.id)).state).toBe("succeeded");
+      expect(sent).toHaveLength(0);
+    } finally {
+      setRenderObjectStorageForTests(undefined);
       setCloudJobTransportForTests(null);
       for (const [k, v] of Object.entries(savedEnv)) {
         if (v === undefined) delete process.env[k];

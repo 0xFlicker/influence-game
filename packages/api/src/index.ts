@@ -148,6 +148,7 @@ import {
   installServerShutdownSignalHandlers,
 } from "./server-shutdown.js";
 import { loadSsmEnvironmentIfConfigured } from "./lib/ssm-env-bootstrap.js";
+import { flushPendingCloudDispatches } from "./services/cloud-job-dispatcher.js";
 
 await loadSsmEnvironmentIfConfigured();
 const isLambdaPlatform = process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda";
@@ -645,6 +646,13 @@ async function finishBackgroundRuntimeStartup(
 // ---------------------------------------------------------------------------
 
 const app = new Hono();
+app.use("*", async (_c, next) => {
+  try {
+    await next();
+  } finally {
+    await flushPendingCloudDispatches();
+  }
+});
 app.use("*", requestDiagnostics);
 const expectedEdgeSecret = process.env.HOUSE_EDGE_SECRET?.trim() ?? "";
 if (expectedEdgeSecret.length > 0) {

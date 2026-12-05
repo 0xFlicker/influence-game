@@ -9,6 +9,10 @@ import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { sql } from "drizzle-orm";
 import * as schema from "./schema.js";
+import {
+  withNestedCloudWakeupScope,
+  withPostCommitCloudWakeups,
+} from "../services/cloud-job-dispatcher.js";
 
 export type DrizzleDB = ReturnType<typeof createDB>;
 
@@ -126,6 +130,22 @@ export function createDB(connectionString?: string) {
     connect_timeout: poolConfig.connectTimeoutSeconds,
   });
   const db = drizzle(client, { schema });
+  const rawTransaction = db.transaction.bind(db);
+  const wrapSavepoints = <Tx extends { transaction: (...args: never[]) => unknown }>(tx: Tx): Tx => {
+    const rawSavepoint = tx.transaction.bind(tx) as (
+      fn: (sp: Tx) => Promise<unknown>,
+      config?: unknown,
+    ) => Promise<unknown>;
+    tx.transaction = ((fn: (sp: Tx) => Promise<unknown>, config?: unknown) =>
+      withNestedCloudWakeupScope(() =>
+        rawSavepoint((sp) => fn(wrapSavepoints(sp)), config),
+      )) as Tx["transaction"];
+    return tx;
+  };
+  db.transaction = ((fn: Parameters<typeof rawTransaction>[0], config?: Parameters<typeof rawTransaction>[1]) =>
+    withPostCommitCloudWakeups(() =>
+      rawTransaction((tx) => fn(wrapSavepoints(tx)), config),
+    )) as typeof db.transaction;
   poolCache.set(url, { db, client });
   return db;
 }

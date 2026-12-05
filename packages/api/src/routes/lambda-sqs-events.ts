@@ -1,13 +1,18 @@
 import { Hono } from "hono";
 import type { DrizzleDB } from "../db/index.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
+import {
+  drainCloudWakeupOutbox,
+  flushPendingCloudDispatches,
+} from "../services/cloud-job-dispatcher.js";
 
 interface SqsEventRecord {
   messageId?: string;
   body?: string;
 }
 
-interface SqsEventPayload {
+interface SqsOrScheduleEventPayload {
+  source?: string;
   Records?: SqsEventRecord[];
 }
 
@@ -38,11 +43,23 @@ export function createLambdaSqsEventRoutes(db: DrizzleDB) {
       return c.json({ error: "Direct external access is forbidden" }, 403);
     }
 
-    let payload: SqsEventPayload;
+    let payload: SqsOrScheduleEventPayload;
     try {
-      payload = (await c.req.json()) as SqsEventPayload;
+      payload = (await c.req.json()) as SqsOrScheduleEventPayload;
     } catch {
       return c.json({ error: "Invalid SQS event JSON" }, 400);
+    }
+
+    if (payload.source === "house.wakeup-recovery") {
+      await flushPendingCloudDispatches();
+      const outbox = await drainCloudWakeupOutbox();
+      if (outbox.remaining > 0) {
+        return c.json(
+          { error: `Cloud wakeup outbox has ${outbox.remaining} undelivered item(s)`, ...outbox },
+          500,
+        );
+      }
+      return c.json({ ok: true, ...outbox });
     }
 
     const records = Array.isArray(payload.Records) ? payload.Records : [];

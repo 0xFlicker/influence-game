@@ -188,5 +188,6 @@ export async function retryRenderJob(db:DrizzleDB,id:string,executionId:string,e
     const current=await renderJob(db,id);if(current.executionId!==executionId)return renderJobView(current);
     throw new RenderJobError("Only failed or cancelled exports can be retried");
   }
+  fireAndForgetAsyncJob("render_dispatch",retried.id);
   return renderJobView(retried);
 }
