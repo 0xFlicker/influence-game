@@ -20,7 +20,10 @@ import {
   finishChampionshipRosterLock,
   processChampionshipArtwork,
 } from "./championship-artwork.js";
-import { dispatchPendingCharacterCutoutsOnce } from "./character-cutout-dispatcher.js";
+import {
+  dispatchPendingCharacterCutoutsOnce,
+  nextCharacterCutoutDispatchDelaySeconds,
+} from "./character-cutout-dispatcher.js";
 import { processCharacterReference } from "./character-reference-jobs.js";
 import {
   configuredGameLaunchQueueUrl,
@@ -100,6 +103,100 @@ export function parseAsyncJobEnvelope(rawBody: string): AsyncJobEnvelope | null 
   };
 }
 
+async function scheduleCutoutDispatchFollowUp(db: DrizzleDB): Promise<void> {
+  const delaySeconds = await nextCharacterCutoutDispatchDelaySeconds(db);
+  if (delaySeconds !== null) {
+    await enqueueAsyncJobIfConfigured("character_cutout_dispatch", "followup", {
+      delaySeconds,
+    });
+  }
+}
+
+async function scheduleProviderEvidenceOutboxFollowUp(
+  db: DrizzleDB,
+  result: { attempted: number; stored: number; failed: number },
+): Promise<void> {
+  if (result.attempted === 0 && result.failed > 0) {
+    throw new Error("Provider evidence outbox claim failed; retaining SQS message for retry");
+  }
+  const [nextOutbox] = await db
+    .select({
+      attemptId: schema.providerAttemptEvidenceOutbox.attemptId,
+      delaySeconds: sql<number>`GREATEST(
+        1,
+        LEAST(
+          900,
+          CEIL(EXTRACT(EPOCH FROM (
+            GREATEST(
+              ${schema.providerAttemptEvidenceOutbox.nextReconciliationAt}::timestamptz,
+              COALESCE(${schema.providerAttemptEvidenceOutbox.claimExpiresAt}::timestamptz, '-infinity'::timestamptz)
+            ) - now()
+          )))
+        )
+      )::int`,
+    })
+    .from(schema.providerAttemptEvidenceOutbox)
+    .where(
+      sql`EXISTS (
+        SELECT 1 FROM ${schema.providerCallAttempts} pca
+        WHERE pca.id = ${schema.providerAttemptEvidenceOutbox.attemptId}
+          AND pca.status <> 'reserved'
+      )`,
+    )
+    .orderBy(
+      sql`GREATEST(
+        ${schema.providerAttemptEvidenceOutbox.nextReconciliationAt}::timestamptz,
+        COALESCE(${schema.providerAttemptEvidenceOutbox.claimExpiresAt}::timestamptz, '-infinity'::timestamptz)
+      ) ASC`,
+      schema.providerAttemptEvidenceOutbox.createdAt,
+    )
+    .limit(1);
+  if (nextOutbox) {
+    await enqueueAsyncJobIfConfigured("provider_evidence_outbox", "sweep", {
+      delaySeconds: nextOutbox.delaySeconds,
+    });
+  }
+}
+
+async function scheduleOwnerLearningFailureOutboxFollowUp(
+  db: DrizzleDB,
+  result: { attempted: number; stored: number; failed: number },
+): Promise<void> {
+  if (result.attempted === 0 && result.failed > 0) {
+    throw new Error("Owner learning failure evidence outbox claim failed; retaining SQS message for retry");
+  }
+  const [nextFailureOutbox] = await db
+    .select({
+      diagnosticId: schema.agentLearningReviewFailureEvidenceOutbox.diagnosticId,
+      delaySeconds: sql<number>`GREATEST(
+        1,
+        LEAST(
+          900,
+          CEIL(EXTRACT(EPOCH FROM (
+            GREATEST(
+              ${schema.agentLearningReviewFailureEvidenceOutbox.nextReconciliationAt}::timestamptz,
+              COALESCE(${schema.agentLearningReviewFailureEvidenceOutbox.claimExpiresAt}::timestamptz, '-infinity'::timestamptz)
+            ) - now()
+          )))
+        )
+      )::int`,
+    })
+    .from(schema.agentLearningReviewFailureEvidenceOutbox)
+    .orderBy(
+      sql`GREATEST(
+        ${schema.agentLearningReviewFailureEvidenceOutbox.nextReconciliationAt}::timestamptz,
+        COALESCE(${schema.agentLearningReviewFailureEvidenceOutbox.claimExpiresAt}::timestamptz, '-infinity'::timestamptz)
+      ) ASC`,
+      schema.agentLearningReviewFailureEvidenceOutbox.createdAt,
+    )
+    .limit(1);
+  if (nextFailureOutbox) {
+    await enqueueAsyncJobIfConfigured("owner_learning_failure_outbox", "sweep", {
+      delaySeconds: nextFailureOutbox.delaySeconds,
+    });
+  }
+}
+
 export async function executeAsyncJob(
   db: DrizzleDB,
   envelope: AsyncJobEnvelope,
@@ -159,6 +256,7 @@ export async function executeAsyncJob(
 
     case "character_cutout_dispatch": {
       const { submitted } = await dispatchPendingCharacterCutoutsOnce(db);
+      await scheduleCutoutDispatchFollowUp(db);
       return {
         kind: envelope.kind,
         targetId: envelope.targetId,
@@ -181,6 +279,7 @@ export async function executeAsyncJob(
       if (targetJob?.status === "queued") {
         if (targetJob.stage === "background") {
           await dispatchPendingCharacterCutoutsOnce(db);
+          await scheduleCutoutDispatchFollowUp(db);
         }
         await enqueueAsyncJobIfConfigured("character_reference", targetJob.id, {
           delaySeconds: targetJob.stage === "background" ? 10 : 5,
@@ -328,6 +427,7 @@ export async function executeAsyncJob(
       if (eventId) {
         await finishChampionshipRosterLock(db, eventId);
         await dispatchPendingCharacterCutoutsOnce(db);
+        await scheduleCutoutDispatchFollowUp(db);
       }
       const [stillPreparing] = await db
         .select({ id: schema.championshipEvents.id })
@@ -434,6 +534,7 @@ export async function executeAsyncJob(
         return { kind: envelope.kind, targetId: envelope.targetId, status: "not_found" };
       }
       await processAgentVisualUpdate(db, userId, agentId, undefined, publicBaseUrl);
+      await scheduleCutoutDispatchFollowUp(db);
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
@@ -448,12 +549,14 @@ export async function executeAsyncJob(
 
     case "provider_evidence_outbox": {
       const attemptId = envelope.targetId !== "sweep" ? envelope.targetId : undefined;
-      await reconcileProviderAttemptEvidence(db, { attemptId, limit: 25 });
+      const result = await reconcileProviderAttemptEvidence(db, { attemptId, limit: 25 });
+      await scheduleProviderEvidenceOutboxFollowUp(db, result);
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
     case "owner_learning_failure_outbox": {
-      await reconcileOwnerLearningFailureEvidence(db, { limit: 10 });
+      const result = await reconcileOwnerLearningFailureEvidence(db, { limit: 10 });
+      await scheduleOwnerLearningFailureOutboxFollowUp(db, result);
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
@@ -482,7 +585,8 @@ export async function executeAsyncJob(
         });
         processed += 1;
       }
-      await reconcileOwnerLearningFailureEvidence(db, { limit: 10 });
+      const failureOutboxResult = await reconcileOwnerLearningFailureEvidence(db, { limit: 10 });
+      await scheduleOwnerLearningFailureOutboxFollowUp(db, failureOutboxResult);
       return {
         kind: envelope.kind,
         targetId: envelope.targetId,

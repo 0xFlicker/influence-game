@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNotNull } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, sql } from "drizzle-orm";
 import { closeDB, createDB, resolveDatabaseUrl, schema, waitForDatabaseReady, type DrizzleDB } from "../db/index.js";
 import {
   hasCloudWsConnections,
@@ -6,6 +6,8 @@ import {
   pushToGameWsConnections,
 } from "../lib/aws-dynamodb-ws.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
+import type { AudioProvider } from "../services/audio-provider.js";
+import { runAudioTrack } from "../services/audio-tracks.js";
 import { enqueueAsyncJobIfConfigured } from "../services/cloud-job-dispatcher.js";
 import { launchExactGameLocally } from "../services/game-launch.js";
 import { abortAllGames, waitForGameCompletion } from "../services/game-lifecycle.js";
@@ -72,7 +74,12 @@ export async function startSingleGamePublicationPusher(db: DrizzleDB, gameId: st
       });
       if (batch.length === 0) break;
       for (const publication of batch) {
-        await pushToGameWsConnections(gameId, JSON.stringify(publication));
+        const delivery = await pushToGameWsConnections(gameId, JSON.stringify(publication));
+        if (delivery.failed > 0) {
+          throw new Error(
+            `Undelivered WebSocket publication ${publication.publicationSequence} for ${gameId} (${delivery.failed} unrecovered connection(s))`,
+          );
+        }
         cursor = publication.publicationSequence;
         pushedPublications = true;
       }
@@ -134,6 +141,58 @@ export async function startSingleGamePublicationPusher(db: DrizzleDB, gameId: st
   };
 }
 
+export function startSingleGameAudioWorker(
+  db: DrizzleDB,
+  gameId: string,
+  options: { pollMs?: number; provider?: AudioProvider } = {},
+) {
+  const controller = new AbortController();
+  let pending: Promise<void> | null = null;
+  const tick = () => {
+    if (controller.signal.aborted || pending) return;
+    pending = (async () => {
+      while (!controller.signal.aborted) {
+        const [track] = await db
+          .select({ id: schema.gameAudioTracks.id })
+          .from(schema.gameAudioTracks)
+          .where(
+            and(
+              eq(schema.gameAudioTracks.gameId, gameId),
+              eq(schema.gameAudioTracks.mode, "live"),
+              eq(schema.gameAudioTracks.active, true),
+              sql`(${schema.gameAudioTracks.status} = 'queued' OR (${schema.gameAudioTracks.status} = 'running' AND ${schema.gameAudioTracks.leaseExpiresAt} < now()))`,
+            ),
+          )
+          .limit(1);
+        if (!track) break;
+        const claimed = await runAudioTrack(db, options.provider, controller.signal, track.id);
+        if (!claimed) break;
+      }
+    })()
+      .catch((error) => {
+        if (!controller.signal.aborted) {
+          console.warn("[run-single-game] Live audio worker iteration failed", {
+            gameId,
+            error: error instanceof Error ? error.name : "unknown",
+          });
+        }
+      })
+      .finally(() => {
+        pending = null;
+      });
+  };
+  const timer = setInterval(tick, options.pollMs ?? 500);
+  timer.unref();
+  tick();
+  return {
+    async stop() {
+      clearInterval(timer);
+      controller.abort();
+      await pending;
+    },
+  };
+}
+
 export async function runSingleGameWorker(gameId: string): Promise<SingleGameRunOutcome> {
   await loadSsmEnvironmentIfConfigured();
   const databaseUrl = resolveDatabaseUrl();
@@ -150,11 +209,15 @@ export async function runSingleGameWorker(gameId: string): Promise<SingleGameRun
   process.once("SIGINT", () => handleSignal("SIGINT"));
 
   let publicationPusher: Awaited<ReturnType<typeof startSingleGamePublicationPusher>> | null = null;
+  let audioWorker: ReturnType<typeof startSingleGameAudioWorker> | null = null;
   try {
     await waitForDatabaseReady(db);
     publicationPusher = await startSingleGamePublicationPusher(db, gameId);
+    audioWorker = startSingleGameAudioWorker(db, gameId);
     await launchExactGameLocally(db, gameId);
     await waitForGameCompletion(gameId);
+    await audioWorker.stop();
+    audioWorker = null;
     await publicationPusher.drainRemainingAndStop(stopping);
     publicationPusher = null;
 
@@ -188,6 +251,7 @@ export async function runSingleGameWorker(gameId: string): Promise<SingleGameRun
       providerRetryReadyAt,
     };
   } finally {
+    await audioWorker?.stop().catch(() => {});
     await publicationPusher?.drainRemainingAndStop(true).catch(() => {});
     await closeDB(databaseUrl);
   }

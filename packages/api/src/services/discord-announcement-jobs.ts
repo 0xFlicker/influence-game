@@ -3,7 +3,10 @@ import { and, eq, lte, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { discordIdPattern } from "../game-mcp/discord-turn.js";
 import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
-import { fireAndForgetDiscordAnnouncement } from "./cloud-job-dispatcher.js";
+import {
+  enqueueDiscordAnnouncementIfConfigured,
+  fireAndForgetDiscordAnnouncement,
+} from "./cloud-job-dispatcher.js";
 
 const jobs = schema.discordAnnouncementJobs;
 const games = schema.games;
@@ -74,7 +77,39 @@ export async function claimDiscordAnnouncementLease(db: DrizzleDB, channelId: st
       FOR UPDATE SKIP LOCKED LIMIT 1
     )
     RETURNING id, lease, channel_id AS "channelId", game_id AS "gameId", kind`);
-  return claimed ?? null;
+  if (claimed) return claimed;
+
+  // If a pending announcement exists whose next_attempt_at (e.g. a 429 Retry-After > 900s)
+  // or active lease lies in the future, chain a bounded SQS wakeup before allowing the
+  // Discord gateway consumer to acknowledge the current wakeup message.
+  const [upcoming] = await db
+    .select({
+      gameId: jobs.gameId,
+      kind: jobs.kind,
+      delaySeconds: sql<number>`GREATEST(
+        2,
+        LEAST(
+          900,
+          CEIL(EXTRACT(EPOCH FROM (
+            GREATEST(${jobs.nextAttemptAt}, COALESCE(${jobs.leaseUntil}, '-infinity'::timestamptz)) - now()
+          )))
+        )
+      )::int`,
+    })
+    .from(jobs)
+    .where(and(eq(jobs.channelId, channelId), eq(jobs.state, "pending")))
+    .orderBy(
+      sql`GREATEST(${jobs.nextAttemptAt}, COALESCE(${jobs.leaseUntil}, '-infinity'::timestamptz)) ASC`,
+      jobs.createdAt,
+      jobs.id,
+    )
+    .limit(1);
+  if (upcoming) {
+    await enqueueDiscordAnnouncementIfConfigured(upcoming.gameId, upcoming.kind, {
+      delaySeconds: upcoming.delaySeconds,
+    });
+  }
+  return null;
 }
 
 function matchLease(input: DiscordAnnouncementLease) {

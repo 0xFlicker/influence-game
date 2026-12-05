@@ -6,6 +6,7 @@ import { readJson, storeJson } from "./payload-storage.js";
 import { audioRecipe, audioSourceHash, readAudioSource } from "./audio-source.js";
 import { audioCharacters, audioEstimateUsd } from "./audio-provider.js";
 import { sha256StableJson } from "./stable-hash.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 export class LiveAudioBlocked extends Error {}
 /** Voice snapshot is established once, before the first accepted turn. */
@@ -57,16 +58,24 @@ async function generateRequiredLiveAudio(db: DrizzleDB, gameId: string, ownerEpo
   // Dialogue and editorial copy may commit without advancing the canonical head.
   // Reconcile clip identities before treating that head as audio-complete.
   if (!additions.length && track.status === "ready" && track.readyEventSequence >= source.throughEventSequence) return;
+  let shouldDispatchTrack = track.status === "queued";
   await db.transaction(async tx => {
     const [owner] = await tx.select().from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.ownerEpoch, ownerEpoch), eq(schema.gameRunOwners.status, "active"))).for("update");
     if (!owner || !owner.expiresAt || Date.parse(owner.expiresAt) <= Date.now()) throw new LiveAudioBlocked("Audio execution owner changed");
     const [current] = await tx.select().from(tracks).where(eq(tracks.id, track.id)).for("update");
-    if (current?.status !== "ready" || !current.active) return;
+    if (current?.status !== "ready" || !current.active) {
+      if (current?.active && current.status === "queued") shouldDispatchTrack = true;
+      return;
+    }
     if (additions.length) await tx.insert(clips).values(additions);
     await tx.update(tracks).set({ manifest, throughEventSequence: source.throughEventSequence,
       status: additions.length ? "queued" : "ready", readyEventSequence: additions.length ? current.readyEventSequence : source.throughEventSequence,
       budgetUsd: current.budgetUsd + audioEstimateUsd(characters), updatedAt: new Date() }).where(eq(tracks.id, track.id));
+    if (additions.length) shouldDispatchTrack = true;
   });
+  if (shouldDispatchTrack) {
+    fireAndForgetAsyncJob("audio_track", track.id);
+  }
   for (;;) {
     signal?.throwIfAborted();
     const [owner] = await db.select({status:schema.gameRunOwners.status,expiresAt:schema.gameRunOwners.expiresAt}).from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId,gameId),eq(schema.gameRunOwners.ownerEpoch,ownerEpoch)));

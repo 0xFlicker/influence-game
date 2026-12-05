@@ -229,31 +229,38 @@ export function fireAndForgetDiscordRoleSync(
     });
 }
 
+export async function enqueueDiscordAnnouncementIfConfigured(
+  gameId: string,
+  kind: "start" | "finish",
+  options: { delaySeconds?: number; env?: NodeJS.ProcessEnv } = {},
+): Promise<boolean> {
+  const env = options.env ?? process.env;
+  const queueUrl = env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL?.trim();
+  if (!queueUrl) return false;
+  const clampedDelay = Math.max(0, Math.min(900, Math.ceil(options.delaySeconds ?? 0)));
+  await activeTransport().send({
+    queueUrl,
+    delaySeconds: clampedDelay,
+    body: JSON.stringify({
+      schema: "house.discord-announcement.v1",
+      gameId,
+      kind,
+      requestedAt: new Date().toISOString(),
+    }),
+  });
+  return true;
+}
+
 export function fireAndForgetDiscordAnnouncement(
   gameId: string,
   kind: "start" | "finish",
   options: { delaySeconds?: number; env?: NodeJS.ProcessEnv } = {},
 ): void {
-  const env = options.env ?? process.env;
-  const queueUrl = env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL?.trim();
-  if (!queueUrl) return;
-  const clampedDelay = Math.max(0, Math.min(900, Math.ceil(options.delaySeconds ?? 0)));
-  void activeTransport()
-    .send({
-      queueUrl,
-      delaySeconds: clampedDelay,
-      body: JSON.stringify({
-        schema: "house.discord-announcement.v1",
-        gameId,
-        kind,
-        requestedAt: new Date().toISOString(),
-      }),
-    })
-    .catch((error) => {
-      console.warn("[cloud-job-dispatcher] Discord announcement SQS wakeup failed", {
-        gameId,
-        kind,
-        error: error instanceof Error ? error.message : String(error),
-      });
+  void enqueueDiscordAnnouncementIfConfigured(gameId, kind, options).catch((error) => {
+    console.warn("[cloud-job-dispatcher] Discord announcement SQS wakeup failed", {
+      gameId,
+      kind,
+      error: error instanceof Error ? error.message : String(error),
     });
+  });
 }

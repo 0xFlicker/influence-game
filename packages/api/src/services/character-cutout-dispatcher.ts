@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { operationalError } from "@influence/engine/operational-errors";
 import { BatchClient, SubmitJobCommand } from "@aws-sdk/client-batch";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createCharacterCutoutRoutes } from "../routes/character-cutouts.js";
-import { cutoutMode, expireCutoutLeases, prepareCutoutDemands, reserveCutout } from "./character-cutouts.js";
+import { CUTOUT_RECIPE, cutoutMode, expireCutoutLeases, prepareCutoutDemands, reserveCutout } from "./character-cutouts.js";
 
 export interface LocalCutoutRunner {
   run(job: { jobId: string; token: string; apiUrl: string; image: string; containerName: string }): Promise<number>;
@@ -222,4 +222,72 @@ export async function dispatchPendingCharacterCutoutsOnce(
   } finally {
     ownedClient?.destroy();
   }
+}
+
+/**
+ * Computes the next bounded SQS delay (in seconds) required to keep cutout work
+ * progressing on scale-to-zero runtimes:
+ * - Unprepared demands or pending cutouts with open concurrency slots -> 2s
+ * - Ready cutouts awaiting public/private character art save -> 15s
+ * - Submitted/running cutouts -> bounded hop up to earliest `leaseUntil` (capped at 900s)
+ *   so unconfirmed Batch submissions or crashed workers always reach `expireCutoutLeases()`.
+ */
+export async function nextCharacterCutoutDispatchDelaySeconds(
+  db: DrizzleDB,
+): Promise<number | null> {
+  if (cutoutMode() === "disabled") return null;
+
+  const [unpreparedDemand] = await db
+    .select({ id: schema.characterCutoutDemands.id })
+    .from(schema.characterCutoutDemands)
+    .where(
+      and(
+        eq(schema.characterCutoutDemands.recipe, CUTOUT_RECIPE),
+        isNull(schema.characterCutoutDemands.cutoutId),
+        isNull(schema.characterCutoutDemands.error),
+      ),
+    )
+    .limit(1);
+  if (unpreparedDemand) return 2;
+
+  const activeRows = await db
+    .select({
+      id: schema.characterCutouts.id,
+      delaySeconds: sql<number>`GREATEST(
+        15,
+        LEAST(
+          900,
+          CEIL(EXTRACT(EPOCH FROM (COALESCE(${schema.characterCutouts.leaseUntil}, now()) - now())))
+        )
+      )::int`,
+    })
+    .from(schema.characterCutouts)
+    .where(inArray(schema.characterCutouts.status, ["submitted", "running"]));
+
+  if (activeRows.length < 2) {
+    const [pendingRow] = await db
+      .select({ id: schema.characterCutouts.id })
+      .from(schema.characterCutouts)
+      .where(eq(schema.characterCutouts.status, "pending"))
+      .limit(1);
+    if (pendingRow) return 2;
+  }
+
+  const [unsavedReady] = await db
+    .select({ id: schema.characterCutouts.id })
+    .from(schema.characterCutouts)
+    .where(
+      and(
+        eq(schema.characterCutouts.status, "ready"),
+        isNull(schema.characterCutouts.artSavedAt),
+      ),
+    )
+    .limit(1);
+  if (unsavedReady) return 15;
+
+  if (activeRows.length > 0) {
+    return Math.min(...activeRows.map((row) => row.delaySeconds));
+  }
+
+  return null;
 }

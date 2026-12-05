@@ -239,27 +239,41 @@ export async function hasCloudWsConnections(
 
 /**
  * Fans out a JSON frame to all spectators subscribed to `gameId` in `HouseWsConnections`,
- * pruning stale `410 Gone` connections automatically.
+ * pruning stale `410 Gone` connections automatically. Transient `PostToConnection` errors
+ * are retried boundedly; if delivery still fails, the socket is force-closed (`DELETE @connections/{id}`)
+ * so the browser reconnects and runs contiguous catch-up rather than stalling `GamePublicationBuffer`.
+ * Connections that can neither receive the frame nor be force-closed are counted in `failed`.
  */
 export async function pushToGameWsConnections(
   gameId: string,
   payload: string,
-  options: { concurrency?: number; env?: NodeJS.ProcessEnv } = {},
-): Promise<{ delivered: number; pruned: number }> {
+  options: {
+    concurrency?: number;
+    maxAttempts?: number;
+    retryDelayMs?: number;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<{ delivered: number; pruned: number; disconnected: number; failed: number }> {
   const transport = resolveTransport(options.env);
-  if (!transport) return { delivered: 0, pruned: 0 };
+  if (!transport) return { delivered: 0, pruned: 0, disconnected: 0, failed: 0 };
 
   const connectionIds = await transport.listConnections(gameId);
-  if (connectionIds.length === 0) return { delivered: 0, pruned: 0 };
+  if (connectionIds.length === 0) {
+    return { delivered: 0, pruned: 0, disconnected: 0, failed: 0 };
+  }
 
   const concurrency = Math.max(1, Math.min(32, options.concurrency ?? 16));
+  const maxAttempts = Math.max(1, Math.min(5, options.maxAttempts ?? 3));
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 100);
   let delivered = 0;
   let pruned = 0;
+  let disconnected = 0;
+  let failed = 0;
   let index = 0;
 
-  const worker = async () => {
-    while (index < connectionIds.length) {
-      const connectionId = connectionIds[index++]!;
+  const deliverToOne = async (connectionId: string) => {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const result = await transport.postToConnection(connectionId, payload);
         if (result === "gone") {
@@ -268,18 +282,49 @@ export async function pushToGameWsConnections(
         } else {
           delivered += 1;
         }
+        return;
       } catch (error) {
-        console.warn("[aws-ws] PostToConnection delivery failed", {
+        lastError = error;
+        if (attempt < maxAttempts && retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+        }
+      }
+    }
+
+    console.warn("[aws-ws] PostToConnection delivery failed after retries; forcing reconnect", {
+      gameId,
+      connectionId,
+      attempts: maxAttempts,
+      error: lastError instanceof Error ? lastError.message : String(lastError),
+    });
+
+    if (transport.closeSocket) {
+      try {
+        await transport.closeSocket(connectionId);
+        await transport.deleteConnection(gameId, connectionId).catch(() => {});
+        disconnected += 1;
+        return;
+      } catch (closeError) {
+        console.warn("[aws-ws] Failed to force-close undelivered WebSocket connection", {
           gameId,
           connectionId,
-          error: error instanceof Error ? error.message : String(error),
+          error: closeError instanceof Error ? closeError.message : String(closeError),
         });
       }
+    }
+
+    failed += 1;
+  };
+
+  const worker = async () => {
+    while (index < connectionIds.length) {
+      const connectionId = connectionIds[index++]!;
+      await deliverToOne(connectionId);
     }
   };
 
   await Promise.all(
     Array.from({ length: Math.min(concurrency, connectionIds.length) }, () => worker()),
   );
-  return { delivered, pruned };
+  return { delivered, pruned, disconnected, failed };
 }

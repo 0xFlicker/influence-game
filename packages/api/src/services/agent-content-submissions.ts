@@ -15,6 +15,7 @@ import { sha256StableJson } from "./stable-hash.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
 import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
 import { replaceAgentReadySession } from "./campaign-conversions.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type Profile = typeof schema.agentProfiles.$inferSelect;
@@ -113,14 +114,17 @@ export async function recordContentSubmission(tx: Tx, mutation: AgentProfileMuta
   }
   // Optional derivative demand shares the captured content bytes. A savepoint
   // prevents an unavailable cutout lane from rejecting ordinary character edits.
+  let queuedCutoutDemandId: string | null = null;
   try {
     const bodyHash = profile.fullBodyReferenceUrl ? assets[profile.fullBodyReferenceUrl] : null;
     const bodyBytes = profile.fullBodyReferenceUrl ? evidence?.[profile.fullBodyReferenceUrl]?.bytes : null;
     const nativeAlpha = bodyBytes ? await hasCharacterTransparency(bodyBytes) : false;
     if (bodyHash && nativeAlpha) await tx.update(schema.agentContentAssets).set({ transparentUrl: profile.fullBodyReferenceUrl }).where(eq(schema.agentContentAssets.hash, bodyHash));
     else if (bodyHash && cutoutMode() !== "disabled") await tx.transaction(async savepoint => {
-      await savepoint.insert(schema.characterCutoutDemands).values({ id: randomUUID(), agentProfileId: profile.id,
-        playerId: profile.id, sourceKey: `sha256:${bodyHash}`, recipe: CUTOUT_RECIPE }).onConflictDoNothing();
+      const demandId = randomUUID();
+      const inserted = await savepoint.insert(schema.characterCutoutDemands).values({ id: demandId, agentProfileId: profile.id,
+        playerId: profile.id, sourceKey: `sha256:${bodyHash}`, recipe: CUTOUT_RECIPE }).onConflictDoNothing().returning({ id: schema.characterCutoutDemands.id });
+      if (inserted[0]?.id) queuedCutoutDemandId = inserted[0].id;
     });
   } catch (error) { console.error("[character-cutouts] Agent demand unavailable", { agentId: profile.id, error }); }
   if(!metadataOnly)await enqueueAgentScreening(tx, revisionId!);
@@ -156,6 +160,9 @@ export async function recordContentSubmission(tx: Tx, mutation: AgentProfileMuta
       publication: saved!.contentRevisionId === revisionId ? "published" as const : saved!.moderationRequired || decision?.disposition === "rejected" || decision?.flagged || decision?.status!=="pending" ? "held" as const : "reviewing" as const } };
   await tx.insert(schema.agentContentSubmissions).values({ id: options.id, userId: profile.userId, agentProfileId: profile.id, requestHash: options.requestHash,
     result: result as unknown as Record<string, unknown> });
+  if (queuedCutoutDemandId) {
+    fireAndForgetAsyncJob("character_cutout_dispatch", queuedCutoutDemandId, { delaySeconds: 2 });
+  }
   return result;
 }
 

@@ -23,10 +23,21 @@ import {
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { nextConversionFollowUpDelaySeconds } from "../services/campaign-conversions.js";
 import { enqueueCutout } from "../services/character-cutouts.js";
-import { storeJson } from "../services/payload-storage.js";
+import { nextCharacterCutoutDispatchDelaySeconds } from "../services/character-cutout-dispatcher.js";
+import { recordContentSubmission } from "../services/agent-content-submissions.js";
+import { storeFields, storeJson } from "../services/payload-storage.js";
 import { retryCharacterCutout } from "../services/transparent-character-image.js";
 import { publishCurrentWatchState } from "../services/game-lifecycle.js";
-import { startSingleGamePublicationPusher } from "../scripts/run-single-game.js";
+import {
+  startSingleGameAudioWorker,
+  startSingleGamePublicationPusher,
+} from "../scripts/run-single-game.js";
+import { freezeLiveAudio, ensureLiveAudio } from "../services/audio-live.js";
+import {
+  completeDiscordAnnouncement,
+  enqueueDiscordAnnouncement,
+} from "../services/discord-announcement-jobs.js";
+import { claimDiscordAnnouncement } from "../services/discord-announcement-context.js";
 import { consumeAnnouncementWakeup, type AnnouncementCheckOutcome } from "../discord/conversation/policy.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
 import {
@@ -418,7 +429,7 @@ describe("Serverless runtime foundations", () => {
     process.env.HOUSE_WS_INTERNAL_TOKEN = "ws-secret-token";
     try {
       const fanout = await pushToGameWsConnections("game-xyz", '{"type":"publication"}');
-      expect(fanout).toEqual({ delivered: 1, pruned: 1 });
+      expect(fanout).toEqual({ delivered: 1, pruned: 1, disconnected: 0, failed: 0 });
       expect(delivered).toEqual([["conn-live", '{"type":"publication"}']]);
       expect(deleted).toEqual([["game-xyz", "conn-stale"]]);
 
@@ -857,5 +868,529 @@ describe("Serverless runtime foundations", () => {
     expect(wsSigned.url).toBe("https://example.execute-api.us-west-1.amazonaws.com/ws/@connections/L0SM9cOFvHcCIhw%3D");
     // execute-api double-encodes %3D -> %253D in CanonicalURI, so its signature must differ from single-encoded S3.
     expect(wsSigned.headers.authorization).not.toBe(s3Signed.headers.authorization);
+  });
+
+  test("provider_evidence_outbox and owner_learning_failure_outbox schedule bounded sweep follow-ups when future reconciliation rows remain", async () => {
+    const db = await setupTestDB();
+    const gameId = "g-evidence-followup";
+    const ownerEpoch = "epoch-ev-1";
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: gameId,
+      status: "in_progress",
+      config: "{}",
+    });
+    await db.insert(schema.gameRunOwners).values({
+      id: "owner-ev-1",
+      gameId,
+      ownerEpoch,
+      processId: "test",
+    });
+    await db.insert(schema.providerLogicalCalls).values({
+      id: "lc-1",
+      gameId,
+      actorName: "Aria",
+      actorRole: "player",
+      action: "speak",
+      semanticCoordinate: { kind: "test" },
+      semanticCoordinateHash: "hash-lc-1",
+    });
+    await db.insert(schema.providerCallAttempts).values({
+      id: "att-1",
+      logicalCallId: "lc-1",
+      gameId,
+      ownerEpoch,
+      attemptOrdinal: 1,
+      transportAttemptId: "tr-1",
+      reservationHash: "res-1",
+      terminalHash: "term-1",
+      status: "terminal",
+      transport: "responses",
+      providerProfileId: "openai",
+      modelName: "gpt-5.4-mini",
+      startedAt: new Date().toISOString(),
+      completedAt: new Date().toISOString(),
+      latencyMs: 120,
+      outcomeKind: "usable",
+      disposition: "accepted",
+      evidenceState: "degraded",
+    });
+    const evBody = JSON.stringify({ logicalCallId: "lc-1", attemptJournalId: "att-1" });
+    await db.insert(schema.providerAttemptEvidenceOutbox).values(
+      await storeFields(
+        {
+          attemptId: "att-1",
+          logicalCallId: "lc-1",
+          gameId,
+          ownerEpoch,
+          body: evBody,
+          bodySha256: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          byteLength: Buffer.byteLength(evBody, "utf8"),
+          storageKey: "traces/att-1.json",
+          manifestId: "man-ev-1",
+          manifestMetadata: {},
+          reconciliationAttemptCount: 1,
+          nextReconciliationAt: new Date(Date.now() + 45_000).toISOString(),
+        },
+        { body: "text-gzip" },
+      ),
+    );
+
+    await db.insert(schema.users).values({ id: "u-ol-ev" });
+    await db.insert(schema.agentProfiles).values({
+      id: "ap-ol-ev",
+      userId: "u-ol-ev",
+      name: "Vesper",
+      personality: "Analytical",
+    });
+    await db.insert(schema.agentLearningReviews).values({
+      id: "rev-ol-1",
+      ownerUserId: "u-ol-ev",
+      agentProfileId: "ap-ol-ev",
+      reviewedRevisionId: "rev-1",
+      selectedGameFingerprint: "fp-1",
+      startIdempotencyKey: "idem-1",
+      eligibilityPolicyVersion: "v1",
+      evidenceVersion: "v1",
+      reviewerVersion: "v1",
+      promptVersion: "v1",
+      schemaVersion: "v1",
+      providerPolicyVersion: "v1",
+      selectedModel: "gpt-5.4",
+      analysisTrack: "evidence_rich",
+      analysisStatus: "running",
+    });
+    const olBody = JSON.stringify({ reviewId: "rev-ol-1", diagnosticId: "diag-ol-1" });
+    await db.insert(schema.agentLearningReviewFailureDiagnostics).values({
+      id: "diag-ol-1",
+      reviewId: "rev-ol-1",
+      safeFailureCode: "provider_failed",
+      errorClass: "ProviderError",
+      sanitizedMessage: "failed",
+      fingerprint: "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      evidenceManifestId: "man-ol-1",
+      occurredAt: new Date().toISOString(),
+    });
+    await db.insert(schema.agentLearningReviewFailureManifests).values({
+      id: "man-ol-1",
+      diagnosticId: "diag-ol-1",
+      reviewId: "rev-ol-1",
+      state: "degraded",
+      contentType: "application/json",
+      byteLength: Buffer.byteLength(olBody, "utf8"),
+      bodySha256: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      sourcePointers: [],
+      metadata: {},
+    });
+    await db.insert(schema.agentLearningReviewFailureEvidenceOutbox).values(
+      await storeFields(
+        {
+          diagnosticId: "diag-ol-1",
+          reviewId: "rev-ol-1",
+          manifestId: "man-ol-1",
+          body: olBody,
+          bodySha256: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          byteLength: Buffer.byteLength(olBody, "utf8"),
+          storageKey: "traces/diag-ol-1.json",
+          manifestMetadata: {},
+          reconciliationAttemptCount: 1,
+          nextReconciliationAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        { body: "text-gzip" },
+      ),
+    );
+
+    const sent: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    const oldQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `ev-${sent.length}` };
+      },
+    });
+
+    try {
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "provider_evidence_outbox",
+        targetId: "att-1",
+      });
+      await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "owner_learning_failure_outbox",
+        targetId: "diag-ol-1",
+      });
+
+      expect(sent).toHaveLength(2);
+      expect(sent[0]).toMatchObject({
+        body: {
+          schema: "house.async-job.v1",
+          kind: "provider_evidence_outbox",
+          targetId: "sweep",
+        },
+      });
+      expect(sent[0]!.delaySeconds).toBeGreaterThanOrEqual(30);
+      expect(sent[0]!.delaySeconds).toBeLessThanOrEqual(60);
+
+      expect(sent[1]).toMatchObject({
+        body: {
+          schema: "house.async-job.v1",
+          kind: "owner_learning_failure_outbox",
+          targetId: "sweep",
+        },
+      });
+      expect(sent[1]!.delaySeconds).toBeGreaterThanOrEqual(45);
+      expect(sent[1]!.delaySeconds).toBeLessThanOrEqual(75);
+    } finally {
+      setCloudJobTransportForTests(null);
+      if (oldQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = oldQueue;
+    }
+  });
+
+  test("character cutouts retain delayed lease-expiry wakeups while submitted/running and wake on new profile demands", async () => {
+    const db = await setupTestDB();
+    const opaquePng = await sharp({
+      create: { width: 16, height: 24, channels: 3, background: { r: 30, g: 60, b: 90 } },
+    })
+      .png()
+      .toBuffer();
+
+    const envKeys = [
+      "INFLUENCE_DEPLOYMENT_ENVIRONMENT",
+      "CHARACTER_CUTOUT_MODE",
+      "CUTOUT_API_URL",
+      "CUTOUT_BATCH_QUEUE",
+      "CUTOUT_BATCH_JOB_DEFINITION",
+      "HOUSE_ASYNC_JOBS_QUEUE_URL",
+    ] as const;
+    const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    process.env.INFLUENCE_DEPLOYMENT_ENVIRONMENT = "prod";
+    process.env.CHARACTER_CUTOUT_MODE = "aws-batch";
+    process.env.CUTOUT_API_URL = "https://thehouse.game";
+    process.env.CUTOUT_BATCH_QUEUE = "house-cutouts-prod";
+    process.env.CUTOUT_BATCH_JOB_DEFINITION = "house-cutout-worker-prod";
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-prod";
+
+    const sent: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `cut-${sent.length}` };
+      },
+    });
+
+    try {
+      await db.insert(schema.users).values({ id: "u-cut-demand" });
+      const [profile] = await db
+        .insert(schema.agentProfiles)
+        .values({
+          id: "ap-cut-demand",
+          userId: "u-cut-demand",
+          name: "Cutout Candidate",
+          personality: "Calm",
+          fullBodyReferenceUrl: "/uploads/opaque-body.png",
+        })
+        .returning();
+
+      await db.transaction((tx) =>
+        recordContentSubmission(
+          tx,
+          {
+            profile: profile!,
+            receipt: {
+              submissionId: "sub-cut-1",
+              contentRevisionId: "pending",
+              moderationRecordId: "pending",
+              publication: "reviewing",
+            },
+          } as never,
+          {
+            id: "sub-cut-1",
+            requestHash: "req-hash-cut-1",
+            assets: {
+              "/uploads/opaque-body.png": {
+                hash: "a".repeat(64),
+                bytes: opaquePng,
+              },
+            },
+          },
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(
+        sent.some(
+          (m) =>
+            m.body.kind === "character_cutout_dispatch" && m.delaySeconds === 2,
+        ),
+      ).toBe(true);
+
+      sent.length = 0;
+      await db.delete(schema.characterCutoutDemands);
+      const job = await enqueueCutout(db, opaquePng, false);
+      await db
+        .update(schema.characterCutouts)
+        .set({
+          status: "submitted",
+          leaseUntil: new Date(Date.now() + 3600_000),
+        })
+        .where(eq(schema.characterCutouts.id, job.id));
+
+      const followUpDelay = await nextCharacterCutoutDispatchDelaySeconds(db);
+      expect(followUpDelay).toBe(900);
+    } finally {
+      setCloudJobTransportForTests(null);
+      for (const k of envKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
+    }
+  });
+
+  test("pushToGameWsConnections retries transient failures, force-closes broken sockets, and holds publication cursor when unrecovered", async () => {
+    const db = await setupTestDB();
+    const gameId = "g-ws-recovery";
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: gameId,
+      status: "completed",
+      config: JSON.stringify({ visibility: "public" }),
+    });
+
+    let transientCalls = 0;
+    const closed: string[] = [];
+    const deleted: Array<[string, string]> = [];
+    let allowCloseSocket = false;
+
+    setCloudWsTransportForTests({
+      async bindConnection() {},
+      async deleteConnection(gid, cid) {
+        deleted.push([gid, cid]);
+      },
+      async listConnections() {
+        return ["conn-flaky", "conn-stuck"];
+      },
+      async postToConnection(cid) {
+        if (cid === "conn-flaky") {
+          transientCalls += 1;
+          if (transientCalls === 1) throw new Error("503 transient");
+          return "delivered";
+        }
+        throw new Error("500 persistent");
+      },
+      async closeSocket(cid) {
+        if (!allowCloseSocket) throw new Error("DeleteConnection unavailable");
+        closed.push(cid);
+      },
+    });
+
+    try {
+      const unrecovered = await pushToGameWsConnections(gameId, '{"seq":1}', {
+        retryDelayMs: 1,
+      });
+      expect(unrecovered).toEqual({
+        delivered: 1,
+        pruned: 0,
+        disconnected: 0,
+        failed: 1,
+      });
+
+      const pusher = await startSingleGamePublicationPusher(db, gameId);
+      const availableAt = new Date(Date.now() - 1_000).toISOString();
+      await db.insert(schema.gameRunOwners).values({
+        id: "owner-ws-1",
+        gameId,
+        ownerEpoch: "epoch-ws-1",
+        processId: "test-ws",
+      });
+      await db.insert(schema.gameTurns).values({
+        id: "turn-ws-1",
+        gameId,
+        turnSequence: 1,
+        status: "committed",
+        plannedOwnerEpoch: "epoch-ws-1",
+        committedOwnerEpoch: "epoch-ws-1",
+        baseEventSequence: 0,
+        baseDialogueSequence: 0,
+        basePublicationSequence: 0,
+        intent: (await storeJson({ kind: "test" })) as never,
+        intentHash: `sha256:${"a".repeat(64)}`,
+        effectHash: `sha256:${"b".repeat(64)}`,
+        commitResult: (await storeJson({ ok: true })) as never,
+        committedAt: availableAt,
+      });
+      await db.insert(schema.gamePublications).values({
+        gameId,
+        publicationSequence: 1,
+        turnId: "turn-ws-1",
+        turnSequence: 1,
+        turnPublicationOrdinal: 1,
+        kind: "completion",
+        availableAt,
+        payload: { version: 1, kind: "completion", eventSequence: null },
+      });
+
+      // Wait for at least one failed 250ms tick while closeSocket is failing
+      await new Promise((r) => setTimeout(r, 700));
+      expect(closed).toEqual([]);
+
+      // Once API Gateway allows DeleteConnection, the stuck socket is force-closed and cursor advances
+      allowCloseSocket = true;
+      await pusher.drainRemainingAndStop(false);
+      expect(closed).toContain("conn-stuck");
+      expect(deleted).toContainEqual([gameId, "conn-stuck"]);
+    } finally {
+      setCloudWsTransportForTests(null);
+    }
+  });
+
+  test("ensureLiveAudio enqueues audio_track and startSingleGameAudioWorker fulfills live audio tracks", async () => {
+    const { completedWerewolfResultsFixture } = await import(
+      "@influence/engine/fixtures/werewolf-results"
+    );
+    const db = await setupTestDB();
+    const gameId = "g-live-audio-worker";
+    const ownerEpoch = crypto.randomUUID();
+    const events = await completedWerewolfResultsFixture("saved", gameId, 2);
+
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: gameId,
+      gameKind: "werewolf",
+      status: "in_progress",
+      startedAt: new Date().toISOString(),
+      config: JSON.stringify({ audioMode: true }),
+    });
+    await db
+      .insert(schema.werewolfEvents)
+      .values(events.map((event) => ({ gameId, sequence: event.sequence, event })));
+    await db.insert(schema.gameRunOwners).values({
+      id: crypto.randomUUID(),
+      gameId,
+      ownerEpoch,
+      processId: "test-single-game",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await freezeLiveAudio(db, gameId);
+
+    const sent: Array<{ body: Record<string, unknown> }> = [];
+    const oldQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({ body: JSON.parse(input.body) as Record<string, unknown> });
+        return { messageId: `aud-${sent.length}` };
+      },
+    });
+
+    const worker = startSingleGameAudioWorker(db, gameId, {
+      pollMs: 50,
+      provider: async (recipe) => ({
+        bytes: new TextEncoder().encode(`mp3:${recipe.synthesisText}`),
+        durationMs: 900,
+        evidence: { ok: true },
+      }),
+    });
+
+    try {
+      await ensureLiveAudio(db, gameId, ownerEpoch);
+      const [track] = await db
+        .select()
+        .from(schema.gameAudioTracks)
+        .where(eq(schema.gameAudioTracks.gameId, gameId));
+      expect(track?.status).toBe("ready");
+      expect(sent.some((m) => m.body.kind === "audio_track")).toBe(true);
+    } finally {
+      await worker.stop();
+      setCloudJobTransportForTests(null);
+      if (oldQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = oldQueue;
+    }
+  });
+
+  test("claimDiscordAnnouncement chains a bounded SQS wakeup when a 429 Retry-After exceeds 900 seconds", async () => {
+    const db = await setupTestDB();
+    const channelId = "1521921716224393437";
+    const oldChannel = process.env.DISCORD_ANNOUNCEMENT_CHANNEL_ID;
+    const oldQueue = process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL;
+    process.env.DISCORD_ANNOUNCEMENT_CHANNEL_ID = channelId;
+    process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-discord-announcements-prod";
+
+    const sent: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `ann-${sent.length}` };
+      },
+    });
+
+    try {
+      await db.insert(schema.games).values({
+        id: "g-ann-long-429",
+        slug: "g-ann-long-429",
+        status: "in_progress",
+        config: JSON.stringify({ visibility: "public" }),
+      });
+      await db.transaction((tx) => enqueueDiscordAnnouncement(tx, "g-ann-long-429", "start"));
+
+      const claimed = await claimDiscordAnnouncement(db, channelId);
+      expect(claimed).not.toBeNull();
+
+      await db
+        .update(schema.discordAnnouncementJobs)
+        .set({ state: "sending" })
+        .where(eq(schema.discordAnnouncementJobs.id, claimed!.id));
+      expect(
+        await completeDiscordAnnouncement(db, {
+          id: claimed!.id,
+          lease: claimed!.lease,
+          channelId,
+          outcome: "rate_limited",
+          retryAfterSeconds: 1800,
+        }),
+      ).toBe(true);
+      await new Promise((r) => setTimeout(r, 25));
+
+      sent.length = 0;
+      // Simulate the 900s SQS wakeup firing while ~900s of the 1800s Retry-After still remain
+      await db
+        .update(schema.discordAnnouncementJobs)
+        .set({ nextAttemptAt: new Date(Date.now() + 850_000) })
+        .where(eq(schema.discordAnnouncementJobs.id, claimed!.id));
+
+      const earlyWakeResult = await claimDiscordAnnouncement(db, channelId);
+      expect(earlyWakeResult).toBeNull();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        body: {
+          schema: "house.discord-announcement.v1",
+          gameId: "g-ann-long-429",
+          kind: "start",
+        },
+      });
+      expect(sent[0]!.delaySeconds).toBeGreaterThanOrEqual(840);
+      expect(sent[0]!.delaySeconds).toBeLessThanOrEqual(860);
+    } finally {
+      setCloudJobTransportForTests(null);
+      if (oldChannel === undefined) delete process.env.DISCORD_ANNOUNCEMENT_CHANNEL_ID;
+      else process.env.DISCORD_ANNOUNCEMENT_CHANNEL_ID = oldChannel;
+      if (oldQueue === undefined) delete process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL;
+      else process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL = oldQueue;
+    }
   });
 });

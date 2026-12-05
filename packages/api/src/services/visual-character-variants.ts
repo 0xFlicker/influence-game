@@ -7,7 +7,8 @@ import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { readVisualArtifact, storeVisualArtifact } from "./visual-scene-store.js";
 import { renderDurableVisualImage, localizeDurableVisualScene } from "./visual-render-journal.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { CUTOUT_RECIPE } from "./character-cutouts.js";
+import { CUTOUT_RECIPE, cutoutMode } from "./character-cutouts.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { hasCharacterTransparency } from "./character-transparency.js";
 
 /** Shared renderer prerequisite; durable journal reservations prevent duplicate paid dispatches. */
@@ -45,15 +46,21 @@ export async function resolveCharacterVariants(db: DrizzleDB, gameId: string, pl
       if (!head) throw new Error(`Wolf form for ${member.name} has no verified head position`);
       const artifactId = await storeVisualArtifact(db, gameId, image);
       const alreadyTransparent = await hasCharacterTransparency(image);
+      let createdDemandId: string | null = null;
       await db.transaction(async tx => {
         await options.guard?.(tx);
         await tx.insert(schema.visualCharacterVariants).values({ id: randomUUID(), gameId, playerId: member.id,
           sourceArtifactId: variant.sourceArtifactId, artifactId, revision: variant.revision, generation: variant.generation, head }).onConflictDoNothing();
         if (!alreadyTransparent) {
-          await tx.insert(schema.characterCutoutDemands).values({ id: randomUUID(), gameId, playerId: member.id,
-            sourceKey: `/api/games/${gameId}/visual/artifacts/${artifactId}`, recipe: CUTOUT_RECIPE }).onConflictDoNothing();
+          const demandId = randomUUID();
+          const inserted = await tx.insert(schema.characterCutoutDemands).values({ id: demandId, gameId, playerId: member.id,
+            sourceKey: `/api/games/${gameId}/visual/artifacts/${artifactId}`, recipe: CUTOUT_RECIPE }).onConflictDoNothing().returning({ id: schema.characterCutoutDemands.id });
+          if (inserted[0]?.id) createdDemandId = inserted[0].id;
         }
       });
+      if (createdDemandId && cutoutMode() !== "disabled") {
+        fireAndForgetAsyncJob("character_cutout_dispatch", createdDemandId);
+      }
       [saved] = await db.select().from(schema.visualCharacterVariants).where(identity);
     }
     if (!saved) throw new Error(`Wolf form for ${member.name} was not saved`);

@@ -1,4 +1,4 @@
-import { CUTOUT_RECIPE } from "./character-cutouts.js";
+import { CUTOUT_RECIPE, cutoutMode } from "./character-cutouts.js";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
 import { and, asc, eq, inArray, isNull, lte, or } from "drizzle-orm";
@@ -150,6 +150,11 @@ export async function finishChampionshipRosterLock(db: DrizzleDB, eventId: strin
     const [locked] = await tx.update(schema.championshipEvents).set({ status: "locked", lockedAt: new Date().toISOString(), execution, roleSchedule }).where(eq(schema.championshipEvents.id, eventId)).returning();
     await tx.insert(schema.competitionAudit).values({ id: randomUUID(), eventId, actorId: event.lockRequestedById!, requestId: event.lockRequestId!, action: "roster_locked", reason: "Final season qualification and immutable competition builds with verified headshot and full-body artwork" });
     return locked!;
+  }).then((result) => {
+    if (result.status === "locked" && cutoutMode() !== "disabled") {
+      fireAndForgetAsyncJob("character_cutout_dispatch", eventId);
+    }
+    return result;
   });
 }
 
