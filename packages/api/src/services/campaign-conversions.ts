@@ -388,9 +388,21 @@ export async function recordAuthenticationTracking(
           userId: input.userId, publicId: input.publicId, channel: "web" });
       }
     });
-  } catch {
+  } catch (error) {
     // Do not log payloads or credentials. Signup totals recover from users below.
-    console.warn("[campaign-conversions] Auth tracking deferred; signup recovery will use the account record");
+    console.error("[campaign-conversions] Auth tracking deferred; signup recovery will use the account record", {
+      userId: input.userId,
+      created: input.created,
+      errorName: error instanceof Error ? error.name : typeof error,
+      ...(error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+        ? { errorCode: (error as { code: string }).code }
+        : {}),
+    });
+    if (input.created) {
+      fireAndForgetAsyncJob("conversion_delivery", `signup-reconcile:${input.userId}`, {
+        delaySeconds: 70,
+      });
+    }
   }
 }
 

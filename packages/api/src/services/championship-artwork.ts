@@ -247,5 +247,6 @@ export async function reconcileChampionshipArtAttempt(db: DrizzleDB, input: { ev
   await db.insert(schema.competitionAudit).values({ id: randomUUID(), eventId: input.eventId, actorId: input.actorId,
     requestId: `art-reconcile:${input.attemptId}`, action: "artwork_attempt_reconciled", reason: `${input.note}; recorded cost ${input.costMicrousd} micro-USD; attempt ${input.attemptId}` }).onConflictDoNothing();
   await db.update(schema.championshipArtwork).set({ nextAttemptAt: null }).where(eq(schema.championshipArtwork.id, input.preparationId));
+  fireAndForgetAsyncJob("championship_artwork", input.eventId);
   return { reconciled: true };
 }

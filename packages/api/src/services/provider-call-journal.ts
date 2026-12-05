@@ -421,7 +421,7 @@ async function allocateAttemptOrdinal(
       throw new Error("Provider logical call id has conflicting immutable identity");
     }
 
-    await tx.update(schema.providerCallAttempts).set({
+    const indeterminateAttempts = await tx.update(schema.providerCallAttempts).set({
       status: "indeterminate",
       indeterminateAt: now,
       indeterminateReason: "owner_lost_before_terminal",
@@ -440,7 +440,12 @@ async function allocateAttemptOrdinal(
       eq(schema.providerCallAttempts.logicalCallId, callId),
       eq(schema.providerCallAttempts.status, "reserved"),
       ne(schema.providerCallAttempts.ownerEpoch, options.ownerEpoch),
-    ));
+    )).returning({ id: schema.providerCallAttempts.id });
+    if (indeterminateAttempts.length > 0) {
+      fireAndForgetAsyncJob("provider_evidence_outbox", indeterminateAttempts[0]!.id, {
+        delaySeconds: 2,
+      });
+    }
 
     const allocated = (await tx.update(schema.providerLogicalCalls).set({
       nextAttemptOrdinal: sql`${schema.providerLogicalCalls.nextAttemptOrdinal} + 1`,
@@ -1558,12 +1563,17 @@ export function createApiProviderExecutionHooks(
     onTerminal: async (record) => {
       const journaled = await terminalizeAttempt(db, options, record);
       if (journaled.attempt.spendProjectionState !== "projected") {
-        await projectAttemptSpend(
+        const projected = await projectAttemptSpend(
           db,
           journaled.attempt,
           journaled.logicalCall,
           options.projectSpend ?? defaultProjectSpend,
         );
+        if (!projected) {
+          fireAndForgetAsyncJob("provider_evidence_outbox", journaled.attempt.id, {
+            delaySeconds: 15,
+          });
+        }
       }
       if (journaled.circuit && !isFlexCapacityFailure(record)) {
         throw new ProviderCircuitOpenError(

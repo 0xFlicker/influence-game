@@ -56,10 +56,12 @@ export interface PersistedCloudWakeup {
 export interface CloudWakeupOutboxStore {
   put(entry: PersistedCloudWakeup): Promise<void>;
   list(limit?: number): Promise<PersistedCloudWakeup[]>;
+  listPage?(limit?: number): Promise<{ entries: PersistedCloudWakeup[]; truncated: boolean }>;
   delete(id: string): Promise<void>;
 }
 
 const WAKEUP_OUTBOX_PREFIX = "wakeup-outbox/v1/";
+const WAKEUP_OUTBOX_QUARANTINE_PREFIX = "wakeup-outbox/quarantine/v1/";
 
 let customTransport: CloudJobTransport | null = null;
 let customOutboxStore: CloudWakeupOutboxStore | null = null;
@@ -116,11 +118,70 @@ function isS3DataStorageConfigured(env: NodeJS.ProcessEnv = process.env): boolea
   );
 }
 
-function createS3WakeupOutboxStore(): CloudWakeupOutboxStore {
-  return {
+function isValidPersistedCloudWakeup(parsed: unknown): parsed is PersistedCloudWakeup {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const candidate = parsed as Record<string, unknown>;
+  return (
+    typeof candidate.id === "string"
+    && candidate.id.length > 0
+    && typeof candidate.queueUrl === "string"
+    && candidate.queueUrl.length > 0
+    && typeof candidate.body === "string"
+    && candidate.body.length > 0
+    && typeof candidate.delaySeconds === "number"
+    && Number.isFinite(candidate.delaySeconds)
+  );
+}
+
+async function quarantineCorruptWakeupObject(
+  client: { send(command: unknown): Promise<unknown> },
+  bucket: string,
+  key: string,
+  rawBody: string,
+): Promise<void> {
+  const leaf = key.startsWith(WAKEUP_OUTBOX_PREFIX)
+    ? key.slice(WAKEUP_OUTBOX_PREFIX.length)
+    : key.replace(/\//g, "_");
+  const quarantineKey = `${WAKEUP_OUTBOX_QUARANTINE_PREFIX}${leaf}`;
+  try {
+    const encoded = Buffer.from(rawBody, "utf8");
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: quarantineKey,
+        Body: encoded,
+        ContentType: "application/octet-stream",
+        ChecksumSHA256: createHash("sha256").update(encoded).digest("base64"),
+      }),
+    );
+    await client.send(
+      new DeleteObjectCommand({
+        Bucket: bucket,
+        Key: key,
+      }),
+    );
+  } catch (quarantineError) {
+    console.error("[cloud-job-dispatcher] Failed to quarantine corrupt S3 wakeup outbox object", {
+      bucket,
+      key,
+      quarantineKey,
+      error: quarantineError instanceof Error ? quarantineError.message : String(quarantineError),
+    });
+  }
+}
+
+export function createS3WakeupOutboxStore(options: {
+  client?: { send(command: unknown): Promise<unknown> };
+  bucket?: string;
+} = {}): CloudWakeupOutboxStore {
+  const resolveBucket = () => options.bucket ?? objectStorageBucket("data");
+  const resolveClient = () =>
+    options.client ?? (objectStorageClient("data") as unknown as { send(command: unknown): Promise<unknown> });
+
+  const store: CloudWakeupOutboxStore = {
     async put(entry) {
-      const bucket = objectStorageBucket("data");
-      const client = objectStorageClient("data");
+      const bucket = resolveBucket();
+      const client = resolveClient();
       const encoded = Buffer.from(JSON.stringify(entry), "utf8");
       await client.send(
         new PutObjectCommand({
@@ -132,35 +193,37 @@ function createS3WakeupOutboxStore(): CloudWakeupOutboxStore {
         }),
       );
     },
-    async list(limit = 50) {
-      const bucket = objectStorageBucket("data");
-      const client = objectStorageClient("data");
-      const listed = await client.send(
+    async listPage(limit = 50) {
+      const bucket = resolveBucket();
+      const client = resolveClient();
+      const listed = (await client.send(
         new ListObjectsV2Command({
           Bucket: bucket,
           Prefix: WAKEUP_OUTBOX_PREFIX,
           MaxKeys: Math.max(1, Math.min(limit, 200)),
         }),
-      );
+      )) as { Contents?: Array<{ Key?: string }>; IsTruncated?: boolean };
+      const truncated = Boolean(listed.IsTruncated);
       const keys = (listed.Contents ?? [])
         .map((obj) => obj.Key)
-        .filter((key): key is string => Boolean(key && key.endsWith(".json")));
-      if (keys.length === 0) return [];
+        .filter((key): key is string =>
+          Boolean(
+            key
+              && key.startsWith(WAKEUP_OUTBOX_PREFIX)
+              && !key.slice(WAKEUP_OUTBOX_PREFIX.length).includes("/")
+              && key.endsWith(".json"),
+          ),
+        );
+      if (keys.length === 0) return { entries: [], truncated };
       const entries: PersistedCloudWakeup[] = [];
       for (const key of keys) {
+        let rawText: string;
         try {
-          const obj = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+          const obj = (await client.send(
+            new GetObjectCommand({ Bucket: bucket, Key: key }),
+          )) as { Body?: { transformToString(encoding: string): Promise<string> } };
           if (!obj.Body) continue;
-          const parsed = JSON.parse(await obj.Body.transformToString("utf-8")) as PersistedCloudWakeup;
-          if (
-            parsed
-            && typeof parsed.id === "string"
-            && typeof parsed.queueUrl === "string"
-            && typeof parsed.body === "string"
-            && typeof parsed.delaySeconds === "number"
-          ) {
-            entries.push(parsed);
-          }
+          rawText = await obj.Body.transformToString("utf-8");
         } catch (error) {
           const code = error && typeof error === "object" && "name" in error
             ? String((error as { name?: unknown }).name)
@@ -171,12 +234,43 @@ function createS3WakeupOutboxStore(): CloudWakeupOutboxStore {
           if (code === "NoSuchKey" || status === 404) continue;
           throw error;
         }
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch (parseError) {
+          console.error(
+            "[cloud-job-dispatcher] Corrupt JSON in S3 wakeup outbox; quarantining and skipping object",
+            {
+              bucket,
+              key,
+              error: parseError instanceof Error ? parseError.message : String(parseError),
+            },
+          );
+          await quarantineCorruptWakeupObject(client, bucket, key, rawText);
+          continue;
+        }
+
+        if (!isValidPersistedCloudWakeup(parsed)) {
+          console.error(
+            "[cloud-job-dispatcher] Invalid wakeup payload in S3 wakeup outbox; quarantining and skipping object",
+            { bucket, key },
+          );
+          await quarantineCorruptWakeupObject(client, bucket, key, rawText);
+          continue;
+        }
+
+        entries.push(parsed);
       }
-      return entries;
+      return { entries, truncated };
+    },
+    async list(limit = 50) {
+      const page = await store.listPage!(limit);
+      return page.entries;
     },
     async delete(id) {
-      const bucket = objectStorageBucket("data");
-      const client = objectStorageClient("data");
+      const bucket = resolveBucket();
+      const client = resolveClient();
       await client.send(
         new DeleteObjectCommand({
           Bucket: bucket,
@@ -185,6 +279,8 @@ function createS3WakeupOutboxStore(): CloudWakeupOutboxStore {
       );
     },
   };
+
+  return store;
 }
 
 function activeOutboxStore(env: NodeJS.ProcessEnv = process.env): CloudWakeupOutboxStore | null {
@@ -276,7 +372,7 @@ async function sendWithRetryOrPersist(
       });
       return;
     } catch (storeError) {
-      console.warn(`[cloud-job-dispatcher] ${label} S3 recovery outbox write failed; retaining in memory`, {
+      console.error(`[cloud-job-dispatcher] ${label} S3 recovery outbox write failed; retaining in memory`, {
         ...meta,
         outboxId: entry.id,
         sendError: lastError instanceof Error ? lastError.message : String(lastError),
@@ -306,6 +402,7 @@ export async function drainCloudWakeupOutbox(options: {
   const store = activeOutboxStore(options.env);
   let drained = 0;
   let failed = 0;
+  let truncated = false;
 
   for (const [id, entry] of [...memoryWakeupOutbox.entries()]) {
     try {
@@ -321,8 +418,14 @@ export async function drainCloudWakeupOutbox(options: {
         try {
           await store.put(entry);
           memoryWakeupOutbox.delete(id);
-        } catch {
-          // Retain in memory for next pass
+        } catch (storeError) {
+          console.error(
+            "[cloud-job-dispatcher] S3 recovery outbox write failed during drain; retaining in memory",
+            {
+              outboxId: entry.id,
+              storeError: storeError instanceof Error ? storeError.message : String(storeError),
+            },
+          );
         }
       }
       failed += 1;
@@ -330,8 +433,12 @@ export async function drainCloudWakeupOutbox(options: {
   }
 
   if (store) {
-    const persisted = await store.list(options.limit ?? 50);
-    for (const entry of persisted) {
+    const limit = options.limit ?? 50;
+    const page = store.listPage
+      ? await store.listPage(limit)
+      : { entries: await store.list(limit), truncated: false };
+    truncated = Boolean(page.truncated);
+    for (const entry of page.entries) {
       try {
         await transport.send({
           queueUrl: entry.queueUrl,
@@ -346,9 +453,20 @@ export async function drainCloudWakeupOutbox(options: {
     }
   }
 
+  if (truncated) {
+    await enqueueAsyncJobIfConfigured("wakeup_outbox_recovery", "continuation", {
+      delaySeconds: 0,
+      env: options.env,
+    }).catch((error) => {
+      console.error("[cloud-job-dispatcher] Failed to enqueue wakeup outbox continuation", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
   return {
     drained,
-    remaining: memoryWakeupOutbox.size + failed,
+    remaining: memoryWakeupOutbox.size + failed + Number(Boolean(truncated)),
   };
 }
 

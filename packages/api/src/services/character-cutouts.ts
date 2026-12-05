@@ -236,11 +236,23 @@ export async function createDirectCutoutUploadTarget(
   };
 }
 
+export interface DirectCutoutFinalizeOptions {
+  s3Client?: {
+    send(command: HeadObjectCommand): Promise<{
+      ContentLength?: number;
+      ContentType?: string;
+      ChecksumSHA256?: string;
+    }>;
+  };
+  bucket?: string;
+}
+
 export async function finalizeDirectCutoutUpload(
   db: DrizzleDB,
   id: string,
   token: string,
   declaration: DirectCutoutDeclaration,
+  options: DirectCutoutFinalizeOptions = {},
 ): Promise<boolean> {
   const job = await authorizedCutout(db, id, token);
   if (!job) return false;
@@ -258,24 +270,35 @@ export async function finalizeDirectCutoutUpload(
   }
 
   const key = `payloads/v1/binary/${declaration.sha256}`;
-  const head = await objectStorageClient("data").send(
+  const s3Client = options.s3Client ?? objectStorageClient("data");
+  const bucket = options.bucket ?? objectStorageBucket("data");
+  const head = await s3Client.send(
     new HeadObjectCommand({
-      Bucket: objectStorageBucket("data"),
+      Bucket: bucket,
       Key: key,
       ChecksumMode: "ENABLED",
     }),
   );
+  if (
+    typeof head.ContentLength !== "number"
+    || !Number.isSafeInteger(head.ContentLength)
+    || head.ContentLength <= 0
+    || head.ContentLength > CUTOUT_MAX_BYTES
+  ) {
+    throw new Error("Cutout exceeds image upload limit");
+  }
   if (head.ContentLength !== declaration.byteLength) {
     throw new Error("Cutout S3 object length mismatch");
   }
-  if (head.ContentType !== "image/png") {
-    throw new Error("Cutout S3 object must be image/png");
+  const contentType = head.ContentType?.split(";")[0]?.trim().toLowerCase();
+  if (contentType !== "image/png" && contentType !== "application/octet-stream") {
+    throw new Error("Cutout S3 object must be image/png or application/octet-stream");
   }
-  const actualSha256 = head.ChecksumSHA256
-    ? Buffer.from(head.ChecksumSHA256, "base64").toString("hex")
-    : undefined;
-  if (actualSha256 !== declaration.sha256) {
-    throw new Error("Cutout S3 object checksum mismatch");
+  if (head.ChecksumSHA256) {
+    const actualSha256 = Buffer.from(head.ChecksumSHA256, "base64").toString("hex");
+    if (actualSha256 !== declaration.sha256) {
+      throw new Error("Cutout S3 object checksum mismatch");
+    }
   }
 
   const image = decodePayloadReference({

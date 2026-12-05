@@ -2,6 +2,7 @@ import { readFrozenCompetitionBuild } from "./championships.js";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { CUTOUT_RECIPE, prepareCutoutDemands, readCutoutSource } from "./character-cutouts.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { isSavedCharacterArt } from "./character-art-save.js";
 import { bundledHouseBody } from "@influence/engine/house-character-art";
 import { loadPayloads, payloadHash } from "./payload-storage.js";
@@ -135,17 +136,19 @@ export async function enqueueCutoutSelection(db: DrizzleDB, rows: CutoutInventor
 /** Retry is a compare-and-set on explicitly selected failures, never a lease reset. */
 export async function retryCutoutFailures(db: DrizzleDB, kind: "job" | "demand", ids: string[]) {
   if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length) throw new Error("Select 1..100 distinct IDs");
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     if (kind === "job") {
       const selected = await tx.select().from(jobs).where(and(inArray(jobs.id, ids), eq(jobs.recipe, CUTOUT_RECIPE))).for("update");
       if (selected.length !== ids.length || selected.some(job => job.status !== "failed" || job.leaseUntil || job.tokenHash)) throw new Error("Every selected job must be failed and unleased");
-      await tx.update(jobs).set({ status: "pending", attempts: 0, error: null, batchJobId: null }).where(inArray(jobs.id, ids));
+      return tx.update(jobs).set({ status: "pending", attempts: 0, error: null, batchJobId: null }).where(inArray(jobs.id, ids));
     } else {
       const selected = await tx.select().from(demands).where(and(inArray(demands.id, ids), eq(demands.recipe, CUTOUT_RECIPE))).for("update");
       if (selected.length !== ids.length || selected.some(demand => !demand.error || demand.cutoutId)) throw new Error("Every selected demand must have a source preparation failure");
-      await tx.update(demands).set({ error: null }).where(inArray(demands.id, ids));
+      return tx.update(demands).set({ error: null }).where(inArray(demands.id, ids));
     }
   });
+  fireAndForgetAsyncJob("character_cutout_dispatch", ids[0]!);
+  return result;
 }
 
 export async function cutoutProgress(db: DrizzleDB, demandIds: string[], jobIds: string[] = []) {

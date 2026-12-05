@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { operationalError } from "@influence/engine/operational-errors";
 import { BatchClient, SubmitJobCommand } from "@aws-sdk/client-batch";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createCharacterCutoutRoutes } from "../routes/character-cutouts.js";
 import { CUTOUT_RECIPE, cutoutMode, expireCutoutLeases, prepareCutoutDemands, reserveCutout } from "./character-cutouts.js";
@@ -227,15 +227,19 @@ export async function dispatchPendingCharacterCutoutsOnce(
 /**
  * Computes the next bounded SQS delay (in seconds) required to keep cutout work
  * progressing on scale-to-zero runtimes:
- * - Unprepared demands or pending cutouts with open concurrency slots -> 2s
- * - Ready cutouts awaiting public/private character art save -> 15s
+ * - Unprepared demands or pending cutouts with open concurrency slots -> 2s (or bounded backoff if stalled)
+ * - Ready cutouts awaiting public/private character art save -> 15..300s bounded backoff, stopping once exhausted
  * - Submitted/running cutouts -> bounded hop up to earliest `leaseUntil` (capped at 900s)
  *   so unconfirmed Batch submissions or crashed workers always reach `expireCutoutLeases()`.
  */
 export async function nextCharacterCutoutDispatchDelaySeconds(
   db: DrizzleDB,
+  options: { retryAttempt?: number } = {},
 ): Promise<number | null> {
-  if (cutoutMode() === "disabled") return null;
+  const mode = cutoutMode();
+  if (mode === "disabled") return null;
+
+  const retryAttempt = Math.max(0, Math.floor(options.retryAttempt ?? 0));
 
   const [unpreparedDemand] = await db
     .select({ id: schema.characterCutoutDemands.id })
@@ -248,7 +252,10 @@ export async function nextCharacterCutoutDispatchDelaySeconds(
       ),
     )
     .limit(1);
-  if (unpreparedDemand) return 2;
+  if (unpreparedDemand) {
+    if (retryAttempt === 0) return 2;
+    if (retryAttempt < 6) return Math.min(300, 15 * 2 ** (retryAttempt - 1));
+  }
 
   const activeRows = await db
     .select({
@@ -257,24 +264,38 @@ export async function nextCharacterCutoutDispatchDelaySeconds(
         15,
         LEAST(
           900,
-          CEIL(EXTRACT(EPOCH FROM (COALESCE(${schema.characterCutouts.leaseUntil}, now()) - now())))
+          CEIL(EXTRACT(EPOCH FROM (COALESCE(${schema.characterCutouts.leaseUntil}, now()) - now()))) + 2
         )
       )::int`,
     })
     .from(schema.characterCutouts)
     .where(inArray(schema.characterCutouts.status, ["submitted", "running"]));
 
-  if (activeRows.length < 2) {
+  if (mode === "aws-batch" && activeRows.length < 2) {
     const [pendingRow] = await db
       .select({ id: schema.characterCutouts.id })
       .from(schema.characterCutouts)
-      .where(eq(schema.characterCutouts.status, "pending"))
+      .where(
+        and(
+          eq(schema.characterCutouts.status, "pending"),
+          lt(schema.characterCutouts.attempts, 3),
+        ),
+      )
       .limit(1);
-    if (pendingRow) return 2;
+    if (pendingRow) {
+      if (retryAttempt === 0) return 2;
+      if (retryAttempt < 6) return Math.min(300, 15 * 2 ** (retryAttempt - 1));
+    }
   }
 
   const [unsavedReady] = await db
-    .select({ id: schema.characterCutouts.id })
+    .select({
+      id: schema.characterCutouts.id,
+      saveError: schema.characterCutouts.saveError,
+      readyAt: schema.characterCutouts.readyAt,
+      createdAt: schema.characterCutouts.createdAt,
+      artSaveAttemptedAt: schema.characterCutouts.artSaveAttemptedAt,
+    })
     .from(schema.characterCutouts)
     .where(
       and(
@@ -282,8 +303,29 @@ export async function nextCharacterCutoutDispatchDelaySeconds(
         isNull(schema.characterCutouts.artSavedAt),
       ),
     )
+    .orderBy(
+      sql`coalesce(${schema.characterCutouts.artSaveAttemptedAt}, ${schema.characterCutouts.readyAt}, ${schema.characterCutouts.createdAt}) ASC`,
+      asc(schema.characterCutouts.id),
+    )
     .limit(1);
-  if (unsavedReady) return 15;
+  if (unsavedReady) {
+    const baseMs = (unsavedReady.readyAt ?? unsavedReady.createdAt).getTime();
+    const attemptedMs = unsavedReady.artSaveAttemptedAt?.getTime() ?? baseMs;
+    const elapsedSec = Math.max(0, (attemptedMs - baseMs) / 1000);
+    const exhaustedByAttempts = retryAttempt >= 6;
+    const exhaustedByAge = Boolean(unsavedReady.saveError) && elapsedSec >= 1800;
+    if (!exhaustedByAttempts && !exhaustedByAge) {
+      if (!unsavedReady.saveError && retryAttempt === 0) {
+        return 15;
+      }
+      const attemptBackoff = Math.min(300, 15 * 2 ** Math.min(retryAttempt, 5));
+      const ageBackoff =
+        unsavedReady.saveError && elapsedSec >= 10
+          ? Math.min(300, Math.max(30, Math.ceil(elapsedSec * 2)))
+          : 15;
+      return Math.max(attemptBackoff, ageBackoff);
+    }
+  }
 
   if (activeRows.length > 0) {
     return Math.min(...activeRows.map((row) => row.delaySeconds));
