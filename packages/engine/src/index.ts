@@ -480,6 +480,7 @@ export {
   SERIAL_ACTOR_LANES,
   assertGameExecutionStateV1,
   assertGameTurnCommitDraftV1,
+  assertGameTurnHeadsV1,
   assertGameTurnIntentV1,
   durableProviderSemanticCoordinateForSubcall,
   validateGameExecutionStateV1,

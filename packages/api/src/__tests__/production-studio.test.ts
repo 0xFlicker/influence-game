@@ -660,3 +660,56 @@ test('follow context requires a producer and applies the requested playback audi
  for(const source of [null,{}, {kind:'influence-event',eventSequence:-1}, {kind:'influence-bridge',following:null,followingPart:{kind:'speech'}}])
   expect((await request(`${root(f.id)}/follow-context`,{kind:'influence',source,part:{kind:'speech'}})).status).toBe(400);
 });
+
+test("historical pre-V2 Influence games with version:2 playerContinuityCapsules remain readable in Studio", async () => {
+  const completedFixture = await influence("wild-fawn-vale-legacy");
+  const legacyCapsules = [
+    {
+      version: 2,
+      playerId: "p1",
+      playerName: "Alpha",
+      compactStrategy: { lifecycle: "opening", baseline: null, deltas: [], priorEpoch: null, revision: 0 },
+      notes: [],
+      relationships: { allies: [], threats: [] },
+      powerActionMemory: [],
+      roundHistory: [],
+    },
+  ] as unknown as typeof schema.gameExecutionStates.$inferInsert["playerContinuityCapsules"];
+
+  await db.update(schema.gameExecutionStates)
+    .set({ playerContinuityCapsules: legacyCapsules })
+    .where(eq(schema.gameExecutionStates.gameId, completedFixture.gameId));
+
+  const pausedId = await insertGame(db, { id: "open-tan-ghost-studio", status: "in_progress" });
+  const pausedOwner = await insertOwner(db, pausedId);
+  await db.insert(schema.gameTranscriptStates).values(initialGameTranscriptStateValues(pausedId));
+  await initializeGameExecutionAuthority(
+    db,
+    createInitialGameExecutionStateV1({
+      gameId: pausedId,
+      ownerEpoch: pausedOwner,
+      xstateSnapshot: { value: "lobby" },
+      cursor: { version: 1, kind: "phase_enter", actor: "lobby" },
+    }),
+  );
+  await db.update(schema.gameExecutionStates)
+    .set({ playerContinuityCapsules: legacyCapsules })
+    .where(eq(schema.gameExecutionStates.gameId, pausedId));
+  await db.update(schema.games)
+    .set({
+      status: "suspended",
+      config: JSON.stringify({ visualMode: true, visualPause: { boundarySequence: 0, reason: "Legacy pause" } }),
+    })
+    .where(eq(schema.games.id, pausedId));
+
+  await producer();
+  const completedSource = await request(`${root(completedFixture.gameId)}/source?audience=public&thinking=on`);
+  expect(completedSource.status).toBe(200);
+  const completedBody = await completedSource.json() as Awaited<ReturnType<typeof readInfluenceProductionSource>>;
+  expect(completedBody.snapshot.throughTurnSequence).toBe(completedFixture.source.snapshot.throughTurnSequence);
+
+  const pausedSource = await request(`${root(pausedId)}/source?audience=public&thinking=on`);
+  expect(pausedSource.status).toBe(200);
+  const pausedBody = await pausedSource.json() as Awaited<ReturnType<typeof readInfluenceProductionSource>>;
+  expect(pausedBody.snapshot.throughTurnSequence).toBe(0);
+});

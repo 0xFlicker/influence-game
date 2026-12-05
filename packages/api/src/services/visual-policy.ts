@@ -13,7 +13,7 @@ import {
 import { schema, type DrizzleDB } from "../db/index.js";
 import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualExecutionBoundaryGuard } from "./visual-execution-boundary.js";
-import { readGameExecutionState } from "./game-turn-commit.js";
+import { readGameExecutionHeads, readGameExecutionState } from "./game-turn-commit.js";
 
 export type VisualFailurePolicy = "best_effort" | "require_visuals";
 export const visualFailurePolicy = (config: Record<string, unknown>): VisualFailurePolicy => config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort";
@@ -50,8 +50,8 @@ export async function readInfluenceVisualPause(db: Pick<DrizzleDB, "select">, ga
   const value = pause as Record<string, unknown>;
   if (value.kind !== undefined || !Number.isSafeInteger(value.boundarySequence) || Number(value.boundarySequence) < 0
     || typeof value.reason !== "string" || !value.reason.trim()) return null;
-  const execution = await readGameExecutionState(db, gameId);
-  if (!execution || execution.heads.turnSequence !== value.boundarySequence) return null;
+  const heads = await readGameExecutionHeads(db, gameId);
+  if (!heads || heads.turnSequence !== value.boundarySequence) return null;
   return { boundarySequence: Number(value.boundarySequence), reason: value.reason };
 }
 
@@ -145,6 +145,9 @@ export async function resumeVisualGame(db: DrizzleDB, gameId: string, operatorId
     if (!game || game.status !== "suspended") throw new Error("Game is not paused for visual repair");
     const config = JSON.parse(game.config) as Record<string, unknown>;
     if (!config.visualPause) throw new Error("This pause is not owned by visual preparation");
+    // Validate live V2 execution continuity before clearing visualPause so pre-cutover
+    // historical pauses fail with 409 without losing Studio replay access.
+    await readGameExecutionState(tx, gameId);
     const { visualPause: _pause, ...next } = config;
     await tx.update(schema.games).set({ status: "in_progress", endedAt: null, config: JSON.stringify(next) }).where(eq(schema.games.id, gameId));
     await recordVisualOperationEvent(tx, gameId, `resume:${crypto.randomUUID()}`, { kind: "resumed", outcome: "pending", message: `${operatorId} requested resume from the committed visual boundary` });
