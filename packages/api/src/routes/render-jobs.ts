@@ -16,6 +16,16 @@ import {parseRenderMonitorQuery,readRenderMonitor} from "../services/render-job-
 import { cancelRenderJob, claimRenderJob, failRenderJob, heartbeatRenderJob,
   inputTargets, outputTarget, queueRenderJob, renderExecutionToken, renderJob, RenderJobError, renderJobView,retryRenderJob,requestRenderFinalization,verifyPendingRenderById } from "../services/render-jobs.js";
 
+const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const RENDER_EXECUTION_BEARER_RE = /^Bearer ([a-f0-9]{64})$/;
+
+export function safeUtf8TimingEqual(a: string, b: string): boolean {
+  if (Buffer.byteLength(a, "utf8") !== Buffer.byteLength(b, "utf8")) {
+    return false;
+  }
+  return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
 export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExecution}={}) {
   const app=new Hono<AuthEnv>();
   const trailers=createPostgameMediaWorkerRoutes(db);
@@ -60,11 +70,15 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     return c.json({url:await renderDownload(row.outputKey),expiresAt:new Date(Date.now()+900_000).toISOString(),sha256:row.outputHash,byteLength:row.outputBytes});
   });
   app.use("/api/internal/renders/:id/*",async(c,next)=> {
-    const row=await renderJob(db,c.req.param("id")!);
-    const provided=c.req.header("Authorization")?.replace(/^Bearer /,"") ?? "";
-    const expected=renderExecutionToken(row.id,row.executionId);
-    if(provided.length!==expected.length||!timingSafeEqual(Buffer.from(provided),Buffer.from(expected))) return c.json({error:"Execution authentication required"},401);
     c.header("Cache-Control","no-store");
+    const id=c.req.param("id") ?? "";
+    if(!CANONICAL_UUID_RE.test(id)) return c.json({error:"Invalid render job identifier"},400);
+    const authMatch=RENDER_EXECUTION_BEARER_RE.exec(c.req.header("Authorization") ?? "");
+    if(!authMatch) return c.json({error:"Execution authentication required"},401);
+    const provided=authMatch[1]!;
+    const row=await renderJob(db,id);
+    const expected=renderExecutionToken(row.id,row.executionId);
+    if(!safeUtf8TimingEqual(provided,expected)) return c.json({error:"Execution authentication required"},401);
     await next();
   });
   app.post("/api/internal/renders/:id/claim",async c=> {

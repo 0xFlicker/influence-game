@@ -41,16 +41,57 @@ export function isApiGatewayWebSocketBase(wsBase: string): boolean {
   }
 }
 
+export function requiresCrossOriginWsTicket(
+  wsBase: string,
+  pageLocation?: Pick<Location, "protocol" | "host"> | null,
+): boolean {
+  if (!isApiGatewayWebSocketBase(wsBase)) return false;
+  try {
+    const parsed = new URL(wsBase);
+    const wsHostLower = parsed.hostname.toLowerCase();
+    if (wsHostLower.endsWith(".amazonaws.com")) {
+      return true;
+    }
+    const loc =
+      pageLocation !== undefined
+        ? pageLocation
+        : typeof window !== "undefined"
+          ? window.location
+          : null;
+    if (!loc) return false;
+    if (loc.protocol !== "http:" && loc.protocol !== "https:") {
+      return false;
+    }
+    return parsed.host.toLowerCase() !== loc.host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export function appendWsTicketToUrl(
+  rawUrl: string,
+  ticket: string | null | undefined,
+): string {
+  if (!ticket) return rawUrl;
+  const url = new URL(rawUrl);
+  url.searchParams.set("ticket", ticket);
+  return url.toString();
+}
+
 export function buildGameWebSocketUrl(
   wsBase: string,
   gameLocator: string,
   afterPublicationSequence: number,
+  ticket?: string | null,
 ): { url: string; usesSubscribeFrame: boolean } {
   const base = wsBase || browserWebSocketBase();
   if (isApiGatewayWebSocketBase(base)) {
     const url = new URL(base);
     url.searchParams.set("game", gameLocator);
     url.searchParams.set("afterPublicationSequence", String(afterPublicationSequence));
+    if (ticket) {
+      url.searchParams.set("ticket", ticket);
+    }
     return { url: url.toString(), usesSubscribeFrame: true };
   }
   const url = new URL(`${base.replace(/\/+$/, "")}/ws/games/${gameLocator}`);
@@ -169,16 +210,23 @@ export function useGameWebSocket(
     let cancelled = false;
     let retryDelay = 1000;
     let retryTimeout: ReturnType<typeof setTimeout> | null = null;
+    let ticketAbort: AbortController | null = null;
     const catchUp = new GamePublicationCatchUp(publicationBuffer);
 
-    function connect() {
+    function scheduleReconnect() {
       if (cancelled) return;
+      // Add ±10% jitter to avoid thundering herd when multiple viewers reconnect
+      const jitter = retryDelay * 0.1 * (Math.random() * 2 - 1);
+      const delay = retryDelay + jitter;
+      setStatus("reconnecting");
+      retryTimeout = setTimeout(() => {
+        retryDelay = Math.min(retryDelay * 2, 30_000);
+        connect();
+      }, delay);
+    }
 
-      const { url, usesSubscribeFrame } = buildGameWebSocketUrl(
-        WS_BASE,
-        gameLocator,
-        publicationBuffer.cursor,
-      );
+    function openSocket(url: string, usesSubscribeFrame: boolean) {
+      if (cancelled) return;
       catchUp.begin();
       const ws = new WebSocket(url);
       wsRef.current = ws;
@@ -200,18 +248,11 @@ export function useGameWebSocket(
 
       ws.onclose = (event) => {
         if (cancelled) return;
-        if (event.code === 1008) { setStatus("unavailable"); return; }
-        if (event.code !== 1000 && event.code !== 1001 && retryDelay === 1000) {
+        if (event?.code === 1008) { setStatus("unavailable"); return; }
+        if (event?.code !== undefined && event.code !== 1000 && event.code !== 1001 && retryDelay === 1000) {
           captureProductException(null, "game_socket_closed");
         }
-        // Add ±10% jitter to avoid thundering herd when multiple viewers reconnect
-        const jitter = retryDelay * 0.1 * (Math.random() * 2 - 1);
-        const delay = retryDelay + jitter;
-        setStatus("reconnecting");
-        retryTimeout = setTimeout(() => {
-          retryDelay = Math.min(retryDelay * 2, 30_000);
-          connect();
-        }, delay);
+        scheduleReconnect();
       };
 
       ws.onerror = () => {
@@ -231,10 +272,56 @@ export function useGameWebSocket(
       };
     }
 
+    function connect() {
+      if (cancelled) return;
+
+      const base = WS_BASE || browserWebSocketBase();
+      const { url, usesSubscribeFrame } = buildGameWebSocketUrl(
+        base,
+        gameLocator,
+        publicationBuffer.cursor,
+      );
+
+      if (!requiresCrossOriginWsTicket(base)) {
+        openSocket(url, usesSubscribeFrame);
+        return;
+      }
+
+      setStatus("connecting");
+      ticketAbort?.abort();
+      const abortController = new AbortController();
+      ticketAbort = abortController;
+
+      void fetch("/api/ws-ticket", {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: abortController.signal,
+      })
+        .then(async (res) => {
+          if (cancelled || abortController.signal.aborted) return;
+          if (!res.ok) {
+            scheduleReconnect();
+            return;
+          }
+          const payload = (await res.json()) as { ticket?: unknown } | null;
+          if (cancelled || abortController.signal.aborted) return;
+          const ticket =
+            typeof payload?.ticket === "string" && payload.ticket.length > 0
+              ? payload.ticket
+              : null;
+          openSocket(appendWsTicketToUrl(url, ticket), usesSubscribeFrame);
+        })
+        .catch(() => {
+          if (cancelled || abortController.signal.aborted) return;
+          scheduleReconnect();
+        });
+    }
+
     connect();
 
     return () => {
       cancelled = true;
+      ticketAbort?.abort();
       if (retryTimeout) clearTimeout(retryTimeout);
       wsRef.current?.close();
     };

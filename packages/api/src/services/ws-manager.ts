@@ -15,7 +15,16 @@ import {
   type ViewerDecisionEvent,
 } from "@influence/engine";
 import type { GameWatchState } from "./game-watch-state.js";
-import { isCloudWsPushActive, pushToGameWsConnections } from "../lib/aws-dynamodb-ws.js";
+import {
+  closeCloudWsSocket,
+  isCloudWsPushActive,
+  pushToGameWsConnections,
+} from "../lib/aws-dynamodb-ws.js";
+import {
+  resolveAwsRuntimeCredentials,
+  signAwsV4Request,
+  type AwsCredentialResolver,
+} from "../lib/aws-sigv4.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -117,18 +126,229 @@ const connections = new Map<string, Set<ServerWebSocket<WsConnectionData>>>();
 // Visibility reads are asynchronous; retain publication/snapshot delivery order per game.
 const pendingDeliveries = new Map<string, Promise<void>>();
 
-function deliver(gameId: string, send: () => void): void {
-  const available = viewerAvailable;
-  if (!available) { send(); return; }
-  const pending = (pendingDeliveries.get(gameId) ?? Promise.resolve()).then(async () => {
-    if (await available(gameId)) { send(); return; }
-    for (const ws of connections.get(gameId) ?? []) ws.close(1008, "Game unavailable");
-  }).catch(error => {
-    console.error(`[ws] Outbound delivery failed for ${gameId}:`, error);
-    for (const ws of connections.get(gameId) ?? []) ws.close(1011, "Game unavailable");
+// Track all in-flight asynchronous cloud WebSocket push/disconnect operations so
+// serverless handlers and single-game Fargate tasks can flush before freezing/exiting.
+const inflightCloudWsPushes = new Set<Promise<unknown>>();
+
+export interface CloudWsAdminHooks {
+  fetchFn?: typeof fetch;
+  resolveCredentials?: AwsCredentialResolver;
+}
+
+let customCloudWsAdminHooks: CloudWsAdminHooks | null = null;
+
+export function setCloudWsAdminHooksForTests(hooks: CloudWsAdminHooks | null): void {
+  customCloudWsAdminHooks = hooks;
+}
+
+export function setViewerAvailableForTests(
+  available: ((gameId: string) => Promise<boolean>) | undefined,
+): void {
+  viewerAvailable = available;
+}
+
+function trackCloudWsPush<T>(promise: Promise<T>): Promise<T> {
+  inflightCloudWsPushes.add(promise);
+  void promise.finally(() => {
+    inflightCloudWsPushes.delete(promise);
   });
+  return promise;
+}
+
+export async function flushPendingCloudWsPushes(): Promise<void> {
+  while (inflightCloudWsPushes.size > 0) {
+    await Promise.allSettled([...inflightCloudWsPushes]);
+  }
+}
+
+export async function disconnectCloudGameSockets(
+  gameId: string,
+  options: {
+    env?: NodeJS.ProcessEnv;
+    fetchFn?: typeof fetch;
+    resolveCredentials?: AwsCredentialResolver;
+  } = {},
+): Promise<void> {
+  const env = options.env ?? process.env;
+  const tableName = (
+    env.HOUSE_WS_CONNECTIONS_TABLE
+    ?? env.WS_CONNECTIONS_TABLE_NAME
+    ?? ""
+  ).trim();
+  if (!tableName) return;
+
+  const region = (env.AWS_REGION ?? env.AWS_DEFAULT_REGION ?? "us-west-1").trim();
+  const managementEndpoint = (
+    env.HOUSE_WS_MANAGEMENT_ENDPOINT
+    ?? env.WS_MANAGEMENT_ENDPOINT
+    ?? ""
+  )
+    .trim()
+    .replace(/\/+$/, "");
+  const fetchFn = options.fetchFn ?? customCloudWsAdminHooks?.fetchFn ?? fetch;
+  const resolveCredentials =
+    options.resolveCredentials
+    ?? customCloudWsAdminHooks?.resolveCredentials
+    ?? resolveAwsRuntimeCredentials;
+  const ddbUrl = `https://dynamodb.${region}.amazonaws.com/`;
+
+  const ddbRequest = async <T>(
+    targetAction: string,
+    payloadObj: Record<string, unknown>,
+  ): Promise<T> => {
+    const body = JSON.stringify(payloadObj);
+    const credentials = await resolveCredentials(region);
+    const signed = signAwsV4Request({
+      method: "POST",
+      url: ddbUrl,
+      region,
+      service: "dynamodb",
+      headers: {
+        "content-type": "application/x-amz-json-1.0",
+        "x-amz-target": `DynamoDB_20120810.${targetAction}`,
+      },
+      body,
+      credentials,
+    });
+    const response = await fetchFn(signed.url, {
+      method: "POST",
+      headers: signed.headers,
+      body,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(
+        `DynamoDB ${targetAction} failed (${response.status}): ${detail.slice(0, 240)}`,
+      );
+    }
+    return (await response.json()) as T;
+  };
+
+  const connectionIds: string[] = [];
+  let exclusiveStartKey: Record<string, unknown> | undefined;
+  do {
+    const page = await ddbRequest<{
+      Items?: Array<{ connectionId?: { S?: string } }>;
+      LastEvaluatedKey?: Record<string, unknown>;
+    }>("Query", {
+      TableName: tableName,
+      KeyConditionExpression: "gameId = :g",
+      ExpressionAttributeValues: {
+        ":g": { S: gameId },
+      },
+      ProjectionExpression: "connectionId",
+      ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+    });
+    for (const item of page.Items ?? []) {
+      const cid = item.connectionId?.S;
+      if (typeof cid === "string" && cid) {
+        connectionIds.push(cid);
+      }
+    }
+    exclusiveStartKey = page.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  if (connectionIds.length === 0) return;
+
+  await Promise.all(
+    connectionIds.map(async (connectionId) => {
+      if (managementEndpoint) {
+        try {
+          const credentials = await resolveCredentials(region);
+          const targetUrl = `${managementEndpoint}/@connections/${encodeURIComponent(connectionId)}`;
+          const signed = signAwsV4Request({
+            method: "DELETE",
+            url: targetUrl,
+            region,
+            service: "execute-api",
+            credentials,
+          });
+          const res = await fetchFn(signed.url, {
+            method: "DELETE",
+            headers: signed.headers,
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (!res.ok && res.status !== 410 && res.status !== 404) {
+            console.warn(
+              `[ws] DeleteConnection returned ${res.status} for ${gameId}/${connectionId}`,
+            );
+          }
+        } catch (error) {
+          console.warn(
+            `[ws] DeleteConnection failed for ${gameId}/${connectionId}:`,
+            error,
+          );
+        }
+      } else {
+        await closeCloudWsSocket(connectionId, { env }).catch(() => {});
+      }
+
+      await ddbRequest("DeleteItem", {
+        TableName: tableName,
+        Key: {
+          gameId: { S: gameId },
+          connectionId: { S: connectionId },
+        },
+      }).catch((error) => {
+        console.warn(
+          `[ws] Failed deleting stale WS item for ${gameId}/${connectionId}:`,
+          error,
+        );
+      });
+    }),
+  );
+}
+
+function closeLocalGameSockets(gameId: string, code: number, reason: string): void {
+  for (const ws of connections.get(gameId) ?? []) {
+    ws.close(code, reason);
+  }
+}
+
+function deliver(
+  gameId: string,
+  sendLocal?: () => void,
+  cloudPayload?: string,
+): void {
+  const available = viewerAvailable;
+  const cloudActive = cloudPayload !== undefined && isCloudWsPushActive();
+  if (!available) {
+    sendLocal?.();
+    if (cloudActive) {
+      void trackCloudWsPush(
+        pushToGameWsConnections(gameId, cloudPayload).catch((error) => {
+          console.warn(`[ws] Cloud outbound push failed for ${gameId}:`, error);
+        }),
+      );
+    }
+    return;
+  }
+
+  const pending = (pendingDeliveries.get(gameId) ?? Promise.resolve())
+    .then(async () => {
+      if (await available(gameId)) {
+        sendLocal?.();
+        if (cloudActive) {
+          await pushToGameWsConnections(gameId, cloudPayload).catch((error) => {
+            console.warn(`[ws] Cloud outbound push failed for ${gameId}:`, error);
+          });
+        }
+        return;
+      }
+      closeLocalGameSockets(gameId, 1008, "Game unavailable");
+      await disconnectCloudGameSockets(gameId).catch((error) => {
+        console.warn(`[ws] Failed disconnecting hidden game cloud sockets for ${gameId}:`, error);
+      });
+    })
+    .catch((error) => {
+      console.error(`[ws] Outbound delivery failed for ${gameId}:`, error);
+      closeLocalGameSockets(gameId, 1011, "Game unavailable");
+    });
+
   pendingDeliveries.set(gameId, pending);
-  void pending.finally(() => {
+  const tracked = cloudActive || Boolean(available) ? trackCloudWsPush(pending) : pending;
+  void tracked.finally(() => {
     if (pendingDeliveries.get(gameId) === pending) pendingDeliveries.delete(gameId);
   });
 }
@@ -278,13 +498,12 @@ export function broadcastGameEvent(gameId: string, event: GameStreamEvent): void
 /** Broadcast one already-materialized durable publication. */
 export function broadcastGamePublication(event: WsPublicationEvent): void {
   const encoded = JSON.stringify(event);
-  if (isCloudWsPushActive()) {
-    void pushToGameWsConnections(event.gameId, encoded).catch((error) => {
-      console.warn(`[ws] Cloud publication push failed for ${event.gameId}:`, error);
-    });
-  }
-  if (!_server) return;
-  deliver(event.gameId, () => _server?.publish(gameTopic(event.gameId), encoded));
+  if (!_server && !isCloudWsPushActive() && !viewerAvailable) return;
+  deliver(
+    event.gameId,
+    _server ? () => _server?.publish(gameTopic(event.gameId), encoded) : undefined,
+    encoded,
+  );
 }
 
 /** Send one durable publication directly during reconnect catch-up. */
@@ -298,13 +517,12 @@ export function sendGamePublication(
 /** Broadcast a non-message WsOutboundEvent to all observers of a game. */
 export function broadcastRaw(gameId: string, event: WsRawOutboundEvent): void {
   const encoded = JSON.stringify(event);
-  if (isCloudWsPushActive()) {
-    void pushToGameWsConnections(gameId, encoded).catch((error) => {
-      console.warn(`[ws] Cloud raw event push failed for ${gameId}:`, error);
-    });
-  }
-  if (!_server) return;
-  deliver(gameId, () => _server?.publish(gameTopic(gameId), encoded));
+  if (!_server && !isCloudWsPushActive() && !viewerAvailable) return;
+  deliver(
+    gameId,
+    _server ? () => _server?.publish(gameTopic(gameId), encoded) : undefined,
+    encoded,
+  );
 }
 
 /** Broadcast viewer-safe watch state to all observers of a game. */
@@ -329,6 +547,30 @@ export async function broadcastWatchStateAndFlush(
   state: GameWatchState,
   throughPublicationSequence = 0,
 ): Promise<void> {
+  const available = viewerAvailable;
+  if (available) {
+    let isAvailable = false;
+    try {
+      isAvailable = await available(gameId);
+    } catch (error) {
+      console.error(`[ws] Visibility check failed for ${gameId}:`, error);
+      closeLocalGameSockets(gameId, 1011, "Game unavailable");
+      return;
+    }
+    if (!isAvailable) {
+      closeLocalGameSockets(gameId, 1008, "Game unavailable");
+      await trackCloudWsPush(
+        disconnectCloudGameSockets(gameId).catch((error) => {
+          console.warn(
+            `[ws] Failed disconnecting hidden game cloud sockets for ${gameId}:`,
+            error,
+          );
+        }),
+      );
+      return;
+    }
+  }
+
   const event: WsRawOutboundEvent = {
     type: "watch_state",
     state,
@@ -336,12 +578,14 @@ export async function broadcastWatchStateAndFlush(
   };
   const encoded = JSON.stringify(event);
   if (_server) {
-    deliver(gameId, () => _server?.publish(gameTopic(gameId), encoded));
+    _server.publish(gameTopic(gameId), encoded);
   }
   if (isCloudWsPushActive()) {
-    await pushToGameWsConnections(gameId, encoded).catch((error) => {
-      console.warn(`[ws] Cloud watch_state push failed for ${gameId}:`, error);
-    });
+    await trackCloudWsPush(
+      pushToGameWsConnections(gameId, encoded).catch((error) => {
+        console.warn(`[ws] Cloud watch_state push failed for ${gameId}:`, error);
+      }),
+    );
   }
 }
 

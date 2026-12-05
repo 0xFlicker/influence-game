@@ -86,17 +86,13 @@ ENV DRIZZLE_MIGRATIONS_DIR=/app/drizzle
 # Production candidates override this to validation until the fenced release
 # controller has accepted routing and activates the runtime.
 ENV INFLUENCE_API_STARTUP_MODE=active
-# The API image is a non-claiming gateway unless a dedicated game-worker
-# deployment overrides this at runtime. Render workers use a separate image.
+# The API image is a non-claiming gateway unless a dedicated game-worker or
+# job-worker deployment overrides this at runtime. Render workers use a separate image.
 ENV INFLUENCE_API_ROLE=gateway
-# Override at runtime to existing-only or full only when Doppler also injects
-# CLERK_PUBLISHABLE_KEY, CLERK_SECRET_KEY, CLERK_JWT_KEY, and
-# CLERK_AUTHORIZED_PARTIES.
-ENV MANAGED_AUTH_MODE=disabled
-# Transitional legacy adoption is enabled through inventory/backfill. Set false
-# only after a zero final delta; Privy login itself remains first-class.
-ENV PRIVY_COMPATIBILITY_BRIDGE_ENABLED=true
-# DATABASE_URL must be provided at runtime (e.g. via docker run -e or compose)
+# MANAGED_AUTH_MODE and PRIVY_COMPATIBILITY_BRIDGE_ENABLED are resolved from
+# runtime env / SSM bootstrap rather than baked into the image so SSM values
+# are never shadowed.
+# DATABASE_URL must be provided at runtime (e.g. via docker run -e, compose, or SSM)
 
 EXPOSE 3001
 
@@ -108,7 +104,6 @@ COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt
 ENV HOUSE_RUNTIME_PLATFORM=aws-lambda
 ENV AWS_LWA_PORT=3001
 ENV AWS_LWA_READINESS_CHECK_PATH=/health
-ENV AWS_LWA_PASS_THROUGH_PATH=/api/internal/lambda-sqs-events
 CMD ["bun", "run", "dist/index.js"]
 
 # Default runtime target remains last so standard `docker build` behavior is preserved.

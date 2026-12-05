@@ -69,17 +69,30 @@ export function resolveServerApiUrl(pathOrUrl: string): string {
   return pathOrUrl;
 }
 
+export function getServerApiEdgeHeaders(
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const edgeSecret = env.HOUSE_EDGE_SECRET?.trim();
+  return edgeSecret ? { "X-House-Edge-Secret": edgeSecret } : {};
+}
+
 export async function serverApiFetch<T>(
   path: string,
   options?: RequestInit,
 ): Promise<T> {
   const isFormData = options?.body instanceof FormData;
-  const edgeSecret = process.env.HOUSE_EDGE_SECRET?.trim();
+  const callerHeaders: Record<string, string> = {};
+  if (options?.headers) {
+    const normalized = new Headers(options.headers);
+    normalized.forEach((value, key) => {
+      callerHeaders[key] = value;
+    });
+  }
   const headers: Record<string, string> = {
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
     Accept: "application/json",
-    ...(edgeSecret ? { "X-House-Edge-Secret": edgeSecret } : {}),
-    ...(options?.headers as Record<string, string> | undefined),
+    ...getServerApiEdgeHeaders(),
+    ...callerHeaders,
   };
   const timeout = timeoutSignal(options?.signal);
   let response: Response | undefined;

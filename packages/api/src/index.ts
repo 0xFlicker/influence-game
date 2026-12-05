@@ -12,12 +12,13 @@ import {
 import { createDiscordAgentRoutes } from "./routes/discord-agent.js";
 import { createDiscordRoutes } from "./routes/discord.js";
 import {
+  createEdgeOriginGuardMiddleware,
   createLambdaSqsEventRoutes,
-  isLocalLambdaRuntimeEventRequest,
+  shouldEnableLambdaSqsEventsRoute,
+  validateLambdaGatewayEdgeSecretConfig,
 } from "./routes/lambda-sqs-events.js";
 import {
   createCloudWsRoutes,
-  hasValidWsInternalToken,
 } from "./routes/ws-cloud.js";
 import { startCharacterReferenceWorker } from "./services/character-reference-jobs.js";
 import { restoreLocalChampionshipSchedules, stopLocalChampionshipTimers } from "./services/championship-scheduling.js";
@@ -96,6 +97,7 @@ import { reconcileCompletedPostgameMedia } from "./services/postgame-media-coord
 import { assertRuntimeDeploymentSha } from "./services/legal-acceptance.js";
 import {
   broadcastGamePublication,
+  flushPendingCloudWsPushes,
   setServer,
   handleOpen,
   handleClose,
@@ -136,13 +138,13 @@ import {
 } from "./services/runtime-activation.js";
 import {
   acknowledgeGameWorkerDrain,
+  getApiRuntimeRoleCapabilities,
   readApiRuntimeRole,
   startGameExecutionWorkerRuntime,
   type ApiRuntimeRole,
   type GameExecutionWorkerRuntime,
 } from "./services/game-execution-worker.js";
 import { listenBeforeRuntimeInitialization } from "./services/listening-runtime.js";
-import { timingSafeEqual } from "node:crypto";
 import {
   createServerShutdownController,
   installServerShutdownSignalHandlers,
@@ -168,7 +170,13 @@ const apiVersion = (
 // ---------------------------------------------------------------------------
 
 process.on("uncaughtExceptionMonitor", error => {
-  const component = process.env.INFLUENCE_API_ROLE === "game-worker" ? "game-worker" : "api";
+  const role = process.env.INFLUENCE_API_ROLE;
+  const component =
+    role === "game-worker"
+      ? "game-worker"
+      : role === "job-worker"
+        ? "job-worker"
+        : "api";
   console.error("[process-error]", operationalError(component, "uncaught_exception", "An uncaught exception interrupted the API process.", error));
 });
 
@@ -206,6 +214,17 @@ try {
 } catch (error) {
   console.error(
     `\n  API runtime role configuration error:\n\n    ${(error as Error).message}\n`,
+  );
+  process.exit(1);
+}
+
+const edgeSecretValidation = validateLambdaGatewayEdgeSecretConfig({
+  isLambdaPlatform,
+  apiRuntimeRole,
+});
+if (!edgeSecretValidation.ok) {
+  console.error(
+    `\n  Edge origin authentication configuration error:\n\n    ${edgeSecretValidation.error}\n`,
   );
   process.exit(1);
 }
@@ -335,9 +354,9 @@ async function startBackgroundRuntime(context: {
   fence?: { leaseId: string; fencingToken: number };
   signal: AbortSignal;
 }) {
-  if (isLambdaPlatform) {
-    // AWS Lambda gateway instances are stateless request handlers; migrations,
-    // RBAC seeding, game execution, and async job queues run out-of-band.
+  if (isLambdaPlatform || !getApiRuntimeRoleCapabilities(apiRuntimeRole).backgroundLoops) {
+    // AWS Lambda instances and dedicated job-worker runtimes are stateless request
+    // handlers; migrations, RBAC seeding, game execution, and async job queues run out-of-band.
     return {
       async stop() {},
     };
@@ -650,33 +669,20 @@ app.use("*", async (_c, next) => {
   try {
     await next();
   } finally {
-    await flushPendingCloudDispatches();
+    await Promise.all([
+      flushPendingCloudDispatches(),
+      flushPendingCloudWsPushes(),
+    ]);
   }
 });
 app.use("*", requestDiagnostics);
-const expectedEdgeSecret = process.env.HOUSE_EDGE_SECRET?.trim() ?? "";
-if (expectedEdgeSecret.length > 0) {
-  const expectedBuf = Buffer.from(expectedEdgeSecret, "utf8");
-  app.use("*", async (c, next) => {
-    // Allow Lambda Web Adapter local readiness checks on /health, local SQS event pass-through,
-    // and authenticated internal WebSocket catch-up requests.
-    if (
-      (c.req.path === "/health" || c.req.path === "/api/internal/lambda-sqs-events")
-      && isLocalLambdaRuntimeEventRequest(c.req.raw.headers)
-    ) {
-      return next();
-    }
-    if (c.req.path === "/api/internal/ws/catchup" && hasValidWsInternalToken(c.req.raw.headers)) {
-      return next();
-    }
-    const provided = c.req.header("x-house-edge-secret") ?? "";
-    const providedBuf = Buffer.from(provided, "utf8");
-    if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
-      return c.json({ error: "Direct origin access is forbidden" }, 403);
-    }
-    return next();
-  });
-}
+app.use(
+  "*",
+  createEdgeOriginGuardMiddleware({
+    isLambdaPlatform,
+    apiRuntimeRole,
+  }),
+);
 app.onError((error, c) => {
   if (error instanceof HTTPException) return error.getResponse();
   return c.json({ error: "The House API could not complete the request." }, 500);
@@ -837,7 +843,9 @@ const profileRoutes = createProfileRoutes(db);
 app.route("/", profileRoutes);
 app.route("/", createDiscordRoutes(db));
 app.route("/", createDiscordAgentRoutes(db));
-app.route("/", createLambdaSqsEventRoutes(db));
+if (shouldEnableLambdaSqsEventsRoute({ isLambdaPlatform, apiRuntimeRole })) {
+  app.route("/", createLambdaSqsEventRoutes(db, { apiRuntimeRole }));
+}
 app.route("/", createCloudWsRoutes(db));
 
 // ---------------------------------------------------------------------------
@@ -863,59 +871,61 @@ const server = await listenBeforeRuntimeInitialization({
 
       const url = new URL(req.url);
 
-      // Canonical release probes need a real WebSocket upgrade that does not
-      // depend on mutable game data or subscribe to a game stream.
-      if (url.pathname === "/ws/health") {
-        const upgraded = server.upgrade(req, {
-          data: { gameId: "", releaseProbe: true },
-        });
-        if (upgraded) {
-          return undefined as unknown as Response;
-        }
-        return new Response("WebSocket upgrade failed", { status: 400 });
-      }
-
-      // WebSocket upgrade for /ws/games/:id (accepts UUID or slug)
-      if (url.pathname.startsWith("/ws/games/")) {
-        const slugOrId = url.pathname.split("/ws/games/")[1]?.split("/")[0];
-        if (!slugOrId) {
-          return new Response("Missing game ID", { status: 400 });
+      if (!isLambdaPlatform) {
+        // Canonical release probes need a real WebSocket upgrade that does not
+        // depend on mutable game data or subscribe to a game stream.
+        if (url.pathname === "/ws/health") {
+          const upgraded = server.upgrade(req, {
+            data: { gameId: "", releaseProbe: true },
+          });
+          if (upgraded) {
+            return undefined as unknown as Response;
+          }
+          return new Response("WebSocket upgrade failed", { status: 400 });
         }
 
-        // Resolve slug to canonical UUID so WS topics match broadcastGameEvent
-        const gameRow = (await db
-          .select({ id: schema.games.id, config: schema.games.config, hiddenAt: schema.games.hiddenAt, status: schema.games.status, gameKind: schema.games.gameKind })
-          .from(schema.games)
-          .where(or(eq(schema.games.id, slugOrId), eq(schema.games.slug, slugOrId))))[0];
+        // WebSocket upgrade for /ws/games/:id (accepts UUID or slug)
+        if (url.pathname.startsWith("/ws/games/")) {
+          const slugOrId = url.pathname.split("/ws/games/")[1]?.split("/")[0];
+          if (!slugOrId) {
+            return new Response("Missing game ID", { status: 400 });
+          }
 
-        if (!gameRow || !isViewerGame(gameRow)) {
-          return new Response("Game not found", { status: 404 });
-        }
-        if (gameRow.gameKind === "werewolf") {
-          return new Response("Werewolf uses its audience-scoped HTTP viewer", { status: 409 });
-        }
+          // Resolve slug to canonical UUID so WS topics match broadcastGameEvent
+          const gameRow = (await db
+            .select({ id: schema.games.id, config: schema.games.config, hiddenAt: schema.games.hiddenAt, status: schema.games.status, gameKind: schema.games.gameKind })
+            .from(schema.games)
+            .where(or(eq(schema.games.id, slugOrId), eq(schema.games.slug, slugOrId))))[0];
 
-        const gameId = gameRow.id;
+          if (!gameRow || !isViewerGame(gameRow)) {
+            return new Response("Game not found", { status: 404 });
+          }
+          if (gameRow.gameKind === "werewolf") {
+            return new Response("Werewolf uses its audience-scoped HTTP viewer", { status: 409 });
+          }
 
-        let afterPublicationSequence: number;
-        try {
-          afterPublicationSequence = parseAfterPublicationSequence(
-            url.searchParams.get("afterPublicationSequence"),
-          );
-        } catch {
-          return new Response(
-            "afterPublicationSequence must be a non-negative safe integer",
-            { status: 400 },
-          );
-        }
+          const gameId = gameRow.id;
 
-        const upgraded = server.upgrade(req, {
-          data: { gameId, afterPublicationSequence },
-        });
-        if (upgraded) {
-          return undefined as unknown as Response; // Bun handles the rest
+          let afterPublicationSequence: number;
+          try {
+            afterPublicationSequence = parseAfterPublicationSequence(
+              url.searchParams.get("afterPublicationSequence"),
+            );
+          } catch {
+            return new Response(
+              "afterPublicationSequence must be a non-negative safe integer",
+              { status: 400 },
+            );
+          }
+
+          const upgraded = server.upgrade(req, {
+            data: { gameId, afterPublicationSequence },
+          });
+          if (upgraded) {
+            return undefined as unknown as Response; // Bun handles the rest
+          }
+          return new Response("WebSocket upgrade failed", { status: 400 });
         }
-        return new Response("WebSocket upgrade failed", { status: 400 });
       }
 
       // Delegate everything else to Hono

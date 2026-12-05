@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { eq, or } from "drizzle-orm";
 import { Hono } from "hono";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -7,6 +7,11 @@ import {
   closeCloudWsSocket,
   postToCloudWsConnection,
 } from "../lib/aws-dynamodb-ws.js";
+import {
+  resolveAwsRuntimeCredentials,
+  signAwsV4Request,
+  type AwsCredentialResolver,
+} from "../lib/aws-sigv4.js";
 import {
   getDueGamePublicationHead,
   readDueGamePublicationSuffix,
@@ -18,6 +23,35 @@ import {
   type WsOutboundEvent,
 } from "../services/ws-manager.js";
 
+const WS_TICKET_TTL_SECONDS = 60;
+
+export type WsSubscriptionPruner = (
+  connectionId: string,
+  keepGameId: string,
+) => Promise<void>;
+
+let customSubscriptionPruner: WsSubscriptionPruner | null = null;
+
+export function setCloudWsSubscriptionPrunerForTests(
+  pruner: WsSubscriptionPruner | null,
+): void {
+  customSubscriptionPruner = pruner;
+}
+
+export function mintWsTicket(
+  secret: string,
+  nowMs = Date.now(),
+): { ticket: string; expiresAt: number } {
+  const expiresEpochSec = Math.floor(nowMs / 1000) + WS_TICKET_TTL_SECONDS;
+  const sig = createHmac("sha256", secret)
+    .update(`ws-ticket:v1:${expiresEpochSec}`)
+    .digest("base64url");
+  return {
+    ticket: `v1.${expiresEpochSec}.${sig}`,
+    expiresAt: expiresEpochSec * 1000,
+  };
+}
+
 export function hasValidWsInternalToken(
   headers: Headers,
   env: NodeJS.ProcessEnv = process.env,
@@ -25,22 +59,130 @@ export function hasValidWsInternalToken(
   const expected = env.HOUSE_WS_INTERNAL_TOKEN?.trim() ?? "";
   if (!expected) return false;
   const provided = headers.get("x-house-ws-internal-token") ?? "";
-  const expectedBuf = Buffer.from(expected, "utf8");
-  const providedBuf = Buffer.from(provided, "utf8");
-  return (
-    providedBuf.length === expectedBuf.length
-    && timingSafeEqual(providedBuf, expectedBuf)
+  if (Buffer.byteLength(provided, "utf8") !== Buffer.byteLength(expected, "utf8")) {
+    return false;
+  }
+  return timingSafeEqual(
+    Buffer.from(provided, "utf8"),
+    Buffer.from(expected, "utf8"),
+  );
+}
+
+export async function prunePreviousCloudWsBindings(
+  connectionId: string,
+  keepGameId: string,
+  options: {
+    env?: NodeJS.ProcessEnv;
+    fetchFn?: typeof fetch;
+    resolveCredentials?: AwsCredentialResolver;
+  } = {},
+): Promise<void> {
+  if (customSubscriptionPruner) {
+    await customSubscriptionPruner(connectionId, keepGameId);
+    return;
+  }
+  const env = options.env ?? process.env;
+  const tableName = (
+    env.HOUSE_WS_CONNECTIONS_TABLE
+    ?? env.WS_CONNECTIONS_TABLE_NAME
+    ?? ""
+  ).trim();
+  if (!tableName) return;
+
+  const gsiName = (env.WS_CONNECTIONS_GSI_NAME ?? "ConnectionIdIndex").trim();
+  const region = (env.AWS_REGION ?? env.AWS_DEFAULT_REGION ?? "us-west-1").trim();
+  const fetchFn = options.fetchFn ?? fetch;
+  const resolveCredentials = options.resolveCredentials ?? resolveAwsRuntimeCredentials;
+  const ddbUrl = `https://dynamodb.${region}.amazonaws.com/`;
+
+  const ddbRequest = async <T>(
+    targetAction: string,
+    payloadObj: Record<string, unknown>,
+  ): Promise<T> => {
+    const body = JSON.stringify(payloadObj);
+    const credentials = await resolveCredentials(region);
+    const signed = signAwsV4Request({
+      method: "POST",
+      url: ddbUrl,
+      region,
+      service: "dynamodb",
+      headers: {
+        "content-type": "application/x-amz-json-1.0",
+        "x-amz-target": `DynamoDB_20120810.${targetAction}`,
+      },
+      body,
+      credentials,
+    });
+    const response = await fetchFn(signed.url, {
+      method: "POST",
+      headers: signed.headers,
+      body,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(
+        `DynamoDB ${targetAction} failed (${response.status}): ${detail.slice(0, 240)}`,
+      );
+    }
+    return (await response.json()) as T;
+  };
+
+  const previousGameIds: string[] = [];
+  let exclusiveStartKey: Record<string, unknown> | undefined;
+  do {
+    const page = await ddbRequest<{
+      Items?: Array<{ gameId?: { S?: string } }>;
+      LastEvaluatedKey?: Record<string, unknown>;
+    }>("Query", {
+      TableName: tableName,
+      IndexName: gsiName,
+      KeyConditionExpression: "connectionId = :c",
+      ExpressionAttributeValues: {
+        ":c": { S: connectionId },
+      },
+      ProjectionExpression: "gameId",
+      ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+    });
+    for (const item of page.Items ?? []) {
+      const gid = item.gameId?.S;
+      if (typeof gid === "string" && gid && gid !== keepGameId) {
+        previousGameIds.push(gid);
+      }
+    }
+    exclusiveStartKey = page.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  if (previousGameIds.length === 0) return;
+
+  await Promise.all(
+    previousGameIds.map((prevGameId) =>
+      ddbRequest("DeleteItem", {
+        TableName: tableName,
+        Key: {
+          gameId: { S: prevGameId },
+          connectionId: { S: connectionId },
+        },
+      }),
+    ),
   );
 }
 
 /**
- * Internal AWS API Gateway WebSocket `subscribe` catch-up endpoint.
- * Invoked after the WebSocket handshake completes (`ws.onopen` -> `{ action: "subscribe" }`)
- * so `PostToConnection` can immediately stream the contiguous durable publication suffix
- * and point-in-time `watch_state` snapshot.
+ * Cloud API Gateway WebSocket ticket issuer (`GET /api/ws-ticket`, 0 DB queries)
+ * and internal `subscribe` catch-up endpoint (`POST /api/internal/ws/catchup`).
  */
 export function createCloudWsRoutes(db: DrizzleDB) {
   const app = new Hono();
+
+  app.get("/api/ws-ticket", (c) => {
+    c.header("Cache-Control", "no-store");
+    const secret = process.env.HOUSE_WS_INTERNAL_TOKEN?.trim() ?? "";
+    if (!secret) {
+      return c.json({ ticket: null });
+    }
+    return c.json(mintWsTicket(secret));
+  });
 
   app.post("/api/internal/ws/catchup", async (c) => {
     if (!hasValidWsInternalToken(c.req.raw.headers)) {
@@ -106,7 +248,6 @@ export function createCloudWsRoutes(db: DrizzleDB) {
     }
 
     const gameId = gameRow.id;
-    await bindCloudWsConnection(gameId, connectionId);
 
     const [state, publications, dueHead] = await Promise.all([
       getGameWatchState(db, gameId),
@@ -115,8 +256,12 @@ export function createCloudWsRoutes(db: DrizzleDB) {
     ]);
 
     if (afterPublicationSequence > dueHead) {
+      await closeCloudWsSocket(connectionId);
       return c.json({ error: "Publication cursor is ahead of the durable feed" }, 409);
     }
+
+    await prunePreviousCloudWsBindings(connectionId, gameId);
+    await bindCloudWsConnection(gameId, connectionId);
 
     for (const publication of publications) {
       const delivery = await postToCloudWsConnection(

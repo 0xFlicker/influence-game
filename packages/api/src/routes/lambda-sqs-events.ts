@@ -1,10 +1,18 @@
-import { Hono } from "hono";
+import { timingSafeEqual } from "node:crypto";
+import { Hono, type MiddlewareHandler } from "hono";
 import type { DrizzleDB } from "../db/index.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import {
   drainCloudWakeupOutbox,
   flushPendingCloudDispatches,
 } from "../services/cloud-job-dispatcher.js";
+import {
+  readApiRuntimeRole,
+  type ApiRuntimeRole,
+} from "../services/game-execution-worker.js";
+import { hasValidWsInternalToken } from "./ws-cloud.js";
+
+export const MIN_EDGE_SECRET_LENGTH = 32;
 
 interface SqsEventRecord {
   messageId?: string;
@@ -16,12 +24,25 @@ interface SqsOrScheduleEventPayload {
   Records?: SqsEventRecord[];
 }
 
-export function isLocalLambdaRuntimeEventRequest(headers: Headers, clientAddress?: string): boolean {
+export function constantTimeUtf8Equals(a: string, b: string): boolean {
+  const aByteLength = Buffer.byteLength(a, "utf8");
+  const bByteLength = Buffer.byteLength(b, "utf8");
+  if (aByteLength !== bByteLength) {
+    return false;
+  }
+  return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+export function isLocalLambdaRuntimeEventRequest(
+  headers: Headers,
+  clientAddress?: string,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
   if (headers.get("x-amz-cf-id") || headers.get("x-forwarded-for")) {
     return false;
   }
   if (!clientAddress) {
-    return process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda";
+    return env.HOUSE_RUNTIME_PLATFORM === "aws-lambda";
   }
   return (
     clientAddress === "127.0.0.1"
@@ -30,15 +51,128 @@ export function isLocalLambdaRuntimeEventRequest(headers: Headers, clientAddress
   );
 }
 
+export function shouldEnableLambdaSqsEventsRoute(options: {
+  isLambdaPlatform: boolean;
+  apiRuntimeRole: ApiRuntimeRole;
+  env?: Record<string, string | undefined>;
+}): boolean {
+  if (options.apiRuntimeRole === "job-worker") {
+    return true;
+  }
+  if (options.isLambdaPlatform) {
+    return false;
+  }
+  return (options.env ?? process.env).ENABLE_LOCAL_LAMBDA_SQS_EVENTS === "true";
+}
+
+export function validateLambdaGatewayEdgeSecretConfig(options: {
+  isLambdaPlatform: boolean;
+  apiRuntimeRole: ApiRuntimeRole;
+  env?: Record<string, string | undefined>;
+}): { ok: true } | { ok: false; error: string } {
+  const env = options.env ?? process.env;
+  if (options.isLambdaPlatform && options.apiRuntimeRole === "gateway") {
+    const primary = env.HOUSE_EDGE_SECRET?.trim() ?? "";
+    if (primary.length < MIN_EDGE_SECRET_LENGTH) {
+      return {
+        ok: false,
+        error: `HOUSE_EDGE_SECRET must be set to at least ${MIN_EDGE_SECRET_LENGTH} characters when running AWS Lambda gateway`,
+      };
+    }
+    const previous = env.HOUSE_EDGE_SECRET_PREVIOUS?.trim() ?? "";
+    if (previous.length > 0 && previous.length < MIN_EDGE_SECRET_LENGTH) {
+      return {
+        ok: false,
+        error: `HOUSE_EDGE_SECRET_PREVIOUS must be at least ${MIN_EDGE_SECRET_LENGTH} characters when set`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export function createEdgeOriginGuardMiddleware(options: {
+  isLambdaPlatform?: boolean;
+  apiRuntimeRole?: ApiRuntimeRole;
+  env?: Record<string, string | undefined>;
+} = {}): MiddlewareHandler {
+  const env = options.env ?? process.env;
+  const isLambdaPlatform =
+    options.isLambdaPlatform ?? env.HOUSE_RUNTIME_PLATFORM === "aws-lambda";
+  const apiRuntimeRole = options.apiRuntimeRole ?? readApiRuntimeRole(env);
+  const lambdaSqsEventsEnabled = shouldEnableLambdaSqsEventsRoute({
+    isLambdaPlatform,
+    apiRuntimeRole,
+    env,
+  });
+  const expectedEdgeSecret = env.HOUSE_EDGE_SECRET?.trim() ?? "";
+  const previousEdgeSecret = env.HOUSE_EDGE_SECRET_PREVIOUS?.trim() ?? "";
+
+  return async (c, next) => {
+    const clientAddress = (c.env as { clientAddress?: string } | undefined)?.clientAddress;
+    if (
+      c.req.path === "/health"
+      && isLocalLambdaRuntimeEventRequest(c.req.raw.headers, clientAddress, env)
+    ) {
+      return next();
+    }
+    if (
+      lambdaSqsEventsEnabled
+      && c.req.path === "/api/internal/lambda-sqs-events"
+      && isLocalLambdaRuntimeEventRequest(c.req.raw.headers, clientAddress, env)
+    ) {
+      return next();
+    }
+    if (
+      c.req.path === "/api/internal/ws/catchup"
+      && hasValidWsInternalToken(c.req.raw.headers, env)
+    ) {
+      return next();
+    }
+    if (
+      isLambdaPlatform
+      && apiRuntimeRole === "gateway"
+      && expectedEdgeSecret.length < MIN_EDGE_SECRET_LENGTH
+    ) {
+      return c.json({ error: "Edge origin secret is not configured" }, 503);
+    }
+    if (expectedEdgeSecret.length === 0) {
+      return next();
+    }
+    const provided = c.req.header("x-house-edge-secret") ?? "";
+    const matchesCurrent = constantTimeUtf8Equals(provided, expectedEdgeSecret);
+    const matchesPrevious =
+      previousEdgeSecret.length >= MIN_EDGE_SECRET_LENGTH
+        ? constantTimeUtf8Equals(provided, previousEdgeSecret)
+        : false;
+    if (!matchesCurrent && !matchesPrevious) {
+      return c.json({ error: "Direct origin access is forbidden" }, 403);
+    }
+    return next();
+  };
+}
+
 /**
  * AWS Lambda Web Adapter event pass-through endpoint (`AWS_LWA_PASS_THROUGH_PATH=/api/internal/lambda-sqs-events`).
  * Processes SQS batches from `house-async-jobs` inside `HouseJobWorker` Lambda
  * and returns partial `{ batchItemFailures }` so poison messages route cleanly to DLQ.
  */
-export function createLambdaSqsEventRoutes(db: DrizzleDB) {
+export function createLambdaSqsEventRoutes(
+  db: DrizzleDB,
+  options?: { apiRuntimeRole?: ApiRuntimeRole },
+) {
   const app = new Hono<{ Bindings: { clientAddress?: string } }>();
 
   app.post("/api/internal/lambda-sqs-events", async (c) => {
+    const configuredRole =
+      options?.apiRuntimeRole ?? process.env.INFLUENCE_API_ROLE?.trim().toLowerCase();
+    if (
+      process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda"
+      && configuredRole !== undefined
+      && configuredRole !== ""
+      && configuredRole !== "job-worker"
+    ) {
+      return c.json({ error: "Lambda SQS events require job-worker role" }, 403);
+    }
     if (!isLocalLambdaRuntimeEventRequest(c.req.raw.headers, c.env?.clientAddress)) {
       return c.json({ error: "Direct external access is forbidden" }, 403);
     }
