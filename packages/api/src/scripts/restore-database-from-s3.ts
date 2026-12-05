@@ -28,6 +28,19 @@ const MIGRATION_SEED_GROWABLE_TABLES = new Set([
   "public.role_permissions",
 ]);
 
+/**
+ * Strips the `SCHEMA - public` TOC entry from `pg_restore --list` output so
+ * target `public` can be pre-created with `CREATE EXTENSION IF NOT EXISTS vector`
+ * before `pg_restore --exit-on-error` runs (avoiding both `schema "public" already exists`
+ * and RDS/Aurora non-owner `COMMENT ON EXTENSION` errors).
+ */
+export function filterPgRestoreTocList(rawTocList: string): string {
+  return rawTocList
+    .split("\n")
+    .filter((line) => !/^\d+;\s+\d+\s+\d+\s+SCHEMA\s+-\s+public\b/.test(line))
+    .join("\n");
+}
+
 export function validateCutoverS3Prefix(rawPrefix: string | undefined): string {
   const trimmed = rawPrefix?.trim() ?? "";
   if (
@@ -282,11 +295,21 @@ END $$;`,
       );
     }
 
-    console.info("[db-restore] Resetting target public & drizzle schemas for clean restore...");
+    console.info("[db-restore] Resetting target public & drizzle schemas and enabling pgvector...");
     runPsql(
       conn,
-      "SET client_min_messages = warning; DROP SCHEMA IF EXISTS drizzle CASCADE; DROP SCHEMA IF EXISTS public CASCADE;",
+      "SET client_min_messages = warning; DROP SCHEMA IF EXISTS drizzle CASCADE; DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;",
     );
+
+    const tocRes = spawnSync("pg_restore", ["--list", dumpPath], {
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    if (tocRes.status !== 0) {
+      throw new Error(`pg_restore --list failed (exit ${tocRes.status ?? 1}): ${tocRes.stderr.trim()}`);
+    }
+    const tocListPath = path.join(workDir, "restore.list");
+    await writeFile(tocListPath, filterPgRestoreTocList(tocRes.stdout), "utf8");
 
     console.info("[db-restore] Running pg_restore (PostgreSQL 17)...");
     const restore = spawnSync(
@@ -300,6 +323,8 @@ END $$;`,
         username,
         "--dbname",
         dbName,
+        "--use-list",
+        tocListPath,
         "--no-owner",
         "--no-privileges",
         "--exit-on-error",

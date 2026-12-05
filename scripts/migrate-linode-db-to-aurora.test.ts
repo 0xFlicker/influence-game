@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  filterPgRestoreTocList,
   validateCutoverS3Prefix,
   verifyRestoredTableRowCounts,
 } from "../packages/api/src/scripts/restore-database-from-s3";
@@ -66,5 +67,18 @@ describe("Linode -> Aurora database cutover tooling", () => {
     expect(() =>
       verifyRestoredTableRowCounts(expected, { ...actual, "public.games": 71 }),
     ).toThrow(/public\.games/);
+  });
+
+  test("filters SCHEMA public TOC entry while retaining drizzle schema and pgvector tables", () => {
+    const sampleToc = [
+      "; Archive created at 2026-12-04",
+      "6; 2615 2200 SCHEMA - public postgres",
+      "7; 2615 16389 SCHEMA - drizzle postgres",
+      "225; 1259 24501 TABLE public game_memory_index postgres",
+    ].join("\n");
+    const filtered = filterPgRestoreTocList(sampleToc);
+    expect(filtered).not.toContain("SCHEMA - public");
+    expect(filtered).toContain("SCHEMA - drizzle");
+    expect(filtered).toContain("TABLE public game_memory_index");
   });
 });
