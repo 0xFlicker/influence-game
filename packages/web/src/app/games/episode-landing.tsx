@@ -6,7 +6,7 @@ import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import { getEpisodePreview, getGame, type EpisodePreview, type GameDetail } from "@/lib/api";
-import { gameHighlightsHref, gameReplayHref, gameResultsHref } from "@/lib/game-links";
+import { gameHighlightsHref, gameReplayHref, gameResultsHref, gameTrailerHref } from "@/lib/game-links";
 import { consumeEpisodePlayback } from "@/lib/episode-media";
 import { gameDisplayName } from "@/lib/game-identity";
 import { useAuth } from "@/hooks/use-auth";
@@ -69,7 +69,7 @@ export function EpisodeLanding({ slug, initialGame }: { slug: string; initialGam
     title={title} description={summary.episode?.description ?? "Watch the House trailer, replay the game unspoiled, or inspect the full results."}
     media={preview?.media.status === "ready" && !ended ? <EpisodeTrailer preview={preview} autoplay={autoplay} onEnded={() => setEnded(true)} /> : <EpisodeArtwork title={title} frames={frames} />}
     notice={(previewError || gameError) && <p role="status" className="mt-3 text-sm text-white/50">Preview unavailable. The game viewing options are still available.</p>}
-    actions={<><Link className="influence-button-primary" href={gameReplayHref(slug)}>{game.status === "in_progress" ? "Watch live" : "Watch Replay"}</Link><Link className="influence-button-secondary" href={gameResultsHref(slug)}>See Results</Link>{game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(slug)}>House Highlights</Link>}{ended && preview?.media.status === "ready" && <button className="influence-button-quiet px-4" onClick={() => { setAutoplay(true); setEnded(false); }}>Replay trailer</button>}</>}
+    actions={<><Link className="influence-button-primary" href={gameReplayHref(slug)}>{game.status === "in_progress" ? "Watch live" : "Watch Replay"}</Link><Link className="influence-button-secondary" href={gameResultsHref(slug)}>See Results</Link>{game.status === "completed" && game.visibility === "public" && preview?.media.status === "ready" && <Link className="influence-button-secondary" href={gameTrailerHref(summary.slug)}>Open trailer page</Link>}{game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(slug)}>House Highlights</Link>}{ended && preview?.media.status === "ready" && <button className="influence-button-quiet px-4" onClick={() => { setAutoplay(true); setEnded(false); }}>Replay trailer</button>}</>}
     information={<p>Code words: {game.slug} · {game.players.length} Agents · {game.modelLabel} · Round {game.currentRound}/{game.maxRounds} · {game.currentPhase}</p>}
   /></GameSiteEntry>;
 }

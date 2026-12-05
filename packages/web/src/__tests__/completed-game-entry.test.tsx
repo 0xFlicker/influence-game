@@ -25,6 +25,7 @@ function readyMedia(): Extract<PublicPostgameMediaResponse, { status: "ready" }>
     status: "ready",
     renderVersion: 3,
     durationSeconds: 19.8,
+    publishedAt: "2026-11-29T12:34:56.000Z",
     preview: {
       title: "House Highlights",
       description: "A completed Influence game, told through the House.",
@@ -56,7 +57,7 @@ function readyMedia(): Extract<PublicPostgameMediaResponse, { status: "ready" }>
 describe("CompletedGameEntry", () => {
   it("renders a ready native player without autoplay and with captions", () => {
     const html = renderToString(
-      <CompletedGameEntry gameId={gameId} hasReplay initialMedia={readyMedia()} />,
+      <CompletedGameEntry gameId={gameId} hasReplay visibility="public" initialMedia={readyMedia()} />,
     );
 
     expect(html).toContain("House Highlights");
@@ -86,6 +87,7 @@ describe("CompletedGameEntry", () => {
       <CompletedGameEntry
         gameId={gameId}
         hasReplay
+        visibility="public"
         initialMedia={{ schemaVersion: 1, mediaType: "house_highlights_trailer", status: "not_requested" }}
       />,
     );
@@ -150,6 +152,7 @@ describe("CompletedGameEntry", () => {
         <CompletedGameEntry
           gameId={gameId}
           hasReplay
+          visibility="public"
           initialMedia={{ schemaVersion: 1, mediaType: "house_highlights_trailer", status }}
         />,
       );
@@ -163,6 +166,14 @@ describe("CompletedGameEntry", () => {
       expect(html).not.toContain("diagnostic");
     });
   }
+
+  it("does not link an unlisted trailer to a public watch page", () => {
+    const html = renderToString(
+      <CompletedGameEntry gameId={gameId} hasReplay visibility="unlisted" initialMedia={readyMedia()} />,
+    );
+    expect(html).not.toContain(`/games/${gameId}/trailer`);
+    expect(html).toContain(`/games/${gameId}`);
+  });
 
   it("loads social metadata without replay history and fails safely when the game disappears", async () => {
     const originalFetch = globalThis.fetch, originalBase = process.env.WEB_BASE_URL;

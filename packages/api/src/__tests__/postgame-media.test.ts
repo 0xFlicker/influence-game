@@ -114,6 +114,7 @@ describe("postgame media read models", () => {
       status: "ready",
       renderVersion: 1,
       durationSeconds: 19.8,
+      publishedAt: "2026-07-09T20:00:00.000Z",
       preview: {
         title: "House Highlights",
         description: "The game, cut by The House.",

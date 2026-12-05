@@ -1,16 +1,25 @@
 "use client";
 import { HouseShareButton } from "@/components/house-share-button";
-import { gameHref } from "@/lib/game-links";
+import Link from "next/link";
+import { gameHref, gameTrailerHref } from "@/lib/game-links";
 import type { PublicPostgameMediaResponse } from "@/lib/api";
 type ReadyPostgameMedia = Extract<PublicPostgameMediaResponse, { status: "ready" }>;
 
 export function PostgameMediaPlayer({
   gameId,
   media,
+  titleAs = "h2",
+  dedicatedPage = false,
+  publicGame,
 }: {
   gameId: string;
   media: ReadyPostgameMedia;
+  titleAs?: "h1" | "h2";
+  dedicatedPage?: boolean;
+  publicGame: boolean;
 }) {
+  const Title = titleAs;
+  const shareHref = publicGame ? gameTrailerHref(gameId) : gameHref(gameId);
   return (
     <section
       className="overflow-hidden rounded-lg border border-white/10 bg-white/[0.04]"
@@ -22,14 +31,19 @@ export function PostgameMediaPlayer({
           <div className="text-xs font-semibold uppercase tracking-[0.16em] text-white/35">
             House Highlights trailer
           </div>
-          <h2 id="postgame-trailer-title" className="mt-1 text-lg font-semibold text-white">
+          <Title id="postgame-trailer-title" className={`mt-1 font-semibold text-white ${dedicatedPage ? "text-2xl sm:text-3xl" : "text-lg"}`}>
             {media.preview.title}
-          </h2>
+          </Title>
           <p className="mt-1 max-w-2xl text-sm leading-6 text-white/55">
             {media.preview.description}
           </p>
         </div>
-        <HouseShareButton href={gameHref(gameId)} label="Share trailer" title={media.preview.title} text={media.preview.description} />
+        <div className="flex items-center gap-3">
+          {!dedicatedPage && publicGame && <Link href={shareHref} className="text-sm font-medium text-red-100 underline decoration-red-100/40 underline-offset-4 hover:decoration-red-100">
+            Watch trailer page
+          </Link>}
+          <HouseShareButton href={shareHref} label="Share trailer" title={media.preview.title} text={media.preview.description} />
+        </div>
       </div>
 
       <video

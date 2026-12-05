@@ -1,5 +1,5 @@
 import { Hydrated, loadPayloads } from "./payload-storage.js";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, isNotNull } from "drizzle-orm";
 import type {
   PostgameMediaArtifactMetadata,
   PostgameMediaStatus,
@@ -7,6 +7,7 @@ import type {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
+import { publicGameFilter } from "./game-visibility.js";
 
 export type { PostgameMediaArtifactMetadata } from "../db/schema.js";
 
@@ -35,6 +36,7 @@ export type PublicPostgameMediaRead =
       status: "ready";
       renderVersion: number;
       durationSeconds: number;
+      publishedAt: string;
       preview: PostgameMediaArtifactMetadata["preview"];
       video: {
         url: string;
@@ -117,6 +119,48 @@ export async function getPublicPostgameMedia(
   if (row.status === "ready") return publicState("failed");
 
   return publicState(publicStatusFor(row.status));
+}
+
+/** Public, completed games with a ready published trailer; used for crawlable indexes. */
+export async function listPublicPostgameTrailers(db: Pick<DrizzleDB, "select">) {
+  const games = await db.select({
+    id: schema.games.id,
+    slug: schema.games.slug,
+  }).from(schema.games)
+    .innerJoin(schema.gamePostgameMedia, and(
+      eq(schema.gamePostgameMedia.gameId, schema.games.id),
+      eq(schema.gamePostgameMedia.mediaType, MEDIA_TYPE),
+    ))
+    .where(and(
+      publicGameFilter(),
+      eq(schema.games.status, "completed"),
+      isNotNull(schema.gamePostgameMedia.currentReadyRenderVersion),
+      isNotNull(schema.gamePostgameMedia.currentReadyDurationMs),
+      isNotNull(schema.gamePostgameMedia.currentReadyArtifactMetadata),
+      isNotNull(schema.gamePostgameMedia.currentReadyPublishedAt),
+    ))
+    .orderBy(asc(schema.games.slug));
+
+  const trailers = await Promise.all(games.map(async game => {
+    const media = await getPublicPostgameMedia(db, game.id);
+    if (media.status !== "ready") return null;
+    return {
+      slug: game.slug,
+      media: {
+        status: media.status,
+        durationSeconds: media.durationSeconds,
+        publishedAt: media.publishedAt,
+        preview: media.preview,
+        video: media.video,
+        poster: media.poster,
+      },
+    };
+  }));
+
+  return {
+    schemaVersion: 1 as const,
+    trailers: trailers.filter((trailer): trailer is NonNullable<typeof trailer> => trailer !== null),
+  };
 }
 
 export async function getAdminPostgameMedia(
@@ -235,6 +279,7 @@ function publicCurrentReady(
     row.currentReadyRenderVersion === null
     || row.currentReadyDurationMs === null
     || row.currentReadyArtifactMetadata === null
+    || row.currentReadyPublishedAt === null
   ) {
     return null;
   }
@@ -248,6 +293,7 @@ function publicCurrentReady(
     status: "ready",
     renderVersion: row.currentReadyRenderVersion,
     durationSeconds: row.currentReadyDurationMs / 1_000,
+    publishedAt: row.currentReadyPublishedAt,
     preview: artifacts.preview,
     video: {
       url: resolvePublicObjectDeliveryUrl(artifacts.video.publicUrl),

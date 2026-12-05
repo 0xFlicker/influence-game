@@ -1,7 +1,7 @@
 import { eq, or } from "drizzle-orm";
 import { schema } from "../db/index.js";
 import { isViewerGame } from "../services/game-visibility.js";
-import { getPublicPostgameMedia } from "../services/postgame-media.js";
+import { getPublicPostgameMedia, listPublicPostgameTrailers } from "../services/postgame-media.js";
 import { readHouseCuts } from "../services/house-cut-publication.js";
 import { Hono } from "hono";
 import type { DrizzleDB } from "../db/index.js";
@@ -14,6 +14,10 @@ import { assertCutRecoveryInput, backfillHouseCuts, readCutDiagnostics, recoverH
 
 export function createGameResultsRoutes(db: DrizzleDB) {
   const app = new Hono<AuthEnv>();
+  app.get("/api/public/postgame-trailers", async c => {
+    c.header("Cache-Control", "no-store");
+    return c.json(await listPublicPostgameTrailers(db));
+  });
   app.post("/api/games/:id/cuts/backfill", requireAuth(db), async c => {
     c.header("Cache-Control", "private, no-store");
     try {

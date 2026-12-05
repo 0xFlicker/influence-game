@@ -19,6 +19,7 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { createPostgameMediaWorkerRoutes, postgameMediaPublicBaseUrl } from "../routes/postgame-media-worker.js";
+import { createGameResultsRoutes } from "../routes/game-results.js";
 import { createUploadRoutes } from "../routes/upload.js";
 import { appendGameEvents } from "../services/game-events.js";
 import { getAdminPostgameMedia, getPublicPostgameMedia } from "../services/postgame-media.js";
@@ -89,6 +90,53 @@ describe("postgame media worker routes and leases", () => {
     expect(combined).not.toContain(row?.workerIdHash ?? "");
     expect(combined).not.toContain(row?.leaseTokenHash ?? "");
     expect(combined).not.toContain("previous-worker-token");
+  });
+
+  test("public trailer index includes only completed public games with ready published trailers", async () => {
+    const publicGameId = await insertGame(db, { id: "public-trailer-index", slug: "public-trailer-index", status: "completed", config: { visibility: "public" } });
+    const unlistedGameId = await insertGame(db, { id: "unlisted-trailer-index", slug: "unlisted-trailer-index", status: "completed", config: { visibility: "unlisted" } });
+    const activeGameId = await insertGame(db, { id: "active-trailer-index", slug: "active-trailer-index", status: "in_progress", config: { visibility: "public" } });
+    const hiddenGameId = await insertGame(db, { id: "hidden-trailer-index", slug: "hidden-trailer-index", status: "completed", config: { visibility: "public" } });
+    const pendingGameId = await insertGame(db, { id: "pending-trailer-index", slug: "pending-trailer-index", status: "completed", config: { visibility: "public" } });
+    const protectedGameId = await insertGame(db, { id: "protected-trailer-index", slug: "protected-trailer-index", status: "completed", config: { visibility: "public" } });
+    await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, hiddenGameId));
+    const publishedAt = "2026-11-29T12:34:56.000Z";
+    const published = (gameId: string) => ({
+      gameId,
+      mediaType: "house_highlights_trailer" as const,
+      status: "ready" as const,
+      currentReadyRenderVersion: 1,
+      currentReadyDurationMs: 19_800,
+      currentReadyArtifactMetadata: artifactFixture(gameId, "rv_published_fixture"),
+      currentReadyPublishedAt: publishedAt,
+    });
+    const protectedArtifacts = artifactFixture(protectedGameId, "rv_protected_fixture");
+    protectedArtifacts.video.publicUrl += "?X-Amz-Signature=private";
+    await db.insert(schema.gamePostgameMedia).values([
+      published(publicGameId),
+      published(unlistedGameId),
+      published(activeGameId),
+      published(hiddenGameId),
+      { gameId: pendingGameId, mediaType: "house_highlights_trailer", status: "queued" },
+      { ...published(protectedGameId), currentReadyArtifactMetadata: protectedArtifacts },
+    ]);
+
+    const app = createGameResultsRoutes(db);
+    const response = await app.request("/api/public/postgame-trailers");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const body = await response.json() as { schemaVersion: number; trailers: Array<{ slug: string; media: Record<string, unknown> }> };
+    expect(body.schemaVersion).toBe(1);
+    expect(body.trailers.map(trailer => trailer.slug)).toEqual(["public-trailer-index"]);
+    expect(body.trailers[0]?.media).toMatchObject({
+      status: "ready",
+      durationSeconds: 19.8,
+      publishedAt,
+      video: { contentType: "video/mp4" },
+      poster: { contentType: "image/png" },
+    });
+    expect(body.trailers[0]?.media).not.toHaveProperty("captions");
+    expect(body.trailers[0]?.media).not.toHaveProperty("manifest");
   });
 
   test("assigned Batch trailer uses scoped authority and cancellation fences its bridge",async()=> {

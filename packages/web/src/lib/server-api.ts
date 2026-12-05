@@ -12,6 +12,7 @@ import type {
   PublicPlayerHistoryPage,
   PublicAgentProfileEnvelope,
   PublicPostgameMediaResponse,
+  PublicPostgameTrailerIndexResponse,
   TranscriptEntry,
 } from "./api";
 
@@ -193,6 +194,13 @@ export function getServerPostgameMedia(
     `/api/games/${gamePathSegment(gameIdOrSlug)}/postgame/media`,
     options,
   );
+}
+
+export function getServerPublicPostgameTrailers(): Promise<PublicPostgameTrailerIndexResponse> {
+  return serverApiFetch("/api/public/postgame-trailers", {
+    cache: "no-store",
+    credentials: "omit",
+  });
 }
 
 export function getServerPublicPlayerProfile(

@@ -652,7 +652,7 @@ describe("completed results review components", () => {
 
   it("offers House Highlights alongside replay and results for completed games", () => {
     const html = renderToString(
-      <CompletedGameEntry gameId="edge smoke/dusk" hasReplay />,
+      <CompletedGameEntry gameId="edge smoke/dusk" hasReplay visibility="public" />,
     );
 
     expect(html).toContain("Completed game");

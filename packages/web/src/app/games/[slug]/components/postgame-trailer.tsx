@@ -5,7 +5,7 @@ import { getPostgameMedia, type PublicPostgameMediaResponse } from "@/lib/api";
 import { PostgameMediaPlayer } from "./postgame-media-player";
 
 /** Shared optional trailer surface. Publication can arrive while the game entry is open. */
-export function PostgameTrailer({ gameId, initialMedia, fallback }: { gameId: string; initialMedia?: PublicPostgameMediaResponse; fallback?: ReactNode }) {
+export function PostgameTrailer({ gameId, initialMedia, fallback, publicGame }: { gameId: string; initialMedia?: PublicPostgameMediaResponse; fallback?: ReactNode; publicGame: boolean }) {
   const [media, setMedia] = useState(initialMedia);
   const [loading, setLoading] = useState(initialMedia === undefined);
   const [failed, setFailed] = useState(false);
@@ -26,7 +26,7 @@ export function PostgameTrailer({ gameId, initialMedia, fallback }: { gameId: st
     if (initialMedia?.status !== "ready" || retry > 0) void refresh();
     return () => { cancelled = true; clearTimeout(timer); };
   }, [gameId, initialMedia, retry]);
-  if (media?.status === "ready") return <PostgameMediaPlayer gameId={gameId} media={media} />;
+  if (media?.status === "ready") return <PostgameMediaPlayer gameId={gameId} media={media} publicGame={publicGame} />;
   return <>
     {fallback}
     {media && !failed ? <PostgameMediaState status={media.status} /> : <PostgameMediaUnavailable loading={loading} />}

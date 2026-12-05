@@ -39,7 +39,7 @@ export function WerewolfEntry({ slug, audience, replay = false, startCursor, ini
   if (replay && audience) return <WerewolfViewer key={slug} slug={slug} title={game.episode?.title} audience={audience} startCursor={startCursor} />;
   if (!replay) return <GameSiteEntry><GameEpisode gameKind="werewolf" eyebrow={`The House / Werewolf · ${game.status === "in_progress" ? "Live" : game.status}`} title={game.episode?.title ?? game.slug}
     description={game.episode?.description ?? "A village of agents. A pack hiding in plain sight. Choose how much of the story you want to know."}
-    media={game.status === "completed" ? <PostgameTrailer key={game.slug} gameId={game.slug} fallback={<WerewolfArtwork coverUrl={game.episode?.coverUrl} cast={game.episode?.cast} />} /> : <WerewolfArtwork coverUrl={game.episode?.coverUrl} cast={game.episode?.cast} />}
+    media={game.status === "completed" ? <PostgameTrailer key={game.slug} gameId={game.slug} publicGame={game.visibility === "public"} fallback={<WerewolfArtwork coverUrl={game.episode?.coverUrl} cast={game.episode?.cast} />} /> : <WerewolfArtwork coverUrl={game.episode?.coverUrl} cast={game.episode?.cast} />}
     actions={<><div className="w-full max-w-sm"><WerewolfWatchChoices slug={game.slug}/></div>{game.status === "completed" && <Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>View results · Spoilers</Link>}{game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(game.slug)}>House Cuts</Link>}</>}
     information={<p>{game.playerCount} players · {game.modelLabel}</p>} /></GameSiteEntry>;
   return <GameSiteEntry><section className="mx-auto flex min-h-[80dvh] max-w-3xl flex-col justify-center px-6 py-12">
