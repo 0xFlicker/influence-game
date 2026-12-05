@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { schema } from "../db/index.js";
 import {
   setCloudWsTransportForTests,
@@ -18,18 +18,22 @@ import {
   syncGameTaskProviderRetryReadyAt,
 } from "../scripts/run-single-game.js";
 import { freezeLiveAudio, pauseLiveAudio, resumeLiveAudio } from "../services/audio-live.js";
+import { audioCharacters, audioEstimateUsd } from "../services/audio-provider.js";
+import { audioRecipe, audioSourceHash, type AudioSourceManifest } from "../services/audio-source.js";
 import { runAudioTrack } from "../services/audio-tracks.js";
+import { sha256StableJson } from "../services/stable-hash.js";
 import {
   assertChampionshipLaunchConfigured,
   launchChampionshipGame,
 } from "../services/championship-launch.js";
 import {
   fireAndForgetAsyncJob,
+  flushPendingCloudDispatches,
   setCloudJobTransportForTests,
 } from "../services/cloud-job-dispatcher.js";
 import { claimDiscordRoleWork } from "../services/discord-verification.js";
 import { createInitialGameExecutionStateV1, initializeGameExecutionAuthority } from "../services/game-turn-commit.js";
-import { storeJson } from "../services/payload-storage.js";
+import { readJson, storeJson } from "../services/payload-storage.js";
 import {
   initialGameTranscriptStateValues,
   TRANSCRIPT_CAPTURE_VERSION,
@@ -883,7 +887,7 @@ describe("AWS scale-to-zero Fargate continuity, resume hooks, and Discord delive
     expect(sent).toHaveLength(0);
   });
 
-  test("#14: runAudioTrack aborted via AbortSignal resets track to queued without marking terminal failed", async () => {
+  test("#14: in-flight SIGTERM with retry budget remaining preserves attempt/reservation without inflating budgetUsd and completes on attempt 2", async () => {
     const { completedWerewolfResultsFixture } = await import(
       "@influence/engine/fixtures/werewolf-results"
     );
@@ -892,6 +896,19 @@ describe("AWS scale-to-zero Fargate continuity, resume hooks, and Discord delive
     const oldDir = process.env.INFLUENCE_LOCAL_UPLOAD_DIR;
     process.env.INFLUENCE_STORAGE_BACKEND = "local";
     process.env.INFLUENCE_LOCAL_UPLOAD_DIR = uploadDir;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+
+    const sentSqs: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        sentSqs.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `aud-requeue-${sentSqs.length}` };
+      },
+    });
 
     try {
       const db = await setupTestDB();
@@ -924,14 +941,26 @@ describe("AWS scale-to-zero Fargate continuity, resume hooks, and Discord delive
       const queueAbort = new AbortController();
       setTimeout(() => queueAbort.abort(new Error("stop_wait")), 80);
       await ensureLiveAudio(db, gameId, ownerEpoch, queueAbort.signal).catch(() => {});
+      await flushPendingCloudDispatches();
+      sentSqs.length = 0;
 
       const [queuedTrack] = await db
         .select()
         .from(schema.gameAudioTracks)
         .where(eq(schema.gameAudioTracks.gameId, gameId));
       expect(queuedTrack?.status).toBe("queued");
+      const initialBudgetUsd = queuedTrack!.budgetUsd;
 
-      // Now run synthesis and trigger SIGTERM abort mid-provider call
+      const orderedClipsBefore = await db
+        .select()
+        .from(schema.gameAudioClips)
+        .where(eq(schema.gameAudioClips.trackId, queuedTrack!.id))
+        .orderBy(asc(schema.gameAudioClips.id));
+      expect(orderedClipsBefore.length).toBeGreaterThan(0);
+      const firstClipRecipe = await readJson(orderedClipsBefore[0]!.recipe);
+      const firstClipCharacters = audioCharacters(firstClipRecipe.synthesisText);
+
+      // Run synthesis and trigger SIGTERM abort mid-provider call on attempt 1
       const synthesisAbort = new AbortController();
       const claimedOnAbort = await runAudioTrack(
         db,
@@ -943,6 +972,7 @@ describe("AWS scale-to-zero Fargate continuity, resume hooks, and Discord delive
         synthesisAbort.signal,
         queuedTrack!.id,
       );
+      await flushPendingCloudDispatches();
       expect(claimedOnAbort).toBe(false);
 
       const [afterAbort] = await db
@@ -953,16 +983,44 @@ describe("AWS scale-to-zero Fargate continuity, resume hooks, and Discord delive
       expect(afterAbort?.leaseId).toBeNull();
       expect(afterAbort?.leaseExpiresAt).toBeNull();
       expect(afterAbort?.error).toBeNull();
+      expect(afterAbort?.reservedCharacters).toBe(firstClipCharacters);
+      expect(afterAbort?.budgetUsd).toBe(initialBudgetUsd);
 
       const clipsAfterAbort = await db
         .select()
         .from(schema.gameAudioClips)
-        .where(eq(schema.gameAudioClips.trackId, queuedTrack!.id));
-      expect(clipsAfterAbort.every((clip) => clip.status === "pending" && clip.attempts === 0)).toBe(
+        .where(eq(schema.gameAudioClips.trackId, queuedTrack!.id))
+        .orderBy(asc(schema.gameAudioClips.id));
+      expect(clipsAfterAbort.every((clip) => clip.status === "pending" && clip.error === null)).toBe(
         true,
       );
+      expect(clipsAfterAbort[0]?.attempts).toBe(1);
+      expect(clipsAfterAbort.slice(1).every((clip) => clip.attempts === 0)).toBe(true);
 
-      // Replacement worker claims the queued track cleanly and finishes synthesis
+      const attemptsAfterAbort = await db
+        .select()
+        .from(schema.gameAudioAttempts)
+        .where(eq(schema.gameAudioAttempts.clipId, orderedClipsBefore[0]!.id));
+      expect(attemptsAfterAbort).toHaveLength(1);
+      expect(attemptsAfterAbort[0]?.status).toBe("failed");
+      expect(attemptsAfterAbort[0]?.billableCharacters).toBe(firstClipCharacters);
+      expect(await readJson(attemptsAfterAbort[0]!.evidence!)).toMatchObject({
+        aborted: true,
+        dispatched: true,
+      });
+
+      expect(sentSqs).toEqual([
+        {
+          delaySeconds: 5,
+          body: expect.objectContaining({
+            schema: "house.async-job.v1",
+            kind: "audio_track",
+            targetId: queuedTrack!.id,
+          }),
+        },
+      ]);
+
+      // Replacement worker claims the queued track cleanly and completes the first clip on attempt 2
       const resumed = await runAudioTrack(
         db,
         async (recipe) => ({
@@ -974,11 +1032,328 @@ describe("AWS scale-to-zero Fargate continuity, resume hooks, and Discord delive
         queuedTrack!.id,
       );
       expect(resumed).toBe(true);
+
       const [readyTrack] = await db
         .select()
         .from(schema.gameAudioTracks)
         .where(eq(schema.gameAudioTracks.id, queuedTrack!.id));
       expect(readyTrack?.status).toBe("ready");
+      expect(readyTrack?.budgetUsd).toBe(initialBudgetUsd);
+
+      const [firstClipDone] = await db
+        .select()
+        .from(schema.gameAudioClips)
+        .where(eq(schema.gameAudioClips.id, orderedClipsBefore[0]!.id));
+      expect(firstClipDone?.status).toBe("ready");
+      expect(firstClipDone?.attempts).toBe(2);
+    } finally {
+      if (oldBackend === undefined) delete process.env.INFLUENCE_STORAGE_BACKEND;
+      else process.env.INFLUENCE_STORAGE_BACKEND = oldBackend;
+      if (oldDir === undefined) delete process.env.INFLUENCE_LOCAL_UPLOAD_DIR;
+      else process.env.INFLUENCE_LOCAL_UPLOAD_DIR = oldDir;
+      await rm(uploadDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#14b: repeated in-flight SIGTERMs exhaust the 3-attempt cap without a 4th paid call or budgetUsd inflation", async () => {
+    const { HOUSE_VOICE, assignPlayerVoice } = await import("@influence/engine/voice-catalog");
+    const uploadDir = await mkdtemp(join(tmpdir(), "audio-abort-exhaust-"));
+    const oldBackend = process.env.INFLUENCE_STORAGE_BACKEND;
+    const oldDir = process.env.INFLUENCE_LOCAL_UPLOAD_DIR;
+    process.env.INFLUENCE_STORAGE_BACKEND = "local";
+    process.env.INFLUENCE_LOCAL_UPLOAD_DIR = uploadDir;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+
+    const sentSqs: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        sentSqs.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `aud-exhaust-${sentSqs.length}` };
+      },
+    });
+
+    try {
+      const db = await setupTestDB();
+      const gameId = randomUUID();
+      await db.insert(schema.games).values({
+        id: gameId,
+        slug: `aud-exhaust-${gameId}`,
+        gameKind: "werewolf",
+        status: "completed",
+        config: JSON.stringify({ visibility: "public" }),
+      });
+
+      const voices = { house: HOUSE_VOICE, player: assignPlayerVoice("agent", "female", "ara") };
+      const line: AudioSourceManifest["lines"][number] = {
+        momentId: "speech-1",
+        speakerId: "player",
+        text: "Watch the door tonight.",
+        synthesisText: "<soft>Watch the door tonight.</soft>",
+        context: "speech",
+        eventSequence: 4,
+        audiences: ["mystery", "omniscient"],
+      };
+      const source: AudioSourceManifest = {
+        version: 1,
+        gameId,
+        throughEventSequence: 4,
+        lines: [line],
+      };
+      const recipe = audioRecipe(line, voices.player);
+      const characters = audioCharacters(recipe.synthesisText);
+      const initialBudgetUsd = audioEstimateUsd(characters * 3);
+
+      const [track] = await db
+        .insert(schema.gameAudioTracks)
+        .values({
+          gameId,
+          mode: "backfill",
+          voices: await storeJson(voices),
+          manifest: await storeJson(source),
+          budgetUsd: initialBudgetUsd,
+          throughEventSequence: 4,
+        })
+        .returning();
+      const [clip] = await db
+        .insert(schema.gameAudioClips)
+        .values({
+          trackId: track!.id,
+          momentId: line.momentId,
+          sourceHash: audioSourceHash(line),
+          recipeHash: sha256StableJson(recipe),
+          recipe: await storeJson(recipe),
+        })
+        .returning();
+
+      let providerCalls = 0;
+      for (let run = 1; run <= 3; run += 1) {
+        const abortController = new AbortController();
+        const result = await runAudioTrack(
+          db,
+          async (_recipe, signal) => {
+            providerCalls += 1;
+            abortController.abort(new DOMException("Terminated by SIGTERM", "AbortError"));
+            signal?.throwIfAborted();
+            throw new Error("unreachable");
+          },
+          abortController.signal,
+          track!.id,
+        );
+        await flushPendingCloudDispatches();
+
+        const [trackState] = await db
+          .select()
+          .from(schema.gameAudioTracks)
+          .where(eq(schema.gameAudioTracks.id, track!.id));
+        const [clipState] = await db
+          .select()
+          .from(schema.gameAudioClips)
+          .where(eq(schema.gameAudioClips.id, clip!.id));
+
+        expect(trackState?.budgetUsd).toBe(initialBudgetUsd);
+        expect(trackState?.reservedCharacters).toBe(characters * run);
+        expect(clipState?.attempts).toBe(run);
+
+        if (run < 3) {
+          expect(result).toBe(false);
+          expect(trackState?.status).toBe("queued");
+          expect(clipState?.status).toBe("pending");
+        } else {
+          expect(result).toBe(true);
+          expect(trackState?.status).toBe("failed");
+          expect(trackState?.error).toBe("Audio clip exhausted its attempts");
+          expect(clipState?.status).toBe("failed");
+          expect(clipState?.error).toBe("Audio clip exhausted its attempts");
+        }
+      }
+
+      expect(providerCalls).toBe(3);
+      // Only attempts 1 and 2 scheduled automatic re-queue wakeups; attempt 3 failed closed
+      expect(sentSqs).toHaveLength(2);
+
+      // A 4th worker invocation cannot claim the failed track or dispatch a 4th paid call
+      const fourthResult = await runAudioTrack(
+        db,
+        async (r) => {
+          providerCalls += 1;
+          return {
+            bytes: new TextEncoder().encode(`mp3:${r.synthesisText}`),
+            durationMs: 700,
+            evidence: { ok: true },
+          };
+        },
+        undefined,
+        track!.id,
+      );
+      expect(fourthResult).toBe(false);
+      expect(providerCalls).toBe(3);
+    } finally {
+      if (oldBackend === undefined) delete process.env.INFLUENCE_STORAGE_BACKEND;
+      else process.env.INFLUENCE_STORAGE_BACKEND = oldBackend;
+      if (oldDir === undefined) delete process.env.INFLUENCE_LOCAL_UPLOAD_DIR;
+      else process.env.INFLUENCE_LOCAL_UPLOAD_DIR = oldDir;
+      await rm(uploadDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#14c: pre-dispatch SIGTERM refunds reservedCharacters and leaves clip.attempts unchanged with track queued", async () => {
+    const { HOUSE_VOICE, assignPlayerVoice } = await import("@influence/engine/voice-catalog");
+    const uploadDir = await mkdtemp(join(tmpdir(), "audio-abort-predispatch-"));
+    const oldBackend = process.env.INFLUENCE_STORAGE_BACKEND;
+    const oldDir = process.env.INFLUENCE_LOCAL_UPLOAD_DIR;
+    process.env.INFLUENCE_STORAGE_BACKEND = "local";
+    process.env.INFLUENCE_LOCAL_UPLOAD_DIR = uploadDir;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+
+    const sentSqs: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        sentSqs.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `aud-predispatch-${sentSqs.length}` };
+      },
+    });
+
+    try {
+      const db = await setupTestDB();
+      const gameId = randomUUID();
+      await db.insert(schema.games).values({
+        id: gameId,
+        slug: `aud-predispatch-${gameId}`,
+        gameKind: "werewolf",
+        status: "completed",
+        config: JSON.stringify({ visibility: "public" }),
+      });
+
+      const voices = { house: HOUSE_VOICE, player: assignPlayerVoice("agent", "female", "ara") };
+      const line: AudioSourceManifest["lines"][number] = {
+        momentId: "speech-predispatch",
+        speakerId: "player",
+        text: "Hold your vote until dusk.",
+        synthesisText: "<soft>Hold your vote until dusk.</soft>",
+        context: "speech",
+        eventSequence: 6,
+        audiences: ["mystery", "omniscient"],
+      };
+      const source: AudioSourceManifest = {
+        version: 1,
+        gameId,
+        throughEventSequence: 6,
+        lines: [line],
+      };
+      const recipe = audioRecipe(line, voices.player);
+      const characters = audioCharacters(recipe.synthesisText);
+      const initialBudgetUsd = audioEstimateUsd(characters * 3);
+
+      const [track] = await db
+        .insert(schema.gameAudioTracks)
+        .values({
+          gameId,
+          mode: "backfill",
+          voices: await storeJson(voices),
+          manifest: await storeJson(source),
+          budgetUsd: initialBudgetUsd,
+          throughEventSequence: 6,
+        })
+        .returning();
+      const [clip] = await db
+        .insert(schema.gameAudioClips)
+        .values({
+          trackId: track!.id,
+          momentId: line.momentId,
+          sourceHash: audioSourceHash(line),
+          recipeHash: sha256StableJson(recipe),
+          recipe: await storeJson(recipe),
+        })
+        .returning();
+
+      // Intercept right after the 2nd transaction (attempt reservation commit) to abort before provider() is invoked
+      const preDispatchAbort = new AbortController();
+      let txCount = 0;
+      let observedReservedMidFlight = -1;
+      const proxiedDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: unknown[]) => {
+              txCount += 1;
+              const currentTx = txCount;
+              const out = await (Reflect.apply(target.transaction, target, args) as Promise<unknown>);
+              if (currentTx === 2) {
+                const [midTrack] = await target
+                  .select()
+                  .from(schema.gameAudioTracks)
+                  .where(eq(schema.gameAudioTracks.id, track!.id));
+                observedReservedMidFlight = midTrack!.reservedCharacters;
+                preDispatchAbort.abort(new DOMException("Terminated by SIGTERM", "AbortError"));
+              }
+              return out;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+      let providerCalls = 0;
+      const outcome = await runAudioTrack(
+        proxiedDb,
+        async () => {
+          providerCalls += 1;
+          throw new Error("provider() must not be called on pre-dispatch abort");
+        },
+        preDispatchAbort.signal,
+        track!.id,
+      );
+      await flushPendingCloudDispatches();
+
+      expect(outcome).toBe(false);
+      expect(providerCalls).toBe(0);
+      expect(observedReservedMidFlight).toBe(characters);
+
+      const [afterAbortTrack] = await db
+        .select()
+        .from(schema.gameAudioTracks)
+        .where(eq(schema.gameAudioTracks.id, track!.id));
+      expect(afterAbortTrack?.status).toBe("queued");
+      expect(afterAbortTrack?.reservedCharacters).toBe(0);
+      expect(afterAbortTrack?.budgetUsd).toBe(initialBudgetUsd);
+      expect(afterAbortTrack?.leaseId).toBeNull();
+      expect(afterAbortTrack?.error).toBeNull();
+
+      const [afterAbortClip] = await db
+        .select()
+        .from(schema.gameAudioClips)
+        .where(eq(schema.gameAudioClips.id, clip!.id));
+      expect(afterAbortClip?.status).toBe("pending");
+      expect(afterAbortClip?.attempts).toBe(0);
+      expect(afterAbortClip?.error).toBeNull();
+
+      const [attemptRow] = await db
+        .select()
+        .from(schema.gameAudioAttempts)
+        .where(eq(schema.gameAudioAttempts.clipId, clip!.id));
+      expect(attemptRow?.status).toBe("failed");
+      expect(attemptRow?.billableCharacters).toBe(0);
+      expect(await readJson(attemptRow!.evidence!)).toMatchObject({
+        aborted: true,
+        dispatched: false,
+      });
+      expect(sentSqs).toHaveLength(1);
+      expect(sentSqs[0]).toMatchObject({
+        delaySeconds: 5,
+        body: {
+          schema: "house.async-job.v1",
+          kind: "audio_track",
+          targetId: track!.id,
+        },
+      });
     } finally {
       if (oldBackend === undefined) delete process.env.INFLUENCE_STORAGE_BACKEND;
       else process.env.INFLUENCE_STORAGE_BACKEND = oldBackend;
