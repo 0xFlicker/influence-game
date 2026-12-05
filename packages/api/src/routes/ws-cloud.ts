@@ -168,11 +168,23 @@ export async function prunePreviousCloudWsBindings(
   );
 }
 
+export interface CloudWsRouteDeps {
+  getDueGamePublicationHead?: typeof getDueGamePublicationHead;
+  readDueGamePublicationSuffix?: typeof readDueGamePublicationSuffix;
+  getGameWatchState?: typeof getGameWatchState;
+}
+
 /**
  * Cloud API Gateway WebSocket ticket issuer (`GET /api/ws-ticket`, 0 DB queries)
  * and internal `subscribe` catch-up endpoint (`POST /api/internal/ws/catchup`).
  */
-export function createCloudWsRoutes(db: DrizzleDB) {
+export function createCloudWsRoutes(
+  db: DrizzleDB,
+  deps: CloudWsRouteDeps = {},
+) {
+  const readDueHead = deps.getDueGamePublicationHead ?? getDueGamePublicationHead;
+  const readDueSuffix = deps.readDueGamePublicationSuffix ?? readDueGamePublicationSuffix;
+  const readWatchState = deps.getGameWatchState ?? getGameWatchState;
   const app = new Hono();
 
   app.get("/api/ws-ticket", (c) => {
@@ -249,19 +261,22 @@ export function createCloudWsRoutes(db: DrizzleDB) {
 
     const gameId = gameRow.id;
 
-    const [state, publications, dueHead] = await Promise.all([
-      getGameWatchState(db, gameId),
-      readDueGamePublicationSuffix(db, gameId, { afterPublicationSequence }),
-      getDueGamePublicationHead(db, gameId),
-    ]);
-
-    if (afterPublicationSequence > dueHead) {
+    const initialDueHead = await readDueHead(db, gameId);
+    if (afterPublicationSequence > initialDueHead) {
       await closeCloudWsSocket(connectionId);
       return c.json({ error: "Publication cursor is ahead of the durable feed" }, 409);
     }
 
+    // Bind before reading the catch-up suffix so concurrent live publications and
+    // catch-up overlap rather than leaving a gap; GamePublicationBuffer deduplicates.
     await prunePreviousCloudWsBindings(connectionId, gameId);
     await bindCloudWsConnection(gameId, connectionId);
+
+    const [state, publications, dueHead] = await Promise.all([
+      readWatchState(db, gameId),
+      readDueSuffix(db, gameId, { afterPublicationSequence }),
+      readDueHead(db, gameId),
+    ]);
 
     for (const publication of publications) {
       const delivery = await postToCloudWsConnection(

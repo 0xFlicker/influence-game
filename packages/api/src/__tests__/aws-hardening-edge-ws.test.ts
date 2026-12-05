@@ -31,12 +31,17 @@ import {
   readApiRuntimeRole,
 } from "../services/game-execution-worker.js";
 import {
+  getDueGamePublicationHead,
+  readDueGamePublicationSuffix,
+} from "../services/game-publications.js";
+import {
   broadcastGamePublication,
   broadcastWatchStateAndFlush,
   disconnectCloudGameSockets,
   flushPendingCloudWsPushes,
   setCloudWsAdminHooksForTests,
   setViewerAvailableForTests,
+  type WsPublicationEvent,
 } from "../services/ws-manager.js";
 import { setupTestDB } from "./test-utils.js";
 
@@ -44,6 +49,13 @@ const repoRoot = resolve(import.meta.dir, "../../../..");
 const apiRoot = resolve(import.meta.dir, "../..");
 
 interface WebWsHelpersModule {
+  GamePublicationBuffer: new (
+    gameId: string,
+    afterPublicationSequence?: number,
+  ) => {
+    readonly cursor: number;
+    accept(event: WsPublicationEvent): WsPublicationEvent[];
+  };
   appendWsTicketToUrl(rawUrl: string, ticket: string | null | undefined): string;
   buildGameWebSocketUrl(
     wsBase: string,
@@ -431,7 +443,7 @@ if (openedUrls.length !== 1 || openedUrls[0] !== "wss://abc12345.execute-api.us-
     expect(hookExit).toBe(0);
   });
 
-  test("#12: /api/internal/ws/catchup validates cursor BEFORE binding and prunes previous game subscriptions", async () => {
+  test("#12: /api/internal/ws/catchup validates cursor BEFORE binding, binds BEFORE suffix catch-up, and prunes previous subscriptions", async () => {
     const db = await setupTestDB();
     const gameA = randomUUID();
     const gameB = randomUUID();
@@ -453,32 +465,59 @@ if (openedUrls.length !== 1 || openedUrls[0] !== "wss://abc12345.execute-api.us-
     const bound: Array<[string, string]> = [];
     const prunedCalls: Array<[string, string]> = [];
     const closedSockets: string[] = [];
+    const steps: string[] = [];
+    const deliveredPayloads: Array<{ connectionId: string; raw: string }> = [];
+    let simulatedPublications: WsPublicationEvent[] = [];
+    let onBindHook: (() => Promise<void>) | null = null;
 
     setCloudWsTransportForTests({
       async bindConnection(gameId, connectionId) {
+        steps.push(`bind:${connectionId}:${gameId}`);
         bound.push([gameId, connectionId]);
+        if (onBindHook) {
+          await onBindHook();
+        }
       },
       async deleteConnection() {},
-      async listConnections() {
-        return [];
+      async listConnections(gameId) {
+        return bound.filter(([gid]) => gid === gameId).map(([, cid]) => cid);
       },
-      async postToConnection() {
+      async postToConnection(connectionId, payload) {
+        deliveredPayloads.push({ connectionId, raw: payload });
         return "delivered";
       },
       async closeSocket(connectionId) {
+        steps.push(`close:${connectionId}`);
         closedSockets.push(connectionId);
       },
     });
     setCloudWsSubscriptionPrunerForTests(async (connectionId, keepGameId) => {
+      steps.push(`prune:${connectionId}:${keepGameId}`);
       prunedCalls.push([connectionId, keepGameId]);
     });
 
     const prevToken = process.env.HOUSE_WS_INTERNAL_TOKEN;
     process.env.HOUSE_WS_INTERNAL_TOKEN = "ws-internal-test-token";
     try {
-      const wsApp = createCloudWsRoutes(db);
+      const wsApp = createCloudWsRoutes(db, {
+        async getDueGamePublicationHead(innerDb, gameId, now) {
+          steps.push(`dueHead:${gameId}`);
+          if (simulatedPublications.length > 0 && gameId === gameA) {
+            return simulatedPublications.at(-1)!.publicationSequence;
+          }
+          return getDueGamePublicationHead(innerDb, gameId, now);
+        },
+        async readDueGamePublicationSuffix(innerDb, gameId, options) {
+          steps.push(`readSuffix:${gameId}`);
+          if (simulatedPublications.length > 0 && gameId === gameA) {
+            const after = options?.afterPublicationSequence ?? 0;
+            return simulatedPublications.filter((pub) => pub.publicationSequence > after);
+          }
+          return readDueGamePublicationSuffix(innerDb, gameId, options);
+        },
+      });
 
-      // Cursor ahead of feed (afterPublicationSequence: 5 > dueHead: 0) must 409 WITHOUT binding
+      // Cursor ahead of feed (afterPublicationSequence: 5 > dueHead: 0) must 409 WITHOUT binding or reading suffix
       const aheadRes = await wsApp.fetch(
         new Request("http://localhost/api/internal/ws/catchup", {
           method: "POST",
@@ -496,6 +535,81 @@ if (openedUrls.length !== 1 || openedUrls[0] !== "wss://abc12345.execute-api.us-
       expect(aheadRes.status).toBe(409);
       expect(bound).toEqual([]);
       expect(closedSockets).toContain("conn-ahead");
+      expect(steps).toEqual([`dueHead:${gameA}`, "close:conn-ahead"]);
+
+      // Valid subscribe binds strictly BEFORE readDueGamePublicationSuffix so concurrent
+      // publications overlap safely and GamePublicationBuffer deduplicates without sequence gaps.
+      steps.length = 0;
+      deliveredPayloads.length = 0;
+      const pub1: WsPublicationEvent = {
+        type: "publication",
+        gameId: gameA,
+        publicationSequence: 1,
+        turnSequence: 1,
+        payload: { type: "phase_change", phase: "LOBBY", round: 1, alivePlayers: ["p1", "p2"] },
+      };
+      const pub2: WsPublicationEvent = {
+        type: "publication",
+        gameId: gameA,
+        publicationSequence: 2,
+        turnSequence: 2,
+        payload: { type: "phase_change", phase: "WHISPER", round: 1, alivePlayers: ["p1", "p2"] },
+      };
+      simulatedPublications = [pub1];
+      setViewerAvailableForTests(async () => true);
+      onBindHook = async () => {
+        // Simulate publication #2 committing & broadcasting right after bindConnection
+        // and BEFORE readDueGamePublicationSuffix executes.
+        simulatedPublications = [pub1, pub2];
+        broadcastGamePublication(pub2);
+        await flushPendingCloudWsPushes();
+      };
+
+      const overlapRes = await wsApp.fetch(
+        new Request("http://localhost/api/internal/ws/catchup", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-house-ws-internal-token": "ws-internal-test-token",
+          },
+          body: JSON.stringify({
+            connectionId: "conn-overlap",
+            game: "ws-game-a",
+            afterPublicationSequence: 0,
+          }),
+        }),
+      );
+      expect(overlapRes.status).toBe(200);
+      onBindHook = null;
+      simulatedPublications = [];
+      bound.length = 0;
+      prunedCalls.length = 0;
+
+      const bindIdx = steps.indexOf(`bind:conn-overlap:${gameA}`);
+      const readSuffixIdx = steps.indexOf(`readSuffix:${gameA}`);
+      expect(steps[0]).toBe(`dueHead:${gameA}`);
+      expect(steps[1]).toBe(`prune:conn-overlap:${gameA}`);
+      expect(bindIdx).toBe(2);
+      expect(readSuffixIdx).toBeGreaterThan(bindIdx);
+
+      // Verify overlapping live push (seq 2) + catch-up suffix ([seq 1, seq 2]) deduplicates cleanly in GamePublicationBuffer
+      const webWsModulePath = resolve(
+        repoRoot,
+        "packages/web/src/app/games/[slug]/components/use-game-websocket.ts",
+      );
+      const { GamePublicationBuffer } = (await import(webWsModulePath)) as WebWsHelpersModule;
+      const clientBuffer = new GamePublicationBuffer(gameA, 0);
+      const acceptedSeqs: number[] = [];
+      for (const frame of deliveredPayloads.filter((f) => f.connectionId === "conn-overlap")) {
+        const parsed = JSON.parse(frame.raw) as { type?: string };
+        if (parsed.type === "publication") {
+          for (const accepted of clientBuffer.accept(parsed as WsPublicationEvent)) {
+            acceptedSeqs.push(accepted.publicationSequence);
+          }
+        }
+      }
+      expect(acceptedSeqs).toEqual([1, 2]);
+      expect(clientBuffer.cursor).toBe(2);
 
       // Valid subscribe binds and prunes previous subscriptions when switching games
       for (const slug of ["ws-game-a", "ws-game-b"]) {
