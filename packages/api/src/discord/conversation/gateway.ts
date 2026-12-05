@@ -38,7 +38,6 @@ const history = new Map<string, DmHistory>();
 const queue: DiscordMessage[] = [];
 let draining = false;
 let checkingAnnouncements = false;
-let announcementWakeDeferred = false;
 let closing = false;
 let activeSocket: WebSocket | undefined;
 let readySocket: WebSocket | undefined;
@@ -254,7 +253,6 @@ async function deliverAnnouncement(job: AnnouncementJob, socket: WebSocket): Pro
 async function checkAnnouncements(channelId: string): Promise<AnnouncementCheckOutcome> {
   const socket = readySocket;
   if (!socket || !announcementReady(socket) || draining || queue.length || checkingAnnouncements) {
-    announcementWakeDeferred = true;
     return "deferred";
   }
   checkingAnnouncements = true;
@@ -266,17 +264,14 @@ async function checkAnnouncements(channelId: string): Promise<AnnouncementCheckO
     }
     const { job: value } = await response.json() as { job?: unknown };
     if (value === null) {
-      announcementWakeDeferred = false;
       return "empty";
     }
     const job = readAnnouncementJob(value, channelId, house.origin);
     if (!job) throw new Error("Invalid Discord announcement job");
     // An inbound turn can start while the claim request is in flight. Release this unsent claim by lease expiry.
     if (draining || queue.length || !announcementReady(socket)) {
-      announcementWakeDeferred = true;
       return "deferred";
     }
-    announcementWakeDeferred = false;
     const handled = await drain({ job, socket });
     return handled ? "handled" : "deferred";
   } catch {
@@ -647,7 +642,6 @@ async function drain(announcement?: { job: AnnouncementJob; socket: WebSocket })
   }
   draining = false;
   if (closing) process.exit(0);
-  if (!announcement && announcementWakeDeferred && announcementChannel) void checkAnnouncements(announcementChannel);
   return announcementHandled;
 }
 
