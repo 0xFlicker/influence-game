@@ -147,3 +147,44 @@ test("malformed filters and cursor fail explicitly before returning a page", asy
   for (const query of ["limit=0", "limit=101", "limit=1.5", "kind=unknown", "status=in_progress", "attention=all", "cursor=bad", "extra=value", `search=${"a".repeat(201)}`])
     expect((await app.request(`/api/admin/production/library?${query}`, { headers: authorization })).status).toBe(400);
 });
+
+test("historical pre-V2 suspended visual Influence games do not 500 the library and fail closed on resume", async () => {
+  await influencePause("open-tan-ghost-legacy");
+  await db.update(schema.gameExecutionStates).set({
+    playerContinuityCapsules: [
+      {
+        version: 2,
+        playerId: "legacy-p1",
+        playerName: "Kimi K3",
+        compactStrategy: { lifecycle: "opening", baseline: null, deltas: [], priorEpoch: null, revision: 0 },
+        notes: [],
+        relationships: { allies: [], threats: [] },
+        powerActionMemory: [],
+        roundHistory: [],
+      },
+    ] as unknown as typeof schema.gameExecutionStates.$inferInsert["playerContinuityCapsules"],
+  }).where(eq(schema.gameExecutionStates.gameId, "open-tan-ghost-legacy"));
+
+  const authorization = await headers(["start_game"], ["producer"]);
+  const app = createVisualReplayProductionRoutes(db);
+
+  const response = await app.request("/api/admin/production/library?limit=25", { headers: authorization });
+  expect(response.status).toBe(200);
+  const page = await response.json() as Awaited<ReturnType<typeof readProductionLibrary>>;
+  expect(page.items.map(item => item.id)).toContain("open-tan-ghost-legacy");
+
+  const resume = await app.request("/api/admin/production/games/open-tan-ghost-legacy/visual/control", {
+    method: "POST",
+    headers: { ...authorization, "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "resume" }),
+  });
+  expect(resume.status).toBe(409);
+  expect((await resume.json() as { error: string }).error).toContain("Pre-cutover in-progress game continuity is unsupported");
+
+  const [savedGame] = await db.select().from(schema.games).where(eq(schema.games.id, "open-tan-ghost-legacy"));
+  expect(savedGame?.status).toBe("suspended");
+  expect(JSON.parse(savedGame!.config).visualPause).toEqual({
+    boundarySequence: 0,
+    reason: "Private preparation detail",
+  });
+});

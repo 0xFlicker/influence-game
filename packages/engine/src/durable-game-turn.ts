@@ -466,6 +466,15 @@ export function validateGameExecutionStateV1(
   return { ok: errors.length === 0, errors };
 }
 
+export function assertGameTurnHeadsV1(
+  value: unknown,
+): asserts value is GameTurnHeadsV1 {
+  const errors = validateHeads(value, "heads");
+  if (errors.length > 0) {
+    throw new Error(`Invalid durable turn heads: ${errors.join("; ")}`);
+  }
+}
+
 export function assertGameExecutionStateV1(
   value: unknown,
 ): asserts value is GameExecutionStateV1 {

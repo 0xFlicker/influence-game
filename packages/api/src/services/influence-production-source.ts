@@ -15,7 +15,7 @@ import { and, asc, eq, lte, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { getGameWatchReplayFrames } from "./game-watch-state.js";
-import { readGameExecutionState } from "./game-turn-commit.js";
+import { readGameExecutionHeads } from "./game-turn-commit.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { readViewerMedia } from "./visual-media-viewer.js";
 import { readInfluenceVisualPause } from "./visual-policy.js";
@@ -134,8 +134,8 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
     throw new InfluenceProductionSourceError("Production preview requires a completed game or a validated visual pause");
   if (supplied && supplied.gameId !== game.id) throw new InfluenceProductionSourceError("Production snapshot belongs to another game");
   const config = record(JSON.parse(game.config));
-  const [history, execution, seats, rows, committedTurns] = await Promise.all([
-    getPersistedGameEvents(db, game.id), readGameExecutionState(db, game.id),
+  const [history, executionHeads, seats, rows, committedTurns] = await Promise.all([
+    getPersistedGameEvents(db, game.id), readGameExecutionHeads(db, game.id),
     db.select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona }).from(schema.gamePlayers)
       .where(eq(schema.gamePlayers.gameId, game.id)).orderBy(asc(schema.gamePlayers.joinedAt), asc(schema.gamePlayers.id)),
     db.select().from(schema.transcripts).where(eq(schema.transcripts.gameId, game.id))
@@ -144,7 +144,7 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
       .from(schema.gameTurns).where(and(eq(schema.gameTurns.gameId, game.id), eq(schema.gameTurns.status, "committed"))),
   ]);
   if (history.status === "invalid") throw new InfluenceProductionSourceError("Influence accepted history is invalid");
-  if (execution && execution.heads.eventSequence !== history.lastTrustedSequence)
+  if (executionHeads && executionHeads.eventSequence !== history.lastTrustedSequence)
     throw new InfluenceProductionSourceError("Influence accepted event head changed");
   const throughEventSequence = supplied?.throughEventSequence ?? history.lastTrustedSequence;
   const complete = history.events.length ? replayCanonicalEvents(history.events.map(event => event.envelope)) : null;
@@ -155,12 +155,12 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
     throw new InfluenceProductionSourceError("Completed game has no retrospective completion proof");
   if (throughEventSequence > history.lastTrustedSequence || throughEventSequence !== 0 && !history.events.some(event => event.sequence === throughEventSequence))
     throw new InfluenceProductionSourceError("Production snapshot is outside the accepted event prefix");
-  const throughTurnSequence = supplied ? supplied.throughTurnSequence : execution?.heads.turnSequence ?? null;
-  if (execution) {
+  const throughTurnSequence = supplied ? supplied.throughTurnSequence : executionHeads?.turnSequence ?? null;
+  if (executionHeads) {
     // Only an older pinned boundary needs a commit document. The current head is relational.
-    const pinnedCommit = throughTurnSequence !== execution.heads.turnSequence && throughTurnSequence !== 0
+    const pinnedCommit = throughTurnSequence !== executionHeads.turnSequence && throughTurnSequence !== 0
       ? committedTurns.find(turn => turn.sequence === throughTurnSequence)?.result : null;
-    const expectedHead = throughTurnSequence === execution.heads.turnSequence ? execution.heads.eventSequence
+    const expectedHead = throughTurnSequence === executionHeads.turnSequence ? executionHeads.eventSequence
       : throughTurnSequence === 0 ? 0 : pinnedCommit ? (await readJson(pinnedCommit)).state.heads.eventSequence : undefined;
     if (throughTurnSequence === null || expectedHead !== throughEventSequence)
       throw new InfluenceProductionSourceError("Production snapshot is not an accepted turn boundary");

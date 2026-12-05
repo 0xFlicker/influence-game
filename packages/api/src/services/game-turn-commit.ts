@@ -31,7 +31,10 @@ import {
   toCanonicalDialogueV2,
 } from "./game-transcript-persistence.js";
 import { hashCanonicalEvent } from "./game-events.js";
-import { gameExecutionStateFromRow } from "./game-execution-state.js";
+import {
+  gameExecutionHeadsFromRow,
+  gameExecutionStateFromRow,
+} from "./game-execution-state.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { insertRetrospectiveInput } from "./game-retrospective-inputs.js";
 import {
@@ -374,6 +377,21 @@ export async function upgradeGameExecutionAuthority(
     await tx.insert(schema.gameExecutionStates).values(executionStateInsert(upgradedState));
     return structuredClone(upgradedState);
   });
+}
+
+export async function readGameExecutionHeads(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+): Promise<GameTurnHeadsV1 | null> {
+  const row = (await db.select({
+    committedTurnSequence: schema.gameExecutionStates.committedTurnSequence,
+    eventHeadSequence: schema.gameExecutionStates.eventHeadSequence,
+    eventHeadHash: schema.gameExecutionStates.eventHeadHash,
+    dialogueHeadSequence: schema.gameExecutionStates.dialogueHeadSequence,
+    publicationHeadSequence: schema.gameExecutionStates.publicationHeadSequence,
+  }).from(schema.gameExecutionStates)
+    .where(eq(schema.gameExecutionStates.gameId, gameId)).limit(1))[0];
+  return row ? gameExecutionHeadsFromRow(row) : null;
 }
 
 export async function readGameExecutionState(
