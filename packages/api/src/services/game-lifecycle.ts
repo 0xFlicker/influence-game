@@ -884,6 +884,7 @@ async function startGameWithOwner(
 
   // Create runner
   let runnerRef: GameRunner | undefined;
+  let hydratedEmbeddingsThroughHead: number | null = null;
   const runner = new GameRunner(agents, engineConfig, houseInterviewer, {
     gameId,
     ...(gameConfig.visualMode === true && createVisualGameRuntime(db, gameId, ownerEpoch)),
@@ -938,13 +939,21 @@ async function startGameWithOwner(
                 roster: seatMemoryRoster,
               });
             }
-            const refreshedEmbeddings = await loadGameMemoryEmbeddingsBySequence(
-              db,
-              gameId,
-              nextDialogueHead,
-            );
-            if (refreshedEmbeddings.size > 0 && runnerRef) {
-              runnerRef.setMemoryEmbeddings(refreshedEmbeddings);
+            const needsEmbeddingHydration =
+              entriesToIndex.length > 0
+              || hydratedEmbeddingsThroughHead !== nextDialogueHead;
+            if (needsEmbeddingHydration) {
+              const refreshedEmbeddings = await loadGameMemoryEmbeddingsBySequence(
+                db,
+                gameId,
+                nextDialogueHead,
+              );
+              if (refreshedEmbeddings.size > 0 && runnerRef) {
+                runnerRef.setMemoryEmbeddings(refreshedEmbeddings);
+              }
+              if (runnerRef) {
+                hydratedEmbeddingsThroughHead = nextDialogueHead;
+              }
             }
           } catch (indexError) {
             if (indexError instanceof MemoryReceiptPersistenceError) throw indexError;

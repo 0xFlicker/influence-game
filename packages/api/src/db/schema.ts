@@ -1542,6 +1542,12 @@ export const gameTurns = pgTable("game_turns", {
   `),
 ]);
 
+const xid8Column = customType<{ data: string; driverData: string }>({
+  dataType() {
+    return "xid8";
+  },
+});
+
 /** Ordered, durable viewer feed. Null availableAt holds terminal output. */
 export const gamePublications = pgTable("game_publications", {
   id: serial("id").primaryKey(),
@@ -1559,11 +1565,18 @@ export const gamePublications = pgTable("game_publications", {
   payload: jsonb("payload").notNull().$type<GamePublicationPayloadV1>(),
   availableAt: text("available_at"),
   createdAt: text("created_at").notNull().default(sql`now()::text`),
+  /** Transaction ID stamped by trigger on insert/update for MVCC-safe delta polling. */
+  mutationXid: xid8Column("mutation_xid").notNull().default(sql`pg_current_xact_id()`),
 }, (table) => [
   uniqueIndex("game_publications_game_sequence_unique").on(table.gameId, table.publicationSequence),
   uniqueIndex("game_publications_turn_ordinal_unique").on(table.turnId, table.turnPublicationOrdinal),
-  index("game_publications_available_idx").on(table.gameId, table.availableAt, table.publicationSequence),
+  index("game_publications_available_idx")
+    .on(table.gameId, table.publicationSequence, table.availableAt)
+    .where(sql`${table.availableAt} IS NOT NULL`),
   index("game_publications_due_idx").on(table.availableAt, table.gameId, table.publicationSequence),
+  index("game_publications_mutation_xid_idx")
+    .on(table.mutationXid, table.gameId, table.availableAt)
+    .where(sql`${table.availableAt} IS NOT NULL`),
   foreignKey({
     name: "game_publications_game_turn_fk",
     columns: [table.gameId, table.turnId],

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNull, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import {
   createEvaluationEmbeddingBudgetGuard,
   extractMentionedPlayerIds,
@@ -356,6 +356,7 @@ export async function searchGameMemoryIndex(
       schema.transcripts,
       and(
         eq(schema.transcripts.gameId, schema.gameMemoryIndex.gameId),
+        isNotNull(schema.transcripts.entrySequence),
         eq(schema.transcripts.entrySequence, schema.gameMemoryIndex.entrySequence),
       ),
     )
