@@ -1,0 +1,229 @@
+.panel {
+  position: relative;
+  overflow: hidden;
+  border-top: 1px solid rgba(226, 189, 126, 0.28);
+  border-bottom: 1px solid rgba(226, 189, 126, 0.16);
+  background:
+    radial-gradient(circle at 16% 24%, rgba(226, 189, 126, 0.12), transparent 48%),
+    linear-gradient(104deg, rgba(8, 8, 12, 0.94) 10%, rgba(12, 11, 16, 0.86) 56%, rgba(8, 8, 12, 0.94) 100%),
+    url("/agent-creation-hall.webp") center / cover no-repeat;
+  padding: clamp(1.5rem, 3vw, 2.5rem);
+  display: grid;
+  gap: 0.75rem;
+}
+
+.panelCompact {
+  padding: clamp(1.25rem, 2.4vw, 1.85rem);
+  border: 1px solid rgba(226, 189, 126, 0.22);
+  border-radius: 0.75rem;
+}
+
+.headerRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 0.9rem;
+}
+
+.eyebrow {
+  margin: 0;
+  color: #d8b578;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.wakeBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.2rem 0.6rem;
+  border: 1px solid rgba(226, 189, 126, 0.34);
+  background: rgba(226, 189, 126, 0.08);
+  color: #efd29c;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.wakeDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #e2bd7e;
+  box-shadow: 0 0 8px rgba(226, 189, 126, 0.65);
+  animation: wakePulse 1.8s ease-in-out infinite;
+}
+
+.heading {
+  margin: 0;
+  color: #f4efe6;
+  font-family: var(--font-display, Georgia, serif);
+  font-size: clamp(1.7rem, 3.2vw, 2.5rem);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.panelCompact .heading {
+  font-size: clamp(1.35rem, 2.3vw, 1.85rem);
+}
+
+.detail {
+  margin: 0;
+  max-width: 56ch;
+  color: #cfc6b8;
+  font-size: 0.94rem;
+  line-height: 1.55;
+}
+
+.meter {
+  position: relative;
+  height: 2px;
+  width: min(260px, 100%);
+  margin-top: 0.35rem;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.meterSweep {
+  position: absolute;
+  inset: 0 auto 0 -42%;
+  width: 42%;
+  background: linear-gradient(90deg, transparent, #e2bd7e 55%, #f5e2ba 80%, transparent);
+  animation: wakeSweep 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.childrenSlot {
+  margin-top: 1.5rem;
+}
+
+/* Compact inline wake notice rendered above skeletons or inside panels once waking */
+.inlineNotice {
+  display: grid;
+  gap: 0.45rem;
+  margin-bottom: 1.25rem;
+  padding: 0.9rem 1.1rem;
+  border: 1px solid rgba(226, 189, 126, 0.28);
+  border-left: 3px solid #e2bd7e;
+  background:
+    radial-gradient(circle at 8% 50%, rgba(226, 189, 126, 0.1), transparent 55%),
+    rgba(13, 12, 18, 0.9);
+  border-radius: 0.5rem;
+}
+
+.inlineTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.inlineTitle {
+  color: #f4efe6;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.inlineDetail {
+  margin: 0;
+  color: #cfc6b8;
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.inlineMeter {
+  position: relative;
+  height: 2px;
+  width: min(200px, 100%);
+  margin-top: 0.15rem;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* Recovery error panel */
+.errorCard {
+  position: relative;
+  overflow: hidden;
+  border-top: 1px solid rgba(226, 189, 126, 0.28);
+  border-bottom: 1px solid rgba(226, 189, 126, 0.16);
+  background:
+    radial-gradient(circle at 14% 20%, rgba(226, 189, 126, 0.11), transparent 46%),
+    linear-gradient(104deg, rgba(8, 8, 12, 0.95) 14%, rgba(12, 11, 16, 0.88) 60%, rgba(8, 8, 12, 0.95) 100%),
+    url("/agent-creation-hall.webp") center / cover no-repeat;
+  padding: clamp(1.5rem, 3vw, 2.5rem);
+  display: grid;
+  gap: 0.75rem;
+  max-width: 720px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.9rem 1.25rem;
+  margin-top: 0.45rem;
+}
+
+.primaryAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 1.25rem;
+  border: 1px solid rgba(226, 189, 126, 0.45);
+  background: #e2bd7e;
+  color: #111015;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, transform 140ms ease;
+}
+
+.primaryAction:hover {
+  background: #ebd09d;
+}
+
+.secondaryLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 44px;
+  color: #d8c8ae;
+  font-size: 0.88rem;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-color: rgba(226, 189, 126, 0.4);
+}
+
+.secondaryLink:hover {
+  color: #f5efe6;
+  text-decoration-color: #e2bd7e;
+}
+
+@keyframes wakeSweep {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(350%); }
+}
+
+@keyframes wakePulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meterSweep {
+    inset: 0;
+    width: 100%;
+    opacity: 0.5;
+    animation: none;
+  }
+
+  .wakeDot {
+    animation: none;
+    opacity: 1;
+  }
+}

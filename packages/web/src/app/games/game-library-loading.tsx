@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { Nav } from "@/components/nav";
+import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 import "./episodes.css";
 
 export function GameLibraryShell({ children }: { children: ReactNode }) {
@@ -15,6 +16,7 @@ export function GameLibraryShell({ children }: { children: ReactNode }) {
 
 export function GameLibrarySkeleton({ shelf, grid = false, toolbar = false }: { shelf?: string; grid?: boolean; toolbar?: boolean }) {
   return <section className="episode-shelf" role="status" aria-label={shelf ? `Loading ${shelf} games` : "Loading games"}>
+    {(toolbar || grid || !shelf) && <HouseWakeNotice active subject="the game library" />}
     {toolbar && <div className="episode-library-toolbar" aria-hidden="true">
       <span className="episode-skeleton-bar h-11 w-full sm:flex-1" />
       {[0, 1, 2].map(index => <span key={index} className="episode-skeleton-bar h-11 w-24 flex-1 sm:flex-none" />)}

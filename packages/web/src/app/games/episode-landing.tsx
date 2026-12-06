@@ -5,7 +5,7 @@ import { GameEntryError, GameEntryLoading } from "@/components/games/game-entry-
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
-import { getEpisodePreview, getGame, type EpisodePreview, type GameDetail } from "@/lib/api";
+import { getEpisodePreview, getGame, isDatabaseWakingError, type EpisodePreview, type GameDetail } from "@/lib/api";
 import { gameHighlightsHref, gameReplayHref, gameResultsHref } from "@/lib/game-links";
 import { consumeEpisodePlayback } from "@/lib/episode-media";
 import { gameDisplayName } from "@/lib/game-identity";
@@ -28,6 +28,7 @@ export function EpisodeLanding({ slug, initialGame }: { slug: string; initialGam
   const [game, setGame] = useState(initialGame);
   const [preview, setPreview] = useState<EpisodePreview | null>(null);
   const [gameError, setGameError] = useState(false);
+  const [gameErrorWaking, setGameErrorWaking] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [previewError, setPreviewError] = useState(false);
   const [ended, setEnded] = useState(false);
@@ -41,11 +42,18 @@ export function EpisodeLanding({ slug, initialGame }: { slug: string; initialGam
       return;
     }
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]);
     void getGame(slug, signal).then(value => {
-      if (!controller.signal.aborted) setGame(value);
-    }, () => {
-      if (!controller.signal.aborted) setGameError(true);
+      if (!controller.signal.aborted) {
+        setGame(value);
+        setGameError(false);
+        setGameErrorWaking(false);
+      }
+    }, err => {
+      if (!controller.signal.aborted) {
+        setGameError(true);
+        setGameErrorWaking(isDatabaseWakingError(err));
+      }
     });
     return () => controller.abort();
   }, [slug, initialGame, attempt]);
@@ -56,8 +64,9 @@ export function EpisodeLanding({ slug, initialGame }: { slug: string; initialGam
     void getEpisodePreview(slug).then(value => { if (active) setPreview(value); }, () => { if (active) setPreviewError(true); });
     return () => { active = false; };
   }, [slug, showEpisode]);
-  if (!game) return gameError ? <GameEntryError onRetry={() => {
+  if (!game) return gameError ? <GameEntryError waking={gameErrorWaking} onRetry={() => {
     setGameError(false);
+    setGameErrorWaking(false);
     setAttempt(value => value + 1);
   }} /> : <GameEntryLoading />;
   if (game.status === "waiting") return <InfluenceLobby initialGame={game} />;

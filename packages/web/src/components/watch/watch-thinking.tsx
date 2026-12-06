@@ -32,7 +32,7 @@ export function WatchThinking<C extends WatchCue>({director, cueKey, enabled, sp
     if (!enabled) return;
     const controller = new AbortController();
     director.setThinkingPending(cueKey, true);
-    void load(AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]))
+    void load(AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]))
       .then(text => { if (!controller.signal.aborted) {director.setThinking(cueKey, text);setError(null);} })
       .catch(() => { if (!controller.signal.aborted) {director.setThinking(cueKey, null);setError({key:errorKey,message:"Thinking could not be loaded for this turn."});} });
     return () => { controller.abort(); director.setThinkingPending(cueKey, false); };

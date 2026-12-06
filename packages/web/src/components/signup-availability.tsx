@@ -21,7 +21,7 @@ export function useSignupAvailability(nextAvailableAt?: string) {
     setChecking(true);
     setCheckedAt(Date.now());
     try {
-      const result = await getSignupAvailability(AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]));
+      const result = await getSignupAvailability(AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]));
       if (controller.signal.aborted) return;
       setStatus(result);
       setCheckedAt(Date.now());

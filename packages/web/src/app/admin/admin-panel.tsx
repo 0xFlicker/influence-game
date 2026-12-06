@@ -657,11 +657,19 @@ export function AdminPanel() {
   }, []);
 
   useEffect(() => {
-    fetchGames();
-    // Poll every 10s while active games exist
-    const interval = setInterval(fetchGames, 10000);
-    return () => clearInterval(interval);
+    void fetchGames();
   }, [fetchGames]);
+
+  const hasActiveAdminGames = games.some(
+    (game) => game.status === "waiting" || game.status === "in_progress",
+  );
+  useEffect(() => {
+    if (!hasActiveAdminGames) return;
+    const interval = setInterval(() => {
+      if (!document.hidden) void fetchGames();
+    }, 10000);
+    return () => clearInterval(interval);
+  }, [fetchGames, hasActiveAdminGames]);
 
   const filteredGames = filterAdminGames(games, filters);
   const byMostRecent = (left: AdminGameSummary, right: AdminGameSummary) =>

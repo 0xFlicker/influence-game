@@ -269,7 +269,6 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
   const [error, setError] = useState<string | null>(null);
   const [hasLoadedGames, setHasLoadedGames] = useState(false);
   const requestVersion = useRef(0);
-  const requestsInFlight = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const invalidateRequests = useCallback(() => { ++requestVersion.current; activeRequest.current?.abort(); }, []);
 
@@ -278,8 +277,7 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
     activeRequest.current?.abort();
     const controller = new AbortController();
     activeRequest.current = controller;
-    const timeout = setTimeout(() => controller.abort(), 20_000);
-    ++requestsInFlight.current;
+    const timeout = setTimeout(() => controller.abort(), 45_000);
     let requests: readonly [Promise<GameSummary[]>, Promise<WerewolfGameSummary[]>, Promise<SeasonIdentity[]>] | undefined;
     try {
       const loadWerewolf = includeWerewolf && enabledGameKinds().includes("werewolf");
@@ -292,27 +290,22 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
     } catch (err) {
       const aborted = controller.signal.aborted;
       // Promise.all rejects as soon as one request fails. Cancel its siblings
-      // and retain poll/unmount ownership until every request has settled.
+      // and retain unmount ownership until every request has settled.
       controller.abort();
       if (requests) await Promise.allSettled(requests);
       if (request === requestVersion.current) setError(aborted ? "Loading games took too long." : err instanceof Error ? err.message : "Failed to load games.");
     } finally {
       clearTimeout(timeout);
       if (activeRequest.current === controller) activeRequest.current = null;
-      --requestsInFlight.current;
       if (request === requestVersion.current) setLoading(false);
     }
   }, [includeWerewolf, showShelves, uncappedWerewolfSearch]);
 
   useEffect(() => {
     void refreshGames();
-    const interval = setInterval(() => {
-      if (requestsInFlight.current === 0) void refreshGames();
-    }, 10000);
 
     return () => {
       invalidateRequests();
-      clearInterval(interval);
     };
   }, [refreshGames, invalidateRequests]);
 

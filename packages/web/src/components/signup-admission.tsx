@@ -68,7 +68,7 @@ export function SignupAdmission({ children }: { children: ReactNode }) {
     if (!isSignupCampaignLinkCode(code)) return;
     history.replaceState(history.state, "", location.pathname + location.search);
     registerCampaignRedemption(providerAuthFetch("/api/auth/signup-campaign/session", {
-      method: "POST", credentials: "include", signal: AbortSignal.timeout(8000), body: JSON.stringify({ code }),
+      method: "POST", credentials: "include", signal: AbortSignal.timeout(45_000), body: JSON.stringify({ code }),
     }));
   }, []);
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { anonymousApiFetch } from "@/lib/api";
+import { anonymousApiFetch, isDatabaseWakingError } from "@/lib/api";
 import { decodePagedGamesPage, type PagedGameItem, type PagedGamesPage } from "@/lib/paged-games";
 
 /** Fetch the first bounded batch, then fetch further batches only on request. */
@@ -11,6 +11,7 @@ export function usePagedGames(query: string, initialPage?: PagedGamesPage) {
   const [loading, setLoading] = useState(!initialPage);
 
   const [error, setError] = useState<string | null>(null);
+  const [errorIsWaking, setErrorIsWaking] = useState(false);
   const [stateQuery, setStateQuery] = useState(query);
   const version = useRef(0), active = useRef<AbortController | null>(null), busy = useRef(false);
   const seededQuery = useRef(initialPage ? query : null);
@@ -20,11 +21,11 @@ export function usePagedGames(query: string, initialPage?: PagedGamesPage) {
     if (busy.current) return;
     const current = version.current, controller = new AbortController();
     active.current = controller; busy.current = true; retryRequest.current = { cursor, append };
-    setLoading(true); setError(null);
+    setLoading(true); setError(null); setErrorIsWaking(false);
     const params = new URLSearchParams(query);
     params.delete("cursor");
     if (cursor) params.set("cursor", cursor);
-    const timeout = setTimeout(() => controller.abort(), 20_000);
+    const timeout = setTimeout(() => controller.abort(), 45_000);
     try {
       const page = decodePagedGamesPage(await anonymousApiFetch<unknown>(`/api/public-games/page?${params}`, { cache: "no-store", signal: controller.signal }));
       if (version.current !== current) return;
@@ -38,6 +39,7 @@ export function usePagedGames(query: string, initialPage?: PagedGamesPage) {
       setNextCursor(page.nextCursor);
     } catch (cause) {
       if (version.current === current) {
+        setErrorIsWaking(isDatabaseWakingError(cause));
         setError(controller.signal.aborted ? "Loading games took too long." : cause instanceof Error ? cause.message : "Could not load games.");
       }
     } finally {
@@ -49,7 +51,7 @@ export function usePagedGames(query: string, initialPage?: PagedGamesPage) {
   useEffect(() => {
     const requestVersion = version;
     ++requestVersion.current; active.current?.abort(); active.current = null; busy.current = false;
-    setStateQuery(query); setError(null);
+    setStateQuery(query); setError(null); setErrorIsWaking(false);
     if (seededQuery.current === query) setLoading(false);
     else { seededQuery.current = null; setItems([]); setNextCursor(null); void request(null, false); }
     return () => { ++requestVersion.current; active.current?.abort(); active.current = null; busy.current = false; };
@@ -58,7 +60,7 @@ export function usePagedGames(query: string, initialPage?: PagedGamesPage) {
   const stale = stateQuery !== query;
   return {
     items: stale ? [] : items, nextCursor: stale ? null : nextCursor,
-    loading: stale || loading, error: stale ? null : error,
+    loading: stale || loading, error: stale ? null : error, errorIsWaking: stale ? false : errorIsWaking,
     loadMore: () => !stale && nextCursor !== null && !loading ? request(nextCursor, true) : Promise.resolve(),
     retry: () => !stale && !loading ? request(retryRequest.current.cursor, retryRequest.current.append) : Promise.resolve(),
     refresh: () => {

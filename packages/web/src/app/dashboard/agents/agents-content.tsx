@@ -11,6 +11,7 @@ import { AgentList, agentNeedsAttention, agentActivity, agentHasFullBody } from 
 import styles from "./agent-workspace.module.css";
 import { AgentWorkspacePanel } from "./agent-workspace-panel";
 import { AgentGenerations, useAgentGenerations } from "./agent-generations";
+import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 type Draft = { scope: string; name: string; updatedAt: string };
 export function AgentsContent() {
   const generations = useAgentGenerations();
@@ -21,6 +22,9 @@ export function AgentsContent() {
   const [archive, setArchive] = useState<SavedAgent | null>(null),
     [archiving, setArchiving] = useState(false),
     [actionError, setActionError] = useState<string | null>(null);
+  const hasActiveGenerations = generations.rows.some(
+    (row) => row.status === "queued" || row.status === "running",
+  );
   const collection = useQuery({
     queryKey: ["agent-collection", account?.id],
     enabled: authenticated,
@@ -31,9 +35,26 @@ export function AgentsContent() {
       ]);
       return { agents, drafts };
     },
-    refetchInterval: 5000,
+    refetchInterval: (query) => {
+      const hasInFlightAgentWork = query.state.data?.agents.some(
+        (agent) =>
+          agent.reviewState === "reviewing" ||
+          agent.visualActivity?.status === "queued" ||
+          agent.visualActivity?.status === "processing",
+      );
+      return hasInFlightAgentWork || hasActiveGenerations ? 5000 : false;
+    },
+    refetchIntervalInBackground: false,
     retry: false,
   });
+  const hadActiveGenerations = useRef(false);
+  const refetchCollection = collection.refetch;
+  useEffect(() => {
+    if (hadActiveGenerations.current && !hasActiveGenerations && authenticated) {
+      void refetchCollection();
+    }
+    hadActiveGenerations.current = hasActiveGenerations;
+  }, [hasActiveGenerations, authenticated, refetchCollection]);
   const agents = collection.data?.agents ?? [],
     drafts = collection.data?.drafts ?? [],
     loading = collection.isPending,
@@ -269,7 +290,13 @@ export function AgentsContent() {
           />
         </div>
         {loading ? (
-          <p role="status">Loading agents…</p>
+          <HouseColdStartState
+            compact
+            eyebrow="Your roster"
+            title="Loading agents…"
+            detail="Loading your saved characters and drafts."
+            wakingDetail="The House rests between visits. Waking your roster — usually ready in about 15 seconds."
+          />
         ) : (
           <AgentList
             agents={filtered}

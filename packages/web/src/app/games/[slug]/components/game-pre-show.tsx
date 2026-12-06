@@ -47,7 +47,7 @@ export function GamePreShow({ game, onGameUpdated }: {
       const controller = new AbortController();
       request = controller;
       try {
-        const next = await getGame(game.id, AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]));
+        const next = await getGame(game.id, AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]));
         if (!controller.signal.aborted) {
           setRefreshError(null);
           onGameUpdated(next);

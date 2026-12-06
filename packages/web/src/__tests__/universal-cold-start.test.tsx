@@ -1,0 +1,335 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { Window } from "happy-dom";
+import { AuthGate } from "../components/auth-gate";
+import {
+  HouseColdStartState,
+  HouseWakeNotice,
+} from "../components/cold-start/house-cold-start";
+import { GameEntryError } from "../components/games/game-entry-loading";
+import { SeasonsContent } from "../app/seasons/seasons-content";
+import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
+import {
+  DATABASE_WAKING_ERROR_CODE,
+  anonymousApiFetch,
+  apiFetch,
+} from "../lib/api";
+import {
+  beginHouseRequest,
+  configureHouseWakeThresholdsForTests,
+  getHouseWakeSnapshot,
+  markHouseWaking,
+  resetHouseWakeForTests,
+} from "../lib/house-wake";
+import {
+  ServerApiError,
+  isServerDatabaseWakingError,
+  serverApiFetch,
+} from "../lib/server-api";
+
+const domKeys = [
+  "window",
+  "document",
+  "navigator",
+  "HTMLElement",
+  "Element",
+  "Node",
+  "Event",
+  "localStorage",
+  "sessionStorage",
+] as const;
+const savedGlobals = new Map(
+  domKeys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+);
+const originalFetch = globalThis.fetch;
+const originalSetInterval = globalThis.setInterval;
+let dom: Window;
+
+function wakingResponse(retryAfter = 0): Response {
+  return Response.json(
+    {
+      error: "The House is waking up. Please try again in a moment.",
+      code: DATABASE_WAKING_ERROR_CODE,
+      retryable: true,
+    },
+    {
+      status: 503,
+      headers: {
+        "Retry-After": String(retryAfter),
+        "X-House-Db-State": "waking",
+      },
+    },
+  );
+}
+
+beforeEach(() => {
+  dom = new Window({ url: "http://localhost/games" });
+  for (const key of domKeys) {
+    Object.defineProperty(globalThis, key, {
+      configurable: true,
+      value: key === "window" ? dom : dom[key],
+    });
+  }
+  resetHouseWakeForTests();
+});
+
+afterEach(async () => {
+  await act(async () => {
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  resetHouseWakeForTests();
+  dom.close();
+  globalThis.fetch = originalFetch;
+  globalThis.setInterval = originalSetInterval;
+  for (const key of domKeys) {
+    const descriptor = savedGlobals.get(key);
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
+});
+
+describe("global House cold-start wake tracker and anonymousApiFetch", () => {
+  test("anonymousApiFetch retries GET on 503 database_waking with credentials:omit and updates global wake state", async () => {
+    let attempts = 0;
+    const seenCredentials: Array<RequestCredentials | undefined> = [];
+    let observedWakingDuringRetry = false;
+
+    globalThis.fetch = Object.assign(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        attempts += 1;
+        seenCredentials.push(init?.credentials);
+        if (attempts === 1) return wakingResponse(0);
+        observedWakingDuringRetry = getHouseWakeSnapshot().explicitWaking;
+        return Response.json({ items: [], nextCursor: null });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    const data = await anonymousApiFetch<{ items: unknown[]; nextCursor: null }>(
+      "/api/public-games/page?limit=20",
+    );
+    expect(data).toEqual({ items: [], nextCursor: null });
+    expect(attempts).toBe(2);
+    expect(seenCredentials).toEqual(["omit", "omit"]);
+    expect(observedWakingDuringRetry).toBe(true);
+    expect(getHouseWakeSnapshot()).toEqual({
+      phase: "idle",
+      waking: false,
+      explicitWaking: false,
+      inFlightCount: 0,
+    });
+  });
+
+  test("ignores zero-DB paths and advances in-flight DB requests through loading -> waking -> extended", async () => {
+    configureHouseWakeThresholdsForTests({ wakingMs: 25, extendedMs: 180 });
+
+    const endHealth = beginHouseRequest("/api/health");
+    const endWakeStatus = beginHouseRequest("/api/wake-status");
+    expect(getHouseWakeSnapshot().inFlightCount).toBe(0);
+    expect(getHouseWakeSnapshot().phase).toBe("idle");
+    endHealth();
+    endWakeStatus();
+
+    const endDb = beginHouseRequest("/api/seasons");
+    expect(getHouseWakeSnapshot().phase).toBe("loading");
+    expect(getHouseWakeSnapshot().waking).toBe(false);
+
+    await waitFor(
+      () => {
+        expect(getHouseWakeSnapshot().phase).toBe("waking");
+        expect(getHouseWakeSnapshot().waking).toBe(true);
+      },
+      { interval: 10 },
+    );
+
+    await waitFor(
+      () => {
+        expect(getHouseWakeSnapshot().phase).toBe("extended");
+      },
+      { interval: 10 },
+    );
+
+    endDb();
+    expect(getHouseWakeSnapshot().phase).toBe("idle");
+    expect(getHouseWakeSnapshot().waking).toBe(false);
+  });
+
+  test("serverApiFetch preserves database_waking code on ServerApiError", async () => {
+    globalThis.fetch = Object.assign(async () => wakingResponse(3), {
+      preconnect: originalFetch.preconnect,
+    });
+
+    let caught: unknown;
+    try {
+      await serverApiFetch("/api/championships/season-1");
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ServerApiError);
+    expect(isServerDatabaseWakingError(caught)).toBe(true);
+    expect((caught as ServerApiError).status).toBe(503);
+    expect((caught as ServerApiError).retryable).toBe(true);
+  });
+});
+
+describe("shared cold-start UI primitives and polling discipline", () => {
+  test("HouseColdStartState stays minimal on initial load and promotes immediately when explicit waking fires", async () => {
+    const view = render(
+      <HouseColdStartState
+        eyebrow="Your dashboard"
+        title="Opening your dashboard…"
+        detail="Loading your agents and game history."
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+
+    const root = view.getByTestId("house-cold-start-state");
+    expect(root.getAttribute("data-wait-stage")).toBe("initial");
+    expect(view.queryByTestId("house-cold-start-badge")).toBeNull();
+    expect(view.getByRole("heading", { name: "Opening your dashboard…" })).toBeTruthy();
+
+    act(() => {
+      markHouseWaking();
+    });
+
+    await waitFor(() => {
+      expect(root.getAttribute("data-wait-stage")).toBe("waking");
+    });
+    expect(view.getByTestId("house-cold-start-badge").textContent).toContain("Cold start");
+    expect(view.getByRole("heading", { name: "Waking The House…" })).toBeTruthy();
+  });
+
+  test("HouseWakeNotice stays hidden during warm loads and appears when waking", async () => {
+    const view = render(
+      <HouseWakeNotice
+        active
+        subject="the game library"
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+
+    expect(view.queryByTestId("house-wake-notice")).toBeNull();
+
+    act(() => {
+      markHouseWaking();
+    });
+
+    const notice = await view.findByTestId("house-wake-notice");
+    expect(notice.getAttribute("data-wait-stage")).toBe("waking");
+    expect(notice.textContent).toContain("Waking The House…");
+    expect(notice.textContent).toContain("Bringing the game library online");
+  });
+
+  test("AuthGate renders the first-class cold-start loading state while session hydrates", async () => {
+    const auth = {
+      ready: false,
+      authenticated: false,
+      account: null,
+      openSignIn: () => {},
+    } as InfluenceAuthState;
+
+    const view = render(
+      <InfluenceAuthContext.Provider value={auth}>
+        <AuthGate>
+          <p>Protected</p>
+        </AuthGate>
+      </InfluenceAuthContext.Provider>,
+    );
+
+    expect(view.getByTestId("house-cold-start-state")).toBeTruthy();
+    expect(view.getByRole("heading", { name: "Opening your House account…" })).toBeTruthy();
+
+    act(() => {
+      markHouseWaking();
+    });
+    await waitFor(() => {
+      expect(view.getByTestId("house-cold-start-badge")).toBeTruthy();
+    });
+  });
+
+  test("GameEntryError renders tailored cold-start recovery copy when waking is true", () => {
+    let retries = 0;
+    const view = render(
+      <InfluenceAuthContext.Provider
+        value={{ ready: true, authenticated: false, account: null } as InfluenceAuthState}
+      >
+        <GameEntryError
+          waking
+          onRetry={() => {
+            retries += 1;
+          }}
+        />
+      </InfluenceAuthContext.Provider>,
+    );
+
+    const card = view.getByTestId("house-cold-start-error");
+    expect(card.getAttribute("data-waking")).toBe("true");
+    expect(view.getByRole("heading", { name: "The House is still waking up." })).toBeTruthy();
+    view.getByRole("button", { name: "Try again" }).click();
+    expect(retries).toBe(1);
+  });
+
+  test("SeasonsContent does not register an idle 15-second background polling interval", async () => {
+    let fifteenSecondIntervals = 0;
+    const spyInterval = ((
+      callback: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (delay === 15_000) fifteenSecondIntervals += 1;
+      return originalSetInterval(callback, delay, ...args);
+    }) as typeof setInterval;
+    globalThis.setInterval = spyInterval;
+    dom.setInterval = spyInterval;
+
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path === "/api/seasons") {
+          return Response.json({
+            schemaVersion: 1,
+            seasons: [{ id: "s1", slug: "season-1", name: "Season 1", status: "active" }],
+          });
+        }
+        if (path === "/api/seasons/season-1") {
+          return Response.json({
+            schemaVersion: 2,
+            season: { id: "s1", slug: "season-1", name: "Season 1", status: "active" },
+            enrollment: {
+              agentsEntered: 15,
+              seatsPerDraw: 12,
+              nextDrawAt: "2026-11-28T00:00:00.000Z",
+            },
+            agentStandings: [],
+            architectStandings: [],
+            honors: null,
+            championships: [],
+          });
+        }
+        if (path === "/api/seasons/season-1/games") return Response.json({ games: [] });
+        if (path === "/api/free-queue") return Response.json({ acceptingSeasonId: "s1", userEntry: null });
+        throw new Error(`Unexpected request ${path}`);
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    const view = render(
+      <InfluenceAuthContext.Provider
+        value={{ ready: true, authenticated: false, account: null } as InfluenceAuthState}
+      >
+        <SeasonsContent />
+      </InfluenceAuthContext.Provider>,
+    );
+
+    await waitFor(() => {
+      expect(view.getByRole("heading", { name: "Season 1" })).toBeTruthy();
+    });
+    expect(fifteenSecondIntervals).toBe(0);
+
+    // Ensure apiFetch still works cleanly after explicit wake cycle.
+    const ping = await apiFetch<{ schemaVersion: number; seasons: unknown[] }>("/api/seasons");
+    expect(ping.seasons).toHaveLength(1);
+  });
+});

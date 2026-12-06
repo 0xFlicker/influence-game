@@ -27,11 +27,11 @@ function setup() {
   return () => render(<InfluenceAuthContext.Provider value={auth}><GamesBrowser /></InfluenceAuthContext.Provider>);
 }
 
-test("a fast sibling failure aborts the hanging request and keeps poll ownership until it settles", async () => {
-  const renderBrowser = setup(); let tick: (() => void) | undefined, releaseAbort: (() => void) | undefined;
+test("a fast sibling failure aborts the hanging request, does not poll in the background, and retries cleanly on demand", async () => {
+  const renderBrowser = setup(); let intervalCalls = 0, releaseAbort: (() => void) | undefined;
   let gamesRequests = 0, aborts = 0, seasonsRequests = 0;
   globalThis.setInterval = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
-    if (delay === 10_000) tick = () => callback(...args);
+    if (delay === 10_000) intervalCalls++;
     return originalInterval(callback, delay, ...args);
   }) as typeof setInterval;
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
@@ -53,13 +53,13 @@ test("a fast sibling failure aborts the hanging request and keeps poll ownership
   }) as typeof fetch;
   const view = renderBrowser();
   await waitFor(() => expect(aborts).toBe(1));
-  expect(tick).toBeDefined(); expect(releaseAbort).toBeDefined();
-  await act(async () => { tick!(); await Promise.resolve(); });
-  expect(gamesRequests).toBe(1);
+  expect(intervalCalls).toBe(0);
+  expect(releaseAbort).toBeDefined();
   await act(async () => { releaseAbort!(); });
   await view.findByText("Request failed (HTTP 503).");
   expect(view.queryByText("Loading games took too long.")).toBeNull();
-  await act(async () => { tick!(); });
+  const retryButton = view.getByRole("button", { name: "Try again" });
+  await act(async () => { retryButton.click(); });
   await waitFor(() => expect(gamesRequests).toBe(2));
   await waitFor(() => expect(view.queryByText("Request failed (HTTP 503).")).toBeNull());
 });
@@ -82,7 +82,7 @@ test("unmount aborts both active sibling requests", async () => {
 test("a real timeout still reports the timeout rather than a sibling failure", async () => {
   const renderBrowser = setup(); let timeout: (() => void) | undefined, started = 0;
   globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
-    if (delay === 20_000) timeout = () => callback(...args);
+    if (delay === 45_000) timeout = () => callback(...args);
     return originalTimeout(callback, delay, ...args);
   }) as typeof setTimeout;
   globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
@@ -117,4 +117,41 @@ test("a failed sibling cancels the uncapped Werewolf search request", async () =
   expect(aborted).toBe(1);
   expect(paths.some(path=>path.endsWith("/api/werewolf-search"))).toBe(true);
   expect(paths.some(path=>path.endsWith("/api/werewolf"))).toBe(false);
+});
+
+test("replacement request runs immediately when effect re-runs before an aborted request settles", async () => {
+  setup();
+  let releaseFirstAbort: (() => void) | undefined;
+  let gamesCalls = 0;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/games")) {
+      gamesCalls++;
+      if (gamesCalls === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            releaseFirstAbort = () => reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+      return Promise.resolve(Response.json([]));
+    }
+    if (url.endsWith("/api/seasons")) {
+      return Promise.resolve(Response.json({ schemaVersion: 1, seasons: [] }));
+    }
+    if (url.endsWith("/api/werewolf")) {
+      return Promise.resolve(Response.json([]));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }) as typeof fetch;
+
+  const auth = { ready: true, authenticated: false, account: null, hydrationError: false } as InfluenceAuthState;
+  const view = render(<InfluenceAuthContext.Provider value={auth}><GamesBrowser includeWerewolf={false} /></InfluenceAuthContext.Provider>);
+  await waitFor(() => expect(gamesCalls).toBe(1));
+  // Trigger effect cleanup + replacement while the first request has not yet settled its abort rejection.
+  view.rerender(<InfluenceAuthContext.Provider value={auth}><GamesBrowser includeWerewolf={true} /></InfluenceAuthContext.Provider>);
+  await waitFor(() => expect(gamesCalls).toBe(2));
+  await waitFor(() => expect(view.queryByText("Loading games")).toBeNull());
+  expect(releaseFirstAbort).toBeDefined();
+  await act(async () => { releaseFirstAbort!(); });
 });

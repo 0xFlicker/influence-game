@@ -18,6 +18,7 @@ import type { VisualFallbackImageModelId, VisualFallbackTrigger, VisualImageMode
 
 import { gamePathSegment } from "./game-links";
 import { apiErrorMessage, readApiErrorBody } from "./api-error-message";
+import { beginHouseRequest, markHouseWaking } from "./house-wake";
 import type { CreateGamePlayerCount } from "./game-creation";
 import type {
   CompletedGameResultsAvailabilityStatus as EngineCompletedGameResultsAvailabilityStatus,
@@ -129,17 +130,34 @@ function stagingGateHeaders(targetUrl: string): Record<string, string> {
 /** Public iframe reads never access device credentials, storage, or analytics. */
 export async function anonymousApiFetch<T>(path: string, options?: RequestInit): Promise<T> {
   const url = resolveApiUrl(path);
-  const response = await fetch(url, {
-    ...options,
-    credentials: "omit",
-    headers: {
-      Accept: "application/json",
-      ...stagingGateHeaders(url),
-      ...(options?.headers as Record<string, string> | undefined),
-    },
-  });
-  if (!response.ok) throw apiErrorFromResponse(response, await readApiErrorBody(response, true));
-  return response.json() as Promise<T>;
+  const method = (options?.method ?? "GET").toUpperCase();
+  const canRetryDatabaseWake = method === "GET" || method === "HEAD";
+  const endWake = beginHouseRequest(path);
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await fetch(url, {
+        ...options,
+        credentials: "omit",
+        headers: {
+          Accept: "application/json",
+          ...stagingGateHeaders(url),
+          ...(options?.headers as Record<string, string> | undefined),
+        },
+      });
+      if (response.ok) return response.json() as Promise<T>;
+      const text = await readApiErrorBody(response, true);
+      if (isDatabaseWakingResponse(response.status, text)) {
+        markHouseWaking();
+        if (canRetryDatabaseWake && attempt < MAX_DATABASE_WAKE_RETRIES) {
+          await waitForRetryDelay(databaseWakeRetryDelayMs(response), options?.signal);
+          continue;
+        }
+      }
+      throw apiErrorFromResponse(response, text);
+    }
+  } finally {
+    endWake();
+  }
 }
 
 export function apiFetch<T>(path: string, options?: RequestInit, decode?: (response: Response) => Promise<T>): Promise<T> {
@@ -248,39 +266,43 @@ async function unmeasuredApiFetch<T>(
   const canRetryDatabaseWake = method === "GET" || method === "HEAD";
 
   let res!: Response;
-  for (let attempt = 0; ; attempt += 1) {
-    observation.stage = "transport";
-    res = await fetch(url, {
-      ...options,
-      headers,
-    });
-    observation.response = res;
-    if (res.ok) break;
-    observation.stage = "http";
-    const text = await readApiErrorBody(res, true);
-    if (
-      canRetryDatabaseWake
-      && attempt < MAX_DATABASE_WAKE_RETRIES
-      && isDatabaseWakingResponse(res.status, text)
-    ) {
-      await waitForRetryDelay(databaseWakeRetryDelayMs(res), options?.signal);
-      continue;
+  const endWake = beginHouseRequest(path);
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      observation.stage = "transport";
+      res = await fetch(url, {
+        ...options,
+        headers,
+      });
+      observation.response = res;
+      if (res.ok) break;
+      observation.stage = "http";
+      const text = await readApiErrorBody(res, true);
+      if (isDatabaseWakingResponse(res.status, text)) {
+        markHouseWaking();
+        if (canRetryDatabaseWake && attempt < MAX_DATABASE_WAKE_RETRIES) {
+          await waitForRetryDelay(databaseWakeRetryDelayMs(res), options?.signal);
+          continue;
+        }
+      }
+      if (res.status === 401 && typeof window !== "undefined" && token && token === getAuthToken() && requestGeneration === window.localStorage.getItem("influence_auth_generation")) {
+        window.dispatchEvent(new CustomEvent("auth:expired"));
+      }
+      if (options?.method === 'POST' && typeof window !== 'undefined') {
+        let code:unknown;
+        try { code=(JSON.parse(text) as {code?:unknown}).code; } catch { code=undefined; }
+        if(requestIdentity && ['generation_exhausted','generation_paused','generation_throttled','generation_busy','generation_failed','invalid_request_id','generation_unavailable','anonymous_pool_busy'].includes(String(code))) window.sessionStorage.removeItem(requestIdentity);
+        if(code==='generation_exhausted'||code==='generation_paused') window.dispatchEvent(new CustomEvent('generation:contact',{detail:code}));
+      }
+      throw apiErrorFromResponse(res, text);
     }
-    if (res.status === 401 && typeof window !== "undefined" && token && token === getAuthToken() && requestGeneration === window.localStorage.getItem("influence_auth_generation")) {
-      window.dispatchEvent(new CustomEvent("auth:expired"));
-    }
-    if (options?.method === 'POST' && typeof window !== 'undefined') {
-      let code:unknown;
-      try { code=(JSON.parse(text) as {code?:unknown}).code; } catch { code=undefined; }
-      if(requestIdentity && ['generation_exhausted','generation_paused','generation_throttled','generation_busy','generation_failed','invalid_request_id','generation_unavailable','anonymous_pool_busy'].includes(String(code))) window.sessionStorage.removeItem(requestIdentity);
-      if(code==='generation_exhausted'||code==='generation_paused') window.dispatchEvent(new CustomEvent('generation:contact',{detail:code}));
-    }
-    throw apiErrorFromResponse(res, text);
+    observation.stage = "decode";
+    const result = decode ? await decode(res) : await res.json() as T;
+    if(requestIdentity) window.sessionStorage.removeItem(requestIdentity);
+    return result;
+  } finally {
+    endWake();
   }
-  observation.stage = "decode";
-  const result = decode ? await decode(res) : await res.json() as T;
-  if(requestIdentity) window.sessionStorage.removeItem(requestIdentity);
-  return result;
 }
 export function apiFetchMedia(path:string,options?:RequestInit):Promise<Blob> {
   return apiFetch<Blob>(path,options,response => response.blob());
