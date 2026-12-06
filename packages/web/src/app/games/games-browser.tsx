@@ -269,18 +269,15 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
   const [error, setError] = useState<string | null>(null);
   const [hasLoadedGames, setHasLoadedGames] = useState(false);
   const requestVersion = useRef(0);
-  const requestsInFlight = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const invalidateRequests = useCallback(() => { ++requestVersion.current; activeRequest.current?.abort(); }, []);
 
   const refreshGames = useCallback(async () => {
-    if (requestsInFlight.current > 0) return;
     const request = ++requestVersion.current;
     activeRequest.current?.abort();
     const controller = new AbortController();
     activeRequest.current = controller;
     const timeout = setTimeout(() => controller.abort(), 45_000);
-    ++requestsInFlight.current;
     let requests: readonly [Promise<GameSummary[]>, Promise<WerewolfGameSummary[]>, Promise<SeasonIdentity[]>] | undefined;
     try {
       const loadWerewolf = includeWerewolf && enabledGameKinds().includes("werewolf");
@@ -293,14 +290,13 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
     } catch (err) {
       const aborted = controller.signal.aborted;
       // Promise.all rejects as soon as one request fails. Cancel its siblings
-      // and retain poll/unmount ownership until every request has settled.
+      // and retain unmount ownership until every request has settled.
       controller.abort();
       if (requests) await Promise.allSettled(requests);
       if (request === requestVersion.current) setError(aborted ? "Loading games took too long." : err instanceof Error ? err.message : "Failed to load games.");
     } finally {
       clearTimeout(timeout);
       if (activeRequest.current === controller) activeRequest.current = null;
-      --requestsInFlight.current;
       if (request === requestVersion.current) setLoading(false);
     }
   }, [includeWerewolf, showShelves, uncappedWerewolfSearch]);

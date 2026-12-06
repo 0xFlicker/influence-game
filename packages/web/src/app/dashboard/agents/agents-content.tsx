@@ -36,14 +36,25 @@ export function AgentsContent() {
       return { agents, drafts };
     },
     refetchInterval: (query) => {
-      const hasReviewing = query.state.data?.agents.some(
-        (agent) => agent.reviewState === "reviewing",
+      const hasInFlightAgentWork = query.state.data?.agents.some(
+        (agent) =>
+          agent.reviewState === "reviewing" ||
+          agent.visualActivity?.status === "queued" ||
+          agent.visualActivity?.status === "processing",
       );
-      return hasReviewing || hasActiveGenerations ? 5000 : false;
+      return hasInFlightAgentWork || hasActiveGenerations ? 5000 : false;
     },
     refetchIntervalInBackground: false,
     retry: false,
   });
+  const hadActiveGenerations = useRef(false);
+  const refetchCollection = collection.refetch;
+  useEffect(() => {
+    if (hadActiveGenerations.current && !hasActiveGenerations && authenticated) {
+      void refetchCollection();
+    }
+    hadActiveGenerations.current = hasActiveGenerations;
+  }, [hasActiveGenerations, authenticated, refetchCollection]);
   const agents = collection.data?.agents ?? [],
     drafts = collection.data?.drafts ?? [],
     loading = collection.isPending,

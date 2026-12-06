@@ -118,3 +118,40 @@ test("a failed sibling cancels the uncapped Werewolf search request", async () =
   expect(paths.some(path=>path.endsWith("/api/werewolf-search"))).toBe(true);
   expect(paths.some(path=>path.endsWith("/api/werewolf"))).toBe(false);
 });
+
+test("replacement request runs immediately when effect re-runs before an aborted request settles", async () => {
+  setup();
+  let releaseFirstAbort: (() => void) | undefined;
+  let gamesCalls = 0;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/games")) {
+      gamesCalls++;
+      if (gamesCalls === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            releaseFirstAbort = () => reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+      return Promise.resolve(Response.json([]));
+    }
+    if (url.endsWith("/api/seasons")) {
+      return Promise.resolve(Response.json({ schemaVersion: 1, seasons: [] }));
+    }
+    if (url.endsWith("/api/werewolf")) {
+      return Promise.resolve(Response.json([]));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }) as typeof fetch;
+
+  const auth = { ready: true, authenticated: false, account: null, hydrationError: false } as InfluenceAuthState;
+  const view = render(<InfluenceAuthContext.Provider value={auth}><GamesBrowser includeWerewolf={false} /></InfluenceAuthContext.Provider>);
+  await waitFor(() => expect(gamesCalls).toBe(1));
+  // Trigger effect cleanup + replacement while the first request has not yet settled its abort rejection.
+  view.rerender(<InfluenceAuthContext.Provider value={auth}><GamesBrowser includeWerewolf={true} /></InfluenceAuthContext.Provider>);
+  await waitFor(() => expect(gamesCalls).toBe(2));
+  await waitFor(() => expect(view.queryByText("Loading games")).toBeNull());
+  expect(releaseFirstAbort).toBeDefined();
+  await act(async () => { releaseFirstAbort!(); });
+});
