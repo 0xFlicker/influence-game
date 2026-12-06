@@ -11,8 +11,11 @@ export function createStagingRenderProofAPI(options: {
   sql: ProofSQL; runId: string; identity: RenderProofIdentity; execution: RenderExecution;
   apiDigest: string; candidateSha: string; healthy: () => boolean; db?: DrizzleDB;
 }) {
-  if (options.execution.environment !== "staging" || options.execution.network !== "tailnet"
-    || options.execution.apiOrigin !== "https://influence-staging.tail8a79ed.ts.net"
+  const validStagingNetwork =
+    (options.execution.network === "direct" && options.execution.apiOrigin === undefined)
+    || (options.execution.network === "tailnet"
+      && options.execution.apiOrigin === "https://influence-staging.tail8a79ed.ts.net");
+  if (options.execution.environment !== "staging" || !validStagingNetwork
     || !/^sha256:[a-f0-9]{64}$/.test(options.apiDigest)
     || !/^[a-f0-9]{40}$/.test(options.candidateSha)
     || options.candidateSha !== options.identity.candidateSha) throw new Error("Staging proof release identity required");
