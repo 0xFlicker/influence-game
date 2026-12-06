@@ -495,8 +495,15 @@ describe("durable game publications", () => {
     `);
     const planText = JSON.stringify(explainRows[0]?.["QUERY PLAN"] ?? []);
     expect(planText).not.toContain("Seq Scan");
-    expect(planText).not.toContain("game_publications_available_idx");
-    expect(planText).toMatch(/game_publications_game_sequence_(available_idx|unique)/);
+    expect(planText).toMatch(/game_publications_(available_idx|game_sequence_unique)/);
+    const indexDef = await db.execute<{ indexdef: string }>(sql`
+      SELECT indexdef
+      FROM pg_indexes
+      WHERE schemaname = 'public'
+        AND tablename = 'game_publications'
+        AND indexname = 'game_publications_available_idx'
+    `);
+    expect(indexDef[0]?.indexdef).toContain("(game_id, publication_sequence, available_at)");
     const rootPlan = explainRows[0]?.["QUERY PLAN"]?.[0]?.Plan as { "Actual Rows"?: number } | undefined;
     expect(rootPlan?.["Actual Rows"]).toBe(0);
 

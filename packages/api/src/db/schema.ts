@@ -1570,7 +1570,7 @@ export const gamePublications = pgTable("game_publications", {
 }, (table) => [
   uniqueIndex("game_publications_game_sequence_unique").on(table.gameId, table.publicationSequence),
   uniqueIndex("game_publications_turn_ordinal_unique").on(table.turnId, table.turnPublicationOrdinal),
-  index("game_publications_game_sequence_available_idx")
+  index("game_publications_available_idx")
     .on(table.gameId, table.publicationSequence, table.availableAt)
     .where(sql`${table.availableAt} IS NOT NULL`),
   index("game_publications_due_idx").on(table.availableAt, table.gameId, table.publicationSequence),

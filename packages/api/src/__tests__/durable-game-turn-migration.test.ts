@@ -64,17 +64,16 @@ describe("durable game turn migration", () => {
       `));
       expect(executionRows[0]?.count).toBe(0);
 
-      const pubIndexes = await db.execute<{ indexname: string }>(sql.raw(`
-        SELECT indexname
+      const pubIndexes = await db.execute<{ indexname: string; indexdef: string }>(sql.raw(`
+        SELECT indexname, indexdef
         FROM pg_indexes
         WHERE schemaname = '${testSchema}'
           AND tablename = 'game_publications'
         ORDER BY indexname
       `));
-      const indexNames = [...pubIndexes].map((row) => row.indexname);
-      expect(indexNames).not.toContain("game_publications_available_idx");
-      expect(indexNames).toContain("game_publications_game_sequence_available_idx");
-      expect(indexNames).toContain("game_publications_mutation_xid_idx");
+      const indexByName = new Map([...pubIndexes].map((row) => [row.indexname, row.indexdef]));
+      expect(indexByName.get("game_publications_available_idx")).toContain("(game_id, publication_sequence, available_at)");
+      expect(indexByName.has("game_publications_mutation_xid_idx")).toBe(true);
 
       const mutationCol = await db.execute<{ data_type: string; udt_name: string }>(sql.raw(`
         SELECT data_type, udt_name

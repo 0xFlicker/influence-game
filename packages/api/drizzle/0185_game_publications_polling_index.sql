@@ -19,7 +19,7 @@ CREATE TRIGGER "game_publications_stamp_mutation_xid_trg"
 --> statement-breakpoint
 DROP INDEX IF EXISTS "game_publications_available_idx";
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "game_publications_game_sequence_available_idx"
+CREATE INDEX IF NOT EXISTS "game_publications_available_idx"
   ON "game_publications" USING btree ("game_id", "publication_sequence", "available_at")
   WHERE "available_at" IS NOT NULL;
 --> statement-breakpoint
