@@ -35,6 +35,7 @@ import {
   ApiError,
   generatePersonality,
   generateAnonymousCharacter,
+  getAnonymousCharacterUsage,
   type AgentGender,
   type CharacterImageDraft,
   type AgentProfileWriteParams,
@@ -335,7 +336,7 @@ export function AgentForm({
   useEffect(() => {
     if (!anonymous || !authReady) return;
     let active = true;
-    apiFetch<{ used: boolean }>("/api/agent-profiles/anonymous")
+    getAnonymousCharacterUsage()
       .then((result) => {
         if (active) setAnonymousUsed(result.used);
       })

@@ -56,7 +56,8 @@ import path from "node:path";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { eq, or } from "drizzle-orm";
-import { createDB, schema } from "./db/index.js";
+import { createDB, isTransientDatabaseWakeError, schema } from "./db/index.js";
+import { createDatabaseWakeController, databaseWakingResponse } from "./middleware/database-wake.js";
 import { calculateMigrationSet, runMigrations } from "./db/migrate.js";
 import { seedRBAC } from "./db/rbac-seed.js";
 import { createGameRoutes } from "./routes/games.js";
@@ -665,6 +666,7 @@ async function finishBackgroundRuntimeStartup(
 // ---------------------------------------------------------------------------
 
 const app = new Hono();
+const databaseWake = createDatabaseWakeController(db);
 app.use("*", async (_c, next) => {
   try {
     await next();
@@ -685,6 +687,10 @@ app.use(
 );
 app.onError((error, c) => {
   if (error instanceof HTTPException) return error.getResponse();
+  if (isTransientDatabaseWakeError(error)) {
+    databaseWake.invalidate();
+    return databaseWakingResponse(c, error);
+  }
   return c.json({ error: "The House API could not complete the request." }, 500);
 });
 const allowedCorsOrigins = new Set(getAllowedCorsOrigins());
@@ -698,9 +704,10 @@ app.use(
       return allowedCorsOrigins.has(origin) ? origin : null;
     },
     credentials: true,
-    exposeHeaders: [REQUEST_ID_HEADER, FAILURE_HEADER, "CF-Ray", "CF-Mitigated"],
+    exposeHeaders: [REQUEST_ID_HEADER, FAILURE_HEADER, "Retry-After", "CF-Ray", "CF-Mitigated"],
   }),
 );
+app.use("*", databaseWake.middleware);
 
 // Health check (both paths: /health for direct access, /api/health for reverse-proxy)
 const releaseRenderExecution = renderExecutionConfig();
@@ -861,6 +868,9 @@ const server = await listenBeforeRuntimeInitialization({
   listen: () => Bun.serve<WsConnectionData>({
     port,
     hostname,
+    // Bun's default 10s idleTimeout cuts off 0-ACU Aurora wakes (12-30s);
+    // align with CloudFront and Lambda's 60s HTTP timeout.
+    idleTimeout: 60,
     async fetch(req, server) {
       if (!acceptingRequests) {
         return new Response(unavailableMessage, {

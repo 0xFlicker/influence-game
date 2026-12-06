@@ -58,16 +58,31 @@ export function resolveDatabasePoolConfig(env: NodeJS.ProcessEnv = process.env):
   };
 }
 
+export function isServerlessDatabaseWakeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    env.HOUSE_RUNTIME_PLATFORM === "aws-lambda"
+    || Boolean(env.AWS_LAMBDA_FUNCTION_NAME?.trim())
+    || ["1", "true"].includes((env.DB_WAKE_ON_DEMAND ?? "").trim().toLowerCase())
+  );
+}
+
 const TRANSIENT_DATABASE_WAKE_CODES = new Set([
+  "57P01", // admin_shutdown (Aurora pause / restart / failover)
   "57P03", // cannot_connect_now (PostgreSQL starting / Aurora resuming)
+  "57P05", // idle_session_timeout (Aurora closed an idle pooled socket)
   "53300", // too_many_connections during initial scale-up
+  "08000", // connection_exception
+  "08004", // sqlserver_rejected_establishment_of_sqlconnection
   "08006", // connection_failure
   "08001", // sqlclient_unable_to_establish_sqlconnection
   "08003", // connection_does_not_exist
   "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
   "ETIMEDOUT",
   "CONNECT_TIMEOUT",
   "CONNECTION_CLOSED",
+  "CONNECTION_ENDED",
 ]);
 
 export function isTransientDatabaseWakeError(error: unknown): boolean {
@@ -103,8 +118,13 @@ export function isTransientDatabaseWakeError(error: unknown): boolean {
       || message.includes("paused cluster")
       || message.includes("resuming")
       || message.includes("connect_timeout")
+      || message.includes("connection_closed")
+      || message.includes("connection_ended")
       || message.includes("econnrefused")
+      || message.includes("econnreset")
       || message.includes("etimedout")
+      || message.includes("terminating connection due to administrator command")
+      || message.includes("terminating connection due to idle-session timeout")
     ) {
       return true;
     }
