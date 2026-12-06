@@ -3,13 +3,16 @@ WORKDIR /app
 
 # Install dependencies
 FROM base AS deps
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
 COPY package.json bun.lock bunfig.toml ./
 COPY packages/api/package.json packages/api/
 COPY packages/engine/package.json packages/engine/
 COPY packages/prompt-lab-protocol/package.json packages/prompt-lab-protocol/
 COPY packages/made-for-video/package.json packages/made-for-video/
 COPY packages/web/package.json packages/web/
-RUN bun install --frozen-lockfile --linker=isolated --ignore-scripts
+RUN bun install --frozen-lockfile --linker=isolated
 # Preserve Sharp and its locked native dependency closure outside the JS bundle.
 RUN mkdir /sharp-runtime \
   && cp -RL "$(dirname "$(readlink -f packages/api/node_modules/sharp)")/." /sharp-runtime/
