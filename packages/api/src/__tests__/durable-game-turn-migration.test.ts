@@ -7,6 +7,7 @@ import { setupTestDB } from "./test-utils.js";
 const MIGRATION_PATHS = [
   new URL("../../drizzle/0070_durable_game_turns.sql", import.meta.url),
   new URL("../../drizzle/0071_durable_game_turn_pacing.sql", import.meta.url),
+  new URL("../../drizzle/0185_game_publications_polling_index.sql", import.meta.url),
 ];
 
 describe("durable game turn migration", () => {
@@ -62,6 +63,27 @@ describe("durable game turn migration", () => {
         FROM "${testSchema}"."game_execution_states"
       `));
       expect(executionRows[0]?.count).toBe(0);
+
+      const pubIndexes = await db.execute<{ indexname: string }>(sql.raw(`
+        SELECT indexname
+        FROM pg_indexes
+        WHERE schemaname = '${testSchema}'
+          AND tablename = 'game_publications'
+        ORDER BY indexname
+      `));
+      const indexNames = [...pubIndexes].map((row) => row.indexname);
+      expect(indexNames).not.toContain("game_publications_available_idx");
+      expect(indexNames).toContain("game_publications_game_sequence_available_idx");
+      expect(indexNames).toContain("game_publications_mutation_xid_idx");
+
+      const mutationCol = await db.execute<{ data_type: string; udt_name: string }>(sql.raw(`
+        SELECT data_type, udt_name
+        FROM information_schema.columns
+        WHERE table_schema = '${testSchema}'
+          AND table_name = 'game_publications'
+          AND column_name = 'mutation_xid'
+      `));
+      expect(mutationCol[0]?.udt_name).toBe("xid8");
     } finally {
       await db.execute(sql.raw(`DROP SCHEMA "${testSchema}" CASCADE`));
     }
@@ -108,6 +130,14 @@ async function applyScopedMigration(db: DrizzleDB, testSchema: string): Promise<
       ]) {
         migration = migration.replaceAll(`"${table}"`, `"${testSchema}"."${table}"`);
       }
+      migration = migration.replaceAll(
+        `"game_publications_stamp_mutation_xid"`,
+        `"${testSchema}"."game_publications_stamp_mutation_xid"`,
+      );
+      migration = migration.replaceAll(
+        `DROP INDEX IF EXISTS "game_publications_available_idx"`,
+        `DROP INDEX IF EXISTS "${testSchema}"."game_publications_available_idx"`,
+      );
       migration = migration.replaceAll(`"public"."${testSchema}".`, `"${testSchema}".`);
       for (const table of ["games", "game_run_owners"]) {
         migration = migration.replaceAll(`"public"."${table}"`, `"${testSchema}"."${table}"`);

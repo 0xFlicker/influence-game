@@ -12,6 +12,7 @@ import {
   gt,
   isNotNull,
   lte,
+  sql,
 } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
@@ -442,12 +443,18 @@ export async function startDueGamePublicationRuntime(
   const now = options.now ?? (() => new Date());
   const logger = options.logger ?? console;
   const cursorByGameId = new Map<string, number>();
+  let safeXmin: string | null = null;
+  let lastPollNowIso: string | null = null;
   let stopped = false;
   let draining: Promise<number> | null = null;
 
   if (options.skipExistingAtStartup !== false) {
-    for (const gameId of await dueGameIds(db, now())) {
-      cursorByGameId.set(gameId, await getDueGamePublicationHead(db, gameId, now()));
+    const startupNowIso = now().toISOString();
+    const snapshot = await snapshotDueGamePublicationHeads(db, startupNowIso);
+    safeXmin = snapshot.snapshotXmin;
+    lastPollNowIso = startupNowIso;
+    for (const [gameId, headSequence] of snapshot.heads) {
+      cursorByGameId.set(gameId, headSequence);
     }
   }
 
@@ -455,14 +462,19 @@ export async function startDueGamePublicationRuntime(
     if (stopped) return 0;
     if (draining) return draining;
     draining = (async () => {
+      const tickNow = now();
+      const tickNowIso = tickNow.toISOString();
+      const discovery = safeXmin === null || lastPollNowIso === null
+        ? await discoverInitialDueGameIds(db, tickNowIso)
+        : await discoverDueGameIdsDelta(db, safeXmin, lastPollNowIso, tickNowIso);
       let released = 0;
-      for (const gameId of await dueGameIds(db, now())) {
+      for (const gameId of discovery.gameIds) {
         let cursor = cursorByGameId.get(gameId) ?? 0;
         while (!stopped) {
           const publications = await readDueGamePublications(db, gameId, {
             afterPublicationSequence: cursor,
             limit: batchSize,
-            now: now(),
+            now: tickNow,
           });
           if (publications.length === 0) break;
           for (const publication of publications) {
@@ -472,6 +484,12 @@ export async function startDueGamePublicationRuntime(
             released += 1;
           }
           if (publications.length < batchSize) break;
+        }
+      }
+      if (!stopped) {
+        safeXmin = discovery.snapshotXmin;
+        if (lastPollNowIso === null || tickNowIso > lastPollNowIso) {
+          lastPollNowIso = tickNowIso;
         }
       }
       return released;
@@ -498,13 +516,153 @@ export async function startDueGamePublicationRuntime(
   };
 }
 
-async function dueGameIds(db: DrizzleDB, now: Date): Promise<string[]> {
-  const rows = await db.selectDistinct({ gameId: schema.gamePublications.gameId })
-    .from(schema.gamePublications)
-    .where(and(
-      isNotNull(schema.gamePublications.availableAt),
-      lte(schema.gamePublications.availableAt, now.toISOString()),
-    ))
-    .orderBy(asc(schema.gamePublications.gameId));
-  return rows.map((row) => row.gameId);
+async function snapshotDueGamePublicationHeads(
+  db: DrizzleDB,
+  nowIso: string,
+): Promise<{ snapshotXmin: string; heads: Map<string, number> }> {
+  const rows = await db.execute<{
+    snapshot_xmin: string;
+    game_id: string | null;
+    head_sequence: number | null;
+  }>(sql`
+    WITH snap AS (
+      SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS snapshot_xmin
+    )
+    SELECT
+      snap.snapshot_xmin,
+      heads.game_id,
+      heads.head_sequence
+    FROM snap
+    LEFT JOIN (
+      SELECT
+        game_id,
+        max(publication_sequence)::int AS head_sequence
+      FROM game_publications
+      WHERE available_at IS NOT NULL
+        AND available_at <= ${nowIso}
+      GROUP BY game_id
+    ) heads ON true
+  `);
+  const heads = new Map<string, number>();
+  let snapshotXmin: string | null = null;
+  for (const row of rows) {
+    if (snapshotXmin === null) snapshotXmin = row.snapshot_xmin;
+    if (row.game_id !== null && row.head_sequence !== null) {
+      heads.set(row.game_id, Number(row.head_sequence));
+    }
+  }
+  if (snapshotXmin === null) {
+    throw new Error("Failed to read PostgreSQL snapshot xmin for game publications startup");
+  }
+  return { snapshotXmin, heads };
+}
+
+async function discoverInitialDueGameIds(
+  db: DrizzleDB,
+  nowIso: string,
+): Promise<{ snapshotXmin: string; gameIds: string[] }> {
+  const rows = await db.execute<{
+    snapshot_xmin: string;
+    game_id: string | null;
+  }>(sql`
+    WITH snap AS (
+      SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS snapshot_xmin
+    )
+    SELECT
+      snap.snapshot_xmin,
+      due.game_id
+    FROM snap
+    LEFT JOIN (
+      SELECT DISTINCT game_id
+      FROM game_publications
+      WHERE available_at IS NOT NULL
+        AND available_at <= ${nowIso}
+    ) due ON true
+    ORDER BY due.game_id ASC NULLS LAST
+  `);
+  const gameIds: string[] = [];
+  let snapshotXmin: string | null = null;
+  for (const row of rows) {
+    if (snapshotXmin === null) snapshotXmin = row.snapshot_xmin;
+    if (row.game_id !== null) gameIds.push(row.game_id);
+  }
+  if (snapshotXmin === null) {
+    throw new Error("Failed to read PostgreSQL snapshot xmin for due game publications");
+  }
+  return { snapshotXmin, gameIds };
+}
+
+async function discoverDueGameIdsDelta(
+  db: DrizzleDB,
+  safeXmin: string,
+  lastPollNowIso: string,
+  nowIso: string,
+): Promise<{ snapshotXmin: string; gameIds: string[] }> {
+  // Bound mutation_xid on both sides with pg_snapshot_xmax(pg_current_snapshot())
+  // (no row with xid >= xmax can be visible to the current snapshot) so even
+  // cached PostgreSQL generic plans estimate range selectivity and keep using
+  // game_publications_mutation_xid_idx instead of falling back to a Seq Scan.
+  const rows = nowIso > lastPollNowIso
+    ? await db.execute<{
+        snapshot_xmin: string;
+        game_id: string | null;
+      }>(sql`
+        WITH snap AS (
+          SELECT
+            pg_snapshot_xmin(pg_current_snapshot())::text AS snapshot_xmin,
+            pg_snapshot_xmax(pg_current_snapshot()) AS snapshot_xmax
+        )
+        SELECT
+          snap.snapshot_xmin,
+          changed.game_id
+        FROM snap
+        LEFT JOIN LATERAL (
+          SELECT game_id
+          FROM game_publications
+          WHERE mutation_xid >= ${safeXmin}::xid8
+            AND mutation_xid < snap.snapshot_xmax
+            AND available_at IS NOT NULL
+            AND available_at <= ${nowIso}
+          UNION
+          SELECT game_id
+          FROM game_publications
+          WHERE available_at IS NOT NULL
+            AND available_at > ${lastPollNowIso}
+            AND available_at <= ${nowIso}
+        ) changed ON true
+        ORDER BY changed.game_id ASC NULLS LAST
+      `)
+    : await db.execute<{
+        snapshot_xmin: string;
+        game_id: string | null;
+      }>(sql`
+        WITH snap AS (
+          SELECT
+            pg_snapshot_xmin(pg_current_snapshot())::text AS snapshot_xmin,
+            pg_snapshot_xmax(pg_current_snapshot()) AS snapshot_xmax
+        )
+        SELECT
+          snap.snapshot_xmin,
+          changed.game_id
+        FROM snap
+        LEFT JOIN LATERAL (
+          SELECT DISTINCT game_id
+          FROM game_publications
+          WHERE mutation_xid >= ${safeXmin}::xid8
+            AND mutation_xid < snap.snapshot_xmax
+            AND available_at IS NOT NULL
+            AND available_at <= ${nowIso}
+        ) changed ON true
+        ORDER BY changed.game_id ASC NULLS LAST
+      `);
+  const gameIds: string[] = [];
+  let snapshotXmin: string | null = null;
+  for (const row of rows) {
+    if (snapshotXmin === null) snapshotXmin = row.snapshot_xmin;
+    if (row.game_id !== null) gameIds.push(row.game_id);
+  }
+  if (snapshotXmin === null) {
+    throw new Error("Failed to read PostgreSQL snapshot xmin for delta game publications");
+  }
+  return { snapshotXmin, gameIds };
 }
