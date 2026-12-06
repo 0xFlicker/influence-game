@@ -252,7 +252,6 @@ async function unmeasuredApiFetch<T>(
     observation.stage = "transport";
     res = await fetch(url, {
       ...options,
-      ...(path === "/api/agent-profiles/anonymous" ? { credentials: "include" as const } : {}),
       headers,
     });
     observation.response = res;
@@ -2987,9 +2986,17 @@ export interface AnonymousCreationTurn {
   reply: string;
   profile: GeneratePersonalityResult | null;
 }
+export async function getAnonymousCharacterUsage(): Promise<{ used: boolean }> {
+  return apiFetch("/api/agent-profiles/anonymous", {
+    credentials: "include",
+  });
+}
 export async function generateAnonymousCharacter(message: string, creationTraitIds: AgentCreationTraitId[]): Promise<AnonymousCreationTurn> {
   return apiFetch("/api/agent-profiles/anonymous", {
-    method: "POST", body: JSON.stringify({ message, creationTraitIds }), signal: AbortSignal.timeout(60_000),
+    method: "POST",
+    credentials: "include",
+    body: JSON.stringify({ message, creationTraitIds }),
+    signal: AbortSignal.timeout(60_000),
   });
 }
 

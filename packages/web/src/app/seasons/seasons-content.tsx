@@ -126,6 +126,19 @@ export function SeasonsContent() {
       setGames([]); setGamesError(null); setDashboard(null); setEvents([]); setAgents([]); setQueue(null); setChoice(""); setEventChoice("");
       void refresh(slug, { background: false });
     } else {
+      if (!authenticated) {
+        setAgents([]);
+        setChoice("");
+        setEventChoice("");
+        setQueue(prev => prev ? {
+          ...prev,
+          userEntry: null,
+          eligibility: null,
+          ineligibilityReason: null,
+          promptEligible: false,
+          relevantGame: null,
+        } : prev);
+      }
       // Auth state hydration on the same season refreshes in place without resetting the visible page.
       void refresh(slug, { background: loadedSlug.current === slug });
     }
@@ -137,7 +150,7 @@ export function SeasonsContent() {
       detailAbort.current?.abort();
       window.clearInterval(timer);
     };
-  }, [slug, refresh]);
+  }, [slug, refresh, authenticated]);
 
   function selectSeason(value: string) {
     const url = new URL(window.location.href); url.searchParams.set("season", value);

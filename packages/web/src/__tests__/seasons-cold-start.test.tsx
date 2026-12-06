@@ -4,7 +4,13 @@ import { Window } from "happy-dom";
 import { SeasonsContent } from "../app/seasons/seasons-content";
 import { SeasonLoadingState } from "../app/seasons/season-loading-state";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
-import { ApiError, DATABASE_WAKING_ERROR_CODE, apiFetch } from "../lib/api";
+import {
+  ApiError,
+  DATABASE_WAKING_ERROR_CODE,
+  apiFetch,
+  generateAnonymousCharacter,
+  getAnonymousCharacterUsage,
+} from "../lib/api";
 
 const domKeys = [
   "window",
@@ -335,5 +341,104 @@ describe("Seasons page cold-start waiting and recovery experience", () => {
     await waitFor(() => {
       expect(dashboardCalls).toBe(2);
     });
+  });
+
+  test("clears account-specific season state immediately when authentication is lost, even if refresh fails", async () => {
+    let failRefreshes = false;
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path === "/api/seasons") return Response.json({ schemaVersion: 1, seasons: [activeSeason] });
+        if (failRefreshes) {
+          return new Response("Offline", { status: 502, headers: { "Content-Type": "text/plain" } });
+        }
+        if (path === "/api/seasons/season-one") {
+          return Response.json({
+            schemaVersion: 2,
+            season: activeSeason,
+            enrollment,
+            agentStandings: [],
+            architectStandings: [],
+            honors: null,
+            championships: [],
+          });
+        }
+        if (path === "/api/seasons/season-one/games") return Response.json({ games: [] });
+        if (path === "/api/free-queue") {
+          return Response.json({
+            acceptingSeasonId: "s1",
+            queuedCount: 2,
+            userEntry: {
+              agentProfileId: "agent-1",
+              agentName: "Mira Vale",
+              joinedAt: "2026-10-01T12:00:00.000Z",
+            },
+            eligibility: "eligible",
+            ineligibilityReason: null,
+            promptEligible: true,
+          });
+        }
+        if (path === "/api/agent-profiles") {
+          return Response.json([{ id: "agent-1", name: "Mira Vale", personaKey: "diplomat", persona: "Diplomat" }]);
+        }
+        throw new Error(`Unexpected request ${path}`);
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    const view = mountSeasons(true);
+    await waitFor(() => {
+      expect(view.getByRole("button", { name: "Leave queue" })).toBeTruthy();
+    });
+    expect(view.container.textContent).toContain("Mira Vale");
+
+    // Lose authentication while offline/failing background refresh:
+    // public season stays rendered, but account-specific queue/agent controls vanish immediately.
+    failRefreshes = true;
+    view.rerender(
+      <InfluenceAuthContext.Provider
+        value={{
+          ready: true,
+          authenticated: false,
+          account: null,
+        } as InfluenceAuthState}
+      >
+        <SeasonsContent />
+      </InfluenceAuthContext.Provider>,
+    );
+
+    await waitFor(() => {
+      expect(view.queryByRole("button", { name: "Leave queue" })).toBeNull();
+    });
+    expect(view.getByRole("heading", { name: "Season 1" })).toBeTruthy();
+    expect(view.container.textContent).not.toContain("Mira Vale");
+  });
+
+  test("passes credentials explicitly from anonymous-character callers instead of path-matching inside apiFetch", async () => {
+    const seen: Array<{ path: string; method: string; credentials: RequestCredentials | undefined }> = [];
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        seen.push({
+          path: new URL(String(input), "http://localhost").pathname,
+          method: init?.method ?? "GET",
+          credentials: init?.credentials,
+        });
+        if (init?.method === "POST") {
+          return Response.json({ reply: "Ready", profile: null });
+        }
+        return Response.json({ used: false });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    await getAnonymousCharacterUsage();
+    await generateAnonymousCharacter("A quiet schemer", []);
+    await apiFetch("/api/agent-profiles/anonymous");
+
+    expect(seen).toEqual([
+      { path: "/api/agent-profiles/anonymous", method: "GET", credentials: "include" },
+      { path: "/api/agent-profiles/anonymous", method: "POST", credentials: "include" },
+      { path: "/api/agent-profiles/anonymous", method: "GET", credentials: undefined },
+    ]);
   });
 });
