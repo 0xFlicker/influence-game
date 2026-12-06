@@ -62,6 +62,9 @@ function createTestApp(options: {
     return c.json({ schemaVersion: 1, seasons: [{ id: "s1", slug: "season-1" }] });
   });
   app.get("/api/auth/me", (c) => c.json({ id: "user-1" }));
+  app.get("/api/public/snapshots/seasons/bundle", (c) => c.json({ source: "snapshot" }));
+  app.get("/api/public/agents/:id", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/game-entries/:slug/card", (c) => c.json({ slug: c.req.param("slug") }));
 
   return { app, wake };
 }
@@ -310,6 +313,43 @@ describe("serverless Aurora database wake middleware", () => {
     const finished = await pending;
     expect(finished.status).toBe(200);
     expect(finished.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+  });
+
+  test("defers DB wake for S3 snapshot endpoints and metadata cards while still waking DB-backed /api/public/agents routes", async () => {
+    let probes = 0;
+    const { app, wake } = createTestApp({
+      db: {
+        async execute() {
+          probes += 1;
+          return [{ "?column?": 1 }];
+        },
+      },
+    });
+
+    const snap = await app.request("http://localhost/api/public/snapshots/seasons/bundle");
+    expect(snap.status).toBe(200);
+    expect(probes).toBe(0);
+
+    const cardMeta = await app.request("http://localhost/api/game-entries/alpha/card?view=metadata");
+    expect(cardMeta.status).toBe(200);
+    expect(probes).toBe(0);
+
+    // Explicit on-demand wake (used on S3 cache miss) probes once and transitions to warm.
+    expect(await wake.ensureReady()).toBe("woken");
+    expect(probes).toBe(1);
+    expect(await wake.ensureReady()).toBe("warm");
+    expect(probes).toBe(1);
+
+    // Non-metadata card and DB-backed /api/public/agents routes still wake proactively when cold.
+    wake.invalidate();
+    const agentRes = await app.request("http://localhost/api/public/agents/a1");
+    expect(agentRes.status).toBe(200);
+    expect(probes).toBe(2);
+
+    wake.invalidate();
+    const fullCardRes = await app.request("http://localhost/api/game-entries/alpha/card");
+    expect(fullCardRes.status).toBe(200);
+    expect(probes).toBe(3);
   });
 
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {

@@ -52,6 +52,7 @@ import {
 } from "../services/transcript-capture.js";
 import { getRedactedKernelHealth } from "../services/game-kernel-health.js";
 import { tryRefreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import { bindFreeGameToActiveSeason, getActiveSeason } from "../services/seasons.js";
 import {
   deferDailyFreePrompt,
@@ -425,6 +426,12 @@ export function createFreeQueueRoutes(db: DrizzleDB) {
     });
     if (!admission.drawn) return c.json(admission);
     await tryRefreshGameWatchStateSummary(db, gameId, "free_queue_draw");
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId,
+      gameSlug: slug,
+      seasonId: admission.seasonId,
+    });
 
     return c.json({
       drawn: true,
@@ -499,6 +506,12 @@ export function createFreeQueueRoutes(db: DrizzleDB) {
     const requested = await requestGameStart(db, game.id);
     if (!requested.ok) return c.json(gameOwnerClaimErrorBody(requested), requested.statusCode);
     await tryRefreshGameWatchStateSummary(db, game.id, "free_queue_start_requested");
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: game.id,
+      gameSlug: game.slug,
+      seasonId: game.seasonId,
+    });
 
     return c.json({
       started: true,

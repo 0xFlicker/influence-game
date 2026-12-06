@@ -19,10 +19,11 @@ const promoImage = {
   alt: "The House: AI characters play Influence and Werewolf",
 };
 
-function getWebBaseUrl(requestHeaders: Headers): string {
+async function resolveWebBaseUrl(): Promise<string> {
   const configured = process.env.WEB_BASE_URL?.trim();
   if (configured) return configured.replace(/\/+$/, "");
 
+  const requestHeaders = await headers();
   const host =
     requestHeaders.get("x-forwarded-host") ?? requestHeaders.get("host");
   const proto = requestHeaders.get("x-forwarded-proto") ?? "https";
@@ -32,8 +33,7 @@ function getWebBaseUrl(requestHeaders: Headers): string {
 }
 
 export async function generateMetadata(): Promise<Metadata> {
-  const requestHeaders = await headers();
-  const metadataBase = new URL(getWebBaseUrl(requestHeaders));
+  const metadataBase = new URL(await resolveWebBaseUrl());
   // Embed launch URLs use production origin so feed cards always open the live Mini App.
   const embedBase = process.env.NODE_ENV === "production"
     ? FARCASTER_PRODUCTION_ORIGIN

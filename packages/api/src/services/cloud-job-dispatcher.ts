@@ -39,7 +39,8 @@ export type AsyncJobKind =
   | "owner_learning_failure_outbox"
   | "discord_role_sync"
   | "discord_announcement"
-  | "wakeup_outbox_recovery";
+  | "wakeup_outbox_recovery"
+  | "public_projection_refresh";
 
 export interface CloudJobTransport {
   send(input: Omit<SendSqsMessageInput, "fetchFn" | "resolveCredentials">): Promise<{ messageId: string }>;

@@ -14,6 +14,7 @@ import {
   type AgentSummary,
 } from "./agent-profile-management.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { getActiveSeason } from "./seasons.js";
 import {
   admitOwnedSeatInTransaction,
@@ -318,6 +319,7 @@ export async function leaveQueue(
     };
   }
   const agent = result.agent!;
+  await refreshPublicProjectionsBestEffort(db, { kind: "queue_changed" });
 
   return {
     schemaVersion: 1,
@@ -351,7 +353,7 @@ export async function removeStandingDailyAgentByAdmin(
   db: DrizzleDB,
   userId: string,
 ): Promise<{ removed: boolean }> {
-  return db.transaction(async (tx) => {
+  const outcome = await db.transaction(async (tx) => {
     await acquireDailyFreeLocks(tx);
     const season = await requireActiveFreeSeason(tx);
     const entry = await getDailyFreeQueueEntry(tx, userId);
@@ -359,6 +361,10 @@ export async function removeStandingDailyAgentByAdmin(
     await upsertPromptSuppression(tx, userId, season.id, "admin_removed", null);
     return { removed: Boolean(entry) };
   });
+  if (outcome.removed) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "queue_changed" });
+  }
+  return outcome;
 }
 
 export async function listOpenGames(
@@ -443,6 +449,9 @@ async function joinDailyFreeQueue(
     });
     return { status: "queued" as const, entry: inserted };
   });
+  if (result.status !== "already-queued") {
+    await refreshPublicProjectionsBestEffort(db, { kind: "queue_changed" });
+  }
   const message = result.status === "already-queued"
     ? `${agent.displayName} is already queued for Daily Free.`
     : result.status === "switched"
@@ -513,6 +522,12 @@ async function joinOpenGame(
   }
   const game = admission.game;
   await tryRefreshGameWatchStateSummary(db, game.id, "mcp_open_game_joined");
+  await refreshPublicProjectionsBestEffort(db, {
+    kind: "game_changed",
+    gameId: game.id,
+    gameSlug: game.slug,
+    seasonId: game.seasonId,
+  });
 
   const refreshedAgent = (await getOwnedAgent(db, {
     userId: context.userId,

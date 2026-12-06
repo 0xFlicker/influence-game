@@ -28,6 +28,27 @@ const DATABASE_WAKE_BYPASS_PATHS = new Set([
 ]);
 
 /**
+ * Snapshot endpoints served from object storage (S3) bypass proactive DB wake
+ * so cache hits never wake a 0-ACU Aurora cluster. On a cache miss, the route
+ * explicitly invokes `controller.ensureReady()` before reading PostgreSQL.
+ */
+const DATABASE_WAKE_DEFERRED_PREFIXES = [
+  "/api/public/snapshots/",
+] as const;
+
+export function isDeferredDatabaseWakePath(path: string, queryView?: string | null): boolean {
+  if (DATABASE_WAKE_DEFERRED_PREFIXES.some((prefix) => path.startsWith(prefix))) {
+    return true;
+  }
+  // Social-card metadata reads (`?view=metadata`) check S3 completed-game
+  // projections first and wake PostgreSQL only on cache miss.
+  if (queryView === "metadata" && /^\/api\/game-entries\/[^/]+\/card$/.test(path)) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Default HTTP wake budget: covers typical 12-30s Aurora Serverless v2 0-ACU
  * resumes while finishing safely inside CloudFront's and Lambda's 60s timeout
  * (even after a ~4-5s Lambda cold init) so clients receive a structured 503
@@ -76,6 +97,7 @@ export interface DatabaseWakeStatus {
 
 export interface DatabaseWakeController {
   middleware: MiddlewareHandler;
+  ensureReady(): Promise<"warm" | "woken">;
   invalidate(): void;
   markReady(): void;
   status(): DatabaseWakeStatus;
@@ -118,7 +140,7 @@ export function createDatabaseWakeController(
   };
 
   const ensureReady = async (): Promise<"warm" | "woken"> => {
-    if (isWarm()) {
+    if (!enabled || isWarm()) {
       return "warm";
     }
     if (!inFlightWake) {
@@ -141,7 +163,11 @@ export function createDatabaseWakeController(
   };
 
   const middleware: MiddlewareHandler = async (c, next) => {
-    if (c.req.method === "OPTIONS" || DATABASE_WAKE_BYPASS_PATHS.has(c.req.path)) {
+    if (
+      c.req.method === "OPTIONS"
+      || DATABASE_WAKE_BYPASS_PATHS.has(c.req.path)
+      || isDeferredDatabaseWakePath(c.req.path, c.req.query("view"))
+    ) {
       await next();
       return;
     }
@@ -171,6 +197,7 @@ export function createDatabaseWakeController(
 
   return {
     middleware,
+    ensureReady,
     invalidate,
     markReady,
     status,

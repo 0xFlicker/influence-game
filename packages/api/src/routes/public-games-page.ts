@@ -20,53 +20,87 @@ function parse(query: URLSearchParams): { filter: PublicGamesFilter; cursor: str
 }
 
 type Selected = { game: typeof schema.games.$inferSelect; rank: number; time: string | null };
-type Item = { kind:"influence"; game:Awaited<ReturnType<typeof readPublicInfluenceSummaries>>[number] } | { kind:"werewolf"; game:Awaited<ReturnType<typeof readPublicWerewolfSummaries>>[number] };
+export type PublicGamesPageItem =
+  | { kind: "influence"; game: Awaited<ReturnType<typeof readPublicInfluenceSummaries>>[number] }
+  | { kind: "werewolf"; game: Awaited<ReturnType<typeof readPublicWerewolfSummaries>>[number] };
+
+export interface PublicGamesPageResult {
+  items: PublicGamesPageItem[];
+  nextCursor: string | null;
+}
+
+export class InvalidPublicGamesQueryError extends Error {
+  constructor(message = "Invalid game page query") {
+    super(message);
+    this.name = "InvalidPublicGamesQueryError";
+  }
+}
+
+export async function readPublicGamesPage(
+  db: DrizzleDB,
+  searchParams: URLSearchParams,
+): Promise<PublicGamesPageResult> {
+  let request: ReturnType<typeof parse>;
+  let position: PublicGamesPosition | null;
+  try {
+    request = parse(searchParams);
+    position = request.cursor ? decodePublicGamesCursor(request.filter, request.cursor) : null;
+    if (request.cursor && !position) throw new Error("Invalid cursor");
+  } catch {
+    throw new InvalidPublicGamesQueryError();
+  }
+  const { filter } = request;
+  const kinds = enabledGameKinds().filter(kind => filter.kind === "all" || filter.kind === kind);
+  if (!kinds.length) return { items: [], nextCursor: null };
+  const g = schema.games;
+  const rawTime = sql`public.public_game_sort_time(CASE ${g.status} WHEN 'completed' THEN ${g.endedAt} ELSE ${g.createdAt} END)`;
+  const rank = sql<number>`CASE ${g.status} WHEN 'waiting' THEN 0 WHEN 'in_progress' THEN -1 WHEN 'suspended' THEN -2 WHEN 'completed' THEN -3 ELSE -4 END`;
+  const sort = sql`coalesce(${rawTime},'-infinity'::timestamptz)`;
+  const predicates: SQL[] = [inArray(g.gameKind, kinds), isNull(g.hiddenAt), sql`public.public_game_is_public(${g.config})`];
+  if (filter.status === "nonwaiting") predicates.push(ne(g.status, "waiting"));
+  else if (filter.status !== "all") predicates.push(eq(g.status, filter.status));
+  if (filter.collection === "public") predicates.push(or(eq(g.gameKind, "werewolf"), isNull(g.seasonId))!);
+  if (filter.collection === "season") predicates.push(and(eq(g.gameKind, "influence"), eq(g.seasonId, filter.season!))!);
+  if (filter.category === "free") predicates.push(and(eq(g.gameKind, "influence"), isNull(g.seasonId), eq(g.trackType, "free"))!);
+  if (filter.category === "custom") predicates.push(or(eq(g.gameKind, "werewolf"), and(eq(g.gameKind, "influence"), isNull(g.seasonId), eq(g.trackType, "custom")))!);
+  if (filter.category.startsWith("season:")) predicates.push(and(eq(g.gameKind, "influence"), eq(g.seasonId, filter.category.slice(7)))!);
+  if (filter.excludeSeason) predicates.push(sql`${g.seasonId} IS DISTINCT FROM ${filter.excludeSeason}`);
+  const budget = request.limit;
+  return db.transaction(async tx => {
+    await tx.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
+    const selection = { game: g, rank, time: sql<string | null>`CASE WHEN ${rawTime} IS NULL THEN NULL ELSE to_char(${rawTime} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END` };
+    const seek = position ? sql`(${rank},${sort},${g.id} COLLATE "C") < (${position.rank},coalesce(${position.time}::timestamptz,'-infinity'::timestamptz),${position.id} COLLATE "C")` : undefined;
+    const rows: Selected[] = await tx.select(selection).from(g).where(and(...predicates, seek))
+      .orderBy(sql`${rank} DESC`, sql`${sort} DESC`, sql`${g.id} COLLATE "C" DESC`).limit(budget + 1);
+    const candidates = rows.slice(0, budget), source = candidates.map(row => row.game);
+    const [influence, wolves] = await Promise.all([
+      readPublicInfluenceSummaries(tx, source.filter(game => game.gameKind === "influence"), { includeEpisodeNumbers: false, includeKernelHealth: false }),
+      readPublicWerewolfSummaries(tx, source.filter(game => game.gameKind === "werewolf").map(game => ({ id: game.id, slug: game.slug, status: game.status, gameKind: game.gameKind, seasonId: game.seasonId, config: game.config, createdAt: game.createdAt, endedAt: game.endedAt, playerCount: game.maxPlayers })), { includeEpisodeNumbers: false }),
+    ]);
+    const byId = new Map<string, PublicGamesPageItem>([...influence.map(game => [game.id, { kind: "influence" as const, game }] as const), ...wolves.map(game => [game.id, { kind: "werewolf" as const, game }] as const)]);
+    const items: PublicGamesPageItem[] = []; let consumed = 0;
+    for (const row of candidates) { const item = byId.get(row.game.id); consumed++; if (item) items.push(item); if (items.length === budget) break; }
+    const last = candidates[consumed - 1];
+    const nextCursor = last && (consumed < candidates.length || rows.length > budget) ? encodePublicGamesCursor(filter, { rank: last.rank, time: last.time, id: last.game.id }) : null;
+    return { items, nextCursor };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
 
 /** Public direct seek; no user credentials, global totals or automatic page traversal. */
 export function createPublicGamesPageRoutes(db: DrizzleDB) {
-  const app=new Hono();
-  app.get("/api/public-games/page",async c=>{
-    c.header("Cache-Control","private, no-store");
-    let request: ReturnType<typeof parse>, position: PublicGamesPosition | null;
-    try { request=parse(new URL(c.req.url).searchParams); position=request.cursor ? decodePublicGamesCursor(request.filter,request.cursor) : null; if (request.cursor && !position) throw new Error("Invalid cursor"); }
-    catch { return c.json({error:"Invalid game page query"},400); }
-    const {filter}=request, kinds=enabledGameKinds().filter(kind=>filter.kind==="all" || filter.kind===kind);
-    if (!kinds.length) return c.json({items:[],nextCursor:null});
-    const g=schema.games;
-    const rawTime=sql`public.public_game_sort_time(CASE ${g.status} WHEN 'completed' THEN ${g.endedAt} ELSE ${g.createdAt} END)`;
-    const rank=sql<number>`CASE ${g.status} WHEN 'waiting' THEN 0 WHEN 'in_progress' THEN -1 WHEN 'suspended' THEN -2 WHEN 'completed' THEN -3 ELSE -4 END`;
-    const sort=sql`coalesce(${rawTime},'-infinity'::timestamptz)`;
-    const predicates: SQL[]=[inArray(g.gameKind,kinds),isNull(g.hiddenAt),sql`public.public_game_is_public(${g.config})`];
-    if (filter.status==="nonwaiting") predicates.push(ne(g.status,"waiting"));
-    else if (filter.status!=="all") predicates.push(eq(g.status,filter.status));
-    if (filter.collection==="public") predicates.push(or(eq(g.gameKind,"werewolf"),isNull(g.seasonId))!);
-    if (filter.collection==="season") predicates.push(and(eq(g.gameKind,"influence"),eq(g.seasonId,filter.season!))!);
-    if (filter.category==="free") predicates.push(and(eq(g.gameKind,"influence"),isNull(g.seasonId),eq(g.trackType,"free"))!);
-    if (filter.category==="custom") predicates.push(or(eq(g.gameKind,"werewolf"),and(eq(g.gameKind,"influence"),isNull(g.seasonId),eq(g.trackType,"custom")))!);
-    if (filter.category.startsWith("season:")) predicates.push(and(eq(g.gameKind,"influence"),eq(g.seasonId,filter.category.slice(7)))!);
-    if (filter.excludeSeason) predicates.push(sql`${g.seasonId} IS DISTINCT FROM ${filter.excludeSeason}`);
-    const budget=request.limit;
+  const app = new Hono();
+  app.get("/api/public-games/page", async c => {
+    c.header("Cache-Control", "private, no-store");
     try {
-      const result=await db.transaction(async tx=>{
-        await tx.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
-        const selection={game:g,rank,time:sql<string|null>`CASE WHEN ${rawTime} IS NULL THEN NULL ELSE to_char(${rawTime} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`};
-        const seek=position ? sql`(${rank},${sort},${g.id} COLLATE "C") < (${position.rank},coalesce(${position.time}::timestamptz,'-infinity'::timestamptz),${position.id} COLLATE "C")` : undefined;
-        const rows: Selected[]=await tx.select(selection).from(g).where(and(...predicates,seek))
-          .orderBy(sql`${rank} DESC`,sql`${sort} DESC`,sql`${g.id} COLLATE "C" DESC`).limit(budget+1);
-        const candidates=rows.slice(0,budget), source=candidates.map(row=>row.game);
-        const [influence,wolves]=await Promise.all([
-          readPublicInfluenceSummaries(tx,source.filter(game=>game.gameKind==="influence"),{includeEpisodeNumbers:false,includeKernelHealth:false}),
-          readPublicWerewolfSummaries(tx,source.filter(game=>game.gameKind==="werewolf").map(game=>({id:game.id,slug:game.slug,status:game.status,gameKind:game.gameKind,seasonId:game.seasonId,config:game.config,createdAt:game.createdAt,endedAt:game.endedAt,playerCount:game.maxPlayers})),{includeEpisodeNumbers:false}),
-        ]);
-        const byId=new Map<string,Item>([...influence.map(game=>[game.id,{kind:"influence" as const,game}] as const),...wolves.map(game=>[game.id,{kind:"werewolf" as const,game}] as const)]);
-        const items:Item[]=[]; let consumed=0;
-        for (const row of candidates) { const item=byId.get(row.game.id); consumed++; if (item) items.push(item); if (items.length===budget) break; }
-        const last=candidates[consumed-1];
-        const nextCursor=last && (consumed<candidates.length || rows.length>budget) ? encodePublicGamesCursor(filter,{rank:last.rank,time:last.time,id:last.game.id}) : null;
-        return {items,nextCursor};
-      },{isolationLevel:"repeatable read",accessMode:"read only"});
+      const result = await readPublicGamesPage(db, new URL(c.req.url).searchParams);
       return c.json(result);
-    } catch (error) { console.error("[public-games] page read failed",error instanceof Error ? error.message : error); return c.json({error:"Could not load games"},503); }
+    } catch (error) {
+      if (error instanceof InvalidPublicGamesQueryError) {
+        return c.json({ error: error.message }, 400);
+      }
+      console.error("[public-games] page read failed", error instanceof Error ? error.message : error);
+      return c.json({ error: "Could not load games" }, 503);
+    }
   });
   return app;
 }

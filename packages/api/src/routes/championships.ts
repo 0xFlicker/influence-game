@@ -17,6 +17,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { ChampionshipError, configureChampionshipDraft, createChampionshipDraft, lockChampionshipRoster, publishChampionship, readChampionship } from "../services/championships.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import { correctAwardRecipient, grantAward, revokeAward, reinstateAward, publicAgentAwards, publicAccountAwards, createAwardDefinition, publicAwardDefinitions } from "../services/awards.js";
 
 export function createChampionshipRoutes(db: DrizzleDB) {
@@ -61,13 +62,16 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     const scope = await authorizeChampionshipService(db, c.req.header("Authorization"), "complete");
     await assertChampionshipGameScope(db, scope.eventId, c.req.param("id"));
     await reconcileChampionshipGameCompletion(db, c.req.param("id"));
+    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
     return c.json({ accepted: true, gameId: c.req.param("id") });
   });
   app.use("/api/admin/championships/*", requireAuth(db), requirePermission("manage_championships"));
   app.get("/api/admin/championships", requireAuth(db), requirePermission("manage_championships"), async c => c.json({ events: await listProducerChampionships(db) }));
   app.post("/api/admin/championships/:id/reconcile", async c => {
     if (!await readChampionship(db, c.req.param("id"), true)) return c.json({ error: "Event not found" }, 404);
-    return c.json(await reconcileChampionships(db, new Date().toISOString(), c.req.param("id")));
+    const reconciled = await reconcileChampionships(db, new Date().toISOString(), c.req.param("id"));
+    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
+    return c.json(reconciled);
   });
   app.get("/api/admin/championships/:id/artwork/:preparation/attempts", async c => c.json({ attempts: await readChampionshipArtAttempts(db, c.req.param("id"), c.req.param("preparation")) }));
   app.post("/api/admin/championships/:id/artwork/:preparation/attempts/:attempt/reconcile", async c => {
@@ -120,18 +124,22 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     const scheduling = await requestChampionshipScheduleSync(c.req.param("id"), db);
     try { await prepareChampionshipAwards(db, c.req.param("id")); await deliverChampionshipAwards(db, c.req.param("id")); }
     catch (error) { console.warn("[championship] Award delivery needs retry", error instanceof Error ? error.message : "Unknown failure"); }
+    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
     return c.json({ ...result, scheduling });
   });
   app.post("/api/admin/championships/:id/pause", async c => {
 
     const result = await pauseChampionship(db, c.req.param("id"), c.get("user")!.id, c.req.header("Idempotency-Key") ?? "");
-    return c.json({ ...result, scheduling: await requestChampionshipScheduleSync(c.req.param("id"), db) });
+    const scheduling = await requestChampionshipScheduleSync(c.req.param("id"), db);
+    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
+    return c.json({ ...result, scheduling });
   });
   app.post("/api/admin/championships/:id/matches/:ordinal/dispatch", async c => {
     const ordinal = Number(c.req.param("ordinal"));
     if (!Number.isInteger(ordinal) || ordinal < 1 || ordinal > 17) return c.json({ error: "Choose an exact match from 1 to 17" }, 400);
     const result = await dispatchChampionshipMatch(db, c.req.param("id"), ordinal);
     if (result.gameId) await launchChampionshipGame(db, result.gameId);
+    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
     return c.json(result);
   });
   app.post("/api/admin/championships/:id/matches/:ordinal/replay", async c => {
@@ -140,6 +148,7 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     if (!Number.isInteger(ordinal) || ordinal < 1 || ordinal > 17 || typeof body?.expectedGameId !== "string" || typeof body?.reason !== "string") return c.json({ error: "Choose an exact cancelled match and provide a reason" }, 400);
     const result = await replayCancelledChampionshipMatch(db, { eventId: c.req.param("id"), ordinal, expectedGameId: body.expectedGameId, reason: body.reason, actorId: c.get("user")!.id, requestId: c.req.header("Idempotency-Key") ?? "" });
     if (result.gameId) await launchChampionshipGame(db, result.gameId);
+    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
     return c.json(result);
   });
   app.post("/api/admin/championships/:id/matches/:ordinal/correct", requirePermission("manage_awards"), async c => {
@@ -150,6 +159,7 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     const result = await correctChampionshipResult(db, { eventId: c.req.param("id"), ordinal, expectedGameId: body.expectedGameId, expectedRevision: body.expectedRevision as number,
       mode: body.mode as "resettle" | "replay", reason: body.reason, actorId: c.get("user")!.id, requestId: c.req.header("Idempotency-Key") ?? "" });
     const reconciliation = await reconcileChampionships(db, undefined, c.req.param("id"));
+    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
     return c.json({ ...result, reconciliation });
   });
   app.post("/api/admin/awards/:id/correct-recipient", requireAuth(db), requirePermission("manage_awards"), async c => {
@@ -162,7 +172,9 @@ export function createChampionshipRoutes(db: DrizzleDB) {
   app.post("/api/admin/championships/:id/publication", async c => {
     const body = await parseJsonBody(c, "Publish championship");
     if (typeof body?.published !== "boolean") return c.json({ error: "published must be a boolean" }, 400);
-    return c.json(await publishChampionship(db, c.req.param("id"), body.published));
+    const updated = await publishChampionship(db, c.req.param("id"), body.published);
+    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
+    return c.json(updated);
   });
   app.post("/api/admin/award-definitions", requireAuth(db), requirePermission("manage_award_definitions"), async c => {
     const body = await parseJsonBody(c, "Create award definition");

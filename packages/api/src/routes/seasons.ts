@@ -22,6 +22,7 @@ import {
   readSeasonModelManifest,
   updateSeasonModelManifest,
 } from "../services/seasons.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 
 export function createSeasonRoutes(db: DrizzleDB) {
   const app = new Hono<AuthEnv>();
@@ -112,6 +113,11 @@ export function createSeasonRoutes(db: DrizzleDB) {
           admissionStartsAt: nullableText(body.admissionStartsAt),
           admissionClosesAt: nullableText(body.admissionClosesAt),
         });
+        await refreshPublicProjectionsBestEffort(db, {
+          kind: "season_changed",
+          seasonId: season.id,
+          seasonSlug: season.slug,
+        });
         return c.json({ schemaVersion: 1, season }, 201);
       } catch (error) {
         return seasonError(c, error);
@@ -163,7 +169,14 @@ export function createSeasonRoutes(db: DrizzleDB) {
     requirePermission("manage_seasons"),
     async (c) => {
       try {
-        return c.json({ schemaVersion: 1, season: await closeSeason(db, c.req.param("seasonId")) });
+        const seasonId = c.req.param("seasonId");
+        const season = await closeSeason(db, seasonId);
+        await refreshPublicProjectionsBestEffort(db, {
+          kind: "season_changed",
+          seasonId,
+          seasonSlug: season.slug,
+        });
+        return c.json({ schemaVersion: 1, season });
       } catch (error) {
         return seasonError(c, error);
       }
@@ -179,6 +192,10 @@ export function createSeasonRoutes(db: DrizzleDB) {
         const seasonId = c.req.param("seasonId");
         const honors = await finalizeSeason(db, seasonId);
         const awards = await reconcileSeasonAwards(db, seasonId, c.get("user")!.id);
+        await refreshPublicProjectionsBestEffort(db, {
+          kind: "season_changed",
+          seasonId,
+        });
         return c.json({ schemaVersion: 1, honors, awards });
       } catch (error) {
         return seasonError(c, error);

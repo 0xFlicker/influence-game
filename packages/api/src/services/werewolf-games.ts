@@ -28,6 +28,7 @@ import { hasEligibleAgentContent } from "./agent-content-eligibility.js";
 import { decodeContentSnapshot } from "./agent-content-submissions.js";
 import { generateUniqueSlug } from "../lib/slug.js";
 import { sha256StableJson } from "./stable-hash.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export class WerewolfGameError extends Error {
@@ -283,12 +284,19 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
       await tx.insert(schema.werewolfEvents).values({ gameId, sequence: event.sequence, event: storedEvent });
       await tx.update(schema.gameRunOwners).set({ lastPersistedEventSequence: event.sequence,
         ...(werewolfExecutionFinished(next) && !deferCompletion ? { status: "closed" as const, closedAt: new Date().toISOString() } : {}) }).where(eq(schema.gameRunOwners.id, owner.id));
+      let completed = false;
       if (werewolfExecutionFinished(next) && !deferCompletion) {
         await tx.update(schema.games).set({ status: "completed", endedAt: new Date().toISOString() }).where(eq(schema.games.id, gameId));
         await purgeGameMemoryIndex(tx, gameId);
         await enqueueDiscordAnnouncement(tx, gameId, "finish");
         await queueHouseCuts(tx, gameId);
         await ensureWaitingPostgameMediaRow(tx, gameId);
+        completed = true;
+      }
+      return completed;
+    }).then(async (completed) => {
+      if (completed) {
+        await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
       }
     }),
   };
@@ -309,6 +317,7 @@ export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,owner
     await queueHouseCuts(tx,gameId);
     await ensureWaitingPostgameMediaRow(tx,gameId);
   });
+  await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
 }
 
 async function readWerewolfRetrospectiveContext(db: Pick<DrizzleDB, "select">, gameId: string, state: ReturnType<typeof replayWerewolf>) {

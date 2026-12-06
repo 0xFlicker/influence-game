@@ -17,18 +17,55 @@ afterEach(async () => {
 const wolf = (id: string, status: string) => ({ kind: "werewolf", game: { id, slug: id, gameKind: "werewolf", status, playerCount: 6, joinedPlayers: 6, modelLabel: "model", createdAt: "2026-01-01", episode: { title: id, cast: [] } } });
 const house = (id: string, status: string, seasonId?: string) => ({ kind: "influence", game: { id, slug: id, status, seasonId, playerCount: 6, alivePlayers: 1, modelLabel: "model", visibility: "public", createdAt: "2026-01-01", episode: { title: id, cast: [] } } });
 
-test("independent shelf reads start before seasons and pending pages do not block the browser shell", async () => {
+test("overview snapshot hydrates all shelves in one zero-DB read without per-shelf fetches", async () => {
+  const requests: string[] = [];
+  const activeSeason = { id: "s1", slug: "season-one", name: "Season one", status: "active" };
+  globalThis.fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    requests.push(url.pathname);
+    expect(init?.credentials).toBe("omit");
+    if (url.pathname === "/api/public/snapshots/games/overview") {
+      return Promise.resolve(Response.json({
+        schemaVersion: 1,
+        generatedAt: "2026-12-06T00:00:00.000Z",
+        seasons: [activeSeason],
+        pages: {
+          "status=waiting&category=all&limit=8&kind=all&collection=all": { items: [wolf("open-w", "waiting")], nextCursor: null },
+          "status=nonwaiting&category=all&limit=8&kind=influence&collection=season&season=s1": { items: [house("season-1", "completed", "s1")], nextCursor: null },
+          "status=nonwaiting&category=all&limit=8&kind=werewolf&collection=all": { items: [wolf("wolf-1", "completed")], nextCursor: null },
+          "status=nonwaiting&category=all&limit=8&kind=influence&collection=all&excludeSeason=s1": { items: [house("house-1", "completed")], nextCursor: null },
+        },
+      }));
+    }
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const element = await PagedGamesInitial();
+  expect(requests).toEqual(["/api/public/snapshots/games/overview"]);
+  expect(element.props.initialSeasons).toEqual([activeSeason]);
+  const pages = element.props.initialOverview as Record<string, Promise<{ items: unknown[] } | undefined>>;
+  expect(Object.keys(pages)).toHaveLength(4);
+  const firstPage = await Object.values(pages)[0];
+  expect(firstPage?.items).toHaveLength(1);
+});
+
+test("independent shelf reads start before seasons when overview snapshot is unavailable", async () => {
   const seasons = Promise.withResolvers<Response>();
   const reads: Array<{ url: URL; page: ReturnType<typeof Promise.withResolvers<Response>> }> = [];
   globalThis.fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     expect(init?.credentials).toBe("omit");
+    if (url.pathname === "/api/public/snapshots/games/overview") {
+      return Promise.resolve(Response.json({ error: "Unavailable" }, { status: 503 }));
+    }
     if (url.pathname === "/api/seasons") return seasons.promise;
     const page = Promise.withResolvers<Response>();
     reads.push({ url, page });
     return page.promise;
   }, { preconnect: originalFetch.preconnect }) as typeof fetch;
   const shell = PagedGamesInitial();
+  // Let the snapshot fallback tick before asserting per-shelf reads have started.
+  await new Promise((resolve) => setTimeout(resolve, 0));
   try {
     expect(reads.map(({ url }) => [url.searchParams.get("kind"), url.searchParams.get("status")])).toEqual([
       ["all", "waiting"],
