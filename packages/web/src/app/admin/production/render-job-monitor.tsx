@@ -19,7 +19,7 @@ export function RenderJobMonitor() {
   const query=new URLSearchParams(params);query.set("limit","25");
   const url=`/api/admin/renders/jobs?${query}`;
   const jobs=useQuery({queryKey:["admin",session.scope,url],enabled:allowed&&!denied,queryFn:({signal})=>session.read<RenderMonitorPage>(url,signal),
-    retry:false,refetchInterval:15000,refetchIntervalInBackground:false});
+    retry:false,refetchInterval:query=>(query.state.data?.summary.active??0)>0?15000:false,refetchIntervalInBackground:false});
   function change(values:Record<string,string|null>) {
     const next=new URLSearchParams(window.location.search);next.delete("cursor");
     for(const [key,value] of Object.entries(values))if(value&&value!=="all")next.set(key,value);else next.delete(key);
@@ -43,7 +43,7 @@ export function RenderJobMonitor() {
     <header className={styles.header}>
       <div><p className={styles.breadcrumb}><Link href="/admin/production">Production library</Link><span aria-hidden="true"> / </span>Render jobs</p>
         <h1>Render jobs</h1><p className={styles.subtitle}>Trailers and Studio exports, across every game.</p></div>
-      <div className={styles.refresh}><span>{jobs.dataUpdatedAt?`Updated ${new Date(jobs.dataUpdatedAt).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}`:"Waiting for status"}<small>Refreshes every 15 seconds while visible</small></span>
+      <div className={styles.refresh}><span>{jobs.dataUpdatedAt?`Updated ${new Date(jobs.dataUpdatedAt).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}`:"Waiting for status"}<small>Refreshes every 15 seconds while jobs are active</small></span>
         <button onClick={()=>void refresh()} disabled={jobs.isFetching}>{jobs.isFetching?"Refreshing…":"Refresh"}</button></div>
     </header>
     {denied?<div role="alert" className={styles.alert}>Producer access changed. Render details have been hidden. <button onClick={()=>void refresh()}>Check access again</button></div>:<>

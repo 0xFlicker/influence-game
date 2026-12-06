@@ -274,11 +274,12 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
   const invalidateRequests = useCallback(() => { ++requestVersion.current; activeRequest.current?.abort(); }, []);
 
   const refreshGames = useCallback(async () => {
+    if (requestsInFlight.current > 0) return;
     const request = ++requestVersion.current;
     activeRequest.current?.abort();
     const controller = new AbortController();
     activeRequest.current = controller;
-    const timeout = setTimeout(() => controller.abort(), 20_000);
+    const timeout = setTimeout(() => controller.abort(), 45_000);
     ++requestsInFlight.current;
     let requests: readonly [Promise<GameSummary[]>, Promise<WerewolfGameSummary[]>, Promise<SeasonIdentity[]>] | undefined;
     try {
@@ -306,13 +307,9 @@ export function GamesBrowser({ onJoin, compact = false, collection, includeWerew
 
   useEffect(() => {
     void refreshGames();
-    const interval = setInterval(() => {
-      if (requestsInFlight.current === 0) void refreshGames();
-    }, 10000);
 
     return () => {
       invalidateRequests();
-      clearInterval(interval);
     };
   }, [refreshGames, invalidateRequests]);
 

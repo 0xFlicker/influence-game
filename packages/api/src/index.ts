@@ -57,7 +57,11 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { eq, or } from "drizzle-orm";
 import { createDB, isTransientDatabaseWakeError, schema } from "./db/index.js";
-import { createDatabaseWakeController, databaseWakingResponse } from "./middleware/database-wake.js";
+import {
+  DATABASE_STATE_HEADER,
+  createDatabaseWakeController,
+  databaseWakingResponse,
+} from "./middleware/database-wake.js";
 import { calculateMigrationSet, runMigrations } from "./db/migrate.js";
 import { seedRBAC } from "./db/rbac-seed.js";
 import { createGameRoutes } from "./routes/games.js";
@@ -704,7 +708,7 @@ app.use(
       return allowedCorsOrigins.has(origin) ? origin : null;
     },
     credentials: true,
-    exposeHeaders: [REQUEST_ID_HEADER, FAILURE_HEADER, "Retry-After", "CF-Ray", "CF-Mitigated"],
+    exposeHeaders: [REQUEST_ID_HEADER, FAILURE_HEADER, DATABASE_STATE_HEADER, "Retry-After", "CF-Ray", "CF-Mitigated"],
   }),
 );
 app.use("*", databaseWake.middleware);
@@ -733,6 +737,12 @@ app.get("/api/health", (c) => c.json(healthResponse()));
 // Public config — exposes feature flags for the frontend
 app.get("/api/config", (c) => {
   return c.json({});
+});
+
+// Zero-DB database wake status for cold-start detection on the web client.
+app.get("/api/wake-status", (c) => {
+  c.header("Cache-Control", "no-store");
+  return c.json({ status: "ok" as const, ...databaseWake.status() });
 });
 
 // Root

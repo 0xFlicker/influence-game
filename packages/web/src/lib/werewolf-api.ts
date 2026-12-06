@@ -45,7 +45,7 @@ export async function getWerewolfPresentation(slug: string, audience: WerewolfAu
 }
 
 export async function getWerewolfWatch(slug: string, audience: WerewolfAudience, fromCursor: number, signal: AbortSignal, publishedBefore: string, anonymous = false) {
-  const data = await (anonymous ? anonymousApiFetch : apiFetch)<import("@influence/engine/werewolf/watch-contract").WerewolfWatchWindow>(`/api/werewolf/${encodeURIComponent(slug)}/watch?audience=${audience}&fromCursor=${fromCursor}&limit=32&publishedBefore=${encodeURIComponent(publishedBefore)}`, {cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)])});
+  const data = await (anonymous ? anonymousApiFetch : apiFetch)<import("@influence/engine/werewolf/watch-contract").WerewolfWatchWindow>(`/api/werewolf/${encodeURIComponent(slug)}/watch?audience=${audience}&fromCursor=${fromCursor}&limit=32&publishedBefore=${encodeURIComponent(publishedBefore)}`, {cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)])});
   return { ...data, players: data.players.map(p => ({...p, avatarUrl: p.avatarUrl ? resolveApiUrl(p.avatarUrl) : null, fullBodyReferenceUrl: p.fullBodyReferenceUrl ? resolveApiUrl(p.fullBodyReferenceUrl) : null})),
     moments: data.moments.map(m => ({...m, snapshot: {...m.snapshot, players: m.snapshot.players.map(p => ({...p, avatarUrl: p.avatarUrl ? resolveApiUrl(p.avatarUrl) : null, fullBodyReferenceUrl: p.fullBodyReferenceUrl ? resolveApiUrl(p.fullBodyReferenceUrl) : null}))}})),
     media: Object.fromEntries(Object.entries(data.media).map(([key, scene]) => [key, {...scene, imageUrl: resolveApiUrl(scene.imageUrl), ...(scene.shots ? {shots: {...scene.shots, groups: scene.shots.groups.map(shot => ({...shot, imageUrl: resolveApiUrl(shot.imageUrl)})), overview: scene.shots.overview ? {...scene.shots.overview, imageUrl: resolveApiUrl(scene.shots.overview.imageUrl)} : null}} : {})}])) };
@@ -53,5 +53,5 @@ export async function getWerewolfWatch(slug: string, audience: WerewolfAudience,
 
 export function getWerewolfWatchPosition(slug: string, from: WerewolfAudience, to: WerewolfAudience, cursor: number, cue: string, signal: AbortSignal, anonymous = false) {
   const query = new URLSearchParams({from, to, cursor:String(cursor), cue});
-  return (anonymous ? anonymousApiFetch : apiFetch)<WerewolfWatchPosition>(`/api/werewolf/${encodeURIComponent(slug)}/watch-position?${query}`, {cache:"no-store", signal:AbortSignal.any([signal, AbortSignal.timeout(10_000)])});
+  return (anonymous ? anonymousApiFetch : apiFetch)<WerewolfWatchPosition>(`/api/werewolf/${encodeURIComponent(slug)}/watch-position?${query}`, {cache:"no-store", signal:AbortSignal.any([signal, AbortSignal.timeout(45_000)])});
 }

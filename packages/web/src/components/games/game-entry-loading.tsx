@@ -1,8 +1,10 @@
 import Link from "next/link";
 import { GameSiteEntry } from "./game-site-entry";
+import { HouseColdStartError, HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 
 export function GameEntrySkeleton({ results = false }: { results?: boolean }) {
   return <section className="space-y-6" role="status" aria-label={results ? "Loading results" : "Loading game"}>
+    <HouseWakeNotice active subject={results ? "the results" : "this game"} />
     <div className="influence-panel rounded-xl" aria-hidden="true">
       <div className="grid min-h-64 gap-5 p-6 sm:p-8">
         <div className="motion-safe:animate-pulse space-y-4 self-center">
@@ -26,14 +28,24 @@ export function GameEntryLoading({ results = false }: { results?: boolean }) {
   </GameSiteEntry>;
 }
 
-export function GameEntryError({ onRetry, missing = false }: { onRetry: () => void; missing?: boolean }) {
+export function GameEntryError({
+  onRetry,
+  missing = false,
+  waking = false,
+}: {
+  onRetry: () => void;
+  missing?: boolean;
+  waking?: boolean;
+}) {
   return <GameSiteEntry>
     <Link href="/games" className="mb-5 inline-block text-sm text-white/70">← All games</Link>
-    <section className="influence-panel rounded-xl p-6 sm:p-8">
-      <div role="alert">
-        <h1 className="mb-4 text-xl font-semibold">{missing ? "Game not found" : "Could not open this game"}</h1>
-      </div>
-      <button type="button" className="influence-button-secondary" onClick={onRetry}>Try again</button>
-    </section>
+    <HouseColdStartError
+      missing={missing}
+      waking={waking}
+      title={missing ? "Game not found" : waking ? "The House is still waking up." : "Could not open this game"}
+      onRetry={onRetry}
+      secondaryHref="/games"
+      secondaryLabel="Browse all games"
+    />
   </GameSiteEntry>;
 }

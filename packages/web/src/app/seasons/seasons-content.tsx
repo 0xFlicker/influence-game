@@ -142,13 +142,11 @@ export function SeasonsContent() {
       // Auth state hydration on the same season refreshes in place without resetting the visible page.
       void refresh(slug, { background: loadedSlug.current === slug });
     }
-    const timer = window.setInterval(() => { if (!document.hidden && !submittingEntry.current) void refresh(slug, { background: true }); }, 15000);
     return () => {
       // Invalidate late requests on selection/unmount; this counter is not a DOM ref.
       // eslint-disable-next-line react-hooks/exhaustive-deps
       ++generation.current;
       detailAbort.current?.abort();
-      window.clearInterval(timer);
     };
   }, [slug, refresh, authenticated]);
 

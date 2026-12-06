@@ -10,6 +10,7 @@ import {
   isTransientDatabaseWakeError,
 } from "../db/index.js";
 import {
+  DATABASE_STATE_HEADER,
   DATABASE_WAKING_ERROR_CODE,
   createDatabaseWakeController,
   databaseWakingResponse,
@@ -49,6 +50,10 @@ function createTestApp(options: {
   app.get("/health", (c) => c.json({ status: "ok" }));
   app.get("/api/health", (c) => c.json({ status: "ok" }));
   app.get("/api/config", (c) => c.json({}));
+  app.get("/api/wake-status", (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json({ status: "ok", ...wake.status() });
+  });
   app.get("/", (c) => c.json({ name: "Influence Game API" }));
   app.post("/api/internal/lambda-sqs-events", (c) => c.json({ ok: true }));
   app.options("/api/seasons", () => new Response(null, { status: 204 }));
@@ -128,6 +133,8 @@ describe("serverless Aurora database wake middleware", () => {
 
     expect(seasonsRes.status).toBe(200);
     expect(meRes.status).toBe(200);
+    expect(seasonsRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(meRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
     expect(await seasonsRes.json()).toEqual({
       schemaVersion: 1,
       seasons: [{ id: "s1", slug: "season-1" }],
@@ -137,6 +144,7 @@ describe("serverless Aurora database wake middleware", () => {
     // Warm follow-up within staleAfterMs executes with zero extra readiness probes.
     const warmRes = await app.request("http://localhost/api/seasons");
     expect(warmRes.status).toBe(200);
+    expect(warmRes.headers.get(DATABASE_STATE_HEADER)).toBe("warm");
     expect(probes).toBe(3);
   });
 
@@ -159,6 +167,7 @@ describe("serverless Aurora database wake middleware", () => {
       new Request("http://localhost/health"),
       new Request("http://localhost/api/health"),
       new Request("http://localhost/api/config"),
+      new Request("http://localhost/api/wake-status"),
       new Request("http://localhost/"),
       new Request("http://localhost/api/internal/lambda-sqs-events", { method: "POST" }),
       new Request("http://localhost/api/seasons", { method: "OPTIONS" }),
@@ -167,10 +176,21 @@ describe("serverless Aurora database wake middleware", () => {
       expect(res.status).toBeLessThan(300);
     }
     expect(probes).toBe(0);
+    expect(await (await app.request("http://localhost/api/wake-status")).json()).toEqual({
+      status: "ok",
+      enabled: true,
+      db: "cold",
+    });
+    expect(probes).toBe(0);
 
     // First DB-backed request probes once.
     expect((await app.request("http://localhost/api/seasons")).status).toBe(200);
     expect(probes).toBe(1);
+    expect(await (await app.request("http://localhost/api/wake-status")).json()).toEqual({
+      status: "ok",
+      enabled: true,
+      db: "warm",
+    });
 
     // Request before staleAfterMs reuses warm readiness.
     currentTime += 40_000;
@@ -197,6 +217,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(res.status).toBe(503);
     expect(res.headers.get("Retry-After")).toBe("3");
     expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("waking");
     expect(res.headers.get(FAILURE_HEADER)).toBe("app_unavailable");
     expect(res.headers.get(REQUEST_ID_HEADER)).toBeTruthy();
     expect(await res.json()).toEqual({
@@ -262,10 +283,40 @@ describe("serverless Aurora database wake middleware", () => {
     expect(res.headers.get(FAILURE_HEADER)).toBe("app_error");
   });
 
+  test("reports waking on /api/wake-status while a wake probe is in flight without probing the DB", async () => {
+    let probes = 0;
+    let releaseWake: (() => void) | null = null;
+    const { app } = createTestApp({
+      db: {
+        async execute() {
+          probes += 1;
+          await new Promise<void>((resolve) => {
+            releaseWake = resolve;
+          });
+          return [{ "?column?": 1 }];
+        },
+      },
+    });
+
+    const pending = app.request("http://localhost/api/seasons");
+    await Promise.resolve();
+    const statusDuringWake = await app.request("http://localhost/api/wake-status");
+    expect(statusDuringWake.status).toBe(200);
+    expect(statusDuringWake.headers.get("Cache-Control")).toBe("no-store");
+    expect(await statusDuringWake.json()).toEqual({ status: "ok", enabled: true, db: "waking" });
+    expect(probes).toBe(1);
+
+    releaseWake!();
+    const finished = await pending;
+    expect(finished.status).toBe(200);
+    expect(finished.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+  });
+
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {
     const entry = readFileSync(path.resolve(import.meta.dir, "../index.ts"), "utf8");
     expect(entry).toContain("idleTimeout: 60");
     expect(entry).toContain("createDatabaseWakeController(db)");
     expect(entry).toContain("databaseWakingResponse(c, error)");
+    expect(entry).toContain('app.get("/api/wake-status"');
   });
 });

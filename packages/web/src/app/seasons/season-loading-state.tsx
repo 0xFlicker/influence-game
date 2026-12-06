@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useColdStartStage } from "@/components/cold-start/house-cold-start";
 import styles from "./seasons.module.css";
 
 export type SeasonWaitStage = "initial" | "waking" | "extended";
@@ -53,21 +53,7 @@ export function SeasonLoadingState({
   seasonName?: string | null;
   thresholds?: SeasonWaitThresholds;
 }) {
-  const [waitStage, setWaitStage] = useState<SeasonWaitStage>("initial");
-
-  useEffect(() => {
-    const wakingTimer = window.setTimeout(() => {
-      setWaitStage("waking");
-    }, thresholds.wakingMs);
-    const extendedTimer = window.setTimeout(() => {
-      setWaitStage("extended");
-    }, thresholds.extendedMs);
-
-    return () => {
-      window.clearTimeout(wakingTimer);
-      window.clearTimeout(extendedTimer);
-    };
-  }, [thresholds.extendedMs, thresholds.wakingMs]);
+  const waitStage = useColdStartStage(true, thresholds);
 
   const copy = seasonLoadingCopy(waitStage, phase, seasonName);
 

@@ -721,12 +721,6 @@ export function FreeGameContent() {
     fetchSeason();
     fetchAgents();
 
-    const interval = setInterval(() => {
-      fetchQueueStatus();
-      fetchLeaderboard();
-      fetchSeason();
-    }, 15000);
-
     const onSessionReady = () => {
       fetchQueueStatus();
       fetchAgents();
@@ -736,7 +730,6 @@ export function FreeGameContent() {
     window.addEventListener("free-queue:changed", onQueueChanged);
 
     return () => {
-      clearInterval(interval);
       window.removeEventListener("auth:session-ready", onSessionReady);
       window.removeEventListener("free-queue:changed", onQueueChanged);
     };

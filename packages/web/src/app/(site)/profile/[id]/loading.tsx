@@ -1,4 +1,5 @@
 import { Nav } from "@/components/nav";
+import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 
 export default function PublicPlayerProfileLoading() {
   return (
@@ -9,6 +10,7 @@ export default function PublicPlayerProfileLoading() {
         aria-busy="true"
         aria-label="Loading player profile"
       >
+        <HouseWakeNotice active subject="this player profile" />
         <div className="space-y-6">
           <div className="influence-panel h-[25rem] rounded-xl motion-safe:animate-pulse lg:h-[22rem]" />
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

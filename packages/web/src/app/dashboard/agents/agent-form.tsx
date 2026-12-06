@@ -621,7 +621,7 @@ export function AgentForm({
     remoteBlocked.current = false;
     void apiFetch<{ version: string; document: StoredEditorDraft } | null>(
       remotePath,
-      { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]) },
+      { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]) },
     )
       .then((result) => {
         if (!active) return;

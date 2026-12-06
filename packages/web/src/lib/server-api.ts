@@ -41,16 +41,30 @@ export function getServerRecentGames(): Promise<GameSummary[]> {
   return serverApiFetch("/api/public-games/preview?limit=6", { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(1500) });
 }
 
-const DEFAULT_SERVER_API_TIMEOUT_MS = 8_000;
+/**
+ * Default SSR fetch budget: covers typical 12-20s Aurora Serverless v2 cold
+ * wakes while staying safely inside CloudFront's 30s webOrigin readTimeout.
+ */
+const DEFAULT_SERVER_API_TIMEOUT_MS = 25_000;
 
 export class ServerApiError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    public readonly code?: string,
+    public readonly retryable?: boolean,
   ) {
     super(message);
     this.name = "ServerApiError";
   }
+}
+
+export function isServerDatabaseWakingError(error: unknown): boolean {
+  return (
+    error instanceof ServerApiError
+    && error.status === 503
+    && error.code === "database_waking"
+  );
 }
 
 export function resolveServerApiUrl(pathOrUrl: string): string {
@@ -103,8 +117,24 @@ export async function serverApiFetch<T>(
       signal: timeout.signal,
     });
     if (!res.ok) {
-      const text = await readApiErrorBody(res);
-      throw new ServerApiError(res.status, apiErrorMessage(res.status, text, res.headers.get("content-type")));
+      const text = await readApiErrorBody(res, true);
+      let code: string | undefined;
+      let retryable: boolean | undefined;
+      try {
+        const parsed = JSON.parse(text) as { code?: unknown; retryable?: unknown } | null;
+        if (parsed && typeof parsed === "object") {
+          if (typeof parsed.code === "string") code = parsed.code;
+          if (typeof parsed.retryable === "boolean") retryable = parsed.retryable;
+        }
+      } catch {
+        // Non-JSON error body
+      }
+      throw new ServerApiError(
+        res.status,
+        apiErrorMessage(res.status, text, res.headers.get("content-type")),
+        code,
+        retryable,
+      );
     }
     return await res.json() as T;
   } catch (error) {

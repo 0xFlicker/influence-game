@@ -9,17 +9,21 @@ import { markApiFailure } from "./request-diagnostics.js";
 
 export const DATABASE_WAKING_ERROR_CODE = "database_waking";
 export const DATABASE_WAKING_RETRY_AFTER_SECONDS = 3;
+export const DATABASE_STATE_HEADER = "X-House-Db-State";
+
+export type DatabaseWakeState = "warm" | "waking" | "cold";
 
 /**
  * Endpoints that do not depend on PostgreSQL must stay zero-DB so Lambda
- * readiness checks and the 5-minute wakeup-outbox sweep never wake a 0-ACU
- * Aurora cluster.
+ * readiness checks, wake-status probes, and the 5-minute wakeup-outbox sweep
+ * never wake a 0-ACU Aurora cluster.
  */
 const DATABASE_WAKE_BYPASS_PATHS = new Set([
   "/",
   "/health",
   "/api/health",
   "/api/config",
+  "/api/wake-status",
   "/api/internal/lambda-sqs-events",
 ]);
 
@@ -42,6 +46,7 @@ export function databaseWakingResponse(c: Context, error: unknown): Response {
   markApiFailure(c, "app_unavailable", error);
   c.header("Retry-After", String(DATABASE_WAKING_RETRY_AFTER_SECONDS));
   c.header("Cache-Control", "no-store");
+  c.header(DATABASE_STATE_HEADER, "waking");
   return c.json(
     {
       error: "The House is waking up. Please try again in a moment.",
@@ -64,10 +69,16 @@ export interface DatabaseWakeControllerOptions {
   waitForReady?: typeof waitForDatabaseReady;
 }
 
+export interface DatabaseWakeStatus {
+  enabled: boolean;
+  db: DatabaseWakeState;
+}
+
 export interface DatabaseWakeController {
   middleware: MiddlewareHandler;
   invalidate(): void;
   markReady(): void;
+  status(): DatabaseWakeStatus;
 }
 
 /**
@@ -89,6 +100,8 @@ export function createDatabaseWakeController(
   let lastReadyAt = 0;
   let inFlightWake: Promise<void> | null = null;
 
+  const isWarm = (): boolean => lastReadyAt > 0 && now() - lastReadyAt < staleAfterMs;
+
   const markReady = () => {
     lastReadyAt = now();
   };
@@ -97,9 +110,16 @@ export function createDatabaseWakeController(
     lastReadyAt = 0;
   };
 
-  const ensureReady = async (): Promise<void> => {
-    if (lastReadyAt > 0 && now() - lastReadyAt < staleAfterMs) {
-      return;
+  const status = (): DatabaseWakeStatus => {
+    if (!enabled) return { enabled: false, db: "warm" };
+    if (inFlightWake) return { enabled: true, db: "waking" };
+    if (isWarm()) return { enabled: true, db: "warm" };
+    return { enabled: true, db: "cold" };
+  };
+
+  const ensureReady = async (): Promise<"warm" | "woken"> => {
+    if (isWarm()) {
+      return "warm";
     }
     if (!inFlightWake) {
       inFlightWake = waitForReady(db, {
@@ -117,6 +137,7 @@ export function createDatabaseWakeController(
         });
     }
     await inFlightWake;
+    return "woken";
   };
 
   const middleware: MiddlewareHandler = async (c, next) => {
@@ -125,9 +146,10 @@ export function createDatabaseWakeController(
       return;
     }
 
+    let dbState: "warm" | "woken" = "warm";
     if (enabled) {
       try {
-        await ensureReady();
+        dbState = await ensureReady();
       } catch (error) {
         if (isTransientDatabaseWakeError(error)) {
           invalidate();
@@ -137,6 +159,7 @@ export function createDatabaseWakeController(
       }
     }
 
+    c.header(DATABASE_STATE_HEADER, dbState);
     await next();
 
     if (c.error && isTransientDatabaseWakeError(c.error)) {
@@ -150,5 +173,6 @@ export function createDatabaseWakeController(
     middleware,
     invalidate,
     markReady,
+    status,
   };
 }
