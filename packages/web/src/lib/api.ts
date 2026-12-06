@@ -149,6 +149,69 @@ export function apiFetch<T>(path: string, options?: RequestInit, decode?: (respo
     operation ? diagnosticEndpoint(path) : undefined);
 }
 
+export const DATABASE_WAKING_ERROR_CODE = "database_waking";
+const MAX_DATABASE_WAKE_RETRIES = 2;
+
+export function isDatabaseWakingError(error: unknown): boolean {
+  return (
+    error instanceof ApiError
+    && error.status === 503
+    && error.code === DATABASE_WAKING_ERROR_CODE
+  );
+}
+
+function isDatabaseWakingResponse(status: number, body: string): boolean {
+  if (status !== 503) return false;
+  try {
+    const parsed = JSON.parse(body) as { code?: unknown; retryable?: unknown } | null;
+    return Boolean(
+      parsed
+      && typeof parsed === "object"
+      && parsed.code === DATABASE_WAKING_ERROR_CODE
+      && parsed.retryable !== false,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function databaseWakeRetryDelayMs(response: Response): number {
+  const header = response.headers.get("retry-after");
+  if (header !== null) {
+    const seconds = Number(header.trim());
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(5_000, Math.round(seconds * 1_000));
+    }
+  }
+  return 2_500;
+}
+
+function waitForRetryDelay(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException("The operation was aborted.", "AbortError"),
+    );
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new DOMException("The operation was aborted.", "AbortError"),
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function unmeasuredApiFetch<T>(
   path: string,
   options: RequestInit | undefined,
@@ -181,16 +244,29 @@ async function unmeasuredApiFetch<T>(
   }
   const url = resolveApiUrl(path);
   Object.assign(headers, stagingGateHeaders(url));
-  observation.stage = "transport";
-  const res = await fetch(url, {
-    ...options,
-    ...(path === "/api/agent-profiles/anonymous" ? { credentials: "include" as const } : {}),
-    headers,
-  });
-  observation.response = res;
-  if (!res.ok) {
+  const method = (options?.method ?? "GET").toUpperCase();
+  const canRetryDatabaseWake = method === "GET" || method === "HEAD";
+
+  let res!: Response;
+  for (let attempt = 0; ; attempt += 1) {
+    observation.stage = "transport";
+    res = await fetch(url, {
+      ...options,
+      ...(path === "/api/agent-profiles/anonymous" ? { credentials: "include" as const } : {}),
+      headers,
+    });
+    observation.response = res;
+    if (res.ok) break;
     observation.stage = "http";
     const text = await readApiErrorBody(res, true);
+    if (
+      canRetryDatabaseWake
+      && attempt < MAX_DATABASE_WAKE_RETRIES
+      && isDatabaseWakingResponse(res.status, text)
+    ) {
+      await waitForRetryDelay(databaseWakeRetryDelayMs(res), options?.signal);
+      continue;
+    }
     if (res.status === 401 && typeof window !== "undefined" && token && token === getAuthToken() && requestGeneration === window.localStorage.getItem("influence_auth_generation")) {
       window.dispatchEvent(new CustomEvent("auth:expired"));
     }
@@ -4016,8 +4092,8 @@ export interface PlayerProfile extends AuthenticatedPublicIdentity {
 // Free game queue API calls
 // ---------------------------------------------------------------------------
 
-export async function getFreeQueueStatus(): Promise<FreeQueueStatus> {
-  const status = await apiFetch<FreeQueueStatusResponse>("/api/free-queue");
+export async function getFreeQueueStatus(signal?: AbortSignal): Promise<FreeQueueStatus> {
+  const status = await apiFetch<FreeQueueStatusResponse>("/api/free-queue", signal ? { signal } : undefined);
 
   return {
     acceptingSeasonId: status.acceptingSeasonId ?? null,
@@ -4074,8 +4150,8 @@ export async function listSeasons(signal?: AbortSignal): Promise<SeasonIdentity[
   return response.seasons;
 }
 
-export async function getSeasonDashboard(idOrSlug: string): Promise<SeasonDashboard> {
-  return apiFetch(`/api/seasons/${encodeURIComponent(idOrSlug)}`);
+export async function getSeasonDashboard(idOrSlug: string, signal?: AbortSignal): Promise<SeasonDashboard> {
+  return apiFetch(`/api/seasons/${encodeURIComponent(idOrSlug)}`, signal ? { signal } : undefined);
 }
 
 export async function getAgentSeasonAnalysis(
