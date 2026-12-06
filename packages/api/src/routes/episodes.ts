@@ -4,6 +4,7 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { optionalAuth, requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
 import { decodeEpisodeCopy, queueEpisodeCopy, readEpisodePreview } from "../services/episode-presentation.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 
 export function createEpisodeRoutes(db: DrizzleDB) {
   const app = new Hono<AuthEnv>();
@@ -39,6 +40,12 @@ export function createEpisodeRoutes(db: DrizzleDB) {
     await db.insert(t).values({ gameId: game.id }).onConflictDoNothing();
     const updated = await db.update(t).set({ ...copy, locked: body.locked, frameOrder: body.frameOrder as string[], coverUrl: body.coverUrl as string | null, revision: sql`${t.revision} + 1`, status: "ready", failure: null, leaseToken: null, leaseUntil: null, updatedAt: new Date().toISOString() }).where(and(eq(t.gameId, game.id), eq(t.revision, Number(body.revision)))).returning({ id: t.gameId });
     if (!updated.length) return c.json({ error: "Episode changed while editing. Reload before saving." }, 409);
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: game.status === "completed" ? "game_completed" : "game_changed",
+      gameId: game.id,
+      gameSlug: game.slug,
+      seasonId: game.seasonId,
+    });
     return c.json({ saved: true });
   });
   app.post("/api/admin/episodes/backfill", requireAuth(db), requirePermission("manage_postgame_media", "manage_roles"), async c => {

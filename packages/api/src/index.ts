@@ -682,6 +682,9 @@ app.use("*", async (_c, next) => {
       flushPendingCloudWsPushes(),
       flushPendingPublicProjectionRefreshes(),
     ]);
+    // Projection refresh failures enqueue durable SQS retries from their catch
+    // handler; drain any newly registered cloud dispatches before Lambda freezes.
+    await flushPendingCloudDispatches();
   }
 });
 app.use("*", requestDiagnostics);

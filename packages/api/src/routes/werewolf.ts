@@ -72,13 +72,20 @@ export function createWerewolfRoutes(db: DrizzleDB) {
   app.post("/api/werewolf/:id/join", requireAuth(db), async c => {
     const input = await c.req.json().catch(() => null);
     if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 1 || typeof input.agentProfileId !== "string" || !input.agentProfileId.trim()) return c.json({ error: "Choose an owned agent." }, 400);
-    return c.json(await joinWerewolfLobby(db, c.req.param("id"), c.get("user").id, input.agentProfileId));
+    const joined = await joinWerewolfLobby(db, c.req.param("id"), c.get("user").id, input.agentProfileId);
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
+    return c.json(joined);
   });
   app.delete("/api/werewolf/:id/seats/:playerId", requireAuth(db), async c => {
     await leaveWerewolfLobby(db, c.req.param("id"), c.get("user").id, c.req.param("playerId"));
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
     return c.json({ removed: true });
   });
-  app.post("/api/werewolf/:id/fill", requireAuth(db), requirePermission("fill_game"), async c => c.json(await fillWerewolfLobby(db, c.req.param("id"))));
+  app.post("/api/werewolf/:id/fill", requireAuth(db), requirePermission("fill_game"), async c => {
+    const filled = await fillWerewolfLobby(db, c.req.param("id"));
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
+    return c.json(filled);
+  });
   app.post("/api/werewolf/:id/start", requireAuth(db), requirePermission("start_game"), requireRole("gamer", "admin", "sysop"), async c => {
     const started = await startWerewolfLobby(db, c.req.param("id"));
     await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });

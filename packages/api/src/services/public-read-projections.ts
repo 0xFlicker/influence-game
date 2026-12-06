@@ -31,6 +31,7 @@ import {
 import { getGameSeasonIdentityMap, type GameSeasonIdentity } from "../lib/game-season.js";
 import { readPublicGamesPage, type PublicGamesPageResult } from "../routes/public-games-page.js";
 import { readChampionship } from "./championships.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { readEpisodePresentations } from "./episode-presentation.js";
 import { getNextDailyFreeDrawAt, getNextFreeGameTime } from "./free-game-schedule.js";
 import { getRedactedKernelHealth } from "./game-kernel-health.js";
@@ -1250,8 +1251,29 @@ export async function refreshPublicProjectionsForTransition(
     case "game_changed":
     case "game_completed":
     case "game_hidden": {
-      const [gameCtx, seasons, publicQueue] = await Promise.all([
-        resolveGameContext(db, transition.gameId, transition.gameSlug, transition.seasonId),
+      // For hides, purge any cached completed-game entry FIRST so a partial
+      // downstream failure can never leave a hidden game readable from S3.
+      if (transition.kind === "game_hidden" && transition.gameSlug && isValidProjectionSlug(transition.gameSlug)) {
+        await del(PROJECTION_KEYS.completedGameEntry(transition.gameSlug));
+      }
+
+      const gameCtx = await resolveGameContext(
+        db,
+        transition.gameId,
+        transition.gameSlug,
+        transition.seasonId,
+      );
+
+      if (
+        transition.kind === "game_hidden"
+        && gameCtx.slug
+        && gameCtx.slug !== transition.gameSlug
+        && isValidProjectionSlug(gameCtx.slug)
+      ) {
+        await del(PROJECTION_KEYS.completedGameEntry(gameCtx.slug));
+      }
+
+      const [seasons, publicQueue] = await Promise.all([
         listPublicSeasons(db),
         buildPublicQueueSnapshot(db, now),
       ]);
@@ -1265,17 +1287,13 @@ export async function refreshPublicProjectionsForTransition(
         put(PROJECTION_KEYS.gamesRecentlyFinished, recent),
       ]);
 
-      if (gameCtx.slug && isValidProjectionSlug(gameCtx.slug)) {
+      if (transition.kind !== "game_hidden" && gameCtx.slug && isValidProjectionSlug(gameCtx.slug)) {
         const entryKey = PROJECTION_KEYS.completedGameEntry(gameCtx.slug);
-        if (transition.kind === "game_hidden") {
-          await del(entryKey);
+        const builtEntry = await buildPublicGameEntryMetadata(db, gameCtx.slug, now);
+        if (builtEntry?.isCompletedPublic) {
+          await put(entryKey, builtEntry.snapshot);
         } else {
-          const builtEntry = await buildPublicGameEntryMetadata(db, gameCtx.slug, now);
-          if (builtEntry?.isCompletedPublic) {
-            await put(entryKey, builtEntry.snapshot);
-          } else {
-            await del(entryKey);
-          }
+          await del(entryKey);
         }
       }
 
@@ -1293,24 +1311,103 @@ export async function refreshPublicProjectionsForTransition(
   return { updatedKeys, deletedKeys };
 }
 
+function transitionRetryTargetId(transition: PublicProjectionTransition): string {
+  switch (transition.kind) {
+    case "game_changed":
+    case "game_completed":
+    case "game_hidden":
+      return transition.gameId ?? transition.gameSlug ?? transition.kind;
+    case "season_changed":
+      return transition.seasonId ?? transition.seasonSlug ?? transition.kind;
+    case "championship_changed":
+      return transition.seasonId ?? transition.kind;
+    default:
+      return transition.kind;
+  }
+}
+
+function serializeTransitionPayload(
+  transition: PublicProjectionTransition,
+): Record<string, unknown> {
+  return {
+    transitionKind: transition.kind,
+    ...("gameId" in transition && transition.gameId ? { gameId: transition.gameId } : {}),
+    ...("gameSlug" in transition && transition.gameSlug ? { gameSlug: transition.gameSlug } : {}),
+    ...("seasonId" in transition && transition.seasonId ? { seasonId: transition.seasonId } : {}),
+    ...("seasonSlug" in transition && transition.seasonSlug ? { seasonSlug: transition.seasonSlug } : {}),
+  };
+}
+
+async function invalidateStaleKeysAfterFailure(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  transition: PublicProjectionTransition,
+): Promise<void> {
+  if (store.backend === "disabled") return;
+  const keys = new Set<string>();
+  if (transition.kind === "game_hidden") {
+    if (transition.gameSlug && isValidProjectionSlug(transition.gameSlug)) {
+      keys.add(PROJECTION_KEYS.completedGameEntry(transition.gameSlug));
+    }
+    keys.add(PROJECTION_KEYS.gamesOverviewDefault);
+    keys.add(PROJECTION_KEYS.gamesRecentlyFinished);
+    keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
+    try {
+      const gameCtx = await resolveGameContext(
+        db,
+        transition.gameId,
+        transition.gameSlug,
+        transition.seasonId,
+      );
+      if (gameCtx.slug && isValidProjectionSlug(gameCtx.slug)) {
+        keys.add(PROJECTION_KEYS.completedGameEntry(gameCtx.slug));
+      }
+      if (gameCtx.seasonId) {
+        const [season] = await db
+          .select({ slug: schema.seasons.slug })
+          .from(schema.seasons)
+          .where(eq(schema.seasons.id, gameCtx.seasonId))
+          .limit(1);
+        if (season?.slug && isValidProjectionSlug(season.slug)) {
+          keys.add(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+        }
+      }
+    } catch {
+      // Best-effort lookup; still delete all statically known keys below.
+    }
+  }
+  if (keys.size === 0) return;
+  await Promise.allSettled([...keys].map((key) => store.delete(key)));
+}
+
 /**
  * Post-commit best-effort projection refresh. Never throws into user-facing
  * mutations; tracks in-flight work so Lambda handlers flush before freezing.
+ * On failure, durably enqueues a `public_projection_refresh` retry via SQS
+ * (with S3 wakeup-outbox fallback) and invalidates affected hide snapshots so
+ * stale hidden records are never served indefinitely.
  */
 export function refreshPublicProjectionsBestEffort(
   db: DrizzleDB,
   transition: PublicProjectionTransition,
+  options: { store?: PublicProjectionStore } = {},
 ): Promise<void> {
-  if (activePublicProjectionStore().backend === "disabled") {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled") {
     return Promise.resolve();
   }
   return trackRefresh(
-    refreshPublicProjectionsForTransition(db, transition)
+    refreshPublicProjectionsForTransition(db, transition, { store })
       .then(() => undefined)
-      .catch((error) => {
-        console.warn("[public-projections] Post-commit projection refresh failed", {
+      .catch(async (error) => {
+        console.warn("[public-projections] Post-commit projection refresh failed; scheduling durable retry", {
           transition,
           error: error instanceof Error ? error.message : String(error),
+        });
+        await invalidateStaleKeysAfterFailure(db, store, transition);
+        fireAndForgetAsyncJob("public_projection_refresh", transitionRetryTargetId(transition), {
+          delaySeconds: 5,
+          payload: serializeTransitionPayload(transition),
         });
       }),
   );

@@ -5,17 +5,28 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { seedRBAC } from "../db/rbac-seed.js";
+import { createSessionToken } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, DATABASE_WAKING_ERROR_CODE } from "../middleware/database-wake.js";
+import { createEpisodeRoutes } from "../routes/episodes.js";
 import { createGameEntryRoutes } from "../routes/game-entries.js";
+import { createGameRoutes } from "../routes/games.js";
 import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-snapshots.js";
+import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
+import {
+  flushPendingCloudDispatches,
+  setCloudJobTransportForTests,
+} from "../services/cloud-job-dispatcher.js";
 import {
   PROJECTION_KEYS,
   createLocalFsPublicProjectionStore,
   createMemoryPublicProjectionStore,
   createS3PublicProjectionStore,
+  refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
   type MemoryPublicProjectionStore,
+  type PublicProjectionStore,
   type PublicSeasonBundleSnapshot,
 } from "../services/public-read-projections.js";
 import { setupTestDB } from "./test-utils.js";
@@ -424,6 +435,209 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
       expect(await fsStore.get("seasons/index.json")).toBeNull();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("purges hidden game entries first and durably enqueues a public_projection_refresh retry when S3 writes fail", async () => {
+    await seedSeasonAndGames();
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    const enqueuedBodies: string[] = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        enqueuedBodies.push(input.body);
+        return { messageId: "msg-1" };
+      },
+    });
+
+    try {
+      // Seed cached completed entry, overview, and recently-finished snapshots.
+      await refreshPublicProjectionsForTransition(
+        db,
+        { kind: "game_completed", gameId: "g-done", gameSlug: "crimson-crown", seasonId: "season-1" },
+        { store },
+      );
+      expect(store.keys()).toContain(PROJECTION_KEYS.completedGameEntry("crimson-crown"));
+      expect(store.keys()).toContain(PROJECTION_KEYS.gamesOverviewDefault);
+      expect(store.keys()).toContain(PROJECTION_KEYS.seasonBundleBySlug("season-one"));
+
+      // Hide the game in PostgreSQL, then simulate S3 put() failing while delete() still works.
+      await db
+        .update(schema.games)
+        .set({ hiddenAt: "2026-12-06T14:00:00.000Z" })
+        .where(eq(schema.games.id, "g-done"));
+
+      const operations: string[] = [];
+      const failingPutStore: PublicProjectionStore = {
+        backend: "memory",
+        get: (key) => store.get(key),
+        async put(key) {
+          operations.push(`put:${key}`);
+          throw new Error("Simulated S3 PutObject outage");
+        },
+        async delete(key) {
+          operations.push(`delete:${key}`);
+          await store.delete(key);
+        },
+      };
+
+      await refreshPublicProjectionsBestEffort(
+        db,
+        { kind: "game_hidden", gameId: "g-done", gameSlug: "crimson-crown", seasonId: "season-1" },
+        { store: failingPutStore },
+      );
+      await flushPendingCloudDispatches();
+
+      // Completed-entry delete ran FIRST before any put, and stale snapshots were invalidated.
+      expect(operations[0]).toBe(`delete:${PROJECTION_KEYS.completedGameEntry("crimson-crown")}`);
+      expect(store.keys()).not.toContain(PROJECTION_KEYS.completedGameEntry("crimson-crown"));
+      expect(store.keys()).not.toContain(PROJECTION_KEYS.gamesOverviewDefault);
+      expect(store.keys()).not.toContain(PROJECTION_KEYS.gamesRecentlyFinished);
+      expect(store.keys()).not.toContain(PROJECTION_KEYS.seasonsDefaultBundle);
+      expect(store.keys()).not.toContain(PROJECTION_KEYS.seasonBundleBySlug("season-one"));
+
+      // A durable public_projection_refresh SQS retry was enqueued and reconciles cleanly once S3 recovers.
+      expect(enqueuedBodies).toHaveLength(1);
+      const envelope = parseAsyncJobEnvelope(enqueuedBodies[0]!);
+      expect(envelope).toMatchObject({
+        kind: "public_projection_refresh",
+        targetId: "g-done",
+        payload: {
+          transitionKind: "game_hidden",
+          gameId: "g-done",
+          gameSlug: "crimson-crown",
+          seasonId: "season-1",
+        },
+      });
+
+      const retryResult = await executeAsyncJob(db, envelope!);
+      expect(retryResult.kind).toBe("public_projection_refresh");
+      expect(store.keys()).toContain(PROJECTION_KEYS.gamesOverviewDefault);
+      expect(store.keys()).not.toContain(PROJECTION_KEYS.completedGameEntry("crimson-crown"));
+    } finally {
+      setCloudJobTransportForTests(null);
+      if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+    }
+  });
+
+  test("refreshes overview snapshot after waiting-lobby fill and refreshes completed-entry/overview/recent snapshots after admin episode edits", async () => {
+    const prevJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = prevJwtSecret ?? "test-jwt-secret-for-public-projections";
+    try {
+      await seedSeasonAndGames();
+      await seedRBAC(db);
+      const adminUserId = crypto.randomUUID();
+      await db.insert(schema.users).values({
+        id: adminUserId,
+        walletAddress: "0xprojectionadmin",
+        displayName: "Producer",
+      });
+      const [adminRole] = await db.select().from(schema.roles).where(eq(schema.roles.name, "admin"));
+      await db.insert(schema.userRoles).values({
+        userId: adminUserId,
+        roleId: adminRole!.id,
+        grantedBy: "test",
+      });
+      const token = await createSessionToken(adminUserId, {
+        roles: ["admin"],
+        permissions: ["fill_game", "view_admin", "manage_postgame_media", "manage_roles"],
+      });
+      const authHeaders = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+
+      const snapshotsApp = createPublicSnapshotRoutes(db, { store });
+      const gamesApp = createGameRoutes(db);
+      const episodesApp = createEpisodeRoutes(db);
+
+      // 1. Prime cached overview & completed entry snapshots.
+      const initialOverview = (await (
+        await snapshotsApp.request("http://localhost/api/public/snapshots/games/overview")
+      ).json()) as {
+        pages: Record<
+          string,
+          {
+            items: Array<{
+              kind: string;
+              game: {
+                id: string;
+                slug: string;
+                episode?: { title: string; cast: Array<{ id: string; name: string }> };
+              };
+            }>;
+          }
+        >;
+      };
+      const openKey = "status=waiting&category=all&limit=8&kind=all&collection=all";
+      expect(
+        initialOverview.pages[openKey]?.items.find((i) => i.game.id === "g-open")?.game.episode?.cast,
+      ).toHaveLength(0);
+
+      const initialEntry = (await (
+        await snapshotsApp.request("http://localhost/api/public/snapshots/games/crimson-crown/entry")
+      ).json()) as { title: string; description: string };
+      expect(initialEntry.title).toBe("The Crimson Crown");
+
+      // 2. Fill waiting lobby via HTTP route -> cached overview updates immediately without manual rebuild.
+      const fillRes = await gamesApp.request("http://localhost/api/games/g-open/fill", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(fillRes.status).toBe(200);
+
+      const zeroDbSnapshots = createPublicSnapshotRoutes(throwingDbProxy(), { store });
+      const updatedOverview = (await (
+        await zeroDbSnapshots.request("http://localhost/api/public/snapshots/games/overview")
+      ).json()) as {
+        pages: Record<
+          string,
+          {
+            items: Array<{
+              kind: string;
+              game: { id: string; episode?: { cast: Array<{ id: string; name: string }> } };
+            }>;
+          }
+        >;
+      };
+      expect(
+        updatedOverview.pages[openKey]?.items.find((i) => i.game.id === "g-open")?.game.episode?.cast
+          .length,
+      ).toBeGreaterThan(0);
+
+      // 3. Edit completed game's episode copy via PATCH /api/admin/games/:id/episode ->
+      // completed entry, overview, and recently-finished snapshots all update immediately.
+      const patchRes = await episodesApp.request("http://localhost/api/admin/games/g-done/episode", {
+        method: "PATCH",
+        headers: authHeaders,
+        body: JSON.stringify({
+          title: "Crown of Embers",
+          description: "A corrected editorial summary.",
+          locked: true,
+          revision: 0,
+          coverUrl: null,
+          frameOrder: ["house"],
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+
+      const editedEntry = (await (
+        await zeroDbSnapshots.request("http://localhost/api/public/snapshots/games/crimson-crown/entry")
+      ).json()) as { title: string; description: string };
+      expect(editedEntry.title).toBe("Crown of Embers");
+      expect(editedEntry.description).toBe("A corrected editorial summary.");
+
+      const editedRecent = (await (
+        await zeroDbSnapshots.request("http://localhost/api/public/snapshots/games/recently-finished")
+      ).json()) as { games: Array<{ slug: string; title: string }> };
+      expect(editedRecent.games[0]).toMatchObject({
+        slug: "crimson-crown",
+        title: "Crown of Embers",
+      });
+    } finally {
+      if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwtSecret;
     }
   });
 });

@@ -552,7 +552,15 @@ export function createGameRoutes(db: DrizzleDB) {
       }
       throw error;
     }
-    if (!admitted.replayed) await tryRefreshGameWatchStateSummary(db, gameId, "player_joined");
+    if (!admitted.replayed) {
+      await tryRefreshGameWatchStateSummary(db, gameId, "player_joined");
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId,
+        gameSlug: admitted.game.slug,
+        seasonId: admitted.game.seasonId,
+      });
+    }
 
     return c.json({ playerId: admitted.seat.id }, admitted.replayed ? 200 : 201);
   });
@@ -580,6 +588,7 @@ export function createGameRoutes(db: DrizzleDB) {
       throw error;
     }
     await tryRefreshGameWatchStateSummary(db, gameId, "player_removed");
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
     return c.json({ removed: true });
   });
 
@@ -691,6 +700,12 @@ export function createGameRoutes(db: DrizzleDB) {
     }
 
     await tryRefreshGameWatchStateSummary(db, gameId, "players_filled");
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId,
+      gameSlug: game.slug,
+      seasonId: game.seasonId,
+    });
 
     return c.json({
       filled: addedPlayers.length,
