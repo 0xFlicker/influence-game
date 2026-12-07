@@ -1,0 +1,13 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Crash-safe game launch, transactional wakeup outbox, and Fargate turn execution
+  accDescr: Shows AsyncLocalStorage post-commit wakeup buffering inside PostgreSQL transactions, S3 wakeup-outbox fallback with 5-minute recovery sweep, pre_commit and committed SQS envelopes into GameLauncher DynamoDB conditional locks, 0.25 vCPU ARM64 Fargate single-game workers with owner-epoch fencing, and ECS STOPPED EventBridge reconciliation for provider backoff schedules versus crash retries.
+
+  Tx["db.transaction() Post-Commit Buffer"] --> LaunchEnv["withCloudGameLaunch (pre_commit + committed)"]
+  LaunchEnv --> GameLauncher["GameLauncher Lambda + HouseGameTasks Lock"]
+  LaunchEnv -.-> S3Outbox["S3 wakeup-outbox/v1/ + 5m Sweep"]
+  S3Outbox -.-> GameLauncher
+  GameLauncher --> Fargate["Fargate Single-Game Worker (0.25 vCPU ARM64)"]
+  Fargate --> Stopped["ECS STOPPED EventBridge Reconciler"]
+  Stopped --> Scheduler["EventBridge One-Shot Schedule (providerRetryReadyAt)"]
+  Scheduler -.-> GameLauncher

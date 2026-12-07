@@ -1,0 +1,10 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Stateless live match streaming over API Gateway WebSocket API and DynamoDB
+  accDescr: Spectators connect to API Gateway WebSocket API, which validates game access and stores subscriptions in DynamoDB HouseWsConnections with ConnectionIdIndex GSI and TTL, fetches missed frames from /api/internal/ws/catchup by publication cursor, and receives live pushes from Fargate game workers with retry and broken-socket cleanup.
+
+  Browser["Spectator Browser (lastSeq cursor)"] --> WsGateway["API Gateway WebSocket + Connect Lambda"]
+  WsGateway --> Dynamo["DynamoDB HouseWsConnections (GSI + TTL)"]
+  WsGateway --> Catchup["/api/internal/ws/catchup"]
+  Fargate["Fargate Single-Game Worker"] --> Dynamo
+  Fargate -->|"PostToConnection (+ retry / 410 cleanup)"| Browser

@@ -1,0 +1,17 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Scale-to-zero AWS serverless architecture topology for The House
+  accDescr: End-to-end AWS architecture showing CloudFront edge routing to S3 static chunks, Next.js Web Lambda, and Hono API Lambda; Aurora PostgreSQL 17 Serverless v2 auto-pausing to 0.0 ACU; SQS and DynamoDB async bus launching Fargate single-game and Batch video workers; stateless WebSockets; and SQS-driven Discord delivery.
+
+  Edge["CloudFront Edge + OAC"] --> Static["S3 /_next/static/*"]
+  Edge --> WebLambda["Next.js Web Lambda (RESPONSE_STREAM)"]
+  Edge --> ApiLambda["Hono API Gateway Lambda"]
+  ApiLambda --> S3Proj["S3 Public Read Projections"]
+  ApiLambda --> Aurora["Aurora PostgreSQL 17 Serverless v2 (0.0 ACU)"]
+  ApiLambda --> AsyncBus["SQS + DynamoDB Async Bus"]
+  AsyncBus --> JobWorker["SQS Job Worker Lambda"]
+  AsyncBus --> GameFargate["Fargate Single-Game Worker (0.25 vCPU ARM64)"]
+  AsyncBus --> BatchRender["AWS Batch Fargate Video Renderers"]
+  AsyncBus --> DiscordSQS["Discord Role-Sync & Announcements SQS"]
+  GameFargate --> Aurora
+  GameFargate --> WsApi["API Gateway WebSocket + DynamoDB"]
