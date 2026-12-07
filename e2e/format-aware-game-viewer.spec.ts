@@ -1044,6 +1044,12 @@ test.describe("format-aware game viewer", () => {
         const bounds=await room.boundingBox();
         if(!bounds) throw new Error("Missing room");
         await page.touchscreen.tap(bounds.x+5,bounds.y+5);
+      } else if(size.width===320) {
+        const bounds=await room.boundingBox();
+        if(!bounds) throw new Error("Missing room");
+        await page.mouse.move(bounds.x+5,bounds.y+5);
+        await expect(controls).toHaveClass(/opacity-100/);
+        await page.mouse.click(bounds.x+5,bounds.y+5);
       } else await room.click({position:{x:5,y:5},force:true});
       await expect(controls).toHaveClass(/opacity-100/);
       await expect(room).toHaveAttribute("data-cast-page",before!);
@@ -2380,8 +2386,12 @@ test.describe("format-aware game viewer", () => {
       await expect(liveShell).toHaveAttribute("data-watch-mode", "live");
       await expect(liveShell.getByRole("heading", { name: livePhase, level: 1, exact: true }))
         .toBeVisible();
-      await expect(liveShell.getByText(entry.formatName, { exact: true }).first())
-        .toBeVisible();
+      const selectedFormatLocator = (shell: Locator) =>
+        shell
+          .locator(`[data-format-walkthrough="${scenario.expected.selectedFormatId}"]`)
+          .or(shell.getByText(entry.formatName, { exact: true }))
+          .first();
+      await expect(selectedFormatLocator(liveShell)).toContainText(entry.formatName);
       if (entry.scenarioId === "safety_bounce_tie") {
         const board = liveShell.locator(
           '[data-format-cue="safety_bounce_pointer"]',
@@ -2397,9 +2407,7 @@ test.describe("format-aware game viewer", () => {
       await expect(
         reloadedShell.getByRole("heading", { name: livePhase, level: 1, exact: true }),
       ).toBeVisible();
-      await expect(
-        reloadedShell.getByText(entry.formatName, { exact: true }).first(),
-      ).toBeVisible();
+      await expect(selectedFormatLocator(reloadedShell)).toContainText(entry.formatName);
 
       const replaySlug = `${entry.slug}-completed`;
       await installDeterministicFormatGame(page, {
@@ -2414,9 +2422,7 @@ test.describe("format-aware game viewer", () => {
       await expect(replayShell).toBeVisible();
       await expect(replayShell).toHaveAttribute("data-watch-mode", "replay");
       await skipOpening(page);
-      await expect(
-        replayShell.getByText(entry.formatName, { exact: true }).first(),
-      ).toBeVisible();
+      await expect(selectedFormatLocator(replayShell)).toContainText(entry.formatName);
       await assertCompletedFormatReplayProgression(page, replayShell, scenario);
 
       await page.goto(viewerUrl("/games/dark-coral-horn/results"), {
