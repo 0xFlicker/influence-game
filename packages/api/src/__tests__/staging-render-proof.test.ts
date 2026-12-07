@@ -9,6 +9,7 @@ import { createStagingRenderProofAPI } from "../services/staging-render-proof-ap
 import { mutateRenderRelease, dispatchRenderWakes, claimRemotePostgameMedia } from "../services/postgame-media-execution.js";
 import { heartbeatPostgameMedia } from "../services/postgame-media-worker.js";
 import { renderExecutionConfig } from "@influence/engine/render-execution-config";
+import { registerDeferredPostgresCleanup } from "../scripts/postgres-test-cleanup.js";
 
 process.env.ACCOUNT_EMAIL_HMAC_KEY ??= Buffer.alloc(32, 7).toString("base64");
 
@@ -72,7 +73,12 @@ const approval = { runId, candidateSha: sha, sourceRepository: "0xFlicker/linode
 
 describe("isolated staging render proof", () => {
   let identity: RenderProofIdentity, sql: ReturnType<typeof postgres>, owner: ReturnType<typeof postgres>, url: string;
+  let deferredCleanup = false;
   beforeAll(async () => {
+    deferredCleanup = registerDeferredPostgresCleanup({
+      database: `influence_render_proof_${runId}`,
+      role: `influence_render_proof_${runId}_api`,
+    });
     identity = await prepareProofDatabase(adminUrl.toString(), fixture, approval);
     const admin = postgres(adminUrl.toString(), { max: 1 });
     // Local disposable-test credential only: live preparation always leaves NOLOGIN.
@@ -84,15 +90,17 @@ describe("isolated staging render proof", () => {
     sql = postgres(url, { max: 1 });
   }, 30000);
   afterAll(async () => {
-    if (!identity) {
-      const admin = postgres(adminUrl.toString(), { max: 1 });
-      try { await admin.unsafe('DROP DATABASE IF EXISTS "influence_render_proof_' + runId + '"'); await admin.unsafe('DROP ROLE IF EXISTS "influence_render_proof_' + runId + '_api"'); }
-      finally { await admin.end(); } return;
-    }
-    await closeDB(url); await sql?.end(); await owner?.end();
+    if (url) await closeDB(url);
+    await sql?.end();
+    await owner?.end();
+    if (deferredCleanup) return;
     const admin = postgres(adminUrl.toString(), { max: 1 });
-    try { await admin.unsafe('DROP DATABASE "' + identity.database + '"'); await admin.unsafe('DROP ROLE "' + identity.principal + '"'); }
-    finally { await admin.end(); }
+    try {
+      await admin.unsafe('DROP DATABASE IF EXISTS "' + (identity?.database ?? `influence_render_proof_${runId}`) + '" WITH (FORCE)');
+      await admin.unsafe('DROP ROLE IF EXISTS "' + (identity?.principal ?? `influence_render_proof_${runId}_api`) + '"');
+    } finally {
+      await admin.end();
+    }
   });
   test("canonical fixture digest survives jsonb key order and rejects signed assets", () => {
     const reordered = { media: fixture.media, game: fixture.game, schemaVersion: 1 } as RenderProofFixture;

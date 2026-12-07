@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import postgres from "postgres";
 import { applyMigrationsSerialized } from "../db/serialized-migrations.js";
 import { hashAccountEmail } from "../lib/verified-email.js";
+import { registerDeferredPostgresCleanup } from "../scripts/postgres-test-cleanup.js";
 
 test("stopped-writer email upgrade rewrites tables and preserves legacy and verified matches", async () => {
   const url = new URL(process.env.TEST_DATABASE_URL ?? "postgresql://influence:influence@127.0.0.1:54320/influence_test");
@@ -16,7 +17,8 @@ test("stopped-writer email upgrade rewrites tables and preserves legacy and veri
   const full = resolve(import.meta.dir, "../../drizzle");
   process.env.ACCOUNT_EMAIL_HMAC_KEY ??= Buffer.alloc(32, 7).toString("base64");
 
-  await admin.unsafe(`CREATE DATABASE ${name}`);
+  const deferredDrop = registerDeferredPostgresCleanup({ database: name });
+  await admin.unsafe(`CREATE DATABASE ${name} TEMPLATE template0`);
   url.pathname = `/${name}`;
   const db = postgres(url.toString(), { max: 1, onnotice: () => {} });
   try {
@@ -62,7 +64,9 @@ test("stopped-writer email upgrade rewrites tables and preserves legacy and veri
     }
   } finally {
     await db.end();
-    await admin.unsafe(`DROP DATABASE ${name} WITH (FORCE)`);
+    if (!deferredDrop) {
+      await admin.unsafe(`DROP DATABASE ${name} WITH (FORCE)`);
+    }
     await admin.end();
     await rm(base, { recursive: true, force: true });
   }

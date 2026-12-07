@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { applyMigrationsSerialized, MIGRATION_LOCK_ID, MIGRATION_LOCK_NAMESPACE } from "../db/serialized-migrations.js";
+import { registerDeferredPostgresCleanup } from "../scripts/postgres-test-cleanup.js";
 
 // Each test owns an empty, uniquely named DB. Never call the shared truncation
 // helper or load the application migration set against a developer database.
@@ -16,11 +17,19 @@ async function fixture(run: (input: {url:string; folder:string; observer:postgre
   const folder = mkdtempSync(path.join(tmpdir(),"influence-migration-race-"));
   mkdirSync(path.join(folder,"meta"));
   writeFileSync(path.join(folder,"meta/_journal.json"),JSON.stringify({version:"7",dialect:"postgresql",entries:[{idx:0,version:"7",when:1,tag:"0000_probe",breakpoints:true}]}));
-  await admin.unsafe(`CREATE DATABASE "${name}"`);
+  const deferredDrop = registerDeferredPostgresCleanup({ database: name });
+  await admin.unsafe(`CREATE DATABASE "${name}" TEMPLATE template0`);
   base.pathname = `/${name}`;
   const observer = postgres(base.toString(),{max:1,onnotice:()=>{}});
   try {await run({url:base.toString(),folder,observer,sql:body=>writeFileSync(path.join(folder,"0000_probe.sql"),body)});}
-  finally {await observer.end();await admin.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`);await admin.end();rmSync(folder,{recursive:true,force:true});}
+  finally {
+    await observer.end();
+    if (!deferredDrop) {
+      await admin.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`);
+    }
+    await admin.end();
+    rmSync(folder,{recursive:true,force:true});
+  }
 }
 function child(url: string, folder: string) {
   return Bun.spawn([process.execPath,"--eval",`import {runMigrations} from ${JSON.stringify(new URL("../db/migrate.ts",import.meta.url).pathname)};import {closeDB} from ${JSON.stringify(new URL("../db/index.ts",import.meta.url).pathname)};await runMigrations(process.env.MIGRATION_TEST_URL);await closeDB(process.env.MIGRATION_TEST_URL);`],{
