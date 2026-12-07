@@ -124,17 +124,23 @@ export function createAuthRoutes(
   async function issueBrowserSessionResponse(
     c: Context,
     user: Parameters<typeof issueInfluenceSession>[1],
-    options?: { authenticatedAt?: number },
+    options?: { authenticatedAt?: number; revokeCookieToken?: string },
   ): Promise<Response> {
     const now = new Date(nowMs());
     const authenticatedAtSeconds = options?.authenticatedAt ?? Math.floor(now.getTime() / 1000);
-    const [session, refresh] = await Promise.all([
-      issueInfluenceSession(db, user, { authenticatedAt: authenticatedAtSeconds }),
-      issueWebSessionRefreshToken(db, user.id, {
+    const { session, refresh } = await db.transaction(async (tx) => {
+      if (options?.revokeCookieToken) {
+        await revokeWebSessionRefreshToken(tx, options.revokeCookieToken, { now });
+      }
+      const projected = await issueInfluenceSession(tx, user, {
+        authenticatedAt: authenticatedAtSeconds,
+      });
+      const issuedRefresh = await issueWebSessionRefreshToken(tx, user.id, {
         authenticatedAt: new Date(authenticatedAtSeconds * 1000),
         now,
-      }),
-    ]);
+      });
+      return { session: projected, refresh: issuedRefresh };
+    });
     c.header("Cache-Control", "private, no-store");
     setWebRefreshCookie(c, refresh.refreshToken, refresh.maxAge);
     return c.json(session);
@@ -712,15 +718,82 @@ export function createAuthRoutes(
       }, 403);
     }
 
+    const refreshBody = await readOptionalRefreshRequest(c);
+    if (!refreshBody.ok) return refreshBody.response;
+    const { expectedUserId, rebind } = refreshBody.body;
+
     const now = new Date(nowMs());
     const cookieToken = getCookie(c, WEB_SESSION_REFRESH_COOKIE);
+    const bearer = extractBearerToken(c.req.header("Authorization"));
+
+    // Explicit cookie rebind after a superseded cross-tab/in-flight login
+    // exchange: verify the active Bearer JWT, revoke any mismatched stale
+    // cookie family, and mint a fresh refresh cookie bound to the active user.
+    if (rebind) {
+      if (!bearer) {
+        return c.json({
+          error: "Authentication required",
+          code: "SESSION_REFRESH_MISSING",
+        }, 401);
+      }
+      const session = await verifySessionToken(bearer);
+      if (!session) {
+        return c.json({
+          error: "Invalid or expired session",
+          code: "SESSION_REFRESH_INVALID",
+        }, 401);
+      }
+      if (expectedUserId && session.userId !== expectedUserId) {
+        return c.json({
+          error: "Refresh session does not match active account",
+          code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
+        }, 401);
+      }
+      const account = await loadActiveHumanAccount(db, session.userId);
+      if (!account) {
+        return c.json({
+          error: "Invalid or expired session",
+          code: "SESSION_REFRESH_INVALID",
+        }, 401);
+      }
+      return issueBrowserSessionResponse(c, account, {
+        authenticatedAt: session.authenticatedAt,
+        revokeCookieToken: cookieToken,
+      });
+    }
+
     if (cookieToken) {
-      const rotated = await rotateWebSessionRefreshToken(db, cookieToken, { now });
+      const rotated = await rotateWebSessionRefreshToken(db, cookieToken, {
+        now,
+        expectedUserId,
+      });
       if (rotated.status === "ok") {
         if (rotated.refreshToken) {
           setWebRefreshCookie(c, rotated.refreshToken, rotated.maxAge);
         }
         return c.json(rotated.session);
+      }
+      if (rotated.status === "account_mismatch") {
+        // Never switch the active browser session to another user's stale cookie.
+        // If the caller also presented a valid Bearer JWT for expectedUserId,
+        // revoke the mismatched stale cookie and rebind cleanly.
+        if (bearer) {
+          const session = await verifySessionToken(bearer);
+          if (session && (!expectedUserId || session.userId === expectedUserId)) {
+            const account = await loadActiveHumanAccount(db, session.userId);
+            if (account) {
+              return issueBrowserSessionResponse(c, account, {
+                authenticatedAt: session.authenticatedAt,
+                revokeCookieToken: cookieToken,
+              });
+            }
+          }
+        }
+        clearWebRefreshCookie(c);
+        return c.json({
+          error: "Refresh session does not match active account",
+          code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
+        }, 401);
       }
       clearWebRefreshCookie(c);
       const code = rotated.status === "reused"
@@ -734,10 +807,15 @@ export function createAuthRoutes(
     // Seamless one-time upgrade for active pre-refresh sessions: if the caller
     // has no refresh cookie yet but holds a valid unexpired Bearer session JWT,
     // establish a refresh token family while preserving its original auth_time.
-    const bearer = extractBearerToken(c.req.header("Authorization"));
     if (bearer) {
       const session = await verifySessionToken(bearer);
       if (session) {
+        if (expectedUserId && session.userId !== expectedUserId) {
+          return c.json({
+            error: "Refresh session does not match active account",
+            code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
+          }, 401);
+        }
         const account = await loadActiveHumanAccount(db, session.userId);
         if (account) {
           return issueBrowserSessionResponse(c, account, {
@@ -1349,6 +1427,64 @@ function configuredAllowedAuthOrigins(): Set<string> {
     }
   }
   return origins;
+}
+
+async function readOptionalRefreshRequest(
+  c: Context,
+): Promise<
+  | { ok: true; body: { expectedUserId?: string; rebind?: boolean } }
+  | { ok: false; response: Response }
+> {
+  const declaredLength = Number(c.req.header("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > 4_096) {
+    return { ok: false, response: c.json({ error: "Request is too large" }, 413) };
+  }
+  let text: string;
+  try {
+    text = await c.req.text();
+  } catch {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  if (!text.trim()) {
+    return { ok: true, body: {} };
+  }
+  if (new TextEncoder().encode(text).byteLength > 4_096) {
+    return { ok: false, response: c.json({ error: "Request is too large" }, 413) };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  const record = parsed as Record<string, unknown>;
+  const allowed = new Set(["expectedUserId", "rebind"]);
+  if (Object.keys(record).some((key) => !allowed.has(key))) {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  if (
+    record.expectedUserId !== undefined
+    && (
+      typeof record.expectedUserId !== "string"
+      || record.expectedUserId.length === 0
+      || record.expectedUserId.length > 128
+    )
+  ) {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  if (record.rebind !== undefined && typeof record.rebind !== "boolean") {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  return {
+    ok: true,
+    body: {
+      expectedUserId: record.expectedUserId as string | undefined,
+      rebind: record.rebind as boolean | undefined,
+    },
+  };
 }
 
 function isTrustedCookieAuthOrigin(c: Context): boolean {

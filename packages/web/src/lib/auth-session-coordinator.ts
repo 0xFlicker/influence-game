@@ -71,13 +71,19 @@ export class ProviderAuthenticationSettlement<Result> {
   }
 }
 
+interface RefreshSessionOptions {
+  bearerToken?: string;
+  expectedUserId?: string;
+  rebind?: boolean;
+}
+
 interface InfluenceSessionCoordinatorOptions<Account> {
   persistence: AuthSessionPersistence;
   transport: AuthSessionTransport;
   hydrate: () => Promise<Account>;
-  refresh?: (options?: {
-    bearerToken?: string;
-  }) => Promise<ProviderAuthenticationResult<Account> | null>;
+  refresh?: (
+    options?: RefreshSessionOptions,
+  ) => Promise<ProviderAuthenticationResult<Account> | null>;
   serverLogout?: () => Promise<void>;
   providerLogouts: Array<() => Promise<void>>;
   emit: (event: AuthSessionEvent) => void;
@@ -107,9 +113,9 @@ export class InfluenceSessionCoordinator<Account> {
   private readonly persistence: AuthSessionPersistence;
   private readonly transport: AuthSessionTransport;
   private readonly hydrateAccount: () => Promise<Account>;
-  private readonly refreshSession?: (options?: {
-    bearerToken?: string;
-  }) => Promise<ProviderAuthenticationResult<Account> | null>;
+  private readonly refreshSession?: (
+    options?: RefreshSessionOptions,
+  ) => Promise<ProviderAuthenticationResult<Account> | null>;
   private readonly serverLogout?: () => Promise<void>;
   private readonly providerLogouts: Array<() => Promise<void>>;
   private readonly emit: (event: AuthSessionEvent) => void;
@@ -217,6 +223,9 @@ export class InfluenceSessionCoordinator<Account> {
       try {
         const refreshed = await this.refreshSession();
         if (this.persistence.getGeneration() !== generation) {
+          if (refreshed) {
+            await this.reconcileSupersededBrowserCookie(refreshed.token);
+          }
           this.restartBootstrap();
           return;
         }
@@ -298,6 +307,9 @@ export class InfluenceSessionCoordinator<Account> {
           try {
             const refreshed = await this.refreshSession();
             if (this.persistence.getGeneration() !== generation) {
+              if (refreshed) {
+                await this.reconcileSupersededBrowserCookie(refreshed.token);
+              }
               this.restartBootstrap();
               return;
             }
@@ -376,7 +388,10 @@ export class InfluenceSessionCoordinator<Account> {
   ): Promise<boolean> {
     if (!this.isCurrentAttempt(attempt)) return false;
     const result = await exchange();
-    if (!this.isCurrentAttempt(attempt)) return false;
+    if (!this.isCurrentAttempt(attempt)) {
+      await this.reconcileSupersededBrowserCookie(result.token);
+      return false;
+    }
 
     this.persistence.setToken(result.token);
     this.persistence.setRefreshHint?.();
@@ -426,9 +441,14 @@ export class InfluenceSessionCoordinator<Account> {
     try {
       const upgraded = await this.refreshSession({ bearerToken });
       const currentToken = this.persistence.getToken();
+      if (this.persistence.getGeneration() !== generation) {
+        if (upgraded) {
+          await this.reconcileSupersededBrowserCookie(upgraded.token);
+        }
+        return;
+      }
       if (
         !upgraded
-        || this.persistence.getGeneration() !== generation
         || (currentToken !== bearerToken && currentToken !== upgraded.token)
       ) {
         return;
@@ -443,6 +463,35 @@ export class InfluenceSessionCoordinator<Account> {
       });
     } catch {
       // Best-effort upgrade: keep the active session untouched if unavailable.
+    }
+  }
+
+  /**
+   * When a superseded login/refresh HTTP response finishes late, the browser
+   * has already applied its Set-Cookie header. Reconcile the HttpOnly refresh
+   * cookie against the current winning session: revoke & clear if signed out,
+   * or rebind to the currently active Bearer token if another account won.
+   */
+  private async reconcileSupersededBrowserCookie(staleToken: string): Promise<void> {
+    const activeToken = this.persistence.getToken();
+    try {
+      if (!activeToken) {
+        if (this.serverLogout) {
+          await this.runBoundedLogout(this.serverLogout);
+        }
+        return;
+      }
+      if (activeToken !== staleToken && this.refreshSession) {
+        await this.runBoundedLogout(async () => {
+          await this.refreshSession!({
+            bearerToken: activeToken,
+            rebind: true,
+          });
+        });
+      }
+    } catch {
+      // Best-effort cookie reconciliation; expectedUserId server binding
+      // independently prevents a stale cookie from switching identities.
     }
   }
 

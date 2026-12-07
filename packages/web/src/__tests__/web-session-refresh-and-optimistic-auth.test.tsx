@@ -349,6 +349,70 @@ describe("optimistic-valid session coordinator and refresh lifecycle", () => {
     expect(harness.state.token).toBeNull();
     expect(harness.state.refreshHint).toBe(false);
   });
+
+  test("reconciles stale Set-Cookie after a superseded login completes following logout or account switch", async () => {
+    const tokenA = makeJwt({ sub: "user-a", exp: nowSec + 7 * 86400 });
+    const tokenB = makeJwt({ sub: "user-b", exp: nowSec + 7 * 86400 });
+
+    // 1. Stale Account A exchange completes after logout -> calls serverLogout to clear stale cookie.
+    const logoutHarness = createSharedHarness();
+    let serverLogouts = 0;
+    const logoutCoord = new InfluenceSessionCoordinator<TestAccount>({
+      persistence: logoutHarness.persistence,
+      transport: logoutHarness.transport,
+      hydrate: async () => ({ id: "user-a", email: null }),
+      serverLogout: async () => { serverLogouts += 1; },
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => `gen-${Math.random()}`,
+      now: () => nowMs,
+    });
+    const staleAttemptAfterLogout = logoutCoord.beginProviderAttempt();
+    const pendingExchangeA = deferred<ProviderAuthenticationResult<TestAccount>>();
+    const completionAfterLogout = logoutCoord.completeProviderAttempt(
+      staleAttemptAfterLogout,
+      () => pendingExchangeA.promise,
+    );
+    await logoutCoord.logout();
+    const logoutsBeforeLateArrival = serverLogouts;
+    pendingExchangeA.resolve({ token: tokenA, account: { id: "user-a", email: null } });
+    expect(await completionAfterLogout).toBe(false);
+    expect(serverLogouts).toBe(logoutsBeforeLateArrival + 1);
+
+    // 2. Stale Account A exchange completes after Account B signed in -> rebinds cookie to Account B.
+    const switchHarness = createSharedHarness();
+    const rebindCalls: Array<{ bearerToken?: string; rebind?: boolean }> = [];
+    const switchCoord = new InfluenceSessionCoordinator<TestAccount>({
+      persistence: switchHarness.persistence,
+      transport: switchHarness.transport,
+      hydrate: async () => ({ id: "user-b", email: null }),
+      refresh: async (options) => {
+        rebindCalls.push({ bearerToken: options?.bearerToken, rebind: options?.rebind });
+        return { token: tokenB, account: { id: "user-b", email: null } };
+      },
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => `gen-${Math.random()}`,
+      now: () => nowMs,
+    });
+    const attemptA = switchCoord.beginProviderAttempt();
+    const exchangeA = deferred<ProviderAuthenticationResult<TestAccount>>();
+    const completionA = switchCoord.completeProviderAttempt(attemptA, () => exchangeA.promise);
+
+    // User switches to Account B before Account A's HTTP response arrives.
+    const attemptB = switchCoord.beginProviderAttempt();
+    const completedB = await switchCoord.completeProviderAttempt(attemptB, async () => ({
+      token: tokenB,
+      account: { id: "user-b", email: null },
+    }));
+    expect(completedB).toBe(true);
+
+    // Now Account A's stale HTTP response resolves after browser applied Set-Cookie A.
+    exchangeA.resolve({ token: tokenA, account: { id: "user-a", email: null } });
+    expect(await completionA).toBe(false);
+    expect(switchHarness.state.token).toBe(tokenB);
+    expect(rebindCalls).toEqual([{ bearerToken: tokenB, rebind: true }]);
+  });
 });
 
 describe("apiFetch transparent single-flight refresh and cold-start wake retries", () => {
@@ -501,6 +565,33 @@ describe("apiFetch transparent single-flight refresh and cold-start wake retries
     const result = await refreshInfluenceSession();
     expect(attempts).toBe(2);
     expect(result.token).toBe("fresh-jwt-after-wake");
+  });
+
+  test("binds apiFetch refresh requests to the active JWT subject and rejects mismatched account responses", async () => {
+    const { store, events } = installBrowserStorage();
+    const expiredJwtB = makeJwt({ sub: "user-b", exp: Math.floor(Date.now() / 1000) - 3600 });
+    const jwtA = makeJwt({ sub: "user-a", exp: Math.floor(Date.now() / 1000) + 7 * 86400 });
+    storeAuthToken(expiredJwtB);
+    setAuthRefreshHint();
+    store.set("influence_auth_generation", "gen-b");
+
+    let seenRefreshBody: unknown = null;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/auth/refresh")) {
+        seenRefreshBody = init?.body ? JSON.parse(String(init.body)) : null;
+        // Even if a broken/stale response returned Account A, client refuses to adopt it.
+        return new Response(JSON.stringify({
+          token: jwtA,
+          user: { id: "user-a", roles: [], permissions: [] },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await expect(apiFetch("/api/agent-profiles")).rejects.toThrow();
+    expect(seenRefreshBody).toEqual({ expectedUserId: "user-b" });
+    expect(getAuthToken()).toBe(expiredJwtB);
+    expect(events.filter((e) => e.type === "auth:expired")).toHaveLength(1);
   });
 });
 

@@ -139,15 +139,23 @@ let inFlightSessionRefresh: Promise<InfluenceSessionResult | null> | null = null
  */
 export async function refreshInfluenceSession(options?: {
   bearerToken?: string;
+  expectedUserId?: string;
+  rebind?: boolean;
   signal?: AbortSignal;
 }): Promise<InfluenceSessionResult> {
   const path = "/api/auth/refresh";
   const url = resolveApiUrl(path);
+  const payload: { expectedUserId?: string; rebind?: boolean } = {};
+  if (options?.expectedUserId) payload.expectedUserId = options.expectedUserId;
+  if (options?.rebind) payload.rebind = true;
+  const hasPayload = Object.keys(payload).length > 0;
   const headers: Record<string, string> = {
     Accept: "application/json",
+    ...(hasPayload ? { "Content-Type": "application/json" } : {}),
     ...stagingGateHeaders(url),
     ...(options?.bearerToken ? { Authorization: `Bearer ${options.bearerToken}` } : {}),
   };
+  const body = hasPayload ? JSON.stringify(payload) : undefined;
   const endWake = beginHouseRequest(path);
   try {
     for (let attempt = 0; ; attempt += 1) {
@@ -156,6 +164,7 @@ export async function refreshInfluenceSession(options?: {
         credentials: "include",
         cache: "no-store",
         headers,
+        body,
         signal: options?.signal,
       });
       if (response.ok) {
@@ -176,26 +185,56 @@ export async function refreshInfluenceSession(options?: {
   }
 }
 
+function expectedUserIdForToken(token: string | null | undefined): string | undefined {
+  const inspection = inspectStoredSessionToken(token);
+  return inspection.kind === "valid" || inspection.kind === "expired"
+    ? inspection.userId
+    : undefined;
+}
+
 /**
  * Single-flight wrapper for browser session refresh. Coalesces concurrent
  * bootstrap + mid-session 401 refreshes into one POST /api/auth/refresh call,
- * returning null on HTTP 401 and propagating transient failures untouched.
+ * binds the refresh to the active JWT's subject so a stale cookie cannot switch
+ * accounts, returns null on HTTP 401, and propagates transient failures.
  */
 export function singleFlightRefreshSession(options?: {
   bearerToken?: string;
+  expectedUserId?: string;
+  rebind?: boolean;
 }): Promise<InfluenceSessionResult | null> {
-  if (inFlightSessionRefresh) return inFlightSessionRefresh;
+  if (!options?.rebind && inFlightSessionRefresh) return inFlightSessionRefresh;
   const generation = typeof window === "undefined"
     ? null
     : readLocalStorageItem("influence_auth_generation");
+  const expectedUserId = options?.expectedUserId
+    ?? expectedUserIdForToken(options?.bearerToken ?? getAuthToken());
 
   const run = (async (): Promise<InfluenceSessionResult | null> => {
     try {
       const result = await refreshInfluenceSession({
         bearerToken: options?.bearerToken,
+        expectedUserId,
+        rebind: options?.rebind,
       });
       if (typeof window !== "undefined") {
         if (readLocalStorageItem("influence_auth_generation") !== generation) {
+          if (!options?.rebind) {
+            const activeToken = getAuthToken();
+            if (!activeToken) {
+              void logoutInfluenceSession();
+            } else if (activeToken !== result.token) {
+              const activeUserId = expectedUserIdForToken(activeToken);
+              void refreshInfluenceSession({
+                bearerToken: activeToken,
+                expectedUserId: activeUserId,
+                rebind: true,
+              }).catch(() => {});
+            }
+          }
+          return null;
+        }
+        if (expectedUserId && result.user.id !== expectedUserId) {
           return null;
         }
         storeAuthToken(result.token);
@@ -213,12 +252,14 @@ export function singleFlightRefreshSession(options?: {
     }
   })();
 
-  inFlightSessionRefresh = run;
-  void run.finally(() => {
-    if (inFlightSessionRefresh === run) {
-      inFlightSessionRefresh = null;
-    }
-  });
+  if (!options?.rebind) {
+    inFlightSessionRefresh = run;
+    void run.finally(() => {
+      if (inFlightSessionRefresh === run) {
+        inFlightSessionRefresh = null;
+      }
+    });
+  }
   return run;
 }
 

@@ -8,7 +8,12 @@ import { projectAuthenticatedPublicIdentity } from "./authenticated-public-ident
 import type { AuthenticatedAccount } from "./account-authentication.js";
 import { projectCurrentLegalAcceptance } from "./legal-acceptance.js";
 
-export async function projectLoginMethods(db: DrizzleDB, userId: string) {
+export type SessionProjectionDB = Pick<DrizzleDB, "select" | "transaction">;
+
+export async function projectLoginMethods(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+) {
   const credentials = await db
     .select({ provider: schema.authenticationCredentials.provider })
     .from(schema.authenticationCredentials)
@@ -29,7 +34,7 @@ export async function projectLoginMethods(db: DrizzleDB, userId: string) {
  * permissions remain Influence data and are never accepted from Clerk/Privy.
  */
 export async function issueInfluenceSession(
-  db: DrizzleDB,
+  db: SessionProjectionDB,
   user: AuthenticatedAccount,
   options?: { authenticatedAt?: number },
 ) {

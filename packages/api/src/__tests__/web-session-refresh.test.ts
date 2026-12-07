@@ -13,6 +13,7 @@ import type { ClerkAuthenticationProviderVerifier } from "../services/authentica
 import {
   issueWebSessionRefreshToken,
   pruneExpiredWebRefreshTokens,
+  rotateWebSessionRefreshToken,
   WEB_SESSION_REFRESH_COOKIE,
   WEB_SESSION_REFRESH_TTL_SECONDS,
 } from "../services/web-session-refresh.js";
@@ -439,5 +440,119 @@ describe("web session refresh tokens", () => {
       .where(eq(schema.userSessionRefreshTokens.userId, "prune-user"));
     expect(remaining).toHaveLength(1);
     expect(remaining[0]!.expiresAt.getTime()).toBeGreaterThan(nowMs);
+  });
+
+  test("refuses to switch accounts when refresh cookie does not match expectedUserId, and supports atomic rebind revoking the stale cookie", async () => {
+    await db.insert(schema.users).values([
+      { id: "account-a", displayName: "Account A" },
+      { id: "account-b", displayName: "Account B" },
+    ]);
+
+    const app = new Hono();
+    app.route("/", createAuthRoutes(db, { now: () => nowMs }));
+
+    const cookieA = await issueWebSessionRefreshToken(db, "account-a", {
+      now: new Date(nowMs),
+    });
+
+    // Browser holds Account B's JWT, but a stale Set-Cookie from Account A
+    // overwrote the refresh cookie: /api/auth/refresh MUST refuse to switch to A.
+    const mismatchRes = await app.request("http://localhost/api/auth/refresh", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${cookieA.refreshToken}`,
+      },
+      body: JSON.stringify({ expectedUserId: "account-b" }),
+    });
+    expect(mismatchRes.status).toBe(401);
+    expect(await mismatchRes.json()).toMatchObject({
+      code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
+    });
+    const clearedMismatch = extractSetCookie(mismatchRes, WEB_SESSION_REFRESH_COOKIE);
+    expect(clearedMismatch).not.toBeNull();
+    expect(clearedMismatch!.value).toBe("");
+
+    // Explicit rebind with Account B's active Bearer JWT revokes Account A's
+    // stale cookie and mints a fresh cookie bound to Account B.
+    const tokenB = await createSessionToken("account-b", {
+      authenticatedAt: Math.floor(nowMs / 1000),
+    });
+    const rebindRes = await app.request("http://localhost/api/auth/refresh", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenB}`,
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${cookieA.refreshToken}`,
+      },
+      body: JSON.stringify({ expectedUserId: "account-b", rebind: true }),
+    });
+    expect(rebindRes.status).toBe(200);
+    const cookieB = extractSetCookie(rebindRes, WEB_SESSION_REFRESH_COOKIE);
+    expect(cookieB).not.toBeNull();
+    expect(cookieB!.value).not.toBe(cookieA.refreshToken);
+    expect(((await rebindRes.json()) as { user: { id: string } }).user.id).toBe("account-b");
+
+    // Account A's revoked cookie can no longer refresh even for Account A.
+    const staleARes = await app.request("http://localhost/api/auth/refresh", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${cookieA.refreshToken}`,
+      },
+      body: JSON.stringify({ expectedUserId: "account-a" }),
+    });
+    expect(staleARes.status).toBe(401);
+
+    // Account B's rebound cookie refreshes cleanly for Account B.
+    const refreshBRes = await app.request("http://localhost/api/auth/refresh", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${cookieB!.value}`,
+      },
+      body: JSON.stringify({ expectedUserId: "account-b" }),
+    });
+    expect(refreshBRes.status).toBe(200);
+    expect(((await refreshBRes.json()) as { user: { id: string } }).user.id).toBe("account-b");
+  });
+
+  test("rolls back token rotation atomically if session projection fails so the presented refresh token remains usable", async () => {
+    await db.insert(schema.users).values({
+      id: "atomic-rotation-user",
+      displayName: "Atomic Player",
+    });
+
+    const issued = await issueWebSessionRefreshToken(db, "atomic-rotation-user", {
+      now: new Date(nowMs),
+    });
+
+    await expect(
+      rotateWebSessionRefreshToken(db, issued.refreshToken, {
+        now: new Date(nowMs),
+        issueSession: async () => {
+          throw new Error("Simulated transient projection failure");
+        },
+      }),
+    ).rejects.toThrow("Simulated transient projection failure");
+
+    // Verify no replacement row was committed and replacedAt remained null.
+    const rowsAfterFailure = await db
+      .select()
+      .from(schema.userSessionRefreshTokens)
+      .where(eq(schema.userSessionRefreshTokens.userId, "atomic-rotation-user"));
+    expect(rowsAfterFailure).toHaveLength(1);
+    expect(rowsAfterFailure[0]!.replacedAt).toBeNull();
+    expect(rowsAfterFailure[0]!.revokedAt).toBeNull();
+
+    // Even retrying >60s later (past the 30s grace window) succeeds cleanly!
+    const retry = await rotateWebSessionRefreshToken(db, issued.refreshToken, {
+      now: new Date(nowMs + 60_000),
+    });
+    expect(retry.status).toBe("ok");
+    if (retry.status === "ok") {
+      expect(retry.refreshToken).not.toBeNull();
+      expect(retry.session.user.id).toBe("atomic-rotation-user");
+    }
   });
 });

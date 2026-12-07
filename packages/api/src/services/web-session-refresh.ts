@@ -40,7 +40,7 @@ export interface IssuedWebRefreshToken {
 }
 
 export async function issueWebSessionRefreshToken(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "insert">,
   userId: string,
   options?: { authenticatedAt?: Date; now?: Date },
 ): Promise<IssuedWebRefreshToken> {
@@ -76,30 +76,37 @@ export type RotateWebSessionResult =
     maxAge: number;
   }
   | {
-    status: "invalid" | "expired" | "revoked" | "reused";
+    status: "invalid" | "expired" | "revoked" | "reused" | "account_mismatch";
     clearCookie: true;
   };
 
 export async function rotateWebSessionRefreshToken(
   db: DrizzleDB,
   rawRefreshToken: unknown,
-  options?: { now?: Date },
+  options?: {
+    now?: Date;
+    /** When provided, refuse to refresh if the cookie belongs to a different account. */
+    expectedUserId?: string;
+    /** Overridable for testing transactional rollback on projection failure. */
+    issueSession?: typeof issueInfluenceSession;
+  },
 ): Promise<RotateWebSessionResult> {
   if (!isPlausibleWebRefreshToken(rawRefreshToken)) {
     return { status: "invalid", clearCookie: true };
   }
 
   const now = options?.now ?? new Date();
+  const expectedUserId = options?.expectedUserId;
+  const projectSession = options?.issueSession ?? issueInfluenceSession;
   const tokenHash = hashWebRefreshToken(rawRefreshToken);
 
   type RotationTxOutcome =
     | {
       status: "ok";
-      user: AuthenticatedAccount;
-      authenticatedAtSeconds: number;
+      session: Awaited<ReturnType<typeof issueInfluenceSession>>;
       nextRefreshToken: string | null;
     }
-    | { status: "invalid" | "expired" | "revoked" | "reused" };
+    | { status: "invalid" | "expired" | "revoked" | "reused" | "account_mismatch" };
 
   const outcome = await db.transaction<RotationTxOutcome>(async (tx) => {
     const [matched] = await tx
@@ -126,6 +133,10 @@ export async function rotateWebSessionRefreshToken(
     const current = familyRows.find((row) => row.id === matched.id);
     if (!current) {
       return { status: "invalid" };
+    }
+
+    if (expectedUserId && current.userId !== expectedUserId) {
+      return { status: "account_mismatch" };
     }
 
     if (familyRows.some((row) => row.revokedAt !== null)) {
@@ -188,10 +199,12 @@ export async function rotateWebSessionRefreshToken(
         elapsedSinceReplacementMs >= 0
         && elapsedSinceReplacementMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS
       ) {
+        const session = await projectSession(tx, authenticatedAccount, {
+          authenticatedAt: authenticatedAtSeconds,
+        });
         return {
           status: "ok",
-          user: authenticatedAccount,
-          authenticatedAtSeconds,
+          session,
           nextRefreshToken: null,
         };
       }
@@ -211,6 +224,13 @@ export async function rotateWebSessionRefreshToken(
         ));
       return { status: "reused" };
     }
+
+    // Complete session projection inside the transaction before committing
+    // rotation so a transient projection error rolls back and leaves the
+    // presented refresh token usable.
+    const session = await projectSession(tx, authenticatedAccount, {
+      authenticatedAt: authenticatedAtSeconds,
+    });
 
     const nextRefreshToken = generateWebRefreshToken();
     const nextExpiresAt = new Date(now.getTime() + WEB_SESSION_REFRESH_TTL_SECONDS * 1000);
@@ -232,8 +252,7 @@ export async function rotateWebSessionRefreshToken(
 
     return {
       status: "ok",
-      user: authenticatedAccount,
-      authenticatedAtSeconds,
+      session,
       nextRefreshToken,
     };
   });
@@ -242,13 +261,9 @@ export async function rotateWebSessionRefreshToken(
     return { status: outcome.status, clearCookie: true };
   }
 
-  const session = await issueInfluenceSession(db, outcome.user, {
-    authenticatedAt: outcome.authenticatedAtSeconds,
-  });
-
   return {
     status: "ok",
-    session,
+    session: outcome.session,
     refreshToken: outcome.nextRefreshToken,
     maxAge: WEB_SESSION_REFRESH_TTL_SECONDS,
   };
@@ -291,7 +306,7 @@ export async function loadActiveHumanAccount(
 }
 
 export async function revokeWebSessionRefreshToken(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select" | "update">,
   rawRefreshToken: unknown,
   options?: { now?: Date },
 ): Promise<boolean> {
