@@ -10,8 +10,10 @@ COPY packages/engine/package.json packages/engine/
 COPY packages/prompt-lab-protocol/package.json packages/prompt-lab-protocol/
 COPY packages/made-for-video/package.json packages/made-for-video/
 COPY packages/web/package.json packages/web/
+# Serialize lifecycle scripts so concurrent ARM64 node-gyp builds (bufferutil,
+# utf-8-validate) do not race on shared /root/.cache/node-gyp header extraction.
 RUN --mount=type=cache,target=/root/.bun/install/cache \
-  bun install --frozen-lockfile
+  bun install --frozen-lockfile --concurrent-scripts=1
 
 FROM oven/bun:1.3.14 AS runtime
 WORKDIR /app
