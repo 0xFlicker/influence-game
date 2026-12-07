@@ -46,17 +46,100 @@
 .mastheadArt .fullBody{transform:translateY(-55px)}
 @media(max-width:600px){.seasonMasthead{min-height:520px}.directEntry{grid-template-rows:24px 64px 74px 62px minmax(32px,auto) 38px;row-gap:8px}.mastheadArt .fullBody{transform:translateY(-35px)}}
 @media(max-width:600px){.mastheadArt .agentArt,.mastheadArt .fullBody{width:280px}.mastheadArt .fullBody{transform:translate(-25px,-35px)}}
-/* Preserve the entire image top even when a cutout has no transparent padding. */
-.seasonMasthead{margin-top:150px}
-.mastheadArt{top:-140px}
-.mastheadArt .fullBody{transform:translateY(15px)}
-.mastheadArt .headshot{margin-top:15px}
-@media(max-width:600px){.seasonMasthead{margin-top:130px}.mastheadArt{top:-120px}.mastheadArt .fullBody{transform:translate(-25px,15px)}}
+/* Unified stacked left-rail masthead layout across all viewports.
+   Peer content (identity/cold-start + enrollment) stays strictly in normal flow
+   so cards can never overlap copy, leaving the center hall open and framing
+   the full-body agent cutout cleanly on the right. */
+.seasonMasthead {
+  margin-top: 150px;
+  min-height: 640px;
+  display: block;
+}
+.mastheadColumn {
+  position: relative;
+  z-index: 2;
+  width: min(46%, 480px);
+  min-width: 0;
+  min-height: 580px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+}
+.mastheadColumn .seasonIdentity {
+  width: 100%;
+  max-width: none;
+}
+.mastheadArt {
+  top: -140px;
+}
+.mastheadArt .agentArt,
+.mastheadArt .fullBody {
+  height: 100%;
+  max-height: 780px;
+}
+.mastheadArt .fullBody {
+  transform: translateY(15px);
+}
+.mastheadArt .headshot {
+  margin-top: 15px;
+}
+@media (max-width: 1050px) {
+  .mastheadColumn {
+    width: min(56%, 440px);
+  }
+  .mastheadArt {
+    inset: -140px 0 0 50%;
+  }
+}
+@media (max-width: 600px) {
+  .seasonMasthead {
+    margin-top: 130px;
+    min-height: 606px;
+  }
+  .mastheadColumn {
+    width: 100%;
+    min-height: 556px;
+    gap: 16px;
+  }
+  .mastheadColumn .seasonIdentity {
+    width: 65%;
+  }
+  .mastheadArt {
+    top: -120px;
+  }
+  .mastheadArt .agentArt,
+  .mastheadArt .fullBody {
+    height: 700px;
+    max-height: none;
+    width: 280px;
+  }
+  .mastheadArt .fullBody {
+    transform: translate(-25px, 15px);
+  }
+}
 
 /* Closed and future seasons have no overlapping agent art to reserve space for. */
-.seasonMasthead[data-intake="false"]{margin-top:0;min-height:180px}
-.seasonMasthead[data-intake="false"] .seasonIdentity{width:100%;max-width:none}
-@media(max-width:600px){.seasonMasthead[data-intake="false"]{min-height:150px}}
+.seasonMasthead[data-intake="false"] {
+  margin-top: 0;
+  min-height: 180px;
+}
+.seasonMasthead[data-intake="false"] .mastheadColumn,
+.loadingMasthead[data-intake-expected="false"] .mastheadColumn {
+  width: 100%;
+  max-width: 720px;
+  min-height: 0;
+  justify-content: flex-start;
+}
+.seasonMasthead[data-intake="false"] .seasonIdentity {
+  width: 100%;
+  max-width: none;
+}
+@media (max-width: 600px) {
+  .seasonMasthead[data-intake="false"] {
+    min-height: 150px;
+  }
+}
 
 .enrollmentPanel > h2 {
   margin: 0 0 12px;
@@ -87,11 +170,10 @@
   border-top: 1px solid rgb(var(--border-active) / .6);
 }
 .mastheadEnrollment {
-  position: absolute;
+  position: relative;
   z-index: 2;
-  top: 112px;
-  left: max(28%, calc(clamp(20px, 3vw, 52px) + 350px));
-  width: min(23%, 280px);
+  width: min(100%, 340px);
+  min-height: 174px;
   padding: 16px 20px;
   border-block: 1px solid #806a45;
   background: #15120f;
@@ -107,13 +189,8 @@
   opacity: 1;
   color: #c4b390;
 }
-@media (max-width: 1000px) {
-  .seasonMasthead { display: block; }
+@media (max-width: 600px) {
   .mastheadEnrollment {
-    position: relative;
-    top: auto;
-    left: auto;
-    margin-top: 12px;
     width: min(100%, 320px);
   }
 }
@@ -280,11 +357,8 @@
 }
 .loadingMasthead {
   margin-top: 150px;
-  min-height: 520px;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 20px;
+  min-height: 640px;
+  display: block;
 }
 .loadingMasthead[data-intake-expected="false"] {
   margin-top: 0;
@@ -302,13 +376,8 @@
 .loadingStatus {
   position: relative;
   z-index: 2;
-  width: 46%;
-  max-width: 560px;
-  min-width: 0;
-}
-.loadingMasthead[data-intake-expected="false"] .loadingStatus {
   width: 100%;
-  max-width: 720px;
+  min-width: 0;
 }
 .loadingStatusRow {
   display: grid;
@@ -376,11 +445,10 @@
   max-width: 48ch;
 }
 .loadingPreviewCard {
-  position: absolute;
+  position: relative;
   z-index: 2;
-  top: 112px;
-  left: max(28%, calc(clamp(20px, 3vw, 52px) + 350px));
-  width: min(23%, 280px);
+  width: min(100%, 340px);
+  min-height: 174px;
   padding: 16px 20px;
   border-block: 1px solid #806a45;
   background: #15120f;
@@ -543,22 +611,6 @@
     height: 560px;
   }
 }
-@media (max-width: 1000px) {
-  .loadingMasthead {
-    display: block;
-  }
-  .loadingStatus {
-    width: 65%;
-    max-width: none;
-  }
-  .loadingPreviewCard {
-    position: relative;
-    top: auto;
-    left: auto;
-    margin-top: 12px;
-    width: min(100%, 320px);
-  }
-}
 @media (max-width: 700px) {
   .navigationSelectPlaceholder {
     width: 100%;
@@ -570,12 +622,15 @@
 @media (max-width: 600px) {
   .loadingMasthead {
     margin-top: 130px;
-    min-height: 520px;
+    min-height: 606px;
     padding: 25px 18px;
   }
   .loadingMasthead[data-intake-expected="false"] {
     margin-top: 0;
     min-height: 150px;
+  }
+  .loadingPreviewCard {
+    width: min(100%, 320px);
   }
   .loadingErrorCard {
     padding: 25px 18px;

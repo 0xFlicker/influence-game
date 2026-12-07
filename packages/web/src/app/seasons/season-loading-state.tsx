@@ -91,52 +91,63 @@ export function SeasonLoadingState({
         data-intake-expected={intakeExpected}
         aria-busy="true"
       >
-        <div className={styles.loadingStatus} role="status" aria-live="polite">
-          <div className={styles.loadingStatusRow}>
-            <HouseWakeEmblem size="md" stage={waitStage} />
-            <div className={styles.loadingStatusBody}>
-              <p className={styles.loadingEyebrow}>The House · Season Ledger</p>
-              <div
-                className={styles.loadingHeadingSlot}
-                data-reserve-a={reserveHeadings[0]}
-                data-reserve-b={reserveHeadings[1]}
-              >
-                <h1>{copy.heading}</h1>
+        <div className={styles.mastheadColumn}>
+          <div
+            className={styles.loadingStatus}
+            data-testid="season-loading-status"
+            role="status"
+            aria-live="polite"
+          >
+            <div className={styles.loadingStatusRow}>
+              <HouseWakeEmblem size="md" stage={waitStage} />
+              <div className={styles.loadingStatusBody}>
+                <p className={styles.loadingEyebrow}>The House · Season Ledger</p>
+                <div
+                  className={styles.loadingHeadingSlot}
+                  data-reserve-a={reserveHeadings[0]}
+                  data-reserve-b={reserveHeadings[1]}
+                >
+                  <h1>{copy.heading}</h1>
+                </div>
+                <div
+                  className={styles.loadingDetailSlot}
+                  data-reserve-a={reserveDetails[0]}
+                  data-reserve-b={reserveDetails[1]}
+                >
+                  <p className={styles.loadingDetail}>{copy.detail}</p>
+                </div>
+                <HouseWakeCadence
+                  stage={waitStage}
+                  labels={["Season archive", "Roster & standings", "Opening room"]}
+                />
               </div>
-              <div
-                className={styles.loadingDetailSlot}
-                data-reserve-a={reserveDetails[0]}
-                data-reserve-b={reserveDetails[1]}
-              >
-                <p className={styles.loadingDetail}>{copy.detail}</p>
-              </div>
-              <HouseWakeCadence
-                stage={waitStage}
-                labels={["Season archive", "Roster & standings", "Opening room"]}
-              />
             </div>
           </div>
-        </div>
 
-        {intakeExpected && (
-          <div className={styles.loadingPreviewCard} aria-hidden="true">
-            <span className={styles.loadingPreviewTitle}>Season enrollment</span>
-            <div className={styles.loadingMetricGrid}>
-              <div className={styles.loadingMetric}>
-                <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
-                <span className={`${styles.skeletonLine} ${styles.skeletonValue}`} />
-              </div>
-              <div className={styles.loadingMetric}>
-                <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
-                <span className={`${styles.skeletonLine} ${styles.skeletonValue}`} />
-              </div>
-              <div className={styles.loadingMetricWide}>
-                <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
-                <span className={`${styles.skeletonLine} ${styles.skeletonValueWide}`} />
+          {intakeExpected && (
+            <div
+              className={styles.loadingPreviewCard}
+              data-testid="season-loading-enrollment"
+              aria-hidden="true"
+            >
+              <span className={styles.loadingPreviewTitle}>Season enrollment</span>
+              <div className={styles.loadingMetricGrid}>
+                <div className={styles.loadingMetric}>
+                  <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
+                  <span className={`${styles.skeletonLine} ${styles.skeletonValue}`} />
+                </div>
+                <div className={styles.loadingMetric}>
+                  <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
+                  <span className={`${styles.skeletonLine} ${styles.skeletonValue}`} />
+                </div>
+                <div className={styles.loadingMetricWide}>
+                  <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
+                  <span className={`${styles.skeletonLine} ${styles.skeletonValueWide}`} />
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
         {intakeExpected && (
           <div className={styles.mastheadArt} aria-hidden="true">
