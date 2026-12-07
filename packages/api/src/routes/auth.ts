@@ -57,6 +57,7 @@ import {
   issueWebSessionRefreshToken,
   loadActiveHumanAccount,
   revokeWebSessionRefreshToken,
+  revokeWebSessionRefreshTokenInTx,
   rotateWebSessionRefreshToken,
   WEB_SESSION_REFRESH_COOKIE,
 } from "../services/web-session-refresh.js";
@@ -130,7 +131,7 @@ export function createAuthRoutes(
     const authenticatedAtSeconds = options?.authenticatedAt ?? Math.floor(now.getTime() / 1000);
     const { session, refresh } = await db.transaction(async (tx) => {
       if (options?.revokeCookieToken) {
-        await revokeWebSessionRefreshToken(tx, options.revokeCookieToken, { now });
+        await revokeWebSessionRefreshTokenInTx(tx, options.revokeCookieToken, { now });
       }
       const projected = await issueInfluenceSession(tx, user, {
         authenticatedAt: authenticatedAtSeconds,

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, isNull, lte, or } from "drizzle-orm";
+import { and, asc, eq, isNull, lte, or, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { AuthenticatedAccount } from "./account-authentication.js";
@@ -80,6 +80,17 @@ export type RotateWebSessionResult =
     clearCookie: true;
   };
 
+type RefreshTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+async function lockWebRefreshTokenFamily(
+  tx: Pick<DrizzleDB, "execute">,
+  tokenFamilyId: string,
+): Promise<void> {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(${`influence:web-session-refresh:${tokenFamilyId}`}, 0))`,
+  );
+}
+
 export async function rotateWebSessionRefreshToken(
   db: DrizzleDB,
   rawRefreshToken: unknown,
@@ -118,8 +129,11 @@ export async function rotateWebSessionRefreshToken(
       return { status: "invalid" };
     }
 
-    // Lock the entire token family in deterministic order so concurrent tab
-    // refreshes and revocations linearize cleanly without deadlocks.
+    // Serialize all rotations and revocations on this token family before
+    // taking the family snapshot so concurrent logout cannot miss a newly
+    // inserted replacement token under READ COMMITTED MVCC.
+    await lockWebRefreshTokenFamily(tx, matched.tokenFamilyId);
+
     const familyRows = await tx
       .select()
       .from(schema.userSessionRefreshTokens)
@@ -305,8 +319,8 @@ export async function loadActiveHumanAccount(
   };
 }
 
-export async function revokeWebSessionRefreshToken(
-  db: Pick<DrizzleDB, "select" | "update">,
+export async function revokeWebSessionRefreshTokenInTx(
+  tx: RefreshTransaction,
   rawRefreshToken: unknown,
   options?: { now?: Date },
 ): Promise<boolean> {
@@ -317,14 +331,19 @@ export async function revokeWebSessionRefreshToken(
   const now = options?.now ?? new Date();
   const tokenHash = hashWebRefreshToken(rawRefreshToken);
 
-  const [matched] = await db
+  const [matched] = await tx
     .select({ tokenFamilyId: schema.userSessionRefreshTokens.tokenFamilyId })
     .from(schema.userSessionRefreshTokens)
     .where(eq(schema.userSessionRefreshTokens.tokenHash, tokenHash));
 
   if (!matched) return false;
 
-  await db
+  // Acquire the exact same family advisory lock as rotation BEFORE the UPDATE
+  // statement takes its READ COMMITTED snapshot so an in-flight rotation's
+  // replacement row is guaranteed to be visible and revoked too.
+  await lockWebRefreshTokenFamily(tx, matched.tokenFamilyId);
+
+  await tx
     .update(schema.userSessionRefreshTokens)
     .set({ revokedAt: now })
     .where(and(
@@ -335,6 +354,18 @@ export async function revokeWebSessionRefreshToken(
   return true;
 }
 
+export async function revokeWebSessionRefreshToken(
+  db: Pick<DrizzleDB, "transaction">,
+  rawRefreshToken: unknown,
+  options?: { now?: Date },
+): Promise<boolean> {
+  if (!isPlausibleWebRefreshToken(rawRefreshToken)) {
+    return false;
+  }
+  return db.transaction((tx) =>
+    revokeWebSessionRefreshTokenInTx(tx, rawRefreshToken, options));
+}
+
 export async function pruneExpiredWebRefreshTokens(
   db: DrizzleDB,
   options?: { now?: Date },
@@ -343,8 +374,16 @@ export async function pruneExpiredWebRefreshTokens(
   const cutoff = new Date(now.getTime() - WEB_SESSION_REFRESH_PRUNE_RETENTION_MS);
   await db
     .delete(schema.userSessionRefreshTokens)
-    .where(or(
-      lte(schema.userSessionRefreshTokens.expiresAt, cutoff),
-      lte(schema.userSessionRefreshTokens.revokedAt, cutoff),
+    .where(and(
+      or(
+        lte(schema.userSessionRefreshTokens.expiresAt, cutoff),
+        lte(schema.userSessionRefreshTokens.revokedAt, cutoff),
+      ),
+      sql`NOT EXISTS (
+        SELECT 1 FROM user_session_refresh_tokens sibling
+        WHERE sibling.token_family_id = ${schema.userSessionRefreshTokens.tokenFamilyId}
+          AND sibling.revoked_at IS NULL
+          AND sibling.expires_at > ${now.toISOString()}::timestamptz
+      )`,
     ));
 }

@@ -10,9 +10,11 @@ import { hashAccountEmail } from "../lib/verified-email.js";
 import { createSessionToken, verifySessionToken } from "../middleware/auth.js";
 import { createAuthRoutes } from "../routes/auth.js";
 import type { ClerkAuthenticationProviderVerifier } from "../services/authentication-providers.js";
+import { issueInfluenceSession } from "../services/session-issuance.js";
 import {
   issueWebSessionRefreshToken,
   pruneExpiredWebRefreshTokens,
+  revokeWebSessionRefreshToken,
   rotateWebSessionRefreshToken,
   WEB_SESSION_REFRESH_COOKIE,
   WEB_SESSION_REFRESH_TTL_SECONDS,
@@ -554,5 +556,69 @@ describe("web session refresh tokens", () => {
       expect(retry.refreshToken).not.toBeNull();
       expect(retry.session.user.id).toBe("atomic-rotation-user");
     }
+  });
+
+  test("serializes concurrent family revocation with in-flight rotation so newly inserted replacements are revoked too", async () => {
+    await db.insert(schema.users).values({
+      id: "concurrent-logout-user",
+      displayName: "Concurrent Logout",
+    });
+
+    const issued = await issueWebSessionRefreshToken(db, "concurrent-logout-user", {
+      now: new Date(nowMs),
+    });
+
+    let markProjectionEntered!: () => void;
+    const projectionEntered = new Promise<void>((resolve) => {
+      markProjectionEntered = resolve;
+    });
+    let releaseProjection!: () => void;
+    const projectionReleased = new Promise<void>((resolve) => {
+      releaseProjection = resolve;
+    });
+
+    const rotationPromise = rotateWebSessionRefreshToken(db, issued.refreshToken, {
+      now: new Date(nowMs + 1_000),
+      issueSession: async (tx, user, options) => {
+        markProjectionEntered();
+        await projectionReleased;
+        return issueInfluenceSession(tx, user, options);
+      },
+    });
+
+    // Wait until rotation holds the family lock inside its transaction, then
+    // start logout revocation concurrently before R2 is inserted.
+    await projectionEntered;
+    const revokePromise = revokeWebSessionRefreshToken(db, issued.refreshToken, {
+      now: new Date(nowMs + 2_000),
+    });
+    // Give revocation a tick to reach the PostgreSQL advisory lock wait.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    releaseProjection();
+    const [rotated, revoked] = await Promise.all([rotationPromise, revokePromise]);
+
+    expect(rotated.status).toBe("ok");
+    expect(revoked).toBe(true);
+    if (rotated.status !== "ok" || !rotated.refreshToken) {
+      throw new Error("Expected rotated refresh token");
+    }
+
+    // Both R1 and the concurrently inserted replacement R2 MUST be revoked.
+    const familyRows = await db
+      .select()
+      .from(schema.userSessionRefreshTokens)
+      .where(eq(schema.userSessionRefreshTokens.userId, "concurrent-logout-user"));
+    expect(familyRows).toHaveLength(2);
+    expect(familyRows.every((row) => row.revokedAt !== null)).toBe(true);
+
+    // Even after pruning >7 days later, R2 cannot be resurrected.
+    await pruneExpiredWebRefreshTokens(db, {
+      now: new Date(nowMs + 10 * 24 * 60 * 60 * 1000),
+    });
+    const afterPrune = await rotateWebSessionRefreshToken(db, rotated.refreshToken, {
+      now: new Date(nowMs + 10 * 24 * 60 * 60 * 1000),
+    });
+    expect(afterPrune.status).not.toBe("ok");
   });
 });
