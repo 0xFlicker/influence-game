@@ -41,7 +41,17 @@ export function GameLibrarySkeleton({
       <span className="episode-skeleton-bar h-[46px] w-full sm:flex-1" />
       {[0, 1, 2].map(index => <span key={index} className="episode-skeleton-bar h-[46px] w-28 flex-1 sm:flex-none" />)}
     </div>}
-    {shelf && <div className="episode-shelf-heading"><h2>{shelf}</h2></div>}
+    {shelf && <div className="episode-shelf-heading">
+      <h2>{shelf}</h2>
+      {!renderWakeBar && (
+        <HouseWakeNotice
+          active
+          variant="inline"
+          subject={`${shelf.toLowerCase()} games`}
+          initialLabel="Loading…"
+        />
+      )}
+    </div>}
     <div className={grid ? "episode-grid" : "episode-rail episode-skeleton-rail"} aria-hidden="true">
       {[0, 1, 2, 3].map(index => <div key={index} className="episode-skeleton">
         <div className="episode-skeleton-artwork" />

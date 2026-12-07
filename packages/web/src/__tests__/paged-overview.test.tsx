@@ -1,16 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { Window as HappyDOMWindow } from "happy-dom";
 import { HybridGamesBrowser } from "../app/games/hybrid-games-browser";
 import { PagedGamesInitial } from "../app/games/paged-server";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import type { SeasonIdentity } from "../lib/api";
+import { markHouseWaking, resetHouseWakeForTests } from "../lib/house-wake";
 
 const saved = new Map(["window", "document", "navigator", "localStorage", "IntersectionObserver", "ResizeObserver"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 const originalFetch = globalThis.fetch;
 let dom: HappyDOMWindow;
 afterEach(async () => {
-  await act(async () => { cleanup(); }); dom?.close(); globalThis.fetch = originalFetch;
+  await act(async () => { cleanup(); }); resetHouseWakeForTests(); dom?.close(); globalThis.fetch = originalFetch;
   for (const [key, descriptor] of saved) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
 });
 
@@ -117,4 +118,51 @@ test("overview shelves stay bounded and link to complete collections", async () 
   fireEvent.change(view.getByLabelText("Game status"), { target: { value: "waiting" } });
   expect(calls).toHaveLength(4);
   expect(view.queryByText("Wolf finished")).toBeNull();
+});
+
+test("later overview shelves retain cold-start wake feedback when the first shelf resolves empty", async () => {
+  dom = new HappyDOMWindow({ url: "http://localhost/games" });
+  for (const key of ["window", "document", "navigator", "localStorage"] as const) Object.defineProperty(globalThis, key, { configurable: true, value: dom[key] });
+  class Observer { observe() {} disconnect() {} unobserve() {} }
+  for (const key of ["IntersectionObserver", "ResizeObserver"]) Object.defineProperty(globalThis, key, { configurable: true, value: Observer });
+  resetHouseWakeForTests();
+
+  const slowSeasonShelf = Promise.withResolvers<Response>();
+  globalThis.fetch = Object.assign((input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    const status = url.searchParams.get("status");
+    const collection = url.searchParams.get("collection");
+    const kind = url.searchParams.get("kind");
+    // Shelf 0 ("Open") resolves empty immediately so its skeleton unmounts.
+    if (status === "waiting") return Promise.resolve(Response.json({ items: [], nextCursor: null }));
+    // Shelf 1 ("Season one") stays pending during cold start.
+    if (collection === "season") return slowSeasonShelf.promise;
+    if (kind === "werewolf") return Promise.resolve(Response.json({ items: [wolf("Wolf ready", "completed")], nextCursor: null }));
+    return Promise.resolve(Response.json({ items: [house("House ready", "completed")], nextCursor: null }));
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const auth = { ready: true, authenticated: false, account: null, hydrationError: false } as InfluenceAuthState;
+  const seasons = [{ id: "s1", slug: "season-one", name: "Season one", status: "active" }] as SeasonIdentity[];
+  const view = render(<InfluenceAuthContext.Provider value={auth}><HybridGamesBrowser initialSeasons={seasons} /></InfluenceAuthContext.Provider>);
+
+  // Wait for shelf 0 (empty) and shelves 2 & 3 (ready) to settle while shelf 1 is still loading.
+  await view.findByText("Wolf ready");
+  await view.findByText("House ready");
+  expect(view.queryByTestId("house-loading-bar")).toBeNull();
+  expect(view.getByRole("status", { name: "Loading Active season games" })).toBeTruthy();
+
+  act(() => {
+    markHouseWaking();
+  });
+
+  await waitFor(() => {
+    const notice = view.getByTestId("house-wake-notice");
+    expect(notice.getAttribute("data-wait-stage")).toBe("waking");
+    expect(notice.textContent).toContain("Waking The House…");
+  });
+
+  // Resolve the remaining slow shelf and verify the wake notice clears cleanly.
+  slowSeasonShelf.resolve(Response.json({ items: [house("Season arrived", "completed", "s1")], nextCursor: null }));
+  await view.findByText("Season arrived");
+  expect(view.queryByTestId("house-wake-notice")).toBeNull();
 });

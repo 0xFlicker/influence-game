@@ -5,6 +5,7 @@ import { AuthGate } from "../components/auth-gate";
 import {
   HouseColdStartState,
   HouseWakeNotice,
+  useColdStartStage,
 } from "../components/cold-start/house-cold-start";
 import { GameEntryError } from "../components/games/game-entry-loading";
 import { SeasonsContent } from "../app/seasons/seasons-content";
@@ -251,6 +252,66 @@ describe("shared cold-start UI primitives and polling discipline", () => {
     await waitFor(() => {
       expect(slotView.getByTestId("house-wake-notice").getAttribute("data-wait-stage")).toBe("waking");
     });
+    cleanup();
+    resetHouseWakeForTests();
+
+    const inlineView = render(
+      <HouseWakeNotice
+        active
+        variant="inline"
+        subject="werewolf games"
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    const inlineInitial = inlineView.getByTestId("house-inline-status");
+    expect(inlineInitial.getAttribute("data-wait-stage")).toBe("initial");
+    const inlineSlot = inlineInitial.querySelector("[data-reserve-a][data-reserve-b]");
+    expect(inlineSlot?.getAttribute("data-reserve-a")).toBe("Waking The House…");
+    expect(inlineSlot?.getAttribute("data-reserve-b")).toBe("Almost ready…");
+
+    act(() => {
+      markHouseWaking();
+    });
+
+    await waitFor(() => {
+      const inlineWaking = inlineView.getByTestId("house-wake-notice");
+      expect(inlineWaking.getAttribute("data-wait-stage")).toBe("waking");
+      expect(inlineWaking.textContent).toContain("Waking The House…");
+    });
+  });
+
+  test("useColdStartStage resets localStage between loading cycles so subsequent warm requests do not flash waking", async () => {
+    function StageProbe({ active }: { active: boolean }) {
+      const stage = useColdStartStage(active, { wakingMs: 30, extendedMs: 500 });
+      return <div data-testid="stage-probe" data-stage={stage}>{stage}</div>;
+    }
+
+    const view = render(<StageProbe active />);
+    expect(view.getByTestId("stage-probe").getAttribute("data-stage")).toBe("initial");
+
+    // First cycle takes long enough to enter the local waking stage.
+    await waitFor(
+      () => {
+        expect(view.getByTestId("stage-probe").getAttribute("data-stage")).toBe("waking");
+      },
+      { interval: 10 },
+    );
+
+    // First load finishes.
+    view.rerender(<StageProbe active={false} />);
+    expect(view.getByTestId("stage-probe").getAttribute("data-stage")).toBe("initial");
+
+    // Second (warm) loading cycle begins — must start fresh at "initial", not stale "waking".
+    view.rerender(<StageProbe active />);
+    expect(view.getByTestId("stage-probe").getAttribute("data-stage")).toBe("initial");
+
+    // If the second cycle also runs long, it promotes normally on its own fresh timer.
+    await waitFor(
+      () => {
+        expect(view.getByTestId("stage-probe").getAttribute("data-stage")).toBe("waking");
+      },
+      { interval: 10 },
+    );
   });
 
   test("HouseWakeNotice stays hidden during warm loads and appears when waking", async () => {

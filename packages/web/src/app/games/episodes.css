@@ -240,6 +240,7 @@
   align-items:center;
   justify-content:space-between;
   gap:16px;
+  min-height:44px;
   margin-bottom:18px
 }
 .episode-shelf-heading h2 {

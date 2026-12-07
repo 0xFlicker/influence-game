@@ -37,7 +37,16 @@ export function useColdStartStage(
   thresholds: ColdStartThresholds = DEFAULT_COLD_START_THRESHOLDS,
 ): ColdStartWaitStage {
   const globalWake = useHouseWake();
+  const cycleKey = `${active}:${thresholds.wakingMs}:${thresholds.extendedMs}`;
+  const [prevCycleKey, setPrevCycleKey] = useState(cycleKey);
   const [localStage, setLocalStage] = useState<ColdStartWaitStage>("initial");
+
+  if (cycleKey !== prevCycleKey) {
+    setPrevCycleKey(cycleKey);
+    if (localStage !== "initial") {
+      setLocalStage("initial");
+    }
+  }
 
   useEffect(() => {
     if (!active) return;
@@ -290,8 +299,10 @@ export interface HouseWakeNoticeProps {
    *   promoting from initial load to cold-start waking causes 0px vertical reflow.
    * - `"slot"`: ultra-compact fixed-height inline notice for tight pre-reserved
    *   grid tracks (such as `/seasons` direct entry).
+   * - `"inline"`: single-line fixed-footprint pill for shelf headers so secondary
+   *   shelves keep wake feedback without stacking banners or shifting headings.
    */
-  variant?: "banner" | "bar" | "slot";
+  variant?: "banner" | "bar" | "slot" | "inline";
   initialLabel?: string;
 }
 
@@ -326,12 +337,54 @@ function ActiveHouseWakeNotice({
 }: {
   subject: string;
   thresholds: ColdStartThresholds;
-  variant: "banner" | "bar" | "slot";
+  variant: "banner" | "bar" | "slot" | "inline";
   initialLabel?: string;
 }) {
   const stage = useColdStartStage(true, thresholds);
   const isWaking = stage !== "initial";
   const isExtended = stage === "extended";
+
+  if (variant === "inline") {
+    const initialInlineLabel = initialLabel ?? "Loading…";
+    const wakingInlineLabel = "Waking The House…";
+    const extendedInlineLabel = "Almost ready…";
+    const activeInlineLabel = isExtended
+      ? extendedInlineLabel
+      : isWaking
+        ? wakingInlineLabel
+        : initialInlineLabel;
+    const reserveInlineLabels = isExtended
+      ? [initialInlineLabel, wakingInlineLabel]
+      : isWaking
+        ? [initialInlineLabel, extendedInlineLabel]
+        : [wakingInlineLabel, extendedInlineLabel];
+    const srContext = isExtended
+      ? `Still opening the doors after quiet hours — ${subject} will appear automatically.`
+      : isWaking
+        ? `The House rests between visits. Bringing ${subject} online (~15s).`
+        : undefined;
+
+    return (
+      <span
+        className={isWaking ? `${styles.inlinePill} ${styles.inlinePillWaking}` : styles.inlinePill}
+        role="status"
+        aria-live="polite"
+        title={srContext}
+        data-testid={isWaking ? "house-wake-notice" : "house-inline-status"}
+        data-wait-stage={stage}
+      >
+        <HouseWakeEmblem size="sm" stage={stage} />
+        <span
+          className={styles.inlinePillLabelSlot}
+          data-reserve-a={reserveInlineLabels[0]}
+          data-reserve-b={reserveInlineLabels[1]}
+        >
+          <span className={styles.inlinePillLabel}>{activeInlineLabel}</span>
+        </span>
+        {srContext ? <span className={styles.srOnly}>{srContext}</span> : null}
+      </span>
+    );
+  }
 
   if (variant === "slot") {
     return (

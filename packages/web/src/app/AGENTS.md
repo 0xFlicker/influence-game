@@ -51,7 +51,7 @@ Layout jumps during `SSR → auth hydration → initial loading → cold-start w
   - **Example (Global `<Nav />`):** Keep the nav row locked to `min-h-10` so hydrating `Create agent` / `Sign in` actions never changes header height.
 - **Never pop status banners into normal flow above rendered content:**
   - Do not conditionally insert a `HouseWakeNotice` (default `variant="banner"`) above already-rendered sections or as an extra child inside a fixed-row CSS grid (e.g., `/seasons`'s 6-row `.directEntry` grid).
-  - Inside loading skeletons, use `<HouseWakeNotice active variant="bar" ... />` so the status bar height is reserved from frame 0 and upgrades in place at the wake threshold with 0px shift.
+  - Inside loading skeletons, use `<HouseWakeNotice active variant="bar" ... />` so the status bar height is reserved from frame 0 and upgrades in place at the wake threshold with 0px shift. For secondary/independently-loading shelves below the first shelf, use `<HouseWakeNotice active variant="inline" ... />` inside the already-reserved `44px` shelf header so later shelves retain wake feedback even if earlier shelves resolve first or empty.
   - Inside fixed-height grid slots (like `/seasons` `.entrySelection`), use `<HouseWakeNotice active variant="slot" ... />` inside an already-reserved track so the grid child count never changes.
   - Inside an already-rendered masthead (like `/dashboard`), place wake status inline inside an existing fixed-height subline (`min-height: 28px`) rather than pushing columns downward.
 - **Keep `HouseColdStartState`, `SeasonLoadingState`, and `HouseWakeNotice` vertically fixed across stages at every viewport width:**
