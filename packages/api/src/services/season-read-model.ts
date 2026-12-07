@@ -203,7 +203,7 @@ export async function listPublicSeasons(db: DrizzleDB): Promise<PublicSeasonIden
 }
 
 export async function getCurrentPublicSeasonDashboard(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
 ): Promise<PublicSeasonDashboard | null> {
   const statusRank = sql<number>`CASE ${schema.seasons.status} WHEN 'active' THEN 0 WHEN 'closing' THEN 1 WHEN 'final' THEN 2 ELSE 3 END`;
   const [season] = await db.select()
@@ -224,7 +224,7 @@ export async function getPublicSeasonDashboard(
 }
 
 async function buildPublicSeasonDashboard(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   seasonRow: SeasonRow,
 ): Promise<PublicSeasonDashboard> {
   const season = publicSeasonIdentity(seasonRow);

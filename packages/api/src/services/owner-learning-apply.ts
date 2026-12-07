@@ -21,6 +21,7 @@ import {
   persistOwnerLearningResolution,
   type OwnerLearningResolutionTransaction,
 } from "./owner-learning-resolution.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 export type OwnerLearningApplyErrorCode =
   | "review_not_found"
@@ -164,6 +165,13 @@ export async function applyOwnedOwnerLearningReview(
         return applicationRead(application, false);
       });
       abortActiveOwnerLearningReview(reviewId);
+      if (!applied.replayed && applied.receipt.publication === "published") {
+        await refreshPublicProjectionsBestEffort(db, {
+          kind: "agent_profile_updated",
+          agentId: preview.agentProfileId,
+          ownerUserId: input.ownerUserId,
+        });
+      }
       return applied;
     } catch (error) {
       if (error instanceof ExpandedWaitingGameSetError) {

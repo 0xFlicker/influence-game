@@ -32,6 +32,7 @@ import {
   publicPlayerDisplayName,
   publicPlayerLinkIdentity,
 } from "../services/public-player-identity.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 
 // ---------------------------------------------------------------------------
 // Factory — creates a Hono sub-app with injected DB
@@ -133,6 +134,12 @@ export function createProfileRoutes(db: DrizzleDB) {
       if (!updated) {
         return c.json({ error: "User not found" }, 404);
       }
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "player_profile_updated",
+        userId: user.id,
+        userPublicId: updated.publicId,
+        previousHandle: current.handle,
+      });
       return c.json({ ...toPrivateProfileResponse(updated), awards: await publicAccountAwards(db, user.id) });
     } catch (error) {
       if (!isPublicPlayerHandleConflict(error)) {

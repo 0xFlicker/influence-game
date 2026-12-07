@@ -58,6 +58,8 @@ import {
 } from "./provider-call-journal.js";
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
 import {
+  flushPendingPublicProjectionRefreshes,
+  invalidateStalePublicProjectionsAfterFailure,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   type PublicProjectionTransition,
@@ -1204,12 +1206,19 @@ export async function executeAsyncJob(
 
     case "public_projection_refresh": {
       const transition = parsePublicProjectionTransition(envelope.payload, envelope.targetId);
-      const outcome = await refreshPublicProjectionsForTransition(db, transition);
-      return {
-        kind: envelope.kind,
-        targetId: envelope.targetId,
-        status: `updated:${outcome.updatedKeys.length},deleted:${outcome.deletedKeys.length}`,
-      };
+      try {
+        const outcome = await refreshPublicProjectionsForTransition(db, transition);
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: `updated:${outcome.updatedKeys.length},deleted:${outcome.deletedKeys.length}`,
+        };
+      } catch (error) {
+        // Purge stale keys best-effort without re-enqueuing: rethrowing lets SQS
+        // bound retries via AsyncJobsQueue's maxReceiveCount (4) -> DLQ policy.
+        await invalidateStalePublicProjectionsAfterFailure(db, transition);
+        throw error;
+      }
     }
 
     case "discord_role_sync":
@@ -1217,6 +1226,7 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: "handled_by_discord_queue" };
   }
   } finally {
+    await flushPendingPublicProjectionRefreshes();
     await flushPendingCloudDispatches();
   }
 }
@@ -1230,19 +1240,51 @@ function parsePublicProjectionTransition(
   const gameSlug = typeof payload?.gameSlug === "string" ? payload.gameSlug : null;
   const seasonId = typeof payload?.seasonId === "string" ? payload.seasonId : null;
   const seasonSlug = typeof payload?.seasonSlug === "string" ? payload.seasonSlug : null;
+  const eventId = typeof payload?.eventId === "string" ? payload.eventId : null;
+  const agentId = typeof payload?.agentId === "string" ? payload.agentId : null;
+  const ownerUserId = typeof payload?.ownerUserId === "string" ? payload.ownerUserId : null;
+  const ownerPublicId = typeof payload?.ownerPublicId === "string" ? payload.ownerPublicId : null;
+  const userId = typeof payload?.userId === "string" ? payload.userId : null;
+  const userPublicId = typeof payload?.userPublicId === "string" ? payload.userPublicId : null;
+  const previousHandle = typeof payload?.previousHandle === "string" ? payload.previousHandle : null;
+  const agentIds = Array.isArray(payload?.agentIds)
+    ? payload.agentIds.filter((value): value is string => typeof value === "string" && value.length > 0)
+    : undefined;
   switch (kind) {
     case "queue_changed":
       return { kind: "queue_changed" };
     case "season_changed":
       return { kind: "season_changed", seasonId, seasonSlug };
     case "championship_changed":
-      return { kind: "championship_changed", seasonId };
+      return { kind: "championship_changed", seasonId, eventId };
     case "game_changed":
       return { kind: "game_changed", gameId, gameSlug, seasonId };
     case "game_completed":
       return { kind: "game_completed", gameId, gameSlug, seasonId };
     case "game_hidden":
       return { kind: "game_hidden", gameId, gameSlug, seasonId };
+    case "agent_profile_updated":
+      return agentId
+        ? { kind: "agent_profile_updated", agentId, ownerUserId }
+        : { kind: "all" };
+    case "agent_visibility_changed":
+      return agentId
+        ? { kind: "agent_visibility_changed", agentId, ownerUserId, ownerPublicId }
+        : { kind: "all" };
+    case "player_profile_updated":
+      return userId || userPublicId
+        ? { kind: "player_profile_updated", userId, userPublicId, previousHandle }
+        : { kind: "all" };
+    case "player_visibility_changed":
+      return userId || userPublicId || previousHandle || (agentIds && agentIds.length > 0)
+        ? {
+            kind: "player_visibility_changed",
+            userId,
+            userPublicId,
+            previousHandle,
+            ...(agentIds && agentIds.length > 0 ? { agentIds } : {}),
+          }
+        : { kind: "all" };
     default:
       return { kind: "all" };
   }

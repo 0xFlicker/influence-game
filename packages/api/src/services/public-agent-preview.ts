@@ -135,7 +135,7 @@ export async function getPublicReplayAgentPreviewsByProfileIds(
 }
 
 export async function getPublicPlayerCompetitionFacts(
-  db: DrizzleDB,
+  db: PublicAgentPreviewDB,
   internalUserId: string,
 ): Promise<PublicPlayerCompetitionFacts> {
   const profiles = await db.select({

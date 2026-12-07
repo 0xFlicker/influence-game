@@ -8,9 +8,10 @@ import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isUuidShapedPublicIdentity } from "../lib/public-player-identity.js";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
-import { countSysops, deleteAccountInTransaction } from "../services/account-deletion.js";
+import { countSysops, deleteAccountInTransactionWithProjectionTarget } from "../services/account-deletion.js";
 import { parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
 import { saveSignupCampaignShareLink } from "../services/house-share-links.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import { changeSignupRate, createSignupCampaign, signupAvailability } from "../services/signup-admission.js";
 
 const operator = requireRole("admin", "sysop");
@@ -98,28 +99,34 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     const body = await parseJsonBody(c, "account deletion");
     if (typeof body?.confirmation !== "string") return c.json({ error: "Enter the displayed account name." }, 400);
     const actorId = c.get("user").id;
-    return db.transaction(async tx => {
+    const outcome = await db.transaction(async tx => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
       const [user] = await tx.select().from(schema.users).where(eq(schema.users.publicId, publicId)).for("no key update");
-      if (!user) return c.json({ error: "Account not found." }, 404);
+      if (!user) return { ok: false as const, response: c.json({ error: "Account not found." }, 404) };
       const actor = await getPermissionsForUser(tx, actorId);
       const sysop = actor.roles.includes("sysop");
-      if (!sysop && !actor.roles.includes("admin")) return c.json({ error: "Insufficient role." }, 403);
-      if (user.deletedAt) return c.json({ error: "This account is already closed." }, 409);
+      if (!sysop && !actor.roles.includes("admin")) return { ok: false as const, response: c.json({ error: "Insufficient role." }, 403) };
+      if (user.deletedAt) return { ok: false as const, response: c.json({ error: "This account is already closed." }, 409) };
       const { roles } = await getPermissionsForUser(tx, user.id);
       if ((!sysop && (roles.includes("sysop") || roles.includes("admin")))
         || (roles.includes("sysop") && await countSysops(tx) <= 1)) {
-        return c.json({ error: "This operator account is protected." }, 403);
+        return { ok: false as const, response: c.json({ error: "This operator account is protected." }, 403) };
       }
       const [service] = await tx.select({ id: schema.servicePrincipals.userId }).from(schema.servicePrincipals)
         .where(eq(schema.servicePrincipals.userId, user.id));
-      if (service || user.walletAddress?.toLowerCase() === ZERO_WALLET) return c.json({ error: "Service accounts are protected." }, 403);
+      if (service || user.walletAddress?.toLowerCase() === ZERO_WALLET) return { ok: false as const, response: c.json({ error: "Service accounts are protected." }, 403) };
       if (body.confirmation !== (accountName(user.displayName) ?? user.handle ?? publicId)) {
-        return c.json({ error: "The confirmation does not match the current account name. Reload the page and try again." }, 409);
+        return { ok: false as const, response: c.json({ error: "The confirmation does not match the current account name. Reload the page and try again." }, 409) };
       }
-      const removed = await deleteAccountInTransaction(tx, user.id, actorId);
-      return c.json({ ...removed, status: "deleted", providerCleanup: "pending" }, 202);
+      const removed = await deleteAccountInTransactionWithProjectionTarget(tx, user.id, actorId);
+      return { ok: true as const, removed };
     });
+    if (!outcome.ok) return outcome.response;
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "player_visibility_changed",
+      ...outcome.removed.projectionTarget,
+    });
+    return c.json({ deletedAt: outcome.removed.deletedAt, status: "deleted", providerCleanup: "pending" }, 202);
   });
 
   app.get("/api/admin/signup-settings", operator, async c => c.json(await signupAvailability(db)));

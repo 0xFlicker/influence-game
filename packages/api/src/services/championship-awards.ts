@@ -4,6 +4,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { readJson, storeJson } from "./payload-storage.js";
 import { grantAward, type AwardRecipient } from "./awards.js";
 import { championshipStandings } from "./championship-results.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 export interface PlannedAward { definitionCode: string; recipient: AwardRecipient; sourceKey: string; evidence: Record<string, unknown> }
 
 /** Freeze attribution once in an outbox; delivery retries never recalculate recipients. */
@@ -56,6 +57,8 @@ export async function prepareChampionshipAwards(db: DrizzleDB, eventId: string, 
 export async function deliverChampionshipAwards(db: DrizzleDB, eventId: string) {
   const allocations = await db.select({ id: schema.championshipAwardAllocations.id }).from(schema.championshipAwardAllocations)
     .where(and(eq(schema.championshipAwardAllocations.eventId, eventId), isNull(schema.championshipAwardAllocations.deliveredAt), isNull(schema.championshipAwardAllocations.supersededAt)));
+  const touchedAgents = new Set<string>();
+  const touchedAccounts = new Set<string>();
   for (const identity of allocations) await db.transaction(async tx => {
     const [event] = await tx.select().from(schema.championshipEvents).where(eq(schema.championshipEvents.id, eventId)).for("update");
     const [allocation] = await tx.select().from(schema.championshipAwardAllocations).where(eq(schema.championshipAwardAllocations.id, identity.id));
@@ -73,7 +76,15 @@ export async function deliverChampionshipAwards(db: DrizzleDB, eventId: string) 
       await grantAward(tx, { ...grant, actorId: event.createdById, sourceSeasonId: event.sourceSeasonId,
       allocationId: allocation.id, ...(allocation.phase !== "season" ? { sourceEventId: eventId } : {}),
       reason: `Automatic ${allocation.phase} allocation`, requestId: `${allocation.id}:${index}` });
+      if (grant.recipient.type === "agent") touchedAgents.add(grant.recipient.id);
+      else touchedAccounts.add(grant.recipient.id);
     }
     await tx.update(schema.championshipAwardAllocations).set({ deliveredAt: new Date().toISOString() }).where(eq(schema.championshipAwardAllocations.id, allocation.id));
   });
+  for (const agentId of touchedAgents) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "agent_profile_updated", agentId });
+  }
+  for (const userId of touchedAccounts) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "player_profile_updated", userId });
+  }
 }

@@ -6,10 +6,11 @@ import { acquireDailyFreeLocks } from "./queue-enrollment.js";
 import { lockProfileAfterLiveRosterGames } from "./owned-seat-projection.js";
 import { recordAvatarChange } from "./avatar-generation.js";
 import { moderationAuthority, ModerationError } from "./moderation-intake.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 /** Retain identity, competitive history, immutable submissions and all seat references. */
 export async function archiveOwnedAgentProfile(db: DrizzleDB, userId: string, profileId: string) {
-    return db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       await tx.execute(sql`
         SELECT id
         FROM avatar_generation_requests
@@ -93,11 +94,21 @@ export async function archiveOwnedAgentProfile(db: DrizzleDB, userId: string, pr
         actorId: userId, kind: "archive", reason: "Owner archived character", profileVersion: version });
       return "archived" as const;
     });
+    if (outcome === "archived") {
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "agent_visibility_changed",
+        agentId: profileId,
+        ownerUserId: userId,
+      });
+    }
+    return outcome;
 }
 
 export async function restoreArchivedAgentProfile(db: DrizzleDB, userId: string, input: { profileId: string; version: number; reason: string }) {
   if (typeof input.reason !== "string" || !input.reason.trim() || input.reason.length > 2000 || !Number.isSafeInteger(input.version)) throw new ModerationError("invalid_input", "A version and reason are required.", 400);
-  return db.transaction(async tx => {
+  let ownerUserId: string | null = null;
+  let restored = false;
+  const result = await db.transaction(async tx => {
     if (!(await moderationAuthority(tx, userId)).canUndo) throw new ModerationError("moderation_forbidden", "Admin recovery access is required.", 403);
     const [profile] = await tx.select().from(schema.agentProfiles).where(eq(schema.agentProfiles.id, input.profileId)).for("update");
     if (!(await moderationAuthority(tx, userId)).canUndo) throw new ModerationError("moderation_forbidden", "Admin recovery access is required.", 403);
@@ -108,6 +119,16 @@ export async function restoreArchivedAgentProfile(db: DrizzleDB, userId: string,
     const version = profile.moderationVersion + 1;
     await tx.update(schema.agentProfiles).set({ archivedAt: null, moderationVersion: version, updatedAt: new Date().toISOString() }).where(eq(schema.agentProfiles.id, profile.id)).returning();
     await tx.insert(schema.agentProfileLifecycleActions).values({ id: randomUUID(), agentProfileId: profile.id, actorId: userId, kind: "restore", reason: input.reason.trim(), profileVersion: version });
+    ownerUserId = profile.userId;
+    restored = true;
     return { profileId: profile.id, version, archived: false };
   });
+  if (restored) {
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "agent_visibility_changed",
+      agentId: result.profileId,
+      ownerUserId,
+    });
+  }
+  return result;
 }

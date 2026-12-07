@@ -48,6 +48,7 @@ import {
   viewerGameAvailable,
 } from "../services/game-visibility.js";
 import { getGameWatchState } from "../services/game-watch-state.js";
+import { flushPendingPublicProjectionRefreshes } from "../services/public-read-projections.js";
 import * as wsManagerModule from "../services/ws-manager.js";
 
 export interface SingleGameRunOutcome {
@@ -815,6 +816,12 @@ export async function runSingleGameWorker(
           error: error instanceof Error ? error.message : String(error),
         });
       });
+    await flushPendingPublicProjectionRefreshes().catch((error) => {
+      console.warn("[run-single-game] Public projection refresh flush failed during shutdown", {
+        gameId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
     await flushPendingCloudDispatches().catch((error) => {
       console.warn("[run-single-game] Cloud dispatch flush failed during shutdown", {
         gameId,

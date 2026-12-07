@@ -453,29 +453,39 @@ describe("durable game publications", () => {
     const rowsPerGame = 25;
     let sampleGameId = "";
 
-    for (let g = 0; g < historicalGameCount; g += 1) {
-      const fixture = await createPublicationFixture(db);
-      await db.update(schema.games)
-        .set({ status: "completed" })
-        .where(eq(schema.games.id, fixture.gameId));
-      if (g === 0) sampleGameId = fixture.gameId;
-      const baseMs = Date.parse("2026-08-01T00:00:00.000Z") + g * 60_000;
-      await db.insert(schema.gamePublications).values(
-        Array.from({ length: rowsPerGame }, (_, index) => ({
-          gameId: fixture.gameId,
-          publicationSequence: index + 1,
-          turnId: fixture.turnId,
-          turnSequence: 1,
-          turnPublicationOrdinal: index + 1,
-          kind: "canonical_event" as const,
-          payload: {
-            version: 1 as const,
+    // Seed genuinely historical mutation_xid values (< any active cluster transaction)
+    // so concurrent test shards holding open XIDs on the same PostgreSQL cluster cannot
+    // pin pg_snapshot_xmin() before these historical rows and make them look brand-new.
+    await db.execute(sql`ALTER TABLE game_publications DISABLE TRIGGER game_publications_stamp_mutation_xid_trg`);
+    try {
+      for (let g = 0; g < historicalGameCount; g += 1) {
+        const fixture = await createPublicationFixture(db);
+        await db.update(schema.games)
+          .set({ status: "completed" })
+          .where(eq(schema.games.id, fixture.gameId));
+        if (g === 0) sampleGameId = fixture.gameId;
+        const baseMs = Date.parse("2026-08-01T00:00:00.000Z") + g * 60_000;
+        const historicalXid = String(10 + g);
+        await db.insert(schema.gamePublications).values(
+          Array.from({ length: rowsPerGame }, (_, index) => ({
+            gameId: fixture.gameId,
+            publicationSequence: index + 1,
+            turnId: fixture.turnId,
+            turnSequence: 1,
+            turnPublicationOrdinal: index + 1,
             kind: "canonical_event" as const,
-            eventSequence: index + 1,
-          },
-          availableAt: new Date(baseMs + index * 100).toISOString(),
-        })),
-      );
+            payload: {
+              version: 1 as const,
+              kind: "canonical_event" as const,
+              eventSequence: index + 1,
+            },
+            availableAt: new Date(baseMs + index * 100).toISOString(),
+            mutationXid: historicalXid,
+          })),
+        );
+      }
+    } finally {
+      await db.execute(sql`ALTER TABLE game_publications ENABLE TRIGGER game_publications_stamp_mutation_xid_trg`);
     }
 
     await db.execute(sql`ANALYZE game_publications`);
