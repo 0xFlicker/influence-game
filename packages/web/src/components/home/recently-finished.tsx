@@ -4,9 +4,44 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { AgentAvatar } from "@/components/agent-avatar";
 import { GameLogo } from "@/components/game-logo";
+import { HouseWakeEmblem, useColdStartStage } from "@/components/cold-start/house-cold-start";
 import { listRecentlyFinishedGames, type RecentlyFinishedGame } from "@/lib/api";
 import { gameReplayHref } from "@/lib/game-links";
 import styles from "./homepage.module.css";
+
+function RecentGamesSkeleton() {
+  const stage = useColdStartStage(true);
+  const waking = stage !== "initial";
+  return (
+    <div className={styles.recentSkeletonWrap} role="status" aria-live="polite">
+      <span className="sr-only">
+        {waking ? "Waking The House to load recently finished games…" : "Finding the latest games…"}
+      </span>
+      {[0, 1].map((index) => (
+        <div key={index} className={styles.recentGameSkeleton} aria-hidden="true">
+          <div className={styles.recentCastSkeleton}>
+            <span />
+            <span />
+            <span />
+          </div>
+          <div className={styles.recentCopySkeleton}>
+            <span className={styles.recentLogoSkeleton} />
+            <span className={styles.recentTitleSkeleton} />
+            <span className={styles.recentDateSkeleton} />
+          </div>
+          {index === 0 ? (
+            <span className={styles.recentWakeCue}>
+              <HouseWakeEmblem size="sm" stage={stage} />
+              <span>{waking ? "Waking archive…" : "Loading…"}</span>
+            </span>
+          ) : (
+            <span className={styles.recentPlaySkeleton} />
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export function RecentlyFinished() {
   const [games, setGames] = useState<RecentlyFinishedGame[] | null>(null);
@@ -22,7 +57,7 @@ export function RecentlyFinished() {
     <h2 id="recently-finished-title">Recently finished</h2>
     <div className={styles.recentGames} aria-busy={!games && !error}>
       {error ? <p role="status" className={styles.recentStatus}>Recent games couldn’t load. <Link href="/games">Browse the games library →</Link></p>
-        : games === null ? <p role="status" className={styles.recentStatus}>Finding the latest games…</p>
+        : games === null ? <RecentGamesSkeleton />
         : games.length === 0 ? <p className={styles.recentStatus}>The next story is still unfolding. <Link href="/games">See what’s playing →</Link></p>
         : games.map(game => <Link key={game.id} className={styles.recentGame} data-game={game.gameKind}
             href={gameReplayHref(game.slug, undefined, game.gameKind === "werewolf" ? "mystery" : undefined)}

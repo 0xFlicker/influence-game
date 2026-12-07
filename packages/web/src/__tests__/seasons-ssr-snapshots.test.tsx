@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { Window } from "happy-dom";
 import { SeasonsContent } from "../app/seasons/seasons-content";
+import { SeasonLoadingState } from "../app/seasons/season-loading-state";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
+import { markHouseWaking, resetHouseWakeForTests } from "../lib/house-wake";
 import {
   listRecentlyFinishedGames,
   type PublicSeasonBundle,
@@ -158,6 +160,24 @@ describe("SSR public snapshots & zero-DB hydration", () => {
     expect(view.getByRole("heading", { name: "Season 1" })).toBeTruthy();
     expect(view.getByText("Checking your roster…")).toBeTruthy();
     expect(view.queryByRole("link", { name: "Create agent" })).toBeNull();
+    expect(view.getByTestId("season-agent-preview-loading")).toBeTruthy();
+
+    // Direct entry grid keeps strictly 6 fixed children even when cold-start waking promotes.
+    const hero = view.getByTestId("season-entry-hero");
+    const directEntry = hero.querySelector("h1")?.nextElementSibling;
+    expect(directEntry?.children.length).toBe(6);
+
+    try {
+      act(() => {
+        markHouseWaking();
+      });
+      await waitFor(() => {
+        expect(view.getByTestId("house-wake-notice")).toBeTruthy();
+      });
+      expect(directEntry?.children.length).toBe(6);
+    } finally {
+      resetHouseWakeForTests();
+    }
 
     await waitFor(() => {
       expect(requests).toEqual(["/api/free-queue", "/api/agent-profiles"]);
@@ -269,10 +289,23 @@ describe("SSR public snapshots & zero-DB hydration", () => {
       </InfluenceAuthContext.Provider>,
     );
 
+    const loadingState = view.getByTestId("season-loading-state");
+    expect(loadingState.getAttribute("data-intake-expected")).toBe("true");
+    expect(loadingState.querySelector("svg")).toBeTruthy();
+
     await waitFor(() => {
       expect(view.getByRole("heading", { name: "Season 1" })).toBeTruthy();
     });
     expect(requests).toEqual(["/api/public/snapshots/seasons/bundle"]);
+  });
+
+  test("SeasonLoadingState drops agent-art headroom when switching to a closed/final season", () => {
+    const view = render(
+      <SeasonLoadingState phase="details" seasonName="Season 0" intakeExpected={false} />,
+    );
+    const root = view.getByTestId("season-loading-state");
+    expect(root.getAttribute("data-intake-expected")).toBe("false");
+    expect(view.queryByText("Season enrollment")).toBeNull();
   });
 
   test("listRecentlyFinishedGames calls the anonymous S3 snapshot endpoint", async () => {

@@ -111,9 +111,9 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
 
   return (
     <nav
-      className="shrink-0 border-b border-border-active/60 bg-surface-overlay/30 px-6 py-4 backdrop-blur-sm"
+      className="shrink-0 border-b border-border-active/60 bg-surface-overlay/30 px-6 py-3.5 backdrop-blur-sm"
     >
-      <div className="flex items-center justify-between">
+      <div className="flex min-h-10 items-center justify-between">
         <Link href="/" className="text-lg font-bold tracking-tight text-text-primary">
           {HOUSE_VENUE.name}
         </Link>

@@ -7,16 +7,12 @@ import type { PagedGamesPage } from "@/lib/paged-games";
 import type { SeasonIdentity } from "@/lib/api";
 import { EpisodeShelf, GameCard } from "./games-browser";
 import { GameLibrarySkeleton } from "./game-library-loading";
-import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
-import { useHouseWake } from "@/lib/house-wake";
 import { overviewShelves, type OverviewFilters, type OverviewPages } from "./paged-overview-queries";
 
 export function PagedOverview({ seasons, initialPages, filters }: { seasons: SeasonIdentity[]; initialPages?: OverviewPages; filters: OverviewFilters }) {
   const [generation, setGeneration] = useState(0);
-  const wake = useHouseWake();
   const refresh = () => setGeneration(value => value + 1);
   return <div>
-    <HouseWakeNotice active={wake.inFlightCount > 0} subject="the game library" />
     {overviewShelves(seasons, filters).map(shelf =>
       <Suspense key={`${shelf.name}:${generation}`} fallback={<GameLibrarySkeleton shelf={shelf.name} />}>
         <OverviewShelf {...shelf} firstPage={generation === 0 ? initialPages?.[shelf.query] : undefined} onRefresh={refresh} />

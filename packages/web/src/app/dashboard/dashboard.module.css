@@ -18,3 +18,18 @@
 .historyPagination button { min-height: 44px; color: #e0c79e; text-decoration: underline; text-underline-offset: 4px; }
 .historyPagination button:disabled { color: #887f70; text-decoration: none; }
 .historyItem { padding: 13px 0; }
+.masthead > div:first-child { min-width: 0; max-width: 100%; }
+.mastheadSubline { display: grid; align-items: center; line-height: 1.45; }
+.mastheadSubline > *, .mastheadSubline::before, .mastheadSubline::after { grid-area: 1 / 1; }
+.mastheadSubline::before, .mastheadSubline::after { box-sizing: border-box; visibility: hidden; pointer-events: none; user-select: none; min-height: 1.65rem; padding-left: calc(1.65rem + 10px); }
+.mastheadSubline::before { content: attr(data-reserve-a); }
+.mastheadSubline::after { content: attr(data-reserve-b); }
+.mastheadSublineText { min-height: 1.65rem; display: flex; align-items: center; }
+.mastheadWakeInline { display: grid; grid-template-columns: 1.65rem minmax(0, 1fr); align-items: center; gap: 10px; min-height: 1.65rem; color: #ebd2a2; }
+.skeletonAvatar { display: block; width: 64px; height: 64px; border-radius: 999px; background: #26211b; }
+.skeletonStack { display: grid; gap: 8px; min-width: 0; }
+.skeletonTitle { display: block; width: min(170px, 72%); height: 22px; border-radius: 4px; background: #2b251e; }
+.skeletonMeta { display: block; width: min(210px, 84%); height: 14px; border-radius: 4px; background: #221d18; }
+.skeletonAction { display: block; width: 56px; height: 44px; border-radius: 3px; background: #221d18; border: 1px solid #3c3328; }
+.skeletonKind { display: block; width: 130px; height: 12px; border-radius: 4px; background: #27211a; }
+.skeletonHistoryTitle { display: block; width: min(260px, 82%); height: 20px; margin: 8px 0 7px; border-radius: 4px; background: #2d261f; }

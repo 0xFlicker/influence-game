@@ -398,7 +398,7 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
       ) : null}
     </header>
     {error && season && <p role="alert" className={styles.error}>{error} <button onClick={handleRetry}>Try again</button></p>}
-    {loading ? <SeasonLoadingState phase={slug ? "details" : "seasons"} seasonName={selectedSeasonIdentity?.name ?? null} />
+    {loading ? <SeasonLoadingState phase={slug ? "details" : "seasons"} seasonName={selectedSeasonIdentity?.name ?? null} intakeExpected={selectedSeasonIdentity ? selectedSeasonIdentity.status === "active" : true} />
       : !season && error ? <SeasonLoadError message={error} waking={errorIsWaking} onRetry={handleRetry} />
       : !season ? <section className={styles.hero}><h1>The next season awaits.</h1><p>No season has been announced yet.</p></section> : <>
       {events.length > 1 && <label className={styles.eventSelect}>Championship<select value={featuredEvent?.slug ?? ""} onChange={event => setEventChoice(event.target.value)}>{events.map(event => <option key={event.id} value={event.slug}>{event.name}</option>)}</select></label>}
@@ -408,10 +408,21 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
           <h1 id="season-title">{season.name}</h1>
           {!accepting && <p>{scheduledOpening ? `Entry opens ${new Date(season.admissionStartsAt!).toLocaleString()}.` : season.status === "final" ? "Final standings" : "Entries closed"}</p>}
           {accepting && <div className={styles.directEntry}>
-            <p className={styles.entryState} role="status">{awaitingRoster ? "Loading your roster…" : entry ? "" : "Not yet joined"}</p>
-            <h2 className={styles.entryAgentName}>{agent?.name ?? "Your agent"}</h2>
+            <p className={styles.entryState} role="status">{awaitingRoster ? "Syncing your roster…" : entry ? "" : "Not yet joined"}</p>
+            <h2 className={styles.entryAgentName}>
+              {awaitingRoster ? (
+                <>
+                  <span className="sr-only">Loading your agent</span>
+                  <span className={`${styles.skeletonLine} ${styles.skeletonAgentName}`} aria-hidden="true" />
+                </>
+              ) : (agent?.name ?? "Your agent")}
+            </h2>
             <div className={styles.entrySelection}>
-              {authenticated && agents.length > 1 && <label>{entry ? "Change agent" : "Your agent"}<select aria-label="Your season agent" value={agent?.id ?? ""} onChange={event => setChoice(event.target.value)} disabled={busy}>{agents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
+              {awaitingRoster ? (
+                <HouseWakeNotice active variant="slot" subject="your roster" initialLabel="Syncing your roster…" />
+              ) : authenticated && agents.length > 1 ? (
+                <label>{entry ? "Change agent" : "Your agent"}<select aria-label="Your season agent" value={agent?.id ?? ""} onChange={event => setChoice(event.target.value)} disabled={busy}>{agents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+              ) : null}
             </div>
             <div className={styles.entryPrimary}>
               {!authenticated ? <button className={styles.joinAction} onClick={openSignIn}>Sign in to join</button>
@@ -423,7 +434,6 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
                   : <button disabled={busy} className={styles.joinAction} onClick={() => void enroll()}>{busy ? "Joining…" : entry ? "Switch agent" : `Join ${season.name}`}</button>
                 : <span className={styles.entryConfirmed}>✓ Entered</span>}
             </div>
-            {awaitingRoster && <HouseWakeNotice subject="your roster" />}
             <div className={styles.entryUtilities}>
               {authenticated && agent && <AgentVisualUpdateControl key={agent.id} agent={agent} onComplete={() => {
                 if (!slug) return;
@@ -447,7 +457,7 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
           </div>}
         </div>
         {accepting && dashboard.enrollment && <SeasonEnrollmentPanel enrollment={dashboard.enrollment} className={styles.mastheadEnrollment} />}
-        {accepting && <div className={styles.mastheadArt}><SeasonAgentPreview key={`${agent?.id}:${agent?.avatarUrl}:${agent?.transparentBodyUrl}`} agent={agent}/></div>}
+        {accepting && <div className={styles.mastheadArt}><SeasonAgentPreview key={`${agent?.id}:${agent?.avatarUrl}:${agent?.transparentBodyUrl}`} agent={agent} loading={awaitingRoster} /></div>}
       </section>}
       {!events.length && (openingQueue && dashboard.enrollment
         ? <SeasonOpeningLineup key={season.id} queue={openingQueue} enrollment={dashboard.enrollment} />

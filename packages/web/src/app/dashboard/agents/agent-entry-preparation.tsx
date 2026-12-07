@@ -28,6 +28,7 @@ import {
 import { AgentIssueNotice, useAgentIssue } from "./agent-issue";
 import { AgentForm } from "./agent-form";
 import { AgentOperationActivity } from "./agent-operation-activity";
+import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import styles from "./agent-workspace.module.css";
 
 /** Missing artwork opens the same workspace used by creation and ordinary edits. */
@@ -59,7 +60,15 @@ export function AgentPreparationHome() {
           onAction={() => window.location.reload()}
         />
       )}
-      {!agents && !error && <p role="status">Loading agents…</p>}
+      {!agents && !error && (
+        <HouseColdStartState
+          compact
+          eyebrow="Agent preparation"
+          title="Loading agents…"
+          detail="Checking your roster and artwork readiness."
+          wakingDetail="The House rests between visits. Waking your roster — usually ready in about 15 seconds."
+        />
+      )}
       {agents?.length === 0 && <Link href="/agents/create">Create</Link>}
       <div className={styles.gallery}>
         {agents?.map((agent) => (
