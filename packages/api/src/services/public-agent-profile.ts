@@ -1,15 +1,59 @@
 import { and, eq } from "drizzle-orm";
-import { summarizeWerewolfParticipation, type ParticipationFilter } from "@influence/engine/house-participation";
+import {
+  summarizeWerewolfParticipation,
+  type HouseParticipation,
+  type ParticipationFilter,
+  type WerewolfParticipationRecord,
+} from "@influence/engine/house-participation";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
-import { getPublicReplayAgentPreviewsByProfileIds, publicAgentFullBodyHref } from "./public-agent-preview.js";
-import { isImportedSyntheticPlayer } from "./public-player-identity.js";
+import {
+  getPublicReplayAgentPreviewsByProfileIds,
+  publicAgentFullBodyHref,
+  type PublicReplayAgentPreview,
+} from "./public-agent-preview.js";
+import { isImportedSyntheticPlayer, type PublicPlayerIdentityRef } from "./public-player-identity.js";
 import { publicAgentAwards } from "./awards.js";
 import { readHouseParticipation } from "./house-participation.js";
 
+export const PUBLIC_AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+export interface PublicAgentProfileData {
+  name: string;
+  avatarUrl: string | null;
+  role: PublicReplayAgentPreview["role"];
+  profileHref: string;
+  fullBodyImageUrl: string | null;
+  owner: PublicPlayerIdentityRef | null;
+  competition: PublicReplayAgentPreview["competition"];
+  werewolfRecord: WerewolfParticipationRecord;
+  awards: Awaited<ReturnType<typeof publicAgentAwards>>;
+  recentResults: HouseParticipation[];
+}
+
+export type PublicAgentProfileEnvelope =
+  | {
+      schemaVersion: 1;
+      status: "found";
+      profile: PublicAgentProfileData;
+    }
+  | {
+      schemaVersion: 1;
+      status: "not_found";
+    };
+
+export const PUBLIC_AGENT_NOT_FOUND = {
+  schemaVersion: 1,
+  status: "not_found",
+} as const satisfies PublicAgentProfileEnvelope;
+
+export function isValidPublicAgentId(id: string): boolean {
+  return PUBLIC_AGENT_ID_PATTERN.test(id);
+}
+
 /** One lightweight visibility check for the public page, cards and short links. */
-export async function readPublicAgentIdentity(db: DrizzleDB, id: string) {
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
+export async function readPublicAgentIdentity(db: Pick<DrizzleDB, "select">, id: string) {
+  if (!isValidPublicAgentId(id)) return null;
   const [row] = await db.select({
     ownerId: schema.agentProfiles.userId,
     name: schema.agentProfiles.name,
@@ -23,13 +67,38 @@ export async function readPublicAgentIdentity(db: DrizzleDB, id: string) {
   return { ownerId: row.ownerId, name: row.name, avatarUrl: row.avatarUrl, fullBodyReferenceUrl: row.fullBodyReferenceUrl };
 }
 
+export function assemblePublicAgentProfileData(input: {
+  id: string;
+  preview: PublicReplayAgentPreview & { profileHref: string };
+  fullBodyReferenceUrl: string | null;
+  awards: Awaited<ReturnType<typeof publicAgentAwards>>;
+  recentResults: HouseParticipation[];
+  werewolfHistory: HouseParticipation[];
+}): PublicAgentProfileData {
+  return {
+    name: input.preview.name,
+    avatarUrl: input.preview.avatarUrl,
+    role: input.preview.role,
+    profileHref: input.preview.profileHref,
+    fullBodyImageUrl: publicAgentFullBodyHref(input.id, input.fullBodyReferenceUrl),
+    owner: input.preview.owner ?? null,
+    competition: input.preview.competition,
+    werewolfRecord: summarizeWerewolfParticipation(input.werewolfHistory),
+    awards: input.awards,
+    recentResults: input.recentResults,
+  };
+}
+
 /** Explicit public projection. Never serialize profile/revision rows or owner account details. */
-export async function getPublicAgentProfile(db: DrizzleDB, id: string, gameKind: ParticipationFilter = "all") {
-  const missing = { schemaVersion: 1 as const, status: "not_found" as const };
+export async function getPublicAgentProfile(
+  db: DrizzleDB,
+  id: string,
+  gameKind: ParticipationFilter = "all",
+): Promise<PublicAgentProfileEnvelope> {
   const identity = await readPublicAgentIdentity(db, id);
-  if (!identity) return missing;
+  if (!identity) return PUBLIC_AGENT_NOT_FOUND;
   const preview = (await getPublicReplayAgentPreviewsByProfileIds(db, [id])).get(id);
-  if (!preview?.profileHref) return missing;
+  if (!preview?.profileHref) return PUBLIC_AGENT_NOT_FOUND;
   const history = { agentProfileId: id, publicOnly: true, limit: 20 };
   const recentResultsRead = readHouseParticipation(db, identity.ownerId, { ...history, gameKind });
   const [awards, recentResults, werewolfHistory] = await Promise.all([
@@ -37,9 +106,16 @@ export async function getPublicAgentProfile(db: DrizzleDB, id: string, gameKind:
     recentResultsRead,
     gameKind === "werewolf" ? recentResultsRead : readHouseParticipation(db, identity.ownerId, { ...history, gameKind: "werewolf" }),
   ]);
-  return { schemaVersion: 1 as const, status: "found" as const, profile: {
-    name: preview.name, avatarUrl: preview.avatarUrl, role: preview.role, profileHref: preview.profileHref,
-    fullBodyImageUrl: publicAgentFullBodyHref(id, identity.fullBodyReferenceUrl),
-    owner: preview.owner ?? null, competition: preview.competition, werewolfRecord: summarizeWerewolfParticipation(werewolfHistory), awards, recentResults,
-  } };
+  return {
+    schemaVersion: 1,
+    status: "found",
+    profile: assemblePublicAgentProfileData({
+      id,
+      preview: { ...preview, profileHref: preview.profileHref },
+      fullBodyReferenceUrl: identity.fullBodyReferenceUrl,
+      awards,
+      recentResults,
+      werewolfHistory,
+    }),
+  };
 }

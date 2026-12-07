@@ -46,7 +46,14 @@ export function PublicAgentProfileView({ profile, gameKind = "all", agentId }: {
         </div>
       </header>
       <div className={styles.content}>
-        {agentId && <OwnerAgentActions key={agentId} agentId={agentId} agentName={profile.name} />}
+        {agentId && (
+          <OwnerAgentActions
+            key={agentId}
+            agentId={agentId}
+            agentName={profile.name}
+            ownerPublicId={profile.owner?.publicId ?? null}
+          />
+        )}
         {profile.awards.length > 0 && <div className={styles.rules}><AwardShelf awards={profile.awards} inline /></div>}
         <div className="grid gap-7 md:grid-cols-2 md:gap-10">
           <section aria-labelledby="agent-record" className={styles.rules}>

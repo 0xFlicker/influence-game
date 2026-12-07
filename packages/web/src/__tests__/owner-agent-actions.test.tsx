@@ -26,12 +26,24 @@ test("agent profile owner actions check ownership and same-tab drafts before han
   const cacheModes: Array<RequestCache | undefined> = [];
   globalThis.fetch = Object.assign(async (_url: string, init?: RequestInit) => { cacheModes.push(init?.cache); return Response.json(owned); }, { preconnect: oldFetch.preconnect }) as typeof fetch;
   dom.localStorage.setItem("influence_session", "test-token");
-  const auth = { ready: true, authenticated: true, account: { id: "owner" } } as import("../hooks/use-auth").InfluenceAuthState;
-  const show = () => render(<InfluenceAuthContext.Provider value={auth}><OwnerAgentActions agentId="agent-1" agentName="Arden" /></InfluenceAuthContext.Provider>);
+  const auth = { ready: true, authenticated: true, account: { id: "owner", publicId: "11111111-1111-4111-8111-111111111111" } } as import("../hooks/use-auth").InfluenceAuthState;
+  const show = (ownerPublicId?: string | null) => render(
+    <InfluenceAuthContext.Provider value={auth}>
+      <OwnerAgentActions agentId="agent-1" agentName="Arden" ownerPublicId={ownerPublicId} />
+    </InfluenceAuthContext.Provider>,
+  );
   try {
-    let view = show();
+    // Signed-in visitors viewing someone else's agent never call /api/agent-profiles (zero DB wake).
+    let view = show("22222222-2222-4222-8222-222222222222");
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
     expect(view.queryByRole("textbox")).toBeNull();
+    expect(cacheModes).toHaveLength(0);
+    cleanup();
+
+    view = show("11111111-1111-4111-8111-111111111111");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(view.queryByRole("textbox")).toBeNull();
+    expect(cacheModes.length).toBeGreaterThan(0);
     cleanup();
     owned = [agent];
     const key = "influence:agent-editor:4:owner:edit:agent-1";

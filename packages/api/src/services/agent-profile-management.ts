@@ -1,3 +1,4 @@
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { recordAgentCreated, recordAgentReady } from "./campaign-conversions.js";
 import { parseAgentEntryIntent, saveAgentEntryIntent } from "./agent-entry-intents.js";
 import { authorizedModelPreference, GameModelRoutingError } from "./game-model-routing.js";
@@ -614,7 +615,7 @@ export async function createOwnedAgentProfile(
   const contentAssets = await prepareContentAssets({ avatarUrl: values.avatarUrl ?? null, fullBodyReferenceUrl: values.fullBodyReferenceUrl ?? null, portraitCrop: values.portraitCrop ?? null }, {}, {db,userId:context.userId});
   values.headPosition = await confirmProfileHead(values, null, context.userId, contentAssets, context.publicBaseUrl);
   try {
-    return await db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
       const created = await createAgentProfileInTransaction(tx, values);
       if (created.profile.avatarUrl) {
         const source = context.avatarChangeSource ?? "mcp_provided_avatar";
@@ -638,6 +639,14 @@ export async function createOwnedAgentProfile(
       }
       return submitted;
     });
+    if (!result.replayed && result.receipt.publication === "published") {
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "agent_profile_updated",
+        agentId: result.profile.id,
+        ownerUserId: context.userId,
+      });
+    }
+    return result;
   } catch (error) {
     if (values.creationRequestId) {
       const replay = await findIdempotentCreatedAgent(
@@ -790,6 +799,13 @@ export async function updateOwnedAgentProfile(
         };
       });
       if (outcome.resolvedReviewId) abortActiveOwnerLearningReview(outcome.resolvedReviewId);
+      if (!outcome.mutation.replayed && outcome.mutation.receipt.publication === "published") {
+        await refreshPublicProjectionsBestEffort(db, {
+          kind: "agent_profile_updated",
+          agentId,
+          ownerUserId: context.userId,
+        });
+      }
       return outcome.mutation;
     } catch (error) {
       if (error instanceof ContentSubmissionConflict) throw new AgentProfileManagementError("agent_profile_stale", error.message, 409);

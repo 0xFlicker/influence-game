@@ -63,7 +63,13 @@ function createTestApp(options: {
   });
   app.get("/api/auth/me", (c) => c.json({ id: "user-1" }));
   app.get("/api/public/snapshots/seasons/bundle", (c) => c.json({ source: "snapshot" }));
+  app.get("/api/public/snapshots/agents/:id", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/public/snapshots/players/:id", (c) => c.json({ id: c.req.param("id") }));
   app.get("/api/public/agents/:id", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/public/agents/:id/card", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/public/agents/:id/art", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/players/:id", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/players/:id/history", (c) => c.json({ id: c.req.param("id") }));
   app.get("/api/game-entries/:slug/card", (c) => c.json({ slug: c.req.param("slug") }));
 
   return { app, wake };
@@ -315,7 +321,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(finished.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
   });
 
-  test("defers DB wake for S3 snapshot endpoints and metadata cards while still waking DB-backed /api/public/agents routes", async () => {
+  test("defers DB wake for S3 snapshot, metadata card, and public profile endpoints while still waking deep history and full cards", async () => {
     let probes = 0;
     const { app, wake } = createTestApp({
       db: {
@@ -326,12 +332,19 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const snap = await app.request("http://localhost/api/public/snapshots/seasons/bundle");
-    expect(snap.status).toBe(200);
-    expect(probes).toBe(0);
-
-    const cardMeta = await app.request("http://localhost/api/game-entries/alpha/card?view=metadata");
-    expect(cardMeta.status).toBe(200);
+    for (const deferredPath of [
+      "/api/public/snapshots/seasons/bundle",
+      "/api/public/snapshots/agents/a1",
+      "/api/public/snapshots/players/p1",
+      "/api/game-entries/alpha/card?view=metadata",
+      "/api/public/agents/a1",
+      "/api/public/agents/a1/card",
+      "/api/public/agents/a1/art?kind=portrait",
+      "/api/players/p1",
+    ]) {
+      const res = await app.request(`http://localhost${deferredPath}`);
+      expect(res.status).toBe(200);
+    }
     expect(probes).toBe(0);
 
     // Explicit on-demand wake (used on S3 cache miss) probes once and transitions to warm.
@@ -340,10 +353,10 @@ describe("serverless Aurora database wake middleware", () => {
     expect(await wake.ensureReady()).toBe("warm");
     expect(probes).toBe(1);
 
-    // Non-metadata card and DB-backed /api/public/agents routes still wake proactively when cold.
+    // Deep player history pagination and non-metadata game cards still wake proactively when cold.
     wake.invalidate();
-    const agentRes = await app.request("http://localhost/api/public/agents/a1");
-    expect(agentRes.status).toBe(200);
+    const historyRes = await app.request("http://localhost/api/players/p1/history");
+    expect(historyRes.status).toBe(200);
     expect(probes).toBe(2);
 
     wake.invalidate();

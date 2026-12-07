@@ -8,7 +8,7 @@ These rules complement — and never relax — the root `AGENTS.md` guardrails (
 
 ## 1. Data-Loading Architecture
 
-- **Public snapshots & SSR first:** Public discovery pages (`/`, `/seasons`, `/games`, `/games/[slug]` metadata cards, static pages) must render immediately from SSR + S3-backed public read projections (`/api/public/snapshots/*`) without waking PostgreSQL on cache hit.
+- **Public snapshots & SSR first:** Public discovery and profile pages (`/`, `/seasons`, `/games`, `/games/[slug]` metadata cards, `/agents/[id]`, `/profile/[id]`, static pages) must render immediately from SSR + S3-backed public read projections (`/api/public/snapshots/*`, `/api/public/agents/:id{,/card,/art}`, `/api/players/:id`) without waking PostgreSQL on cache hit.
 - **Segment user-scoped hydration:** Authenticated data (user roster, queue enrollment, permissions, dashboard history, drafts) hydrates asynchronously on the client inside pre-reserved slots without blocking or hiding the already-rendered public page.
 - **No idle background polling:** Never add `setInterval` or TanStack `refetchInterval` loops on idle pages — continuous background requests prevent Aurora Serverless v2 from auto-pausing to `0.0 ACU`. Poll only while an active in-flight job, live match, or waiting lobby explicitly requires live updates, and stop automatically when idle (`refetchIntervalInBackground: false`).
 - **No browser-storage API caching:** Never cache API payloads in `localStorage` or `sessionStorage`. Use server-side S3 projections, HTTP `Cache-Control` / `ETag`, and CloudFront edge caching instead.

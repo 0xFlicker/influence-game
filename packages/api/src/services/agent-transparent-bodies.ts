@@ -9,7 +9,7 @@ type ArtworkSource = Pick<Profile, "id" | "fullBodyReferenceUrl" | "headPosition
   snapshot?: Record<string, unknown>;
 };
 
-async function readArtworkSnapshots(db: DrizzleDB, ids: string[]) {
+async function readArtworkSnapshots(db: Pick<DrizzleDB, "select">, ids: string[]) {
   const revisions = ids.length ? await db.select({
     id: schema.agentContentRevisions.id,
     agentProfileId: schema.agentContentRevisions.agentProfileId,
@@ -21,7 +21,7 @@ async function readArtworkSnapshots(db: DrizzleDB, ids: string[]) {
   ] as const)));
 }
 
-async function readTransparentBodies(db: DrizzleDB, profiles: ArtworkSource[]) {
+async function readTransparentBodies(db: Pick<DrizzleDB, "select">, profiles: ArtworkSource[]) {
   const hashes = new Map<string,string>();
   for (const profile of profiles) {
     const url = profile.fullBodyReferenceUrl;
@@ -36,7 +36,7 @@ async function readTransparentBodies(db: DrizzleDB, profiles: ArtworkSource[]) {
 }
 
 /** Resolve the accepted body for public and game-entry surfaces. */
-export async function readAgentTransparentBodies(db: DrizzleDB, profiles: Profile[]) {
+export async function readAgentTransparentBodies(db: Pick<DrizzleDB, "select">, profiles: Profile[]) {
   const ids = profiles.flatMap(p => p.contentRevisionId ? [p.contentRevisionId] : []);
   const revisions = await readArtworkSnapshots(db, ids);
   return readTransparentBodies(db, profiles.map(profile => ({

@@ -84,10 +84,10 @@ async function changeAwardVisibility(db: DrizzleDB, input: { grantId: string; ac
   });
 }
 /** Public projection deliberately excludes private evidence, actor and operational reason. */
-export async function publicAgentAwards(db: DrizzleDB, agentId: string) {
+export async function publicAgentAwards(db: Pick<DrizzleDB, "select">, agentId: string) {
   return publicAwards(db, { type: "agent", id: agentId });
 }
-export async function publicAccountAwards(db: DrizzleDB, accountId: string) {
+export async function publicAccountAwards(db: Pick<DrizzleDB, "select">, accountId: string) {
   return publicAwards(db, { type: "account", id: accountId });
 }
 /** Batch public roster awards without exposing private evidence or internal recipient IDs. */
@@ -108,7 +108,7 @@ export async function publicAgentAwardsByIds(db: Pick<DrizzleDB, "select">, agen
   }
   return byAgent;
 }
-async function publicAwards(db: DrizzleDB, recipient: AwardRecipient) {
+async function publicAwards(db: Pick<DrizzleDB, "select">, recipient: AwardRecipient) {
   return db.select({ id: schema.awardGrants.id, code: schema.awardDefinitions.code, title: schema.awardDefinitions.title,
     theme: schema.awardDefinitions.theme, awardedAt: schema.awardGrants.grantedAt,
     sourceSeasonId: schema.awardGrants.sourceSeasonId, sourceEventId: schema.awardGrants.sourceEventId })

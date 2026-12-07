@@ -208,7 +208,12 @@ export function createSeasonRoutes(db: DrizzleDB) {
     catch (error) { return seasonError(c, error); }
   });
   app.post("/api/admin/seasons/:seasonId/awards/reconcile", requireAuth(db), requirePermission("manage_seasons"), async c => {
-    try { return c.json(await reconcileSeasonAwards(db, c.req.param("seasonId"), c.get("user")!.id)); }
+    try {
+      const seasonId = c.req.param("seasonId");
+      const result = await reconcileSeasonAwards(db, seasonId, c.get("user")!.id);
+      await refreshPublicProjectionsBestEffort(db, { kind: "season_changed", seasonId });
+      return c.json(result);
+    }
     catch (error) { return seasonError(c, error); }
   });
   return app;

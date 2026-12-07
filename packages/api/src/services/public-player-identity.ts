@@ -61,7 +61,7 @@ export function parsePublicPlayerIdentifier(
 }
 
 export async function resolvePublicPlayer(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   identifier: string,
 ): Promise<ResolvedPublicPlayer | null> {
   const parsed = parsePublicPlayerIdentifier(identifier);
@@ -124,7 +124,7 @@ export async function findPublicPlayersByDisplayName(db: DrizzleDB, name: string
  * as plain text.
  */
 export async function getPublicPlayerIdentityMap(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   internalUserIds: readonly string[],
 ): Promise<Map<string, PublicPlayerIdentityRef>> {
   const uniqueIds = [...new Set(internalUserIds.filter(Boolean))];

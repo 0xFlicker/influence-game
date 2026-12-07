@@ -3,6 +3,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { ChampionshipError } from "./championships.js";
 import { readJson } from "./payload-storage.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 /** Keep canonical history and prior scoring revisions; only the current derived revision changes. */
 export async function correctChampionshipResult(db: DrizzleDB, input: {
@@ -12,7 +13,7 @@ export async function correctChampionshipResult(db: DrizzleDB, input: {
   if (!input.reason.trim() || !input.requestId.trim() || !input.expectedGameId || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0
     || !["resettle", "replay"].includes(input.mode)) throw new ChampionshipError("Correction requires an exact game/revision, mode, reason and request ID");
   const action = `result_corrected:${input.ordinal}:${input.expectedGameId}:${input.expectedRevision}:${input.mode}`;
-  return db.transaction(async tx => {
+  const outcome = await db.transaction(async tx => {
     const [event] = await tx.select().from(schema.championshipEvents).where(eq(schema.championshipEvents.id, input.eventId)).for("update");
     if (!event) throw new ChampionshipError("Event not found", 404);
     const [prior] = await tx.select().from(schema.competitionAudit).where(and(eq(schema.competitionAudit.actorId, input.actorId), eq(schema.competitionAudit.requestId, input.requestId)));
@@ -55,4 +56,11 @@ export async function correctChampionshipResult(db: DrizzleDB, input: {
     await tx.insert(schema.competitionAudit).values({ id: randomUUID(), eventId: event.id, actorId: input.actorId, requestId: input.requestId, action, reason: input.reason.trim() });
     return { accepted: true, revision: match.resultRevision + 1, replayedRequest: false };
   });
+  if (!outcome.replayedRequest) {
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "championship_changed",
+      eventId: input.eventId,
+    });
+  }
+  return outcome;
 }

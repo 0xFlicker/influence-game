@@ -1,6 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { resolve } from "node:path";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import postgres from "postgres";
+import {
+  DEFERRED_POSTGRES_CLEANUP_ENV,
+  readDeferredPostgresCleanupEntries,
+  type DeferredPostgresCleanupEntry,
+} from "./postgres-test-cleanup.js";
 
 const DEFAULT_TEST_DATABASE_URL =
   "postgresql://influence:influence@127.0.0.1:54320/influence_test";
@@ -91,14 +98,28 @@ async function createDatabases(adminUrl: string, databaseNames: string[], create
   }
 }
 
-async function dropDatabases(adminUrl: string, databaseNames: string[]): Promise<void> {
-  if (databaseNames.length === 0) return;
+async function dropDatabases(
+  adminUrl: string,
+  databaseNames: string[],
+  deferredEntries: DeferredPostgresCleanupEntry[] = [],
+): Promise<void> {
+  const allDatabases = [...new Set([...databaseNames.slice().reverse(), ...deferredEntries.map((entry) => entry.database)])];
+  const allRoles = [...new Set(deferredEntries.flatMap((entry) => (entry.role ? [entry.role] : [])))];
+  if (allDatabases.length === 0 && allRoles.length === 0) return;
+
   const admin = postgres(adminUrl, { max: 1, onnotice: () => {} });
   const failures: unknown[] = [];
   try {
-    for (const databaseName of databaseNames.reverse()) {
+    for (const databaseName of allDatabases) {
       try {
         await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    for (const roleName of allRoles) {
+      try {
+        await admin.unsafe(`DROP ROLE IF EXISTS "${roleName}"`);
       } catch (error) {
         failures.push(error);
       }
@@ -113,7 +134,7 @@ async function dropDatabases(adminUrl: string, databaseNames: string[]): Promise
   if (failures.length > 0) throw new AggregateError(failures, "Could not drop every PostgreSQL test database");
 }
 
-function runShard(shard: Shard, databaseUrl: string, bunArgs: string[]): Bun.Subprocess {
+function runShard(shard: Shard, databaseUrl: string, deferredCleanupFile: string, bunArgs: string[]): Bun.Subprocess {
   return Bun.spawn(
     [
       process.execPath,
@@ -136,6 +157,7 @@ function runShard(shard: Shard, databaseUrl: string, bunArgs: string[]): Bun.Sub
         ...process.env,
         DRIZZLE_MIGRATIONS_DIR: "./drizzle",
         TEST_DATABASE_URL: databaseUrl,
+        [DEFERRED_POSTGRES_CLEANUP_ENV]: deferredCleanupFile,
       },
       stdout: "inherit",
       stderr: "inherit",
@@ -150,6 +172,7 @@ const shards = requestedShard
 const baseUrl = isolatedTestDatabaseBaseUrl();
 const adminUrl = databaseUrlFor(baseUrl, "postgres");
 const runId = `${process.pid}_${randomBytes(6).toString("hex")}`;
+const deferredCleanupFile = join(tmpdir(), `influence-pg-cleanup-${runId}.ndjson`);
 const databaseNames = shards.map((shard) => createDatabaseName(runId, shard));
 const createdDatabaseNames: string[] = [];
 const childProcesses = new Set<Bun.Subprocess>();
@@ -173,7 +196,7 @@ try {
   await createDatabases(adminUrl, databaseNames, createdDatabaseNames);
   if (receivedSignal) throw new Error("PostgreSQL test run was interrupted before shard startup");
   shardRuns = shards.map(async (shard, index) => {
-    const child = runShard(shard, databaseUrlFor(baseUrl, databaseNames[index]!), bunArgs);
+    const child = runShard(shard, databaseUrlFor(baseUrl, databaseNames[index]!), deferredCleanupFile, bunArgs);
     childProcesses.add(child);
     try {
       const result = await child.exited;
@@ -195,8 +218,18 @@ try {
     await Promise.allSettled(shardRuns);
   }
 
+  let deferredEntries: DeferredPostgresCleanupEntry[] = [];
   try {
-    await dropDatabases(adminUrl, createdDatabaseNames);
+    deferredEntries = readDeferredPostgresCleanupEntries(deferredCleanupFile);
+  } catch (error) {
+    console.error(error instanceof Error ? `Could not read deferred PostgreSQL cleanup list: ${error.message}` : error);
+    exitCode = 1;
+  } finally {
+    rmSync(deferredCleanupFile, { force: true });
+  }
+
+  try {
+    await dropDatabases(adminUrl, createdDatabaseNames, deferredEntries);
   } catch (error) {
     console.error(error instanceof Error ? `Could not clean up PostgreSQL test databases: ${error.message}` : error);
     exitCode = 1;

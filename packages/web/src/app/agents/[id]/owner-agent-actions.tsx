@@ -17,10 +17,19 @@ function draftHref(agentId: string, scope: string): string {
   return scope.startsWith(reviewPrefix) ? `${base}?sourceReviewId=${encodeURIComponent(scope.slice(reviewPrefix.length))}` : base;
 }
 
-export function OwnerAgentActions({ agentId, agentName }: { agentId: string; agentName: string }) {
+export function OwnerAgentActions({
+  agentId,
+  agentName,
+  ownerPublicId,
+}: {
+  agentId: string;
+  agentName: string;
+  ownerPublicId?: string | null;
+}) {
   const { ready, authenticated, account } = useAuth();
   const router = useRouter();
   const accountId = account?.id;
+  const accountPublicId = account?.publicId;
   const [state, setState] = useState<OwnerState>({ kind: "loading" });
   const [request, setRequest] = useState("");
   const [message, setMessage] = useState<string | null>(null);
@@ -30,6 +39,14 @@ export function OwnerAgentActions({ agentId, agentName }: { agentId: string; age
     const epoch = ++generation.current;
     if (!ready) return;
     if (!authenticated || !accountId) { setState({ kind: "visitor" }); return; }
+    if (
+      ownerPublicId
+      && accountPublicId
+      && ownerPublicId.toLowerCase() !== accountPublicId.toLowerCase()
+    ) {
+      setState({ kind: "visitor" });
+      return;
+    }
     if (!getAuthToken()) { setState({ kind: "error", ownerId: accountId, knownOwner: false }); return; }
     let active = true;
     setState({ kind: "loading" });
@@ -42,7 +59,7 @@ export function OwnerAgentActions({ agentId, agentName }: { agentId: string; age
       setState({ kind: "owner", ownerId: accountId, scopes: drafts.scopes });
     }).catch(() => { if (active && epoch === generation.current) setState({ kind: "error", ownerId: accountId, knownOwner: false }); });
     return () => { active = false; };
-  }, [accountId, agentId, authenticated, ready]);
+  }, [accountId, accountPublicId, agentId, authenticated, ownerPublicId, ready]);
   useEffect(() => {
     let cancel: (() => void) | undefined;
     const initial = window.setTimeout(() => { cancel = load(); }, 0);

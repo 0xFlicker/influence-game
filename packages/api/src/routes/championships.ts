@@ -11,14 +11,45 @@ import { activateChampionship, pauseChampionship, dispatchChampionshipMatch, rep
 import { reconcileChampionships, reconcileChampionshipGameCompletion } from "../services/championship-runtime.js";
 import { isPostgresUniqueViolation } from "../lib/postgres-errors.js";
 import { resolvePublicPlayer } from "../services/public-player-identity.js";
+import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { championshipSchedule, parseChampionshipPolicies } from "@influence/engine/championship";
-import type { DrizzleDB } from "../db/index.js";
+import { schema, type DrizzleDB } from "../db/index.js";
 import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { ChampionshipError, configureChampionshipDraft, createChampionshipDraft, lockChampionshipRoster, publishChampionship, readChampionship } from "../services/championships.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import { correctAwardRecipient, grantAward, revokeAward, reinstateAward, publicAgentAwards, publicAccountAwards, createAwardDefinition, publicAwardDefinitions } from "../services/awards.js";
+
+async function refreshAwardRecipientProfile(
+  db: DrizzleDB,
+  recipient: { type: "agent" | "account"; id: string },
+): Promise<void> {
+  if (recipient.type === "agent") {
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "agent_profile_updated",
+      agentId: recipient.id,
+    });
+  } else {
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "player_profile_updated",
+      userId: recipient.id,
+    });
+  }
+}
+
+async function refreshAwardGrantProfile(db: DrizzleDB, grantId: string): Promise<void> {
+  const [grant] = await db
+    .select({ agentId: schema.awardGrants.agentId, accountId: schema.awardGrants.accountId })
+    .from(schema.awardGrants)
+    .where(eq(schema.awardGrants.id, grantId))
+    .limit(1);
+  if (grant?.agentId) {
+    await refreshAwardRecipientProfile(db, { type: "agent", id: grant.agentId });
+  } else if (grant?.accountId) {
+    await refreshAwardRecipientProfile(db, { type: "account", id: grant.accountId });
+  }
+}
 
 export function createChampionshipRoutes(db: DrizzleDB) {
   const app = new Hono<AuthEnv>();
@@ -89,7 +120,9 @@ export function createChampionshipRoutes(db: DrizzleDB) {
   app.post("/api/admin/awards/:id/reinstate", requireAuth(db), requirePermission("manage_awards"), async c => {
     const body = await parseJsonBody(c, "Reinstate award");
     if (typeof body?.reason !== "string") return c.json({ error: "A reason is required" }, 400);
-    return c.json(await reinstateAward(db, { grantId: c.req.param("id"), actorId: c.get("user")!.id, reason: body.reason, requestId: c.req.header("Idempotency-Key") ?? "" }));
+    const result = await reinstateAward(db, { grantId: c.req.param("id"), actorId: c.get("user")!.id, reason: body.reason, requestId: c.req.header("Idempotency-Key") ?? "" });
+    await refreshAwardGrantProfile(db, c.req.param("id"));
+    return c.json(result);
   });
   app.post("/api/admin/championships", requireAuth(db), requirePermission("manage_championships"), async c => {
     const body = await parseJsonBody(c, "Create championship draft");
@@ -159,21 +192,31 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     const result = await correctChampionshipResult(db, { eventId: c.req.param("id"), ordinal, expectedGameId: body.expectedGameId, expectedRevision: body.expectedRevision as number,
       mode: body.mode as "resettle" | "replay", reason: body.reason, actorId: c.get("user")!.id, requestId: c.req.header("Idempotency-Key") ?? "" });
     const reconciliation = await reconcileChampionships(db, undefined, c.req.param("id"));
-    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "championship_changed",
+      eventId: c.req.param("id"),
+    });
     return c.json({ ...result, reconciliation });
   });
   app.post("/api/admin/awards/:id/correct-recipient", requireAuth(db), requirePermission("manage_awards"), async c => {
     const body = await parseJsonBody(c, "Correct award recipient");
     if (!body || !["agent", "account"].includes(String(body.recipientType)) || typeof body.recipientId !== "string" || typeof body.reason !== "string"
       || !body.evidence || typeof body.evidence !== "object" || Array.isArray(body.evidence)) return c.json({ error: "Provide recipient, reason and correction evidence" }, 400);
-    return c.json(await correctAwardRecipient(db, { grantId: c.req.param("id"), recipient: { type: body.recipientType as "agent" | "account", id: body.recipientId },
-      evidence: body.evidence as Record<string, unknown>, reason: body.reason, actorId: c.get("user")!.id, requestId: c.req.header("Idempotency-Key") ?? "" }));
+    const recipient = { type: body.recipientType as "agent" | "account", id: body.recipientId };
+    const result = await correctAwardRecipient(db, { grantId: c.req.param("id"), recipient,
+      evidence: body.evidence as Record<string, unknown>, reason: body.reason, actorId: c.get("user")!.id, requestId: c.req.header("Idempotency-Key") ?? "" });
+    await refreshAwardGrantProfile(db, c.req.param("id"));
+    await refreshAwardRecipientProfile(db, recipient);
+    return c.json(result);
   });
   app.post("/api/admin/championships/:id/publication", async c => {
     const body = await parseJsonBody(c, "Publish championship");
     if (typeof body?.published !== "boolean") return c.json({ error: "published must be a boolean" }, 400);
     const updated = await publishChampionship(db, c.req.param("id"), body.published);
-    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "championship_changed",
+      eventId: c.req.param("id"),
+    });
     return c.json(updated);
   });
   app.post("/api/admin/award-definitions", requireAuth(db), requirePermission("manage_award_definitions"), async c => {
@@ -187,16 +230,21 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     if (!body || typeof body.definitionCode !== "string" || typeof body.recipientId !== "string"
       || !["agent", "account"].includes(String(body.recipientType)) || typeof body.sourceKey !== "string" || typeof body.reason !== "string"
       || !body.evidence || typeof body.evidence !== "object" || Array.isArray(body.evidence)) return c.json({ error: "Explicit award recipient, source, reason and evidence are required" }, 400);
-    return c.json(await grantAward(db, { definitionCode: body.definitionCode, recipient: { type: body.recipientType as "agent" | "account", id: body.recipientId },
+    const recipient = { type: body.recipientType as "agent" | "account", id: body.recipientId };
+    const result = await grantAward(db, { definitionCode: body.definitionCode, recipient,
       sourceKey: body.sourceKey, reason: body.reason, evidence: body.evidence as Record<string, unknown>,
       ...(typeof body.sourceSeasonId === "string" ? { sourceSeasonId: body.sourceSeasonId } : {}),
       ...(typeof body.sourceEventId === "string" ? { sourceEventId: body.sourceEventId } : {}),
-      actorId: c.get("user")!.id, requestId: c.req.header("Idempotency-Key") ?? "" }));
+      actorId: c.get("user")!.id, requestId: c.req.header("Idempotency-Key") ?? "" });
+    await refreshAwardRecipientProfile(db, recipient);
+    return c.json(result);
   });
   app.post("/api/admin/awards/:id/revoke", requireAuth(db), requirePermission("manage_awards"), async c => {
     const body = await parseJsonBody(c, "Revoke award");
     if (typeof body?.reason !== "string") return c.json({ error: "A reason is required" }, 400);
-    return c.json(await revokeAward(db, { grantId: c.req.param("id"), actorId: c.get("user")!.id, reason: body.reason, requestId: c.req.header("Idempotency-Key") ?? "" }));
+    const result = await revokeAward(db, { grantId: c.req.param("id"), actorId: c.get("user")!.id, reason: body.reason, requestId: c.req.header("Idempotency-Key") ?? "" });
+    await refreshAwardGrantProfile(db, c.req.param("id"));
+    return c.json(result);
   });
   return app;
 }
