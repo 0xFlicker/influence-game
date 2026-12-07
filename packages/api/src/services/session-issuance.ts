@@ -31,6 +31,7 @@ export async function projectLoginMethods(db: DrizzleDB, userId: string) {
 export async function issueInfluenceSession(
   db: DrizzleDB,
   user: AuthenticatedAccount,
+  options?: { authenticatedAt?: number },
 ) {
   await bootstrapSysop(db);
   const [resolved, loginMethods, legal] = await Promise.all([
@@ -46,6 +47,9 @@ export async function issueInfluenceSession(
         privacyVersion: legal.privacyVersion,
       }
       : null,
+    ...(options?.authenticatedAt !== undefined
+      ? { authenticatedAt: options.authenticatedAt }
+      : {}),
   });
 
   return {

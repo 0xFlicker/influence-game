@@ -50,6 +50,7 @@ export async function deleteAccountInTransaction(tx: Transaction, userId: string
   await tx.delete(schema.mcpOauthAuthorizationCodes).where(eq(schema.mcpOauthAuthorizationCodes.userId, userId));
   await tx.delete(schema.mcpOauthAccessTokens).where(eq(schema.mcpOauthAccessTokens.userId, userId));
   await tx.delete(schema.mcpOauthRefreshTokens).where(eq(schema.mcpOauthRefreshTokens.userId, userId));
+  await tx.delete(schema.userSessionRefreshTokens).where(eq(schema.userSessionRefreshTokens.userId, userId));
   await tx.delete(schema.userRoles).where(eq(schema.userRoles.userId, userId));
   await tx.delete(schema.userAnalyticsPreferences).where(eq(schema.userAnalyticsPreferences.userId, userId));
   await tx.delete(schema.userCampaignAttribution).where(eq(schema.userCampaignAttribution.userId, userId));
