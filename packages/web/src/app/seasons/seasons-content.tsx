@@ -404,59 +404,61 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
       {events.length > 1 && <label className={styles.eventSelect}>Championship<select value={featuredEvent?.slug ?? ""} onChange={event => setEventChoice(event.target.value)}>{events.map(event => <option key={event.id} value={event.slug}>{event.name}</option>)}</select></label>}
       {featuredEvent && <ChampionshipEventView key={featuredEvent.id} event={featuredEvent} />}
       {(!events.length || accepting) && <section className={styles.seasonMasthead} aria-labelledby="season-title" data-testid="season-entry-hero" data-intake={accepting}>
-        <div className={styles.seasonIdentity}>
-          <h1 id="season-title">{season.name}</h1>
-          {!accepting && <p>{scheduledOpening ? `Entry opens ${new Date(season.admissionStartsAt!).toLocaleString()}.` : season.status === "final" ? "Final standings" : "Entries closed"}</p>}
-          {accepting && <div className={styles.directEntry}>
-            <p className={styles.entryState} role="status">{awaitingRoster ? "Syncing your roster…" : entry ? "" : "Not yet joined"}</p>
-            <h2 className={styles.entryAgentName}>
-              {awaitingRoster ? (
-                <>
-                  <span className="sr-only">Loading your agent</span>
-                  <span className={`${styles.skeletonLine} ${styles.skeletonAgentName}`} aria-hidden="true" />
-                </>
-              ) : (agent?.name ?? "Your agent")}
-            </h2>
-            <div className={styles.entrySelection}>
-              {awaitingRoster ? (
-                <HouseWakeNotice active variant="slot" subject="your roster" initialLabel="Syncing your roster…" />
-              ) : authenticated && agents.length > 1 ? (
-                <label>{entry ? "Change agent" : "Your agent"}<select aria-label="Your season agent" value={agent?.id ?? ""} onChange={event => setChoice(event.target.value)} disabled={busy}>{agents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-              ) : null}
-            </div>
-            <div className={styles.entryPrimary}>
-              {!authenticated ? <button className={styles.joinAction} onClick={openSignIn}>Sign in to join</button>
-                : awaitingRoster ? <span className={styles.entryConfirmed} role="status">Checking your roster…</span>
-                : useSnapshots && !userHydrated ? <button className={styles.joinAction} onClick={handleRetry}>Load your roster</button>
-                : !agent ? <Link className={styles.joinAction} href={`/agents/create?flow=daily_free&seasonId=${encodeURIComponent(season.id)}&season=${encodeURIComponent(season.slug)}`}>Create agent</Link>
-                : !entry || entry.agentProfileId !== agent.id ? !hasFullBodyAgentArt(agent)
-                  ? <Link className={styles.joinAction} href={agentPreparationHref(agent.id, { flow: "daily_free", seasonId: season.id, season: season.slug })}>Complete Agent & join</Link>
-                  : <button disabled={busy} className={styles.joinAction} onClick={() => void enroll()}>{busy ? "Joining…" : entry ? "Switch agent" : `Join ${season.name}`}</button>
-                : <span className={styles.entryConfirmed}>✓ Entered</span>}
-            </div>
-            <div className={styles.entryUtilities}>
-              {authenticated && agent && <AgentVisualUpdateControl key={agent.id} agent={agent} onComplete={() => {
-                if (!slug) return;
-                if (useSnapshots) {
-                  void Promise.all([
-                    loadSnapshotBundle(slug, { showLoading: false, preserveUser: true }),
-                    hydrateUserState(),
-                  ]);
-                } else {
-                  void refresh(slug);
-                }
-              }}/>}
-              {entry && <button disabled={busy} onClick={() => void enroll(true)}>Leave queue</button>}
-            </div>
-            <p className={styles.entryNotice} aria-live="polite">{entryActivity
-              ? <AgentOperationActivity stage={entryActivity.stage} startedAt={entryActivity.startedAt} />
-              : entry && agent?.id !== entry.agentProfileId ? `Currently entered: ${entry.agentName}`
-                : entry && queue?.eligibility === "temporarily-ineligible"
-                  ? queue.ineligibilityReason === "active-game" ? "Playing a game" : "Temporarily unavailable"
-                  : ""}</p>
-          </div>}
+        <div className={styles.mastheadColumn}>
+          <div className={styles.seasonIdentity} data-testid="season-identity">
+            <h1 id="season-title">{season.name}</h1>
+            {!accepting && <p>{scheduledOpening ? `Entry opens ${new Date(season.admissionStartsAt!).toLocaleString()}.` : season.status === "final" ? "Final standings" : "Entries closed"}</p>}
+            {accepting && <div className={styles.directEntry}>
+              <p className={styles.entryState} role="status">{awaitingRoster ? "Syncing your roster…" : entry ? "" : "Not yet joined"}</p>
+              <h2 className={styles.entryAgentName}>
+                {awaitingRoster ? (
+                  <>
+                    <span className="sr-only">Loading your agent</span>
+                    <span className={`${styles.skeletonLine} ${styles.skeletonAgentName}`} aria-hidden="true" />
+                  </>
+                ) : (agent?.name ?? "Your agent")}
+              </h2>
+              <div className={styles.entrySelection}>
+                {awaitingRoster ? (
+                  <HouseWakeNotice active variant="slot" subject="your roster" initialLabel="Syncing your roster…" />
+                ) : authenticated && agents.length > 1 ? (
+                  <label>{entry ? "Change agent" : "Your agent"}<select aria-label="Your season agent" value={agent?.id ?? ""} onChange={event => setChoice(event.target.value)} disabled={busy}>{agents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+                ) : null}
+              </div>
+              <div className={styles.entryPrimary}>
+                {!authenticated ? <button className={styles.joinAction} onClick={openSignIn}>Sign in to join</button>
+                  : awaitingRoster ? <span className={styles.entryConfirmed} role="status">Checking your roster…</span>
+                  : useSnapshots && !userHydrated ? <button className={styles.joinAction} onClick={handleRetry}>Load your roster</button>
+                  : !agent ? <Link className={styles.joinAction} href={`/agents/create?flow=daily_free&seasonId=${encodeURIComponent(season.id)}&season=${encodeURIComponent(season.slug)}`}>Create agent</Link>
+                  : !entry || entry.agentProfileId !== agent.id ? !hasFullBodyAgentArt(agent)
+                    ? <Link className={styles.joinAction} href={agentPreparationHref(agent.id, { flow: "daily_free", seasonId: season.id, season: season.slug })}>Complete Agent & join</Link>
+                    : <button disabled={busy} className={styles.joinAction} onClick={() => void enroll()}>{busy ? "Joining…" : entry ? "Switch agent" : `Join ${season.name}`}</button>
+                  : <span className={styles.entryConfirmed}>✓ Entered</span>}
+              </div>
+              <div className={styles.entryUtilities}>
+                {authenticated && agent && <AgentVisualUpdateControl key={agent.id} agent={agent} onComplete={() => {
+                  if (!slug) return;
+                  if (useSnapshots) {
+                    void Promise.all([
+                      loadSnapshotBundle(slug, { showLoading: false, preserveUser: true }),
+                      hydrateUserState(),
+                    ]);
+                  } else {
+                    void refresh(slug);
+                  }
+                }}/>}
+                {entry && <button disabled={busy} onClick={() => void enroll(true)}>Leave queue</button>}
+              </div>
+              <p className={styles.entryNotice} aria-live="polite">{entryActivity
+                ? <AgentOperationActivity stage={entryActivity.stage} startedAt={entryActivity.startedAt} />
+                : entry && agent?.id !== entry.agentProfileId ? `Currently entered: ${entry.agentName}`
+                  : entry && queue?.eligibility === "temporarily-ineligible"
+                    ? queue.ineligibilityReason === "active-game" ? "Playing a game" : "Temporarily unavailable"
+                    : ""}</p>
+            </div>}
+          </div>
+          {accepting && dashboard.enrollment && <SeasonEnrollmentPanel enrollment={dashboard.enrollment} className={styles.mastheadEnrollment} />}
         </div>
-        {accepting && dashboard.enrollment && <SeasonEnrollmentPanel enrollment={dashboard.enrollment} className={styles.mastheadEnrollment} />}
         {accepting && <div className={styles.mastheadArt}><SeasonAgentPreview key={`${agent?.id}:${agent?.avatarUrl}:${agent?.transparentBodyUrl}`} agent={agent} loading={awaitingRoster} /></div>}
       </section>}
       {!events.length && (openingQueue && dashboard.enrollment
