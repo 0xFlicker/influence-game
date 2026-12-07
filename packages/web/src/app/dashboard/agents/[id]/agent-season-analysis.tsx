@@ -15,6 +15,7 @@ import {
   type SeasonIdentity,
 } from "@/lib/api";
 import { OwnerLearningActivation } from "./review/owner-learning-activation";
+import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 
 export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; awards?: ReactNode }) {
   const [agent, setAgent] = useState<SavedAgent | null>(null);
@@ -106,18 +107,20 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
           <p className="influence-copy mt-2 text-sm">Season results, point receipts, and revision-separated performance.</p>
           {agent?.profileHref && <Link href={agent.profileHref} className="influence-link mt-2 inline-block text-sm">View public profile</Link>}
         </div>
-        {seasons.length > 0 && (
-          <label className="text-xs influence-copy-muted">
-            Season
-            <select
-              value={selectedSeason}
-              onChange={(event) => selectSeason(event.target.value)}
-              className="ml-2 rounded-lg border border-border-active bg-surface-raised px-3 py-2 text-sm text-text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-phase/70"
-            >
-              {seasons.map((season) => <option key={season.id} value={season.slug}>{season.name} · {season.status}</option>)}
-            </select>
-          </label>
-        )}
+        <div className="min-h-[42px] flex items-end">
+          {seasons.length > 0 && (
+            <label className="text-xs influence-copy-muted">
+              Season
+              <select
+                value={selectedSeason}
+                onChange={(event) => selectSeason(event.target.value)}
+                className="ml-2 rounded-lg border border-border-active bg-surface-raised px-3 py-2 text-sm text-text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-phase/70"
+              >
+                {seasons.map((season) => <option key={season.id} value={season.slug}>{season.name} · {season.status}</option>)}
+              </select>
+            </label>
+          )}
+        </div>
       </header>
 
       {awards && <div className="mt-6">{awards}</div>}
@@ -128,7 +131,24 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
 
       {error && <p className="mt-5 rounded-lg border border-red-400/30 bg-red-400/10 px-4 py-3 text-sm text-red-300">{error}</p>}
       {loading ? (
-        <div className="influence-empty-state mt-6 rounded-xl p-10 text-center text-sm">Loading season analysis...</div>
+        <div className="mt-6">
+          <HouseColdStartState
+            compact
+            eyebrow="Season analysis"
+            title="Loading season analysis…"
+            detail="Loading season results, point receipts, and revision history."
+            wakingDetail="The House rests between visits. Waking the season ledger — usually ready in about 15 seconds."
+          >
+            <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border-active bg-border-active sm:grid-cols-4" aria-hidden="true">
+              {[0, 1, 2, 3].map((index) => (
+                <div key={index} className="bg-surface px-5 py-5 space-y-2.5 motion-safe:animate-pulse">
+                  <div className="h-3 w-16 rounded bg-white/10" />
+                  <div className="h-7 w-14 rounded bg-white/10" />
+                </div>
+              ))}
+            </div>
+          </HouseColdStartState>
+        </div>
       ) : !analysis ? (
         <div className="influence-empty-state mt-6 rounded-xl p-10 text-center">
           <p className="text-sm text-text-primary">No season data for this agent yet.</p>

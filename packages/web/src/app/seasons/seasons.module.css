@@ -221,7 +221,7 @@
   .openingGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 10px; }
 }
 
-/* Staged season waiting & recovery experience aligned to the House salon palette. */
+/* Staged season waiting & recovery experience aligned to the exact loaded geometry. */
 .navigationSelectPlaceholder {
   display: grid;
   gap: 7px;
@@ -233,31 +233,62 @@
 }
 .skeletonSelectBox {
   width: min(100%, 240px);
-  height: 44px;
+  height: 46px;
   border: 1px solid #4a3d2b;
   border-radius: 4px;
 }
-.loadingShell {
+.skeletonAgentName {
+  display: block;
+  width: min(180px, 70%);
+  height: 28px;
+  margin-top: 4px;
+}
+.agentArtLoading {
+  height: 100%;
   display: grid;
-  gap: clamp(36px, 5vw, 64px);
+  place-items: end center;
+  padding-top: 150px;
+}
+.agentSilhouette {
+  width: min(72%, 280px);
+  height: 430px;
+  border-radius: 140px 140px 0 0;
+  background: radial-gradient(ellipse 68% 58% at 50% 42%, rgba(216, 181, 117, 0.14), rgba(21, 18, 15, 0.25) 68%, transparent 100%);
+  animation: seasonSkeletonShimmer 2.8s ease-in-out infinite;
+}
+.loadingShell {
+  display: block;
 }
 .loadingMasthead,
 .loadingErrorCard {
   position: relative;
   isolation: isolate;
   border-block: 1px solid #8c7045;
-  padding: clamp(32px, 4.5vw, 56px) clamp(20px, 3vw, 52px);
+  padding: 30px clamp(20px, 3vw, 52px);
+  background: none;
+  overflow: visible;
+}
+.loadingMasthead::before,
+.loadingErrorCard::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
   background:
-    linear-gradient(96deg, #090807f5 0%, #140f0bd9 54%, #090807eb 100%),
-    url('/agent-creation-hall.webp') center 46% / cover;
-  overflow: hidden;
+    linear-gradient(90deg, #080807ed, #17100a55 60%, #080807aa),
+    url('/agent-creation-hall.webp') center 48% / cover;
 }
 .loadingMasthead {
-  display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(240px, 310px);
-  align-items: center;
-  gap: clamp(24px, 4vw, 56px);
-  min-height: 360px;
+  margin-top: 150px;
+  min-height: 520px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+}
+.loadingMasthead[data-intake-expected="false"] {
+  margin-top: 0;
+  min-height: 180px;
 }
 .loadingErrorCard {
   display: grid;
@@ -269,11 +300,27 @@
   max-width: 720px;
 }
 .loadingStatus {
+  position: relative;
+  z-index: 2;
+  width: 46%;
+  max-width: 560px;
   min-width: 0;
-  max-width: 600px;
+}
+.loadingMasthead[data-intake-expected="false"] .loadingStatus {
+  width: 100%;
+  max-width: 720px;
+}
+.loadingStatusRow {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+}
+.loadingStatusBody {
+  min-width: 0;
 }
 .loadingEyebrow {
-  margin: 0 0 14px;
+  margin: 0 0 12px;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: .2em;
@@ -283,89 +330,39 @@
 .loadingStatus h1,
 .loadingErrorCard h1 {
   margin: 0 0 14px;
-  font: 500 clamp(30px, 3.6vw, 52px) / 1.08 Georgia, serif;
+  font: 600 clamp(32px, 3.4vw, 56px) / 1.05 Georgia, serif;
   color: #f4ece0;
   letter-spacing: .01em;
   text-wrap: balance;
 }
 .loadingDetail {
-  margin: 0;
+  margin: 0 0 18px;
+  min-height: 3.3em;
   font-size: 15px;
   line-height: 1.65;
   color: #d3c5ae;
-  max-width: 52ch;
-}
-.loadingMeter {
-  position: relative;
-  margin-top: 26px;
-  width: min(100%, 340px);
-  height: 3px;
-  border-radius: 999px;
-  background: #33291e;
-  overflow: hidden;
-}
-.loadingMeterSweep {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 42%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, transparent 0%, #c9a15d 35%, #f5e2ba 55%, #c9a15d 75%, transparent 100%);
-  animation: seasonMeterSweep 2.1s cubic-bezier(.45, .05, .55, .95) infinite;
-}
-.loadingStages {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 24px;
-  list-style: none;
-  margin: 18px 0 0;
-  padding: 0;
-  font-size: 12px;
-  letter-spacing: .06em;
-  text-transform: uppercase;
-  color: #8f826f;
-}
-.loadingStages li {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-.loadingStages li[data-state="active"] {
-  color: #e6cfa1;
-}
-.loadingStages li[data-state="done"] {
-  color: #c7b698;
-}
-.loadingStageDot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #5a4b37;
-  flex-shrink: 0;
-}
-.loadingStages li[data-state="active"] .loadingStageDot {
-  background: #e2c183;
-  box-shadow: 0 0 10px #d8b57599;
-}
-.loadingStages li[data-state="done"] .loadingStageDot {
-  background: #9f8659;
+  max-width: 48ch;
 }
 .loadingPreviewCard {
-  padding: 18px 22px;
+  position: absolute;
+  z-index: 2;
+  top: 112px;
+  left: max(28%, calc(clamp(20px, 3vw, 52px) + 350px));
+  width: min(23%, 280px);
+  padding: 16px 20px;
   border-block: 1px solid #806a45;
-  background: #15120fe6;
-  justify-self: end;
-  width: min(100%, 310px);
+  background: #15120f;
 }
 .loadingPreviewTitle {
   display: block;
-  margin-bottom: 16px;
-  font: 400 1.2rem / 1.2 Georgia, serif;
+  margin-bottom: 14px;
+  font: 400 1.25rem / 1.2 Georgia, serif;
   color: #d8ccb8;
 }
 .loadingMetricGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 18px;
+  gap: 12px 20px;
 }
 .loadingMetric,
 .loadingMetricWide {
@@ -385,8 +382,12 @@
 .skeletonLabel { width: 72%; height: 11px; }
 .skeletonValue { width: 42%; height: 19px; }
 .skeletonValueWide { width: 82%; height: 19px; }
-.loadingWatch,
+.loadingWatch {
+  margin-top: clamp(52px, 7vw, 96px);
+  min-width: 0;
+}
 .loadingLedger {
+  margin-top: clamp(54px, 7vw, 96px);
   min-width: 0;
 }
 .loadingSectionHeader {
@@ -394,11 +395,11 @@
   align-items: flex-end;
   justify-content: space-between;
   gap: 20px;
-  padding-bottom: 16px;
-  margin-bottom: 22px;
-  border-bottom: 1px solid #584932;
+  padding-bottom: 18px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid #806a45;
 }
-.skeletonHeading { width: min(290px, 58%); height: 30px; }
+.skeletonHeading { width: min(290px, 58%); height: 34px; }
 .skeletonHeadingShort { width: min(210px, 48%); height: 28px; }
 .skeletonAction { width: 132px; height: 15px; }
 .loadingWatchGrid {
@@ -407,15 +408,15 @@
   gap: 28px;
 }
 .loadingStageFrame {
-  height: clamp(280px, 32vw, 440px);
+  height: clamp(430px, 44vw, 800px);
   border: 1px solid #594932;
   background:
     radial-gradient(ellipse 58% 48% at 50% 45%, #2b211675 0%, transparent 72%),
     linear-gradient(180deg, #100e0b 0%, #090909 100%);
 }
 .loadingEpisodeRail {
-  border-left: 1px solid #493d2b;
-  padding-left: 24px;
+  border-left: 1px solid #584a32;
+  padding-left: 26px;
   display: grid;
   align-content: start;
   gap: 18px;
@@ -425,7 +426,7 @@
   display: flex;
   align-items: center;
   gap: 14px;
-  padding-top: 14px;
+  padding-top: 16px;
   border-top: 1px solid #ffffff14;
 }
 .loadingEpisodeRow:first-of-type {
@@ -433,8 +434,8 @@
   border-top: 0;
 }
 .loadingEpisodeThumb {
-  flex: 0 0 76px;
-  height: 58px;
+  flex: 0 0 80px;
+  height: 66px;
   border-radius: 3px;
   background: linear-gradient(90deg, #1d1812 0%, #292219 50%, #1d1812 100%);
   background-size: 220% 100%;
@@ -493,46 +494,68 @@
 .loadingSecondaryLink:hover {
   color: #f6e1b9;
 }
-@keyframes seasonMeterSweep {
-  0% { transform: translateX(-110%); }
-  100% { transform: translateX(350%); }
-}
 @keyframes seasonSkeletonShimmer {
   0% { background-position: 100% 0; }
   100% { background-position: -100% 0; }
 }
 @media (max-width: 1050px) {
-  .loadingMasthead {
-    grid-template-columns: minmax(0, 1fr);
-    min-height: 0;
-  }
-  .loadingPreviewCard {
-    justify-self: start;
-    width: min(100%, 340px);
-  }
   .loadingWatchGrid {
     grid-template-columns: minmax(0, 1fr);
   }
   .loadingEpisodeRail {
     border-left: 0;
-    border-top: 1px solid #493d2b;
-    padding: 20px 0 0;
+    border-top: 1px solid #584a32;
+    padding: 22px 0 0;
+  }
+  .loadingStageFrame {
+    height: 560px;
+  }
+}
+@media (max-width: 1000px) {
+  .loadingMasthead {
+    display: block;
+  }
+  .loadingStatus {
+    width: 65%;
+    max-width: none;
+  }
+  .loadingPreviewCard {
+    position: relative;
+    top: auto;
+    left: auto;
+    margin-top: 12px;
+    width: min(100%, 320px);
   }
 }
 @media (max-width: 700px) {
   .navigationSelectPlaceholder {
-    display: none;
+    width: 100%;
+  }
+  .skeletonSelectBox {
+    width: 100%;
   }
 }
 @media (max-width: 600px) {
-  .loadingMasthead,
+  .loadingMasthead {
+    margin-top: 130px;
+    min-height: 520px;
+    padding: 25px 18px;
+  }
+  .loadingMasthead[data-intake-expected="false"] {
+    margin-top: 0;
+    min-height: 150px;
+  }
   .loadingErrorCard {
-    padding: 26px 18px;
-    min-height: 0;
+    padding: 25px 18px;
+    min-height: 220px;
+  }
+  .loadingStatusRow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
   }
   .loadingStatus h1,
   .loadingErrorCard h1 {
-    font-size: 32px;
+    font-size: 34px;
   }
   .loadingDetail {
     font-size: 14px;
@@ -542,18 +565,13 @@
     gap: 10px;
   }
   .loadingStageFrame {
-    height: 240px;
+    height: 460px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .loadingMeterSweep {
-    animation: none;
-    width: 38%;
-    transform: none;
-    background: #c9a15d;
-  }
   .skeletonLine,
-  .loadingEpisodeThumb {
+  .loadingEpisodeThumb,
+  .agentSilhouette {
     animation: none;
     background: #231d16;
   }

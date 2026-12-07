@@ -1,7 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useColdStartStage } from "@/components/cold-start/house-cold-start";
+import {
+  HouseWakeCadence,
+  HouseWakeEmblem,
+  useColdStartStage,
+} from "@/components/cold-start/house-cold-start";
 import styles from "./seasons.module.css";
 
 export type SeasonWaitStage = "initial" | "waking" | "extended";
@@ -47,10 +51,12 @@ export function seasonLoadingCopy(
 export function SeasonLoadingState({
   phase,
   seasonName,
+  intakeExpected = true,
   thresholds = DEFAULT_SEASON_WAIT_THRESHOLDS,
 }: {
   phase: "seasons" | "details";
   seasonName?: string | null;
+  intakeExpected?: boolean;
   thresholds?: SeasonWaitThresholds;
 }) {
   const waitStage = useColdStartStage(true, thresholds);
@@ -63,44 +69,55 @@ export function SeasonLoadingState({
       data-testid="season-loading-state"
       data-wait-stage={waitStage}
       data-load-phase={phase}
+      data-intake-expected={intakeExpected}
     >
-      <section className={styles.loadingMasthead} aria-busy="true">
+      <section
+        className={styles.loadingMasthead}
+        data-intake-expected={intakeExpected}
+        aria-busy="true"
+      >
         <div className={styles.loadingStatus} role="status" aria-live="polite">
-          <p className={styles.loadingEyebrow}>The House · Season Ledger</p>
-          <h1>{copy.heading}</h1>
-          <p className={styles.loadingDetail}>{copy.detail}</p>
-          <div className={styles.loadingMeter} aria-hidden="true">
-            <span className={styles.loadingMeterSweep} />
+          <div className={styles.loadingStatusRow}>
+            <HouseWakeEmblem size="md" stage={waitStage} />
+            <div className={styles.loadingStatusBody}>
+              <p className={styles.loadingEyebrow}>The House · Season Ledger</p>
+              <h1>{copy.heading}</h1>
+              <p className={styles.loadingDetail}>{copy.detail}</p>
+              <HouseWakeCadence
+                stage={waitStage}
+                labels={["Season archive", "Roster & standings", "Opening room"]}
+              />
+            </div>
           </div>
-          <ol className={styles.loadingStages} aria-hidden="true">
-            <li data-state={phase === "seasons" ? "active" : "done"}>
-              <span className={styles.loadingStageDot} />
-              Season archive
-            </li>
-            <li data-state={phase === "details" ? "active" : "pending"}>
-              <span className={styles.loadingStageDot} />
-              Roster &amp; standings
-            </li>
-          </ol>
         </div>
 
-        <div className={styles.loadingPreviewCard} aria-hidden="true">
-          <span className={styles.loadingPreviewTitle}>Season enrollment</span>
-          <div className={styles.loadingMetricGrid}>
-            <div className={styles.loadingMetric}>
-              <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
-              <span className={`${styles.skeletonLine} ${styles.skeletonValue}`} />
-            </div>
-            <div className={styles.loadingMetric}>
-              <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
-              <span className={`${styles.skeletonLine} ${styles.skeletonValue}`} />
-            </div>
-            <div className={styles.loadingMetricWide}>
-              <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
-              <span className={`${styles.skeletonLine} ${styles.skeletonValueWide}`} />
+        {intakeExpected && (
+          <div className={styles.loadingPreviewCard} aria-hidden="true">
+            <span className={styles.loadingPreviewTitle}>Season enrollment</span>
+            <div className={styles.loadingMetricGrid}>
+              <div className={styles.loadingMetric}>
+                <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
+                <span className={`${styles.skeletonLine} ${styles.skeletonValue}`} />
+              </div>
+              <div className={styles.loadingMetric}>
+                <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
+                <span className={`${styles.skeletonLine} ${styles.skeletonValue}`} />
+              </div>
+              <div className={styles.loadingMetricWide}>
+                <span className={`${styles.skeletonLine} ${styles.skeletonLabel}`} />
+                <span className={`${styles.skeletonLine} ${styles.skeletonValueWide}`} />
+              </div>
             </div>
           </div>
-        </div>
+        )}
+
+        {intakeExpected && (
+          <div className={styles.mastheadArt} aria-hidden="true">
+            <div className={styles.agentArtLoading}>
+              <span className={styles.agentSilhouette} />
+            </div>
+          </div>
+        )}
       </section>
 
       <section className={styles.loadingWatch} aria-hidden="true">

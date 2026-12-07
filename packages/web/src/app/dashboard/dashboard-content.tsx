@@ -15,7 +15,7 @@ import { useDashboardHistory } from "./use-dashboard-history";
 import { ProfileContent } from "./profile/profile-content";
 import { JoinGameModal } from "./join-game-modal";
 import { OwnerLearningActivation } from "./agents/[id]/review/owner-learning-activation";
-import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
+import { HouseWakeEmblem, useColdStartStage } from "@/components/cold-start/house-cold-start";
 import styles from "./dashboard.module.css";
 
 export function McpSetupCard({ hasHistory }: { hasHistory: boolean }) {
@@ -73,12 +73,39 @@ export function DashboardContent() {
   }, [requestedJoinGameId]);
   const displayName = identity?.displayName && identity.displayName !== "Anonymous" ? identity.displayName : account?.walletAddress?.slice(0, 10) ?? "Player";
   const visibleAgents = authenticated && dataOwner === accountId ? agents : [];
+  const dashboardLoading = dataOwner !== accountId || agentsLoading || history.loading;
+  const wakeStage = useColdStartStage(dashboardLoading);
   const closeJoin = () => { setJoinTarget(null); setJoinError(null); router.replace("/dashboard"); };
   return <div className={styles.dashboard}>
     {joinTarget && <JoinGameModal game={joinTarget} onClose={closeJoin} onSuccess={() => { closeJoin(); fetchData(); history.reload(); }} />}
     {joinError && <p role="alert" className={styles.message}>{joinError} <button type="button" onClick={closeJoin}>Dismiss</button></p>}
-    <header className={styles.masthead}><div><p className={styles.eyebrow}>Your dashboard</p><h1>Welcome back,<br />{displayName}.</h1><p>Your agents and their stories in The House.</p></div><div className="flex flex-wrap gap-3">{hasPermission("create_game") && <Link href="/games/new" className={styles.settingsButton}>＋ Create game</Link>}<button type="button" className={styles.settingsButton} onClick={() => setSettingsOpen(true)}>⚙ &nbsp; Settings</button></div></header>
-    <HouseWakeNotice active={dataOwner !== accountId || agentsLoading || history.loading} subject="your dashboard" />
+    <header className={styles.masthead}>
+      <div>
+        <p className={styles.eyebrow}>Your dashboard</p>
+        <h1>Welcome back,<br />{displayName}.</h1>
+        <p className={styles.mastheadSubline}>
+          {dashboardLoading && wakeStage !== "initial" ? (
+            <span
+              className={styles.mastheadWakeInline}
+              role="status"
+              aria-live="polite"
+              data-testid="house-wake-notice"
+              data-wait-stage={wakeStage}
+            >
+              <HouseWakeEmblem size="sm" stage={wakeStage} />
+              <span>
+                {wakeStage === "extended"
+                  ? "Almost ready — still opening the doors after quiet hours."
+                  : "Waking The House — bringing your dashboard online (~15s)."}
+              </span>
+            </span>
+          ) : (
+            "Your agents and their stories in The House."
+          )}
+        </p>
+      </div>
+      <div className="flex flex-wrap gap-3">{hasPermission("create_game") && <Link href="/games/new" className={styles.settingsButton}>＋ Create game</Link>}<button type="button" className={styles.settingsButton} onClick={() => setSettingsOpen(true)}>⚙ &nbsp; Settings</button></div>
+    </header>
     <div className={styles.review}><OwnerLearningActivation enabled={authenticated} agents={visibleAgents} /></div>
     <div className={styles.columns}>
       <DashboardAgentBench agents={visibleAgents.slice(0, 3)} loading={dataOwner !== accountId || agentsLoading} error={agentsError} />

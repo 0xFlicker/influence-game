@@ -3,6 +3,7 @@
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
+import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 
 interface PermissionPageGateProps {
   permission: string;
@@ -25,8 +26,14 @@ export function PermissionPageGate({
 
   if (!ready || loading) {
     return (
-      <div className="flex items-center justify-center min-h-64">
-        <span className="influence-copy-muted text-sm">Loading...</span>
+      <div className="mx-auto max-w-2xl py-8">
+        <HouseColdStartState
+          compact
+          eyebrow="The House"
+          title="Checking access…"
+          detail="Verifying your account permissions."
+          wakingDetail="The House rests between visits. Waking your account — usually ready in about 15 seconds."
+        />
       </div>
     );
   }

@@ -19,6 +19,7 @@ import {
 import styles from "./agent-workspace.module.css";
 import { AgentForm, type StrategyComparison } from "./agent-form";
 import { AgentIssueNotice, useAgentIssue } from "./agent-issue";
+import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import { managementReturnPath } from "./agent-management-navigation";
 import { reviewPath } from "./[id]/review/owner-learning-model";
 
@@ -169,7 +170,15 @@ export function AgentEditContent({
       </header>
 
       {loading ? (
-        <div className={styles.editorSkeleton}>Loading Agent editor…</div>
+        <div className={styles.editorSkeleton}>
+          <HouseColdStartState
+            compact
+            eyebrow="Agent editor"
+            title="Loading Agent editor…"
+            detail="Loading your character profile, strategy, and saved artwork."
+            wakingDetail="The House rests between visits. Waking your character record — usually ready in about 15 seconds."
+          />
+        </div>
       ) : fetchError ? (
         <section className="rounded-2xl border border-red-400/30 bg-red-400/10 p-6">
           <AgentIssueNotice

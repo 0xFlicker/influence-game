@@ -9,7 +9,21 @@ export function DashboardAgentBench({ agents, loading, error }: { agents: SavedA
   return <section aria-labelledby="dashboard-agents-title" data-testid="dashboard-agent-bench">
     <div className={styles.sectionHead}><div><h2 id="dashboard-agents-title">Your agents</h2><p>Meet your competitors</p></div><Link className={styles.link} href="/dashboard/agents">Manage agents →</Link></div>
     {error && agents.length > 0 && <p className={styles.message} role="alert">{error} Showing the last loaded agents.</p>}
-    {loading && !agents.length ? <p className={styles.message} role="status">Loading agents…</p> : error && !agents.length ? <p className={styles.message} role="alert">{error}</p> : !agents.length ? <p className={styles.message}>No saved agents yet. Create one to get started.</p> : agents.map(agent => {
+    {loading && !agents.length ? (
+      <div role="status" aria-label="Loading agents">
+        <span className="sr-only">Loading agents…</span>
+        {[0, 1, 2].map((index) => (
+          <div key={index} className={styles.agent} aria-hidden="true">
+            <span className={styles.skeletonAvatar} />
+            <div className={styles.skeletonStack}>
+              <span className={styles.skeletonTitle} />
+              <span className={styles.skeletonMeta} />
+            </div>
+            <span className={styles.skeletonAction} />
+          </div>
+        ))}
+      </div>
+    ) : error && !agents.length ? <p className={styles.message} role="alert">{error}</p> : !agents.length ? <p className={styles.message}>No saved agents yet. Create one to get started.</p> : agents.map(agent => {
       const editHref = `/dashboard/agents/${encodeURIComponent(agent.id)}/edit`;
       const viewHref = agent.profileHref ?? editHref;
       return <div className={styles.agent} key={agent.id}>

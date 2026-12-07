@@ -199,6 +199,53 @@ describe("shared cold-start UI primitives and polling discipline", () => {
     });
     expect(view.getByTestId("house-cold-start-badge").textContent).toContain("Cold start");
     expect(view.getByRole("heading", { name: "Waking The House…" })).toBeTruthy();
+    // Bespoke chamber-lantern SVG emblem and 3-beat cadence replace the old looping progress bar.
+    expect(root.querySelector("svg")).toBeTruthy();
+    expect(root.querySelectorAll("ol li")).toHaveLength(3);
+  });
+
+  test("HouseWakeNotice bar and slot variants reserve a stable container across initial -> waking transitions", async () => {
+    const barView = render(
+      <HouseWakeNotice
+        active
+        variant="bar"
+        subject="the game library"
+        initialLabel="Loading the game library…"
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    const barInitial = barView.getByTestId("house-loading-bar");
+    expect(barInitial.getAttribute("data-wait-stage")).toBe("initial");
+    expect(barInitial.querySelector("svg")).toBeTruthy();
+
+    act(() => {
+      markHouseWaking();
+    });
+
+    await waitFor(() => {
+      expect(barView.getByTestId("house-wake-notice").getAttribute("data-wait-stage")).toBe("waking");
+    });
+    expect(barView.queryByTestId("house-loading-bar")).toBeNull();
+    cleanup();
+    resetHouseWakeForTests();
+
+    const slotView = render(
+      <HouseWakeNotice
+        active
+        variant="slot"
+        subject="your roster"
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    expect(slotView.getByTestId("house-slot-status").getAttribute("data-wait-stage")).toBe("initial");
+
+    act(() => {
+      markHouseWaking();
+    });
+
+    await waitFor(() => {
+      expect(slotView.getByTestId("house-wake-notice").getAttribute("data-wait-stage")).toBe("waking");
+    });
   });
 
   test("HouseWakeNotice stays hidden during warm loads and appears when waking", async () => {

@@ -18,3 +18,12 @@
 .historyPagination button { min-height: 44px; color: #e0c79e; text-decoration: underline; text-underline-offset: 4px; }
 .historyPagination button:disabled { color: #887f70; text-decoration: none; }
 .historyItem { padding: 13px 0; }
+.mastheadSubline { min-height: 28px; display: flex; align-items: center; }
+.mastheadWakeInline { display: inline-flex; align-items: center; gap: 10px; color: #ebd2a2; }
+.skeletonAvatar { display: block; width: 64px; height: 64px; border-radius: 999px; background: #26211b; }
+.skeletonStack { display: grid; gap: 8px; min-width: 0; }
+.skeletonTitle { display: block; width: min(170px, 72%); height: 22px; border-radius: 4px; background: #2b251e; }
+.skeletonMeta { display: block; width: min(210px, 84%); height: 14px; border-radius: 4px; background: #221d18; }
+.skeletonAction { display: block; width: 56px; height: 44px; border-radius: 3px; background: #221d18; border: 1px solid #3c3328; }
+.skeletonKind { display: block; width: 130px; height: 12px; border-radius: 4px; background: #27211a; }
+.skeletonHistoryTitle { display: block; width: min(260px, 82%); height: 20px; margin: 8px 0 7px; border-radius: 4px; background: #2d261f; }

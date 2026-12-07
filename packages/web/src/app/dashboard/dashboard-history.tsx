@@ -12,7 +12,20 @@ export function DashboardHistory({ entries, loading, error, kind, page, hasNext,
   return <section aria-labelledby="dashboard-history-title">
     <div className={styles.sectionHead}><div><h2 id="dashboard-history-title">Your game history</h2><p>Completed games</p></div></div>
     <div className={styles.historyFilters} aria-label="History game type">{participationFilters.map(filter => <button type="button" key={filter.kind} aria-pressed={kind === filter.kind} onClick={() => onKindChange(filter.kind)}>{filter.label}</button>)}</div>
-    {loading ? <p className={styles.message} role="status">Loading history…</p> : error ? <p className={styles.message} role="alert">{error} <button type="button" className={styles.link} onClick={onRetry}>Try again</button></p> : entries.length ? <ol className={styles.historyList}>{entries.map(entry => <li className={styles.historyItem} key={`${entry.gameId}:${entry.playerId}`}>
+    {loading ? (
+      <div role="status" aria-label="Loading history">
+        <span className="sr-only">Loading history…</span>
+        <ol className={styles.historyList} aria-hidden="true">
+          {[0, 1, 2].map((index) => (
+            <li key={index} className={styles.historyItem}>
+              <span className={styles.skeletonKind} />
+              <span className={styles.skeletonHistoryTitle} />
+              <span className={styles.skeletonMeta} />
+            </li>
+          ))}
+        </ol>
+      </div>
+    ) : error ? <p className={styles.message} role="alert">{error} <button type="button" className={styles.link} onClick={onRetry}>Try again</button></p> : entries.length ? <ol className={styles.historyList}>{entries.map(entry => <li className={styles.historyItem} key={`${entry.gameId}:${entry.playerId}`}>
       <p className={styles.historyKind}>{entry.gameKind === "werewolf" ? "Werewolf" : "Influence"} · {new Date(entry.completedAt).toLocaleDateString("en-US", { timeZone: "UTC" })}</p>
       <Link className={styles.historyTitle} href={`/games/${entry.gameSlug}`}>{entry.gameTitle}</Link>
       <p className={styles.historyDetail}>{entry.agentName} <span aria-hidden="true">·</span> <Link className={styles.link} href={`/games/${entry.gameSlug}/results`}>View results · Spoilers</Link></p>

@@ -4,25 +4,45 @@
   border-top: 1px solid rgba(226, 189, 126, 0.28);
   border-bottom: 1px solid rgba(226, 189, 126, 0.16);
   background:
-    radial-gradient(circle at 16% 24%, rgba(226, 189, 126, 0.12), transparent 48%),
+    radial-gradient(circle at 14% 28%, rgba(226, 189, 126, 0.13), transparent 46%),
     linear-gradient(104deg, rgba(8, 8, 12, 0.94) 10%, rgba(12, 11, 16, 0.86) 56%, rgba(8, 8, 12, 0.94) 100%),
     url("/agent-creation-hall.webp") center / cover no-repeat;
-  padding: clamp(1.5rem, 3vw, 2.5rem);
+  padding: clamp(1.6rem, 3vw, 2.5rem);
+  min-height: 14.5rem;
   display: grid;
-  gap: 0.75rem;
+  align-content: center;
 }
 
 .panelCompact {
   padding: clamp(1.25rem, 2.4vw, 1.85rem);
+  min-height: 12rem;
   border: 1px solid rgba(226, 189, 126, 0.22);
   border-radius: 0.75rem;
+}
+
+.panelLayout {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(1rem, 2.2vw, 1.65rem);
+}
+
+.emblemFrame {
+  padding-top: 0.15rem;
+}
+
+.panelBody {
+  min-width: 0;
+  display: grid;
+  gap: 0.65rem;
 }
 
 .headerRow {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.65rem 0.9rem;
+  min-height: 1.7rem;
+  gap: 0.45rem 0.85rem;
 }
 
 .eyebrow {
@@ -38,14 +58,15 @@
   display: inline-flex;
   align-items: center;
   gap: 0.42rem;
-  padding: 0.2rem 0.6rem;
+  padding: 0.18rem 0.58rem;
   border: 1px solid rgba(226, 189, 126, 0.34);
   background: rgba(226, 189, 126, 0.08);
   color: #efd29c;
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .wakeDot {
@@ -61,50 +82,238 @@
   margin: 0;
   color: #f4efe6;
   font-family: var(--font-display, Georgia, serif);
-  font-size: clamp(1.7rem, 3.2vw, 2.5rem);
+  font-size: clamp(1.65rem, 3.1vw, 2.45rem);
   font-weight: 600;
-  line-height: 1.1;
+  line-height: 1.12;
   letter-spacing: -0.02em;
   text-wrap: balance;
 }
 
 .panelCompact .heading {
-  font-size: clamp(1.35rem, 2.3vw, 1.85rem);
+  font-size: clamp(1.3rem, 2.2vw, 1.8rem);
 }
 
 .detail {
   margin: 0;
   max-width: 56ch;
+  min-height: 3.1em;
   color: #cfc6b8;
   font-size: 0.94rem;
   line-height: 1.55;
 }
 
-.meter {
+/* Bespoke House chamber-lantern emblem */
+.emblem {
   position: relative;
-  height: 2px;
-  width: min(260px, 100%);
-  margin-top: 0.35rem;
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.1);
+  display: inline-grid;
+  place-items: center;
+  width: 3.25rem;
+  height: 3.25rem;
+  flex-shrink: 0;
 }
 
-.meterSweep {
-  position: absolute;
-  inset: 0 auto 0 -42%;
-  width: 42%;
-  background: linear-gradient(90deg, transparent, #e2bd7e 55%, #f5e2ba 80%, transparent);
-  animation: wakeSweep 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+.emblemSm {
+  width: 1.65rem;
+  height: 1.65rem;
+}
+
+.emblemSvg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: drop-shadow(0 0 12px rgba(226, 189, 126, 0.22));
+}
+
+.emblem[data-stage="waking"] .emblemSvg,
+.emblem[data-stage="extended"] .emblemSvg {
+  filter: drop-shadow(0 0 16px rgba(226, 189, 126, 0.42));
+}
+
+.ringOuter {
+  transform-origin: 28px 28px;
+  animation: emblemOrbit 7.5s linear infinite;
+}
+
+.emblem[data-stage="waking"] .ringOuter,
+.emblem[data-stage="extended"] .ringOuter {
+  animation-duration: 5.2s;
+}
+
+.ringInner {
+  transform-origin: 28px 28px;
+  animation: emblemOrbitReverse 11s linear infinite;
+}
+
+.emblemCore {
+  fill: rgba(226, 189, 126, 0.24);
+  stroke: #efd29c;
+  stroke-width: 1.3;
+  transform-origin: 28px 28px;
+  animation: coreBreathe 2.6s ease-in-out infinite;
+}
+
+.emblemSpark {
+  fill: #fff3d6;
+  animation: wakePulse 2.2s ease-in-out infinite;
+}
+
+.beaconPoint {
+  fill: #e2bd7e;
+  opacity: 0.22;
+  animation: chamberLight 2.4s ease-in-out infinite;
+}
+
+.beaconPoint1 { animation-delay: 0s; }
+.beaconPoint2 { animation-delay: 0.6s; }
+.beaconPoint3 { animation-delay: 1.2s; }
+.beaconPoint4 { animation-delay: 1.8s; }
+
+/* Three-beat House readiness cadence (replaces looping progress bar) */
+.cadence {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 1.35rem;
+  list-style: none;
+  margin: 0.35rem 0 0;
+  padding: 0;
+  min-height: 1.45rem;
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(207, 198, 184, 0.54);
+}
+
+.cadenceItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  transition: color 240ms ease;
+}
+
+.cadenceItem[data-state="active"] {
+  color: #f3dfb8;
+}
+
+.cadenceItem[data-state="done"] {
+  color: #cab48c;
+}
+
+.cadenceDiamond {
+  width: 0.42rem;
+  height: 0.42rem;
+  transform: rotate(45deg);
+  border: 1px solid rgba(226, 189, 126, 0.38);
+  background: transparent;
+  flex-shrink: 0;
+  transition: background-color 240ms ease, border-color 240ms ease, box-shadow 240ms ease;
+}
+
+.cadenceItem[data-state="active"] .cadenceDiamond {
+  background: #e2bd7e;
+  border-color: #f8e7c2;
+  box-shadow: 0 0 10px rgba(226, 189, 126, 0.72);
+  animation: wakePulse 1.8s ease-in-out infinite;
+}
+
+.cadenceItem[data-state="done"] .cadenceDiamond {
+  background: rgba(226, 189, 126, 0.65);
+  border-color: rgba(226, 189, 126, 0.85);
 }
 
 .childrenSlot {
   margin-top: 1.5rem;
 }
 
-/* Compact inline wake notice rendered above skeletons or inside panels once waking */
-.inlineNotice {
+/* Reserved zero-reflow status bar for loading skeletons (`variant="bar"`) */
+.reservedBar {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  min-height: 3.5rem;
+  padding: 0.65rem 1rem;
+  border: 1px solid rgba(226, 189, 126, 0.16);
+  border-left: 2px solid rgba(226, 189, 126, 0.45);
+  background: rgba(13, 12, 18, 0.72);
+  border-radius: 0.5rem;
+  transition: border-color 240ms ease, background-color 240ms ease;
+}
+
+.reservedBarWaking {
+  border-color: rgba(226, 189, 126, 0.32);
+  border-left-color: #e2bd7e;
+  background:
+    radial-gradient(circle at 6% 50%, rgba(226, 189, 126, 0.12), transparent 50%),
+    rgba(13, 12, 18, 0.92);
+}
+
+.reservedBarText {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.65rem;
+}
+
+.reservedBarTitle {
+  color: #f4efe6;
+  font-size: 0.86rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.reservedBarDetail {
+  color: #c5baa8;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+/* Ultra-compact fixed-height slot notice (`variant="slot"`, e.g. /seasons direct entry) */
+.slotNotice {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  height: 100%;
+  min-height: 3.75rem;
+  max-height: 4.625rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid rgba(226, 189, 126, 0.24);
+  border-left: 2px solid #d8b575;
+  background: rgba(15, 12, 9, 0.82);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.slotCopy {
+  min-width: 0;
   display: grid;
-  gap: 0.45rem;
+  gap: 0.12rem;
+}
+
+.slotTitle {
+  color: #f2e5cf;
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slotDetail {
+  color: #c6b59b;
+  font-size: 0.74rem;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Standalone inline wake notice (`variant="banner"`) */
+.inlineNotice {
   margin-bottom: 1.25rem;
   padding: 0.9rem 1.1rem;
   border: 1px solid rgba(226, 189, 126, 0.28);
@@ -113,6 +322,18 @@
     radial-gradient(circle at 8% 50%, rgba(226, 189, 126, 0.1), transparent 55%),
     rgba(13, 12, 18, 0.9);
   border-radius: 0.5rem;
+}
+
+.inlineRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.8rem;
+}
+
+.inlineBody {
+  min-width: 0;
+  display: grid;
+  gap: 0.35rem;
 }
 
 .inlineTop {
@@ -133,15 +354,6 @@
   color: #cfc6b8;
   font-size: 0.84rem;
   line-height: 1.45;
-}
-
-.inlineMeter {
-  position: relative;
-  height: 2px;
-  width: min(200px, 100%);
-  margin-top: 0.15rem;
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.08);
 }
 
 /* Recovery error panel */
@@ -204,9 +416,46 @@
   text-decoration-color: #e2bd7e;
 }
 
-@keyframes wakeSweep {
-  0% { transform: translateX(0); }
-  100% { transform: translateX(350%); }
+@media (max-width: 560px) {
+  .panelLayout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.9rem;
+  }
+
+  .emblem {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  .reservedBar {
+    flex-wrap: wrap;
+    min-height: 4.5rem;
+  }
+}
+
+@keyframes emblemOrbit {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes emblemOrbitReverse {
+  to { transform: rotate(-360deg); }
+}
+
+@keyframes coreBreathe {
+  0%, 100% {
+    fill: rgba(226, 189, 126, 0.18);
+    transform: scale(0.95);
+  }
+  50% {
+    fill: rgba(245, 226, 186, 0.46);
+    transform: scale(1.05);
+  }
+}
+
+@keyframes chamberLight {
+  0%, 100% { opacity: 0.2; }
+  30% { opacity: 1; }
+  65% { opacity: 0.32; }
 }
 
 @keyframes wakePulse {
@@ -215,15 +464,21 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .meterSweep {
-    inset: 0;
-    width: 100%;
-    opacity: 0.5;
+  .ringOuter,
+  .ringInner,
+  .emblemCore,
+  .emblemSpark,
+  .beaconPoint,
+  .wakeDot,
+  .cadenceItem[data-state="active"] .cadenceDiamond {
     animation: none;
   }
 
+  .beaconPoint {
+    opacity: 0.72;
+  }
+
   .wakeDot {
-    animation: none;
     opacity: 1;
   }
 }

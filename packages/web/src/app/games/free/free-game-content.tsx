@@ -27,6 +27,7 @@ import { ACTIVE_GAME } from "@/lib/product-identity";
 import { AgentAvatarPreview } from "@/components/agent-avatar-preview";
 import { AgentModelLabel } from "@/components/agent-model-label";
 import { PlayerProfileLink } from "@/components/player-profile-link";
+import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -768,9 +769,12 @@ export function FreeGameContent() {
 
   if (loading) {
     return (
-      <div className="influence-empty-state rounded-xl p-12 text-center text-sm">
-        Loading...
-      </div>
+      <HouseColdStartState
+        eyebrow="The House · Free Track"
+        title="Opening the queue…"
+        detail="Loading the schedule, active queue, and standings."
+        wakingDetail="The House rests between visits. Bringing the free-track archive online — usually ready in about 15 seconds."
+      />
     );
   }
 
