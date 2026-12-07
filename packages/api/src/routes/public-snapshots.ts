@@ -16,8 +16,10 @@ import {
 } from "../middleware/database-wake.js";
 import {
   matchesIfNoneMatch,
+  readPublicAgentProfileSnapshot,
   readPublicGameEntrySnapshot,
   readPublicGamesOverviewSnapshot,
+  readPublicPlayerProfileSnapshot,
   readPublicRecentlyFinishedSnapshot,
   readPublicSeasonBundleSnapshot,
   readPublicSeasonsIndexSnapshot,
@@ -125,6 +127,51 @@ export function createPublicSnapshotRoutes(
         return c.json({ error: "Game not found" }, 404);
       }
       return respondWithProjection(c, result, SETTLED_PUBLIC_CACHE_CONTROL);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
+
+  app.get("/api/public/snapshots/agents/:id", async (c) => {
+    const kind = c.req.query("game") ?? "all";
+    if (kind !== "all" && kind !== "influence" && kind !== "werewolf") {
+      return c.json({ error: "Invalid game type" }, 400);
+    }
+    try {
+      const result = await readPublicAgentProfileSnapshot(db, c.req.param("id"), kind, readOptions);
+      if (result.data.status !== "found") {
+        c.header("Cache-Control", "private, no-store");
+        c.header(PROJECTION_HEADER, result.source);
+        c.header(DATABASE_STATE_HEADER, result.dbState);
+        c.header("Content-Type", "application/json; charset=utf-8");
+        return c.body(result.body, 404);
+      }
+      return respondWithProjection(c, result, "private, no-store");
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
+
+  app.get("/api/public/snapshots/players/:identifier", async (c) => {
+    const kind = c.req.query("game") ?? "all";
+    if (kind !== "all" && kind !== "influence" && kind !== "werewolf") {
+      return c.json({ error: "Invalid game type" }, 400);
+    }
+    try {
+      const result = await readPublicPlayerProfileSnapshot(
+        db,
+        c.req.param("identifier"),
+        kind,
+        readOptions,
+      );
+      if (result.data.status !== "found") {
+        c.header("Cache-Control", "private, no-store");
+        c.header(PROJECTION_HEADER, result.source);
+        c.header(DATABASE_STATE_HEADER, result.dbState);
+        c.header("Content-Type", "application/json; charset=utf-8");
+        return c.body(result.body, 404);
+      }
+      return respondWithProjection(c, result, "private, no-store");
     } catch (error) {
       return handleWakeError(c, error);
     }

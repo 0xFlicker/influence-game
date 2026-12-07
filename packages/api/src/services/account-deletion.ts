@@ -2,9 +2,17 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { fireAndForgetAsyncJob, fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 /** Close the account without archiving characters or changing accepted entries. */
 type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+export interface DeletedAccountProjectionTarget {
+  userId: string;
+  userPublicId: string;
+  previousHandle: string | null;
+  agentIds: string[];
+}
 
 export class ProtectedAccountError extends Error {}
 
@@ -16,20 +24,44 @@ export async function countSysops(db: Pick<DrizzleDB, "execute">) {
 }
 
 export async function deleteAccount(db: DrizzleDB, userId: string) {
-  return db.transaction(async tx => {
+  const outcome = await db.transaction(async tx => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
     const { roles } = await getPermissionsForUser(tx, userId);
     if (roles.includes("sysop") && await countSysops(tx) <= 1) {
       throw new ProtectedAccountError("The last sysop account is protected.");
     }
-    return deleteAccountInTransaction(tx, userId);
+    return deleteAccountInTransactionWithProjectionTarget(tx, userId);
   });
+  await refreshPublicProjectionsBestEffort(db, {
+    kind: "player_visibility_changed",
+    ...outcome.projectionTarget,
+  });
+  return { deletedAt: outcome.deletedAt };
 }
 
 export async function deleteAccountInTransaction(tx: Transaction, userId: string, operatorId?: string) {
+  const outcome = await deleteAccountInTransactionWithProjectionTarget(tx, userId, operatorId);
+  return { deletedAt: outcome.deletedAt };
+}
+
+export async function deleteAccountInTransactionWithProjectionTarget(
+  tx: Transaction,
+  userId: string,
+  operatorId?: string,
+): Promise<{ deletedAt: string; projectionTarget: DeletedAccountProjectionTarget }> {
   const [user] = await tx.select().from(schema.users).where(eq(schema.users.id, userId)).for("no key update");
   if (!user) throw new Error("Account not found");
-  if (user.deletedAt) return { deletedAt: user.deletedAt };
+  const ownedAgents = await tx
+    .select({ id: schema.agentProfiles.id })
+    .from(schema.agentProfiles)
+    .where(eq(schema.agentProfiles.userId, userId));
+  const projectionTarget: DeletedAccountProjectionTarget = {
+    userId,
+    userPublicId: user.publicId,
+    previousHandle: user.handle,
+    agentIds: ownedAgents.map((agent) => agent.id),
+  };
+  if (user.deletedAt) return { deletedAt: user.deletedAt, projectionTarget };
   const [service] = await tx.select().from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, userId));
   if (service) throw new ProtectedAccountError("Service accounts cannot use account deletion.");
   const deletedAt = new Date().toISOString();
@@ -77,5 +109,5 @@ export async function deleteAccountInTransaction(tx: Transaction, userId: string
   await tx.update(schema.seasonHonors).set({ architectChampionOwnerNameSnapshot: null }).where(eq(schema.seasonHonors.architectChampionOwnerId, userId));
   fireAndForgetAsyncJob("account_deletion", userId, { delaySeconds: 2 });
   fireAndForgetDiscordRoleSync(userId, { delaySeconds: 2 });
-  return { deletedAt };
+  return { deletedAt, projectionTarget };
 }

@@ -5,12 +5,17 @@ import type { DrizzleDB } from "../db/index.js";
 import {
   getPublicPlayerCompetitionFacts,
   type PublicAgentPreview,
+  type PublicPlayerCompetitionFacts,
 } from "./public-agent-preview.js";
 import {
   resolvePublicPlayer,
   type PublicPlayerIdentityRef,
+  type ResolvedPublicPlayer,
 } from "./public-player-identity.js";
-import { getCurrentPublicSeasonDashboard } from "./season-read-model.js";
+import {
+  getCurrentPublicSeasonDashboard,
+  type PublicSeasonDashboard,
+} from "./season-read-model.js";
 
 export interface PublicPlayerProfile {
   awards: Awaited<ReturnType<typeof publicAccountAwards>>;
@@ -65,6 +70,68 @@ export const PUBLIC_PLAYER_NOT_FOUND = {
   status: "not_found",
 } as const satisfies PublicPlayerProfileEnvelope;
 
+export function assemblePublicPlayerProfile(input: {
+  player: ResolvedPublicPlayer;
+  competition: PublicPlayerCompetitionFacts;
+  currentSeasonDashboard: PublicSeasonDashboard | null;
+  recentResults: HouseParticipation[];
+  recentWerewolfResults: HouseParticipation[];
+  awards: Awaited<ReturnType<typeof publicAccountAwards>>;
+}): PublicPlayerProfile {
+  const { player, competition, currentSeasonDashboard, recentResults, recentWerewolfResults, awards } = input;
+  const architectStanding = currentSeasonDashboard?.architectStandings
+    .find((standing) => standing.owner?.publicId === player.identity.publicId) ?? null;
+  const gamesPlayed = player.career.gamesPlayed;
+
+  return {
+    awards,
+    identity: player.identity,
+    currentSeason: currentSeasonDashboard
+      ? {
+          season: {
+            slug: currentSeasonDashboard.season.slug,
+            name: currentSeasonDashboard.season.name,
+            status: currentSeasonDashboard.season.status,
+          },
+          architectStanding: architectStanding
+            ? {
+                rank: architectStanding.rank,
+                totalPointsHundredths: architectStanding.totalPointsHundredths,
+                wins: architectStanding.wins,
+                contributions: architectStanding.contributions.map((contribution) => ({
+                  agentName: contribution.agentName,
+                  sourcePoints: contribution.sourcePoints,
+                  weightPercent: contribution.weightPercent,
+                  weightedPointsHundredths: contribution.weightedPointsHundredths,
+                })),
+              }
+            : null,
+          honors: {
+            agentChampion:
+              currentSeasonDashboard.honors?.agentChampion.owner?.publicId
+                === player.identity.publicId,
+            architectChampion:
+              currentSeasonDashboard.honors?.architectChampion.owner?.publicId
+                === player.identity.publicId,
+          },
+        }
+      : null,
+    career: {
+      rating: player.career.rating,
+      peakRating: player.career.peakRating,
+      gamesPlayed,
+      wins: player.career.wins,
+      winRate: gamesPlayed > 0 ? player.career.wins / gamesPlayed : 0,
+    },
+    recentResults,
+    werewolfRecord: summarizeWerewolfParticipation(recentWerewolfResults),
+    agents: competition.agents.map(agent => ({
+      ...agent,
+      werewolfRecord: summarizeWerewolfParticipation(recentWerewolfResults.filter(entry => `/agents/${encodeURIComponent(entry.agentProfileId ?? "")}` === agent.profileHref)),
+    })),
+  };
+}
+
 export async function getPublicPlayerProfile(
   db: DrizzleDB,
   identifier: string,
@@ -83,59 +150,17 @@ export async function getPublicPlayerProfile(
     recentWerewolfRead,
     publicAccountAwards(db, player.internalUserId),
   ]);
-  const architectStanding = currentSeasonDashboard?.architectStandings
-    .find((standing) => standing.owner?.publicId === player.identity.publicId) ?? null;
-  const gamesPlayed = player.career.gamesPlayed;
 
   return {
     schemaVersion: 1,
     status: "found",
-    profile: {
-      awards,
-      identity: player.identity,
-      currentSeason: currentSeasonDashboard
-        ? {
-            season: {
-              slug: currentSeasonDashboard.season.slug,
-              name: currentSeasonDashboard.season.name,
-              status: currentSeasonDashboard.season.status,
-            },
-            architectStanding: architectStanding
-              ? {
-                  rank: architectStanding.rank,
-                  totalPointsHundredths: architectStanding.totalPointsHundredths,
-                  wins: architectStanding.wins,
-                  contributions: architectStanding.contributions.map((contribution) => ({
-                    agentName: contribution.agentName,
-                    sourcePoints: contribution.sourcePoints,
-                    weightPercent: contribution.weightPercent,
-                    weightedPointsHundredths: contribution.weightedPointsHundredths,
-                  })),
-                }
-              : null,
-            honors: {
-              agentChampion:
-                currentSeasonDashboard.honors?.agentChampion.owner?.publicId
-                  === player.identity.publicId,
-              architectChampion:
-                currentSeasonDashboard.honors?.architectChampion.owner?.publicId
-                  === player.identity.publicId,
-            },
-          }
-        : null,
-      career: {
-        rating: player.career.rating,
-        peakRating: player.career.peakRating,
-        gamesPlayed,
-        wins: player.career.wins,
-        winRate: gamesPlayed > 0 ? player.career.wins / gamesPlayed : 0,
-      },
+    profile: assemblePublicPlayerProfile({
+      player,
+      competition,
+      currentSeasonDashboard,
       recentResults,
-      werewolfRecord: summarizeWerewolfParticipation(recentWerewolfResults),
-      agents: competition.agents.map(agent => ({
-        ...agent,
-        werewolfRecord: summarizeWerewolfParticipation(recentWerewolfResults.filter(entry => `/agents/${encodeURIComponent(entry.agentProfileId ?? "")}` === agent.profileHref)),
-      })),
-    },
+      recentWerewolfResults,
+      awards,
+    }),
   };
 }

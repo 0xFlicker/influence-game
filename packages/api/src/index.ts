@@ -874,7 +874,10 @@ const seasonRoutes = createSeasonRoutes(db);
 app.route("/", seasonRoutes);
 
 // Anonymous public player identities, résumés, and agent rosters
-const publicPlayerRoutes = createPublicPlayerRoutes(db);
+const publicPlayerRoutes = createPublicPlayerRoutes(db, {
+  ensureDatabaseReady: databaseWake.ensureReady,
+  onDatabaseWakeFailure: databaseWake.invalidate,
+});
 app.route("/", publicPlayerRoutes);
 
 // Upload routes (presigned URL generation for PFPs)

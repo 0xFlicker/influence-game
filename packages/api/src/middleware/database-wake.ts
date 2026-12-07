@@ -45,6 +45,15 @@ export function isDeferredDatabaseWakePath(path: string, queryView?: string | nu
   if (queryView === "metadata" && /^\/api\/game-entries\/[^/]+\/card$/.test(path)) {
     return true;
   }
+  // Public agent and user/player profile endpoints check S3 read projections
+  // first so ordinary profile views never wake a 0-ACU Aurora cluster. Deep
+  // history pagination (`/api/players/:id/history`) still wakes proactively.
+  if (
+    /^\/api\/public\/agents\/[^/]+(?:\/(?:card|art))?$/.test(path)
+    || /^\/api\/players\/[^/]+$/.test(path)
+  ) {
+    return true;
+  }
   return false;
 }
 
