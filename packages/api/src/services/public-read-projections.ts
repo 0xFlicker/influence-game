@@ -64,6 +64,7 @@ import {
   readPublicPlayerProfileSnapshot as readPlayerProfileFromStore,
   refreshAgentProfileProjection,
   refreshPlayerProfileProjection,
+  resolveChampionshipAwardProfileParticipants,
   resolveGameProfileParticipants,
   resolveSeasonProfileParticipants,
   tryReadPublicAgentArtworkSource,
@@ -175,16 +176,26 @@ export function createS3PublicProjectionStore(options: {
   const resolveBucket = () => options.bucket ?? objectStorageBucket("data");
   const resolveClient = () =>
     options.client
-    ?? (objectStorageClient("data") as unknown as { send(command: unknown): Promise<unknown> });
+    ?? (objectStorageClient("data") as unknown as {
+      send(command: unknown, requestOptions?: { abortSignal?: AbortSignal }): Promise<unknown>;
+    });
+  const sendCommand = (command: unknown) => {
+    const client = resolveClient();
+    return options.client
+      ? client.send(command)
+      : (client as { send(cmd: unknown, opts?: { abortSignal?: AbortSignal }): Promise<unknown> }).send(
+          command,
+          { abortSignal: AbortSignal.timeout(15_000) },
+        );
+  };
 
   return {
     backend: "s3",
     async get(key) {
       validateProjectionKey(key);
       const bucket = resolveBucket();
-      const client = resolveClient();
       try {
-        const obj = (await client.send(
+        const obj = (await sendCommand(
           new GetObjectCommand({
             Bucket: bucket,
             Key: `${PUBLIC_PROJECTION_PREFIX}${key}`,
@@ -207,9 +218,8 @@ export function createS3PublicProjectionStore(options: {
     async put(key, body) {
       validateProjectionKey(key);
       const bucket = resolveBucket();
-      const client = resolveClient();
       const encoded = Buffer.from(body, "utf8");
-      await client.send(
+      await sendCommand(
         new PutObjectCommand({
           Bucket: bucket,
           Key: `${PUBLIC_PROJECTION_PREFIX}${key}`,
@@ -223,9 +233,8 @@ export function createS3PublicProjectionStore(options: {
     async delete(key) {
       validateProjectionKey(key);
       const bucket = resolveBucket();
-      const client = resolveClient();
       try {
-        await client.send(
+        await sendCommand(
           new DeleteObjectCommand({
             Bucket: bucket,
             Key: `${PUBLIC_PROJECTION_PREFIX}${key}`,
@@ -1193,12 +1202,13 @@ export async function readPublicAgentArtworkSourceFromStore(
   return tryReadPublicAgentArtworkSource(agentId, store);
 }
 
-export async function writePublicAgentArtworkSourceToStore(
-  snapshot: PublicAgentArtworkSourceSnapshot,
-  options: Pick<ReadProjectionOptions, "store"> = {},
-): Promise<void> {
+export async function backfillPublicAgentArtworkSourceInStore(
+  db: DrizzleDB,
+  agentId: string,
+  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+): Promise<PublicAgentArtworkSourceSnapshot | null> {
   const store = options.store ?? activePublicProjectionStore();
-  await backfillPublicAgentArtworkSource(store, snapshot);
+  return backfillPublicAgentArtworkSource(db, store, agentId, options.now?.() ?? new Date());
 }
 
 export async function readPublicPlayerProfileSnapshot(
@@ -1221,7 +1231,7 @@ export async function readPublicPlayerProfileSnapshot(
 export type PublicProjectionTransition =
   | { kind: "queue_changed" }
   | { kind: "season_changed"; seasonId?: string | null; seasonSlug?: string | null }
-  | { kind: "championship_changed"; seasonId?: string | null }
+  | { kind: "championship_changed"; seasonId?: string | null; eventId?: string | null }
   | { kind: "game_changed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_completed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_hidden"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
@@ -1379,6 +1389,12 @@ export async function refreshPublicProjectionsForTransition(
           const participants = await resolveSeasonProfileParticipants(db, targetSeasonId);
           await refreshProfileSet(participants.agentIds, participants.userIds);
         }
+      } else if (transition.kind === "championship_changed" && transition.eventId) {
+        const participants = await resolveChampionshipAwardProfileParticipants(
+          db,
+          transition.eventId,
+        );
+        await refreshProfileSet(participants.agentIds, participants.userIds);
       }
       break;
     }
@@ -1509,24 +1525,9 @@ export async function refreshPublicProjectionsForTransition(
     }
 
     case "player_visibility_changed": {
-      // Purge all known player, handle, and owned-agent keys FIRST so a partial
-      // downstream failure can never expose a deleted or hidden profile from S3.
-      const purgedAgents = new Set<string>();
-      const knownPublicId = normalizePublicPlayerUuid(transition.userPublicId);
-      const knownPrevHandle = normalizePublicPlayerHandleKey(transition.previousHandle);
-      if (knownPublicId) {
-        await del(PROJECTION_KEYS.playerProfileByPublicId(knownPublicId));
-      }
-      if (knownPrevHandle) {
-        await del(PROJECTION_KEYS.playerHandlePointer(knownPrevHandle));
-      }
-      for (const agentId of transition.agentIds ?? []) {
-        if (!isValidPublicAgentId(agentId) || purgedAgents.has(agentId)) continue;
-        purgedAgents.add(agentId);
-        await del(PROJECTION_KEYS.agentProfileById(agentId));
-        await del(PROJECTION_KEYS.agentArtworkById(agentId));
-      }
-
+      // Run player and owned-agent purges/rebuilds through their per-entity
+      // advisory locks (`purgeFirst: true`) so concurrent read-through backfills
+      // cannot resurrect a deleted or suspended profile or any of its agents.
       const playerResult = await refreshPlayerProfileProjection(
         db,
         store,
@@ -1536,11 +1537,14 @@ export async function refreshPublicProjectionsForTransition(
           previousHandle: transition.previousHandle,
         },
         now,
-        { purgeFirst: false },
+        { purgeFirst: true },
       );
       recordCounts(playerResult);
 
-      const allAgentIds = new Set<string>(purgedAgents);
+      const allAgentIds = new Set<string>();
+      for (const agentId of transition.agentIds ?? []) {
+        if (isValidPublicAgentId(agentId)) allAgentIds.add(agentId);
+      }
       if (playerResult.resolvedUserId) {
         const ownedAgents = await db
           .select({ id: schema.agentProfiles.id })
@@ -1551,23 +1555,18 @@ export async function refreshPublicProjectionsForTransition(
         }
       }
 
-      if (!playerResult.isPubliclyVisible) {
-        for (const agentId of allAgentIds) {
-          if (purgedAgents.has(agentId)) continue;
-          await del(PROJECTION_KEYS.agentProfileById(agentId));
-          await del(PROJECTION_KEYS.agentArtworkById(agentId));
-        }
-        const [seasons, publicQueue] = await Promise.all([
-          listPublicSeasons(db),
-          buildPublicQueueSnapshot(db, now),
-        ]);
-        const slugs = new Set(seasons.map((season) => season.slug));
-        await refreshSeasonsBundleSlugs(seasons, publicQueue, slugs);
-      } else {
-        for (const agentId of allAgentIds) {
-          recordCounts(await refreshAgentProfileProjection(db, store, agentId, now));
-        }
+      for (const agentId of allAgentIds) {
+        recordCounts(
+          await refreshAgentProfileProjection(db, store, agentId, now, { purgeFirst: true }),
+        );
       }
+
+      const [seasons, publicQueue] = await Promise.all([
+        listPublicSeasons(db),
+        buildPublicQueueSnapshot(db, now),
+      ]);
+      const slugs = new Set(seasons.map((season) => season.slug));
+      await refreshSeasonsBundleSlugs(seasons, publicQueue, slugs);
       break;
     }
   }
@@ -1584,7 +1583,7 @@ function transitionRetryTargetId(transition: PublicProjectionTransition): string
     case "season_changed":
       return transition.seasonId ?? transition.seasonSlug ?? transition.kind;
     case "championship_changed":
-      return transition.seasonId ?? transition.kind;
+      return transition.eventId ?? transition.seasonId ?? transition.kind;
     case "agent_profile_updated":
     case "agent_visibility_changed":
       return transition.agentId;
@@ -1605,6 +1604,7 @@ function serializeTransitionPayload(
     ...("gameSlug" in transition && transition.gameSlug ? { gameSlug: transition.gameSlug } : {}),
     ...("seasonId" in transition && transition.seasonId ? { seasonId: transition.seasonId } : {}),
     ...("seasonSlug" in transition && transition.seasonSlug ? { seasonSlug: transition.seasonSlug } : {}),
+    ...("eventId" in transition && transition.eventId ? { eventId: transition.eventId } : {}),
     ...("agentId" in transition && transition.agentId ? { agentId: transition.agentId } : {}),
     ...("ownerUserId" in transition && transition.ownerUserId ? { ownerUserId: transition.ownerUserId } : {}),
     ...("ownerPublicId" in transition && transition.ownerPublicId ? { ownerPublicId: transition.ownerPublicId } : {}),
@@ -1638,7 +1638,7 @@ async function invalidateStaleKeysAfterFailure(
     if (normalized) keys.add(PROJECTION_KEYS.playerHandlePointer(normalized));
   };
 
-  if (transition.kind === "game_hidden") {
+  if (transition.kind === "game_hidden" || transition.kind === "game_completed") {
     if (transition.gameSlug && isValidProjectionSlug(transition.gameSlug)) {
       keys.add(PROJECTION_KEYS.completedGameEntry(transition.gameSlug));
     }
@@ -1677,6 +1677,23 @@ async function invalidateStaleKeysAfterFailure(
             .where(inArray(schema.users.id, participants.userIds));
           for (const user of users) addPlayerPublicId(user.publicId);
         }
+      }
+    } catch {
+      // Best-effort lookup; still delete all statically known keys below.
+    }
+  } else if (transition.kind === "championship_changed" && transition.eventId) {
+    keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
+    try {
+      const participants = await resolveChampionshipAwardProfileParticipants(db, transition.eventId);
+      for (const agentId of participants.agentIds) {
+        keys.add(PROJECTION_KEYS.agentProfileById(agentId));
+      }
+      if (participants.userIds.length > 0) {
+        const users = await db
+          .select({ publicId: schema.users.publicId })
+          .from(schema.users)
+          .where(inArray(schema.users.id, participants.userIds));
+        for (const user of users) addPlayerPublicId(user.publicId);
       }
     } catch {
       // Best-effort lookup; still delete all statically known keys below.

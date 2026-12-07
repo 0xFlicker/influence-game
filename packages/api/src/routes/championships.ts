@@ -192,7 +192,10 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     const result = await correctChampionshipResult(db, { eventId: c.req.param("id"), ordinal, expectedGameId: body.expectedGameId, expectedRevision: body.expectedRevision as number,
       mode: body.mode as "resettle" | "replay", reason: body.reason, actorId: c.get("user")!.id, requestId: c.req.header("Idempotency-Key") ?? "" });
     const reconciliation = await reconcileChampionships(db, undefined, c.req.param("id"));
-    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "championship_changed",
+      eventId: c.req.param("id"),
+    });
     return c.json({ ...result, reconciliation });
   });
   app.post("/api/admin/awards/:id/correct-recipient", requireAuth(db), requirePermission("manage_awards"), async c => {
@@ -210,7 +213,10 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     const body = await parseJsonBody(c, "Publish championship");
     if (typeof body?.published !== "boolean") return c.json({ error: "published must be a boolean" }, 400);
     const updated = await publishChampionship(db, c.req.param("id"), body.published);
-    await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed" });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "championship_changed",
+      eventId: c.req.param("id"),
+    });
     return c.json(updated);
   });
   app.post("/api/admin/award-definitions", requireAuth(db), requirePermission("manage_award_definitions"), async c => {

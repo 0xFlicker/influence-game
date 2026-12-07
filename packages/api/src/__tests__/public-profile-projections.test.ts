@@ -23,7 +23,9 @@ import { createOwnedAgentProfile, updateOwnedAgentProfile } from "../services/ag
 import { SCREENING_POLICY_VERSION } from "../services/agent-screening-policy.js";
 import { publishScreenedAgent } from "../services/agent-screening-publication.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
-import { grantAward } from "../services/awards.js";
+import { createAwardDefinition, grantAward } from "../services/awards.js";
+import { correctChampionshipResult } from "../services/championship-corrections.js";
+import { storeJson } from "../services/payload-storage.js";
 import {
   flushPendingCloudDispatches,
   setCloudJobTransportForTests,
@@ -39,9 +41,12 @@ import {
   assertPublicAgentProfileSnapshot,
   assertPublicPlayerHandlePointer,
   assertPublicPlayerProfileSnapshot,
+  backfillPublicAgentArtworkSourceInStore,
   PROJECTION_KEYS,
   createMemoryPublicProjectionStore,
   flushPendingPublicProjectionRefreshes,
+  readPublicAgentProfileSnapshot,
+  readPublicPlayerProfileSnapshot,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
@@ -954,7 +959,7 @@ describe("public agent & player profile read projections", () => {
     }
   });
 
-  test("invalidates cached player snapshot automatically when seasons/index.json rolls over to a new active season", async () => {
+  test("serves updated currentSeason with zero DB queries via seasons/default-bundle.json on season rollover and falls back to seasons/index.json invalidation when default bundle is absent", async () => {
     await db.insert(schema.seasons).values({
       id: "season-a",
       slug: "season-alpha",
@@ -965,14 +970,21 @@ describe("public agent & player profile read projections", () => {
       updatedAt: "2026-11-01T00:00:00.000Z",
     });
     const seeded = await seedPublicUserAndAgent({ handle: "dormant-player", displayName: "Dormant Player" });
-    await refreshPublicProjectionsForTransition(db, { kind: "season_changed", seasonId: "season-a" }, { store });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: "season-a" },
+      { store, now: new Date("2026-12-01T00:00:00.000Z") },
+    );
 
-    const routes = createPublicPlayerRoutes(db, { store });
+    const routes = createPublicPlayerRoutes(db, {
+      store,
+      now: () => new Date("2026-12-01T00:00:01.000Z"),
+    });
     const initial = await routes.request(`http://localhost/api/players/${seeded.publicId}`);
     expect(initial.status).toBe(200);
     expect(((await initial.json()) as { profile: { currentSeason: { season: { slug: string } } | null } }).profile.currentSeason?.season.slug).toBe("season-alpha");
 
-    // Transition to Season Beta and refresh seasons index only (player had no receipts in Season Alpha, so stays dormant).
+    // Transition to Season Beta and refresh season projections (player had no receipts in Season Alpha, so stays dormant).
     await db
       .update(schema.seasons)
       .set({ status: "final", finalizedAt: "2026-12-01T00:00:00.000Z" })
@@ -986,20 +998,507 @@ describe("public agent & player profile read projections", () => {
       createdAt: "2026-12-02T00:00:00.000Z",
       updatedAt: "2026-12-02T00:00:00.000Z",
     });
-    await refreshPublicProjectionsForTransition(db, { kind: "season_changed", seasonId: "season-b" }, { store });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: "season-b" },
+      { store, now: new Date("2026-12-02T00:00:00.000Z") },
+    );
 
-    // Next read detects the seasons/index.json mismatch and rebuilds with Season Beta.
-    const afterRollover = await routes.request(`http://localhost/api/players/${seeded.publicId}`);
+    // Zero-DB read overlays Season Beta straight from seasons/default-bundle.json without waking Aurora.
+    const zeroDbRoutes = createPublicPlayerRoutes(throwingDbProxy(), { store });
+    const afterRollover = await zeroDbRoutes.request(`http://localhost/api/players/${seeded.publicId}`);
     expect(afterRollover.status).toBe(200);
-    expect(afterRollover.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(afterRollover.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(afterRollover.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     expect(((await afterRollover.json()) as { profile: { currentSeason: { season: { slug: string } } | null } }).profile.currentSeason?.season.slug).toBe("season-beta");
 
-    // Subsequent read is a zero-DB cache hit again.
+    // When seasons/default-bundle.json is absent, seasons/index.json still detects the rollover and rebuilds from DB.
+    await store.delete(PROJECTION_KEYS.seasonsDefaultBundle);
+    const rebuiltAfterIndexCheck = await routes.request(`http://localhost/api/players/${seeded.publicId}`);
+    expect(rebuiltAfterIndexCheck.status).toBe(200);
+    expect(rebuiltAfterIndexCheck.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(((await rebuiltAfterIndexCheck.json()) as { profile: { currentSeason: { season: { slug: string } } | null } }).profile.currentSeason?.season.slug).toBe("season-beta");
+  });
+
+  test("updates non-participant architect standings rank with zero DB queries after another player wins a rated game", async () => {
+    await db.insert(schema.seasons).values({
+      id: "season-rank",
+      slug: "season-rank",
+      name: "Season Rank",
+      status: "active",
+      ratedPool: "free",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    const playerA = await seedPublicUserAndAgent({
+      handle: "leader-a",
+      displayName: "Leader A",
+      agentName: "Agent A",
+    });
+    const playerB = await seedPublicUserAndAgent({
+      handle: "challenger-b",
+      displayName: "Challenger B",
+      agentName: "Agent B",
+    });
+
+    const insertAgentRevision = async (agentProfileId: string) => {
+      const revId = randomUUID();
+      await db.insert(schema.agentRevisions).values({
+        id: revId,
+        agentProfileId,
+        ordinal: 1,
+        trigger: "profile_create",
+        magnitude: "initial",
+        fingerprint: randomUUID(),
+        behaviorSnapshot: await storeJson({}),
+        effectiveRuntimeSnapshot: await storeJson({}),
+        revisionPolicyVersion: "v1",
+      });
+      return revId;
+    };
+    const revA = await insertAgentRevision(playerA.agentId);
+    const revB = await insertAgentRevision(playerB.agentId);
+
+    // Game 1: Player A wins and takes #1 in the active season.
+    const game1Id = randomUUID();
+    await db.insert(schema.games).values({
+      id: game1Id,
+      slug: "rated-game-1",
+      gameKind: "influence",
+      trackType: "free",
+      seasonId: "season-rank",
+      status: "completed",
+      config: PUBLIC_GAME_CONFIG,
+      createdAt: "2026-12-02T00:00:00.000Z",
+      endedAt: "2026-12-02T01:00:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: randomUUID(),
+      gameId: game1Id,
+      userId: playerA.userId,
+      agentProfileId: playerA.agentId,
+      persona: JSON.stringify({ name: "Agent A", personality: "honest" }),
+      agentConfig: "{}",
+    });
+    await db.insert(schema.competitionReceipts).values({
+      id: randomUUID(),
+      seasonId: "season-rank",
+      gameId: game1Id,
+      ownerId: playerA.userId,
+      agentProfileId: playerA.agentId,
+      agentRevisionId: revA,
+      ownerDisplayNameSnapshot: "Leader A",
+      agentNameSnapshot: "Agent A",
+      eligibilityStatus: "eligible",
+      lobbySize: 6,
+      placement: 1,
+      basePoints: 10,
+      fieldBonus: 2,
+      totalPoints: 12,
+      scoringPolicyVersion: "season-scoring-v1",
+      earnedAt: "2026-12-02T01:00:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_completed", gameId: game1Id, gameSlug: "rated-game-1", seasonId: "season-rank" },
+      { store, now: new Date("2026-12-02T01:00:05.000Z") },
+    );
+
     const zeroDbRoutes = createPublicPlayerRoutes(throwingDbProxy(), { store });
-    const hitAfterRollover = await zeroDbRoutes.request(`http://localhost/api/players/${seeded.publicId}`);
-    expect(hitAfterRollover.status).toBe(200);
-    expect(hitAfterRollover.headers.get(PROJECTION_HEADER)).toBe("hit");
-    expect(hitAfterRollover.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const rank1Res = await zeroDbRoutes.request(`http://localhost/api/players/${playerA.publicId}`);
+    expect(rank1Res.status).toBe(200);
+    expect(rank1Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(rank1Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const rank1Body = (await rank1Res.json()) as {
+      profile: { currentSeason: { architectStanding: { rank: number; totalPointsHundredths: number } | null } | null };
+    };
+    expect(rank1Body.profile.currentSeason?.architectStanding?.rank).toBe(1);
+    expect(rank1Body.profile.currentSeason?.architectStanding?.totalPointsHundredths).toBe(1200);
+
+    // Game 2: ONLY Player B participates and overtakes Player A for #1.
+    const game2Id = randomUUID();
+    await db.insert(schema.games).values({
+      id: game2Id,
+      slug: "rated-game-2",
+      gameKind: "influence",
+      trackType: "free",
+      seasonId: "season-rank",
+      status: "completed",
+      config: PUBLIC_GAME_CONFIG,
+      createdAt: "2026-12-03T00:00:00.000Z",
+      endedAt: "2026-12-03T01:00:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: randomUUID(),
+      gameId: game2Id,
+      userId: playerB.userId,
+      agentProfileId: playerB.agentId,
+      persona: JSON.stringify({ name: "Agent B", personality: "strategic" }),
+      agentConfig: "{}",
+    });
+    await db.insert(schema.competitionReceipts).values({
+      id: randomUUID(),
+      seasonId: "season-rank",
+      gameId: game2Id,
+      ownerId: playerB.userId,
+      agentProfileId: playerB.agentId,
+      agentRevisionId: revB,
+      ownerDisplayNameSnapshot: "Challenger B",
+      agentNameSnapshot: "Agent B",
+      eligibilityStatus: "eligible",
+      lobbySize: 6,
+      placement: 1,
+      basePoints: 15,
+      fieldBonus: 5,
+      totalPoints: 20,
+      scoringPolicyVersion: "season-scoring-v1",
+      earnedAt: "2026-12-03T01:00:00.000Z",
+    });
+    const refreshOutcome = await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_completed", gameId: game2Id, gameSlug: "rated-game-2", seasonId: "season-rank" },
+      { store, now: new Date("2026-12-03T01:00:05.000Z") },
+    );
+    // Confirm Player A's profile object was NOT rewritten by Game 2's participant refresh.
+    expect(refreshOutcome.updatedKeys).not.toContain(PROJECTION_KEYS.playerProfileByPublicId(playerA.publicId));
+    expect(refreshOutcome.updatedKeys).toContain(PROJECTION_KEYS.seasonsDefaultBundle);
+
+    // Non-participant Player A immediately sees updated rank #2 with ZERO DB queries (Aurora stays asleep).
+    let wakeCalls = 0;
+    const rank2Res = await readPublicPlayerProfileSnapshot(db, playerA.publicId, "all", {
+      store,
+      ensureDatabaseReady: async () => {
+        wakeCalls += 1;
+        throw new Error("Aurora must not wake for non-participant standings update");
+      },
+    });
+    expect(wakeCalls).toBe(0);
+    expect(rank2Res.source).toBe("hit");
+    expect(rank2Res.dbState).toBe("bypassed");
+    expect(rank2Res.data.status).toBe("found");
+    if (rank2Res.data.status === "found") {
+      expect(rank2Res.data.profile.currentSeason?.architectStanding?.rank).toBe(2);
+      expect(rank2Res.data.profile.currentSeason?.architectStanding?.totalPointsHundredths).toBe(1200);
+    }
+
+    // Handle lookup for Player A also gets updated rank #2 with zero DB queries.
+    const handleRes = await zeroDbRoutes.request("http://localhost/api/players/leader-a");
+    expect(handleRes.status).toBe(200);
+    expect(handleRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const handleBody = (await handleRes.json()) as {
+      profile: { currentSeason: { architectStanding: { rank: number } | null } | null };
+    };
+    expect(handleBody.profile.currentSeason?.architectStanding?.rank).toBe(2);
+  });
+
+  test("fences concurrent snapshot backfills against overlapping archive and account deletion so hidden profiles are never resurrected", async () => {
+    const seeded = await seedPublicUserAndAgent({
+      handle: "raced-owner",
+      displayName: "Raced Owner",
+      agentName: "Raced Agent",
+    });
+
+    // 1. Agent cache-miss backfill paused inside store.put while owner archives the agent.
+    const agentKey = PROJECTION_KEYS.agentProfileById(seeded.agentId);
+    const artKey = PROJECTION_KEYS.agentArtworkById(seeded.agentId);
+    let releaseAgentPut!: () => void;
+    let agentPutStartedResolve!: () => void;
+    const agentPutStarted = new Promise<void>((resolve) => {
+      agentPutStartedResolve = resolve;
+    });
+    const agentPutGate = new Promise<void>((resolve) => {
+      releaseAgentPut = resolve;
+    });
+    let pausedOnce = false;
+    const pausingStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      async put(key, body) {
+        if (!pausedOnce && key === agentKey) {
+          pausedOnce = true;
+          agentPutStartedResolve();
+          await agentPutGate;
+        }
+        return store.put(key, body);
+      },
+      delete: (key) => store.delete(key),
+    };
+    setPublicProjectionStoreForTests(pausingStore);
+
+    const readerPromise = readPublicAgentProfileSnapshot(db, seeded.agentId, "all", {
+      store: pausingStore,
+    });
+    await agentPutStarted;
+
+    // While the reader holds the agent lock inside its S3 put, archive the agent.
+    let archiveSettled = false;
+    const archivePromise = archiveOwnedAgentProfile(db, seeded.userId, seeded.agentId).then((out) => {
+      archiveSettled = true;
+      return out;
+    });
+    // Archive's DB commit finishes immediately, then its projection purge waits on the lock.
+    await Bun.sleep(40);
+    expect(archiveSettled).toBe(false);
+
+    // Release the slow reader put: archive acquires the lock next and purges what the reader wrote.
+    releaseAgentPut();
+    const [, archiveOutcome] = await Promise.all([readerPromise, archivePromise]);
+    expect(archiveOutcome).toBe("archived");
+    expect(await store.get(agentKey)).toBeNull();
+    expect(await store.get(artKey)).toBeNull();
+
+    // Fenced artwork backfill after archive refuses to resurrect artwork metadata.
+    setPublicProjectionStoreForTests(store);
+    expect(await backfillPublicAgentArtworkSourceInStore(db, seeded.agentId, { store })).toBeNull();
+    expect(await store.get(artKey)).toBeNull();
+    const afterArchiveRead = await readPublicAgentProfileSnapshot(db, seeded.agentId, "all", { store });
+    expect(afterArchiveRead.data.status).toBe("not_found");
+
+    // 2. Player + owned-agent backfills overlapping account deletion must leave all keys purged.
+    const victim = await seedPublicUserAndAgent({
+      handle: "raced-deleted",
+      displayName: "Raced Deleted",
+      agentName: "Victim Agent",
+    });
+    const playerKey = PROJECTION_KEYS.playerProfileByPublicId(victim.publicId);
+    const victimHandleKey = PROJECTION_KEYS.playerHandlePointer("raced-deleted");
+    const victimAgentKey = PROJECTION_KEYS.agentProfileById(victim.agentId);
+    const victimArtKey = PROJECTION_KEYS.agentArtworkById(victim.agentId);
+
+    let releasePlayerPut!: () => void;
+    let playerPutStartedResolve!: () => void;
+    const playerPutStarted = new Promise<void>((resolve) => {
+      playerPutStartedResolve = resolve;
+    });
+    const playerPutGate = new Promise<void>((resolve) => {
+      releasePlayerPut = resolve;
+    });
+    let releaseVictimAgentPut!: () => void;
+    let victimAgentPutStartedResolve!: () => void;
+    const victimAgentPutStarted = new Promise<void>((resolve) => {
+      victimAgentPutStartedResolve = resolve;
+    });
+    const victimAgentPutGate = new Promise<void>((resolve) => {
+      releaseVictimAgentPut = resolve;
+    });
+    let pausedPlayerOnce = false;
+    let pausedVictimAgentOnce = false;
+    const deletionPausingStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      async put(key, body) {
+        if (!pausedPlayerOnce && key === playerKey) {
+          pausedPlayerOnce = true;
+          playerPutStartedResolve();
+          await playerPutGate;
+        } else if (!pausedVictimAgentOnce && key === victimAgentKey) {
+          pausedVictimAgentOnce = true;
+          victimAgentPutStartedResolve();
+          await victimAgentPutGate;
+        }
+        return store.put(key, body);
+      },
+      delete: (key) => store.delete(key),
+    };
+    setPublicProjectionStoreForTests(deletionPausingStore);
+
+    const playerReadPromise = readPublicPlayerProfileSnapshot(db, "raced-deleted", "all", {
+      store: deletionPausingStore,
+    });
+    const victimAgentReadPromise = readPublicAgentProfileSnapshot(db, victim.agentId, "all", {
+      store: deletionPausingStore,
+    });
+    await Promise.all([playerPutStarted, victimAgentPutStarted]);
+
+    const deletePromise = deleteAccount(db, victim.userId);
+    await Bun.sleep(40);
+    releasePlayerPut();
+    releaseVictimAgentPut();
+    await Promise.all([playerReadPromise, victimAgentReadPromise, deletePromise]);
+
+    expect(await store.get(playerKey)).toBeNull();
+    expect(await store.get(victimHandleKey)).toBeNull();
+    expect(await store.get(victimAgentKey)).toBeNull();
+    expect(await store.get(victimArtKey)).toBeNull();
+  });
+
+  test("refreshes former championship award recipients immediately when correctChampionshipResult revokes superseded grants during a pending replay", async () => {
+    const actorId = randomUUID();
+    await db.insert(schema.users).values({
+      id: actorId,
+      displayName: "Championship Operator",
+      walletAddress: "0xchampop00000000000000000000000000000001",
+    });
+    await db.insert(schema.seasons).values({
+      id: "season-champ",
+      slug: "season-champ",
+      name: "Season Champ",
+      status: "final",
+      ratedPool: "free",
+      finalizedAt: "2026-12-01T00:00:00.000Z",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    const formerWinner = await seedPublicUserAndAgent({
+      handle: "former-champ",
+      displayName: "Former Champ",
+      agentName: "Former Champ Agent",
+    });
+    const eventId = randomUUID();
+    const matchId = randomUUID();
+    const gameId = randomUUID();
+    const allocationId = randomUUID();
+
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: "champ-final-game",
+      gameKind: "influence",
+      trackType: "free",
+      seasonId: "season-champ",
+      status: "completed",
+      config: PUBLIC_GAME_CONFIG,
+      createdAt: "2026-12-02T00:00:00.000Z",
+      endedAt: "2026-12-02T02:00:00.000Z",
+    });
+    await db.insert(schema.championshipEvents).values({
+      id: eventId,
+      slug: "winter-championship",
+      name: "Winter Championship",
+      sourceSeasonId: "season-champ",
+      status: "final",
+      published: true,
+      policies: {} as never,
+      createdById: actorId,
+    });
+    await db.insert(schema.championshipMatches).values({
+      id: matchId,
+      eventId,
+      ordinal: 17,
+      resultRevision: 0,
+      gameKind: "influence",
+      scheduledAt: "2026-12-02T00:00:00.000Z",
+      gameId,
+      status: "completed",
+    });
+
+    await createAwardDefinition(db, {
+      code: "winter-champ-agent",
+      title: "Winter Champion Agent",
+      theme: "gold",
+      recipientType: "agent",
+    });
+    await createAwardDefinition(db, {
+      code: "winter-champ-architect",
+      title: "Winter Champion Architect",
+      theme: "gold",
+      recipientType: "account",
+    });
+
+    await db.insert(schema.championshipAwardAllocations).values({
+      id: allocationId,
+      eventId,
+      phase: "influence",
+      generation: 0,
+      grants: await storeJson([
+        {
+          definitionCode: "winter-champ-agent",
+          recipient: { type: "agent", id: formerWinner.agentId },
+          sourceKey: `championship:${eventId}:influence`,
+          evidence: { gameId },
+        },
+        {
+          definitionCode: "winter-champ-architect",
+          recipient: { type: "account", id: formerWinner.userId },
+          sourceKey: `championship:${eventId}:influence`,
+          evidence: { gameId },
+        },
+      ]),
+      deliveredAt: "2026-12-02T03:05:00.000Z",
+    });
+
+    await grantAward(db, {
+      definitionCode: "winter-champ-agent",
+      recipient: { type: "agent", id: formerWinner.agentId },
+      sourceKey: `championship:${eventId}:influence`,
+      sourceEventId: eventId,
+      allocationId,
+      evidence: { gameId },
+      actorId,
+      reason: "Championship Influence winner",
+      requestId: randomUUID(),
+    });
+    await grantAward(db, {
+      definitionCode: "winter-champ-architect",
+      recipient: { type: "account", id: formerWinner.userId },
+      sourceKey: `championship:${eventId}:influence`,
+      sourceEventId: eventId,
+      allocationId,
+      evidence: { gameId },
+      actorId,
+      reason: "Championship Influence winning architect",
+      requestId: randomUUID(),
+    });
+
+    // Prime cached agent & player snapshots -> both display the championship awards.
+    const routes = createPublicPlayerRoutes(db, { store });
+    const zeroDbRoutes = createPublicPlayerRoutes(throwingDbProxy(), { store });
+    expect((await routes.request(`http://localhost/api/public/agents/${formerWinner.agentId}`)).status).toBe(200);
+    expect((await routes.request(`http://localhost/api/players/${formerWinner.publicId}`)).status).toBe(200);
+
+    const cachedAgentBefore = (await (
+      await zeroDbRoutes.request(`http://localhost/api/public/agents/${formerWinner.agentId}`)
+    ).json()) as { profile: { awards: Array<{ code: string }> } };
+    expect(cachedAgentBefore.profile.awards.map((a) => a.code)).toEqual(["winter-champ-agent"]);
+
+    const cachedPlayerBefore = (await (
+      await zeroDbRoutes.request(`http://localhost/api/players/${formerWinner.publicId}`)
+    ).json()) as {
+      profile: {
+        awards: Array<{ code: string }>;
+        agents: Array<{ awards?: Array<{ code: string }> }>;
+      };
+    };
+    expect(cachedPlayerBefore.profile.awards.map((a) => a.code)).toEqual(["winter-champ-architect"]);
+    expect(cachedPlayerBefore.profile.agents[0]?.awards?.map((a) => a.code)).toEqual(["winter-champ-agent"]);
+
+    // Operator corrects the championship result into a pending replay (no replacement awards yet).
+    const correction = await correctChampionshipResult(db, {
+      eventId,
+      ordinal: 17,
+      expectedGameId: gameId,
+      expectedRevision: 0,
+      mode: "replay",
+      reason: "Invalid match state requires replay",
+      actorId,
+      requestId: randomUUID(),
+    });
+    expect(correction.accepted).toBe(true);
+    await flushPendingPublicProjectionRefreshes();
+
+    // Cached agent profile, card, and player profile no longer display the revoked championship awards.
+    const cachedAgentAfter = await zeroDbRoutes.request(`http://localhost/api/public/agents/${formerWinner.agentId}`);
+    expect(cachedAgentAfter.status).toBe(200);
+    expect(cachedAgentAfter.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(((await cachedAgentAfter.json()) as { profile: { awards: unknown[] } }).profile.awards).toEqual([]);
+
+    const cachedCardAfter = await zeroDbRoutes.request(`http://localhost/api/public/agents/${formerWinner.agentId}/card`);
+    expect(cachedCardAfter.status).toBe(200);
+    expect(cachedCardAfter.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(((await cachedCardAfter.json()) as { profile: { awards: unknown[] } }).profile.awards).toEqual([]);
+
+    const cachedPlayerAfter = await zeroDbRoutes.request(`http://localhost/api/players/${formerWinner.publicId}`);
+    expect(cachedPlayerAfter.status).toBe(200);
+    expect(cachedPlayerAfter.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const playerAfterBody = (await cachedPlayerAfter.json()) as {
+      profile: {
+        awards: unknown[];
+        agents: Array<{ awards?: unknown[] }>;
+      };
+    };
+    expect(playerAfterBody.profile.awards).toEqual([]);
+    expect(playerAfterBody.profile.agents[0]?.awards).toEqual([]);
   });
 
   test("purges agent and owner snapshots on failure during agent_visibility_changed and reconciles via SQS retry", async () => {

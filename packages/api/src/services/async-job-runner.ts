@@ -1240,6 +1240,7 @@ function parsePublicProjectionTransition(
   const gameSlug = typeof payload?.gameSlug === "string" ? payload.gameSlug : null;
   const seasonId = typeof payload?.seasonId === "string" ? payload.seasonId : null;
   const seasonSlug = typeof payload?.seasonSlug === "string" ? payload.seasonSlug : null;
+  const eventId = typeof payload?.eventId === "string" ? payload.eventId : null;
   const agentId = typeof payload?.agentId === "string" ? payload.agentId : null;
   const ownerUserId = typeof payload?.ownerUserId === "string" ? payload.ownerUserId : null;
   const ownerPublicId = typeof payload?.ownerPublicId === "string" ? payload.ownerPublicId : null;
@@ -1255,7 +1256,7 @@ function parsePublicProjectionTransition(
     case "season_changed":
       return { kind: "season_changed", seasonId, seasonSlug };
     case "championship_changed":
-      return { kind: "championship_changed", seasonId };
+      return { kind: "championship_changed", seasonId, eventId };
     case "game_changed":
       return { kind: "game_changed", gameId, gameSlug, seasonId };
     case "game_completed":

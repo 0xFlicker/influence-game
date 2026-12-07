@@ -14,12 +14,11 @@ import { isValidPublicAgentId } from "../services/public-agent-profile.js";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 import { isImportedSyntheticPlayer, resolvePublicPlayer } from "../services/public-player-identity.js";
 import {
+  backfillPublicAgentArtworkSourceInStore,
   readPublicAgentArtworkSourceFromStore,
   readPublicAgentCardSnapshot,
   readPublicAgentProfileSnapshot,
   readPublicPlayerProfileSnapshot,
-  writePublicAgentArtworkSourceToStore,
-  type PublicAgentArtworkSourceSnapshot,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
@@ -197,21 +196,16 @@ export function createPublicPlayerRoutes(
         }
         const profile = initial.profile;
         const transparent = (await readAgentTransparentBodies(db, [profile])).get(id) ?? null;
-        const snapshotToBackfill: PublicAgentArtworkSourceSnapshot = {
-          schemaVersion: 1,
-          generatedAt: (options.now?.() ?? new Date()).toISOString(),
-          agentId: id,
-          name: profile.name,
-          personaKey: profile.personaKey ?? "",
-          contentRevisionId: profile.contentRevisionId,
-          portraitUrl: sanitizeArtworkUrl(profile.avatarUrl),
-          bodyUrl: sanitizeArtworkUrl(transparent),
-          fullBodyUrl: sanitizeArtworkUrl(transparent ?? profile.fullBodyReferenceUrl),
-        };
+        const expectedPortraitUrl = sanitizeArtworkUrl(profile.avatarUrl);
+        const expectedBodyUrl = sanitizeArtworkUrl(transparent);
+        const expectedFullBodyUrl = sanitizeArtworkUrl(transparent ?? profile.fullBodyReferenceUrl);
         const url = kind === "portrait" ? profile.avatarUrl
           : transparent ?? (kind === "full-body" ? profile.fullBodyReferenceUrl : null);
         if (!url) {
-          await writePublicAgentArtworkSourceToStore(snapshotToBackfill, storeOptions);
+          await backfillPublicAgentArtworkSourceInStore(db, id, {
+            ...storeOptions,
+            now: options.now,
+          });
           c.header(PROJECTION_HEADER, "miss");
           c.header(DATABASE_STATE_HEADER, dbState);
           return c.notFound();
@@ -220,16 +214,23 @@ export function createPublicPlayerRoutes(
         const resized = sharp(bytes, { limitInputPixels: 32_000_000 }).resize(800, 800, { fit: "inside", withoutEnlargement: true });
         const image = await (kind === "full-body" ? resized.webp({ quality: 88 }) : resized.png()).toBuffer();
         // A profile can be hidden or changed while the image is being fetched.
-        // Revalidate before returning the old bytes, never cache visibility.
-        const [current] = await db.select({ revision: schema.agentProfiles.contentRevisionId, body: schema.agentProfiles.fullBodyReferenceUrl, avatar: schema.agentProfiles.avatarUrl, wallet: schema.users.walletAddress })
-          .from(schema.agentProfiles).innerJoin(schema.users, eq(schema.agentProfiles.userId, schema.users.id))
-          .where(and(eq(schema.agentProfiles.id, id), publiclyVisibleAgentContent()));
-        if (!current || isImportedSyntheticPlayer(current.wallet)) {
+        // Revalidate and backfill inside the per-agent projection lock so a stale
+        // reader can never resurrect artwork for a newly archived or hidden agent.
+        const currentArtwork = await backfillPublicAgentArtworkSourceInStore(db, id, {
+          ...storeOptions,
+          now: options.now,
+        });
+        if (!currentArtwork) {
           c.header(PROJECTION_HEADER, "miss");
           c.header(DATABASE_STATE_HEADER, dbState);
           return c.notFound();
         }
-        if (current.revision !== profile.contentRevisionId || current.body !== profile.fullBodyReferenceUrl || current.avatar !== profile.avatarUrl) {
+        if (
+          currentArtwork.contentRevisionId !== profile.contentRevisionId
+          || currentArtwork.portraitUrl !== expectedPortraitUrl
+          || currentArtwork.bodyUrl !== expectedBodyUrl
+          || currentArtwork.fullBodyUrl !== expectedFullBodyUrl
+        ) {
           return new Response(null, {
             status: 503,
             headers: {
@@ -240,7 +241,6 @@ export function createPublicPlayerRoutes(
             },
           });
         }
-        await writePublicAgentArtworkSourceToStore(snapshotToBackfill, storeOptions);
         return new Response(new Uint8Array(image), {
           headers: {
             "Content-Type": kind === "full-body" ? "image/webp" : "image/png",

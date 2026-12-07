@@ -52,7 +52,7 @@ export function isValidPublicAgentId(id: string): boolean {
 }
 
 /** One lightweight visibility check for the public page, cards and short links. */
-export async function readPublicAgentIdentity(db: DrizzleDB, id: string) {
+export async function readPublicAgentIdentity(db: Pick<DrizzleDB, "select">, id: string) {
   if (!isValidPublicAgentId(id)) return null;
   const [row] = await db.select({
     ownerId: schema.agentProfiles.userId,

@@ -16,7 +16,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import type {
   HouseParticipation,
   ParticipationFilter,
@@ -28,7 +28,7 @@ import { publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
 import { draftImageHash } from "./agent-draft-images.js";
 import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
 import { publicAccountAwards, publicAgentAwards } from "./awards.js";
-import { readHouseParticipation } from "./house-participation.js";
+import { readHouseParticipation, readHouseParticipationInTransaction } from "./house-participation.js";
 import {
   getPublicPlayerCompetitionFacts,
   getPublicReplayAgentPreviewsByProfileIds,
@@ -48,6 +48,7 @@ import {
 } from "./public-player-identity.js";
 import {
   assemblePublicPlayerProfile,
+  projectPlayerCurrentSeason,
   PUBLIC_PLAYER_NOT_FOUND,
   type PublicPlayerProfile,
   type PublicPlayerProfileEnvelope,
@@ -55,12 +56,41 @@ import {
 import type {
   ProjectionReadResult,
   PublicProjectionStore,
+  PublicSeasonBundleSnapshot,
   PublicSeasonsIndexSnapshot,
 } from "./public-read-projections.js";
 import { getCurrentPublicSeasonDashboard } from "./season-read-model.js";
 
 const SEASONS_INDEX_KEY = "seasons/index.json";
+const SEASONS_DEFAULT_BUNDLE_KEY = "seasons/default-bundle.json";
 const MAX_SEASON_PARTICIPANT_REFRESH = 200;
+
+type ProfileProjectionTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+type ProfileProjectionReadDB = DrizzleDB | ProfileProjectionTx;
+
+/**
+ * Serializes all PostgreSQL-backed profile snapshot builds, backfills, refreshes,
+ * and visibility purges for a single entity across processes/Lambdas.
+ *
+ * Ordinary S3 cache hits never enter this lock and never touch PostgreSQL.
+ * Cache-miss backfills and post-commit mutation refreshes share the same
+ * per-entity lock so an older reader or delayed background refresh can never
+ * overwrite a completed visibility transition (archive, moderation rejection,
+ * account deletion, or handle rename).
+ */
+async function withProfileProjectionLock<T>(
+  db: DrizzleDB,
+  scope: "agent" | "player",
+  entityId: string,
+  fn: (tx: ProfileProjectionTx) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('public-profile-projection'), hashtext(${`${scope}:${entityId}`}))`,
+    );
+    return fn(tx);
+  });
+}
 
 export const PROFILE_PROJECTION_KEYS = {
   agentProfileById: (agentId: string) => `agents/by-id/${agentId}.json`,
@@ -550,6 +580,27 @@ function isSeasonsIndexSnapshot(value: unknown): value is PublicSeasonsIndexSnap
   return record.schemaVersion === 1 && Array.isArray(record.seasons);
 }
 
+function isSeasonDefaultBundleSnapshot(value: unknown): value is PublicSeasonBundleSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (
+    record.schemaVersion !== 2
+    || typeof record.generatedAt !== "string"
+    || !Array.isArray(record.seasons)
+  ) {
+    return false;
+  }
+  if (record.dashboard === null) return true;
+  if (!record.dashboard || typeof record.dashboard !== "object" || Array.isArray(record.dashboard)) {
+    return false;
+  }
+  const dashboard = record.dashboard as Record<string, unknown>;
+  return (
+    Boolean(dashboard.season && typeof dashboard.season === "object" && !Array.isArray(dashboard.season))
+    && Array.isArray(dashboard.architectStandings)
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Store JSON helpers
 // ---------------------------------------------------------------------------
@@ -608,14 +659,31 @@ async function deleteStoreKeyBestEffort(
   }
 }
 
+async function deleteHandlePointerIfOwned(
+  store: PublicProjectionStore,
+  handle: string,
+  expectedPublicId: string | null,
+  del: (key: string) => Promise<void>,
+): Promise<void> {
+  const handleKey = PROFILE_PROJECTION_KEYS.playerHandlePointer(handle);
+  if (expectedPublicId) {
+    const existing = await readStoreJson(store, handleKey, isPublicPlayerHandlePointer);
+    if (existing && existing.publicId !== expectedPublicId) {
+      return;
+    }
+  }
+  await del(handleKey);
+}
+
 // ---------------------------------------------------------------------------
 // Builders (PostgreSQL -> canonical allowlisted JSON snapshot)
 // ---------------------------------------------------------------------------
 
-export async function buildPublicAgentProfileSnapshot(
-  db: DrizzleDB,
+async function buildPublicAgentProfileSnapshotInternal(
+  db: ProfileProjectionReadDB,
   agentId: string,
-  now = new Date(),
+  now: Date,
+  inTransaction: boolean,
 ): Promise<PublicAgentProfileSnapshot | null> {
   if (!isValidPublicAgentId(agentId)) return null;
   const identity = await readPublicAgentIdentity(db, agentId);
@@ -624,11 +692,16 @@ export async function buildPublicAgentProfileSnapshot(
   if (!preview?.profileHref) return null;
 
   const history = { agentProfileId: agentId, publicOnly: true, limit: 20 };
+  const readHistory = (gameKind: ParticipationFilter) =>
+    inTransaction
+      ? readHouseParticipationInTransaction(db, identity.ownerId, { ...history, gameKind })
+      : readHouseParticipation(db as DrizzleDB, identity.ownerId, { ...history, gameKind });
+
   const [awards, allHistory, influenceHistory, werewolfHistory] = await Promise.all([
     publicAgentAwards(db, agentId),
-    readHouseParticipation(db, identity.ownerId, { ...history, gameKind: "all" }),
-    readHouseParticipation(db, identity.ownerId, { ...history, gameKind: "influence" }),
-    readHouseParticipation(db, identity.ownerId, { ...history, gameKind: "werewolf" }),
+    readHistory("all"),
+    readHistory("influence"),
+    readHistory("werewolf"),
   ]);
 
   const profile = assemblePublicAgentProfileData({
@@ -655,8 +728,16 @@ export async function buildPublicAgentProfileSnapshot(
   return snapshot;
 }
 
-export async function buildPublicAgentArtworkSourceSnapshot(
+export async function buildPublicAgentProfileSnapshot(
   db: DrizzleDB,
+  agentId: string,
+  now = new Date(),
+): Promise<PublicAgentProfileSnapshot | null> {
+  return buildPublicAgentProfileSnapshotInternal(db, agentId, now, false);
+}
+
+export async function buildPublicAgentArtworkSourceSnapshot(
+  db: Pick<DrizzleDB, "select">,
   agentId: string,
   now = new Date(),
 ): Promise<PublicAgentArtworkSourceSnapshot | null> {
@@ -690,13 +771,19 @@ export async function buildPublicAgentArtworkSourceSnapshot(
   return snapshot;
 }
 
-export async function buildPublicPlayerProfileSnapshot(
-  db: DrizzleDB,
+async function buildPublicPlayerProfileSnapshotInternal(
+  db: ProfileProjectionReadDB,
   identifier: string,
-  now = new Date(),
+  now: Date,
+  inTransaction: boolean,
 ): Promise<PublicPlayerProfileSnapshot | null> {
   const player = await resolvePublicPlayer(db, identifier);
   if (!player) return null;
+
+  const readHistory = (gameKind: ParticipationFilter, limit: number) =>
+    inTransaction
+      ? readHouseParticipationInTransaction(db, player.internalUserId, { publicOnly: true, gameKind, limit })
+      : readHouseParticipation(db as DrizzleDB, player.internalUserId, { publicOnly: true, gameKind, limit });
 
   const [
     competition,
@@ -708,21 +795,9 @@ export async function buildPublicPlayerProfileSnapshot(
   ] = await Promise.all([
     getPublicPlayerCompetitionFacts(db, player.internalUserId),
     getCurrentPublicSeasonDashboard(db),
-    readHouseParticipation(db, player.internalUserId, {
-      publicOnly: true,
-      gameKind: "all",
-      limit: 5,
-    }),
-    readHouseParticipation(db, player.internalUserId, {
-      publicOnly: true,
-      gameKind: "influence",
-      limit: 5,
-    }),
-    readHouseParticipation(db, player.internalUserId, {
-      publicOnly: true,
-      gameKind: "werewolf",
-      limit: 20,
-    }),
+    readHistory("all", 5),
+    readHistory("influence", 5),
+    readHistory("werewolf", 20),
     publicAccountAwards(db, player.internalUserId),
   ]);
 
@@ -748,6 +823,14 @@ export async function buildPublicPlayerProfileSnapshot(
   };
   assertPublicPlayerProfileSnapshot(snapshot);
   return snapshot;
+}
+
+export async function buildPublicPlayerProfileSnapshot(
+  db: DrizzleDB,
+  identifier: string,
+  now = new Date(),
+): Promise<PublicPlayerProfileSnapshot | null> {
+  return buildPublicPlayerProfileSnapshotInternal(db, identifier, now, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -782,13 +865,13 @@ function projectPlayerEnvelope(
   };
 }
 
-function expectedCurrentSeasonFromIndex(
-  index: PublicSeasonsIndexSnapshot,
+function expectedCurrentSeasonFromSeasons(
+  seasons: PublicSeasonsIndexSnapshot["seasons"],
 ): { slug: string; name: string; status: "active" | "closing" | "final" } | null {
   const selected =
-    index.seasons.find((s) => s.status === "active")
-    ?? index.seasons.find((s) => s.status === "closing")
-    ?? index.seasons.find((s) => s.status === "final")
+    seasons.find((s) => s.status === "active")
+    ?? seasons.find((s) => s.status === "closing")
+    ?? seasons.find((s) => s.status === "final")
     ?? null;
   if (!selected) return null;
   return {
@@ -803,7 +886,7 @@ function isPlayerSnapshotStaleForSeasonIndex(
   seasonsIndex: PublicSeasonsIndexSnapshot | null,
 ): boolean {
   if (!seasonsIndex) return false;
-  const expected = expectedCurrentSeasonFromIndex(seasonsIndex);
+  const expected = expectedCurrentSeasonFromSeasons(seasonsIndex.seasons);
   const actual = snapshot.profile.currentSeason?.season ?? null;
   if (expected === null && actual === null) return false;
   if (expected === null || actual === null) return true;
@@ -812,6 +895,59 @@ function isPlayerSnapshotStaleForSeasonIndex(
     || expected.name !== actual.name
     || expected.status !== actual.status
   );
+}
+
+function resolvePlayerSnapshotWithSeasonFreshness(
+  cached: PublicPlayerProfileSnapshot,
+  defaultBundle: PublicSeasonBundleSnapshot | null,
+  seasonsIndex: PublicSeasonsIndexSnapshot | null,
+): { status: "hit"; snapshot: PublicPlayerProfileSnapshot } | { status: "stale" } {
+  if (defaultBundle) {
+    const expectedSeason = expectedCurrentSeasonFromSeasons(defaultBundle.seasons);
+    const bundleDashboard =
+      expectedSeason
+      && defaultBundle.dashboard
+      && defaultBundle.dashboard.season.slug === expectedSeason.slug
+      && defaultBundle.dashboard.season.status === expectedSeason.status
+        ? defaultBundle.dashboard
+        : null;
+
+    if (expectedSeason && !bundleDashboard) {
+      return { status: "stale" };
+    }
+
+    const projectedCurrentSeason = projectPlayerCurrentSeason(cached.publicId, bundleDashboard);
+    if (
+      JSON.stringify(cached.profile.currentSeason) === JSON.stringify(projectedCurrentSeason)
+    ) {
+      return { status: "hit", snapshot: cached };
+    }
+
+    const bundleMs = Date.parse(defaultBundle.generatedAt);
+    const cachedMs = Date.parse(cached.generatedAt);
+    if (Number.isFinite(bundleMs) && Number.isFinite(cachedMs) && bundleMs >= cachedMs) {
+      const overlaid: PublicPlayerProfileSnapshot = {
+        ...cached,
+        profile: {
+          ...cached.profile,
+          currentSeason: projectedCurrentSeason,
+        },
+      };
+      try {
+        assertPublicPlayerProfileSnapshot(overlaid);
+        return { status: "hit", snapshot: overlaid };
+      } catch {
+        return { status: "stale" };
+      }
+    }
+
+    return { status: "stale" };
+  }
+
+  if (isPlayerSnapshotStaleForSeasonIndex(cached, seasonsIndex)) {
+    return { status: "stale" };
+  }
+  return { status: "hit", snapshot: cached };
 }
 
 export async function readPublicAgentProfileSnapshot(
@@ -850,7 +986,27 @@ export async function readPublicAgentProfileSnapshot(
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const now = options.now?.() ?? new Date();
-  const built = await buildPublicAgentProfileSnapshot(db, agentId, now);
+  const built = store.backend === "disabled"
+    ? await buildPublicAgentProfileSnapshotInternal(db, agentId, now, false)
+    : await withProfileProjectionLock(db, "agent", agentId, async (tx) => {
+        const snapshot = await buildPublicAgentProfileSnapshotInternal(tx, agentId, now, true);
+        if (!snapshot) {
+          await Promise.all([
+            deleteStoreKeyBestEffort(store, key),
+            deleteStoreKeyBestEffort(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId)),
+          ]);
+          return null;
+        }
+        const artwork = await buildPublicAgentArtworkSourceSnapshot(tx, agentId, now);
+        await Promise.all([
+          writeStoreJson(store, key, snapshot),
+          artwork
+            ? writeStoreJson(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId), artwork)
+            : deleteStoreKeyBestEffort(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId)),
+        ]);
+        return snapshot;
+      });
+
   if (!built) {
     const body = JSON.stringify(PUBLIC_AGENT_NOT_FOUND);
     return {
@@ -861,16 +1017,6 @@ export async function readPublicAgentProfileSnapshot(
       dbState,
       cacheablePublic: false,
     };
-  }
-
-  if (store.backend !== "disabled") {
-    const artwork = await buildPublicAgentArtworkSourceSnapshot(db, agentId, now);
-    await Promise.all([
-      writeStoreJson(store, key, built),
-      artwork
-        ? writeStoreJson(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId), artwork)
-        : Promise.resolve(),
-    ]);
   }
 
   const envelope = projectAgentEnvelope(built, gameKind);
@@ -1005,16 +1151,25 @@ export async function tryReadPublicAgentArtworkSource(
 }
 
 export async function backfillPublicAgentArtworkSource(
+  db: DrizzleDB,
   store: PublicProjectionStore,
-  snapshot: PublicAgentArtworkSourceSnapshot,
-): Promise<void> {
-  if (store.backend === "disabled") return;
-  assertPublicAgentArtworkSourceSnapshot(snapshot);
-  await writeStoreJson(
-    store,
-    PROFILE_PROJECTION_KEYS.agentArtworkById(snapshot.agentId),
-    snapshot,
-  );
+  agentId: string,
+  now = new Date(),
+): Promise<PublicAgentArtworkSourceSnapshot | null> {
+  if (!isValidPublicAgentId(agentId)) return null;
+  if (store.backend === "disabled") {
+    return buildPublicAgentArtworkSourceSnapshot(db, agentId, now);
+  }
+  const artKey = PROFILE_PROJECTION_KEYS.agentArtworkById(agentId);
+  return withProfileProjectionLock(db, "agent", agentId, async (tx) => {
+    const snapshot = await buildPublicAgentArtworkSourceSnapshot(tx, agentId, now);
+    if (!snapshot) {
+      await deleteStoreKeyBestEffort(store, artKey);
+      return null;
+    }
+    await writeStoreJson(store, artKey, snapshot);
+    return snapshot;
+  });
 }
 
 export async function readPublicPlayerProfileSnapshot(
@@ -1038,34 +1193,41 @@ export async function readPublicPlayerProfileSnapshot(
   }
 
   let cached: PublicPlayerProfileSnapshot | null = null;
+  let defaultSeasonBundle: PublicSeasonBundleSnapshot | null = null;
   let seasonsIndex: PublicSeasonsIndexSnapshot | null = null;
 
   if (store.backend !== "disabled") {
     if (parsed.kind === "public_id") {
       const publicId = parsed.value.toLowerCase();
-      [cached, seasonsIndex] = await Promise.all([
+      [cached, defaultSeasonBundle] = await Promise.all([
         readStoreJson(
           store,
           PROFILE_PROJECTION_KEYS.playerProfileByPublicId(publicId),
           isPublicPlayerProfileSnapshot,
         ),
-        readStoreJson(store, SEASONS_INDEX_KEY, isSeasonsIndexSnapshot),
+        readStoreJson(store, SEASONS_DEFAULT_BUNDLE_KEY, isSeasonDefaultBundleSnapshot),
       ]);
+      if (cached && !defaultSeasonBundle) {
+        seasonsIndex = await readStoreJson(store, SEASONS_INDEX_KEY, isSeasonsIndexSnapshot);
+      }
     } else {
       const handleKey = PROFILE_PROJECTION_KEYS.playerHandlePointer(parsed.value);
       const pointer = await readStoreJson(store, handleKey, isPublicPlayerHandlePointer);
       if (pointer && pointer.handle === parsed.value) {
-        const [candidate, index] = await Promise.all([
+        const [candidate, bundle] = await Promise.all([
           readStoreJson(
             store,
             PROFILE_PROJECTION_KEYS.playerProfileByPublicId(pointer.publicId),
             isPublicPlayerProfileSnapshot,
           ),
-          readStoreJson(store, SEASONS_INDEX_KEY, isSeasonsIndexSnapshot),
+          readStoreJson(store, SEASONS_DEFAULT_BUNDLE_KEY, isSeasonDefaultBundleSnapshot),
         ]);
         if (candidate && candidate.profile.identity.handle === parsed.value) {
           cached = candidate;
-          seasonsIndex = index;
+          defaultSeasonBundle = bundle;
+          if (!defaultSeasonBundle) {
+            seasonsIndex = await readStoreJson(store, SEASONS_INDEX_KEY, isSeasonsIndexSnapshot);
+          }
         } else {
           // Stale pointer (user renamed or became hidden); purge pointer and fall back to DB.
           await deleteStoreKeyBestEffort(store, handleKey);
@@ -1074,26 +1236,46 @@ export async function readPublicPlayerProfileSnapshot(
     }
   }
 
-  if (cached && !isPlayerSnapshotStaleForSeasonIndex(cached, seasonsIndex)) {
-    const envelope = projectPlayerEnvelope(cached, gameKind);
-    const body = JSON.stringify(envelope);
-    return {
-      data: envelope,
-      body,
-      etag: computeEtag(body),
-      source: "hit",
-      dbState: "bypassed",
-      cacheablePublic: false,
-    };
+  if (cached) {
+    const resolved = resolvePlayerSnapshotWithSeasonFreshness(
+      cached,
+      defaultSeasonBundle,
+      seasonsIndex,
+    );
+    if (resolved.status === "hit") {
+      const envelope = projectPlayerEnvelope(resolved.snapshot, gameKind);
+      const body = JSON.stringify(envelope);
+      return {
+        data: envelope,
+        body,
+        etag: computeEtag(body),
+        source: "hit",
+        dbState: "bypassed",
+        cacheablePublic: false,
+      };
+    }
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const now = options.now?.() ?? new Date();
-  const built = await buildPublicPlayerProfileSnapshot(db, identifier, now);
-  if (!built) {
-    const body = JSON.stringify(PUBLIC_PLAYER_NOT_FOUND);
+
+  if (store.backend === "disabled") {
+    const built = await buildPublicPlayerProfileSnapshotInternal(db, identifier, now, false);
+    if (!built) {
+      const body = JSON.stringify(PUBLIC_PLAYER_NOT_FOUND);
+      return {
+        data: PUBLIC_PLAYER_NOT_FOUND,
+        body,
+        etag: computeEtag(body),
+        source: "miss",
+        dbState,
+        cacheablePublic: false,
+      };
+    }
+    const envelope = projectPlayerEnvelope(built, gameKind);
+    const body = JSON.stringify(envelope);
     return {
-      data: PUBLIC_PLAYER_NOT_FOUND,
+      data: envelope,
       body,
       etag: computeEtag(body),
       source: "miss",
@@ -1102,34 +1284,117 @@ export async function readPublicPlayerProfileSnapshot(
     };
   }
 
-  if (store.backend !== "disabled") {
-    const writes: Array<Promise<unknown>> = [
-      writeStoreJson(
-        store,
-        PROFILE_PROJECTION_KEYS.playerProfileByPublicId(built.publicId),
-        built,
-      ),
-    ];
-    const currentHandle = normalizePublicPlayerHandleKey(built.profile.identity.handle);
-    if (currentHandle) {
-      const pointer: PublicPlayerHandlePointerSnapshot = {
-        schemaVersion: 1,
-        generatedAt: built.generatedAt,
-        handle: currentHandle,
-        publicId: built.publicId,
+  const resolveTargetPublicId = async (): Promise<string | null> => {
+    if (parsed.kind === "public_id") return parsed.value.toLowerCase();
+    const [row] = await db
+      .select({ publicId: schema.users.publicId })
+      .from(schema.users)
+      .where(eq(schema.users.handle, parsed.value))
+      .limit(1);
+    return row ? row.publicId.toLowerCase() : null;
+  };
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const targetPublicId = await resolveTargetPublicId();
+    if (!targetPublicId) {
+      if (parsed.kind === "handle") {
+        await deleteStoreKeyBestEffort(
+          store,
+          PROFILE_PROJECTION_KEYS.playerHandlePointer(parsed.value),
+        );
+      }
+      const body = JSON.stringify(PUBLIC_PLAYER_NOT_FOUND);
+      return {
+        data: PUBLIC_PLAYER_NOT_FOUND,
+        body,
+        etag: computeEtag(body),
+        source: "miss",
+        dbState,
+        cacheablePublic: false,
       };
-      assertPublicPlayerHandlePointer(pointer);
-      writes.push(
-        writeStoreJson(store, PROFILE_PROJECTION_KEYS.playerHandlePointer(currentHandle), pointer),
-      );
     }
-    await Promise.all(writes);
+
+    const lockedOutcome = await withProfileProjectionLock(
+      db,
+      "player",
+      targetPublicId,
+      async (tx) => {
+        const built = await buildPublicPlayerProfileSnapshotInternal(tx, targetPublicId, now, true);
+        if (!built) {
+          await deleteStoreKeyBestEffort(
+            store,
+            PROFILE_PROJECTION_KEYS.playerProfileByPublicId(targetPublicId),
+          );
+          if (parsed.kind === "handle") {
+            await deleteHandlePointerIfOwned(store, parsed.value, targetPublicId, (key) =>
+              deleteStoreKeyBestEffort(store, key),
+            );
+          }
+          return { kind: "not_found" as const };
+        }
+
+        const currentHandle = normalizePublicPlayerHandleKey(built.profile.identity.handle);
+        if (parsed.kind === "handle" && currentHandle !== parsed.value) {
+          await deleteHandlePointerIfOwned(store, parsed.value, targetPublicId, (key) =>
+            deleteStoreKeyBestEffort(store, key),
+          );
+          return { kind: "handle_moved" as const };
+        }
+
+        const writes: Array<Promise<unknown>> = [
+          writeStoreJson(
+            store,
+            PROFILE_PROJECTION_KEYS.playerProfileByPublicId(built.publicId),
+            built,
+          ),
+        ];
+        if (currentHandle) {
+          const pointer: PublicPlayerHandlePointerSnapshot = {
+            schemaVersion: 1,
+            generatedAt: built.generatedAt,
+            handle: currentHandle,
+            publicId: built.publicId,
+          };
+          assertPublicPlayerHandlePointer(pointer);
+          writes.push(
+            writeStoreJson(store, PROFILE_PROJECTION_KEYS.playerHandlePointer(currentHandle), pointer),
+          );
+        }
+        await Promise.all(writes);
+        return { kind: "found" as const, snapshot: built };
+      },
+    );
+
+    if (lockedOutcome.kind === "handle_moved") {
+      continue;
+    }
+    if (lockedOutcome.kind === "not_found") {
+      const body = JSON.stringify(PUBLIC_PLAYER_NOT_FOUND);
+      return {
+        data: PUBLIC_PLAYER_NOT_FOUND,
+        body,
+        etag: computeEtag(body),
+        source: "miss",
+        dbState,
+        cacheablePublic: false,
+      };
+    }
+
+    const envelope = projectPlayerEnvelope(lockedOutcome.snapshot, gameKind);
+    const body = JSON.stringify(envelope);
+    return {
+      data: envelope,
+      body,
+      etag: computeEtag(body),
+      source: "miss",
+      dbState,
+      cacheablePublic: false,
+    };
   }
 
-  const envelope = projectPlayerEnvelope(built, gameKind);
-  const body = JSON.stringify(envelope);
+  const body = JSON.stringify(PUBLIC_PLAYER_NOT_FOUND);
   return {
-    data: envelope,
+    data: PUBLIC_PLAYER_NOT_FOUND,
     body,
     etag: computeEtag(body),
     source: "miss",
@@ -1274,6 +1539,56 @@ export async function resolveSeasonProfileParticipants(
   };
 }
 
+export async function resolveChampionshipAwardProfileParticipants(
+  db: DrizzleDB,
+  eventId: string,
+): Promise<{ agentIds: string[]; userIds: string[] }> {
+  const allocations = await db
+    .select({ id: schema.championshipAwardAllocations.id })
+    .from(schema.championshipAwardAllocations)
+    .where(eq(schema.championshipAwardAllocations.eventId, eventId));
+  const allocationIds = allocations.map((row) => row.id);
+
+  // Include revoked grants so former recipients whose championship awards were
+  // superseded during a correction or pending replay have their cached profiles rebuilt.
+  const grantPredicate = allocationIds.length > 0
+    ? or(
+        eq(schema.awardGrants.sourceEventId, eventId),
+        inArray(schema.awardGrants.allocationId, allocationIds),
+      )
+    : eq(schema.awardGrants.sourceEventId, eventId);
+
+  const grants = await db
+    .select({
+      agentId: schema.awardGrants.agentId,
+      accountId: schema.awardGrants.accountId,
+    })
+    .from(schema.awardGrants)
+    .where(grantPredicate);
+
+  const agentIdSet = new Set<string>();
+  const userIdSet = new Set<string>();
+  for (const grant of grants) {
+    if (grant.agentId) agentIdSet.add(grant.agentId);
+    if (grant.accountId) userIdSet.add(grant.accountId);
+  }
+
+  if (agentIdSet.size > 0) {
+    const owners = await db
+      .select({ userId: schema.agentProfiles.userId })
+      .from(schema.agentProfiles)
+      .where(inArray(schema.agentProfiles.id, [...agentIdSet]));
+    for (const row of owners) {
+      if (row.userId) userIdSet.add(row.userId);
+    }
+  }
+
+  return {
+    agentIds: [...agentIdSet].sort(),
+    userIds: [...userIdSet].sort(),
+  };
+}
+
 export async function refreshAgentProfileProjection(
   db: DrizzleDB,
   store: PublicProjectionStore,
@@ -1283,35 +1598,39 @@ export async function refreshAgentProfileProjection(
 ): Promise<ProfileRefreshMutationCounts> {
   const updatedKeys: string[] = [];
   const deletedKeys: string[] = [];
-  if (!isValidPublicAgentId(agentId)) return { updatedKeys, deletedKeys };
+  if (!isValidPublicAgentId(agentId) || store.backend === "disabled") {
+    return { updatedKeys, deletedKeys };
+  }
 
   const agentKey = PROFILE_PROJECTION_KEYS.agentProfileById(agentId);
   const artKey = PROFILE_PROJECTION_KEYS.agentArtworkById(agentId);
 
-  if (options.purgeFirst) {
-    await Promise.all([store.delete(agentKey), store.delete(artKey)]);
-    deletedKeys.push(agentKey, artKey);
-  }
-
-  const [snapshot, artwork] = await Promise.all([
-    buildPublicAgentProfileSnapshot(db, agentId, now),
-    buildPublicAgentArtworkSourceSnapshot(db, agentId, now),
-  ]);
-
-  if (snapshot) {
-    await store.put(agentKey, JSON.stringify(snapshot));
-    updatedKeys.push(agentKey);
-    if (artwork) {
-      await store.put(artKey, JSON.stringify(artwork));
-      updatedKeys.push(artKey);
-    } else if (!options.purgeFirst) {
-      await store.delete(artKey);
-      deletedKeys.push(artKey);
+  await withProfileProjectionLock(db, "agent", agentId, async (tx) => {
+    if (options.purgeFirst) {
+      await Promise.all([store.delete(agentKey), store.delete(artKey)]);
+      deletedKeys.push(agentKey, artKey);
     }
-  } else if (!options.purgeFirst) {
-    await Promise.all([store.delete(agentKey), store.delete(artKey)]);
-    deletedKeys.push(agentKey, artKey);
-  }
+
+    const [snapshot, artwork] = await Promise.all([
+      buildPublicAgentProfileSnapshotInternal(tx, agentId, now, true),
+      buildPublicAgentArtworkSourceSnapshot(tx, agentId, now),
+    ]);
+
+    if (snapshot) {
+      await store.put(agentKey, JSON.stringify(snapshot));
+      updatedKeys.push(agentKey);
+      if (artwork) {
+        await store.put(artKey, JSON.stringify(artwork));
+        updatedKeys.push(artKey);
+      } else if (!options.purgeFirst) {
+        await store.delete(artKey);
+        deletedKeys.push(artKey);
+      }
+    } else if (!options.purgeFirst) {
+      await Promise.all([store.delete(agentKey), store.delete(artKey)]);
+      deletedKeys.push(agentKey, artKey);
+    }
+  });
 
   return { updatedKeys, deletedKeys };
 }
@@ -1346,93 +1665,126 @@ export async function refreshPlayerProfileProjection(
   const prevHandle = normalizePublicPlayerHandleKey(target.previousHandle);
   const knownPublicId = normalizePublicPlayerUuid(target.userPublicId);
 
-  if (options.purgeFirst) {
-    if (knownPublicId) {
-      await delOnce(PROFILE_PROJECTION_KEYS.playerProfileByPublicId(knownPublicId));
-    }
-    if (prevHandle) {
-      await delOnce(PROFILE_PROJECTION_KEYS.playerHandlePointer(prevHandle));
-    }
+  if (store.backend === "disabled") {
+    return {
+      updatedKeys,
+      deletedKeys,
+      resolvedUserId: target.userId ?? null,
+      resolvedPublicId: knownPublicId,
+      isPubliclyVisible: false,
+    };
   }
 
-  let user: {
-    id: string;
-    publicId: string;
-    handle: string | null;
-    deletedAt: string | null;
-    walletAddress: string | null;
-  } | undefined;
-
-  if (target.userId || knownPublicId) {
-    const predicate = target.userId && knownPublicId
-      ? or(eq(schema.users.id, target.userId), eq(schema.users.publicId, knownPublicId))
-      : target.userId
-        ? eq(schema.users.id, target.userId)
-        : eq(schema.users.publicId, knownPublicId!);
-    [user] = await db
-      .select({
-        id: schema.users.id,
-        publicId: schema.users.publicId,
-        handle: schema.users.handle,
-        deletedAt: schema.users.deletedAt,
-        walletAddress: schema.users.walletAddress,
-      })
+  let lockPublicId = knownPublicId;
+  if (!lockPublicId && target.userId) {
+    const [lookup] = await db
+      .select({ publicId: schema.users.publicId })
       .from(schema.users)
-      .where(predicate)
+      .where(eq(schema.users.id, target.userId))
       .limit(1);
+    lockPublicId = lookup ? lookup.publicId.toLowerCase() : null;
   }
 
-  const resolvedPublicId = user ? user.publicId.toLowerCase() : knownPublicId;
-  const isVisible = Boolean(
-    user && !user.deletedAt && !isImportedSyntheticPlayer(user.walletAddress),
-  );
-  const currentHandle = isVisible ? normalizePublicPlayerHandleKey(user?.handle) : null;
-
-  if (prevHandle && prevHandle !== currentHandle) {
-    await delOnce(PROFILE_PROJECTION_KEYS.playerHandlePointer(prevHandle));
-  }
-
-  if (isVisible && resolvedPublicId) {
-    const snapshot = await buildPublicPlayerProfileSnapshot(db, resolvedPublicId, now);
-    if (snapshot) {
-      const profileKey = PROFILE_PROJECTION_KEYS.playerProfileByPublicId(resolvedPublicId);
-      await store.put(profileKey, JSON.stringify(snapshot));
-      updatedKeys.push(profileKey);
-      if (currentHandle) {
-        const pointer: PublicPlayerHandlePointerSnapshot = {
-          schemaVersion: 1,
-          generatedAt: snapshot.generatedAt,
-          handle: currentHandle,
-          publicId: resolvedPublicId,
-        };
-        assertPublicPlayerHandlePointer(pointer);
-        const handleKey = PROFILE_PROJECTION_KEYS.playerHandlePointer(currentHandle);
-        await store.put(handleKey, JSON.stringify(pointer));
-        updatedKeys.push(handleKey);
+  const executeLocked = async (tx: ProfileProjectionReadDB, inTransaction: boolean) => {
+    const resolvedPublicId = lockPublicId;
+    if (options.purgeFirst) {
+      if (resolvedPublicId) {
+        await delOnce(PROFILE_PROJECTION_KEYS.playerProfileByPublicId(resolvedPublicId));
       }
-      return {
-        updatedKeys,
-        deletedKeys,
-        resolvedUserId: user!.id,
-        resolvedPublicId,
-        isPubliclyVisible: true,
-      };
+      if (prevHandle) {
+        await deleteHandlePointerIfOwned(store, prevHandle, resolvedPublicId, delOnce);
+      }
     }
-  }
 
-  if (resolvedPublicId) {
-    await delOnce(PROFILE_PROJECTION_KEYS.playerProfileByPublicId(resolvedPublicId));
-  }
-  const dbHandle = normalizePublicPlayerHandleKey(user?.handle);
-  if (dbHandle) {
-    await delOnce(PROFILE_PROJECTION_KEYS.playerHandlePointer(dbHandle));
-  }
+    let user: {
+      id: string;
+      publicId: string;
+      handle: string | null;
+      deletedAt: string | null;
+      walletAddress: string | null;
+    } | undefined;
 
-  return {
-    updatedKeys,
-    deletedKeys,
-    resolvedUserId: user?.id ?? target.userId ?? null,
-    resolvedPublicId,
-    isPubliclyVisible: false,
+    if (target.userId || resolvedPublicId) {
+      const predicate = target.userId && resolvedPublicId
+        ? or(eq(schema.users.id, target.userId), eq(schema.users.publicId, resolvedPublicId))
+        : target.userId
+          ? eq(schema.users.id, target.userId)
+          : eq(schema.users.publicId, resolvedPublicId!);
+      [user] = await tx
+        .select({
+          id: schema.users.id,
+          publicId: schema.users.publicId,
+          handle: schema.users.handle,
+          deletedAt: schema.users.deletedAt,
+          walletAddress: schema.users.walletAddress,
+        })
+        .from(schema.users)
+        .where(predicate)
+        .limit(1);
+    }
+
+    const finalPublicId = user ? user.publicId.toLowerCase() : resolvedPublicId;
+    const isVisible = Boolean(
+      user && !user.deletedAt && !isImportedSyntheticPlayer(user.walletAddress),
+    );
+    const currentHandle = isVisible ? normalizePublicPlayerHandleKey(user?.handle) : null;
+
+    if (prevHandle && prevHandle !== currentHandle) {
+      await deleteHandlePointerIfOwned(store, prevHandle, finalPublicId, delOnce);
+    }
+
+    if (isVisible && finalPublicId) {
+      const snapshot = await buildPublicPlayerProfileSnapshotInternal(
+        tx,
+        finalPublicId,
+        now,
+        inTransaction,
+      );
+      if (snapshot) {
+        const profileKey = PROFILE_PROJECTION_KEYS.playerProfileByPublicId(finalPublicId);
+        await store.put(profileKey, JSON.stringify(snapshot));
+        updatedKeys.push(profileKey);
+        if (currentHandle) {
+          const pointer: PublicPlayerHandlePointerSnapshot = {
+            schemaVersion: 1,
+            generatedAt: snapshot.generatedAt,
+            handle: currentHandle,
+            publicId: finalPublicId,
+          };
+          assertPublicPlayerHandlePointer(pointer);
+          const handleKey = PROFILE_PROJECTION_KEYS.playerHandlePointer(currentHandle);
+          await store.put(handleKey, JSON.stringify(pointer));
+          updatedKeys.push(handleKey);
+        }
+        return {
+          updatedKeys,
+          deletedKeys,
+          resolvedUserId: user!.id,
+          resolvedPublicId: finalPublicId,
+          isPubliclyVisible: true,
+        };
+      }
+    }
+
+    if (finalPublicId) {
+      await delOnce(PROFILE_PROJECTION_KEYS.playerProfileByPublicId(finalPublicId));
+    }
+    const dbHandle = normalizePublicPlayerHandleKey(user?.handle);
+    if (dbHandle) {
+      await deleteHandlePointerIfOwned(store, dbHandle, finalPublicId, delOnce);
+    }
+
+    return {
+      updatedKeys,
+      deletedKeys,
+      resolvedUserId: user?.id ?? target.userId ?? null,
+      resolvedPublicId: finalPublicId,
+      isPubliclyVisible: false,
+    };
   };
+
+  if (lockPublicId) {
+    return withProfileProjectionLock(db, "player", lockPublicId, (tx) => executeLocked(tx, true));
+  }
+  return executeLocked(db, false);
 }

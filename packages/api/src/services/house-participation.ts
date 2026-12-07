@@ -28,6 +28,14 @@ export async function readHouseParticipation(db: DrizzleDB, ownerId: string, opt
   });
 }
 
+export async function readHouseParticipationInTransaction(
+  db: Pick<DrizzleDB, "select" | "selectDistinctOn">,
+  ownerId: string,
+  options: ParticipationOptions = {},
+): Promise<HouseParticipation[]> {
+  return readParticipationSnapshot(db, ownerId, options);
+}
+
 type HistoryCursor = { gameKind: ParticipationFilter; hasInstant: boolean; epoch: string; gameId: string; playerId: string };
 
 export function parseHistoryCursor(raw: string): HistoryCursor | null {
