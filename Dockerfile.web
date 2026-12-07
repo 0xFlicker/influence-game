@@ -12,7 +12,9 @@ COPY packages/api/package.json packages/api/
 COPY packages/engine/package.json packages/engine/
 COPY packages/prompt-lab-protocol/package.json packages/prompt-lab-protocol/
 COPY packages/made-for-video/package.json packages/made-for-video/
-RUN bun install --frozen-lockfile
+# Serialize lifecycle scripts so concurrent ARM64 node-gyp builds (bufferutil,
+# utf-8-validate) do not race on shared /root/.cache/node-gyp header extraction.
+RUN bun install --frozen-lockfile --concurrent-scripts=1
 
 # Build Next.js
 FROM base AS build

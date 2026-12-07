@@ -12,7 +12,9 @@ COPY packages/engine/package.json packages/engine/
 COPY packages/prompt-lab-protocol/package.json packages/prompt-lab-protocol/
 COPY packages/made-for-video/package.json packages/made-for-video/
 COPY packages/web/package.json packages/web/
-RUN bun install --frozen-lockfile --linker=isolated
+# Serialize lifecycle scripts so concurrent ARM64 node-gyp builds (bufferutil,
+# utf-8-validate) do not race on shared /root/.cache/node-gyp header extraction.
+RUN bun install --frozen-lockfile --linker=isolated --concurrent-scripts=1
 # Preserve Sharp and its locked native dependency closure outside the JS bundle.
 RUN mkdir /sharp-runtime \
   && cp -RL "$(dirname "$(readlink -f packages/api/node_modules/sharp)")/." /sharp-runtime/
