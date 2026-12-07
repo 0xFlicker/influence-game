@@ -61,7 +61,22 @@ export function SeasonLoadingState({
 }) {
   const waitStage = useColdStartStage(true, thresholds);
 
-  const copy = seasonLoadingCopy(waitStage, phase, seasonName);
+  const initialCopy = seasonLoadingCopy("initial", phase, seasonName);
+  const wakingCopy = seasonLoadingCopy("waking", phase, seasonName);
+  const extendedCopy = seasonLoadingCopy("extended", phase, seasonName);
+  const copy = waitStage === "extended" ? extendedCopy : waitStage === "waking" ? wakingCopy : initialCopy;
+  const reserveHeadings =
+    waitStage === "extended"
+      ? [initialCopy.heading, wakingCopy.heading]
+      : waitStage === "waking"
+        ? [initialCopy.heading, extendedCopy.heading]
+        : [wakingCopy.heading, extendedCopy.heading];
+  const reserveDetails =
+    waitStage === "extended"
+      ? [initialCopy.detail, wakingCopy.detail]
+      : waitStage === "waking"
+        ? [initialCopy.detail, extendedCopy.detail]
+        : [wakingCopy.detail, extendedCopy.detail];
 
   return (
     <div
@@ -81,8 +96,20 @@ export function SeasonLoadingState({
             <HouseWakeEmblem size="md" stage={waitStage} />
             <div className={styles.loadingStatusBody}>
               <p className={styles.loadingEyebrow}>The House · Season Ledger</p>
-              <h1>{copy.heading}</h1>
-              <p className={styles.loadingDetail}>{copy.detail}</p>
+              <div
+                className={styles.loadingHeadingSlot}
+                data-reserve-a={reserveHeadings[0]}
+                data-reserve-b={reserveHeadings[1]}
+              >
+                <h1>{copy.heading}</h1>
+              </div>
+              <div
+                className={styles.loadingDetailSlot}
+                data-reserve-a={reserveDetails[0]}
+                data-reserve-b={reserveDetails[1]}
+              >
+                <p className={styles.loadingDetail}>{copy.detail}</p>
+              </div>
               <HouseWakeCadence
                 stage={waitStage}
                 labels={["Season archive", "Roster & standings", "Opening room"]}

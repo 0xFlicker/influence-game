@@ -213,6 +213,18 @@ export function HouseColdStartState({
   const heading = stage === "extended" ? extendedTitle : stage === "waking" ? wakingTitle : title;
   const copy = stage === "extended" ? extendedDetail : stage === "waking" ? wakingDetail : detail;
   const isWaking = stage !== "initial";
+  const reserveTitles =
+    stage === "extended"
+      ? [title, wakingTitle]
+      : stage === "waking"
+        ? [title, extendedTitle]
+        : [wakingTitle, extendedTitle];
+  const reserveDetails =
+    stage === "extended"
+      ? [detail, wakingDetail]
+      : stage === "waking"
+        ? [detail, extendedDetail]
+        : [wakingDetail, extendedDetail];
 
   return (
     <div
@@ -232,15 +244,33 @@ export function HouseColdStartState({
           <div className={styles.panelBody}>
             <div className={styles.headerRow}>
               <p className={styles.eyebrow}>{eyebrow}</p>
-              {isWaking && (
+              {isWaking ? (
                 <span className={styles.wakeBadge} data-testid="house-cold-start-badge">
                   <span className={styles.wakeDot} aria-hidden="true" />
                   Cold start · Waking archive
                 </span>
+              ) : (
+                <span
+                  className={styles.wakeBadgeReserve}
+                  aria-hidden="true"
+                  data-reserve="Cold start · Waking archive"
+                />
               )}
             </div>
-            <h1 className={styles.heading}>{heading}</h1>
-            <p className={styles.detail}>{copy}</p>
+            <div
+              className={styles.headingSlot}
+              data-reserve-a={reserveTitles[0]}
+              data-reserve-b={reserveTitles[1]}
+            >
+              <h1 className={styles.heading}>{heading}</h1>
+            </div>
+            <div
+              className={styles.detailSlot}
+              data-reserve-a={reserveDetails[0]}
+              data-reserve-b={reserveDetails[1]}
+            >
+              <p className={styles.detail}>{copy}</p>
+            </div>
             <HouseWakeCadence stage={stage} />
           </div>
         </div>
@@ -334,6 +364,25 @@ function ActiveHouseWakeNotice({
   }
 
   if (variant === "bar") {
+    const initialBarTitle = initialLabel ?? `Loading ${subject}…`;
+    const wakingBarTitle = "Waking The House…";
+    const extendedBarTitle = "Almost ready…";
+    const initialBarDetail = "Preparing the room.";
+    const wakingBarDetail = `The House rests between visits. Bringing ${subject} online (~15s).`;
+    const extendedBarDetail = `Still opening the doors after quiet hours — ${subject} will appear automatically.`;
+    const activeBarTitle = isExtended ? extendedBarTitle : isWaking ? wakingBarTitle : initialBarTitle;
+    const activeBarDetail = isExtended ? extendedBarDetail : isWaking ? wakingBarDetail : initialBarDetail;
+    const reserveBarTitles = isExtended
+      ? [initialBarTitle, wakingBarTitle]
+      : isWaking
+        ? [initialBarTitle, extendedBarTitle]
+        : [wakingBarTitle, extendedBarTitle];
+    const reserveBarDetails = isExtended
+      ? [initialBarDetail, wakingBarDetail]
+      : isWaking
+        ? [initialBarDetail, extendedBarDetail]
+        : [wakingBarDetail, extendedBarDetail];
+
     return (
       <div
         className={isWaking ? `${styles.reservedBar} ${styles.reservedBarWaking}` : styles.reservedBar}
@@ -344,26 +393,28 @@ function ActiveHouseWakeNotice({
       >
         <HouseWakeEmblem size="sm" stage={stage} />
         <div className={styles.reservedBarText}>
-          <span className={styles.reservedBarTitle}>
-            {isExtended
-              ? "Almost ready…"
-              : isWaking
-                ? "Waking The House…"
-                : initialLabel ?? `Loading ${subject}…`}
+          <span
+            className={styles.reservedBarTitleSlot}
+            data-reserve-a={reserveBarTitles[0]}
+            data-reserve-b={reserveBarTitles[1]}
+          >
+            <span className={styles.reservedBarTitle}>{activeBarTitle}</span>
           </span>
-          <span className={styles.reservedBarDetail}>
-            {isExtended
-              ? `Still opening the doors after quiet hours — ${subject} will appear automatically.`
-              : isWaking
-                ? `The House rests between visits. Bringing ${subject} online (~15s).`
-                : "Preparing the room."}
+          <span
+            className={styles.reservedBarDetailSlot}
+            data-reserve-a={reserveBarDetails[0]}
+            data-reserve-b={reserveBarDetails[1]}
+          >
+            <span className={styles.reservedBarDetail}>{activeBarDetail}</span>
           </span>
         </div>
-        {isWaking && (
+        {isWaking ? (
           <span className={styles.wakeBadge}>
             <span className={styles.wakeDot} aria-hidden="true" />
             Cold start
           </span>
+        ) : (
+          <span className={styles.wakeBadgeReserve} aria-hidden="true" data-reserve="Cold start" />
         )}
       </div>
     );

@@ -54,7 +54,8 @@
   text-transform: uppercase;
 }
 
-.wakeBadge {
+.wakeBadge,
+.wakeBadgeReserve {
   display: inline-flex;
   align-items: center;
   gap: 0.42rem;
@@ -69,6 +70,23 @@
   white-space: nowrap;
 }
 
+.wakeBadgeReserve {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.wakeBadgeReserve::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+}
+
+.wakeBadgeReserve::after {
+  content: attr(data-reserve);
+}
+
 .wakeDot {
   width: 6px;
   height: 6px;
@@ -78,7 +96,46 @@
   animation: wakePulse 1.8s ease-in-out infinite;
 }
 
-.heading {
+/* CSS Grid sizer holds all 3 stage strings simultaneously (via ::before/::after)
+   so line wraps across initial -> waking -> extended produce 0px vertical shift
+   at every viewport width (including 360px mobile) and font zoom level. */
+.headingSlot,
+.detailSlot {
+  display: grid;
+  align-items: start;
+}
+
+.headingSlot > *,
+.headingSlot::before,
+.headingSlot::after,
+.detailSlot > *,
+.detailSlot::before,
+.detailSlot::after {
+  grid-area: 1 / 1;
+}
+
+.headingSlot::before,
+.headingSlot::after,
+.detailSlot::before,
+.detailSlot::after {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.headingSlot::before,
+.detailSlot::before {
+  content: attr(data-reserve-a);
+}
+
+.headingSlot::after,
+.detailSlot::after {
+  content: attr(data-reserve-b);
+}
+
+.heading,
+.headingSlot::before,
+.headingSlot::after {
   margin: 0;
   color: #f4efe6;
   font-family: var(--font-display, Georgia, serif);
@@ -89,14 +146,17 @@
   text-wrap: balance;
 }
 
-.panelCompact .heading {
+.panelCompact .heading,
+.panelCompact .headingSlot::before,
+.panelCompact .headingSlot::after {
   font-size: clamp(1.3rem, 2.2vw, 1.8rem);
 }
 
-.detail {
+.detail,
+.detailSlot::before,
+.detailSlot::after {
   margin: 0;
   max-width: 56ch;
-  min-height: 3.1em;
   color: #cfc6b8;
   font-size: 0.94rem;
   line-height: 1.55;
@@ -251,20 +311,56 @@
 .reservedBarText {
   min-width: 0;
   flex: 1;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.15rem 0.65rem;
+  display: grid;
+  gap: 0.15rem;
 }
 
-.reservedBarTitle {
+.reservedBarTitleSlot,
+.reservedBarDetailSlot {
+  display: grid;
+  align-items: start;
+}
+
+.reservedBarTitleSlot > *,
+.reservedBarTitleSlot::before,
+.reservedBarTitleSlot::after,
+.reservedBarDetailSlot > *,
+.reservedBarDetailSlot::before,
+.reservedBarDetailSlot::after {
+  grid-area: 1 / 1;
+}
+
+.reservedBarTitleSlot::before,
+.reservedBarTitleSlot::after,
+.reservedBarDetailSlot::before,
+.reservedBarDetailSlot::after {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.reservedBarTitleSlot::before,
+.reservedBarDetailSlot::before {
+  content: attr(data-reserve-a);
+}
+
+.reservedBarTitleSlot::after,
+.reservedBarDetailSlot::after {
+  content: attr(data-reserve-b);
+}
+
+.reservedBarTitle,
+.reservedBarTitleSlot::before,
+.reservedBarTitleSlot::after {
   color: #f4efe6;
   font-size: 0.86rem;
   font-weight: 600;
-  white-space: nowrap;
+  line-height: 1.3;
 }
 
-.reservedBarDetail {
+.reservedBarDetail,
+.reservedBarDetailSlot::before,
+.reservedBarDetailSlot::after {
   color: #c5baa8;
   font-size: 0.8rem;
   line-height: 1.4;
@@ -275,9 +371,7 @@
   display: flex;
   align-items: center;
   gap: 0.7rem;
-  height: 100%;
-  min-height: 3.75rem;
-  max-height: 4.625rem;
+  height: 68px;
   padding: 0.5rem 0.75rem;
   border: 1px solid rgba(226, 189, 126, 0.24);
   border-left: 2px solid #d8b575;

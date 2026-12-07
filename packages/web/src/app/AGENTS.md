@@ -54,8 +54,8 @@ Layout jumps during `SSR → auth hydration → initial loading → cold-start w
   - Inside loading skeletons, use `<HouseWakeNotice active variant="bar" ... />` so the status bar height is reserved from frame 0 and upgrades in place at the wake threshold with 0px shift.
   - Inside fixed-height grid slots (like `/seasons` `.entrySelection`), use `<HouseWakeNotice active variant="slot" ... />` inside an already-reserved track so the grid child count never changes.
   - Inside an already-rendered masthead (like `/dashboard`), place wake status inline inside an existing fixed-height subline (`min-height: 28px`) rather than pushing columns downward.
-- **Keep `HouseColdStartState` vertically fixed across stages:**
-  - Reserve `min-height` on `.headerRow`, `.detail`, and `.panel` so adding the `Cold start` badge or switching copy from `initial` → `waking` → `extended` causes 0px shift to sibling content below.
+- **Keep `HouseColdStartState`, `SeasonLoadingState`, and `HouseWakeNotice` vertically fixed across stages at every viewport width:**
+  - Do not rely on guessed `min-height` values when copy length changes across `initial` → `waking` → `extended` (especially at 360px mobile where word wraps double). Reserve the exact union of all three stages using a CSS Grid `1 / 1` cell whose invisible `::before` / `::after` (`content: attr(data-reserve-a/b); visibility: hidden`) hold the inactive stage strings and an invisible badge sizer reserves the `Cold start` badge wrap, so all three stages measure identically (`Δ 0px`) at every screen width and font zoom level without duplicating DOM text or screen-reader announcements.
 - **Reserve list & card footprints:**
   - When hydrating async lists (e.g., `/` Recently Finished, `/dashboard` agent bench & history), render skeleton cards/rows matching the real item heights rather than a single line of loading text.
   - Use `font-variant-numeric: tabular-nums` on dynamic counters, countdowns, and standings, and explicit `aspect-ratio` on media/artwork frames.

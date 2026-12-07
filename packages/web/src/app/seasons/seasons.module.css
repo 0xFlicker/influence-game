@@ -327,7 +327,38 @@
   text-transform: uppercase;
   color: #d8b575;
 }
+.loadingHeadingSlot,
+.loadingDetailSlot {
+  display: grid;
+  align-items: start;
+}
+.loadingHeadingSlot > *,
+.loadingHeadingSlot::before,
+.loadingHeadingSlot::after,
+.loadingDetailSlot > *,
+.loadingDetailSlot::before,
+.loadingDetailSlot::after {
+  grid-area: 1 / 1;
+}
+.loadingHeadingSlot::before,
+.loadingHeadingSlot::after,
+.loadingDetailSlot::before,
+.loadingDetailSlot::after {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+.loadingHeadingSlot::before,
+.loadingDetailSlot::before {
+  content: attr(data-reserve-a);
+}
+.loadingHeadingSlot::after,
+.loadingDetailSlot::after {
+  content: attr(data-reserve-b);
+}
 .loadingStatus h1,
+.loadingHeadingSlot::before,
+.loadingHeadingSlot::after,
 .loadingErrorCard h1 {
   margin: 0 0 14px;
   font: 600 clamp(32px, 3.4vw, 56px) / 1.05 Georgia, serif;
@@ -335,9 +366,10 @@
   letter-spacing: .01em;
   text-wrap: balance;
 }
-.loadingDetail {
+.loadingDetail,
+.loadingDetailSlot::before,
+.loadingDetailSlot::after {
   margin: 0 0 18px;
-  min-height: 3.3em;
   font-size: 15px;
   line-height: 1.65;
   color: #d3c5ae;
@@ -554,10 +586,14 @@
     gap: 12px;
   }
   .loadingStatus h1,
+  .loadingHeadingSlot::before,
+  .loadingHeadingSlot::after,
   .loadingErrorCard h1 {
     font-size: 34px;
   }
-  .loadingDetail {
+  .loadingDetail,
+  .loadingDetailSlot::before,
+  .loadingDetailSlot::after {
     font-size: 14px;
   }
   .loadingSectionHeader {

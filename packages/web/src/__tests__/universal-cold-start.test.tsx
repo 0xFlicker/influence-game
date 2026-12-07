@@ -202,6 +202,11 @@ describe("shared cold-start UI primitives and polling discipline", () => {
     // Bespoke chamber-lantern SVG emblem and 3-beat cadence replace the old looping progress bar.
     expect(root.querySelector("svg")).toBeTruthy();
     expect(root.querySelectorAll("ol li")).toHaveLength(3);
+    // Inactive stage headings and copy are reserved via data-reserve-a/b for 0px reflow on mobile word wraps.
+    const reserveSlots = root.querySelectorAll("[data-reserve-a][data-reserve-b]");
+    expect(reserveSlots).toHaveLength(2);
+    expect(reserveSlots[0]?.getAttribute("data-reserve-a")).toBe("Opening your dashboard…");
+    expect(reserveSlots[0]?.getAttribute("data-reserve-b")).toBe("Almost ready…");
   });
 
   test("HouseWakeNotice bar and slot variants reserve a stable container across initial -> waking transitions", async () => {
