@@ -52,7 +52,8 @@
    the full-body agent cutout cleanly on the right. */
 .seasonMasthead {
   margin-top: 150px;
-  min-height: 640px;
+  min-height: 654px;
+  padding: 30px clamp(20px, 3vw, 52px);
   display: block;
 }
 .mastheadColumn {
@@ -60,7 +61,7 @@
   z-index: 2;
   width: min(46%, 480px);
   min-width: 0;
-  min-height: 580px;
+  min-height: 592px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -95,11 +96,12 @@
 @media (max-width: 600px) {
   .seasonMasthead {
     margin-top: 130px;
-    min-height: 606px;
+    min-height: 628px;
+    padding: 25px 18px;
   }
   .mastheadColumn {
     width: 100%;
-    min-height: 556px;
+    min-height: 576px;
     gap: 16px;
   }
   .mastheadColumn .seasonIdentity {
@@ -357,7 +359,8 @@
 }
 .loadingMasthead {
   margin-top: 150px;
-  min-height: 640px;
+  min-height: 654px;
+  padding: 30px clamp(20px, 3vw, 52px);
   display: block;
 }
 .loadingMasthead[data-intake-expected="false"] {
@@ -622,7 +625,7 @@
 @media (max-width: 600px) {
   .loadingMasthead {
     margin-top: 130px;
-    min-height: 606px;
+    min-height: 628px;
     padding: 25px 18px;
   }
   .loadingMasthead[data-intake-expected="false"] {

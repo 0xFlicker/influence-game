@@ -236,6 +236,9 @@ for (const viewport of VIEWPORTS) {
     const liveLoadingHeroRect = await getRect(
       page.getByTestId("season-loading-state").locator("section").first(),
     );
+    const liveLoadingEnrollmentRect = await getRect(
+      page.getByTestId("season-loading-enrollment"),
+    );
 
     releaseSnapshot();
 
@@ -248,7 +251,9 @@ for (const viewport of VIEWPORTS) {
     expect(rectsOverlap(identityRect, enrollmentRect)).toBe(false);
     expect(enrollmentRect.y).toBeGreaterThanOrEqual(identityRect.bottom - 1);
     expect(Math.abs(loadedHeroRect.y - liveLoadingHeroRect.y)).toBeLessThanOrEqual(2);
-    expect(Math.abs(loadedHeroRect.height - liveLoadingHeroRect.height)).toBeLessThanOrEqual(24);
+    expect(Math.abs(loadedHeroRect.height - liveLoadingHeroRect.height)).toBeLessThanOrEqual(2);
+    expect(Math.abs(enrollmentRect.y - liveLoadingEnrollmentRect.y)).toBeLessThanOrEqual(2);
+    expect(Math.abs(enrollmentRect.height - liveLoadingEnrollmentRect.height)).toBeLessThanOrEqual(2);
     expect(pageErrors).toEqual([]);
     if (process.env.CAPTURE_COLD_START_SHOTS && (viewport.name === "wide-1440" || viewport.name === "mobile-360")) {
       await page.screenshot({ path: join(process.env.CAPTURE_COLD_START_SHOTS, `seasons-loaded-${viewport.name}.png`) });
