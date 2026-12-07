@@ -1,0 +1,16 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart TB
+  accTitle: Dual-speed read path: S3 public read projections and graceful Aurora cold-wake
+  accDescr: Top fast path serves /, /seasons, /games, and settled game metadata directly from CloudFront and S3 public-read-projections/v1/ with zero database queries so Aurora stays at 0.0 ACU. Bottom dynamic path uses coalesced database-wake probing, structured 503 database_waking responses, and zero-reflow client wake transitions.
+
+  subgraph FastPath["Fast Path: Public S3 Read Projections (0 SQL Queries)"]
+    CF["CloudFront Edge Cache"] --> DeferredGate["Deferred-Wake API Gate (X-House-Projection: hit)"]
+    DeferredGate --> InstantSSR["Instant Next.js SSR (/seasons, /games, /)"]
+    Mutation["Post-Commit Domain Mutations + SQS Refresh"] -.-> DeferredGate
+  end
+
+  subgraph WakePath["Dynamic Path: Coalesced Aurora 0-ACU Wake"]
+    WakeProbe["Coalesced Wake Controller (42s budget, 50s warm window)"] --> Structured503["Structured HTTP 503 (database_waking, Retry-After: 3)"]
+    Structured503 --> SafeRetry["Auto-Retry Safe GET/HEAD (Idle Pollers Removed)"]
+    SafeRetry --> ZeroReflow["Zero-Reflow House Chamber Beacon UI"]
+  end
