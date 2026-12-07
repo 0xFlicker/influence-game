@@ -6,6 +6,7 @@ import { ChampionshipError } from "../services/championships.js";
 import { retryFailedGame } from "../services/game-retry.js";
 import { assertGameLaunchConfigured, launchExactGame } from "../services/game-launch.js";
 import { tryRefreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 
 export function createGameRetryRoutes(db: DrizzleDB, launch?: typeof launchExactGame) {
   const app = new Hono<AuthEnv>();
@@ -20,6 +21,8 @@ export function createGameRetryRoutes(db: DrizzleDB, launch?: typeof launchExact
     const result = await retryFailedGame(db, c.req.param("id"), c.get("user")!.id);
     await tryRefreshGameWatchStateSummary(db, result.originalGameId, "game_retried");
     await tryRefreshGameWatchStateSummary(db, result.gameId, "replacement_accepted");
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_hidden", gameId: result.originalGameId });
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: result.gameId });
     try { await launchReplacement(db, result.gameId); }
     catch { return c.json({ ...result, error: "Replacement saved; launch is pending. Retry this operation to launch the same game.", launchPending: true }, 503); }
     return c.json({ ...result, launchPending: false });

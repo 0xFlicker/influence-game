@@ -79,6 +79,7 @@ import { viewerGameAvailable } from "./game-visibility.js";
 import { appendGameEvents } from "./game-events.js";
 import { getGameWatchState, type GameWatchState } from "./game-watch-state.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
   assertOwnerActive,
   GameOwnerTransitionError,
@@ -1310,6 +1311,7 @@ async function runGameAsync(
     await notifyChampionshipGameCompletion(db, gameId);
     const refresh = await tryRefreshGameWatchStateSummary(db, gameId, "completion");
     await publishCurrentWatchState(db, gameId, "completion", refresh?.watchState);
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
     await reconcilePostgameMediaAfterCompletion(db, gameId);
   } catch (err) {
     if (err instanceof ProviderDeferredError && ownerEpoch && !runner.aborted) { await deferProviderGame(db, gameId, ownerEpoch, err); return; }
@@ -1364,6 +1366,7 @@ async function runGameAsync(
           await notifyChampionshipGameCompletion(db, gameId);
           const refresh = await tryRefreshGameWatchStateSummary(db, gameId, "completion_confirmed");
           await publishCurrentWatchState(db, gameId, "completion confirmed", refresh?.watchState);
+          await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
           await reconcilePostgameMediaAfterCompletion(db, gameId);
           return;
         }

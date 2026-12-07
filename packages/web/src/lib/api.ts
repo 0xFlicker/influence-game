@@ -775,8 +775,12 @@ export interface RecentlyFinishedGame {
   cast: EpisodeCast[];
 }
 
-export function listRecentlyFinishedGames(signal?: AbortSignal): Promise<RecentlyFinishedGame[]> {
-  return apiFetch("/api/games/recently-finished", { cache: "no-store", signal });
+export async function listRecentlyFinishedGames(signal?: AbortSignal): Promise<RecentlyFinishedGame[]> {
+  const response = await anonymousApiFetch<{ schemaVersion: 1; games: RecentlyFinishedGame[] }>(
+    "/api/public/snapshots/games/recently-finished",
+    { signal },
+  );
+  return response.games;
 }
 
 export interface AdminHouseCutsSummary {
@@ -4172,6 +4176,69 @@ export async function startFreeQueueGame(gameId: string): Promise<FreeQueueStart
 
 export async function removeAdminFreeQueueEntry(userId: string): Promise<void> {
   await apiFetch(`/api/admin/free-queue/${encodeURIComponent(userId)}`, { method: "DELETE" });
+}
+
+export interface PublicSeasonGameSummary {
+  id: string;
+  slug: string;
+  gameKind: "influence" | "werewolf";
+  status: GameStatus;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+}
+
+export interface PublicQueueSnapshot {
+  acceptingSeasonId: string | null;
+  count: number;
+  nextDrawAt: string;
+  nextGameTime: string;
+  todayGame: FreeQueueStatus["todayGame"];
+}
+
+export interface PublicSeasonBundle {
+  schemaVersion: 2;
+  generatedAt: string;
+  seasons: SeasonIdentity[];
+  selectedSlug: string | null;
+  dashboard: SeasonDashboard | null;
+  games: PublicSeasonGameSummary[];
+  championships: import("./championship").ChampionshipView[];
+  publicQueue: PublicQueueSnapshot;
+}
+
+export function publicQueueToFreeQueueStatus(publicQueue: PublicQueueSnapshot): FreeQueueStatus {
+  return {
+    acceptingSeasonId: publicQueue.acceptingSeasonId,
+    nextDrawAt: publicQueue.nextDrawAt,
+    queuedCount: publicQueue.count,
+    nextGameAt: publicQueue.nextGameTime,
+    userEntry: null,
+    eligibility: null,
+    ineligibilityReason: null,
+    promptEligible: false,
+    relevantGame: null,
+    todayGame: publicQueue.todayGame,
+  };
+}
+
+export async function listPublicSeasonsSnapshot(signal?: AbortSignal): Promise<SeasonIdentity[]> {
+  const response = await anonymousApiFetch<{ schemaVersion: 1; seasons: SeasonIdentity[] }>(
+    "/api/public/snapshots/seasons",
+    { signal },
+  );
+  return response.seasons;
+}
+
+export async function getPublicSeasonBundle(
+  seasonSlug?: string | null,
+  signal?: AbortSignal,
+): Promise<PublicSeasonBundle> {
+  const query = seasonSlug ? `?season=${encodeURIComponent(seasonSlug)}` : "";
+  return anonymousApiFetch<PublicSeasonBundle>(
+    `/api/public/snapshots/seasons/bundle${query}`,
+    { signal },
+  );
 }
 
 export async function listSeasons(signal?: AbortSignal): Promise<SeasonIdentity[]> {

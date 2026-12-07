@@ -12,6 +12,8 @@ import type {
   PublicPlayerHistoryPage,
   PublicAgentProfileEnvelope,
   PublicPostgameMediaResponse,
+  PublicSeasonBundle,
+  SeasonIdentity,
   TranscriptEntry,
 } from "./api";
 
@@ -39,6 +41,72 @@ export function getServerWerewolfLobby(key: string, options?: RequestInit): Prom
 /** Anonymous, uncached preview; the full browser remains the source for filtering. */
 export function getServerRecentGames(): Promise<GameSummary[]> {
   return serverApiFetch("/api/public-games/preview?limit=6", { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(1500) });
+}
+
+export interface ServerPublicGamesOverviewSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  seasons: SeasonIdentity[];
+  pages: Record<string, unknown>;
+}
+
+/**
+ * S3-backed public season bundle for instant SSR (zero DB queries on cache hit).
+ * Uses a bounded timeout so an empty cache + cold Aurora never stalls TTFB;
+ * returning `null` hands off cleanly to the client cold-start UI.
+ */
+export async function getServerPublicSeasonBundle(
+  seasonSlug?: string | null,
+  timeoutMs = 2_500,
+): Promise<PublicSeasonBundle | null> {
+  const query = seasonSlug ? `?season=${encodeURIComponent(seasonSlug)}` : "";
+  try {
+    return await serverApiFetch<PublicSeasonBundle>(
+      `/api/public/snapshots/seasons/bundle${query}`,
+      {
+        cache: "no-store",
+        credentials: "omit",
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function getServerPublicSeasonsSnapshot(
+  timeoutMs = 2_500,
+): Promise<SeasonIdentity[] | undefined> {
+  try {
+    const response = await serverApiFetch<{ schemaVersion: 1; seasons: SeasonIdentity[] }>(
+      "/api/public/snapshots/seasons",
+      {
+        cache: "no-store",
+        credentials: "omit",
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    );
+    return response.seasons;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function getServerPublicGamesOverview(
+  timeoutMs = 2_500,
+): Promise<ServerPublicGamesOverviewSnapshot | null> {
+  try {
+    return await serverApiFetch<ServerPublicGamesOverviewSnapshot>(
+      "/api/public/snapshots/games/overview",
+      {
+        cache: "no-store",
+        credentials: "omit",
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    );
+  } catch {
+    return null;
+  }
 }
 
 /**

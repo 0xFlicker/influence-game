@@ -1,7 +1,9 @@
 import { Hono } from "hono";
 import { and, eq, or } from "drizzle-orm";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { optionalAuth, type AuthEnv } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
+import { readPublicGameEntrySnapshot } from "../services/public-read-projections.js";
 import { isViewerGame, storedGameVisibility } from "../services/game-visibility.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
@@ -10,8 +12,13 @@ import { readGameCardCutout } from "../services/game-card-cutout.js";
 import sharp from "sharp";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 
+export interface GameEntryRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+}
+
 /** Routing identity only. Detail, watch and media routes still authorize their own reads. */
-export function createGameEntryRoutes(db: DrizzleDB) {
+export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
   app.get("/api/game-entries/:idOrSlug", optionalAuth(db), async c => {
     c.header("Cache-Control", "private, no-store");
@@ -31,6 +38,23 @@ export function createGameEntryRoutes(db: DrizzleDB) {
   app.get("/api/game-entries/:idOrSlug/card", async c => {
     c.header("Cache-Control", "private, no-store");
     const key = c.req.param("idOrSlug");
+    if (c.req.query("view") === "metadata") {
+      try {
+        const result = await readPublicGameEntrySnapshot(db, key, {
+          ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+        });
+        if (!result) return c.json({ error: "Game not found" }, 404);
+        c.header(DATABASE_STATE_HEADER, result.dbState);
+        const { id, slug, gameKind, status, visibility, title, description, coverUrl } = result.data;
+        return c.json({ id, slug, gameKind, status, visibility, title, description, coverUrl });
+      } catch (error) {
+        if (isTransientDatabaseWakeError(error)) {
+          options.onDatabaseWakeFailure?.();
+          return databaseWakingResponse(c, error);
+        }
+        throw error;
+      }
+    }
     const [game] = await db.select({
       id:schema.games.id, slug:schema.games.slug, gameKind:schema.games.gameKind,
       status:schema.games.status, config:schema.games.config, hiddenAt:schema.games.hiddenAt,

@@ -3,7 +3,7 @@ const endpoints = new Set([
   "/api/agent-profiles/edit-assistant", "/api/agent-profiles/avatar/generate-draft", "/api/agent-profiles",
   "/api/free-queue/join", "/api/share-links", "/runtime-config",
 ]);
-const groups = new Set(["agent-profiles", "auth", "games", "game-entries", "werewolf", "public-games", "profile", "seasons",
+const groups = new Set(["agent-profiles", "auth", "games", "game-entries", "werewolf", "public", "public-games", "profile", "seasons",
   "free-queue", "championships", "models", "uploads", "audio", "public-players", "config", "health", "admin"]);
 
 export function diagnosticEndpoint(path: string): string {

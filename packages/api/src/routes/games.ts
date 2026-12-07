@@ -79,6 +79,7 @@ import {
   getGameWatchReplayFrames,
 } from "../services/game-watch-state.js";
 import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import {
   buildCompactPostgameBrief,
   getPostgameAnalysis,
@@ -288,6 +289,11 @@ export function createGameRoutes(db: DrizzleDB) {
       );
     });
     await tryRefreshGameWatchStateSummary(db, gameId, "game_created");
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId,
+      gameSlug: slug,
+    });
 
     return c.json({ id: gameId, slug }, 201);
   });
@@ -546,7 +552,15 @@ export function createGameRoutes(db: DrizzleDB) {
       }
       throw error;
     }
-    if (!admitted.replayed) await tryRefreshGameWatchStateSummary(db, gameId, "player_joined");
+    if (!admitted.replayed) {
+      await tryRefreshGameWatchStateSummary(db, gameId, "player_joined");
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId,
+        gameSlug: admitted.game.slug,
+        seasonId: admitted.game.seasonId,
+      });
+    }
 
     return c.json({ playerId: admitted.seat.id }, admitted.replayed ? 200 : 201);
   });
@@ -574,6 +588,7 @@ export function createGameRoutes(db: DrizzleDB) {
       throw error;
     }
     await tryRefreshGameWatchStateSummary(db, gameId, "player_removed");
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
     return c.json({ removed: true });
   });
 
@@ -685,6 +700,12 @@ export function createGameRoutes(db: DrizzleDB) {
     }
 
     await tryRefreshGameWatchStateSummary(db, gameId, "players_filled");
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId,
+      gameSlug: game.slug,
+      seasonId: game.seasonId,
+    });
 
     return c.json({
       filled: addedPlayers.length,
@@ -746,6 +767,12 @@ export function createGameRoutes(db: DrizzleDB) {
     const requested = await requestGameStart(db, gameId);
     if (!requested.ok) return c.json(gameOwnerClaimErrorBody(requested), requested.statusCode);
     await tryRefreshGameWatchStateSummary(db, gameId, "game_start_requested");
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId,
+      gameSlug: game.slug,
+      seasonId: game.seasonId,
+    });
 
     return c.json({ status: "in_progress", players: currentPlayers.length });
   });
@@ -823,6 +850,7 @@ export function createGameRoutes(db: DrizzleDB) {
     if (cancellation.outcome === "paused") {
       abortGame(gameId);
       await tryRefreshGameWatchStateSummary(db, gameId, "retrospective_paused");
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
       broadcastRaw(gameId, { type: "game_status", gameId, status: "suspended", terminal: false, reasonCode: "retrospective_paused", message: "Retrospective paused. The competitive result is unchanged." });
       return c.json({ status: "suspended", reasonCode: "retrospective_paused" });
     }
@@ -831,6 +859,7 @@ export function createGameRoutes(db: DrizzleDB) {
 
     abortGame(gameId);
     await tryRefreshGameWatchStateSummary(db, gameId, "game_cancelled");
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
 
     broadcastRaw(gameId, {
       type: "game_status",
@@ -864,11 +893,18 @@ export function createGameRoutes(db: DrizzleDB) {
       return c.json({ error: "Game is already hidden" }, 400);
     }
 
+    const hiddenAt = new Date().toISOString();
     await db.update(schema.games)
-      .set({ hiddenAt: new Date().toISOString() })
+      .set({ hiddenAt })
       .where(eq(schema.games.id, gameId));
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_hidden",
+      gameId,
+      gameSlug: game.slug,
+      seasonId: game.seasonId,
+    });
 
-    return c.json({ id: gameId, hiddenAt: new Date().toISOString() });
+    return c.json({ id: gameId, hiddenAt });
   });
 
   // -------------------------------------------------------------------------
@@ -894,6 +930,12 @@ export function createGameRoutes(db: DrizzleDB) {
     await db.update(schema.games)
       .set({ hiddenAt: null })
       .where(eq(schema.games.id, gameId));
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId,
+      gameSlug: game.slug,
+      seasonId: game.seasonId,
+    });
 
     return c.json({ id: gameId, hiddenAt: null });
   });

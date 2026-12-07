@@ -57,6 +57,11 @@ import {
   type ProviderSpendReconciliationResult,
 } from "./provider-call-journal.js";
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
+import {
+  refreshPublicProjectionsBestEffort,
+  refreshPublicProjectionsForTransition,
+  type PublicProjectionTransition,
+} from "./public-read-projections.js";
 import { pruneSignupCredentials } from "./signup-admission.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
 
@@ -80,6 +85,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "discord_role_sync",
   "discord_announcement",
   "wakeup_outbox_recovery",
+  "public_projection_refresh",
 ]);
 
 export interface AsyncJobEnvelope {
@@ -322,6 +328,10 @@ export async function executeAsyncJob(
   switch (envelope.kind) {
     case "episode_name": {
       await runEpisodeJob(db, undefined, AbortSignal.any([signal, AbortSignal.timeout(50_000)]));
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_completed",
+        gameId: envelope.targetId !== "sweep" ? envelope.targetId : undefined,
+      });
       const [activeLease] = await db
         .select({
           gameId: schema.gameEpisodePresentations.gameId,
@@ -1192,11 +1202,48 @@ export async function executeAsyncJob(
       };
     }
 
+    case "public_projection_refresh": {
+      const transition = parsePublicProjectionTransition(envelope.payload, envelope.targetId);
+      const outcome = await refreshPublicProjectionsForTransition(db, transition);
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: `updated:${outcome.updatedKeys.length},deleted:${outcome.deletedKeys.length}`,
+      };
+    }
+
     case "discord_role_sync":
     case "discord_announcement":
       return { kind: envelope.kind, targetId: envelope.targetId, status: "handled_by_discord_queue" };
   }
   } finally {
     await flushPendingCloudDispatches();
+  }
+}
+
+function parsePublicProjectionTransition(
+  payload: Record<string, unknown> | undefined,
+  targetId: string,
+): PublicProjectionTransition {
+  const kind = typeof payload?.transitionKind === "string" ? payload.transitionKind : targetId;
+  const gameId = typeof payload?.gameId === "string" ? payload.gameId : null;
+  const gameSlug = typeof payload?.gameSlug === "string" ? payload.gameSlug : null;
+  const seasonId = typeof payload?.seasonId === "string" ? payload.seasonId : null;
+  const seasonSlug = typeof payload?.seasonSlug === "string" ? payload.seasonSlug : null;
+  switch (kind) {
+    case "queue_changed":
+      return { kind: "queue_changed" };
+    case "season_changed":
+      return { kind: "season_changed", seasonId, seasonSlug };
+    case "championship_changed":
+      return { kind: "championship_changed", seasonId };
+    case "game_changed":
+      return { kind: "game_changed", gameId, gameSlug, seasonId };
+    case "game_completed":
+      return { kind: "game_completed", gameId, gameSlug, seasonId };
+    case "game_hidden":
+      return { kind: "game_hidden", gameId, gameSlug, seasonId };
+    default:
+      return { kind: "all" };
   }
 }

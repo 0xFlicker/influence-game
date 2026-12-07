@@ -66,6 +66,8 @@ import { calculateMigrationSet, runMigrations } from "./db/migrate.js";
 import { seedRBAC } from "./db/rbac-seed.js";
 import { createGameRoutes } from "./routes/games.js";
 import { createPublicGamesPageRoutes } from "./routes/public-games-page.js";
+import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "./routes/public-snapshots.js";
+import { flushPendingPublicProjectionRefreshes } from "./services/public-read-projections.js";
 import { createProviderModelRoutes } from "./routes/provider-models.js";
 import {
   createAuthRoutes,
@@ -678,7 +680,11 @@ app.use("*", async (_c, next) => {
     await Promise.all([
       flushPendingCloudDispatches(),
       flushPendingCloudWsPushes(),
+      flushPendingPublicProjectionRefreshes(),
     ]);
+    // Projection refresh failures enqueue durable SQS retries from their catch
+    // handler; drain any newly registered cloud dispatches before Lambda freezes.
+    await flushPendingCloudDispatches();
   }
 });
 app.use("*", requestDiagnostics);
@@ -708,7 +714,16 @@ app.use(
       return allowedCorsOrigins.has(origin) ? origin : null;
     },
     credentials: true,
-    exposeHeaders: [REQUEST_ID_HEADER, FAILURE_HEADER, DATABASE_STATE_HEADER, "Retry-After", "CF-Ray", "CF-Mitigated"],
+    exposeHeaders: [
+      REQUEST_ID_HEADER,
+      FAILURE_HEADER,
+      DATABASE_STATE_HEADER,
+      PROJECTION_HEADER,
+      "ETag",
+      "Retry-After",
+      "CF-Ray",
+      "CF-Mitigated",
+    ],
   }),
 );
 app.use("*", databaseWake.middleware);
@@ -781,10 +796,22 @@ app.route("/", mcpOAuthRoutes);
 const mcpRoutes = createMcpRoutes(db);
 app.route("/", mcpRoutes);
 
+// Public S3-backed read projections (zero-DB on hit; deferred wake on miss)
+app.route(
+  "/",
+  createPublicSnapshotRoutes(db, {
+    ensureDatabaseReady: databaseWake.ensureReady,
+    onDatabaseWakeFailure: databaseWake.invalidate,
+  }),
+);
+
 // Game routes
 app.route("/", createPublicGamesPageRoutes(db));
 app.route("/", createHouseShareRoutes(db));
-app.route("/", createGameEntryRoutes(db));
+app.route("/", createGameEntryRoutes(db, {
+  ensureDatabaseReady: databaseWake.ensureReady,
+  onDatabaseWakeFailure: databaseWake.invalidate,
+}));
 app.route("/", createWerewolfRoutes(db));
 app.route("/", createWerewolfAdminRoutes(db));
 // Shared assets enforce their own access policy before the Influence-only game guard.

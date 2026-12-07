@@ -9,41 +9,157 @@ import { AgentVisualUpdateControl } from "./agent-visual-update";
 import { SeasonAgentPreview } from "./season-agent-preview";
 import { SeasonEnrollmentPanel } from "./season-enrollment";
 import { useAuth } from "@/hooks/use-auth";
-import { apiFetch, getFreeQueueStatus, getSeasonDashboard, isDatabaseWakingError, joinFreeQueue, leaveFreeQueue, listAgents, listSeasons, type FreeQueueStatus, type SavedAgent, type SeasonDashboard, type SeasonIdentity } from "@/lib/api";
+import {
+  apiFetch,
+  getFreeQueueStatus,
+  getPublicSeasonBundle,
+  getSeasonDashboard,
+  isDatabaseWakingError,
+  joinFreeQueue,
+  leaveFreeQueue,
+  listAgents,
+  listSeasons,
+  publicQueueToFreeQueueStatus,
+  type FreeQueueStatus,
+  type PublicSeasonBundle,
+  type SavedAgent,
+  type SeasonDashboard,
+  type SeasonIdentity,
+} from "@/lib/api";
 import type { ChampionshipView } from "@/lib/championship";
 import { SeasonStandings } from "@/app/games/free/free-game-content";
 import { defaultSeason, recommendedSeasonAgent } from "./season-selection";
 import { SeasonLoadError, SeasonLoadingState } from "./season-loading-state";
+import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 import styles from "./seasons.module.css";
 import { agentPreparationHref, hasFullBodyAgentArt } from "@/lib/agent-entry";
 import { AgentOperationActivity } from "@/app/dashboard/agents/agent-operation-activity";
 
 const ChampionshipEventView = dynamic(() => import("@/app/events/championship-view").then(module => module.ChampionshipEventView));
 
-export function SeasonsContent() {
+export interface SeasonsContentProps {
+  /**
+   * Optional SSR snapshot bundle from `/api/public/snapshots/seasons/bundle`.
+   * - Object: instant SSR render with zero client fetches for anonymous visitors.
+   * - `null`: snapshot mode enabled after an SSR cache-miss timeout; client loads via `/api/public/snapshots/seasons/bundle`.
+   * - `undefined`: direct client mount (legacy/test fallback).
+   */
+  initialBundle?: PublicSeasonBundle | null;
+}
+
+function mergePublicQueueWithUserState(
+  publicQueue: PublicSeasonBundle["publicQueue"],
+  previous: FreeQueueStatus | null,
+  preserveUserFields: boolean,
+): FreeQueueStatus {
+  const base = publicQueueToFreeQueueStatus(publicQueue);
+  if (!preserveUserFields || !previous) return base;
+  return {
+    ...base,
+    userEntry: previous.userEntry,
+    eligibility: previous.eligibility,
+    ineligibilityReason: previous.ineligibilityReason,
+    promptEligible: previous.promptEligible,
+    relevantGame: previous.relevantGame,
+  };
+}
+
+export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
+  const useSnapshots = initialBundle !== undefined;
+  const hasInitialBundle = Boolean(initialBundle);
   const { authenticated, openSignIn } = useAuth();
-  const [seasons, setSeasons] = useState<SeasonIdentity[]>([]);
-  const [slug, setSlug] = useState<string | null>(null);
-  const [dashboard, setDashboard] = useState<SeasonDashboard | null>(null);
-  const [games, setGames] = useState<SeasonGame[]>([]);
+  const [seasons, setSeasons] = useState<SeasonIdentity[]>(() => initialBundle?.seasons ?? []);
+  const [slug, setSlug] = useState<string | null>(() => initialBundle?.selectedSlug ?? null);
+  const [dashboard, setDashboard] = useState<SeasonDashboard | null>(() => initialBundle?.dashboard ?? null);
+  const [games, setGames] = useState<SeasonGame[]>(() => initialBundle?.games ?? []);
   const [gamesError, setGamesError] = useState<string | null>(null);
-  const [events, setEvents] = useState<ChampionshipView[]>([]);
+  const [events, setEvents] = useState<ChampionshipView[]>(() => initialBundle?.championships ?? []);
   const [eventChoice, setEventChoice] = useState("");
-  const [queue, setQueue] = useState<FreeQueueStatus | null>(null);
+  const [queue, setQueue] = useState<FreeQueueStatus | null>(() =>
+    initialBundle ? publicQueueToFreeQueueStatus(initialBundle.publicQueue) : null,
+  );
   const [agents, setAgents] = useState<SavedAgent[]>([]);
   const [choice, setChoice] = useState("");
+  const [userHydrating, setUserHydrating] = useState(false);
+  const [userHydrated, setUserHydrated] = useState(false);
   const [entryActivity, setEntryActivity] = useState<{ stage: string; startedAt: string } | null>(null);
   const busy = Boolean(entryActivity);
   const [error, setError] = useState<string | null>(null);
   const [errorIsWaking, setErrorIsWaking] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !hasInitialBundle);
   const generation = useRef(0);
   const seasonsGeneration = useRef(0);
+  const userGeneration = useRef(0);
   const submittingEntry = useRef(false);
-  const selectedSlug = useRef<string | null>(null);
-  const loadedSlug = useRef<string | null>(null);
+  const selectedSlug = useRef<string | null>(initialBundle?.selectedSlug ?? null);
+  const loadedSlug = useRef<string | null>(initialBundle?.selectedSlug ?? null);
   const seasonsAbort = useRef<AbortController | null>(null);
   const detailAbort = useRef<AbortController | null>(null);
+  const userAbort = useRef<AbortController | null>(null);
+  const authenticatedRef = useRef(authenticated);
+  authenticatedRef.current = authenticated;
+
+  const hydrateUserState = useCallback(async () => {
+    const request = ++userGeneration.current;
+    userAbort.current?.abort();
+    const controller = new AbortController();
+    userAbort.current = controller;
+    setUserHydrating(true);
+    try {
+      const [status, owned] = await Promise.all([
+        getFreeQueueStatus(controller.signal),
+        listAgents(controller.signal),
+      ]);
+      if (request !== userGeneration.current) return;
+      setQueue(status);
+      setAgents(owned);
+      setUserHydrated(true);
+      setError(null);
+      setErrorIsWaking(false);
+    } catch (err) {
+      if (request !== userGeneration.current || controller.signal.aborted) return;
+      setErrorIsWaking(isDatabaseWakingError(err));
+      setError(err instanceof Error ? err.message : "Could not load your season roster.");
+    } finally {
+      if (request === userGeneration.current) setUserHydrating(false);
+    }
+  }, []);
+
+  const loadSnapshotBundle = useCallback(async (
+    requestedSlug: string | null,
+    { showLoading = false, preserveUser = false }: { showLoading?: boolean; preserveUser?: boolean } = {},
+  ) => {
+    const request = ++generation.current;
+    detailAbort.current?.abort();
+    const controller = new AbortController();
+    detailAbort.current = controller;
+    if (showLoading) {
+      setLoading(true);
+      setError(null);
+      setErrorIsWaking(false);
+    }
+    try {
+      const bundle = await getPublicSeasonBundle(requestedSlug, controller.signal);
+      if (request !== generation.current) return;
+      selectedSlug.current = bundle.selectedSlug;
+      loadedSlug.current = bundle.selectedSlug;
+      setSeasons(bundle.seasons);
+      setSlug(bundle.selectedSlug);
+      setDashboard(bundle.dashboard);
+      setGames(bundle.games);
+      setGamesError(null);
+      setEvents(bundle.championships);
+      setQueue((prev) => mergePublicQueueWithUserState(bundle.publicQueue, prev, preserveUser));
+      setError(null);
+      setErrorIsWaking(false);
+    } catch (err) {
+      if (request !== generation.current || controller.signal.aborted) return;
+      setErrorIsWaking(isDatabaseWakingError(err));
+      setError(err instanceof Error ? err.message : "Could not load seasons.");
+    } finally {
+      if (request === generation.current) setLoading(false);
+    }
+  }, []);
 
   const loadSeasons = useCallback(async ({ showLoading = false }: { showLoading?: boolean } = {}) => {
     const request = ++seasonsGeneration.current;
@@ -74,6 +190,26 @@ export function SeasonsContent() {
   }, []);
 
   useEffect(() => {
+    if (useSnapshots) {
+      if (!hasInitialBundle) {
+        const requested = new URLSearchParams(window.location.search).get("season");
+        void loadSnapshotBundle(requested, { showLoading: true, preserveUser: authenticatedRef.current });
+      }
+      const onPopState = () => {
+        const requested = new URLSearchParams(window.location.search).get("season");
+        setEventChoice("");
+        void loadSnapshotBundle(requested, { showLoading: true, preserveUser: authenticatedRef.current });
+      };
+      window.addEventListener("popstate", onPopState);
+      return () => {
+        // Invalidate late snapshot requests on unmount; this counter is not a DOM ref.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        ++generation.current;
+        detailAbort.current?.abort();
+        window.removeEventListener("popstate", onPopState);
+      };
+    }
+
     void loadSeasons();
     const onPopState = () => void loadSeasons();
     window.addEventListener("popstate", onPopState);
@@ -84,7 +220,37 @@ export function SeasonsContent() {
       seasonsAbort.current?.abort();
       window.removeEventListener("popstate", onPopState);
     };
-  }, [loadSeasons]);
+  }, [useSnapshots, hasInitialBundle, loadSnapshotBundle, loadSeasons]);
+
+  // Snapshot mode: hydrate ONLY user-scoped enrollment & agents when authenticated,
+  // keeping the SSR/S3 public season page visible immediately with zero DB calls for guests.
+  useEffect(() => {
+    if (!useSnapshots) return;
+    if (!authenticated) {
+      ++userGeneration.current;
+      userAbort.current?.abort();
+      setAgents([]);
+      setChoice("");
+      setUserHydrating(false);
+      setUserHydrated(false);
+      setQueue((prev) => prev ? {
+        ...prev,
+        userEntry: null,
+        eligibility: null,
+        ineligibilityReason: null,
+        promptEligible: false,
+        relevantGame: null,
+      } : prev);
+      return;
+    }
+    void hydrateUserState();
+    return () => {
+      // Invalidate late user hydration requests on sign-out/unmount.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      ++userGeneration.current;
+      userAbort.current?.abort();
+    };
+  }, [useSnapshots, authenticated, hydrateUserState]);
 
   const refresh = useCallback(async (selected: string, { background = false }: { background?: boolean } = {}) => {
     if (selectedSlug.current !== selected) return;
@@ -117,6 +283,7 @@ export function SeasonsContent() {
   }, [authenticated]);
 
   useEffect(() => {
+    if (useSnapshots) return;
     if (!slug) return;
     const changingSeason = selectedSlug.current !== slug;
     selectedSlug.current = slug;
@@ -148,14 +315,32 @@ export function SeasonsContent() {
       ++generation.current;
       detailAbort.current?.abort();
     };
-  }, [slug, refresh, authenticated]);
+  }, [useSnapshots, slug, refresh, authenticated]);
 
   function selectSeason(value: string) {
     const url = new URL(window.location.href); url.searchParams.set("season", value);
-    window.history.pushState(null, "", url); setSlug(value);
+    window.history.pushState(null, "", url);
+    if (useSnapshots) {
+      setSlug(value);
+      setEventChoice("");
+      void loadSnapshotBundle(value, { showLoading: true, preserveUser: authenticated });
+      return;
+    }
+    setSlug(value);
   }
 
   function handleRetry() {
+    if (useSnapshots) {
+      if (!dashboard) {
+        const requested = slug ?? new URLSearchParams(window.location.search).get("season");
+        void loadSnapshotBundle(requested, { showLoading: true, preserveUser: authenticated });
+      } else if (authenticated) {
+        void hydrateUserState();
+      } else {
+        void loadSnapshotBundle(slug, { showLoading: true, preserveUser: false });
+      }
+      return;
+    }
     if (slug) {
       setLoading(true);
       setError(null);
@@ -175,6 +360,7 @@ export function SeasonsContent() {
   const entry = accepting ? queue?.userEntry : null;
   const suggested = dashboard ? recommendedSeasonAgent(agents, dashboard.agentStandings) : undefined;
   const agent = agents.find(item => item.id === choice) ?? agents.find(item => item.id === entry?.agentProfileId) ?? suggested;
+  const awaitingRoster = useSnapshots && authenticated && userHydrating && !userHydrated;
   async function enroll(leave = false) {
     if (!season || submittingEntry.current) return;
     submittingEntry.current = true;
@@ -184,7 +370,14 @@ export function SeasonsContent() {
     try {
       if (leave) await leaveFreeQueue(season.id);
       else if (agent) await joinFreeQueue(agent.id, season.id);
-      await refresh(season.slug);
+      if (useSnapshots) {
+        await Promise.all([
+          loadSnapshotBundle(season.slug, { showLoading: false, preserveUser: true }),
+          hydrateUserState(),
+        ]);
+      } else {
+        await refresh(season.slug);
+      }
     } catch (err) {
       setErrorIsWaking(isDatabaseWakingError(err));
       setError(err instanceof Error ? err.message : "Entry could not be updated.");
@@ -215,21 +408,34 @@ export function SeasonsContent() {
           <h1 id="season-title">{season.name}</h1>
           {!accepting && <p>{scheduledOpening ? `Entry opens ${new Date(season.admissionStartsAt!).toLocaleString()}.` : season.status === "final" ? "Final standings" : "Entries closed"}</p>}
           {accepting && <div className={styles.directEntry}>
-            <p className={styles.entryState} role="status">{entry ? "" : "Not yet joined"}</p>
+            <p className={styles.entryState} role="status">{awaitingRoster ? "Loading your roster…" : entry ? "" : "Not yet joined"}</p>
             <h2 className={styles.entryAgentName}>{agent?.name ?? "Your agent"}</h2>
             <div className={styles.entrySelection}>
               {authenticated && agents.length > 1 && <label>{entry ? "Change agent" : "Your agent"}<select aria-label="Your season agent" value={agent?.id ?? ""} onChange={event => setChoice(event.target.value)} disabled={busy}>{agents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
             </div>
             <div className={styles.entryPrimary}>
               {!authenticated ? <button className={styles.joinAction} onClick={openSignIn}>Sign in to join</button>
+                : awaitingRoster ? <span className={styles.entryConfirmed} role="status">Checking your roster…</span>
+                : useSnapshots && !userHydrated ? <button className={styles.joinAction} onClick={handleRetry}>Load your roster</button>
                 : !agent ? <Link className={styles.joinAction} href={`/agents/create?flow=daily_free&seasonId=${encodeURIComponent(season.id)}&season=${encodeURIComponent(season.slug)}`}>Create agent</Link>
                 : !entry || entry.agentProfileId !== agent.id ? !hasFullBodyAgentArt(agent)
                   ? <Link className={styles.joinAction} href={agentPreparationHref(agent.id, { flow: "daily_free", seasonId: season.id, season: season.slug })}>Complete Agent & join</Link>
                   : <button disabled={busy} className={styles.joinAction} onClick={() => void enroll()}>{busy ? "Joining…" : entry ? "Switch agent" : `Join ${season.name}`}</button>
                 : <span className={styles.entryConfirmed}>✓ Entered</span>}
             </div>
+            {awaitingRoster && <HouseWakeNotice subject="your roster" />}
             <div className={styles.entryUtilities}>
-              {authenticated && agent && <AgentVisualUpdateControl key={agent.id} agent={agent} onComplete={() => { if (slug) void refresh(slug); }}/>}
+              {authenticated && agent && <AgentVisualUpdateControl key={agent.id} agent={agent} onComplete={() => {
+                if (!slug) return;
+                if (useSnapshots) {
+                  void Promise.all([
+                    loadSnapshotBundle(slug, { showLoading: false, preserveUser: true }),
+                    hydrateUserState(),
+                  ]);
+                } else {
+                  void refresh(slug);
+                }
+              }}/>}
               {entry && <button disabled={busy} onClick={() => void enroll(true)}>Leave queue</button>}
             </div>
             <p className={styles.entryNotice} aria-live="polite">{entryActivity

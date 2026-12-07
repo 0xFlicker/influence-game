@@ -5,6 +5,7 @@ import { createMiddleware } from "hono/factory";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { replayWerewolf, projectWerewolfView, WerewolfRulesVersionError } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
 import { readWerewolfEvents } from "../services/werewolf-games.js";
@@ -74,8 +75,16 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
     try { body = await c.req.json(); } catch { return c.json({ error: "Invalid JSON" }, 400); }
     if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 || !("hidden" in body) || typeof body.hidden !== "boolean") return c.json({ error: "A boolean hidden value is required" }, 400);
     const rows = await db.update(schema.games).set({ hiddenAt: body.hidden ? new Date().toISOString() : null })
-      .where(and(eq(schema.games.id, c.req.param("id")), eq(schema.games.gameKind, "werewolf"))).returning({ id: schema.games.id });
-    return rows.length ? c.json({ hidden: body.hidden }) : c.json({ error: "Werewolf game not found" }, 404);
+      .where(and(eq(schema.games.id, c.req.param("id")), eq(schema.games.gameKind, "werewolf"))).returning({ id: schema.games.id, slug: schema.games.slug });
+    if (rows.length) {
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: body.hidden ? "game_hidden" : "game_changed",
+        gameId: rows[0]!.id,
+        gameSlug: rows[0]!.slug,
+      });
+      return c.json({ hidden: body.hidden });
+    }
+    return c.json({ error: "Werewolf game not found" }, 404);
   });
   return app;
 }
