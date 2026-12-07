@@ -3,6 +3,7 @@ import { FAILURE_HEADER, REQUEST_ID_HEADER, operationalError } from "@influence/
 import { requestDiagnostics } from "./middleware/request-diagnostics.js";
 import { HTTPException } from "hono/http-exception";
 import { pruneSignupCredentials } from "./services/signup-admission.js";
+import { pruneExpiredWebRefreshTokens } from "./services/web-session-refresh.js";
 import { processAccountDeletionTask } from "./services/account-deletion-worker.js";
 import {
   conversionDeliveryEnvFromProcess,
@@ -609,7 +610,11 @@ async function finishBackgroundRuntimeStartup(
   let accountDeletionWork: Promise<unknown> | null = null;
   const accountDeletionTimer = gameExecutionWorker && !localEvaluation && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true" ? setInterval(() => {
     if (stopping || accountDeletionWork || !runtimeActivation.canClaimWork()) return;
-    accountDeletionWork = Promise.all([processAccountDeletionTask(db), pruneSignupCredentials(db)])
+    accountDeletionWork = Promise.all([
+      processAccountDeletionTask(db),
+      pruneSignupCredentials(db),
+      pruneExpiredWebRefreshTokens(db),
+    ])
       .catch(error => console.warn("[worker-error]", operationalError("game-worker", "account_cleanup_failed", "Account cleanup will retry.", error)))
       .finally(() => { accountDeletionWork = null; });
   }, 10_000) : null;

@@ -19,6 +19,7 @@ import type { VisualFallbackImageModelId, VisualFallbackTrigger, VisualImageMode
 import { gamePathSegment } from "./game-links";
 import { apiErrorMessage, readApiErrorBody } from "./api-error-message";
 import { beginHouseRequest, markHouseWaking } from "./house-wake";
+import { inspectStoredSessionToken } from "./session-token";
 import type { CreateGamePlayerCount } from "./game-creation";
 import type {
   CompletedGameResultsAvailabilityStatus as EngineCompletedGameResultsAvailabilityStatus,
@@ -76,15 +77,31 @@ export function resolveApiUrl(pathOrUrl: string): string {
 // ---------------------------------------------------------------------------
 
 export const AUTH_TOKEN_KEY = "influence_session";
+export const AUTH_REFRESH_HINT_KEY = "influence_session_refresh";
+
+function readLocalStorageItem(key: string): string | null {
+  if (typeof localStorage === "undefined") return null;
+  return localStorage.getItem(key);
+}
+
+function writeLocalStorageItem(key: string, value: string): void {
+  if (typeof localStorage === "undefined") return;
+  localStorage.setItem(key, value);
+}
+
+function removeLocalStorageItem(key: string): void {
+  if (typeof localStorage === "undefined") return;
+  localStorage.removeItem(key);
+}
 
 export function getAuthToken(): string | null {
   if (typeof window === "undefined") return null;
-  return localStorage.getItem(AUTH_TOKEN_KEY);
+  return readLocalStorageItem(AUTH_TOKEN_KEY);
 }
 
 export function storeAuthToken(token: string): void {
   if (typeof window === "undefined") return;
-  localStorage.setItem(AUTH_TOKEN_KEY, token);
+  writeLocalStorageItem(AUTH_TOKEN_KEY, token);
 }
 
 export function setAuthToken(token: string): void {
@@ -92,9 +109,177 @@ export function setAuthToken(token: string): void {
   window.dispatchEvent(new CustomEvent("auth:session-ready"));
 }
 
+export function hasAuthRefreshHint(): boolean {
+  if (typeof window === "undefined") return false;
+  return readLocalStorageItem(AUTH_REFRESH_HINT_KEY) === "1";
+}
+
+export function setAuthRefreshHint(): void {
+  if (typeof window === "undefined") return;
+  writeLocalStorageItem(AUTH_REFRESH_HINT_KEY, "1");
+}
+
+export function clearAuthRefreshHint(): void {
+  if (typeof window === "undefined") return;
+  removeLocalStorageItem(AUTH_REFRESH_HINT_KEY);
+}
+
 export function clearAuthToken(): void {
   if (typeof window === "undefined") return;
-  localStorage.removeItem(AUTH_TOKEN_KEY);
+  removeLocalStorageItem(AUTH_TOKEN_KEY);
+  removeLocalStorageItem(AUTH_REFRESH_HINT_KEY);
+}
+
+let inFlightSessionRefresh: Promise<InfluenceSessionResult | null> | null = null;
+
+/**
+ * Exchange the HttpOnly web refresh cookie (or an active pre-refresh Bearer JWT)
+ * for a fresh 7-day access JWT + rotated 90-day refresh cookie. Retries on
+ * 503 database_waking so cold Aurora resumes transparently.
+ */
+export async function refreshInfluenceSession(options?: {
+  bearerToken?: string;
+  expectedUserId?: string;
+  rebind?: boolean;
+  signal?: AbortSignal;
+}): Promise<InfluenceSessionResult> {
+  const path = "/api/auth/refresh";
+  const url = resolveApiUrl(path);
+  const payload: { expectedUserId?: string; rebind?: boolean } = {};
+  if (options?.expectedUserId) payload.expectedUserId = options.expectedUserId;
+  if (options?.rebind) payload.rebind = true;
+  const hasPayload = Object.keys(payload).length > 0;
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(hasPayload ? { "Content-Type": "application/json" } : {}),
+    ...stagingGateHeaders(url),
+    ...(options?.bearerToken ? { Authorization: `Bearer ${options.bearerToken}` } : {}),
+  };
+  const body = hasPayload ? JSON.stringify(payload) : undefined;
+  const endWake = beginHouseRequest(path);
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await fetch(url, {
+        method: "POST",
+        credentials: "include",
+        cache: "no-store",
+        headers,
+        body,
+        signal: options?.signal,
+      });
+      if (response.ok) {
+        return response.json() as Promise<InfluenceSessionResult>;
+      }
+      const text = await readApiErrorBody(response, true);
+      if (isDatabaseWakingResponse(response.status, text)) {
+        markHouseWaking();
+        if (attempt < MAX_DATABASE_WAKE_RETRIES) {
+          await waitForRetryDelay(databaseWakeRetryDelayMs(response), options?.signal);
+          continue;
+        }
+      }
+      throw apiErrorFromResponse(response, text);
+    }
+  } finally {
+    endWake();
+  }
+}
+
+function expectedUserIdForToken(token: string | null | undefined): string | undefined {
+  const inspection = inspectStoredSessionToken(token);
+  return inspection.kind === "valid" || inspection.kind === "expired"
+    ? inspection.userId
+    : undefined;
+}
+
+/**
+ * Single-flight wrapper for browser session refresh. Coalesces concurrent
+ * bootstrap + mid-session 401 refreshes into one POST /api/auth/refresh call,
+ * binds the refresh to the active JWT's subject so a stale cookie cannot switch
+ * accounts, returns null on HTTP 401, and propagates transient failures.
+ */
+export function singleFlightRefreshSession(options?: {
+  bearerToken?: string;
+  expectedUserId?: string;
+  rebind?: boolean;
+}): Promise<InfluenceSessionResult | null> {
+  if (!options?.rebind && inFlightSessionRefresh) return inFlightSessionRefresh;
+  const generation = typeof window === "undefined"
+    ? null
+    : readLocalStorageItem("influence_auth_generation");
+  const expectedUserId = options?.expectedUserId
+    ?? expectedUserIdForToken(options?.bearerToken ?? getAuthToken());
+
+  const run = (async (): Promise<InfluenceSessionResult | null> => {
+    try {
+      const result = await refreshInfluenceSession({
+        bearerToken: options?.bearerToken,
+        expectedUserId,
+        rebind: options?.rebind,
+      });
+      if (typeof window !== "undefined") {
+        if (readLocalStorageItem("influence_auth_generation") !== generation) {
+          if (!options?.rebind) {
+            const activeToken = getAuthToken();
+            if (!activeToken) {
+              void logoutInfluenceSession();
+            } else if (activeToken !== result.token) {
+              const activeUserId = expectedUserIdForToken(activeToken);
+              void refreshInfluenceSession({
+                bearerToken: activeToken,
+                expectedUserId: activeUserId,
+                rebind: true,
+              }).catch(() => {});
+            }
+          }
+          return null;
+        }
+        if (expectedUserId && result.user.id !== expectedUserId) {
+          return null;
+        }
+        storeAuthToken(result.token);
+        setAuthRefreshHint();
+        window.dispatchEvent(new CustomEvent("auth:session-refreshed", {
+          detail: result,
+        }));
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        return null;
+      }
+      throw error;
+    }
+  })();
+
+  if (!options?.rebind) {
+    inFlightSessionRefresh = run;
+    void run.finally(() => {
+      if (inFlightSessionRefresh === run) {
+        inFlightSessionRefresh = null;
+      }
+    });
+  }
+  return run;
+}
+
+/** Best-effort server revocation of the HttpOnly web refresh cookie on logout. */
+export async function logoutInfluenceSession(): Promise<void> {
+  const url = resolveApiUrl("/api/auth/logout");
+  try {
+    await fetch(url, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      keepalive: true,
+      headers: {
+        Accept: "application/json",
+        ...stagingGateHeaders(url),
+      },
+    });
+  } catch {
+    // Local session clear must succeed even when offline or unreachable.
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,8 +427,30 @@ async function unmeasuredApiFetch<T>(
     );
   }
 
-  const token = getAuthToken();
-  const requestGeneration = typeof window === "undefined" ? null : window.localStorage.getItem("influence_auth_generation");
+  let token = getAuthToken();
+  const requestGeneration = typeof window === "undefined" ? null : readLocalStorageItem("influence_auth_generation");
+  const canAutoRefresh = typeof window !== "undefined"
+    && options?.credentials !== "omit"
+    && path !== "/api/auth/refresh"
+    && path !== "/api/auth/logout"
+    && !(typeof ReadableStream !== "undefined" && options?.body instanceof ReadableStream)
+    && hasAuthRefreshHint();
+
+  // If the stored JWT is already past exp and we have a refreshable session,
+  // refresh once before issuing the request so pages mounting after 7+ days
+  // coalesce onto one /api/auth/refresh call instead of sending doomed 401s.
+  if (canAutoRefresh && token && inspectStoredSessionToken(token).kind === "expired") {
+    const refreshed = await singleFlightRefreshSession();
+    if (refreshed && requestGeneration === readLocalStorageItem("influence_auth_generation")) {
+      token = refreshed.token;
+    } else if (!refreshed) {
+      if (token === getAuthToken() && requestGeneration === readLocalStorageItem("influence_auth_generation")) {
+        window.dispatchEvent(new CustomEvent("auth:expired"));
+      }
+      throw new ApiError(401, "Invalid or expired session");
+    }
+  }
+
   const isFormData = options?.body instanceof FormData;
   const headers: Record<string, string> = {
     // Skip Content-Type for FormData — browser sets it with the correct boundary
@@ -266,6 +473,7 @@ async function unmeasuredApiFetch<T>(
   const canRetryDatabaseWake = method === "GET" || method === "HEAD";
 
   let res!: Response;
+  let retriedAfterRefresh = false;
   const endWake = beginHouseRequest(path);
   try {
     for (let attempt = 0; ; attempt += 1) {
@@ -285,7 +493,29 @@ async function unmeasuredApiFetch<T>(
           continue;
         }
       }
-      if (res.status === 401 && typeof window !== "undefined" && token && token === getAuthToken() && requestGeneration === window.localStorage.getItem("influence_auth_generation")) {
+      if (
+        res.status === 401
+        && !retriedAfterRefresh
+        && canAutoRefresh
+        && token
+        && requestGeneration === readLocalStorageItem("influence_auth_generation")
+      ) {
+        const latestToken = getAuthToken();
+        if (latestToken && latestToken !== token) {
+          token = latestToken;
+          headers["Authorization"] = `Bearer ${token}`;
+          retriedAfterRefresh = true;
+          continue;
+        }
+        const refreshed = await singleFlightRefreshSession();
+        if (refreshed && requestGeneration === readLocalStorageItem("influence_auth_generation")) {
+          token = refreshed.token;
+          headers["Authorization"] = `Bearer ${token}`;
+          retriedAfterRefresh = true;
+          continue;
+        }
+      }
+      if (res.status === 401 && typeof window !== "undefined" && token && token === getAuthToken() && requestGeneration === readLocalStorageItem("influence_auth_generation")) {
         window.dispatchEvent(new CustomEvent("auth:expired"));
       }
       if (options?.method === 'POST' && typeof window !== 'undefined') {
@@ -2045,7 +2275,7 @@ export async function loginWithPrivyToken(
   });
   return request.intent === "create_account"
     ? signupFetch("/api/auth/login", body, undefined, refreshToken)
-    : providerAuthFetch("/api/auth/login", { method: "POST", body: JSON.stringify(body()) });
+    : providerAuthFetch("/api/auth/login", { method: "POST", credentials: "include", body: JSON.stringify(body()) });
 }
 
 export async function loginWithFarcasterToken(
@@ -2073,6 +2303,7 @@ export async function exchangeManagedAuthentication(
 ): Promise<InfluenceSessionResult> {
   return providerAuthFetch("/api/auth/managed/exchange", {
     method: "POST",
+    credentials: "include",
     headers: correlationId ? { "x-correlation-id": correlationId } : undefined,
     body: JSON.stringify({ token }),
   });
@@ -2176,6 +2407,7 @@ export async function acceptCurrentLegalTermsForSession(
 ): Promise<InfluenceSessionResult> {
   return providerAuthFetch("/api/auth/legal-acceptance", {
       method: "POST",
+      credentials: "include",
       headers: { Authorization: `Bearer ${influenceToken}` },
       body: JSON.stringify(PRESENTED_LEGAL_ACCEPTANCE),
   });
@@ -2189,6 +2421,7 @@ export async function linkManagedAuthentication(
   const influenceToken = getAuthToken();
   return providerAuthFetch("/api/auth/managed/link", {
     method: "POST",
+    credentials: "include",
     headers: {
       ...(influenceToken ? { Authorization: `Bearer ${influenceToken}` } : {}),
       ...(correlationId ? { "x-correlation-id": correlationId } : {}),
@@ -2208,6 +2441,7 @@ export async function linkPrivyAuthentication(
 ): Promise<InfluenceSessionResult> {
   return providerAuthFetch("/api/auth/privy/link", {
     method: "POST",
+    credentials: "include",
     headers: {
       Authorization: `Bearer ${influenceToken}`,
       ...(correlationId ? { "x-correlation-id": correlationId } : {}),

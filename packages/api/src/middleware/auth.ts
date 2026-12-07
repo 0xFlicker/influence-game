@@ -116,6 +116,8 @@ export interface SessionTokenOptions {
   roles?: string[];
   permissions?: string[];
   legalAcceptance?: LegalAcceptanceVersions | null;
+  /** Original interactive authentication timestamp (epoch seconds). Preserved across refreshes. */
+  authenticatedAt?: number;
 }
 
 /** Create a signed JWT session token for a user. */
@@ -128,11 +130,13 @@ export async function createSessionToken(
   const legalAcceptance = options?.legalAcceptance === undefined
     ? currentLegalAcceptanceVersions()
     : options.legalAcceptance;
+  const authTime = Math.floor(options?.authenticatedAt ?? Date.now() / 1000);
   return new SignJWT({
     sub: userId,
     roles: options?.roles ?? [],
     perms: options?.permissions ?? [],
     legal: legalAcceptance,
+    auth_time: authTime,
   })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
@@ -143,6 +147,7 @@ export async function createSessionToken(
 
 export interface SessionPayload {
   issuedAt: number;
+  authenticatedAt: number;
   userId: string;
   roles: string[];
   permissions: string[];
@@ -176,9 +181,14 @@ export async function verifySessionToken(
         privacyVersion: legalRecord.privacyVersion,
       }
       : null;
+    const issuedAt = typeof payload.iat === "number" ? payload.iat : 0;
+    const authenticatedAt = typeof payload.auth_time === "number"
+      ? payload.auth_time
+      : issuedAt;
     return {
       userId,
-      issuedAt: typeof payload.iat === "number" ? payload.iat : 0,
+      issuedAt,
+      authenticatedAt,
       roles: (payload.roles as string[] | undefined) ?? [],
       permissions: (payload.perms as string[] | undefined) ?? [],
       legalAcceptance,

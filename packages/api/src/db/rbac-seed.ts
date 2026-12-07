@@ -189,7 +189,9 @@ export async function seedRBAC(db: DrizzleDB): Promise<void> {
 }
 
 /** Initial bootstrap only. Final-sysop protection prevents startup resurrection. */
-export async function bootstrapSysop(db: DrizzleDB): Promise<void> {
+export async function bootstrapSysop(
+  db: Pick<DrizzleDB, "transaction">,
+): Promise<void> {
   const address = process.env.ADMIN_ADDRESS?.toLowerCase();
   await db.transaction(async tx => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);

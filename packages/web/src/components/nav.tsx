@@ -87,7 +87,7 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
         </span>
       )}
 
-      {ready && !suppressWebsiteAuthChrome && (
+      {(ready || authenticated) && !suppressWebsiteAuthChrome && (
         authenticated ? (
           <button
             onClick={() => { setMobileOpen(false); logout(); }}

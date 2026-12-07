@@ -70,7 +70,7 @@ export async function recordCurrentLegalAcceptance(
 }
 
 export async function projectCurrentLegalAcceptance(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   userId: string,
 ) {
   const acceptance = (await db

@@ -1,3 +1,5 @@
+import { inspectStoredSessionToken } from "./session-token";
+
 export type AuthSessionEvent =
   | "auth:session-ready"
   | "auth:session-cleared"
@@ -6,7 +8,8 @@ export type AuthSessionEvent =
 export type AuthSessionTransition =
   | "attempt"
   | "logout"
-  | "expired";
+  | "expired"
+  | "refreshed";
 
 export interface AuthSessionSnapshot<Account> {
   ready: boolean;
@@ -21,6 +24,9 @@ export interface AuthSessionPersistence {
   clearToken(): void;
   getGeneration(): string;
   setGeneration(generation: string): void;
+  hasRefreshHint?(): boolean;
+  setRefreshHint?(): void;
+  clearRefreshHint?(): void;
 }
 
 export interface AuthSessionRemoteMessage {
@@ -65,13 +71,24 @@ export class ProviderAuthenticationSettlement<Result> {
   }
 }
 
+interface RefreshSessionOptions {
+  bearerToken?: string;
+  expectedUserId?: string;
+  rebind?: boolean;
+}
+
 interface InfluenceSessionCoordinatorOptions<Account> {
   persistence: AuthSessionPersistence;
   transport: AuthSessionTransport;
   hydrate: () => Promise<Account>;
+  refresh?: (
+    options?: RefreshSessionOptions,
+  ) => Promise<ProviderAuthenticationResult<Account> | null>;
+  serverLogout?: () => Promise<void>;
   providerLogouts: Array<() => Promise<void>>;
   emit: (event: AuthSessionEvent) => void;
   createGeneration: () => string;
+  now?: () => number;
   providerLogoutTimeoutMs?: number;
   sourceId?: string;
 }
@@ -96,9 +113,14 @@ export class InfluenceSessionCoordinator<Account> {
   private readonly persistence: AuthSessionPersistence;
   private readonly transport: AuthSessionTransport;
   private readonly hydrateAccount: () => Promise<Account>;
+  private readonly refreshSession?: (
+    options?: RefreshSessionOptions,
+  ) => Promise<ProviderAuthenticationResult<Account> | null>;
+  private readonly serverLogout?: () => Promise<void>;
   private readonly providerLogouts: Array<() => Promise<void>>;
   private readonly emit: (event: AuthSessionEvent) => void;
   private readonly createGeneration: () => string;
+  private readonly now: () => number;
   private readonly providerLogoutTimeoutMs: number;
   private readonly sourceId: string;
   private readonly listeners = new Set<() => void>();
@@ -115,9 +137,12 @@ export class InfluenceSessionCoordinator<Account> {
     this.persistence = options.persistence;
     this.transport = options.transport;
     this.hydrateAccount = options.hydrate;
+    this.refreshSession = options.refresh;
+    this.serverLogout = options.serverLogout;
     this.providerLogouts = options.providerLogouts;
     this.emit = options.emit;
     this.createGeneration = options.createGeneration;
+    this.now = options.now ?? Date.now;
     this.providerLogoutTimeoutMs =
       options.providerLogoutTimeoutMs ?? DEFAULT_PROVIDER_LOGOUT_TIMEOUT_MS;
     this.sourceId = options.sourceId ?? this.createGeneration();
@@ -139,7 +164,12 @@ export class InfluenceSessionCoordinator<Account> {
 
   async bootstrap(): Promise<void> {
     const token = this.persistence.getToken();
-    if (!token) {
+    const hasRefreshHint = this.persistence.hasRefreshHint?.() ?? false;
+    const inspection = inspectStoredSessionToken(token, this.now());
+
+    // Anonymous visitor with neither a stored token nor a refresh hint: settle
+    // immediately on frame 1 without waking the API or database.
+    if (inspection.kind === "missing" && !hasRefreshHint) {
       this.updateSnapshot({
         ready: true,
         authenticated: false,
@@ -149,12 +179,99 @@ export class InfluenceSessionCoordinator<Account> {
       return;
     }
 
+    // Clearly expired or malformed token with no refresh capability/hint:
+    // clear locally without waking Aurora just to return 401.
+    if (
+      (inspection.kind === "expired" || inspection.kind === "malformed")
+      && (!hasRefreshHint || !this.refreshSession)
+    ) {
+      this.persistence.clearToken();
+      this.persistence.clearRefreshHint?.();
+      this.updateSnapshot({
+        ready: true,
+        authenticated: false,
+        account: null,
+        hydrationError: false,
+      });
+      return;
+    }
+
+    // Optimistic-valid: assume the stored or refreshable session is signed in
+    // immediately (so nav chrome and public pages never go blank or flash
+    // "Sign in" during a cold wake) while keeping `ready: false` until server
+    // verification hydrates `account` and permissions.
+    this.updateSnapshot({
+      ready: false,
+      authenticated: true,
+      account: null,
+      hydrationError: false,
+    });
+
     const generation = this.persistence.getGeneration();
+    const shouldRefreshDirectly = Boolean(
+      this.refreshSession
+      && hasRefreshHint
+      && (
+        inspection.kind === "missing"
+        || inspection.kind === "expired"
+        || inspection.kind === "malformed"
+        || (inspection.kind === "valid" && inspection.shouldProactivelyRefresh)
+      ),
+    );
+
+    if (shouldRefreshDirectly && this.refreshSession) {
+      try {
+        const refreshed = await this.refreshSession();
+        if (this.persistence.getGeneration() !== generation) {
+          if (refreshed) {
+            await this.reconcileSupersededBrowserCookie(refreshed.token);
+          }
+          this.restartBootstrap();
+          return;
+        }
+        if (!refreshed) {
+          await this.expire();
+          return;
+        }
+        this.persistence.setToken(refreshed.token);
+        this.persistence.setRefreshHint?.();
+        this.updateSnapshot({
+          ready: true,
+          authenticated: true,
+          account: refreshed.account,
+          hydrationError: false,
+        });
+        this.transport.publish({
+          generation,
+          sourceId: this.sourceId,
+          transition: "refreshed",
+        });
+        return;
+      } catch (error) {
+        if (this.persistence.getGeneration() !== generation) {
+          this.restartBootstrap();
+          return;
+        }
+        if (isUnauthorized(error)) {
+          await this.expire();
+          return;
+        }
+        this.updateSnapshot({
+          ready: true,
+          authenticated: true,
+          account: null,
+          hydrationError: true,
+        });
+        return;
+      }
+    }
+
     try {
       const account = await this.hydrateAccount();
+      const currentToken = this.persistence.getToken();
       if (
         this.persistence.getGeneration() !== generation
-        || this.persistence.getToken() !== token
+        || (currentToken !== token && !(hasRefreshHint && currentToken !== null))
       ) {
         this.restartBootstrap();
         return;
@@ -165,15 +282,69 @@ export class InfluenceSessionCoordinator<Account> {
         account,
         hydrationError: false,
       });
+
+      // One-time silent upgrade for active pre-refresh sessions: DB is already
+      // warm from /api/auth/me, so establish a refresh cookie in the background.
+      if (
+        !hasRefreshHint
+        && this.refreshSession
+        && inspection.kind === "valid"
+        && currentToken
+      ) {
+        void this.upgradePreRefreshSession(generation, currentToken);
+      }
     } catch (error) {
+      const currentToken = this.persistence.getToken();
       if (
         this.persistence.getGeneration() !== generation
-        || this.persistence.getToken() !== token
+        || (currentToken !== token && !(hasRefreshHint && currentToken !== null))
       ) {
         this.restartBootstrap();
         return;
       }
       if (isUnauthorized(error)) {
+        if (hasRefreshHint && this.refreshSession) {
+          try {
+            const refreshed = await this.refreshSession();
+            if (this.persistence.getGeneration() !== generation) {
+              if (refreshed) {
+                await this.reconcileSupersededBrowserCookie(refreshed.token);
+              }
+              this.restartBootstrap();
+              return;
+            }
+            if (refreshed) {
+              this.persistence.setToken(refreshed.token);
+              this.persistence.setRefreshHint?.();
+              this.updateSnapshot({
+                ready: true,
+                authenticated: true,
+                account: refreshed.account,
+                hydrationError: false,
+              });
+              this.transport.publish({
+                generation,
+                sourceId: this.sourceId,
+                transition: "refreshed",
+              });
+              return;
+            }
+          } catch (refreshError) {
+            if (this.persistence.getGeneration() !== generation) {
+              this.restartBootstrap();
+              return;
+            }
+            if (!isUnauthorized(refreshError)) {
+              this.updateSnapshot({
+                ready: true,
+                authenticated: true,
+                account: null,
+                hydrationError: true,
+              });
+              return;
+            }
+          }
+        }
         await this.expire();
         return;
       }
@@ -184,6 +355,22 @@ export class InfluenceSessionCoordinator<Account> {
         hydrationError: true,
       });
     }
+  }
+
+  applyRefreshedSession(result: ProviderAuthenticationResult<Account>): void {
+    if (this.persistence.getToken() !== result.token) return;
+    this.persistence.setRefreshHint?.();
+    this.updateSnapshot({
+      ready: true,
+      authenticated: true,
+      account: result.account,
+      hydrationError: false,
+    });
+    this.transport.publish({
+      generation: this.persistence.getGeneration(),
+      sourceId: this.sourceId,
+      transition: "refreshed",
+    });
   }
 
   beginProviderAttempt(): ProviderAuthenticationAttempt {
@@ -201,9 +388,13 @@ export class InfluenceSessionCoordinator<Account> {
   ): Promise<boolean> {
     if (!this.isCurrentAttempt(attempt)) return false;
     const result = await exchange();
-    if (!this.isCurrentAttempt(attempt)) return false;
+    if (!this.isCurrentAttempt(attempt)) {
+      await this.reconcileSupersededBrowserCookie(result.token);
+      return false;
+    }
 
     this.persistence.setToken(result.token);
+    this.persistence.setRefreshHint?.();
     this.updateSnapshot({
       ready: true,
       authenticated: true,
@@ -242,14 +433,79 @@ export class InfluenceSessionCoordinator<Account> {
     });
   }
 
+  private async upgradePreRefreshSession(
+    generation: string,
+    bearerToken: string,
+  ): Promise<void> {
+    if (!this.refreshSession) return;
+    try {
+      const upgraded = await this.refreshSession({ bearerToken });
+      const currentToken = this.persistence.getToken();
+      if (this.persistence.getGeneration() !== generation) {
+        if (upgraded) {
+          await this.reconcileSupersededBrowserCookie(upgraded.token);
+        }
+        return;
+      }
+      if (
+        !upgraded
+        || (currentToken !== bearerToken && currentToken !== upgraded.token)
+      ) {
+        return;
+      }
+      this.persistence.setToken(upgraded.token);
+      this.persistence.setRefreshHint?.();
+      this.updateSnapshot({
+        ready: true,
+        authenticated: true,
+        account: upgraded.account,
+        hydrationError: false,
+      });
+    } catch {
+      // Best-effort upgrade: keep the active session untouched if unavailable.
+    }
+  }
+
+  /**
+   * When a superseded login/refresh HTTP response finishes late, the browser
+   * has already applied its Set-Cookie header. Reconcile the HttpOnly refresh
+   * cookie against the current winning session: revoke & clear if signed out,
+   * or rebind to the currently active Bearer token if another account won.
+   */
+  private async reconcileSupersededBrowserCookie(staleToken: string): Promise<void> {
+    const activeToken = this.persistence.getToken();
+    try {
+      if (!activeToken) {
+        if (this.serverLogout) {
+          await this.runBoundedLogout(this.serverLogout);
+        }
+        return;
+      }
+      if (activeToken !== staleToken && this.refreshSession) {
+        await this.runBoundedLogout(async () => {
+          await this.refreshSession!({
+            bearerToken: activeToken,
+            rebind: true,
+          });
+        });
+      }
+    } catch {
+      // Best-effort cookie reconciliation; expectedUserId server binding
+      // independently prevents a stale cookie from switching identities.
+    }
+  }
+
   private exit(transition: "logout" | "expired"): Promise<void> {
     if (this.exitPromise) return this.exitPromise;
 
     this.exitPromise = (async () => {
       this.publishTransition(transition);
       this.clearLocalSession(transition);
+      const logouts = transition === "logout" && this.serverLogout
+        ? [this.serverLogout, ...this.providerLogouts]
+        : this.providerLogouts;
       await Promise.allSettled(
-        this.providerLogouts.map((logout) => this.runBoundedLogout(logout)),
+        logouts.map((logout) => this.runBoundedLogout(logout)),
       );
     })().finally(() => {
       this.exitPromise = null;
@@ -287,6 +543,16 @@ export class InfluenceSessionCoordinator<Account> {
 
   private handleRemoteTransition(message: AuthSessionRemoteMessage): void {
     if (message.sourceId === this.sourceId) return;
+    if (message.transition === "refreshed") {
+      if (
+        this.persistence.getGeneration() === message.generation
+        && this.persistence.getToken()
+        && !this.snapshot.authenticated
+      ) {
+        this.restartBootstrap();
+      }
+      return;
+    }
     this.persistence.setGeneration(message.generation);
     if (message.transition === "logout" || message.transition === "expired") {
       this.clearLocalSession(message.transition);
@@ -295,8 +561,11 @@ export class InfluenceSessionCoordinator<Account> {
 
   private clearLocalSession(transition: "logout" | "expired"): void {
     const hadSession =
-      this.persistence.getToken() !== null || this.snapshot.authenticated;
+      this.persistence.getToken() !== null
+      || (this.persistence.hasRefreshHint?.() ?? false)
+      || this.snapshot.authenticated;
     this.persistence.clearToken();
+    this.persistence.clearRefreshHint?.();
     this.updateSnapshot({
       ready: true,
       authenticated: false,

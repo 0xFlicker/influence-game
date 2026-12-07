@@ -7,7 +7,7 @@
 
 import { createHmac } from "node:crypto";
 import { Hono, type Context } from "hono";
-import { getCookie, setCookie } from "hono/cookie";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import {
   admitSignup, CAMPAIGN_COOKIE, createLocalDevSignupProofDigest,
   isLocalDevTurnstileDisabled, issueCampaignSession, SignupAdmissionError,
@@ -53,6 +53,14 @@ import {
   issueInfluenceSession,
   projectLoginMethods,
 } from "../services/session-issuance.js";
+import {
+  issueWebSessionRefreshToken,
+  loadActiveHumanAccount,
+  revokeWebSessionRefreshToken,
+  revokeWebSessionRefreshTokenInTx,
+  rotateWebSessionRefreshToken,
+  WEB_SESSION_REFRESH_COOKIE,
+} from "../services/web-session-refresh.js";
 import {
   CURRENT_PRIVACY_VERSION,
   CURRENT_TERMS_VERSION,
@@ -112,6 +120,33 @@ export function createAuthRoutes(
     return c.json({ error: "Authentication is temporarily unavailable" }, 500);
   });
 
+  const nowMs = dependencies.now ?? Date.now;
+
+  async function issueBrowserSessionResponse(
+    c: Context,
+    user: Parameters<typeof issueInfluenceSession>[1],
+    options?: { authenticatedAt?: number; revokeCookieToken?: string },
+  ): Promise<Response> {
+    const now = new Date(nowMs());
+    const authenticatedAtSeconds = options?.authenticatedAt ?? Math.floor(now.getTime() / 1000);
+    const { session, refresh } = await db.transaction(async (tx) => {
+      if (options?.revokeCookieToken) {
+        await revokeWebSessionRefreshTokenInTx(tx, options.revokeCookieToken, { now });
+      }
+      const projected = await issueInfluenceSession(tx, user, {
+        authenticatedAt: authenticatedAtSeconds,
+      });
+      const issuedRefresh = await issueWebSessionRefreshToken(tx, user.id, {
+        authenticatedAt: new Date(authenticatedAtSeconds * 1000),
+        now,
+      });
+      return { session: projected, refresh: issuedRefresh };
+    });
+    c.header("Cache-Control", "private, no-store");
+    setWebRefreshCookie(c, refresh.refreshToken, refresh.maxAge);
+    return c.json(session);
+  }
+
   app.get("/api/auth/signup-availability", async c => {
     c.header("Cache-Control", "private, no-store");
     return c.json(await signupAvailability(db, getCookie(c, CAMPAIGN_COOKIE)));
@@ -164,12 +199,13 @@ export function createAuthRoutes(
       return c.json({ error: "Confirm account deletion by typing DELETE" }, 400);
     }
     const session = await verifySessionToken(c.req.header("Authorization")!.slice(7));
-    if (!session || session.issuedAt < Date.now() / 1000 - 600) {
+    if (!session || session.authenticatedAt < nowMs() / 1000 - 600) {
       return c.json({ error: "Sign out and sign in again before deleting your account.", code: "REAUTH_REQUIRED" }, 403);
     }
     c.header("Cache-Control", "no-store");
     try {
       const result = await deleteAccount(db, c.get("user").id);
+      clearWebRefreshCookie(c);
       return c.json({ ...result, status: "deleted", providerCleanup: "pending" }, 202);
     } catch (error) {
       if (!(error instanceof ProtectedAccountError)) throw error;
@@ -327,7 +363,7 @@ export function createAuthRoutes(
       created: authentication.created, analytics: requestedAnalytics(c, body.analytics), analyticsExplicit: body.analyticsExplicit, advertising: requestedAnalytics(c, body.advertising), advertisingExplicit: body.advertisingExplicit, attribution: body.attribution, userAgent: c.req.header("User-Agent"),
       posthogSessionId: requestPosthogSessionId(c.req.raw.headers, body.posthogSessionId),
     });
-    return c.json(await issueInfluenceSession(db, authentication.user));
+    return issueBrowserSessionResponse(c, authentication.user);
   });
 
   // -------------------------------------------------------------------------
@@ -419,7 +455,7 @@ export function createAuthRoutes(
         posthogSessionId: requestPosthogSessionId(c.req.raw.headers, body.posthogSessionId),
       });
     }
-    return c.json(await issueInfluenceSession(db, authentication.user));
+    return issueBrowserSessionResponse(c, authentication.user);
   });
 
   app.post("/api/auth/managed/exchange", async (c) => {
@@ -437,8 +473,8 @@ export function createAuthRoutes(
 
     return managedOutcomeResponse(
       c,
-      db,
       await exchangeExistingAccountAuthentication(db, verification.evidence),
+      issueBrowserSessionResponse,
     );
   });
 
@@ -521,7 +557,7 @@ export function createAuthRoutes(
         code: "INVALID_INVITE_CODE",
       }, 403);
     }
-    return managedOutcomeResponse(c, db, outcome);
+    return managedOutcomeResponse(c, outcome, issueBrowserSessionResponse);
   });
 
   app.post("/api/auth/managed/link", async (c) => {
@@ -573,12 +609,12 @@ export function createAuthRoutes(
 
     return managedOutcomeResponse(
       c,
-      db,
       await linkManagedAuthenticationCredential(db, {
         userId: influenceUserId ?? undefined,
         evidence: verification.evidence,
         privyOwnerEvidence: ownerEvidence,
       }),
+      issueBrowserSessionResponse,
     );
   });
 
@@ -621,11 +657,11 @@ export function createAuthRoutes(
     }
     return managedOutcomeResponse(
       c,
-      db,
       await linkPrivyAuthenticationCredential(db, {
         userId: influenceUserId,
         evidence: verification.evidence,
       }),
+      issueBrowserSessionResponse,
     );
   });
 
@@ -670,6 +706,152 @@ export function createAuthRoutes(
     });
   });
 
+  // -------------------------------------------------------------------------
+  // POST /api/auth/refresh — rotate refresh cookie into a fresh session JWT
+  // -------------------------------------------------------------------------
+
+  app.post("/api/auth/refresh", async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    if (!isTrustedCookieAuthOrigin(c)) {
+      return c.json({
+        error: "Invalid request origin",
+        code: "AUTH_ORIGIN_FORBIDDEN",
+      }, 403);
+    }
+
+    const refreshBody = await readOptionalRefreshRequest(c);
+    if (!refreshBody.ok) return refreshBody.response;
+    const { expectedUserId, rebind } = refreshBody.body;
+
+    const now = new Date(nowMs());
+    const cookieToken = getCookie(c, WEB_SESSION_REFRESH_COOKIE);
+    const bearer = extractBearerToken(c.req.header("Authorization"));
+
+    // Explicit cookie rebind after a superseded cross-tab/in-flight login
+    // exchange: verify the active Bearer JWT, revoke any mismatched stale
+    // cookie family, and mint a fresh refresh cookie bound to the active user.
+    if (rebind) {
+      if (!bearer) {
+        return c.json({
+          error: "Authentication required",
+          code: "SESSION_REFRESH_MISSING",
+        }, 401);
+      }
+      const session = await verifySessionToken(bearer);
+      if (!session) {
+        return c.json({
+          error: "Invalid or expired session",
+          code: "SESSION_REFRESH_INVALID",
+        }, 401);
+      }
+      if (expectedUserId && session.userId !== expectedUserId) {
+        return c.json({
+          error: "Refresh session does not match active account",
+          code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
+        }, 401);
+      }
+      const account = await loadActiveHumanAccount(db, session.userId);
+      if (!account) {
+        return c.json({
+          error: "Invalid or expired session",
+          code: "SESSION_REFRESH_INVALID",
+        }, 401);
+      }
+      return issueBrowserSessionResponse(c, account, {
+        authenticatedAt: session.authenticatedAt,
+        revokeCookieToken: cookieToken,
+      });
+    }
+
+    if (cookieToken) {
+      const rotated = await rotateWebSessionRefreshToken(db, cookieToken, {
+        now,
+        expectedUserId,
+      });
+      if (rotated.status === "ok") {
+        if (rotated.refreshToken) {
+          setWebRefreshCookie(c, rotated.refreshToken, rotated.maxAge);
+        }
+        return c.json(rotated.session);
+      }
+      if (rotated.status === "account_mismatch") {
+        // Never switch the active browser session to another user's stale cookie.
+        // If the caller also presented a valid Bearer JWT for expectedUserId,
+        // revoke the mismatched stale cookie and rebind cleanly.
+        if (bearer) {
+          const session = await verifySessionToken(bearer);
+          if (session && (!expectedUserId || session.userId === expectedUserId)) {
+            const account = await loadActiveHumanAccount(db, session.userId);
+            if (account) {
+              return issueBrowserSessionResponse(c, account, {
+                authenticatedAt: session.authenticatedAt,
+                revokeCookieToken: cookieToken,
+              });
+            }
+          }
+        }
+        clearWebRefreshCookie(c);
+        return c.json({
+          error: "Refresh session does not match active account",
+          code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
+        }, 401);
+      }
+      clearWebRefreshCookie(c);
+      const code = rotated.status === "reused"
+        ? "SESSION_REFRESH_REUSED"
+        : rotated.status === "expired"
+          ? "SESSION_REFRESH_EXPIRED"
+          : "SESSION_REFRESH_INVALID";
+      return c.json({ error: "Invalid or expired session", code }, 401);
+    }
+
+    // Seamless one-time upgrade for active pre-refresh sessions: if the caller
+    // has no refresh cookie yet but holds a valid unexpired Bearer session JWT,
+    // establish a refresh token family while preserving its original auth_time.
+    if (bearer) {
+      const session = await verifySessionToken(bearer);
+      if (session) {
+        if (expectedUserId && session.userId !== expectedUserId) {
+          return c.json({
+            error: "Refresh session does not match active account",
+            code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
+          }, 401);
+        }
+        const account = await loadActiveHumanAccount(db, session.userId);
+        if (account) {
+          return issueBrowserSessionResponse(c, account, {
+            authenticatedAt: session.authenticatedAt,
+          });
+        }
+      }
+    }
+
+    return c.json({
+      error: "Refresh session not found",
+      code: "SESSION_REFRESH_MISSING",
+    }, 401);
+  });
+
+  // -------------------------------------------------------------------------
+  // POST /api/auth/logout — revoke refresh token family and clear cookie
+  // -------------------------------------------------------------------------
+
+  app.post("/api/auth/logout", async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    if (!isTrustedCookieAuthOrigin(c)) {
+      return c.json({
+        error: "Invalid request origin",
+        code: "AUTH_ORIGIN_FORBIDDEN",
+      }, 403);
+    }
+    const cookieToken = getCookie(c, WEB_SESSION_REFRESH_COOKIE);
+    clearWebRefreshCookie(c);
+    if (cookieToken) {
+      await revokeWebSessionRefreshToken(db, cookieToken, { now: new Date(nowMs()) });
+    }
+    return c.json({ ok: true });
+  });
+
   app.post("/api/auth/legal-acceptance", requireAuth(db, {
     allowPendingLegalAcceptance: true,
   }), async (c) => {
@@ -685,13 +867,16 @@ export function createAuthRoutes(
       return staleLegalVersionResponse(c);
     }
     const user = c.get("authContextUser");
+    const currentSession = await verifySessionToken(c.req.header("Authorization")!.slice(7));
     await recordCurrentLegalAcceptance(
       db,
       user.id,
       "existing_account",
       body.deploymentSha as string,
     );
-    return c.json(await issueInfluenceSession(db, user));
+    return c.json(await issueInfluenceSession(db, user, {
+      ...(currentSession ? { authenticatedAt: currentSession.authenticatedAt } : {}),
+    }));
   });
 
   return app;
@@ -1001,12 +1186,15 @@ async function verifyManagedEvidence(
 
 async function managedOutcomeResponse(
   c: Context,
-  db: DrizzleDB,
   outcome: AccountAuthenticationOutcome,
+  issueSession: (
+    c: Context,
+    user: Parameters<typeof issueInfluenceSession>[1],
+  ) => Promise<Response>,
 ): Promise<Response> {
   switch (outcome.status) {
     case "authenticated":
-      return c.json(await issueInfluenceSession(db, outcome.user));
+      return issueSession(c, outcome.user);
     case "link_required":
       return c.json({
         error: "Explicit account linking confirmation is required",
@@ -1183,6 +1371,169 @@ export function resolveFarcasterAuthDomain(
     }
   }
   return hostFromHeader(hostHeader) ?? hostFromUrl(requestUrl) ?? null;
+}
+
+const LOOPBACK_COOKIE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function isSecureCookieRequest(c: Context): boolean {
+  const forwardedProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  if (forwardedProto === "https") return true;
+  if (forwardedProto === "http") return false;
+  try {
+    const url = new URL(c.req.url);
+    if (url.protocol === "https:") return true;
+    if (LOOPBACK_COOKIE_HOSTS.has(url.hostname.toLowerCase())) return false;
+  } catch {
+    // fall through
+  }
+  return process.env.NODE_ENV === "production";
+}
+
+function setWebRefreshCookie(c: Context, token: string, maxAge: number): void {
+  setCookie(c, WEB_SESSION_REFRESH_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: isSecureCookieRequest(c),
+    path: "/api/auth",
+    maxAge,
+  });
+}
+
+function clearWebRefreshCookie(c: Context): void {
+  deleteCookie(c, WEB_SESSION_REFRESH_COOKIE, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: isSecureCookieRequest(c),
+    path: "/api/auth",
+  });
+}
+
+function configuredAllowedAuthOrigins(): Set<string> {
+  const origins = new Set<string>();
+  const rawList = [
+    process.env.CORS_ORIGINS ?? "",
+    process.env.CORS_ORIGIN ?? "",
+    process.env.WEB_BASE_URL ?? "",
+  ].join(",");
+  for (const entry of rawList.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        origins.add(parsed.origin.toLowerCase());
+      }
+    } catch {
+      // ignore invalid entries
+    }
+  }
+  return origins;
+}
+
+async function readOptionalRefreshRequest(
+  c: Context,
+): Promise<
+  | { ok: true; body: { expectedUserId?: string; rebind?: boolean } }
+  | { ok: false; response: Response }
+> {
+  const declaredLength = Number(c.req.header("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > 4_096) {
+    return { ok: false, response: c.json({ error: "Request is too large" }, 413) };
+  }
+  let text: string;
+  try {
+    text = await c.req.text();
+  } catch {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  if (!text.trim()) {
+    return { ok: true, body: {} };
+  }
+  if (new TextEncoder().encode(text).byteLength > 4_096) {
+    return { ok: false, response: c.json({ error: "Request is too large" }, 413) };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  const record = parsed as Record<string, unknown>;
+  const allowed = new Set(["expectedUserId", "rebind"]);
+  if (Object.keys(record).some((key) => !allowed.has(key))) {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  if (
+    record.expectedUserId !== undefined
+    && (
+      typeof record.expectedUserId !== "string"
+      || record.expectedUserId.length === 0
+      || record.expectedUserId.length > 128
+    )
+  ) {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  if (record.rebind !== undefined && typeof record.rebind !== "boolean") {
+    return { ok: false, response: c.json({ error: "Invalid request" }, 400) };
+  }
+  return {
+    ok: true,
+    body: {
+      expectedUserId: record.expectedUserId as string | undefined,
+      rebind: record.rebind as boolean | undefined,
+    },
+  };
+}
+
+function isTrustedCookieAuthOrigin(c: Context): boolean {
+  const secFetchSite = c.req.header("sec-fetch-site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site") return false;
+
+  const originHeader = c.req.header("origin")?.trim();
+  if (!originHeader) return true;
+
+  let originUrl: URL;
+  try {
+    originUrl = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") {
+    return false;
+  }
+
+  const normalizedOrigin = originUrl.origin.toLowerCase();
+  if (configuredAllowedAuthOrigins().has(normalizedOrigin)) {
+    return true;
+  }
+
+  const rawRequestHost = (c.req.header("x-forwarded-host") ?? c.req.header("host"))
+    ?.split(",")[0]?.trim().toLowerCase()
+    ?? (() => {
+      try { return new URL(c.req.url).host.toLowerCase(); } catch { return undefined; }
+    })();
+  const requestHost = hostFromHeader(rawRequestHost) ?? hostFromUrl(c.req.url);
+  const originHost = originUrl.hostname.toLowerCase();
+  if (rawRequestHost && originUrl.host.toLowerCase() === rawRequestHost) {
+    const expectedHttps = isSecureCookieRequest(c);
+    if (expectedHttps ? originUrl.protocol === "https:" : true) {
+      return true;
+    }
+  }
+
+  if (
+    process.env.NODE_ENV !== "production"
+    && requestHost
+    && LOOPBACK_COOKIE_HOSTS.has(requestHost)
+    && LOOPBACK_COOKIE_HOSTS.has(originHost)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 function stripPort(host: string): string | null {

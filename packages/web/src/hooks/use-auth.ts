@@ -14,11 +14,17 @@ import { usePathname } from "next/navigation";
 import { AdminWalletAddressContext, usePrivyRuntime } from "./use-privy-runtime";
 import {
   ApiError,
+  clearAuthRefreshHint,
   clearAuthToken,
   getAuthToken,
   getMe,
+  hasAuthRefreshHint,
   loginWithFarcasterToken,
   loginWithPrivyToken,
+  logoutInfluenceSession,
+  setAuthRefreshHint,
+  singleFlightRefreshSession,
+  type InfluenceSessionResult,
   type PrivyAuthenticationRequest,
   storeAuthToken,
   type AuthMe,
@@ -141,6 +147,9 @@ function createBrowserPersistence(): AuthSessionPersistence {
       if (typeof window === "undefined") return;
       localStorage.setItem(AUTH_GENERATION_KEY, generation);
     },
+    hasRefreshHint: hasAuthRefreshHint,
+    setRefreshHint: setAuthRefreshHint,
+    clearRefreshHint: clearAuthRefreshHint,
   };
 }
 
@@ -154,6 +163,7 @@ function parseRemoteMessage(value: unknown): AuthSessionRemoteMessage | null {
       message.transition !== "attempt"
       && message.transition !== "logout"
       && message.transition !== "expired"
+      && message.transition !== "refreshed"
     )
   ) {
     return null;
@@ -250,6 +260,15 @@ export function InfluenceAuthProvider({
       persistence: createBrowserPersistence(),
       transport: createBrowserTransport(),
       hydrate: getMe,
+      refresh: async (options) => {
+        const result = await singleFlightRefreshSession(options);
+        if (!result) return null;
+        return {
+          token: result.token,
+          account: normalizeSessionAccount(result.user),
+        };
+      },
+      serverLogout: logoutInfluenceSession,
       providerLogouts: [
         async () => {
           if (isLayeredAuthE2EAdapterEnabled()) return;
@@ -472,11 +491,21 @@ export function InfluenceAuthProvider({
         void coordinator.bootstrap();
       }
     };
+    const handleSessionRefreshed = (event: Event) => {
+      const detail = (event as CustomEvent<InfluenceSessionResult>).detail;
+      if (!detail?.token || !detail.user) return;
+      coordinator.applyRefreshedSession({
+        token: detail.token,
+        account: normalizeSessionAccount(detail.user),
+      });
+    };
     window.addEventListener("auth:expired", handleExpired);
     window.addEventListener("auth:session-ready", handleSessionReady);
+    window.addEventListener("auth:session-refreshed", handleSessionRefreshed);
     return () => {
       window.removeEventListener("auth:expired", handleExpired);
       window.removeEventListener("auth:session-ready", handleSessionReady);
+      window.removeEventListener("auth:session-refreshed", handleSessionRefreshed);
       unsubscribe();
       coordinator.destroy();
     };

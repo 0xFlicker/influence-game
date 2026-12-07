@@ -1303,6 +1303,13 @@
       "when": 1796342400000,
       "tag": "0185_game_publications_polling_index",
       "breakpoints": true
+    },
+    {
+      "idx": 186,
+      "version": "7",
+      "when": 1796616500000,
+      "tag": "0186_web_session_refresh_tokens",
+      "breakpoints": true
     }
   ]
 }

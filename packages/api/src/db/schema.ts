@@ -3211,6 +3211,33 @@ export const mcpOauthRefreshTokens = pgTable("mcp_oauth_refresh_tokens", {
 ]);
 
 // ---------------------------------------------------------------------------
+// Web Session Refresh Tokens
+// ---------------------------------------------------------------------------
+
+export const userSessionRefreshTokens = pgTable("user_session_refresh_tokens", {
+  id: text("id").primaryKey(), // UUID
+  tokenHash: text("token_hash").notNull().unique(), // sha256:<hex>; raw secret is never stored
+  tokenFamilyId: text("token_family_id").notNull(), // Rotation family for one browser session
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  authenticatedAt: timestamp("authenticated_at", { withTimezone: true }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  replacedAt: timestamp("replaced_at", { withTimezone: true }),
+  reusedAt: timestamp("reused_at", { withTimezone: true }),
+  lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex("user_session_refresh_tokens_token_hash_unique").on(table.tokenHash),
+  index("user_session_refresh_tokens_token_family_id_idx").on(table.tokenFamilyId),
+  index("user_session_refresh_tokens_user_id_idx").on(table.userId),
+  index("user_session_refresh_tokens_expires_at_idx").on(table.expiresAt),
+  check("user_session_refresh_tokens_token_hash_check", sql`${table.tokenHash} ~ '^sha256:[0-9a-f]{64}$'`),
+  check("user_session_refresh_tokens_expiry_check", sql`${table.expiresAt} > ${table.createdAt}`),
+]);
+
+// ---------------------------------------------------------------------------
 // Free Game Queue
 // ---------------------------------------------------------------------------
 
