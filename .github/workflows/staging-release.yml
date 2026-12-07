@@ -103,10 +103,9 @@ jobs:
           if-no-files-found: error
   trigger-deploy:
     needs: [release, mirror, batch-admit]
-    if: always() && !cancelled() && needs.release.outputs.eligible == 'true' && needs.mirror.result == 'success' && (needs.batch-admit.result == 'success' || (needs.release.outputs.batch_required == 'false' && needs.batch-admit.result == 'skipped'))
+    if: always() && !cancelled() && (vars.HOUSE_STAGING_DEPLOY_TARGET || 'linode') != 'aws' && needs.release.outputs.eligible == 'true' && needs.mirror.result == 'success' && (needs.batch-admit.result == 'success' || (needs.release.outputs.batch_required == 'false' && needs.batch-admit.result == 'skipped'))
     runs-on: ubuntu-latest
     env:
-      STAGING_DEPLOY_TARGET: ${{ vars.HOUSE_STAGING_DEPLOY_TARGET || 'linode' }}
       CANDIDATE_SHA: ${{ needs.release.outputs.candidate_sha }}
       API_DIGEST: ${{ needs.release.outputs.api_digest }}
       WEB_DIGEST: ${{ needs.release.outputs.web_digest }}
@@ -125,16 +124,57 @@ jobs:
     steps:
       - name: Generate GitHub App token
         id: app-token
-        if: ${{ (vars.HOUSE_STAGING_DEPLOY_TARGET || 'linode') != 'aws' }}
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.GH_APP_CLIENT_ID }}
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           owner: 0xFlicker
           repositories: linode-iac
+      - name: Trigger staging only after mirror admission succeeds
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: '0xFlicker', repo: 'linode-iac', workflow_id: 'deploy-staging.yml', ref: 'main',
+              inputs: {
+                candidate_sha: process.env.CANDIDATE_SHA,
+                api_digest: process.env.API_DIGEST, web_digest: process.env.WEB_DIGEST,
+                worker_digest: process.env.WORKER_DIGEST, migration_set: process.env.MIGRATION_SET,
+                build_run_id: process.env.BUILD_RUN_ID, build_run_attempt: process.env.BUILD_RUN_ATTEMPT,
+                release_manifest_artifact: process.env.RELEASE_MANIFEST_ARTIFACT,
+                release_manifest_digest: process.env.RELEASE_MANIFEST_DIGEST,
+                worker_mirror_run_id: process.env.WORKER_MIRROR_RUN_ID,
+                worker_mirror_run_attempt: process.env.WORKER_MIRROR_RUN_ATTEMPT,
+                worker_mirror_receipt_digest: process.env.WORKER_MIRROR_RECEIPT_DIGEST,
+                batch_admission_run_id: process.env.BATCH_ADMISSION_RUN_ID,
+                batch_admission_run_attempt: process.env.BATCH_ADMISSION_RUN_ATTEMPT,
+                batch_admission_receipt_digest: process.env.BATCH_ADMISSION_RECEIPT_DIGEST
+              }
+            });
+  aws-staging-deploy:
+    needs: [release, mirror, batch-admit]
+    if: always() && !cancelled() && vars.HOUSE_STAGING_DEPLOY_TARGET == 'aws' && needs.release.outputs.eligible == 'true' && needs.mirror.result == 'success' && (needs.batch-admit.result == 'success' || (needs.release.outputs.batch_required == 'false' && needs.batch-admit.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      staging_run_id: ${{ steps.deploy.outputs.staging_run_id }}
+      staging_run_attempt: ${{ steps.deploy.outputs.staging_run_attempt }}
+      staging_receipt_artifact: ${{ steps.deploy.outputs.staging_receipt_artifact }}
+      staging_receipt_digest: ${{ steps.deploy.outputs.staging_receipt_digest }}
+      migration_set: ${{ steps.deploy.outputs.migration_set }}
+      api_digest: ${{ steps.deploy.outputs.api_digest }}
+      api_lambda_digest: ${{ steps.deploy.outputs.api_lambda_digest }}
+      web_lambda_digest: ${{ steps.deploy.outputs.web_lambda_digest }}
+      worker_digest: ${{ steps.deploy.outputs.worker_digest }}
+      discord_gateway_digest: ${{ steps.deploy.outputs.discord_gateway_digest }}
+      discord_codex_digest: ${{ steps.deploy.outputs.discord_codex_digest }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Generate AWS infra workflow token
         id: aws-infra-token
-        if: ${{ vars.HOUSE_STAGING_DEPLOY_TARGET == 'aws' }}
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.HOUSE_RENDER_APP_CLIENT_ID }}
@@ -143,38 +183,35 @@ jobs:
           repositories: infra
           permission-actions: write
           permission-contents: read
-      - name: Trigger staging only after mirror admission succeeds
-        uses: actions/github-script@v8
-        with:
-          github-token: ${{ vars.HOUSE_STAGING_DEPLOY_TARGET == 'aws' && steps.aws-infra-token.outputs.token || steps.app-token.outputs.token }}
-          script: |
-            if (process.env.STAGING_DEPLOY_TARGET === 'aws') {
-              await github.rest.actions.createWorkflowDispatch({
-                owner: 'falsefloor',
-                repo: 'infra',
-                workflow_id: 'house-compute-staging-deploy.yml',
-                ref: 'main',
-                inputs: {
-                  candidate_sha: process.env.CANDIDATE_SHA,
-                  run_migrations: 'true'
-                }
-              });
-            } else {
-              await github.rest.actions.createWorkflowDispatch({
-                owner: '0xFlicker', repo: 'linode-iac', workflow_id: 'deploy-staging.yml', ref: 'main',
-                inputs: {
-                  candidate_sha: process.env.CANDIDATE_SHA,
-                  api_digest: process.env.API_DIGEST, web_digest: process.env.WEB_DIGEST,
-                  worker_digest: process.env.WORKER_DIGEST, migration_set: process.env.MIGRATION_SET,
-                  build_run_id: process.env.BUILD_RUN_ID, build_run_attempt: process.env.BUILD_RUN_ATTEMPT,
-                  release_manifest_artifact: process.env.RELEASE_MANIFEST_ARTIFACT,
-                  release_manifest_digest: process.env.RELEASE_MANIFEST_DIGEST,
-                  worker_mirror_run_id: process.env.WORKER_MIRROR_RUN_ID,
-                  worker_mirror_run_attempt: process.env.WORKER_MIRROR_RUN_ATTEMPT,
-                  worker_mirror_receipt_digest: process.env.WORKER_MIRROR_RECEIPT_DIGEST,
-                  batch_admission_run_id: process.env.BATCH_ADMISSION_RUN_ID,
-                  batch_admission_run_attempt: process.env.BATCH_ADMISSION_RUN_ATTEMPT,
-                  batch_admission_receipt_digest: process.env.BATCH_ADMISSION_RECEIPT_DIGEST
-                }
-              });
-            }
+      - name: Deploy AWS staging and verify immutable staging receipt
+        id: deploy
+        env:
+          GH_TOKEN: ${{ steps.aws-infra-token.outputs.token }}
+          CANDIDATE_SHA: ${{ needs.release.outputs.candidate_sha }}
+          WORKER_DIGEST: ${{ needs.release.outputs.worker_digest }}
+          MIGRATION_SET: ${{ needs.release.outputs.migration_set }}
+        run: python3 scripts/aws-staging-deploy.py deploy
+  aws-staging-e2e:
+    needs: [release, aws-staging-deploy]
+    if: vars.HOUSE_STAGING_DEPLOY_TARGET == 'aws' && needs.aws-staging-deploy.result == 'success'
+    uses: ./.github/workflows/e2e-staging.yml
+    permissions:
+      contents: read
+      actions: read
+    secrets: inherit
+    with:
+      candidate_sha: ${{ needs.release.outputs.candidate_sha }}
+      api_digest: ${{ needs.aws-staging-deploy.outputs.api_digest }}
+      web_digest: ${{ needs.aws-staging-deploy.outputs.web_lambda_digest }}
+      worker_digest: ${{ needs.aws-staging-deploy.outputs.worker_digest }}
+      api_lambda_digest: ${{ needs.aws-staging-deploy.outputs.api_lambda_digest }}
+      web_lambda_digest: ${{ needs.aws-staging-deploy.outputs.web_lambda_digest }}
+      discord_gateway_digest: ${{ needs.aws-staging-deploy.outputs.discord_gateway_digest }}
+      discord_codex_digest: ${{ needs.aws-staging-deploy.outputs.discord_codex_digest }}
+      migration_set: ${{ needs.aws-staging-deploy.outputs.migration_set }}
+      staging_run_id: ${{ needs.aws-staging-deploy.outputs.staging_run_id }}
+      staging_run_attempt: ${{ needs.aws-staging-deploy.outputs.staging_run_attempt }}
+      staging_receipt_artifact: ${{ needs.aws-staging-deploy.outputs.staging_receipt_artifact }}
+      staging_receipt_digest: ${{ needs.aws-staging-deploy.outputs.staging_receipt_digest }}
+      staging_base_url: "https://staging.thehouse.game"
+      staging_repository: "falsefloor/infra"

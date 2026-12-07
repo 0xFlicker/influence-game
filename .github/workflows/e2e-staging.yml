@@ -2,6 +2,74 @@ name: "E2E Staging Tests"
 run-name: "E2E staging / ${{ inputs.candidate_sha }}"
 
 on:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        description: "Full source SHA deployed to staging"
+        required: true
+        type: string
+      api_digest:
+        description: "Immutable API image digest"
+        required: true
+        type: string
+      web_digest:
+        description: "Immutable web image digest"
+        required: true
+        type: string
+      worker_digest:
+        description: "Immutable render-worker image digest"
+        required: true
+        type: string
+      api_lambda_digest:
+        description: "Immutable AWS API Lambda image digest"
+        required: false
+        default: ""
+        type: string
+      web_lambda_digest:
+        description: "Immutable AWS Web Lambda image digest"
+        required: false
+        default: ""
+        type: string
+      discord_gateway_digest:
+        description: "Immutable AWS Discord gateway image digest"
+        required: false
+        default: ""
+        type: string
+      discord_codex_digest:
+        description: "Immutable AWS Discord codex image digest"
+        required: false
+        default: ""
+        type: string
+      migration_set:
+        description: "Bundled migration-set identity"
+        required: true
+        type: string
+      staging_run_id:
+        description: "Trusted staging workflow run ID"
+        required: true
+        type: string
+      staging_run_attempt:
+        description: "Trusted staging workflow run attempt"
+        required: true
+        type: string
+      staging_receipt_artifact:
+        description: "Exact staging deployment receipt artifact"
+        required: true
+        type: string
+      staging_receipt_digest:
+        description: "SHA-256 identity of the staging receipt"
+        required: true
+        type: string
+      staging_base_url:
+        description: "Staging origin (https://staging.thehouse.game for AWS edge; http://influence-staging for legacy Linode fallback)"
+        required: false
+        default: ""
+        type: string
+      staging_repository:
+        description: "Staging deployment repository (falsefloor/infra for AWS or 0xFlicker/linode-iac for legacy Linode)"
+        required: false
+        default: ""
+        type: string
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -16,6 +84,22 @@ on:
       worker_digest:
         description: "Immutable render-worker image digest"
         required: true
+      api_lambda_digest:
+        description: "Immutable AWS API Lambda image digest"
+        required: false
+        default: ""
+      web_lambda_digest:
+        description: "Immutable AWS Web Lambda image digest"
+        required: false
+        default: ""
+      discord_gateway_digest:
+        description: "Immutable AWS Discord gateway image digest"
+        required: false
+        default: ""
+      discord_codex_digest:
+        description: "Immutable AWS Discord codex image digest"
+        required: false
+        default: ""
       migration_set:
         description: "Bundled migration-set identity"
         required: true
@@ -42,6 +126,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   e2e:
@@ -54,6 +139,10 @@ jobs:
       API_DIGEST: ${{ inputs.api_digest }}
       WEB_DIGEST: ${{ inputs.web_digest }}
       WORKER_DIGEST: ${{ inputs.worker_digest }}
+      API_LAMBDA_DIGEST: ${{ inputs.api_lambda_digest }}
+      WEB_LAMBDA_DIGEST: ${{ inputs.web_lambda_digest || inputs.web_digest }}
+      DISCORD_GATEWAY_DIGEST: ${{ inputs.discord_gateway_digest }}
+      DISCORD_CODEX_DIGEST: ${{ inputs.discord_codex_digest }}
       MIGRATION_SET: ${{ inputs.migration_set }}
       STAGING_RUN_ID: ${{ inputs.staging_run_id }}
       STAGING_RUN_ATTEMPT: ${{ inputs.staging_run_attempt }}
@@ -247,11 +336,54 @@ jobs:
               }
             });
 
+      - name: Prepare immutable AWS promotion request
+        id: aws-promo-request
+        if: ${{ env.RESOLVED_STAGING_REPOSITORY == 'falsefloor/infra' }}
+        env:
+          INFLUENCE_GH_TOKEN: ${{ github.token }}
+          E2E_RUN_ID: ${{ github.run_id }}
+          E2E_RUN_ATTEMPT: ${{ github.run_attempt }}
+          E2E_EVIDENCE_DIGEST: ${{ steps.e2e-evidence.outputs.evidence_digest }}
+          E2E_WORKFLOW_SHA: ${{ github.sha }}
+        run: python3 scripts/aws-staging-deploy.py prepare-promotion --output aws-promotion-request.json
+
+      - name: Upload immutable AWS promotion request
+        if: ${{ env.RESOLVED_STAGING_REPOSITORY == 'falsefloor/infra' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.aws-promo-request.outputs.request_artifact }}
+          path: aws-promotion-request.json
+          if-no-files-found: error
+          retention-days: 35
+
+      - name: Generate GitHub App token for AWS production approval
+        id: aws-approval-token
+        if: ${{ env.RESOLVED_STAGING_REPOSITORY == 'falsefloor/infra' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: 0xFlicker
+          repositories: influence-game
+          permission-contents: write
+
+      - name: Request AWS production approval on influence-game
+        id: aws-prod-approval
+        if: ${{ env.RESOLVED_STAGING_REPOSITORY == 'falsefloor/infra' }}
+        env:
+          GH_TOKEN: ${{ steps.aws-approval-token.outputs.token }}
+          E2E_RUN_ID: ${{ github.run_id }}
+          E2E_RUN_ATTEMPT: ${{ github.run_attempt }}
+          REQUEST_ARTIFACT: ${{ steps.aws-promo-request.outputs.request_artifact }}
+          REQUEST_DIGEST: ${{ steps.aws-promo-request.outputs.request_digest }}
+        run: python3 scripts/aws-staging-deploy.py request-approval
+
       - name: Record staging release evidence
         if: ${{ always() && steps.e2e-evidence.outcome == 'success' }}
         env:
           E2E_OUTCOME: ${{ steps.release-e2e.outcome }}
-          DISPATCH_OUTCOME: ${{ steps.candidate-dispatch.outcome }}
+          DISPATCH_OUTCOME: ${{ env.RESOLVED_STAGING_REPOSITORY == 'falsefloor/infra' && steps.aws-prod-approval.outcome || steps.candidate-dispatch.outcome }}
+          APPROVAL_WORKFLOW_URL: ${{ steps.aws-prod-approval.outputs.approval_workflow_url }}
         run: |
           {
             echo "## Influence staging release evidence"
@@ -269,6 +401,9 @@ jobs:
             echo "- Immutable evidence digest: \`${{ steps.e2e-evidence.outputs.evidence_digest }}\`"
             echo "- E2E result: \`$E2E_OUTCOME\`"
             echo "- Candidate callback: \`$DISPATCH_OUTCOME\`"
+            if [ -n "${APPROVAL_WORKFLOW_URL:-}" ]; then
+              echo "- **AWS Production Approval (\`production\`)**: [Review & approve deployment]($APPROVAL_WORKFLOW_URL)"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Playwright failure evidence

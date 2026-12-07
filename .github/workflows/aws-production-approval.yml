@@ -1,0 +1,127 @@
+name: "AWS Production Approval"
+run-name: "AWS prod approval / ${{ github.event.client_payload.request_artifact }}"
+
+on:
+  repository_dispatch:
+    types: [influence-aws-production-approval-requested]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  reject-untrusted:
+    name: Reject untrusted approval invocation
+    if: ${{ !(github.ref == 'refs/heads/main' && github.actor == 'flick-ai-dev[bot]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject non-authoritative invocation
+        run: |
+          echo "AWS production approvals require an App-authored repository dispatch handled on main." >&2
+          exit 1
+
+  validate:
+    name: Validate staging-verified AWS promotion request
+    if: ${{ github.ref == 'refs/heads/main' && github.actor == 'flick-ai-dev[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      E2E_RUN_ID: ${{ github.event.client_payload.e2e_run_id }}
+      E2E_RUN_ATTEMPT: ${{ github.event.client_payload.e2e_run_attempt }}
+      REQUEST_ARTIFACT: ${{ github.event.client_payload.request_artifact }}
+      REQUEST_DIGEST: ${{ github.event.client_payload.request_digest }}
+    steps:
+      - name: Checkout trusted approval controller
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Generate read-only environment-policy verification token
+        id: policy-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: 0xFlicker
+          repositories: influence-game
+          permission-environments: read
+
+      - name: Verify immutable promotion request and protection policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
+          VERIFY_POLICY: "true"
+        run: python3 scripts/aws-staging-deploy.py verify-request --output verified-request.json --write-summary
+
+  approve-and-promote:
+    name: Approve and promote to AWS production
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: production
+      deployment: false
+    concurrency:
+      group: influence-aws-production-approval-${{ github.event.client_payload.request_artifact }}-${{ github.event.client_payload.request_digest }}
+      cancel-in-progress: false
+    env:
+      E2E_RUN_ID: ${{ github.event.client_payload.e2e_run_id }}
+      E2E_RUN_ATTEMPT: ${{ github.event.client_payload.e2e_run_attempt }}
+      REQUEST_ARTIFACT: ${{ github.event.client_payload.request_artifact }}
+      REQUEST_DIGEST: ${{ github.event.client_payload.request_digest }}
+    steps:
+      - name: Checkout trusted approval controller
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Generate read-only environment-policy verification token
+        id: policy-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: 0xFlicker
+          repositories: influence-game
+          permission-environments: read
+
+      - name: Reverify exact immutable request and policy after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
+          VERIFY_POLICY: "true"
+        run: python3 scripts/aws-staging-deploy.py verify-request --output approved-request.json
+
+      - name: Generate AWS infra dispatch token
+        id: aws-infra-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.HOUSE_RENDER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOUSE_RENDER_APP_PRIVATE_KEY }}
+          owner: falsefloor
+          repositories: infra
+          permission-actions: write
+          permission-contents: read
+
+      - name: Dispatch and await AWS production promotion in falsefloor/infra
+        id: promote
+        env:
+          GH_TOKEN: ${{ steps.aws-infra-token.outputs.token }}
+        run: python3 scripts/aws-staging-deploy.py promote --request-file approved-request.json --wait
+
+      - name: Record production promotion result
+        if: ${{ always() }}
+        env:
+          PROMOTE_OUTCOME: ${{ steps.promote.outcome }}
+          PROMOTE_URL: ${{ steps.promote.outputs.prod_promote_url }}
+        run: |
+          {
+            echo "## AWS production promotion result"
+            echo
+            echo "- Request artifact: \`$REQUEST_ARTIFACT\`"
+            echo "- Request digest: \`$REQUEST_DIGEST\`"
+            echo "- Promotion outcome: \`$PROMOTE_OUTCOME\`"
+            if [ -n "${PROMOTE_URL:-}" ]; then
+              echo "- Execution run: [falsefloor/infra]($PROMOTE_URL)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
