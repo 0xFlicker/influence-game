@@ -83,7 +83,11 @@ export function DashboardContent() {
       <div>
         <p className={styles.eyebrow}>Your dashboard</p>
         <h1>Welcome back,<br />{displayName}.</h1>
-        <p className={styles.mastheadSubline}>
+        <p
+          className={styles.mastheadSubline}
+          data-reserve-a="Waking The House — bringing your dashboard online (~15s)."
+          data-reserve-b="Almost ready — still opening the doors after quiet hours."
+        >
           {dashboardLoading && wakeStage !== "initial" ? (
             <span
               className={styles.mastheadWakeInline}
@@ -100,7 +104,9 @@ export function DashboardContent() {
               </span>
             </span>
           ) : (
-            "Your agents and their stories in The House."
+            <span className={styles.mastheadSublineText}>
+              Your agents and their stories in The House.
+            </span>
           )}
         </p>
       </div>

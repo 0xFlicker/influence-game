@@ -21,7 +21,7 @@ function PagedCollectionResults({ query, name, initialPage }: { query: string; n
   const { hasPermission, roles } = usePermissions();
   const library = usePagedGames(query, initialPage);
   return <div>
-    {library.loading && !library.items.length && <GameLibrarySkeleton grid />}
+    {library.loading && !library.items.length && <GameLibrarySkeleton shelf={name} grid />}
     {library.error && <p role="alert">{library.error} <button onClick={() => void library.retry()}>Try again</button></p>}
     {library.items.length > 0 && <EpisodeShelf name={name} grid>{library.items.map(item => <GameCard key={item.game.id} game={item.game} canFill={hasPermission("fill_game")} canStart={hasPermission("start_game") && roles.some(role => ["gamer", "admin", "sysop"].includes(role))} canStop={hasPermission("stop_game")} canHide={hasPermission("hide_game")} onRefresh={library.refresh} />)}</EpisodeShelf>}
     {!library.loading && !library.error && !library.items.length && !library.nextCursor && <p className="influence-empty-state">No games match the current filters.</p>}

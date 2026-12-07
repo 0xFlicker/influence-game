@@ -18,40 +18,25 @@ export function GameLibrarySkeleton({
   shelf,
   grid = false,
   toolbar = false,
-  showWakeBar,
 }: {
   shelf?: string;
   grid?: boolean;
   toolbar?: boolean;
-  showWakeBar?: boolean;
 }) {
-  const renderWakeBar = showWakeBar ?? (toolbar || grid || !shelf);
   return <section className="episode-shelf" role="status" aria-label={shelf ? `Loading ${shelf} games` : "Loading games"}>
-    {renderWakeBar && (
-      <div className="mb-6">
-        <HouseWakeNotice
-          active
-          variant="bar"
-          subject="the game library"
-          initialLabel="Loading the game library…"
-        />
-      </div>
-    )}
     {toolbar && <div className="episode-library-toolbar" aria-hidden="true">
       <span className="episode-skeleton-bar h-[46px] w-full sm:flex-1" />
       {[0, 1, 2].map(index => <span key={index} className="episode-skeleton-bar h-[46px] w-28 flex-1 sm:flex-none" />)}
     </div>}
-    {shelf && <div className="episode-shelf-heading">
-      <h2>{shelf}</h2>
-      {!renderWakeBar && (
-        <HouseWakeNotice
-          active
-          variant="inline"
-          subject={`${shelf.toLowerCase()} games`}
-          initialLabel="Loading…"
-        />
-      )}
-    </div>}
+    <div className="episode-shelf-heading">
+      {shelf ? <h2>{shelf}</h2> : <span className="episode-skeleton-bar h-7 w-36" aria-hidden="true" />}
+      <HouseWakeNotice
+        active
+        variant="inline"
+        subject={shelf ? `${shelf.toLowerCase()} games` : "the game library"}
+        initialLabel="Loading…"
+      />
+    </div>
     <div className={grid ? "episode-grid" : "episode-rail episode-skeleton-rail"} aria-hidden="true">
       {[0, 1, 2, 3].map(index => <div key={index} className="episode-skeleton">
         <div className="episode-skeleton-artwork" />
