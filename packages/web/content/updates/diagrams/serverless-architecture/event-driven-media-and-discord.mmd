@@ -1,0 +1,15 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart TB
+  accTitle: Event-driven video rendering on AWS Batch and SQS-driven Discord integration
+  accDescr: Shows how removing every background poller lets Aurora scale to 0.0 ACU: AWS Batch Fargate renders trailers (1h timeout) and Studio exports (18h timeout) over direct HTTPS with per-job capability tokens, while HouseDiscord role sync and HouseDiscordAgent game announcements consume SQS queues instead of polling the API every 5 or 60 seconds.
+
+  subgraph Batch["Serverless Video Rendering (AWS Batch Fargate)"]
+    RenderReq["Studio Export / Trailer Request"] --> BatchJob["AWS Batch Fargate (1h / 18h, RENDER_JOB_TOKEN)"]
+    BatchJob --> FrozenMedia["/api/internal/renders/:id/media"]
+    BatchJob --> S3Video["Object Storage MP4 + SHA-256 Verification"]
+  end
+
+  subgraph Discord["Event-Driven Discord (Zero Idle Polling)"]
+    RoleQueue["SQS house-discord-role-sync"] --> RoleLambda["Discord Role-Sync Lambda"]
+    AnnQueue["SQS house-discord-announcements"] --> GatewayHost["ARM64 Discord Gateway Host (20s SQS Long-Poll)"]
+  end

@@ -71,10 +71,18 @@ describe("genesis architecture update", () => {
     }
   });
 
-  it("publishes the Gemini + Nano Banana and V2 cognition updates with verified hero art and lightbox diagrams", () => {
+  it("publishes the Gemini + Nano Banana, V2 cognition, and serverless AWS updates with verified hero art and lightbox diagrams", () => {
     const allSlugs = getAllPosts().map((p) => p.slug);
-    expect(allSlugs[0]).toBe("2026-12-04-agent-memory-and-reasoning-engine");
-    expect(allSlugs[1]).toBe("2026-12-03-gemini-models-and-nano-banana");
+    expect(allSlugs[0]).toBe("2026-12-06-scale-to-zero-serverless-architecture");
+    expect(allSlugs[1]).toBe("2026-12-04-agent-memory-and-reasoning-engine");
+    expect(allSlugs[2]).toBe("2026-12-03-gemini-models-and-nano-banana");
+
+    const serverlessPost = getPostBySlug("2026-12-06-scale-to-zero-serverless-architecture");
+    expect(serverlessPost).not.toBeNull();
+    expect(serverlessPost!.date).toBe("2026-12-06");
+    expect(existsSync(join(webRoot, "public/updates/serverless-architecture/hero.webp"))).toBe(true);
+    expect(serverlessPost!.body.match(/> \*\*In plain terms:\*\*/g)).toHaveLength(5);
+    expect(serverlessPost!.body.match(/### Technical view/g)).toHaveLength(5);
 
     const geminiPost = getPostBySlug("2026-12-03-gemini-models-and-nano-banana");
     expect(geminiPost).not.toBeNull();
@@ -89,6 +97,11 @@ describe("genesis architecture update", () => {
     expect(v2Post!.body.match(/### Technical view/g)).toHaveLength(5);
 
     const newDiagrams = [
+      ["serverless-architecture", "serverless-topology", serverlessPost!.body],
+      ["serverless-architecture", "read-projections-and-wake", serverlessPost!.body],
+      ["serverless-architecture", "durable-game-dispatch", serverlessPost!.body],
+      ["serverless-architecture", "serverless-websockets", serverlessPost!.body],
+      ["serverless-architecture", "event-driven-media-and-discord", serverlessPost!.body],
       ["gemini-nano-banana", "visual-provider-pipeline", geminiPost!.body],
       ["v2-cognition", "prompt-cache-blocks", v2Post!.body],
       ["v2-cognition", "belief-ledger-loop", v2Post!.body],
@@ -114,6 +127,10 @@ describe("genesis architecture update", () => {
       expect(svg).toContain("<desc");
       expect(svg).not.toContain("mono:");
     }
+
+    const serverlessHtml = renderToStaticMarkup(createElement(UpdateMarkdown, { body: serverlessPost!.body }));
+    expect(serverlessHtml).toContain('src="/updates/serverless-architecture/hero.webp"');
+    expect(serverlessHtml.match(/<dialog/g)).toHaveLength(5);
 
     const geminiHtml = renderToStaticMarkup(createElement(UpdateMarkdown, { body: geminiPost!.body }));
     expect(geminiHtml).toContain('src="/updates/gemini-nano-banana/hero.webp"');

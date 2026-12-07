@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1220 690" role="graphics-document document" aria-labelledby="durable-game-dispatch-title" aria-describedby="durable-game-dispatch-desc" style="max-width: 1220px; background-color: transparent;">
+  <title id="durable-game-dispatch-title">Crash-safe game launch, transactional wakeup outbox, and Fargate turn execution</title>
+  <desc id="durable-game-dispatch-desc">Shows AsyncLocalStorage post-commit wakeup buffering inside PostgreSQL transactions, S3 wakeup-outbox fallback with 5-minute recovery sweep, pre_commit and committed SQS envelopes into GameLauncher DynamoDB conditional locks, 0.25 vCPU ARM64 Fargate single-game workers with owner-epoch fencing, and ECS STOPPED EventBridge reconciliation for provider backoff schedules versus crash retries.</desc>
+  <defs>
+    <pattern id="durable-game-dispatch-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.32"/>
+    </pattern>
+    <marker id="durable-game-dispatch-arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8"/></marker><marker id="durable-game-dispatch-arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#60a5fa"/></marker><marker id="durable-game-dispatch-arrow-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#22d3ee"/></marker><marker id="durable-game-dispatch-arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4ade80"/></marker><marker id="durable-game-dispatch-arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#facc15"/></marker><marker id="durable-game-dispatch-arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#c084fc"/></marker><marker id="durable-game-dispatch-arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#fb923c"/></marker><marker id="durable-game-dispatch-arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#f87171"/></marker>
+  </defs>
+  <rect x="2" y="2" width="1216" height="686" rx="18" fill="#070a12" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1216" height="686" rx="18" fill="url(#durable-game-dispatch-grid)"/>
+  <text x="32" y="38" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Zero-Lost-Wakeup Dispatch &amp; Fargate Single-Game Durability</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13">Replacing in-process polling loops with transactional outboxes, DynamoDB deduplication, and fenced Fargate tasks</text>
+  <rect x="24" y="84" width="366" height="554" rx="14" fill="#0b101b" fill-opacity="0.78" stroke="#c084fc" stroke-width="1.3"/>
+  <text x="42" y="110" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">1. TRANSACTIONAL WAKEUP BUFFER</text>
+  <text x="42" y="128" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.8">Never drop or prematurely fire work</text>
+  <rect x="42" y="146" width="330" height="146" rx="10" fill="#261042" stroke="#c084fc" stroke-width="1.6"/>
+  <rect x="56.0" y="158.0" width="61.2" height="19" rx="5" fill="#4c1d95" stroke="#c084fc" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="86.6" y="171.5" text-anchor="middle" fill="#d8b4fe" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">ATOMIC</text>
+  <text x="56" y="195.0" fill="#faf5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">db.transaction() Post-Commit Buffer</text>
+  <text x="56" y="215.5" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">AsyncLocalStorage collects dispatches</text>
+  <text x="56" y="233.0" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Savepoint rollbacks drop their slice</text>
+  <text x="56" y="250.5" fill="#e9d5ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Flushes only after COMMIT succeeds</text>
+  <text x="56" y="268.0" fill="#d8b4fe" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0">flushPendingCloudDispatches()</text>
+  <rect x="42" y="314" width="330" height="146" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="56.0" y="326.0" width="97.2" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="104.6" y="339.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">GAME LAUNCH</text>
+  <text x="56" y="363.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">withCloudGameLaunch() Dual Envelope</text>
+  <text x="56" y="383.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">1) pre_commit delayed SQS safety net</text>
+  <text x="56" y="401.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">2) committed immediate SQS launch</text>
+  <text x="56" y="418.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Crash after COMMIT still boots game</text>
+  <text x="56" y="436.0" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0">Abort/rollback -&gt; harmless no-op</text>
+  <rect x="42" y="482" width="330" height="138" rx="10" fill="#332107" stroke="#facc15" stroke-width="1.6"/>
+  <rect x="56.0" y="494.0" width="61.2" height="19" rx="5" fill="#713f12" stroke="#facc15" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="86.6" y="507.5" text-anchor="middle" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">OUTBOX</text>
+  <text x="56" y="531.0" fill="#fefce8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">S3 Wakeup Outbox Fallback</text>
+  <text x="56" y="551.5" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">If SQS SendMessage fails -&gt; writes</text>
+  <text x="56" y="569.0" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0">wakeup-outbox/v1/&lt;id&gt;.json</text>
+  <text x="56" y="586.5" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">5m sweep re-enqueues without waking DB</text>
+  <rect x="426" y="84" width="364" height="554" rx="14" fill="#0b101b" fill-opacity="0.78" stroke="#fb923c" stroke-width="1.3"/>
+  <text x="444" y="110" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">2. ASYNC BUS &amp; DEDUPLICATION</text>
+  <text x="444" y="128" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.8">At-most-one active task per game</text>
+  <rect x="444" y="146" width="328" height="164" rx="10" fill="#381509" stroke="#fb923c" stroke-width="1.6"/>
+  <rect x="458.0" y="158.0" width="90.0" height="19" rx="5" fill="#7c2d12" stroke="#fb923c" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="503.0" y="171.5" text-anchor="middle" fill="#fdba74" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">DEDUP LOCK</text>
+  <text x="458" y="195.0" fill="#fff7ed" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">GameLauncher Lambda + DynamoDB</text>
+  <text x="458" y="215.5" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Reads house-game-launch SQS</text>
+  <text x="458" y="233.0" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Conditional lock on HouseGameTasks</text>
+  <text x="458" y="250.5" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Prevents duplicate Fargate launches</text>
+  <text x="458" y="268.0" fill="#fed7aa" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Routes long jobs (owner_learning_review)</text>
+  <text x="458" y="285.5" fill="#fdba74" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0">Single-game task override</text>
+  <rect x="444" y="330" width="328" height="146" rx="10" fill="#101e42" stroke="#60a5fa" stroke-width="1.6"/>
+  <rect x="458.0" y="342.0" width="90.0" height="19" rx="5" fill="#1e3a8a" stroke="#60a5fa" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="503.0" y="355.5" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">RECONCILER</text>
+  <text x="458" y="379.0" fill="#eff6ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">ECS Task Stopped Reconciler</text>
+  <text x="458" y="399.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">EventBridge catches ECS STOPPED</text>
+  <text x="458" y="417.0" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Inspects exit code &amp; task record</text>
+  <text x="458" y="434.5" fill="#bfdbfe" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Releases lock cleanly on exit 0</text>
+  <text x="458" y="452.0" fill="#93c5fd" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0">Never orphans crashed games</text>
+  <rect x="444" y="496" width="328" height="126" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="458.0" y="508.0" width="68.4" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="492.2" y="521.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">BACKOFF</text>
+  <text x="458" y="545.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">EventBridge One-Shot Scheduler</text>
+  <text x="458" y="565.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Provider 429/503 -&gt; providerRetryReadyAt</text>
+  <text x="458" y="583.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Schedules exact wake time; task exits!</text>
+  <text x="458" y="600.5" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0">Zero idle Fargate billing</text>
+  <rect x="826" y="84" width="370" height="554" rx="14" fill="#0b101b" fill-opacity="0.78" stroke="#4ade80" stroke-width="1.3"/>
+  <text x="844" y="110" fill="#e2e8f0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.06em">3. FARGATE SINGLE-GAME WORKER</text>
+  <text x="844" y="128" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.8">0.25 vCPU / 1 GiB ARM64 container</text>
+  <rect x="844" y="146" width="334" height="164" rx="10" fill="#072918" stroke="#4ade80" stroke-width="1.6"/>
+  <rect x="858.0" y="158.0" width="111.6" height="19" rx="5" fill="#14532d" stroke="#4ade80" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="913.8" y="171.5" text-anchor="middle" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">DURABLE TURNS</text>
+  <text x="858" y="195.0" fill="#f0fdf4" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">run-single-game.ts Execution Loop</text>
+  <text x="858" y="215.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Claims durable owner-epoch lease</text>
+  <text x="858" y="233.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Adopts committed XState / Werewolf cursor</text>
+  <text x="858" y="250.5" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Replays accepted provider journal slots</text>
+  <text x="858" y="268.0" fill="#bbf7d0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Commits each logical turn atomically</text>
+  <text x="858" y="285.5" fill="#86efac" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0">Fenced against stale owners</text>
+  <rect x="844" y="330" width="334" height="134" rx="10" fill="#082836" stroke="#22d3ee" stroke-width="1.6"/>
+  <rect x="858.0" y="342.0" width="82.8" height="19" rx="5" fill="#164e63" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="899.4" y="355.5" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">LIVE PUSH</text>
+  <text x="858" y="379.0" fill="#ecfeff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">Live Side-Effects Per Turn</text>
+  <text x="858" y="399.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Pushes due WsPublicationEvents</text>
+  <text x="858" y="417.0" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Generates live audio &amp; cues</text>
+  <text x="858" y="434.5" fill="#a5f3fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Records spend &amp; frozen evidence to S3</text>
+  <rect x="844" y="484" width="334" height="138" rx="10" fill="#332107" stroke="#facc15" stroke-width="1.6"/>
+  <rect x="858.0" y="496.0" width="90.0" height="19" rx="5" fill="#713f12" stroke="#facc15" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="903.0" y="509.5" text-anchor="middle" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">SCALE TO 0</text>
+  <text x="858" y="533.0" fill="#fefce8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.8" font-weight="700">Clean Settlement &amp; Exit 0</text>
+  <text x="858" y="553.5" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Enqueues house_cut + discord_announcement</text>
+  <text x="858" y="571.0" fill="#fef08a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.0">Rebuilds S3 public read projections</text>
+  <text x="858" y="588.5" fill="#fde047" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.0">Flushes SQS &amp; exits cleanly</text>
+  <path d="M 207.0 292.0 L 207.0 314.0" fill="none" stroke="#c084fc" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-game-dispatch-arrow-violet)"/>
+  <path d="M 207.0 460.0 L 207.0 482.0" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4" marker-end="url(#durable-game-dispatch-arrow-amber)"/>
+  <rect x="253.8" y="460.0" width="72.4" height="21" rx="10.5" fill="#0b1120" stroke="#facc15" stroke-width="1.1"/>
+  <text x="290.0" y="474.5" text-anchor="middle" fill="#e2e8f0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600">SQS fail</text>
+  <path d="M 372.0 386.0 L 408.0 386.0 L 408.0 214.0 L 444.0 214.0" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-game-dispatch-arrow-cyan)"/>
+  <path d="M 372.0 552.0 L 414.0 552.0 L 414.0 246.0 L 444.0 246.0" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4" marker-end="url(#durable-game-dispatch-arrow-amber)"/>
+  <path d="M 772.0 224.0 L 844.0 224.0" fill="none" stroke="#fb923c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-game-dispatch-arrow-orange)"/>
+  <rect x="775.2" y="191.0" width="65.6" height="21" rx="10.5" fill="#0b1120" stroke="#fb923c" stroke-width="1.1"/>
+  <text x="808.0" y="205.5" text-anchor="middle" fill="#e2e8f0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600">RunTask</text>
+  <path d="M 1011.0 310.0 L 1011.0 330.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-game-dispatch-arrow-green)"/>
+  <path d="M 1011.0 464.0 L 1011.0 484.0" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-game-dispatch-arrow-cyan)"/>
+  <path d="M 844.0 552.0 L 808.0 552.0 L 808.0 402.0 L 772.0 402.0" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-game-dispatch-arrow-blue)"/>
+  <path d="M 608.0 476.0 L 608.0 496.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#durable-game-dispatch-arrow-green)"/>
+  <path d="M 608.0 622.0 L 608.0 664.0 L 400.0 664.0 L 400.0 276.0 L 444.0 276.0" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4" marker-end="url(#durable-game-dispatch-arrow-green)"/>
+  <rect x="433.8" y="653.0" width="140.4" height="21" rx="10.5" fill="#0b1120" stroke="#4ade80" stroke-width="1.1"/>
+  <text x="504.0" y="667.5" text-anchor="middle" fill="#e2e8f0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600">scheduled relaunch</text>
+</svg>
