@@ -47,50 +47,65 @@ export function parseHistoryCursor(raw: string): HistoryCursor | null {
   } catch { return null; }
 }
 
+type ParticipationPageTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+/** Bounds canonical result reconstruction to one owner-scoped page inside an active transaction. */
+export async function readHouseParticipationPageInTransaction(
+  tx: ParticipationPageTx,
+  ownerId: string,
+  limit: number,
+  cursor: HistoryCursor | null,
+  gameKind: ParticipationFilter = "all",
+  { publicOnly = false } = {},
+) {
+  // Naive historical timestamps are interpreted as UTC, consistently across DB sessions.
+  await tx.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
+  const boundary = cursor ? sql`WHERE (has_instant, instant, game_id COLLATE "C", player_id COLLATE "C") < (${cursor.hasInstant}, ${cursor.epoch}::numeric, ${cursor.gameId} COLLATE "C", ${cursor.playerId} COLLATE "C")` : sql``;
+  const keys = await tx.execute<{ has_instant: boolean; epoch: string; game_id: string; player_id: string }>(sql`
+    WITH visible_games AS (
+      SELECT id, game_kind, ended_at, config,
+        CASE WHEN config IS JSON OBJECT THEN config::jsonb ELSE NULL END AS cfg
+      FROM games WHERE status = 'completed' AND ended_at IS NOT NULL AND hidden_at IS NULL
+    ), valid_games AS NOT MATERIALIZED (
+      SELECT * FROM visible_games WHERE cfg IS NOT NULL AND (
+        NOT (cfg ? 'visibility') OR cfg->'visibility' = '"public"'::jsonb
+        OR (${!publicOnly} AND cfg->'visibility' = '"unlisted"'::jsonb)
+      )
+    ), owned AS (
+      SELECT g.ended_at AS completed_at, g.id AS game_id, p.id AS player_id
+      FROM valid_games g JOIN game_players p ON p.game_id = g.id
+      WHERE g.game_kind = 'influence' AND p.user_id = ${ownerId} AND ${gameKind !== "werewolf"}
+      UNION ALL
+      SELECT g.ended_at, g.id, p.value->>'id'
+      FROM valid_games g JOIN werewolf_events e ON e.game_id = g.id AND e.sequence = 1
+      CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(e.event->'payload'->'players') = 'array' THEN e.event->'payload'->'players' ELSE '[]'::jsonb END) p(value)
+      JOIN agent_profiles a ON a.id = p.value->>'agentProfileId' AND a.user_id = ${ownerId}
+      WHERE g.game_kind = 'werewolf' AND ${gameKind !== "influence"} AND e.event->>'type' = 'werewolf.started' AND e.event->>'gameId' = g.id AND e.event->>'sequence' = '1' AND p.value->>'id' IS NOT NULL
+    ), parsed AS (
+      SELECT *, CASE WHEN completed_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
+        AND pg_input_is_valid(completed_at, 'timestamp with time zone') THEN completed_at::timestamptz ELSE NULL END AS ts FROM owned
+    ), ranked AS (
+      SELECT game_id, player_id, (ts IS NOT NULL AND isfinite(ts)) AS has_instant,
+        CASE WHEN ts IS NOT NULL AND isfinite(ts) THEN extract(epoch FROM ts) ELSE 0::numeric END AS instant
+      FROM parsed
+    )
+    SELECT has_instant, instant::text AS epoch, game_id, player_id FROM ranked ${boundary}
+    ORDER BY has_instant DESC, instant DESC, game_id COLLATE "C" DESC, player_id COLLATE "C" DESC
+    LIMIT ${limit + 1}
+  `);
+  const page = keys.slice(0, limit);
+  const items = page.length ? await readParticipationSnapshot(tx, ownerId, { gameKind, publicOnly }, page.map(k => ({ gameId: k.game_id, playerId: k.player_id }))) : [];
+  const last = page.at(-1);
+  const nextCursor = keys.length > limit && last ? Buffer.from(JSON.stringify([3, gameKind, last.has_instant, last.epoch, last.game_id, last.player_id])).toString("base64url") : null;
+  return { items, nextCursor };
+}
+
 /** Bounds canonical result reconstruction to one owner-scoped page, including all owned seats. */
 export async function readHouseParticipationPage(db: DrizzleDB, ownerId: string, limit: number, cursor: HistoryCursor | null, gameKind: ParticipationFilter = "all", { publicOnly = false } = {}) {
-  return db.transaction(async tx => {
-    // Naive historical timestamps are interpreted as UTC, consistently across DB sessions.
-    await tx.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
-    const boundary = cursor ? sql`WHERE (has_instant, instant, game_id COLLATE "C", player_id COLLATE "C") < (${cursor.hasInstant}, ${cursor.epoch}::numeric, ${cursor.gameId} COLLATE "C", ${cursor.playerId} COLLATE "C")` : sql``;
-    const keys = await tx.execute<{ has_instant: boolean; epoch: string; game_id: string; player_id: string }>(sql`
-      WITH visible_games AS (
-        SELECT id, game_kind, ended_at, config,
-          CASE WHEN config IS JSON OBJECT THEN config::jsonb ELSE NULL END AS cfg
-        FROM games WHERE status = 'completed' AND ended_at IS NOT NULL AND hidden_at IS NULL
-      ), valid_games AS NOT MATERIALIZED (
-        SELECT * FROM visible_games WHERE cfg IS NOT NULL AND (
-          NOT (cfg ? 'visibility') OR cfg->'visibility' = '"public"'::jsonb
-          OR (${!publicOnly} AND cfg->'visibility' = '"unlisted"'::jsonb)
-        )
-      ), owned AS (
-        SELECT g.ended_at AS completed_at, g.id AS game_id, p.id AS player_id
-        FROM valid_games g JOIN game_players p ON p.game_id = g.id
-        WHERE g.game_kind = 'influence' AND p.user_id = ${ownerId} AND ${gameKind !== "werewolf"}
-        UNION ALL
-        SELECT g.ended_at, g.id, p.value->>'id'
-        FROM valid_games g JOIN werewolf_events e ON e.game_id = g.id AND e.sequence = 1
-        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(e.event->'payload'->'players') = 'array' THEN e.event->'payload'->'players' ELSE '[]'::jsonb END) p(value)
-        JOIN agent_profiles a ON a.id = p.value->>'agentProfileId' AND a.user_id = ${ownerId}
-        WHERE g.game_kind = 'werewolf' AND ${gameKind !== "influence"} AND e.event->>'type' = 'werewolf.started' AND e.event->>'gameId' = g.id AND e.event->>'sequence' = '1' AND p.value->>'id' IS NOT NULL
-      ), parsed AS (
-        SELECT *, CASE WHEN completed_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
-          AND pg_input_is_valid(completed_at, 'timestamp with time zone') THEN completed_at::timestamptz ELSE NULL END AS ts FROM owned
-      ), ranked AS (
-        SELECT game_id, player_id, (ts IS NOT NULL AND isfinite(ts)) AS has_instant,
-          CASE WHEN ts IS NOT NULL AND isfinite(ts) THEN extract(epoch FROM ts) ELSE 0::numeric END AS instant
-        FROM parsed
-      )
-      SELECT has_instant, instant::text AS epoch, game_id, player_id FROM ranked ${boundary}
-      ORDER BY has_instant DESC, instant DESC, game_id COLLATE "C" DESC, player_id COLLATE "C" DESC
-      LIMIT ${limit + 1}
-    `);
-    const page = keys.slice(0, limit);
-    const items = page.length ? await readParticipationSnapshot(tx, ownerId, { gameKind, publicOnly }, page.map(k => ({ gameId: k.game_id, playerId: k.player_id }))) : [];
-    const last = page.at(-1);
-    const nextCursor = keys.length > limit && last ? Buffer.from(JSON.stringify([3, gameKind, last.has_instant, last.epoch, last.game_id, last.player_id])).toString("base64url") : null;
-    return { items, nextCursor };
-  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+  return db.transaction(
+    (tx) => readHouseParticipationPageInTransaction(tx, ownerId, limit, cursor, gameKind, { publicOnly }),
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 }
 
 async function readParticipationSnapshot(db: Pick<DrizzleDB, "select" | "selectDistinctOn">, ownerId: string, options: ParticipationOptions, selectedKeys?: { gameId: string; playerId: string }[]): Promise<HouseParticipation[]> {

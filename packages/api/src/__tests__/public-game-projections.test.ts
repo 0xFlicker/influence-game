@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import sharp from "sharp";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
@@ -13,10 +13,12 @@ import { createAudioRoutes } from "../routes/audio.js";
 import { createChampionshipRoutes } from "../routes/championships.js";
 import { createFreeQueueRoutes } from "../routes/free-queue.js";
 import { createGameEntryRoutes } from "../routes/game-entries.js";
+import { createGameResultsRoutes } from "../routes/game-results.js";
 import { createGameRoutes } from "../routes/games.js";
 import { createHouseShareRoutes } from "../routes/house-share-links.js";
 import { createProfileRoutes } from "../routes/profile.js";
 import { createPublicGamesPageRoutes } from "../routes/public-games-page.js";
+import { createPublicPlayerRoutes } from "../routes/public-players.js";
 import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-snapshots.js";
 import { createSeasonRoutes } from "../routes/seasons.js";
 import { createVisualRoutes } from "../routes/visual.js";
@@ -36,9 +38,11 @@ import { failPostgameMediaAttempt } from "../services/postgame-media-worker.js";
 import {
   canonicalPublicGamesCollectionKey,
   defaultCanonicalCollectionSpecs,
+  withGameProjectionLock,
 } from "../services/public-game-projections.js";
 import {
   createMemoryPublicProjectionStore,
+  mergeCompletedGameViewMapProjection,
   PROJECTION_KEYS,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
@@ -1369,5 +1373,301 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(order).toEqual(["backfill:put-start", "backfill:put-write", "hide:delete-entry"]);
     expect(await store.get(entryKey)).toBeNull();
     expect(await store.get(PROJECTION_KEYS.completedGameIdIndex(GAME_UUID))).toBeNull();
+  });
+
+  test("serializes concurrent map merges for werewolf-characters and visual-artifacts without lost updates", async () => {
+    await seedPublicHouseData();
+    const game = {
+      id: GAME_UUID,
+      slug: "gilded-alibi",
+      gameKind: "influence" as const,
+      status: "completed" as const,
+      hiddenAt: null,
+      config: PUBLIC_CONFIG,
+    };
+    const img1 = await storeImage(await makeTestWebp(10, 20, 30));
+    const img2 = await storeImage(await makeTestWebp(40, 50, 60));
+
+    await Promise.all([
+      mergeCompletedGameViewMapProjection(db, game, "visual-artifacts", (existing) => ({
+        ...existing,
+        "art-1": img1,
+      }), { store }),
+      mergeCompletedGameViewMapProjection(db, game, "visual-artifacts", (existing) => ({
+        ...existing,
+        "art-2": img2,
+      }), { store }),
+    ]);
+
+    const raw = await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "visual-artifacts"));
+    expect(raw).not.toBeNull();
+    const parsed = JSON.parse(raw!.body) as { payload: Record<string, unknown> };
+    expect(Object.keys(parsed.payload).sort()).toEqual(["art-1", "art-2"]);
+  });
+
+  test("caches negative card-portrait cutouts (404) with zero DB hits on repeat and purges on agent_profile_updated", async () => {
+    await seedPublicHouseData();
+    const agentId = "55555555-5555-4555-8555-555555555555";
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId: "admin-1",
+      name: "Mira Vance",
+      personality: "strategic",
+      personaKey: "strategic",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await db
+      .update(schema.gamePlayers)
+      .set({ agentProfileId: agentId, userId: "admin-1" })
+      .where(eq(schema.gamePlayers.id, "player-1"));
+
+    const entryApp = createGameEntryRoutes(db, { store });
+    const first = await entryApp.request("http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout");
+    expect(first.status).toBe(404);
+    expect(first.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    // Repeat request hits negative S3 cache with zero DB queries.
+    const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), { store });
+    const cached404 = await zeroEntryApp.request("http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout");
+    expect(cached404.status).toBe(404);
+    expect(cached404.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(cached404.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // When cutout/profile artwork updates, card-portraits is purged automatically.
+    await refreshPublicProjectionsForTransition(db, { kind: "agent_profile_updated", agentId }, { store });
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"))).toBeNull();
+  });
+
+  test("revalidates missing card-portrait cutouts under the projection lock and never overwrites positive entries", async () => {
+    await seedPublicHouseData();
+    const opaquePng = await sharp({
+      create: { width: 100, height: 150, channels: 4, background: { r: 220, g: 180, b: 140, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const transparentPng = await sharp({
+      create: { width: 100, height: 150, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+    })
+      .composite([
+        {
+          input: await sharp({
+            create: { width: 40, height: 80, channels: 4, background: { r: 80, g: 140, b: 220, alpha: 1 } },
+          })
+            .png()
+            .toBuffer(),
+          top: 20,
+          left: 30,
+        },
+      ])
+      .png()
+      .toBuffer();
+
+    const opaquePayload = await storeImage(opaquePng);
+    const transparentPayload = await storeImage(transparentPng);
+    await db.insert(schema.visualArtifacts).values([
+      { id: "cutout-src-1", gameId: GAME_UUID, contentHash: opaquePayload.sha256, image: opaquePayload, width: 100, height: 150 },
+      { id: "cutout-ready-1", gameId: GAME_UUID, contentHash: transparentPayload.sha256, image: transparentPayload, width: 100, height: 150 },
+    ]);
+    await db.insert(schema.visualGameAssets).values({
+      gameId: GAME_UUID,
+      profiles: [],
+      cast: [
+        {
+          id: "player-1",
+          name: "Mira Vance",
+          referenceArtifactId: "cutout-src-1",
+          performanceInstructions: "",
+          headRectangle: { x: 0.3, y: 0.1, width: 0.3, height: 0.2 },
+        },
+      ],
+    });
+
+    const entryApp = createGameEntryRoutes(db, { store });
+    const cardPortraitsKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits");
+
+    // 1. Hold the per-game projection lock while a card cutout request observes
+    //    the opaque source (missing cutout) and then waits on the lock. Commit
+    //    the ready cutout inside the lock (matching saveReadyCharacterArt + purge)
+    //    before releasing so the waiting negative write MUST revalidate and bail out.
+    let racingRequest!: Response | Promise<Response>;
+    await withGameProjectionLock(db, GAME_UUID, async (tx) => {
+      racingRequest = entryApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+      );
+      const deadline = Date.now() + 5_000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        const waiting = await tx.execute(
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+        );
+        if (waiting.length > 0) {
+          blocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+
+      await tx.insert(schema.visualCharacterCutouts).values({
+        sourceArtifactId: "cutout-src-1",
+        artifactId: "cutout-ready-1",
+      });
+      await store.delete(cardPortraitsKey);
+    });
+
+    const racedRes = await racingRequest;
+    expect(racedRes.status).toBe(404);
+    // The stale miss must NOT have persisted a cached 404 after the cutout became ready.
+    expect(await store.get(cardPortraitsKey)).toBeNull();
+
+    // Follow-up request immediately serves the newly committed cutout and caches it positively.
+    const positiveRes = await entryApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+    );
+    expect(positiveRes.status).toBe(200);
+    expect(positiveRes.headers.get("Content-Type")).toBe("image/png");
+
+    const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), { store });
+    const cachedPositive = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+    );
+    expect(cachedPositive.status).toBe(200);
+    expect(cachedPositive.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(cachedPositive.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // 2. A concurrent miss must never overwrite an existing positive entry in card-portraits.
+    await db
+      .delete(schema.visualCharacterCutouts)
+      .where(eq(schema.visualCharacterCutouts.sourceArtifactId, "cutout-src-1"));
+    const seededPositiveBody = (await store.get(cardPortraitsKey))!.body;
+    let getCalls = 0;
+    const missThenHitStore: PublicProjectionStore = {
+      backend: "memory",
+      async get(key) {
+        if (key === cardPortraitsKey) {
+          getCalls += 1;
+          if (getCalls === 1) return null; // Simulate initial miss before sibling populated cache.
+        }
+        return store.get(key);
+      },
+      async put(key, body) {
+        return store.put(key, body);
+      },
+      async delete(key) {
+        return store.delete(key);
+      },
+    };
+    const racingMissApp = createGameEntryRoutes(db, { store: missThenHitStore });
+    const missRes = await racingMissApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+    );
+    expect(missRes.status).toBe(404);
+    expect(getCalls).toBe(2);
+    expect((await store.get(cardPortraitsKey))!.body).toBe(seededPositiveBody);
+  });
+
+  test("short-circuits Werewolf 409 on /api/games/:id and incompatible /cuts audiences from S3 without waking DB", async () => {
+    await seedPublicHouseData();
+    const wwUuid = "66666666-6666-4666-8666-666666666666";
+    await db.insert(schema.games).values({
+      id: wwUuid,
+      slug: "crimson-hollow",
+      gameKind: "werewolf",
+      config: PUBLIC_CONFIG,
+      status: "completed",
+      trackType: "custom",
+      createdAt: "2026-12-05T12:00:00.000Z",
+      endedAt: "2026-12-05T13:00:00.000Z",
+    });
+
+    // Warm completed entries and default Influence cuts (which also populates cuts-public alias).
+    const entryApp = createGameEntryRoutes(db, { store });
+    expect((await entryApp.request("http://localhost/api/game-entries/gilded-alibi/card?view=metadata")).status).toBe(200);
+    expect((await entryApp.request("http://localhost/api/game-entries/crimson-hollow/card?view=metadata")).status).toBe(200);
+
+    const resultsApp = createGameResultsRoutes(db, { store });
+    const firstCuts = await resultsApp.request("http://localhost/api/games/gilded-alibi/cuts");
+    expect(firstCuts.status).toBe(200);
+    expect(firstCuts.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    // Zero-DB assertions:
+    const zeroDb = throwingDbProxy();
+    const zeroGamesApp = createGameRoutes(zeroDb, { store });
+    const zeroResultsApp = createGameResultsRoutes(zeroDb, { store });
+
+    // 1. Completed Werewolf slug on /api/games/:id & /postgame/highlights returns 409 from S3 with zero DB.
+    const wwDetail = await zeroGamesApp.request("http://localhost/api/games/crimson-hollow");
+    expect(wwDetail.status).toBe(409);
+    expect(wwDetail.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(wwDetail.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    const wwHighlights = await zeroGamesApp.request("http://localhost/api/games/crimson-hollow/postgame/highlights");
+    expect(wwHighlights.status).toBe(409);
+    expect(wwHighlights.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(wwHighlights.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // 2. Influence /cuts?audience=public hits canonical alias without waking DB.
+    const aliasCuts = await zeroResultsApp.request("http://localhost/api/games/gilded-alibi/cuts?audience=public");
+    expect(aliasCuts.status).toBe(200);
+    expect(aliasCuts.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(aliasCuts.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // 3. Incompatible audience for Influence or Werewolf short-circuits to 404 without waking DB.
+    const badInfluenceCuts = await zeroResultsApp.request("http://localhost/api/games/gilded-alibi/cuts?audience=omniscient");
+    expect(badInfluenceCuts.status).toBe(404);
+    expect(badInfluenceCuts.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(badInfluenceCuts.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    const badWerewolfCuts = await zeroResultsApp.request("http://localhost/api/games/crimson-hollow/cuts?audience=public");
+    expect(badWerewolfCuts.status).toBe(404);
+    expect(badWerewolfCuts.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(badWerewolfCuts.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+  });
+
+  test("serves first-page /api/players/:identifier/history from S3 with zero DB queries and purges on account deletion", async () => {
+    await seedPublicHouseData();
+    const publicId = "44444444-4444-4444-8444-444444444444";
+    await db
+      .update(schema.users)
+      .set({ handle: "curator" })
+      .where(eq(schema.users.id, "admin-1"));
+    await db
+      .update(schema.gamePlayers)
+      .set({ userId: "admin-1" })
+      .where(eq(schema.gamePlayers.id, "player-1"));
+
+    const playersApp = createPublicPlayerRoutes(db, { store });
+    const missRes = await playersApp.request("http://localhost/api/players/curator/history?game=all");
+    expect(missRes.status).toBe(200);
+    expect(missRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const missBody = (await missRes.json()) as { identity: { handle: string }; items: unknown[]; nextCursor: string | null };
+    expect(missBody.identity.handle).toBe("curator");
+    expect(Array.isArray(missBody.items)).toBe(true);
+
+    // Repeat first-page calls by handle or UUID and across game filters serve directly from S3 with zero DB.
+    const zeroPlayersApp = createPublicPlayerRoutes(throwingDbProxy(), { store });
+    for (const url of [
+      "http://localhost/api/players/curator/history?game=all",
+      "http://localhost/api/players/curator/history?game=influence",
+      `http://localhost/api/players/${publicId}/history?game=werewolf`,
+    ]) {
+      const hitRes = await zeroPlayersApp.request(url);
+      expect(hitRes.status).toBe(200);
+      expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    }
+
+    // Account deletion purges player history projection immediately.
+    await db
+      .update(schema.users)
+      .set({ deletedAt: "2026-12-06T20:00:00.000Z" })
+      .where(eq(schema.users.id, "admin-1"));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "player_visibility_changed", userId: "admin-1", userPublicId: publicId, previousHandle: "curator" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.playerHistoryByPublicId(publicId))).toBeNull();
   });
 });

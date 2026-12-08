@@ -59,6 +59,7 @@ export async function runHouseCutJob(db: DrizzleDB, generate: Generate = runAuto
       if (requeued) return true;
     }
     await db.update(table).set({ status: "failed", failure: error instanceof Error ? error.message : "House Cuts failed", leaseToken: null, leaseUntil: null, updatedAt: new Date() }).where(guard);
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: job.gameId });
     console.error("[worker-error]", operationalError("house-cut-worker", "cut_job_failed", "The House Cut could not be published.", error, { game_id: job.gameId, audience: job.audience }));
   }
   if (job.audience === "mystery") {

@@ -20,8 +20,8 @@ import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/dat
 import { recordVisualOperationEvent } from "../services/visual-diagnostics.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  mergeCompletedGameViewMapProjection,
   readCompletedGameViewProjection,
-  writeCompletedGameViewProjection,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { PROJECTION_HEADER } from "./public-snapshots.js";
@@ -165,8 +165,14 @@ export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions =
       if (!rawArtifact) return c.json({ error: "Visual artifact not found" }, 404);
       const bytes = await readPayload(rawArtifact.image);
       if (rawArtifact.image && typeof rawArtifact.image === "object" && "storage" in rawArtifact.image && rawArtifact.image.storage === "private-payload-v1") {
-        const nextMap = { ...(cached?.gameId === game.id ? cached.payload : {}), [artifactId]: rawArtifact.image };
-        await writeCompletedGameViewProjection(db, game, "visual-artifacts", nextMap, storeOptions);
+        const artifactPointer = rawArtifact.image as StoredPayload<Buffer>;
+        await mergeCompletedGameViewMapProjection<StoredPayload<Buffer>>(
+          db,
+          game,
+          "visual-artifacts",
+          (existing) => ({ ...existing, [artifactId]: artifactPointer }),
+          storeOptions,
+        );
       }
       return c.body(new Uint8Array(bytes), 200, {
         "Content-Type": "image/png",

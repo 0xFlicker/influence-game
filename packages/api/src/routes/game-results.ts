@@ -14,6 +14,7 @@ import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/dat
 import { assertCutRecoveryInput, backfillHouseCuts, readCutDiagnostics, recoverHouseCuts } from "../services/house-cut-recovery.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  readCompletedGameEntryMetadataProjection,
   readCompletedGameViewProjection,
   refreshPublicProjectionsBestEffort,
   writeCompletedGameViewProjection,
@@ -193,6 +194,42 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
           return c.json(cached.payload);
         }
       }
+      const cachedEntry = await readCompletedGameEntryMetadataProjection(idOrSlug, storeOptions);
+      if (cachedEntry) {
+        const invalidAudienceForKind =
+          cachedEntry.gameKind === "influence"
+            ? audience !== undefined && audience !== "public"
+            : audience !== undefined && audience !== "mystery" && audience !== "omniscient";
+        if (invalidAudienceForKind) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json({ error: "Game or audience not found" }, 404);
+        }
+        const aliasView: CompletedGameViewName | null =
+          cachedEntry.gameKind === "influence"
+            ? viewName === "cuts-public"
+              ? "cuts-default"
+              : viewName === "cuts-default"
+                ? "cuts-public"
+                : null
+            : viewName === "cuts-mystery"
+              ? "cuts-default"
+              : viewName === "cuts-default"
+                ? "cuts-mystery"
+                : null;
+        if (aliasView) {
+          const cachedAlias = await readCompletedGameViewProjection<NonNullable<Awaited<ReturnType<typeof readHouseCuts>>>>(
+            cachedEntry.slug,
+            aliasView,
+            storeOptions,
+          );
+          if (cachedAlias) {
+            c.header(PROJECTION_HEADER, "hit");
+            c.header(DATABASE_STATE_HEADER, "bypassed");
+            return c.json(cachedAlias.payload);
+          }
+        }
+      }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
@@ -204,7 +241,17 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
             viewName,
             async (readDb) => {
               const built = await readHouseCuts(readDb, idOrSlug, audience);
-              return { payload: built, shouldCache: Boolean(built && built.status !== "pending") };
+              const additionalViews: CompletedGameViewName[] =
+                built && built.game.kind === "influence" && (viewName === "cuts-default" || viewName === "cuts-public")
+                  ? [viewName === "cuts-default" ? "cuts-public" : "cuts-default"]
+                  : built && built.game.kind === "werewolf" && (viewName === "cuts-default" || viewName === "cuts-mystery")
+                    ? [viewName === "cuts-default" ? "cuts-mystery" : "cuts-default"]
+                    : [];
+              return {
+                payload: built,
+                shouldCache: Boolean(built && built.status !== "pending"),
+                additionalViews,
+              };
             },
             storeOptions,
           )

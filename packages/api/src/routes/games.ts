@@ -83,6 +83,7 @@ import {
 import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  readCompletedGameEntryMetadataProjection,
   readCompletedGameViewProjection,
   readPublicRecentlyFinishedSnapshot,
   refreshPublicProjectionsBestEffort,
@@ -395,11 +396,20 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       );
       if (cached) {
         if (cached.gameKind === "werewolf") {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
           return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
         }
         c.header(PROJECTION_HEADER, "hit");
         c.header(DATABASE_STATE_HEADER, "bypassed");
         return c.json(cached.payload);
+      }
+
+      const cachedEntry = await readCompletedGameEntryMetadataProjection(idOrSlug, storeOptions);
+      if (cachedEntry?.gameKind === "werewolf") {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
       }
 
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
@@ -1179,11 +1189,20 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       );
       if (cached) {
         if (cached.gameKind === "werewolf") {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
           return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
         }
         c.header(PROJECTION_HEADER, "hit");
         c.header(DATABASE_STATE_HEADER, "bypassed");
         return c.json(cached.payload);
+      }
+
+      const cachedEntry = await readCompletedGameEntryMetadataProjection(idOrSlug, storeOptions);
+      if (cachedEntry?.gameKind === "werewolf") {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");

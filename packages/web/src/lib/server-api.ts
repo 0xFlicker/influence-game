@@ -173,6 +173,7 @@ export async function serverApiFetch<T>(
   const headers: Record<string, string> = {
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
     Accept: "application/json",
+    "User-Agent": "HouseWebSSR/1.0",
     ...getServerApiEdgeHeaders(),
     ...callerHeaders,
   };

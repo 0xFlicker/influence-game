@@ -17,18 +17,21 @@ import { VOICE_AUDITION_VERSION, isPlayerVoiceId } from "@influence/engine/voice
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { createDB, schema, type DrizzleDB } from "../db/index.js";
 import { publicGameFilter } from "../services/game-visibility.js";
-import { readEpisodePresentations } from "../services/episode-presentation.js";
+import { readEpisodePresentations, readEpisodePreview } from "../services/episode-presentation.js";
+import { readHouseCuts } from "../services/house-cut-publication.js";
 import { resolvePublicWerewolfCharacter } from "../services/werewolf-presentation.js";
 import {
   activePublicProjectionStore,
   backfillPublicAgentArtworkSourceInStore,
+  buildAndWriteCompletedGameViewProjection,
   buildPublicGameEntryMetadata,
+  mergeCompletedGameViewMapProjection,
   PROJECTION_KEYS,
   readPublicShareLinkProjection,
   refreshPublicProjectionsForTransition,
-  writeCompletedGameViewProjection,
   writePublicAgentImagePointer,
   writeVoiceSamplePointer,
+  type CompletedGameViewName,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import {
@@ -94,7 +97,15 @@ export interface BackfillPublicProjectionsSummary {
   dryRun: boolean;
   sections: BackfillSection[];
   core: { updatedKeys: number; deletedKeys: number };
-  games: { examined: number; entriesWritten: number; werewolfCharMaps: number; coverArtifacts: number; failed: number };
+  games: {
+    examined: number;
+    entriesWritten: number;
+    episodesWritten: number;
+    cutsWritten: number;
+    werewolfCharMaps: number;
+    coverArtifacts: number;
+    failed: number;
+  };
   media: { agentImages: number; voiceSamples: number; failed: number };
   shares: { examined: number; warmed: number; failed: number };
   profiles: { agentsExamined: number; agentsWarmed: number; playersExamined: number; playersWarmed: number; failed: number };
@@ -118,7 +129,15 @@ export async function runBackfillPublicProjections(
     dryRun,
     sections: [...sections],
     core: { updatedKeys: 0, deletedKeys: 0 },
-    games: { examined: 0, entriesWritten: 0, werewolfCharMaps: 0, coverArtifacts: 0, failed: 0 },
+    games: {
+      examined: 0,
+      entriesWritten: 0,
+      episodesWritten: 0,
+      cutsWritten: 0,
+      werewolfCharMaps: 0,
+      coverArtifacts: 0,
+      failed: 0,
+    },
     media: { agentImages: 0, voiceSamples: 0, failed: 0 },
     shares: { examined: 0, warmed: 0, failed: 0 },
     profiles: { agentsExamined: 0, agentsWarmed: 0, playersExamined: 0, playersWarmed: 0, failed: 0 },
@@ -168,6 +187,52 @@ export async function runBackfillPublicProjections(
             summary.games.entriesWritten += 1;
           }
 
+          await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "episode",
+            async (readDb) => {
+              const built = await readEpisodePreview(readDb, game);
+              const shouldCache =
+                built.episode.status !== "queued"
+                && built.episode.status !== "generating"
+                && (
+                  built.media.status === "ready"
+                  || built.media.status === "failed"
+                  || built.media.status === "waiting_music"
+                  || built.media.status === "not_requested"
+                );
+              if (shouldCache) summary.games.episodesWritten += 1;
+              return { payload: built, shouldCache };
+            },
+            storeOptions,
+          );
+
+          const cutSpecs: Array<{
+            audience: string | undefined;
+            view: CompletedGameViewName;
+            aliases: CompletedGameViewName[];
+          }> = game.gameKind === "werewolf"
+            ? [
+                { audience: "mystery", view: "cuts-default", aliases: ["cuts-mystery"] },
+                { audience: "omniscient", view: "cuts-omniscient", aliases: [] },
+              ]
+            : [{ audience: "public", view: "cuts-default", aliases: ["cuts-public"] }];
+          for (const spec of cutSpecs) {
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              spec.view,
+              async (readDb) => {
+                const built = await readHouseCuts(readDb, game.id, spec.audience);
+                const shouldCache = Boolean(built && built.status !== "pending");
+                if (shouldCache) summary.games.cutsWritten += 1;
+                return { payload: built, shouldCache, additionalViews: spec.aliases };
+              },
+              storeOptions,
+            );
+          }
+
           const episode = episodes.get(game.id);
           if (game.gameKind === "werewolf" && episode && episode.cast.length > 0) {
             const charMap: Record<string, { portrait?: unknown; body?: unknown }> = {};
@@ -179,7 +244,13 @@ export async function runBackfillPublicProjections(
               }
             }
             if (Object.keys(charMap).length > 0) {
-              await writeCompletedGameViewProjection(db, game, "werewolf-characters", charMap, storeOptions);
+              await mergeCompletedGameViewMapProjection(
+                db,
+                game,
+                "werewolf-characters",
+                (existing) => ({ ...existing, ...charMap }),
+                storeOptions,
+              );
               summary.games.werewolfCharMaps += 1;
             }
           }
@@ -198,11 +269,12 @@ export async function runBackfillPublicProjections(
                 && "storage" in rawArtifact.image
                 && rawArtifact.image.storage === "private-payload-v1"
               ) {
-                await writeCompletedGameViewProjection(
+                const artifactPointer = rawArtifact.image as StoredPayload<Buffer>;
+                await mergeCompletedGameViewMapProjection<StoredPayload<Buffer>>(
                   db,
                   game,
                   "visual-artifacts",
-                  { [artifactId]: rawArtifact.image as StoredPayload<Buffer> },
+                  (existing) => ({ ...existing, [artifactId]: artifactPointer }),
                   storeOptions,
                 );
                 summary.games.coverArtifacts += 1;

@@ -83,6 +83,7 @@ export const COMPLETED_GAME_VIEW_NAMES = [
 
 export const IDENTITY_BEARING_COMPLETED_GAME_VIEWS = [
   "detail",
+  "card-portraits",
   "replay-frames-full",
   "replay-frames-presentation",
   "presentation",
@@ -959,6 +960,47 @@ export async function resolveCompletedGameSlugFromStore(
   return isSafeSlug(trimmed) ? { slug: trimmed } : null;
 }
 
+export interface CompletedGameEntryIdentity {
+  id: string;
+  slug: string;
+  gameKind: "influence" | "werewolf";
+  status: "completed";
+  visibility: "public";
+}
+
+function isCompletedGameEntryIdentity(value: unknown): value is CompletedGameEntryIdentity {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    typeof r.id === "string"
+    && typeof r.slug === "string"
+    && isSafeSlug(r.slug)
+    && (r.gameKind === "influence" || r.gameKind === "werewolf")
+    && r.status === "completed"
+    && r.visibility === "public"
+  );
+}
+
+/**
+ * Reads the lightweight completed public game identity (`id`, `slug`, `gameKind`)
+ * from S3 without waking PostgreSQL. Useful for short-circuiting wrong-kind or
+ * wrong-audience requests (e.g. Werewolf slug hit on `/api/games/:id` or
+ * incompatible `/cuts?audience=...`) without falling back to the database.
+ */
+export async function readCompletedGameEntryMetadataFromStore(
+  store: PublicProjectionStore,
+  idOrSlug: string,
+): Promise<CompletedGameEntryIdentity | null> {
+  if (store.backend === "disabled") return null;
+  const resolved = await resolveCompletedGameSlugFromStore(store, idOrSlug);
+  if (!resolved) return null;
+  return storeGetJson(
+    store,
+    COMPLETED_GAME_ENTRY_KEY(resolved.slug),
+    isCompletedGameEntryIdentity,
+  );
+}
+
 export async function readCompletedGameViewFromStore<T>(
   store: PublicProjectionStore,
   idOrSlug: string,
@@ -1060,6 +1102,90 @@ export async function writeCompletedGameViewToStore<T>(
 }
 
 /**
+ * Atomically merges entries into a map-valued completed-game view projection
+ * (such as `werewolf-characters`, `card-portraits`, or `visual-artifacts`)
+ * inside the per-game advisory lock (`withGameProjectionLock`), re-reading the
+ * latest S3 snapshot after acquiring the lock so concurrent cache-miss requests
+ * for sibling players/artifacts never clobber one another.
+ */
+export async function mergeCompletedGameViewMapToStore<V>(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+  view: CompletedGameViewName,
+  mergeEntries: (
+    existing: Record<string, V>,
+    tx: DrizzleDB,
+  ) => Record<string, V> | null | Promise<Record<string, V> | null>,
+  now = new Date(),
+): Promise<boolean> {
+  if (store.backend === "disabled") return false;
+  if (
+    game.status !== "completed"
+    || Boolean(game.hiddenAt)
+    || storedGameVisibility(game.config) !== "public"
+    || !isSafeSlug(game.slug)
+    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
+  ) {
+    return false;
+  }
+  return withGameProjectionLock(db, game.id, async (tx) => {
+    const [fresh] = await tx
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        hiddenAt: schema.games.hiddenAt,
+        config: schema.games.config,
+      })
+      .from(schema.games)
+      .where(eq(schema.games.id, game.id))
+      .limit(1);
+    if (
+      !fresh
+      || !isViewerGame(fresh)
+      || fresh.status !== "completed"
+      || Boolean(fresh.hiddenAt)
+      || storedGameVisibility(fresh.config) !== "public"
+      || !isSafeSlug(fresh.slug)
+      || (fresh.gameKind !== "influence" && fresh.gameKind !== "werewolf")
+    ) {
+      return false;
+    }
+    const viewKey = GAME_PROJECTION_KEYS.completedGameView(fresh.slug, view);
+    const current = await storeGetJson(store, viewKey, isCompletedGameViewEnvelope);
+    const existing: Record<string, V> =
+      current
+      && current.gameId === fresh.id
+      && current.payload
+      && typeof current.payload === "object"
+      && !Array.isArray(current.payload)
+        ? (current.payload as Record<string, V>)
+        : {};
+    const merged = await mergeEntries(existing, tx as unknown as DrizzleDB);
+    if (merged === null) {
+      return false;
+    }
+    const envelope: CompletedGameViewEnvelope<Record<string, V>> = {
+      schemaVersion: 1,
+      generatedAt: now.toISOString(),
+      gameId: fresh.id,
+      slug: fresh.slug,
+      gameKind: fresh.gameKind,
+      status: "completed",
+      visibility: "public",
+      payload: merged,
+    };
+    await Promise.all([
+      storePutJson(store, viewKey, envelope),
+      writeCompletedGameIdIndexToStore(store, fresh),
+    ]);
+    return true;
+  });
+}
+
+/**
  * Serializes a completed-game view cache-miss build + S3 persistence under the
  * per-game advisory lock (`withGameProjectionLock`).
  *
@@ -1075,7 +1201,7 @@ export async function buildAndWriteCompletedGameViewToStore<T>(
   store: PublicProjectionStore,
   game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
   view: CompletedGameViewName,
-  build: (tx: DrizzleDB) => Promise<{ payload: T; shouldCache?: boolean }>,
+  build: (tx: DrizzleDB) => Promise<{ payload: T; shouldCache?: boolean; additionalViews?: readonly CompletedGameViewName[] }>,
   now = new Date(),
 ): Promise<T> {
   if (
@@ -1127,8 +1253,11 @@ export async function buildAndWriteCompletedGameViewToStore<T>(
       visibility: "public",
       payload: built.payload,
     };
+    const targetViews = new Set<CompletedGameViewName>([view, ...(built.additionalViews ?? [])]);
     await Promise.all([
-      storePutJson(store, GAME_PROJECTION_KEYS.completedGameView(fresh.slug, view), envelope),
+      ...[...targetViews].map((targetView) =>
+        storePutJson(store, GAME_PROJECTION_KEYS.completedGameView(fresh.slug, targetView), envelope),
+      ),
       writeCompletedGameIdIndexToStore(store, fresh),
     ]);
     return built.payload;

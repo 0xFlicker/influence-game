@@ -73,6 +73,7 @@ export function isDeferredDatabaseWakePath(
   queryView?: string | null,
   method = "GET",
   hasAuth = false,
+  hasCursor = false,
 ): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
   if (DATABASE_WAKE_DEFERRED_PREFIXES.some((prefix) => path.startsWith(prefix))) {
@@ -87,12 +88,14 @@ export function isDeferredDatabaseWakePath(
   ) {
     return true;
   }
-  // Public agent and user/player profile endpoints check S3 read projections
-  // first so ordinary profile views never wake a 0-ACU Aurora cluster. Deep
-  // history pagination (`/api/players/:id/history`) still wakes proactively.
+  // Public agent and user/player profile endpoints (plus first-page player
+  // history without a pagination cursor) check S3 read projections first so
+  // ordinary profile views never wake a 0-ACU Aurora cluster. Deep cursor
+  // pagination (`/api/players/:id/history?cursor=...`) wakes proactively.
   if (
     /^\/api\/public\/agents\/[^/]+(?:\/(?:card|art))?$/.test(path)
     || /^\/api\/players\/[^/]+$/.test(path)
+    || (!hasCursor && /^\/api\/players\/[^/]+\/history$/.test(path))
   ) {
     return true;
   }
@@ -214,7 +217,7 @@ export function classifyWakeUserAgent(userAgent: string | undefined): DatabaseWa
   ) {
     return "bot";
   }
-  if (/^node$|undici|next\.js|nextjs/i.test(ua)) {
+  if (/housewebssr|^node$|undici|next\.js|nextjs/i.test(ua)) {
     return "ssr";
   }
   if (/mcp|curl|bun\/|python|httpx|axios|got\//i.test(ua)) {
@@ -410,7 +413,15 @@ export function createDatabaseWakeController(
 
     const reqCtx = buildWakeRequestContext(c);
 
-    if (isDeferredDatabaseWakePath(c.req.path, c.req.query("view"), c.req.method, reqCtx.hasAuth)) {
+    if (
+      isDeferredDatabaseWakePath(
+        c.req.path,
+        c.req.query("view"),
+        c.req.method,
+        reqCtx.hasAuth,
+        c.req.query("cursor") !== undefined,
+      )
+    ) {
       await activeWakeRequestStorage.run(reqCtx, () => next());
       return;
     }
