@@ -6,14 +6,22 @@ import { enabledGameKinds } from "@influence/engine/game-availability";
 import { Hono } from "hono";
 import { and, desc, eq, isNull, or } from "drizzle-orm";
 import { WerewolfRulesVersionError, replayWerewolf } from "@influence/engine/werewolf";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { requireAuth, requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { createWerewolfGame, readWerewolfEvents, readWerewolfLiveView, readWerewolfViewWithLatest, WerewolfGameError } from "../services/werewolf-games.js";
 import { readWerewolfPresentation, resolvePublicWerewolfCharacter, readWerewolfWatch, readWerewolfWatchPosition } from "../services/werewolf-presentation.js";
 import { readWerewolfDecisions } from "../services/werewolf-decisions.js";
 import { readWerewolfThinking } from "../services/werewolf-thinking.js";
 import { createWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, readWerewolfLobby, startWerewolfLobby } from "../services/werewolf-lobbies.js";
-import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
+import {
+  buildAndWriteCompletedGameViewProjection,
+  readCompletedGameViewProjection,
+  refreshPublicProjectionsBestEffort,
+  writeCompletedGameViewProjection,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 import { purgeGameMemoryIndex } from "../services/game-memory-index.js";
 import { abortWerewolf } from "../services/werewolf-runtime.js";
 
@@ -24,10 +32,24 @@ function publicWerewolfRows(db: DrizzleDB) {
     .where(and(eq(schema.games.gameKind, "werewolf"), publicGameFilter())).orderBy(desc(schema.games.createdAt));
 }
 
-export function createWerewolfRoutes(db: DrizzleDB) {
+export interface WerewolfRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+type CachedWerewolfCharacterRef = NonNullable<Awaited<ReturnType<typeof resolvePublicWerewolfCharacter>>>;
+type CachedWerewolfCharacterMap = Record<string, { portrait?: CachedWerewolfCharacterRef | null; body?: CachedWerewolfCharacterRef | null }>;
+
+export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
+  const storeOptions = options.store ? { store: options.store } : {};
   app.use("/api/werewolf/*", async (c, next) => { c.header("Cache-Control", "private, no-store"); await next(); });
   app.onError((error, c) => {
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
     if (error instanceof GameModelRoutingError) return c.json({ error: error.message }, error.status);
     if (error instanceof WerewolfRulesVersionError) return c.json({ error: error.message }, 409);
     if (error instanceof WerewolfGameError) return c.json({ error: error.message }, error.status);
@@ -68,7 +90,37 @@ export function createWerewolfRoutes(db: DrizzleDB) {
     await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: lobby.id, gameSlug: lobby.slug });
     return c.json(lobby, 201);
   });
-  app.get("/api/werewolf/:id/lobby", async c => c.json(await readWerewolfLobby(db, c.req.param("id"))));
+  app.get("/api/werewolf/:id/lobby", async c => {
+    const id = c.req.param("id");
+    const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readWerewolfLobby>>>(
+      id,
+      "werewolf-lobby",
+      storeOptions,
+    );
+    if (cached && cached.gameKind === "werewolf") {
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.json(cached.payload);
+    }
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
+    const [game] = await db
+      .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+      .from(schema.games)
+      .where(and(eq(schema.games.gameKind, "werewolf"), or(eq(schema.games.id, id), eq(schema.games.slug, id))))
+      .limit(1);
+    const lobby = game?.status === "completed"
+      ? await buildAndWriteCompletedGameViewProjection(
+          db,
+          game,
+          "werewolf-lobby",
+          async (readDb) => ({ payload: await readWerewolfLobby(readDb, id) }),
+          storeOptions,
+        )
+      : await readWerewolfLobby(db, id);
+    return c.json(lobby);
+  });
   app.post("/api/werewolf/:id/join", requireAuth(db), async c => {
     const input = await c.req.json().catch(() => null);
     if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 1 || typeof input.agentProfileId !== "string" || !input.agentProfileId.trim()) return c.json({ error: "Choose an owned agent." }, 400);
@@ -113,30 +165,81 @@ export function createWerewolfRoutes(db: DrizzleDB) {
       if (publishedBefore !== undefined && (!Number.isFinite(Date.parse(publishedBefore)) || new Date(publishedBefore).toISOString() !== publishedBefore)) return c.json({ error: "Invalid publication snapshot" }, 400);
       const player = c.req.param("player");
       if (player) {
-        const image = await resolvePublicWerewolfCharacter(db, c.req.param("id")!, player, c.req.query("image") === "body" ? "body" : "portrait");
-        if (!image) return c.json({ error: "Frozen character reference unavailable" }, 404);
-        if ("kind" in image) {
-          if (image.kind === "bundled") {
-            const file = Bun.file(image.file);
-            if (!await file.exists()) return c.json({ error: "Frozen character reference unavailable" }, 404);
-            c.header("Content-Type", image.contentType);
-            c.header("Content-Length", String(file.size));
-            if (c.req.raw.method === "HEAD") return c.body(null);
-            return c.body(file.stream());
+        const imageKind = c.req.query("image") === "body" ? "body" : "portrait";
+        const gameKey = c.req.param("id")!;
+        const deliverWerewolfCharacter = async (
+          image: CachedWerewolfCharacterRef,
+          source: "hit" | "miss",
+          dbState: "bypassed" | "warm" | "woken",
+        ) => {
+          c.header(PROJECTION_HEADER, source);
+          c.header(DATABASE_STATE_HEADER, dbState);
+          if ("kind" in image) {
+            if (image.kind === "bundled") {
+              const file = Bun.file(image.file);
+              if (!await file.exists()) return c.json({ error: "Frozen character reference unavailable" }, 404);
+              c.header("Content-Type", image.contentType);
+              c.header("Content-Length", String(file.size));
+              if (c.req.raw.method === "HEAD") return c.body(null);
+              return c.body(file.stream());
+            }
+            const url = image.kind === "local" ? `/api/uploads/local?${new URLSearchParams({ key: image.key })}` : image.url;
+            c.header("Referrer-Policy", "no-referrer");
+            return c.redirect(url, 307);
           }
-          const url = image.kind === "local" ? `/api/uploads/local?${new URLSearchParams({ key: image.key })}` : image.url;
-          c.header("Referrer-Policy", "no-referrer");
-          return c.redirect(url, 307);
+          const expiresIn = c.req.raw.method === "HEAD" ? undefined : PORTRAIT_URL_TTL_SECONDS;
+          const { contentType, url } = await readImageDelivery(image, expiresIn, c.req.raw.signal);
+          if (url) {
+            c.header("Referrer-Policy", "no-referrer");
+            return c.redirect(url, 302);
+          }
+          c.header("Content-Type", contentType);
+          c.header("Content-Length", String(image.byteLength));
+          return c.body(null);
+        };
+
+        const cachedMap = await readCompletedGameViewProjection<CachedWerewolfCharacterMap>(
+          gameKey,
+          "werewolf-characters",
+          storeOptions,
+        );
+        if (cachedMap && cachedMap.gameKind === "werewolf" && Object.hasOwn(cachedMap.payload, player)) {
+          const entry = cachedMap.payload[player];
+          if (entry && Object.hasOwn(entry, imageKind)) {
+            const cachedRef = entry[imageKind];
+            if (!cachedRef) {
+              c.header(PROJECTION_HEADER, "hit");
+              c.header(DATABASE_STATE_HEADER, "bypassed");
+              return c.json({ error: "Frozen character reference unavailable" }, 404);
+            }
+            return deliverWerewolfCharacter(cachedRef, "hit", "bypassed");
+          }
         }
-        const expiresIn = c.req.raw.method === "HEAD" ? undefined : PORTRAIT_URL_TTL_SECONDS;
-        const { contentType, url } = await readImageDelivery(image, expiresIn, c.req.raw.signal);
-        if (url) {
-          c.header("Referrer-Policy", "no-referrer");
-          return c.redirect(url, 302);
+
+        const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+        const image = await resolvePublicWerewolfCharacter(db, gameKey, player, imageKind);
+        const [gameRow] = await db
+          .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+          .from(schema.games)
+          .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, gameKey), eq(schema.games.slug, gameKey))))
+          .limit(1);
+        if (gameRow && gameRow.status === "completed") {
+          const prevMap = cachedMap?.gameId === gameRow.id ? cachedMap.payload : {};
+          const nextMap: CachedWerewolfCharacterMap = {
+            ...prevMap,
+            [player]: {
+              ...(prevMap[player] ?? {}),
+              [imageKind]: image ?? null,
+            },
+          };
+          await writeCompletedGameViewProjection(db, gameRow, "werewolf-characters", nextMap, storeOptions);
         }
-        c.header("Content-Type", contentType);
-        c.header("Content-Length", String(image.byteLength));
-        return c.body(null);
+        if (!image) {
+          c.header(PROJECTION_HEADER, "miss");
+          c.header(DATABASE_STATE_HEADER, dbState);
+          return c.json({ error: "Frozen character reference unavailable" }, 404);
+        }
+        return deliverWerewolfCharacter(image, "miss", dbState);
       }
       const { presentation, permitted } = await readWerewolfPresentation(db, c.req.param("id")!, audience, cursor, publishedBefore);
       const asset = c.req.param("asset");
@@ -172,15 +275,41 @@ export function createWerewolfRoutes(db: DrizzleDB) {
   });
   app.get("/api/werewolf/:id", async (c) => {
     const id = c.req.param("id");
-    const [game] = await db.select().from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
-    if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
-    if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
     const audience = c.req.query("audience") ?? "mystery";
     if (audience !== "mystery" && audience !== "omniscient") return c.json({ error: "Choose mystery or omniscient" }, 400);
     const cursor = c.req.query("cursor");
+    const viewName = audience === "omniscient" ? "werewolf-view-omniscient" : "werewolf-view-mystery";
     if (cursor === undefined) {
-      const { view, voteProgress } = await readWerewolfLiveView(db, game.id, audience, game.status === "in_progress", game.config);
-      return c.json({ slug: game.slug, status: game.status, latestCursor: view.cursor, view, voteProgress });
+      const cached = await readCompletedGameViewProjection<Record<string, unknown>>(id, viewName, storeOptions);
+      if (cached && cached.gameKind === "werewolf") {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json(cached.payload);
+      }
+    }
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
+    const [game] = await db.select().from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
+    if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
+    if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
+    if (cursor === undefined) {
+      const payload = game.status === "completed"
+        ? await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            viewName,
+            async (readDb) => {
+              const { view, voteProgress } = await readWerewolfLiveView(readDb, game.id, audience, false, game.config);
+              return { payload: { slug: game.slug, status: game.status, latestCursor: view.cursor, view, voteProgress } };
+            },
+            storeOptions,
+          )
+        : await (async () => {
+            const { view, voteProgress } = await readWerewolfLiveView(db, game.id, audience, game.status === "in_progress", game.config);
+            return { slug: game.slug, status: game.status, latestCursor: view.cursor, view, voteProgress };
+          })();
+      return c.json(payload);
     }
     const { view, latestCursor } = await readWerewolfViewWithLatest(db, game.id, audience, Number(cursor), game.config);
     return c.json({ slug: game.slug, status: game.status, latestCursor, view, voteProgress: null });

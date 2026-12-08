@@ -1,19 +1,75 @@
 import { isViewerGame } from "../services/game-visibility.js";
 import { Hono } from "hono";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { schema, type DrizzleDB } from "../db/index.js";
-import { optionalAuth, requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
+import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { decodeEpisodeCopy, queueEpisodeCopy, readEpisodePreview } from "../services/episode-presentation.js";
-import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
+import {
+  buildAndWriteCompletedGameViewProjection,
+  readCompletedGameViewProjection,
+  refreshPublicProjectionsBestEffort,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 
-export function createEpisodeRoutes(db: DrizzleDB) {
+export interface EpisodeRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
-  app.get("/api/games/:id/episode", optionalAuth(db), async c => {
-    const games = await db.select().from(schema.games).where(or(eq(schema.games.id, c.req.param("id")), eq(schema.games.slug, c.req.param("id"))));
-    const game = games.find(isViewerGame);
-    if (!game) return c.json({ error: "Game not found" }, 404);
+  const storeOptions = options.store ? { store: options.store } : {};
+  app.get("/api/games/:id/episode", async c => {
+    const idOrSlug = c.req.param("id");
     c.header("Cache-Control", "private, no-store");
-    return c.json(await readEpisodePreview(db, game));
+    try {
+      const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readEpisodePreview>>>(
+        idOrSlug,
+        "episode",
+        storeOptions,
+      );
+      if (cached) {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json(cached.payload);
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const games = await db.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)));
+      const game = games.find(isViewerGame);
+      if (!game) return c.json({ error: "Game not found" }, 404);
+      // Cache only settled public episode previews (avoid pinning transient generating/queued copy or mutable trailer states).
+      const preview = await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "episode",
+        async (readDb) => {
+          const built = await readEpisodePreview(readDb, game);
+          const shouldCache =
+            built.episode.status !== "queued"
+            && built.episode.status !== "generating"
+            && (
+              built.media.status === "ready"
+              || built.media.status === "failed"
+              || built.media.status === "waiting_music"
+              || built.media.status === "not_requested"
+            );
+          return { payload: built, shouldCache };
+        },
+        storeOptions,
+      );
+      return c.json(preview);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
   app.get("/api/admin/games/:id/episode", requireAuth(db), requirePermission("view_admin", "manage_roles"), async c => {
     const [game] = await db.select().from(schema.games).where(eq(schema.games.id, c.req.param("id")));

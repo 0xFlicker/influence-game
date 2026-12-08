@@ -7,6 +7,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { readJson, storeJson } from "./payload-storage.js";
 import { renderDownload, renderUpload, verifyRenderObject,RenderObjectIntegrityError } from "./render-object-storage.js";
 import { claimPostgameMedia } from "./postgame-media-worker.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { postgameMediaPublicArtifactLocations, postgameMediaPublicStorageIdentity } from "./postgame-media-uploads.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 type JobDB=Pick<DrizzleDB,"select"|"insert"|"update">;
@@ -143,6 +144,7 @@ export async function verifyPendingRenders(db:DrizzleDB) {
   for(const job of jobs) await verifyPendingRenderById(db,job.id);
 }
 export async function cancelRenderJob(db:DrizzleDB,id:string) {
+  let invalidatedGameId: string | null = null;
   await db.transaction(async tx=> {
     const [row]=await tx.select().from(schema.renderJobs).where(eq(schema.renderJobs.id,id)).for("update");
     if(!row||["succeeded","failed","cancelled"].includes(row.state))return;
@@ -152,11 +154,17 @@ export async function cancelRenderJob(db:DrizzleDB,id:string) {
       if(media?.renderVersion===row.sourceRenderVersion && media.status==="ready") {
         await tx.update(schema.renderJobs).set({state:"succeeded",progress:100,leaseExpiresAt:null,updatedAt:time()}).where(eq(schema.renderJobs.id,id));return;
       }
-      if(media?.renderVersion===row.sourceRenderVersion)await tx.update(schema.gamePostgameMedia).set({status:"failed",failureCategory:"cancelled",failureMessage:"Render cancelled by producer",
-        leaseTokenHash:null,leaseExpiresAt:null,workerIdHash:null,updatedAt:time()}).where(eq(schema.gamePostgameMedia.gameId,row.gameId));
+      if(media?.renderVersion===row.sourceRenderVersion) {
+        await tx.update(schema.gamePostgameMedia).set({status:"failed",failureCategory:"cancelled",failureMessage:"Render cancelled by producer",
+          leaseTokenHash:null,leaseExpiresAt:null,workerIdHash:null,updatedAt:time()}).where(eq(schema.gamePostgameMedia.gameId,row.gameId));
+        invalidatedGameId = row.gameId;
+      }
     }
     await tx.update(schema.renderJobs).set({state:"cancelled",leaseExpiresAt:null,updatedAt:time()}).where(eq(schema.renderJobs.id,id));
   });
+  if (invalidatedGameId) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: invalidatedGameId });
+  }
   return renderJobView(await renderJob(db,id));
 }
 export async function failRenderJob(db:DrizzleDB,id:string,token:string) {
@@ -165,10 +173,14 @@ export async function failRenderJob(db:DrizzleDB,id:string,token:string) {
 }
 export async function failAssignedTrailer(db:DrizzleDB,row:typeof schema.renderJobs.$inferSelect) {
   if(row.workload!=="trailer"||row.sourceRenderVersion===null)return;
-  await db.update(schema.gamePostgameMedia).set({status:"failed",failureCategory:"worker",failureMessage:"Assigned render execution ended before publication",
+  const updated = await db.update(schema.gamePostgameMedia).set({status:"failed",failureCategory:"worker",failureMessage:"Assigned render execution ended before publication",
     leaseTokenHash:null,leaseExpiresAt:null,workerIdHash:null,updatedAt:time()})
     .where(and(eq(schema.gamePostgameMedia.gameId,row.gameId),eq(schema.gamePostgameMedia.renderVersion,row.sourceRenderVersion),
-      sql`${schema.gamePostgameMedia.status} IN ('queued','claimed','rendering','composing','uploading')`));
+      sql`${schema.gamePostgameMedia.status} IN ('queued','claimed','rendering','composing','uploading')`))
+    .returning({ gameId: schema.gamePostgameMedia.gameId });
+  if (updated.length > 0) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: row.gameId });
+  }
 }
 export async function retryRenderJob(db:DrizzleDB,id:string,executionId:string,execution:RenderExecution=renderExecutionConfig()) {
   if(!/^[a-f0-9-]{36}$/.test(executionId))throw new RenderJobError("Retry requires the inspected execution ID",400);

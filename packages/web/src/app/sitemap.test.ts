@@ -7,7 +7,9 @@ afterEach(() => { globalThis.fetch = originalFetch; });
 
 describe("sitemap", () => {
   test("lists public entry points, published updates and current seasons without duplicates", async () => {
-    globalThis.fetch = Object.assign(async (_input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      expect(url).toContain("/api/public/snapshots/seasons");
       expect(init?.credentials).toBe("omit");
       return Response.json({ seasons: [{ slug: "season-0" }, { slug: "a season" }] });
     }, { preconnect: originalFetch.preconnect }) as typeof fetch;

@@ -1,0 +1,351 @@
+/**
+ * Backfill / warm S3 public read projections for existing public seasons,
+ * collections, championships, leaderboard, award definitions, completed public
+ * games (entries, UUID indexes, opening-cast Werewolf character pointers, and
+ * cover visual artifact pointers), public agent images, voice samples, share
+ * links, eligible public agents, and public players.
+ *
+ * Usage:
+ *   bun run packages/api/src/scripts/backfill-public-projections.ts
+ *   bun run packages/api/src/scripts/backfill-public-projections.ts --dry-run
+ *   bun run packages/api/src/scripts/backfill-public-projections.ts --only=core,games,media,profiles,shares
+ *   bun run packages/api/src/scripts/backfill-public-projections.ts --limit=100
+ */
+
+import { and, asc, eq, isNull } from "drizzle-orm";
+import { VOICE_AUDITION_VERSION, isPlayerVoiceId } from "@influence/engine/voice-catalog";
+import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
+import { createDB, schema, type DrizzleDB } from "../db/index.js";
+import { publicGameFilter } from "../services/game-visibility.js";
+import { readEpisodePresentations } from "../services/episode-presentation.js";
+import { resolvePublicWerewolfCharacter } from "../services/werewolf-presentation.js";
+import {
+  activePublicProjectionStore,
+  backfillPublicAgentArtworkSourceInStore,
+  buildPublicGameEntryMetadata,
+  PROJECTION_KEYS,
+  readPublicShareLinkProjection,
+  refreshPublicProjectionsForTransition,
+  writeCompletedGameViewProjection,
+  writePublicAgentImagePointer,
+  writeVoiceSamplePointer,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import {
+  withGameProjectionLock,
+  writeCompletedGameIdIndexToStore,
+} from "../services/public-game-projections.js";
+import {
+  refreshAgentProfileProjection,
+  refreshPlayerProfileProjection,
+} from "../services/public-profile-projections.js";
+import type { StoredPayload } from "../services/payload-storage.js";
+
+type BackfillSection = "core" | "games" | "media" | "profiles" | "shares";
+const ALL_SECTIONS: readonly BackfillSection[] = ["core", "games", "media", "profiles", "shares"];
+
+interface ParsedArgs {
+  dryRun: boolean;
+  sections: Set<BackfillSection>;
+  limit?: number;
+}
+
+function parseArgs(argv: readonly string[]): ParsedArgs {
+  let dryRun = false;
+  let sections = new Set<BackfillSection>(ALL_SECTIONS);
+  let limit: number | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--dry-run") {
+      dryRun = true;
+      continue;
+    }
+    if (arg.startsWith("--only=")) {
+      const requested = arg
+        .slice("--only=".length)
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const next = new Set<BackfillSection>();
+      for (const item of requested) {
+        if (!ALL_SECTIONS.includes(item as BackfillSection)) {
+          throw new Error(`Unknown --only section "${item}". Valid: ${ALL_SECTIONS.join(", ")}`);
+        }
+        next.add(item as BackfillSection);
+      }
+      if (next.size === 0) throw new Error("--only must specify at least one section");
+      sections = next;
+      continue;
+    }
+    if (arg.startsWith("--limit=")) {
+      const parsed = Number.parseInt(arg.slice("--limit=".length), 10);
+      if (!Number.isFinite(parsed) || parsed < 1) throw new Error(`Invalid --limit value: ${arg}`);
+      limit = parsed;
+      continue;
+    }
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+
+  return { dryRun, sections, ...(limit !== undefined ? { limit } : {}) };
+}
+
+export interface BackfillPublicProjectionsSummary {
+  dryRun: boolean;
+  sections: BackfillSection[];
+  core: { updatedKeys: number; deletedKeys: number };
+  games: { examined: number; entriesWritten: number; werewolfCharMaps: number; coverArtifacts: number; failed: number };
+  media: { agentImages: number; voiceSamples: number; failed: number };
+  shares: { examined: number; warmed: number; failed: number };
+  profiles: { agentsExamined: number; agentsWarmed: number; playersExamined: number; playersWarmed: number; failed: number };
+}
+
+export async function runBackfillPublicProjections(
+  db: DrizzleDB,
+  options: {
+    dryRun?: boolean;
+    sections?: Set<BackfillSection>;
+    limit?: number;
+    store?: PublicProjectionStore;
+  } = {},
+): Promise<BackfillPublicProjectionsSummary> {
+  const dryRun = options.dryRun ?? false;
+  const sections = options.sections ?? new Set<BackfillSection>(ALL_SECTIONS);
+  const store = options.store ?? activePublicProjectionStore();
+  const storeOptions = { store };
+
+  const summary: BackfillPublicProjectionsSummary = {
+    dryRun,
+    sections: [...sections],
+    core: { updatedKeys: 0, deletedKeys: 0 },
+    games: { examined: 0, entriesWritten: 0, werewolfCharMaps: 0, coverArtifacts: 0, failed: 0 },
+    media: { agentImages: 0, voiceSamples: 0, failed: 0 },
+    shares: { examined: 0, warmed: 0, failed: 0 },
+    profiles: { agentsExamined: 0, agentsWarmed: 0, playersExamined: 0, playersWarmed: 0, failed: 0 },
+  };
+
+  // 1. Core discovery, seasons, collections, championships, leaderboard, award definitions
+  if (sections.has("core")) {
+    if (!dryRun) {
+      const result = await refreshPublicProjectionsForTransition(db, { kind: "all" }, storeOptions);
+      summary.core.updatedKeys = result.updatedKeys.length;
+      summary.core.deletedKeys = result.deletedKeys.length;
+    }
+  }
+
+  // 2. Completed public games: entry cards + UUID index + homepage/library media pointers
+  if (sections.has("games")) {
+    const query = db
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        seasonId: schema.games.seasonId,
+        config: schema.games.config,
+        hiddenAt: schema.games.hiddenAt,
+      })
+      .from(schema.games)
+      .where(and(eq(schema.games.status, "completed"), publicGameFilter()))
+      .orderBy(asc(schema.games.createdAt), asc(schema.games.id));
+    const completedGames = options.limit ? await query.limit(options.limit) : await query;
+    summary.games.examined = completedGames.length;
+
+    if (!dryRun && completedGames.length > 0) {
+      const episodes = await readEpisodePresentations(db, completedGames);
+      for (const game of completedGames) {
+        try {
+          const entryWritten = await withGameProjectionLock(db, game.id, async (tx) => {
+            const entry = await buildPublicGameEntryMetadata(tx, game.id);
+            if (!entry || !entry.isCompletedPublic) return false;
+            await Promise.all([
+              store.put(PROJECTION_KEYS.completedGameEntry(entry.snapshot.slug), JSON.stringify(entry.snapshot)),
+              writeCompletedGameIdIndexToStore(store, entry.gameRow),
+            ]);
+            return true;
+          });
+          if (entryWritten) {
+            summary.games.entriesWritten += 1;
+          }
+
+          const episode = episodes.get(game.id);
+          if (game.gameKind === "werewolf" && episode && episode.cast.length > 0) {
+            const charMap: Record<string, { portrait?: unknown; body?: unknown }> = {};
+            for (const member of episode.cast) {
+              const portrait = await resolvePublicWerewolfCharacter(db, game.id, member.id, "portrait");
+              const body = await resolvePublicWerewolfCharacter(db, game.id, member.id, "body");
+              if (portrait || body) {
+                charMap[member.id] = { portrait: portrait ?? null, body: body ?? null };
+              }
+            }
+            if (Object.keys(charMap).length > 0) {
+              await writeCompletedGameViewProjection(db, game, "werewolf-characters", charMap, storeOptions);
+              summary.games.werewolfCharMaps += 1;
+            }
+          }
+
+          if (game.gameKind === "influence" && episode?.coverUrl) {
+            const match = /^\/api\/games\/([^/]+)\/visual\/artifacts\/([^/?#]+)$/.exec(episode.coverUrl);
+            const artifactId = match?.[2];
+            if (artifactId) {
+              const [rawArtifact] = await db
+                .select({ image: schema.visualArtifacts.image })
+                .from(schema.visualArtifacts)
+                .where(and(eq(schema.visualArtifacts.id, artifactId), eq(schema.visualArtifacts.gameId, game.id)));
+              if (
+                rawArtifact?.image
+                && typeof rawArtifact.image === "object"
+                && "storage" in rawArtifact.image
+                && rawArtifact.image.storage === "private-payload-v1"
+              ) {
+                await writeCompletedGameViewProjection(
+                  db,
+                  game,
+                  "visual-artifacts",
+                  { [artifactId]: rawArtifact.image as StoredPayload<Buffer> },
+                  storeOptions,
+                );
+                summary.games.coverArtifacts += 1;
+              }
+            }
+          }
+        } catch (error) {
+          summary.games.failed += 1;
+          console.warn(`[backfill-public-projections] Game ${game.slug} failed:`, error);
+        }
+      }
+    }
+  }
+
+  // 3. Public agent images & voice samples
+  if (sections.has("media")) {
+    const assetQuery = db
+      .select({ hash: schema.agentContentAssets.hash, bytes: schema.agentContentAssets.bytes })
+      .from(schema.agentContentAssets)
+      .where(eq(schema.agentContentAssets.isPublic, true));
+    const publicAssets = options.limit ? await assetQuery.limit(options.limit) : await assetQuery;
+    if (!dryRun) {
+      for (const asset of publicAssets) {
+        try {
+          if (asset.bytes && typeof asset.bytes === "object" && "storage" in asset.bytes && asset.bytes.storage === "private-payload-v1") {
+            await writePublicAgentImagePointer(asset.hash, asset.bytes, storeOptions);
+            summary.media.agentImages += 1;
+          }
+        } catch (error) {
+          summary.media.failed += 1;
+          console.warn(`[backfill-public-projections] Agent image ${asset.hash} failed:`, error);
+        }
+      }
+    } else {
+      summary.media.agentImages = publicAssets.length;
+    }
+
+    const sampleRows = await db
+      .select({ id: schema.voiceSamples.id, status: schema.voiceSamples.status, audio: schema.voiceSamples.audio })
+      .from(schema.voiceSamples)
+      .where(eq(schema.voiceSamples.status, "ready"));
+    for (const sample of sampleRows) {
+      const prefix = `${VOICE_AUDITION_VERSION}:`;
+      if (!sample.id.startsWith(prefix)) continue;
+      const voice = sample.id.slice(prefix.length);
+      if (!isPlayerVoiceId(voice)) continue;
+      if (dryRun) {
+        summary.media.voiceSamples += 1;
+        continue;
+      }
+      try {
+        if (sample.audio && typeof sample.audio === "object" && "storage" in sample.audio && sample.audio.storage === "private-payload-v1") {
+          await writeVoiceSamplePointer(VOICE_AUDITION_VERSION, voice, sample.audio, storeOptions);
+          summary.media.voiceSamples += 1;
+        }
+      } catch (error) {
+        summary.media.failed += 1;
+        console.warn(`[backfill-public-projections] Voice sample ${sample.id} failed:`, error);
+      }
+    }
+  }
+
+  // 4. Share links
+  if (sections.has("shares")) {
+    const shareQuery = db
+      .select({ code: schema.houseShareLinks.code })
+      .from(schema.houseShareLinks);
+    const links = options.limit ? await shareQuery.limit(options.limit) : await shareQuery;
+    summary.shares.examined = links.length;
+    if (!dryRun) {
+      for (const link of links) {
+        try {
+          const result = await readPublicShareLinkProjection(db, link.code, storeOptions);
+          if (result) summary.shares.warmed += 1;
+        } catch (error) {
+          summary.shares.failed += 1;
+          console.warn(`[backfill-public-projections] Share link ${link.code} failed:`, error);
+        }
+      }
+    }
+  }
+
+  // 5. Public agents (profile + artwork sources) and public players (by ID + handle pointer)
+  if (sections.has("profiles")) {
+    const agentQuery = db
+      .select({ id: schema.agentProfiles.id })
+      .from(schema.agentProfiles)
+      .where(isNull(schema.agentProfiles.archivedAt));
+    const agents = options.limit ? await agentQuery.limit(options.limit) : await agentQuery;
+    summary.profiles.agentsExamined = agents.length;
+    const now = new Date();
+    if (!dryRun) {
+      for (const agent of agents) {
+        try {
+          const outcome = await refreshAgentProfileProjection(db, store, agent.id, now);
+          if (outcome.updatedKeys.length > 0) {
+            await backfillPublicAgentArtworkSourceInStore(db, agent.id, storeOptions);
+            summary.profiles.agentsWarmed += 1;
+          }
+        } catch (error) {
+          summary.profiles.failed += 1;
+          console.warn(`[backfill-public-projections] Agent ${agent.id} failed:`, error);
+        }
+      }
+    }
+
+    const userQuery = db
+      .select({ id: schema.users.id, publicId: schema.users.publicId })
+      .from(schema.users)
+      .where(isNull(schema.users.deletedAt));
+    const users = options.limit ? await userQuery.limit(options.limit) : await userQuery;
+    summary.profiles.playersExamined = users.length;
+    if (!dryRun) {
+      for (const user of users) {
+        try {
+          const outcome = await refreshPlayerProfileProjection(
+            db,
+            store,
+            { userId: user.id, userPublicId: user.publicId },
+            now,
+          );
+          if (outcome.updatedKeys.length > 0) summary.profiles.playersWarmed += 1;
+        } catch (error) {
+          summary.profiles.failed += 1;
+          console.warn(`[backfill-public-projections] Player ${user.publicId} failed:`, error);
+        }
+      }
+    }
+  }
+
+  return summary;
+}
+
+if (import.meta.main) {
+  await loadSsmEnvironmentIfConfigured();
+  const args = parseArgs(process.argv.slice(2));
+  const db = createDB(process.env.DATABASE_URL);
+  const summary = await runBackfillPublicProjections(db, args);
+  console.log(JSON.stringify(summary, null, 2));
+  const totalFailed =
+    summary.games.failed
+    + summary.media.failed
+    + summary.shares.failed
+    + summary.profiles.failed;
+  process.exit(totalFailed > 0 ? 1 : 0);
+}

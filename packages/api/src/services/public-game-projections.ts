@@ -1,0 +1,1619 @@
+/**
+ * Event-driven public read projections for collection pages, championships,
+ * global leaderboard, award definitions, share links, and completed public
+ * game views.
+ *
+ * Strictly public, credential-free documents only. Live, waiting, suspended,
+ * cancelled, unlisted, and hidden games are NEVER persisted to completed-game
+ * keys. Visibility transitions (`game_hidden`, unpublish, account deletion)
+ * purge affected keys immediately before any downstream refresh.
+ */
+
+import { createHash } from "node:crypto";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { enabledGameKinds } from "@influence/engine/game-availability";
+import {
+  parseHouseShareTarget,
+  SHARE_CODE_PATTERN,
+} from "@influence/engine/house-share-target";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { isUuidShapedPublicIdentity } from "../lib/public-player-identity.js";
+import {
+  readPublicGamesPage,
+  type PublicGamesPageResult,
+} from "../routes/public-games-page.js";
+import { publicAwardDefinitions } from "./awards.js";
+import { readChampionship } from "./championships.js";
+import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
+import {
+  createOpenTicket,
+  readSignupCampaignSharePath,
+  validateShareTarget,
+} from "./house-share-links.js";
+import {
+  publicPlayerDisplayName,
+  publicPlayerLinkIdentity,
+} from "./public-player-identity.js";
+import {
+  normalizePublicPlayerHandleKey,
+  normalizePublicPlayerUuid,
+  PROFILE_PROJECTION_KEYS,
+} from "./public-profile-projections.js";
+import type {
+  ProjectionReadResult,
+  PublicChampionshipSnapshot,
+  PublicGamesOverviewSnapshot,
+  PublicProjectionStore,
+} from "./public-read-projections.js";
+import type { PublicSeasonIdentity } from "./season-read-model.js";
+
+const VALID_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const VALID_COLLECTION_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
+export const COMPLETED_GAME_VIEW_NAMES = [
+  "detail",
+  "results",
+  "episode",
+  "cuts-default",
+  "cuts-public",
+  "cuts-mystery",
+  "cuts-omniscient",
+  "highlights",
+  "media",
+  "alliances",
+  "retrospective",
+  "visual",
+  "transcript",
+  "presentation",
+  "replay-frames-full",
+  "replay-frames-presentation",
+  "watch-intelligence",
+  "card-portraits",
+  "audio-public-off",
+  "audio-public-on",
+  "audio-mystery-off",
+  "audio-omniscient-off",
+  "audio-omniscient-on",
+  "werewolf-lobby",
+  "werewolf-view-mystery",
+  "werewolf-view-omniscient",
+  "werewolf-characters",
+  "visual-artifacts",
+] as const;
+
+export const IDENTITY_BEARING_COMPLETED_GAME_VIEWS = [
+  "detail",
+  "replay-frames-full",
+  "replay-frames-presentation",
+  "presentation",
+  "werewolf-lobby",
+  "werewolf-view-mystery",
+  "werewolf-view-omniscient",
+] as const satisfies readonly CompletedGameViewName[];
+
+export type CompletedGameViewName = (typeof COMPLETED_GAME_VIEW_NAMES)[number];
+
+export const GAME_PROJECTION_KEYS = {
+  gamesCollection: (collectionKey: string) => `games/collections/${collectionKey}.json`,
+  completedGameIdIndex: (gameId: string) => `games/completed-id-index/${gameId.toLowerCase()}.json`,
+  completedGameView: (slug: string, view: CompletedGameViewName) =>
+    `games/completed-views/${slug}/${view}.json`,
+  championshipBySlug: (slug: string) => `championships/by-slug/${slug}.json`,
+  leaderboardGlobal: "leaderboard/global.json",
+  awardDefinitions: "awards/definitions.json",
+  shareLinkByCode: (code: string) => `share-links/by-code/${code}.json`,
+  publicAgentImageByHash: (hash: string) => `agent-images/public/${hash.toLowerCase()}.json`,
+  voiceSample: (version: string, voice: string) => `voice-samples/${version}/${voice}.json`,
+} as const;
+
+const GAMES_OVERVIEW_DEFAULT_KEY = "games/overview/default.json";
+const COMPLETED_GAME_ENTRY_KEY = (slug: string) => `games/completed/${slug}.json`;
+
+function isSafeSlug(value: string): boolean {
+  return VALID_SLUG_RE.test(value) && !value.includes("..");
+}
+
+function computeEtag(body: string): string {
+  const hash = createHash("sha256").update(body, "utf8").digest("hex").slice(0, 32);
+  return `"${hash}"`;
+}
+
+async function storeGetJson<T>(
+  store: PublicProjectionStore,
+  key: string,
+  validate: (parsed: unknown) => parsed is T,
+): Promise<T | null> {
+  if (store.backend === "disabled") return null;
+  try {
+    const entry = await store.get(key);
+    if (!entry) return null;
+    const parsed: unknown = JSON.parse(entry.body);
+    return validate(parsed) ? parsed : null;
+  } catch (error) {
+    console.warn("[public-game-projections] Snapshot read failed; falling back to database", {
+      key,
+      backend: store.backend,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+async function storePutJson(
+  store: PublicProjectionStore,
+  key: string,
+  payload: unknown,
+): Promise<{ body: string; etag: string }> {
+  const body = JSON.stringify(payload);
+  if (store.backend !== "disabled") {
+    try {
+      const { etag } = await store.put(key, body);
+      return { body, etag };
+    } catch (error) {
+      console.warn("[public-game-projections] Snapshot write failed; continuing with live response", {
+        key,
+        backend: store.backend,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return { body, etag: computeEtag(body) };
+}
+
+type GameProjectionTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+/**
+ * Serializes PostgreSQL-backed completed-game projection backfills and
+ * visibility/change purges for a single game across processes and Lambdas.
+ *
+ * Ordinary S3 cache hits never enter this lock and never touch PostgreSQL.
+ * Cache-miss writers and `game_hidden` / `game_changed` purges share this
+ * lock and recheck committed visibility inside the transaction so an
+ * overlapping cache-miss read can never resurrect a hidden game's projections.
+ */
+export async function withGameProjectionLock<T>(
+  db: DrizzleDB,
+  gameId: string,
+  fn: (tx: GameProjectionTx) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('public-game-projection'), hashtext(${gameId}))`,
+    );
+    return fn(tx);
+  });
+}
+
+async function withChampionshipProjectionLock<T>(
+  db: DrizzleDB,
+  eventId: string,
+  fn: (tx: GameProjectionTx) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('public-championship-projection'), hashtext(${eventId}))`,
+    );
+    return fn(tx);
+  });
+}
+
+/**
+ * Serializes PostgreSQL-backed aggregate/collection snapshot builds and S3
+ * writes with transition refreshes (`game_hidden`, `game_completed`,
+ * `player_visibility_changed`, etc.) per logical snapshot key.
+ *
+ * Ordinary S3 cache hits never enter this lock and never touch PostgreSQL.
+ * Cache-miss backfills and transition refreshes both read PostgreSQL and write
+ * S3 inside the same advisory lock so an older reader that started before a
+ * hide committed can never overwrite the refreshed snapshot with hidden data.
+ */
+export async function withSnapshotProjectionLock<T>(
+  db: DrizzleDB,
+  snapshotLockKey: string,
+  fn: (tx: GameProjectionTx) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('public-snapshot-projection'), hashtext(${snapshotLockKey}))`,
+    );
+    return fn(tx);
+  });
+}
+
+export interface GameProjectionReadOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  now?: () => Date;
+  store: PublicProjectionStore;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Canonical Public Games Collection First Pages
+// ---------------------------------------------------------------------------
+
+export interface PublicGamesCollectionSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  collectionKey: string;
+  page: PublicGamesPageResult;
+}
+
+function isGamesCollectionSnapshot(value: unknown): value is PublicGamesCollectionSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  const page = r.page as Record<string, unknown> | undefined;
+  return (
+    r.schemaVersion === 1
+    && typeof r.collectionKey === "string"
+    && Boolean(page && typeof page === "object" && Array.isArray(page.items))
+  );
+}
+
+function isGamesOverviewLike(value: unknown): value is PublicGamesOverviewSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    r.schemaVersion === 1
+    && Array.isArray(r.seasons)
+    && Boolean(r.pages && typeof r.pages === "object" && !Array.isArray(r.pages))
+  );
+}
+
+const SUPPORTED_PAGE_FIELDS = new Set([
+  "kind",
+  "status",
+  "collection",
+  "season",
+  "category",
+  "excludeSeason",
+  "limit",
+  "cursor",
+]);
+
+/**
+ * Maps canonical cursor-less `/api/public-games/page` queries (every
+ * crawlable `/games/*` collection URL) to a bounded S3 collection key.
+ */
+export function canonicalPublicGamesCollectionKey(searchParams: URLSearchParams): string | null {
+  for (const key of searchParams.keys()) {
+    if (!SUPPORTED_PAGE_FIELDS.has(key) || searchParams.getAll(key).length !== 1) return null;
+  }
+  if (searchParams.has("cursor") || searchParams.has("excludeSeason")) return null;
+
+  const kind = searchParams.get("kind") ?? "all";
+  const status = searchParams.get("status") ?? "all";
+  const collection = searchParams.get("collection") ?? "all";
+  const season = searchParams.get("season");
+  const category = searchParams.get("category") ?? "all";
+  const limit = searchParams.get("limit") ?? "20";
+
+  if (limit !== "20") return null;
+
+  const enabled = enabledGameKinds();
+  const influenceEnabled = enabled.includes("influence");
+  const werewolfEnabled = enabled.includes("werewolf");
+
+  if (collection === "public" && !season && status === "all" && category === "all") {
+    if (kind === "influence" && influenceEnabled) return "public-influence";
+  }
+  if (collection === "all" && !season && status === "waiting" && category === "all") {
+    if (kind === "all") return "open-all";
+    if (kind === "influence" && influenceEnabled) return "open-influence";
+    if (kind === "werewolf" && werewolfEnabled) return "open-werewolf";
+  }
+  if (collection === "all" && !season && status === "all" && category === "all") {
+    if (kind === "influence" && influenceEnabled) return "type-influence";
+    if (kind === "werewolf" && werewolfEnabled) return "type-werewolf";
+    if (kind === "all") return "all-default";
+  }
+  if (
+    collection === "season"
+    && season
+    && VALID_COLLECTION_KEY_RE.test(season)
+    && !season.includes("..")
+    && status === "all"
+    && category === "all"
+    && kind === "influence"
+    && influenceEnabled
+  ) {
+    return `season-influence-${season}`;
+  }
+
+  return null;
+}
+
+export function defaultCanonicalCollectionSpecs(
+  seasons: readonly PublicSeasonIdentity[],
+): Array<{ key: string; params: URLSearchParams }> {
+  const enabled = enabledGameKinds();
+  const specs: Array<{ key: string; params: URLSearchParams }> = [
+    {
+      key: "open-all",
+      params: new URLSearchParams({
+        kind: "all",
+        collection: "all",
+        status: "waiting",
+        category: "all",
+        limit: "20",
+      }),
+    },
+    {
+      key: "all-default",
+      params: new URLSearchParams({
+        kind: "all",
+        collection: "all",
+        status: "all",
+        category: "all",
+        limit: "20",
+      }),
+    },
+  ];
+  if (enabled.includes("influence")) {
+    specs.push(
+      {
+        key: "public-influence",
+        params: new URLSearchParams({
+          kind: "influence",
+          collection: "public",
+          status: "all",
+          category: "all",
+          limit: "20",
+        }),
+      },
+      {
+        key: "open-influence",
+        params: new URLSearchParams({
+          kind: "influence",
+          collection: "all",
+          status: "waiting",
+          category: "all",
+          limit: "20",
+        }),
+      },
+      {
+        key: "type-influence",
+        params: new URLSearchParams({
+          kind: "influence",
+          collection: "all",
+          status: "all",
+          category: "all",
+          limit: "20",
+        }),
+      },
+    );
+    for (const season of seasons) {
+      if (VALID_COLLECTION_KEY_RE.test(season.id) && !season.id.includes("..")) {
+        specs.push({
+          key: `season-influence-${season.id}`,
+          params: new URLSearchParams({
+            kind: "influence",
+            collection: "season",
+            season: season.id,
+            status: "all",
+            category: "all",
+            limit: "20",
+          }),
+        });
+      }
+    }
+  }
+  if (enabled.includes("werewolf")) {
+    specs.push(
+      {
+        key: "open-werewolf",
+        params: new URLSearchParams({
+          kind: "werewolf",
+          collection: "all",
+          status: "waiting",
+          category: "all",
+          limit: "20",
+        }),
+      },
+      {
+        key: "type-werewolf",
+        params: new URLSearchParams({
+          kind: "werewolf",
+          collection: "all",
+          status: "all",
+          category: "all",
+          limit: "20",
+        }),
+      },
+    );
+  }
+  return specs;
+}
+
+export async function refreshPublicGamesCollectionSnapshots(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  seasons: readonly PublicSeasonIdentity[],
+  now = new Date(),
+): Promise<string[]> {
+  if (store.backend === "disabled") return [];
+  const specs = defaultCanonicalCollectionSpecs(seasons);
+  const updated: string[] = [];
+  await Promise.all(
+    specs.map(async ({ key, params }) => {
+      const storageKey = GAME_PROJECTION_KEYS.gamesCollection(key);
+      await withSnapshotProjectionLock(db, `collection:${key}`, async (tx) => {
+        const page = await readPublicGamesPage(tx as unknown as DrizzleDB, params);
+        const snapshot: PublicGamesCollectionSnapshot = {
+          schemaVersion: 1,
+          generatedAt: now.toISOString(),
+          collectionKey: key,
+          page,
+        };
+        await store.put(storageKey, JSON.stringify(snapshot));
+      });
+      updated.push(storageKey);
+    }),
+  );
+  return updated;
+}
+
+function normalizedOverviewLookupKey(searchParams: URLSearchParams): string | null {
+  if (searchParams.has("cursor")) return null;
+  const limit = searchParams.get("limit");
+  if (limit !== "8") return null;
+  const status = searchParams.get("status") ?? "nonwaiting";
+  const category = searchParams.get("category") ?? "all";
+  const kind = searchParams.get("kind") ?? "all";
+  const collection = searchParams.get("collection") ?? "all";
+  const season = searchParams.get("season");
+  const excludeSeason = searchParams.get("excludeSeason");
+  const rebuilt = new URLSearchParams({
+    status,
+    category,
+    limit: "8",
+    kind,
+    collection,
+  });
+  if (season) rebuilt.set("season", season);
+  if (excludeSeason) rebuilt.set("excludeSeason", excludeSeason);
+  return rebuilt.toString();
+}
+
+export async function readPublicGamesPageSnapshot(
+  db: DrizzleDB,
+  searchParams: URLSearchParams,
+  options: GameProjectionReadOptions,
+): Promise<ProjectionReadResult<PublicGamesPageResult>> {
+  const { store } = options;
+
+  // 1. Check whether this matches one of the pre-built `/games` overview shelves.
+  const overviewLookup = normalizedOverviewLookupKey(searchParams);
+  if (overviewLookup) {
+    const overview = await storeGetJson(store, GAMES_OVERVIEW_DEFAULT_KEY, isGamesOverviewLike);
+    const matched = overview?.pages[overviewLookup];
+    if (matched) {
+      const body = JSON.stringify(matched);
+      return {
+        data: matched,
+        body,
+        etag: computeEtag(body),
+        source: "hit",
+        dbState: "bypassed",
+        cacheablePublic: true,
+      };
+    }
+  }
+
+  // 2. Check whether this matches a canonical cursor-less collection page.
+  const collectionKey = canonicalPublicGamesCollectionKey(searchParams);
+  if (collectionKey) {
+    const cached = await storeGetJson(
+      store,
+      GAME_PROJECTION_KEYS.gamesCollection(collectionKey),
+      isGamesCollectionSnapshot,
+    );
+    if (cached) {
+      const body = JSON.stringify(cached.page);
+      return {
+        data: cached.page,
+        body,
+        etag: computeEtag(body),
+        source: "hit",
+        dbState: "bypassed",
+        cacheablePublic: true,
+      };
+    }
+  }
+
+  // 3. Cache miss (or non-canonical cursor/filter): wake DB and query PostgreSQL.
+  const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  if (collectionKey && store.backend !== "disabled") {
+    return withSnapshotProjectionLock(db, `collection:${collectionKey}`, async (tx) => {
+      const page = await readPublicGamesPage(tx as unknown as DrizzleDB, searchParams);
+      let persistCollectionKey: string | null = collectionKey;
+      if (persistCollectionKey.startsWith("season-influence-")) {
+        const requestedSeasonId = searchParams.get("season")?.trim();
+        if (!requestedSeasonId) {
+          persistCollectionKey = null;
+        } else {
+          const [existingSeason] = await tx
+            .select({ id: schema.seasons.id })
+            .from(schema.seasons)
+            .where(eq(schema.seasons.id, requestedSeasonId))
+            .limit(1);
+          if (!existingSeason) {
+            persistCollectionKey = null;
+          }
+        }
+      }
+      if (persistCollectionKey) {
+        const snapshot: PublicGamesCollectionSnapshot = {
+          schemaVersion: 1,
+          generatedAt: (options.now?.() ?? new Date()).toISOString(),
+          collectionKey: persistCollectionKey,
+          page,
+        };
+        await storePutJson(
+          store,
+          GAME_PROJECTION_KEYS.gamesCollection(persistCollectionKey),
+          snapshot,
+        );
+      }
+      const body = JSON.stringify(page);
+      return {
+        data: page,
+        body,
+        etag: computeEtag(body),
+        source: "miss" as const,
+        dbState,
+        cacheablePublic: Boolean(persistCollectionKey),
+      };
+    });
+  }
+
+  const page = await readPublicGamesPage(db, searchParams);
+  const body = JSON.stringify(page);
+  return {
+    data: page,
+    body,
+    etag: computeEtag(body),
+    source: "miss",
+    dbState,
+    cacheablePublic: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Public Championship Projections (`championships/by-slug/<slug>.json`)
+// ---------------------------------------------------------------------------
+
+export interface PublicChampionshipDocumentSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  slug: string;
+  event: PublicChampionshipSnapshot;
+}
+
+function isChampionshipDocumentSnapshot(value: unknown): value is PublicChampionshipDocumentSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    r.schemaVersion === 1
+    && typeof r.slug === "string"
+    && Boolean(r.event && typeof r.event === "object" && !Array.isArray(r.event))
+  );
+}
+
+export async function readPublicChampionshipSnapshot(
+  db: DrizzleDB,
+  slugOrId: string,
+  options: GameProjectionReadOptions,
+): Promise<ProjectionReadResult<PublicChampionshipSnapshot> | null> {
+  const { store } = options;
+  const trimmed = slugOrId.trim();
+  if (isSafeSlug(trimmed)) {
+    const cached = await storeGetJson(
+      store,
+      GAME_PROJECTION_KEYS.championshipBySlug(trimmed),
+      isChampionshipDocumentSnapshot,
+    );
+    if (cached) {
+      const body = JSON.stringify(cached.event);
+      return {
+        data: cached.event,
+        body,
+        etag: computeEtag(body),
+        source: "hit",
+        dbState: "bypassed",
+        cacheablePublic: true,
+      };
+    }
+  }
+
+  const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  const now = options.now?.() ?? new Date();
+  let event = await readChampionship(db, trimmed);
+  if (!event) return null;
+
+  if (store.backend !== "disabled" && isSafeSlug(event.slug)) {
+    const lockedEvent = await withChampionshipProjectionLock(db, event.id, async (tx) => {
+      const [fresh] = await tx
+        .select({ slug: schema.championshipEvents.slug, published: schema.championshipEvents.published })
+        .from(schema.championshipEvents)
+        .where(eq(schema.championshipEvents.id, event!.id))
+        .limit(1);
+      if (!fresh?.published || !isSafeSlug(fresh.slug)) return null;
+      const freshEvent = await readChampionship(tx as unknown as DrizzleDB, fresh.slug);
+      if (!freshEvent) return null;
+      const doc: PublicChampionshipDocumentSnapshot = {
+        schemaVersion: 1,
+        generatedAt: now.toISOString(),
+        slug: fresh.slug,
+        event: freshEvent,
+      };
+      await storePutJson(store, GAME_PROJECTION_KEYS.championshipBySlug(fresh.slug), doc);
+      return freshEvent;
+    });
+    if (lockedEvent) event = lockedEvent;
+  }
+  const body = JSON.stringify(event);
+  return {
+    data: event,
+    body,
+    etag: computeEtag(body),
+    source: "miss",
+    dbState,
+    cacheablePublic: true,
+  };
+}
+
+export async function refreshPublicChampionshipSnapshots(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  options: { now?: Date; eventId?: string | null } = {},
+): Promise<{ updatedKeys: string[]; deletedKeys: string[] }> {
+  if (store.backend === "disabled") return { updatedKeys: [], deletedKeys: [] };
+  const now = options.now ?? new Date();
+  const updatedKeys: string[] = [];
+  const deletedKeys: string[] = [];
+
+  const allEvents = await db
+    .select({
+      id: schema.championshipEvents.id,
+      slug: schema.championshipEvents.slug,
+      published: schema.championshipEvents.published,
+    })
+    .from(schema.championshipEvents);
+
+  for (const row of allEvents) {
+    if (!isSafeSlug(row.slug)) continue;
+    const key = GAME_PROJECTION_KEYS.championshipBySlug(row.slug);
+    await withChampionshipProjectionLock(db, row.id, async (tx) => {
+      const [fresh] = await tx
+        .select({ slug: schema.championshipEvents.slug, published: schema.championshipEvents.published })
+        .from(schema.championshipEvents)
+        .where(eq(schema.championshipEvents.id, row.id))
+        .limit(1);
+      if (!fresh?.published) {
+        await store.delete(key);
+        deletedKeys.push(key);
+        return;
+      }
+      const event = await readChampionship(tx as unknown as DrizzleDB, fresh.slug);
+      if (event) {
+        const doc: PublicChampionshipDocumentSnapshot = {
+          schemaVersion: 1,
+          generatedAt: now.toISOString(),
+          slug: fresh.slug,
+          event,
+        };
+        await store.put(GAME_PROJECTION_KEYS.championshipBySlug(fresh.slug), JSON.stringify(doc));
+        updatedKeys.push(GAME_PROJECTION_KEYS.championshipBySlug(fresh.slug));
+      } else {
+        await store.delete(key);
+        deletedKeys.push(key);
+      }
+    });
+  }
+  return { updatedKeys, deletedKeys };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Global Leaderboard & Award Definitions
+// ---------------------------------------------------------------------------
+
+export interface PublicLeaderboardEntry {
+  rank: number;
+  player: ReturnType<typeof publicPlayerLinkIdentity>;
+  displayName: string;
+  rating: number;
+  gamesPlayed: number;
+  gamesWon: number;
+  winRate: number;
+  peakRating: number;
+}
+
+export interface PublicLeaderboardSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  entries: PublicLeaderboardEntry[];
+}
+
+function isLeaderboardSnapshot(value: unknown): value is PublicLeaderboardSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return r.schemaVersion === 1 && Array.isArray(r.entries);
+}
+
+export async function buildPublicLeaderboardSnapshot(
+  db: DrizzleDB,
+  now = new Date(),
+): Promise<PublicLeaderboardSnapshot> {
+  const rows = await db
+    .select({
+      id: schema.users.id,
+      publicId: schema.users.publicId,
+      handle: schema.users.handle,
+      displayName: schema.users.displayName,
+      walletAddress: schema.users.walletAddress,
+      rating: schema.users.rating,
+      gamesPlayed: schema.users.gamesPlayed,
+      gamesWon: schema.users.gamesWon,
+      peakRating: schema.users.peakRating,
+    })
+    .from(schema.users)
+    .where(sql`${schema.users.deletedAt} IS NULL`)
+    .orderBy(desc(schema.users.rating))
+    .limit(100);
+
+  const entries: PublicLeaderboardEntry[] = rows
+    .filter((row) => row.gamesPlayed > 0)
+    .map((r, i) => ({
+      rank: i + 1,
+      player: publicPlayerLinkIdentity(r),
+      displayName: publicPlayerDisplayName(r),
+      rating: r.rating,
+      gamesPlayed: r.gamesPlayed,
+      gamesWon: r.gamesWon,
+      winRate: r.gamesPlayed > 0 ? r.gamesWon / r.gamesPlayed : 0,
+      peakRating: r.peakRating,
+    }));
+
+  return {
+    schemaVersion: 1,
+    generatedAt: now.toISOString(),
+    entries,
+  };
+}
+
+export async function readPublicLeaderboardSnapshot(
+  db: DrizzleDB,
+  options: GameProjectionReadOptions,
+): Promise<ProjectionReadResult<PublicLeaderboardEntry[]>> {
+  const { store } = options;
+  const cached = await storeGetJson(
+    store,
+    GAME_PROJECTION_KEYS.leaderboardGlobal,
+    isLeaderboardSnapshot,
+  );
+  if (cached) {
+    const body = JSON.stringify(cached.entries);
+    return {
+      data: cached.entries,
+      body,
+      etag: computeEtag(body),
+      source: "hit",
+      dbState: "bypassed",
+      cacheablePublic: true,
+    };
+  }
+
+  const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  if (store.backend !== "disabled") {
+    return withSnapshotProjectionLock(db, "leaderboard-global", async (tx) => {
+      const snapshot = await buildPublicLeaderboardSnapshot(
+        tx as unknown as DrizzleDB,
+        options.now?.() ?? new Date(),
+      );
+      await storePutJson(store, GAME_PROJECTION_KEYS.leaderboardGlobal, snapshot);
+      const body = JSON.stringify(snapshot.entries);
+      return {
+        data: snapshot.entries,
+        body,
+        etag: computeEtag(body),
+        source: "miss" as const,
+        dbState,
+        cacheablePublic: true,
+      };
+    });
+  }
+  const snapshot = await buildPublicLeaderboardSnapshot(db, options.now?.() ?? new Date());
+  const body = JSON.stringify(snapshot.entries);
+  return {
+    data: snapshot.entries,
+    body,
+    etag: computeEtag(body),
+    source: "miss",
+    dbState,
+    cacheablePublic: true,
+  };
+}
+
+export interface PublicAwardDefinitionsSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  definitions: Awaited<ReturnType<typeof publicAwardDefinitions>>;
+}
+
+function isAwardDefinitionsSnapshot(value: unknown): value is PublicAwardDefinitionsSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return r.schemaVersion === 1 && Array.isArray(r.definitions);
+}
+
+export async function buildPublicAwardDefinitionsSnapshot(
+  db: DrizzleDB,
+  now = new Date(),
+): Promise<PublicAwardDefinitionsSnapshot> {
+  return {
+    schemaVersion: 1,
+    generatedAt: now.toISOString(),
+    definitions: await publicAwardDefinitions(db),
+  };
+}
+
+export async function readPublicAwardDefinitionsSnapshot(
+  db: DrizzleDB,
+  options: GameProjectionReadOptions,
+): Promise<ProjectionReadResult<{ definitions: PublicAwardDefinitionsSnapshot["definitions"] }>> {
+  const { store } = options;
+  const cached = await storeGetJson(
+    store,
+    GAME_PROJECTION_KEYS.awardDefinitions,
+    isAwardDefinitionsSnapshot,
+  );
+  if (cached) {
+    const data = { definitions: cached.definitions };
+    const body = JSON.stringify(data);
+    return {
+      data,
+      body,
+      etag: computeEtag(body),
+      source: "hit",
+      dbState: "bypassed",
+      cacheablePublic: true,
+    };
+  }
+
+  const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  const snapshot = await buildPublicAwardDefinitionsSnapshot(db, options.now?.() ?? new Date());
+  await storePutJson(store, GAME_PROJECTION_KEYS.awardDefinitions, snapshot);
+  const data = { definitions: snapshot.definitions };
+  const body = JSON.stringify(data);
+  return {
+    data,
+    body,
+    etag: computeEtag(body),
+    source: "miss",
+    dbState,
+    cacheablePublic: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Completed Public Game View Projections (`games/completed-views/<slug>/<view>.json`)
+// ---------------------------------------------------------------------------
+
+interface CompletedGameIdPointer {
+  schemaVersion: 1;
+  gameId: string;
+  slug: string;
+  gameKind: "influence" | "werewolf";
+}
+
+function isCompletedGameIdPointer(value: unknown): value is CompletedGameIdPointer {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    r.schemaVersion === 1
+    && typeof r.gameId === "string"
+    && typeof r.slug === "string"
+    && isSafeSlug(r.slug)
+    && (r.gameKind === "influence" || r.gameKind === "werewolf")
+  );
+}
+
+export interface CompletedGameViewEnvelope<T = unknown> {
+  schemaVersion: 1;
+  generatedAt: string;
+  gameId: string;
+  slug: string;
+  gameKind: "influence" | "werewolf";
+  status: "completed";
+  visibility: "public";
+  payload: T;
+}
+
+function isCompletedGameViewEnvelope(value: unknown): value is CompletedGameViewEnvelope {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    r.schemaVersion === 1
+    && typeof r.gameId === "string"
+    && typeof r.slug === "string"
+    && (r.gameKind === "influence" || r.gameKind === "werewolf")
+    && r.status === "completed"
+    && r.visibility === "public"
+    && "payload" in r
+  );
+}
+
+export async function resolveCompletedGameSlugFromStore(
+  store: PublicProjectionStore,
+  idOrSlug: string,
+): Promise<{ slug: string; gameKind?: "influence" | "werewolf" } | null> {
+  const trimmed = idOrSlug.trim();
+  if (!trimmed) return null;
+  if (isUuidShapedPublicIdentity(trimmed)) {
+    const pointer = await storeGetJson(
+      store,
+      GAME_PROJECTION_KEYS.completedGameIdIndex(trimmed),
+      isCompletedGameIdPointer,
+    );
+    return pointer ? { slug: pointer.slug, gameKind: pointer.gameKind } : null;
+  }
+  return isSafeSlug(trimmed) ? { slug: trimmed } : null;
+}
+
+export async function readCompletedGameViewFromStore<T>(
+  store: PublicProjectionStore,
+  idOrSlug: string,
+  view: CompletedGameViewName,
+): Promise<CompletedGameViewEnvelope<T> | null> {
+  if (store.backend === "disabled") return null;
+  const resolved = await resolveCompletedGameSlugFromStore(store, idOrSlug);
+  if (!resolved) return null;
+  const envelope = await storeGetJson(
+    store,
+    GAME_PROJECTION_KEYS.completedGameView(resolved.slug, view),
+    isCompletedGameViewEnvelope,
+  );
+  return envelope as CompletedGameViewEnvelope<T> | null;
+}
+
+export async function writeCompletedGameIdIndexToStore(
+  store: PublicProjectionStore,
+  game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+): Promise<void> {
+  if (store.backend === "disabled") return;
+  if (
+    game.status !== "completed"
+    || Boolean(game.hiddenAt)
+    || storedGameVisibility(game.config) !== "public"
+    || !isSafeSlug(game.slug)
+    || !isUuidShapedPublicIdentity(game.id)
+    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
+  ) {
+    return;
+  }
+  const pointer: CompletedGameIdPointer = {
+    schemaVersion: 1,
+    gameId: game.id,
+    slug: game.slug,
+    gameKind: game.gameKind,
+  };
+  await storePutJson(store, GAME_PROJECTION_KEYS.completedGameIdIndex(game.id), pointer);
+}
+
+export async function writeCompletedGameViewToStore<T>(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+  view: CompletedGameViewName,
+  payload: T,
+  now = new Date(),
+): Promise<boolean> {
+  if (store.backend === "disabled") return false;
+  if (
+    game.status !== "completed"
+    || Boolean(game.hiddenAt)
+    || storedGameVisibility(game.config) !== "public"
+    || !isSafeSlug(game.slug)
+    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
+  ) {
+    return false;
+  }
+  return withGameProjectionLock(db, game.id, async (tx) => {
+    const [fresh] = await tx
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        hiddenAt: schema.games.hiddenAt,
+        config: schema.games.config,
+      })
+      .from(schema.games)
+      .where(eq(schema.games.id, game.id))
+      .limit(1);
+    if (
+      !fresh
+      || !isViewerGame(fresh)
+      || fresh.status !== "completed"
+      || Boolean(fresh.hiddenAt)
+      || storedGameVisibility(fresh.config) !== "public"
+      || !isSafeSlug(fresh.slug)
+      || (fresh.gameKind !== "influence" && fresh.gameKind !== "werewolf")
+    ) {
+      return false;
+    }
+    const envelope: CompletedGameViewEnvelope<T> = {
+      schemaVersion: 1,
+      generatedAt: now.toISOString(),
+      gameId: fresh.id,
+      slug: fresh.slug,
+      gameKind: fresh.gameKind,
+      status: "completed",
+      visibility: "public",
+      payload,
+    };
+    await Promise.all([
+      storePutJson(store, GAME_PROJECTION_KEYS.completedGameView(fresh.slug, view), envelope),
+      writeCompletedGameIdIndexToStore(store, fresh),
+    ]);
+    return true;
+  });
+}
+
+/**
+ * Serializes a completed-game view cache-miss build + S3 persistence under the
+ * per-game advisory lock (`withGameProjectionLock`).
+ *
+ * Ordinary S3 cache hits bypass PostgreSQL entirely and never call this helper.
+ * Building the payload inside the per-game advisory lock guarantees that neither
+ * a concurrent hide (`game_hidden`), nor a replacement visual/audio/cut/episode/
+ * media publication (`game_changed`), nor an account/agent visibility change
+ * (`player_visibility_changed`, `agent_visibility_changed`) can be overwritten
+ * by an older precomputed payload.
+ */
+export async function buildAndWriteCompletedGameViewToStore<T>(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+  view: CompletedGameViewName,
+  build: (tx: DrizzleDB) => Promise<{ payload: T; shouldCache?: boolean }>,
+  now = new Date(),
+): Promise<T> {
+  if (
+    store.backend === "disabled"
+    || game.status !== "completed"
+    || Boolean(game.hiddenAt)
+    || storedGameVisibility(game.config) !== "public"
+    || !isSafeSlug(game.slug)
+    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
+  ) {
+    const built = await build(db);
+    return built.payload;
+  }
+
+  return withGameProjectionLock(db, game.id, async (tx) => {
+    const txDb = tx as unknown as DrizzleDB;
+    const [fresh] = await tx
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        hiddenAt: schema.games.hiddenAt,
+        config: schema.games.config,
+      })
+      .from(schema.games)
+      .where(eq(schema.games.id, game.id))
+      .limit(1);
+    const built = await build(txDb);
+    if (
+      built.shouldCache === false
+      || !fresh
+      || !isViewerGame(fresh)
+      || fresh.status !== "completed"
+      || Boolean(fresh.hiddenAt)
+      || storedGameVisibility(fresh.config) !== "public"
+      || !isSafeSlug(fresh.slug)
+      || (fresh.gameKind !== "influence" && fresh.gameKind !== "werewolf")
+    ) {
+      return built.payload;
+    }
+    const envelope: CompletedGameViewEnvelope<T> = {
+      schemaVersion: 1,
+      generatedAt: now.toISOString(),
+      gameId: fresh.id,
+      slug: fresh.slug,
+      gameKind: fresh.gameKind,
+      status: "completed",
+      visibility: "public",
+      payload: built.payload,
+    };
+    await Promise.all([
+      storePutJson(store, GAME_PROJECTION_KEYS.completedGameView(fresh.slug, view), envelope),
+      writeCompletedGameIdIndexToStore(store, fresh),
+    ]);
+    return built.payload;
+  });
+}
+
+/**
+ * Purges identity-bearing completed-game views (`detail`, replay frames,
+ * presentation, Werewolf views/lobby) for every completed game in which any of
+ * the given agent profiles participated. Serializes each game's purge under
+ * `withGameProjectionLock` so concurrent cache-miss readers cannot re-persist
+ * deleted-account owner identities or stale profile metadata.
+ */
+export async function purgeCompletedGameIdentityViewsForAgents(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  agentIds: readonly string[],
+  options: { bestEffort?: boolean } = {},
+): Promise<string[]> {
+  if (store.backend === "disabled") return [];
+  const uniqueAgentIds = [...new Set(agentIds.filter(Boolean))];
+  if (uniqueAgentIds.length === 0) return [];
+
+  const [influenceGames, werewolfGames] = await Promise.all([
+    db
+      .selectDistinct({ id: schema.games.id, slug: schema.games.slug })
+      .from(schema.gamePlayers)
+      .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
+      .where(
+        and(
+          inArray(schema.gamePlayers.agentProfileId, uniqueAgentIds),
+          eq(schema.games.status, "completed"),
+        ),
+      ),
+    db
+      .selectDistinct({ id: schema.games.id, slug: schema.games.slug })
+      .from(schema.werewolfLobbySeats)
+      .innerJoin(schema.games, eq(schema.werewolfLobbySeats.gameId, schema.games.id))
+      .where(
+        and(
+          inArray(schema.werewolfLobbySeats.agentProfileId, uniqueAgentIds),
+          eq(schema.games.status, "completed"),
+        ),
+      ),
+  ]);
+
+  const byGameId = new Map<string, string>();
+  for (const row of [...influenceGames, ...werewolfGames]) {
+    if (row.id && row.slug && isSafeSlug(row.slug)) {
+      byGameId.set(row.id, row.slug);
+    }
+  }
+  const sortedGames = [...byGameId.entries()].sort(([a], [b]) => a.localeCompare(b));
+  const deleted: string[] = [];
+
+  for (const [gameId, slug] of sortedGames) {
+    const keys = IDENTITY_BEARING_COMPLETED_GAME_VIEWS.map((view) =>
+      GAME_PROJECTION_KEYS.completedGameView(slug, view),
+    );
+    const deleteForGame = async () => {
+      const results = await Promise.allSettled(keys.map((key) => store.delete(key)));
+      const failures: Array<{ key: string; reason: unknown }> = [];
+      for (let i = 0; i < keys.length; i += 1) {
+        const res = results[i]!;
+        if (res.status === "fulfilled") {
+          deleted.push(keys[i]!);
+        } else {
+          failures.push({ key: keys[i]!, reason: res.reason });
+        }
+      }
+      if (failures.length > 0 && !options.bestEffort) {
+        const first = failures[0]!;
+        const detail = first.reason instanceof Error ? first.reason.message : String(first.reason);
+        throw new Error(
+          `Failed to delete ${failures.length} identity-bearing game view key(s) (first: ${first.key}: ${detail})`,
+          { cause: first.reason },
+        );
+      }
+    };
+    if (options.bestEffort) {
+      await deleteForGame();
+    } else {
+      await withGameProjectionLock(db, gameId, deleteForGame);
+    }
+  }
+  return deleted;
+}
+
+export async function purgeCompletedGameViewProjections(
+  store: PublicProjectionStore,
+  target: {
+    gameId?: string | null;
+    gameSlug?: string | null;
+    includeEntry?: boolean;
+    bestEffort?: boolean;
+  },
+): Promise<string[]> {
+  if (store.backend === "disabled") return [];
+  const keys = new Set<string>();
+  const slug = target.gameSlug?.trim();
+  const gameId = target.gameId?.trim();
+
+  if (slug && isSafeSlug(slug)) {
+    if (target.includeEntry) {
+      keys.add(COMPLETED_GAME_ENTRY_KEY(slug));
+    }
+    for (const view of COMPLETED_GAME_VIEW_NAMES) {
+      keys.add(GAME_PROJECTION_KEYS.completedGameView(slug, view));
+    }
+  }
+  if (gameId && isUuidShapedPublicIdentity(gameId)) {
+    // Also check if an existing id-index points to a slug we didn't know yet.
+    if (!slug) {
+      let pointer: CompletedGameIdPointer | null = null;
+      if (target.bestEffort) {
+        pointer = await storeGetJson(
+          store,
+          GAME_PROJECTION_KEYS.completedGameIdIndex(gameId),
+          isCompletedGameIdPointer,
+        );
+      } else {
+        const entry = await store.get(GAME_PROJECTION_KEYS.completedGameIdIndex(gameId));
+        if (entry) {
+          try {
+            const parsed: unknown = JSON.parse(entry.body);
+            if (isCompletedGameIdPointer(parsed)) {
+              pointer = parsed;
+            }
+          } catch {
+            // Corrupt pointer body; still remove the pointer key below.
+          }
+        }
+      }
+      if (pointer?.slug && isSafeSlug(pointer.slug)) {
+        if (target.includeEntry) {
+          keys.add(COMPLETED_GAME_ENTRY_KEY(pointer.slug));
+        }
+        for (const view of COMPLETED_GAME_VIEW_NAMES) {
+          keys.add(GAME_PROJECTION_KEYS.completedGameView(pointer.slug, view));
+        }
+      }
+    }
+    keys.add(GAME_PROJECTION_KEYS.completedGameIdIndex(gameId));
+  }
+
+  if (keys.size === 0) return [];
+  const keyList = [...keys];
+  const results = await Promise.allSettled(keyList.map((key) => store.delete(key)));
+  const deleted: string[] = [];
+  const failures: Array<{ key: string; reason: unknown }> = [];
+  for (let i = 0; i < keyList.length; i += 1) {
+    const res = results[i]!;
+    if (res.status === "fulfilled") {
+      deleted.push(keyList[i]!);
+    } else {
+      failures.push({ key: keyList[i]!, reason: res.reason });
+    }
+  }
+  if (failures.length > 0 && !target.bestEffort) {
+    const first = failures[0]!;
+    const detail = first.reason instanceof Error ? first.reason.message : String(first.reason);
+    throw new Error(
+      `Failed to delete ${failures.length} completed-game projection key(s) (first: ${first.key}: ${detail})`,
+      { cause: first.reason },
+    );
+  }
+  return deleted;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Public Share Link Resolution Projection (`share-links/by-code/<code>.json`)
+// ---------------------------------------------------------------------------
+
+interface StoredShareLinkProjection {
+  schemaVersion: 1;
+  generatedAt: string;
+  code: string;
+  path: string;
+  hasOwner: boolean;
+  signupCampaign?: true;
+  targetKind: "static" | "signup_campaign" | "game" | "agent" | "profile";
+  targetIdentifier?: string;
+}
+
+function isStoredShareLinkProjection(value: unknown): value is StoredShareLinkProjection {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    r.schemaVersion === 1
+    && typeof r.code === "string"
+    && SHARE_CODE_PATTERN.test(r.code)
+    && typeof r.path === "string"
+    && typeof r.hasOwner === "boolean"
+    && (
+      r.targetKind === "static"
+      || r.targetKind === "signup_campaign"
+      || r.targetKind === "game"
+      || r.targetKind === "agent"
+      || r.targetKind === "profile"
+    )
+  );
+}
+
+async function isShareTargetStillCachedInStore(
+  store: PublicProjectionStore,
+  cached: StoredShareLinkProjection,
+): Promise<boolean> {
+  if (cached.targetKind === "static" || cached.targetKind === "signup_campaign") {
+    return true;
+  }
+  const id = cached.targetIdentifier?.trim();
+  if (!id) return false;
+  if (cached.targetKind === "game") {
+    const resolved = await resolveCompletedGameSlugFromStore(store, id);
+    if (!resolved) return false;
+    return Boolean(await store.get(COMPLETED_GAME_ENTRY_KEY(resolved.slug)));
+  }
+  if (cached.targetKind === "agent") {
+    if (!isUuidShapedPublicIdentity(id)) return false;
+    return Boolean(await store.get(PROFILE_PROJECTION_KEYS.agentProfileById(id)));
+  }
+  if (cached.targetKind === "profile") {
+    const uuidId = normalizePublicPlayerUuid(id);
+    if (uuidId) {
+      return Boolean(await store.get(PROFILE_PROJECTION_KEYS.playerProfileByPublicId(uuidId)));
+    }
+    const handleKey = normalizePublicPlayerHandleKey(id);
+    if (handleKey) {
+      const pointer = await store.get(PROFILE_PROJECTION_KEYS.playerHandlePointer(handleKey));
+      if (!pointer) return false;
+      try {
+        const parsed = JSON.parse(pointer.body) as { publicId?: string };
+        const targetPublicId = normalizePublicPlayerUuid(parsed?.publicId);
+        return Boolean(
+          targetPublicId
+          && await store.get(PROFILE_PROJECTION_KEYS.playerProfileByPublicId(targetPublicId)),
+        );
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+export async function readPublicShareLinkSnapshot(
+  db: DrizzleDB,
+  code: string,
+  options: GameProjectionReadOptions & { issueOpenTicket?: boolean },
+): Promise<{
+  link: { code: string; path: string; signupCampaign?: true; openTicket?: string } | null;
+  source: "hit" | "miss";
+  dbState: "bypassed" | "warm" | "woken";
+}> {
+  const { store, issueOpenTicket = true } = options;
+  if (!SHARE_CODE_PATTERN.test(code)) {
+    return { link: null, source: "miss", dbState: "bypassed" };
+  }
+
+  const cached = await storeGetJson(
+    store,
+    GAME_PROJECTION_KEYS.shareLinkByCode(code),
+    isStoredShareLinkProjection,
+  );
+  if (cached && await isShareTargetStillCachedInStore(store, cached)) {
+    if (cached.signupCampaign) {
+      return {
+        link: { code: cached.code, path: cached.path, signupCampaign: true as const },
+        source: "hit",
+        dbState: "bypassed",
+      };
+    }
+    return {
+      link: {
+        code: cached.code,
+        path: cached.path,
+        ...(issueOpenTicket && cached.hasOwner ? { openTicket: createOpenTicket(cached.code) } : {}),
+      },
+      source: "hit",
+      dbState: "bypassed",
+    };
+  }
+
+  const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  const [row] = await db
+    .select()
+    .from(schema.houseShareLinks)
+    .where(eq(schema.houseShareLinks.code, code))
+    .limit(1);
+  if (!row) {
+    if (cached) await store.delete(GAME_PROJECTION_KEYS.shareLinkByCode(code));
+    return { link: null, source: "miss", dbState };
+  }
+
+  const campaign = readSignupCampaignSharePath(row.path);
+  if (campaign) {
+    const doc: StoredShareLinkProjection = {
+      schemaVersion: 1,
+      generatedAt: (options.now?.() ?? new Date()).toISOString(),
+      code: row.code,
+      path: campaign.landing,
+      hasOwner: false,
+      signupCampaign: true,
+      targetKind: "signup_campaign",
+    };
+    await storePutJson(store, GAME_PROJECTION_KEYS.shareLinkByCode(code), doc);
+    return {
+      link: { code: row.code, path: campaign.landing, signupCampaign: true as const },
+      source: "miss",
+      dbState,
+    };
+  }
+
+  const target = parseHouseShareTarget(row.path);
+  if (!await validateShareTarget(db, target)) {
+    if (cached) await store.delete(GAME_PROJECTION_KEYS.shareLinkByCode(code));
+    return { link: null, source: "miss", dbState };
+  }
+
+  // Persist share link projection only when its target is safely public and
+  // either static, completed-public game, public agent, or public profile.
+  let canCache = target.kind !== "game";
+  let targetIdentifier = target.identifier;
+  if (target.kind === "game" && target.identifier) {
+    const [game] = await db
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        status: schema.games.status,
+        hiddenAt: schema.games.hiddenAt,
+        config: schema.games.config,
+      })
+      .from(schema.games)
+      .where(or(eq(schema.games.id, target.identifier), eq(schema.games.slug, target.identifier)))
+      .limit(1);
+    if (
+      game
+      && isViewerGame(game)
+      && game.status === "completed"
+      && !game.hiddenAt
+      && storedGameVisibility(game.config) === "public"
+      && isSafeSlug(game.slug)
+    ) {
+      canCache = true;
+      targetIdentifier = game.slug;
+    }
+  }
+
+  if (canCache) {
+    const doc: StoredShareLinkProjection = {
+      schemaVersion: 1,
+      generatedAt: (options.now?.() ?? new Date()).toISOString(),
+      code: row.code,
+      path: row.path,
+      hasOwner: Boolean(row.ownerId),
+      targetKind:
+        target.kind === "game" || target.kind === "agent" || target.kind === "profile"
+          ? target.kind
+          : "static",
+      ...(targetIdentifier ? { targetIdentifier } : {}),
+    };
+    await storePutJson(store, GAME_PROJECTION_KEYS.shareLinkByCode(code), doc);
+  }
+
+  return {
+    link: {
+      code: row.code,
+      path: row.path,
+      ...(issueOpenTicket && row.ownerId ? { openTicket: createOpenTicket(row.code) } : {}),
+    },
+    source: "miss",
+    dbState,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Immutable / Public Media Source Pointers (Agent Images, Voice Samples)
+// ---------------------------------------------------------------------------
+
+export interface StoredPayloadPointerDoc {
+  schemaVersion: 1;
+  generatedAt: string;
+  payload: {
+    storage: "private-payload-v1";
+    key: string;
+    codec: "binary" | "json-gzip" | "text-gzip";
+    sha256: string;
+    byteLength: number;
+    storedSha256: string;
+    storedByteLength: number;
+  };
+}
+
+function isStoredPayloadPointerDoc(value: unknown): value is StoredPayloadPointerDoc {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  const p = r.payload as Record<string, unknown> | undefined;
+  return (
+    r.schemaVersion === 1
+    && Boolean(p && typeof p === "object" && !Array.isArray(p))
+    && p?.storage === "private-payload-v1"
+    && typeof p?.key === "string"
+    && typeof p?.sha256 === "string"
+    && typeof p?.byteLength === "number"
+    && typeof p?.storedSha256 === "string"
+    && typeof p?.storedByteLength === "number"
+    && (p?.codec === "binary" || p?.codec === "json-gzip" || p?.codec === "text-gzip")
+  );
+}
+
+const VALID_ASSET_HASH_RE = /^[a-f0-9]{64}$/i;
+const VALID_VOICE_SEGMENT_RE = /^[a-z0-9._-]{1,64}$/i;
+
+export async function readPublicAgentImagePointerFromStore(
+  store: PublicProjectionStore,
+  hash: string,
+): Promise<StoredPayloadPointerDoc["payload"] | null> {
+  if (store.backend === "disabled" || !VALID_ASSET_HASH_RE.test(hash)) return null;
+  const cached = await storeGetJson(
+    store,
+    GAME_PROJECTION_KEYS.publicAgentImageByHash(hash),
+    isStoredPayloadPointerDoc,
+  );
+  return cached?.payload ?? null;
+}
+
+export async function writePublicAgentImagePointerToStore(
+  store: PublicProjectionStore,
+  hash: string,
+  payload: StoredPayloadPointerDoc["payload"],
+  now = new Date(),
+): Promise<void> {
+  if (store.backend === "disabled" || !VALID_ASSET_HASH_RE.test(hash)) return;
+  await storePutJson(store, GAME_PROJECTION_KEYS.publicAgentImageByHash(hash), {
+    schemaVersion: 1,
+    generatedAt: now.toISOString(),
+    payload,
+  } satisfies StoredPayloadPointerDoc);
+}
+
+export async function deletePublicAgentImagePointerFromStore(
+  store: PublicProjectionStore,
+  hash: string,
+): Promise<void> {
+  if (store.backend === "disabled" || !VALID_ASSET_HASH_RE.test(hash)) return;
+  await store.delete(GAME_PROJECTION_KEYS.publicAgentImageByHash(hash));
+}
+
+export async function readVoiceSamplePointerFromStore(
+  store: PublicProjectionStore,
+  version: string,
+  voice: string,
+): Promise<StoredPayloadPointerDoc["payload"] | null> {
+  if (
+    store.backend === "disabled"
+    || !VALID_VOICE_SEGMENT_RE.test(version)
+    || !VALID_VOICE_SEGMENT_RE.test(voice)
+  ) {
+    return null;
+  }
+  const cached = await storeGetJson(
+    store,
+    GAME_PROJECTION_KEYS.voiceSample(version, voice),
+    isStoredPayloadPointerDoc,
+  );
+  return cached?.payload ?? null;
+}
+
+export async function writeVoiceSamplePointerToStore(
+  store: PublicProjectionStore,
+  version: string,
+  voice: string,
+  payload: StoredPayloadPointerDoc["payload"],
+  now = new Date(),
+): Promise<void> {
+  if (
+    store.backend === "disabled"
+    || !VALID_VOICE_SEGMENT_RE.test(version)
+    || !VALID_VOICE_SEGMENT_RE.test(voice)
+  ) {
+    return;
+  }
+  await storePutJson(store, GAME_PROJECTION_KEYS.voiceSample(version, voice), {
+    schemaVersion: 1,
+    generatedAt: now.toISOString(),
+    payload,
+  } satisfies StoredPayloadPointerDoc);
+}

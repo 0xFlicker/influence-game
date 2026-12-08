@@ -1,5 +1,5 @@
 import { readCharacterArtwork } from "../services/character-art.js";
-import { loadPayloads } from "../services/payload-storage.js";
+import { loadPayloads, readPayload, type StoredPayload } from "../services/payload-storage.js";
 import { isViewerGame } from "../services/game-visibility.js";
 import { readVisualReviewSources } from "../services/visual-shot-review.js";
 import { validHeadRectangle, type HeadRectangle } from "@influence/engine/character-portrait";
@@ -11,16 +11,31 @@ import { isVisualFallbackImageModelId, isVisualFallbackTrigger } from "@influenc
 import { setVisualFailurePolicy, setVisualFallbackConfig, resumeVisualGame } from "../services/visual-policy.js";
 import { Hono } from "hono";
 import { and, asc, eq, or } from "drizzle-orm";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { readVisualProductionExport } from "../services/visual-production-export.js";
 import { reconcileVisualAttempt } from "../services/visual-render-journal.js";
 import { requireAuth, requirePermission, requireRole } from "../middleware/auth.js";
 import type { AuthEnv } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { recordVisualOperationEvent } from "../services/visual-diagnostics.js";
+import {
+  buildAndWriteCompletedGameViewProjection,
+  readCompletedGameViewProjection,
+  writeCompletedGameViewProjection,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
+
+export interface VisualRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
 
 /** Viewer surface intentionally excludes numbered copies, references and private cues. */
-export function createVisualRoutes(db: DrizzleDB) {
+export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
+  const storeOptions = options.store ? { store: options.store } : {};
   const legacyWerewolfGuard: import("hono").MiddlewareHandler<AuthEnv> = async (c, next) => {
     const [game] = await db.select({ kind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, c.req.param("id")!));
     if (game?.kind === "werewolf") return c.json({ error: "Use Werewolf production administration" }, 409);
@@ -30,33 +45,9 @@ export function createVisualRoutes(db: DrizzleDB) {
   app.use("/api/admin/games/:id/visual/*", legacyWerewolfGuard);
   app.get("/api/games/:id/visual", async (c) => {
     c.header("Cache-Control", "no-store");
-    const [game] = await db.select().from(schema.games).where(or(eq(schema.games.id, c.req.param("id")), eq(schema.games.slug, c.req.param("id"))));
-    if (!game || game.gameKind === "werewolf" || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
-    const enabled = (JSON.parse(game.config) as { visualMode?: boolean }).visualMode === true;
-
-    const [rows, assets, players] = await Promise.all([
-      db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, game.id)).orderBy(asc(schema.visualScenes.boundarySequence)),
-      db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, game.id)),
-      readCharacterArtwork(db, game.id),
-    ]);
-    const url = (id: string) => `/api/games/${game.id}/visual/artifacts/${id}`;
-    // Each frozen picture may use its own transparent derivative.
-    const fullBodies: Record<string, string> = {};
-    const fullBodyHeads: Record<string, HeadRectangle> = {};
-    for (const player of players) {
-      const profile = player;
-      if (typeof profile.fullBodyReferenceUrl === "string" && profile.fullBodyReferenceUrl) fullBodies[player.id] = profile.fullBodyReferenceUrl;
-      if (validHeadRectangle(player.headRectangle)) fullBodyHeads[player.id] = player.headRectangle;
-    }
-    for (const member of assets[0]?.cast ?? []) {
-      if (!member.portraitFallback && !fullBodies[member.id]) {
-        fullBodies[member.id] = url(member.referenceArtifactId);
-        delete fullBodyHeads[member.id];
-        if (validHeadRectangle(member.headRectangle)) fullBodyHeads[member.id] = member.headRectangle;
-      }
-    }
-    let snapshot: Record<string, number> | undefined;
+    const idOrSlug = c.req.param("id");
     const rawSnapshot = c.req.query("snapshot");
+    let snapshot: Record<string, number> | undefined;
     if (rawSnapshot) {
       try {
         const parsed: unknown = JSON.parse(rawSnapshot);
@@ -64,30 +55,133 @@ export function createVisualRoutes(db: DrizzleDB) {
         snapshot = parsed as Record<string, number>;
       } catch { return c.json({ error: "Invalid publication snapshot" }, 400); }
     }
-    const viewerMedia = await readViewerMedia(db, game.id, snapshot);
-    const portraits = Object.fromEntries(Object.entries(assets[0]?.portraits ?? {}).map(([id, artifact]) => [id, url(artifact)]));
-    return c.json({ enabled: enabled || viewerMedia.scenes.length > 0, status: game.status !== "completed" && rows.some(row => row.status === "preparing") ? "preparing" : null,
-      fullBodies, fullBodyHeads,
-      portraits,
-      ...viewerMedia,
-    });
+    try {
+      if (!snapshot) {
+        const cached = await readCompletedGameViewProjection<Record<string, unknown>>(
+          idOrSlug,
+          "visual",
+          storeOptions,
+        );
+        if (cached) {
+          if (cached.gameKind === "werewolf") return c.json({ error: "Game not found" }, 404);
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json(cached.payload);
+        }
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const [game] = await db.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)));
+      if (!game || game.gameKind === "werewolf" || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
+      const enabled = (JSON.parse(game.config) as { visualMode?: boolean }).visualMode === true;
+
+      const buildVisualPayload = async (readDb: DrizzleDB) => {
+        const [rows, assets, players] = await Promise.all([
+          readDb.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, game.id)).orderBy(asc(schema.visualScenes.boundarySequence)),
+          readDb.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, game.id)),
+          readCharacterArtwork(readDb, game.id),
+        ]);
+        const url = (id: string) => `/api/games/${game.id}/visual/artifacts/${id}`;
+        // Each frozen picture may use its own transparent derivative.
+        const fullBodies: Record<string, string> = {};
+        const fullBodyHeads: Record<string, HeadRectangle> = {};
+        for (const player of players) {
+          const profile = player;
+          if (typeof profile.fullBodyReferenceUrl === "string" && profile.fullBodyReferenceUrl) fullBodies[player.id] = profile.fullBodyReferenceUrl;
+          if (validHeadRectangle(player.headRectangle)) fullBodyHeads[player.id] = player.headRectangle;
+        }
+        for (const member of assets[0]?.cast ?? []) {
+          if (!member.portraitFallback && !fullBodies[member.id]) {
+            fullBodies[member.id] = url(member.referenceArtifactId);
+            delete fullBodyHeads[member.id];
+            if (validHeadRectangle(member.headRectangle)) fullBodyHeads[member.id] = member.headRectangle;
+          }
+        }
+        const viewerMedia = await readViewerMedia(readDb, game.id, snapshot);
+        const portraits = Object.fromEntries(Object.entries(assets[0]?.portraits ?? {}).map(([id, artifact]) => [id, url(artifact)]));
+        return {
+          enabled: enabled || viewerMedia.scenes.length > 0,
+          status: game.status !== "completed" && rows.some(row => row.status === "preparing") ? "preparing" : null,
+          fullBodies,
+          fullBodyHeads,
+          portraits,
+          ...viewerMedia,
+        };
+      };
+      const payload = !snapshot && game.status === "completed"
+        ? await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "visual",
+            async (readDb) => ({ payload: await buildVisualPayload(readDb) }),
+            storeOptions,
+          )
+        : await buildVisualPayload(db);
+      return c.json(payload);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
   app.get("/api/games/:id/visual/artifacts/:artifact", async (c) => {
     const gameId = c.req.param("id"), artifactId = c.req.param("artifact");
-    const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
-    if (!game || game.gameKind === "werewolf" || !isViewerGame(game)) return c.json({ error: "Visual artifact not found" }, 404);
-    const [scenes, assets, published, shotScenes, shotVersions] = await Promise.all([
-      db.select({ id: schema.visualScenes.id }).from(schema.visualScenes).where(and(eq(schema.visualScenes.gameId, gameId), eq(schema.visualScenes.status, "ready"), eq(schema.visualScenes.imageArtifactId, artifactId))),
-      db.select({ portraits: schema.visualGameAssets.portraits, cast: schema.visualGameAssets.cast }).from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId)),
-      db.select({ id: schema.visualMediaVersions.id }).from(schema.visualMediaVersions).innerJoin(schema.visualMediaPublications, eq(schema.visualMediaPublications.versionId, schema.visualMediaVersions.id)).where(and(eq(schema.visualMediaVersions.gameId, gameId), eq(schema.visualMediaVersions.imageArtifactId, artifactId))),
-      db.select({ shots: schema.visualScenes.shots }).from(schema.visualScenes).where(and(eq(schema.visualScenes.gameId, gameId), eq(schema.visualScenes.status, "ready"))),
-      db.select({ shots: schema.visualMediaVersions.shots }).from(schema.visualMediaVersions).innerJoin(schema.visualMediaPublications, eq(schema.visualMediaPublications.versionId, schema.visualMediaVersions.id)).where(eq(schema.visualMediaVersions.gameId, gameId)),
-    ]);
-    const allowedShot = [...shotScenes, ...shotVersions].some(({ shots }) => shots && [...shots.groups, ...(shots.overview ? [shots.overview] : [])].some(shot => shot.imageArtifactId === artifactId));
-    if (!allowedShot && !scenes.length && !published.length && !Object.values(assets[0]?.portraits ?? {}).includes(artifactId) && !assets[0]?.cast.some(member => !member.portraitFallback && member.referenceArtifactId === artifactId)) return c.json({ error: "Visual artifact not found" }, 404);
-    const [artifact] = await loadPayloads(db.select({ image: schema.visualArtifacts.image }).from(schema.visualArtifacts).where(and(eq(schema.visualArtifacts.id, artifactId), eq(schema.visualArtifacts.gameId, gameId))));
-    if (!artifact) return c.json({ error: "Visual artifact not found" }, 404);
-    return c.body(new Uint8Array(artifact.image), 200, { "Content-Type": "image/png", "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" });
+    try {
+      const cached = await readCompletedGameViewProjection<Record<string, StoredPayload<Buffer>>>(
+        gameId,
+        "visual-artifacts",
+        storeOptions,
+      );
+      if (cached && cached.gameKind === "influence") {
+        const pointer = cached.payload[artifactId];
+        if (pointer && pointer.storage === "private-payload-v1") {
+          const bytes = await readPayload(pointer);
+          return c.body(new Uint8Array(bytes), 200, {
+            "Content-Type": "image/png",
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+            [PROJECTION_HEADER]: "hit",
+            [DATABASE_STATE_HEADER]: "bypassed",
+          });
+        }
+      }
+
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+      if (!game || game.gameKind === "werewolf" || !isViewerGame(game)) return c.json({ error: "Visual artifact not found" }, 404);
+      const [scenes, assets, published, shotScenes, shotVersions] = await Promise.all([
+        db.select({ id: schema.visualScenes.id }).from(schema.visualScenes).where(and(eq(schema.visualScenes.gameId, gameId), eq(schema.visualScenes.status, "ready"), eq(schema.visualScenes.imageArtifactId, artifactId))),
+        db.select({ portraits: schema.visualGameAssets.portraits, cast: schema.visualGameAssets.cast }).from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId)),
+        db.select({ id: schema.visualMediaVersions.id }).from(schema.visualMediaVersions).innerJoin(schema.visualMediaPublications, eq(schema.visualMediaPublications.versionId, schema.visualMediaVersions.id)).where(and(eq(schema.visualMediaVersions.gameId, gameId), eq(schema.visualMediaVersions.imageArtifactId, artifactId))),
+        db.select({ shots: schema.visualScenes.shots }).from(schema.visualScenes).where(and(eq(schema.visualScenes.gameId, gameId), eq(schema.visualScenes.status, "ready"))),
+        db.select({ shots: schema.visualMediaVersions.shots }).from(schema.visualMediaVersions).innerJoin(schema.visualMediaPublications, eq(schema.visualMediaPublications.versionId, schema.visualMediaVersions.id)).where(eq(schema.visualMediaVersions.gameId, gameId)),
+      ]);
+      const allowedShot = [...shotScenes, ...shotVersions].some(({ shots }) => shots && [...shots.groups, ...(shots.overview ? [shots.overview] : [])].some(shot => shot.imageArtifactId === artifactId));
+      if (!allowedShot && !scenes.length && !published.length && !Object.values(assets[0]?.portraits ?? {}).includes(artifactId) && !assets[0]?.cast.some(member => !member.portraitFallback && member.referenceArtifactId === artifactId)) return c.json({ error: "Visual artifact not found" }, 404);
+      const [rawArtifact] = await db.select({ image: schema.visualArtifacts.image }).from(schema.visualArtifacts).where(and(eq(schema.visualArtifacts.id, artifactId), eq(schema.visualArtifacts.gameId, gameId)));
+      if (!rawArtifact) return c.json({ error: "Visual artifact not found" }, 404);
+      const bytes = await readPayload(rawArtifact.image);
+      if (rawArtifact.image && typeof rawArtifact.image === "object" && "storage" in rawArtifact.image && rawArtifact.image.storage === "private-payload-v1") {
+        const nextMap = { ...(cached?.gameId === game.id ? cached.payload : {}), [artifactId]: rawArtifact.image };
+        await writeCompletedGameViewProjection(db, game, "visual-artifacts", nextMap, storeOptions);
+      }
+      return c.body(new Uint8Array(bytes), 200, {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+        [PROJECTION_HEADER]: "miss",
+        [DATABASE_STATE_HEADER]: dbState,
+      });
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
   app.get("/api/admin/games/:id/visual", requireAuth(db), requirePermission("view_admin"), async (c) => {
     return c.json(await readVisualProductionExport(db, c.req.param("id")));

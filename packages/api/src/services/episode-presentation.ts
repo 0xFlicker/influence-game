@@ -215,7 +215,15 @@ export async function runEpisodeJob(db: DrizzleDB, generate = generateEpisodeCop
     if (!cast.length) throw new Error("Add the cast before generating episode copy");
     const copy = decodeEpisodeCopy(JSON.stringify(await generate(cast, signal, game.gameKind, { gameId: game.id, ownerEpoch: job.leaseToken!, revision: job.revision, config: JSON.parse(game.config), hooks: createApiProviderExecutionHooks(db, { gameId: game.id, ownerEpoch: job.leaseToken!, episodeLease: { revision: job.revision } }) })));
     signal.throwIfAborted();
-    await db.update(table).set({ ...copy, status: "ready", failure: null, leaseToken: null, leaseUntil: null, revision: job.revision + 1, updatedAt: now() }).where(guard);
+    const updated = await db
+      .update(table)
+      .set({ ...copy, status: "ready", failure: null, leaseToken: null, leaseUntil: null, revision: job.revision + 1, updatedAt: now() })
+      .where(guard)
+      .returning({ gameId: table.gameId });
+    if (updated.length > 0) {
+      const { refreshPublicProjectionsBestEffort } = await import("./public-read-projections.js");
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: job.gameId });
+    }
   } catch (error) {
     await db.update(table).set({ status: "failed", failure: error instanceof Error ? error.message : "House naming failed", leaseToken: null, leaseUntil: null, updatedAt: now() }).where(guard);
   }

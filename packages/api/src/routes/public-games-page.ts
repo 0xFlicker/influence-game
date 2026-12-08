@@ -1,9 +1,12 @@
 import { Hono } from "hono";
 import { and, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { enabledGameKinds } from "@influence/engine/game-availability";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { readPublicInfluenceSummaries, readPublicWerewolfSummaries } from "../services/public-library-summaries.js";
 import { decodePublicGamesCursor, encodePublicGamesCursor, type PublicGamesFilter, type PublicGamesPosition } from "../services/public-games-page.js";
+import { readPublicGamesPageProjection, type PublicProjectionStore } from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 
 const fields = new Set(["kind","status","collection","season","category","excludeSeason","limit","cursor"]);
 function parse(query: URLSearchParams): { filter: PublicGamesFilter; cursor: string | null; limit: number } {
@@ -86,17 +89,43 @@ export async function readPublicGamesPage(
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
+export interface PublicGamesPageRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
 /** Public direct seek; no user credentials, global totals or automatic page traversal. */
-export function createPublicGamesPageRoutes(db: DrizzleDB) {
+export function createPublicGamesPageRoutes(db: DrizzleDB, options: PublicGamesPageRoutesOptions = {}) {
   const app = new Hono();
   app.get("/api/public-games/page", async c => {
     c.header("Cache-Control", "private, no-store");
+    const searchParams = new URL(c.req.url).searchParams;
     try {
-      const result = await readPublicGamesPage(db, new URL(c.req.url).searchParams);
-      return c.json(result);
+      // Validate query shape before touching S3 or waking PostgreSQL.
+      const parsed = parse(searchParams);
+      if (parsed.cursor && !decodePublicGamesCursor(parsed.filter, parsed.cursor)) {
+        throw new InvalidPublicGamesQueryError();
+      }
+    } catch {
+      return c.json({ error: "Invalid game page query" }, 400);
+    }
+    try {
+      const result = await readPublicGamesPageProjection(db, searchParams, {
+        ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+        ...(options.store ? { store: options.store } : {}),
+      });
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      c.header("Content-Type", "application/json; charset=utf-8");
+      return c.body(result.body, 200);
     } catch (error) {
       if (error instanceof InvalidPublicGamesQueryError) {
         return c.json({ error: error.message }, 400);
+      }
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
       }
       console.error("[public-games] page read failed", error instanceof Error ? error.message : error);
       return c.json({ error: "Could not load games" }, 503);

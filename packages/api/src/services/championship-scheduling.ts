@@ -6,6 +6,7 @@ import { ChampionshipError } from "./championships.js";
 import { dispatchChampionshipMatch } from "./championship-dispatch.js";
 import { launchChampionshipGame } from "./championship-launch.js";
 import { reconcileChampionshipGameCompletion } from "./championship-runtime.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 /** The committed event/match ledger IS the durable scheduling intent. No scan consumes it. */
 export async function championshipScheduleManifest(db: DrizzleDB, eventId: string) {
@@ -53,10 +54,24 @@ export async function dispatchScheduledChampionshipMatch(db: DrizzleDB, input: C
   if ("obsolete" in prepared) return { accepted: true, ignored: "obsolete" };
   if (!prepared.gameId) throw new ChampionshipError("Match is not due yet", 503);
   const [game] = await db.select().from(schema.games).where(eq(schema.games.id, prepared.gameId));
+  let recoveryRequired = false;
   if (game?.status === "completed") await reconcileChampionshipGameCompletion(db, game.id);
   else if (game?.status === "in_progress") await (options.launch ?? launchChampionshipGame)(db, game.id);
-  else return { accepted: true, gameId: prepared.gameId, recoveryRequired: true };
-  return { accepted: true, gameId: prepared.gameId };
+  else recoveryRequired = true;
+  await Promise.all([
+    refreshPublicProjectionsBestEffort(db, {
+      kind: "championship_changed",
+      eventId: input.eventId,
+    }),
+    refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: prepared.gameId,
+      ...(game ? { gameSlug: game.slug, seasonId: game.seasonId } : {}),
+    }),
+  ]);
+  return recoveryRequired
+    ? { accepted: true, gameId: prepared.gameId, recoveryRequired: true }
+    : { accepted: true, gameId: prepared.gameId };
 }
 
 const localTimers = new Map<string, ReturnType<typeof setTimeout>>();

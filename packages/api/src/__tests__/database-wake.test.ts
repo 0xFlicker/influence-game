@@ -14,6 +14,7 @@ import {
   DATABASE_WAKING_ERROR_CODE,
   createDatabaseWakeController,
   databaseWakingResponse,
+  type DatabaseWakeTelemetryEvent,
 } from "../middleware/database-wake.js";
 import { requestDiagnostics } from "../middleware/request-diagnostics.js";
 
@@ -23,6 +24,7 @@ function createTestApp(options: {
   maxWaitMs?: number;
   staleAfterMs?: number;
   now?: () => number;
+  onWakeEvent?: (event: DatabaseWakeTelemetryEvent) => void;
   routeHandler?: () => Promise<Response> | Response;
 }) {
   const app = new Hono();
@@ -34,6 +36,7 @@ function createTestApp(options: {
     maxDelayMs: 5,
     sleep: async () => {},
     now: options.now,
+    onWakeEvent: options.onWakeEvent ?? (() => {}),
   });
 
   app.use("*", requestDiagnostics);
@@ -56,12 +59,56 @@ function createTestApp(options: {
   });
   app.get("/", (c) => c.json({ name: "Influence Game API" }));
   app.post("/api/internal/lambda-sqs-events", (c) => c.json({ ok: true }));
+  app.post("/api/ws-ticket", (c) => c.json({ error: "ws_auth" }, 401));
+  app.get("/api/uploads/local", (c) => c.body("png"));
+  app.get("/.well-known/oauth-protected-resource", (c) => c.json({ resource: "house" }));
+  app.get("/.well-known/oauth-protected-resource/mcp", (c) => c.json({ resource: "house-mcp" }));
+  app.get("/.well-known/oauth-authorization-server", (c) => c.json({ issuer: "house" }));
   app.options("/api/seasons", () => new Response(null, { status: 204 }));
-  app.get("/api/seasons", async (c) => {
-    if (options.routeHandler) return options.routeHandler();
-    return c.json({ schemaVersion: 1, seasons: [{ id: "s1", slug: "season-1" }] });
+  app.get("/api/seasons", (c) => c.json({ schemaVersion: 1, seasons: [{ id: "s1", slug: "season-1" }] }));
+  app.get("/api/seasons/:slug", async (c) => {
+    if (c.req.query("miss") === "1") {
+      await wake.ensureReady();
+    }
+    return c.json({ slug: c.req.param("slug") });
   });
+  app.get("/api/seasons/:slug/games", (c) => c.json({ games: [] }));
+  app.get("/api/championships/:slug", (c) => c.json({ slug: c.req.param("slug") }));
+  app.get("/api/games/recently-finished", (c) => c.json([]));
+  app.get("/api/public-games/page", (c) => c.json({ items: [] }));
+  app.get("/api/leaderboard", (c) => c.json({ players: [] }));
+  app.get("/api/free-queue/leaderboard", (c) => c.json({ players: [] }));
+  app.get("/api/award-definitions", (c) => c.json({ awards: [] }));
+  app.get("/api/awards/agents/:id", (c) => c.json({ awards: [] }));
+  app.get("/api/awards/accounts/:id", (c) => c.json({ awards: [] }));
+  app.get("/api/free-queue", (c) => c.json({ count: 0 }));
+  app.get("/api/share-links/:code", (c) => c.json({ code: c.req.param("code") }));
+  app.get("/api/agent-profiles/images/:hash", (c) => c.body("webp"));
+  app.get("/api/agent-profiles/voice-samples/:ver/:voice", (c) => c.body("mp3"));
+  app.get("/api/games/:id", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/games/:id/results", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/episode", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/cuts", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/alliances", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/retrospective", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/visual", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/visual/artifacts/:artifact", (c) => c.body("png"));
+  app.get("/api/games/:id/transcript", (c) => c.json([]));
+  app.get("/api/games/:id/presentation", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/replay-watch-frames", (c) => c.json([]));
+  app.get("/api/games/:id/watch-intelligence", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/postgame/highlights", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/postgame/media", (c) => c.json({ ok: true }));
+  app.get("/api/games/:id/audio/:version?", (c) => c.json(null));
+  app.get("/api/werewolf/:id", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/werewolf/:id/lobby", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/werewolf/:id/characters/:player", (c) => c.body("png"));
   app.get("/api/auth/me", (c) => c.json({ id: "user-1" }));
+  app.post("/api/auth/refresh", (c) => c.json({ ok: true }));
+  app.get("/api/admin/users", (c) => c.json({ users: [] }));
+  app.get("/api/player/games", (c) => c.json({ games: [] }));
+  app.get("/api/provider-models", (c) => c.json({ models: [] }));
+  app.post("/mcp", (c) => c.json({ ok: true }));
   app.get("/api/public/snapshots/seasons/bundle", (c) => c.json({ source: "snapshot" }));
   app.get("/api/public/snapshots/agents/:id", (c) => c.json({ id: c.req.param("id") }));
   app.get("/api/public/snapshots/players/:id", (c) => c.json({ id: c.req.param("id") }));
@@ -69,8 +116,13 @@ function createTestApp(options: {
   app.get("/api/public/agents/:id/card", (c) => c.json({ id: c.req.param("id") }));
   app.get("/api/public/agents/:id/art", (c) => c.json({ id: c.req.param("id") }));
   app.get("/api/players/:id", (c) => c.json({ id: c.req.param("id") }));
-  app.get("/api/players/:id/history", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/players/:id/history", async (c) => {
+    if (options.routeHandler) return options.routeHandler();
+    return c.json({ id: c.req.param("id"), items: [] });
+  });
+  app.get("/api/game-entries/:slug", (c) => c.json({ slug: c.req.param("slug") }));
   app.get("/api/game-entries/:slug/card", (c) => c.json({ slug: c.req.param("slug") }));
+  app.get("/api/game-entries/:slug/card/portrait/:player", (c) => c.body("png"));
 
   return { app, wake };
 }
@@ -135,29 +187,28 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const [seasonsRes, meRes] = await Promise.all([
-      app.request("http://localhost/api/seasons"),
-      app.request("http://localhost/api/auth/me"),
+    const [historyRes, meRes] = await Promise.all([
+      app.request("http://localhost/api/players/p1/history"),
+      app.request("http://localhost/api/auth/me", {
+        headers: { Authorization: "Bearer test-token" },
+      }),
     ]);
 
-    expect(seasonsRes.status).toBe(200);
+    expect(historyRes.status).toBe(200);
     expect(meRes.status).toBe(200);
-    expect(seasonsRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(historyRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
     expect(meRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
-    expect(await seasonsRes.json()).toEqual({
-      schemaVersion: 1,
-      seasons: [{ id: "s1", slug: "season-1" }],
-    });
+    expect(await historyRes.json()).toEqual({ id: "p1", items: [] });
     expect(probes).toBe(3);
 
     // Warm follow-up within staleAfterMs executes with zero extra readiness probes.
-    const warmRes = await app.request("http://localhost/api/seasons");
+    const warmRes = await app.request("http://localhost/api/players/p1/history");
     expect(warmRes.status).toBe(200);
     expect(warmRes.headers.get(DATABASE_STATE_HEADER)).toBe("warm");
     expect(probes).toBe(3);
   });
 
-  test("re-validates connectivity once staleAfterMs elapses and keeps zero-DB endpoints probe-free", async () => {
+  test("re-validates connectivity once staleAfterMs elapses and keeps zero-DB, 404, and unauthenticated credential-only endpoints probe-free", async () => {
     let currentTime = 1_000;
     let probes = 0;
     const { app } = createTestApp({
@@ -171,7 +222,7 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    // Zero-DB endpoints must never wake Aurora.
+    // Zero-DB static/stateless endpoints, 404 probes, and unauthenticated credential-gated routes must never wake Aurora.
     for (const req of [
       new Request("http://localhost/health"),
       new Request("http://localhost/api/health"),
@@ -179,10 +230,25 @@ describe("serverless Aurora database wake middleware", () => {
       new Request("http://localhost/api/wake-status"),
       new Request("http://localhost/"),
       new Request("http://localhost/api/internal/lambda-sqs-events", { method: "POST" }),
+      new Request("http://localhost/api/ws-ticket", { method: "POST" }),
+      new Request("http://localhost/api/uploads/local?key=sample.png"),
+      new Request("http://localhost/.well-known/oauth-protected-resource"),
+      new Request("http://localhost/.well-known/oauth-protected-resource/mcp"),
+      new Request("http://localhost/.well-known/oauth-authorization-server"),
       new Request("http://localhost/api/seasons", { method: "OPTIONS" }),
+      // Unmatched 404 scanner probes
+      new Request("http://localhost/wp-login.php"),
+      new Request("http://localhost/api/does-not-exist"),
+      new Request("http://localhost/xmlrpc.php", { method: "POST" }),
+      // Unauthenticated credential-required endpoints (no Bearer token & no refresh cookie)
+      new Request("http://localhost/api/auth/me"),
+      new Request("http://localhost/api/auth/refresh", { method: "POST" }),
+      new Request("http://localhost/api/admin/users"),
+      new Request("http://localhost/api/player/games"),
+      new Request("http://localhost/api/provider-models"),
+      new Request("http://localhost/mcp", { method: "POST" }),
     ]) {
-      const res = await app.request(req);
-      expect(res.status).toBeLessThan(300);
+      await app.request(req);
     }
     expect(probes).toBe(0);
     expect(await (await app.request("http://localhost/api/wake-status")).json()).toEqual({
@@ -193,7 +259,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(probes).toBe(0);
 
     // First DB-backed request probes once.
-    expect((await app.request("http://localhost/api/seasons")).status).toBe(200);
+    expect((await app.request("http://localhost/api/players/p1/history")).status).toBe(200);
     expect(probes).toBe(1);
     expect(await (await app.request("http://localhost/api/wake-status")).json()).toEqual({
       status: "ok",
@@ -203,18 +269,32 @@ describe("serverless Aurora database wake middleware", () => {
 
     // Request before staleAfterMs reuses warm readiness.
     currentTime += 40_000;
-    expect((await app.request("http://localhost/api/seasons")).status).toBe(200);
+    expect((await app.request("http://localhost/api/players/p1/history")).status).toBe(200);
     expect(probes).toBe(1);
 
     // Request after staleAfterMs re-validates.
     currentTime += 60_000;
-    expect((await app.request("http://localhost/api/seasons")).status).toBe(200);
+    expect((await app.request("http://localhost/api/players/p1/history")).status).toBe(200);
     expect(probes).toBe(2);
+
+    // Refresh cookie on /api/auth/refresh DOES wake proactively after staleAfterMs.
+    currentTime += 60_000;
+    expect(
+      (
+        await app.request("http://localhost/api/auth/refresh", {
+          method: "POST",
+          headers: { Cookie: "house_web_refresh=opaque-cookie" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(probes).toBe(3);
   });
 
   test("returns structured 503 database_waking (never 500) when wake budget is exhausted", async () => {
+    const events: DatabaseWakeTelemetryEvent[] = [];
     const { app } = createTestApp({
       maxWaitMs: 10,
+      onWakeEvent: (event) => events.push(event),
       db: {
         async execute() {
           throw Object.assign(new Error("write CONNECT_TIMEOUT"), { code: "CONNECT_TIMEOUT" });
@@ -222,7 +302,7 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const res = await app.request("http://localhost/api/seasons");
+    const res = await app.request("http://localhost/api/players/p1/history");
     expect(res.status).toBe(503);
     expect(res.headers.get("Retry-After")).toBe("3");
     expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -233,6 +313,13 @@ describe("serverless Aurora database wake middleware", () => {
       error: "The House is waking up. Please try again in a moment.",
       code: DATABASE_WAKING_ERROR_CODE,
       retryable: true,
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      trigger: "middleware",
+      dbState: "waking_503",
+      method: "GET",
+      route: "/api/players/:id/history",
     });
   });
 
@@ -250,16 +337,16 @@ describe("serverless Aurora database wake middleware", () => {
         routeCalls += 1;
         if (routeCalls === 1) {
           throw new DrizzleQueryError(
-            "SELECT * FROM seasons",
+            "SELECT * FROM games",
             [],
             Object.assign(new Error("connection ended unexpectedly"), { code: "CONNECTION_ENDED" }),
           );
         }
-        return Response.json({ schemaVersion: 1, seasons: [] });
+        return Response.json({ id: "p1", items: [] });
       },
     });
 
-    const first = await app.request("http://localhost/api/seasons");
+    const first = await app.request("http://localhost/api/players/p1/history");
     expect(first.status).toBe(503);
     expect(first.headers.get(FAILURE_HEADER)).toBe("app_unavailable");
     expect(await first.json()).toMatchObject({
@@ -269,7 +356,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(probes).toBe(1);
 
     // Invalidation forces the next request to re-verify readiness before running the route.
-    const second = await app.request("http://localhost/api/seasons");
+    const second = await app.request("http://localhost/api/players/p1/history");
     expect(second.status).toBe(200);
     expect(probes).toBe(2);
   });
@@ -287,7 +374,7 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const res = await app.request("http://localhost/api/seasons");
+    const res = await app.request("http://localhost/api/players/p1/history");
     expect(res.status).toBe(500);
     expect(res.headers.get(FAILURE_HEADER)).toBe("app_error");
   });
@@ -307,7 +394,7 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const pending = app.request("http://localhost/api/seasons");
+    const pending = app.request("http://localhost/api/players/p1/history");
     await Promise.resolve();
     const statusDuringWake = await app.request("http://localhost/api/wake-status");
     expect(statusDuringWake.status).toBe(200);
@@ -321,7 +408,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(finished.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
   });
 
-  test("defers DB wake for S3 snapshot, metadata card, and public profile endpoints while still waking deep history and full cards", async () => {
+  test("defers DB wake for all S3-backed public discovery, media, share, and completed-game endpoints while waking authenticated/deep routes", async () => {
     let probes = 0;
     const { app, wake } = createTestApp({
       db: {
@@ -332,15 +419,53 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
+    const sampleHash = "a".repeat(64);
     for (const deferredPath of [
       "/api/public/snapshots/seasons/bundle",
       "/api/public/snapshots/agents/a1",
       "/api/public/snapshots/players/p1",
+      "/api/seasons",
+      "/api/seasons/season-1",
+      "/api/seasons/season-1/games",
+      "/api/championships/champ-1",
+      "/api/games/recently-finished",
+      "/api/public-games/page?kind=all&status=all",
+      "/api/leaderboard",
+      "/api/free-queue/leaderboard",
+      "/api/award-definitions",
+      "/api/awards/agents/a1",
+      "/api/awards/accounts/p1",
+      "/api/free-queue",
+      "/api/share-links/AbCd123456",
+      `/api/agent-profiles/images/${sampleHash}`,
+      "/api/agent-profiles/voice-samples/v1/narrator",
+      "/api/game-entries/alpha",
+      "/api/game-entries/alpha/card",
       "/api/game-entries/alpha/card?view=metadata",
+      "/api/game-entries/alpha/card/portrait/p1",
       "/api/public/agents/a1",
       "/api/public/agents/a1/card",
       "/api/public/agents/a1/art?kind=portrait",
       "/api/players/p1",
+      "/api/games/alpha",
+      "/api/games/alpha/results",
+      "/api/games/alpha/episode",
+      "/api/games/alpha/cuts",
+      "/api/games/alpha/alliances",
+      "/api/games/alpha/retrospective",
+      "/api/games/alpha/visual",
+      "/api/games/alpha/visual/artifacts/art-1",
+      "/api/games/alpha/transcript",
+      "/api/games/alpha/presentation",
+      "/api/games/alpha/replay-watch-frames",
+      "/api/games/alpha/watch-intelligence",
+      "/api/games/alpha/postgame/highlights",
+      "/api/games/alpha/postgame/media",
+      "/api/games/alpha/audio?audience=public&thinking=off",
+      "/api/games/alpha/audio/00000000-0000-0000-0000-000000000001?audience=public&thinking=off",
+      "/api/werewolf/wolf-1",
+      "/api/werewolf/wolf-1/lobby",
+      "/api/werewolf/wolf-1/characters/p1",
     ]) {
       const res = await app.request(`http://localhost${deferredPath}`);
       expect(res.status).toBe(200);
@@ -353,16 +478,69 @@ describe("serverless Aurora database wake middleware", () => {
     expect(await wake.ensureReady()).toBe("warm");
     expect(probes).toBe(1);
 
-    // Deep player history pagination and non-metadata game cards still wake proactively when cold.
+    // Deep player history pagination and authenticated /api/free-queue wake proactively when cold.
     wake.invalidate();
     const historyRes = await app.request("http://localhost/api/players/p1/history");
     expect(historyRes.status).toBe(200);
     expect(probes).toBe(2);
 
     wake.invalidate();
-    const fullCardRes = await app.request("http://localhost/api/game-entries/alpha/card");
-    expect(fullCardRes.status).toBe(200);
+    const authedQueueRes = await app.request("http://localhost/api/free-queue", {
+      headers: { Authorization: "Bearer test-token" },
+    });
+    expect(authedQueueRes.status).toBe(200);
     expect(probes).toBe(3);
+  });
+
+  test("emits parameterized, PII-free [db-wake] telemetry for middleware wakes and deferred S3 misses", async () => {
+    const events: DatabaseWakeTelemetryEvent[] = [];
+    const { app, wake } = createTestApp({
+      onWakeEvent: (event) => events.push(event),
+      db: {
+        async execute() {
+          return [{ "?column?": 1 }];
+        },
+      },
+    });
+
+    // 1. Middleware wake logs parameterized route & query key names only (never param/query values).
+    const res1 = await app.request(
+      "http://localhost/api/players/secret-user-uuid-123/history?limit=10&cursor=super-secret-cursor",
+      { headers: { "User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)" } },
+    );
+    expect(res1.status).toBe(200);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      trigger: "middleware",
+      dbState: "woken",
+      method: "GET",
+      route: "/api/players/:id/history",
+      queryKeys: ["cursor", "limit"],
+      hasAuth: false,
+      hasRefreshCookie: false,
+      uaClass: "bot",
+    });
+    expect(JSON.stringify(events[0])).not.toContain("secret-user-uuid-123");
+    expect(JSON.stringify(events[0])).not.toContain("super-secret-cursor");
+
+    // 2. Deferred S3 cache miss logs `deferred_miss` with exact parameterized route via AsyncLocalStorage.
+    wake.invalidate();
+    const res2 = await app.request("http://localhost/api/seasons/season-99?miss=1", {
+      headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+    });
+    expect(res2.status).toBe(200);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({
+      trigger: "deferred_miss",
+      dbState: "woken",
+      method: "GET",
+      route: "/api/seasons/:slug",
+      queryKeys: ["miss"],
+      hasAuth: false,
+      hasRefreshCookie: false,
+      uaClass: "browser",
+    });
+    expect(JSON.stringify(events[1])).not.toContain("season-99");
   });
 
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {

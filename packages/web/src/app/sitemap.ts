@@ -9,7 +9,7 @@ const ORIGIN = "https://thehouse.game";
 export const dynamic = "force-dynamic";
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-  const data = await serverApiFetch<unknown>("/api/seasons", {
+  const data = await serverApiFetch<unknown>("/api/public/snapshots/seasons", {
     cache: "no-store",
     credentials: "omit",
   });

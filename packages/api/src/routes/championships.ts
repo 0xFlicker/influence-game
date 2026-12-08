@@ -12,14 +12,23 @@ import { reconcileChampionships, reconcileChampionshipGameCompletion } from "../
 import { isPostgresUniqueViolation } from "../lib/postgres-errors.js";
 import { resolvePublicPlayer } from "../services/public-player-identity.js";
 import { eq } from "drizzle-orm";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { championshipSchedule, parseChampionshipPolicies } from "@influence/engine/championship";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { ChampionshipError, configureChampionshipDraft, createChampionshipDraft, lockChampionshipRoster, publishChampionship, readChampionship } from "../services/championships.js";
-import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
-import { correctAwardRecipient, grantAward, revokeAward, reinstateAward, publicAgentAwards, publicAccountAwards, createAwardDefinition, publicAwardDefinitions } from "../services/awards.js";
+import {
+  readPublicAgentProfileSnapshot,
+  readPublicAwardDefinitionsProjection,
+  readPublicChampionshipProjection,
+  readPublicPlayerProfileSnapshot,
+  refreshPublicProjectionsBestEffort,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { correctAwardRecipient, grantAward, revokeAward, reinstateAward, publicAgentAwards, publicAccountAwards, createAwardDefinition } from "../services/awards.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 
 async function refreshAwardRecipientProfile(
   db: DrizzleDB,
@@ -51,23 +60,89 @@ async function refreshAwardGrantProfile(db: DrizzleDB, grantId: string): Promise
   }
 }
 
-export function createChampionshipRoutes(db: DrizzleDB) {
+export interface ChampionshipRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+export function createChampionshipRoutes(db: DrizzleDB, options: ChampionshipRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
+  const readOptions = {
+    ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+    ...(options.store ? { store: options.store } : {}),
+  };
+  const handleWakeError = (c: Context, error: unknown): Response => {
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
+    throw error;
+  };
   app.onError((error, c) => {
     if (isPostgresUniqueViolation(error, "competition_audit_request")) return c.json({ error: "Idempotency key already belongs to another operation" }, 409);
     if (error instanceof ChampionshipError) return c.json({ error: error.message }, error.status);
     throw error;
   });
   app.get("/api/championships/:slug", async c => {
-    const event = await readChampionship(db, c.req.param("slug"));
-    return event ? c.json(event) : c.json({ error: "Event not found" }, 404);
+    try {
+      const result = await readPublicChampionshipProjection(db, c.req.param("slug"), readOptions);
+      if (!result) return c.json({ error: "Event not found" }, 404);
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      c.header("Content-Type", "application/json; charset=utf-8");
+      return c.body(result.body, 200);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
   });
-  app.get("/api/awards/agents/:id", async c => c.json({ awards: await publicAgentAwards(db, c.req.param("id")) }));
+  app.get("/api/awards/agents/:id", async c => {
+    try {
+      const result = await readPublicAgentProfileSnapshot(db, c.req.param("id"), "all", readOptions);
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      if (result.data.status === "found") {
+        return c.json({ awards: result.data.profile.awards });
+      }
+      // Fall back to direct read if agent profile is not publicly listed (e.g. archived/owner view).
+      if (result.source === "hit") {
+        const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+        c.header(DATABASE_STATE_HEADER, dbState);
+      }
+      return c.json({ awards: await publicAgentAwards(db, c.req.param("id")) });
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
   app.get("/api/awards/accounts/:identifier", async c => {
-    const player = await resolvePublicPlayer(db, c.req.param("identifier"));
-    return player ? c.json({ awards: await publicAccountAwards(db, player.internalUserId) }) : c.json({ error: "Player not found" }, 404);
+    try {
+      const result = await readPublicPlayerProfileSnapshot(db, c.req.param("identifier"), "all", readOptions);
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      if (result.data.status === "found") {
+        return c.json({ awards: result.data.profile.awards });
+      }
+      if (result.source === "hit") {
+        const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+        c.header(DATABASE_STATE_HEADER, dbState);
+      }
+      const player = await resolvePublicPlayer(db, c.req.param("identifier"));
+      return player ? c.json({ awards: await publicAccountAwards(db, player.internalUserId) }) : c.json({ error: "Player not found" }, 404);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
   });
-  app.get("/api/award-definitions", async c => c.json({ definitions: await publicAwardDefinitions(db) }));
+  app.get("/api/award-definitions", async c => {
+    try {
+      const result = await readPublicAwardDefinitionsProjection(db, readOptions);
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      c.header("Content-Type", "application/json; charset=utf-8");
+      return c.body(result.body, 200);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
   app.post("/api/internal/championships/games/launch", async c => {
     const scope = await authorizeChampionshipService(db, c.req.header("Authorization"), "launch");
     if (!isLocalGameRuntime() && process.env.INFLUENCE_API_ROLE !== "game-worker") return c.json({ error: "Use the game-worker launch endpoint" }, 503);
@@ -223,7 +298,9 @@ export function createChampionshipRoutes(db: DrizzleDB) {
     const body = await parseJsonBody(c, "Create award definition");
     if (!body || typeof body.code !== "string" || typeof body.title !== "string" || typeof body.theme !== "string"
       || (body.recipientType !== "agent" && body.recipientType !== "account")) return c.json({ error: "code, title, theme and recipientType are required" }, 400);
-    return c.json(await createAwardDefinition(db, { code: body.code, title: body.title, theme: body.theme, recipientType: body.recipientType }));
+    const created = await createAwardDefinition(db, { code: body.code, title: body.title, theme: body.theme, recipientType: body.recipientType });
+    await refreshPublicProjectionsBestEffort(db, { kind: "award_definitions_changed" });
+    return c.json(created);
   });
   app.post("/api/admin/awards", requireAuth(db), requirePermission("manage_awards"), async c => {
     const body = await parseJsonBody(c, "Grant award");

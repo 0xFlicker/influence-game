@@ -17,8 +17,10 @@ import {
 import {
   matchesIfNoneMatch,
   readPublicAgentProfileSnapshot,
+  readPublicChampionshipProjection,
   readPublicGameEntrySnapshot,
   readPublicGamesOverviewSnapshot,
+  readPublicLeaderboardProjection,
   readPublicPlayerProfileSnapshot,
   readPublicRecentlyFinishedSnapshot,
   readPublicSeasonBundleSnapshot,
@@ -172,6 +174,28 @@ export function createPublicSnapshotRoutes(
         return c.body(result.body, 404);
       }
       return respondWithProjection(c, result, "private, no-store");
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
+
+  app.get("/api/public/snapshots/championships/:slug", async (c) => {
+    try {
+      const result = await readPublicChampionshipProjection(db, c.req.param("slug"), readOptions);
+      if (!result) {
+        c.header("Cache-Control", "private, no-store");
+        return c.json({ error: "Event not found" }, 404);
+      }
+      return respondWithProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
+
+  app.get("/api/public/snapshots/leaderboard", async (c) => {
+    try {
+      const result = await readPublicLeaderboardProjection(db, readOptions);
+      return respondWithProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
     } catch (error) {
       return handleWakeError(c, error);
     }

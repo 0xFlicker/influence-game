@@ -1,25 +1,57 @@
 import { eq, or } from "drizzle-orm";
-import { schema } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema } from "../db/index.js";
 import { isViewerGame } from "../services/game-visibility.js";
 import { getPublicPostgameMedia } from "../services/postgame-media.js";
 import { readHouseCuts } from "../services/house-cut-publication.js";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { DrizzleDB } from "../db/index.js";
 import { readHouseGameResults } from "../services/house-game-results.js";
 import { readHouseGameRetrospective } from "../services/house-game-retrospective.js";
 import { HouseInspectionError } from "../services/house-game-access.js";
 import { assertRetrospectiveResumeInput, resumeHouseGameRetrospective } from "../services/house-retrospective-recovery.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { assertCutRecoveryInput, backfillHouseCuts, readCutDiagnostics, recoverHouseCuts } from "../services/house-cut-recovery.js";
+import {
+  buildAndWriteCompletedGameViewProjection,
+  readCompletedGameViewProjection,
+  refreshPublicProjectionsBestEffort,
+  writeCompletedGameViewProjection,
+  type CompletedGameViewName,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 
-export function createGameResultsRoutes(db: DrizzleDB) {
+export interface GameResultsRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
+  const storeOptions = options.store ? { store: options.store } : {};
+  const handleWakeError = (c: Context, error: unknown): Response => {
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
+    throw error;
+  };
+  const loadGameRow = async (idOrSlug: string) =>
+    (await db
+      .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+      .from(schema.games)
+      .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+      .limit(1))[0];
   app.post("/api/games/:id/cuts/backfill", requireAuth(db), async c => {
     c.header("Cache-Control", "private, no-store");
     try {
       let input: unknown;
       try { input = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON backfill body is required"); }
-      return c.json(await backfillHouseCuts(db, c.req.param("id"), input, c.get("user").id));
+      const result = await backfillHouseCuts(db, c.req.param("id"), input, c.get("user").id);
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
+      return c.json(result);
     } catch (error) {
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
       throw error;
@@ -39,7 +71,9 @@ export function createGameResultsRoutes(db: DrizzleDB) {
       let input: unknown;
       try { input = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON recovery body is required"); }
       assertCutRecoveryInput(input);
-      return c.json(await recoverHouseCuts(db, c.req.param("id"), input, c.get("user").id));
+      const result = await recoverHouseCuts(db, c.req.param("id"), input, c.get("user").id);
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
+      return c.json(result);
     } catch (error) {
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
       throw error;
@@ -50,11 +84,39 @@ export function createGameResultsRoutes(db: DrizzleDB) {
     try {
       const query = c.req.query();
       if (Object.keys(query).some(key => !["gameKind", "cursor", "limit"].includes(key)) || query.gameKind !== undefined && !["influence", "werewolf"].includes(query.gameKind)) throw new HouseInspectionError("invalid_input", "Invalid retrospective query");
-      return c.json(await readHouseGameRetrospective(db, { gameIdOrSlug: c.req.param("id"), gameKind: query.gameKind as "influence" | "werewolf" | undefined,
-        cursor: query.cursor, limit: query.limit === undefined ? undefined : Number(query.limit) }));
+      const idOrSlug = c.req.param("id");
+      const isDefaultQuery = query.cursor === undefined && query.limit === undefined;
+      if (isDefaultQuery) {
+        const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readHouseGameRetrospective>>>(
+          idOrSlug,
+          "retrospective",
+          storeOptions,
+        );
+        if (cached && (!query.gameKind || cached.gameKind === query.gameKind)) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json(cached.payload);
+        }
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const result = await readHouseGameRetrospective(db, { gameIdOrSlug: idOrSlug, gameKind: query.gameKind as "influence" | "werewolf" | undefined,
+        cursor: query.cursor, limit: query.limit === undefined ? undefined : Number(query.limit) });
+      if (
+        isDefaultQuery
+        && result.pollCursor === null
+        && (result.progress.status === "completed" || result.progress.status === "unavailable")
+      ) {
+        const gameRow = await loadGameRow(idOrSlug);
+        if (gameRow) {
+          await writeCompletedGameViewProjection(db, gameRow, "retrospective", result, storeOptions);
+        }
+      }
+      return c.json(result);
     } catch (error) {
       if (error instanceof HouseInspectionError) return c.json({ schemaVersion: 1, status: error.code, message: error.message }, error.code === "not_accessible" ? 404 : error.code === "invalid_input" ? 400 : 409);
-      throw error;
+      return handleWakeError(c, error);
     }
   });
   app.post("/api/games/:id/retrospective/resume", requireAuth(db), async c => {
@@ -64,7 +126,9 @@ export function createGameResultsRoutes(db: DrizzleDB) {
       try { body = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON recovery body is required"); }
       assertRetrospectiveResumeInput(body);
       if (body.gameIdOrSlug !== c.req.param("id")) throw new HouseInspectionError("invalid_input", "Recovery game identity must match the route");
-      return c.json(await resumeHouseGameRetrospective(db, body, c.get("user").id));
+      const result = await resumeHouseGameRetrospective(db, body, c.get("user").id);
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
+      return c.json(result);
     } catch (error) {
       if (error instanceof HouseInspectionError) return c.json({ schemaVersion: 1, status: error.code, message: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
       throw error;
@@ -72,24 +136,127 @@ export function createGameResultsRoutes(db: DrizzleDB) {
   });
   app.get("/api/games/:id/results", async c => {
     c.header("Cache-Control","private, no-store");
-    const result = await readHouseGameResults(db,c.req.param("id"));
-    return c.json(result,result.ok ? 200 : result.status === "not_found" ? 404 : 409);
+    const idOrSlug = c.req.param("id");
+    try {
+      const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readHouseGameResults>>>(
+        idOrSlug,
+        "results",
+        storeOptions,
+      );
+      if (cached) {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json(cached.payload, 200);
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const result = await readHouseGameResults(db, idOrSlug);
+      if (result.ok) {
+        const retroStatus = (result as { retrospective?: { status?: string } }).retrospective?.status;
+        if (!retroStatus || retroStatus === "completed" || retroStatus === "unavailable" || retroStatus === "not_applicable") {
+          const gameRow = await loadGameRow(idOrSlug);
+          if (gameRow) {
+            await writeCompletedGameViewProjection(db, gameRow, "results", result, storeOptions);
+          }
+        }
+      }
+      return c.json(result,result.ok ? 200 : result.status === "not_found" ? 404 : 409);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
   });
   app.get("/api/games/:id/cuts", async c => {
     c.header("Cache-Control", "private, no-store");
-    const result = await readHouseCuts(db, c.req.param("id"), c.req.query("audience"));
-    return result ? c.json(result) : c.json({ error: "Game or audience not found" }, 404);
+    const idOrSlug = c.req.param("id");
+    const audience = c.req.query("audience");
+    const viewName: CompletedGameViewName | null =
+      audience === undefined
+        ? "cuts-default"
+        : audience === "public"
+          ? "cuts-public"
+          : audience === "mystery"
+            ? "cuts-mystery"
+            : audience === "omniscient"
+              ? "cuts-omniscient"
+              : null;
+    try {
+      if (viewName) {
+        const cached = await readCompletedGameViewProjection<NonNullable<Awaited<ReturnType<typeof readHouseCuts>>>>(
+          idOrSlug,
+          viewName,
+          storeOptions,
+        );
+        if (cached) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json(cached.payload);
+        }
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const gameRow = viewName ? await loadGameRow(idOrSlug) : null;
+      const result = viewName && gameRow?.status === "completed"
+        ? await buildAndWriteCompletedGameViewProjection(
+            db,
+            gameRow,
+            viewName,
+            async (readDb) => {
+              const built = await readHouseCuts(readDb, idOrSlug, audience);
+              return { payload: built, shouldCache: Boolean(built && built.status !== "pending") };
+            },
+            storeOptions,
+          )
+        : await readHouseCuts(db, idOrSlug, audience);
+      return result ? c.json(result) : c.json({ error: "Game or audience not found" }, 404);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
   });
   // GET /api/games/:id/postgame/media — spoiler-safe postgame trailer state
   app.get("/api/games/:id/postgame/media", async (c) => {
     const idOrSlug = c.req.param("id");
     c.header("Cache-Control", "private, no-store");
-    const game = (await db.select()
-      .from(schema.games)
-      .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
-      .limit(1))[0];
-    if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
-    return c.json(await getPublicPostgameMedia(db, game.id));
+    try {
+      const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof getPublicPostgameMedia>>>(
+        idOrSlug,
+        "media",
+        storeOptions,
+      );
+      if (cached) {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json(cached.payload);
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const game = (await db.select()
+        .from(schema.games)
+        .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+        .limit(1))[0];
+      if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
+      // Cache only settled media states (never pin transient waiting_inputs, queued, or rendering states).
+      const media = await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "media",
+        async (readDb) => {
+          const built = await getPublicPostgameMedia(readDb, game.id);
+          const shouldCache =
+            built.status === "ready"
+            || built.status === "failed"
+            || built.status === "waiting_music"
+            || built.status === "not_requested";
+          return { payload: built, shouldCache };
+        },
+        storeOptions,
+      );
+      return c.json(media);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
   });
 
   return app;

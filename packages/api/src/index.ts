@@ -802,29 +802,24 @@ const mcpRoutes = createMcpRoutes(db);
 app.route("/", mcpRoutes);
 
 // Public S3-backed read projections (zero-DB on hit; deferred wake on miss)
-app.route(
-  "/",
-  createPublicSnapshotRoutes(db, {
-    ensureDatabaseReady: databaseWake.ensureReady,
-    onDatabaseWakeFailure: databaseWake.invalidate,
-  }),
-);
-
-// Game routes
-app.route("/", createPublicGamesPageRoutes(db));
-app.route("/", createHouseShareRoutes(db));
-app.route("/", createGameEntryRoutes(db, {
+const wakeRouteOptions = {
   ensureDatabaseReady: databaseWake.ensureReady,
   onDatabaseWakeFailure: databaseWake.invalidate,
-}));
-app.route("/", createWerewolfRoutes(db));
+};
+app.route("/", createPublicSnapshotRoutes(db, wakeRouteOptions));
+
+// Game routes
+app.route("/", createPublicGamesPageRoutes(db, wakeRouteOptions));
+app.route("/", createHouseShareRoutes(db, wakeRouteOptions));
+app.route("/", createGameEntryRoutes(db, wakeRouteOptions));
+app.route("/", createWerewolfRoutes(db, wakeRouteOptions));
 app.route("/", createWerewolfAdminRoutes(db));
 // Shared assets enforce their own access policy before the Influence-only game guard.
 app.route("/", createGameAssetRoutes(db));
 app.route("/", createCharacterCutoutRoutes(db));
 // Cross-format audio handles its own game visibility and audience checks.
-app.route("/", createAudioRoutes(db));
-const gameRoutes = createGameRoutes(db);
+app.route("/", createAudioRoutes(db, wakeRouteOptions));
+const gameRoutes = createGameRoutes(db, wakeRouteOptions);
 app.route("/", gameRoutes);
 
 const providerModelRoutes = createProviderModelRoutes(db);
@@ -842,7 +837,7 @@ const deploymentControlRoutes = createDeploymentControlRoutes(db, {
 app.route("/", deploymentControlRoutes);
 
 // Public watch intelligence routes
-const watchIntelligenceRoutes = createWatchIntelligenceRoutes(db);
+const watchIntelligenceRoutes = createWatchIntelligenceRoutes(db, wakeRouteOptions);
 app.route("/", watchIntelligenceRoutes);
 
 // Cognitive artifact routes
@@ -850,7 +845,7 @@ const cognitiveArtifactRoutes = createCognitiveArtifactRoutes(db);
 app.route("/", cognitiveArtifactRoutes);
 
 // Agent profile routes
-const agentProfileRoutes = createAgentProfileRoutes(db);
+const agentProfileRoutes = createAgentProfileRoutes(db, wakeRouteOptions);
 app.route("/", agentProfileRoutes);
 app.route("/", createAnonymousAgentCreationRoutes(db));
 app.route("/", createVisualReplayProductionRoutes(db));
@@ -869,20 +864,17 @@ app.route("/", adminRoutes);
 // Free game queue routes
 app.route("/", createCampaignAttributionRoutes(db));
 
-const freeQueueRoutes = createFreeQueueRoutes(db);
+const freeQueueRoutes = createFreeQueueRoutes(db, wakeRouteOptions);
 app.route("/", freeQueueRoutes);
 
 // Dual Crown seasons and competition data
-app.route("/", createChampionshipRoutes(db));
+app.route("/", createChampionshipRoutes(db, wakeRouteOptions));
 app.route("/", createGameRetryRoutes(db));
-const seasonRoutes = createSeasonRoutes(db);
+const seasonRoutes = createSeasonRoutes(db, wakeRouteOptions);
 app.route("/", seasonRoutes);
 
 // Anonymous public player identities, résumés, and agent rosters
-const publicPlayerRoutes = createPublicPlayerRoutes(db, {
-  ensureDatabaseReady: databaseWake.ensureReady,
-  onDatabaseWakeFailure: databaseWake.invalidate,
-});
+const publicPlayerRoutes = createPublicPlayerRoutes(db, wakeRouteOptions);
 app.route("/", publicPlayerRoutes);
 
 // Upload routes (presigned URL generation for PFPs)
@@ -891,7 +883,7 @@ app.route("/", uploadRoutes);
 
 // Profile & leaderboard routes
 
-const profileRoutes = createProfileRoutes(db);
+const profileRoutes = createProfileRoutes(db, wakeRouteOptions);
 app.route("/", profileRoutes);
 app.route("/", createDiscordRoutes(db));
 app.route("/", createDiscordAgentRoutes(db));

@@ -3,12 +3,21 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { getSignedCookie, setSignedCookie } from "hono/cookie";
 import { parseHouseShareTarget, SHARE_CODE_PATTERN } from "@influence/engine/house-share-target";
-import type { DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
 import { optionalAuth, type AuthEnv } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { accountAnalyticsAllowed } from "../services/campaign-conversions.js";
-import { admitShareCreation, recordShareOpen, resolveShareLink, saveShareLink, ShareRateLimitError, validateShareTarget } from "../services/house-share-links.js";
+import { admitShareCreation, recordShareOpen, saveShareLink, ShareRateLimitError, validateShareTarget } from "../services/house-share-links.js";
+import { readPublicShareLinkProjection, type PublicProjectionStore } from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 
-export function createHouseShareRoutes(db: DrizzleDB) {
+export interface HouseShareRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+export function createHouseShareRoutes(db: DrizzleDB, options: HouseShareRoutesOptions = {}) {
   const app = new Hono<AuthEnv & { Bindings: { clientAddress?: string } }>();
   app.use("/api/share-links", bodyLimit({ maxSize: 4096 }));
   app.post("/api/share-links", optionalAuth(db), async c => {
@@ -64,8 +73,22 @@ export function createHouseShareRoutes(db: DrizzleDB) {
     c.header("Cache-Control", "no-store");
     const code = c.req.param("code");
     if (!SHARE_CODE_PATTERN.test(code)) return c.json({ error: "Share link not found." }, 404);
-    const link = await resolveShareLink(db, code, true);
-    return link ? c.json(link) : c.json({ error: "Share link not found." }, 404);
+    try {
+      const result = await readPublicShareLinkProjection(db, code, {
+        ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+        ...(options.store ? { store: options.store } : {}),
+        issueOpenTicket: true,
+      });
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      return result.link ? c.json(result.link) : c.json({ error: "Share link not found." }, 404);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
   return app;
 }
