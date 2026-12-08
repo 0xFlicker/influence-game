@@ -119,10 +119,17 @@ test('ordinary staging activates only after successful source CI and verified mi
   expect(batchApp.with['permission-contents']).toBe('read');
   expect(hostApp.with['client-id']).toBe('${{ vars.GH_APP_CLIENT_ID }}');
   const deploymentGuard = release.jobs['trigger-deploy'].if.replaceAll('needs.batch-admit', 'needs["batch-admit"]');
-  const canDeploy = (batch: boolean, admission: string, mirror = 'success', cancelled = false, eligible = 'true') =>
-    Boolean(new Function('needs', 'always', 'cancelled', `return (${deploymentGuard});`)(
+  const canDeploy = (
+    batch: boolean,
+    admission: string,
+    mirror = 'success',
+    cancelled = false,
+    eligible = 'true',
+    target = 'linode',
+  ) =>
+    Boolean(new Function('needs', 'always', 'cancelled', 'vars', `return (${deploymentGuard});`)(
       { release: { outputs: { eligible, batch_required: String(batch) } }, mirror: { result: mirror }, 'batch-admit': { result: admission } },
-      () => true, () => cancelled));
+      () => true, () => cancelled, { HOUSE_STAGING_DEPLOY_TARGET: target }));
   expect(canDeploy(false, 'skipped')).toBe(true);
   expect(canDeploy(true, 'success')).toBe(true);
   expect(canDeploy(true, 'skipped')).toBe(false);
@@ -131,6 +138,7 @@ test('ordinary staging activates only after successful source CI and verified mi
   expect(canDeploy(true, 'success', 'failure')).toBe(false);
   expect(canDeploy(true, 'success', 'success', true)).toBe(false);
   expect(canDeploy(true, 'success', 'success', false, 'false')).toBe(false);
+  expect(canDeploy(true, 'success', 'success', false, 'true', 'aws')).toBe(false);
   expect(release.jobs.mirror.uses).toBe('./.github/workflows/staging-renderer-ecr.yml');
   expect(release.jobs.mirror.permissions['id-token']).toBe('write');
   const trigger = release.jobs['trigger-deploy'].steps.find((step: Step) => step.name === 'Trigger staging only after mirror admission succeeds').with.script;
