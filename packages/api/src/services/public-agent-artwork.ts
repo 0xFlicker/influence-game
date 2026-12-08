@@ -12,7 +12,7 @@ export const PUBLIC_AGENT_ARTWORK_VERSION_PATTERN = /^[0-9a-f]{16}$/;
 
 export const PUBLIC_ARTWORK_CACHE_HEADER = "X-House-Artwork-Cache";
 export const PUBLIC_ARTWORK_VERSIONED_CACHE_CONTROL =
-  "public, max-age=300, s-maxage=3600, stale-while-revalidate=60";
+  "public, max-age=0, must-revalidate";
 export const PUBLIC_ARTWORK_UNVERSIONED_CACHE_CONTROL = "private, no-store";
 
 const ALLOWED_WIDTH_SET = new Set<number>(PUBLIC_AGENT_ARTWORK_WIDTHS);

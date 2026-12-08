@@ -135,7 +135,7 @@ test("profile artwork serves the approved full body before a derivative exists a
   const versioned = await app.request(versionedUrl);
   expect(versioned.status).toBe(200);
   expect(versioned.headers.get("content-type")).toBe("image/webp");
-  expect(versioned.headers.get("cache-control")).toBe("public, max-age=300, s-maxage=3600, stale-while-revalidate=60");
+  expect(versioned.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
   expect(versioned.headers.get("etag")).toMatch(/^"art-[0-9a-f]{16}-full-body-w800"$/);
   expect((await versioned.arrayBuffer()).byteLength).toBeGreaterThan(1000);
   expect((await app.request(`${profileUrl}/art?kind=body`)).status).toBe(404);
@@ -171,16 +171,16 @@ test("public artwork JIT-resizes allowlisted widths, caches derivatives in store
   expect(stale.status).toBe(404);
   expect(stale.headers.get("cache-control")).toBe("private, no-store");
 
-  // First request for w=256 misses derivative cache, renders 256px max, and writes through.
+  // First request for w=256 misses derivative cache, renders exact 256px width, and writes through.
   const first = await app.request(`${versionedBase}&w=256`);
   expect(first.status).toBe(200);
   expect(first.headers.get("x-house-artwork-cache")).toBe("miss");
-  expect(first.headers.get("cache-control")).toBe("public, max-age=300, s-maxage=3600, stale-while-revalidate=60");
+  expect(first.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
   const etag = first.headers.get("etag")!;
   expect(etag).toMatch(/^"art-[0-9a-f]{16}-full-body-w256"$/);
   const firstMeta = await sharp(Buffer.from(await first.arrayBuffer())).metadata();
   expect(firstMeta.format).toBe("webp");
-  expect(Math.max(firstMeta.width ?? 0, firstMeta.height ?? 0)).toBeLessThanOrEqual(256);
+  expect(firstMeta.width).toBe(256);
   expect(store.binaryKeys()).toHaveLength(1);
 
   // Conditional request returns 304 Not Modified without hitting sharp.
@@ -189,7 +189,7 @@ test("public artwork JIT-resizes allowlisted widths, caches derivatives in store
   });
   expect(notModified.status).toBe(304);
   expect(notModified.headers.get("etag")).toBe(etag);
-  expect(notModified.headers.get("cache-control")).toBe("public, max-age=300, s-maxage=3600, stale-while-revalidate=60");
+  expect(notModified.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
 
   // Second request for w=256 hits the derivative cache even when sharp capacity is saturated.
   let release!: () => void;
@@ -219,6 +219,11 @@ test("public artwork JIT-resizes allowlisted widths, caches derivatives in store
   const revoked = await app.request(`${versionedBase}&w=256`);
   expect(revoked.status).toBe(404);
   expect(revoked.headers.get("cache-control")).toBe("private, no-store");
+  const revokedConditional = await app.request(`${versionedBase}&w=256`, {
+    headers: { "If-None-Match": etag },
+  });
+  expect(revokedConditional.status).toBe(404);
+  expect(revokedConditional.headers.get("cache-control")).toBe("private, no-store");
 });
 
 test("public projection stores support binary get/put and prefix purge across S3 and local FS backends", async () => {

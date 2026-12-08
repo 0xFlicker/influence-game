@@ -188,8 +188,10 @@ export function createPublicPlayerRoutes(
       targetKind: PublicAgentArtworkKind,
       targetWidth: PublicAgentArtworkWidth,
     ): Promise<Uint8Array> => {
+      // Resize strictly by width (without upscaling) so every `w` variant
+      // matches the intrinsic width advertised in responsive `srcSet` (`256w`, etc.).
       const resized = sharp(bytes, { limitInputPixels: 32_000_000 })
-        .resize(targetWidth, targetWidth, { fit: "inside", withoutEnlargement: true });
+        .resize({ width: targetWidth, withoutEnlargement: true });
       const buffer = await (targetKind === "full-body" ? resized.webp({ quality: 88 }) : resized.png()).toBuffer();
       return new Uint8Array(buffer);
     };
