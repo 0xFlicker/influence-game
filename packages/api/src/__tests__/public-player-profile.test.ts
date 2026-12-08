@@ -272,7 +272,7 @@ describe("public player profile", () => {
     if (profile.status !== "found") throw new Error("Expected found profile");
     expect(profile.profile.werewolfRecord).toEqual({ wins: 1, losses: 0, draws: 0 });
     expect(profile.profile.agents.find(agent => agent.name === "Zulu")).toMatchObject({
-      fullBodyImageUrl: `/api/public/agents/${fixture.zuluProfileId}/art?kind=full-body`,
+      fullBodyImageUrl: expect.stringMatching(new RegExp(`^/api/public/agents/${fixture.zuluProfileId}/art\\?kind=full-body&v=[0-9a-f]{16}$`)),
       werewolfRecord: { wins: 1, losses: 0, draws: 0 },
     });
   });

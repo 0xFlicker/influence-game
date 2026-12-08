@@ -34,6 +34,10 @@ import {
   getPublicReplayAgentPreviewsByProfileIds,
 } from "./public-agent-preview.js";
 import {
+  agentArtworkCachePrefix,
+  isCanonicalPublicAgentFullBodyPath,
+} from "./public-agent-artwork.js";
+import {
   assemblePublicAgentProfileData,
   isValidPublicAgentId,
   PUBLIC_AGENT_NOT_FOUND,
@@ -95,6 +99,7 @@ async function withProfileProjectionLock<T>(
 export const PROFILE_PROJECTION_KEYS = {
   agentProfileById: (agentId: string) => `agents/by-id/${agentId}.json`,
   agentArtworkById: (agentId: string) => `agents/art-sources/by-id/${agentId}.json`,
+  agentArtworkCachePrefix: (agentId: string) => agentArtworkCachePrefix(agentId),
   playerProfileByPublicId: (publicId: string) => `players/by-id/${publicId.toLowerCase()}.json`,
   playerHandlePointer: (handle: string) => `players/by-handle/${handle.toLowerCase()}.json`,
 } as const;
@@ -393,7 +398,7 @@ export function assertPublicAgentProfileSnapshot(
   );
   if (
     fullBodyImageUrl !== null
-    && fullBodyImageUrl !== `/api/public${profileHref}/art?kind=full-body`
+    && !isCanonicalPublicAgentFullBodyPath(profileHref, fullBodyImageUrl)
   ) {
     throw new Error("profile.fullBodyImageUrl must be null or canonical public art route");
   }
@@ -708,6 +713,7 @@ async function buildPublicAgentProfileSnapshotInternal(
     id: agentId,
     preview: { ...preview, profileHref: preview.profileHref },
     fullBodyReferenceUrl: identity.fullBodyReferenceUrl,
+    fullBodyVersion: identity.fullBodyVersion,
     awards,
     recentResults: allHistory,
     werewolfHistory,
@@ -995,6 +1001,9 @@ export async function readPublicAgentProfileSnapshot(
             deleteStoreKeyBestEffort(store, key),
             deleteStoreKeyBestEffort(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId)),
           ]);
+          if (store.deletePrefix) {
+            await store.deletePrefix(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId)).catch(() => {});
+          }
           return null;
         }
         const artwork = await buildPublicAgentArtworkSourceSnapshot(tx, agentId, now);
@@ -1004,6 +1013,9 @@ export async function readPublicAgentProfileSnapshot(
             ? writeStoreJson(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId), artwork)
             : deleteStoreKeyBestEffort(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId)),
         ]);
+        if (!artwork && store.deletePrefix) {
+          await store.deletePrefix(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId)).catch(() => {});
+        }
         return snapshot;
       });
 
@@ -1165,6 +1177,9 @@ export async function backfillPublicAgentArtworkSource(
     const snapshot = await buildPublicAgentArtworkSourceSnapshot(tx, agentId, now);
     if (!snapshot) {
       await deleteStoreKeyBestEffort(store, artKey);
+      if (store.deletePrefix) {
+        await store.deletePrefix(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId)).catch(() => {});
+      }
       return null;
     }
     await writeStoreJson(store, artKey, snapshot);
@@ -1604,10 +1619,28 @@ export async function refreshAgentProfileProjection(
 
   const agentKey = PROFILE_PROJECTION_KEYS.agentProfileById(agentId);
   const artKey = PROFILE_PROJECTION_KEYS.agentArtworkById(agentId);
+  const artCachePrefix = PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId);
+  const purgeArtCache = async () => {
+    if (!store.deletePrefix) return;
+    try {
+      await store.deletePrefix(artCachePrefix);
+    } catch (error) {
+      console.warn("[public-projections] Artwork derivative cache purge failed", {
+        prefix: artCachePrefix,
+        backend: store.backend,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
 
   await withProfileProjectionLock(db, "agent", agentId, async (tx) => {
+    const previousArtwork = options.purgeFirst
+      ? null
+      : await readStoreJson(store, artKey, isPublicAgentArtworkSourceSnapshot);
+
     if (options.purgeFirst) {
       await Promise.all([store.delete(agentKey), store.delete(artKey)]);
+      await purgeArtCache();
       deletedKeys.push(agentKey, artKey);
     }
 
@@ -1616,18 +1649,32 @@ export async function refreshAgentProfileProjection(
       buildPublicAgentArtworkSourceSnapshot(tx, agentId, now),
     ]);
 
+    const artworkChanged = Boolean(
+      previousArtwork
+      && (
+        !artwork
+        || previousArtwork.contentRevisionId !== artwork.contentRevisionId
+        || previousArtwork.portraitUrl !== artwork.portraitUrl
+        || previousArtwork.bodyUrl !== artwork.bodyUrl
+        || previousArtwork.fullBodyUrl !== artwork.fullBodyUrl
+      ),
+    );
+
     if (snapshot) {
       await store.put(agentKey, JSON.stringify(snapshot));
       updatedKeys.push(agentKey);
       if (artwork) {
         await store.put(artKey, JSON.stringify(artwork));
         updatedKeys.push(artKey);
+        if (artworkChanged) await purgeArtCache();
       } else if (!options.purgeFirst) {
         await store.delete(artKey);
+        await purgeArtCache();
         deletedKeys.push(artKey);
       }
     } else if (!options.purgeFirst) {
       await Promise.all([store.delete(agentKey), store.delete(artKey)]);
+      await purgeArtCache();
       deletedKeys.push(agentKey, artKey);
     }
   });

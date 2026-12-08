@@ -4,6 +4,9 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { eligibleAgentContent, publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
+import { draftImageHash } from "./agent-draft-images.js";
+import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
+import { computePublicArtworkVersion } from "./public-agent-artwork.js";
 import {
   getUserSelectableAgentArchetype,
   type AgentArchetypeKey,
@@ -44,8 +47,15 @@ export interface PublicPlayerCompetitionFacts {
   agents: Array<PublicAgentPreview & { fullBodyImageUrl: string | null }>;
 }
 
-export function publicAgentFullBodyHref(id: string, sourceUrl: string | null): string | null {
-  return sourceUrl?.trim() ? `/api/public/agents/${encodeURIComponent(id)}/art?kind=full-body` : null;
+export function publicAgentFullBodyHref(
+  id: string,
+  sourceUrl: string | null,
+  version?: string | null,
+): string | null {
+  const trimmed = sourceUrl?.trim();
+  if (!trimmed || draftImageHash(trimmed) !== null) return null;
+  const base = `/api/public/agents/${encodeURIComponent(id)}/art?kind=full-body`;
+  return version ? `${base}&v=${version}` : base;
 }
 
 interface PublicAgentProfileRow {
@@ -143,6 +153,8 @@ export async function getPublicPlayerCompetitionFacts(
     name: schema.agentProfiles.name,
     avatarUrl: schema.agentProfiles.avatarUrl,
     fullBodyReferenceUrl: schema.agentProfiles.fullBodyReferenceUrl,
+    contentRevisionId: schema.agentProfiles.contentRevisionId,
+    headPosition: schema.agentProfiles.headPosition,
     personaKey: schema.agentProfiles.personaKey,
   }).from(schema.agentProfiles)
     .where(and(eq(schema.agentProfiles.userId, internalUserId), publiclyVisibleAgentContent()))
@@ -157,15 +169,23 @@ export async function getPublicPlayerCompetitionFacts(
   }
 
   const profileIds = profiles.map((profile) => profile.id);
-  const [aggregateByAgent, awardsByAgent] = await Promise.all([
+  const [aggregateByAgent, awardsByAgent, transparentBodies] = await Promise.all([
     getPublicAgentCompetitionAggregates(db, profileIds, internalUserId),
     publicAgentAwardsByIds(db, profileIds),
+    readAgentTransparentBodies(db, profiles),
   ]);
-  return { agents: profiles.map(profile => ({
-    ...buildPublicAgentPreview(profile, aggregateByAgent.get(profile.id)),
-    fullBodyImageUrl: publicAgentFullBodyHref(profile.id, profile.fullBodyReferenceUrl),
-    awards: awardsByAgent.get(profile.id) ?? [],
-  })) };
+  return { agents: profiles.map(profile => {
+    const effectiveFullBodyUrl = transparentBodies.get(profile.id) ?? profile.fullBodyReferenceUrl;
+    const version = computePublicArtworkVersion({
+      contentRevisionId: profile.contentRevisionId,
+      sourceUrl: effectiveFullBodyUrl,
+    });
+    return {
+      ...buildPublicAgentPreview(profile, aggregateByAgent.get(profile.id)),
+      fullBodyImageUrl: publicAgentFullBodyHref(profile.id, effectiveFullBodyUrl, version),
+      awards: awardsByAgent.get(profile.id) ?? [],
+    };
+  }) };
 }
 
 async function getPublicAgentCompetitionAggregates(

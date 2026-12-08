@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { useAgentAvatarUrl } from "@/components/agent-avatar";
 import type { SeasonEnrollment, SeasonOpeningQueue } from "@/lib/api";
+import { publicAgentArtworkSrcSet } from "@/lib/public-agent-artwork";
 import styles from "./seasons.module.css";
 
 type OpeningAgent = SeasonOpeningQueue["agents"][number];
@@ -22,13 +23,16 @@ function OpeningAgentCard({ agent, loadBody, onBodySettled }: {
   const waitingForBody = agent.fullBodyImageUrl && !loadBody;
   const sources = waitingForBody ? [] : [agent.fullBodyImageUrl, portrait];
   const image = sources.find(src => src && !failedSources.includes(src));
+  const imageSrcSet = image === agent.fullBodyImageUrl
+    ? publicAgentArtworkSrcSet(image, [128, 256, 400])
+    : undefined;
 
   return (
     <Link className={styles.openingCard} href={`/agents/${encodeURIComponent(agent.id)}`} prefetch={false}>
       <div className={styles.openingArt}>
         {image ? (
           // eslint-disable-next-line @next/next/no-img-element -- Published agent art uses existing media routes.
-          <img key={image} src={image} alt="" data-portrait={image === portrait} loading="lazy"
+          <img key={image} src={image} srcSet={imageSrcSet} sizes={imageSrcSet ? "(max-width: 640px) 44vw, 220px" : undefined} alt="" data-portrait={image === portrait} loading="lazy"
             onLoad={() => { if (image === agent.fullBodyImageUrl) onBodySettled(image); }}
             onError={() => {
               setFailedSources(previous => [...previous, image]);
