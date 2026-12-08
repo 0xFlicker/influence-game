@@ -225,25 +225,7 @@ export function createPublicPlayerRoutes(
             etag,
           });
         }
-        const cachedDerivative = await readPublicAgentArtworkDerivativeFromStore(
-          id,
-          expectedVersion,
-          kind,
-          width,
-          storeOptions,
-        );
-        if (cachedDerivative) {
-          return makeArtworkResponse(cachedDerivative.bytes, {
-            projection: "hit",
-            dbState: "bypassed",
-            cacheState: "hit",
-            etag,
-          });
-        }
-
-        return await withPublicArtworkCapacity(async () => {
-          const bytes = await readVisualProfileImage(url, { name: cached.name, personaKey: cached.personaKey });
-          const image = await renderDerivative(bytes, kind, width);
+        const revalidateArtworkSource = async (): Promise<Response | null> => {
           // Revalidate against the projection snapshot before returning bytes:
           // visibility changes purge this snapshot immediately.
           const current = await readPublicAgentArtworkSourceFromStore(id, storeOptions);
@@ -268,6 +250,32 @@ export function createPublicPlayerRoutes(
               },
             });
           }
+          return null;
+        };
+
+        const cachedDerivative = await readPublicAgentArtworkDerivativeFromStore(
+          id,
+          expectedVersion,
+          kind,
+          width,
+          storeOptions,
+        );
+        if (cachedDerivative) {
+          const invalidationResponse = await revalidateArtworkSource();
+          if (invalidationResponse) return invalidationResponse;
+          return makeArtworkResponse(cachedDerivative.bytes, {
+            projection: "hit",
+            dbState: "bypassed",
+            cacheState: "hit",
+            etag,
+          });
+        }
+
+        return await withPublicArtworkCapacity(async () => {
+          const bytes = await readVisualProfileImage(url, { name: cached.name, personaKey: cached.personaKey });
+          const image = await renderDerivative(bytes, kind, width);
+          const invalidationResponse = await revalidateArtworkSource();
+          if (invalidationResponse) return invalidationResponse;
           await writePublicAgentArtworkDerivativeInStore(
             id,
             expectedVersion,

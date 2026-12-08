@@ -226,6 +226,45 @@ test("public artwork JIT-resizes allowlisted widths, caches derivatives in store
   expect(revokedConditional.headers.get("cache-control")).toBe("private, no-store");
 });
 
+test("public artwork cache-hit branch revalidates visibility if purged while derivative GET is in flight", async () => {
+  const { db, owner, agent } = await fixture();
+  const baseStore = createMemoryPublicProjectionStore();
+  let purgeDuringNextBinaryGet = false;
+  const racingStore: typeof baseStore = {
+    ...baseStore,
+    async getBinary(key) {
+      const result = (await baseStore.getBinary?.(key)) ?? null;
+      if (purgeDuringNextBinaryGet) {
+        purgeDuringNextBinaryGet = false;
+        await db.update(schema.agentProfiles).set({ archivedAt: "2026-11-01T00:00:00.000Z" }).where(eq(schema.agentProfiles.id, agent));
+        await refreshPublicProjectionsForTransition(
+          db,
+          { kind: "agent_visibility_changed", agentId: agent, ownerUserId: owner },
+          { store: baseStore },
+        );
+      }
+      return result;
+    },
+  };
+  const app = createPublicPlayerRoutes(db, { store: racingStore });
+  await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: "/avatars/personas/full-body-v1/strategic.webp" }).where(eq(schema.agentProfiles.id, agent));
+
+  const profileBody = await (await app.request(`/api/public/agents/${agent}`)).json() as FoundProfile;
+  const versionedUrl = `${profileBody.profile.fullBodyImageUrl!}&w=256`;
+
+  // Warm the derivative cache.
+  const warm = await app.request(versionedUrl);
+  expect(warm.status).toBe(200);
+  expect(baseStore.binaryKeys()).toHaveLength(1);
+
+  // Archive & purge while the cached derivative read is in flight.
+  purgeDuringNextBinaryGet = true;
+  const raced = await app.request(versionedUrl);
+  expect(raced.status).toBe(404);
+  expect(raced.headers.get("cache-control")).toBe("private, no-store");
+  expect(raced.headers.get("content-type")).not.toBe("image/webp");
+});
+
 test("public projection stores support binary get/put and prefix purge across S3 and local FS backends", async () => {
   const objects = new Map<string, { body: Uint8Array; contentType: string }>();
   const s3Store = createS3PublicProjectionStore({
