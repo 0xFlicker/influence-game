@@ -289,6 +289,7 @@ test("public projection stores support binary get/put and prefix purge across S3
           }
           return {
             ContentType: item.contentType,
+            ETag: '"s3-stored-etag"',
             Body: { async transformToByteArray() { return item.body; } },
           };
         }
@@ -313,6 +314,7 @@ test("public projection stores support binary get/put and prefix purge across S3
   await s3Store.putBinary!("agents/art-cache/by-id/a2/0123456789abcdef/full-body-w256.webp", payload, "image/webp");
   const hit = await s3Store.getBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w256.webp");
   expect(hit?.contentType).toBe("image/webp");
+  expect(hit?.etag).toBe('"s3-stored-etag"');
   expect([...(hit?.bytes ?? [])]).toEqual([1, 2, 3, 4]);
   expect(await s3Store.deletePrefix!("agents/art-cache/by-id/a1/")).toBe(2);
   expect(await s3Store.getBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w256.webp")).toBeNull();

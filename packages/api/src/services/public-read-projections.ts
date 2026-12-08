@@ -116,7 +116,7 @@ export interface StoredPublicProjection {
 export interface StoredPublicBinary {
   bytes: Uint8Array;
   contentType: string;
-  etag: string;
+  etag?: string;
 }
 
 export interface PublicProjectionStore {
@@ -125,17 +125,12 @@ export interface PublicProjectionStore {
   put(key: string, body: string): Promise<{ etag: string }>;
   delete(key: string): Promise<void>;
   getBinary?(key: string): Promise<StoredPublicBinary | null>;
-  putBinary?(key: string, bytes: Uint8Array, contentType: string): Promise<{ etag: string }>;
+  putBinary?(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
   deletePrefix?(prefix: string): Promise<number>;
 }
 
 export function computeProjectionEtag(body: string): string {
   const hash = createHash("sha256").update(body, "utf8").digest("hex").slice(0, 32);
-  return `"${hash}"`;
-}
-
-function computeBinaryEtag(bytes: Uint8Array): string {
-  const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 32);
   return `"${hash}"`;
 }
 
@@ -299,13 +294,14 @@ export function createS3PublicProjectionStore(options: {
         )) as {
           Body?: { transformToByteArray(): Promise<Uint8Array> };
           ContentType?: string;
+          ETag?: string;
         };
         if (!obj.Body) return null;
         const bytes = await obj.Body.transformToByteArray();
         return {
           bytes,
           contentType: obj.ContentType ?? inferBinaryContentType(key),
-          etag: computeBinaryEtag(bytes),
+          ...(obj.ETag ? { etag: obj.ETag } : {}),
         };
       } catch (error) {
         const code = error && typeof error === "object" && "name" in error
@@ -331,7 +327,6 @@ export function createS3PublicProjectionStore(options: {
           ChecksumSHA256: createHash("sha256").update(body).digest("base64"),
         }),
       );
-      return { etag: computeBinaryEtag(bytes) };
     },
     async deletePrefix(prefix) {
       validateProjectionPrefix(prefix);
@@ -422,7 +417,6 @@ export function createLocalFsPublicProjectionStore(baseDir?: string): PublicProj
         return {
           bytes,
           contentType: inferBinaryContentType(key),
-          etag: computeBinaryEtag(bytes),
         };
       } catch (error) {
         if ((error as { code?: string }).code === "ENOENT") return null;
@@ -435,7 +429,6 @@ export function createLocalFsPublicProjectionStore(baseDir?: string): PublicProj
       const tmpPath = `${filePath}.${randomUUID()}.tmp`;
       await writeFile(tmpPath, bytes);
       await rename(tmpPath, filePath);
-      return { etag: computeBinaryEtag(bytes) };
     },
     async deletePrefix(prefix) {
       validateProjectionPrefix(prefix);
@@ -480,10 +473,7 @@ export function createMemoryPublicProjectionStore(): MemoryPublicProjectionStore
     },
     async putBinary(key, bytes, contentType) {
       validateProjectionKey(key);
-      const copy = new Uint8Array(bytes);
-      const etag = computeBinaryEtag(copy);
-      binaryMap.set(key, { bytes: copy, contentType, etag });
-      return { etag };
+      binaryMap.set(key, { bytes: new Uint8Array(bytes), contentType });
     },
     async deletePrefix(prefix) {
       validateProjectionPrefix(prefix);
@@ -530,9 +520,7 @@ const DISABLED_PROJECTION_STORE: PublicProjectionStore = {
   async getBinary() {
     return null;
   },
-  async putBinary(_key, bytes) {
-    return { etag: computeBinaryEtag(bytes) };
-  },
+  async putBinary() {},
   async deletePrefix() {
     return 0;
   },
