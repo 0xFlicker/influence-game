@@ -6,7 +6,6 @@ import { isAuthorizedPostgameMediaWorker, workerTokenFromAuthorization } from ".
 import { secureTokenEquals } from "../services/postgame-media-worker-auth.js";
 import { claimLocalPostgameMedia, claimRemotePostgameMedia, getRenderRelease, mutateRenderRelease, parseRendererIdentity, parseRenderReleaseCommand, rendererControl } from "../services/postgame-media-execution.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
-import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import {
   issuePostgameMediaUploadTargets,
   postgameMediaPublicArtifactLocations,
@@ -188,9 +187,6 @@ export function createPostgameMediaWorkerRoutes(
     }, {
       artifactVerifier: (context) => verifyPostgameMediaArtifacts(db, context),
     });
-    if (result.ok) {
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("gameId") });
-    }
     return result.ok ? c.json(result) : c.json(result, 409);
   });
 

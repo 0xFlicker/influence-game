@@ -10,6 +10,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { isViewerGame } from "./game-visibility.js";
 import { hashPostgameMediaToken, secureTokenEquals } from "./postgame-media-worker-auth.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 const MEDIA_TYPE = "house_highlights_trailer" as const;
 const CLAIMABLE_STALE_STATUSES = ["claimed", "rendering", "composing", "uploading"] as const;
@@ -257,7 +258,7 @@ export async function finalizePostgameMedia(
     return { ok: false, error: "artifact_verification_failed" };
   }
 
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     // Serialize publication with visibility changes, after slow artifact verification.
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, request.gameId)).for("update");
     if (!isViewerGame(game) || game?.status !== "completed") return { ok: false as const, error: "game_unavailable" };
@@ -284,6 +285,10 @@ export async function finalizePostgameMedia(
       .returning({ gameId: schema.gamePostgameMedia.gameId });
     return updated.length === 1 ? { ok: true as const } : { ok: false as const, error: "stale_or_invalid_lease" };
   });
+  if (result.ok) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: request.gameId });
+  }
+  return result;
 }
 
 export type ActiveLeaseAuthorization = {

@@ -3,7 +3,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import sharp from "sharp";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
+import { planVisualScene } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { seedRBAC } from "../db/rbac-seed.js";
+import { createSessionToken } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
 import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import { createAudioRoutes } from "../routes/audio.js";
@@ -16,6 +19,8 @@ import { createProfileRoutes } from "../routes/profile.js";
 import { createPublicGamesPageRoutes } from "../routes/public-games-page.js";
 import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-snapshots.js";
 import { createSeasonRoutes } from "../routes/seasons.js";
+import { createVisualRoutes } from "../routes/visual.js";
+import { createVisualReplayProductionRoutes } from "../routes/visual-replay-production.js";
 import { createWatchIntelligenceRoutes } from "../routes/watch-intelligence.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
@@ -37,6 +42,8 @@ import {
   type MemoryPublicProjectionStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
+import { controlVisualMedia } from "../services/visual-media-repair.js";
+import { prepareVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
 import { setupTestDB } from "./test-utils.js";
 
 const GAME_UUID = "11111111-1111-4111-8111-111111111111";
@@ -597,6 +604,181 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       setCloudJobTransportForTests(null);
       if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
       else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+    }
+  });
+
+  test("invalidates cached visual snapshots when replacement artwork is published via Studio or controlVisualMedia (MCP)", async () => {
+    const prevJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = prevJwtSecret ?? "test-jwt-secret-for-visual-publication";
+    try {
+      await seedPublicHouseData();
+      await seedRBAC(db);
+      const [producerRole] = await db
+        .select()
+        .from(schema.roles)
+        .where(eq(schema.roles.name, "producer"));
+      await db.insert(schema.userRoles).values({
+        userId: "admin-1",
+        roleId: producerRole!.id,
+        grantedBy: "test",
+      });
+      const producerToken = await createSessionToken("admin-1", {
+        roles: ["producer"],
+        permissions: ["view_admin", "start_game"],
+      });
+
+      const makePng = async (r: number, g: number, b: number) =>
+        sharp({
+          create: { width: 4, height: 4, channels: 4, background: { r, g, b, alpha: 1 } },
+        })
+          .png()
+          .toBuffer();
+
+      const origArtifact = await storeVisualArtifact(db, GAME_UUID, await makePng(220, 40, 40));
+      const replacementArtifact = await storeVisualArtifact(db, GAME_UUID, await makePng(40, 220, 40));
+
+      const plan = planVisualScene({
+        roomId: "lobby",
+        backgroundArtifactId: origArtifact,
+        cast: [
+          {
+            id: "player-1",
+            name: "Mira Vance",
+            referenceArtifactId: origArtifact,
+            performanceInstructions: "",
+          },
+        ],
+      });
+      const scene = await prepareVisualScene(db, {
+        gameId: GAME_UUID,
+        boundarySequence: 0,
+        plan,
+      });
+      await db
+        .update(schema.visualScenes)
+        .set({
+          status: "ready",
+          imageArtifactId: origArtifact,
+          annotatedArtifactId: origArtifact,
+          candidateArtifactId: replacementArtifact,
+          anchors: [
+            {
+              playerId: "player-1",
+              label: 1,
+              confidence: "clear",
+              head: { x: 0.2, y: 0.2, width: 0.1, height: 0.1 },
+            },
+          ],
+        })
+        .where(eq(schema.visualScenes.id, scene.id));
+
+      const reviewReceipt = await controlVisualMedia(db, GAME_UUID, "admin-1", {
+        action: "review",
+        sceneId: scene.id,
+        requestId: "review-replacement-1",
+        expectedVersion: 0,
+        review: {
+          expectedRevision: 0,
+          planHash: scene.planHash,
+          mode: "scene",
+          shots: [
+            {
+              sourceId: `artifact:${replacementArtifact}`,
+              role: "overview",
+              participantIds: ["player-1"],
+              visibleParticipantIds: ["player-1"],
+              anchors: [
+                {
+                  playerId: "player-1",
+                  label: 1,
+                  confidence: "clear",
+                  head: { x: 0.2, y: 0.2, width: 0.1, height: 0.1 },
+                },
+              ],
+              pointers: [],
+            },
+          ],
+        },
+      });
+      expect(reviewReceipt.accepted).toBe(true);
+      const replacementVersionId = reviewReceipt.versionId!;
+
+      // 1. Prime cached viewer visual snapshot (sees original artwork).
+      const visualApp = createVisualRoutes(db, { store });
+      const initialRes = await visualApp.request("http://localhost/api/games/gilded-alibi/visual");
+      expect(initialRes.status).toBe(200);
+      expect(initialRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+      const initialBody = (await initialRes.json()) as {
+        scenes: Array<{ id: string; imageUrl: string; publicationRevision: number }>;
+      };
+      expect(initialBody.scenes[0]?.imageUrl).toContain(origArtifact);
+
+      const zeroVisualApp = createVisualRoutes(throwingDbProxy(), { store });
+      const cachedHit = await zeroVisualApp.request("http://localhost/api/games/gilded-alibi/visual");
+      expect(cachedHit.status).toBe(200);
+      expect(cachedHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+
+      // 2. Publish replacement artwork through Studio's /api/admin/production/games/:id/visual/media route.
+      const studioApp = createVisualReplayProductionRoutes(db);
+      const studioPublish = await studioApp.request(
+        `http://localhost/api/admin/production/games/${GAME_UUID}/visual/media`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${producerToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            action: "publish",
+            sceneId: scene.id,
+            requestId: "studio-publish-1",
+            expectedVersion: 1,
+            versionId: replacementVersionId,
+            expectedPublication: 0,
+          }),
+        },
+      );
+      expect(studioPublish.status).toBe(200);
+
+      // Cached visual view MUST be invalidated immediately, and next viewer load sees replacement artwork.
+      expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "visual"))).toBeNull();
+      const afterStudioRes = await visualApp.request("http://localhost/api/games/gilded-alibi/visual");
+      expect(afterStudioRes.status).toBe(200);
+      expect(afterStudioRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+      const afterStudioBody = (await afterStudioRes.json()) as {
+        scenes: Array<{ id: string; imageUrl: string; publicationRevision: number }>;
+      };
+      expect(afterStudioBody.scenes[0]?.imageUrl).toContain(replacementArtifact);
+      expect(afterStudioBody.scenes[0]?.publicationRevision).toBe(1);
+
+      // 3. Publish back to the original version via controlVisualMedia directly (same path as MCP publish_production_image).
+      const mcpPublish = await controlVisualMedia(
+        db,
+        GAME_UUID,
+        "admin-1",
+        {
+          action: "publish",
+          sceneId: scene.id,
+          requestId: "mcp-publish-2",
+          expectedVersion: 1,
+          versionId: `original:${scene.id}`,
+          expectedPublication: 1,
+        },
+        { oneAtATime: true },
+      );
+      expect(mcpPublish.accepted).toBe(true);
+      expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "visual"))).toBeNull();
+
+      const afterMcpRes = await visualApp.request("http://localhost/api/games/gilded-alibi/visual");
+      expect(afterMcpRes.status).toBe(200);
+      const afterMcpBody = (await afterMcpRes.json()) as {
+        scenes: Array<{ id: string; imageUrl: string; publicationRevision: number }>;
+      };
+      expect(afterMcpBody.scenes[0]?.imageUrl).toContain(origArtifact);
+      expect(afterMcpBody.scenes[0]?.publicationRevision).toBe(2);
+    } finally {
+      if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwtSecret;
     }
   });
 });

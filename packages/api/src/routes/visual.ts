@@ -20,7 +20,6 @@ import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/dat
 import { recordVisualOperationEvent } from "../services/visual-diagnostics.js";
 import {
   readCompletedGameViewProjection,
-  refreshPublicProjectionsBestEffort,
   writeCompletedGameViewProjection,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
@@ -199,9 +198,6 @@ export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions =
     const control = decodeVisualMediaControl(value);
     if (!control) return invalid("Invalid media control fields");
     const receipt = await controlVisualMedia(db, c.req.param("id"), c.get("user").id, control);
-    if (receipt.accepted) {
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
-    }
     return c.json({ ...receipt, ...(!receipt.accepted && { error: receipt.message }) }, receipt.accepted ? 200 : 409);
   });
   app.post("/api/admin/games/:id/visual/attempts/:attempt/reconcile", requireAuth(db), requirePermission("start_game"), async (c) => {

@@ -10,6 +10,7 @@ import type { VisualTransaction } from "./visual-execution-boundary.js";
 import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualSceneOperationScope, visualUncertainAttemptScope } from "./visual-render-journal.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 const jobs = schema.visualRepairJobs, versions = schema.visualMediaVersions, publications = schema.visualMediaPublications;
 export type MediaControl = { requestId: string; sceneId: string; expectedVersion: number; previewKey?: string; previewHash?: string } & (
@@ -187,7 +188,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
     }
     await tx.insert(schema.visualMediaRequests).values(await storeFields({ id: randomUUID(), gameId, operatorId, requestId: input.requestId, inputHash: hash, sceneId: input.sceneId, action: input.action, input, receipt, createdAt: new Date().toISOString() }, {"input":"json-gzip"}));
     return receipt;
-  }).then((receipt) => {
+  }).then(async (receipt) => {
     if (
       receipt.accepted
       && receipt.code === "queued"
@@ -195,6 +196,14 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
       && typeof receipt.jobId === "string"
     ) {
       fireAndForgetAsyncJob("visual_repair", receipt.jobId);
+    }
+    if (
+      receipt.accepted
+      && receipt.code === "published"
+      && input.action === "publish"
+      && (input.audience ?? "public") === "public"
+    ) {
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
     }
     return receipt;
   });
