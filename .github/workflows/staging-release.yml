@@ -215,3 +215,4 @@ jobs:
       staging_receipt_digest: ${{ needs.aws-staging-deploy.outputs.staging_receipt_digest }}
       staging_base_url: "https://staging.thehouse.game"
       staging_repository: "falsefloor/infra"
+      build_run_id: ${{ needs.release.outputs.build_run_id }}

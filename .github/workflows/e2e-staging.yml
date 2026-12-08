@@ -70,6 +70,11 @@ on:
         required: false
         default: ""
         type: string
+      build_run_id:
+        description: "Source main CI run ID for exact production worker mirror resolution"
+        required: false
+        default: ""
+        type: string
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -121,6 +126,10 @@ on:
         default: ""
       staging_repository:
         description: "Staging deployment repository (falsefloor/infra for AWS or 0xFlicker/linode-iac for legacy Linode)"
+        required: false
+        default: ""
+      build_run_id:
+        description: "Source main CI run ID for exact production worker mirror resolution"
         required: false
         default: ""
 
@@ -341,6 +350,7 @@ jobs:
         if: ${{ env.RESOLVED_STAGING_REPOSITORY == 'falsefloor/infra' }}
         env:
           INFLUENCE_GH_TOKEN: ${{ github.token }}
+          SOURCE_CI_RUN_ID: ${{ inputs.build_run_id }}
           E2E_RUN_ID: ${{ github.run_id }}
           E2E_RUN_ATTEMPT: ${{ github.run_attempt }}
           E2E_EVIDENCE_DIGEST: ${{ steps.e2e-evidence.outputs.evidence_digest }}

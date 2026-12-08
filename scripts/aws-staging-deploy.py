@@ -24,6 +24,7 @@ ALLOWED_E2E_WORKFLOW_PATHS = (
     ".github/workflows/staging-release.yml",
     ".github/workflows/e2e-staging.yml",
 )
+STAGING_DEPLOY_WORKFLOW_PATH = ".github/workflows/house-compute-staging-deploy.yml"
 AWS_APPROVAL_EVENT_TYPE = "influence-aws-production-approval-requested"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -138,6 +139,80 @@ def verify_staging_receipt(
     return receipt, receipt_digest
 
 
+def fetch_and_verify_staging_receipt(
+    *,
+    run_id: int,
+    run_attempt: int,
+    artifact_name: str,
+    expected_sha: str,
+    expected_receipt_digest: str = "",
+    expected_migration_set: str = "",
+    expected_worker_digest: str = "",
+    infra_token: str | None = None,
+    verify_run_completed: bool = False,
+    api=gh_api,
+    sleep=time.sleep,
+) -> tuple[dict, str]:
+    expected_artifact_name = f"staging-deployment-receipt-{run_id}-{run_attempt}"
+    require(artifact_name == expected_artifact_name, "staging receipt artifact name mismatch")
+
+    if verify_run_completed:
+        staging_run = json.loads(
+            with_retry(
+                lambda: api(
+                    f"{INFRA_REPO}/actions/runs/{run_id}/attempts/{run_attempt}",
+                    token=infra_token,
+                ),
+                sleep=sleep,
+            ).decode("utf-8")
+        )
+        require(
+            staging_run.get("id") == run_id and staging_run.get("run_attempt") == run_attempt,
+            "unexpected staging run identity",
+        )
+        require(staging_run.get("head_branch") == "main", "staging deploy run must execute on main")
+        require(
+            staging_run.get("path") == STAGING_DEPLOY_WORKFLOW_PATH,
+            f"unexpected staging deploy workflow path: {staging_run.get('path')}",
+        )
+        require(staging_run.get("status") == "completed", f"staging deploy run {run_id} is not completed")
+        require(
+            staging_run.get("conclusion") == "success",
+            f"staging deploy run {run_id} did not succeed (conclusion={staging_run.get('conclusion')})",
+        )
+
+    artifacts_resp = json.loads(
+        with_retry(
+            lambda: api(
+                f"{INFRA_REPO}/actions/runs/{run_id}/artifacts?name={artifact_name}",
+                token=infra_token,
+            ),
+            sleep=sleep,
+        ).decode("utf-8")
+    )
+    records = artifacts_resp.get("artifacts") or []
+    require(artifacts_resp.get("total_count") == 1 and len(records) == 1, f"missing unique staging receipt {artifact_name}")
+    record = records[0]
+    require(record.get("name") == artifact_name and type(record.get("id")) is int, "invalid staging receipt artifact record")
+
+    raw_zip = with_retry(
+        lambda: api(f"{INFRA_REPO}/actions/artifacts/{record['id']}/zip", token=infra_token),
+        sleep=sleep,
+    )
+    receipt, receipt_digest = verify_staging_receipt(
+        raw_zip,
+        record,
+        expected_run_id=run_id,
+        expected_run_attempt=run_attempt,
+        expected_sha=expected_sha,
+        expected_migration_set=expected_migration_set,
+        expected_worker_digest=expected_worker_digest,
+    )
+    if expected_receipt_digest:
+        require(receipt_digest == expected_receipt_digest, "staging receipt content digest mismatch")
+    return receipt, receipt_digest
+
+
 def run_staging_deploy(
     env: dict[str, str],
     *,
@@ -192,29 +267,15 @@ def run_staging_deploy(
         raise AwsPipelineError(f"Timed out waiting for AWS staging deploy run {run_id}")
 
     artifact_name = f"staging-deployment-receipt-{run_id}-{run_attempt}"
-    artifacts_resp = json.loads(
-        with_retry(
-            lambda: api(f"{INFRA_REPO}/actions/runs/{run_id}/artifacts?name={artifact_name}"),
-            sleep=sleep,
-        ).decode("utf-8")
-    )
-    records = artifacts_resp.get("artifacts") or []
-    require(artifacts_resp.get("total_count") == 1 and len(records) == 1, f"missing unique staging receipt {artifact_name}")
-    record = records[0]
-    require(record.get("name") == artifact_name and type(record.get("id")) is int, "invalid staging receipt artifact record")
-
-    raw_zip = with_retry(
-        lambda: api(f"{INFRA_REPO}/actions/artifacts/{record['id']}/zip"),
-        sleep=sleep,
-    )
-    receipt, receipt_digest = verify_staging_receipt(
-        raw_zip,
-        record,
-        expected_run_id=run_id,
-        expected_run_attempt=run_attempt,
+    receipt, receipt_digest = fetch_and_verify_staging_receipt(
+        run_id=run_id,
+        run_attempt=run_attempt,
+        artifact_name=artifact_name,
         expected_sha=sha,
         expected_migration_set=migration_set,
         expected_worker_digest=worker_digest,
+        api=api,
+        sleep=sleep,
     )
     images = receipt["images"]
     return {
@@ -232,32 +293,153 @@ def run_staging_deploy(
     }
 
 
-def wait_for_prod_worker_mirror(
+def verify_prod_worker_publication_receipt(
+    raw_zip: bytes,
+    artifact_meta: dict,
+    *,
+    expected_mirror_run_id: int,
+    expected_sha: str,
+    expected_worker_digest: str,
+    expected_source_run_ids: set[int] | None = None,
+) -> dict:
+    require(len(raw_zip) <= 2 * 1024 * 1024, "worker publication receipt archive exceeds size bound")
+    archive_digest = "sha256:" + hashlib.sha256(raw_zip).hexdigest()
+    require(artifact_meta.get("digest") == archive_digest, "worker publication receipt archive digest mismatch")
+    require(artifact_meta.get("expired") is False, "worker publication receipt artifact expired")
+    require(
+        (artifact_meta.get("workflow_run") or {}).get("id") == expected_mirror_run_id,
+        "worker publication receipt workflow_run mismatch",
+    )
+
+    with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+        names = zf.namelist()
+        require(names == ["mirror-receipt.json"], f"unexpected worker publication receipt members: {names}")
+        info = zf.infolist()[0]
+        require(info.file_size <= 256 * 1024, "mirror-receipt.json exceeds size bound")
+        body = zf.read("mirror-receipt.json")
+
+    receipt = json.loads(body.decode("utf-8"))
+    require(receipt.get("schemaVersion") == 1, "unsupported worker publication receipt schemaVersion")
+    require(receipt.get("kind") == "prod-worker", "worker publication receipt kind mismatch")
+    require(receipt.get("sourceSha") == expected_sha, "worker publication receipt sourceSha mismatch")
+    source_run_id = receipt.get("sourceRunId")
+    require(type(source_run_id) is int and source_run_id > 0, "worker publication receipt missing valid sourceRunId")
+    if expected_source_run_ids is not None:
+        require(source_run_id in expected_source_run_ids, "worker publication receipt sourceRunId mismatch")
+    require(receipt.get("published") is True, "worker mirror run did not publish to production ECR")
+    require(receipt.get("sourceDigest") == expected_worker_digest, "worker publication receipt sourceDigest mismatch")
+    require(
+        receipt.get("verifiedDestinationDigest") == expected_worker_digest,
+        "worker publication receipt verifiedDestinationDigest mismatch",
+    )
+    return receipt
+
+
+def resolve_source_ci_run_ids(
     candidate_sha: str,
     influence_token: str,
     *,
+    explicit_source_run_id: int | None = None,
+    api=gh_api,
+    sleep=time.sleep,
+) -> set[int]:
+    if explicit_source_run_id is not None:
+        return {explicit_source_run_id}
+    endpoint = (
+        f"{INFLUENCE_REPO}/actions/workflows/ci.yml/runs"
+        f"?head_sha={candidate_sha}&branch=main&status=success&per_page=20"
+    )
+    data = json.loads(
+        with_retry(lambda: api(endpoint, token=influence_token), sleep=sleep).decode("utf-8")
+    )
+    return {
+        int(r["id"])
+        for r in (data.get("workflow_runs") or [])
+        if type(r.get("id")) is int and r.get("head_sha") == candidate_sha and r.get("conclusion") == "success"
+    }
+
+
+def wait_for_prod_worker_mirror(
+    candidate_sha: str,
+    worker_digest: str,
+    influence_token: str,
+    *,
+    source_ci_run_id: int | None = None,
     api=gh_api,
     sleep=time.sleep,
     poll_interval: int = 15,
     max_polls: int = 20,
 ) -> int | None:
-    """Wait briefly for production-renderer-ecr.yml on main for candidate_sha so
-    HouseRenderBatch-prod always finds the mirrored worker digest in prod ECR."""
-    endpoint = (
-        f"{INFLUENCE_REPO}/actions/workflows/production-renderer-ecr.yml/runs"
-        f"?head_sha={candidate_sha}&branch=main&per_page=10"
+    """Wait for the production-renderer-ecr.yml mirror bound to the candidate's
+    source CI run (not mirror head_sha, which moves on workflow_run) and verify
+    its attempt-bound production-worker-publication-* receipt before accepting."""
+    source_ci_run_ids = resolve_source_ci_run_ids(
+        candidate_sha,
+        influence_token,
+        explicit_source_run_id=source_ci_run_id,
+        api=api,
+        sleep=sleep,
     )
+    if not source_ci_run_ids:
+        return None
+    expected_titles = {f"Production renderer {rid}" for rid in source_ci_run_ids}
+    endpoint = f"{INFLUENCE_REPO}/actions/workflows/production-renderer-ecr.yml/runs?branch=main&per_page=50"
+
     for _ in range(max_polls):
         data = json.loads(
             with_retry(lambda: api(endpoint, token=influence_token), sleep=sleep).decode("utf-8")
         )
-        runs = data.get("workflow_runs") or []
-        succeeded = [r for r in runs if r.get("status") == "completed" and r.get("conclusion") == "success"]
-        if succeeded:
-            return int(succeeded[0]["id"])
-        active = [r for r in runs if r.get("status") in ("queued", "in_progress", "waiting", "pending")]
+        all_runs = data.get("workflow_runs") or []
+        matching = [
+            r for r in all_runs
+            if r.get("display_title") in expected_titles or r.get("name") in expected_titles
+        ]
+        succeeded = [r for r in matching if r.get("status") == "completed" and r.get("conclusion") == "success"]
+        for run in succeeded:
+            run_id = run.get("id")
+            run_attempt = run.get("run_attempt") or 1
+            if type(run_id) is not int or type(run_attempt) is not int:
+                continue
+            artifact_name = f"production-worker-publication-{run_id}-{run_attempt}"
+            art_resp = json.loads(
+                with_retry(
+                    lambda rid=run_id, name=artifact_name: api(
+                        f"{INFLUENCE_REPO}/actions/runs/{rid}/artifacts?name={name}",
+                        token=influence_token,
+                    ),
+                    sleep=sleep,
+                ).decode("utf-8")
+            )
+            records = art_resp.get("artifacts") or []
+            if not records:
+                # Mirror job was skipped (e.g. HOUSE_PROD_RENDER_IMAGES_ENABLED != true or publish=false).
+                continue
+            require(
+                art_resp.get("total_count") == 1 and len(records) == 1,
+                f"expected unique worker publication artifact {artifact_name}",
+            )
+            record = records[0]
+            require(record.get("name") == artifact_name and type(record.get("id")) is int, "invalid worker publication artifact record")
+            raw_zip = with_retry(
+                lambda aid=record["id"]: api(
+                    f"{INFLUENCE_REPO}/actions/artifacts/{aid}/zip",
+                    token=influence_token,
+                ),
+                sleep=sleep,
+            )
+            verify_prod_worker_publication_receipt(
+                raw_zip,
+                record,
+                expected_mirror_run_id=run_id,
+                expected_sha=candidate_sha,
+                expected_worker_digest=worker_digest,
+                expected_source_run_ids=source_ci_run_ids,
+            )
+            return run_id
+
+        active = [r for r in matching if r.get("status") in ("queued", "in_progress", "waiting", "pending")]
         if not active:
-            failed = [r for r in runs if r.get("status") == "completed" and r.get("conclusion") != "success"]
+            failed = [r for r in matching if r.get("status") == "completed" and r.get("conclusion") != "success"]
             if failed:
                 raise AwsPipelineError(
                     f"production-renderer-ecr.yml failed for {candidate_sha} (run {failed[0].get('id')})"
@@ -342,12 +524,24 @@ def prepare_promotion_request(
         require(bool(POS_INT_RE.fullmatch(val)), f"invalid {label}")
 
     influence_token = (env.get("INFLUENCE_GH_TOKEN") or "").strip()
+    source_ci_run_id_raw = (env.get("SOURCE_CI_RUN_ID") or "").strip()
+    source_ci_run_id: int | None = None
+    if source_ci_run_id_raw:
+        require(bool(POS_INT_RE.fullmatch(source_ci_run_id_raw)), "invalid SOURCE_CI_RUN_ID")
+        source_ci_run_id = int(source_ci_run_id_raw)
     effective_worker_digest = worker_digest
     if worker_digest and influence_token:
-        mirror_run_id = wait_for_prod_worker_mirror(sha, influence_token, api=api, sleep=sleep)
+        mirror_run_id = wait_for_prod_worker_mirror(
+            sha,
+            worker_digest,
+            influence_token,
+            source_ci_run_id=source_ci_run_id,
+            api=api,
+            sleep=sleep,
+        )
         if mirror_run_id is None:
             print(
-                f"No production-renderer-ecr.yml run found for {sha}; omitting worker_digest so HouseRenderBatch-prod keeps its existing digest.",
+                f"No verified production-renderer-ecr.yml publication found for {sha}; omitting worker_digest so HouseRenderBatch-prod keeps its existing digest.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -534,6 +728,40 @@ def verify_promotion_request(
     require(actual_digest == request_digest, "promotion request content digest mismatch")
     req = json.loads(body.decode("utf-8"))
     validate_promotion_request_schema(req, expected_e2e_run_id=e2e_run_id, expected_e2e_run_attempt=e2e_run_attempt)
+
+    # Bind the promoted candidate, migration set, and every image digest to the
+    # immutable staging deployment receipt from falsefloor/infra.
+    infra_token = (env.get("INFRA_GH_TOKEN") or "").strip()
+    require(bool(infra_token), "INFRA_GH_TOKEN is required to verify the referenced staging receipt")
+    staging = req["staging"]
+    req_images = req["images"]
+    staging_receipt, _ = fetch_and_verify_staging_receipt(
+        run_id=staging["run_id"],
+        run_attempt=staging["run_attempt"],
+        artifact_name=staging["receipt_artifact"],
+        expected_sha=req["candidate_sha"],
+        expected_receipt_digest=staging["receipt_digest"],
+        expected_migration_set=req["migration_set"],
+        expected_worker_digest=(req_images.get("render_worker") or {}).get("digest", ""),
+        infra_token=infra_token,
+        verify_run_completed=True,
+        api=api,
+        sleep=sleep,
+    )
+    receipt_images = staging_receipt["images"]
+    for key in ("api", "api_lambda", "web_lambda"):
+        require(
+            req_images[key]["digest"] == receipt_images[key]["digest"],
+            f"promotion request images.{key}.digest does not match staging receipt",
+        )
+    for key in ("render_worker", "discord_gateway", "discord_codex"):
+        req_entry = req_images.get(key)
+        if req_entry and req_entry.get("digest"):
+            require(
+                req_entry["digest"] == (receipt_images.get(key) or {}).get("digest"),
+                f"promotion request images.{key}.digest does not match staging receipt",
+            )
+
     pathlib.Path(output_path).write_bytes(body)
 
     if write_summary and env.get("GITHUB_STEP_SUMMARY"):
@@ -628,9 +856,21 @@ def run_prod_promote_dispatch(
                 require(bool(POS_INT_RE.fullmatch(val)), f"invalid {name}")
 
         influence_token = (env.get("INFLUENCE_GH_TOKEN") or "").strip()
+        source_ci_run_id_raw = (env.get("SOURCE_CI_RUN_ID") or "").strip()
+        source_ci_run_id: int | None = None
+        if source_ci_run_id_raw:
+            require(bool(POS_INT_RE.fullmatch(source_ci_run_id_raw)), "invalid SOURCE_CI_RUN_ID")
+            source_ci_run_id = int(source_ci_run_id_raw)
         effective_worker_digest = worker_digest
         if worker_digest and influence_token:
-            mirror_run_id = wait_for_prod_worker_mirror(sha, influence_token, api=api, sleep=sleep)
+            mirror_run_id = wait_for_prod_worker_mirror(
+                sha,
+                worker_digest,
+                influence_token,
+                source_ci_run_id=source_ci_run_id,
+                api=api,
+                sleep=sleep,
+            )
             if mirror_run_id is None:
                 effective_worker_digest = ""
 

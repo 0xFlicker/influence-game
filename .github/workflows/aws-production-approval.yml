@@ -46,10 +46,22 @@ jobs:
           repositories: influence-game
           permission-environments: read
 
+      - name: Generate read-only AWS infra receipt verification token
+        id: aws-infra-read-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.HOUSE_RENDER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOUSE_RENDER_APP_PRIVATE_KEY }}
+          owner: falsefloor
+          repositories: infra
+          permission-actions: read
+          permission-contents: read
+
       - name: Verify immutable promotion request and protection policy
         env:
           GH_TOKEN: ${{ github.token }}
           POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
+          INFRA_GH_TOKEN: ${{ steps.aws-infra-read-token.outputs.token }}
           VERIFY_POLICY: "true"
         run: python3 scripts/aws-staging-deploy.py verify-request --output verified-request.json --write-summary
 
@@ -85,13 +97,6 @@ jobs:
           repositories: influence-game
           permission-environments: read
 
-      - name: Reverify exact immutable request and policy after approval
-        env:
-          GH_TOKEN: ${{ github.token }}
-          POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
-          VERIFY_POLICY: "true"
-        run: python3 scripts/aws-staging-deploy.py verify-request --output approved-request.json
-
       - name: Generate AWS infra dispatch token
         id: aws-infra-token
         uses: actions/create-github-app-token@v3
@@ -102,6 +107,14 @@ jobs:
           repositories: infra
           permission-actions: write
           permission-contents: read
+
+      - name: Reverify exact immutable request and policy after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POLICY_TOKEN: ${{ steps.policy-token.outputs.token }}
+          INFRA_GH_TOKEN: ${{ steps.aws-infra-token.outputs.token }}
+          VERIFY_POLICY: "true"
+        run: python3 scripts/aws-staging-deploy.py verify-request --output approved-request.json
 
       - name: Dispatch and await AWS production promotion in falsefloor/infra
         id: promote
