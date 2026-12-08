@@ -178,7 +178,7 @@ describe("season routes", () => {
         id: profile.id,
         name: "Opening Agent",
         architectName: "Opening Architect",
-        fullBodyImageUrl: `/api/public/agents/${profile.id}/art?kind=full-body`,
+        fullBodyImageUrl: expect.stringMatching(new RegExp(`^/api/public/agents/${profile.id}/art\\?kind=full-body&v=[0-9a-f]{16}$`)),
         avatarUrl: profile.avatarUrl,
       }],
     });

@@ -11,14 +11,29 @@ import { AgentDraftImageUnavailable, draftImageHash } from "../services/agent-dr
 import { readAgentTransparentBodies } from "../services/agent-transparent-bodies.js";
 import { HistoryPageUnavailable, parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
 import { isValidPublicAgentId } from "../services/public-agent-profile.js";
+import {
+  computePublicArtworkEtag,
+  computePublicArtworkVersion,
+  isPublicAgentArtworkKind,
+  parsePublicArtworkVersion,
+  parsePublicArtworkWidth,
+  PUBLIC_ARTWORK_CACHE_HEADER,
+  PUBLIC_ARTWORK_UNVERSIONED_CACHE_CONTROL,
+  PUBLIC_ARTWORK_VERSIONED_CACHE_CONTROL,
+  type PublicAgentArtworkKind,
+  type PublicAgentArtworkWidth,
+} from "../services/public-agent-artwork.js";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 import { isImportedSyntheticPlayer, resolvePublicPlayer } from "../services/public-player-identity.js";
 import {
   backfillPublicAgentArtworkSourceInStore,
+  matchesIfNoneMatch,
+  readPublicAgentArtworkDerivativeFromStore,
   readPublicAgentArtworkSourceFromStore,
   readPublicAgentCardSnapshot,
   readPublicAgentProfileSnapshot,
   readPublicPlayerProfileSnapshot,
+  writePublicAgentArtworkDerivativeInStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
@@ -125,31 +140,108 @@ export function createPublicPlayerRoutes(
   // Expose only the artwork of an eligible public agent. Never accept a URL
   // from the caller: the visual reader enforces application-owned storage.
   app.get("/api/public/agents/:identifier/art", async c => {
-    c.header("Cache-Control", "private, no-store");
-    const id = c.req.param("identifier"), kind = c.req.query("kind");
-    if (kind !== "body" && kind !== "portrait" && kind !== "full-body") return c.json({ error: "Invalid artwork kind" }, 400);
+    c.header("Cache-Control", PUBLIC_ARTWORK_UNVERSIONED_CACHE_CONTROL);
+    const id = c.req.param("identifier");
+    const kind = c.req.query("kind");
+    if (!isPublicAgentArtworkKind(kind)) return c.json({ error: "Invalid artwork kind" }, 400);
+    const width = parsePublicArtworkWidth(c.req.query("w"));
+    if (width === null) return c.json({ error: "Invalid artwork width" }, 400);
+    const requestedVersion = parsePublicArtworkVersion(c.req.query("v"));
+    if (requestedVersion === "invalid") return c.json({ error: "Invalid artwork version" }, 400);
     if (!isValidPublicAgentId(id)) {
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, "bypassed");
       return c.notFound();
     }
+
+    const contentType = kind === "full-body" ? "image/webp" : "image/png";
+    const ifNoneMatch = c.req.header("if-none-match");
+    const makeArtworkResponse = (
+      body: Uint8Array | null,
+      params: {
+        status?: 200 | 304;
+        projection: "hit" | "miss";
+        dbState: "warm" | "woken" | "bypassed";
+        cacheState: "hit" | "miss";
+        etag: string | null;
+      },
+    ): Response => {
+      const headers: Record<string, string> = {
+        "Cache-Control": requestedVersion !== null
+          ? PUBLIC_ARTWORK_VERSIONED_CACHE_CONTROL
+          : PUBLIC_ARTWORK_UNVERSIONED_CACHE_CONTROL,
+        "X-Content-Type-Options": "nosniff",
+        [PROJECTION_HEADER]: params.projection,
+        [DATABASE_STATE_HEADER]: params.dbState,
+        [PUBLIC_ARTWORK_CACHE_HEADER]: params.cacheState,
+      };
+      if (params.etag) headers.ETag = params.etag;
+      if (params.status === 304) {
+        return new Response(null, { status: 304, headers });
+      }
+      headers["Content-Type"] = contentType;
+      return new Response(body ? new Uint8Array(body) : null, { status: 200, headers });
+    };
+
+    const renderDerivative = async (
+      bytes: Buffer,
+      targetKind: PublicAgentArtworkKind,
+      targetWidth: PublicAgentArtworkWidth,
+    ): Promise<Uint8Array> => {
+      const resized = sharp(bytes, { limitInputPixels: 32_000_000 })
+        .resize(targetWidth, targetWidth, { fit: "inside", withoutEnlargement: true });
+      const buffer = await (targetKind === "full-body" ? resized.webp({ quality: 88 }) : resized.png()).toBuffer();
+      return new Uint8Array(buffer);
+    };
+
     try {
-      return await withPublicArtworkCapacity(async () => {
-        const cached = await readPublicAgentArtworkSourceFromStore(id, storeOptions);
-        if (cached) {
-          const url = kind === "portrait"
-            ? cached.portraitUrl
-            : kind === "body"
-              ? cached.bodyUrl
-              : cached.fullBodyUrl;
-          if (!url) {
-            c.header(PROJECTION_HEADER, "hit");
-            c.header(DATABASE_STATE_HEADER, "bypassed");
-            return c.notFound();
-          }
+      const cached = await readPublicAgentArtworkSourceFromStore(id, storeOptions);
+      if (cached) {
+        const url = kind === "portrait"
+          ? cached.portraitUrl
+          : kind === "body"
+            ? cached.bodyUrl
+            : cached.fullBodyUrl;
+        const expectedVersion = computePublicArtworkVersion({
+          contentRevisionId: cached.contentRevisionId,
+          sourceUrl: url,
+        });
+        if (!url || !expectedVersion || (requestedVersion !== null && requestedVersion !== expectedVersion)) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.notFound();
+        }
+        const etag = requestedVersion !== null
+          ? computePublicArtworkEtag(expectedVersion, kind, width)
+          : null;
+        if (etag && matchesIfNoneMatch(ifNoneMatch, etag)) {
+          return makeArtworkResponse(null, {
+            status: 304,
+            projection: "hit",
+            dbState: "bypassed",
+            cacheState: "hit",
+            etag,
+          });
+        }
+        const cachedDerivative = await readPublicAgentArtworkDerivativeFromStore(
+          id,
+          expectedVersion,
+          kind,
+          width,
+          storeOptions,
+        );
+        if (cachedDerivative) {
+          return makeArtworkResponse(cachedDerivative.bytes, {
+            projection: "hit",
+            dbState: "bypassed",
+            cacheState: "hit",
+            etag,
+          });
+        }
+
+        return await withPublicArtworkCapacity(async () => {
           const bytes = await readVisualProfileImage(url, { name: cached.name, personaKey: cached.personaKey });
-          const resized = sharp(bytes, { limitInputPixels: 32_000_000 }).resize(800, 800, { fit: "inside", withoutEnlargement: true });
-          const image = await (kind === "full-body" ? resized.webp({ quality: 88 }) : resized.png()).toBuffer();
+          const image = await renderDerivative(bytes, kind, width);
           // Revalidate against the projection snapshot before returning bytes:
           // visibility changes purge this snapshot immediately.
           const current = await readPublicAgentArtworkSourceFromStore(id, storeOptions);
@@ -167,24 +259,32 @@ export function createPublicPlayerRoutes(
             return new Response(null, {
               status: 503,
               headers: {
-                "Cache-Control": "private, no-store",
+                "Cache-Control": PUBLIC_ARTWORK_UNVERSIONED_CACHE_CONTROL,
                 "Retry-After": "1",
                 [PROJECTION_HEADER]: "hit",
                 [DATABASE_STATE_HEADER]: "bypassed",
               },
             });
           }
-          return new Response(new Uint8Array(image), {
-            headers: {
-              "Content-Type": kind === "full-body" ? "image/webp" : "image/png",
-              "Cache-Control": "private, no-store",
-              "X-Content-Type-Options": "nosniff",
-              [PROJECTION_HEADER]: "hit",
-              [DATABASE_STATE_HEADER]: "bypassed",
-            },
+          await writePublicAgentArtworkDerivativeInStore(
+            id,
+            expectedVersion,
+            kind,
+            width,
+            image,
+            contentType,
+            storeOptions,
+          );
+          return makeArtworkResponse(image, {
+            projection: "hit",
+            dbState: "bypassed",
+            cacheState: "miss",
+            etag,
           });
-        }
+        });
+      }
 
+      return await withPublicArtworkCapacity(async () => {
         const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
         const [initial] = await db.select({ profile: schema.agentProfiles, wallet: schema.users.walletAddress }).from(schema.agentProfiles)
           .innerJoin(schema.users, eq(schema.agentProfiles.userId, schema.users.id))
@@ -199,9 +299,13 @@ export function createPublicPlayerRoutes(
         const expectedPortraitUrl = sanitizeArtworkUrl(profile.avatarUrl);
         const expectedBodyUrl = sanitizeArtworkUrl(transparent);
         const expectedFullBodyUrl = sanitizeArtworkUrl(transparent ?? profile.fullBodyReferenceUrl);
-        const url = kind === "portrait" ? profile.avatarUrl
-          : transparent ?? (kind === "full-body" ? profile.fullBodyReferenceUrl : null);
-        if (!url) {
+        const url = kind === "portrait" ? expectedPortraitUrl
+          : kind === "body" ? expectedBodyUrl : expectedFullBodyUrl;
+        const expectedVersion = computePublicArtworkVersion({
+          contentRevisionId: profile.contentRevisionId,
+          sourceUrl: url,
+        });
+        if (!url || !expectedVersion || (requestedVersion !== null && requestedVersion !== expectedVersion)) {
           await backfillPublicAgentArtworkSourceInStore(db, id, {
             ...storeOptions,
             now: options.now,
@@ -210,9 +314,48 @@ export function createPublicPlayerRoutes(
           c.header(DATABASE_STATE_HEADER, dbState);
           return c.notFound();
         }
-        const bytes = await readVisualProfileImage(url, { name: profile.name, personaKey: profile.personaKey ?? "" }, { db });
-        const resized = sharp(bytes, { limitInputPixels: 32_000_000 }).resize(800, 800, { fit: "inside", withoutEnlargement: true });
-        const image = await (kind === "full-body" ? resized.webp({ quality: 88 }) : resized.png()).toBuffer();
+        const etag = requestedVersion !== null
+          ? computePublicArtworkEtag(expectedVersion, kind, width)
+          : null;
+        if (etag && matchesIfNoneMatch(ifNoneMatch, etag)) {
+          const currentArtwork = await backfillPublicAgentArtworkSourceInStore(db, id, {
+            ...storeOptions,
+            now: options.now,
+          });
+          if (!currentArtwork) {
+            c.header(PROJECTION_HEADER, "miss");
+            c.header(DATABASE_STATE_HEADER, dbState);
+            return c.notFound();
+          }
+          if (
+            currentArtwork.contentRevisionId === profile.contentRevisionId
+            && currentArtwork.portraitUrl === expectedPortraitUrl
+            && currentArtwork.bodyUrl === expectedBodyUrl
+            && currentArtwork.fullBodyUrl === expectedFullBodyUrl
+          ) {
+            return makeArtworkResponse(null, {
+              status: 304,
+              projection: "miss",
+              dbState,
+              cacheState: "hit",
+              etag,
+            });
+          }
+        }
+        const cachedDerivative = await readPublicAgentArtworkDerivativeFromStore(
+          id,
+          expectedVersion,
+          kind,
+          width,
+          storeOptions,
+        );
+        const image = cachedDerivative
+          ? cachedDerivative.bytes
+          : await renderDerivative(
+              await readVisualProfileImage(url, { name: profile.name, personaKey: profile.personaKey ?? "" }, { db }),
+              kind,
+              width,
+            );
         // A profile can be hidden or changed while the image is being fetched.
         // Revalidate and backfill inside the per-agent projection lock so a stale
         // reader can never resurrect artwork for a newly archived or hidden agent.
@@ -234,21 +377,29 @@ export function createPublicPlayerRoutes(
           return new Response(null, {
             status: 503,
             headers: {
-              "Cache-Control": "private, no-store",
+              "Cache-Control": PUBLIC_ARTWORK_UNVERSIONED_CACHE_CONTROL,
               "Retry-After": "1",
               [PROJECTION_HEADER]: "miss",
               [DATABASE_STATE_HEADER]: dbState,
             },
           });
         }
-        return new Response(new Uint8Array(image), {
-          headers: {
-            "Content-Type": kind === "full-body" ? "image/webp" : "image/png",
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-            [PROJECTION_HEADER]: "miss",
-            [DATABASE_STATE_HEADER]: dbState,
-          },
+        if (!cachedDerivative) {
+          await writePublicAgentArtworkDerivativeInStore(
+            id,
+            expectedVersion,
+            kind,
+            width,
+            image,
+            contentType,
+            storeOptions,
+          );
+        }
+        return makeArtworkResponse(image, {
+          projection: "miss",
+          dbState,
+          cacheState: cachedDerivative ? "hit" : "miss",
+          etag,
         });
       });
     } catch (error) {
@@ -257,7 +408,7 @@ export function createPublicPlayerRoutes(
         return databaseWakingResponse(c, error);
       }
       if (error instanceof AgentDraftImageUnavailable) return c.notFound();
-      if (error instanceof PublicArtworkOverloadedError) return new Response(null, { status: 503, headers: { "Cache-Control": "private, no-store", "Retry-After": "5" } });
+      if (error instanceof PublicArtworkOverloadedError) return new Response(null, { status: 503, headers: { "Cache-Control": PUBLIC_ARTWORK_UNVERSIONED_CACHE_CONTROL, "Retry-After": "5" } });
       throw error;
     }
   });
