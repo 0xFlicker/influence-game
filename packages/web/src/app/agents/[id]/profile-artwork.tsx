@@ -16,7 +16,6 @@ const FULL_BODY_FILL_STYLE = {
 } as const;
 
 const FULL_BODY_SIZES = "(max-width: 800px) 76vw, 44vw";
-
 export function ProfileArtwork({
   name, avatarUrl, fullBodyImageUrl, role, decorative = false, fetchPriority = decorative ? "auto" : "high", onSettled,
 }: Artwork & { decorative?: boolean; fetchPriority?: "high" | "auto" | "low"; onSettled?: (image: HTMLImageElement) => void }) {
@@ -30,6 +29,9 @@ export function ProfileArtwork({
   const portraitSource = failedPortrait === portrait ? fallback : portrait;
   const fullBodySrcSet = publicAgentArtworkSrcSet(fullBodyImageUrl, [256, 400, 800]);
 
+  // Use native <img> instead of next/image because next/image's ref callback
+  // reassigns `img.src = img.src` whenever `onError` is present or changes
+  // identity, which forces redundant refetches of public artwork.
   const handleBodyRef = useCallback((image: HTMLImageElement | null) => {
     if (!image || !image.complete) return;
     if (image.naturalWidth > 0) {
@@ -57,7 +59,7 @@ export function ProfileArtwork({
   return (
     <div className={styles.artwork}>
       {fullBodyImageUrl && fullBodyImageUrl !== failedBody ? (
-        // eslint-disable-next-line @next/next/no-img-element -- Published agent artwork uses JIT-resized CloudFront/S3 API routes with explicit srcSet widths.
+        // eslint-disable-next-line @next/next/no-img-element -- Published agent artwork uses JIT-resized CloudFront/S3 API routes with explicit srcSet widths; avoid next/image's img.src self-assignment refetch.
         <img
           key={`full-body:${fullBodyImageUrl}`}
           ref={handleBodyRef}

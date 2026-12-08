@@ -42,7 +42,7 @@ test("publicAgentArtworkSrcSet appends allowlisted widths only to public agent a
   expect(publicAgentArtworkSrcSet("/avatars/personas/strategic.png")).toBeUndefined();
 });
 
-test("ProfileArtwork renders responsive srcSet and does not reassign img.src across re-renders", () => {
+test("ProfileArtwork renders responsive srcSet and does not reassign img.src across parent re-renders", () => {
   const fullBodyImageUrl = "/api/public/agents/carousel-atlas/art?kind=full-body&v=0123456789abcdef";
   const settled: HTMLImageElement[] = [];
   const view = render(
@@ -81,6 +81,8 @@ test("ProfileArtwork renders responsive srcSet and does not reassign img.src acr
   fireEvent.load(img);
   expect(settled).toHaveLength(1);
 
+  // Re-render with fresh inline onSettled callbacks and changing props
+  // (as AgentCarousel does on mount/autoplay/hover/tap).
   view.rerender(
     <ProfileArtwork
       name="Atlas E2E"
@@ -89,6 +91,17 @@ test("ProfileArtwork renders responsive srcSet and does not reassign img.src acr
       role={{ key: "strategic", label: "Strategic" }}
       decorative
       fetchPriority="auto"
+      onSettled={image => settled.push(image)}
+    />,
+  );
+  view.rerender(
+    <ProfileArtwork
+      name="Atlas E2E"
+      avatarUrl="/avatars/personas/strategic.png"
+      fullBodyImageUrl={fullBodyImageUrl}
+      role={{ key: "strategic", label: "Strategic" }}
+      decorative
+      fetchPriority="high"
       onSettled={image => settled.push(image)}
     />,
   );
@@ -111,10 +124,12 @@ test("ProfileArtwork falls back to portrait when full-body artwork errors", () =
   );
 
   const bodyImg = view.container.querySelector("img") as HTMLImageElement;
+  expect(bodyImg.getAttribute("src")).toBe(fullBodyImageUrl);
   fireEvent.error(bodyImg);
   const portraitImg = view.container.querySelector("img[data-profile-portrait]") as HTMLImageElement;
   expect(portraitImg).toBeTruthy();
   expect(portraitImg.getAttribute("src")).toBe("/avatars/personas/strategic.png");
+
   fireEvent.load(portraitImg);
   expect(settled).toEqual([portraitImg]);
 });
