@@ -8,6 +8,8 @@ import { getNextDailyFreeDrawAt } from "./free-game-schedule.js";
 import { dailyFreeDrawEligibility } from "./queue-enrollment.js";
 import { publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
 import { publicAgentFullBodyHref } from "./public-agent-preview.js";
+import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
+import { computePublicArtworkVersion } from "./public-agent-artwork.js";
 import { getActiveSeason } from "./seasons.js";
 import {
   calculateArchitectScore,
@@ -624,6 +626,8 @@ async function readPublicOpeningAgents(db: Pick<DrizzleDB, "select">): Promise<S
     id: schema.agentProfiles.id,
     name: schema.agentProfiles.name,
     fullBodyReferenceUrl: schema.agentProfiles.fullBodyReferenceUrl,
+    contentRevisionId: schema.agentProfiles.contentRevisionId,
+    headPosition: schema.agentProfiles.headPosition,
     avatarUrl: schema.agentProfiles.avatarUrl,
     displayName: schema.users.displayName,
     walletAddress: schema.users.walletAddress,
@@ -633,13 +637,22 @@ async function readPublicOpeningAgents(db: Pick<DrizzleDB, "select">): Promise<S
     .where(publiclyVisibleAgentContent())
     .orderBy(asc(schema.freeGameQueue.joinedAt), asc(schema.freeGameQueue.id));
 
-  return rows.filter(row => !isImportedSyntheticPlayer(row.walletAddress)).map(row => ({
-    id: row.id,
-    name: row.name,
-    architectName: publicPlayerDisplayName(row),
-    fullBodyImageUrl: publicAgentFullBodyHref(row.id, row.fullBodyReferenceUrl),
-    avatarUrl: row.avatarUrl,
-  }));
+  const visible = rows.filter(row => !isImportedSyntheticPlayer(row.walletAddress));
+  const transparentBodies = await readAgentTransparentBodies(db, visible);
+  return visible.map(row => {
+    const effectiveFullBodyUrl = transparentBodies.get(row.id) ?? row.fullBodyReferenceUrl;
+    const version = computePublicArtworkVersion({
+      contentRevisionId: row.contentRevisionId,
+      sourceUrl: effectiveFullBodyUrl,
+    });
+    return {
+      id: row.id,
+      name: row.name,
+      architectName: publicPlayerDisplayName(row),
+      fullBodyImageUrl: publicAgentFullBodyHref(row.id, effectiveFullBodyUrl, version),
+      avatarUrl: row.avatarUrl,
+    };
+  });
 }
 
 async function resolveSeason(db: DrizzleDB, idOrSlug: string): Promise<SeasonRow | null> {

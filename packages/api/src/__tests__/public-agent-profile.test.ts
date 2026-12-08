@@ -1,3 +1,6 @@
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { rm } from "node:fs/promises";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -9,6 +12,12 @@ import { createPublicPlayerRoutes } from "../routes/public-players.js";
 import { grantAward } from "../services/awards.js";
 import { completedCurrentWerewolfFixture, completedWerewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
+import {
+  createLocalFsPublicProjectionStore,
+  createMemoryPublicProjectionStore,
+  createS3PublicProjectionStore,
+  refreshPublicProjectionsForTransition,
+} from "../services/public-read-projections.js";
 import { contentImageFixture } from "./content-image-fixture.js";
 import { storeAgentDraftImage } from "../services/agent-draft-images.js";
 import { storeBinary, storeJson } from "../services/payload-storage.js";
@@ -113,22 +122,256 @@ test("profile artwork serves the approved full body before a derivative exists a
   const source = "/avatars/personas/full-body-v1/strategic.webp";
   await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: source }).where(eq(schema.agentProfiles.id, agent));
   const body = await (await app.request(profileUrl)).json() as FoundProfile;
-  expect(body.profile.fullBodyImageUrl).toBe(artUrl);
+  expect(body.profile.fullBodyImageUrl).toMatch(new RegExp(`^/api/public/agents/${agent}/art\\?kind=full-body&v=[0-9a-f]{16}$`));
   expect(JSON.stringify(body)).not.toContain(source);
-  const response = await app.request(artUrl);
-  expect(response.status).toBe(200);
-  expect(response.headers.get("content-type")).toBe("image/webp");
-  expect(response.headers.get("cache-control")).toBe("private, no-store");
-  expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(1000);
+  const versionedUrl = body.profile.fullBodyImageUrl!;
+
+  const unversioned = await app.request(artUrl);
+  expect(unversioned.status).toBe(200);
+  expect(unversioned.headers.get("content-type")).toBe("image/webp");
+  expect(unversioned.headers.get("cache-control")).toBe("private, no-store");
+  expect((await unversioned.arrayBuffer()).byteLength).toBeGreaterThan(1000);
+
+  const versioned = await app.request(versionedUrl);
+  expect(versioned.status).toBe(200);
+  expect(versioned.headers.get("content-type")).toBe("image/webp");
+  expect(versioned.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+  expect(versioned.headers.get("etag")).toMatch(/^"art-[0-9a-f]{16}-full-body-w800"$/);
+  expect((await versioned.arrayBuffer()).byteLength).toBeGreaterThan(1000);
   expect((await app.request(`${profileUrl}/art?kind=body`)).status).toBe(404);
 
   const draftBytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: "#335577" } }).png().toBuffer();
   const draft = await storeAgentDraftImage(db, owner, draftBytes);
   await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: draft }).where(eq(schema.agentProfiles.id, agent));
   expect((await app.request(artUrl)).status).toBe(404);
+  expect((await app.request(versionedUrl)).status).toBe(404);
 
   await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: source, archivedAt: "2026-11-01T00:00:00.000Z" }).where(eq(schema.agentProfiles.id, agent));
   expect((await app.request(artUrl)).status).toBe(404);
+  expect((await app.request(versionedUrl)).status).toBe(404);
+});
+
+test("public artwork JIT-resizes allowlisted widths, caches derivatives in store, supports 304, and purges on change or archival", async () => {
+  const { db, owner, agent } = await fixture();
+  const store = createMemoryPublicProjectionStore();
+  const app = createPublicPlayerRoutes(db, { store });
+  const source = "/avatars/personas/full-body-v1/strategic.webp";
+  await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: source }).where(eq(schema.agentProfiles.id, agent));
+
+  const profileBody = await (await app.request(`/api/public/agents/${agent}`)).json() as FoundProfile;
+  const versionedBase = profileBody.profile.fullBodyImageUrl!;
+  expect(versionedBase).toMatch(new RegExp(`^/api/public/agents/${agent}/art\\?kind=full-body&v=[0-9a-f]{16}$`));
+
+  // Reject non-allowlisted widths and malformed version tokens.
+  expect((await app.request(`${versionedBase}&w=333`)).status).toBe(400);
+  expect((await app.request(`${versionedBase}&w=abc`)).status).toBe(400);
+  expect((await app.request(`/api/public/agents/${agent}/art?kind=full-body&v=not-hex`)).status).toBe(400);
+  // Reject valid-format stale version tokens without caching.
+  const stale = await app.request(`/api/public/agents/${agent}/art?kind=full-body&v=0000000000000000`);
+  expect(stale.status).toBe(404);
+  expect(stale.headers.get("cache-control")).toBe("private, no-store");
+
+  // First request for w=256 misses derivative cache, renders exact 256px width, and writes through.
+  const first = await app.request(`${versionedBase}&w=256`);
+  expect(first.status).toBe(200);
+  expect(first.headers.get("x-house-artwork-cache")).toBe("miss");
+  expect(first.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+  const etag = first.headers.get("etag")!;
+  expect(etag).toMatch(/^"art-[0-9a-f]{16}-full-body-w256"$/);
+  const firstMeta = await sharp(Buffer.from(await first.arrayBuffer())).metadata();
+  expect(firstMeta.format).toBe("webp");
+  expect(firstMeta.width).toBe(256);
+  expect(store.binaryKeys()).toHaveLength(1);
+
+  // Conditional request returns 304 Not Modified without hitting sharp.
+  const notModified = await app.request(`${versionedBase}&w=256`, {
+    headers: { "If-None-Match": etag },
+  });
+  expect(notModified.status).toBe(304);
+  expect(notModified.headers.get("etag")).toBe(etag);
+  expect(notModified.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+
+  // Second request for w=256 hits the derivative cache even when sharp capacity is saturated.
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const active = Array.from({ length: 4 }, () => withPublicArtworkCapacity(() => gate));
+  try {
+    const cachedHit = await app.request(`${versionedBase}&w=256`);
+    expect(cachedHit.status).toBe(200);
+    expect(cachedHit.headers.get("x-house-artwork-cache")).toBe("hit");
+    expect(cachedHit.headers.get("x-house-projection")).toBe("hit");
+    expect(cachedHit.headers.get("x-house-db-state")).toBe("bypassed");
+    expect(cachedHit.headers.get("etag")).toBe(etag);
+    expect((await cachedHit.arrayBuffer()).byteLength).toBeGreaterThan(100);
+  } finally {
+    release();
+    await Promise.all(active);
+  }
+
+  // Archiving the agent purges both source snapshot and cached derivatives immediately.
+  await db.update(schema.agentProfiles).set({ archivedAt: "2026-11-01T00:00:00.000Z" }).where(eq(schema.agentProfiles.id, agent));
+  await refreshPublicProjectionsForTransition(
+    db,
+    { kind: "agent_visibility_changed", agentId: agent, ownerUserId: owner },
+    { store },
+  );
+  expect(store.binaryKeys()).toEqual([]);
+  const revoked = await app.request(`${versionedBase}&w=256`);
+  expect(revoked.status).toBe(404);
+  expect(revoked.headers.get("cache-control")).toBe("private, no-store");
+  const revokedConditional = await app.request(`${versionedBase}&w=256`, {
+    headers: { "If-None-Match": etag },
+  });
+  expect(revokedConditional.status).toBe(404);
+  expect(revokedConditional.headers.get("cache-control")).toBe("private, no-store");
+});
+
+test("public artwork cache-hit branch revalidates visibility if purged while derivative GET is in flight", async () => {
+  const { db, owner, agent } = await fixture();
+  const baseStore = createMemoryPublicProjectionStore();
+  let purgeDuringNextBinaryGet = false;
+  const racingStore: typeof baseStore = {
+    ...baseStore,
+    async getBinary(key) {
+      const result = (await baseStore.getBinary?.(key)) ?? null;
+      if (purgeDuringNextBinaryGet) {
+        purgeDuringNextBinaryGet = false;
+        await db.update(schema.agentProfiles).set({ archivedAt: "2026-11-01T00:00:00.000Z" }).where(eq(schema.agentProfiles.id, agent));
+        await refreshPublicProjectionsForTransition(
+          db,
+          { kind: "agent_visibility_changed", agentId: agent, ownerUserId: owner },
+          { store: baseStore },
+        );
+      }
+      return result;
+    },
+  };
+  const app = createPublicPlayerRoutes(db, { store: racingStore });
+  await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: "/avatars/personas/full-body-v1/strategic.webp" }).where(eq(schema.agentProfiles.id, agent));
+
+  const profileBody = await (await app.request(`/api/public/agents/${agent}`)).json() as FoundProfile;
+  const versionedUrl = `${profileBody.profile.fullBodyImageUrl!}&w=256`;
+
+  // Warm the derivative cache.
+  const warm = await app.request(versionedUrl);
+  expect(warm.status).toBe(200);
+  expect(baseStore.binaryKeys()).toHaveLength(1);
+
+  // Archive & purge while the cached derivative read is in flight.
+  purgeDuringNextBinaryGet = true;
+  const raced = await app.request(versionedUrl);
+  expect(raced.status).toBe(404);
+  expect(raced.headers.get("cache-control")).toBe("private, no-store");
+  expect(raced.headers.get("content-type")).not.toBe("image/webp");
+});
+
+test("public artwork revalidates visibility and cleans up derivatives if purged while derivative PUT is in flight", async () => {
+  for (const mode of ["projection-hit", "db-fallback"] as const) {
+    const { db, owner, agent } = await fixture();
+    const baseStore = createMemoryPublicProjectionStore();
+    let purgeDuringNextBinaryPut = false;
+    const racingStore: typeof baseStore = {
+      ...baseStore,
+      async putBinary(key, bytes, contentType) {
+        if (purgeDuringNextBinaryPut) {
+          purgeDuringNextBinaryPut = false;
+          // Visibility transition purges source snapshot and derivatives BEFORE
+          // the in-flight derivative PUT lands.
+          await db.update(schema.agentProfiles).set({ archivedAt: "2026-11-01T00:00:00.000Z" }).where(eq(schema.agentProfiles.id, agent));
+          await refreshPublicProjectionsForTransition(
+            db,
+            { kind: "agent_visibility_changed", agentId: agent, ownerUserId: owner },
+            { store: baseStore },
+          );
+        }
+        await baseStore.putBinary?.(key, bytes, contentType);
+      },
+    };
+    const app = createPublicPlayerRoutes(db, { store: racingStore });
+    await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: "/avatars/personas/full-body-v1/strategic.webp" }).where(eq(schema.agentProfiles.id, agent));
+
+    const profileBody = await (await app.request(`/api/public/agents/${agent}`)).json() as FoundProfile;
+    const versionedUrl = `${profileBody.profile.fullBodyImageUrl!}&w=256`;
+    if (mode === "db-fallback") {
+      baseStore.clear();
+    }
+
+    purgeDuringNextBinaryPut = true;
+    const raced = await app.request(versionedUrl);
+    expect(raced.status).toBe(404);
+    expect(raced.headers.get("cache-control")).toBe("private, no-store");
+    expect(raced.headers.get("content-type")).not.toBe("image/webp");
+    expect(baseStore.binaryKeys()).toEqual([]);
+  }
+});
+
+test("public projection stores support binary get/put and prefix purge across S3 and local FS backends", async () => {
+  const objects = new Map<string, { body: Uint8Array; contentType: string }>();
+  const s3Store = createS3PublicProjectionStore({
+    bucket: "test-data-bucket",
+    client: {
+      async send(command: unknown) {
+        const cmd = command as { constructor: { name: string }; input: Record<string, unknown> };
+        const name = cmd.constructor.name;
+        if (name === "PutObjectCommand") {
+          objects.set(String(cmd.input.Key), {
+            body: new Uint8Array(cmd.input.Body as Buffer),
+            contentType: String(cmd.input.ContentType),
+          });
+          return {};
+        }
+        if (name === "GetObjectCommand") {
+          const item = objects.get(String(cmd.input.Key));
+          if (!item) {
+            const err = new Error("NoSuchKey");
+            err.name = "NoSuchKey";
+            throw err;
+          }
+          return {
+            ContentType: item.contentType,
+            ETag: '"s3-stored-etag"',
+            Body: { async transformToByteArray() { return item.body; } },
+          };
+        }
+        if (name === "ListObjectsV2Command") {
+          const prefix = String(cmd.input.Prefix);
+          const matching = [...objects.keys()].filter(k => k.startsWith(prefix)).map(Key => ({ Key }));
+          return { Contents: matching, IsTruncated: false };
+        }
+        if (name === "DeleteObjectsCommand") {
+          const toDelete = ((cmd.input.Delete as { Objects: Array<{ Key: string }> }).Objects ?? []);
+          for (const { Key } of toDelete) objects.delete(Key);
+          return {};
+        }
+        throw new Error(`Unexpected S3 command ${name}`);
+      },
+    },
+  });
+
+  const payload = new Uint8Array([1, 2, 3, 4]);
+  await s3Store.putBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w256.webp", payload, "image/webp");
+  await s3Store.putBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w800.webp", payload, "image/webp");
+  await s3Store.putBinary!("agents/art-cache/by-id/a2/0123456789abcdef/full-body-w256.webp", payload, "image/webp");
+  const hit = await s3Store.getBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w256.webp");
+  expect(hit?.contentType).toBe("image/webp");
+  expect(hit?.etag).toBe('"s3-stored-etag"');
+  expect([...(hit?.bytes ?? [])]).toEqual([1, 2, 3, 4]);
+  expect(await s3Store.deletePrefix!("agents/art-cache/by-id/a1/")).toBe(2);
+  expect(await s3Store.getBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w256.webp")).toBeNull();
+  expect(await s3Store.getBinary!("agents/art-cache/by-id/a2/0123456789abcdef/full-body-w256.webp")).not.toBeNull();
+
+  const tempDir = path.join(tmpdir(), `house-art-cache-test-${randomUUID()}`);
+  try {
+    const fsStore = createLocalFsPublicProjectionStore(tempDir);
+    await fsStore.putBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w256.webp", payload, "image/webp");
+    const fsHit = await fsStore.getBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w256.webp");
+    expect(fsHit?.contentType).toBe("image/webp");
+    expect([...(fsHit?.bytes ?? [])]).toEqual([1, 2, 3, 4]);
+    await fsStore.deletePrefix!("agents/art-cache/by-id/a1/");
+    expect(await fsStore.getBinary!("agents/art-cache/by-id/a1/0123456789abcdef/full-body-w256.webp")).toBeNull();
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });
 
 test("public agent artwork selects the saved derivative of the currently published body", async () => {

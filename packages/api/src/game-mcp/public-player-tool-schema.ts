@@ -53,7 +53,7 @@ const werewolfRecordSchema = closedObject(werewolfRecordKeys, {
   losses: { type: "integer", minimum: 0 },
   draws: { type: "integer", minimum: 0 },
 });
-const agentBodyPathPattern = "^/api/public/agents/[A-Za-z0-9_-]{1,128}/art\\?kind=full-body$";
+const agentBodyPathPattern = "^/api/public/agents/[A-Za-z0-9_-]{1,128}/art\\?kind=full-body(?:&v=[0-9a-f]{16})?$";
 
 const awardKeys = ["id", "code", "title", "theme", "awardedAt", "sourceSeasonId", "sourceEventId"] as const;
 const awardSchema = closedObject(awardKeys, {
@@ -392,7 +392,15 @@ function assertAgent(value: unknown, index: number): void {
   if (!/^\/agents\/[A-Za-z0-9_-]{1,128}$/.test(agent.profileHref as string)) throw new Error("Invalid public agent link");
   stringValue(agent.name, `${path}.name`);
   nullableString(agent.avatarUrl, `${path}.avatarUrl`);
-  if (agent.fullBodyImageUrl !== null && agent.fullBodyImageUrl !== `/api/public${agent.profileHref}/art?kind=full-body`) {
+  if (
+    agent.fullBodyImageUrl !== null
+    && agent.fullBodyImageUrl !== `/api/public${agent.profileHref}/art?kind=full-body`
+    && !(
+      typeof agent.fullBodyImageUrl === "string"
+      && agent.fullBodyImageUrl.startsWith(`/api/public${agent.profileHref}/art?kind=full-body&v=`)
+      && /^[0-9a-f]{16}$/.test(agent.fullBodyImageUrl.slice(`/api/public${agent.profileHref}/art?kind=full-body&v=`.length))
+    )
+  ) {
     throw new Error("Invalid public full-body artwork link");
   }
   assertWerewolfRecord(agent.werewolfRecord, `${path}.werewolfRecord`);

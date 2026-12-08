@@ -13,11 +13,13 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
@@ -47,6 +49,12 @@ import {
 import { getActiveSeason } from "./seasons.js";
 import type { ParticipationFilter } from "@influence/engine/house-participation";
 import { isValidPublicAgentId } from "./public-agent-profile.js";
+import {
+  agentArtworkCacheKey,
+  agentArtworkCachePrefix,
+  type PublicAgentArtworkKind,
+  type PublicAgentArtworkWidth,
+} from "./public-agent-artwork.js";
 import {
   assertPublicAgentArtworkSourceSnapshot,
   assertPublicAgentProfileSnapshot,
@@ -105,16 +113,33 @@ export interface StoredPublicProjection {
   etag: string;
 }
 
+export interface StoredPublicBinary {
+  bytes: Uint8Array;
+  contentType: string;
+  etag?: string;
+}
+
 export interface PublicProjectionStore {
   readonly backend: "s3" | "local" | "memory" | "disabled";
   get(key: string): Promise<StoredPublicProjection | null>;
   put(key: string, body: string): Promise<{ etag: string }>;
   delete(key: string): Promise<void>;
+  getBinary?(key: string): Promise<StoredPublicBinary | null>;
+  putBinary?(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
+  deleteBinary?(key: string): Promise<void>;
+  deletePrefix?(prefix: string): Promise<number>;
 }
 
 export function computeProjectionEtag(body: string): string {
   const hash = createHash("sha256").update(body, "utf8").digest("hex").slice(0, 32);
   return `"${hash}"`;
+}
+
+function inferBinaryContentType(key: string): string {
+  if (key.endsWith(".webp")) return "image/webp";
+  if (key.endsWith(".png")) return "image/png";
+  if (key.endsWith(".jpg") || key.endsWith(".jpeg")) return "image/jpeg";
+  return "application/octet-stream";
 }
 
 export function matchesIfNoneMatch(headerValue: string | undefined, etag: string): boolean {
@@ -145,6 +170,13 @@ function validateProjectionKey(key: string): void {
   ) {
     throw new Error(`Invalid public projection key: ${key}`);
   }
+}
+
+function validateProjectionPrefix(prefix: string): void {
+  if (!prefix.endsWith("/")) {
+    throw new Error(`Invalid public projection prefix: ${prefix}`);
+  }
+  validateProjectionKey(prefix.slice(0, -1));
 }
 
 function isS3DataStorageConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -251,6 +283,92 @@ export function createS3PublicProjectionStore(options: {
         throw error;
       }
     },
+    async getBinary(key) {
+      validateProjectionKey(key);
+      const bucket = resolveBucket();
+      try {
+        const obj = (await sendCommand(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: `${PUBLIC_PROJECTION_PREFIX}${key}`,
+          }),
+        )) as {
+          Body?: { transformToByteArray(): Promise<Uint8Array> };
+          ContentType?: string;
+          ETag?: string;
+        };
+        if (!obj.Body) return null;
+        const bytes = await obj.Body.transformToByteArray();
+        return {
+          bytes,
+          contentType: obj.ContentType ?? inferBinaryContentType(key),
+          ...(obj.ETag ? { etag: obj.ETag } : {}),
+        };
+      } catch (error) {
+        const code = error && typeof error === "object" && "name" in error
+          ? String((error as { name?: unknown }).name)
+          : "";
+        const status = error && typeof error === "object" && "$metadata" in error
+          ? (error.$metadata as { httpStatusCode?: number }).httpStatusCode
+          : undefined;
+        if (code === "NoSuchKey" || status === 404) return null;
+        throw error;
+      }
+    },
+    async putBinary(key, bytes, contentType) {
+      validateProjectionKey(key);
+      const bucket = resolveBucket();
+      const body = Buffer.from(bytes);
+      await sendCommand(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: `${PUBLIC_PROJECTION_PREFIX}${key}`,
+          Body: body,
+          ContentType: contentType,
+          ChecksumSHA256: createHash("sha256").update(body).digest("base64"),
+        }),
+      );
+    },
+    async deleteBinary(key) {
+      await this.delete(key);
+    },
+    async deletePrefix(prefix) {
+      validateProjectionPrefix(prefix);
+      const bucket = resolveBucket();
+      const fullPrefix = `${PUBLIC_PROJECTION_PREFIX}${prefix}`;
+      let deleted = 0;
+      let continuationToken: string | undefined;
+      do {
+        const listed = (await sendCommand(
+          new ListObjectsV2Command({
+            Bucket: bucket,
+            Prefix: fullPrefix,
+            ContinuationToken: continuationToken,
+          }),
+        )) as {
+          Contents?: Array<{ Key?: string }>;
+          IsTruncated?: boolean;
+          NextContinuationToken?: string;
+        };
+        const keys = (listed.Contents ?? [])
+          .map((item) => item.Key)
+          .filter((item): item is string => typeof item === "string" && item.startsWith(fullPrefix));
+        if (keys.length > 0) {
+          await sendCommand(
+            new DeleteObjectsCommand({
+              Bucket: bucket,
+              Delete: {
+                Objects: keys.map((Key) => ({ Key })),
+                Quiet: true,
+              },
+            }),
+          );
+          deleted += keys.length;
+        }
+        continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined;
+      } while (continuationToken);
+      return deleted;
+    },
   };
 }
 
@@ -296,18 +414,49 @@ export function createLocalFsPublicProjectionStore(baseDir?: string): PublicProj
         if ((error as { code?: string }).code !== "ENOENT") throw error;
       }
     },
+    async getBinary(key) {
+      const filePath = resolveFilePath(key);
+      try {
+        const bytes = new Uint8Array(await readFile(filePath));
+        return {
+          bytes,
+          contentType: inferBinaryContentType(key),
+        };
+      } catch (error) {
+        if ((error as { code?: string }).code === "ENOENT") return null;
+        throw error;
+      }
+    },
+    async putBinary(key, bytes) {
+      const filePath = resolveFilePath(key);
+      await mkdir(path.dirname(filePath), { recursive: true });
+      const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+      await writeFile(tmpPath, bytes);
+      await rename(tmpPath, filePath);
+    },
+    async deleteBinary(key) {
+      await this.delete(key);
+    },
+    async deletePrefix(prefix) {
+      validateProjectionPrefix(prefix);
+      const dirPath = resolveFilePath(prefix.slice(0, -1));
+      await rm(dirPath, { recursive: true, force: true });
+      return 1;
+    },
   };
 }
 
 export interface MemoryPublicProjectionStore extends PublicProjectionStore {
   readonly backend: "memory";
   keys(): string[];
+  binaryKeys(): string[];
   clear(): void;
   size(): number;
 }
 
 export function createMemoryPublicProjectionStore(): MemoryPublicProjectionStore {
   const map = new Map<string, StoredPublicProjection>();
+  const binaryMap = new Map<string, StoredPublicBinary>();
   return {
     backend: "memory",
     async get(key) {
@@ -324,11 +473,45 @@ export function createMemoryPublicProjectionStore(): MemoryPublicProjectionStore
       validateProjectionKey(key);
       map.delete(key);
     },
+    async getBinary(key) {
+      validateProjectionKey(key);
+      const entry = binaryMap.get(key);
+      return entry ? { ...entry, bytes: new Uint8Array(entry.bytes) } : null;
+    },
+    async putBinary(key, bytes, contentType) {
+      validateProjectionKey(key);
+      binaryMap.set(key, { bytes: new Uint8Array(bytes), contentType });
+    },
+    async deleteBinary(key) {
+      validateProjectionKey(key);
+      binaryMap.delete(key);
+    },
+    async deletePrefix(prefix) {
+      validateProjectionPrefix(prefix);
+      let deleted = 0;
+      for (const key of [...map.keys()]) {
+        if (key.startsWith(prefix)) {
+          map.delete(key);
+          deleted++;
+        }
+      }
+      for (const key of [...binaryMap.keys()]) {
+        if (key.startsWith(prefix)) {
+          binaryMap.delete(key);
+          deleted++;
+        }
+      }
+      return deleted;
+    },
     keys() {
       return [...map.keys()].sort();
     },
+    binaryKeys() {
+      return [...binaryMap.keys()].sort();
+    },
     clear() {
       map.clear();
+      binaryMap.clear();
     },
     size() {
       return map.size;
@@ -345,6 +528,14 @@ const DISABLED_PROJECTION_STORE: PublicProjectionStore = {
     return { etag: computeProjectionEtag(body) };
   },
   async delete() {},
+  async getBinary() {
+    return null;
+  },
+  async putBinary() {},
+  async deleteBinary() {},
+  async deletePrefix() {
+    return 0;
+  },
 };
 
 let customStoreForTests: PublicProjectionStore | null = null;
@@ -1209,6 +1400,97 @@ export async function backfillPublicAgentArtworkSourceInStore(
 ): Promise<PublicAgentArtworkSourceSnapshot | null> {
   const store = options.store ?? activePublicProjectionStore();
   return backfillPublicAgentArtworkSource(db, store, agentId, options.now?.() ?? new Date());
+}
+
+export async function readPublicAgentArtworkDerivativeFromStore(
+  agentId: string,
+  version: string,
+  kind: PublicAgentArtworkKind,
+  width: PublicAgentArtworkWidth,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<StoredPublicBinary | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled" || !store.getBinary) return null;
+  const key = agentArtworkCacheKey(agentId, version, kind, width);
+  try {
+    return await store.getBinary(key);
+  } catch (error) {
+    console.warn("[public-projections] Artwork derivative cache read failed; falling back to render", {
+      key,
+      backend: store.backend,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+export async function writePublicAgentArtworkDerivativeInStore(
+  agentId: string,
+  version: string,
+  kind: PublicAgentArtworkKind,
+  width: PublicAgentArtworkWidth,
+  bytes: Uint8Array,
+  contentType: string,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<boolean> {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled" || !store.putBinary) return false;
+  const key = agentArtworkCacheKey(agentId, version, kind, width);
+  try {
+    await store.putBinary(key, bytes, contentType);
+    return true;
+  } catch (error) {
+    console.warn("[public-projections] Artwork derivative cache write failed; continuing with response", {
+      key,
+      backend: store.backend,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return true;
+  }
+}
+
+export async function deletePublicAgentArtworkDerivativeInStore(
+  agentId: string,
+  version: string,
+  kind: PublicAgentArtworkKind,
+  width: PublicAgentArtworkWidth,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<void> {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled") return;
+  const key = agentArtworkCacheKey(agentId, version, kind, width);
+  try {
+    if (store.deleteBinary) {
+      await store.deleteBinary(key);
+    } else {
+      await store.delete(key);
+    }
+  } catch (error) {
+    console.warn("[public-projections] Artwork derivative cache cleanup failed", {
+      key,
+      backend: store.backend,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+export async function purgePublicAgentArtworkCacheInStore(
+  agentId: string,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<number> {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled" || !store.deletePrefix) return 0;
+  const prefix = agentArtworkCachePrefix(agentId);
+  try {
+    return await store.deletePrefix(prefix);
+  } catch (error) {
+    console.warn("[public-projections] Artwork derivative cache purge failed", {
+      prefix,
+      backend: store.backend,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return 0;
+  }
 }
 
 export async function readPublicPlayerProfileSnapshot(
