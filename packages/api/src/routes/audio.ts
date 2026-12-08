@@ -3,7 +3,7 @@ import { eq, inArray, or } from "drizzle-orm";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { audioRange, readAudioPublication, readPublishedAudioBytes } from "../services/audio-publication.js";
-import { hasLiveAudioTrack } from "../services/audio-frontier.js";
+import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import { readPayload, type StoredPayload } from "../services/payload-storage.js";
 import {
   buildAndWriteCompletedGameViewProjection,
@@ -95,16 +95,9 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
               viewName,
               async (readDb) => {
                 const publication = await readAudioPublication(readDb, idOrSlug, typedAudience, includeThinking);
-                const liveTrack = await hasLiveAudioTrack(readDb, game.id);
-                const activeTrackRows = publication === null
-                  ? await readDb
-                      .select({ status: schema.gameAudioTracks.status })
-                      .from(schema.gameAudioTracks)
-                      .where(eq(schema.gameAudioTracks.gameId, game.id))
-                  : [];
-                const audioInFlight = liveTrack || activeTrackRows.some(r => r.status === "queued" || r.status === "running");
+                const settled = await isCompletedGameAudioSettled(readDb, game);
                 const versionPayloads: Record<string, StoredPayload<Buffer>> = {};
-                if (!audioInFlight) {
+                if (settled) {
                   const versionIds = publication ? [...new Set(publication.clips.map(clip => clip.versionId))] : [];
                   if (versionIds.length > 0) {
                     const versionRows = await readDb
@@ -120,7 +113,7 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
                 }
                 return {
                   payload: { publication, versionPayloads } satisfies AudioViewPayload,
-                  shouldCache: !audioInFlight,
+                  shouldCache: settled,
                 };
               },
               storeOptions,

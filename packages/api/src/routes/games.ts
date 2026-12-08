@@ -2,7 +2,7 @@ import {CURRENT_INFLUENCE_GAME_SCHEMA_VERSION} from "@influence/engine/influence
 import {readHistoricalHouseResults} from "../services/house-result-association.js";
 import { CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION } from "@influence/engine/influence-decision-speech";
 import { houseFullBodyUrl } from "@influence/engine/house-character-art";
-import { audioReadySequence, hasLiveAudioTrack } from "../services/audio-frontier.js";
+import { audioReadySequence, isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import { readGamePresentation } from "../services/game-presentation.js";
 import { allianceSessionPresentation } from "@influence/engine/alliance-introductions";
 import { CURRENT_EMPOWER_REVOTE_VERSION, resolveEmpowerRevoteVersion } from "@influence/engine/empower-revote-rules";
@@ -1352,7 +1352,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (
         isFullUnpaged
         && game.status === "completed"
-        && (audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(db, game.id))))
+        && (await isCompletedGameAudioSettled(db, game))
       ) {
         await writeCompletedGameViewProjection(db, game, "transcript", entries, storeOptions);
       }
@@ -1409,8 +1409,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
             async (readDb) => {
               const built = await readGamePresentation(readDb, idOrSlug, afterSequence);
               if (!built) return { payload: null, shouldCache: false };
-              const audioReady = await audioReadySequence(readDb, game.id, game.config);
-              const shouldCache = audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(readDb, game.id)));
+              const shouldCache = await isCompletedGameAudioSettled(readDb, game);
               return { payload: built, shouldCache };
             },
             storeOptions,
@@ -1490,8 +1489,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
                 limit,
               });
               if (!built) return { payload: null, shouldCache: false };
-              const audioReady = await audioReadySequence(readDb, game.id, game.config);
-              const shouldCache = audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(readDb, game.id)));
+              const shouldCache = await isCompletedGameAudioSettled(readDb, game);
               return { payload: built, shouldCache };
             },
             storeOptions,

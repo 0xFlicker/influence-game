@@ -24,11 +24,12 @@ import { createVisualReplayProductionRoutes } from "../routes/visual-replay-prod
 import { createWatchIntelligenceRoutes } from "../routes/watch-intelligence.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
+import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import {
   flushPendingCloudDispatches,
   setCloudJobTransportForTests,
 } from "../services/cloud-job-dispatcher.js";
-import { storeFields, storeImage } from "../services/payload-storage.js";
+import { storeFields, storeImage, storeJson } from "../services/payload-storage.js";
 import { requestPostgameMedia } from "../services/postgame-media-coordinator.js";
 import { hashPostgameMediaToken } from "../services/postgame-media-worker-auth.js";
 import { failPostgameMediaAttempt } from "../services/postgame-media-worker.js";
@@ -1234,5 +1235,78 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     };
     expect(nextBody.scenes[0]?.imageUrl).toContain(replacementArtifact);
     expect(nextBody.scenes[0]?.publicationRevision).toBe(1);
+  });
+
+  test("caches audio and transcript projections for completed games with settled live-mode audio, while withholding unsettled tracks", async () => {
+    await seedPublicHouseData();
+    await db
+      .update(schema.games)
+      .set({
+        config: JSON.stringify({
+          visibility: "public",
+          audioMode: true,
+          providerManifest: [{ catalogId: DEFAULT_MODEL_CATALOG_ID }],
+        }),
+      })
+      .where(eq(schema.games.id, GAME_UUID));
+
+    const voices = await storeJson({ house: { voiceId: "eve", label: "House" } });
+    const manifest = await storeJson({
+      version: 1,
+      gameId: GAME_UUID,
+      throughEventSequence: 5,
+      lines: [],
+    });
+
+    // 1. Live track still behind throughEventSequence -> NOT settled, must not cache.
+    const [track] = await db
+      .insert(schema.gameAudioTracks)
+      .values({
+        gameId: GAME_UUID,
+        mode: "live",
+        status: "ready",
+        active: true,
+        voices: voices as never,
+        manifest: manifest as never,
+        budgetUsd: 1,
+        throughEventSequence: 5,
+        readyEventSequence: 3,
+      })
+      .returning({ id: schema.gameAudioTracks.id });
+
+    const audioApp = createAudioRoutes(db, { store });
+    const gamesApp = createGameRoutes(db, { store });
+
+    expect(await isCompletedGameAudioSettled(db, { id: GAME_UUID, gameKind: "influence", config: { audioMode: true } })).toBe(false);
+    expect((await audioApp.request("http://localhost/api/games/gilded-alibi/audio?audience=public&thinking=off")).status).toBe(200);
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "audio-public-off"))).toBeNull();
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi/transcript")).status).toBe(200);
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "transcript"))).toBeNull();
+
+    // 2. Once the live track's readyEventSequence catches up, it IS settled and populates projections.
+    await db
+      .update(schema.gameAudioTracks)
+      .set({ readyEventSequence: 5 })
+      .where(eq(schema.gameAudioTracks.id, track!.id));
+
+    expect(await isCompletedGameAudioSettled(db, { id: GAME_UUID, gameKind: "influence", config: { audioMode: true } })).toBe(true);
+    expect((await audioApp.request("http://localhost/api/games/gilded-alibi/audio?audience=public&thinking=off")).status).toBe(200);
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi/transcript")).status).toBe(200);
+
+    // Subsequent requests hit S3 with 0 DB queries!
+    const zeroDb = throwingDbProxy();
+    const hitAudio = await createAudioRoutes(zeroDb, { store }).request(
+      "http://localhost/api/games/gilded-alibi/audio?audience=public&thinking=off",
+    );
+    expect(hitAudio.status).toBe(200);
+    expect(hitAudio.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitAudio.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    const hitTranscript = await createGameRoutes(zeroDb, { store }).request(
+      "http://localhost/api/games/gilded-alibi/transcript",
+    );
+    expect(hitTranscript.status).toBe(200);
+    expect(hitTranscript.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitTranscript.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
   });
 });

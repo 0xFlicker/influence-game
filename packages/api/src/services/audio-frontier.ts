@@ -1,4 +1,4 @@
-import {and,eq,or} from "drizzle-orm";
+import {and,eq,or,sql} from "drizzle-orm";
 import {schema,type DrizzleDB} from "../db/index.js";
 /** Viewer reads may advance only through audio that is durably ready. */
 export async function audioReadySequence(
@@ -19,4 +19,60 @@ export async function audioReadySequence(
 export async function hasLiveAudioTrack(db: Pick<DrizzleDB,"select">,gameId:string) {
   const [track]=await db.select({id:schema.gameAudioTracks.id}).from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.gameId,gameId),eq(schema.gameAudioTracks.mode,"live"),eq(schema.gameAudioTracks.active,true)));
   return Boolean(track);
+}
+
+/**
+ * Returns true when a completed game's audio publication frontier is settled
+ * and safe to persist into S3 completed-game projections (`audio-*`,
+ * `transcript`, `presentation`, `replay-frames-*`).
+ */
+export async function isCompletedGameAudioSettled(
+  db: Pick<DrizzleDB, "select">,
+  game: { id: string; gameKind: string; config?: string | Record<string, unknown> },
+): Promise<boolean> {
+  const tracks = await db
+    .select({
+      mode: schema.gameAudioTracks.mode,
+      status: schema.gameAudioTracks.status,
+      active: schema.gameAudioTracks.active,
+      readyEventSequence: schema.gameAudioTracks.readyEventSequence,
+      throughEventSequence: schema.gameAudioTracks.throughEventSequence,
+    })
+    .from(schema.gameAudioTracks)
+    .where(eq(schema.gameAudioTracks.gameId, game.id));
+
+  if (tracks.some((t) => t.status === "queued" || t.status === "running")) {
+    return false;
+  }
+
+  const active = tracks.find((t) => t.active);
+  if (!active) {
+    const parsedConfig =
+      typeof game.config === "string"
+        ? (JSON.parse(game.config) as { audioMode?: boolean })
+        : (game.config as { audioMode?: boolean } | undefined);
+    return parsedConfig?.audioMode !== true;
+  }
+
+  if (active.status !== "ready" || active.readyEventSequence < active.throughEventSequence) {
+    return false;
+  }
+
+  if (active.mode === "live") {
+    const [latest] = game.gameKind === "werewolf"
+      ? await db
+          .select({ maxSeq: sql<number | null>`max(${schema.werewolfEvents.sequence})` })
+          .from(schema.werewolfEvents)
+          .where(eq(schema.werewolfEvents.gameId, game.id))
+      : await db
+          .select({ maxSeq: sql<number | null>`max(${schema.gameEvents.sequence})` })
+          .from(schema.gameEvents)
+          .where(eq(schema.gameEvents.gameId, game.id));
+    const latestSeq = Number(latest?.maxSeq ?? 0);
+    if (active.readyEventSequence < latestSeq) {
+      return false;
+    }
+  }
+
+  return true;
 }

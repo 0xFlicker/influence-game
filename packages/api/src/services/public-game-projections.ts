@@ -625,26 +625,30 @@ export async function readPublicChampionshipSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const event = await readChampionship(db, trimmed);
+  const now = options.now?.() ?? new Date();
+  let event = await readChampionship(db, trimmed);
   if (!event) return null;
 
-  const eventSlug = event.slug;
-  if (store.backend !== "disabled" && isSafeSlug(eventSlug)) {
-    const doc: PublicChampionshipDocumentSnapshot = {
-      schemaVersion: 1,
-      generatedAt: (options.now?.() ?? new Date()).toISOString(),
-      slug: eventSlug,
-      event,
-    };
-    await withChampionshipProjectionLock(db, event.id, async (tx) => {
+  if (store.backend !== "disabled" && isSafeSlug(event.slug)) {
+    const lockedEvent = await withChampionshipProjectionLock(db, event.id, async (tx) => {
       const [fresh] = await tx
         .select({ slug: schema.championshipEvents.slug, published: schema.championshipEvents.published })
         .from(schema.championshipEvents)
-        .where(eq(schema.championshipEvents.id, event.id))
+        .where(eq(schema.championshipEvents.id, event!.id))
         .limit(1);
-      if (!fresh?.published || !isSafeSlug(fresh.slug)) return;
+      if (!fresh?.published || !isSafeSlug(fresh.slug)) return null;
+      const freshEvent = await readChampionship(tx as unknown as DrizzleDB, fresh.slug);
+      if (!freshEvent) return null;
+      const doc: PublicChampionshipDocumentSnapshot = {
+        schemaVersion: 1,
+        generatedAt: now.toISOString(),
+        slug: fresh.slug,
+        event: freshEvent,
+      };
       await storePutJson(store, GAME_PROJECTION_KEYS.championshipBySlug(fresh.slug), doc);
+      return freshEvent;
     });
+    if (lockedEvent) event = lockedEvent;
   }
   const body = JSON.stringify(event);
   return {
