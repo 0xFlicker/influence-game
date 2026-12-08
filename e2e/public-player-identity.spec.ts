@@ -1507,7 +1507,7 @@ test.describe("local public player identity", () => {
     }
   });
 
-  test("dashboard and owned agent profile lead to one assistant request", async ({ browser }) => {
+  test("dashboard and owned agent profile lead to one assistant request", async ({ browser }, testInfo) => {
     test.setTimeout(120_000);
     const context = await authenticatedContext(browser, fixture.completeJwt);
     const page = await context.newPage();
@@ -1529,12 +1529,12 @@ test.describe("local public player identity", () => {
       await expect(page.getByTestId("owner-learning-activation")).toContainText("Vesper E2E");
       await expect(page.getByRole("heading", { name: "Recent Result" })).toHaveCount(0);
       await expect(page.getByRole("heading", { name: "Daily Free" })).toHaveCount(0);
-      await page.screenshot({ path: "/private/tmp/house-dashboard-desktop.png", fullPage: true });
+      await page.screenshot({ path: testInfo.outputPath("house-dashboard-desktop.png"), fullPage: true });
       await page.getByRole("button", { name: /Settings/ }).click();
       await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
       const settings = page.getByRole("dialog", { name: "Settings" });
       await expect(settings.getByRole("heading", { name: "Sign-in methods" })).toBeVisible();
-      await page.screenshot({ path: "/private/tmp/house-dashboard-settings.png" });
+      await page.screenshot({ path: testInfo.outputPath("house-dashboard-settings.png") });
       const passwordAction = settings.getByRole("button", { name: /Add email\/password|Reset password/ });
       if (await passwordAction.count()) {
         await passwordAction.click();
@@ -1548,7 +1548,7 @@ test.describe("local public player identity", () => {
       }
       await page.setViewportSize({ width: 390, height: 844 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await page.screenshot({ path: "/private/tmp/house-dashboard-mobile.png", fullPage: true });
+      await page.screenshot({ path: testInfo.outputPath("house-dashboard-mobile.png"), fullPage: true });
       await page.getByRole("link", { name: "Vesper E2E", exact: true }).first().click();
       const bar = page.getByRole("textbox", { name: /Describe an update to Vesper E2E/ });
       await expect(bar).toBeVisible({ timeout: 30_000 });
