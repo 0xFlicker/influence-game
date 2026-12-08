@@ -16,9 +16,9 @@ import { readWerewolfThinking } from "../services/werewolf-thinking.js";
 import { createWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, readWerewolfLobby, startWerewolfLobby } from "../services/werewolf-lobbies.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  mergeCompletedGameViewMapProjection,
   readCompletedGameViewProjection,
   refreshPublicProjectionsBestEffort,
-  writeCompletedGameViewProjection,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { PROJECTION_HEADER } from "./public-snapshots.js";
@@ -224,15 +224,19 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
           .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, gameKey), eq(schema.games.slug, gameKey))))
           .limit(1);
         if (gameRow && gameRow.status === "completed") {
-          const prevMap = cachedMap?.gameId === gameRow.id ? cachedMap.payload : {};
-          const nextMap: CachedWerewolfCharacterMap = {
-            ...prevMap,
-            [player]: {
-              ...(prevMap[player] ?? {}),
-              [imageKind]: image ?? null,
-            },
-          };
-          await writeCompletedGameViewProjection(db, gameRow, "werewolf-characters", nextMap, storeOptions);
+          await mergeCompletedGameViewMapProjection<CachedWerewolfCharacterMap[string]>(
+            db,
+            gameRow,
+            "werewolf-characters",
+            (existing) => ({
+              ...existing,
+              [player]: {
+                ...(existing[player] ?? {}),
+                [imageKind]: image ?? null,
+              },
+            }),
+            storeOptions,
+          );
         }
         if (!image) {
           c.header(PROJECTION_HEADER, "miss");

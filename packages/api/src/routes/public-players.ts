@@ -33,6 +33,7 @@ import {
   readPublicAgentArtworkSourceFromStore,
   readPublicAgentCardSnapshot,
   readPublicAgentProfileSnapshot,
+  readPublicPlayerHistoryFirstPageSnapshot,
   readPublicPlayerProfileSnapshot,
   writePublicAgentArtworkDerivativeInStore,
   type PublicProjectionStore,
@@ -96,14 +97,30 @@ export function createPublicPlayerRoutes(
     const rawCursor = c.req.query("cursor");
     const cursor = rawCursor === undefined ? null : parseHistoryCursor(rawCursor);
     if (rawCursor !== undefined && cursor?.gameKind !== kind) return c.json({ error: "Invalid history cursor" }, 400);
-    const player = await resolvePublicPlayer(db, c.req.param("identifier"));
-    if (!player) return c.notFound();
     try {
+      if (rawCursor === undefined) {
+        const result = await readPublicPlayerHistoryFirstPageSnapshot(
+          db,
+          c.req.param("identifier"),
+          kind,
+          readOptions,
+        );
+        c.header(PROJECTION_HEADER, result.source);
+        c.header(DATABASE_STATE_HEADER, result.dbState);
+        if (result.status === "not_found") return c.notFound();
+        c.header("Content-Type", "application/json; charset=utf-8");
+        return c.body(result.body, 200);
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const player = await resolvePublicPlayer(db, c.req.param("identifier"));
+      if (!player) return c.notFound();
       const page = await readHouseParticipationPage(db, player.internalUserId, 20, cursor, kind, { publicOnly: true });
       return c.json({ identity: player.identity, ...page });
     } catch (error) {
       if (error instanceof HistoryPageUnavailable) return c.json({ error: error.message }, 503);
-      throw error;
+      return handleWakeError(c, error);
     }
   });
 

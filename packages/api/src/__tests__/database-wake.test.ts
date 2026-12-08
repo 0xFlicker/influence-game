@@ -188,7 +188,7 @@ describe("serverless Aurora database wake middleware", () => {
     });
 
     const [historyRes, meRes] = await Promise.all([
-      app.request("http://localhost/api/players/p1/history"),
+      app.request("http://localhost/api/players/p1/history?cursor=c1"),
       app.request("http://localhost/api/auth/me", {
         headers: { Authorization: "Bearer test-token" },
       }),
@@ -202,7 +202,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(probes).toBe(3);
 
     // Warm follow-up within staleAfterMs executes with zero extra readiness probes.
-    const warmRes = await app.request("http://localhost/api/players/p1/history");
+    const warmRes = await app.request("http://localhost/api/players/p1/history?cursor=c1");
     expect(warmRes.status).toBe(200);
     expect(warmRes.headers.get(DATABASE_STATE_HEADER)).toBe("warm");
     expect(probes).toBe(3);
@@ -259,7 +259,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(probes).toBe(0);
 
     // First DB-backed request probes once.
-    expect((await app.request("http://localhost/api/players/p1/history")).status).toBe(200);
+    expect((await app.request("http://localhost/api/players/p1/history?cursor=c1")).status).toBe(200);
     expect(probes).toBe(1);
     expect(await (await app.request("http://localhost/api/wake-status")).json()).toEqual({
       status: "ok",
@@ -269,12 +269,12 @@ describe("serverless Aurora database wake middleware", () => {
 
     // Request before staleAfterMs reuses warm readiness.
     currentTime += 40_000;
-    expect((await app.request("http://localhost/api/players/p1/history")).status).toBe(200);
+    expect((await app.request("http://localhost/api/players/p1/history?cursor=c1")).status).toBe(200);
     expect(probes).toBe(1);
 
     // Request after staleAfterMs re-validates.
     currentTime += 60_000;
-    expect((await app.request("http://localhost/api/players/p1/history")).status).toBe(200);
+    expect((await app.request("http://localhost/api/players/p1/history?cursor=c1")).status).toBe(200);
     expect(probes).toBe(2);
 
     // Refresh cookie on /api/auth/refresh DOES wake proactively after staleAfterMs.
@@ -302,7 +302,7 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const res = await app.request("http://localhost/api/players/p1/history");
+    const res = await app.request("http://localhost/api/players/p1/history?cursor=c1");
     expect(res.status).toBe(503);
     expect(res.headers.get("Retry-After")).toBe("3");
     expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -346,7 +346,7 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const first = await app.request("http://localhost/api/players/p1/history");
+    const first = await app.request("http://localhost/api/players/p1/history?cursor=c1");
     expect(first.status).toBe(503);
     expect(first.headers.get(FAILURE_HEADER)).toBe("app_unavailable");
     expect(await first.json()).toMatchObject({
@@ -356,7 +356,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(probes).toBe(1);
 
     // Invalidation forces the next request to re-verify readiness before running the route.
-    const second = await app.request("http://localhost/api/players/p1/history");
+    const second = await app.request("http://localhost/api/players/p1/history?cursor=c1");
     expect(second.status).toBe(200);
     expect(probes).toBe(2);
   });
@@ -374,7 +374,7 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const res = await app.request("http://localhost/api/players/p1/history");
+    const res = await app.request("http://localhost/api/players/p1/history?cursor=c1");
     expect(res.status).toBe(500);
     expect(res.headers.get(FAILURE_HEADER)).toBe("app_error");
   });
@@ -394,7 +394,7 @@ describe("serverless Aurora database wake middleware", () => {
       },
     });
 
-    const pending = app.request("http://localhost/api/players/p1/history");
+    const pending = app.request("http://localhost/api/players/p1/history?cursor=c1");
     await Promise.resolve();
     const statusDuringWake = await app.request("http://localhost/api/wake-status");
     expect(statusDuringWake.status).toBe(200);
@@ -478,9 +478,15 @@ describe("serverless Aurora database wake middleware", () => {
     expect(await wake.ensureReady()).toBe("warm");
     expect(probes).toBe(1);
 
-    // Deep player history pagination and authenticated /api/free-queue wake proactively when cold.
+    // First-page player history checks S3 first (deferred); deep cursor pagination
+    // and authenticated /api/free-queue wake proactively when cold.
     wake.invalidate();
-    const historyRes = await app.request("http://localhost/api/players/p1/history");
+    const firstPageHistoryRes = await app.request("http://localhost/api/players/p1/history");
+    expect(firstPageHistoryRes.status).toBe(200);
+    expect(probes).toBe(1);
+
+    wake.invalidate();
+    const historyRes = await app.request("http://localhost/api/players/p1/history?cursor=abc");
     expect(historyRes.status).toBe(200);
     expect(probes).toBe(2);
 
@@ -540,7 +546,19 @@ describe("serverless Aurora database wake middleware", () => {
       hasRefreshCookie: false,
       uaClass: "browser",
     });
-    expect(JSON.stringify(events[1])).not.toContain("season-99");
+    // 3. Internal Next.js SSR fetches (`HouseWebSSR/1.0`) classify cleanly as `ssr`, not `mcp`.
+    wake.invalidate();
+    const res3 = await app.request("http://localhost/api/seasons/season-99?miss=1", {
+      headers: { "User-Agent": "HouseWebSSR/1.0" },
+    });
+    expect(res3.status).toBe(200);
+    expect(events).toHaveLength(3);
+    expect(events[2]).toMatchObject({
+      trigger: "deferred_miss",
+      dbState: "woken",
+      route: "/api/seasons/:slug",
+      uaClass: "ssr",
+    });
   });
 
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {

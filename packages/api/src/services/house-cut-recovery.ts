@@ -6,6 +6,7 @@ import { userHasAnyRole } from "../db/rbac.js";
 import { HouseInspectionError } from "./house-game-access.js";
 import { isViewerGame } from "./game-visibility.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { loadPayloads, storeFields } from "./payload-storage.js";
 import { loadHouseCutSourceInTx } from "./house-cut-source.js";
 
@@ -60,9 +61,12 @@ export async function backfillHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inp
     await tx.insert(schema.houseCutJobs).values({ gameId: game.id, audience }).onConflictDoNothing();
     const [job] = await tx.select({ id: schema.houseCutJobs.id, status: schema.houseCutJobs.status }).from(schema.houseCutJobs)
       .where(and(eq(schema.houseCutJobs.gameId, game.id), eq(schema.houseCutJobs.audience, audience)));
-    return job!;
-  }).then((job) => {
-    if (job.status === "queued") fireAndForgetAsyncJob("house_cut", job.id);
+    return { ...job!, gameId: game.id };
+  }).then(async ({ gameId, ...job }) => {
+    if (job.status === "queued") {
+      fireAndForgetAsyncJob("house_cut", job.id);
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
+    }
     return job;
   });
 }
@@ -100,9 +104,12 @@ export async function recoverHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inpu
       requestedBy: userId, requestedAt: new Date().toISOString() };
     await tx.update(schema.houseCutJobs).set(await storeFields({ source, journal, status: "queued" as const, failure: null,
       leaseToken: null, leaseUntil: null, updatedAt: new Date() }, { source: "json-gzip", journal: "json-gzip" })).where(eq(schema.houseCutJobs.id, job.id));
-    return { id: job.id, status: "queued" as const };
-  }).then((result) => {
-    if (result.status === "queued") fireAndForgetAsyncJob("house_cut", result.id);
+    return { id: job.id, status: "queued" as const, gameId: game.id };
+  }).then(async ({ gameId, ...result }) => {
+    if (result.status === "queued") {
+      fireAndForgetAsyncJob("house_cut", result.id);
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
+    }
     return result;
   });
 }

@@ -69,6 +69,7 @@ import {
   PROFILE_PROJECTION_KEYS,
   readPublicAgentCardSnapshot as readAgentCardFromStore,
   readPublicAgentProfileSnapshot as readAgentProfileFromStore,
+  readPublicPlayerHistoryFirstPageSnapshot as readPlayerHistoryFirstPageFromStore,
   readPublicPlayerProfileSnapshot as readPlayerProfileFromStore,
   refreshAgentProfileProjection,
   refreshPlayerProfileProjection,
@@ -91,8 +92,10 @@ import {
   defaultCanonicalCollectionSpecs,
   deletePublicAgentImagePointerFromStore,
   GAME_PROJECTION_KEYS,
+  mergeCompletedGameViewMapToStore,
   purgeCompletedGameIdentityViewsForAgents,
   purgeCompletedGameViewProjections,
+  readCompletedGameEntryMetadataFromStore,
   readCompletedGameViewFromStore,
   readPublicAgentImagePointerFromStore,
   readPublicAwardDefinitionsSnapshot as readAwardDefinitionsFromStore,
@@ -1507,6 +1510,14 @@ export async function readPublicShareLinkProjection(
   return readShareLinkFromStore(db, code, { ...options, store });
 }
 
+export async function readCompletedGameEntryMetadataProjection(
+  idOrSlug: string,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return readCompletedGameEntryMetadataFromStore(store, idOrSlug);
+}
+
 export async function readCompletedGameViewProjection<T>(
   idOrSlug: string,
   view: CompletedGameViewName,
@@ -1527,11 +1538,22 @@ export async function writeCompletedGameViewProjection<T>(
   return writeCompletedGameViewToStore(db, store, game, view, payload, options.now?.() ?? new Date());
 }
 
+export async function mergeCompletedGameViewMapProjection<V>(
+  db: DrizzleDB,
+  game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+  view: CompletedGameViewName,
+  mergeEntries: (existing: Record<string, V>) => Record<string, V>,
+  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+): Promise<boolean> {
+  const store = options.store ?? activePublicProjectionStore();
+  return mergeCompletedGameViewMapToStore(db, store, game, view, mergeEntries, options.now?.() ?? new Date());
+}
+
 export async function buildAndWriteCompletedGameViewProjection<T>(
   db: DrizzleDB,
   game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
   view: CompletedGameViewName,
-  build: (tx: DrizzleDB) => Promise<{ payload: T; shouldCache?: boolean }>,
+  build: (tx: DrizzleDB) => Promise<{ payload: T; shouldCache?: boolean; additionalViews?: readonly CompletedGameViewName[] }>,
   options: Pick<ReadProjectionOptions, "store" | "now"> = {},
 ): Promise<T> {
   const store = options.store ?? activePublicProjectionStore();
@@ -1723,6 +1745,19 @@ export async function readPublicPlayerProfileSnapshot(
 ) {
   const store = options.store ?? activePublicProjectionStore();
   return readPlayerProfileFromStore(db, identifier, gameKind, {
+    ...options,
+    store,
+  });
+}
+
+export async function readPublicPlayerHistoryFirstPageSnapshot(
+  db: DrizzleDB,
+  identifier: string,
+  gameKind: ParticipationFilter = "all",
+  options: ReadProjectionOptions = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return readPlayerHistoryFirstPageFromStore(db, identifier, gameKind, {
     ...options,
     store,
   });
@@ -2242,7 +2277,10 @@ async function invalidateStaleKeysAfterFailure(
   };
   const addPlayerPublicId = (publicId: string | null | undefined) => {
     const normalized = normalizePublicPlayerUuid(publicId);
-    if (normalized) keys.add(PROJECTION_KEYS.playerProfileByPublicId(normalized));
+    if (normalized) {
+      keys.add(PROJECTION_KEYS.playerProfileByPublicId(normalized));
+      keys.add(PROJECTION_KEYS.playerHistoryByPublicId(normalized));
+    }
   };
   const addPlayerHandle = (handle: string | null | undefined) => {
     const normalized = normalizePublicPlayerHandleKey(handle);

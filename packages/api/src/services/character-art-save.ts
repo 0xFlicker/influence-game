@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { storePublicCharacterImage } from "../lib/storage.js";
 import { payloadHash, readPayload, type StoredPayload } from "./payload-storage.js";
@@ -51,6 +51,9 @@ export async function saveReadyCharacterArt(db: DrizzleDB, jobId: string) {
         }
         await tx.update(schema.characterCutouts).set({ artSavedAt: new Date(), saveError: null }).where(eq(schema.characterCutouts.id, jobId));
       });
+      for (const gameId of new Set(privateForms.map((form) => form.gameId))) {
+        await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
+      }
       return { saved: privateForms.length };
     }
     const transparentUrl = await publishCharacterArt(job.image);
@@ -60,17 +63,24 @@ export async function saveReadyCharacterArt(db: DrizzleDB, jobId: string) {
       await tx.update(schema.characterCutouts).set({ artSavedAt: new Date(), saveError: null }).where(eq(schema.characterCutouts.id, jobId));
     });
     const demands = await db
-      .selectDistinct({ agentProfileId: schema.characterCutoutDemands.agentProfileId })
+      .selectDistinct({
+        agentProfileId: schema.characterCutoutDemands.agentProfileId,
+        gameId: schema.characterCutoutDemands.gameId,
+      })
       .from(schema.characterCutoutDemands)
-      .where(and(eq(schema.characterCutoutDemands.cutoutId, jobId), isNotNull(schema.characterCutoutDemands.agentProfileId)))
+      .where(eq(schema.characterCutoutDemands.cutoutId, jobId))
       .catch(() => []);
-    for (const demand of demands) {
-      if (demand.agentProfileId) {
-        await refreshPublicProjectionsBestEffort(db, {
-          kind: "agent_profile_updated",
-          agentId: demand.agentProfileId,
-        });
-      }
+    for (const agentId of new Set(demands.map((d) => d.agentProfileId).filter((v): v is string => Boolean(v)))) {
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "agent_profile_updated",
+        agentId,
+      });
+    }
+    for (const gameId of new Set(demands.map((d) => d.gameId).filter((v): v is string => Boolean(v)))) {
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId,
+      });
     }
     return { saved: 1 };
   } catch (error) {

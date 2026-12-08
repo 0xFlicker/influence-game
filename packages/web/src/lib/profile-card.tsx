@@ -21,7 +21,7 @@ async function artwork(id: string, kind: "body" | "portrait"): Promise<string | 
   const url = resolveServerApiUrl(`/api/public/agents/${encodeURIComponent(id)}/art?kind=${kind}`);
   const response = await fetch(url, {
     cache: "no-store",
-    headers: getServerApiEdgeHeaders(),
+    headers: { "User-Agent": "HouseWebSSR/1.0", ...getServerApiEdgeHeaders() },
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   });

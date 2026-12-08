@@ -29,7 +29,7 @@ async function portrait(slug: string, id: string, cutout: boolean): Promise<stri
   try {
     response = await fetch(resolveServerApiUrl(path), {
       cache: "no-store",
-      headers: getServerApiEdgeHeaders(),
+      headers: { "User-Agent": "HouseWebSSR/1.0", ...getServerApiEdgeHeaders() },
       redirect: "error",
       signal: AbortSignal.timeout(8_000),
     });
