@@ -374,7 +374,8 @@ test.describe("local public player identity", () => {
         });
         await page.goto(`${servers.webUrl}/games/selector-fixture`, { waitUntil: "networkidle" });
         await spotlight.click();
-        await expect(selector.getByRole("alert")).toContainText("Please retry");
+        await expect(selector.getByRole("alert")).toContainText("Request failed (HTTP 503).");
+        await expect(selector.getByText("Please retry", { exact: false })).toHaveCount(0);
         listFails = false;
         await selector.getByRole("button", { name: "Try again" }).click();
         await expect(selector.getByRole("radio")).toHaveCount(8);
@@ -754,7 +755,7 @@ test.describe("local public player identity", () => {
       await expect(page.getByRole("link", { name: "← All games" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Join with an agent" })).toHaveCount(0);
       lobby.resolve();
-      await expect(page.getByRole("main").getByRole("alert")).toHaveText("Could not open this game");
+      await expect(page.getByRole("main").getByRole("alert").getByRole("heading", { name: "Could not open this game", exact: true })).toBeVisible();
       await expect(page.getByText("Upstream unavailable", { exact: false })).toHaveCount(0);
       retryingLobby = true;
       await page.getByRole("button", { name: "Try again", exact: true }).tap();
@@ -1202,7 +1203,7 @@ test.describe("local public player identity", () => {
         await expect(page.getByRole("button", { name: "Assistant working", exact: true })).toBeDisabled();
         await expect(composer).toHaveValue("");
         await expect(composer).toBeVisible();
-        await expect(composer).toBeDisabled();
+        await expect(composer).toHaveAttribute("data-updating", "true");
         await expect(page.getByText("Visual ingredients", { exact: true })).toBeVisible();
         await expect(page.getByRole("button", { name: `Remove ${formLabel} ingredient`, exact: true })).toBeDisabled();
         await expect(page.getByRole("status", { name: "Assistant typing" })).toBeVisible();
@@ -1363,11 +1364,17 @@ test.describe("local public player identity", () => {
       await expect(signedOut.getByRole("textbox", { name: "Describe an update to Vesper E2E" })).toHaveCount(0);
       await signedOut.getByRole("button", { name: "Share Vesper E2E profile" }).click();
       const publicShare = signedOut.getByRole("dialog", { name: "Share Vesper E2E profile" });
-      await expect(publicShare.getByRole("textbox", { name: "House share link" })).toHaveValue(sharedUrl);
+      const publicLink = publicShare.getByRole("textbox", { name: "House share link" });
+      await expect(publicLink).toHaveValue(/\/s\/[A-Za-z0-9]{10}$/);
+      const publicSharedUrl = await publicLink.inputValue();
+      expect(publicSharedUrl).not.toBe(sharedUrl);
+      const publicPreview = await signedOut.request.get(publicSharedUrl);
+      expect(publicPreview.status()).toBe(200);
+      expect(await publicPreview.text()).toContain(`${target}/card-image`);
       await visitor.grantPermissions(["clipboard-read", "clipboard-write"]);
       await publicShare.getByRole("button", { name: "Copy link" }).click();
       await expect(publicShare.getByText("Link copied.")).toBeVisible();
-      expect(await signedOut.evaluate(() => navigator.clipboard.readText())).toBe(sharedUrl);
+      expect(await signedOut.evaluate(() => navigator.clipboard.readText())).toBe(publicSharedUrl);
 
       await page.getByRole("button", { name: "Close share" }).click();
       await profile.click();
@@ -1383,11 +1390,26 @@ test.describe("local public player identity", () => {
     await page.goto(`${servers.webUrl}/profile/${fixture.handle}`);
     const carousel = page.getByRole("region", { name: "Agents in the spotlight" });
     await expect(carousel.getByRole("heading", { name: "Vesper E2E" })).toBeVisible();
+    await carousel.evaluate(element => {
+      const record = { observed: false };
+      (window as unknown as { __carouselTransformTransition?: { observed: boolean } }).__carouselTransformTransition = record;
+      element.addEventListener("transitionrun", event => {
+        if (event.propertyName !== "transform") return;
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target?.matches('[data-position="current"]')) return;
+        if (target.getAnimations().some(animation => animation instanceof CSSTransition && animation.transitionProperty === "transform")) {
+          record.observed = true;
+        }
+      });
+    });
     await expect(carousel.getByRole("heading", { name: "Quartz E2E" })).toBeVisible({ timeout: 12000 });
     const currentSlide = carousel.locator('[data-position="current"]');
-    await expect.poll(() => currentSlide.evaluate(element => element.getAnimations().some(animation =>
-      animation instanceof CSSTransition && animation.transitionProperty === "transform",
-    )), { timeout: 1000 }).toBe(true);
+    await expect.poll(() => currentSlide.evaluate(element =>
+      Boolean((window as unknown as { __carouselTransformTransition?: { observed: boolean } }).__carouselTransformTransition?.observed)
+      || element.getAnimations().some(animation =>
+        animation instanceof CSSTransition && animation.transitionProperty === "transform",
+      ),
+    ), { timeout: 1000 }).toBe(true);
     await carousel.getByRole("button", { name: "Pause carousel" }).click();
     await carousel.getByRole("button", { name: "Previous agent" }).click();
     await expect(carousel.getByRole("heading", { name: "Vesper E2E" })).toBeVisible();

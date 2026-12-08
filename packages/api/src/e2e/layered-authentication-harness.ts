@@ -11,6 +11,7 @@ import {
 } from "./test-db.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { createAuthRoutes } from "../routes/auth.js";
+import { createCampaignAttributionRoutes } from "../routes/campaign-attribution.js";
 import { createMcpOAuthRoutes } from "../routes/mcp-oauth.js";
 import { createProfileRoutes } from "../routes/profile.js";
 import type {
@@ -110,6 +111,7 @@ async function main(): Promise<void> {
   }));
   app.get("/health", (c) => c.json({ status: "ok" }));
   app.route("/", createAuthRoutes(db, authDependencies));
+  app.route("/", createCampaignAttributionRoutes(db));
   app.route("/", createMcpOAuthRoutes(db));
   app.route("/", createProfileRoutes(db));
   app.route("/", createAdminRoutes(db));
@@ -141,9 +143,9 @@ async function main(): Promise<void> {
         ...process.env,
         NODE_ENV: "development",
         PORT: String(webPort),
-        API_URL: apiUrl,
+        API_URL: "",
         API_BACKEND_URL: apiUrl,
-        NEXT_PUBLIC_API_URL: apiUrl,
+        NEXT_PUBLIC_API_URL: "",
         PRIVY_APP_ID: "e2e-test-privy-app-id-001",
         NEXT_PUBLIC_PRIVY_APP_ID: "e2e-test-privy-app-id-001",
         NEXT_PUBLIC_E2E_AUTH: "true",
@@ -157,7 +159,7 @@ async function main(): Promise<void> {
       stderr: "inherit",
     },
   );
-  await waitForHealth(webUrl, 60_000, signals.signal);
+  await waitForHealth(`${webUrl}/health`, 60_000, signals.signal);
   if (signals.requested()) return;
 
   const harness: LayeredAuthHarness = {

@@ -224,6 +224,8 @@ function DramaticReplayTheater({
   const controlsRef = useRef<HTMLDivElement>(null);
   const controlsHovered = useRef(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const controlsVisibleRef = useRef(true);
+  const controlsRevealedByMoveAtRef = useRef<number | null>(null);
   const controlsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectHydrationPendingRef = useRef(false);
   // Scroll ref for stacked diary/mingle content (INF-93)
@@ -593,60 +595,87 @@ function DramaticReplayTheater({
     if (previousIndex !== null) director.seek(previousIndex);
   }, [director, directorSnapshot.cursor, presentationCues]);
 
+  const showControls = useCallback((fromMouseMove = false) => {
+    if (fromMouseMove && !controlsVisibleRef.current) {
+      controlsRevealedByMoveAtRef.current = performance.now();
+    } else if (!fromMouseMove) {
+      controlsRevealedByMoveAtRef.current = null;
+    }
+    controlsVisibleRef.current = true;
+    setControlsVisible(true);
+  }, []);
+
+  const hideControls = useCallback(() => {
+    controlsVisibleRef.current = false;
+    controlsRevealedByMoveAtRef.current = null;
+    setControlsVisible(false);
+  }, []);
+
   // Reset auto-hide timer helper
   const resetControlsTimer = useCallback(() => {
     if (embedded && !expanded) {
-      setControlsVisible(true);
+      showControls();
       return;
     }
     if (controlsTimer.current) clearTimeout(controlsTimer.current);
     controlsTimer.current = setTimeout(() => {
-      if (!controlsHovered.current && !controlsRef.current?.querySelector(":focus-visible")) setControlsVisible(false);
+      if (!controlsHovered.current && !controlsRef.current?.querySelector(":focus-visible")) hideControls();
     }, 3000);
-  }, [embedded, expanded]);
+  }, [embedded, expanded, hideControls, showControls]);
 
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
-      setControlsVisible(true);
+      showControls();
       if (isPlaying || expanded) resetControlsTimer();
     });
     return () => { cancelAnimationFrame(frame); if (controlsTimer.current) clearTimeout(controlsTimer.current); };
-  }, [expanded, isPlaying, resetControlsTimer]);
+  }, [expanded, isPlaying, resetControlsTimer, showControls]);
 
-  // Click/tap handler — if controls are hidden, show them first (don't advance).
+  // Click/tap handler — if controls are hidden (or were just revealed by pointer movement
+  // on the same gesture), show them first without advancing the replay.
   // If controls are already visible, advance the message.
   const handleClick = useCallback((e: React.MouseEvent) => {
     if (shouldSuppressDramaticAdvance(e.target)) return;
-    if (!controlsVisible && (isPlaying || expanded)) {
-      setControlsVisible(true);
-      resetControlsTimer();
-      return;
+    if (isPlaying || expanded) {
+      if (!controlsVisibleRef.current) {
+        showControls();
+        resetControlsTimer();
+        return;
+      }
+      if (controlsRevealedByMoveAtRef.current !== null) {
+        const elapsed = performance.now() - controlsRevealedByMoveAtRef.current;
+        controlsRevealedByMoveAtRef.current = null;
+        if (elapsed < 350) {
+          resetControlsTimer();
+          return;
+        }
+      }
     }
     advanceMessage();
-  }, [advanceMessage, controlsVisible, expanded, isPlaying, resetControlsTimer]);
+  }, [advanceMessage, expanded, isPlaying, resetControlsTimer, showControls]);
 
   // Auto-hide controls (mouse for desktop)
   const handleMouseMove = useCallback(() => {
     if (embedded && !expanded) return;
-    setControlsVisible(true);
+    showControls(true);
     resetControlsTimer();
-  }, [embedded, expanded, resetControlsTimer]);
+  }, [embedded, expanded, resetControlsTimer, showControls]);
 
   // Auto-hide controls (touch for mobile)
   const handleTouchStart = useCallback(() => {
     if (embedded && !expanded) return;
-    if (controlsVisible) {
+    if (controlsVisibleRef.current) {
       resetControlsTimer();
     }
-  }, [controlsVisible, embedded, expanded, resetControlsTimer]);
+  }, [embedded, expanded, resetControlsTimer]);
 
   useWatchKeyboard({
     toggle: togglePlay,
     advance: advanceMessage, back: stepBackOneCue,
     previousChapter: goToPrevScene,
     nextChapter: goToNextScene,
-    speed: value => {setControlsVisible(true); resetControlsTimer(); director.setSpeed(value);},
-    interact: () => { setControlsVisible(true); resetControlsTimer(); },
+    speed: value => {showControls(); resetControlsTimer(); director.setSpeed(value);},
+    interact: () => { showControls(); resetControlsTimer(); },
   });
 
   const formatCompilationNotice =
@@ -766,7 +795,7 @@ function DramaticReplayTheater({
         <div
           data-replay-controls
         ref={controlsRef}
-        onFocusCapture={() => setControlsVisible(true)}
+        onFocusCapture={() => showControls()}
         onBlurCapture={event => {if (!event.currentTarget.contains(event.relatedTarget)) {controlsHovered.current = false;resetControlsTimer();}}}
         onPointerEnter={(event) => { if (event.pointerType === "mouse") controlsHovered.current = true; }}
         onPointerLeave={() => { controlsHovered.current = false; resetControlsTimer(); }}
@@ -859,7 +888,7 @@ function DramaticReplayTheater({
       <div
         data-replay-controls
         ref={controlsRef}
-        onFocusCapture={() => setControlsVisible(true)}
+        onFocusCapture={() => showControls()}
         onBlurCapture={event => {if (!event.currentTarget.contains(event.relatedTarget)) {controlsHovered.current = false;resetControlsTimer();}}}
         onPointerEnter={(event) => { if (event.pointerType === "mouse") controlsHovered.current = true; }}
         onPointerLeave={() => { controlsHovered.current = false; resetControlsTimer(); }}
