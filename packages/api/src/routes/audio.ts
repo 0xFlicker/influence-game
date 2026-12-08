@@ -1,19 +1,137 @@
 import { Hono, type Context } from "hono";
-import type { DrizzleDB } from "../db/index.js";
+import { eq, inArray, or } from "drizzle-orm";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { audioRange, readAudioPublication, readPublishedAudioBytes } from "../services/audio-publication.js";
+import { hasLiveAudioTrack } from "../services/audio-frontier.js";
+import { readPayload, type StoredPayload } from "../services/payload-storage.js";
+import {
+  readCompletedGameViewProjection,
+  writeCompletedGameViewProjection,
+  type CompletedGameViewName,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 import type { ProductionAudience } from "@influence/engine/production-moments";
+import type { PublishedAudioTrack } from "@influence/engine/audio-track";
 
-export function createAudioRoutes(db: DrizzleDB) {
+export interface AudioRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+interface AudioViewPayload {
+  publication: PublishedAudioTrack | null;
+  versionPayloads: Record<string, StoredPayload<Buffer>>;
+}
+
+function audioViewName(
+  audience: ProductionAudience,
+  thinking: boolean,
+): CompletedGameViewName | null {
+  if (audience === "public") return thinking ? "audio-public-on" : "audio-public-off";
+  if (audience === "mystery") return thinking ? null : "audio-mystery-off";
+  if (audience === "omniscient") return thinking ? "audio-omniscient-on" : "audio-omniscient-off";
+  return null;
+}
+
+export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {}) {
   const app = new Hono();
+  const storeOptions = options.store ? { store: options.store } : {};
   app.get("/api/games/:id/audio/:version?", async c => {
     c.header("Cache-Control", "private, no-store");
     const audience = c.req.query("audience"), thinking = c.req.query("thinking");
     if (!["public", "mystery", "omniscient"].includes(audience ?? "") || thinking !== "on" && thinking !== "off") return c.json({ error: "Invalid audio audience" }, 400);
+    const typedAudience = audience as ProductionAudience;
+    const includeThinking = thinking === "on";
     const version = c.req.param("version");
-    if (!version) return c.json(await readAudioPublication(db, c.req.param("id"), audience as ProductionAudience, thinking === "on"));
-    if (!/^[a-f0-9-]{36}$/.test(version)) return c.json({ error: "Audio not found" }, 404);
-    const bytes = await readPublishedAudioBytes(db, c.req.param("id"), version, audience as ProductionAudience, thinking === "on");
-    return audioBytesResponse(c, bytes);
+    const idOrSlug = c.req.param("id");
+    // Mystery thinking audio is never permitted for spectators.
+    if (typedAudience === "mystery" && includeThinking) {
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return version ? c.json({ error: "Audio not found" }, 404) : c.json(null);
+    }
+    if (version && !/^[a-f0-9-]{36}$/.test(version)) return c.json({ error: "Audio not found" }, 404);
+
+    const viewName = audioViewName(typedAudience, includeThinking);
+    try {
+      if (viewName) {
+        const cached = await readCompletedGameViewProjection<AudioViewPayload>(
+          idOrSlug,
+          viewName,
+          storeOptions,
+        );
+        if (cached) {
+          if (!version) {
+            c.header(PROJECTION_HEADER, "hit");
+            c.header(DATABASE_STATE_HEADER, "bypassed");
+            return c.json(cached.payload.publication);
+          }
+          const pointer = cached.payload.versionPayloads[version];
+          if (pointer && pointer.storage === "private-payload-v1") {
+            const bytes = await readPayload(pointer);
+            c.header(PROJECTION_HEADER, "hit");
+            c.header(DATABASE_STATE_HEADER, "bypassed");
+            return audioBytesResponse(c, bytes);
+          }
+        }
+      }
+
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      if (!version) {
+        const publication = await readAudioPublication(db, idOrSlug, typedAudience, includeThinking);
+        if (viewName) {
+          const [game] = await db
+            .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+            .from(schema.games)
+            .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+            .limit(1);
+          if (game && game.status === "completed") {
+            const liveTrack = await hasLiveAudioTrack(db, game.id);
+            const activeTrackRows = publication === null
+              ? await db
+                  .select({ status: schema.gameAudioTracks.status })
+                  .from(schema.gameAudioTracks)
+                  .where(eq(schema.gameAudioTracks.gameId, game.id))
+              : [];
+            const audioInFlight = liveTrack || activeTrackRows.some(r => r.status === "queued" || r.status === "running");
+            if (!audioInFlight) {
+              const versionPayloads: Record<string, StoredPayload<Buffer>> = {};
+              const versionIds = publication ? [...new Set(publication.clips.map(clip => clip.versionId))] : [];
+              if (versionIds.length > 0) {
+                const versionRows = await db
+                  .select({ id: schema.gameAudioVersions.id, audio: schema.gameAudioVersions.audio })
+                  .from(schema.gameAudioVersions)
+                  .where(inArray(schema.gameAudioVersions.id, versionIds));
+                for (const row of versionRows) {
+                  if (row.audio && typeof row.audio === "object" && "storage" in row.audio && row.audio.storage === "private-payload-v1") {
+                    versionPayloads[row.id] = row.audio;
+                  }
+                }
+              }
+              await writeCompletedGameViewProjection(
+                game,
+                viewName,
+                { publication, versionPayloads } satisfies AudioViewPayload,
+                storeOptions,
+              );
+            }
+          }
+        }
+        return c.json(publication);
+      }
+      const bytes = await readPublishedAudioBytes(db, idOrSlug, version, typedAudience, includeThinking);
+      return audioBytesResponse(c, bytes);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
   return app;
 }

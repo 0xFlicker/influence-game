@@ -7,6 +7,7 @@ import { mapPayloadBatch, readJson, storeJson, storeBinary, readPayload } from "
 import { sha256StableJson } from "./stable-hash.js";
 import { audioCharacters, audioEstimateUsd, generateXaiAudio, measureAudio, AudioProviderFailure, type AudioProvider } from "./audio-provider.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 const tracks = schema.gameAudioTracks, clips = schema.gameAudioClips, versions = schema.gameAudioVersions;
 export class AudioTrackConflict extends Error {}
@@ -210,6 +211,7 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
       await tx.update(schema.productionRetrospectiveRetakes).set({publishedAt: new Date()})
         .where(and(eq(schema.productionRetrospectiveRetakes.trackId, track.id), sql`${schema.productionRetrospectiveRetakes.publishedAt} IS NULL`));
     });
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: track.gameId });
   } catch (error) {
     if (error instanceof RequeueAbortedAudioTrack) {
       const requeued = await db.update(tracks).set({ status: "queued", leaseId: null, leaseExpiresAt: null, error: null, updatedAt: new Date() }).where(guard).returning({ id: tracks.id });

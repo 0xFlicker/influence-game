@@ -1,0 +1,365 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { eq } from "drizzle-orm";
+import sharp from "sharp";
+import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
+import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
+import { createAudioRoutes } from "../routes/audio.js";
+import { createChampionshipRoutes } from "../routes/championships.js";
+import { createFreeQueueRoutes } from "../routes/free-queue.js";
+import { createGameEntryRoutes } from "../routes/game-entries.js";
+import { createGameRoutes } from "../routes/games.js";
+import { createHouseShareRoutes } from "../routes/house-share-links.js";
+import { createProfileRoutes } from "../routes/profile.js";
+import { createPublicGamesPageRoutes } from "../routes/public-games-page.js";
+import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-snapshots.js";
+import { createSeasonRoutes } from "../routes/seasons.js";
+import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
+import { storeImage } from "../services/payload-storage.js";
+import {
+  createMemoryPublicProjectionStore,
+  PROJECTION_KEYS,
+  refreshPublicProjectionsForTransition,
+  setPublicProjectionStoreForTests,
+  type MemoryPublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { setupTestDB } from "./test-utils.js";
+
+const GAME_UUID = "11111111-1111-4111-8111-111111111111";
+const WAITING_UUID = "22222222-2222-4222-8222-222222222222";
+const UNLISTED_UUID = "33333333-3333-4333-8333-333333333333";
+
+const PUBLIC_CONFIG = JSON.stringify({
+  visibility: "public",
+  providerManifest: [{ catalogId: DEFAULT_MODEL_CATALOG_ID }],
+});
+
+const UNLISTED_CONFIG = JSON.stringify({
+  visibility: "unlisted",
+  providerManifest: [{ catalogId: DEFAULT_MODEL_CATALOG_ID }],
+});
+
+let db: DrizzleDB;
+let store: MemoryPublicProjectionStore;
+
+beforeEach(async () => {
+  db = await setupTestDB();
+  store = createMemoryPublicProjectionStore();
+  setPublicProjectionStoreForTests(store);
+});
+
+afterEach(() => {
+  setPublicProjectionStoreForTests(null);
+});
+
+function throwingDbProxy(): DrizzleDB {
+  return new Proxy({} as DrizzleDB, {
+    get(_target, prop) {
+      throw new Error(`Database must not be touched on projection hit (accessed ${String(prop)})`);
+    },
+  });
+}
+
+async function makeTestWebp(r: number, g: number, b: number): Promise<Buffer> {
+  return sharp({
+    create: { width: 2, height: 2, channels: 4, background: { r, g, b, alpha: 1 } },
+  })
+    .webp()
+    .toBuffer();
+}
+
+async function seedPublicHouseData() {
+  const now = "2026-12-06T12:00:00.000Z";
+  await db.insert(schema.users).values({
+    id: "admin-1",
+    publicId: "44444444-4444-4444-8444-444444444444",
+    displayName: "House Curator",
+    createdAt: now,
+  });
+  await db.insert(schema.seasons).values({
+    id: "season-1",
+    slug: "season-one",
+    name: "Season 1",
+    status: "active",
+    ratedPool: "free",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+  });
+
+  await db.insert(schema.games).values([
+    {
+      id: GAME_UUID,
+      slug: "gilded-alibi",
+      config: PUBLIC_CONFIG,
+      status: "completed",
+      trackType: "free",
+      seasonId: "season-1",
+      createdAt: "2026-12-05T10:00:00.000Z",
+      startedAt: "2026-12-05T10:05:00.000Z",
+      endedAt: "2026-12-05T11:00:00.000Z",
+    },
+    {
+      id: WAITING_UUID,
+      slug: "open-parlor",
+      config: PUBLIC_CONFIG,
+      status: "waiting",
+      trackType: "custom",
+      createdAt: now,
+    },
+    {
+      id: UNLISTED_UUID,
+      slug: "private-vault",
+      config: UNLISTED_CONFIG,
+      status: "completed",
+      trackType: "custom",
+      createdAt: "2026-12-04T10:00:00.000Z",
+      endedAt: "2026-12-04T11:00:00.000Z",
+    },
+  ]);
+
+  await db.insert(schema.gamePlayers).values({
+    id: "player-1",
+    gameId: GAME_UUID,
+    persona: JSON.stringify({ name: "Mira Vance", personality: "strategic", personaKey: "strategic" }),
+    agentConfig: JSON.stringify({ temperature: 0.9 }),
+    joinedAt: "2026-12-05T10:01:00.000Z",
+  });
+
+  await db.insert(schema.gameEpisodePresentations).values({
+    gameId: GAME_UUID,
+    status: "ready",
+    title: "The Gilded Alibi",
+    description: "Every whisper carries a price.",
+    coverUrl: "https://cdn.example.com/gilded-alibi.webp",
+    updatedAt: now,
+  });
+
+  await db.insert(schema.championshipEvents).values({
+    id: "champ-1",
+    sourceSeasonId: "season-1",
+    slug: "winter-crown",
+    name: "Winter Crown",
+    status: "final",
+    published: true,
+    policies: {} as never,
+    createdById: "admin-1",
+    createdAt: now,
+  });
+
+  await db.insert(schema.houseShareLinks).values({
+    code: "G2kM9pQ3rT",
+    path: "/games/gilded-alibi",
+    createdAt: new Date(now),
+  });
+}
+
+describe("zero-DB S3 public projections across discovery, media, shares, and completed game views", () => {
+  test("serves seasons, collections, recently-finished, championships, leaderboard, awards, and anonymous free-queue with 0 DB queries on S3 hit", async () => {
+    await seedPublicHouseData();
+
+    let wakeCalls = 0;
+    const wakeOpts = {
+      store,
+      ensureDatabaseReady: async () => {
+        wakeCalls += 1;
+        return "woken" as const;
+      },
+    };
+
+    const seasonsApp = createSeasonRoutes(db, wakeOpts);
+    const pagesApp = createPublicGamesPageRoutes(db, wakeOpts);
+    const gamesApp = createGameRoutes(db, wakeOpts);
+    const champsApp = createChampionshipRoutes(db, wakeOpts);
+    const snapshotsApp = createPublicSnapshotRoutes(db, wakeOpts);
+    const profileApp = createProfileRoutes(db, wakeOpts);
+    const queueApp = createFreeQueueRoutes(db, wakeOpts);
+
+    // 1. Prime caches via cold misses.
+    expect((await seasonsApp.request("http://localhost/api/seasons")).status).toBe(200);
+    expect((await seasonsApp.request("http://localhost/api/seasons/season-one")).status).toBe(200);
+    expect((await seasonsApp.request("http://localhost/api/seasons/season-one/games")).status).toBe(200);
+    expect((await pagesApp.request("http://localhost/api/public-games/page?kind=influence&collection=public&status=all&category=all")).status).toBe(200);
+    expect((await snapshotsApp.request("http://localhost/api/public/snapshots/games/overview")).status).toBe(200);
+    expect((await gamesApp.request("http://localhost/api/games/recently-finished")).status).toBe(200);
+    expect((await champsApp.request("http://localhost/api/championships/winter-crown")).status).toBe(200);
+    expect((await snapshotsApp.request("http://localhost/api/public/snapshots/championships/winter-crown")).status).toBe(200);
+    expect((await profileApp.request("http://localhost/api/leaderboard")).status).toBe(200);
+    expect((await queueApp.request("http://localhost/api/free-queue/leaderboard")).status).toBe(200);
+    expect((await queueApp.request("http://localhost/api/free-queue")).status).toBe(200);
+    expect((await champsApp.request("http://localhost/api/award-definitions")).status).toBe(200);
+    expect(wakeCalls).toBeGreaterThan(0);
+
+    // 2. Replace DB with throwing proxy -> EVERY cached route must return 200 with 0 DB queries and 0 wakes.
+    const wakesBeforeHits = wakeCalls;
+    const zeroDb = throwingDbProxy();
+    const zSeasons = createSeasonRoutes(zeroDb, wakeOpts);
+    const zPages = createPublicGamesPageRoutes(zeroDb, wakeOpts);
+    const zGames = createGameRoutes(zeroDb, wakeOpts);
+    const zChamps = createChampionshipRoutes(zeroDb, wakeOpts);
+    const zSnapshots = createPublicSnapshotRoutes(zeroDb, wakeOpts);
+    const zProfile = createProfileRoutes(zeroDb, wakeOpts);
+    const zQueue = createFreeQueueRoutes(zeroDb, wakeOpts);
+
+    for (const [app, path] of [
+      [zSeasons, "/api/seasons"],
+      [zSeasons, "/api/seasons/season-one"],
+      [zSeasons, "/api/seasons/season-one/games"],
+      [zPages, "/api/public-games/page?kind=influence&collection=public&status=all&category=all"],
+      [zPages, "/api/public-games/page?status=waiting&category=all&limit=8&kind=all&collection=all"],
+      [zGames, "/api/games/recently-finished"],
+      [zChamps, "/api/championships/winter-crown"],
+      [zSnapshots, "/api/public/snapshots/championships/winter-crown"],
+      [zSnapshots, "/api/public/snapshots/leaderboard"],
+      [zProfile, "/api/leaderboard"],
+      [zQueue, "/api/free-queue/leaderboard"],
+      [zQueue, "/api/free-queue"],
+      [zChamps, "/api/award-definitions"],
+    ] as const) {
+      const res = await app.request(`http://localhost${path}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    }
+    expect(wakeCalls).toBe(wakesBeforeHits);
+  });
+
+  test("serves completed public game entries, full cards, UUID lookups, views, and share links with 0 DB queries, and purges everything immediately on game_hidden", async () => {
+    await seedPublicHouseData();
+    const wakeOpts = { store };
+
+    const entriesApp = createGameEntryRoutes(db, wakeOpts);
+    const gamesApp = createGameRoutes(db, wakeOpts);
+    const audioApp = createAudioRoutes(db, wakeOpts);
+    const sharesApp = createHouseShareRoutes(db, wakeOpts);
+
+    // 1. Prime completed public game projections (including UUID index, full card, detail, episode, cuts, media, alliances, visual, audio, and share link).
+    const cardMiss = await entriesApp.request("http://localhost/api/game-entries/gilded-alibi/card");
+    expect(cardMiss.status).toBe(200);
+    const cardBody = (await cardMiss.json()) as { id: string; slug: string; cast: Array<{ id: string; name: string }> };
+    expect(cardBody.cast).toEqual([{ id: "player-1", name: "Mira Vance" }]);
+
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi")).status).toBe(200);
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi/episode")).status).toBe(200);
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi/cuts")).status).toBe(200);
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media")).status).toBe(200);
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi/alliances")).status).toBe(200);
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi/visual")).status).toBe(200);
+    expect((await audioApp.request("http://localhost/api/games/gilded-alibi/audio?audience=public&thinking=off")).status).toBe(200);
+    expect((await sharesApp.request("http://localhost/api/share-links/G2kM9pQ3rT")).status).toBe(200);
+
+    // Waiting and unlisted games MUST NOT be persisted into completed-game S3 keys.
+    expect((await entriesApp.request("http://localhost/api/game-entries/open-parlor/card")).status).toBe(200);
+    expect((await entriesApp.request("http://localhost/api/game-entries/private-vault/card")).status).toBe(200);
+    expect(await store.get(PROJECTION_KEYS.completedGameEntry("open-parlor"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameEntry("private-vault"))).toBeNull();
+
+    // 2. Verify zero-DB hits (by both slug AND UUID!).
+    const zeroDb = throwingDbProxy();
+    const zEntries = createGameEntryRoutes(zeroDb, wakeOpts);
+    const zGames = createGameRoutes(zeroDb, wakeOpts);
+    const zAudio = createAudioRoutes(zeroDb, wakeOpts);
+    const zShares = createHouseShareRoutes(zeroDb, wakeOpts);
+
+    for (const [app, path] of [
+      [zEntries, "/api/game-entries/gilded-alibi"],
+      [zEntries, `/api/game-entries/${GAME_UUID}`],
+      [zEntries, "/api/game-entries/gilded-alibi/card?view=metadata"],
+      [zEntries, "/api/game-entries/gilded-alibi/card"],
+      [zEntries, `/api/game-entries/${GAME_UUID}/card`],
+      [zGames, "/api/games/gilded-alibi"],
+      [zGames, `/api/games/${GAME_UUID}`],
+      [zGames, "/api/games/gilded-alibi/episode"],
+      [zGames, "/api/games/gilded-alibi/cuts"],
+      [zGames, "/api/games/gilded-alibi/postgame/media"],
+      [zGames, "/api/games/gilded-alibi/alliances"],
+      [zGames, "/api/games/gilded-alibi/visual"],
+      [zAudio, "/api/games/gilded-alibi/audio?audience=public&thinking=off"],
+      [zShares, "/api/share-links/G2kM9pQ3rT"],
+    ] as const) {
+      const res = await app.request(`http://localhost${path}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    }
+
+    // 3. Hide the game and run game_hidden transition -> ALL views, entry, UUID index, and share link fail closed!
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-06T13:00:00.000Z" })
+      .where(eq(schema.games.id, GAME_UUID));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+      { store },
+    );
+
+    expect(await store.get(PROJECTION_KEYS.completedGameEntry("gilded-alibi"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameIdIndex(GAME_UUID))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "detail"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "episode"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "audio-public-off"))).toBeNull();
+
+    // Share link must fail closed to 404 (never serve hidden target from cached share link!).
+    const revokedShare = await sharesApp.request("http://localhost/api/share-links/G2kM9pQ3rT");
+    expect(revokedShare.status).toBe(404);
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi")).status).toBe(404);
+    expect((await entriesApp.request("http://localhost/api/game-entries/gilded-alibi/card")).status).toBe(404);
+  });
+
+  test("caches public agent image pointers in S3 with 0 DB hits while keeping private draft images strictly gated", async () => {
+    const publicBytes = await makeTestWebp(200, 40, 40);
+    const privateBytes = await makeTestWebp(40, 40, 200);
+    const publicRef = await storeImage(publicBytes);
+    const privateRef = await storeImage(privateBytes);
+
+    await db.insert(schema.agentContentAssets).values([
+      { hash: publicRef.sha256, bytes: publicRef, isPublic: true },
+      { hash: privateRef.sha256, bytes: privateRef, isPublic: false },
+    ]);
+
+    const app = createAgentProfileRoutes(db, { store });
+    const missRes = await app.request(`http://localhost/api/agent-profiles/images/${publicRef.sha256}`);
+    expect(missRes.status).toBe(200);
+    expect(missRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(Buffer.from(await missRes.arrayBuffer()).equals(publicBytes)).toBe(true);
+
+    // Public image now serves with 0 DB queries!
+    const zeroDbApp = createAgentProfileRoutes(throwingDbProxy(), { store });
+    const hitRes = await zeroDbApp.request(`http://localhost/api/agent-profiles/images/${publicRef.sha256}`);
+    expect(hitRes.status).toBe(200);
+    expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(Buffer.from(await hitRes.arrayBuffer()).equals(publicBytes)).toBe(true);
+
+    // Private draft image is NEVER cached in public pointer store and rejects anonymous callers with 401.
+    const privateRes = await app.request(`http://localhost/api/agent-profiles/images/${privateRef.sha256}`);
+    expect(privateRes.status).toBe(401);
+    expect(await store.get(PROJECTION_KEYS.publicAgentImageByHash(privateRef.sha256))).toBeNull();
+  });
+
+  test("backfill script warms core, games, media, and share projections so immediate reads execute 0 DB queries", async () => {
+    await seedPublicHouseData();
+    const publicBytes = await makeTestWebp(40, 200, 80);
+    const publicRef = await storeImage(publicBytes);
+    await db.insert(schema.agentContentAssets).values({
+      hash: publicRef.sha256,
+      bytes: publicRef,
+      isPublic: true,
+    });
+
+    const summary = await runBackfillPublicProjections(db, { store });
+    expect(summary.core.updatedKeys).toBeGreaterThan(0);
+    expect(summary.games.entriesWritten).toBe(1);
+    expect(summary.media.agentImages).toBe(1);
+    expect(summary.shares.warmed).toBe(1);
+
+    const zeroDb = throwingDbProxy();
+    const wakeOpts = { store };
+    expect((await createSeasonRoutes(zeroDb, wakeOpts).request("http://localhost/api/seasons")).status).toBe(200);
+    expect((await createChampionshipRoutes(zeroDb, wakeOpts).request("http://localhost/api/championships/winter-crown")).status).toBe(200);
+    expect((await createGameEntryRoutes(zeroDb, wakeOpts).request(`http://localhost/api/game-entries/${GAME_UUID}/card`)).status).toBe(200);
+    expect((await createHouseShareRoutes(zeroDb, wakeOpts).request("http://localhost/api/share-links/G2kM9pQ3rT")).status).toBe(200);
+    expect((await createAgentProfileRoutes(zeroDb, wakeOpts).request(`http://localhost/api/agent-profiles/images/${publicRef.sha256}`)).status).toBe(200);
+  });
+});

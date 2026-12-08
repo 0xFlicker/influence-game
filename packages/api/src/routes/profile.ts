@@ -8,13 +8,13 @@
 
 import { publicAccountAwards } from "../services/awards.js";
 import { Hono } from "hono";
-import { eq, desc, sql } from "drizzle-orm";
-import type { DrizzleDB } from "../db/index.js";
-import { schema } from "../db/index.js";
+import { eq, sql } from "drizzle-orm";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import {
   requireAuth,
   type AuthEnv,
 } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isInviteRequired } from "../lib/invite-codes.js";
 import {
@@ -29,16 +29,23 @@ import {
 } from "../lib/public-player-identity.js";
 import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
 import {
-  publicPlayerDisplayName,
-  publicPlayerLinkIdentity,
-} from "../services/public-player-identity.js";
-import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
+  readPublicLeaderboardProjection,
+  refreshPublicProjectionsBestEffort,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
+
+export interface ProfileRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
 
 // ---------------------------------------------------------------------------
 // Factory — creates a Hono sub-app with injected DB
 // ---------------------------------------------------------------------------
 
-export function createProfileRoutes(db: DrizzleDB) {
+export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
 
   app.get("/api/profile/handle-suggestion", requireAuth(db), async (c) => {
@@ -159,38 +166,22 @@ export function createProfileRoutes(db: DrizzleDB) {
   // -------------------------------------------------------------------------
 
   app.get("/api/leaderboard", async (c) => {
-    const rows = await db
-      .select({
-        id: schema.users.id,
-        publicId: schema.users.publicId,
-        handle: schema.users.handle,
-        displayName: schema.users.displayName,
-        walletAddress: schema.users.walletAddress,
-        rating: schema.users.rating,
-        gamesPlayed: schema.users.gamesPlayed,
-        gamesWon: schema.users.gamesWon,
-        peakRating: schema.users.peakRating,
-      })
-      .from(schema.users)
-      .where(sql`${schema.users.deletedAt} IS NULL`)
-      .orderBy(desc(schema.users.rating))
-      .limit(100);
-
-    // Only include users who have played at least one game
-    const playedRows = rows.filter((row) => row.gamesPlayed > 0);
-    const leaderboard = playedRows
-      .map((r, i) => ({
-        rank: i + 1,
-        player: publicPlayerLinkIdentity(r),
-        displayName: publicPlayerDisplayName(r),
-        rating: r.rating,
-        gamesPlayed: r.gamesPlayed,
-        gamesWon: r.gamesWon,
-        winRate: r.gamesPlayed > 0 ? r.gamesWon / r.gamesPlayed : 0,
-        peakRating: r.peakRating,
-      }));
-
-    return c.json(leaderboard);
+    try {
+      const result = await readPublicLeaderboardProjection(db, {
+        ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+        ...(options.store ? { store: options.store } : {}),
+      });
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      c.header("Content-Type", "application/json; charset=utf-8");
+      return c.body(result.body, 200);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   // -------------------------------------------------------------------------

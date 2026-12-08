@@ -50,6 +50,16 @@ import {
   requireAuth,
   type AuthEnv,
 } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
+import { isTransientDatabaseWakeError } from "../db/index.js";
+import {
+  readPublicAgentImagePointer,
+  readVoiceSamplePointer,
+  writePublicAgentImagePointer,
+  writeVoiceSamplePointer,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import {
   resolveAgentCreationLlm,
@@ -86,9 +96,21 @@ export function resolveAgentProfileGenerationLlm(
 // Factory — creates a Hono sub-app with injected DB
 // ---------------------------------------------------------------------------
 
-export function createAgentProfileRoutes(db: DrizzleDB, options: {resumeVisualUpdate?: typeof resumeAgentVisualUpdate} = {}) {
+export interface AgentProfileRoutesOptions {
+  resumeVisualUpdate?: typeof resumeAgentVisualUpdate;
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
+  const storeOptions = options.store ? { store: options.store } : {};
   app.onError((error,c)=>{
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
     if(error instanceof GenerationAdmissionError) return c.json({error:error.message,code:error.code,contacts:generationContacts},error.status);
     generationFailure(c, error); return c.json({error:'Agent request failed'},500);
   });
@@ -104,20 +126,55 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: {resumeVisualUp
     }
   });
   app.get("/api/agent-profiles/images/:hash",async(c,next)=>{
-    const [asset]=await db.select({isPublic:schema.agentContentAssets.isPublic}).from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash,c.req.param("hash")));
+    const hash = c.req.param("hash");
+    const cachedPointer = await readPublicAgentImagePointer(hash, storeOptions);
+    if (cachedPointer) {
+      const bytes = await readPayload(cachedPointer);
+      c.header("Content-Type","image/webp");
+      c.header("Cache-Control","private, no-store");
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.body(new Uint8Array(bytes));
+    }
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
+    const [asset]=await db.select({isPublic:schema.agentContentAssets.isPublic, bytes:schema.agentContentAssets.bytes}).from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash,hash));
     if(!asset)return c.json({error:"Image not found"},404);
-    if(asset.isPublic)return next();
+    if(asset.isPublic){
+      if (asset.bytes && typeof asset.bytes === "object" && "storage" in asset.bytes && asset.bytes.storage === "private-payload-v1") {
+        await writePublicAgentImagePointer(hash, asset.bytes, storeOptions);
+      }
+      const bytes = await readPayload(asset.bytes);
+      c.header("Content-Type","image/webp");c.header("Cache-Control","private, no-store");return c.body(new Uint8Array(bytes));
+    }
     return requireAuth(db)(c,next);
   },async c=>{
     try{const bytes=await readAgentDraftImage(db,c.req.param("hash"),c.get("user")?.id);c.header("Content-Type","image/webp");c.header("Cache-Control","private, no-store");return c.body(new Uint8Array(bytes));}
     catch(error){if(error instanceof AgentDraftImageUnavailable)return c.json({error:"Image not found"},404);throw error;}
   });
   app.get("/api/agent-profiles/voice-samples/:version/:voice", async c => {
+    const version = c.req.param("version");
     const voice = c.req.param("voice");
-    if (c.req.param("version")!==VOICE_AUDITION_VERSION || !isPlayerVoiceId(voice)) return c.json({error:"Voice not found"},404);
+    if (version!==VOICE_AUDITION_VERSION || !isPlayerVoiceId(voice)) return c.json({error:"Voice not found"},404);
+    const cachedPointer = await readVoiceSamplePointer(version, voice, storeOptions);
+    if (cachedPointer) {
+      c.header("Content-Type","audio/mpeg");
+      c.header("Cache-Control","public, max-age=31536000, immutable");
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.body(new Uint8Array(await readPayload(cachedPointer)));
+    }
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
     const [sample] = await db.select().from(schema.voiceSamples).where(eq(schema.voiceSamples.id,voiceSampleId(voice)));
     if (!sample?.audio || sample.status !== "ready") return c.json({error:"Sample unavailable"},404);
-    c.header("Content-Type","audio/mpeg");c.header("Cache-Control","public, max-age=31536000, immutable");
+    if (typeof sample.audio === "object" && "storage" in sample.audio && sample.audio.storage === "private-payload-v1") {
+      await writeVoiceSamplePointer(version, voice, sample.audio, storeOptions);
+    }
+    c.header("Content-Type","audio/mpeg");
+    c.header("Cache-Control","public, max-age=31536000, immutable");
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
     return c.body(new Uint8Array(await readPayload(sample.audio)));
   });
   app.get("/api/agent-profiles/generations",requireAuth(db),async c=>c.json(await listAgentGenerations(db,c.get("user").id)));

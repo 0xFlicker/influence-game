@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Context, MiddlewareHandler } from "hono";
 import {
   isServerlessDatabaseWakeEnabled,
@@ -12,11 +13,35 @@ export const DATABASE_WAKING_RETRY_AFTER_SECONDS = 3;
 export const DATABASE_STATE_HEADER = "X-House-Db-State";
 
 export type DatabaseWakeState = "warm" | "waking" | "cold";
+export type DatabaseWakeUserAgentClass = "bot" | "ssr" | "browser" | "mcp" | "other";
+
+export interface DatabaseWakeTelemetryEvent {
+  trigger: "middleware" | "deferred_miss";
+  dbState: "woken" | "warm" | "waking_503";
+  method: string;
+  route: string;
+  queryKeys: string[];
+  hasAuth: boolean;
+  hasRefreshCookie: boolean;
+  uaClass: DatabaseWakeUserAgentClass;
+  durationMs: number;
+}
+
+interface ActiveWakeRequestContext {
+  method: string;
+  route: string;
+  queryKeys: string[];
+  hasAuth: boolean;
+  hasRefreshCookie: boolean;
+  uaClass: DatabaseWakeUserAgentClass;
+}
+
+const activeWakeRequestStorage = new AsyncLocalStorage<ActiveWakeRequestContext>();
 
 /**
  * Endpoints that do not depend on PostgreSQL must stay zero-DB so Lambda
- * readiness checks, wake-status probes, and the 5-minute wakeup-outbox sweep
- * never wake a 0-ACU Aurora cluster.
+ * readiness checks, wake-status probes, stateless WS tickets, OAuth discovery
+ * metadata, and the 5-minute wakeup-outbox sweep never wake a 0-ACU Aurora cluster.
  */
 const DATABASE_WAKE_BYPASS_PATHS = new Set([
   "/",
@@ -24,25 +49,42 @@ const DATABASE_WAKE_BYPASS_PATHS = new Set([
   "/api/health",
   "/api/config",
   "/api/wake-status",
+  "/api/ws-ticket",
+  "/api/uploads/local",
   "/api/internal/lambda-sqs-events",
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
+  "/.well-known/oauth-authorization-server",
 ]);
 
 /**
- * Snapshot endpoints served from object storage (S3) bypass proactive DB wake
- * so cache hits never wake a 0-ACU Aurora cluster. On a cache miss, the route
- * explicitly invokes `controller.ensureReady()` before reading PostgreSQL.
+ * Snapshot and projection-backed endpoints bypass proactive DB wake so cache
+ * hits never touch PostgreSQL and never wake a 0-ACU Aurora cluster. On a cache
+ * miss, the route explicitly invokes `controller.ensureReady()` before reading
+ * PostgreSQL (automatically logging a `deferred_miss` `[db-wake]` event via
+ * the active request's AsyncLocalStorage context).
  */
 const DATABASE_WAKE_DEFERRED_PREFIXES = [
   "/api/public/snapshots/",
 ] as const;
 
-export function isDeferredDatabaseWakePath(path: string, queryView?: string | null): boolean {
+export function isDeferredDatabaseWakePath(
+  path: string,
+  queryView?: string | null,
+  method = "GET",
+  hasAuth = false,
+): boolean {
+  if (method !== "GET" && method !== "HEAD") return false;
   if (DATABASE_WAKE_DEFERRED_PREFIXES.some((prefix) => path.startsWith(prefix))) {
     return true;
   }
-  // Social-card metadata reads (`?view=metadata`) check S3 completed-game
-  // projections first and wake PostgreSQL only on cache miss.
-  if (queryView === "metadata" && /^\/api\/game-entries\/[^/]+\/card$/.test(path)) {
+  // Social-card metadata, full card reads, and card portraits check S3
+  // completed-game projections first and wake PostgreSQL only on cache miss.
+  if (
+    /^\/api\/game-entries\/[^/]+$/.test(path)
+    || /^\/api\/game-entries\/[^/]+\/card$/.test(path)
+    || /^\/api\/game-entries\/[^/]+\/card\/portrait\/[^/]+$/.test(path)
+  ) {
     return true;
   }
   // Public agent and user/player profile endpoints check S3 read projections
@@ -54,7 +96,149 @@ export function isDeferredDatabaseWakePath(path: string, queryView?: string | nu
   ) {
     return true;
   }
+  // Public seasons, championships, leaderboard, award definitions, and
+  // collection/recently-finished listings check S3 read projections first.
+  if (
+    path === "/api/seasons"
+    || /^\/api\/seasons\/[^/]+(?:\/games)?$/.test(path)
+    || /^\/api\/championships\/[^/]+$/.test(path)
+    || path === "/api/games/recently-finished"
+    || path === "/api/public-games/page"
+    || path === "/api/leaderboard"
+    || path === "/api/free-queue/leaderboard"
+    || path === "/api/award-definitions"
+    || /^\/api\/awards\/(?:agents|accounts)\/[^/]+$/.test(path)
+    || (path === "/api/free-queue" && !hasAuth)
+    || /^\/api\/share-links\/[^/]+$/.test(path)
+    || /^\/api\/agent-profiles\/images\/[a-f0-9]{64}$/i.test(path)
+    || /^\/api\/agent-profiles\/voice-samples\/[^/]+\/[^/]+$/.test(path)
+  ) {
+    return true;
+  }
+  // Completed public game viewer, replay, audio & media endpoints check S3 read projections first.
+  if (
+    /^\/api\/games\/[^/]+(?:\/(?:results|episode|cuts|alliances|retrospective|visual|transcript|presentation|replay-watch-frames|watch-intelligence|postgame\/(?:highlights|media)|visual\/artifacts\/[^/]+|audio(?:\/[^/]+)?))?$/.test(path)
+    || /^\/api\/werewolf\/[^/]+(?:\/(?:lobby|characters\/[^/]+))?$/.test(path)
+  ) {
+    return true;
+  }
+  void queryView;
   return false;
+}
+
+const AUTH_REQUIRED_EXACT_PATHS = new Set([
+  "/api/auth/me",
+  "/api/auth/refresh",
+  "/api/auth/logout",
+  "/api/auth/legal-acceptance",
+  "/api/account",
+  "/api/profile",
+  "/api/provider-models",
+  "/api/game-assets/capabilities",
+  "/mcp",
+]);
+
+const AUTH_REQUIRED_PREFIXES = [
+  "/api/admin/",
+  "/api/player/",
+  "/api/profile/",
+  "/api/agent-learning/",
+  "/api/moderation/",
+  "/api/model-routing/",
+  "/mcp/",
+] as const;
+
+function hasAuthorizationHeader(c: Context): boolean {
+  const auth = c.req.header("Authorization");
+  return typeof auth === "string" && auth.trim().length > 0;
+}
+
+function hasRefreshCookieHeader(c: Context): boolean {
+  const cookie = c.req.header("Cookie");
+  return typeof cookie === "string" && /\bhouse_web_refresh=/.test(cookie);
+}
+
+/**
+ * Strictly credential-gated routes reject unauthenticated callers before
+ * running any database query. Bypassing proactive DB wake when neither an
+ * Authorization header nor a refresh cookie is present prevents internet
+ * scanners and unauthenticated probes from waking 0-ACU Aurora.
+ */
+export function isUnauthenticatedCredentialRequiredRequest(c: Context): boolean {
+  if (hasAuthorizationHeader(c) || hasRefreshCookieHeader(c)) {
+    return false;
+  }
+  const path = c.req.path;
+  if (AUTH_REQUIRED_EXACT_PATHS.has(path) || path === "/api/admin" || path === "/api/moderation") {
+    return true;
+  }
+  return AUTH_REQUIRED_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
+function hasMatchedConcreteRoute(c: Context): boolean {
+  const matched = c.req.matchedRoutes;
+  if (!Array.isArray(matched) || matched.length === 0) return false;
+  return matched.some((route) => route.method !== "ALL");
+}
+
+function resolveTelemetryRoute(c: Context): string {
+  const matched = c.req.matchedRoutes;
+  if (Array.isArray(matched)) {
+    for (let i = matched.length - 1; i >= 0; i -= 1) {
+      const entry = matched[i];
+      if (entry && entry.method !== "ALL" && entry.path) {
+        return entry.path;
+      }
+    }
+  }
+  return "/unmatched";
+}
+
+function extractSafeQueryKeys(rawUrl: string): string[] {
+  try {
+    const url = new URL(rawUrl, "http://localhost");
+    const keys = [...new Set(url.searchParams.keys())].sort();
+    return keys.slice(0, 12);
+  } catch {
+    return [];
+  }
+}
+
+export function classifyWakeUserAgent(userAgent: string | undefined): DatabaseWakeUserAgentClass {
+  if (!userAgent) return "other";
+  const ua = userAgent.toLowerCase();
+  if (
+    /bot|crawler|spider|slurp|facebookexternalhit|twitterbot|discordbot|whatsapp|telegrambot|linkedinbot|embedly|quora|pinterest|applebot|bingpreview|google-inspectiontool|ahrefs|semrush|mj12bot|dotbot|bytespider|gptbot|claudebot|anthropic-ai|oai-searchbot|perplexitybot|ccbot|yandex|duckduckbot|petalbot|headlesschrome|lighthouse|uptime|pingdom|datadog|statuscake|monitor/i.test(
+      ua,
+    )
+  ) {
+    return "bot";
+  }
+  if (/^node$|undici|next\.js|nextjs/i.test(ua)) {
+    return "ssr";
+  }
+  if (/mcp|curl|bun\/|python|httpx|axios|got\//i.test(ua)) {
+    return "mcp";
+  }
+  if (/mozilla\/|chrome\/|safari\/|firefox\/|edg\//i.test(ua)) {
+    return "browser";
+  }
+  return "other";
+}
+
+function buildWakeRequestContext(c: Context): ActiveWakeRequestContext {
+  return {
+    method: c.req.method,
+    route: resolveTelemetryRoute(c),
+    queryKeys: extractSafeQueryKeys(c.req.url),
+    hasAuth: hasAuthorizationHeader(c),
+    hasRefreshCookie: hasRefreshCookieHeader(c),
+    uaClass: classifyWakeUserAgent(c.req.header("User-Agent")),
+  };
+}
+
+function defaultEmitWakeTelemetry(event: DatabaseWakeTelemetryEvent): void {
+  console.info("[db-wake]", JSON.stringify(event));
 }
 
 /**
@@ -97,6 +281,7 @@ export interface DatabaseWakeControllerOptions {
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   waitForReady?: typeof waitForDatabaseReady;
+  onWakeEvent?: (event: DatabaseWakeTelemetryEvent) => void;
 }
 
 export interface DatabaseWakeStatus {
@@ -127,6 +312,7 @@ export function createDatabaseWakeController(
   const staleAfterMs = options.staleAfterMs ?? DEFAULT_DATABASE_READY_STALE_AFTER_MS;
   const now = options.now ?? (() => Date.now());
   const waitForReady = options.waitForReady ?? waitForDatabaseReady;
+  const emitWakeEvent = options.onWakeEvent ?? defaultEmitWakeTelemetry;
 
   let lastReadyAt = 0;
   let inFlightWake: Promise<void> | null = null;
@@ -148,43 +334,91 @@ export function createDatabaseWakeController(
     return { enabled: true, db: "cold" };
   };
 
-  const ensureReady = async (): Promise<"warm" | "woken"> => {
-    if (!enabled || isWarm()) {
+  const recordWakeTelemetry = (
+    trigger: "middleware" | "deferred_miss",
+    dbState: "woken" | "warm" | "waking_503",
+    ctx: ActiveWakeRequestContext | undefined,
+    startedAtMs: number,
+  ) => {
+    if (!enabled || !ctx) return;
+    emitWakeEvent({
+      trigger,
+      dbState,
+      method: ctx.method,
+      route: ctx.route,
+      queryKeys: ctx.queryKeys,
+      hasAuth: ctx.hasAuth,
+      hasRefreshCookie: ctx.hasRefreshCookie,
+      uaClass: ctx.uaClass,
+      durationMs: Math.max(0, Math.round(now() - startedAtMs)),
+    });
+  };
+
+  const runEnsureReady = async (
+    trigger: "middleware" | "deferred_miss",
+    ctx?: ActiveWakeRequestContext,
+  ): Promise<"warm" | "woken"> => {
+    if (!enabled) {
       return "warm";
     }
-    if (!inFlightWake) {
-      inFlightWake = waitForReady(db, {
-        maxWaitMs,
-        ...(options.initialDelayMs !== undefined ? { initialDelayMs: options.initialDelayMs } : {}),
-        ...(options.maxDelayMs !== undefined ? { maxDelayMs: options.maxDelayMs } : {}),
-        ...(options.attemptTimeoutMs !== undefined ? { attemptTimeoutMs: options.attemptTimeoutMs } : {}),
-        ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
-      })
-        .then(() => {
-          lastReadyAt = now();
-        })
-        .finally(() => {
-          inFlightWake = null;
-        });
+    const startedAtMs = now();
+    if (isWarm()) {
+      recordWakeTelemetry(trigger, "warm", ctx, startedAtMs);
+      return "warm";
     }
-    await inFlightWake;
-    return "woken";
+    try {
+      if (!inFlightWake) {
+        inFlightWake = waitForReady(db, {
+          maxWaitMs,
+          ...(options.initialDelayMs !== undefined ? { initialDelayMs: options.initialDelayMs } : {}),
+          ...(options.maxDelayMs !== undefined ? { maxDelayMs: options.maxDelayMs } : {}),
+          ...(options.attemptTimeoutMs !== undefined ? { attemptTimeoutMs: options.attemptTimeoutMs } : {}),
+          ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+        })
+          .then(() => {
+            lastReadyAt = now();
+          })
+          .finally(() => {
+            inFlightWake = null;
+          });
+      }
+      await inFlightWake;
+      recordWakeTelemetry(trigger, "woken", ctx, startedAtMs);
+      return "woken";
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        recordWakeTelemetry(trigger, "waking_503", ctx, startedAtMs);
+      }
+      throw error;
+    }
+  };
+
+  const ensureReady = async (): Promise<"warm" | "woken"> => {
+    return runEnsureReady("deferred_miss", activeWakeRequestStorage.getStore());
   };
 
   const middleware: MiddlewareHandler = async (c, next) => {
     if (
       c.req.method === "OPTIONS"
       || DATABASE_WAKE_BYPASS_PATHS.has(c.req.path)
-      || isDeferredDatabaseWakePath(c.req.path, c.req.query("view"))
+      || !hasMatchedConcreteRoute(c)
+      || isUnauthenticatedCredentialRequiredRequest(c)
     ) {
       await next();
+      return;
+    }
+
+    const reqCtx = buildWakeRequestContext(c);
+
+    if (isDeferredDatabaseWakePath(c.req.path, c.req.query("view"), c.req.method, reqCtx.hasAuth)) {
+      await activeWakeRequestStorage.run(reqCtx, () => next());
       return;
     }
 
     let dbState: "warm" | "woken" = "warm";
     if (enabled) {
       try {
-        dbState = await ensureReady();
+        dbState = await runEnsureReady("middleware", reqCtx);
       } catch (error) {
         if (isTransientDatabaseWakeError(error)) {
           invalidate();
@@ -195,7 +429,7 @@ export function createDatabaseWakeController(
     }
 
     c.header(DATABASE_STATE_HEADER, dbState);
-    await next();
+    await activeWakeRequestStorage.run(reqCtx, () => next());
 
     if (c.error && isTransientDatabaseWakeError(c.error)) {
       invalidate();

@@ -19,8 +19,7 @@ import { DEFAULT_CONVERSATION_POLICY } from "@influence/engine";
 import { Hono } from "hono";
 import { eq, desc, and, inArray, isNull, or, sql } from "drizzle-orm";
 import { randomUUID } from "crypto";
-import type { DrizzleDB } from "../db/index.js";
-import { schema } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import {
   requireAuth,
   requireServiceAuth,
@@ -28,13 +27,16 @@ import {
   optionalAuth,
   type AuthEnv,
 } from "../middleware/auth.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
+import {
+  readPublicLeaderboardProjection,
+  readPublicSeasonBundleSnapshot,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { generateUniqueSlug } from "../lib/slug.js";
 import { getGameSeasonIdentityMap } from "../lib/game-season.js";
-import {
-  getPublicPlayerIdentityMap,
-  publicPlayerDisplayName,
-} from "../services/public-player-identity.js";
 import { gameOwnerClaimErrorBody } from "../lib/game-owner-claim-response.js";
 import {
   DEFAULT_FORMAT_MANIFEST,
@@ -79,14 +81,55 @@ import {
 // Factory
 // ---------------------------------------------------------------------------
 
-export function createFreeQueueRoutes(db: DrizzleDB) {
+export interface FreeQueueRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
+  const readOptions = {
+    ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+    ...(options.store ? { store: options.store } : {}),
+  };
 
   // -------------------------------------------------------------------------
   // GET /api/free-queue — queue status
   // -------------------------------------------------------------------------
 
-  app.get("/api/free-queue", optionalAuth(db), async (c) => {
+  app.get("/api/free-queue", async (c, next) => {
+    // Anonymous callers receive strictly public queue state directly from S3
+    // with zero DB queries. Authenticated callers fall through to optionalAuth.
+    const authHeader = c.req.header("Authorization");
+    if (!authHeader || !authHeader.trim()) {
+      try {
+        const bundle = await readPublicSeasonBundleSnapshot(db, null, readOptions);
+        const pq = bundle.data.publicQueue;
+        c.header(PROJECTION_HEADER, bundle.source);
+        c.header(DATABASE_STATE_HEADER, bundle.dbState);
+        return c.json({
+          acceptingSeasonId: pq.acceptingSeasonId,
+          count: pq.count,
+          userEntry: null,
+          eligibility: null,
+          ineligibilityReason: null,
+          promptEligible: false,
+          relevantGame: null,
+          nextDrawAt: pq.nextDrawAt,
+          nextGameTime: pq.nextGameTime,
+          todayGame: pq.todayGame,
+        });
+      } catch (error) {
+        if (isTransientDatabaseWakeError(error)) {
+          options.onDatabaseWakeFailure?.();
+          return databaseWakingResponse(c, error);
+        }
+        throw error;
+      }
+    }
+    await next();
+  }, optionalAuth(db), async (c) => {
     const user = c.get("user");
     let userEntry = null;
     let personalized = null;
@@ -211,36 +254,19 @@ export function createFreeQueueRoutes(db: DrizzleDB) {
   // -------------------------------------------------------------------------
 
   app.get("/api/free-queue/leaderboard", async (c) => {
-    const rows = await db
-      .select({
-        id: schema.users.id,
-        displayName: schema.users.displayName,
-        walletAddress: schema.users.walletAddress,
-        rating: schema.users.rating,
-        gamesPlayed: schema.users.gamesPlayed,
-        gamesWon: schema.users.gamesWon,
-        peakRating: schema.users.peakRating,
-      })
-      .from(schema.users)
-      .where(sql`${schema.users.deletedAt} IS NULL`)
-      .orderBy(desc(schema.users.rating))
-      .limit(100);
-
-    const playedRows = rows.filter((row) => row.gamesPlayed > 0);
-    const identityMap = await getPublicPlayerIdentityMap(db, playedRows.map((row) => row.id));
-    const leaderboard = playedRows
-      .map((r, i) => ({
-        rank: i + 1,
-        player: identityMap.get(r.id) ?? null,
-        displayName: publicPlayerDisplayName(r),
-        rating: r.rating,
-        gamesPlayed: r.gamesPlayed,
-        gamesWon: r.gamesWon,
-        winRate: r.gamesPlayed > 0 ? r.gamesWon / r.gamesPlayed : 0,
-        peakRating: r.peakRating,
-      }));
-
-    return c.json(leaderboard);
+    try {
+      const result = await readPublicLeaderboardProjection(db, readOptions);
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      c.header("Content-Type", "application/json; charset=utf-8");
+      return c.body(result.body, 200);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   // -------------------------------------------------------------------------

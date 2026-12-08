@@ -115,7 +115,7 @@ function signOpenTicket(value: string) {
   return createHmac("sha256", secret).update(`house-share-open:${value}`).digest("base64url");
 }
 
-function createOpenTicket(code: string) {
+export function createOpenTicket(code: string) {
   const payload = `${code}.${randomUUID()}.${Date.now()}`;
   return `${payload}.${signOpenTicket(payload)}`;
 }
