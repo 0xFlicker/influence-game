@@ -88,6 +88,67 @@ def with_retry(fn, *, sleep=time.sleep):
     return fn()
 
 
+def poll_workflow_run_attempt(
+    repo: str,
+    run_id: int,
+    run_attempt: int,
+    *,
+    label: str,
+    identity_error: str,
+    timeout_error: str,
+    token: str | None = None,
+    check_attempt: bool = True,
+    api=gh_api,
+    sleep=time.sleep,
+    poll_interval: int = 20,
+    max_polls: int = 135,
+    max_unmaterialized_polls: int = 6,
+) -> dict:
+    """Poll a workflow run attempt until completed, tolerating GitHub's brief
+    post-dispatch eventual consistency window where /attempts/1 returns null or 404."""
+    unmaterialized = 0
+    for _ in range(max_polls):
+        try:
+            raw = with_retry(
+                lambda: api(f"{repo}/actions/runs/{run_id}/attempts/{run_attempt}", token=token),
+                sleep=sleep,
+            )
+        except GitHubApiError as exc:
+            if "HTTP 404" in str(exc) and unmaterialized < max_unmaterialized_polls:
+                unmaterialized += 1
+                print(
+                    f"Waiting for {label} run {run_id} attempt {run_attempt} to materialize (HTTP 404, {unmaterialized}/{max_unmaterialized_polls})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sleep(min(poll_interval, 5))
+                continue
+            raise
+
+        text = raw.decode("utf-8").strip()
+        run = json.loads(text) if text else None
+        if not isinstance(run, dict):
+            if unmaterialized < max_unmaterialized_polls:
+                unmaterialized += 1
+                print(
+                    f"Waiting for {label} run {run_id} attempt {run_attempt} to materialize (empty/null response, {unmaterialized}/{max_unmaterialized_polls})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sleep(min(poll_interval, 5))
+                continue
+            raise AwsPipelineError(f"unexpected {label} run response: expected JSON object")
+
+        require(
+            run.get("id") == run_id and (not check_attempt or run.get("run_attempt") == run_attempt),
+            identity_error,
+        )
+        if run.get("status") == "completed":
+            return run
+        sleep(poll_interval)
+    raise AwsPipelineError(timeout_error)
+
+
 def verify_staging_receipt(
     raw_zip: bytes,
     artifact_meta: dict,
@@ -167,7 +228,9 @@ def fetch_and_verify_staging_receipt(
             ).decode("utf-8")
         )
         require(
-            staging_run.get("id") == run_id and staging_run.get("run_attempt") == run_attempt,
+            isinstance(staging_run, dict)
+            and staging_run.get("id") == run_id
+            and staging_run.get("run_attempt") == run_attempt,
             "unexpected staging run identity",
         )
         require(staging_run.get("head_branch") == "main", "staging deploy run must execute on main")
@@ -248,23 +311,22 @@ def run_staging_deploy(
     print(f"Dispatched falsefloor/infra house-compute-staging-deploy.yml run {run_id}", flush=True)
 
     run_attempt = 1
-    for _ in range(max_polls):
-        run = json.loads(
-            with_retry(
-                lambda: api(f"{INFRA_REPO}/actions/runs/{run_id}/attempts/{run_attempt}"),
-                sleep=sleep,
-            ).decode("utf-8")
-        )
-        require(run.get("id") == run_id and run.get("run_attempt") == run_attempt, "unexpected staging run identity")
-        if run.get("status") == "completed":
-            require(
-                run.get("conclusion") == "success",
-                f"AWS staging deploy run {run_id} finished with conclusion={run.get('conclusion')}",
-            )
-            break
-        sleep(poll_interval)
-    else:
-        raise AwsPipelineError(f"Timed out waiting for AWS staging deploy run {run_id}")
+    run = poll_workflow_run_attempt(
+        INFRA_REPO,
+        run_id,
+        run_attempt,
+        label="AWS staging deploy",
+        identity_error="unexpected staging run identity",
+        timeout_error=f"Timed out waiting for AWS staging deploy run {run_id}",
+        api=api,
+        sleep=sleep,
+        poll_interval=poll_interval,
+        max_polls=max_polls,
+    )
+    require(
+        run.get("conclusion") == "success",
+        f"AWS staging deploy run {run_id} finished with conclusion={run.get('conclusion')}",
+    )
 
     artifact_name = f"staging-deployment-receipt-{run_id}-{run_attempt}"
     receipt, receipt_digest = fetch_and_verify_staging_receipt(
@@ -676,20 +738,19 @@ def verify_promotion_request(
         require(bool(policy_token), "POLICY_TOKEN is required when VERIFY_POLICY=true")
         verify_production_environment_policy(policy_token, api=api, sleep=sleep)
 
-    run = None
-    for _ in range(max_polls):
-        run = json.loads(
-            with_retry(
-                lambda: api(f"{INFLUENCE_REPO}/actions/runs/{e2e_run_id}/attempts/{e2e_run_attempt}"),
-                sleep=sleep,
-            ).decode("utf-8")
-        )
-        require(run.get("id") == e2e_run_id and run.get("run_attempt") == e2e_run_attempt, "unexpected E2E run identity")
-        if run.get("status") == "completed":
-            break
-        sleep(poll_interval)
-    else:
-        raise AwsPipelineError(f"Timed out waiting for E2E run {e2e_run_id} to complete")
+    run = poll_workflow_run_attempt(
+        INFLUENCE_REPO,
+        e2e_run_id,
+        e2e_run_attempt,
+        label="E2E",
+        identity_error="unexpected E2E run identity",
+        timeout_error=f"Timed out waiting for E2E run {e2e_run_id} to complete",
+        api=api,
+        sleep=sleep,
+        poll_interval=poll_interval,
+        max_polls=max_polls,
+        max_unmaterialized_polls=3,
+    )
 
     require((run.get("repository") or {}).get("full_name") == "0xFlicker/influence-game", "E2E run repository mismatch")
     require(run.get("head_branch") == "main", "E2E run must execute on main")
@@ -902,24 +963,24 @@ def run_prod_promote_dispatch(
     print(f"Dispatched AWS production promotion in falsefloor/infra: {url}", flush=True)
 
     if wait:
-        for _ in range(max_polls):
-            run = json.loads(
-                with_retry(
-                    lambda: api(f"{INFRA_REPO}/actions/runs/{run_id}/attempts/1"),
-                    sleep=sleep,
-                ).decode("utf-8")
-            )
-            require(run.get("id") == run_id, "unexpected prod promote run identity")
-            if run.get("status") == "completed":
-                require(
-                    run.get("conclusion") == "success",
-                    f"AWS production promotion run {run_id} finished with conclusion={run.get('conclusion')} ({url})",
-                )
-                print(f"AWS production promotion succeeded: {url}", flush=True)
-                break
-            sleep(poll_interval)
-        else:
-            raise AwsPipelineError(f"Timed out waiting for AWS production promotion run {run_id} ({url})")
+        run = poll_workflow_run_attempt(
+            INFRA_REPO,
+            run_id,
+            1,
+            label="AWS production promotion",
+            identity_error="unexpected prod promote run identity",
+            timeout_error=f"Timed out waiting for AWS production promotion run {run_id} ({url})",
+            check_attempt=False,
+            api=api,
+            sleep=sleep,
+            poll_interval=poll_interval,
+            max_polls=max_polls,
+        )
+        require(
+            run.get("conclusion") == "success",
+            f"AWS production promotion run {run_id} finished with conclusion={run.get('conclusion')} ({url})",
+        )
+        print(f"AWS production promotion succeeded: {url}", flush=True)
 
     return {
         "prod_promote_run_id": str(run_id),
