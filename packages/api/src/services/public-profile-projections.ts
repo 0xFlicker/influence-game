@@ -25,7 +25,13 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { assertPublicPlayerProfileEnvelope } from "../game-mcp/public-player-tool-schema.js";
 import { isUuidShapedPublicIdentity } from "../lib/public-player-identity.js";
 import { publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
-import { draftImageHash } from "./agent-draft-images.js";
+import {
+  draftImageHash,
+  PUBLIC_AGENT_IMAGE_SOURCE_PREFIX,
+  publishedAgentImageHash,
+  readPublishedAgentImages,
+  resolvePublicArtworkUrl,
+} from "./agent-draft-images.js";
 import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
 import { publicAccountAwards, publicAgentAwards } from "./awards.js";
 import {
@@ -41,6 +47,8 @@ import {
 import {
   agentArtworkCachePrefix,
   isCanonicalPublicAgentFullBodyPath,
+  isPublicPrivatePayloadPointer,
+  publicAgentImagePointerKey,
 } from "./public-agent-artwork.js";
 import {
   assemblePublicAgentProfileData,
@@ -210,13 +218,22 @@ export function normalizePublicPlayerHandleKey(value: string | null | undefined)
   return parsed?.kind === "handle" ? parsed.value : null;
 }
 
-function sanitizePublicArtworkUrl(url: string | null | undefined): string | null {
-  if (!url) return null;
-  const trimmed = url.trim();
-  if (!trimmed) return null;
-  // Draft images are private owner assets and must never enter a public projection.
-  if (draftImageHash(trimmed) !== null) return null;
-  return trimmed;
+async function warmPublicAgentImagePointers(
+  store: PublicProjectionStore,
+  pointers: ReadonlyMap<string, typeof schema.agentContentAssets.$inferSelect["bytes"]>,
+  now: Date,
+): Promise<void> {
+  if (store.backend === "disabled" || pointers.size === 0) return;
+  await Promise.all(
+    Array.from(pointers.entries(), async ([hash, payload]) => {
+      if (!isPublicPrivatePayloadPointer(payload)) return;
+      await writeStoreJson(store, publicAgentImagePointerKey(hash), {
+        schemaVersion: 1,
+        generatedAt: now.toISOString(),
+        payload,
+      });
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +579,13 @@ export function assertPublicAgentArtworkSourceSnapshot(
     if (url !== null && draftImageHash(url) !== null) {
       throw new Error(`agent artwork source.${field} must not reference a private draft image`);
     }
+    if (
+      url !== null
+      && url.startsWith(PUBLIC_AGENT_IMAGE_SOURCE_PREFIX)
+      && publishedAgentImageHash(url) === null
+    ) {
+      throw new Error(`agent artwork source.${field} has invalid published image reference`);
+    }
   }
 }
 
@@ -766,11 +790,14 @@ export async function buildPublicAgentProfileSnapshot(
   return buildPublicAgentProfileSnapshotInternal(db, agentId, now, false);
 }
 
-export async function buildPublicAgentArtworkSourceSnapshot(
+async function buildPublicAgentArtworkSourceWithPointers(
   db: Pick<DrizzleDB, "select">,
   agentId: string,
   now = new Date(),
-): Promise<PublicAgentArtworkSourceSnapshot | null> {
+): Promise<{
+  snapshot: PublicAgentArtworkSourceSnapshot;
+  publicImagePointers: Map<string, typeof schema.agentContentAssets.$inferSelect["bytes"]>;
+} | null> {
   if (!isValidPublicAgentId(agentId)) return null;
   const [row] = await db
     .select({
@@ -785,6 +812,12 @@ export async function buildPublicAgentArtworkSourceSnapshot(
   if (!row || isImportedSyntheticPlayer(row.wallet)) return null;
   const profile = row.profile;
   const transparent = (await readAgentTransparentBodies(db, [profile])).get(agentId) ?? null;
+  const rawFullBody = transparent ?? profile.fullBodyReferenceUrl;
+  const publishedImages = await readPublishedAgentImages(db, [
+    profile.avatarUrl,
+    transparent,
+    rawFullBody,
+  ]);
 
   const snapshot: PublicAgentArtworkSourceSnapshot = {
     schemaVersion: 1,
@@ -793,12 +826,20 @@ export async function buildPublicAgentArtworkSourceSnapshot(
     name: profile.name,
     personaKey: profile.personaKey ?? "",
     contentRevisionId: profile.contentRevisionId,
-    portraitUrl: sanitizePublicArtworkUrl(profile.avatarUrl),
-    bodyUrl: sanitizePublicArtworkUrl(transparent),
-    fullBodyUrl: sanitizePublicArtworkUrl(transparent ?? profile.fullBodyReferenceUrl),
+    portraitUrl: resolvePublicArtworkUrl(profile.avatarUrl, publishedImages),
+    bodyUrl: resolvePublicArtworkUrl(transparent, publishedImages),
+    fullBodyUrl: resolvePublicArtworkUrl(rawFullBody, publishedImages),
   };
   assertPublicAgentArtworkSourceSnapshot(snapshot);
-  return snapshot;
+  return { snapshot, publicImagePointers: publishedImages };
+}
+
+export async function buildPublicAgentArtworkSourceSnapshot(
+  db: Pick<DrizzleDB, "select">,
+  agentId: string,
+  now = new Date(),
+): Promise<PublicAgentArtworkSourceSnapshot | null> {
+  return (await buildPublicAgentArtworkSourceWithPointers(db, agentId, now))?.snapshot ?? null;
 }
 
 async function buildPublicPlayerProfileSnapshotInternal(
@@ -1260,12 +1301,16 @@ export async function readPublicAgentProfileSnapshot(
           }
           return null;
         }
-        const artwork = await buildPublicAgentArtworkSourceSnapshot(tx, agentId, now);
+        const artworkBuilt = await buildPublicAgentArtworkSourceWithPointers(tx, agentId, now);
+        const artwork = artworkBuilt?.snapshot ?? null;
         await Promise.all([
           writeStoreJson(store, key, snapshot),
           artwork
             ? writeStoreJson(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId), artwork)
             : deleteStoreKeyBestEffort(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId)),
+          artworkBuilt
+            ? warmPublicAgentImagePointers(store, artworkBuilt.publicImagePointers, now)
+            : Promise.resolve(),
         ]);
         if (!artwork && store.deletePrefix) {
           await store.deletePrefix(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId)).catch(() => {});
@@ -1428,16 +1473,19 @@ export async function backfillPublicAgentArtworkSource(
   }
   const artKey = PROFILE_PROJECTION_KEYS.agentArtworkById(agentId);
   return withProfileProjectionLock(db, "agent", agentId, async (tx) => {
-    const snapshot = await buildPublicAgentArtworkSourceSnapshot(tx, agentId, now);
-    if (!snapshot) {
+    const artworkBuilt = await buildPublicAgentArtworkSourceWithPointers(tx, agentId, now);
+    if (!artworkBuilt) {
       await deleteStoreKeyBestEffort(store, artKey);
       if (store.deletePrefix) {
         await store.deletePrefix(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId)).catch(() => {});
       }
       return null;
     }
-    await writeStoreJson(store, artKey, snapshot);
-    return snapshot;
+    await Promise.all([
+      writeStoreJson(store, artKey, artworkBuilt.snapshot),
+      warmPublicAgentImagePointers(store, artworkBuilt.publicImagePointers, now),
+    ]);
+    return artworkBuilt.snapshot;
   });
 }
 
@@ -1898,10 +1946,11 @@ export async function refreshAgentProfileProjection(
       deletedKeys.push(agentKey, artKey);
     }
 
-    const [snapshot, artwork] = await Promise.all([
+    const [snapshot, artworkBuilt] = await Promise.all([
       buildPublicAgentProfileSnapshotInternal(tx, agentId, now, true),
-      buildPublicAgentArtworkSourceSnapshot(tx, agentId, now),
+      buildPublicAgentArtworkSourceWithPointers(tx, agentId, now),
     ]);
+    const artwork = artworkBuilt?.snapshot ?? null;
 
     const artworkChanged = Boolean(
       previousArtwork
@@ -1917,8 +1966,11 @@ export async function refreshAgentProfileProjection(
     if (snapshot) {
       await store.put(agentKey, JSON.stringify(snapshot));
       updatedKeys.push(agentKey);
-      if (artwork) {
-        await store.put(artKey, JSON.stringify(artwork));
+      if (artwork && artworkBuilt) {
+        await Promise.all([
+          store.put(artKey, JSON.stringify(artwork)),
+          warmPublicAgentImagePointers(store, artworkBuilt.publicImagePointers, now),
+        ]);
         updatedKeys.push(artKey);
         if (artworkChanged) await purgeArtCache();
       } else if (!options.purgeFirst) {

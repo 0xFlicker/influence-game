@@ -4,7 +4,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { eligibleAgentContent, publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
-import { draftImageHash } from "./agent-draft-images.js";
+import { draftImageHash, readPublishedAgentImages, resolvePublicArtworkUrl } from "./agent-draft-images.js";
 import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
 import { computePublicArtworkVersion } from "./public-agent-artwork.js";
 import {
@@ -174,8 +174,12 @@ export async function getPublicPlayerCompetitionFacts(
     publicAgentAwardsByIds(db, profileIds),
     readAgentTransparentBodies(db, profiles),
   ]);
-  return { agents: profiles.map(profile => {
-    const effectiveFullBodyUrl = transparentBodies.get(profile.id) ?? profile.fullBodyReferenceUrl;
+  const rawBodyUrls = profiles.map(
+    (profile) => transparentBodies.get(profile.id) ?? profile.fullBodyReferenceUrl,
+  );
+  const publishedImages = await readPublishedAgentImages(db, rawBodyUrls);
+  return { agents: profiles.map((profile, index) => {
+    const effectiveFullBodyUrl = resolvePublicArtworkUrl(rawBodyUrls[index], publishedImages);
     const version = computePublicArtworkVersion({
       contentRevisionId: profile.contentRevisionId,
       sourceUrl: effectiveFullBodyUrl,

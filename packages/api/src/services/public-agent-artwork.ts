@@ -71,6 +71,36 @@ export function agentArtworkCacheKey(
   return `${agentArtworkCachePrefix(agentId)}${version}/${kind}-w${width}.${ext}`;
 }
 
+export function publicAgentImagePointerKey(hash: string): string {
+  return `agent-images/public/${hash.toLowerCase()}.json`;
+}
+
+export interface PublicPrivatePayloadPointer {
+  storage: "private-payload-v1";
+  key: string;
+  sha256: string;
+  byteLength: number;
+  storedSha256: string;
+  storedByteLength: number;
+  codec: "binary" | "json-gzip" | "text-gzip";
+}
+
+export function isPublicPrivatePayloadPointer(
+  value: unknown,
+): value is PublicPrivatePayloadPointer {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const p = value as Record<string, unknown>;
+  return (
+    p.storage === "private-payload-v1"
+    && typeof p.key === "string"
+    && typeof p.sha256 === "string"
+    && typeof p.byteLength === "number"
+    && typeof p.storedSha256 === "string"
+    && typeof p.storedByteLength === "number"
+    && (p.codec === "binary" || p.codec === "json-gzip" || p.codec === "text-gzip")
+  );
+}
+
 export function isCanonicalPublicAgentFullBodyPath(
   profileHref: string,
   fullBodyImageUrl: string,

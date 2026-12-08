@@ -31,6 +31,10 @@ import {
   validateShareTarget,
 } from "./house-share-links.js";
 import {
+  isPublicPrivatePayloadPointer,
+  publicAgentImagePointerKey,
+} from "./public-agent-artwork.js";
+import {
   publicPlayerDisplayName,
   publicPlayerLinkIdentity,
 } from "./public-player-identity.js";
@@ -103,7 +107,7 @@ export const GAME_PROJECTION_KEYS = {
   leaderboardGlobal: "leaderboard/global.json",
   awardDefinitions: "awards/definitions.json",
   shareLinkByCode: (code: string) => `share-links/by-code/${code}.json`,
-  publicAgentImageByHash: (hash: string) => `agent-images/public/${hash.toLowerCase()}.json`,
+  publicAgentImageByHash: publicAgentImagePointerKey,
   voiceSample: (version: string, voice: string) => `voice-samples/${version}/${voice}.json`,
 } as const;
 
@@ -1654,18 +1658,7 @@ export interface StoredPayloadPointerDoc {
 function isStoredPayloadPointerDoc(value: unknown): value is StoredPayloadPointerDoc {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
-  const p = r.payload as Record<string, unknown> | undefined;
-  return (
-    r.schemaVersion === 1
-    && Boolean(p && typeof p === "object" && !Array.isArray(p))
-    && p?.storage === "private-payload-v1"
-    && typeof p?.key === "string"
-    && typeof p?.sha256 === "string"
-    && typeof p?.byteLength === "number"
-    && typeof p?.storedSha256 === "string"
-    && typeof p?.storedByteLength === "number"
-    && (p?.codec === "binary" || p?.codec === "json-gzip" || p?.codec === "text-gzip")
-  );
+  return r.schemaVersion === 1 && isPublicPrivatePayloadPointer(r.payload);
 }
 
 const VALID_ASSET_HASH_RE = /^[a-f0-9]{64}$/i;

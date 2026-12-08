@@ -7,14 +7,21 @@ import {
   databaseWakingResponse,
 } from "../middleware/database-wake.js";
 import { publiclyVisibleAgentContent } from "../services/agent-content-eligibility.js";
-import { AgentDraftImageUnavailable, draftImageHash } from "../services/agent-draft-images.js";
+import {
+  AgentDraftImageUnavailable,
+  publishedAgentImageHash,
+  readPublishedAgentImages,
+  resolvePublicArtworkUrl,
+} from "../services/agent-draft-images.js";
 import { readAgentTransparentBodies } from "../services/agent-transparent-bodies.js";
 import { HistoryPageUnavailable, parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
+import { readPayload } from "../services/payload-storage.js";
 import { isValidPublicAgentId } from "../services/public-agent-profile.js";
 import {
   computePublicArtworkEtag,
   computePublicArtworkVersion,
   isPublicAgentArtworkKind,
+  isPublicPrivatePayloadPointer,
   parsePublicArtworkVersion,
   parsePublicArtworkWidth,
   PUBLIC_ARTWORK_CACHE_HEADER,
@@ -32,10 +39,12 @@ import {
   readPublicAgentArtworkDerivativeFromStore,
   readPublicAgentArtworkSourceFromStore,
   readPublicAgentCardSnapshot,
+  readPublicAgentImagePointer,
   readPublicAgentProfileSnapshot,
   readPublicPlayerHistoryFirstPageSnapshot,
   readPublicPlayerProfileSnapshot,
   writePublicAgentArtworkDerivativeInStore,
+  writePublicAgentImagePointer,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
@@ -46,12 +55,6 @@ export interface PublicPlayerRoutesOptions {
   onDatabaseWakeFailure?: () => void;
   now?: () => Date;
   store?: PublicProjectionStore;
-}
-
-function sanitizeArtworkUrl(url: string | null | undefined): string | null {
-  if (!url) return null;
-  if (draftImageHash(url)) return null;
-  return url;
 }
 
 export function createPublicPlayerRoutes(
@@ -214,6 +217,44 @@ export function createPublicPlayerRoutes(
       return new Uint8Array(buffer);
     };
 
+    const readPublicArtworkBytes = async (
+      sourceUrl: string,
+      profileMeta: { name: string; personaKey: string },
+      opts: {
+        prefetchedPointers?: ReadonlyMap<string, typeof schema.agentContentAssets.$inferSelect["bytes"]>;
+        onDbAccess?: () => Promise<void>;
+      } = {},
+    ): Promise<Buffer> => {
+      const publicHash = publishedAgentImageHash(sourceUrl);
+      if (publicHash) {
+        const prefetched = opts.prefetchedPointers?.get(publicHash);
+        if (prefetched) {
+          if (isPublicPrivatePayloadPointer(prefetched)) {
+            await writePublicAgentImagePointer(publicHash, prefetched, storeOptions).catch(() => {});
+          }
+          return readPayload(prefetched);
+        }
+        const cachedPointer = await readPublicAgentImagePointer(publicHash, storeOptions);
+        if (cachedPointer) {
+          return readPayload(cachedPointer);
+        }
+        await opts.onDbAccess?.();
+        const [asset] = await db
+          .select({ bytes: schema.agentContentAssets.bytes })
+          .from(schema.agentContentAssets)
+          .where(and(
+            eq(schema.agentContentAssets.hash, publicHash),
+            eq(schema.agentContentAssets.isPublic, true),
+          ));
+        if (!asset) throw new AgentDraftImageUnavailable("Character image not found");
+        if (isPublicPrivatePayloadPointer(asset.bytes)) {
+          await writePublicAgentImagePointer(publicHash, asset.bytes, storeOptions).catch(() => {});
+        }
+        return readPayload(asset.bytes);
+      }
+      return readVisualProfileImage(sourceUrl, profileMeta, opts.onDbAccess ? undefined : { db });
+    };
+
     try {
       const cached = await readPublicAgentArtworkSourceFromStore(id, storeOptions);
       if (cached) {
@@ -290,7 +331,18 @@ export function createPublicPlayerRoutes(
         }
 
         return await withPublicArtworkCapacity(async () => {
-          const bytes = await readVisualProfileImage(url, { name: cached.name, personaKey: cached.personaKey });
+          let hitDbState: "warm" | "woken" | "bypassed" = "bypassed";
+          const bytes = await readPublicArtworkBytes(
+            url,
+            { name: cached.name, personaKey: cached.personaKey },
+            {
+              onDbAccess: async () => {
+                hitDbState = options.ensureDatabaseReady
+                  ? await options.ensureDatabaseReady()
+                  : "warm";
+              },
+            },
+          );
           const image = await renderDerivative(bytes, kind, width);
           const invalidationResponse = await revalidateArtworkSource();
           if (invalidationResponse) return invalidationResponse;
@@ -315,7 +367,7 @@ export function createPublicPlayerRoutes(
           }
           return makeArtworkResponse(image, {
             projection: "hit",
-            dbState: "bypassed",
+            dbState: hitDbState,
             cacheState: "miss",
             etag,
           });
@@ -334,9 +386,15 @@ export function createPublicPlayerRoutes(
         }
         const profile = initial.profile;
         const transparent = (await readAgentTransparentBodies(db, [profile])).get(id) ?? null;
-        const expectedPortraitUrl = sanitizeArtworkUrl(profile.avatarUrl);
-        const expectedBodyUrl = sanitizeArtworkUrl(transparent);
-        const expectedFullBodyUrl = sanitizeArtworkUrl(transparent ?? profile.fullBodyReferenceUrl);
+        const rawFullBodyUrl = transparent ?? profile.fullBodyReferenceUrl;
+        const publishedImages = await readPublishedAgentImages(db, [
+          profile.avatarUrl,
+          transparent,
+          rawFullBodyUrl,
+        ]);
+        const expectedPortraitUrl = resolvePublicArtworkUrl(profile.avatarUrl, publishedImages);
+        const expectedBodyUrl = resolvePublicArtworkUrl(transparent, publishedImages);
+        const expectedFullBodyUrl = resolvePublicArtworkUrl(rawFullBodyUrl, publishedImages);
         const url = kind === "portrait" ? expectedPortraitUrl
           : kind === "body" ? expectedBodyUrl : expectedFullBodyUrl;
         const expectedVersion = computePublicArtworkVersion({
@@ -390,7 +448,11 @@ export function createPublicPlayerRoutes(
         const image = cachedDerivative
           ? cachedDerivative.bytes
           : await renderDerivative(
-              await readVisualProfileImage(url, { name: profile.name, personaKey: profile.personaKey ?? "" }, { db }),
+              await readPublicArtworkBytes(
+                url,
+                { name: profile.name, personaKey: profile.personaKey ?? "" },
+                { prefetchedPointers: publishedImages },
+              ),
               kind,
               width,
             );

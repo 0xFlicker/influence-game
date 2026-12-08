@@ -6,6 +6,58 @@ export class AgentDraftImageUnavailable extends Error {}
 type Reader = Pick<DrizzleDB, "select">;
 export const draftImageHash = (url: string | null) =>
   url?.match(/^\/api\/agent-profiles\/images\/([a-f0-9]{64})$/)?.[1] ?? null;
+
+export const PUBLIC_AGENT_IMAGE_SOURCE_PREFIX = "public-agent-image:";
+export const publicAgentImageSource = (hash: string) =>
+  `${PUBLIC_AGENT_IMAGE_SOURCE_PREFIX}${hash.toLowerCase()}`;
+export const publishedAgentImageHash = (url: string | null | undefined) =>
+  url?.match(/^public-agent-image:([a-f0-9]{64})$/)?.[1] ?? null;
+
+export async function readPublishedAgentImages(
+  db: Reader,
+  urls: Iterable<string | null | undefined>,
+): Promise<Map<string, typeof schema.agentContentAssets.$inferSelect["bytes"]>> {
+  const hashes = [
+    ...new Set(
+      Array.from(urls, (url) => draftImageHash(url ?? null)).filter(
+        (hash): hash is string => hash !== null,
+      ),
+    ),
+  ];
+  if (!hashes.length) return new Map();
+  const rows = await db
+    .select({
+      hash: schema.agentContentAssets.hash,
+      bytes: schema.agentContentAssets.bytes,
+    })
+    .from(schema.agentContentAssets)
+    .where(
+      and(
+        inArray(schema.agentContentAssets.hash, hashes),
+        eq(schema.agentContentAssets.isPublic, true),
+      ),
+    );
+  return new Map(rows.map((row) => [row.hash, row.bytes]));
+}
+
+/**
+ * Resolve an artwork URL for public projections.
+ * - Non-draft URLs (bundled personas, public-bucket cutouts) pass through as-is.
+ * - `/api/agent-profiles/images/<hash>` URLs are promoted to `public-agent-image:<hash>`
+ *   ONLY when `<hash>` is verified `is_public = true` in `published`; unpublished drafts stay null.
+ */
+export function resolvePublicArtworkUrl(
+  url: string | null | undefined,
+  published: ReadonlyMap<string, unknown> | ReadonlySet<string>,
+): string | null {
+  const trimmed = url?.trim();
+  if (!trimmed) return null;
+  const hash = draftImageHash(trimmed);
+  if (hash !== null) {
+    return published.has(hash) ? publicAgentImageSource(hash) : null;
+  }
+  return trimmed;
+}
 export async function storeAgentDraftImage(
   db: DrizzleDB,
   userId: string,
