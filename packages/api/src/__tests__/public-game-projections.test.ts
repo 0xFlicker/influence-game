@@ -1309,4 +1309,65 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(hitTranscript.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(hitTranscript.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
   });
+
+  test("serializes backfill-public-projections game entry writes with overlapping game_hidden revocation", async () => {
+    await seedPublicHouseData();
+    const entryKey = PROJECTION_KEYS.completedGameEntry("gilded-alibi");
+
+    let markPutStarted!: () => void;
+    const putStarted = new Promise<void>((resolve) => {
+      markPutStarted = resolve;
+    });
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    const order: string[] = [];
+
+    const gatedStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      async put(key, body) {
+        if (key === entryKey) {
+          order.push("backfill:put-start");
+          markPutStarted();
+          await putGate;
+          order.push("backfill:put-write");
+        }
+        return store.put(key, body);
+      },
+      async delete(key) {
+        if (key === entryKey) {
+          order.push("hide:delete-entry");
+        }
+        return store.delete(key);
+      },
+    };
+
+    const inFlightBackfill = runBackfillPublicProjections(db, {
+      sections: new Set(["games"]),
+      store: gatedStore,
+    });
+    await putStarted;
+
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-06T19:00:00.000Z" })
+      .where(eq(schema.games.id, GAME_UUID));
+    const overlappingHide = refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+      { store: gatedStore },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(order).toEqual(["backfill:put-start"]);
+
+    releasePut();
+    await Promise.all([inFlightBackfill, overlappingHide]);
+
+    expect(order).toEqual(["backfill:put-start", "backfill:put-write", "hide:delete-entry"]);
+    expect(await store.get(entryKey)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameIdIndex(GAME_UUID))).toBeNull();
+  });
 });

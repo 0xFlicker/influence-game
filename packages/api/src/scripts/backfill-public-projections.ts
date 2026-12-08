@@ -31,7 +31,10 @@ import {
   writeVoiceSamplePointer,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { writeCompletedGameIdIndexToStore } from "../services/public-game-projections.js";
+import {
+  withGameProjectionLock,
+  writeCompletedGameIdIndexToStore,
+} from "../services/public-game-projections.js";
 import {
   refreshAgentProfileProjection,
   refreshPlayerProfileProjection,
@@ -152,10 +155,16 @@ export async function runBackfillPublicProjections(
       const episodes = await readEpisodePresentations(db, completedGames);
       for (const game of completedGames) {
         try {
-          const entry = await buildPublicGameEntryMetadata(db, game.slug);
-          if (entry && entry.isCompletedPublic) {
-            await store.put(PROJECTION_KEYS.completedGameEntry(entry.snapshot.slug), JSON.stringify(entry.snapshot));
-            await writeCompletedGameIdIndexToStore(store, entry.gameRow);
+          const entryWritten = await withGameProjectionLock(db, game.id, async (tx) => {
+            const entry = await buildPublicGameEntryMetadata(tx, game.id);
+            if (!entry || !entry.isCompletedPublic) return false;
+            await Promise.all([
+              store.put(PROJECTION_KEYS.completedGameEntry(entry.snapshot.slug), JSON.stringify(entry.snapshot)),
+              writeCompletedGameIdIndexToStore(store, entry.gameRow),
+            ]);
+            return true;
+          });
+          if (entryWritten) {
             summary.games.entriesWritten += 1;
           }
 
