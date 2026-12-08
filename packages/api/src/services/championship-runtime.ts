@@ -34,6 +34,8 @@ export async function reconcileChampionshipGameCompletion(db: DrizzleDB, gameId:
     const { requestChampionshipScheduleSync } = await import("./championship-scheduling.js");
     await requestChampionshipScheduleSync(match.eventId, db);
   }
+  const { refreshPublicProjectionsBestEffort } = await import("./public-read-projections.js");
+  await refreshPublicProjectionsBestEffort(db, { kind: "championship_changed", eventId: match.eventId });
 }
 
 export async function notifyChampionshipGameCompletion(db: DrizzleDB, gameId: string) {
