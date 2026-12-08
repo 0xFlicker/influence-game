@@ -35,8 +35,10 @@ async function readTransparentBodies(db: Pick<DrizzleDB, "select">, profiles: Ar
   return new Map(profiles.map(p => [p.id,urls.get(hashes.get(p.id) ?? "") ?? (savedCharacterArtHash(p.fullBodyReferenceUrl) ? p.fullBodyReferenceUrl : null)]));
 }
 
+type TransparentBodyProfile = Pick<Profile, "id" | "contentRevisionId" | "fullBodyReferenceUrl" | "headPosition">;
+
 /** Resolve the accepted body for public and game-entry surfaces. */
-export async function readAgentTransparentBodies(db: Pick<DrizzleDB, "select">, profiles: Profile[]) {
+export async function readAgentTransparentBodies(db: Pick<DrizzleDB, "select">, profiles: TransparentBodyProfile[]) {
   const ids = profiles.flatMap(p => p.contentRevisionId ? [p.contentRevisionId] : []);
   const revisions = await readArtworkSnapshots(db, ids);
   return readTransparentBodies(db, profiles.map(profile => ({

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAgentAvatarUrl } from "@/components/agent-avatar";
 import type { PublicAgentProfile } from "@/lib/api";
+import { publicAgentArtworkSrcSet } from "@/lib/public-agent-artwork";
 import styles from "@/components/public-profile.module.css";
 
 type Artwork = Pick<PublicAgentProfile, "name" | "avatarUrl" | "fullBodyImageUrl" | "role">;
@@ -14,6 +15,7 @@ const FULL_BODY_FILL_STYLE = {
   inset: 0,
 } as const;
 
+const FULL_BODY_SIZES = "(max-width: 800px) 76vw, 44vw";
 export function ProfileArtwork({
   name, avatarUrl, fullBodyImageUrl, role, decorative = false, fetchPriority = decorative ? "auto" : "high", onSettled,
 }: Artwork & { decorative?: boolean; fetchPriority?: "high" | "auto" | "low"; onSettled?: (image: HTMLImageElement) => void }) {
@@ -25,10 +27,11 @@ export function ProfileArtwork({
   const portrait = avatar(avatarUrl, "", name, role?.key);
   const fallback = avatar(null, "", name, role?.key);
   const portraitSource = failedPortrait === portrait ? fallback : portrait;
+  const fullBodySrcSet = publicAgentArtworkSrcSet(fullBodyImageUrl, [256, 400, 800]);
 
   // Use native <img> instead of next/image because next/image's ref callback
   // reassigns `img.src = img.src` whenever `onError` is present or changes
-  // identity, which forces redundant refetches of `no-store` public artwork.
+  // identity, which forces redundant refetches of public artwork.
   const handleBodyRef = useCallback((image: HTMLImageElement | null) => {
     if (!image || !image.complete) return;
     if (image.naturalWidth > 0) {
@@ -56,11 +59,13 @@ export function ProfileArtwork({
   return (
     <div className={styles.artwork}>
       {fullBodyImageUrl && fullBodyImageUrl !== failedBody ? (
-        // eslint-disable-next-line @next/next/no-img-element -- Published agent artwork uses no-store API routes; avoid next/image's img.src self-assignment refetch.
+        // eslint-disable-next-line @next/next/no-img-element -- Published agent artwork uses JIT-resized CloudFront/S3 API routes with explicit srcSet widths; avoid next/image's img.src self-assignment refetch.
         <img
           key={`full-body:${fullBodyImageUrl}`}
           ref={handleBodyRef}
           src={fullBodyImageUrl}
+          srcSet={fullBodySrcSet}
+          sizes={fullBodySrcSet ? FULL_BODY_SIZES : undefined}
           alt={decorative ? "" : `Full-body portrait of ${name}`}
           loading="eager"
           decoding="async"
@@ -71,7 +76,7 @@ export function ProfileArtwork({
           onError={() => setFailedBody(fullBodyImageUrl)}
         />
       ) : (
-        // eslint-disable-next-line @next/next/no-img-element -- Published agent artwork uses bundled or no-store routes with deterministic fallback.
+        // eslint-disable-next-line @next/next/no-img-element -- Published agent portrait uses bundled or cached public artwork with deterministic fallback.
         <img
           key={`portrait:${portraitSource}`}
           ref={handlePortraitRef}

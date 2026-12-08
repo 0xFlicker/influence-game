@@ -7,6 +7,8 @@ import {
 } from "@influence/engine/house-participation";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
+import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
+import { computePublicArtworkVersion } from "./public-agent-artwork.js";
 import {
   getPublicReplayAgentPreviewsByProfileIds,
   publicAgentFullBodyHref,
@@ -55,22 +57,38 @@ export function isValidPublicAgentId(id: string): boolean {
 export async function readPublicAgentIdentity(db: Pick<DrizzleDB, "select">, id: string) {
   if (!isValidPublicAgentId(id)) return null;
   const [row] = await db.select({
+    id: schema.agentProfiles.id,
     ownerId: schema.agentProfiles.userId,
     name: schema.agentProfiles.name,
     avatarUrl: schema.agentProfiles.avatarUrl,
     fullBodyReferenceUrl: schema.agentProfiles.fullBodyReferenceUrl,
+    contentRevisionId: schema.agentProfiles.contentRevisionId,
+    headPosition: schema.agentProfiles.headPosition,
     wallet: schema.users.walletAddress,
   }).from(schema.agentProfiles)
     .innerJoin(schema.users, eq(schema.agentProfiles.userId, schema.users.id))
     .where(and(eq(schema.agentProfiles.id, id), publiclyVisibleAgentContent()));
   if (!row || isImportedSyntheticPlayer(row.wallet)) return null;
-  return { ownerId: row.ownerId, name: row.name, avatarUrl: row.avatarUrl, fullBodyReferenceUrl: row.fullBodyReferenceUrl };
+  const transparent = (await readAgentTransparentBodies(db, [row])).get(id) ?? null;
+  const effectiveFullBodyUrl = transparent ?? row.fullBodyReferenceUrl;
+  const fullBodyVersion = computePublicArtworkVersion({
+    contentRevisionId: row.contentRevisionId,
+    sourceUrl: effectiveFullBodyUrl,
+  });
+  return {
+    ownerId: row.ownerId,
+    name: row.name,
+    avatarUrl: row.avatarUrl,
+    fullBodyReferenceUrl: effectiveFullBodyUrl,
+    fullBodyVersion,
+  };
 }
 
 export function assemblePublicAgentProfileData(input: {
   id: string;
   preview: PublicReplayAgentPreview & { profileHref: string };
   fullBodyReferenceUrl: string | null;
+  fullBodyVersion?: string | null;
   awards: Awaited<ReturnType<typeof publicAgentAwards>>;
   recentResults: HouseParticipation[];
   werewolfHistory: HouseParticipation[];
@@ -80,7 +98,7 @@ export function assemblePublicAgentProfileData(input: {
     avatarUrl: input.preview.avatarUrl,
     role: input.preview.role,
     profileHref: input.preview.profileHref,
-    fullBodyImageUrl: publicAgentFullBodyHref(input.id, input.fullBodyReferenceUrl),
+    fullBodyImageUrl: publicAgentFullBodyHref(input.id, input.fullBodyReferenceUrl, input.fullBodyVersion),
     owner: input.preview.owner ?? null,
     competition: input.preview.competition,
     werewolfRecord: summarizeWerewolfParticipation(input.werewolfHistory),
@@ -113,6 +131,7 @@ export async function getPublicAgentProfile(
       id,
       preview: { ...preview, profileHref: preview.profileHref },
       fullBodyReferenceUrl: identity.fullBodyReferenceUrl,
+      fullBodyVersion: identity.fullBodyVersion,
       awards,
       recentResults,
       werewolfHistory,
