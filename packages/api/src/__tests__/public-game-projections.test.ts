@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import sharp from "sharp";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
@@ -38,6 +38,7 @@ import { failPostgameMediaAttempt } from "../services/postgame-media-worker.js";
 import {
   canonicalPublicGamesCollectionKey,
   defaultCanonicalCollectionSpecs,
+  withGameProjectionLock,
 } from "../services/public-game-projections.js";
 import {
   createMemoryPublicProjectionStore,
@@ -1436,6 +1437,134 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     // When cutout/profile artwork updates, card-portraits is purged automatically.
     await refreshPublicProjectionsForTransition(db, { kind: "agent_profile_updated", agentId }, { store });
     expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"))).toBeNull();
+  });
+
+  test("revalidates missing card-portrait cutouts under the projection lock and never overwrites positive entries", async () => {
+    await seedPublicHouseData();
+    const opaquePng = await sharp({
+      create: { width: 100, height: 150, channels: 4, background: { r: 220, g: 180, b: 140, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const transparentPng = await sharp({
+      create: { width: 100, height: 150, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+    })
+      .composite([
+        {
+          input: await sharp({
+            create: { width: 40, height: 80, channels: 4, background: { r: 80, g: 140, b: 220, alpha: 1 } },
+          })
+            .png()
+            .toBuffer(),
+          top: 20,
+          left: 30,
+        },
+      ])
+      .png()
+      .toBuffer();
+
+    const opaquePayload = await storeImage(opaquePng);
+    const transparentPayload = await storeImage(transparentPng);
+    await db.insert(schema.visualArtifacts).values([
+      { id: "cutout-src-1", gameId: GAME_UUID, contentHash: opaquePayload.sha256, image: opaquePayload, width: 100, height: 150 },
+      { id: "cutout-ready-1", gameId: GAME_UUID, contentHash: transparentPayload.sha256, image: transparentPayload, width: 100, height: 150 },
+    ]);
+    await db.insert(schema.visualGameAssets).values({
+      gameId: GAME_UUID,
+      profiles: [],
+      cast: [
+        {
+          id: "player-1",
+          name: "Mira Vance",
+          referenceArtifactId: "cutout-src-1",
+          performanceInstructions: "",
+          headRectangle: { x: 0.3, y: 0.1, width: 0.3, height: 0.2 },
+        },
+      ],
+    });
+
+    const entryApp = createGameEntryRoutes(db, { store });
+    const cardPortraitsKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits");
+
+    // 1. Hold the per-game projection lock while a card cutout request observes
+    //    the opaque source (missing cutout) and then waits on the lock. Commit
+    //    the ready cutout inside the lock (matching saveReadyCharacterArt + purge)
+    //    before releasing so the waiting negative write MUST revalidate and bail out.
+    let racingRequest!: Response | Promise<Response>;
+    await withGameProjectionLock(db, GAME_UUID, async (tx) => {
+      racingRequest = entryApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+      );
+      const deadline = Date.now() + 5_000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        const waiting = await tx.execute(
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+        );
+        if (waiting.length > 0) {
+          blocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+
+      await tx.insert(schema.visualCharacterCutouts).values({
+        sourceArtifactId: "cutout-src-1",
+        artifactId: "cutout-ready-1",
+      });
+      await store.delete(cardPortraitsKey);
+    });
+
+    const racedRes = await racingRequest;
+    expect(racedRes.status).toBe(404);
+    // The stale miss must NOT have persisted a cached 404 after the cutout became ready.
+    expect(await store.get(cardPortraitsKey)).toBeNull();
+
+    // Follow-up request immediately serves the newly committed cutout and caches it positively.
+    const positiveRes = await entryApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+    );
+    expect(positiveRes.status).toBe(200);
+    expect(positiveRes.headers.get("Content-Type")).toBe("image/png");
+
+    const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), { store });
+    const cachedPositive = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+    );
+    expect(cachedPositive.status).toBe(200);
+    expect(cachedPositive.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(cachedPositive.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // 2. A concurrent miss must never overwrite an existing positive entry in card-portraits.
+    await db
+      .delete(schema.visualCharacterCutouts)
+      .where(eq(schema.visualCharacterCutouts.sourceArtifactId, "cutout-src-1"));
+    const seededPositiveBody = (await store.get(cardPortraitsKey))!.body;
+    let getCalls = 0;
+    const missThenHitStore: PublicProjectionStore = {
+      backend: "memory",
+      async get(key) {
+        if (key === cardPortraitsKey) {
+          getCalls += 1;
+          if (getCalls === 1) return null; // Simulate initial miss before sibling populated cache.
+        }
+        return store.get(key);
+      },
+      async put(key, body) {
+        return store.put(key, body);
+      },
+      async delete(key) {
+        return store.delete(key);
+      },
+    };
+    const racingMissApp = createGameEntryRoutes(db, { store: missThenHitStore });
+    const missRes = await racingMissApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+    );
+    expect(missRes.status).toBe(404);
+    expect(getCalls).toBe(2);
+    expect((await store.get(cardPortraitsKey))!.body).toBe(seededPositiveBody);
   });
 
   test("short-circuits Werewolf 409 on /api/games/:id and incompatible /cuts audiences from S3 without waking DB", async () => {

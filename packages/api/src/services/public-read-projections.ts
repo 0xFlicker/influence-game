@@ -1542,7 +1542,10 @@ export async function mergeCompletedGameViewMapProjection<V>(
   db: DrizzleDB,
   game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
   view: CompletedGameViewName,
-  mergeEntries: (existing: Record<string, V>) => Record<string, V>,
+  mergeEntries: (
+    existing: Record<string, V>,
+    tx: DrizzleDB,
+  ) => Record<string, V> | null | Promise<Record<string, V> | null>,
   options: Pick<ReadProjectionOptions, "store" | "now"> = {},
 ): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();

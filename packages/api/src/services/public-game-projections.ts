@@ -1113,7 +1113,10 @@ export async function mergeCompletedGameViewMapToStore<V>(
   store: PublicProjectionStore,
   game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
   view: CompletedGameViewName,
-  mergeEntries: (existing: Record<string, V>) => Record<string, V>,
+  mergeEntries: (
+    existing: Record<string, V>,
+    tx: DrizzleDB,
+  ) => Record<string, V> | null | Promise<Record<string, V> | null>,
   now = new Date(),
 ): Promise<boolean> {
   if (store.backend === "disabled") return false;
@@ -1160,7 +1163,10 @@ export async function mergeCompletedGameViewMapToStore<V>(
       && !Array.isArray(current.payload)
         ? (current.payload as Record<string, V>)
         : {};
-    const merged = mergeEntries(existing);
+    const merged = await mergeEntries(existing, tx as unknown as DrizzleDB);
+    if (merged === null) {
+      return false;
+    }
     const envelope: CompletedGameViewEnvelope<Record<string, V>> = {
       schemaVersion: 1,
       generatedAt: now.toISOString(),

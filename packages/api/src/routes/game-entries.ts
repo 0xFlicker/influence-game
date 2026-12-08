@@ -137,7 +137,34 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             db,
             game!,
             "card-portraits",
-            (existing) => ({ ...existing, [portraitKey]: null }),
+            async (existing, tx) => {
+              // Never overwrite an already-populated entry (such as a positive
+              // pointer written concurrently) or repeat a negative write.
+              if (Object.hasOwn(existing, portraitKey)) {
+                return null;
+              }
+              // Revalidate artwork absence under the per-game projection lock so an
+              // in-flight miss cannot persist a stale 404 after saveReadyCharacterArt
+              // commits and purges the view.
+              const freshPlayer = ((await readEpisodeCast(tx, [game!])).get(game!.id) ?? [])
+                .slice(0, 4)
+                .find((p) => p.id === playerId);
+              if (!freshPlayer) {
+                return null;
+              }
+              if (kind === "portrait") {
+                if (game!.gameKind === "werewolf" && game!.status !== "waiting") {
+                  if (await readWerewolfCharacter(tx, game!.id, freshPlayer.id)) {
+                    return null;
+                  }
+                } else if (freshPlayer.avatarUrl) {
+                  return null;
+                }
+              } else if (await readGameCardCutout(tx, game!, freshPlayer.id)) {
+                return null;
+              }
+              return { ...existing, [portraitKey]: null };
+            },
             storeOptions,
           );
         } catch {
