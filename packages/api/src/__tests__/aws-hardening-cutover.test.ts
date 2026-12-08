@@ -405,7 +405,13 @@ describe("AWS migration hardening: CI/CD, Playwright gate scoping & DB cutover/r
       path.join(REPO_ROOT, ".github/workflows/staging-release.yml"),
       "utf8",
     );
-    expect(releaseYml).toContain("house-compute-staging-deploy.yml");
+    expect(releaseYml).toContain("scripts/aws-staging-deploy.py deploy");
     expect(releaseYml).toContain("HOUSE_STAGING_DEPLOY_TARGET");
+
+    const awsStagingDeployPy = readFileSync(
+      path.join(REPO_ROOT, "scripts/aws-staging-deploy.py"),
+      "utf8",
+    );
+    expect(awsStagingDeployPy).toContain("house-compute-staging-deploy.yml");
   });
 });
