@@ -95,6 +95,7 @@ import {
   refreshPublicGamesCollectionSnapshots,
   resolveCompletedGameSlugFromStore,
   withGameProjectionLock,
+  withSnapshotProjectionLock,
   writeCompletedGameIdIndexToStore,
   writeCompletedGameViewToStore,
   writePublicAgentImagePointerToStore,
@@ -1075,23 +1076,31 @@ export async function readPublicSeasonBundleSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const built = await buildPublicSeasonBundleSnapshot(db, trimmedSlug, { now });
-  const writes: Array<Promise<unknown>> = [];
-  if (built.snapshot.selectedSlug && (built.matchedRequestedSlug || !trimmedSlug)) {
-    if (isValidProjectionSlug(built.snapshot.selectedSlug)) {
-      writes.push(
-        tryStorePutJson(
-          store,
-          PROJECTION_KEYS.seasonBundleBySlug(built.snapshot.selectedSlug),
-          built.snapshot,
-        ),
-      );
+  const buildAndPersist = async (readDb: DrizzleDB) => {
+    const built = await buildPublicSeasonBundleSnapshot(readDb, trimmedSlug, { now });
+    const writes: Array<Promise<unknown>> = [];
+    if (built.snapshot.selectedSlug && (built.matchedRequestedSlug || !trimmedSlug)) {
+      if (isValidProjectionSlug(built.snapshot.selectedSlug)) {
+        writes.push(
+          tryStorePutJson(
+            store,
+            PROJECTION_KEYS.seasonBundleBySlug(built.snapshot.selectedSlug),
+            built.snapshot,
+          ),
+        );
+      }
     }
-  }
-  if (built.isDefaultSeason) {
-    writes.push(tryStorePutJson(store, PROJECTION_KEYS.seasonsDefaultBundle, built.snapshot));
-  }
-  await Promise.all(writes);
+    if (built.isDefaultSeason) {
+      writes.push(tryStorePutJson(store, PROJECTION_KEYS.seasonsDefaultBundle, built.snapshot));
+    }
+    await Promise.all(writes);
+    return built;
+  };
+  const built = store.backend !== "disabled"
+    ? await withSnapshotProjectionLock(db, "season-bundle", (tx) =>
+        buildAndPersist(tx as unknown as DrizzleDB),
+      )
+    : await buildAndPersist(db);
 
   const body = JSON.stringify(built.snapshot);
   return {
@@ -1127,14 +1136,22 @@ export async function readPublicGamesOverviewSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const snapshot = await buildPublicGamesOverviewSnapshot(db, {
-    now: options.now?.() ?? new Date(),
-  });
-  const { body, etag } = await tryStorePutJson(
-    store,
-    PROJECTION_KEYS.gamesOverviewDefault,
-    snapshot,
-  );
+  const buildAndPersist = async (readDb: DrizzleDB) => {
+    const snapshot = await buildPublicGamesOverviewSnapshot(readDb, {
+      now: options.now?.() ?? new Date(),
+    });
+    const { body, etag } = await tryStorePutJson(
+      store,
+      PROJECTION_KEYS.gamesOverviewDefault,
+      snapshot,
+    );
+    return { snapshot, body, etag };
+  };
+  const { snapshot, body, etag } = store.backend !== "disabled"
+    ? await withSnapshotProjectionLock(db, "games-overview", (tx) =>
+        buildAndPersist(tx as unknown as DrizzleDB),
+      )
+    : await buildAndPersist(db);
   return {
     data: snapshot,
     body,
@@ -1168,12 +1185,20 @@ export async function readPublicRecentlyFinishedSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const snapshot = await buildPublicRecentlyFinishedSnapshot(db, options.now?.() ?? new Date());
-  const { body, etag } = await tryStorePutJson(
-    store,
-    PROJECTION_KEYS.gamesRecentlyFinished,
-    snapshot,
-  );
+  const buildAndPersist = async (readDb: DrizzleDB) => {
+    const snapshot = await buildPublicRecentlyFinishedSnapshot(readDb, options.now?.() ?? new Date());
+    const { body, etag } = await tryStorePutJson(
+      store,
+      PROJECTION_KEYS.gamesRecentlyFinished,
+      snapshot,
+    );
+    return { snapshot, body, etag };
+  };
+  const { snapshot, body, etag } = store.backend !== "disabled"
+    ? await withSnapshotProjectionLock(db, "games-recently-finished", (tx) =>
+        buildAndPersist(tx as unknown as DrizzleDB),
+      )
+    : await buildAndPersist(db);
   return {
     data: snapshot,
     body,
@@ -1509,36 +1534,64 @@ export async function refreshPublicProjectionsForTransition(
     }
   };
 
+  const refreshGamesOverview = async () => {
+    await withSnapshotProjectionLock(db, "games-overview", async (tx) => {
+      const overview = await buildPublicGamesOverviewSnapshot(tx as unknown as DrizzleDB, { now });
+      await put(PROJECTION_KEYS.gamesOverviewDefault, overview);
+    });
+  };
+
+  const refreshRecentlyFinished = async () => {
+    await withSnapshotProjectionLock(db, "games-recently-finished", async (tx) => {
+      const recent = await buildPublicRecentlyFinishedSnapshot(tx as unknown as DrizzleDB, now);
+      await put(PROJECTION_KEYS.gamesRecentlyFinished, recent);
+    });
+  };
+
+  const refreshLeaderboard = async () => {
+    await withSnapshotProjectionLock(db, "leaderboard-global", async (tx) => {
+      const leaderboard = await buildPublicLeaderboardSnapshot(tx as unknown as DrizzleDB, now);
+      await put(PROJECTION_KEYS.leaderboardGlobal, leaderboard);
+    });
+  };
+
   const refreshSeasonsBundleSlugs = async (
     seasons: PublicSeasonIdentity[],
     publicQueue: PublicQueueSnapshot,
     slugsToRebuild: Set<string>,
   ) => {
-    const defaultTarget = pickDefaultSeason(seasons, null);
-    if (defaultTarget) {
-      slugsToRebuild.add(defaultTarget.slug);
-    } else {
-      const empty = await buildPublicSeasonBundleSnapshot(db, null, {
-        now,
-        preloadedSeasons: seasons,
-        preloadedPublicQueue: publicQueue,
-      });
-      await put(PROJECTION_KEYS.seasonsDefaultBundle, empty.snapshot);
-      return;
-    }
-
-    for (const slug of slugsToRebuild) {
-      if (!isValidProjectionSlug(slug)) continue;
-      const built = await buildPublicSeasonBundleSnapshot(db, slug, {
-        now,
-        preloadedSeasons: seasons,
-        preloadedPublicQueue: publicQueue,
-      });
-      await put(PROJECTION_KEYS.seasonBundleBySlug(slug), built.snapshot);
-      if (built.isDefaultSeason) {
-        await put(PROJECTION_KEYS.seasonsDefaultBundle, built.snapshot);
+    await withSnapshotProjectionLock(db, "season-bundle", async (tx) => {
+      const txDb = tx as unknown as DrizzleDB;
+      const freshSeasons = await listPublicSeasons(txDb);
+      const freshQueue = await buildPublicQueueSnapshot(txDb, now);
+      const effectiveSeasons = freshSeasons.length > 0 ? freshSeasons : seasons;
+      const effectiveQueue = freshQueue ?? publicQueue;
+      const defaultTarget = pickDefaultSeason(effectiveSeasons, null);
+      if (defaultTarget) {
+        slugsToRebuild.add(defaultTarget.slug);
+      } else {
+        const empty = await buildPublicSeasonBundleSnapshot(txDb, null, {
+          now,
+          preloadedSeasons: effectiveSeasons,
+          preloadedPublicQueue: effectiveQueue,
+        });
+        await put(PROJECTION_KEYS.seasonsDefaultBundle, empty.snapshot);
+        return;
       }
-    }
+
+      for (const slug of slugsToRebuild) {
+        if (!isValidProjectionSlug(slug)) continue;
+        const built = await buildPublicSeasonBundleSnapshot(txDb, slug, {
+          now,
+          preloadedSeasons: effectiveSeasons,
+          preloadedPublicQueue: effectiveQueue,
+        });
+        await put(PROJECTION_KEYS.seasonBundleBySlug(slug), built.snapshot);
+        if (built.isDefaultSeason) {
+          await put(PROJECTION_KEYS.seasonsDefaultBundle, built.snapshot);
+        }
+      }
+    });
   };
 
   switch (transition.kind) {
@@ -1582,26 +1635,19 @@ export async function refreshPublicProjectionsForTransition(
         }),
       );
       if (transition.kind !== "championship_changed") {
-        const [overview, recent, collectionKeys] = await Promise.all([
-          buildPublicGamesOverviewSnapshot(db, { now, preloadedSeasons: seasons }),
-          buildPublicRecentlyFinishedSnapshot(db, now),
+        const [, , collectionKeys] = await Promise.all([
+          refreshGamesOverview(),
+          refreshRecentlyFinished(),
           refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
-        ]);
-        await Promise.all([
-          put(PROJECTION_KEYS.gamesOverviewDefault, overview),
-          put(PROJECTION_KEYS.gamesRecentlyFinished, recent),
         ]);
         updatedKeys.push(...collectionKeys);
       }
       if (transition.kind === "all") {
-        const [leaderboard, defs] = await Promise.all([
-          buildPublicLeaderboardSnapshot(db, now),
+        const [, defs] = await Promise.all([
+          refreshLeaderboard(),
           buildPublicAwardDefinitionsSnapshot(db, now),
         ]);
-        await Promise.all([
-          put(PROJECTION_KEYS.leaderboardGlobal, leaderboard),
-          put(PROJECTION_KEYS.awardDefinitions, defs),
-        ]);
+        await put(PROJECTION_KEYS.awardDefinitions, defs);
       }
       if (transition.kind === "season_changed") {
         const targetSeasonId =
@@ -1708,14 +1754,10 @@ export async function refreshPublicProjectionsForTransition(
         buildPublicQueueSnapshot(db, now),
       ]);
 
-      const [overview, recent, collectionKeys] = await Promise.all([
-        buildPublicGamesOverviewSnapshot(db, { now, preloadedSeasons: seasons }),
-        buildPublicRecentlyFinishedSnapshot(db, now),
+      const [, , collectionKeys] = await Promise.all([
+        refreshGamesOverview(),
+        refreshRecentlyFinished(),
         refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
-      ]);
-      await Promise.all([
-        put(PROJECTION_KEYS.gamesOverviewDefault, overview),
-        put(PROJECTION_KEYS.gamesRecentlyFinished, recent),
       ]);
       updatedKeys.push(...collectionKeys);
 
@@ -1735,11 +1777,10 @@ export async function refreshPublicProjectionsForTransition(
           || gameCtx.status === "completed"
         )
       ) {
-        const [participants, leaderboard] = await Promise.all([
+        const [participants] = await Promise.all([
           resolveGameProfileParticipants(db, gameCtx.id),
-          buildPublicLeaderboardSnapshot(db, now),
+          refreshLeaderboard(),
         ]);
-        await put(PROJECTION_KEYS.leaderboardGlobal, leaderboard);
         await refreshProfileSet(participants.agentIds, participants.userIds);
       }
       break;
@@ -1787,8 +1828,7 @@ export async function refreshPublicProjectionsForTransition(
         now,
       );
       recordCounts(playerResult);
-      const leaderboard = await buildPublicLeaderboardSnapshot(db, now);
-      await put(PROJECTION_KEYS.leaderboardGlobal, leaderboard);
+      await refreshLeaderboard();
       if (playerResult.resolvedUserId) {
         const ownedAgents = await db
           .select({ id: schema.agentProfiles.id })
@@ -1844,7 +1884,7 @@ export async function refreshPublicProjectionsForTransition(
       ]);
       const slugs = new Set(seasons.map((season) => season.slug));
       await refreshSeasonsBundleSlugs(seasons, publicQueue, slugs);
-      await put(PROJECTION_KEYS.leaderboardGlobal, await buildPublicLeaderboardSnapshot(db, now));
+      await refreshLeaderboard();
       break;
     }
   }

@@ -28,7 +28,10 @@ import {
   flushPendingCloudDispatches,
   setCloudJobTransportForTests,
 } from "../services/cloud-job-dispatcher.js";
-import { storeImage } from "../services/payload-storage.js";
+import { storeFields, storeImage } from "../services/payload-storage.js";
+import { requestPostgameMedia } from "../services/postgame-media-coordinator.js";
+import { hashPostgameMediaToken } from "../services/postgame-media-worker-auth.js";
+import { failPostgameMediaAttempt } from "../services/postgame-media-worker.js";
 import {
   canonicalPublicGamesCollectionKey,
   defaultCanonicalCollectionSpecs,
@@ -876,5 +879,145 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(lateWritten).toBe(false);
     expect(await store.get(detailKey)).toBeNull();
     expect(await store.get(PROJECTION_KEYS.completedGameIdIndex(GAME_UUID))).toBeNull();
+  });
+
+  test("serializes collection cache-miss backfills with game_hidden so hidden games cannot overwrite refreshed collections", async () => {
+    await seedPublicHouseData();
+    const collectionKey = PROJECTION_KEYS.gamesCollection("type-influence");
+
+    let markPutStarted!: () => void;
+    const putStarted = new Promise<void>((resolve) => {
+      markPutStarted = resolve;
+    });
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let firstPutIntercepted = false;
+    const order: string[] = [];
+
+    const gatedStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      async put(key, body) {
+        if (key === collectionKey && !firstPutIntercepted) {
+          firstPutIntercepted = true;
+          order.push("backfill:put-start");
+          markPutStarted();
+          await putGate;
+          order.push("backfill:put-write");
+        } else if (key === collectionKey) {
+          order.push("hide:put-write");
+        }
+        return store.put(key, body);
+      },
+      delete: (key) => store.delete(key),
+    };
+
+    const pagesApp = createPublicGamesPageRoutes(db, { store: gatedStore });
+    const inFlightRead = pagesApp.request(
+      "http://localhost/api/public-games/page?kind=influence&collection=all&status=all&category=all",
+    );
+    await putStarted;
+
+    // While the collection miss holds its snapshot lock mid-put, hide the game and trigger game_hidden.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-06T16:00:00.000Z" })
+      .where(eq(schema.games.id, GAME_UUID));
+    const overlappingHide = refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+      { store: gatedStore },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(order).toEqual(["backfill:put-start"]);
+
+    releasePut();
+    const [missRes] = await Promise.all([inFlightRead, overlappingHide]);
+    expect(missRes.status).toBe(200);
+    expect(order).toEqual(["backfill:put-start", "backfill:put-write", "hide:put-write"]);
+
+    // Subsequent zero-DB collection hit must reflect the post-hide refresh (hidden game excluded).
+    const zPages = createPublicGamesPageRoutes(throwingDbProxy(), { store });
+    const hitRes = await zPages.request(
+      "http://localhost/api/public-games/page?kind=influence&collection=all&status=all&category=all",
+    );
+    expect(hitRes.status).toBe(200);
+    expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const hitBody = (await hitRes.json()) as { items: Array<{ game: { id: string } }> };
+    expect(hitBody.items.some((item) => item.game.id === GAME_UUID)).toBe(false);
+  });
+
+  test("invalidates cached postgame media on backfill request and failure, and never caches mutable waiting_inputs state", async () => {
+    await seedPublicHouseData();
+    const gamesApp = createGameRoutes(db, { store });
+    const mediaKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "media");
+
+    // 1. Prime cached not_requested state.
+    const initialRes = await gamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    expect(initialRes.status).toBe(200);
+    expect((await initialRes.json()) as { status: string }).toMatchObject({ status: "not_requested" });
+    expect(await store.get(mediaKey)).not.toBeNull();
+
+    // 2. Request backfill -> transitions to waiting_inputs and invalidates cached not_requested snapshot.
+    const reqResult = await requestPostgameMedia(db, {
+      gameId: GAME_UUID,
+      actorUserId: "admin-1",
+      action: "backfill",
+      reason: "test-backfill",
+      source: "test",
+    });
+    expect(reqResult.outcome).toBe("waiting_inputs");
+    expect(await store.get(mediaKey)).toBeNull();
+
+    // Reading waiting_inputs must NOT re-pin the mutable state in S3.
+    const waitingRes = await gamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    expect(waitingRes.status).toBe(200);
+    expect((await waitingRes.json()) as { status: string }).toMatchObject({ status: "waiting_inputs" });
+    expect(await store.get(mediaKey)).toBeNull();
+
+    // 3. Simulate a leased rendering attempt failing -> invalidates any stale snapshot and serves failed.
+    const leaseToken = "lease-token-for-failure-test";
+    const now = new Date("2026-12-06T17:00:00.000Z");
+    await db
+      .update(schema.gamePostgameMedia)
+      .set(await storeFields({
+        status: "rendering",
+        attemptNumber: 1,
+        artifactVersion: "art-v1",
+        renderInputSnapshot: { stub: true } as never,
+        renderInputSnapshotHash: "sha256:test",
+        renderInputSnapshotVersion: 1,
+        rendererVersion: "remotion-v2",
+        timingContractVersion: "v1",
+        musicAssetId: "golden-verdict-max",
+        leaseTokenHash: hashPostgameMediaToken(leaseToken),
+        leaseExpiresAt: new Date(now.getTime() + 60_000).toISOString(),
+        updatedAt: now.toISOString(),
+      }, { renderInputSnapshot: "json-gzip" }))
+      .where(eq(schema.gamePostgameMedia.gameId, GAME_UUID));
+    // Put a synthetic stale media doc to verify failPostgameMediaAttempt actively purges it.
+    await store.put(mediaKey, JSON.stringify({ schemaVersion: 1, status: "not_requested" }));
+
+    const failed = await failPostgameMediaAttempt(
+      db,
+      {
+        gameId: GAME_UUID,
+        attemptNumber: 1,
+        leaseToken,
+        category: "render_error",
+        message: "Simulated Remotion crash",
+      },
+      now,
+    );
+    expect(failed).toBe(true);
+    expect(await store.get(mediaKey)).toBeNull();
+
+    const failedRes = await gamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    expect(failedRes.status).toBe(200);
+    expect((await failedRes.json()) as { status: string }).toMatchObject({ status: "failed" });
+    expect(await store.get(mediaKey)).not.toBeNull();
   });
 });

@@ -187,6 +187,29 @@ async function withChampionshipProjectionLock<T>(
   });
 }
 
+/**
+ * Serializes PostgreSQL-backed aggregate/collection snapshot builds and S3
+ * writes with transition refreshes (`game_hidden`, `game_completed`,
+ * `player_visibility_changed`, etc.) per logical snapshot key.
+ *
+ * Ordinary S3 cache hits never enter this lock and never touch PostgreSQL.
+ * Cache-miss backfills and transition refreshes both read PostgreSQL and write
+ * S3 inside the same advisory lock so an older reader that started before a
+ * hide committed can never overwrite the refreshed snapshot with hidden data.
+ */
+export async function withSnapshotProjectionLock<T>(
+  db: DrizzleDB,
+  snapshotLockKey: string,
+  fn: (tx: GameProjectionTx) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('public-snapshot-projection'), hashtext(${snapshotLockKey}))`,
+    );
+    return fn(tx);
+  });
+}
+
 export interface GameProjectionReadOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   now?: () => Date;
@@ -401,15 +424,17 @@ export async function refreshPublicGamesCollectionSnapshots(
   const updated: string[] = [];
   await Promise.all(
     specs.map(async ({ key, params }) => {
-      const page = await readPublicGamesPage(db, params);
-      const snapshot: PublicGamesCollectionSnapshot = {
-        schemaVersion: 1,
-        generatedAt: now.toISOString(),
-        collectionKey: key,
-        page,
-      };
       const storageKey = GAME_PROJECTION_KEYS.gamesCollection(key);
-      await store.put(storageKey, JSON.stringify(snapshot));
+      await withSnapshotProjectionLock(db, `collection:${key}`, async (tx) => {
+        const page = await readPublicGamesPage(tx as unknown as DrizzleDB, params);
+        const snapshot: PublicGamesCollectionSnapshot = {
+          schemaVersion: 1,
+          generatedAt: now.toISOString(),
+          collectionKey: key,
+          page,
+        };
+        await store.put(storageKey, JSON.stringify(snapshot));
+      });
       updated.push(storageKey);
     }),
   );
@@ -486,32 +511,51 @@ export async function readPublicGamesPageSnapshot(
 
   // 3. Cache miss (or non-canonical cursor/filter): wake DB and query PostgreSQL.
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const page = await readPublicGamesPage(db, searchParams);
-  let persistCollectionKey = collectionKey;
-  if (persistCollectionKey?.startsWith("season-influence-")) {
-    const requestedSeasonId = searchParams.get("season")?.trim();
-    if (!requestedSeasonId) {
-      persistCollectionKey = null;
-    } else {
-      const [existingSeason] = await db
-        .select({ id: schema.seasons.id })
-        .from(schema.seasons)
-        .where(eq(schema.seasons.id, requestedSeasonId))
-        .limit(1);
-      if (!existingSeason) {
-        persistCollectionKey = null;
+  if (collectionKey && store.backend !== "disabled") {
+    return withSnapshotProjectionLock(db, `collection:${collectionKey}`, async (tx) => {
+      const page = await readPublicGamesPage(tx as unknown as DrizzleDB, searchParams);
+      let persistCollectionKey: string | null = collectionKey;
+      if (persistCollectionKey.startsWith("season-influence-")) {
+        const requestedSeasonId = searchParams.get("season")?.trim();
+        if (!requestedSeasonId) {
+          persistCollectionKey = null;
+        } else {
+          const [existingSeason] = await tx
+            .select({ id: schema.seasons.id })
+            .from(schema.seasons)
+            .where(eq(schema.seasons.id, requestedSeasonId))
+            .limit(1);
+          if (!existingSeason) {
+            persistCollectionKey = null;
+          }
+        }
       }
-    }
+      if (persistCollectionKey) {
+        const snapshot: PublicGamesCollectionSnapshot = {
+          schemaVersion: 1,
+          generatedAt: (options.now?.() ?? new Date()).toISOString(),
+          collectionKey: persistCollectionKey,
+          page,
+        };
+        await storePutJson(
+          store,
+          GAME_PROJECTION_KEYS.gamesCollection(persistCollectionKey),
+          snapshot,
+        );
+      }
+      const body = JSON.stringify(page);
+      return {
+        data: page,
+        body,
+        etag: computeEtag(body),
+        source: "miss" as const,
+        dbState,
+        cacheablePublic: Boolean(persistCollectionKey),
+      };
+    });
   }
-  if (persistCollectionKey) {
-    const snapshot: PublicGamesCollectionSnapshot = {
-      schemaVersion: 1,
-      generatedAt: (options.now?.() ?? new Date()).toISOString(),
-      collectionKey: persistCollectionKey,
-      page,
-    };
-    await storePutJson(store, GAME_PROJECTION_KEYS.gamesCollection(persistCollectionKey), snapshot);
-  }
+
+  const page = await readPublicGamesPage(db, searchParams);
   const body = JSON.stringify(page);
   return {
     data: page,
@@ -519,7 +563,7 @@ export async function readPublicGamesPageSnapshot(
     etag: computeEtag(body),
     source: "miss",
     dbState,
-    cacheablePublic: Boolean(persistCollectionKey),
+    cacheablePublic: false,
   };
 }
 
@@ -745,8 +789,25 @@ export async function readPublicLeaderboardSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  if (store.backend !== "disabled") {
+    return withSnapshotProjectionLock(db, "leaderboard-global", async (tx) => {
+      const snapshot = await buildPublicLeaderboardSnapshot(
+        tx as unknown as DrizzleDB,
+        options.now?.() ?? new Date(),
+      );
+      await storePutJson(store, GAME_PROJECTION_KEYS.leaderboardGlobal, snapshot);
+      const body = JSON.stringify(snapshot.entries);
+      return {
+        data: snapshot.entries,
+        body,
+        etag: computeEtag(body),
+        source: "miss" as const,
+        dbState,
+        cacheablePublic: true,
+      };
+    });
+  }
   const snapshot = await buildPublicLeaderboardSnapshot(db, options.now?.() ?? new Date());
-  await storePutJson(store, GAME_PROJECTION_KEYS.leaderboardGlobal, snapshot);
   const body = JSON.stringify(snapshot.entries);
   return {
     data: snapshot.entries,

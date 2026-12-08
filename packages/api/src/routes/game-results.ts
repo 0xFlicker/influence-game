@@ -231,8 +231,16 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
         .limit(1))[0];
       if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
       const media = await getPublicPostgameMedia(db, game.id);
-      // Cache only settled media states (never pin transient queued/rendering states).
-      if (game.status === "completed" && media.status !== "queued" && media.status !== "rendering") {
+      // Cache only settled media states (never pin transient waiting_inputs, queued, or rendering states).
+      if (
+        game.status === "completed"
+        && (
+          media.status === "ready"
+          || media.status === "failed"
+          || media.status === "waiting_music"
+          || media.status === "not_requested"
+        )
+      ) {
         await writeCompletedGameViewProjection(db, game, "media", media, storeOptions);
       }
       return c.json(media);

@@ -206,6 +206,9 @@ export async function reportPostgameMediaProgress(
     }, {"renderInputSnapshot":"json-gzip"}))
     .where(activeLeaseWhere(request, authorization.leaseTokenHash, now.toISOString()))
     .returning({ gameId: schema.gamePostgameMedia.gameId });
+  if (updated.length === 1 && waitingForMusic) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: request.gameId });
+  }
   return updated.length === 1;
 }
 
@@ -230,6 +233,9 @@ export async function failPostgameMediaAttempt(
     })
     .where(activeLeaseWhere(request, authorization.leaseTokenHash, now.toISOString()))
     .returning({ gameId: schema.gamePostgameMedia.gameId });
+  if (updated.length === 1) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: request.gameId });
+  }
   return updated.length === 1;
 }
 

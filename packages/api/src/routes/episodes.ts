@@ -43,13 +43,17 @@ export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions
       const game = games.find(isViewerGame);
       if (!game) return c.json({ error: "Game not found" }, 404);
       const preview = await readEpisodePreview(db, game);
-      // Cache only settled public episode previews (avoid pinning transient generating/queued copy or rendering trailers).
+      // Cache only settled public episode previews (avoid pinning transient generating/queued copy or mutable trailer states).
       if (
         game.status === "completed"
         && preview.episode.status !== "queued"
         && preview.episode.status !== "generating"
-        && preview.media.status !== "queued"
-        && preview.media.status !== "rendering"
+        && (
+          preview.media.status === "ready"
+          || preview.media.status === "failed"
+          || preview.media.status === "waiting_music"
+          || preview.media.status === "not_requested"
+        )
       ) {
         await writeCompletedGameViewProjection(db, game, "episode", preview, storeOptions);
       }

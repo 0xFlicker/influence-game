@@ -19,6 +19,7 @@ import { buildStoredWerewolfTrailerSnapshot } from "./werewolf-trailer-snapshot.
 import { WerewolfTrailerWaitingError } from "@influence/engine/postgame-media/werewolf-trailer-manifest";
 import { isViewerGame } from "./game-visibility.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 type MediaDB = Pick<DrizzleDB, "select" | "update" | "insert">;
 
@@ -67,6 +68,9 @@ export async function reconcilePostgameMediaForGame(
   });
   if (result.outcome === "queued") {
     fireAndForgetAsyncJob("render_dispatch", gameId);
+  }
+  if (result.outcome === "queued" || result.outcome === "waiting_inputs") {
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
   }
   return result;
 }
@@ -139,6 +143,9 @@ export async function requestPostgameMedia(
   });
   if (result.outcome === "queued") {
     fireAndForgetAsyncJob("render_dispatch", params.gameId);
+  }
+  if (result.outcome === "queued" || result.outcome === "waiting_inputs") {
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: params.gameId });
   }
   return result;
 }
