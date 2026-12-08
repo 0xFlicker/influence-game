@@ -147,7 +147,7 @@ function isDeferredPublicGameGetRoute(method: string, path: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
   if (path === "/api/games/recently-finished") return true;
   if (/^\/api\/games\/[^/]+$/.test(path)) return true;
-  if (/^\/api\/games\/[^/]+\/(alliances|postgame\/highlights|visual|transcript|presentation|replay-watch-frames)$/.test(path)) return true;
+  if (/^\/api\/games\/[^/]+\/(alliances|postgame\/highlights|visual|transcript|presentation|replay-watch-frames|watch-intelligence)$/.test(path)) return true;
   if (/^\/api\/games\/[^/]+\/visual\/artifacts\/[^/]+$/.test(path)) return true;
   return false;
 }

@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { eq, or } from "drizzle-orm";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
+import { isViewerGame } from "../services/game-visibility.js";
 import { getPublicWatchIntelligence } from "../services/public-watch-intelligence.js";
 import {
   readCompletedGameViewProjection,
@@ -52,6 +53,9 @@ export function createWatchIntelligenceRoutes(
           storeOptions,
         );
         if (cached) {
+          if (cached.gameKind === "werewolf") {
+            return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
+          }
           c.header(PROJECTION_HEADER, "hit");
           c.header(DATABASE_STATE_HEADER, "bypassed");
           return c.json(cached.payload, 200);
@@ -60,6 +64,17 @@ export function createWatchIntelligenceRoutes(
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
+      const [game] = await db
+        .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+        .from(schema.games)
+        .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+        .limit(1);
+      if (game && !isViewerGame(game)) {
+        return c.json({ error: "Game not found" }, 404);
+      }
+      if (game?.gameKind === "werewolf") {
+        return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
+      }
       const result = await getPublicWatchIntelligence(db, {
         gameIdOrSlug: idOrSlug,
         actorPlayerId,
@@ -70,15 +85,8 @@ export function createWatchIntelligenceRoutes(
         limit,
       });
 
-      if (isUnfiltered && result.ok) {
-        const [game] = await db
-          .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
-          .from(schema.games)
-          .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
-          .limit(1);
-        if (game && game.status === "completed") {
-          await writeCompletedGameViewProjection(game, "watch-intelligence", result, storeOptions);
-        }
+      if (isUnfiltered && result.ok && game && game.status === "completed") {
+        await writeCompletedGameViewProjection(game, "watch-intelligence", result, storeOptions);
       }
 
       return c.json(result, result.ok ? 200 : 404);

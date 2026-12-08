@@ -1735,6 +1735,8 @@ export async function refreshPublicProjectionsForTransition(
         now,
       );
       recordCounts(playerResult);
+      const leaderboard = await buildPublicLeaderboardSnapshot(db, now);
+      await put(PROJECTION_KEYS.leaderboardGlobal, leaderboard);
       if (playerResult.resolvedUserId) {
         const ownedAgents = await db
           .select({ id: schema.agentProfiles.id })
@@ -1915,6 +1917,14 @@ async function invalidateStaleKeysAfterFailure(
   } else if (transition.kind === "championship_changed" && transition.eventId) {
     keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
     try {
+      const [event] = await db
+        .select({ slug: schema.championshipEvents.slug })
+        .from(schema.championshipEvents)
+        .where(eq(schema.championshipEvents.id, transition.eventId))
+        .limit(1);
+      if (event?.slug && isValidProjectionSlug(event.slug)) {
+        keys.add(PROJECTION_KEYS.championshipBySlug(event.slug));
+      }
       const participants = await resolveChampionshipAwardProfileParticipants(db, transition.eventId);
       for (const agentId of participants.agentIds) {
         keys.add(PROJECTION_KEYS.agentProfileById(agentId));

@@ -1,3 +1,4 @@
+import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import sharp from "sharp";
@@ -15,6 +16,7 @@ import { createProfileRoutes } from "../routes/profile.js";
 import { createPublicGamesPageRoutes } from "../routes/public-games-page.js";
 import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-snapshots.js";
 import { createSeasonRoutes } from "../routes/seasons.js";
+import { createWatchIntelligenceRoutes } from "../routes/watch-intelligence.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
 import { storeImage } from "../services/payload-storage.js";
 import {
@@ -361,5 +363,62 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect((await createGameEntryRoutes(zeroDb, wakeOpts).request(`http://localhost/api/game-entries/${GAME_UUID}/card`)).status).toBe(200);
     expect((await createHouseShareRoutes(zeroDb, wakeOpts).request("http://localhost/api/share-links/G2kM9pQ3rT")).status).toBe(200);
     expect((await createAgentProfileRoutes(zeroDb, wakeOpts).request(`http://localhost/api/agent-profiles/images/${publicRef.sha256}`)).status).toBe(200);
+  });
+
+  test("bypasses games.ts eager middleware for watch-intelligence when mounted in index.ts order and refreshes leaderboard on player_profile_updated", async () => {
+    await seedPublicHouseData();
+    const wakeOpts = { store };
+
+    // 1. Mount createGameRoutes BEFORE createWatchIntelligenceRoutes (same order as index.ts).
+    const mountedLive = new Hono();
+    mountedLive.route("/", createGameRoutes(db, wakeOpts));
+    mountedLive.route("/", createWatchIntelligenceRoutes(db, wakeOpts));
+
+    const missIntel = await mountedLive.request("http://localhost/api/games/gilded-alibi/watch-intelligence");
+    expect(missIntel.status).toBe(200);
+    expect(missIntel.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    const mountedZeroDb = new Hono();
+    const zeroDb = throwingDbProxy();
+    mountedZeroDb.route("/", createGameRoutes(zeroDb, wakeOpts));
+    mountedZeroDb.route("/", createWatchIntelligenceRoutes(zeroDb, wakeOpts));
+
+    const hitIntel = await mountedZeroDb.request("http://localhost/api/games/gilded-alibi/watch-intelligence");
+    expect(hitIntel.status).toBe(200);
+    expect(hitIntel.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitIntel.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // 2. Seed a ranked player, warm leaderboard, rename handle/displayName, and emit player_profile_updated.
+    await db
+      .update(schema.users)
+      .set({ displayName: "Old Handle", handle: "old-handle", gamesPlayed: 3, gamesWon: 2, rating: 1350 })
+      .where(eq(schema.users.id, "admin-1"));
+
+    const profileApp = createProfileRoutes(db, wakeOpts);
+    const initialLb = (await (await profileApp.request("http://localhost/api/leaderboard")).json()) as Array<{
+      displayName: string;
+      player: { handle: string | null };
+    }>;
+    expect(initialLb[0]).toMatchObject({ displayName: "Old Handle", player: { handle: "old-handle" } });
+
+    await db
+      .update(schema.users)
+      .set({ displayName: "New Handle", handle: "new-handle" })
+      .where(eq(schema.users.id, "admin-1"));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "player_profile_updated", userId: "admin-1", previousHandle: "old-handle" },
+      { store },
+    );
+
+    const zeroProfileApp = createProfileRoutes(zeroDb, wakeOpts);
+    const updatedRes = await zeroProfileApp.request("http://localhost/api/leaderboard");
+    expect(updatedRes.status).toBe(200);
+    expect(updatedRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const updatedLb = (await updatedRes.json()) as Array<{
+      displayName: string;
+      player: { handle: string | null };
+    }>;
+    expect(updatedLb[0]).toMatchObject({ displayName: "New Handle", player: { handle: "new-handle" } });
   });
 });
