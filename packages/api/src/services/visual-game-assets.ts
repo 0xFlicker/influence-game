@@ -7,7 +7,7 @@ import type { VisualBoundaryGuard, VisualTransaction } from "./visual-execution-
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
-import { DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type FrozenVisualProfile } from "@influence/engine/visual-mode";
+import { VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type FrozenVisualProfile } from "@influence/engine/visual-mode";
 import { readGameVisualImageConfig } from "./visual-policy.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getHousePortraitKey, HOUSE_PORTRAIT_KEYS } from "@influence/engine";
@@ -93,7 +93,7 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
   
   if (assets.status === "ready") return assets;
   const { imageModel: gameImageModel, fallback: gameFallback } = await readGameVisualImageConfig(db, gameId);
-  const imageModelOption = gameImageModel !== DEFAULT_VISUAL_IMAGE_MODEL ? { imageModel: gameImageModel } : {};
+  const imageModelOption = { imageModel: gameImageModel };
   const save = async () => {
     await assertBoundary();
     await write((tx) => tx.update(schema.visualGameAssets).set({ cast: assets!.cast, portraits: assets!.portraits, backgrounds: assets!.backgrounds }).where(eq(schema.visualGameAssets.gameId, gameId)));

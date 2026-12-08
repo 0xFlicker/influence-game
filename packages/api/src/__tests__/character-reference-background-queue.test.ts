@@ -90,7 +90,7 @@ test("background removal yields the worker and resumes the retained source when 
       .update(schema.characterReferenceJobs)
       .set({ updatedAt: new Date(0).toISOString() })
       .where(eq(schema.characterReferenceJobs.id, waitingId));
-    await processMockCharacterReference(db, alpha);
+    await processMockCharacterReference(db, alpha, true);
     expect((await readCharacterReference(db, owner, waitingId))!.status).toBe(
       "ready",
     );

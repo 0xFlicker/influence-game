@@ -1,8 +1,6 @@
-import type { AvatarCompletionRead } from "./avatar-generation.js";
-
 export const AGENT_MUTATION_RECEIPT_SCHEMA_VERSION = 1 as const;
 export const MAX_AGENT_MUTATION_WAITING_SEAT_REFERENCES = 10;
-export type AgentMutationWarning = "avatar_generation_failed";
+export type AgentMutationWarning = string;
 
 export interface AgentMutationProfileRevisionReceipt {
   revisionId: string;
@@ -41,7 +39,6 @@ export interface AgentMutationReceipt {
   frozenSeats: {
     unchanged: number;
   };
-  avatarCompletion?: AvatarCompletionRead;
   warnings: AgentMutationWarning[];
 }
 

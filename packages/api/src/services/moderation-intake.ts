@@ -1,6 +1,6 @@
 import { abortActiveOwnerLearningReview } from "./owner-learning-worker.js";
 import { describeAgentMutationReceipt } from "./agent-profile-management.js";
-import { recordAvatarChange } from "./avatar-generation.js";
+import { recordAvatarChange } from "./avatar-change-events.js";
 import { finalizePublishedLearning } from "./owner-learning-publication.js";
 import { publishSubmittedVoice } from "./agent-submission-preferences.js";
 import { normalizeModelPreference } from "@influence/engine/game-model-routing";

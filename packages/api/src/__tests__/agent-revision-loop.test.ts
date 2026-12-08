@@ -440,7 +440,7 @@ describe("agent revision update loop", () => {
     await acceptTestAgent(db, profile.id);
     expect((await db.select().from(schema.agentProfiles).where(eq(schema.agentProfiles.id, profile.id)))[0]!.personality).toBe("The behavior update still commits.");
     expect(result.receipt.warnings).toEqual([]);
-    expect(result.avatarCompletion).toBeUndefined();
+    expect(result).not.toHaveProperty("avatarCompletion");
     expect(await db.select().from(schema.avatarGenerationRequests)).toHaveLength(0);
   });
 

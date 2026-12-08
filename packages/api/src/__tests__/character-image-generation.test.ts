@@ -16,7 +16,7 @@ let directory: string;
 let image: Buffer;
 let calls: string[];
 const originalFetch = globalThis.fetch;
-const envKeys = ["OPENAI_API_KEY", "XAI_API_KEY", "INFLUENCE_LOCAL_UPLOAD_DIR", "LINODE_OBJ_ENDPOINT", "LINODE_OBJ_BUCKET", "LINODE_OBJ_ACCESS_KEY", "LINODE_OBJ_SECRET_KEY", "INFLUENCE_AVATAR_GENERATION_FREE_QUOTA", "INFLUENCE_AVATAR_GENERATION_DAILY_LIMIT"] as const;
+const envKeys = ["OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "INFLUENCE_LOCAL_UPLOAD_DIR", "LINODE_OBJ_ENDPOINT", "LINODE_OBJ_BUCKET", "LINODE_OBJ_ACCESS_KEY", "LINODE_OBJ_SECRET_KEY", "INFLUENCE_AVATAR_GENERATION_FREE_QUOTA", "INFLUENCE_AVATAR_GENERATION_DAILY_LIMIT"] as const;
 const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 const userId = "character-owner";
 const input = () => ({ operation:"create", requestId: randomUUID(), name: "Mira Vale", personaKey: "diplomat", avatarUrl: null, performanceInstructions: "Measured gestures", visualDesign: "Dark curls, green coat and black boots" });
@@ -26,11 +26,20 @@ beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "character-test-"));
   for (const key of envKeys) delete process.env[key];
   process.env.OPENAI_API_KEY = "test-key";
+  process.env.GEMINI_API_KEY = "test-gemini-key";
   process.env.INFLUENCE_LOCAL_UPLOAD_DIR = directory;
   image = await sharp({ create: { width: 1024, height: 1536, channels: 4, background: {r:0,g:0,b:0,alpha:0} } }).composite([{input:await sharp({create:{width:300,height:1000,channels:4,background:"#447755"}}).png().toBuffer(),top:200,left:350}]).png().toBuffer();
   calls = [];
   globalThis.fetch = (async (url: string | URL | Request) => {
     const target = String(url); calls.push(target);
+    if (target.endsWith("/v1beta/interactions")) {
+      return Response.json({
+        id: "int_char_draft",
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: image.toString("base64") }] }],
+        usage: { total_input_tokens: 100, output_tokens_by_modality: [{ modality: "image", tokens: 1680 }] },
+      });
+    }
     if (target.endsWith("/images/generations") || target.endsWith("/images/edits")) return Response.json({ data: [{ b64_json: image.toString("base64") }], usage: { input_tokens: 0, output_tokens: 1 } });
     if (target.endsWith("/responses")) return Response.json({ status: "completed", usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ count: 1, anchors: [{ playerId: "character", label: 1, confidence: "clear", head: { x: 0.4, y: 0.07, width: 0.2, height: 0.15 } }] }) }] }] });
     throw new Error(`Unexpected test request ${target}`);
@@ -49,7 +58,7 @@ describe("complete character image drafts", () => {
     expect(result.headSuggestion).toMatchObject({ sourceUrl: result.fullBodyReferenceUrl, sourceWidth: 1024, sourceHeight: 1536, rect: { x: .4, y: .07, width: .2, height: .15 } });
     expect(result.headSuggestion?.confirmation).toBeUndefined();
     expect(result.portraitCrop?.sourceUrl).toBe(result.fullBodyReferenceUrl);
-    expect(calls.filter((url) => url.includes("/images/"))).toHaveLength(1);
+    expect(calls.filter((url) => url.includes("/v1beta/interactions"))).toHaveLength(1);
     const portrait = await readVisualProfileImage(result.avatarUrl!, { name: "", personaKey: "" },{db,userId});
     expect(await sharp(portrait).metadata()).toMatchObject({ width: 512, height: 512 });
     expect(await generateVisualProfileReference(db, userId, args)).toEqual(result);

@@ -12,7 +12,7 @@ import { reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { claimAgentScreening, executeAgentScreening } from "./agent-screening-worker.js";
 import { processAgentVisualUpdate } from "./agent-visual-updates.js";
 import { runAudioTrack } from "./audio-tracks.js";
-import { completeAvatarGenerationRequest } from "./avatar-generation.js";
+import { settleInference } from "./inference-allowances.js";
 import {
   conversionDeliveryEnvFromProcess,
   deliverPendingConversions,
@@ -122,8 +122,6 @@ export function parseAsyncJobEnvelope(rawBody: string): AsyncJobEnvelope | null 
     ...(payload ? { payload } : {}),
   };
 }
-
-const AVATAR_STALE_LEASE_MS = 10 * 60 * 1000;
 
 function clampDelaySeconds(seconds: number, min = 2, max = 900): number {
   if (!Number.isFinite(seconds)) return min;
@@ -1103,44 +1101,33 @@ export async function executeAsyncJob(
     }
 
     case "avatar_generation": {
-      const publicBaseUrl =
-        typeof envelope.payload?.publicBaseUrl === "string"
-          ? envelope.payload.publicBaseUrl
-          : process.env.PUBLIC_URL;
-      await completeAvatarGenerationRequest(db, envelope.targetId, { publicBaseUrl });
-      const activeAvatars = await db
-        .select({
-          id: schema.avatarGenerationRequests.id,
-          status: schema.avatarGenerationRequests.status,
-          updatedAt: schema.avatarGenerationRequests.updatedAt,
-        })
-        .from(schema.avatarGenerationRequests)
-        .where(inArray(schema.avatarGenerationRequests.status, ["queued", "processing"]))
-        .orderBy(asc(sql`${schema.avatarGenerationRequests.updatedAt}::timestamptz`))
-        .limit(5);
-      if (activeAvatars.length > 0) {
-        const nowMs = Date.now();
-        let chosen = activeAvatars[0]!;
-        let chosenDelay = 2;
-        for (const candidate of activeAvatars) {
-          let delay = 2;
-          if (candidate.status === "processing") {
-            const updatedMs = Date.parse(candidate.updatedAt);
-            const staleAtMs = Number.isFinite(updatedMs)
-              ? updatedMs + AVATAR_STALE_LEASE_MS
-              : nowMs;
-            delay = clampDelaySeconds(Math.ceil((staleAtMs - nowMs) / 1000) + 2, 2, 900);
-          }
-          if (candidate === activeAvatars[0] || delay < chosenDelay) {
-            chosen = candidate;
-            chosenDelay = delay;
-          }
+      // Legacy Katana square PFP generation has been retired. Drain any residual
+      // in-flight SQS messages without re-enqueueing follow-up wakeups.
+      const now = new Date().toISOString();
+      await db.transaction(async (tx) => {
+        const retired = await tx
+          .update(schema.avatarGenerationRequests)
+          .set({
+            status: "skipped",
+            failureCode: "avatar_generation_retired",
+            failureMessage: "Legacy Katana square avatar generation has been retired.",
+            completedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.avatarGenerationRequests.id, envelope.targetId),
+              inArray(schema.avatarGenerationRequests.status, ["queued", "processing"]),
+            ),
+          )
+          .returning({
+            id: schema.avatarGenerationRequests.id,
+            userId: schema.avatarGenerationRequests.userId,
+          });
+        for (const row of retired) {
+          await settleInference(tx, `avatar:${row.id}`, row.userId, "failed");
         }
-        await enqueueAsyncJobIfConfigured("avatar_generation", chosen.id, {
-          delaySeconds: chosenDelay,
-          ...(publicBaseUrl ? { payload: { publicBaseUrl } } : {}),
-        });
-      }
+      });
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 

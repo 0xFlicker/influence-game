@@ -23,7 +23,30 @@ test("GPT-6.2 Sol and GPT-6 Sol localization rates preserve historical receipts 
   // Long-context tier (> 272K input tokens) on gpt-6.2-sol
   expect(visualReceiptCostMicrousd({ ...receipt, model: "gpt-6.2-sol", usage: { input_tokens: 280_000, output_tokens: 1000, input_tokens_details: { cached_tokens: 100_000, cache_write_tokens: 0 } } })).toBe(755_000);
 });
-test("Google Nano Banana pricing computes exact split-modality microUSD and fails closed when modality breakdown is absent", () => {
+test("Google Nano Banana pricing computes exact split-modality microUSD, prices residual text output tokens, and fails closed when modality breakdown is absent", () => {
+  expect(visualReceiptCostMicrousd({
+    ...receipt,
+    provider: "google",
+    model: "gemini-nano-banana-3",
+    usage: {
+      total_input_tokens: 175,
+      total_thought_tokens: 1_443,
+      total_output_tokens: 1_680,
+      output_tokens_by_modality: [{ modality: "image", tokens: 1_680 }],
+    },
+  })).toBe(61_485);
+  // Multi-layer NB3 responses can include unlisted text output tokens in total_output_tokens.
+  expect(visualReceiptCostMicrousd({
+    ...receipt,
+    provider: "google",
+    model: "gemini-nano-banana-3",
+    usage: {
+      total_input_tokens: 1_271,
+      total_thought_tokens: 12_955,
+      total_output_tokens: 5_613,
+      output_tokens_by_modality: [{ modality: "image", tokens: 5_040 }],
+    },
+  })).toBe(254_567);
   expect(visualReceiptCostMicrousd({
     ...receipt,
     provider: "google",
@@ -44,6 +67,12 @@ test("Google Nano Banana pricing computes exact split-modality microUSD and fail
       output_tokens_by_modality: [{ modality: "image", tokens: 1_120 }],
     },
   })).toBe(137_600);
+  expect(visualReceiptCostMicrousd({
+    ...receipt,
+    provider: "google",
+    model: "gemini-nano-banana-3",
+    usage: { total_input_tokens: 1_000, total_output_tokens: 1_000, output_tokens_by_modality: [{ modality: "image", tokens: 1_680 }] },
+  })).toBeNull();
   expect(visualReceiptCostMicrousd({
     ...receipt,
     provider: "google",

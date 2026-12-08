@@ -38,8 +38,9 @@ export function visualReceiptCostMicrousd(receipt: VisualImageReceipt): number |
   return Math.round((text - cachedText) * 5 + cachedText * 1.25 + (image - cachedImage) * 8 + cachedImage * 2 + output * 30);
 }
 
-/** Audited 2026-11-30 Google Nano Banana Standard rates (USD per 1M tokens = micro-USD per token). */
+/** Audited 2026-12-08 Google Nano Banana Standard rates (USD per 1M tokens = micro-USD per token). */
 const GOOGLE_IMAGE_RATES: Readonly<Record<string, { input: number; textOutput: number; imageOutput: number }>> = {
+  "gemini-nano-banana-3": { input: 1.5, textOutput: 7.5, imageOutput: 30 },
   "gemini-nano-banana-2.1": { input: 1.5, textOutput: 7.5, imageOutput: 30 },
   "gemini-3-pro-image": { input: 2, textOutput: 12, imageOutput: 120 },
 };
@@ -49,8 +50,10 @@ function googleVisualCostMicrousd(model: string, usage: Record<string, unknown>)
   if (!rates) return null;
   const input = count(usage.total_input_tokens);
   const thoughts = count(usage.total_thought_tokens ?? 0);
+  const totalOutput = usage.total_output_tokens === undefined ? null : count(usage.total_output_tokens);
   const modalities = Array.isArray(usage.output_tokens_by_modality) ? usage.output_tokens_by_modality : null;
   if (input === null || thoughts === null || !modalities || modalities.length === 0) return null;
+  if (usage.total_output_tokens !== undefined && totalOutput === null) return null;
   let imageOutput = 0;
   let textOutput = 0;
   for (const entry of modalities) {
@@ -62,5 +65,10 @@ function googleVisualCostMicrousd(model: string, usage: Record<string, unknown>)
     else if (modality === "text") textOutput += tokens;
     else if (tokens > 0) return null;
   }
-  return Math.round(input * rates.input + (textOutput + thoughts) * rates.textOutput + imageOutput * rates.imageOutput);
+  const modalitySum = imageOutput + textOutput;
+  if (totalOutput !== null && totalOutput < modalitySum) return null;
+  // Multi-layer NB3 responses can include text output tokens in total_output_tokens
+  // that are omitted from output_tokens_by_modality. Price that residual as text output.
+  const residualTextOutput = totalOutput === null ? 0 : totalOutput - modalitySum;
+  return Math.round(input * rates.input + (textOutput + residualTextOutput + thoughts) * rates.textOutput + imageOutput * rates.imageOutput);
 }

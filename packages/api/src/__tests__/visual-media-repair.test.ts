@@ -21,9 +21,9 @@ import { createVisualReplayProductionRoutes } from "../routes/visual-replay-prod
 import { createSessionToken } from "../middleware/auth.js";
 
 let db: DrizzleDB, scene: StoredVisualScene, imageId: string, png: Buffer, calls: string[], fail: string | null;
-const originalFetch = globalThis.fetch, originalKey = process.env.OPENAI_API_KEY, originalSecret = process.env.JWT_SECRET;
+const originalFetch = globalThis.fetch, originalKey = process.env.OPENAI_API_KEY, originalGeminiKey = process.env.GEMINI_API_KEY, originalSecret = process.env.JWT_SECRET;
 beforeEach(async () => {
-  db = await setupTestDB(); calls = []; fail = null; process.env.OPENAI_API_KEY = "provider-free-test"; process.env.JWT_SECRET = "media-test-only";
+  db = await setupTestDB(); calls = []; fail = null; process.env.OPENAI_API_KEY = "provider-free-test"; process.env.GEMINI_API_KEY = "provider-free-gemini"; process.env.JWT_SECRET = "media-test-only";
   await db.insert(schema.games).values({ id: "media", slug: "media", status: "completed", config: JSON.stringify({ visualMode: true, visualFailurePolicy: "best_effort" }) });
   png = await sharp({ create: { width: 512, height: 864, channels: 3, background: "#aabbcc" } }).png().toBuffer();
   imageId = await storeVisualArtifact(db, "media", png);
@@ -42,13 +42,23 @@ beforeEach(async () => {
       const result = kind === "identities" ? { count, matches: anchors.map(({ head: _head, ...rest }) => ({ ...rest, playerId: fail === "duplicate" ? ids[0] : rest.playerId, confidence: fail === "identity" && rest.playerId === "p3" ? "uncertain" : "clear" })) } : { count, anchors };
       return Response.json({ status: "completed", usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: "message", content: [{ type: "output_text", text: fail === "heads" && kind === "heads" ? "malformed" : JSON.stringify(result) }] }] });
     }
+    if (String(url).includes("/v1beta/interactions") || String(url).includes("/v1/interactions")) {
+      calls.push("image");
+      if (fail === "first-image" || fail === "second-image" && calls.filter(c => c === "image").length === 2) return Response.json({ error: { message: "Failed harmonization" } }, { status: 400 });
+      return Response.json({
+        id: "int_media_repair",
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: png.toString("base64") }] }],
+        usage: { total_output_tokens: 1680 },
+      });
+    }
     if (!String(url).includes("/v1/images/")) throw new Error("Unexpected provider URL");
     calls.push("image");
     if (fail === "first-image" || fail === "second-image" && calls.filter(c => c === "image").length === 2) return Response.json({ error: { message: "Failed harmonization" } }, { status: 400 });
     return Response.json({ data: [{ b64_json: png.toString("base64") }], usage: { output_tokens: 10 } });
   }, { preconnect: originalFetch.preconnect });
 });
-afterEach(() => { globalThis.fetch = originalFetch; if (originalSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = originalSecret; if (originalKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = originalKey; });
+afterEach(() => { globalThis.fetch = originalFetch; if (originalSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = originalSecret; if (originalKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = originalKey; if (originalGeminiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = originalGeminiKey; });
 const send = (extra: Partial<MediaControl> = {}) => controlVisualMedia(db, "media", "admin", { requestId: crypto.randomUUID(), sceneId: scene.id, expectedVersion: 0, action: "regenerate", ...extra } as MediaControl);
 async function run(render = renderVisualCandidate) { const job = await claimVisualMediaJob(db, crypto.randomUUID()); expect(job).not.toBeNull(); await executeVisualMediaJob(db, job!, new AbortController().signal, render); return job!; }
 async function acceptedOriginal() { scene = await acceptVisualScene(db, { sceneId: scene.id, planHash: scene.planHash, imageArtifactId: imageId, anchors: [], verifiedParticipantIds: scene.plan.cast.map(m => m.id) }); }
@@ -165,14 +175,14 @@ test("restart reuses saved steps and blocks a dispatched attempt with no receipt
   const request = { operation: "create" as const, background: "opaque" as const, prompt: "saved section", width: 512, height: 864, references: [] };
   const op = await reserveVisualRender(db, "media", `media:${job.id}:uncertain`, request, scene.id, job.id);
   const journal = visualImageJournal(db, op);
-  await journal.begin({ provider: "openai", model: "gpt-image-2", requestHash: "test" });
+  await journal.begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "test" });
   await executeVisualMediaJob(db, job, new AbortController().signal, async () => {
     await renderDurableVisualImage(db, { gameId: "media", operationKey: op.operationKey, request, repairJobId: job.id });
     throw new Error("must not dispatch");
   });
   expect(calls).toHaveLength(0); expect((await readVisualMedia(db, "media")).jobs[0]?.status).toBe("needs_reconciliation");
   expect(await send({ expectedVersion: 1, action: "continue", sourceJobId: job.id })).toMatchObject({ code: "needs_reconciliation" });
-  await journal.finish({ provider: "openai", model: "gpt-image-2", requestHash: "test", requestId: "late", status: 200, elapsedMs: 10, usage: null, chargeUncertain: false }, png);
+  await journal.finish({ provider: "google", model: "gemini-nano-banana-3", requestHash: "test", requestId: "late", status: 200, elapsedMs: 10, usage: null, chargeUncertain: false }, png);
   expect((await readVisualMedia(db, "media")).versions).toHaveLength(0);
   expect((await loadPayloads(db.select().from(schema.visualRenderAttempts)))[0]?.image).not.toBeNull();
 });
@@ -181,7 +191,7 @@ test("an in-flight provider call is pending; an expired lease needs reconciliati
   await send(); const job = (await claimVisualMediaJob(db, "owner"))!;
   const op = await reserveVisualRender(db, "media", `media:${job.id}:section`, { operation: "create" as const, background: "opaque" as const, prompt: "scene", width: 512, height: 864, references: [] }, scene.id, job.id);
   const journal = visualImageJournal(db, op);
-  await journal.begin({ provider: "openai", model: "gpt-image-2", requestHash: "test" });
+  await journal.begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "test" });
   const pending = await readVisualRenderAccounting(db, "media"), attempt = pending.attempts[0]!;
   expect(pending).toMatchObject({ pendingAttempts: 1, uncertainAttempts: 0, unpricedAttempts: 1 });
   expect(attempt.status).toBe("pending");
@@ -190,7 +200,7 @@ test("an in-flight provider call is pending; an expired lease needs reconciliati
   expect((await readVisualRenderAccounting(db, "media")).attempts[0]?.reconciliation).toBeNull();
   await db.update(schema.visualRepairJobs).set({ leaseUntil: "2000-01-01T00:00:00Z" }).where(eq(schema.visualRepairJobs.id, job.id));
   expect(await readVisualRenderAccounting(db, "media")).toMatchObject({ pendingAttempts: 0, uncertainAttempts: 1, attempts: [{ status: "needs_reconciliation" }] });
-  await journal.finish({ provider: "openai", model: "gpt-image-2", requestHash: "test", requestId: "late", status: 200, elapsedMs: 10, usage: null, chargeUncertain: false }, png);
+  await journal.finish({ provider: "google", model: "gemini-nano-banana-3", requestHash: "test", requestId: "late", status: 200, elapsedMs: 10, usage: null, chargeUncertain: false }, png);
   expect(await readVisualRenderAccounting(db, "media")).toMatchObject({ pendingAttempts: 0, uncertainAttempts: 0, attempts: [{ status: "finished" }] });
 });
 
@@ -198,8 +208,8 @@ test.each([429, 503])("finished HTTP %s receipts remain distinct from active req
   await send(); const job = (await claimVisualMediaJob(db, "owner"))!;
   const op = await reserveVisualRender(db, "media", `media:${job.id}:section`, { operation: "create" as const, background: "opaque" as const, prompt: "scene", width: 512, height: 864, references: [] }, scene.id, job.id);
   const journal = visualImageJournal(db, op);
-  await journal.begin({ provider: "openai", model: "gpt-image-2", requestHash: "test" });
-  await journal.finish({ provider: "openai", model: "gpt-image-2", requestHash: "test", requestId: "failure", status, elapsedMs: 10, usage: null, chargeUncertain: status >= 500 });
+  await journal.begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "test" });
+  await journal.finish({ provider: "google", model: "gemini-nano-banana-3", requestHash: "test", requestId: "failure", status, elapsedMs: 10, usage: null, chargeUncertain: status >= 500 });
   const data = await readVisualRenderAccounting(db, "media");
   expect(data.pendingAttempts).toBe(0); expect(data.uncertainAttempts).toBe(status >= 500 ? 1 : 0);
   expect(data.attempts[0]?.status).toBe(status >= 500 ? "needs_reconciliation" : "finished");
@@ -452,7 +462,7 @@ test("explicit saved-panel harmonization reports an image-provider failure", asy
 test("explicit fresh regeneration bypasses uncertain billing without settling it or publishing bad art", async () => {
   await db.update(schema.visualScenes).set({ status: "failed" }).where(eq(schema.visualScenes.id, scene.id));
   const op = await reserveVisualRender(db, "media", `${scene.id}:render:0:composition`, { operation: "create" as const, background: "opaque" as const, prompt: "old render", width: 512, height: 864, references: [] }, scene.id);
-  await visualImageJournal(db, op).begin({ provider: "openai", model: "gpt-image-2", requestHash: "old" });
+  await visualImageJournal(db, op).begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "old" });
   const [attempt] = await loadPayloads(db.select().from(schema.visualRenderAttempts).where(eq(schema.visualRenderAttempts.operationId, op.id)));
   const request = { requestId: "fresh-render" };
   const result = await send(request);
@@ -518,5 +528,5 @@ test("Studio imageModel overrides persist on repair jobs and propagate to scene 
     return { imageArtifactId: imageId, localization: { count: 6, verifiedParticipantIds: scene.plan.cast.map(m => m.id), anchors: [] } };
   });
   expect(seenRenderModel).toBe("google:gemini-3-pro-image");
-  expect((await readVisualProductionExport(db, "media")).visualImageModel).toBe("openai:gpt-image-2.6");
+  expect((await readVisualProductionExport(db, "media")).visualImageModel).toBe("google:gemini-nano-banana-3");
 });

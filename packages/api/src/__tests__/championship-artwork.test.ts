@@ -108,10 +108,19 @@ test("pre-lock fallback uses the next frozen rank with audit evidence; locked fi
 test("production image journal reuses accepted output and never consumes an owner's image allowance", async () => {
   const { db, event, actorId, agents } = await draft();
   await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: null }).where(eq(schema.agentProfiles.id, agents[0]!));
-  const oldFetch = globalThis.fetch, oldKey = process.env.OPENAI_API_KEY;
+  const oldFetch = globalThis.fetch, oldKey = process.env.OPENAI_API_KEY, oldGeminiKey = process.env.GEMINI_API_KEY;
   let calls = 0;
   process.env.OPENAI_API_KEY = "fixture-not-a-real-key";
-  globalThis.fetch = (async () => { calls++; return Response.json({ data: [{ b64_json: generated.toString("base64") }], usage: {} }); }) as unknown as typeof fetch;
+  process.env.GEMINI_API_KEY = "fixture-not-a-real-gemini-key";
+  globalThis.fetch = (async () => {
+    calls++;
+    return Response.json({
+      id: "int_champ_1",
+      status: "completed",
+      steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: generated.toString("base64") }] }],
+      usage: {},
+    });
+  }) as unknown as typeof fetch;
   let interrupt = true;
   setChampionshipArtDependenciesForTests({ read: async () => existing, publish, generate: async (...args) => {
     const bytes = await renderChampionshipVisualReference(...args);
@@ -134,25 +143,36 @@ test("production image journal reuses accepted output and never consumes an owne
     expect(attempts).toHaveLength(1); expect(attempts[0]!.image).not.toBeNull();
     expect((await db.select().from(schema.championshipEvents))[0]!.status).toBe("locked");
     expect((await readJson((await db.select().from(schema.championshipEntries))[0]!.build)).artwork).toBeDefined();
-  } finally { globalThis.fetch = oldFetch; if (oldKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = oldKey; }
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = oldKey;
+    if (oldGeminiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldGeminiKey;
+  }
 });
 
 
 test.each([false, true])("provider failures retain evidence and recover safely (uncertain=%s)", async uncertain => {
   const { db, event, actorId, agents } = await draft();
   await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: null }).where(eq(schema.agentProfiles.id, agents[0]!));
-  const oldFetch = globalThis.fetch, oldKey = process.env.OPENAI_API_KEY;
+  const oldFetch = globalThis.fetch, oldKey = process.env.OPENAI_API_KEY, oldGeminiKey = process.env.GEMINI_API_KEY;
   let calls = 0;
   let changedTemplate = false;
   const prompts: string[] = [];
   process.env.OPENAI_API_KEY = "fixture-not-a-real-key";
+  process.env.GEMINI_API_KEY = "fixture-not-a-real-gemini-key";
   globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-    prompts.push(String((init?.body as FormData).get("prompt")));
+    const parsed = JSON.parse(String(init?.body)) as { input?: Array<{ content?: Array<{ text?: string }> }> };
+    prompts.push(String(parsed.input?.[0]?.content?.[0]?.text ?? ""));
     if (++calls === 1) {
       if (uncertain) throw new Error("Fixture disconnected after dispatch");
       return Response.json({ error: { message: "Fixture rejected request" } }, { status: 400 });
     }
-    return Response.json({ data: [{ b64_json: generated.toString("base64") }], usage: {} });
+    return Response.json({
+      id: "int_champ_retry",
+      status: "completed",
+      steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: generated.toString("base64") }] }],
+      usage: {},
+    });
   }) as unknown as typeof fetch;
   setChampionshipArtDependenciesForTests({ read: async () => existing, publish, generate: (db, input) => renderChampionshipVisualReference(db, { ...input, request: { ...input.request, prompt: changedTemplate ? "A newly deployed prompt must not replace accepted inputs" : input.request.prompt } }) });
   try {
@@ -178,7 +198,11 @@ test.each([false, true])("provider failures retain evidence and recover safely (
     expect((await db.select().from(schema.championshipEvents))[0]!.status).toBe("locked");
     expect(await db.select().from(schema.visualRenderAttempts)).toHaveLength(2);
     expect(await db.select().from(schema.inferenceReservations)).toHaveLength(0);
-  } finally { globalThis.fetch = oldFetch; if (oldKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = oldKey; }
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = oldKey;
+    if (oldGeminiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldGeminiKey;
+  }
 });
 
 test("a qualifier becoming unavailable during artwork preparation uses the next frozen alternate", async () => {
@@ -229,17 +253,24 @@ test("production artwork storage preserves source pixels, account linkage and fr
   const { db, event, actorId, agents } = await draft();
   await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: null }).where(eq(schema.agentProfiles.id, agents[0]!));
   const profiles = await db.select().from(schema.agentProfiles);
-  const oldFetch = globalThis.fetch, oldKey = process.env.OPENAI_API_KEY, oldBackend = process.env.INFLUENCE_STORAGE_BACKEND;
+  const oldFetch = globalThis.fetch, oldKey = process.env.OPENAI_API_KEY, oldGeminiKey = process.env.GEMINI_API_KEY, oldBackend = process.env.INFLUENCE_STORAGE_BACKEND;
   let calls = 0;
   let suppliedReference: Buffer | null = null;
   process.env.OPENAI_API_KEY = "fixture-not-a-real-key";
+  process.env.GEMINI_API_KEY = "fixture-not-a-real-gemini-key";
   process.env.INFLUENCE_STORAGE_BACKEND = "local";
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    if (!String(url).endsWith("/images/edits")) throw new Error(`Unexpected external request: ${url}`);
-    const reference = (init?.body as FormData).get("image[]") as Blob;
-    suppliedReference = Buffer.from(await reference.arrayBuffer());
+    if (!String(url).endsWith("/v1beta/interactions")) throw new Error(`Unexpected external request: ${url}`);
+    const parsed = JSON.parse(String(init?.body)) as { input?: Array<{ content?: Array<{ type?: string; data?: string }> }> };
+    const imagePart = parsed.input?.[0]?.content?.find((part) => part.type === "image");
+    suppliedReference = Buffer.from(imagePart?.data ?? "", "base64");
     calls++;
-    return Response.json({ data: [{ b64_json: generated.toString("base64") }], usage: {} });
+    return Response.json({
+      id: "int_champ_storage",
+      status: "completed",
+      steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: generated.toString("base64") }] }],
+      usage: {},
+    });
   }) as unknown as typeof fetch;
   setChampionshipArtDependenciesForTests(null); // Real read, journal, private storage and public publication.
   try {
@@ -264,6 +295,7 @@ test("production artwork storage preserves source pixels, account linkage and fr
   } finally {
     globalThis.fetch = oldFetch;
     if (oldKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = oldKey;
+    if (oldGeminiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldGeminiKey;
     if (oldBackend === undefined) delete process.env.INFLUENCE_STORAGE_BACKEND; else process.env.INFLUENCE_STORAGE_BACKEND = oldBackend;
   }
 });

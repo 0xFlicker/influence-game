@@ -28,11 +28,11 @@ export async function processMockCharacterReference(
           usage: { images: 1 },
         });
       }
-      if (url.includes("/v1/interactions")) {
+      if (url.includes("/v1/interactions") || url.includes("/v1beta/interactions")) {
         images++;
         await beforeImageResponse?.();
         return Response.json({
-          id: "int_fallback",
+          id: "int_fixture",
           status: "completed",
           steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: Buffer.from(image).toString("base64") }] }],
           usage: { total_input_tokens: 100, output_tokens_by_modality: [{ modality: "image", tokens: 1680 }] },
@@ -64,7 +64,13 @@ export async function processMockCharacterReference(
     { preconnect: fetchBefore.preconnect },
   );
   try {
-    await processCharacterReference(db);
+    await processCharacterReference(
+      db,
+      undefined,
+      fallback
+        ? { imageModel: "openai:gpt-image-2.6", fallback: { model: "google:gemini-nano-banana-2.1" } }
+        : undefined,
+    );
     return images;
   } finally {
     globalThis.fetch = fetchBefore;

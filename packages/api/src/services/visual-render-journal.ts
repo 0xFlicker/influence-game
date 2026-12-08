@@ -14,7 +14,7 @@ import {
   visualImageModelProvider,
   type VisualFallbackConfig,
 } from "@influence/engine/visual-mode";
-import { generateVisualImage, visualImageSettings, visualPrimaryProvider, type VisualImageJournal, type VisualImageReceipt, type VisualImageRequest } from "./visual-image-provider.js";
+import { generateVisualImage, savedVisualImageModel, visualImageSettings, visualPrimaryProvider, type VisualImageJournal, type VisualImageReceipt, type VisualImageRequest } from "./visual-image-provider.js";
 import { prepareTransparentCharacterImage } from "./transparent-character-image.js";
 
 const operations = schema.visualRenderOperations;
@@ -60,9 +60,30 @@ export class VisualRenderRecoveryRequired extends Error {
 /** Immutable operation inputs make scratch-turn replay safe before scene publication. */
 export async function reserveVisualRender(db: DrizzleDB, gameId: string, operationKey: string, request: VisualImageRequest, sceneId?: string, repairJobId?: string): Promise<Operation> {
   const [existing] = await loadPayloads(db.select().from(operations).where(and(eq(operations.gameId, gameId), eq(operations.operationKey, operationKey))));
-  if (existing && historicalImageRequest(existing, request)) return existing;
+  if (existing && (historicalImageRequest(existing, request) || adoptedUnpinnedImageRequest(existing, request))) return existing;
   const saved = { ...request, ...visualImageSettings(request), references: request.references.map(hash) };
   return reserveVisualOperation(db, gameId, operationKey, hash(stableJson(saved)), undefined, saved, sceneId, repairJobId);
+}
+
+/** Operations reserved without an explicit `imageModel` key (both pre-NB3 OpenAI
+ * defaults and unpinned reservations) keep their frozen inputHash when resumed
+ * with an explicit matching model or after the default model cutover.
+ */
+function adoptedUnpinnedImageRequest(operation: Operation, requested: VisualImageRequest): VisualImageRequest | null {
+  const saved = operation.request;
+  if (!saved || saved.imageModel !== undefined) return null;
+  const savedModel = savedVisualImageModel(saved);
+  if (!savedModel) return null;
+  if (requested.imageModel !== undefined && requested.imageModel !== savedModel) return null;
+  if (requested.imageModel === undefined && savedModel !== "openai:gpt-image-2.6") return null;
+  const { imageModel: _omit, ...withoutImageModel } = requested;
+  const unpinnedSaved = {
+    ...withoutImageModel,
+    ...visualImageSettings({ ...requested, imageModel: savedModel }),
+    references: requested.references.map(hash),
+  };
+  if (hash(stableJson(unpinnedSaved)) !== operation.inputHash) return null;
+  return { ...requested, imageModel: savedModel };
 }
 
 /** Pre-migration journals froze these four fields. Read their exact retained
@@ -104,7 +125,7 @@ export async function renderDurableVisualImage(db: DrizzleDB, input: {
   beforeDispatch?: VisualBoundaryGuard; repairJobId?: string; reuseOperationKey?: string;
 }) {
   const operation = await reserveVisualRender(db, input.gameId, input.operationKey, input.request, input.sceneId, input.repairJobId);
-  const request = historicalImageRequest(operation, input.request) ?? input.request;
+  const request = historicalImageRequest(operation, input.request) ?? adoptedUnpinnedImageRequest(operation, input.request) ?? input.request;
   const reused = await reusableVisualAttempt(db, input.gameId, input.reuseOperationKey, operation.inputHash);
   const prepared = async (image: Uint8Array, receipt: VisualImageReceipt) => ({ image: input.request.background === "transparent" ? await prepareTransparentCharacterImage(db, image, input.signal) : Buffer.from(image), receipt });
   if (reused?.image && reused.receipt) return prepared(reused.image, reused.receipt);
@@ -156,7 +177,8 @@ export function visualImageJournal(
         const prior = await loadPayloads(tx.select().from(attempts).where(and(eq(attempts.operationId, operation.id), eq(attempts.generation, operation.generation))));
         // A fallback provider is allowed only after an eligible recorded primary failure.
         const primary = prior.find((entry) => entry.provider === primaryProvider);
-        const primaryModel = resolveVisualImageModelId(operation.request?.imageModel);
+        const primaryModel = savedVisualImageModel(operation.request)
+          ?? (primaryProvider === "openai" ? "openai:gpt-image-2.6" : resolveVisualImageModelId(operation.request?.imageModel));
         const resolvedFallback = resolveVisualFallbackConfig({
           visualImageModel: primaryModel,
           visualFallbackImageModel: fallback?.model,
@@ -351,19 +373,20 @@ async function runDurableLocalization(db: DrizzleDB, input: {
 
 /** Draft references are owned by the authenticated account, before a game exists. */
 export async function renderOwnedVisualReference(db: DrizzleDB, input: {
-  userId: string; requestId: string; request: VisualImageRequest; signal?: AbortSignal; beforeDispatch?: VisualBoundaryGuard; onRemoval?: () => Promise<void>; waitForBackground?: boolean;
+  userId: string; requestId: string; request: VisualImageRequest; fallback?: Partial<VisualFallbackConfig>; signal?: AbortSignal; beforeDispatch?: VisualBoundaryGuard; onRemoval?: () => Promise<void>; waitForBackground?: boolean;
 }) {
   const savedRequest = { ...input.request, ...visualImageSettings(input.request), references: input.request.references.map(hash) };
   const inputHash = hash(stableJson(savedRequest));
-  const { operation, reservationId } = await db.transaction(async (tx) => {
+  const { operation, reservationId, dispatchRequest } = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${input.userId}))`);
     const [existing] = await loadPayloads(tx.select().from(operations).where(and(eq(operations.userId, input.userId), eq(operations.operationKey, `full-body:${input.requestId}`))));
+    const adoptedUnpinned = existing ? adoptedUnpinnedImageRequest(existing, input.request) : null;
     const operation = existing ?? await reserveVisualOperation(tx, null, `full-body:${input.requestId}`, inputHash, input.userId, savedRequest);
     const originalHash = hash(stableJson({ prompt: input.request.prompt, width: input.request.width, height: input.request.height, references: input.request.references.map(hash) }));
-    if(operation.inputHash !== inputHash && !(operation.request === null && operation.inputHash === originalHash)) throw new Error('Visual operation input changed');
+    if(operation.inputHash !== inputHash && !adoptedUnpinned && !(operation.request === null && operation.inputHash === originalHash)) throw new Error('Visual operation input changed');
     const reservationId = await ownedImageReservationId(tx, operation);
     await reserveInference(tx,{id:reservationId,userId:input.userId,category:'image',inputHash:operation.inputHash,visualOperationId:operation.id});
-    return { operation, reservationId };
+    return { operation, reservationId, dispatchRequest: adoptedUnpinned ?? input.request };
   });
   const prior = await loadPayloads(db.select().from(attempts).where(and(eq(attempts.operationId, operation.id), eq(attempts.generation, operation.generation))));
   const completed = prior.find((entry) => entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain);
@@ -373,7 +396,7 @@ export async function renderOwnedVisualReference(db: DrizzleDB, input: {
   }
   if (prior.length) throw new VisualRenderRecoveryRequired(operation.id, "Reference generation needs operator reconciliation before another paid request");
   try {
-    const result = await withImageExecution(db,input.userId,reservationId,input.signal,signal=>generateVisualImage(input.request, visualImageJournal(db, operation, input.beforeDispatch), signal));
+    const result = await withImageExecution(db,input.userId,reservationId,input.signal,signal=>generateVisualImage(dispatchRequest, visualImageJournal(db, operation, input.beforeDispatch, input.fallback), signal, true, input.fallback));
     await db.transaction(tx=>settleInference(tx,reservationId,input.userId,'succeeded'));
     return { operationId: operation.id, image: await prepareTransparentCharacterImage(db, result.image, input.signal, input.onRemoval, input.waitForBackground) };
   } catch(error) {
@@ -464,7 +487,16 @@ export async function renderChampionshipVisualReference(db: DrizzleDB, input: {
       || hash(stableJson(saved)) !== existing.inputHash || stableJson(saved.references) !== stableJson(request.references.map(hash))) {
       throw new Error("Championship image request evidence does not match its frozen references");
     }
-    request = historical ?? { prompt: saved.prompt, width: saved.width, height: saved.height, operation: saved.operation as VisualImageRequest["operation"], background: saved.background as VisualImageRequest["background"], references: request.references };
+    const savedModel = savedVisualImageModel(saved);
+    request = historical ?? {
+      prompt: saved.prompt,
+      width: saved.width,
+      height: saved.height,
+      operation: saved.operation as VisualImageRequest["operation"],
+      background: saved.background as VisualImageRequest["background"],
+      ...(savedModel ? { imageModel: savedModel } : {}),
+      references: request.references,
+    };
   }
   const savedRequest = { ...request, ...visualImageSettings(request), references: request.references.map(hash) };
   const inputHash = hash(stableJson(savedRequest));

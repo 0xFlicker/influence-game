@@ -8,7 +8,6 @@ import { annotateVisualScene, VISUAL_LOCALIZATION_VERSION } from "./visual-scene
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import {
   assertVisualShot,
-  DEFAULT_VISUAL_IMAGE_MODEL,
   resolveVisualFallbackConfig,
   VISUAL_HOUSE_STYLE,
   VISUAL_ROOMS,
@@ -19,6 +18,7 @@ import {
 import { cropVisualScene, splitVisualBackground } from "./visual-scene-crops.js";
 import { visualRoomCropGroups } from "@influence/engine/visual-scene-plan";
 import type { DrizzleDB } from "../db/index.js";
+import { savedVisualImageModel } from "./visual-image-provider.js";
 import { localizeDurableVisualScene, renderDurableVisualImage } from "./visual-render-journal.js";
 import { readGameVisualImageConfig } from "./visual-policy.js";
 import { acceptVisualScene, failVisualScene, readVisualArtifact, storeVisualArtifact, type StoredVisualScene } from "./visual-scene-store.js";
@@ -74,9 +74,10 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
       )));
       const prompt = reserved?.request?.prompt;
       if (reserved && (typeof prompt !== "string" || !prompt.trim())) throw new Error("Reserved scene image prompt is unavailable");
-      const effectiveModel = input.request.imageModel ?? (imageModel !== DEFAULT_VISUAL_IMAGE_MODEL ? imageModel : undefined);
+      const reservedModel = reserved ? savedVisualImageModel(reserved.request) : undefined;
+      const effectiveModel = input.request.imageModel ?? reservedModel ?? imageModel;
       const effectiveFallback = resolveVisualFallbackConfig({
-        visualImageModel: effectiveModel ?? DEFAULT_VISUAL_IMAGE_MODEL,
+        visualImageModel: effectiveModel,
         visualFallbackImageModel: gameVisualConfig.fallback.model,
         visualFallbackTrigger: gameVisualConfig.fallback.trigger,
       });
@@ -85,7 +86,7 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
         fallback: input.fallback ?? effectiveFallback,
         request: {
           ...input.request,
-          ...(effectiveModel ? { imageModel: effectiveModel } : {}),
+          imageModel: effectiveModel,
           prompt: typeof prompt === "string" ? prompt : input.request.prompt,
         },
       });

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { DEFAULT_VISUAL_IMAGE_MODEL, type VisualImageModelId } from "@influence/engine/visual-mode";
+import type { VisualImageModelId } from "@influence/engine/visual-mode";
 import type { VisualScenePlan } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
@@ -35,7 +35,7 @@ export async function resolveCharacterVariants(db: DrizzleDB, gameId: string, pl
       const key = `wolf-form:${sha256StableJson([member.id, variant.sourceArtifactId, variant.revision, variant.generation])}`;
       const common = { gameId, sceneId: options.sceneId, repairJobId: options.jobId, signal: options.signal, beforeDispatch: options.guard };
       const { image } = await providers.render(db, { ...common, operationKey: key, allowFallback: false, request: { operation: "edit", background: "transparent", width: 1024, height: 1536, references: [original],
-        ...(options.imageModel && options.imageModel !== DEFAULT_VISUAL_IMAGE_MODEL ? { imageModel: options.imageModel } : {}),
+        ...(options.imageModel ? { imageModel: options.imageModel } : {}),
         prompt: `Create a full-body werewolf form of this exact character, ${member.name}. Preserve recognizable clothing, colors, accessories, physique and silhouette while giving them a clearly lupine head, ears, fur and paws. Preserve the source rendering style: realistic sources remain realistic; anime, illustration and stylized 3D remain in that style. An existing nonhuman character retains its distinctive visual identity in a lupine interpretation. Exactly one character, neutral front or three-quarter standing pose, entire head, body and feet visible, transparent background with real alpha, no scenery or floor. No blood, injuries, text, labels or extra figures.` } });
       const localization = await providers.localize(db, { ...common, operationKey: `${key}:verify`, scene: image,
         apiKey: process.env.OPENAI_API_KEY ?? "", transformation: "werewolf",

@@ -97,7 +97,7 @@ test("Best effort continues, retains evidence and does not reset its budget on r
   expect(exported.policy).toBe("best_effort");
   expect(exported.accounting.attempts[0]?.receipt?.failure?.responseBody).toContain("invalid_api_key");
   expect(exported.accounting.attempts[0]?.request).toHaveProperty("prompt");
-  expect(exported.metrics[0]?.failed).toBeGreaterThan(0);
+  expect(exported.metrics.find((metric) => metric.provider === "google")?.failed).toBeGreaterThan(0);
   const accepted = new GameState([], { gameId: "visual-ops" });
   for (const event of events ?? []) accepted.recordVisualOperation(event);
   const replay = GameState.fromCanonicalEvents(accepted.getCanonicalEvents());
@@ -156,6 +156,14 @@ test("rebuilds an unused incorrect Finals plan at the same boundary, preserving 
   const ids = preview.expectedParticipants.map((member) => member.id);
   globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
     calls++;
+    if (String(url).includes("/v1beta/interactions") || String(url).includes("/v1/interactions")) {
+      return Response.json({
+        id: "int_ops_rebuild",
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: png.toString("base64") }] }],
+        usage: { total_output_tokens: 1680 },
+      });
+    }
     if (String(url).includes("/images/")) return Response.json({ data: [{ b64_json: png.toString("base64") }] });
     const properties = JSON.parse(String(init?.body)).text.format.schema.properties;
     const groupIds: string[] = (properties.identities ?? properties.matches ?? properties.anchors).items.properties.playerId.enum;
@@ -221,6 +229,15 @@ test("stale owners cannot pause games and unrelated suspensions cannot be resume
 test("rejected composition retains exact evidence and can be reverified without another image charge", async () => {
   let valid = false, imageCalls = 0;
   globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
+    if (String(url).includes("/v1beta/interactions") || String(url).includes("/v1/interactions")) {
+      imageCalls++;
+      return Response.json({
+        id: "int_ops_reverify",
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: png.toString("base64") }] }],
+        usage: { total_output_tokens: 1680 },
+      });
+    }
     if (String(url).includes("/images/")) { imageCalls++; return Response.json({ data: [{ b64_json: png.toString("base64") }] }); }
     const body = JSON.parse(String(init?.body));
     const properties = body.text.format.schema.properties;
@@ -343,28 +360,28 @@ test("visual control updates fallback configuration, rejects same-provider fallb
     const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 
     expect(await readVisualProductionExport(db, "visual-ops")).toMatchObject({
-      visualImageModel: "openai:gpt-image-2.6",
-      visualFallbackImageModel: "google:gemini-nano-banana-2.1",
+      visualImageModel: "google:gemini-nano-banana-3",
+      visualFallbackImageModel: "openai:gpt-image-2.6",
       visualFallbackTrigger: "availability_and_moderation",
     });
 
-    // Reject same-provider fallback (primary is openai:gpt-image-2.6).
+    // Reject same-provider fallback (primary is google:gemini-nano-banana-3).
     const sameProvider = await app.request("/api/admin/games/visual-ops/visual/control", {
       method: "POST",
       headers,
-      body: JSON.stringify({ action: "fallback", model: "openai:gpt-image-2.6" }),
+      body: JSON.stringify({ action: "fallback", model: "google:gemini-3-pro-image" }),
     });
     expect(sameProvider.status).toBe(409);
 
-    // Update to Gemini 3 Pro fallback on outages only.
+    // Update to OpenAI GPT Image 2.6 fallback on outages only.
     const updated = await app.request("/api/admin/games/visual-ops/visual/control", {
       method: "POST",
       headers,
-      body: JSON.stringify({ action: "fallback", model: "google:gemini-3-pro-image", trigger: "availability_only" }),
+      body: JSON.stringify({ action: "fallback", model: "openai:gpt-image-2.6", trigger: "availability_only" }),
     });
     expect(updated.status).toBe(200);
     expect(await readVisualProductionExport(db, "visual-ops")).toMatchObject({
-      visualFallbackImageModel: "google:gemini-3-pro-image",
+      visualFallbackImageModel: "openai:gpt-image-2.6",
       visualFallbackTrigger: "availability_only",
     });
 

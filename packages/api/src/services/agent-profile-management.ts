@@ -18,10 +18,7 @@ import { isAgentGender, type AgentGender } from "../lib/agent-gender.js";
 import { isLegacyIdentityBearingAvatarStorageKey } from "../lib/avatar-storage-keys.js";
 import { isPostgresCheckViolation, isPostgresUniqueViolation } from "../lib/postgres-errors.js";
 import { normalizeUploadedAvatarUrl, ownedPublicAvatarStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
-import {
-  recordAvatarChange,
-  type AvatarCompletionRead,
-} from "./avatar-generation.js";
+import { recordAvatarChange } from "./avatar-change-events.js";
 import {
   formatUserSelectableAgentArchetypeKeys,
   getUserSelectableAgentArchetype,
@@ -234,7 +231,6 @@ export interface AgentProfileMutationRead {
   profile: typeof schema.agentProfiles.$inferSelect;
   profileRevision: AgentProfileRevisionMutationRead;
   receipt: AgentMutationReceipt;
-  avatarCompletion?: AvatarCompletionRead;
   replayed?: boolean;
 }
 
@@ -324,7 +320,6 @@ export interface AgentRead {
 export interface AgentCommandRead extends AgentRead {
   message: string;
   receipt: AgentMutationReceipt;
-  avatarCompletion?: AvatarCompletionRead;
 }
 
 type AgentProfileRow = typeof schema.agentProfiles.$inferSelect;

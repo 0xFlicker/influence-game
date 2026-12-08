@@ -17,6 +17,22 @@ import { renderPlannedVisualScene, renderVisualCandidate } from "../services/vis
 import { readVisualRenderAccounting, renderDurableVisualImage, reserveVisualRender } from "../services/visual-render-journal.js";
 const originalFetch = globalThis.fetch;
 const originalKey = process.env.OPENAI_API_KEY;
+const originalGeminiKey = process.env.GEMINI_API_KEY;
+function extractImagePromptAndRefs(url: string, init?: RequestInit): { prompt: string; refs: string[] } | null {
+  if (url.includes("/v1/images/")) {
+    const form = init?.body as FormData;
+    const refs = form instanceof FormData ? form.getAll("image[]").map(() => "blob") : [];
+    return { prompt: form instanceof FormData ? String(form.get("prompt")) : String((JSON.parse(String(init?.body)) as { prompt?: string }).prompt ?? ""), refs };
+  }
+  if (url.includes("/v1/interactions") || url.includes("/v1beta/interactions")) {
+    const parsed = JSON.parse(String(init?.body)) as { input?: Array<{ content?: Array<{ type?: string; text?: string; data?: string }> }> };
+    const content = parsed.input?.[0]?.content ?? [];
+    const prompt = content.find((part) => part.type === "text")?.text ?? "";
+    const refs = content.filter((part) => part.type === "image").map((part) => part.data ?? "");
+    return { prompt, refs };
+  }
+  return null;
+}
 let db: DrizzleDB;
 let artifactId: string;
 let png: Buffer;
@@ -29,6 +45,7 @@ beforeEach(async () => {
   png = await sharp({ create: { width: 512, height: 864, channels: 4, background: {r:0,g:0,b:0,alpha:0} } }).composite([{input:await sharp({create:{width:100,height:200,channels:4,background:"#ddccaa"}}).png().toBuffer(),top:80,left:200}]).png().toBuffer();
   artifactId = await storeVisualArtifact(db, "game", png);
   process.env.OPENAI_API_KEY = "test-not-a-real-key";
+  process.env.GEMINI_API_KEY = "test-not-a-real-gemini-key";
   imageCalls = 0; visionCalls = 0; rejectIdentity = false;
   globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
     if (String(url).endsWith("/responses")) {
@@ -41,6 +58,15 @@ beforeEach(async () => {
       const result = { ...(body.text.format.schema.properties.missingParticipantIds ? { missingParticipantIds: [] } : {}), count: rejectIdentity ? ids.length + 1 : ids.length, anchors: ids.map((id, index) => ({ playerId: id, label: index + 1, confidence: "clear", head: { x: index / ids.length, y: 0.3, width: 0.05, height: 0.1 } })) };
       return Response.json({ status: "completed", usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(identity ? { count: result.count, matches: result.anchors.map(({ head: _head, ...match }) => match) } : result) }] }] });
     }
+    if (String(url).includes("/v1/interactions") || String(url).includes("/v1beta/interactions")) {
+      imageCalls += 1;
+      return Response.json({
+        id: `int_scene_${imageCalls}`,
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: png.toString("base64") }] }],
+        usage: { total_output_tokens: 1680 },
+      });
+    }
     if (!String(url).includes("/v1/images/")) throw new Error("Unexpected test network request");
     imageCalls += 1;
     return Response.json({ data: [{ b64_json: png.toString("base64") }], usage: { output_tokens: 10 } });
@@ -49,6 +75,7 @@ beforeEach(async () => {
 afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = originalKey;
+  if (originalGeminiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = originalGeminiKey;
 });
 async function scene(size: number, roomId: import("@influence/engine/visual-mode").VisualRoomId = "lobby") {
   const plan = planVisualScene({ roomId, backgroundArtifactId: artifactId, cast: Array.from({ length: size }, (_, i) => ({ id: `p${i}`, name: `Player ${i}`, referenceArtifactId: artifactId, performanceInstructions: "Calm" })) });
@@ -102,7 +129,8 @@ test.each([false, true])("resumes an earlier template reservation without replac
   if (completed) await renderDurableVisualImage(db, { gameId: "game", sceneId: planned.id, operationKey, request });
   const mock = globalThis.fetch, prompts: string[] = [];
   globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
-    if (String(url).includes("/v1/images/")) prompts.push(String((init?.body as FormData).get("prompt")));
+    const req = extractImagePromptAndRefs(String(url), init);
+    if (req) prompts.push(req.prompt);
     return mock(url, init);
   }, { preconnect: originalFetch.preconnect });
   const ready = await renderPlannedVisualScene(db, planned);
@@ -119,16 +147,16 @@ test.each([8, 9, 10, 12, 14])("renders %i contestants into distinct room regions
   artifactId = await storeVisualArtifact(db, "game", bands);
   const mock = globalThis.fetch, backdrops: string[] = [], prompts: string[] = [];
   globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
-    if (String(url).includes("/v1/images/")) {
-      const prompt = String((init?.body as FormData).get("prompt"));
+    const req = extractImagePromptAndRefs(String(url), init);
+    if (req) {
+      const prompt = req.prompt;
       prompts.push(prompt);
       expect(prompt).toContain("Allow natural head turns, side profiles, leaning and gestures");
       expect(prompt).toContain("Keep every entire head visible, separated, in frame and recognizable");
       expect(prompt).not.toContain("Every face must be visible from the front");
       expect(prompt).not.toContain("Keep all faces visible");
-      const inputs = (init?.body as FormData).getAll("image[]");
-      expect(inputs.length).toBeLessThanOrEqual(5);
-      backdrops.push(Buffer.from(await (inputs[0] as Blob).arrayBuffer()).toString("base64"));
+      expect(req.refs.length).toBeLessThanOrEqual(5);
+      backdrops.push(req.refs[0]!);
     }
     return mock(url, init);
   }, { preconnect: originalFetch.preconnect });
@@ -350,13 +378,11 @@ test("fallback consumes one shared repair allowance across a multi-section scene
   let fallbackCalls = 0;
   globalThis.fetch = Object.assign(async (url: string | URL | Request) => {
     imageCalls++;
-    if (String(url).includes("generativelanguage.googleapis.com")) {
+    if (String(url).includes("/v1/images/")) {
       fallbackCalls++;
       return Response.json({
-        id: "int_fallback",
-        status: "completed",
-        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: png.toString("base64") }] }],
-        usage: { total_input_tokens: 100, output_tokens_by_modality: [{ modality: "image", tokens: 1680 }] },
+        data: [{ b64_json: png.toString("base64") }],
+        usage: { output_tokens: 10 },
       });
     }
     return Response.json({ error: { code: "rate_limit", message: "Slow down" } }, { status: 429 });
@@ -463,7 +489,8 @@ test.each(["village", "pack", "hunt"] as const)("preserves frozen Werewolf %s di
   const plan = await planWerewolfScene(db, "game", { purpose, roomId: purpose === "village" ? "lobby" : purpose === "pack" ? "mingle-1" : "mingle-2", boundarySequence: 1, day: 1, participantIds: cast.map(m => m.id), wolfIds: [], targetId: purpose === "hunt" ? "p2" : null }, cast);
   const mock = globalThis.fetch, prompts: string[] = [];
   globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
-    if (String(url).includes("/v1/images/")) prompts.push(String((init?.body as FormData).get("prompt")));
+    const req = extractImagePromptAndRefs(String(url), init);
+    if (req) prompts.push(req.prompt);
     return mock(url, init);
   }, { preconnect: originalFetch.preconnect });
   const prepared = await prepareVisualScene(db, { gameId: "game", boundarySequence: 1, plan });
@@ -490,7 +517,8 @@ test("rendering an older frozen plan preserves its original staging direction", 
   const original = structuredClone(planned.plan);
   const mock = globalThis.fetch, prompts: string[] = [];
   globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
-    if (String(url).includes("/v1/images/")) prompts.push(String((init?.body as FormData).get("prompt")));
+    const req = extractImagePromptAndRefs(String(url), init);
+    if (req) prompts.push(req.prompt);
     return mock(url, init);
   }, { preconnect: originalFetch.preconnect });
   await renderVisualCandidate(db, planned);
@@ -502,7 +530,8 @@ test("rendering an older frozen plan preserves its original staging direction", 
 test("generic repair defaults do not impose whole-room staging on a supplied crop", async () => {
   const mock = globalThis.fetch, prompts: string[] = [];
   globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
-    if (String(url).includes("/v1/images/")) prompts.push(String((init?.body as FormData).get("prompt")));
+    const req = extractImagePromptAndRefs(String(url), init);
+    if (req) prompts.push(req.prompt);
     return mock(url, init);
   }, { preconnect: originalFetch.preconnect });
   await renderVisualCandidate(db, await scene(9), undefined, undefined, { renderContext: { style: "Preserve reference style", roomName: "Lobby", roomDirection: "Rebuild an entire modern kitchen" } });

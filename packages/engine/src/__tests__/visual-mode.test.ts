@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { Phase } from "../types";
 import {
   DEFAULT_VISUAL_FALLBACK_TRIGGER,
+  DEFAULT_VISUAL_IMAGE_MODEL,
   VISUAL_ROOMS,
   assertVisualAnchors,
   defaultVisualFallbackImageModel,
@@ -11,6 +12,7 @@ import {
   parseVisualFallbackTrigger,
   resolveVisualFallbackConfig,
   visualFallbackImageModelOptions,
+  visualImageModelSupportsNativeAlpha,
   visualRoomForPhase,
   type AcceptedVisualScene,
   type VisualPlayerAnchor,
@@ -65,13 +67,25 @@ describe("visual scenes", () => {
       expect(room.direction.toLowerCase()).not.toContain("intimate");
     }
 
-    expect(defaultVisualFallbackImageModel("openai:gpt-image-2.6")).toBe("google:gemini-nano-banana-2.1");
+    expect(DEFAULT_VISUAL_IMAGE_MODEL).toBe("google:gemini-nano-banana-3");
+    expect(visualImageModelSupportsNativeAlpha("google:gemini-nano-banana-3")).toBe(true);
+    expect(visualImageModelSupportsNativeAlpha("openai:gpt-image-2.6")).toBe(true);
+    expect(visualImageModelSupportsNativeAlpha("google:gemini-nano-banana-2.1")).toBe(false);
+    expect(visualImageModelSupportsNativeAlpha("google:gemini-3-pro-image")).toBe(false);
+
+    expect(defaultVisualFallbackImageModel("openai:gpt-image-2.6")).toBe("google:gemini-nano-banana-3");
+    expect(defaultVisualFallbackImageModel("google:gemini-nano-banana-3")).toBe("openai:gpt-image-2.6");
     expect(defaultVisualFallbackImageModel("google:gemini-nano-banana-2.1")).toBe("openai:gpt-image-2.6");
     expect(defaultVisualFallbackImageModel("google:gemini-3-pro-image")).toBe("openai:gpt-image-2.6");
 
     expect(visualFallbackImageModelOptions("openai:gpt-image-2.6").map((option) => option.id)).toEqual([
+      "google:gemini-nano-banana-3",
       "google:gemini-nano-banana-2.1",
       "google:gemini-3-pro-image",
+      "none",
+    ]);
+    expect(visualFallbackImageModelOptions("google:gemini-nano-banana-3").map((option) => option.id)).toEqual([
+      "openai:gpt-image-2.6",
       "none",
     ]);
     expect(visualFallbackImageModelOptions("google:gemini-nano-banana-2.1").map((option) => option.id)).toEqual([
@@ -79,17 +93,21 @@ describe("visual scenes", () => {
       "none",
     ]);
 
-    expect(parseVisualFallbackImageModelId(undefined, "google:gemini-nano-banana-2.1")).toBeUndefined();
-    expect(parseVisualFallbackImageModelId("none", "google:gemini-nano-banana-2.1")).toBe("none");
-    expect(parseVisualFallbackImageModelId("openai:gpt-image-2.6", "google:gemini-nano-banana-2.1")).toBe("openai:gpt-image-2.6");
+    expect(parseVisualFallbackImageModelId(undefined, "google:gemini-nano-banana-3")).toBeUndefined();
+    expect(parseVisualFallbackImageModelId("none", "google:gemini-nano-banana-3")).toBe("none");
+    expect(parseVisualFallbackImageModelId("openai:gpt-image-2.6", "google:gemini-nano-banana-3")).toBe("openai:gpt-image-2.6");
     expect(parseVisualFallbackImageModelId("google:gemini-3-pro-image", "openai:gpt-image-2.6")).toBe("google:gemini-3-pro-image");
-    expect(() => parseVisualFallbackImageModelId("google:gemini-3-pro-image", "google:gemini-nano-banana-2.1")).toThrow("different provider");
+    expect(() => parseVisualFallbackImageModelId("google:gemini-3-pro-image", "google:gemini-nano-banana-3")).toThrow("different provider");
     expect(() => parseVisualFallbackImageModelId("xai:grok", "openai:gpt-image-2.6")).toThrow("supported fallback visual image model");
 
     expect(parseVisualFallbackTrigger("availability_only")).toBe("availability_only");
     expect(parseVisualFallbackTrigger("availability_and_moderation")).toBe("availability_and_moderation");
     expect(() => parseVisualFallbackTrigger("always")).toThrow("supported visual fallback trigger");
 
+    expect(resolveVisualFallbackConfig({})).toEqual({
+      model: "openai:gpt-image-2.6",
+      trigger: DEFAULT_VISUAL_FALLBACK_TRIGGER,
+    });
     expect(resolveVisualFallbackConfig({ visualImageModel: "google:gemini-nano-banana-2.1" })).toEqual({
       model: "openai:gpt-image-2.6",
       trigger: DEFAULT_VISUAL_FALLBACK_TRIGGER,
@@ -103,7 +121,7 @@ describe("visual scenes", () => {
       trigger: "availability_only",
     });
     expect(resolveVisualFallbackConfig({
-      visualImageModel: "google:gemini-nano-banana-2.1",
+      visualImageModel: "google:gemini-nano-banana-3",
       visualFallbackImageModel: "none",
     })).toEqual({
       model: "none",
@@ -114,7 +132,7 @@ describe("visual scenes", () => {
       visualImageModel: "openai:gpt-image-2.6",
       visualFallbackImageModel: "openai:gpt-image-2.6",
     })).toEqual({
-      model: "google:gemini-nano-banana-2.1",
+      model: "google:gemini-nano-banana-3",
       trigger: DEFAULT_VISUAL_FALLBACK_TRIGGER,
     });
   });
