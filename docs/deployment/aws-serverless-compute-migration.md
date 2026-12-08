@@ -47,15 +47,18 @@ The House runs in AWS account `978355607658` (`us-west-1`, with `us-east-1` for 
 
 ## Hardened OIDC CI/CD Pipeline (`falsefloor/infra` & `influence-game`)
 
-- **Staging (`house-compute-staging-deploy.yml`)**:
-  - Triggered via `workflow_dispatch` (or automatically from `influence-game` `staging-release.yml` when `HOUSE_STAGING_DEPLOY_TARGET=aws`) using `HouseComputeStagingDeployRole`.
-  - Uses `docker/setup-qemu-action@v3` + Buildx to build `linux/arm64` images idempotently (reusing existing `sha-<candidate_sha>` ECR manifests on workflow retries).
-  - Uploads `/_next/static/*` chunks additively (never `--delete`) to `WebStaticBucket` **before** updating `WebFunction`, and runs `deploy-migrate` on a task definition pinned to `house-api@$API_DIGEST` **before** updating `HouseCompute-staging`.
-  - Reads edge, WebSocket, and staging-gate secrets directly from AWS SSM (`/house/compute/staging/secrets/*` with `::add-mask::`) and applies CloudFormation ChangeSets via `0600` parameter files so secrets never appear in CLI `--parameters` argv.
-  - Playwright E2E (`playwright.config.ts` & `e2e-staging.yml`) pre-seeds `house_staging_gate` as a domain-scoped `HttpOnly` cookie on `staging.thehouse.game` (`storageState`, never global `extraHTTPHeaders`) and disables/excludes `trace.zip` and HARs on CI.
-- **Production (`house-compute-prod-promote.yml`)**:
-  - Assumes `HouseComputeProdPromoteRole` (`environment: house-prod`), verifies staging `sha-<candidate_sha>` ECR provenance against the requested digests, and tags immutable `prod-sha-<candidate_sha>` manifests (protected by ECR lifecycle rules).
-  - Optionally enables CloudFront `MaintenanceMode=1` (`maintenance_during_migration=true`) before running `deploy-migrate` (`house-api@$API_DIGEST`) and syncing `/_next/static/*`, then updates `HouseCompute-prod` and `HouseEdge-prod`.
+- **Staging (`staging-release.yml` -> `house-compute-staging-deploy.yml` -> `e2e-staging.yml`)**:
+  - Triggered automatically from `influence-game` `staging-release.yml` when `HOUSE_STAGING_DEPLOY_TARGET=aws` (`scripts/aws-staging-deploy.py deploy`), using `HouseComputeStagingDeployRole` on native `ubuntu-24.04-arm` runners.
+  - Builds or reuses immutable `linux/arm64` images (`house-api`, `house-api-lambda`, `house-web-lambda` tagged `sha-<candidate_sha>`, plus content-addressed `house-discord-agent` `gateway-src-<hash>` and `codex-src-<hash>` images so unchanged conversation code keeps its exact ECR digest).
+  - Uploads `/_next/static/*` chunks additively (never `--delete`) to `WebStaticBucket` **before** updating `WebFunction`, runs `deploy-migrate` on `house-api@$API_DIGEST`, deploys `HouseAsyncBus-staging` + `HouseCompute-staging` + `HouseEdge-staging`, verifies `https://staging.thehouse.game/health`, and publishes an immutable `staging-deployment-receipt-<run_id>-<attempt>` artifact.
+  - `staging-release.yml` verifies the receipt digest and invokes `e2e-staging.yml` (`workflow_call`) against `https://staging.thehouse.game` (`HOUSE_STAGING_GATE_TOKEN` domain-scoped `HttpOnly` cookie, zero `trace.zip`/HAR uploads).
+- **Approval-Gated Full Production Promotion (`e2e-staging.yml` -> `aws-production-approval.yml` -> `house-compute-prod-promote.yml`)**:
+  - After staging E2E passes, `e2e-staging.yml` (`scripts/aws-staging-deploy.py prepare-promotion`) waits for `production-renderer-ecr.yml` to mirror `worker_digest`, publishes an immutable `aws-promotion-request-<run_id>-<attempt>` artifact, and sends an App-authored `repository_dispatch` (`influence-aws-production-approval-requested`, actor `flick-ai-dev[bot]`) to public `0xFlicker/influence-game` carrying only the immutable artifact locator.
+  - `.github/workflows/aws-production-approval.yml` runs on public `0xFlicker/influence-game` so GitHub Environment required-reviewer protection (`environment: production`, `can_admins_bypass=false`, `prevent_self_review=true`, required reviewer `0xFlicker`) works on GitHub Free without needing paid private-repo reviewers on `falsefloor/infra`.
+  - Job `validate` verifies the completed `main` E2E run, archive/content SHA-256 digests, and `production` environment protection policy, then renders a review table in `GITHUB_STEP_SUMMARY`.
+  - Job `approve-and-promote` pauses on `environment: production` (`deployment: false`). Only after human approval does it re-verify the immutable request, mint a short-lived `HOUSE_RENDER_APP` token for `falsefloor/infra`, and dispatch `house-compute-prod-promote.yml`.
+  - `falsefloor/infra`'s `house-compute-prod-promote.yml` targets `environment: house-prod` (providing `HOUSE_PROD_*` non-secret vars and AWS OIDC `repo:falsefloor/infra:environment:house-prod` trust), assumes `HouseComputeProdPromoteRole`, verifies staging ECR provenance and tags immutable `prod-sha-<candidate_sha>` manifests, verifies `house-render-prod-worker` and `house-discord-agent` digests, optionally enables `MaintenanceMode=1`, syncs `/_next/static/*`, runs pre-cutover Fargate `deploy-migrate`, reconciles all 6 production stacks in dependency order (**`HouseAsyncBus-prod` -> `HouseDiscord-prod` -> `HouseRenderBatch-prod` -> `HouseCompute-prod` -> `HouseEdge-prod` -> `HouseDiscordAgent-prod`**, automatically skipping unchanged stacks so EC2 only rolls on actual changes), and verifies live `https://thehouse.game/health`.
+  - Supports manual `infra_only: true` dispatches on `falsefloor/infra` `main` for infrastructure-only updates, preserving currently deployed prod image digests.
 
 ## Operator Shortcuts
 
