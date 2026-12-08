@@ -39,6 +39,7 @@ import {
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
+  writeCompletedGameViewProjection,
   type MemoryPublicProjectionStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
@@ -780,5 +781,100 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = prevJwtSecret;
     }
+  });
+
+  test("serializes completed-view backfills with game_hidden revocation so stale or overlapping reads can never resurrect hidden games", async () => {
+    await seedPublicHouseData();
+
+    // 1. Capture a stale visible game row BEFORE hiding.
+    const [staleGameRow] = await db
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        hiddenAt: schema.games.hiddenAt,
+        config: schema.games.config,
+      })
+      .from(schema.games)
+      .where(eq(schema.games.id, GAME_UUID));
+    expect(staleGameRow?.hiddenAt).toBeNull();
+
+    // 2. Simulate an in-flight backfill paused mid-S3-put while an overlapping hide commits and purges.
+    const detailKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "detail");
+    let markPutStarted!: () => void;
+    const putStarted = new Promise<void>((resolve) => {
+      markPutStarted = resolve;
+    });
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    const events: string[] = [];
+
+    const gatedStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      async put(key, body) {
+        if (key === detailKey) {
+          events.push("backfill:put-start");
+          markPutStarted();
+          await putGate;
+          events.push("backfill:put-write");
+        }
+        return store.put(key, body);
+      },
+      async delete(key) {
+        if (key === detailKey) {
+          events.push("hide:delete-detail");
+        }
+        return store.delete(key);
+      },
+    };
+
+    const inFlightBackfill = writeCompletedGameViewProjection(
+      db,
+      staleGameRow!,
+      "detail",
+      { id: GAME_UUID, stale: true },
+      { store: gatedStore },
+    );
+    await putStarted;
+
+    // While the backfill holds the per-game advisory lock mid-put, admin hides the game and runs game_hidden.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-06T15:00:00.000Z" })
+      .where(eq(schema.games.id, GAME_UUID));
+    const overlappingHide = refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+      { store: gatedStore },
+    );
+
+    // Give the hide transaction a moment to block on the per-game advisory lock before releasing the backfill put.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(events).toEqual(["backfill:put-start"]);
+
+    releasePut();
+    await Promise.all([inFlightBackfill, overlappingHide]);
+
+    // Backfill completed BEFORE game_hidden purged, so the hidden game stays completely purged!
+    expect(events).toEqual(["backfill:put-start", "backfill:put-write", "hide:delete-detail"]);
+    expect(await store.get(detailKey)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameIdIndex(GAME_UUID))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameEntry("gilded-alibi"))).toBeNull();
+
+    // 3. A second late backfill arriving AFTER game_hidden with the stale pre-hide row MUST refuse to write!
+    const lateWritten = await writeCompletedGameViewProjection(
+      db,
+      staleGameRow!,
+      "detail",
+      { id: GAME_UUID, resurrected: true },
+      { store },
+    );
+    expect(lateWritten).toBe(false);
+    expect(await store.get(detailKey)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameIdIndex(GAME_UUID))).toBeNull();
   });
 });

@@ -150,6 +150,43 @@ async function storePutJson(
   return { body, etag: computeEtag(body) };
 }
 
+type GameProjectionTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+/**
+ * Serializes PostgreSQL-backed completed-game projection backfills and
+ * visibility/change purges for a single game across processes and Lambdas.
+ *
+ * Ordinary S3 cache hits never enter this lock and never touch PostgreSQL.
+ * Cache-miss writers and `game_hidden` / `game_changed` purges share this
+ * lock and recheck committed visibility inside the transaction so an
+ * overlapping cache-miss read can never resurrect a hidden game's projections.
+ */
+export async function withGameProjectionLock<T>(
+  db: DrizzleDB,
+  gameId: string,
+  fn: (tx: GameProjectionTx) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('public-game-projection'), hashtext(${gameId}))`,
+    );
+    return fn(tx);
+  });
+}
+
+async function withChampionshipProjectionLock<T>(
+  db: DrizzleDB,
+  eventId: string,
+  fn: (tx: GameProjectionTx) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('public-championship-projection'), hashtext(${eventId}))`,
+    );
+    return fn(tx);
+  });
+}
+
 export interface GameProjectionReadOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   now?: () => Date;
@@ -538,14 +575,22 @@ export async function readPublicChampionshipSnapshot(
   if (!event) return null;
 
   const eventSlug = event.slug;
-  if (isSafeSlug(eventSlug)) {
+  if (store.backend !== "disabled" && isSafeSlug(eventSlug)) {
     const doc: PublicChampionshipDocumentSnapshot = {
       schemaVersion: 1,
       generatedAt: (options.now?.() ?? new Date()).toISOString(),
       slug: eventSlug,
       event,
     };
-    await storePutJson(store, GAME_PROJECTION_KEYS.championshipBySlug(eventSlug), doc);
+    await withChampionshipProjectionLock(db, event.id, async (tx) => {
+      const [fresh] = await tx
+        .select({ slug: schema.championshipEvents.slug, published: schema.championshipEvents.published })
+        .from(schema.championshipEvents)
+        .where(eq(schema.championshipEvents.id, event.id))
+        .limit(1);
+      if (!fresh?.published || !isSafeSlug(fresh.slug)) return;
+      await storePutJson(store, GAME_PROJECTION_KEYS.championshipBySlug(fresh.slug), doc);
+    });
   }
   const body = JSON.stringify(event);
   return {
@@ -579,25 +624,32 @@ export async function refreshPublicChampionshipSnapshots(
   for (const row of allEvents) {
     if (!isSafeSlug(row.slug)) continue;
     const key = GAME_PROJECTION_KEYS.championshipBySlug(row.slug);
-    if (!row.published) {
-      await store.delete(key);
-      deletedKeys.push(key);
-      continue;
-    }
-    const event = await readChampionship(db, row.slug);
-    if (event) {
-      const doc: PublicChampionshipDocumentSnapshot = {
-        schemaVersion: 1,
-        generatedAt: now.toISOString(),
-        slug: row.slug,
-        event,
-      };
-      await store.put(key, JSON.stringify(doc));
-      updatedKeys.push(key);
-    } else {
-      await store.delete(key);
-      deletedKeys.push(key);
-    }
+    await withChampionshipProjectionLock(db, row.id, async (tx) => {
+      const [fresh] = await tx
+        .select({ slug: schema.championshipEvents.slug, published: schema.championshipEvents.published })
+        .from(schema.championshipEvents)
+        .where(eq(schema.championshipEvents.id, row.id))
+        .limit(1);
+      if (!fresh?.published) {
+        await store.delete(key);
+        deletedKeys.push(key);
+        return;
+      }
+      const event = await readChampionship(tx as unknown as DrizzleDB, fresh.slug);
+      if (event) {
+        const doc: PublicChampionshipDocumentSnapshot = {
+          schemaVersion: 1,
+          generatedAt: now.toISOString(),
+          slug: fresh.slug,
+          event,
+        };
+        await store.put(GAME_PROJECTION_KEYS.championshipBySlug(fresh.slug), JSON.stringify(doc));
+        updatedKeys.push(GAME_PROJECTION_KEYS.championshipBySlug(fresh.slug));
+      } else {
+        await store.delete(key);
+        deletedKeys.push(key);
+      }
+    });
   }
   return { updatedKeys, deletedKeys };
 }
@@ -873,6 +925,7 @@ export async function writeCompletedGameIdIndexToStore(
 }
 
 export async function writeCompletedGameViewToStore<T>(
+  db: DrizzleDB,
   store: PublicProjectionStore,
   game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
   view: CompletedGameViewName,
@@ -889,21 +942,46 @@ export async function writeCompletedGameViewToStore<T>(
   ) {
     return false;
   }
-  const envelope: CompletedGameViewEnvelope<T> = {
-    schemaVersion: 1,
-    generatedAt: now.toISOString(),
-    gameId: game.id,
-    slug: game.slug,
-    gameKind: game.gameKind,
-    status: "completed",
-    visibility: "public",
-    payload,
-  };
-  await Promise.all([
-    storePutJson(store, GAME_PROJECTION_KEYS.completedGameView(game.slug, view), envelope),
-    writeCompletedGameIdIndexToStore(store, game),
-  ]);
-  return true;
+  return withGameProjectionLock(db, game.id, async (tx) => {
+    const [fresh] = await tx
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        hiddenAt: schema.games.hiddenAt,
+        config: schema.games.config,
+      })
+      .from(schema.games)
+      .where(eq(schema.games.id, game.id))
+      .limit(1);
+    if (
+      !fresh
+      || !isViewerGame(fresh)
+      || fresh.status !== "completed"
+      || Boolean(fresh.hiddenAt)
+      || storedGameVisibility(fresh.config) !== "public"
+      || !isSafeSlug(fresh.slug)
+      || (fresh.gameKind !== "influence" && fresh.gameKind !== "werewolf")
+    ) {
+      return false;
+    }
+    const envelope: CompletedGameViewEnvelope<T> = {
+      schemaVersion: 1,
+      generatedAt: now.toISOString(),
+      gameId: fresh.id,
+      slug: fresh.slug,
+      gameKind: fresh.gameKind,
+      status: "completed",
+      visibility: "public",
+      payload,
+    };
+    await Promise.all([
+      storePutJson(store, GAME_PROJECTION_KEYS.completedGameView(fresh.slug, view), envelope),
+      writeCompletedGameIdIndexToStore(store, fresh),
+    ]);
+    return true;
+  });
 }
 
 export async function purgeCompletedGameViewProjections(

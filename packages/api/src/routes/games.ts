@@ -513,7 +513,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         game.status === "completed"
         && (!episode || (episode.status !== "queued" && episode.status !== "generating"))
       ) {
-        await writeCompletedGameViewProjection(game, "detail", detail, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "detail", detail, storeOptions);
       }
 
       return c.json(detail);
@@ -1076,7 +1076,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         return c.json({ error: result.error }, 404);
       }
       if (raw === undefined && game.status === "completed") {
-        await writeCompletedGameViewProjection(game, "alliances", result, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "alliances", result, storeOptions);
       }
 
       return c.json(result);
@@ -1192,7 +1192,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       const result = await getPostgameHighlights(db, idOrSlug);
       if (!result.ok) return postgameErrorResponse(c, result);
       if (game.status === "completed") {
-        await writeCompletedGameViewProjection(game, "highlights", result, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "highlights", result, storeOptions);
       }
       return c.json(result);
     } catch (error) {
@@ -1348,7 +1348,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         && game.status === "completed"
         && (audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(db, game.id))))
       ) {
-        await writeCompletedGameViewProjection(game, "transcript", entries, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "transcript", entries, storeOptions);
       }
 
       return c.json(entries);
@@ -1400,7 +1400,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (afterSequence === 0 && game.status === "completed") {
         const audioReady = await audioReadySequence(db, game.id, game.config);
         if (audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(db, game.id)))) {
-          await writeCompletedGameViewProjection(game, "presentation", result, storeOptions);
+          await writeCompletedGameViewProjection(db, game, "presentation", result, storeOptions);
         }
       }
       return c.json(result);
@@ -1473,7 +1473,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (isCacheableQuery && game.status === "completed") {
         const audioReady = await audioReadySequence(db, game.id, game.config);
         if (audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(db, game.id)))) {
-          await writeCompletedGameViewProjection(game, viewName, frames, storeOptions);
+          await writeCompletedGameViewProjection(db, game, viewName, frames, storeOptions);
         }
       }
       return c.json(frames);

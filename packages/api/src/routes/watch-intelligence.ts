@@ -86,7 +86,7 @@ export function createWatchIntelligenceRoutes(
       });
 
       if (isUnfiltered && result.ok && game && game.status === "completed") {
-        await writeCompletedGameViewProjection(game, "watch-intelligence", result, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "watch-intelligence", result, storeOptions);
       }
 
       return c.json(result, result.ok ? 200 : 404);

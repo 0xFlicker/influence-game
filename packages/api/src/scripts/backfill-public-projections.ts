@@ -170,7 +170,7 @@ export async function runBackfillPublicProjections(
               }
             }
             if (Object.keys(charMap).length > 0) {
-              await writeCompletedGameViewProjection(game, "werewolf-characters", charMap, storeOptions);
+              await writeCompletedGameViewProjection(db, game, "werewolf-characters", charMap, storeOptions);
               summary.games.werewolfCharMaps += 1;
             }
           }
@@ -190,6 +190,7 @@ export async function runBackfillPublicProjections(
                 && rawArtifact.image.storage === "private-payload-v1"
               ) {
                 await writeCompletedGameViewProjection(
+                  db,
                   game,
                   "visual-artifacts",
                   { [artifactId]: rawArtifact.image as StoredPayload<Buffer> },

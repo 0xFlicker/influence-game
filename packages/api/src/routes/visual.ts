@@ -107,7 +107,7 @@ export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions =
         ...viewerMedia,
       };
       if (!snapshot && game.status === "completed") {
-        await writeCompletedGameViewProjection(game, "visual", payload, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "visual", payload, storeOptions);
       }
       return c.json(payload);
     } catch (error) {
@@ -157,7 +157,7 @@ export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions =
       const bytes = await readPayload(rawArtifact.image);
       if (rawArtifact.image && typeof rawArtifact.image === "object" && "storage" in rawArtifact.image && rawArtifact.image.storage === "private-payload-v1") {
         const nextMap = { ...(cached?.gameId === game.id ? cached.payload : {}), [artifactId]: rawArtifact.image };
-        await writeCompletedGameViewProjection(game, "visual-artifacts", nextMap, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "visual-artifacts", nextMap, storeOptions);
       }
       return c.body(new Uint8Array(bytes), 200, {
         "Content-Type": "image/png",

@@ -109,7 +109,7 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       ) {
         const gameRow = await loadGameRow(idOrSlug);
         if (gameRow) {
-          await writeCompletedGameViewProjection(gameRow, "retrospective", result, storeOptions);
+          await writeCompletedGameViewProjection(db, gameRow, "retrospective", result, storeOptions);
         }
       }
       return c.json(result);
@@ -156,7 +156,7 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
         if (!retroStatus || retroStatus === "completed" || retroStatus === "unavailable" || retroStatus === "not_applicable") {
           const gameRow = await loadGameRow(idOrSlug);
           if (gameRow) {
-            await writeCompletedGameViewProjection(gameRow, "results", result, storeOptions);
+            await writeCompletedGameViewProjection(db, gameRow, "results", result, storeOptions);
           }
         }
       }
@@ -199,7 +199,7 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       if (result && viewName && result.status !== "pending") {
         const gameRow = await loadGameRow(idOrSlug);
         if (gameRow) {
-          await writeCompletedGameViewProjection(gameRow, viewName, result, storeOptions);
+          await writeCompletedGameViewProjection(db, gameRow, viewName, result, storeOptions);
         }
       }
       return result ? c.json(result) : c.json({ error: "Game or audience not found" }, 404);
@@ -233,7 +233,7 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       const media = await getPublicPostgameMedia(db, game.id);
       // Cache only settled media states (never pin transient queued/rendering states).
       if (game.status === "completed" && media.status !== "queued" && media.status !== "rendering") {
-        await writeCompletedGameViewProjection(game, "media", media, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "media", media, storeOptions);
       }
       return c.json(media);
     } catch (error) {

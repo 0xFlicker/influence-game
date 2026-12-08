@@ -112,7 +112,7 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
         .where(eq(schema.games.id, lobby.id))
         .limit(1);
       if (game) {
-        await writeCompletedGameViewProjection(game, "werewolf-lobby", lobby, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "werewolf-lobby", lobby, storeOptions);
       }
     }
     return c.json(lobby);
@@ -228,7 +228,7 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
               [imageKind]: image ?? null,
             },
           };
-          await writeCompletedGameViewProjection(gameRow, "werewolf-characters", nextMap, storeOptions);
+          await writeCompletedGameViewProjection(db, gameRow, "werewolf-characters", nextMap, storeOptions);
         }
         if (!image) {
           c.header(PROJECTION_HEADER, "miss");
@@ -293,7 +293,7 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
       const { view, voteProgress } = await readWerewolfLiveView(db, game.id, audience, game.status === "in_progress", game.config);
       const payload = { slug: game.slug, status: game.status, latestCursor: view.cursor, view, voteProgress };
       if (game.status === "completed") {
-        await writeCompletedGameViewProjection(game, viewName, payload, storeOptions);
+        await writeCompletedGameViewProjection(db, game, viewName, payload, storeOptions);
       }
       return c.json(payload);
     }

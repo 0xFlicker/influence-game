@@ -51,7 +51,7 @@ export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions
         && preview.media.status !== "queued"
         && preview.media.status !== "rendering"
       ) {
-        await writeCompletedGameViewProjection(game, "episode", preview, storeOptions);
+        await writeCompletedGameViewProjection(db, game, "episode", preview, storeOptions);
       }
       return c.json(preview);
     } catch (error) {

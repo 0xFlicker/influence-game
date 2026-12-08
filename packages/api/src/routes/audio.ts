@@ -113,6 +113,7 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
                 }
               }
               await writeCompletedGameViewProjection(
+                db,
                 game,
                 viewName,
                 { publication, versionPayloads } satisfies AudioViewPayload,

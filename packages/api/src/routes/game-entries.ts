@@ -159,7 +159,7 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
         try {
           const stored = await storeImage(png);
           const nextMap = { ...(cached?.gameId === current!.id ? cached.payload : {}), [portraitKey]: stored };
-          await writeCompletedGameViewProjection(current!, "card-portraits", nextMap, storeOptions);
+          await writeCompletedGameViewProjection(db, current!, "card-portraits", nextMap, storeOptions);
         } catch {
           // Best-effort cache backfill; never block serving the portrait.
         }
