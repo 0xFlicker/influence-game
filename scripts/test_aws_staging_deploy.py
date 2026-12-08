@@ -587,6 +587,57 @@ class AwsStagingDeployTests(unittest.TestCase):
                     poll_interval=0,
                 )
 
+    def test_poll_workflow_run_attempt_tolerates_initial_null_and_404_then_succeeds(self) -> None:
+        responses: list[bytes | Exception] = [
+            b"null",
+            MOD.GitHubApiError("gh api GET ... failed: gh: Not Found (HTTP 404)", retryable=False),
+            b"",
+            json.dumps({"id": 9001, "run_attempt": 1, "status": "in_progress", "conclusion": None}).encode("utf-8"),
+            json.dumps({"id": 9001, "run_attempt": 1, "status": "completed", "conclusion": "success"}).encode("utf-8"),
+        ]
+        slept: list[int] = []
+
+        def fake_api(endpoint, *, method="GET", payload=None, token=None, api_version=None):
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        run = MOD.poll_workflow_run_attempt(
+            MOD.INFRA_REPO,
+            9001,
+            1,
+            label="AWS staging deploy",
+            identity_error="unexpected staging run identity",
+            timeout_error="timeout",
+            api=fake_api,
+            sleep=slept.append,
+            poll_interval=20,
+            max_polls=10,
+            max_unmaterialized_polls=6,
+        )
+        self.assertEqual(run["conclusion"], "success")
+        self.assertEqual(slept, [5, 5, 5, 20])
+
+    def test_poll_workflow_run_attempt_fails_closed_after_persistent_null(self) -> None:
+        def fake_api(endpoint, *, method="GET", payload=None, token=None, api_version=None):
+            return b"null"
+
+        with self.assertRaisesRegex(MOD.AwsPipelineError, "expected JSON object"):
+            MOD.poll_workflow_run_attempt(
+                MOD.INFRA_REPO,
+                9001,
+                1,
+                label="AWS staging deploy",
+                identity_error="unexpected staging run identity",
+                timeout_error="timeout",
+                api=fake_api,
+                sleep=lambda _: None,
+                poll_interval=0,
+                max_polls=10,
+                max_unmaterialized_polls=2,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
