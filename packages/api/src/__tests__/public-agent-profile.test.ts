@@ -265,6 +265,46 @@ test("public artwork cache-hit branch revalidates visibility if purged while der
   expect(raced.headers.get("content-type")).not.toBe("image/webp");
 });
 
+test("public artwork revalidates visibility and cleans up derivatives if purged while derivative PUT is in flight", async () => {
+  for (const mode of ["projection-hit", "db-fallback"] as const) {
+    const { db, owner, agent } = await fixture();
+    const baseStore = createMemoryPublicProjectionStore();
+    let purgeDuringNextBinaryPut = false;
+    const racingStore: typeof baseStore = {
+      ...baseStore,
+      async putBinary(key, bytes, contentType) {
+        if (purgeDuringNextBinaryPut) {
+          purgeDuringNextBinaryPut = false;
+          // Visibility transition purges source snapshot and derivatives BEFORE
+          // the in-flight derivative PUT lands.
+          await db.update(schema.agentProfiles).set({ archivedAt: "2026-11-01T00:00:00.000Z" }).where(eq(schema.agentProfiles.id, agent));
+          await refreshPublicProjectionsForTransition(
+            db,
+            { kind: "agent_visibility_changed", agentId: agent, ownerUserId: owner },
+            { store: baseStore },
+          );
+        }
+        await baseStore.putBinary?.(key, bytes, contentType);
+      },
+    };
+    const app = createPublicPlayerRoutes(db, { store: racingStore });
+    await db.update(schema.agentProfiles).set({ fullBodyReferenceUrl: "/avatars/personas/full-body-v1/strategic.webp" }).where(eq(schema.agentProfiles.id, agent));
+
+    const profileBody = await (await app.request(`/api/public/agents/${agent}`)).json() as FoundProfile;
+    const versionedUrl = `${profileBody.profile.fullBodyImageUrl!}&w=256`;
+    if (mode === "db-fallback") {
+      baseStore.clear();
+    }
+
+    purgeDuringNextBinaryPut = true;
+    const raced = await app.request(versionedUrl);
+    expect(raced.status).toBe(404);
+    expect(raced.headers.get("cache-control")).toBe("private, no-store");
+    expect(raced.headers.get("content-type")).not.toBe("image/webp");
+    expect(baseStore.binaryKeys()).toEqual([]);
+  }
+});
+
 test("public projection stores support binary get/put and prefix purge across S3 and local FS backends", async () => {
   const objects = new Map<string, { body: Uint8Array; contentType: string }>();
   const s3Store = createS3PublicProjectionStore({

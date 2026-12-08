@@ -27,6 +27,7 @@ import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../serv
 import { isImportedSyntheticPlayer, resolvePublicPlayer } from "../services/public-player-identity.js";
 import {
   backfillPublicAgentArtworkSourceInStore,
+  deletePublicAgentArtworkDerivativeInStore,
   matchesIfNoneMatch,
   readPublicAgentArtworkDerivativeFromStore,
   readPublicAgentArtworkSourceFromStore,
@@ -276,7 +277,7 @@ export function createPublicPlayerRoutes(
           const image = await renderDerivative(bytes, kind, width);
           const invalidationResponse = await revalidateArtworkSource();
           if (invalidationResponse) return invalidationResponse;
-          await writePublicAgentArtworkDerivativeInStore(
+          const wroteDerivative = await writePublicAgentArtworkDerivativeInStore(
             id,
             expectedVersion,
             kind,
@@ -285,6 +286,16 @@ export function createPublicPlayerRoutes(
             contentType,
             storeOptions,
           );
+          // Revalidate again after the awaited PUT completes: because visibility
+          // transitions delete/update the source snapshot strictly before sweeping
+          // derivatives, any race during the PUT is observable here and cleaned up.
+          const postWriteInvalidation = await revalidateArtworkSource();
+          if (postWriteInvalidation) {
+            if (wroteDerivative) {
+              await deletePublicAgentArtworkDerivativeInStore(id, expectedVersion, kind, width, storeOptions);
+            }
+            return postWriteInvalidation;
+          }
           return makeArtworkResponse(image, {
             projection: "hit",
             dbState: "bypassed",
@@ -395,7 +406,7 @@ export function createPublicPlayerRoutes(
           });
         }
         if (!cachedDerivative) {
-          await writePublicAgentArtworkDerivativeInStore(
+          const wroteDerivative = await writePublicAgentArtworkDerivativeInStore(
             id,
             expectedVersion,
             kind,
@@ -404,6 +415,32 @@ export function createPublicPlayerRoutes(
             contentType,
             storeOptions,
           );
+          if (wroteDerivative) {
+            const afterWrite = await readPublicAgentArtworkSourceFromStore(id, storeOptions);
+            if (!afterWrite) {
+              await deletePublicAgentArtworkDerivativeInStore(id, expectedVersion, kind, width, storeOptions);
+              c.header(PROJECTION_HEADER, "miss");
+              c.header(DATABASE_STATE_HEADER, dbState);
+              return c.notFound();
+            }
+            if (
+              afterWrite.contentRevisionId !== currentArtwork.contentRevisionId
+              || afterWrite.portraitUrl !== currentArtwork.portraitUrl
+              || afterWrite.bodyUrl !== currentArtwork.bodyUrl
+              || afterWrite.fullBodyUrl !== currentArtwork.fullBodyUrl
+            ) {
+              await deletePublicAgentArtworkDerivativeInStore(id, expectedVersion, kind, width, storeOptions);
+              return new Response(null, {
+                status: 503,
+                headers: {
+                  "Cache-Control": PUBLIC_ARTWORK_UNVERSIONED_CACHE_CONTROL,
+                  "Retry-After": "1",
+                  [PROJECTION_HEADER]: "miss",
+                  [DATABASE_STATE_HEADER]: dbState,
+                },
+              });
+            }
+          }
         }
         return makeArtworkResponse(image, {
           projection: "miss",

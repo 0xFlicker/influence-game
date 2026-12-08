@@ -126,6 +126,7 @@ export interface PublicProjectionStore {
   delete(key: string): Promise<void>;
   getBinary?(key: string): Promise<StoredPublicBinary | null>;
   putBinary?(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
+  deleteBinary?(key: string): Promise<void>;
   deletePrefix?(prefix: string): Promise<number>;
 }
 
@@ -328,6 +329,9 @@ export function createS3PublicProjectionStore(options: {
         }),
       );
     },
+    async deleteBinary(key) {
+      await this.delete(key);
+    },
     async deletePrefix(prefix) {
       validateProjectionPrefix(prefix);
       const bucket = resolveBucket();
@@ -430,6 +434,9 @@ export function createLocalFsPublicProjectionStore(baseDir?: string): PublicProj
       await writeFile(tmpPath, bytes);
       await rename(tmpPath, filePath);
     },
+    async deleteBinary(key) {
+      await this.delete(key);
+    },
     async deletePrefix(prefix) {
       validateProjectionPrefix(prefix);
       const dirPath = resolveFilePath(prefix.slice(0, -1));
@@ -474,6 +481,10 @@ export function createMemoryPublicProjectionStore(): MemoryPublicProjectionStore
     async putBinary(key, bytes, contentType) {
       validateProjectionKey(key);
       binaryMap.set(key, { bytes: new Uint8Array(bytes), contentType });
+    },
+    async deleteBinary(key) {
+      validateProjectionKey(key);
+      binaryMap.delete(key);
     },
     async deletePrefix(prefix) {
       validateProjectionPrefix(prefix);
@@ -521,6 +532,7 @@ const DISABLED_PROJECTION_STORE: PublicProjectionStore = {
     return null;
   },
   async putBinary() {},
+  async deleteBinary() {},
   async deletePrefix() {
     return 0;
   },
@@ -1420,14 +1432,41 @@ export async function writePublicAgentArtworkDerivativeInStore(
   bytes: Uint8Array,
   contentType: string,
   options: Pick<ReadProjectionOptions, "store"> = {},
-): Promise<void> {
+): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();
-  if (store.backend === "disabled" || !store.putBinary) return;
+  if (store.backend === "disabled" || !store.putBinary) return false;
   const key = agentArtworkCacheKey(agentId, version, kind, width);
   try {
     await store.putBinary(key, bytes, contentType);
+    return true;
   } catch (error) {
     console.warn("[public-projections] Artwork derivative cache write failed; continuing with response", {
+      key,
+      backend: store.backend,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return true;
+  }
+}
+
+export async function deletePublicAgentArtworkDerivativeInStore(
+  agentId: string,
+  version: string,
+  kind: PublicAgentArtworkKind,
+  width: PublicAgentArtworkWidth,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<void> {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled") return;
+  const key = agentArtworkCacheKey(agentId, version, kind, width);
+  try {
+    if (store.deleteBinary) {
+      await store.deleteBinary(key);
+    } else {
+      await store.delete(key);
+    }
+  } catch (error) {
+    console.warn("[public-projections] Artwork derivative cache cleanup failed", {
       key,
       backend: store.backend,
       error: error instanceof Error ? error.message : String(error),

@@ -1001,6 +1001,9 @@ export async function readPublicAgentProfileSnapshot(
             deleteStoreKeyBestEffort(store, key),
             deleteStoreKeyBestEffort(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId)),
           ]);
+          if (store.deletePrefix) {
+            await store.deletePrefix(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId)).catch(() => {});
+          }
           return null;
         }
         const artwork = await buildPublicAgentArtworkSourceSnapshot(tx, agentId, now);
@@ -1010,6 +1013,9 @@ export async function readPublicAgentProfileSnapshot(
             ? writeStoreJson(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId), artwork)
             : deleteStoreKeyBestEffort(store, PROFILE_PROJECTION_KEYS.agentArtworkById(agentId)),
         ]);
+        if (!artwork && store.deletePrefix) {
+          await store.deletePrefix(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId)).catch(() => {});
+        }
         return snapshot;
       });
 
@@ -1171,6 +1177,9 @@ export async function backfillPublicAgentArtworkSource(
     const snapshot = await buildPublicAgentArtworkSourceSnapshot(tx, agentId, now);
     if (!snapshot) {
       await deleteStoreKeyBestEffort(store, artKey);
+      if (store.deletePrefix) {
+        await store.deletePrefix(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId)).catch(() => {});
+      }
       return null;
     }
     await writeStoreJson(store, artKey, snapshot);
@@ -1630,7 +1639,8 @@ export async function refreshAgentProfileProjection(
       : await readStoreJson(store, artKey, isPublicAgentArtworkSourceSnapshot);
 
     if (options.purgeFirst) {
-      await Promise.all([store.delete(agentKey), store.delete(artKey), purgeArtCache()]);
+      await Promise.all([store.delete(agentKey), store.delete(artKey)]);
+      await purgeArtCache();
       deletedKeys.push(agentKey, artKey);
     }
 
@@ -1658,11 +1668,13 @@ export async function refreshAgentProfileProjection(
         updatedKeys.push(artKey);
         if (artworkChanged) await purgeArtCache();
       } else if (!options.purgeFirst) {
-        await Promise.all([store.delete(artKey), purgeArtCache()]);
+        await store.delete(artKey);
+        await purgeArtCache();
         deletedKeys.push(artKey);
       }
     } else if (!options.purgeFirst) {
-      await Promise.all([store.delete(agentKey), store.delete(artKey), purgeArtCache()]);
+      await Promise.all([store.delete(agentKey), store.delete(artKey)]);
+      await purgeArtCache();
       deletedKeys.push(agentKey, artKey);
     }
   });
