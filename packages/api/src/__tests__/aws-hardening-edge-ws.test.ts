@@ -818,6 +818,7 @@ if (openedUrls.length !== 1 || openedUrls[0] !== "wss://abc12345.execute-api.us-
       expect(observedHeaders[0]!.get("x-house-edge-secret")).toBe(
         "ssr-edge-secret-value-at-least-32-chars",
       );
+      expect(observedHeaders[0]!.get("user-agent")).toBe("HouseWebSSR/1.0");
       expect(observedHeaders[0]!.get("x-custom-test")).toBe("1");
 
       const profileCardSource = readFileSync(
@@ -828,8 +829,10 @@ if (openedUrls.length !== 1 || openedUrls[0] !== "wss://abc12345.execute-api.us-
         resolve(repoRoot, "packages/web/src/app/games/[slug]/card-image/route.tsx"),
         "utf8",
       );
-      expect(profileCardSource).toContain("headers: getServerApiEdgeHeaders()");
-      expect(gameCardSource).toContain("headers: getServerApiEdgeHeaders()");
+      expect(profileCardSource).toMatch(/headers:\s*\{[^}]*\.\.\.getServerApiEdgeHeaders\(\)[^}]*\}/);
+      expect(gameCardSource).toMatch(/headers:\s*\{[^}]*\.\.\.getServerApiEdgeHeaders\(\)[^}]*\}/);
+      expect(profileCardSource).toContain('"User-Agent": "HouseWebSSR/1.0"');
+      expect(gameCardSource).toContain('"User-Agent": "HouseWebSSR/1.0"');
     } finally {
       globalThis.fetch = originalFetch;
       if (prevSecret === undefined) delete process.env.HOUSE_EDGE_SECRET;
