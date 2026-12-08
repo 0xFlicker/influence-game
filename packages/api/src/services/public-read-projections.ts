@@ -83,6 +83,7 @@ import {
   type PublicPlayerProfileSnapshot,
 } from "./public-profile-projections.js";
 import {
+  buildAndWriteCompletedGameViewToStore,
   buildPublicAwardDefinitionsSnapshot,
   buildPublicLeaderboardSnapshot,
   canonicalPublicGamesCollectionKey,
@@ -90,6 +91,7 @@ import {
   defaultCanonicalCollectionSpecs,
   deletePublicAgentImagePointerFromStore,
   GAME_PROJECTION_KEYS,
+  purgeCompletedGameIdentityViewsForAgents,
   purgeCompletedGameViewProjections,
   readCompletedGameViewFromStore,
   readPublicAgentImagePointerFromStore,
@@ -1429,42 +1431,27 @@ export async function readPublicGameEntrySnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const built = await buildPublicGameEntryMetadata(db, trimmed, options.now?.() ?? new Date());
+  const now = options.now?.() ?? new Date();
+  let built = await buildPublicGameEntryMetadata(db, trimmed, now);
   if (!built) return null;
 
   if (store.backend !== "disabled" && built.isCompletedPublic && isValidProjectionSlug(built.snapshot.slug)) {
-    await withGameProjectionLock(db, built.gameRow.id, async (tx) => {
-      const [fresh] = await tx
-        .select({
-          id: schema.games.id,
-          slug: schema.games.slug,
-          gameKind: schema.games.gameKind,
-          status: schema.games.status,
-          hiddenAt: schema.games.hiddenAt,
-          config: schema.games.config,
-        })
-        .from(schema.games)
-        .where(eq(schema.games.id, built.gameRow.id))
-        .limit(1);
-      if (
-        !fresh
-        || !isViewerGame(fresh)
-        || fresh.status !== "completed"
-        || Boolean(fresh.hiddenAt)
-        || storedGameVisibility(fresh.config) !== "public"
-        || !isValidProjectionSlug(fresh.slug)
-      ) {
-        return;
+    const refreshed = await withGameProjectionLock(db, built.gameRow.id, async (tx) => {
+      const freshBuilt = await buildPublicGameEntryMetadata(tx, built!.gameRow.id, now);
+      if (!freshBuilt?.isCompletedPublic || !isValidProjectionSlug(freshBuilt.snapshot.slug)) {
+        return freshBuilt;
       }
       await Promise.all([
         tryStorePutJson(
           store,
-          PROJECTION_KEYS.completedGameEntry(fresh.slug),
-          built.snapshot,
+          PROJECTION_KEYS.completedGameEntry(freshBuilt.snapshot.slug),
+          freshBuilt.snapshot,
         ),
-        writeCompletedGameIdIndexToStore(store, fresh),
+        writeCompletedGameIdIndexToStore(store, freshBuilt.gameRow),
       ]);
+      return freshBuilt;
     });
+    if (refreshed) built = refreshed;
   }
   const body = JSON.stringify(built.snapshot);
   return {
@@ -1538,6 +1525,17 @@ export async function writeCompletedGameViewProjection<T>(
 ): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();
   return writeCompletedGameViewToStore(db, store, game, view, payload, options.now?.() ?? new Date());
+}
+
+export async function buildAndWriteCompletedGameViewProjection<T>(
+  db: DrizzleDB,
+  game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+  view: CompletedGameViewName,
+  build: (tx: DrizzleDB) => Promise<{ payload: T; shouldCache?: boolean }>,
+  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+): Promise<T> {
+  const store = options.store ?? activePublicProjectionStore();
+  return buildAndWriteCompletedGameViewToStore(db, store, game, view, build, options.now?.() ?? new Date());
 }
 
 export async function readPublicAgentImagePointer(
@@ -2074,6 +2072,9 @@ export async function refreshPublicProjectionsForTransition(
       recordCounts(
         await refreshAgentProfileProjection(db, store, transition.agentId, now, { purgeFirst }),
       );
+      deletedKeys.push(
+        ...(await purgeCompletedGameIdentityViewsForAgents(db, store, [transition.agentId])),
+      );
       let ownerUserId = transition.ownerUserId ?? null;
       if (!ownerUserId && isValidPublicAgentId(transition.agentId)) {
         const [agentRow] = await db
@@ -2119,6 +2120,13 @@ export async function refreshPublicProjectionsForTransition(
         for (const agent of ownedAgents) {
           recordCounts(await refreshAgentProfileProjection(db, store, agent.id, now));
         }
+        deletedKeys.push(
+          ...(await purgeCompletedGameIdentityViewsForAgents(
+            db,
+            store,
+            ownedAgents.map((agent) => agent.id),
+          )),
+        );
       }
       break;
     }
@@ -2159,6 +2167,9 @@ export async function refreshPublicProjectionsForTransition(
           await refreshAgentProfileProjection(db, store, agentId, now, { purgeFirst: true }),
         );
       }
+      deletedKeys.push(
+        ...(await purgeCompletedGameIdentityViewsForAgents(db, store, [...allAgentIds])),
+      );
 
       const [seasons, publicQueue] = await Promise.all([
         listPublicSeasons(db),
@@ -2329,6 +2340,13 @@ async function invalidateStaleKeysAfterFailure(
     || transition.kind === "agent_visibility_changed"
   ) {
     addAgentKeys(transition.agentId);
+    try {
+      await purgeCompletedGameIdentityViewsForAgents(db, store, [transition.agentId], {
+        bestEffort: true,
+      });
+    } catch {
+      // Best-effort lookup; static keys are still deleted below.
+    }
     if (transition.kind === "agent_visibility_changed") {
       addPlayerPublicId(transition.ownerPublicId);
       try {
@@ -2387,12 +2405,23 @@ async function invalidateStaleKeysAfterFailure(
       if (transition.kind === "player_visibility_changed") {
         addPlayerHandle(user?.handle);
       }
+      const affectedAgentIds = new Set<string>(
+        transition.kind === "player_visibility_changed" ? (transition.agentIds ?? []) : [],
+      );
       if (user?.id) {
         const ownedAgents = await db
           .select({ id: schema.agentProfiles.id })
           .from(schema.agentProfiles)
           .where(eq(schema.agentProfiles.userId, user.id));
-        for (const agent of ownedAgents) addAgentKeys(agent.id);
+        for (const agent of ownedAgents) {
+          addAgentKeys(agent.id);
+          affectedAgentIds.add(agent.id);
+        }
+      }
+      if (affectedAgentIds.size > 0) {
+        await purgeCompletedGameIdentityViewsForAgents(db, store, [...affectedAgentIds], {
+          bestEffort: true,
+        });
       }
     } catch {
       // Best-effort lookup; statically known keys are still deleted below.

@@ -1020,4 +1020,219 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect((await failedRes.json()) as { status: string }).toMatchObject({ status: "failed" });
     expect(await store.get(mediaKey)).not.toBeNull();
   });
+
+  test("purges identity-bearing completed-game views on player_visibility_changed so deleted-account owner identities are never served from S3", async () => {
+    await seedPublicHouseData();
+    const agentId = "55555555-5555-4555-8555-555555555555";
+    await db
+      .update(schema.users)
+      .set({ displayName: "Deleted Architect", handle: "deleted-architect" })
+      .where(eq(schema.users.id, "admin-1"));
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId: "admin-1",
+      name: "Mira Vance",
+      personality: "Calculated strategist",
+      personaKey: "strategic",
+    });
+    await db
+      .update(schema.gamePlayers)
+      .set({ agentProfileId: agentId })
+      .where(eq(schema.gamePlayers.id, "player-1"));
+
+    const gamesApp = createGameRoutes(db, { store });
+    const detailKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "detail");
+    const framesKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "replay-frames-full");
+
+    const beforeRes = await gamesApp.request("http://localhost/api/games/gilded-alibi");
+    expect(beforeRes.status).toBe(200);
+    const beforeBody = (await beforeRes.json()) as {
+      players: Array<{ currentAgent?: { owner?: { displayName?: string; handle?: string } | null } | null }>;
+    };
+    expect(beforeBody.players[0]?.currentAgent?.owner).toMatchObject({
+      displayName: "Deleted Architect",
+      handle: "deleted-architect",
+    });
+    expect(await store.get(detailKey)).not.toBeNull();
+    // Seed a cached replay-frames snapshot as well to verify it is purged alongside detail.
+    await store.put(framesKey, JSON.stringify({ schemaVersion: 1, payload: { frames: [] } }));
+
+    // Delete the owner account and emit player_visibility_changed.
+    await db
+      .update(schema.users)
+      .set({ deletedAt: "2026-12-06T18:00:00.000Z", displayName: null, handle: null })
+      .where(eq(schema.users.id, "admin-1"));
+    await refreshPublicProjectionsForTransition(
+      db,
+      {
+        kind: "player_visibility_changed",
+        userId: "admin-1",
+        userPublicId: "44444444-4444-4444-8444-444444444444",
+        previousHandle: "deleted-architect",
+        agentIds: [agentId],
+      },
+      { store },
+    );
+
+    expect(await store.get(detailKey)).toBeNull();
+    expect(await store.get(framesKey)).toBeNull();
+
+    // Fresh load must rebuild without the deleted owner's identity.
+    const afterRes = await gamesApp.request("http://localhost/api/games/gilded-alibi");
+    expect(afterRes.status).toBe(200);
+    const afterText = await afterRes.text();
+    expect(afterText).not.toContain("Deleted Architect");
+    expect(afterText).not.toContain("deleted-architect");
+  });
+
+  test("fences overlapping visual cache-miss reads against concurrent replacement artwork publication", async () => {
+    await seedPublicHouseData();
+    const makePng = async (r: number, g: number, b: number) =>
+      sharp({
+        create: { width: 4, height: 4, channels: 4, background: { r, g, b, alpha: 1 } },
+      })
+        .png()
+        .toBuffer();
+
+    const origArtifact = await storeVisualArtifact(db, GAME_UUID, await makePng(200, 30, 30));
+    const replacementArtifact = await storeVisualArtifact(db, GAME_UUID, await makePng(30, 200, 30));
+
+    const plan = planVisualScene({
+      roomId: "lobby",
+      backgroundArtifactId: origArtifact,
+      cast: [
+        {
+          id: "player-1",
+          name: "Mira Vance",
+          referenceArtifactId: origArtifact,
+          performanceInstructions: "",
+        },
+      ],
+    });
+    const scene = await prepareVisualScene(db, {
+      gameId: GAME_UUID,
+      boundarySequence: 0,
+      plan,
+    });
+    await db
+      .update(schema.visualScenes)
+      .set({
+        status: "ready",
+        imageArtifactId: origArtifact,
+        annotatedArtifactId: origArtifact,
+        candidateArtifactId: replacementArtifact,
+        anchors: [
+          {
+            playerId: "player-1",
+            label: 1,
+            confidence: "clear",
+            head: { x: 0.2, y: 0.2, width: 0.1, height: 0.1 },
+          },
+        ],
+      })
+      .where(eq(schema.visualScenes.id, scene.id));
+
+    const review = await controlVisualMedia(db, GAME_UUID, "admin-1", {
+      action: "review",
+      sceneId: scene.id,
+      requestId: "review-concurrent-1",
+      expectedVersion: 0,
+      review: {
+        expectedRevision: 0,
+        planHash: scene.planHash,
+        mode: "scene",
+        shots: [
+          {
+            sourceId: `artifact:${replacementArtifact}`,
+            role: "overview",
+            participantIds: ["player-1"],
+            visibleParticipantIds: ["player-1"],
+            anchors: [
+              {
+                playerId: "player-1",
+                label: 1,
+                confidence: "clear",
+                head: { x: 0.2, y: 0.2, width: 0.1, height: 0.1 },
+              },
+            ],
+            pointers: [],
+          },
+        ],
+      },
+    });
+    expect(review.accepted).toBe(true);
+
+    const visualKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "visual");
+    let markPutStarted!: () => void;
+    const putStarted = new Promise<void>((resolve) => {
+      markPutStarted = resolve;
+    });
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    const order: string[] = [];
+
+    const gatedStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      async put(key, body) {
+        if (key === visualKey) {
+          order.push("visual-miss:put-start");
+          markPutStarted();
+          await putGate;
+          order.push("visual-miss:put-write");
+        }
+        return store.put(key, body);
+      },
+      async delete(key) {
+        if (key === visualKey) {
+          order.push("publish:delete-visual");
+        }
+        return store.delete(key);
+      },
+    };
+    setPublicProjectionStoreForTests(gatedStore);
+
+    const visualApp = createVisualRoutes(db, { store: gatedStore });
+    const inFlightVisualRead = visualApp.request("http://localhost/api/games/gilded-alibi/visual");
+    await putStarted;
+
+    // Publish replacement artwork while the visual cache-miss read holds the per-game lock mid-put.
+    const concurrentPublish = controlVisualMedia(
+      db,
+      GAME_UUID,
+      "admin-1",
+      {
+        action: "publish",
+        sceneId: scene.id,
+        requestId: "publish-concurrent-1",
+        expectedVersion: 1,
+        versionId: review.versionId!,
+        expectedPublication: 0,
+      },
+      { oneAtATime: true },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(order).toEqual(["visual-miss:put-start"]);
+
+    releasePut();
+    const [firstRes, pubReceipt] = await Promise.all([inFlightVisualRead, concurrentPublish]);
+    expect(firstRes.status).toBe(200);
+    expect(pubReceipt.accepted).toBe(true);
+    expect(order).toEqual(["visual-miss:put-start", "visual-miss:put-write", "publish:delete-visual"]);
+
+    // The old visual payload was purged by publish, so the next viewer session loads the replacement artwork.
+    expect(await store.get(visualKey)).toBeNull();
+    setPublicProjectionStoreForTests(store);
+    const freshVisualApp = createVisualRoutes(db, { store });
+    const nextRes = await freshVisualApp.request("http://localhost/api/games/gilded-alibi/visual");
+    expect(nextRes.status).toBe(200);
+    const nextBody = (await nextRes.json()) as {
+      scenes: Array<{ imageUrl: string; publicationRevision: number }>;
+    };
+    expect(nextBody.scenes[0]?.imageUrl).toContain(replacementArtifact);
+    expect(nextBody.scenes[0]?.publicationRevision).toBe(1);
+  });
 });

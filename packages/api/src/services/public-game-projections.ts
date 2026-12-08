@@ -10,7 +10,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { desc, eq, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import {
   parseHouseShareTarget,
@@ -80,6 +80,16 @@ export const COMPLETED_GAME_VIEW_NAMES = [
   "werewolf-characters",
   "visual-artifacts",
 ] as const;
+
+export const IDENTITY_BEARING_COMPLETED_GAME_VIEWS = [
+  "detail",
+  "replay-frames-full",
+  "replay-frames-presentation",
+  "presentation",
+  "werewolf-lobby",
+  "werewolf-view-mystery",
+  "werewolf-view-omniscient",
+] as const satisfies readonly CompletedGameViewName[];
 
 export type CompletedGameViewName = (typeof COMPLETED_GAME_VIEW_NAMES)[number];
 
@@ -1043,6 +1053,164 @@ export async function writeCompletedGameViewToStore<T>(
     ]);
     return true;
   });
+}
+
+/**
+ * Serializes a completed-game view cache-miss build + S3 persistence under the
+ * per-game advisory lock (`withGameProjectionLock`).
+ *
+ * Ordinary S3 cache hits bypass PostgreSQL entirely and never call this helper.
+ * Building the payload inside the per-game advisory lock guarantees that neither
+ * a concurrent hide (`game_hidden`), nor a replacement visual/audio/cut/episode/
+ * media publication (`game_changed`), nor an account/agent visibility change
+ * (`player_visibility_changed`, `agent_visibility_changed`) can be overwritten
+ * by an older precomputed payload.
+ */
+export async function buildAndWriteCompletedGameViewToStore<T>(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+  view: CompletedGameViewName,
+  build: (tx: DrizzleDB) => Promise<{ payload: T; shouldCache?: boolean }>,
+  now = new Date(),
+): Promise<T> {
+  if (
+    store.backend === "disabled"
+    || game.status !== "completed"
+    || Boolean(game.hiddenAt)
+    || storedGameVisibility(game.config) !== "public"
+    || !isSafeSlug(game.slug)
+    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
+  ) {
+    const built = await build(db);
+    return built.payload;
+  }
+
+  return withGameProjectionLock(db, game.id, async (tx) => {
+    const txDb = tx as unknown as DrizzleDB;
+    const [fresh] = await tx
+      .select({
+        id: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        hiddenAt: schema.games.hiddenAt,
+        config: schema.games.config,
+      })
+      .from(schema.games)
+      .where(eq(schema.games.id, game.id))
+      .limit(1);
+    const built = await build(txDb);
+    if (
+      built.shouldCache === false
+      || !fresh
+      || !isViewerGame(fresh)
+      || fresh.status !== "completed"
+      || Boolean(fresh.hiddenAt)
+      || storedGameVisibility(fresh.config) !== "public"
+      || !isSafeSlug(fresh.slug)
+      || (fresh.gameKind !== "influence" && fresh.gameKind !== "werewolf")
+    ) {
+      return built.payload;
+    }
+    const envelope: CompletedGameViewEnvelope<T> = {
+      schemaVersion: 1,
+      generatedAt: now.toISOString(),
+      gameId: fresh.id,
+      slug: fresh.slug,
+      gameKind: fresh.gameKind,
+      status: "completed",
+      visibility: "public",
+      payload: built.payload,
+    };
+    await Promise.all([
+      storePutJson(store, GAME_PROJECTION_KEYS.completedGameView(fresh.slug, view), envelope),
+      writeCompletedGameIdIndexToStore(store, fresh),
+    ]);
+    return built.payload;
+  });
+}
+
+/**
+ * Purges identity-bearing completed-game views (`detail`, replay frames,
+ * presentation, Werewolf views/lobby) for every completed game in which any of
+ * the given agent profiles participated. Serializes each game's purge under
+ * `withGameProjectionLock` so concurrent cache-miss readers cannot re-persist
+ * deleted-account owner identities or stale profile metadata.
+ */
+export async function purgeCompletedGameIdentityViewsForAgents(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  agentIds: readonly string[],
+  options: { bestEffort?: boolean } = {},
+): Promise<string[]> {
+  if (store.backend === "disabled") return [];
+  const uniqueAgentIds = [...new Set(agentIds.filter(Boolean))];
+  if (uniqueAgentIds.length === 0) return [];
+
+  const [influenceGames, werewolfGames] = await Promise.all([
+    db
+      .selectDistinct({ id: schema.games.id, slug: schema.games.slug })
+      .from(schema.gamePlayers)
+      .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
+      .where(
+        and(
+          inArray(schema.gamePlayers.agentProfileId, uniqueAgentIds),
+          eq(schema.games.status, "completed"),
+        ),
+      ),
+    db
+      .selectDistinct({ id: schema.games.id, slug: schema.games.slug })
+      .from(schema.werewolfLobbySeats)
+      .innerJoin(schema.games, eq(schema.werewolfLobbySeats.gameId, schema.games.id))
+      .where(
+        and(
+          inArray(schema.werewolfLobbySeats.agentProfileId, uniqueAgentIds),
+          eq(schema.games.status, "completed"),
+        ),
+      ),
+  ]);
+
+  const byGameId = new Map<string, string>();
+  for (const row of [...influenceGames, ...werewolfGames]) {
+    if (row.id && row.slug && isSafeSlug(row.slug)) {
+      byGameId.set(row.id, row.slug);
+    }
+  }
+  const sortedGames = [...byGameId.entries()].sort(([a], [b]) => a.localeCompare(b));
+  const deleted: string[] = [];
+
+  for (const [gameId, slug] of sortedGames) {
+    const keys = IDENTITY_BEARING_COMPLETED_GAME_VIEWS.map((view) =>
+      GAME_PROJECTION_KEYS.completedGameView(slug, view),
+    );
+    const deleteForGame = async () => {
+      const results = await Promise.allSettled(keys.map((key) => store.delete(key)));
+      const failures: Array<{ key: string; reason: unknown }> = [];
+      for (let i = 0; i < keys.length; i += 1) {
+        const res = results[i]!;
+        if (res.status === "fulfilled") {
+          deleted.push(keys[i]!);
+        } else {
+          failures.push({ key: keys[i]!, reason: res.reason });
+        }
+      }
+      if (failures.length > 0 && !options.bestEffort) {
+        const first = failures[0]!;
+        const detail = first.reason instanceof Error ? first.reason.message : String(first.reason);
+        throw new Error(
+          `Failed to delete ${failures.length} identity-bearing game view key(s) (first: ${first.key}: ${detail})`,
+          { cause: first.reason },
+        );
+      }
+    };
+    if (options.bestEffort) {
+      await deleteForGame();
+    } else {
+      await withGameProjectionLock(db, gameId, deleteForGame);
+    }
+  }
+  return deleted;
 }
 
 export async function purgeCompletedGameViewProjections(

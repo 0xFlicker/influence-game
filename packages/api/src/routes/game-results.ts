@@ -13,6 +13,7 @@ import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { assertCutRecoveryInput, backfillHouseCuts, readCutDiagnostics, recoverHouseCuts } from "../services/house-cut-recovery.js";
 import {
+  buildAndWriteCompletedGameViewProjection,
   readCompletedGameViewProjection,
   refreshPublicProjectionsBestEffort,
   writeCompletedGameViewProjection,
@@ -195,13 +196,19 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
-      const result = await readHouseCuts(db, idOrSlug, audience);
-      if (result && viewName && result.status !== "pending") {
-        const gameRow = await loadGameRow(idOrSlug);
-        if (gameRow) {
-          await writeCompletedGameViewProjection(db, gameRow, viewName, result, storeOptions);
-        }
-      }
+      const gameRow = viewName ? await loadGameRow(idOrSlug) : null;
+      const result = viewName && gameRow?.status === "completed"
+        ? await buildAndWriteCompletedGameViewProjection(
+            db,
+            gameRow,
+            viewName,
+            async (readDb) => {
+              const built = await readHouseCuts(readDb, idOrSlug, audience);
+              return { payload: built, shouldCache: Boolean(built && built.status !== "pending") };
+            },
+            storeOptions,
+          )
+        : await readHouseCuts(db, idOrSlug, audience);
       return result ? c.json(result) : c.json({ error: "Game or audience not found" }, 404);
     } catch (error) {
       return handleWakeError(c, error);
@@ -230,19 +237,22 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
         .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
         .limit(1))[0];
       if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
-      const media = await getPublicPostgameMedia(db, game.id);
       // Cache only settled media states (never pin transient waiting_inputs, queued, or rendering states).
-      if (
-        game.status === "completed"
-        && (
-          media.status === "ready"
-          || media.status === "failed"
-          || media.status === "waiting_music"
-          || media.status === "not_requested"
-        )
-      ) {
-        await writeCompletedGameViewProjection(db, game, "media", media, storeOptions);
-      }
+      const media = await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "media",
+        async (readDb) => {
+          const built = await getPublicPostgameMedia(readDb, game.id);
+          const shouldCache =
+            built.status === "ready"
+            || built.status === "failed"
+            || built.status === "waiting_music"
+            || built.status === "not_requested";
+          return { payload: built, shouldCache };
+        },
+        storeOptions,
+      );
       return c.json(media);
     } catch (error) {
       return handleWakeError(c, error);

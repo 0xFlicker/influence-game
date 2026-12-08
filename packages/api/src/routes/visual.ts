@@ -19,6 +19,7 @@ import type { AuthEnv } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { recordVisualOperationEvent } from "../services/visual-diagnostics.js";
 import {
+  buildAndWriteCompletedGameViewProjection,
   readCompletedGameViewProjection,
   writeCompletedGameViewProjection,
   type PublicProjectionStore,
@@ -75,40 +76,48 @@ export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions =
       if (!game || game.gameKind === "werewolf" || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
       const enabled = (JSON.parse(game.config) as { visualMode?: boolean }).visualMode === true;
 
-      const [rows, assets, players] = await Promise.all([
-        db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, game.id)).orderBy(asc(schema.visualScenes.boundarySequence)),
-        db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, game.id)),
-        readCharacterArtwork(db, game.id),
-      ]);
-      const url = (id: string) => `/api/games/${game.id}/visual/artifacts/${id}`;
-      // Each frozen picture may use its own transparent derivative.
-      const fullBodies: Record<string, string> = {};
-      const fullBodyHeads: Record<string, HeadRectangle> = {};
-      for (const player of players) {
-        const profile = player;
-        if (typeof profile.fullBodyReferenceUrl === "string" && profile.fullBodyReferenceUrl) fullBodies[player.id] = profile.fullBodyReferenceUrl;
-        if (validHeadRectangle(player.headRectangle)) fullBodyHeads[player.id] = player.headRectangle;
-      }
-      for (const member of assets[0]?.cast ?? []) {
-        if (!member.portraitFallback && !fullBodies[member.id]) {
-          fullBodies[member.id] = url(member.referenceArtifactId);
-          delete fullBodyHeads[member.id];
-          if (validHeadRectangle(member.headRectangle)) fullBodyHeads[member.id] = member.headRectangle;
+      const buildVisualPayload = async (readDb: DrizzleDB) => {
+        const [rows, assets, players] = await Promise.all([
+          readDb.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, game.id)).orderBy(asc(schema.visualScenes.boundarySequence)),
+          readDb.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, game.id)),
+          readCharacterArtwork(readDb, game.id),
+        ]);
+        const url = (id: string) => `/api/games/${game.id}/visual/artifacts/${id}`;
+        // Each frozen picture may use its own transparent derivative.
+        const fullBodies: Record<string, string> = {};
+        const fullBodyHeads: Record<string, HeadRectangle> = {};
+        for (const player of players) {
+          const profile = player;
+          if (typeof profile.fullBodyReferenceUrl === "string" && profile.fullBodyReferenceUrl) fullBodies[player.id] = profile.fullBodyReferenceUrl;
+          if (validHeadRectangle(player.headRectangle)) fullBodyHeads[player.id] = player.headRectangle;
         }
-      }
-      const viewerMedia = await readViewerMedia(db, game.id, snapshot);
-      const portraits = Object.fromEntries(Object.entries(assets[0]?.portraits ?? {}).map(([id, artifact]) => [id, url(artifact)]));
-      const payload = {
-        enabled: enabled || viewerMedia.scenes.length > 0,
-        status: game.status !== "completed" && rows.some(row => row.status === "preparing") ? "preparing" : null,
-        fullBodies,
-        fullBodyHeads,
-        portraits,
-        ...viewerMedia,
+        for (const member of assets[0]?.cast ?? []) {
+          if (!member.portraitFallback && !fullBodies[member.id]) {
+            fullBodies[member.id] = url(member.referenceArtifactId);
+            delete fullBodyHeads[member.id];
+            if (validHeadRectangle(member.headRectangle)) fullBodyHeads[member.id] = member.headRectangle;
+          }
+        }
+        const viewerMedia = await readViewerMedia(readDb, game.id, snapshot);
+        const portraits = Object.fromEntries(Object.entries(assets[0]?.portraits ?? {}).map(([id, artifact]) => [id, url(artifact)]));
+        return {
+          enabled: enabled || viewerMedia.scenes.length > 0,
+          status: game.status !== "completed" && rows.some(row => row.status === "preparing") ? "preparing" : null,
+          fullBodies,
+          fullBodyHeads,
+          portraits,
+          ...viewerMedia,
+        };
       };
-      if (!snapshot && game.status === "completed") {
-        await writeCompletedGameViewProjection(db, game, "visual", payload, storeOptions);
-      }
+      const payload = !snapshot && game.status === "completed"
+        ? await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "visual",
+            async (readDb) => ({ payload: await buildVisualPayload(readDb) }),
+            storeOptions,
+          )
+        : await buildVisualPayload(db);
       return c.json(payload);
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {

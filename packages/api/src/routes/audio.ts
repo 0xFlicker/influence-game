@@ -6,8 +6,8 @@ import { audioRange, readAudioPublication, readPublishedAudioBytes } from "../se
 import { hasLiveAudioTrack } from "../services/audio-frontier.js";
 import { readPayload, type StoredPayload } from "../services/payload-storage.js";
 import {
+  buildAndWriteCompletedGameViewProjection,
   readCompletedGameViewProjection,
-  writeCompletedGameViewProjection,
   type CompletedGameViewName,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
@@ -82,7 +82,6 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
       if (!version) {
-        const publication = await readAudioPublication(db, idOrSlug, typedAudience, includeThinking);
         if (viewName) {
           const [game] = await db
             .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
@@ -90,38 +89,46 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
             .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
             .limit(1);
           if (game && game.status === "completed") {
-            const liveTrack = await hasLiveAudioTrack(db, game.id);
-            const activeTrackRows = publication === null
-              ? await db
-                  .select({ status: schema.gameAudioTracks.status })
-                  .from(schema.gameAudioTracks)
-                  .where(eq(schema.gameAudioTracks.gameId, game.id))
-              : [];
-            const audioInFlight = liveTrack || activeTrackRows.some(r => r.status === "queued" || r.status === "running");
-            if (!audioInFlight) {
-              const versionPayloads: Record<string, StoredPayload<Buffer>> = {};
-              const versionIds = publication ? [...new Set(publication.clips.map(clip => clip.versionId))] : [];
-              if (versionIds.length > 0) {
-                const versionRows = await db
-                  .select({ id: schema.gameAudioVersions.id, audio: schema.gameAudioVersions.audio })
-                  .from(schema.gameAudioVersions)
-                  .where(inArray(schema.gameAudioVersions.id, versionIds));
-                for (const row of versionRows) {
-                  if (row.audio && typeof row.audio === "object" && "storage" in row.audio && row.audio.storage === "private-payload-v1") {
-                    versionPayloads[row.id] = row.audio;
+            const audioView = await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              viewName,
+              async (readDb) => {
+                const publication = await readAudioPublication(readDb, idOrSlug, typedAudience, includeThinking);
+                const liveTrack = await hasLiveAudioTrack(readDb, game.id);
+                const activeTrackRows = publication === null
+                  ? await readDb
+                      .select({ status: schema.gameAudioTracks.status })
+                      .from(schema.gameAudioTracks)
+                      .where(eq(schema.gameAudioTracks.gameId, game.id))
+                  : [];
+                const audioInFlight = liveTrack || activeTrackRows.some(r => r.status === "queued" || r.status === "running");
+                const versionPayloads: Record<string, StoredPayload<Buffer>> = {};
+                if (!audioInFlight) {
+                  const versionIds = publication ? [...new Set(publication.clips.map(clip => clip.versionId))] : [];
+                  if (versionIds.length > 0) {
+                    const versionRows = await readDb
+                      .select({ id: schema.gameAudioVersions.id, audio: schema.gameAudioVersions.audio })
+                      .from(schema.gameAudioVersions)
+                      .where(inArray(schema.gameAudioVersions.id, versionIds));
+                    for (const row of versionRows) {
+                      if (row.audio && typeof row.audio === "object" && "storage" in row.audio && row.audio.storage === "private-payload-v1") {
+                        versionPayloads[row.id] = row.audio;
+                      }
+                    }
                   }
                 }
-              }
-              await writeCompletedGameViewProjection(
-                db,
-                game,
-                viewName,
-                { publication, versionPayloads } satisfies AudioViewPayload,
-                storeOptions,
-              );
-            }
+                return {
+                  payload: { publication, versionPayloads } satisfies AudioViewPayload,
+                  shouldCache: !audioInFlight,
+                };
+              },
+              storeOptions,
+            );
+            return c.json(audioView.publication);
           }
         }
+        const publication = await readAudioPublication(db, idOrSlug, typedAudience, includeThinking);
         return c.json(publication);
       }
       const bytes = await readPublishedAudioBytes(db, idOrSlug, version, typedAudience, includeThinking);

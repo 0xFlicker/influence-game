@@ -6,9 +6,9 @@ import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { decodeEpisodeCopy, queueEpisodeCopy, readEpisodePreview } from "../services/episode-presentation.js";
 import {
+  buildAndWriteCompletedGameViewProjection,
   readCompletedGameViewProjection,
   refreshPublicProjectionsBestEffort,
-  writeCompletedGameViewProjection,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { PROJECTION_HEADER } from "./public-snapshots.js";
@@ -42,21 +42,26 @@ export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions
       const games = await db.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)));
       const game = games.find(isViewerGame);
       if (!game) return c.json({ error: "Game not found" }, 404);
-      const preview = await readEpisodePreview(db, game);
       // Cache only settled public episode previews (avoid pinning transient generating/queued copy or mutable trailer states).
-      if (
-        game.status === "completed"
-        && preview.episode.status !== "queued"
-        && preview.episode.status !== "generating"
-        && (
-          preview.media.status === "ready"
-          || preview.media.status === "failed"
-          || preview.media.status === "waiting_music"
-          || preview.media.status === "not_requested"
-        )
-      ) {
-        await writeCompletedGameViewProjection(db, game, "episode", preview, storeOptions);
-      }
+      const preview = await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "episode",
+        async (readDb) => {
+          const built = await readEpisodePreview(readDb, game);
+          const shouldCache =
+            built.episode.status !== "queued"
+            && built.episode.status !== "generating"
+            && (
+              built.media.status === "ready"
+              || built.media.status === "failed"
+              || built.media.status === "waiting_music"
+              || built.media.status === "not_requested"
+            );
+          return { payload: built, shouldCache };
+        },
+        storeOptions,
+      );
       return c.json(preview);
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {

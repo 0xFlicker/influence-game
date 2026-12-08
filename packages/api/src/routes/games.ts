@@ -82,6 +82,7 @@ import {
 } from "../services/game-watch-state.js";
 import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
 import {
+  buildAndWriteCompletedGameViewProjection,
   readCompletedGameViewProjection,
   readPublicRecentlyFinishedSnapshot,
   refreshPublicProjectionsBestEffort,
@@ -422,99 +423,104 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       const formatManifest = resolveFormatManifest(
         config.formatManifest ?? LEGACY_FORMAT_MANIFEST,
       );
-      const resultPromise = db
-        .select()
-        .from(schema.gameResults)
-        .where(eq(schema.gameResults.gameId, game.id));
-      const [
-        completionSettlementState,
-        result,
-        watchState,
-        competition,
-        episodeMap,
-        castLocked,
-        kernelHealth,
-      ] = await Promise.all([
-        getGameCompletionSettlementState(db, game.id),
-        resultPromise,
-        buildGameWatchState(db, game, undefined, {
-          terminalResult: resultPromise.then((rows) => rows[0] ? { winnerId: rows[0].winnerId, roundsPlayed: rows[0].roundsPlayed } : null),
-        }),
-        game.seasonId
-          ? getPublicGameCompetitionReceipts(db, game.seasonId, game.id, game)
-          : Promise.resolve(null),
-        readEpisodePresentations(db, [game]),
-        game.status === "waiting"
-          ? (game.startedAt ? Promise.resolve(true) : isChampionshipGame(db, game.id))
-          : Promise.resolve(false),
-        getRedactedKernelHealth(db, game.id),
-      ]);
+      const buildDetail = async (readDb: DrizzleDB) => {
+        const resultPromise = readDb
+          .select()
+          .from(schema.gameResults)
+          .where(eq(schema.gameResults.gameId, game.id));
+        const [
+          completionSettlementState,
+          result,
+          watchState,
+          competition,
+          episodeMap,
+          castLocked,
+          kernelHealth,
+        ] = await Promise.all([
+          getGameCompletionSettlementState(readDb, game.id),
+          resultPromise,
+          buildGameWatchState(readDb, game, undefined, {
+            terminalResult: resultPromise.then((rows) => rows[0] ? { winnerId: rows[0].winnerId, roundsPlayed: rows[0].roundsPlayed } : null),
+          }),
+          game.seasonId
+            ? getPublicGameCompetitionReceipts(readDb, game.seasonId, game.id, game)
+            : Promise.resolve(null),
+          readEpisodePresentations(readDb, [game]),
+          game.status === "waiting"
+            ? (game.startedAt ? Promise.resolve(true) : isChampionshipGame(readDb, game.id))
+            : Promise.resolve(false),
+          getRedactedKernelHealth(readDb, game.id),
+        ]);
 
-      const episode = episodeMap.get(game.id);
-      const detail = {
-        episode,
-        id: game.id,
-        slug: game.slug,
-        status: game.status,
-        gameKernel: watchState.gameKernel,
-        gameKernelSource: watchState.gameKernelSource,
-        gameKernelDiagnostics: watchState.gameKernelDiagnostics,
-        currentRound: watchState.currentRound,
-        maxRounds: config.maxRounds ?? 10,
-        currentPhase: watchState.currentPhase,
-        playerCount: game.maxPlayers,
-        players: watchState.players.map((player) => ({
-          id: player.id,
-          name: player.name,
-          persona: player.persona,
-          ...(player.personaKey && { personaKey: player.personaKey }),
-          status: player.status,
-          shielded: player.shielded,
-          ...(player.pressureStatus && { pressureStatus: player.pressureStatus }),
-          ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
-          ...(player.avatarUrl && { avatarUrl: player.avatarUrl }),
-          currentAgent: player.currentAgent,
-          ...(player.modelPreference && { modelPreference: player.modelPreference }),
-        })),
-        modelLabel: modelLabelFromConfig(config),
-        visibility: config.visibility ?? "public",
-        audioMode: config.audioMode === true,
-        visualMode: config.visualMode === true,
-        visualFailurePolicy: config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort",
-        visualImageModel: resolveVisualImageModelId(config.visualImageModel),
-        visualFallbackImageModel: resolveVisualFallbackConfig(config).model,
-        visualFallbackTrigger: resolveVisualFallbackConfig(config).trigger,
-        visualPaused: game.status === "suspended" && Boolean(config.visualPause),
-        formatManifest,
-        empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion),
-        gameSchemaVersion: config.gameSchemaVersion ?? 1,
-        seasonId: game.seasonId ?? undefined,
-        season: competition
-          ? {
-              id: competition.season.id,
-              slug: competition.season.slug,
-              name: competition.season.name,
-            }
-          : undefined,
-        rated: Boolean(game.seasonId),
-        ...(game.status === "waiting" && { castLocked }),
-        competitionReceipts: competition?.receipts ?? [],
-        winner: watchState.winner?.name,
-        tokenUsage: result[0]?.tokenUsage ? JSON.parse(result[0].tokenUsage) : undefined,
-        errorInfo: publicErrorInfo(game.status, config, completionSettlementState),
-        kernelHealth,
-        watchState,
-        createdAt: game.createdAt,
-        startedAt: game.startedAt ?? undefined,
-        completedAt: game.endedAt ?? undefined,
+        const episode = episodeMap.get(game.id);
+        const detail = {
+          episode,
+          id: game.id,
+          slug: game.slug,
+          status: game.status,
+          gameKernel: watchState.gameKernel,
+          gameKernelSource: watchState.gameKernelSource,
+          gameKernelDiagnostics: watchState.gameKernelDiagnostics,
+          currentRound: watchState.currentRound,
+          maxRounds: config.maxRounds ?? 10,
+          currentPhase: watchState.currentPhase,
+          playerCount: game.maxPlayers,
+          players: watchState.players.map((player) => ({
+            id: player.id,
+            name: player.name,
+            persona: player.persona,
+            ...(player.personaKey && { personaKey: player.personaKey }),
+            status: player.status,
+            shielded: player.shielded,
+            ...(player.pressureStatus && { pressureStatus: player.pressureStatus }),
+            ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+            ...(player.avatarUrl && { avatarUrl: player.avatarUrl }),
+            currentAgent: player.currentAgent,
+            ...(player.modelPreference && { modelPreference: player.modelPreference }),
+          })),
+          modelLabel: modelLabelFromConfig(config),
+          visibility: config.visibility ?? "public",
+          audioMode: config.audioMode === true,
+          visualMode: config.visualMode === true,
+          visualFailurePolicy: config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort",
+          visualImageModel: resolveVisualImageModelId(config.visualImageModel),
+          visualFallbackImageModel: resolveVisualFallbackConfig(config).model,
+          visualFallbackTrigger: resolveVisualFallbackConfig(config).trigger,
+          visualPaused: game.status === "suspended" && Boolean(config.visualPause),
+          formatManifest,
+          empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion),
+          gameSchemaVersion: config.gameSchemaVersion ?? 1,
+          seasonId: game.seasonId ?? undefined,
+          season: competition
+            ? {
+                id: competition.season.id,
+                slug: competition.season.slug,
+                name: competition.season.name,
+              }
+            : undefined,
+          rated: Boolean(game.seasonId),
+          ...(game.status === "waiting" && { castLocked }),
+          competitionReceipts: competition?.receipts ?? [],
+          winner: watchState.winner?.name,
+          tokenUsage: result[0]?.tokenUsage ? JSON.parse(result[0].tokenUsage) : undefined,
+          errorInfo: publicErrorInfo(game.status, config, completionSettlementState),
+          kernelHealth,
+          watchState,
+          createdAt: game.createdAt,
+          startedAt: game.startedAt ?? undefined,
+          completedAt: game.endedAt ?? undefined,
+        };
+        const shouldCache = !episode || (episode.status !== "queued" && episode.status !== "generating");
+        return { payload: detail, shouldCache };
       };
 
-      if (
-        game.status === "completed"
-        && (!episode || (episode.status !== "queued" && episode.status !== "generating"))
-      ) {
-        await writeCompletedGameViewProjection(db, game, "detail", detail, storeOptions);
-      }
+      const detail = await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "detail",
+        buildDetail,
+        storeOptions,
+      );
 
       return c.json(detail);
     } catch (error) {
@@ -1395,14 +1401,22 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (!game || !isViewerGame(game)) return c.json({ error: "Game presentation not found" }, 404);
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
-      const result = await readGamePresentation(db, idOrSlug, afterSequence);
+      const result = afterSequence === 0 && game.status === "completed"
+        ? await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "presentation",
+            async (readDb) => {
+              const built = await readGamePresentation(readDb, idOrSlug, afterSequence);
+              if (!built) return { payload: null, shouldCache: false };
+              const audioReady = await audioReadySequence(readDb, game.id, game.config);
+              const shouldCache = audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(readDb, game.id)));
+              return { payload: built, shouldCache };
+            },
+            storeOptions,
+          )
+        : await readGamePresentation(db, idOrSlug, afterSequence);
       if (!result) return c.json({ error: "Game presentation not found" }, 404);
-      if (afterSequence === 0 && game.status === "completed") {
-        const audioReady = await audioReadySequence(db, game.id, game.config);
-        if (audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(db, game.id)))) {
-          await writeCompletedGameViewProjection(db, game, "presentation", result, storeOptions);
-        }
-      }
       return c.json(result);
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
@@ -1464,18 +1478,30 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
-      const frames = await getGameWatchReplayFrames(db, idOrSlug, {
-        afterSequence,
-        presentationOnly,
-        limit,
-      });
+      const frames = isCacheableQuery && game.status === "completed"
+        ? await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            viewName,
+            async (readDb) => {
+              const built = await getGameWatchReplayFrames(readDb, idOrSlug, {
+                afterSequence,
+                presentationOnly,
+                limit,
+              });
+              if (!built) return { payload: null, shouldCache: false };
+              const audioReady = await audioReadySequence(readDb, game.id, game.config);
+              const shouldCache = audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(readDb, game.id)));
+              return { payload: built, shouldCache };
+            },
+            storeOptions,
+          )
+        : await getGameWatchReplayFrames(db, idOrSlug, {
+            afterSequence,
+            presentationOnly,
+            limit,
+          });
       if (!frames) return c.json({ error: "Game not found" }, 404);
-      if (isCacheableQuery && game.status === "completed") {
-        const audioReady = await audioReadySequence(db, game.id, game.config);
-        if (audioReady === null || (audioReady > 0 && !(await hasLiveAudioTrack(db, game.id)))) {
-          await writeCompletedGameViewProjection(db, game, viewName, frames, storeOptions);
-        }
-      }
       return c.json(frames);
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
