@@ -18,13 +18,24 @@ import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-
 import { createSeasonRoutes } from "../routes/seasons.js";
 import { createWatchIntelligenceRoutes } from "../routes/watch-intelligence.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
+import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
+import {
+  flushPendingCloudDispatches,
+  setCloudJobTransportForTests,
+} from "../services/cloud-job-dispatcher.js";
 import { storeImage } from "../services/payload-storage.js";
+import {
+  canonicalPublicGamesCollectionKey,
+  defaultCanonicalCollectionSpecs,
+} from "../services/public-game-projections.js";
 import {
   createMemoryPublicProjectionStore,
   PROJECTION_KEYS,
+  refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
   type MemoryPublicProjectionStore,
+  type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { setupTestDB } from "./test-utils.js";
 
@@ -420,5 +431,172 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       player: { handle: string | null };
     }>;
     expect(updatedLb[0]).toMatchObject({ displayName: "New Handle", player: { handle: "new-handle" } });
+  });
+
+  test("keeps canonicalPublicGamesCollectionKey strictly 1-to-1 with defaultCanonicalCollectionSpecs and refuses to persist unrefreshed or nonexistent-season collections", async () => {
+    await seedPublicHouseData();
+
+    const seasons = [
+      {
+        id: "season-1",
+        slug: "season-one",
+        name: "Season 1",
+        status: "active" as const,
+        ratedPool: "free" as const,
+        admissionStartsAt: null,
+        admissionClosesAt: null,
+        finalizedAt: null,
+      },
+    ];
+    const specs = defaultCanonicalCollectionSpecs(seasons);
+    const refreshedKeys = new Set(specs.map((spec) => spec.key));
+
+    // Every refreshed spec must round-trip to its exact canonical key.
+    for (const spec of specs) {
+      expect(canonicalPublicGamesCollectionKey(spec.params)).toBe(spec.key);
+    }
+
+    // Exhaustively check parameter combinations: NO key admitted by
+    // canonicalPublicGamesCollectionKey may fall outside defaultCanonicalCollectionSpecs.
+    for (const kind of ["all", "influence", "werewolf"]) {
+      for (const collection of ["all", "public", "season"]) {
+        for (const status of ["all", "waiting", "in_progress", "completed", "nonwaiting"]) {
+          for (const category of ["all", "free", "custom"]) {
+            for (const season of [null, "season-1"]) {
+              for (const limit of ["20", "8"]) {
+                const params = new URLSearchParams({
+                  kind,
+                  collection,
+                  status,
+                  category,
+                  limit,
+                });
+                if (season) params.set("season", season);
+                const key = canonicalPublicGamesCollectionKey(params);
+                if (key !== null) {
+                  expect(refreshedKeys.has(key)).toBe(true);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Unsupported/unrefreshed queries and nonexistent seasons must not pollute games/collections/*.
+    const pagesApp = createPublicGamesPageRoutes(db, { store });
+    for (const path of [
+      "/api/public-games/page?kind=all&collection=public&status=all&category=all",
+      "/api/public-games/page?kind=influence&collection=all&status=all&category=free",
+      "/api/public-games/page?kind=all&collection=season&season=season-1&status=all&category=all",
+      "/api/public-games/page?kind=influence&collection=season&season=bogus-nonexistent&status=all&category=all",
+    ]) {
+      const res = await pagesApp.request(`http://localhost${path}`);
+      expect(res.status).toBe(200);
+    }
+    expect(store.keys().filter((k) => k.startsWith("games/collections/"))).toEqual([]);
+
+    // Transition refresh populates open-influence, open-werewolf, and season-influence-season-1
+    // so zero-DB reads hit S3 directly.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: WAITING_UUID, gameSlug: "open-parlor" },
+      { store },
+    );
+    const zPages = createPublicGamesPageRoutes(throwingDbProxy(), { store });
+    for (const path of [
+      "/api/public-games/page?kind=influence&collection=all&status=waiting&category=all",
+      "/api/public-games/page?kind=werewolf&collection=all&status=waiting&category=all",
+      "/api/public-games/page?kind=influence&collection=season&season=season-1&status=all&category=all",
+    ]) {
+      const res = await zPages.request(`http://localhost${path}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    }
+  });
+
+  test("propagates failed S3 view deletions during game_hidden and enqueues a durable public_projection_refresh SQS retry", async () => {
+    await seedPublicHouseData();
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    const enqueuedBodies: string[] = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        enqueuedBodies.push(input.body);
+        return { messageId: "msg-purge-retry-1" };
+      },
+    });
+
+    try {
+      const gamesApp = createGameRoutes(db, { store });
+      expect((await gamesApp.request("http://localhost/api/games/gilded-alibi")).status).toBe(200);
+      expect((await gamesApp.request("http://localhost/api/games/gilded-alibi/episode")).status).toBe(200);
+
+      const detailKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "detail");
+      const episodeKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "episode");
+      expect(await store.get(detailKey)).not.toBeNull();
+      expect(await store.get(episodeKey)).not.toBeNull();
+
+      await db
+        .update(schema.games)
+        .set({ hiddenAt: "2026-12-06T14:00:00.000Z" })
+        .where(eq(schema.games.id, GAME_UUID));
+
+      const failingDeleteStore: PublicProjectionStore = {
+        backend: "memory",
+        get: (key) => store.get(key),
+        put: (key, body) => store.put(key, body),
+        async delete(key) {
+          if (key === detailKey) {
+            throw new Error("Simulated S3 DeleteObject transient outage");
+          }
+          await store.delete(key);
+        },
+      };
+
+      // Direct transition call MUST reject instead of swallowing the DeleteObject failure.
+      await expect(
+        refreshPublicProjectionsForTransition(
+          db,
+          { kind: "game_hidden", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+          { store: failingDeleteStore },
+        ),
+      ).rejects.toThrow("Simulated S3 DeleteObject transient outage");
+      expect(await store.get(detailKey)).not.toBeNull();
+      expect(await store.get(episodeKey)).toBeNull();
+
+      // Best-effort wrapper catches the failure and schedules a durable SQS retry.
+      await refreshPublicProjectionsBestEffort(
+        db,
+        { kind: "game_hidden", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+        { store: failingDeleteStore },
+      );
+      await flushPendingCloudDispatches();
+
+      expect(enqueuedBodies).toHaveLength(1);
+      const envelope = parseAsyncJobEnvelope(enqueuedBodies[0]!);
+      expect(envelope).toMatchObject({
+        kind: "public_projection_refresh",
+        targetId: GAME_UUID,
+        payload: {
+          transitionKind: "game_hidden",
+          gameId: GAME_UUID,
+          gameSlug: "gilded-alibi",
+          seasonId: "season-1",
+        },
+      });
+
+      // Once S3 recovers, executing the queued retry purges the surviving hidden view.
+      const retryResult = await executeAsyncJob(db, envelope!);
+      expect(retryResult.kind).toBe("public_projection_refresh");
+      expect(await store.get(detailKey)).toBeNull();
+      expect(await store.get(PROJECTION_KEYS.completedGameIdIndex(GAME_UUID))).toBeNull();
+    } finally {
+      setCloudJobTransportForTests(null);
+      if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+    }
   });
 });

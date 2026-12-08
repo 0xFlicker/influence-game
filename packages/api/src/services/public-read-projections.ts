@@ -1869,11 +1869,18 @@ async function invalidateStaleKeysAfterFailure(
       gameId: transition.gameId,
       gameSlug: transition.gameSlug,
       includeEntry: true,
+      bestEffort: true,
     });
     keys.add(PROJECTION_KEYS.gamesOverviewDefault);
     keys.add(PROJECTION_KEYS.gamesRecentlyFinished);
     keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
     keys.add(PROJECTION_KEYS.leaderboardGlobal);
+    for (const spec of defaultCanonicalCollectionSpecs([])) {
+      keys.add(PROJECTION_KEYS.gamesCollection(spec.key));
+    }
+    if (transition.seasonId && isValidProjectionSlug(transition.seasonId)) {
+      keys.add(PROJECTION_KEYS.gamesCollection(`season-influence-${transition.seasonId}`));
+    }
     try {
       const gameCtx = await resolveGameContext(
         db,
@@ -1886,9 +1893,13 @@ async function invalidateStaleKeysAfterFailure(
           gameId: gameCtx.id,
           gameSlug: gameCtx.slug,
           includeEntry: true,
+          bestEffort: true,
         });
       }
       if (gameCtx.seasonId) {
+        if (isValidProjectionSlug(gameCtx.seasonId)) {
+          keys.add(PROJECTION_KEYS.gamesCollection(`season-influence-${gameCtx.seasonId}`));
+        }
         const [season] = await db
           .select({ slug: schema.seasons.slug })
           .from(schema.seasons)

@@ -218,23 +218,22 @@ export function canonicalPublicGamesCollectionKey(searchParams: URLSearchParams)
 
   if (limit !== "20") return null;
 
+  const enabled = enabledGameKinds();
+  const influenceEnabled = enabled.includes("influence");
+  const werewolfEnabled = enabled.includes("werewolf");
+
   if (collection === "public" && !season && status === "all" && category === "all") {
-    if (kind === "influence") return "public-influence";
-    if (kind === "all") return "public-all";
+    if (kind === "influence" && influenceEnabled) return "public-influence";
   }
   if (collection === "all" && !season && status === "waiting" && category === "all") {
     if (kind === "all") return "open-all";
-    if (kind === "influence") return "open-influence";
-    if (kind === "werewolf") return "open-werewolf";
+    if (kind === "influence" && influenceEnabled) return "open-influence";
+    if (kind === "werewolf" && werewolfEnabled) return "open-werewolf";
   }
   if (collection === "all" && !season && status === "all" && category === "all") {
-    if (kind === "influence") return "type-influence";
-    if (kind === "werewolf") return "type-werewolf";
+    if (kind === "influence" && influenceEnabled) return "type-influence";
+    if (kind === "werewolf" && werewolfEnabled) return "type-werewolf";
     if (kind === "all") return "all-default";
-  }
-  if (collection === "all" && !season && status === "all" && category === "free") {
-    if (kind === "influence") return "free-influence";
-    if (kind === "all") return "free-all";
   }
   if (
     collection === "season"
@@ -243,9 +242,10 @@ export function canonicalPublicGamesCollectionKey(searchParams: URLSearchParams)
     && !season.includes("..")
     && status === "all"
     && category === "all"
-    && (kind === "influence" || kind === "all")
+    && kind === "influence"
+    && influenceEnabled
   ) {
-    return `season-${kind}-${season}`;
+    return `season-influence-${season}`;
   }
 
   return null;
@@ -290,6 +290,16 @@ export function defaultCanonicalCollectionSpecs(
         }),
       },
       {
+        key: "open-influence",
+        params: new URLSearchParams({
+          kind: "influence",
+          collection: "all",
+          status: "waiting",
+          category: "all",
+          limit: "20",
+        }),
+      },
+      {
         key: "type-influence",
         params: new URLSearchParams({
           kind: "influence",
@@ -317,16 +327,28 @@ export function defaultCanonicalCollectionSpecs(
     }
   }
   if (enabled.includes("werewolf")) {
-    specs.push({
-      key: "type-werewolf",
-      params: new URLSearchParams({
-        kind: "werewolf",
-        collection: "all",
-        status: "all",
-        category: "all",
-        limit: "20",
-      }),
-    });
+    specs.push(
+      {
+        key: "open-werewolf",
+        params: new URLSearchParams({
+          kind: "werewolf",
+          collection: "all",
+          status: "waiting",
+          category: "all",
+          limit: "20",
+        }),
+      },
+      {
+        key: "type-werewolf",
+        params: new URLSearchParams({
+          kind: "werewolf",
+          collection: "all",
+          status: "all",
+          category: "all",
+          limit: "20",
+        }),
+      },
+    );
   }
   return specs;
 }
@@ -428,14 +450,30 @@ export async function readPublicGamesPageSnapshot(
   // 3. Cache miss (or non-canonical cursor/filter): wake DB and query PostgreSQL.
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const page = await readPublicGamesPage(db, searchParams);
-  if (collectionKey) {
+  let persistCollectionKey = collectionKey;
+  if (persistCollectionKey?.startsWith("season-influence-")) {
+    const requestedSeasonId = searchParams.get("season")?.trim();
+    if (!requestedSeasonId) {
+      persistCollectionKey = null;
+    } else {
+      const [existingSeason] = await db
+        .select({ id: schema.seasons.id })
+        .from(schema.seasons)
+        .where(eq(schema.seasons.id, requestedSeasonId))
+        .limit(1);
+      if (!existingSeason) {
+        persistCollectionKey = null;
+      }
+    }
+  }
+  if (persistCollectionKey) {
     const snapshot: PublicGamesCollectionSnapshot = {
       schemaVersion: 1,
       generatedAt: (options.now?.() ?? new Date()).toISOString(),
-      collectionKey,
+      collectionKey: persistCollectionKey,
       page,
     };
-    await storePutJson(store, GAME_PROJECTION_KEYS.gamesCollection(collectionKey), snapshot);
+    await storePutJson(store, GAME_PROJECTION_KEYS.gamesCollection(persistCollectionKey), snapshot);
   }
   const body = JSON.stringify(page);
   return {
@@ -444,7 +482,7 @@ export async function readPublicGamesPageSnapshot(
     etag: computeEtag(body),
     source: "miss",
     dbState,
-    cacheablePublic: Boolean(collectionKey),
+    cacheablePublic: Boolean(persistCollectionKey),
   };
 }
 
@@ -870,7 +908,12 @@ export async function writeCompletedGameViewToStore<T>(
 
 export async function purgeCompletedGameViewProjections(
   store: PublicProjectionStore,
-  target: { gameId?: string | null; gameSlug?: string | null; includeEntry?: boolean },
+  target: {
+    gameId?: string | null;
+    gameSlug?: string | null;
+    includeEntry?: boolean;
+    bestEffort?: boolean;
+  },
 ): Promise<string[]> {
   if (store.backend === "disabled") return [];
   const keys = new Set<string>();
@@ -888,11 +931,26 @@ export async function purgeCompletedGameViewProjections(
   if (gameId && isUuidShapedPublicIdentity(gameId)) {
     // Also check if an existing id-index points to a slug we didn't know yet.
     if (!slug) {
-      const pointer = await storeGetJson(
-        store,
-        GAME_PROJECTION_KEYS.completedGameIdIndex(gameId),
-        isCompletedGameIdPointer,
-      );
+      let pointer: CompletedGameIdPointer | null = null;
+      if (target.bestEffort) {
+        pointer = await storeGetJson(
+          store,
+          GAME_PROJECTION_KEYS.completedGameIdIndex(gameId),
+          isCompletedGameIdPointer,
+        );
+      } else {
+        const entry = await store.get(GAME_PROJECTION_KEYS.completedGameIdIndex(gameId));
+        if (entry) {
+          try {
+            const parsed: unknown = JSON.parse(entry.body);
+            if (isCompletedGameIdPointer(parsed)) {
+              pointer = parsed;
+            }
+          } catch {
+            // Corrupt pointer body; still remove the pointer key below.
+          }
+        }
+      }
       if (pointer?.slug && isSafeSlug(pointer.slug)) {
         if (target.includeEntry) {
           keys.add(COMPLETED_GAME_ENTRY_KEY(pointer.slug));
@@ -906,8 +964,26 @@ export async function purgeCompletedGameViewProjections(
   }
 
   if (keys.size === 0) return [];
-  const deleted = [...keys];
-  await Promise.allSettled(deleted.map((key) => store.delete(key)));
+  const keyList = [...keys];
+  const results = await Promise.allSettled(keyList.map((key) => store.delete(key)));
+  const deleted: string[] = [];
+  const failures: Array<{ key: string; reason: unknown }> = [];
+  for (let i = 0; i < keyList.length; i += 1) {
+    const res = results[i]!;
+    if (res.status === "fulfilled") {
+      deleted.push(keyList[i]!);
+    } else {
+      failures.push({ key: keyList[i]!, reason: res.reason });
+    }
+  }
+  if (failures.length > 0 && !target.bestEffort) {
+    const first = failures[0]!;
+    const detail = first.reason instanceof Error ? first.reason.message : String(first.reason);
+    throw new Error(
+      `Failed to delete ${failures.length} completed-game projection key(s) (first: ${first.key}: ${detail})`,
+      { cause: first.reason },
+    );
+  }
   return deleted;
 }
 
