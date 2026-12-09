@@ -13,9 +13,11 @@ import {contiguousWerewolfWindows, consumedSilentTail, werewolfCues, werewolfMom
 import {isOpeningCue, werewolfOpening, werewolfPlaybackPolicy, type WerewolfOpeningCue, type WerewolfPlaybackCue} from "./werewolf-opening";
 
 /** One mounted session per game. Cached head data is never the active snapshot. */
-export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience, cutoff: string, startCursor?: number, title?: string, shared?:ReplayShareState, anonymous = false, initiallyPaused = false) {
+export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience, cutoff: string, startCursor?: number, title?: string, shared?:ReplayShareState, anonymous = false, initiallyPaused = false, startStep?: number, startCue?: string) {
   const [audience, setAudience] = useState(initialAudience);
   const bootCursor = useRef(startCursor).current;
+  const bootStep = useRef(startStep).current;
+  const bootCue = useRef(startCue).current;
   const clock = useWatchDirector(werewolfPlaybackPolicy);
   const {director} = clock;
   const opening = useRef<WerewolfOpeningCue[]>([]);
@@ -101,6 +103,9 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
             director.setSpeed(shared.speed);
             director.setThinkingEnabled(audience === "omniscient" && shared.thinking);
             director.seekTimeline(exact, shared.time * 1000, audience === "omniscient" && shared.thinking);
+          } else if (initial && bootCue) {
+            const exact = director.getSnapshot().cueKeys.indexOf(bootCue);
+            if (exact >= 0) director.seek(exact, 0);
           }
           setTail(null);
           // Tail is always a scheduler holding state, even for terminal games.
@@ -120,14 +125,14 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
       if (!controller.signal.aborted && cause instanceof ApiError && [401,403,404].includes(cause.status)) { playIntent.current = false; setFollow(false); director.pause(); director.load([]); windows.current.clear(); setData(null); setTail(null); }
       if (!controller.signal.aborted && generation === intent.current) setError(cause instanceof Error ? cause.message : "Could not prepare replay");
     } finally { if (!controller.signal.aborted && generation === intent.current) setPreparing(false); }
-  }, [slug, audience, cutoff, commitWindow, director, bootCursor, withOpening, shared, anonymous]);
+  }, [slug, audience, cutoff, commitWindow, director, bootCursor, bootCue, withOpening, shared, anonymous]);
   const cancel = useCallback(() => { intent.current++; request.current?.abort(); switching.current = false; }, []);
   const bootSeek = useRef(seek);
   bootSeek.current = seek;
   useEffect(() => {
-    void bootSeek.current(bootCursor ?? 1, playIntent.current, false, true);
+    void bootSeek.current(bootCursor ?? 1, playIntent.current, false, true, bootStep ?? 0);
     return cancel;
-  }, [bootCursor, cancel]);
+  }, [bootCursor, bootStep, cancel]);
 
   const switchAudience = useCallback(async (nextAudience: WerewolfAudience, thinking: boolean) => {
     if (nextAudience === audience) {

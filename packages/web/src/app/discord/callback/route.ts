@@ -13,6 +13,7 @@ export function GET() {
   return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Connecting Discord</title></head><body>Returning to The House…<script>${script}</script><noscript>Enable JavaScript and start verification again.</noscript></body></html>`, {
     headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
       "Content-Security-Policy": `default-src 'none'; script-src 'sha256-${hash}'; base-uri 'none'; frame-ancestors 'none'`,
+      "X-Frame-Options": "DENY",
       "X-Content-Type-Options": "nosniff" },
   });
 }
