@@ -398,6 +398,9 @@
   flex-wrap:wrap;
   margin-bottom:14px;
 }
+.episode-watch-bar .episode-eyebrow {
+  line-height:16px;
+}
 .episode-back-link {
   display:inline-flex;
   align-items:center;
@@ -472,7 +475,7 @@
   min-height:44px;
   border-radius:8px;
 }
-.episode-landing details.episode-info {
+.episode-landing .episode-info {
   margin-top:24px;
   padding-top:16px;
   border-top:1px solid rgb(255 255 255 / 0.08);
@@ -497,6 +500,66 @@
 .episode-skeleton-artwork { aspect-ratio:16/9; background:#24242b; }
 .episode-skeleton-bar { display:block; border-radius:6px; background:#30303a; }
 .episode-rail.episode-skeleton-rail { overflow:hidden; }
+.episode-entry-skeleton-pulse { animation:episode-pulse 2s infinite; }
+.episode-entry-skeleton-back { width:78px; height:14px; }
+.episode-eyebrow-skeleton {
+  display:inline-flex;
+  align-items:center;
+  height:16px;
+}
+.episode-eyebrow-skeleton > .episode-skeleton-bar {
+  width:168px;
+  max-width:55vw;
+  height:12px;
+}
+.episode-entry-skeleton-stage {
+  width:100%;
+  aspect-ratio:16/9;
+  background:#141419;
+  animation:episode-pulse 2s infinite;
+}
+.episode-entry-skeleton-status {
+  border-top:1px solid rgb(255 255 255 / 0.08);
+}
+.episode-entry-skeleton-status > [role="status"] {
+  border-top:0;
+  border-right:0;
+  border-bottom:0;
+  border-radius:0;
+  min-height:64px;
+}
+.episode-entry-skeleton-title {
+  height:clamp(31px,4.4vw,48px);
+  width:min(72%,440px);
+  border-radius:8px;
+}
+.episode-entry-skeleton-description {
+  height:18px;
+  width:min(86%,560px);
+  margin-top:12px;
+}
+.episode-entry-skeleton-description-short {
+  height:18px;
+  width:min(52%,340px);
+  margin-top:8px;
+}
+.episode-entry-skeleton-share {
+  width:96px;
+  height:40px;
+  border-radius:8px;
+}
+.episode-entry-skeleton-action {
+  height:44px;
+  width:132px;
+  border-radius:8px;
+}
+.episode-entry-skeleton-action-primary {
+  width:152px;
+}
+.episode-entry-skeleton-info {
+  width:148px;
+  height:16px;
+}
 @media(min-width:1600px) {
   .game-library-content { --episode-columns:4; }
 }
@@ -560,7 +623,9 @@
   .episode-frame,.episode-scene,.episode-cast>div,.episode-card {
     transition:none
   }
-  .episode-skeleton {
+  .episode-skeleton,
+  .episode-entry-skeleton-pulse,
+  .episode-entry-skeleton-stage {
     animation:none
   }
 }
