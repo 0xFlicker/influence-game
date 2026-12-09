@@ -217,7 +217,7 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
   const playbackCue = director.getActiveCue();
   const openingCue = isOpeningCue(playbackCue) ? playbackCue : null;
   const activeCue = playbackCue && !isOpeningCue(playbackCue) ? playbackCue : null;
-  const holding = clock.snapshot.waitingAtTail || !playbackCue;
+  const holding = clock.snapshot.waitingAtTail || (!preparing && !error && Boolean(data) && !playbackCue);
   const activeCursor = holding ? Math.max(activeCue?.moment.cursor ?? 1, tail?.cursor ?? 1) : activeCue?.moment.cursor ?? 1;
   // Only a playing/following session consumes new silent history. Paused inspectors stay frozen.
   useEffect(() => {

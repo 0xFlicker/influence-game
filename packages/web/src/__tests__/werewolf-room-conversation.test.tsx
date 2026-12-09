@@ -403,3 +403,33 @@ test("a missing full-body reference outside the pack keeps the whole game on por
   expect(roomIds(view.container)).toEqual(["a","b"]);
   expect(view.getByRole("img",{name:"Arden"}).getAttribute("src")).toBe("/arden.png");
 });
+
+test("WerewolfWatchStage shows preparing and error copy instead of End of available conversation while loading or errored", () => {
+  const director = new PresentationDirector({policy: werewolfWatchPolicy, followTail: true});
+  try {
+    // Loading (even if a caller passed holding=true) must show Preparing the village…
+    const view = render(<WerewolfWatchStage cue={null} scene={null} elapsed={0} reduced director={director} holding preparing status="completed" />);
+    expect(view.getByText("Preparing the village…")).not.toBeNull();
+    expect(view.queryByText("End of available conversation")).toBeNull();
+
+    // Error with no loaded cue must show error copy, not End of available conversation
+    view.rerender(<WerewolfWatchStage cue={null} scene={null} elapsed={0} reduced director={director} holding preparing={false} error="Could not prepare replay" status={undefined} />);
+    expect(view.getByText("Could not load this scene.")).not.toBeNull();
+    expect(view.queryByText("End of available conversation")).toBeNull();
+
+    // Live game with no cue yet shows live waiting copy
+    view.rerender(<WerewolfWatchStage cue={null} scene={null} elapsed={0} reduced director={director} holding preparing={false} error={null} status="in_progress" />);
+    expect(view.getByText("Waiting for the next scene…")).not.toBeNull();
+    expect(view.queryByText("End of available conversation")).toBeNull();
+
+    // Suspended game with no cue shows paused copy
+    view.rerender(<WerewolfWatchStage cue={null} scene={null} elapsed={0} reduced director={director} holding preparing={false} error={null} status="suspended" />);
+    expect(view.getByText("Game paused. Waiting for the House…")).not.toBeNull();
+
+    // Terminal game genuinely at empty tail after loading shows End of available conversation
+    view.rerender(<WerewolfWatchStage cue={null} scene={null} elapsed={0} reduced director={director} holding preparing={false} error={null} status="completed" />);
+    expect(view.getByText("End of available conversation")).not.toBeNull();
+  } finally {
+    director.dispose();
+  }
+});

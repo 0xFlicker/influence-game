@@ -45,13 +45,24 @@ export function WerewolfHouseLayout({cue, elapsed, readingElapsed = elapsed, hol
       progress={narration ? narration.elapsedMs / narration.durationMs : undefined} progressDurationMs={narration?.durationMs}>{children}</HouseResultLayout></>;
 }
 
-export function WerewolfWatchStage({cue, scene, elapsed, reduced, director, holding, status, contextLabel, navigationRevision = 0, previousCue, nextCue, houseNarration, hideHouseCaption}: Neighbors & {houseNarration?: NarrationWindow | null; cue: WerewolfWatchCue | null; scene: AcceptedVisualScene | null; elapsed: number; reduced: boolean; director: Pick<PresentationDirector<WerewolfWatchCue>, "manualAdvance" | "setReady" | "getSpeechElapsedBaseMs" | "getSnapshot">; holding: boolean; status?: string; contextLabel?: string; navigationRevision?: number}) {
+export function WerewolfWatchStage({cue, scene, elapsed, reduced, director, holding, preparing = false, error = null, status, contextLabel, navigationRevision = 0, previousCue, nextCue, houseNarration, hideHouseCaption}: Neighbors & {houseNarration?: NarrationWindow | null; cue: WerewolfWatchCue | null; scene: AcceptedVisualScene | null; elapsed: number; reduced: boolean; director: Pick<PresentationDirector<WerewolfWatchCue>, "manualAdvance" | "setReady" | "getSpeechElapsedBaseMs" | "getSnapshot">; holding: boolean; preparing?: boolean; error?: string | null; status?: string; contextLabel?: string; navigationRevision?: number}) {
   const moment = cue ? werewolfCueMoment(cue) : null;
   const holdingSolo = holding && cue && moment?.actor && !cue.ballot && !cue.nightAction && cue.moment.entry.kind !== "night" && cue.moment.entry.kind !== "vote" && !werewolfPortraitRoom(cue);
   const holdingRoomSpeech = holding && cue && moment?.spoken && werewolfPortraitRoom(cue);
   const stageElapsed = cue && (holdingSolo || holdingRoomSpeech) ? Math.min(elapsed, Math.max(0, cue.baseDurationMs - (holdingSolo ? SOLO_EXIT_MS : SCENE_EXIT_HOLD_MS + VISUAL_SPEECH_FADE_MS) - 1)) : elapsed;
   const narration = hideHouseCaption ? houseNarration : null;
-  const sceneContent = cue && moment ? <SceneContent hideHouseCaption previousCue={previousCue} nextCue={nextCue} key={scene ? `${scene.id}:${scene.version}` : "portrait"} navigationRevision={navigationRevision} cue={cue} moment={moment} scene={scene} elapsed={stageElapsed} freezeReading={Boolean(holdingSolo || holdingRoomSpeech)} reduced={reduced} director={director} /> : <WatchWaiting label={status === "in_progress" ? "Waiting for the next scene…" : status === "suspended" ? "Game paused. Waiting for the House…" : holding ? "End of available conversation" : "Preparing the village…"} />;
+  const waitingLabel = preparing
+    ? "Preparing the village…"
+    : error
+      ? "Could not load this scene."
+      : status === "in_progress"
+        ? "Waiting for the next scene…"
+        : status === "suspended"
+          ? "Game paused. Waiting for the House…"
+          : holding
+            ? "End of available conversation"
+            : "Preparing the village…";
+  const sceneContent = cue && moment ? <SceneContent hideHouseCaption previousCue={previousCue} nextCue={nextCue} key={scene ? `${scene.id}:${scene.version}` : "portrait"} navigationRevision={navigationRevision} cue={cue} moment={moment} scene={scene} elapsed={stageElapsed} freezeReading={Boolean(holdingSolo || holdingRoomSpeech)} reduced={reduced} director={director} /> : <WatchWaiting label={waitingLabel} />;
   return <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-black" data-werewolf-stage data-cursor={cue?.moment.cursor} data-elapsed={Math.floor(elapsed)} onClick={event => {if (!(event.target instanceof Element) || !event.target.closest("button,a,input,select,summary")) director.manualAdvance();}}>
     <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60" data-watch-context>{cue?.nightAction ? `Night ${cue.moment.snapshot.day} · ${cue.nightAction.kind === "hunt" ? "The hunt" : cue.nightAction.kind === "protect" ? "Doctor" : cue.nightAction.kind === "snipe" ? "Hunter · Snipe" : "Seer"}` : contextLabel ?? moment?.title ?? "The village"}</div>
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">

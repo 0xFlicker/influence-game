@@ -317,3 +317,44 @@ test("frame seek loads a distant window at its exact local offset and keeps a pa
   await act(async () => { await view.result.current.seekTiming("g:mystery:97", 2000); });
   expect(view.result.current.director.getTimelineElapsedBaseMs()).toBe(2000);
 });
+
+test("holding stays false while initial watch windows load and on fetch failure", async () => {
+  const resolvers: Array<() => void> = [];
+  const baseFetch = (() => {
+    fixture([1, 65], 96, "completed");
+    return globalThis.fetch;
+  })();
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    await new Promise<void>(resolve => { resolvers.push(resolve); });
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = renderHook(() => useWerewolfWatch("g", "mystery", "2026-10-06T00:00:00.000Z", 65));
+  // Before the head window resolves
+  expect(view.result.current.preparing).toBe(true);
+  expect(view.result.current.holding).toBe(false);
+
+  // Release head window (fromCursor=1); target window (fromCursor=65) is still pending
+  await waitFor(() => expect(resolvers.length).toBeGreaterThanOrEqual(1));
+  await act(async () => { resolvers.shift()!(); });
+  await waitFor(() => expect(view.result.current.data?.fromCursor).toBe(1));
+  expect(view.result.current.preparing).toBe(true);
+  expect(view.result.current.holding).toBe(false);
+
+  // Release target window (fromCursor=65)
+  await waitFor(() => expect(resolvers.length).toBeGreaterThanOrEqual(1));
+  await act(async () => { resolvers.shift()!(); });
+  await waitFor(() => expect(view.result.current.preparing).toBe(false));
+  expect(view.result.current.active?.cursor).toBe(65);
+  expect(view.result.current.holding).toBe(false);
+
+  // When initial load fails with an error, holding stays false instead of claiming end of conversation.
+  view.unmount();
+  globalThis.fetch = Object.assign(async () => new Response(JSON.stringify({ error: "Not found" }), { status: 404 }), {
+    preconnect: originalFetch.preconnect,
+  }) as typeof fetch;
+  const failed = renderHook(() => useWerewolfWatch("missing", "mystery", "2026-10-06T00:00:00.000Z", 1));
+  await waitFor(() => expect(failed.result.current.preparing).toBe(false));
+  expect(failed.result.current.error).not.toBeNull();
+  expect(failed.result.current.holding).toBe(false);
+});
