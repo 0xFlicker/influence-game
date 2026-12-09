@@ -1317,6 +1317,13 @@
       "when": 1796827200000,
       "tag": "0187_provider_safety_ids",
       "breakpoints": true
+    },
+    {
+      "idx": 188,
+      "version": "7",
+      "when": 1796840400000,
+      "tag": "0188_upgrade_muse_ember_1_1",
+      "breakpoints": true
     }
   ]
 }

@@ -141,6 +141,18 @@ test("Muse Ember long-context tier applies in full only above 200K input tokens"
   expect(providerModelFacts("meta-muse", "muse-ember-1.0-contributor")).toBeUndefined();
 });
 
+test("Muse Ember 1.1 bills flat rates across the full 1M context window", () => {
+  const card = modelRateCard("meta-muse:muse-ember-1.1")!;
+  expect(card.version).toBe("2026-12-09");
+  expect(card.rates.tiers).toBeUndefined();
+  const usage = { cachedTokens: 10_000, completionTokens: 10_000, reasoningTokens: 0 };
+  // 190K uncached ($0.0133) + 10K cached ($0.00002) + 10K output ($0.0035) = $0.01682.
+  expect(estimateRouteCost({ ...usage, promptTokens: 200_000 }, card)).toBeCloseTo(0.01682, 10);
+  // 190,001 uncached + 10K cached + 10K output — no long-context surcharge.
+  expect(estimateRouteCost({ ...usage, promptTokens: 200_001 }, card)).toBeCloseTo(0.01682007, 10);
+  expect(providerModelFacts("meta-muse", "muse-ember-1.1-contributor")).toBeUndefined();
+});
+
 test("Katana's probed evaluation models have dated provider facts and route-specific rates", () => {
   const id = "katana:glm-5-3-flash";
   const entry = MODEL_CATALOG.find(model => model.id === id);

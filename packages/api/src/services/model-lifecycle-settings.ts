@@ -33,6 +33,9 @@ export async function currentPublishedModelPreference(
   db: Pick<DrizzleDB, "select">, saved: ModelPreference, submitted: ModelPreference, submittedAt: string,
 ): Promise<ModelPreference> {
   if (submitted === "default" || (saved !== "default" && saved.catalogId === submitted.catalogId)) return submitted;
+  if (submitted.catalogId === "meta-muse:muse-ember-1.0" && saved !== "default" && saved.catalogId === "meta-muse:muse-ember-1.1") {
+    return saved;
+  }
   const { cutoffs } = await readModelLifecycle(db);
   const first = cutoffs[submitted.catalogId];
   if (isHouseModelCutoffActive(first)) return saved;
