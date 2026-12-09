@@ -78,6 +78,8 @@ test("a ballot joins the ledger with its spoken reveal, then collection follows 
   expect(before).not.toContain(`data-ledger-voter="${player.id}"`);
   const after = renderToString(<VotePresentation beat={beat} ledger={ledger} roster={players} elapsedMs={SOLO_READ_START_MS} />);
   expect(after).toContain(`data-ledger-voter="${player.id}"`);
+  expect(after).toContain("top:12px");
+  expect(after).not.toContain("bottom:12px");
   const duration = soloPresentationDurationMs(target.name);
   expect(votePresentationTiming(duration - SOLO_EXIT_MS, duration).progress).toBe(0);
   const held = votePresentationTiming(duration - 375, duration);

@@ -1,5 +1,5 @@
 import {expect,test} from "bun:test";
-import {bubbleFontRange, fitBubbleText, type BubbleBudget} from "../components/watch/bubble-typography";
+import {bubbleChromeMetrics, bubbleFontRange, fitBubbleText, type BubbleBudget} from "../components/watch/bubble-typography";
 const measure = (text:string,width:number,font:number) => Math.max(1,Math.ceil(text.length * font * .5 / width)) * font * 1.4;
 const budget:BubbleBudget = {width:480,height:300,chrome:66,padding:18,maxFont:28,minFont:18};
 test("video-sized bubbles retain large type and all text across pages", () => {
@@ -56,4 +56,28 @@ test("a tight bubble moves its counter to the header rather than producing chara
  expect(fit.footerHeight).toBe(0);expect(fit.pages.join("")).toBe(text);
  expect(fit.pages.length).toBeLessThan(12);
  for(const page of fit.pages) expect(measure(page,418,fit.fontSize)+50).toBeLessThanOrEqual(fit.height);
+});
+
+test("shorter wide bubbles and narrow mobile bubbles shrink type toward the 14px floor so more text fits", () => {
+ const text="Meta Spark's wording slip isn't a wolf tell, and two votes can't hit majority unless someone else moves off the abstain pile before tonight closes.";
+ const embeddedRange = bubbleFontRange(720, false, 190);
+ expect(embeddedRange.minFont).toBeGreaterThanOrEqual(14);
+ expect(embeddedRange.minFont).toBeLessThanOrEqual(18);
+ const embeddedChrome = bubbleChromeMetrics(720, 190, false);
+ expect(embeddedChrome.padding).toBe(12);
+ expect(embeddedChrome.headerFontSize).toBe(14);
+ const embeddedFit = fitBubbleText(text, {width:720, height:190, chrome:embeddedChrome.padding*2+4+embeddedChrome.headerLineHeight+embeddedChrome.headerMarginBottom, padding:embeddedChrome.padding, ...embeddedRange}, measure);
+ expect(embeddedFit.pages).toHaveLength(1);
+
+ const mobileRange = bubbleFontRange(366, false, 174);
+ expect(mobileRange.minFont).toBe(14);
+ const mobileChrome = bubbleChromeMetrics(366, 174, false);
+ expect(mobileChrome.padding).toBe(12);
+ const mobileFit = fitBubbleText(text, {width:366, height:174, chrome:mobileChrome.padding*2+4+mobileChrome.headerLineHeight+mobileChrome.headerMarginBottom, padding:mobileChrome.padding, ...mobileRange}, measure);
+ expect(mobileFit.pages).toHaveLength(1);
+ expect(mobileFit.fontSize).toBeGreaterThanOrEqual(14);
+
+ const fullHdChrome = bubbleChromeMetrics(720, 360, false);
+ expect(fullHdChrome.padding).toBe(18);
+ expect(fullHdChrome.headerFontSize).toBe(16);
 });

@@ -252,6 +252,34 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
             throw new Error(`Empower label leaves the player's space at frame ${frame}: ${label.textContent} ${JSON.stringify({rect,bounds})}`);
         }
       }
+      const voteStage = document.querySelector<HTMLElement>("[data-vote-presentation]");
+      if (voteStage && !document.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
+        const ledger = voteStage.querySelector<HTMLElement>("[data-vote-ledger]")?.parentElement?.parentElement;
+        const portrait = voteStage.querySelector<HTMLElement>('[data-solo-image="full-body"] [data-solo-portrait]');
+        if (ledger && portrait && Number(getComputedStyle(portrait).opacity) > .1) {
+          const stageRect = voteStage.getBoundingClientRect(), ledgerRect = ledger.getBoundingClientRect(), portraitRect = portrait.getBoundingClientRect();
+          if (ledgerRect.bottom > portraitRect.top + 1)
+            throw new Error(`Vote ledger overlaps or sits below the voter: ${JSON.stringify({ledgerRect, portraitRect})}`);
+          if (portraitRect.bottom < stageRect.bottom - controlsInset - 16)
+            throw new Error(`Voting player is not standing on the floor: ${JSON.stringify({stageRect, portraitRect})}`);
+        }
+      }
+      const soloStage = document.querySelector<HTMLElement>('[data-solo-image="full-body"]');
+      if (soloStage && !document.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
+        const portrait = soloStage.querySelector<HTMLElement>("[data-solo-portrait]");
+        const bubble = soloStage.querySelector<HTMLElement>("[data-speech-bubble]");
+        const stageRect = soloStage.getBoundingClientRect();
+        if (portrait && Number(getComputedStyle(portrait).opacity) > .1) {
+          const portraitRect = portrait.getBoundingClientRect();
+          if (portraitRect.bottom < stageRect.bottom - controlsInset - 16)
+            throw new Error(`Solo full-body player is not standing on the floor: ${JSON.stringify({stageRect, portraitRect})}`);
+          if (bubble && Number(getComputedStyle(bubble).opacity) > .1 && stageRect.width < 480 && stageRect.height - controlsInset >= 320) {
+            const bubbleRect = bubble.getBoundingClientRect();
+            if (bubbleRect.bottom > portraitRect.top + 1)
+              throw new Error(`Narrow solo speech bubble must sit above the player's head: ${JSON.stringify({bubbleRect, portraitRect})}`);
+          }
+        }
+      }
       setResult(JSON.stringify({geometry:Array.from(document.querySelectorAll<HTMLElement>("[data-solo-image], [data-solo-portrait], [data-night-hunt], [data-doctor-save]")).map(node=>({tag:node.tagName,rect:node.getBoundingClientRect().toJSON()})),frame,formatOverlay:!!pill,roomLabel:!!label,castPage:room?.dataset.castPage,
         houseResult: houseResult ? {copy:resultCopy?.textContent ?? "",players:resultPlayers.length} : undefined,
         walkthrough:walkthrough ? Number(walkthrough.dataset.walkthroughShot) : undefined,announcement:announcement?.dataset.formatAnnouncement,

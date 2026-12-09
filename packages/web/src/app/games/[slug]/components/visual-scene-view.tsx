@@ -169,16 +169,27 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
     !fallback && face.x + face.width / 2 > .5 ? "right" : "left", Boolean(composition) || compactThought);
   const speechBox = rawBubble;
   const showFallbackAvatar = (imageFailed || !anchor && !pointer) && Boolean(speech?.playerId);
-  const header = speech?.formalLabel ? `${speech.speaker}\n${speech.formalLabel}` : composition ? speech?.speaker : undefined;
-  const speechFit = useBubbleTypography(frameRef, speech?.text ?? "", speechBox, "speech", available < 300 || Boolean(composition) && available < 360, 28, header,
-    speech?.formalLabel && showFallbackAvatar ? 36 : 0);
-  const bubble = {...speechBox,width:speechFit.typography?.width ?? speechBox.width,height:speechFit.typography?.height ?? speechBox.height};
-  if (composition && selectedHead) {
-    const x=framing.left+(selectedHead.x+selectedHead.width/2)*framing.width;
-    bubble.left=Math.max(12,Math.min(size.width-bubble.width-12,x-bubble.width/2));
-    bubble.arrowLeft=Math.max(12,Math.min(bubble.width-20,x-bubble.left-4));
-    bubble.top=bubble.below ? framing.top+(selectedHead.y+selectedHead.height)*framing.height+18
-      : framing.top+selectedHead.y*framing.height-bubble.height-18;
+  const speakerName = speech ? (speech.playerId === null ? "Anonymous" : speech.speaker) : undefined;
+  const header = speech ? [speakerName, speech.formalLabel] : undefined;
+  const speechFit = useBubbleTypography(frameRef, speech?.text ?? "", speechBox, "speech", available < 300 || Boolean(composition) && available < 360,
+    showFallbackAvatar && !speech?.formalLabel ? 56 : undefined, header,
+    showFallbackAvatar ? (speech?.formalLabel ? 36 : 60) : 0);
+  const fittedHeight = speechFit.typography?.height ?? speechBox.height;
+  const fittedWidth = speechFit.typography?.width ?? speechBox.width;
+  const bubble = {
+    ...speechBox,
+    width: fittedWidth,
+    height: fittedHeight,
+    top: !speechBox.below && selectedHead ? speechBox.top + (speechBox.height - fittedHeight) : speechBox.top,
+  };
+  if (selectedHead) {
+    const x = framing.left + (selectedHead.x + selectedHead.width / 2) * framing.width;
+    bubble.left = Math.max(12, Math.min(size.width - bubble.width - 12, x - bubble.width / 2));
+    bubble.arrowLeft = Math.max(12, Math.min(bubble.width - 20, x - bubble.left - 4));
+    if (composition) {
+      bubble.top = bubble.below ? framing.top + (selectedHead.y + selectedHead.height) * framing.height + 18
+        : framing.top + selectedHead.y * framing.height - bubble.height - 18;
+    }
   }
   return <section ref={frameRef} aria-label="Current room" data-fit-cast={composition?.fitCast || undefined} data-ensemble={composition?.ensemble || undefined} data-thinking-shot={Boolean(thought) || undefined} data-panel-treatment={treatment} data-scene-loading={!imageKnown || undefined} data-panel-transition={transitioning || undefined} className="relative min-h-0 w-full flex-1 overflow-hidden">
     <div data-thinking-camera className="absolute inset-0" style={focus.mediaStyle}>
@@ -223,11 +234,11 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
     </div>
     {!thought && speech && imageKnown && !transitioning && opacity > 0 && <div data-speech-bubble className="absolute z-10 flex flex-col rounded-2xl border-2 border-white/60 bg-black/90 px-4 py-3 text-white shadow-xl"
       style={{ opacity, width: bubble.width, height: bubble.height, left: bubble.left, top: bubble.top, padding:speechFit.padding }}>
-      <div className={`mb-2 flex shrink-0 items-center gap-3 ${speechFit.typography && speechFit.typography.pages.length > 1 && !speechFit.typography.footerHeight ? "pr-12" : ""}`}>
+      <div style={speechFit.headerStyle} className={`flex shrink-0 items-center gap-3 ${speechFit.typography && speechFit.typography.pages.length > 1 && !speechFit.typography.footerHeight ? "pr-12" : ""}`}>
         {showFallbackAvatar && <div data-headshot-fallback className="shrink-0"><AgentAvatar {...speech.portrait} persona={speech.portrait?.persona ?? ""} name={speech.speaker} size={speech.formalLabel ? "6" : "12"} /></div>}
-        <div className={`${composition || speech.formalLabel ? "min-w-0 whitespace-normal break-words [overflow-wrap:anywhere]" : "truncate"} text-base font-semibold leading-5 text-white/80`}>
-          {speech.playerId === null ? "Anonymous" : speech.speaker}
-          {speech.formalLabel && <p data-formal-speech-label className="text-amber-200">{speech.formalLabel}</p>}
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 whitespace-normal break-words font-semibold text-white/80 [overflow-wrap:anywhere]">
+          <span className="min-w-0 [overflow-wrap:anywhere]">{speakerName}</span>
+          {speech.formalLabel && <span data-formal-speech-label className="min-w-0 [overflow-wrap:anywhere] text-amber-200">{speech.formalLabel}</span>}
         </div>
       </div>
       <TimedSpeech advancePart="speech" typography={speechFit.typography} text={speech.text} elapsedMs={speechPresentation === "solo" ? soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs : readingElapsedMs - SCENE_SPEECH_START_MS} progressDurationMs={speechDurationMs !== undefined ? Math.max(1,speechDurationMs - 1450) : undefined}

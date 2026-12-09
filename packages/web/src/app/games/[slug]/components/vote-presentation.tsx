@@ -2,6 +2,7 @@
 
 import { useLayoutEffect, useRef, useState } from "react";
 import { AgentAvatar, resolveAgentAvatarUrl } from "@/components/agent-avatar";
+import { useSceneThinking } from "@/components/watch/watch-thinking";
 import type { FormatPresentationRosterPlayer } from "./types";
 import type { VisualPresentationBeat } from "./visual-presentation";
 import { SoloPresentation } from "./solo-presentation";
@@ -30,7 +31,9 @@ export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInse
   reducedMotion?: boolean;
 }) {
   const stage = useRef<HTMLDivElement>(null);
+  const safetyPoolsBox = useRef<HTMLDivElement>(null);
   const ledgerBox = useRef<HTMLDivElement>(null);
+  const [safetyPoolsHeight, setSafetyPoolsHeight] = useState(0);
   const [ledgerHeight, setLedgerHeight] = useState(100);
   const [ledgerLayout, setLedgerLayout] = useState({ scale: 1, top: 0 });
   const [imageSource, setImageSource] = useState<string | null>(null);
@@ -39,12 +42,28 @@ export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInse
   const revealed = ledger.complete || timing.revealed, progress = ledger.complete ? 1 : timing.progress;
   const canFly = !ledger.complete && flight?.key === beat.speech.id && imageSource !== null && flight.source === imageSource && !props.reducedMotion;
   useLayoutEffect(() => {
+    const element = safetyPoolsBox.current;
+    if (!element) return;
+    const measure = () => setSafetyPoolsHeight(element.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [ledger.safetyPools]);
+  useLayoutEffect(() => {
     const element = ledgerBox.current;
     if (!element) return;
-    const observer = new ResizeObserver(() => setLedgerHeight(element.clientHeight));
+    const measure = () => setLedgerHeight(element.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
+  const thought = useSceneThinking();
+  const ledgerOpacity = thought ? Math.max(0, 1 - (props.reducedMotion ? (thought.focus > 0 ? 1 : 0) : thought.focus)) : 1;
+  const activeSafetyPoolsHeight = ledger.safetyPools ? safetyPoolsHeight : 0;
+  const ledgerTop = activeSafetyPoolsHeight > 0 ? activeSafetyPoolsHeight + 16 : 12;
+  const topInset = ledgerTop + ledgerHeight + 12;
   // The row exists before collection so its exact responsive destination is measurable.
   useLayoutEffect(() => {
     const root = stage.current;
@@ -77,18 +96,18 @@ export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInse
     height: flight.from.height + (flight.to.height - flight.from.height) * progress,
   } : null;
   return <div ref={stage} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" data-vote-presentation>
-    {ledger.safetyPools && <div data-safety-pools className="absolute inset-x-2 top-2 z-20 flex justify-between gap-4 text-xs">
+    {ledger.safetyPools && <div ref={safetyPoolsBox} data-safety-pools className="absolute inset-x-2 top-2 z-20 flex justify-between gap-4 text-xs" style={{ opacity: ledgerOpacity }}>
       {(["safe", "vulnerable"] as const).map(pool => <div key={pool} className={`rounded-xl bg-black/80 p-2 ${pool === "safe" ? "text-emerald-200" : "text-amber-200"}`}><p className="mb-1 capitalize">{pool} · {ledger.safetyPools![pool].length}</p><div className="flex flex-wrap gap-1">{ledger.safetyPools![pool].map(id => {const player = roster.find(p => p.id === id); return player ? <span key={id} title={player.name}><AgentAvatar {...player} persona={player.persona ?? ""} size="8" /></span> : null;})}</div></div>)}
     </div>}
-    <SoloPresentation {...props} beat={beat} elapsedMs={elapsedMs} controlsInset={controlsInset + ledgerHeight + 24}
+    <SoloPresentation {...props} beat={beat} elapsedMs={elapsedMs} controlsInset={controlsInset} topInset={topInset}
       hideSpeech={silent || ledger.complete} staticSpeech={staticSpeech} onImageReady={source => {setImageSource(source); onImageReady?.(source);}}
       imageOpacity={ledger.complete || canFly && progress > 0 ? 0 : undefined} />
-    {ledger.complete && <div className="absolute inset-x-6 top-1/3 text-center" data-vote-complete>
+    {ledger.complete && <div className="pointer-events-none absolute inset-x-6 flex flex-col items-center justify-center text-center" style={{ top: topInset, bottom: controlsInset + 12 }} data-vote-complete>
       <p className="text-sm uppercase tracking-widest text-white/60">{ledger.title}</p>
       <h2 className="mt-2 text-3xl font-semibold text-white">All votes are in</h2>
       {ledger.eligibility && <p className="mt-3 text-sm text-amber-100">{ledger.eligibility.label}{ledger.eligibility.ids.length === 0 ? " · No one qualifies" : ""}</p>}
     </div>}
-    <div ref={ledgerBox} className="absolute inset-x-3 z-20 mx-auto max-w-6xl overflow-hidden rounded-2xl border border-white/15 bg-black/80 p-2 shadow-2xl backdrop-blur-md sm:inset-x-6" style={{ bottom: controlsInset + 12, height:VOTE_LEDGER_HEIGHT }}>
+    <div ref={ledgerBox} className="absolute inset-x-3 z-20 mx-auto max-w-6xl overflow-hidden rounded-2xl border border-white/15 bg-black/80 p-2 shadow-2xl backdrop-blur-md sm:inset-x-6" style={{ top: ledgerTop, height:VOTE_LEDGER_HEIGHT, opacity: ledgerOpacity }}>
       <FitPresentation enabled onLayoutChange={setLedgerLayout}>
         <VoteLedger title={ledger.title} votes={votes} total={ledger.total} roster={roster}
           polarity={ledger.polarity} abstainLabel={ledger.abstainLabel} eligibility={ledger.complete ? ledger.eligibility : undefined}

@@ -33,7 +33,10 @@ export type ThinkingFocusLayout = ReturnType<typeof thinkingFocus>;
 
 export function ThinkingFocusOverlay({frame, layout, wrapSpeaker = false}: {wrapSpeaker?:boolean;frame: RefObject<HTMLElement | null>; layout: ThinkingFocusLayout}) {
   const thought = useSceneThinking();
-  const fit = useBubbleTypography(frame, thought?.text ?? "", layout.box, "thought", layout.box.height < 180, thought?.roleLabel ? 48 : 28, wrapSpeaker && thought ? `••• ${thought.speaker} thinks${thought.roleLabel ? `\n${thought.roleLabel}` : ""}` : undefined);
+  const headerParts = thought
+    ? [`••• ${thought.speaker} thinks`, thought.roleLabel, thought.itemLabels?.length ? { kind: "items" as const, items: thought.itemLabels } : null]
+    : undefined;
+  const fit = useBubbleTypography(frame, thought?.text ?? "", layout.box, "thought", layout.box.height < 180, undefined, headerParts);
   if (!thought) return null;
   const {head, radius} = layout;
   const fittedWidth = fit.typography?.width ?? layout.box.width;
@@ -45,6 +48,6 @@ export function ThinkingFocusOverlay({frame, layout, wrapSpeaker = false}: {wrap
     <div aria-hidden="true" className="pointer-events-none absolute z-[176] rounded-full"
       style={{left:head.x-radius,top:head.y-radius,width:radius*2,height:radius*2,opacity:thought.focus*.3,
         boxShadow:`0 0 ${radius*.4}px rgba(213,226,255,.28), inset 0 0 ${radius*.3}px rgba(213,226,255,.12)`}} />
-    {thought.opacity > 0 && <ThoughtBubble wrapSpeaker={wrapSpeaker} box={box} head={{x:head.x + (layout.faceOnRight ? -1 : 1)*radius*.75,y:head.y}} typography={fit.typography} padding={fit.padding} />}
+    {thought.opacity > 0 && <ThoughtBubble wrapSpeaker={wrapSpeaker} box={box} head={{x:head.x + (layout.faceOnRight ? -1 : 1)*radius*.75,y:head.y}} typography={fit.typography} padding={fit.padding} headerStyle={fit.headerStyle} />}
   </>;
 }
