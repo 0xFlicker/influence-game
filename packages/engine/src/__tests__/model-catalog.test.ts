@@ -170,7 +170,7 @@ describe("model catalog", () => {
     }
     const profile = PROVIDER_PROFILES["meta-muse"];
     expect(profile.baseURL).toBe("https://api.meta.ai/v1");
-    // Ember 1.0 remains documented for historical routes, while 1.1 is the free evaluation candidate.
+    // Ember 1.0 remains documented for historical routes, while 1.1 is the free game-ready choice.
     const ember10 = modelCatalogEntryById("meta-muse:muse-ember-1.0");
     expect(ember10?.displayName).toBe("Meta Muse Ember 1.0");
     expect(ember10?.evaluationStatus).toBe("evaluation-candidate");
@@ -191,7 +191,7 @@ describe("model catalog", () => {
 
     const ember11 = modelCatalogEntryById("meta-muse:muse-ember-1.1");
     expect(ember11?.displayName).toBe("Meta Muse Ember 1.1");
-    expect(ember11?.evaluationStatus).toBe("evaluation-candidate");
+    expect(ember11?.evaluationStatus).toBe("game-ready");
     expect(ember11?.capabilityEvidence).toBe("documented");
     expect(ember11?.allowedReasoningEfforts).toEqual(["low", "medium", "high"]);
     expect(ember11?.capabilities).toMatchObject({ supportsImageInput: true, supportsStructuredOutput: true,
@@ -202,7 +202,7 @@ describe("model catalog", () => {
       source: "https://dev.meta.ai/docs/pricing-rate-limits",
       rates: { inputPer1M: 0.07, cachedInputPer1M: 0.002, outputPer1M: 0.35 } });
     expect(ember11?.metadata.rateCard?.rates.tiers).toBeUndefined();
-    expect(gameReadyCatalogEntries().map((entry) => entry.id)).not.toContain("meta-muse:muse-ember-1.1");
+    expect(gameReadyCatalogEntries().map((entry) => entry.id)).toContain("meta-muse:muse-ember-1.1");
     expect(FREE_MODEL_CATALOG_IDS).toContain("meta-muse:muse-ember-1.1");
     expect(() => assertModelEntitlement(normalizeModelPreference({ catalogId: "meta-muse:muse-ember-1.1" }), false)).not.toThrow();
     expect(() => normalizeProviderManifest([{ catalogId: "meta-muse:muse-ember-1.1", reasoningPolicy: "high" }])).not.toThrow();

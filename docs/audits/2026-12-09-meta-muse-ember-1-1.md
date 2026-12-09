@@ -1,6 +1,6 @@
 # Muse Ember 1.1 catalog audit — 2026-12-09
 
-Added `meta-muse:muse-ember-1.1` (Meta Muse Ember 1.1) as a free evaluation candidate replacing `meta-muse:muse-ember-1.0` in `FREE_MODEL_CATALOG_IDS`, and added migration `0188_upgrade_muse_ember_1_1` to upgrade existing mutable `meta-muse:muse-ember-1.0` agent preferences, waiting-game selections, and active season manifests to `meta-muse:muse-ember-1.1`. `meta-muse:muse-ember-1.0` remains documented in the catalog for historical cost accounting, frozen routes, and privileged inspection. No game default, historical frozen route, or gameplay qualification changed.
+Added `meta-muse:muse-ember-1.1` (Meta Muse Ember 1.1) as a free `game-ready` model replacing `meta-muse:muse-ember-1.0` in `FREE_MODEL_CATALOG_IDS`, and added migration `0188_upgrade_muse_ember_1_1` to upgrade existing mutable `meta-muse:muse-ember-1.0` agent preferences, waiting-game selections, and active season manifests to `meta-muse:muse-ember-1.1`. `meta-muse:muse-ember-1.0` remains documented in the catalog for historical cost accounting, frozen routes, and privileged inspection. No game default or historical frozen route changed.
 
 ## Documented facts
 
@@ -12,10 +12,10 @@ Sources checked 2026-12-09:
 
 Older Meta Muse facts keep their existing check dates (`2026-11-24` for Spark/Wonder and `2026-11-09` for Ember 1.0); only `muse-ember-1.1` carries `2026-12-09`.
 
-## Account-access evidence and limits
+## Verification evidence
 
-This update was verified from Meta's primary documentation (`dev.meta.ai`). No live Meta API listing, inference call, paid simulation, or external write was run in this workspace, so `muse-ember-1.1` remains `evaluation-candidate` until separately authorized gameplay qualification.
+Metadata and pricing were checked against Meta's primary documentation (`dev.meta.ai`) on 2026-12-09. Live gameplay verification was completed by the operator through the localhost API in replay `just-beige-spark`, qualifying `meta-muse:muse-ember-1.1` as `game-ready`.
 
 ## Coverage
 
-Engine tests pin Ember 1.1's exact documented metadata, flat rates across the 200K boundary, free-but-non-game-ready status, Ember 1.0's removal from `FREE_MODEL_CATALOG_IDS`, and strict-JSON-Schema Responses compilation with `safety_identifier`. API tests pin privileged discovery of both Ember 1.0 and 1.1 alongside ordinary-user free availability of Ember 1.1 only. PostgreSQL migration tests verify `0188_upgrade_muse_ember_1_1.sql` upgrades mutable agent profiles, waiting lobbies/seats, and active seasons while preserving frozen, running, completed, and championship games byte-identically and remaining idempotent.
+Engine tests pin Ember 1.1's exact documented metadata, flat rates across the 200K boundary, free `game-ready` status, Ember 1.0's removal from `FREE_MODEL_CATALOG_IDS`, and strict-JSON-Schema Responses compilation with `safety_identifier`. API tests pin privileged discovery of both Ember 1.0 and 1.1 alongside ordinary-user free non-experimental availability of Ember 1.1 only. PostgreSQL migration tests verify `0188_upgrade_muse_ember_1_1.sql` upgrades mutable agent profiles, waiting lobbies/seats, and active seasons while preserving frozen, running, completed, and championship games byte-identically and remaining idempotent.

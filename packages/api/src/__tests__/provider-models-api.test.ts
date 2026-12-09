@@ -43,7 +43,7 @@ describe("provider model inventory", () => {
       "anthropic:claude-haiku-5-5", "google:gemini-3.1-flash-lite", "google:gemini-3.5-flash-lite", "katana:deepseek-v4-flash", "meta-muse:muse-ember-1.1", "meta-muse:muse-spark-1.3-contributor", "openai:gpt-6-luna",
     ]);
     expect(inventory.models.find(model => model.catalogId === "google:gemini-3.5-flash-lite")).toMatchObject({ configured: true, available: true, experimental: true });
-    expect(inventory.models.find(model => model.catalogId === "meta-muse:muse-ember-1.1")).toMatchObject({ configured: true, available: true, experimental: true });
+    expect(inventory.models.find(model => model.catalogId === "meta-muse:muse-ember-1.1")).toMatchObject({ configured: true, available: true, experimental: false });
     expect(inventory.models.find(model => model.catalogId === "anthropic:claude-haiku-5-5")).toMatchObject({ configured: true, available: true, metadata: { rateCard: { rates: { inputPer1M: 0.1, outputPer1M: 0.5 } } } });
   });
 
@@ -193,7 +193,7 @@ describe("provider model inventory", () => {
         metadata: { rateCard: { version: "2026-11-09", rates: { inputPer1M: 0.10, cachedInputPer1M: 0.004, outputPer1M: 0.50 } },
           documented: { checkedAt: "2026-11-09", contextTokens: 1_048_576, outputTokens: 524_288 } } });
     expect(body.models.find((model) => model.catalogId === "meta-muse:muse-ember-1.1"))
-      .toMatchObject({ configured: true, available: true, experimental: true, capabilityEvidence: "documented",
+      .toMatchObject({ configured: true, available: true, experimental: false, capabilityEvidence: "documented",
         displayName: "Meta Muse Ember 1.1",
         metadata: { rateCard: { version: "2026-12-09", rates: { inputPer1M: 0.07, cachedInputPer1M: 0.002, outputPer1M: 0.35 } },
           documented: { checkedAt: "2026-12-09", contextTokens: 1_048_576, outputTokens: 524_288 } } });
