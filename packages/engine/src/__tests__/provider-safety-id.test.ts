@@ -112,9 +112,11 @@ describe("provider adapter safety identifier compilation", () => {
 
   test("Meta Muse Responses attaches safety_identifier", () => {
     const adapter = createProviderAdapter("meta-muse", openAIClient);
-    const req = adapter.compile(baseInvocation, runtimeFor("meta-muse:muse-ember-1.0", gameId));
-    expect(req.transport).toBe("meta-muse.responses");
-    expect((req.body as Record<string, unknown>).safety_identifier).toBe(gameId);
+    for (const catalogId of ["meta-muse:muse-ember-1.0", "meta-muse:muse-ember-1.1"]) {
+      const req = adapter.compile(baseInvocation, runtimeFor(catalogId, gameId));
+      expect(req.transport).toBe("meta-muse.responses");
+      expect((req.body as Record<string, unknown>).safety_identifier).toBe(gameId);
+    }
   });
 
   test("Google Interactions attaches labels.safety_identifier", () => {

@@ -109,6 +109,17 @@ export const META_MODEL_FACTS: Readonly<Record<string, ProviderModelFacts>> = {
       tiers: [{ minPromptTokens: 200_001, inputPer1M: 0.30, cachedInputPer1M: 0.012, outputPer1M: 1.50 }],
     },
   },
+  // https://dev.meta.ai/docs/muse-ember and /docs/pricing-rate-limits, checked 2026-12-09.
+  // Standard mode only (no Contributor variant). Flat pay-as-you-go pricing
+  // across the full 1M context window with no long-context surcharge.
+  "muse-ember-1.1": {
+    source: "https://dev.meta.ai/docs/muse-ember", checkedAt: "2026-12-09", capabilities: museCapabilities,
+    allowedReasoningEfforts: ["low", "medium", "high"], contextTokens: 1_048_576, outputTokens: 524_288,
+    parameters: ["reasoning_effort", "temperature", "tools", "response_format"],
+    pricing: {
+      inputPer1M: 0.07, cachedInputPer1M: 0.002, outputPer1M: 0.35,
+    },
+  },
 };
 
 export const GOOGLE_MODEL_FACTS: Readonly<Record<string, ProviderModelFacts>> = Object.fromEntries(

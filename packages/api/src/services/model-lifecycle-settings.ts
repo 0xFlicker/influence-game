@@ -32,14 +32,18 @@ export function lifecycleDefaultManifest(settings: ModelLifecycleSettings): Game
 export async function currentPublishedModelPreference(
   db: Pick<DrizzleDB, "select">, saved: ModelPreference, submitted: ModelPreference, submittedAt: string,
 ): Promise<ModelPreference> {
-  if (submitted === "default" || (saved !== "default" && saved.catalogId === submitted.catalogId)) return submitted;
+  if (submitted === "default") return submitted;
+  const normalizedSubmitted: ModelPreference = submitted.catalogId === "meta-muse:muse-ember-1.0"
+    ? { ...submitted, catalogId: "meta-muse:muse-ember-1.1" }
+    : submitted;
+  if (saved !== "default" && saved.catalogId === normalizedSubmitted.catalogId) return normalizedSubmitted;
   const { cutoffs } = await readModelLifecycle(db);
-  const first = cutoffs[submitted.catalogId];
+  const first = cutoffs[normalizedSubmitted.catalogId];
   if (isHouseModelCutoffActive(first)) return saved;
-  if (!first || saved === "default" || !(Date.parse(submittedAt) <= Date.parse(first.approvedAt))) return submitted;
+  if (!first || saved === "default" || !(Date.parse(submittedAt) <= Date.parse(first.approvedAt))) return normalizedSubmitted;
 
   let catalogId = first.replacementCatalogId;
-  const visited = new Set([submitted.catalogId]);
+  const visited = new Set([normalizedSubmitted.catalogId]);
   while (!visited.has(catalogId)) {
     if (catalogId === saved.catalogId) return saved;
     visited.add(catalogId);
@@ -47,5 +51,5 @@ export async function currentPublishedModelPreference(
     if (!rule) break;
     catalogId = rule.replacementCatalogId;
   }
-  return submitted;
+  return normalizedSubmitted;
 }

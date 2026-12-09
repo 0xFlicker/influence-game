@@ -393,6 +393,14 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "displayName": "Meta Muse Ember 1.0",
     "evaluationStatus": "evaluation-candidate",
     "defaultReasoningPolicy": "medium"
+  },
+  {
+    "id": "meta-muse:muse-ember-1.1",
+    "providerProfileId": "meta-muse",
+    "modelId": "muse-ember-1.1",
+    "displayName": "Meta Muse Ember 1.1",
+    "evaluationStatus": "game-ready",
+    "defaultReasoningPolicy": "medium"
   }
 ];
 

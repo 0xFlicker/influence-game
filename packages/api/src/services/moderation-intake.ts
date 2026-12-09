@@ -17,6 +17,7 @@ import { ensureActiveAgentRevisionInTransaction, resolveFreeTrackEffectiveRuntim
 import { findWaitingFollowerGames } from "./agent-profile-management.js";
 import { lockRosterGamesInTransaction, reconcileOwnedProfileSeatsInLockedGame } from "./owned-seat-projection.js";
 import { planModerationSelection } from "./moderation-selection.js";
+import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -427,11 +428,20 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
       moderationRequired: profile.moderationRequired || input.disposition === "rejected", updatedAt: now,
     }).where(eq(schema.agentProfiles.id, profile.id)).returning();
     if (effectiveId && effectiveId !== profile.contentRevisionId) {
-      await publishContentImages(tx,states.find(state=>state.revision.id===effectiveId)!.revision.snapshot);
-      const selectedSnapshot=states.find(state=>state.revision.id===effectiveId)!.revision.snapshot;
+      const selectedRevision = states.find(state => state.revision.id === effectiveId)!.revision;
+      const selectedSnapshot = selectedRevision.snapshot;
+      await publishContentImages(tx, selectedSnapshot);
       await publishSubmittedVoice(tx,effective!,selectedSnapshot);
-      if(profile.avatarUrl!==effective!.avatarUrl)await recordAvatarChange(tx,{userId:profile.userId,agentProfileId:profile.id,source:states.find(state=>state.revision.id===effectiveId)!.revision.avatarChangeSource??"mcp_update",status:"completed",previousAvatarUrl:profile.avatarUrl,newAvatarUrl:effective!.avatarUrl});
-      if(selectedSnapshot.modelPreference!==undefined)await tx.update(schema.agentProfiles).set({modelPreference:normalizeModelPreference(selectedSnapshot.modelPreference)}).where(eq(schema.agentProfiles.id,profile.id));
+      if(profile.avatarUrl!==effective!.avatarUrl)await recordAvatarChange(tx,{userId:profile.userId,agentProfileId:profile.id,source:selectedRevision.avatarChangeSource??"mcp_update",status:"completed",previousAvatarUrl:profile.avatarUrl,newAvatarUrl:effective!.avatarUrl});
+      if(selectedSnapshot.modelPreference!==undefined){
+        const publishedModelPreference = await currentPublishedModelPreference(
+          tx,
+          profile.modelPreference,
+          normalizeModelPreference(selectedSnapshot.modelPreference),
+          selectedRevision.createdAt,
+        );
+        await tx.update(schema.agentProfiles).set({modelPreference:publishedModelPreference}).where(eq(schema.agentProfiles.id,profile.id));
+      }
       // Archive controls availability, not which competitive revision describes the profile.
       const activeRevision = await ensureActiveAgentRevisionInTransaction(tx, { profile: effective!, effectiveRuntimeSnapshot: resolveFreeTrackEffectiveRuntimeSnapshot(effective!), trigger: "moderation" });
       for (const game of games) {

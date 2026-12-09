@@ -115,7 +115,7 @@ test("preview rejects inaccessible replacements and stale approvals, then enforc
 });
 
 test("a draft predating consecutive migrations cannot restore its source model before the House cutoffs", async () => {
-  const finalModel = "meta-muse:muse-ember-1.0";
+  const finalModel = "meta-muse:muse-ember-1.1";
   const next = { sourceCatalogId: replacement.catalogId, replacementCatalogId: finalModel, cutoffDate: "2026-12-02" };
   try {
     setSystemTime(new Date("2026-11-24T12:00:00Z"));
@@ -127,6 +127,8 @@ test("a draft predating consecutive migrations cannot restore its source model b
     expect(saved).toEqual({ catalogId: finalModel, reasoningPolicy: "high" });
     expect(await currentPublishedModelPreference(db, saved, source, "2026-11-23T12:00:00Z")).toEqual(saved);
     expect(await currentPublishedModelPreference(db, saved, source, "2026-11-24T13:00:00Z")).toEqual(source);
+    expect(await currentPublishedModelPreference(db, saved, { catalogId: "meta-muse:muse-ember-1.0", reasoningPolicy: "high" }, "2026-12-01T00:00:00Z")).toEqual(saved);
+    expect(await currentPublishedModelPreference(db, "default", { catalogId: "meta-muse:muse-ember-1.0", reasoningPolicy: "low" }, "2026-12-01T00:00:00Z")).toEqual({ catalogId: "meta-muse:muse-ember-1.1", reasoningPolicy: "low" });
 
     setSystemTime(new Date("2026-11-26T12:00:00Z"));
     const revised = { ...change, cutoffDate: "2026-11-30" };
