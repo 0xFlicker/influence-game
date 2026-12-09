@@ -42,23 +42,39 @@ import {useOpeningAudio} from "./use-opening-audio";
 import {werewolfCueMoment} from "./werewolf-watch-model";
 import {replayMoment} from "./replay-moment";
 
-type WerewolfViewerProps = {slug: string; title?: string; audience: WerewolfAudience; onAudienceChange?: (audience:WerewolfAudience)=>void; preferenceScope?: WatchPreferenceScope; startCursor?: number; embedded?:boolean; contained?:boolean};
+type WerewolfViewerProps = {
+  slug: string;
+  title?: string;
+  audience: WerewolfAudience;
+  onAudienceChange?: (audience:WerewolfAudience)=>void;
+  preferenceScope?: WatchPreferenceScope;
+  startCursor?: number;
+  startStep?: number;
+  startCue?: string;
+  jumpRequest?: { id: number; cursor: number; step?: number; cue?: string };
+  chromeTheme?: "dark" | "light";
+  readOnlyEmbed?: boolean;
+  externalMuted?: { muted: boolean; version: number };
+  onReady?: () => void;
+  embedded?:boolean;
+  contained?:boolean;
+};
 export function WerewolfViewer(props:WerewolfViewerProps) {
   const shared = useReplayShare(props.preferenceScope !== "production");
   if (!shared.ready) return <WatchWaiting label="Preparing the player…" />;
   return <WerewolfPrepared key={props.slug} {...props} share={{state:shared.state,preferences:shared.preferences,error:shared.error}} />;
 }
-function WerewolfPrepared({slug, title, audience, onAudienceChange, preferenceScope = "viewer", startCursor, embedded = false, contained = false, share}:WerewolfViewerProps & {share:{state?:ReplayShareState;preferences?:ReplayShareState;error?:string}}) {
+function WerewolfPrepared({slug, title, audience, onAudienceChange, preferenceScope = "viewer", startCursor, startStep, startCue, jumpRequest, chromeTheme = "dark", readOnlyEmbed = false, externalMuted, onReady, embedded = false, contained = false, share}:WerewolfViewerProps & {share:{state?:ReplayShareState;preferences?:ReplayShareState;error?:string}}) {
   const [initialShare] = useState(() => share);
   const preferences = useWatchPreferences(preferenceScope, initialShare.preferences, embedded);
   const [publication] = useState(() => new Date().toISOString());
   if (initialShare.error) return <p role="alert">{initialShare.error}</p>;
   if (!preferences.ready) return <WatchWaiting label="Preparing the player…" />;
-  return <WerewolfSession contained={contained} embedded={embedded} shared={initialShare.state} startCursor={startCursor} preferences={preferences} slug={slug} title={title} initialAudience={audience} onAudienceChange={onAudienceChange} cutoff={publication} />;
+  return <WerewolfSession contained={contained} embedded={embedded} readOnlyEmbed={readOnlyEmbed} chromeTheme={chromeTheme} externalMuted={externalMuted} onReady={onReady} jumpRequest={jumpRequest} shared={initialShare.state} startCursor={startCursor} startStep={startStep} startCue={startCue} preferences={preferences} slug={slug} title={title} initialAudience={audience} onAudienceChange={onAudienceChange} cutoff={publication} />;
 }
-function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff, preferences, startCursor, embedded, contained, shared}: {slug: string; title?: string; initialAudience: WerewolfAudience; onAudienceChange?: (audience:WerewolfAudience)=>void; cutoff: string; preferences: ReturnType<typeof useWatchPreferences>; startCursor?:number; embedded:boolean; contained:boolean; shared?:ReplayShareState}) {
+function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff, preferences, startCursor, startStep, startCue, jumpRequest, chromeTheme, readOnlyEmbed, externalMuted, onReady, embedded, contained, shared}: {slug: string; title?: string; initialAudience: WerewolfAudience; onAudienceChange?: (audience:WerewolfAudience)=>void; cutoff: string; preferences: ReturnType<typeof useWatchPreferences>; startCursor?:number; startStep?:number; startCue?:string; jumpRequest?:{ id: number; cursor: number; step?: number; cue?: string }; chromeTheme: "dark" | "light"; readOnlyEmbed: boolean; externalMuted?: { muted: boolean; version: number }; onReady?: () => void; embedded:boolean; contained:boolean; shared?:ReplayShareState}) {
   const followed=useIsFollowPlayer();
-  const watch = useWerewolfWatch(slug, initialAudience, cutoff, startCursor, title, shared, embedded, followed);
+  const watch = useWerewolfWatch(slug, initialAudience, cutoff, startCursor, title, shared, embedded, followed, startStep, startCue);
   const {audience} = watch;
   const {director, snapshot, data, active} = watch;
   const frame = useRef<HTMLDivElement>(null);
@@ -87,7 +103,14 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
   },[director,data?.status]);
   const commentaryReady=useCallback(()=>werewolfCommentaryReady(director),[director]);
   const {onSpeech:onHouseSpeech,houseSpeaking,houseHolding}=useGamePlayback({id:data?.gameId ?? "",slug,kind:"werewolf"},()=>werewolfFollowPosition(playbackCue,audience),data?.players ?? [],{director,commentaryReady,concluded,revealAtMs:werewolfFollowRevealAtMs(playbackCue)});
-  const [masterMuted, setMasterMuted] = useState(true);
+  const [userMuted, setUserMuted] = useState(true);
+  const [muteOverride, setMuteOverride] = useState<{ version: number; muted: boolean } | null>(null);
+  const externalMuteVersion = externalMuted?.version ?? 0;
+  const masterMuted = muteOverride !== null && muteOverride.version === externalMuteVersion
+    ? muteOverride.muted
+    : externalMuted?.muted === true
+      ? true
+      : userMuted;
   const voice = useWatchVoice({suspended:houseHolding,masterMuted,director,gameId:data?.gameId ?? "",audience,thinking:audience === "omniscient" && thinking,live:data?.status === "in_progress",onPause:watch.pause,
     coordinate:playbackCue ? coordinateForCue(playbackCue) : null,coordinateForCue,onSpeech:onHouseSpeech});
   const ambient = useWatchMusic({navigationRevision:watch.navigationRevision, section: watch.openingCue ? null : werewolfMusic(watch.holding && data?.status === "in_progress" && cue ? cue.moment : active), playing: watch.follow && !watch.openingCue,
@@ -96,6 +119,29 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
   const openingAudio = useOpeningAudio({cue:watch.openingCue, director, playing:snapshot.isPlaying && !watch.preparing && !watch.holding,
     muted:masterMuted || preferences.musicMuted, volume:speechMusicVolume(preferences.musicVolume, voice.speaking && !voice.muted && voice.volume > 0, houseSpeaking), speed:snapshot.speed});
   const music = watch.openingCue ? openingAudio : ambient;
+  const suspendMusic = music.suspend;
+  useEffect(() => {
+    if (masterMuted) suspendMusic();
+  }, [masterMuted, suspendMusic]);
+  const readyNotifiedRef = useRef(false);
+  useEffect(() => {
+    if (!onReady || readyNotifiedRef.current || !data || watch.preparing) return;
+    readyNotifiedRef.current = true;
+    onReady();
+  }, [onReady, data, watch.preparing]);
+  const lastJumpIdRef = useRef<number | null>(null);
+  const seekWatch = watch.seek;
+  const seekOpeningWatch = watch.seekOpening;
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.id === lastJumpIdRef.current || !data) return;
+    lastJumpIdRef.current = jumpRequest.id;
+    suspendMusic();
+    if (jumpRequest.cursor <= 0) {
+      void seekOpeningWatch(0);
+    } else {
+      void seekWatch(jumpRequest.cursor, true, false, false, jumpRequest.step ?? 0, undefined, undefined, jumpRequest.cue);
+    }
+  }, [jumpRequest, data, suspendMusic, seekWatch, seekOpeningWatch]);
   const unlockMusic = (muted?: boolean) => {
     if (snapshot.isPlaying) voice.resume();
     ambient.unlock(muted); openingAudio.unlock(muted);
@@ -134,13 +180,13 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
     cast={<CastRail model={cast} onSelectPlayer={setSelected} />}
     mobileCast={<div className="shrink-0 xl:hidden"><MobileContextPanel model={cast} onSelectPlayer={id => {setSelected(id);setInspecting(true);}} /><button className="px-3 py-1 text-xs text-white/60" onClick={() => setInspecting(true)}>Player info</button></div>}
     inspector={<div role={inspecting ? "dialog" : undefined} aria-modal={inspecting || undefined} aria-label={inspecting ? "Player information" : undefined} className={inspecting ? "fixed inset-3 z-50 flex min-h-0 flex-col bg-black xl:static" : "hidden min-h-0 xl:block"}>{inspecting && <button className="shrink-0 p-3 text-right text-sm text-white/70 xl:hidden" onClick={() => setInspecting(false)}>Close player info</button>}{inspect}</div>}
-    theater={<section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-white/10 bg-black/45">
+    theater={<section className={`flex min-h-0 flex-1 flex-col overflow-hidden ${readOnlyEmbed ? "bg-black" : "rounded-lg border border-white/10 bg-black/45"}`}>
       {voice.error && <div role="alert">{voice.error}</div>}
       {watch.error && <div role="alert" className="shrink-0 p-2 text-xs text-amber-100">{watch.error} <button onClick={watch.retry}>Retry</button></div>}
       {stopError && <p role="alert" className="shrink-0 p-2 text-xs text-amber-100">{stopError}</p>}
       {(data?.status === "cancelled" || data?.status === "suspended") && <p role="status" className="shrink-0 p-2 text-xs text-amber-100">{data.status === "cancelled" ? "An operator stopped this game." : data.visualPaused ? "Paused for visual repair. An operator must resume the game." : "This game stopped after an execution error."} Committed play remains available.</p>}
       <div ref={frame} data-player-fullscreen={fullscreen.fullscreen || undefined} data-player-theater={fullscreen.theater || undefined} className="relative flex min-h-0 flex-1 flex-col bg-black text-white [color-scheme:dark]" style={fullscreen.expanded ? {position:"fixed",inset:0,width:"100vw",height:"100dvh",maxWidth:"none",maxHeight:"none",margin:0,padding:0,border:0,zIndex:1000} : undefined}>
-        {embedded && <span className="pointer-events-none absolute left-3 top-3 z-30 rounded bg-black/70 px-2 py-1 text-[10px] text-white/75">Werewolf · {audience === "omniscient" ? "Omniscient · Spoilers" : "Mystery"}</span>}
+        {embedded && !readOnlyEmbed && <span className="pointer-events-none absolute left-3 top-3 z-30 rounded bg-black/70 px-2 py-1 text-[10px] text-white/75">Werewolf · {audience === "omniscient" ? "Omniscient · Spoilers" : "Mystery"}</span>}
         <WatchClock director={director}>{elapsed => watch.openingCue ? <div className="relative min-h-0 flex-1" onClick={event => {if (!(event.target instanceof Element) || !event.target.closest("button")) director.manualAdvance();}}>
           <WerewolfOpeningFrame cue={watch.openingCue} elapsedMs={elapsed} navigationRevision={director.getNavigationRevision()} playing={snapshot.isPlaying && !watch.preparing && !watch.holding} speed={snapshot.speed} reduced={snapshot.reducedMotion} browserLoading />
           <button type="button" className="absolute right-4 top-4 rounded border border-white/20 bg-black/60 px-3 py-2 text-xs text-white/80" onClick={() => {music.suspend(); void watch.seek(1);}}>Skip opening</button>
@@ -149,7 +195,7 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
         </WatchThinking>}</WatchClock>
         {watch.preparing && <p role="status" className="absolute right-3 top-2 text-xs text-white/40">Preparing…</p>}
         {!embedded && active?.entry.kind === "result" && <Link className="self-center rounded-lg border border-white/20 px-4 py-2 text-sm text-white" href={gameResultsHref(slug)}>View final results</Link>}
-        <div data-replay-controls className="shrink-0 border-t border-white/5 bg-black/70 px-1 py-2 sm:px-3">
+        <div data-replay-controls className={`shrink-0 border-t ${fullscreen.expanded ? "border-white/5 bg-black/70" : chromeTheme === "light" ? "border-black/10 bg-[#f7f6f3] text-zinc-900 [color-scheme:light]" : "border-white/5 bg-black/70"} ${readOnlyEmbed ? "px-2 py-1.5 sm:px-3" : "px-1 py-2 sm:px-3"}`}>
           <WatchTransport audience={data ? {value:audience,onChange:next => {setTranscript(false);setInspecting(false);void watch.switchAudience(next,thinking).then(changed => {
             if (!changed) return;
             onAudienceChange?.(next);
@@ -161,11 +207,11 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
               for (const [name,value] of prior.searchParams) if (!["audience","cursor","cue","t","speed","thinking","muted","volume"].includes(name)) updated.searchParams.append(name,value);
               window.history.replaceState(window.history.state,"",`${updated.pathname}${updated.search}${updated.hash}`);
             }
-          });}} : undefined} getShareHref={() => {
+          });}} : undefined} getShareHref={readOnlyEmbed ? undefined : () => {
             const current = director.getActiveCue();
             const href = current && !isOpeningCue(current) ? werewolfMomentHref(slug,audience,current.moment.cursor) : gameReplayHref(slug,undefined,audience);
             return current ? replayShareHref(href,current.key,director.getTimelineElapsedBaseMs(),director.getSnapshot().speed,{...preferences,thinking:audience === "omniscient" && thinking}) : href;
-          }} fullscreen={fullscreen.fullscreen} theater={fullscreen.theater} theaterButton={fullscreen.theaterButton} toggleTheater={fullscreen.toggleTheater} fullscreenButton={fullscreen.button} toggleFullscreen={fullscreen.toggle} fullscreenError={fullscreen.error} isPlaying={watch.follow} togglePlay={toggle} audio={{muted:masterMuted,onMute:() => {setMasterMuted(!masterMuted);unlockMusic(!masterMuted || preferences.musicMuted);}}}
+          }} theme={fullscreen.expanded ? "dark" : chromeTheme} hideTheater={readOnlyEmbed} touchTargets={readOnlyEmbed} fullscreen={fullscreen.fullscreen} theater={fullscreen.theater} theaterButton={fullscreen.theaterButton} toggleTheater={fullscreen.toggleTheater} fullscreenButton={fullscreen.button} toggleFullscreen={fullscreen.toggle} fullscreenError={fullscreen.error} isPlaying={watch.follow} togglePlay={toggle} audio={{muted:masterMuted,onMute:() => {const nextMuted = !masterMuted; setUserMuted(nextMuted); setMuteOverride({version:externalMuteVersion, muted:nextMuted}); unlockMusic(nextMuted || preferences.musicMuted);}}}
           voice={voice.available ? {muted:voice.muted,volume:voice.volume,onMute:() => voice.setMuted(!voice.muted),onVolume:voice.setVolume} : undefined}
           music={{muted:preferences.musicMuted,volume:preferences.musicVolume,status:music.status,onMute:() => {preferences.setMusicMuted(!preferences.musicMuted);unlockMusic(masterMuted || !preferences.musicMuted);},onVolume:preferences.setMusicVolume,retry:() => unlockMusic(masterMuted || preferences.musicMuted)}} onScrubStart={() => {ambient.beginScrub(); openingAudio.beginScrub();}} onScrubEnd={() => {ambient.endScrub(); openingAudio.endScrub();}} speed={snapshot.speed} onSpeed={value => director.setSpeed(value)} goToBeginning={() => {music.restart(); void watch.seekOpening(0);}} goToPrevScene={() => adjacent(-1,"scene")} onSeek={frame => {const target = timeline.target(frame); if (target) {music.suspend();return watch.seekTiming(target.key, target.elapsedMs);}}} timeline={timeline} goToNextScene={() => adjacent(1,"scene")} goToEnd={() => {music.suspend(); if (data?.status === "in_progress") watch.goLive(); else seek(data?.latestCursor ?? 1);}} live={data?.status === "in_progress"} cursor={watch.scrubPosition} count={watch.scrubCount} settings={!embedded && <div className="flex flex-col items-start gap-3 text-sm text-white/80">
         {active?.snapshot.outcome ? <Link href={gameResultsHref(slug)}>View results · Spoilers</Link> : null}

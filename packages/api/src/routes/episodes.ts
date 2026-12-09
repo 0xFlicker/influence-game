@@ -31,7 +31,7 @@ export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions
         "episode",
         storeOptions,
       );
-      if (cached) {
+      if (cached && (cached.payload.media.status !== "ready" || typeof cached.payload.media.publishedAt === "string")) {
         c.header(PROJECTION_HEADER, "hit");
         c.header(DATABASE_STATE_HEADER, "bypassed");
         return c.json(cached.payload);

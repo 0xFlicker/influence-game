@@ -1,5 +1,5 @@
 import { Hydrated, loadPayloads } from "./payload-storage.js";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, isNotNull } from "drizzle-orm";
 import type {
   PostgameMediaArtifactMetadata,
   PostgameMediaStatus,
@@ -7,6 +7,7 @@ import type {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
+import { publicGameFilter } from "./game-visibility.js";
 
 export type { PostgameMediaArtifactMetadata } from "../db/schema.js";
 
@@ -35,6 +36,7 @@ export type PublicPostgameMediaRead =
       status: "ready";
       renderVersion: number;
       durationSeconds: number;
+      publishedAt: string;
       preview: PostgameMediaArtifactMetadata["preview"];
       video: {
         url: string;
@@ -105,11 +107,38 @@ export type AdminPostgameMediaRead =
       };
     };
 
+export type PublicPostgameTrailerIndexItem = {
+  slug: string;
+  gameKind: "influence" | "werewolf";
+  gameTitle: string;
+  media: Pick<
+    Extract<PublicPostgameMediaRead, { status: "ready" }>,
+    "status" | "durationSeconds" | "publishedAt" | "preview" | "video" | "poster"
+  >;
+};
+
+export interface PublicPostgameTrailerIndexRead {
+  schemaVersion: typeof SCHEMA_VERSION;
+  trailers: PublicPostgameTrailerIndexItem[];
+}
+
 export async function getPublicPostgameMedia(
   db: Pick<DrizzleDB, "select">,
   gameId: string,
 ): Promise<PublicPostgameMediaRead> {
-  const row = await loadPostgameMedia(db, gameId);
+  const [row] = await db.select({
+    status: schema.gamePostgameMedia.status,
+    currentReadyRenderVersion: schema.gamePostgameMedia.currentReadyRenderVersion,
+    currentReadyDurationMs: schema.gamePostgameMedia.currentReadyDurationMs,
+    currentReadyArtifactMetadata: schema.gamePostgameMedia.currentReadyArtifactMetadata,
+    currentReadyPublishedAt: schema.gamePostgameMedia.currentReadyPublishedAt,
+  })
+    .from(schema.gamePostgameMedia)
+    .where(and(
+      eq(schema.gamePostgameMedia.gameId, gameId),
+      eq(schema.gamePostgameMedia.mediaType, MEDIA_TYPE),
+    ))
+    .limit(1);
   if (!row) return publicState("not_requested");
 
   const currentReady = publicCurrentReady(row);
@@ -117,6 +146,68 @@ export async function getPublicPostgameMedia(
   if (row.status === "ready") return publicState("failed");
 
   return publicState(publicStatusFor(row.status));
+}
+
+/**
+ * Public, completed games with a ready published trailer; used for crawlable
+ * indexes and S3 public read projections. Reads only PostgreSQL metadata
+ * columns without hydrating private render snapshots from object storage.
+ */
+export async function listPublicPostgameTrailers(
+  db: Pick<DrizzleDB, "select">,
+): Promise<PublicPostgameTrailerIndexRead> {
+  const rows = await db.select({
+    slug: schema.games.slug,
+    gameKind: schema.games.gameKind,
+    episodeTitle: schema.gameEpisodePresentations.title,
+    currentReadyRenderVersion: schema.gamePostgameMedia.currentReadyRenderVersion,
+    currentReadyDurationMs: schema.gamePostgameMedia.currentReadyDurationMs,
+    currentReadyArtifactMetadata: schema.gamePostgameMedia.currentReadyArtifactMetadata,
+    currentReadyPublishedAt: schema.gamePostgameMedia.currentReadyPublishedAt,
+  })
+    .from(schema.games)
+    .innerJoin(schema.gamePostgameMedia, and(
+      eq(schema.gamePostgameMedia.gameId, schema.games.id),
+      eq(schema.gamePostgameMedia.mediaType, MEDIA_TYPE),
+    ))
+    .leftJoin(
+      schema.gameEpisodePresentations,
+      eq(schema.gameEpisodePresentations.gameId, schema.games.id),
+    )
+    .where(and(
+      publicGameFilter(),
+      eq(schema.games.status, "completed"),
+      isNotNull(schema.gamePostgameMedia.currentReadyRenderVersion),
+      isNotNull(schema.gamePostgameMedia.currentReadyDurationMs),
+      isNotNull(schema.gamePostgameMedia.currentReadyArtifactMetadata),
+      isNotNull(schema.gamePostgameMedia.currentReadyPublishedAt),
+    ))
+    .orderBy(asc(schema.games.slug));
+
+  const trailers: PublicPostgameTrailerIndexItem[] = [];
+  for (const row of rows) {
+    if (row.gameKind !== "influence" && row.gameKind !== "werewolf") continue;
+    const media = publicCurrentReady(row);
+    if (!media) continue;
+    trailers.push({
+      slug: row.slug,
+      gameKind: row.gameKind,
+      gameTitle: row.episodeTitle?.trim() || row.slug,
+      media: {
+        status: media.status,
+        durationSeconds: media.durationSeconds,
+        publishedAt: media.publishedAt,
+        preview: media.preview,
+        video: media.video,
+        poster: media.poster,
+      },
+    });
+  }
+
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    trailers,
+  };
 }
 
 export async function getAdminPostgameMedia(
@@ -229,12 +320,19 @@ function publicStatusFor(status: PostgameMediaStatus): Exclude<PublicPostgameMed
 }
 
 function publicCurrentReady(
-  row: Hydrated<typeof schema.gamePostgameMedia.$inferSelect>,
+  row: Pick<
+    typeof schema.gamePostgameMedia.$inferSelect,
+    | "currentReadyRenderVersion"
+    | "currentReadyDurationMs"
+    | "currentReadyArtifactMetadata"
+    | "currentReadyPublishedAt"
+  >,
 ): Extract<PublicPostgameMediaRead, { status: "ready" }> | null {
   if (
     row.currentReadyRenderVersion === null
     || row.currentReadyDurationMs === null
     || row.currentReadyArtifactMetadata === null
+    || row.currentReadyPublishedAt === null
   ) {
     return null;
   }
@@ -248,6 +346,7 @@ function publicCurrentReady(
     status: "ready",
     renderVersion: row.currentReadyRenderVersion,
     durationSeconds: row.currentReadyDurationMs / 1_000,
+    publishedAt: row.currentReadyPublishedAt,
     preview: artifacts.preview,
     video: {
       url: resolvePublicObjectDeliveryUrl(artifacts.video.publicUrl),

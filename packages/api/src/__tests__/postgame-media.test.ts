@@ -10,6 +10,7 @@ import { schema } from "../db/index.js";
 import {
   getAdminPostgameMedia,
   getPublicPostgameMedia,
+  listPublicPostgameTrailers,
   type PostgameMediaArtifactMetadata,
 } from "../services/postgame-media.js";
 import { insertGame } from "./durable-run-test-utils.js";
@@ -114,6 +115,7 @@ describe("postgame media read models", () => {
       status: "ready",
       renderVersion: 1,
       durationSeconds: 19.8,
+      publishedAt: "2026-07-09T20:00:00.000Z",
       preview: {
         title: "House Highlights",
         description: "The game, cut by The House.",
@@ -272,6 +274,66 @@ describe("postgame media read models", () => {
       diagnostics: { uploadUrl: "[redacted]", retryable: true },
     });
     expect(JSON.stringify(adminRead)).not.toContain("X-Amz-Signature");
+  });
+
+  test("public media reads and trailer index do not hydrate private renderInputSnapshot payloads", async () => {
+    const gameId = await insertCompletedGame(db, "media-no-snapshot-hydration");
+    await db.insert(schema.gameEpisodePresentations).values({
+      gameId,
+      title: "Glass House Reckoning",
+      description: "Eight strangers test each other's promises.",
+      status: "ready",
+    });
+    const artifacts = artifactFixture("v2");
+    const publishedAt = "2026-11-29T12:34:56.000Z";
+    // Point renderInputSnapshot at a missing private-payload-v1 key; loadPayloads would throw.
+    await db.insert(schema.gamePostgameMedia).values({
+      gameId,
+      mediaType: "house_highlights_trailer",
+      status: "ready",
+      renderVersion: 2,
+      renderDurationMs: 24_400,
+      renderInputSnapshot: {
+        storage: "private-payload-v1",
+        key: `payloads/v1/json-gzip/${"0".repeat(64)}`,
+        codec: "json-gzip",
+        sha256: "0".repeat(64),
+        byteLength: 128,
+        storedSha256: "1".repeat(64),
+        storedByteLength: 96,
+      },
+      renderInputSnapshotHash: `sha256:${"0".repeat(64)}`,
+      renderInputSnapshotVersion: 2,
+      artifactVersion: "rv_missing_snapshot",
+      rendererVersion: "remotion-v1",
+      timingContractVersion: "house-highlights-trailer-timing-v1",
+      musicAssetId: "golden-verdict-max",
+      currentReadyRenderVersion: 2,
+      currentReadyDurationMs: 24_400,
+      currentReadyArtifactMetadata: artifacts,
+      currentReadyPublishedAt: publishedAt,
+    });
+
+    const single = await getPublicPostgameMedia(db, gameId);
+    expect(single).toMatchObject({
+      status: "ready",
+      renderVersion: 2,
+      durationSeconds: 24.4,
+      publishedAt,
+    });
+
+    const index = await listPublicPostgameTrailers(db);
+    expect(index.trailers).toHaveLength(1);
+    expect(index.trailers[0]).toMatchObject({
+      slug: "media-no-snapshot-hydration",
+      gameKind: "influence",
+      gameTitle: "Glass House Reckoning",
+      media: {
+        status: "ready",
+        durationSeconds: 24.4,
+        publishedAt,
+      },
+    });
   });
 });
 

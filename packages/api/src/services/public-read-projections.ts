@@ -39,6 +39,10 @@ import { getNextDailyFreeDrawAt, getNextFreeGameTime } from "./free-game-schedul
 import { getRedactedKernelHealth } from "./game-kernel-health.js";
 import { isViewerGame, publicGameFilter, storedGameVisibility } from "./game-visibility.js";
 import {
+  listPublicPostgameTrailers,
+  type PublicPostgameTrailerIndexItem,
+} from "./postgame-media.js";
+import {
   getPublicSeasonDashboard,
   getPublicSeasonGames,
   listPublicSeasons,
@@ -633,6 +637,12 @@ export interface PublicSeasonsIndexSnapshot {
   seasons: PublicSeasonIdentity[];
 }
 
+export interface PublicPostgameTrailersIndexSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  trailers: PublicPostgameTrailerIndexItem[];
+}
+
 export type PublicSeasonDashboardWithEnrollment = PublicSeasonDashboard & {
   enrollment: Awaited<ReturnType<typeof readSeasonEnrollment>>;
 };
@@ -735,6 +745,7 @@ export interface ProjectionReadResult<T> {
 
 export const PROJECTION_KEYS = {
   seasonsIndex: "seasons/index.json",
+  postgameTrailersIndex: "postgame-trailers/index.json",
   seasonsDefaultBundle: "seasons/default-bundle.json",
   seasonBundleBySlug: (slug: string) => `seasons/by-slug/${slug}.json`,
   gamesOverviewDefault: "games/overview/default.json",
@@ -1166,6 +1177,28 @@ function isSeasonsIndexSnapshot(value: unknown): value is PublicSeasonsIndexSnap
   return record.schemaVersion === 1 && Array.isArray(record.seasons);
 }
 
+function isPostgameTrailersIndexSnapshot(
+  value: unknown,
+): value is PublicPostgameTrailersIndexSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    record.schemaVersion === 1
+    && Array.isArray(record.trailers)
+    && record.trailers.every((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+      const item = entry as Record<string, unknown>;
+      const media = item.media as Record<string, unknown> | undefined;
+      return (
+        typeof item.slug === "string"
+        && (item.gameKind === "influence" || item.gameKind === "werewolf")
+        && typeof item.gameTitle === "string"
+        && Boolean(media && typeof media === "object" && media.status === "ready" && typeof media.publishedAt === "string")
+      );
+    })
+  );
+}
+
 function isSeasonBundleSnapshot(value: unknown): value is PublicSeasonBundleSnapshot {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
@@ -1210,6 +1243,67 @@ export interface ReadProjectionOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   now?: () => Date;
   store?: PublicProjectionStore;
+}
+
+export async function buildPublicPostgameTrailersSnapshot(
+  db: Pick<DrizzleDB, "select">,
+  now = new Date(),
+): Promise<PublicPostgameTrailersIndexSnapshot> {
+  const index = await listPublicPostgameTrailers(db);
+  return {
+    schemaVersion: 1,
+    generatedAt: now.toISOString(),
+    trailers: index.trailers,
+  };
+}
+
+export async function readPublicPostgameTrailersSnapshot(
+  db: DrizzleDB,
+  options: ReadProjectionOptions = {},
+): Promise<ProjectionReadResult<PublicPostgameTrailersIndexSnapshot>> {
+  const store = options.store ?? activePublicProjectionStore();
+  const cached = await tryStoreGetJson(
+    store,
+    PROJECTION_KEYS.postgameTrailersIndex,
+    isPostgameTrailersIndexSnapshot,
+  );
+  if (cached) {
+    const body = JSON.stringify(cached);
+    return {
+      data: cached,
+      body,
+      etag: computeProjectionEtag(body),
+      source: "hit",
+      dbState: "bypassed",
+      cacheablePublic: true,
+    };
+  }
+
+  const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  const now = options.now?.() ?? new Date();
+  const buildAndPersist = async (readDb: Pick<DrizzleDB, "select">) => {
+    const snapshot = await buildPublicPostgameTrailersSnapshot(readDb, now);
+    const { body, etag } = await tryStorePutJson(
+      store,
+      PROJECTION_KEYS.postgameTrailersIndex,
+      snapshot,
+    );
+    return { snapshot, body, etag };
+  };
+  const built = store.backend !== "disabled"
+    ? await withSnapshotProjectionLock(db, "postgame-trailers-index", (tx) =>
+        buildAndPersist(tx as unknown as Pick<DrizzleDB, "select">),
+      )
+    : await buildAndPersist(db);
+
+  return {
+    data: built.snapshot,
+    body: built.body,
+    etag: built.etag,
+    source: "miss",
+    dbState,
+    cacheablePublic: true,
+  };
 }
 
 export async function readPublicSeasonsIndexSnapshot(
@@ -1866,6 +1960,16 @@ export async function refreshPublicProjectionsForTransition(
     });
   };
 
+  const refreshPostgameTrailers = async () => {
+    await withSnapshotProjectionLock(db, "postgame-trailers-index", async (tx) => {
+      const trailers = await buildPublicPostgameTrailersSnapshot(
+        tx as unknown as Pick<DrizzleDB, "select">,
+        now,
+      );
+      await put(PROJECTION_KEYS.postgameTrailersIndex, trailers);
+    });
+  };
+
   const refreshLeaderboard = async () => {
     await withSnapshotProjectionLock(db, "leaderboard-global", async (tx) => {
       const leaderboard = await buildPublicLeaderboardSnapshot(tx as unknown as DrizzleDB, now);
@@ -1961,8 +2065,9 @@ export async function refreshPublicProjectionsForTransition(
         updatedKeys.push(...collectionKeys);
       }
       if (transition.kind === "all") {
-        const [, defs] = await Promise.all([
+        const [, , defs] = await Promise.all([
           refreshLeaderboard(),
+          refreshPostgameTrailers(),
           buildPublicAwardDefinitionsSnapshot(db, now),
         ]);
         await put(PROJECTION_KEYS.awardDefinitions, defs);
@@ -2072,9 +2177,10 @@ export async function refreshPublicProjectionsForTransition(
         buildPublicQueueSnapshot(db, now),
       ]);
 
-      const [, , collectionKeys] = await Promise.all([
+      const [, , , collectionKeys] = await Promise.all([
         refreshGamesOverview(),
         refreshRecentlyFinished(),
+        refreshPostgameTrailers(),
         refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
       ]);
       updatedKeys.push(...collectionKeys);

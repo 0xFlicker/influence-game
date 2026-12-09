@@ -2,6 +2,10 @@ import type { NextConfig } from "next";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { withPostHogConfig } from "@posthog/nextjs-config";
+import {
+  buildEmbedReplayFrameAncestorsCsp,
+  buildLegacyPlayerCardFrameAncestorsCsp,
+} from "./src/lib/embed-origins";
 
 const nextConfig: NextConfig = {
   // Social clients must see launch metadata in the initial head, including unknown
@@ -33,11 +37,45 @@ const nextConfig: NextConfig = {
     return [{ source: "/favicon.ico", destination: "/logo.png", permanent: true }];
   },
   async headers() {
-    return [{source:"/embed/:path*",headers:[
-      {key:"Content-Security-Policy",value:"frame-ancestors 'self' https://x.com https://*.x.com https://twitter.com https://*.twitter.com"},
-      {key:"X-Robots-Tag",value:"noindex, nofollow"},
-      {key:"Referrer-Policy",value:"strict-origin-when-cross-origin"},
-    ]}];
+    const extraOrigins = process.env.EMBED_FRAME_ANCESTORS;
+    const replayEmbedHeaders = [
+      { key: "Content-Security-Policy", value: buildEmbedReplayFrameAncestorsCsp(extraOrigins) },
+      { key: "X-Robots-Tag", value: "noindex, nofollow" },
+      { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+    ];
+    const legacyEmbedHeaders = [
+      { key: "Content-Security-Policy", value: buildLegacyPlayerCardFrameAncestorsCsp(extraOrigins) },
+      { key: "X-Robots-Tag", value: "noindex, nofollow" },
+      { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+    ];
+    return [
+      {
+        // Protect all non-embed pages against clickjacking. Exclude /embed/*,
+        // static Next assets, proxied API paths, and /discord/callback (which
+        // sets its own strict script-hash CSP + X-Frame-Options).
+        source: "/((?!embed(?:/|$)|discord/callback(?:/|$)|_next(?:/|$)|api(?:/|$)).*)",
+        headers: [
+          { key: "X-Frame-Options", value: "DENY" },
+          { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
+        ],
+      },
+      {
+        source: "/embed/:path*",
+        headers: legacyEmbedHeaders,
+      },
+      {
+        source: "/embed",
+        headers: replayEmbedHeaders,
+      },
+      {
+        source: "/embed/games/:slug/replay",
+        headers: replayEmbedHeaders,
+      },
+      {
+        source: "/embed/featured",
+        headers: replayEmbedHeaders,
+      },
+    ];
   },
   // Proxy /api/* to the API server in dev/test (in production Caddy handles this).
   // Uses API_BACKEND_URL (not NEXT_PUBLIC_API_URL) to avoid self-referencing loops.
