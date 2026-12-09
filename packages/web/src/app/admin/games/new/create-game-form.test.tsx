@@ -57,7 +57,7 @@ describe("new game form", () => {
     const mounted = await act(async () => render(<CreateGameForm initialKind={initialKind} />));
 
     const primary = mounted.getByRole("combobox", { name: "Primary model" }) as HTMLInputElement;
-    fireEvent.click(primary);
+    fireEvent.focus(primary);
     const choices = within(mounted.getByRole("listbox", { name: "Primary model" }));
     fireEvent.input(primary, { target: { value: "haiku" } });
     expect(choices.getByRole("option").getAttribute("aria-disabled")).toBe("true");

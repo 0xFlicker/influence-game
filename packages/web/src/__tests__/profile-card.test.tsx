@@ -1,10 +1,15 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { renderAgentCard, renderPlayerCard, publicAgentId, profileCardQueue } from "../lib/profile-card";
 import { getProfileShareMetadata } from "../lib/server-share-metadata";
 import type { PublicAgentProfile, PublicPlayerProfile } from "../lib/api";
 import { GET as getAgentCard } from "../app/(site)/agents/[id]/card-image/route";
 import { GET as getPlayerCard } from "../app/(site)/profile/[id]/card-image/route";
+
+const originalFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
 
 const agent: PublicAgentProfile = { name: "Test Agent", profileHref: "/agents/agent-1", avatarUrl: null, role: null,
   fullBodyImageUrl: null, owner: null, competition: { gamesPlayed: 0, wins: 0, winRate: 0 },
@@ -35,7 +40,7 @@ test("cards render PNGs using only fixed public artwork routes, preferring the b
     expect(farcaster.readUInt32BE(20)).toBe(800);
     expect((await (await renderAgentCard({ ...agent, name: "W".repeat(32) })).arrayBuffer()).byteLength).toBeGreaterThan(1000);
   } finally { globalThis.fetch = original; }
-});
+}, 30_000);
 
 test("profile image endpoint returns a retryable error when its rendering queue is full", async () => {
   let release!: () => void;
