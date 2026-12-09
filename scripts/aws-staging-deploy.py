@@ -657,11 +657,31 @@ def prepare_promotion_request(
     }
 
 
+def sanitize_commit_subject(raw: str, max_len: int = 72) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f`${}]+", " ", raw or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned
+
+
+def format_approval_label(candidate_sha: str, request_artifact: str, candidate_subject: str = "") -> str:
+    require(bool(SHA_RE.fullmatch(candidate_sha)), "invalid CANDIDATE_SHA")
+    require(bool(ARTIFACT_NAME_RE.fullmatch(request_artifact)), "invalid REQUEST_ARTIFACT")
+    short_sha = candidate_sha[:8]
+    subject = sanitize_commit_subject(candidate_subject)
+    if subject:
+        return f"{short_sha} - {subject} ({request_artifact})"
+    return f"{short_sha} ({request_artifact})"
+
+
 def dispatch_approval_request(env: dict[str, str], *, api=gh_api) -> dict[str, str]:
     e2e_run_id = (env.get("E2E_RUN_ID") or "").strip()
     e2e_run_attempt = (env.get("E2E_RUN_ATTEMPT") or "").strip()
     request_artifact = (env.get("REQUEST_ARTIFACT") or "").strip()
     request_digest = (env.get("REQUEST_DIGEST") or "").strip()
+    candidate_sha = (env.get("CANDIDATE_SHA") or "").strip()
+    candidate_subject = (env.get("CANDIDATE_SUBJECT") or "").strip()
     require(bool(POS_INT_RE.fullmatch(e2e_run_id)), "invalid E2E_RUN_ID")
     require(bool(POS_INT_RE.fullmatch(e2e_run_attempt)), "invalid E2E_RUN_ATTEMPT")
     require(
@@ -670,17 +690,27 @@ def dispatch_approval_request(env: dict[str, str], *, api=gh_api) -> dict[str, s
     )
     require(bool(DIGEST_RE.fullmatch(request_digest)), "invalid REQUEST_DIGEST")
 
+    client_payload: dict[str, int | str] = {
+        "e2e_run_id": int(e2e_run_id),
+        "e2e_run_attempt": int(e2e_run_attempt),
+        "request_artifact": request_artifact,
+        "request_digest": request_digest,
+    }
+    if candidate_sha:
+        require(bool(SHA_RE.fullmatch(candidate_sha)), "invalid CANDIDATE_SHA")
+        client_payload["candidate_sha"] = candidate_sha
+        client_payload["candidate_label"] = format_approval_label(
+            candidate_sha,
+            request_artifact,
+            candidate_subject,
+        )
+
     api(
         f"{INFLUENCE_REPO}/dispatches",
         method="POST",
         payload={
             "event_type": AWS_APPROVAL_EVENT_TYPE,
-            "client_payload": {
-                "e2e_run_id": int(e2e_run_id),
-                "e2e_run_attempt": int(e2e_run_attempt),
-                "request_artifact": request_artifact,
-                "request_digest": request_digest,
-            },
+            "client_payload": client_payload,
         },
     )
     actions_url = "https://github.com/0xFlicker/influence-game/actions/workflows/aws-production-approval.yml"
@@ -789,6 +819,21 @@ def verify_promotion_request(
     require(actual_digest == request_digest, "promotion request content digest mismatch")
     req = json.loads(body.decode("utf-8"))
     validate_promotion_request_schema(req, expected_e2e_run_id=e2e_run_id, expected_e2e_run_attempt=e2e_run_attempt)
+
+    expected_candidate_sha = (env.get("CANDIDATE_SHA") or "").strip()
+    if expected_candidate_sha:
+        require(bool(SHA_RE.fullmatch(expected_candidate_sha)), "invalid dispatch CANDIDATE_SHA")
+        require(
+            req["candidate_sha"] == expected_candidate_sha,
+            "dispatch candidate_sha does not match immutable promotion request",
+        )
+    expected_candidate_label = (env.get("CANDIDATE_LABEL") or "").strip()
+    if expected_candidate_label:
+        require(
+            expected_candidate_label.startswith(req["candidate_sha"][:8])
+            and expected_candidate_label.endswith(f"({request_artifact})"),
+            "dispatch candidate_label does not match immutable promotion request",
+        )
 
     # Bind the promoted candidate, migration set, and every image digest to the
     # immutable staging deployment receipt from falsefloor/infra.

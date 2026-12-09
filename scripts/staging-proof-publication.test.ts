@@ -97,13 +97,36 @@ test('actual release-scope command excludes only the policy test, while policy e
 
 test('ordinary staging activates only after successful source CI and verified mirror', () => {
   const release = Bun.YAML.parse(readFileSync('.github/workflows/staging-release.yml', 'utf8'));
+  const approval = Bun.YAML.parse(readFileSync('.github/workflows/aws-production-approval.yml', 'utf8'));
   expect(release.on.workflow_run).toEqual({ workflows: ['CI'], types: ['completed'], branches: ['main'] });
+  expect(release.on.workflow_dispatch).toEqual({
+    inputs: {
+      force_redeploy: {
+        description: expect.any(String),
+        type: 'boolean',
+        default: false,
+      },
+    },
+  });
+  for (const job of Object.values(release.jobs) as Array<{ steps?: Step[] }>) {
+    for (const step of job.steps ?? []) {
+      if (step.run) expect(spawnSync('bash', ['-n'], { input: step.run.replace(/\$\{\{[\s\S]*?\}\}/g, 'VALUE'), encoding: 'utf8' }).status).toBe(0);
+    }
+  }
   const guard = release.jobs.release.if;
   const source = { conclusion: 'success', head_branch: 'main', head_repository: { id: 1183905474 } };
-  const allowedRelease = (workflowRun: typeof source, repo = '1183905474') => Boolean(new Function('github', `return (${guard});`)({
-    repository_id: repo, repository_owner_id: '97764360', event: { workflow_run: workflowRun },
+  const allowedRelease = (
+    workflowRun: typeof source,
+    repo = '1183905474',
+    eventName = 'workflow_run',
+    ref = 'refs/heads/main',
+  ) => Boolean(new Function('github', `return (${guard});`)({
+    repository_id: repo, repository_owner_id: '97764360', ref, event_name: eventName, event: { workflow_run: workflowRun },
   }));
   expect(allowedRelease(source)).toBe(true);
+  expect(allowedRelease(source, '1183905474', 'workflow_dispatch', 'refs/heads/main')).toBe(true);
+  expect(allowedRelease(source, '1183905474', 'workflow_dispatch', 'refs/heads/feature')).toBe(false);
+  expect(allowedRelease(source, 'fork', 'workflow_dispatch', 'refs/heads/main')).toBe(false);
   expect(allowedRelease({ ...source, conclusion: 'failure' })).toBe(false);
   expect(allowedRelease({ ...source, head_branch: 'proof/staging-render-one' })).toBe(false);
   expect(allowedRelease({ ...source, head_repository: { id: 1 } })).toBe(false);
@@ -148,6 +171,9 @@ test('ordinary staging activates only after successful source CI and verified mi
   expect(trigger).toContain('batch_admission_receipt_digest: process.env.BATCH_ADMISSION_RECEIPT_DIGEST');
   expect(JSON.stringify(release.jobs['trigger-deploy'].env)).not.toContain('github.run_id');
   expect(JSON.stringify(release.jobs.release.steps)).not.toContain('workflow_run.head_sha');
+  expect(approval['run-name']).toContain('github.event.client_payload.candidate_label');
+  expect(approval.jobs.validate.env.CANDIDATE_SHA).toBe('${{ github.event.client_payload.candidate_sha }}');
+  expect(approval.jobs['approve-and-promote'].env.CANDIDATE_SHA).toBe('${{ github.event.client_payload.candidate_sha }}');
   expect(ci.jobs['trigger-deploy']).toBeUndefined();
 });
 
