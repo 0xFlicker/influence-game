@@ -1,4 +1,5 @@
 import { parseProviderImageUri } from "./provider-images";
+import { normalizeProviderSafetyId } from "./provider-safety-id";
 import { providerDeadlineSignal, requestDeadlineError } from "./provider-deadline";
 import { compactionOrientation, compactInvocation, contextSourceHash, contextComponentHashes, contextSummaryArtifact, ContextSourceConflictError, CONTEXT_SUMMARY_INSTRUCTIONS, CONTEXT_MAX_REVISIONS } from "./context-adaptation";
 import { audioDeliveryGuidance } from "./audio-delivery";
@@ -692,12 +693,14 @@ export class XaiProviderAdapter extends OpenAICompatibleAdapter {
     const compatibility = this.validate(invocation, runtime);
     if (!compatibility.compatible) throw new Error(compatibility.reason);
     const effort = requestedReasoningEffort(invocation, runtime);
+    const safetyIdentifier = normalizeProviderSafetyId(invocation.safetyIdentifier ?? runtime.safetyIdentifier);
     return { transport: "xai.responses", body: {
       model: runtime.modelId,
       input: invocation.messages.flatMap(responseInputItems),
       max_output_tokens: invocation.outputTokenLimit,
       store: false,
       include: ["reasoning.encrypted_content"],
+      ...(safetyIdentifier && { safety_identifier: safetyIdentifier }),
       ...(effort && { reasoning: { effort } }),
       ...(invocation.tools?.length && {
         tools: invocation.tools.map((tool) => ({
@@ -981,12 +984,16 @@ export function compileOpenAIResponsesRequest(
         || message.nativeAssistantTurn?.transport === "meta-muse.responses"
         || message.nativeAssistantTurn?.transport === "xai.responses",
     );
+  const safetyIdentifier = normalizeProviderSafetyId(invocation.safetyIdentifier ?? runtime.safetyIdentifier);
   const body: Record<string, unknown> = {
     model: runtime.modelId,
     input,
     ...(instructions && { instructions }),
     max_output_tokens: maxOutputTokens,
     store: false,
+    ...(safetyIdentifier && (runtime.providerProfileId === "openai" || runtime.providerProfileId === "meta-muse") && {
+      safety_identifier: safetyIdentifier,
+    }),
     ...(hasResponsesToolContinuity && runtime.modelCapabilities.supportsReasoningEffort && {
       include: ["reasoning.encrypted_content"],
     }),
@@ -1043,9 +1050,13 @@ export function compileChatCompletionsRequest(
 ): ChatCompletionCreateParamsNonStreaming {
   assertImageInvocation(invocation, runtime);
   assertToolMessageSequence(invocation.messages);
+  const safetyIdentifier = normalizeProviderSafetyId(invocation.safetyIdentifier ?? runtime.safetyIdentifier);
   const body: Record<string, unknown> = {
     model: runtime.modelId,
     messages: invocation.messages.map(chatMessage),
+    ...(safetyIdentifier && runtime.providerProfileId === "openai" && {
+      safety_identifier: safetyIdentifier,
+    }),
   };
   const reasoningEffort = requestedReasoningEffort(
     invocation,

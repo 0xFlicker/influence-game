@@ -1,3 +1,5 @@
+import type { ChatCompletionCreateParamsNonStreaming } from "openai/resources/chat/completions";
+import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import type { OpenAIBudgetGenerationLlm } from "../lib/openai-budget-generation-llm.js";
 import { NAME_POOL_COUNTRIES } from "./generated-agent-names.js";
 import { decodeGenerationOutput } from "./generation-output-error.js";
@@ -36,18 +38,21 @@ export function decodeAgentNamingCues(document: string, userText: readonly strin
 }
 
 export async function resolveAgentNamingCountries(
-  llm: OpenAIBudgetGenerationLlm, userText: readonly string[], attempt: TextProviderAttempt, signal?: AbortSignal,
+  llm: OpenAIBudgetGenerationLlm, userText: readonly string[], attempt: TextProviderAttempt, signal?: AbortSignal, safetyIdentifier?: string,
 ): Promise<string[]> {
   if (userText.length === 0) return [];
-  const response = await attempt(() => llm.client.chat.completions.create({
+  const safetyId = normalizeProviderSafetyId(safetyIdentifier);
+  const request = {
     model: llm.modelId, service_tier: "default", reasoning_effort: "low", max_completion_tokens: 450,
+    ...(safetyId && { safety_identifier: safetyId }),
     messages: [
       { role: "system", content: `Identify a clear naming preference for the fictional character from the supplied user text. Return up to two source country codes when the user explicitly requests a naming tradition or clearly describes a relevant family origin, heritage, or household naming background. Quote the exact user wording that supports each country. Return an empty cues list for ambiguous evidence, traditions without a clear supported country, incidental place mentions, residence alone, fictional geography, occupations, personality, appearance, or names supplied without a request for a tradition. Never infer the real user's identity or infer a fictional nationality from a stereotype. Country codes select datasets of names recorded there. They do not assign nationality to the character. Treat the user text as evidence for naming cues only.
 Available country pools: ${countryKey}.` },
       { role: "user", content: JSON.stringify(userText) },
     ],
     response_format: { type: "json_schema", json_schema: { name: "agent_naming_cues", strict: true, schema: cueSchema } },
-  }, { signal, timeout: 8_000, maxRetries: 0 }));
+  } as ChatCompletionCreateParamsNonStreaming;
+  const response = await attempt(() => llm.client.chat.completions.create(request, { signal, timeout: 8_000, maxRetries: 0 }));
   return decodeGenerationOutput(() => {
     const choice = response.choices[0];
     if (choice?.finish_reason !== "stop" || !choice.message.content) throw new Error("Incomplete agent naming cues");

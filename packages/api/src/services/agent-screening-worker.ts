@@ -10,6 +10,7 @@ import { SCREENING_POLICY_VERSION, validateScreeningRecommendation } from "./age
 import { publishScreenedAgent, reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { buildScreeningRequest, decodeScreeningResponse, ScreeningFailure, type ScreeningImage, type ScreeningProvider, type ScreeningResponse, type ScreeningStage } from "./agent-screening-provider.js";
+import { resolveUserProviderSafetyId } from "./provider-safety-id.js";
 
 const jobs = schema.agentScreenings, attempts = schema.agentScreeningAttempts;
 type Job = typeof jobs.$inferSelect;
@@ -128,18 +129,19 @@ export async function executeAgentScreening(
       image = { hash, dataUrl: `data:image/png;base64,${pixels.toString("base64")}` };
       hashes.push(hash);
     }
+    const ownerSafetyId = await resolveUserProviderSafetyId(db, revision.userId);
     let safety: unknown = null;
     let assessed: ReturnType<typeof decodeScreeningResponse>;
     let refused = false;
     try {
-      safety = await runStage(db, job, "moderation", buildScreeningRequest("moderation", revision.snapshot, image), revision.snapshot, hashes, provider, signal);
-      assessed = await runStage(db, job, "luna", buildScreeningRequest("luna", revision.snapshot, image, safety), revision.snapshot, hashes, provider, signal);
+      safety = await runStage(db, job, "moderation", buildScreeningRequest("moderation", revision.snapshot, image, undefined, ownerSafetyId), revision.snapshot, hashes, provider, signal);
+      assessed = await runStage(db, job, "luna", buildScreeningRequest("luna", revision.snapshot, image, safety, ownerSafetyId), revision.snapshot, hashes, provider, signal);
     } catch (error) {
       if (!(error instanceof ScreeningFailure) || error.code !== "refusal") throw error;
       refused = true;
       // A refusal requires human review even when the collusion-only assessment succeeds.
       await db.update(jobs).set({ recommendation: "review" }).where(liveLease(job));
-      assessed = await runStage(db, job, "luna_collusion", buildScreeningRequest("luna_collusion", revision.snapshot, null, safety), revision.snapshot, [], provider, signal);
+      assessed = await runStage(db, job, "luna_collusion", buildScreeningRequest("luna_collusion", revision.snapshot, null, safety, ownerSafetyId), revision.snapshot, [], provider, signal);
     }
     const result = validateScreeningRecommendation(assessed, revision.snapshot, refused ? [] : hashes);
     const stored = await storeJson(result);

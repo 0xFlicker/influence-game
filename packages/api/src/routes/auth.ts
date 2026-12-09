@@ -69,6 +69,7 @@ import {
   projectCurrentLegalAcceptance,
   recordCurrentLegalAcceptance,
 } from "../services/legal-acceptance.js";
+import { readAnonymousProviderSafetyIdCookie } from "../services/provider-safety-id.js";
 
 // ---------------------------------------------------------------------------
 // Factory
@@ -292,12 +293,16 @@ export function createAuthRoutes(
       ? verification.evidence.provider
       : verification.provider;
     const signup = await prepareSignup(c, body.intent === "create_account" ? body.turnstileToken : undefined);
+    const preferredProviderSafetyId = body.intent === "create_account"
+      ? await readAnonymousProviderSafetyIdCookie(c)
+      : undefined;
     const authentication = await resolveAccountAuthentication(db, {
       provider,
       subject,
       evidence: verification.status === "verified" ? verification.evidence : null,
       compatibilityBridgeEnabled,
       allowAccountCreation: body.intent === "create_account",
+      preferredProviderSafetyId,
       checkInviteRequired: signup.checkInviteRequired,
       redeemInvite: typeof body.inviteCode === "string"
         ? (tx, userId) => redeemCode(tx, body.inviteCode!, userId)
@@ -400,11 +405,13 @@ export function createAuthRoutes(
     }
 
     const signup = await prepareSignup(c, body.turnstileToken);
+    const preferredProviderSafetyId = await readAnonymousProviderSafetyIdCookie(c);
     const authentication = await resolveAccountAuthentication(db, {
       provider: verification.evidence.provider,
       subject: verification.evidence.subject,
       evidence: verification.evidence,
       compatibilityBridgeEnabled: true,
+      preferredProviderSafetyId,
       beforeCommit: signup.commit,
       checkInviteRequired: signup.checkInviteRequired,
       redeemInvite: typeof body.inviteCode === "string"
@@ -517,10 +524,12 @@ export function createAuthRoutes(
     if (!verification.ok) return verification.response;
 
     const signup = await prepareSignup(c, request.body.turnstileToken);
+    const preferredProviderSafetyId = await readAnonymousProviderSafetyIdCookie(c);
     const outcome = await createManagedAccountAuthentication(
       db,
       verification.evidence,
       {
+        preferredProviderSafetyId,
         checkInviteRequired: signup.checkInviteRequired,
         redeemInvite: typeof request.body.inviteCode === "string"
           ? (tx, userId) => redeemCode(

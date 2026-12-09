@@ -16,6 +16,8 @@ import {
 } from "@influence/engine/visual-mode";
 import { generateVisualImage, savedVisualImageModel, visualImageSettings, visualPrimaryProvider, type VisualImageJournal, type VisualImageReceipt, type VisualImageRequest } from "./visual-image-provider.js";
 import { prepareTransparentCharacterImage } from "./transparent-character-image.js";
+import { gameSafetyIdentifier } from "@influence/engine/provider-safety-id";
+import { resolveUserProviderSafetyId } from "./provider-safety-id.js";
 
 const operations = schema.visualRenderOperations;
 const attempts = schema.visualRenderAttempts;
@@ -133,7 +135,7 @@ export async function renderDurableVisualImage(db: DrizzleDB, input: {
   const completed = prior.find((entry) => entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain);
   if (completed?.image && completed.receipt) return prepared(completed.image, completed.receipt);
   if (prior.length) throw new VisualRenderRecoveryRequired(operation.id, "Visual rendering needs recovery before another paid request");
-  const result = await generateVisualImage(request, visualImageJournal(db, operation, input.beforeDispatch, input.fallback), input.signal, input.allowFallback, input.fallback);
+  const result = await generateVisualImage(request, visualImageJournal(db, operation, input.beforeDispatch, input.fallback), input.signal, input.allowFallback, input.fallback, gameSafetyIdentifier(input.gameId));
   return prepared(result.image, result.receipt);
 }
 
@@ -368,7 +370,12 @@ async function runDurableLocalization(db: DrizzleDB, input: {
   if (completed?.localization) return completed.localization;
   if (prior.length) throw new VisualRenderRecoveryRequired(operation.id, "Scene localization needs recovery before another paid request");
   const { localizeVisualScene } = await import("./visual-scene-localization.js");
-  return localizeVisualScene({ ...input, journal: visualImageJournal(db, operation, input.beforeDispatch) });
+  const safetyIdentifier = input.gameId
+    ? gameSafetyIdentifier(input.gameId)
+    : input.userId
+      ? await resolveUserProviderSafetyId(db, input.userId)
+      : undefined;
+  return localizeVisualScene({ ...input, safetyIdentifier, journal: visualImageJournal(db, operation, input.beforeDispatch) });
 }
 
 /** Draft references are owned by the authenticated account, before a game exists. */
@@ -396,7 +403,8 @@ export async function renderOwnedVisualReference(db: DrizzleDB, input: {
   }
   if (prior.length) throw new VisualRenderRecoveryRequired(operation.id, "Reference generation needs operator reconciliation before another paid request");
   try {
-    const result = await withImageExecution(db,input.userId,reservationId,input.signal,signal=>generateVisualImage(dispatchRequest, visualImageJournal(db, operation, input.beforeDispatch, input.fallback), signal, true, input.fallback));
+    const safetyIdentifier = await resolveUserProviderSafetyId(db, input.userId);
+    const result = await withImageExecution(db,input.userId,reservationId,input.signal,signal=>generateVisualImage(dispatchRequest, visualImageJournal(db, operation, input.beforeDispatch, input.fallback), signal, true, input.fallback, safetyIdentifier));
     await db.transaction(tx=>settleInference(tx,reservationId,input.userId,'succeeded'));
     return { operationId: operation.id, image: await prepareTransparentCharacterImage(db, result.image, input.signal, input.onRemoval, input.waitForBackground) };
   } catch(error) {
@@ -506,7 +514,8 @@ export async function renderChampionshipVisualReference(db: DrizzleDB, input: {
   if (completed?.image) return needsTransparency ? prepareTransparentCharacterImage(db, completed.image) : completed.image;
   if (prior.some(unresolved)) throw new VisualRenderRecoveryRequired(operation.id, "Artwork provider outcome is uncertain; retain the attempt for operator reconciliation");
   if (prior.some(entry => entry.generation === operation.generation)) operation = await retryVisualRender(db, operation.id, operation.generation);
-  const result = await generateVisualImage(request, visualImageJournal(db, operation, input.beforeDispatch));
+  const safetyIdentifier = await resolveUserProviderSafetyId(db, art.ownerId);
+  const result = await generateVisualImage(request, visualImageJournal(db, operation, input.beforeDispatch), undefined, true, undefined, safetyIdentifier);
   return needsTransparency ? prepareTransparentCharacterImage(db, result.image) : Buffer.from(result.image);
 }
 

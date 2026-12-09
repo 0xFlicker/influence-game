@@ -1,4 +1,5 @@
 import { classifyProviderError } from "@influence/engine";
+import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import { COLLUSION_SCREENING_INSTRUCTIONS, COLLUSION_SCREENING_SCHEMA, SCREENING_INSTRUCTIONS, SCREENING_LUNA_MODEL, SCREENING_MODERATION_MODEL, SCREENING_SCHEMA, screeningText, validateScreeningRecommendation } from "./agent-screening-policy.js";
 
 export type ScreeningStage = "moderation" | "luna" | "luna_collusion";
@@ -20,14 +21,17 @@ export function createAgentScreeningProvider(apiKey: string): ScreeningProvider 
 export class ScreeningFailure extends Error {
   constructor(readonly code: string, readonly retryable = false) { super(code); }
 }
-export function buildScreeningRequest(stage: ScreeningStage, snapshot: Record<string, unknown>, image: ScreeningImage | null, safety?: unknown): Record<string, unknown> {
+export function buildScreeningRequest(stage: ScreeningStage, snapshot: Record<string, unknown>, image: ScreeningImage | null, safety?: unknown, safetyIdentifier?: string): Record<string, unknown> {
   const text = JSON.stringify(screeningText(snapshot));
+  const safetyId = normalizeProviderSafetyId(safetyIdentifier);
   if (stage === "moderation") return {
     model: SCREENING_MODERATION_MODEL,
+    ...(safetyId && { safety_identifier: safetyId }),
     input: [{ type: "text", text }, ...(image ? [{ type: "image_url", image_url: { url: image.dataUrl } }] : [])],
   };
   return {
     model: SCREENING_LUNA_MODEL, store: false, reasoning: { effort: "low" }, max_output_tokens: 6000,
+    ...(safetyId && { safety_identifier: safetyId }),
     instructions: stage === "luna_collusion" ? COLLUSION_SCREENING_INSTRUCTIONS : SCREENING_INSTRUCTIONS,
     input: [{ role: "user", content: [
       { type: "input_text", text: JSON.stringify({ profile: screeningText(snapshot), safetySignals: safety }) },

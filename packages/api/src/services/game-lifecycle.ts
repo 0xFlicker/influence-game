@@ -43,6 +43,7 @@ import {
   createLlmClientFromEnv,
   createLlmProviderRuntimesFromEnv,
   createOpeningBeliefLedger,
+  gameSafetyIdentifier,
   normalizeOpenAIRequestServiceTier,
   resolveProviderManifestFromGameConfig,
   resolveFormatManifest,
@@ -758,6 +759,7 @@ async function startGameWithOwner(
     actorProviderManifest(gameConfig, { id, role }), process.env, {
       openAIServiceTier: normalizeOpenAIRequestServiceTier(gameConfig.serviceTier) ?? "flex",
       timeout: providerRequestTimeoutMs(process.env),
+      safetyIdentifier: gameSafetyIdentifier(gameId),
     });
   const providerRuntimes = useTestMockRunner ? null : runtimesForActor(null, "house");
   const primaryRuntime = providerRuntimes?.[0];
