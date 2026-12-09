@@ -670,7 +670,8 @@ test.describe("local public player identity", () => {
       await expect(shelf.getByTestId("episode-card")).toHaveCount(8);
       expect(cursors).toEqual([]);
       await shelf.getByRole("link", { name: "View all", exact: true }).click();
-      await expect(page).toHaveURL(/\/games\/status\/open$/);
+      // The isolated Next dev server compiles this route on its first visit.
+      await expect(page).toHaveURL(/\/games\/status\/open$/, { timeout: 30_000 });
       await gameType.selectOption("influence");
       await expect(page.getByTestId("episode-card")).toHaveCount(10);
       expect(cursors).toEqual([]);
@@ -1359,8 +1360,9 @@ test.describe("local public player identity", () => {
       expect(html).toContain("Vesper E2E — The House");
       expect(html).toContain(`${target}/card-image`);
       await signedOut.goto(sharedUrl);
-      await expect(signedOut).toHaveURL(`${servers.webUrl}${target}`);
-      await expect(signedOut.getByRole("heading", { name: "Vesper E2E", level: 1 })).toBeVisible();
+      // The isolated Next dev server compiles /agents/[id] on its first visit after /s/[code] redirects.
+      await expect(signedOut).toHaveURL(`${servers.webUrl}${target}`, { timeout: 30_000 });
+      await expect(signedOut.getByRole("heading", { name: "Vesper E2E", level: 1 })).toBeVisible({ timeout: 15_000 });
       await expect(signedOut.getByRole("textbox", { name: "Describe an update to Vesper E2E" })).toHaveCount(0);
       await signedOut.getByRole("button", { name: "Share Vesper E2E profile" }).click();
       const publicShare = signedOut.getByRole("dialog", { name: "Share Vesper E2E profile" });

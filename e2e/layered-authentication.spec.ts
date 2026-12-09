@@ -986,8 +986,9 @@ test.describe("deterministic layered authentication", () => {
     await directory.getByRole("button", { name: "Assign role", exact: true }).click();
     await expect(directory.getByRole("status")).toHaveText("Game Operator assigned.");
     await directory.getByRole("link", { name: targetName }).click();
+    await expect(page).toHaveURL(/\/admin\/users\/[0-9a-f-]+$/, { timeout: 30000 });
     const roles = page.getByRole("region", { name: "Roles", exact: true });
-    await expect(roles.getByText("Game Operator", { exact: true })).toBeVisible();
+    await expect(roles.getByText("Game Operator", { exact: true })).toBeVisible({ timeout: 15000 });
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.screenshot({ path: testInfo.outputPath("account-role-manager-desktop.png") });
     await roles.getByRole("button", { name: "Revoke Game Operator" }).click();
