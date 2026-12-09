@@ -15,7 +15,11 @@ import {
   type PublicPostgameMediaResponse,
 } from "@/lib/api";
 import { gameHref, gameHighlightsHref, gameReplayHref, gameResultsHref } from "@/lib/game-links";
-import { consumeEpisodePlayback } from "@/lib/episode-media";
+import {
+  consumeEpisodePlayback,
+  isActivePostgameMediaJob,
+  startBoundedVisibilityPoll,
+} from "@/lib/episode-media";
 import { gameDisplayName } from "@/lib/game-identity";
 import { useAuth } from "@/hooks/use-auth";
 import { EpisodeArtwork, EpisodeTrailer, episodeFallbackFrames } from "./episode-preview";
@@ -33,14 +37,10 @@ function InfluenceLobby({ initialGame }: { initialGame: GameDetail }) {
   </GameSiteEntry>;
 }
 
-function isTransientPreview(preview: EpisodePreview | undefined): boolean {
+function isActiveEpisodePreviewJob(preview: EpisodePreview | undefined): boolean {
   if (!preview) return true;
   if (preview.episode.status === "queued" || preview.episode.status === "generating") return true;
-  return (
-    preview.media.status === "waiting_inputs"
-    || preview.media.status === "queued"
-    || preview.media.status === "rendering"
-  );
+  return isActivePostgameMediaJob(preview.media);
 }
 
 export function EpisodeLanding({
@@ -60,6 +60,8 @@ export function EpisodeLanding({
   const [gameErrorWaking, setGameErrorWaking] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [previewError, setPreviewError] = useState(false);
+  const [previewPollPaused, setPreviewPollPaused] = useState(false);
+  const [previewRefreshNonce, setPreviewRefreshNonce] = useState(0);
   const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
@@ -91,28 +93,27 @@ export function EpisodeLanding({
   const showEpisode = !!game && game.status !== "waiting";
   useEffect(() => {
     if (!showEpisode) return;
-    if (initialPreview && !isTransientPreview(initialPreview)) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const loadPreview = () => {
-      void getEpisodePreview(slug).then(value => {
-        if (!active) return;
-        setPreview(value);
-        setPreviewError(false);
-        if (
-          value.media.status === "queued"
-          || value.media.status === "rendering"
-          || value.media.status === "waiting_inputs"
-        ) {
-          timer = setTimeout(loadPreview, 10_000);
+    const forceRefresh = previewRefreshNonce > 0;
+    if (!forceRefresh && initialPreview && !isActiveEpisodePreviewJob(initialPreview)) return;
+    return startBoundedVisibilityPoll({
+      immediate: forceRefresh || !initialPreview,
+      onExhausted: () => setPreviewPollPaused(true),
+      load: async (isCancelled) => {
+        try {
+          const value = await getEpisodePreview(slug);
+          if (isCancelled()) return false;
+          setPreview(value);
+          setPreviewError(false);
+          const stillActive = isActiveEpisodePreviewJob(value);
+          if (!stillActive) setPreviewPollPaused(false);
+          return stillActive;
+        } catch {
+          if (!isCancelled()) setPreviewError(true);
+          return false;
         }
-      }, () => {
-        if (active) setPreviewError(true);
-      });
-    };
-    loadPreview();
-    return () => { active = false; clearTimeout(timer); };
-  }, [slug, showEpisode, initialPreview]);
+      },
+    });
+  }, [slug, showEpisode, initialPreview, previewRefreshNonce]);
 
   if (!game) return gameError ? <GameEntryError waking={gameErrorWaking} onRetry={() => {
     setGameError(false);
@@ -146,6 +147,21 @@ export function EpisodeLanding({
   ) : preparingTrailer ? (
     <p role="status" className="episode-status-notice">
       House Highlights trailer is being prepared for this completed game.
+      {previewPollPaused && (
+        <>
+          {" "}
+          <button
+            type="button"
+            className="underline underline-offset-4 hover:text-white"
+            onClick={() => {
+              setPreviewPollPaused(false);
+              setPreviewRefreshNonce(value => value + 1);
+            }}
+          >
+            Check again
+          </button>
+        </>
+      )}
     </p>
   ) : undefined;
 
