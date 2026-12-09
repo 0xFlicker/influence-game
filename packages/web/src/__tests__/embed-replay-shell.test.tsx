@@ -141,9 +141,12 @@ describe("EmbedReplayShell", () => {
       canonicalUrl: "https://thehouse.game/games/neat-black-orb/replay",
     });
 
-    // Open House Cuts switcher and jump to Cut 1
+    // Open House Cuts switcher: mounts OUTSIDE data-embed-stage, then jumps to Cut 1
     fireEvent.click(view.getByRole("button", { name: /House Cuts \(2 moments\)/i }));
-    expect(view.getByRole("dialog", { name: "House Cuts moments" })).toBeTruthy();
+    const cutsDialog = view.getByRole("dialog", { name: "House Cuts moments" });
+    expect(cutsDialog).toBeTruthy();
+    const stageEl = view.container.querySelector("[data-embed-stage]");
+    expect(stageEl?.contains(cutsDialog)).toBe(false);
     fireEvent.click(view.getByText("Zero Votes, One Door"));
 
     // Drawer closes, jumpRequest propagates, canonical URL updates to the cut moment
@@ -185,5 +188,53 @@ describe("EmbedReplayShell", () => {
     });
     expect(view.getByTestId("mock-embedded-replay").getAttribute("data-chrome-theme")).toBe("light");
     expect(view.getByTestId("mock-embedded-replay").getAttribute("data-external-muted")).toBe("true");
+  });
+
+  test("paginates many House Cuts cleanly outside the stage without scroll containers", () => {
+    const manyCuts: PublishedHouseCut[] = Array.from({ length: 6 }, (_, index) => ({
+      id: `cut-${index + 1}`,
+      title: `Standout Moment ${index + 1}`,
+      context: "A long contextual recap describing the alliance shift and vote math.",
+      angle: "Turning point.",
+      payoff: null,
+      quotes: [],
+      participants: [{ id: `p${index + 1}`, name: `Player ${index + 1}` }],
+      sourceRefs: [`i:event:${index + 1}`],
+      replayHref: `/games/neat-black-orb/replay/${index + 1}`,
+    }));
+
+    const view = render(
+      <EmbedReplayShell
+        game={{
+          id: "game-1",
+          slug: "neat-black-orb",
+          gameKind: "influence",
+          status: "completed",
+          title: "Neat Black Orb",
+        }}
+        initialAudience="public"
+        initialTheme="dark"
+        initialView="compact"
+        cutsMode="open"
+        initialCuts={manyCuts}
+        canonicalOrigin="https://thehouse.game"
+        extraAllowedOrigins={[]}
+        playerComponent={MockPlayer}
+      />,
+    );
+
+    const dialog = view.getByRole("dialog", { name: "House Cuts moments" });
+    expect(view.container.querySelector("[data-embed-stage]")?.contains(dialog)).toBe(false);
+    expect(view.getByText("Standout Moment 1")).toBeTruthy();
+    expect(view.queryByText("Standout Moment 6")).toBeNull();
+
+    fireEvent.click(view.getByRole("button", { name: "Next" }));
+    expect(view.getByText("Standout Moment 6")).toBeTruthy();
+    fireEvent.click(view.getByText("Standout Moment 6"));
+    expect(view.queryByRole("dialog", { name: "House Cuts moments" })).toBeNull();
+    expect(JSON.parse(view.getByTestId("mock-embedded-replay").getAttribute("data-jump")!)).toEqual({
+      id: 1,
+      sequence: 6,
+    });
   });
 });

@@ -82,10 +82,14 @@ export function EmbedReplayShell({
   const [localExternalMuted, setLocalExternalMuted] = useState<ExternalMuteState | undefined>(undefined);
   const theme = externalThemeOverride ?? localTheme;
   const externalMuted = externalMutedOverride ?? localExternalMuted;
-  const [containerWidth, setContainerWidth] = useState<number>(initialView === "compact" ? 375 : 860);
+  const [containerSize, setContainerSize] = useState<{ width: number; height: number }>(() => ({
+    width: initialView === "compact" ? 375 : 860,
+    height: initialView === "compact" ? 640 : 560,
+  }));
   const [audience, setAudience] = useState<EmbedAudience>(initialAudience);
   const [cuts, setCuts] = useState<PublishedHouseCut[]>(initialCuts);
   const [activeCutId, setActiveCutId] = useState<string | undefined>(initialCutId);
+  const [cutsPage, setCutsPage] = useState<number>(0);
   const [jumpRequest, setJumpRequest] = useState<EmbeddedReplayJump | undefined>(undefined);
   const jumpCounterRef = useRef(0);
   const readySentRef = useRef(false);
@@ -107,7 +111,11 @@ export function EmbedReplayShell({
   useLayoutEffect(() => {
     const node = rootRef.current;
     if (!node) return;
-    const measure = () => setContainerWidth(node.clientWidth);
+    const measure = () => {
+      if (node.clientWidth > 0 && node.clientHeight > 0) {
+        setContainerSize({ width: node.clientWidth, height: node.clientHeight });
+      }
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
@@ -115,8 +123,24 @@ export function EmbedReplayShell({
     return () => observer.disconnect();
   }, []);
 
+  const containerWidth = containerSize.width;
+  const containerHeight = containerSize.height;
   const isCompact = initialView === "compact" || containerWidth <= 440;
   const showFullWatchLabel = !isCompact && containerWidth >= 520;
+
+  // Non-scroll pagination sized to available viewport height below the top bar.
+  const availableCutsHeight = Math.max(108, containerHeight - 144);
+  const singlePageCapacity = Math.max(1, Math.floor(availableCutsHeight / 106));
+  const needsCutsPaging = jumpableCuts.length > singlePageCapacity;
+  const cutsPerPage = needsCutsPaging
+    ? Math.max(1, Math.floor(Math.max(108, availableCutsHeight - 54) / 106))
+    : Math.max(1, jumpableCuts.length);
+  const totalCutsPages = Math.max(1, Math.ceil(jumpableCuts.length / cutsPerPage));
+  const safeCutsPage = Math.min(cutsPage, totalCutsPages - 1);
+  const pagedCuts = jumpableCuts.slice(
+    safeCutsPage * cutsPerPage,
+    (safeCutsPage + 1) * cutsPerPage,
+  );
 
   const activeCutEntry = useMemo(
     () => jumpableCuts.find(entry => entry.cut.id === activeCutId),
@@ -187,6 +211,7 @@ export function EmbedReplayShell({
     (nextAudience: WerewolfAudience) => {
       setAudience(nextAudience);
       setActiveCutId(undefined);
+      setCutsPage(0);
       setCutsOpen(false);
       const controller = new AbortController();
       void anonymousApiFetch<HouseCutsResponse>(
@@ -286,7 +311,10 @@ export function EmbedReplayShell({
               aria-haspopup="dialog"
               aria-controls="embed-house-cuts-drawer"
               aria-label={`House Cuts (${jumpableCuts.length} moments)`}
-              onClick={() => setCutsOpen(open => !open)}
+              onClick={() => {
+                setCutsPage(0);
+                setCutsOpen(open => !open);
+              }}
             >
               {activeCutId ? <span className={styles.activeDot} aria-hidden="true" /> : null}
               <span>Cuts</span>
@@ -324,53 +352,57 @@ export function EmbedReplayShell({
           onReady={emitReady}
           contained
         />
+      </div>
 
-        {cutsOpen && showCutsSwitcher ? (
+      {cutsOpen && showCutsSwitcher ? (
+        <div
+          className={styles.drawerBackdrop}
+          data-embed-cuts-overlay
+          onClick={() => {
+            setCutsOpen(false);
+            cutsTriggerRef.current?.focus();
+          }}
+        >
           <div
-            className={styles.drawerBackdrop}
-            onClick={() => {
-              setCutsOpen(false);
-              cutsTriggerRef.current?.focus();
-            }}
+            id="embed-house-cuts-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="House Cuts moments"
+            className={styles.drawer}
+            onClick={event => event.stopPropagation()}
           >
-            <div
-              id="embed-house-cuts-drawer"
-              role="dialog"
-              aria-modal="true"
-              aria-label="House Cuts moments"
-              className={styles.drawer}
-              onClick={event => event.stopPropagation()}
-            >
-              <div className={styles.drawerHeader}>
-                <div className={styles.drawerTitleGroup}>
-                  <h2 className={styles.drawerHeading}>House Cuts</h2>
-                  <p className={styles.drawerSubheading}>
-                    Jump to a standout moment inside this replay
-                  </p>
-                </div>
-                <div className={styles.drawerHeaderActions}>
-                  <button
-                    type="button"
-                    className={styles.drawerAction}
-                    onClick={handleJumpToStart}
-                  >
-                    Start
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Close House Cuts"
-                    className={styles.drawerAction}
-                    onClick={() => {
-                      setCutsOpen(false);
-                      cutsTriggerRef.current?.focus();
-                    }}
-                  >
-                    ✕
-                  </button>
-                </div>
+            <div className={styles.drawerHeader}>
+              <div className={styles.drawerTitleGroup}>
+                <h2 className={styles.drawerHeading}>House Cuts</h2>
+                <p className={styles.drawerSubheading}>
+                  Jump to a standout moment inside this replay
+                </p>
               </div>
-              <div className={styles.drawerList}>
-                {jumpableCuts.map(({ cut }, index) => (
+              <div className={styles.drawerHeaderActions}>
+                <button
+                  type="button"
+                  className={styles.drawerAction}
+                  onClick={handleJumpToStart}
+                >
+                  Start
+                </button>
+                <button
+                  type="button"
+                  aria-label="Close House Cuts"
+                  className={styles.drawerAction}
+                  onClick={() => {
+                    setCutsOpen(false);
+                    cutsTriggerRef.current?.focus();
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <div className={styles.drawerList}>
+              {pagedCuts.map(({ cut }, index) => {
+                const cutNumber = safeCutsPage * cutsPerPage + index + 1;
+                return (
                   <button
                     key={cut.id}
                     type="button"
@@ -380,7 +412,7 @@ export function EmbedReplayShell({
                     onClick={() => handleSelectCut(cut)}
                   >
                     <span className={styles.cutIndex} aria-hidden="true">
-                      {String(index + 1).padStart(2, "0")}
+                      {String(cutNumber).padStart(2, "0")}
                     </span>
                     <span className={styles.cutBody}>
                       <span className={styles.cutTitle}>{cut.title}</span>
@@ -392,12 +424,35 @@ export function EmbedReplayShell({
                       ) : null}
                     </span>
                   </button>
-                ))}
-              </div>
+                );
+              })}
             </div>
+            {needsCutsPaging ? (
+              <div className={styles.drawerPager}>
+                <button
+                  type="button"
+                  className={styles.drawerAction}
+                  disabled={safeCutsPage === 0}
+                  onClick={() => setCutsPage(page => Math.max(0, page - 1))}
+                >
+                  Prev
+                </button>
+                <span className={styles.drawerPageLabel} aria-live="polite">
+                  {safeCutsPage + 1} / {totalCutsPages}
+                </span>
+                <button
+                  type="button"
+                  className={styles.drawerAction}
+                  disabled={safeCutsPage >= totalCutsPages - 1}
+                  onClick={() => setCutsPage(page => Math.min(totalCutsPages - 1, page + 1))}
+                >
+                  Next
+                </button>
+              </div>
+            ) : null}
           </div>
-        ) : null}
-      </div>
+        </div>
+      ) : null}
     </div>
   );
 }

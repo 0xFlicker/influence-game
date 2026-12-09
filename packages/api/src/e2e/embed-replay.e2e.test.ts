@@ -215,11 +215,15 @@ async function assertEmbedGeometry(frame: Frame, width: number) {
       }
     }
 
-    // Verify zero scrollable containers inside the player stage picture (excluding editorial drawers/dialogs).
+    // Verify zero scrollable containers inside the embed replay root (including when the Cuts overlay is open),
+    // and verify the Cuts overlay is mounted outside data-embed-stage.
+    const root = document.querySelector('[data-embed-root="replay"]');
+    const cutsOverlay = document.querySelector("[data-embed-cuts-overlay]");
+    const cutsInsideStage = Boolean(stage && cutsOverlay && stage.contains(cutsOverlay));
     const scrollableStageNodes = [];
-    if (stage) {
-      for (const el of Array.from(stage.querySelectorAll("*"))) {
-        if (el.closest('[role="dialog"]') || el.closest("[data-replay-controls]")) continue;
+    if (root) {
+      for (const el of Array.from(root.querySelectorAll("*"))) {
+        if (el.closest("[data-replay-controls]")) continue;
         const style = getComputedStyle(el);
         if (
           style.overflowY === "auto" ||
@@ -232,6 +236,13 @@ async function assertEmbedGeometry(frame: Frame, width: number) {
       }
     }
 
+    // Verify theater-style movie playback only: no WatchShell, no CastRail/character list, no strategy inspector.
+    const hasWatchShellChrome = Boolean(
+      document.querySelector('[data-testid="match-watch-shell"]')
+      || document.querySelector("[data-watch-mobile-cast]")
+      || document.querySelector('[data-testid="match-watch-count-alive"]'),
+    );
+
     return {
       docWidth: document.documentElement.scrollWidth,
       clientWidth: document.documentElement.clientWidth,
@@ -239,7 +250,9 @@ async function assertEmbedGeometry(frame: Frame, width: number) {
       topBarOverflow,
       transportOverflow,
       smallButtons,
+      cutsInsideStage,
       scrollableStageNodes,
+      hasWatchShellChrome,
     };
   })()`) as {
     docWidth: number;
@@ -248,14 +261,18 @@ async function assertEmbedGeometry(frame: Frame, width: number) {
     topBarOverflow: boolean;
     transportOverflow: boolean;
     smallButtons: Array<{ label: string; width: number; height: number }>;
+    cutsInsideStage: boolean;
     scrollableStageNodes: string[];
+    hasWatchShellChrome: boolean;
   };
 
   expect(metrics.docOverflow).toBe(false);
   expect(metrics.topBarOverflow).toBe(false);
   expect(metrics.transportOverflow).toBe(false);
   expect(metrics.smallButtons).toEqual([]);
+  expect(metrics.cutsInsideStage).toBe(false);
   expect(metrics.scrollableStageNodes).toEqual([]);
+  expect(metrics.hasWatchShellChrome).toBe(false);
 }
 
 test("strict framing, robots, and access-control HTTP headers on embed vs normal routes", async () => {
@@ -396,9 +413,10 @@ for (const scenario of [
         'document.querySelector("[data-embed-root]")?.getAttribute("data-embed-theme") === "dark"',
       );
 
-      // Open House Cuts switcher, capture screenshot, then jump to Cut 2
+      // Open House Cuts switcher, assert geometry + zero scroll containers while open, capture screenshot, then jump to Cut 2
       await phoneFrame.click('button[aria-label^="House Cuts"]');
       await phoneFrame.waitForSelector('div[role="dialog"][aria-label="House Cuts moments"]');
+      await assertEmbedGeometry(phoneFrame, 375);
       await page.screenshot({ path: join(screenshotDir, `${scenario.gameKind}-375x640-dark-cuts.png`) });
       await phoneFrame.click(`button[data-embed-cut-id="${scenario.cutId}"]`);
       await phoneFrame.waitForFunction('!document.querySelector(\'div[role="dialog"][aria-label="House Cuts moments"]\')');

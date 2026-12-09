@@ -18,6 +18,8 @@ import {
   parseExtraEmbedOrigins,
   parseFeaturedSlugsParam,
 } from "../lib/embed-contract";
+import { loadFeaturedEmbedMatches } from "../lib/embed-featured-loader";
+import { ServerApiError } from "../lib/server-api";
 
 describe("embed replay query parsing", () => {
   test("parses defaults cleanly for Influence and Werewolf", () => {
@@ -261,5 +263,44 @@ describe("embed framing origins, CSP, and postMessage validation", () => {
     expect(legacyCard["x-frame-options"]).toBeUndefined();
     expect(legacyCard["x-robots-tag"]).toBe("noindex, nofollow");
     expect(legacyCard["content-security-policy"]).toContain("https://*.x.com");
+  });
+});
+
+describe("featured showcase loader error and waking preservation", () => {
+  test("preserves database_waking and transient failures instead of reporting an empty showcase", async () => {
+    const wakingError = new ServerApiError(503, "Waking", "database_waking");
+    const wakingResult = await loadFeaturedEmbedMatches(
+      { requestedSlugs: [], gameFilter: "all", werewolfAudience: "mystery" },
+      {
+        fetchPublicCard: async () => null,
+        fetchPublicCompletedByKind: async () => {
+          throw wakingError;
+        },
+        fetchCutsForMatch: async () => null,
+      },
+    );
+    expect(wakingResult).toEqual({ status: "waking", matches: [] });
+
+    const timeoutResult = await loadFeaturedEmbedMatches(
+      { requestedSlugs: ["neat-black-orb"], gameFilter: "all", werewolfAudience: "mystery" },
+      {
+        fetchPublicCard: async () => {
+          throw new Error("The operation timed out");
+        },
+        fetchPublicCompletedByKind: async () => [],
+        fetchCutsForMatch: async () => null,
+      },
+    );
+    expect(timeoutResult).toEqual({ status: "error", matches: [] });
+
+    const genuineEmptyResult = await loadFeaturedEmbedMatches(
+      { requestedSlugs: ["missing-slug"], gameFilter: "all", werewolfAudience: "mystery" },
+      {
+        fetchPublicCard: async () => null,
+        fetchPublicCompletedByKind: async () => [],
+        fetchCutsForMatch: async () => null,
+      },
+    );
+    expect(genuineEmptyResult).toEqual({ status: "empty", matches: [] });
   });
 });
