@@ -18,6 +18,10 @@ REPOSITORY = 'repos/0xFlicker/influence-game'
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 
 
+class ExpiredReleaseArtifactError(ValueError):
+    """Raised when a release manifest artifact exists on CI but has expired."""
+
+
 def require(value, message):
     if not value:
         raise ValueError(message)
@@ -41,7 +45,7 @@ def is_trusted_main_ci_summary(run):
     return True
 
 
-def first_parent_shas(commits):
+def _walk_first_parent_page(commits):
     require(isinstance(commits, list) and len(commits) > 0, 'missing main commit history')
     by_sha = {}
     for entry in commits:
@@ -59,6 +63,46 @@ def first_parent_shas(commits):
         first_parent = parents[0] if parents and isinstance(parents[0], dict) else None
         next_sha = first_parent.get('sha') if first_parent else None
         cur = next_sha if isinstance(next_sha, str) and SHA_RE.fullmatch(next_sha) else None
+    next_parent = cur if cur and cur not in seen else None
+    return ordered, next_parent
+
+
+def first_parent_shas(commits):
+    ordered, _ = _walk_first_parent_page(commits)
+    return ordered
+
+
+def fetch_main_first_parent_shas(
+    request,
+    *,
+    staged_sha=None,
+    trigger_sha=None,
+    min_commits=30,
+    max_pages=5,
+    per_page=100,
+):
+    """Walk main's first-parent lineage across pages until reaching staged_sha or enough history."""
+    ordered = []
+    seen = set()
+    cursor = 'main'
+    for _ in range(max_pages):
+        commits = json.loads(request(f'{REPOSITORY}/commits?sha={cursor}&per_page={per_page}'))
+        page_shas, next_parent = _walk_first_parent_page(commits)
+        for sha in page_shas:
+            if sha not in seen:
+                seen.add(sha)
+                ordered.append(sha)
+        if not next_parent or next_parent in seen:
+            break
+        # Once staged_sha is reached along main, any older commit is already superseded.
+        if staged_sha and staged_sha in seen:
+            break
+        # Without staged_sha in sight yet, keep paginating if a large merge truncated the page
+        # or if the validated triggering commit hasn't appeared yet.
+        trigger_found = (not trigger_sha) or (trigger_sha in seen)
+        if trigger_found and len(ordered) >= min_commits and not staged_sha:
+            break
+        cursor = next_parent
     return ordered
 
 
@@ -72,9 +116,12 @@ def select_release(run, request):
         return {'eligible': 'false'}
     require(metadata.get('total_count') == 1 and len(artifacts) == 1, 'ambiguous release artifact')
     artifact = artifacts[0]
-    require(artifact.get('name') == name and artifact.get('expired') is False
+    require(artifact.get('name') == name
             and artifact.get('workflow_run', {}).get('id') == run['id'] and type(artifact.get('id')) is int,
             'release artifact identity mismatch')
+    if artifact.get('expired') is True:
+        raise ExpiredReleaseArtifactError('release artifact expired')
+    require(artifact.get('expired') is False, 'release artifact identity mismatch')
     raw = request(f"{REPOSITORY}/actions/artifacts/{artifact['id']}/zip")
     require(len(raw) <= 2 * 1024**2 and artifact.get('digest') == 'sha256:' + hashlib.sha256(raw).hexdigest(),
             'release archive digest mismatch')
@@ -154,14 +201,22 @@ def find_latest_staged_commit(request, *, current_run_id=None, max_runs_to_inspe
 
 def select_latest_main_release(request, *, trigger_run=None, current_run_id=None, force_redeploy=False):
     """Select the newest releasable main commit so out-of-order CI runs never roll staging backwards."""
+    trigger_sha = None
     if trigger_run is not None:
-        validate_source_ci_run(trigger_run)
+        trigger_sha = validate_source_ci_run(trigger_run)
 
-    commits = json.loads(request(f'{REPOSITORY}/commits?sha=main&per_page=30'))
-    main_shas = first_parent_shas(commits)
+    staged_sha, staged_run_id = (None, None)
+    if not force_redeploy:
+        staged_sha, staged_run_id = find_latest_staged_commit(request, current_run_id=current_run_id)
+
+    main_shas = fetch_main_first_parent_shas(
+        request,
+        staged_sha=staged_sha,
+        trigger_sha=trigger_sha,
+    )
     main_index = {sha: idx for idx, sha in enumerate(main_shas)}
 
-    ci_resp = json.loads(request(f'{REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=50'))
+    ci_resp = json.loads(request(f'{REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=100'))
     runs_by_sha = {}
     for run in ci_resp.get('workflow_runs') or []:
         if not is_trusted_main_ci_summary(run):
@@ -172,18 +227,29 @@ def select_latest_main_release(request, *, trigger_run=None, current_run_id=None
         runs_by_sha.setdefault(sha, []).append(run)
 
     # Guard against brief list-runs indexing lag immediately after the triggering CI run completes.
-    if trigger_run is not None and trigger_run['head_sha'] in main_index:
-        sha_runs = runs_by_sha.setdefault(trigger_run['head_sha'], [])
+    if trigger_run is not None and trigger_sha in main_index:
+        sha_runs = runs_by_sha.setdefault(trigger_sha, [])
         if not any(r['id'] == trigger_run['id'] and r['run_attempt'] == trigger_run['run_attempt'] for r in sha_runs):
             sha_runs.append(trigger_run)
 
     selected = None
     for sha in main_shas:
+        # Stop before validating historical manifests at or behind the currently staged commit.
+        if not force_redeploy and staged_sha is not None and sha == staged_sha:
+            return {
+                'eligible': 'false',
+                'skip_reason': 'already-staged',
+                'candidate_sha': staged_sha,
+                'staged_sha': staged_sha,
+                'staged_run_id': str(staged_run_id),
+            }
+
         sha_runs = sorted(
             runs_by_sha.get(sha, []),
             key=lambda r: (int(r['id']), int(r['run_attempt'])),
             reverse=True,
         )
+        saw_expired_manifest = False
         for summary_run in sha_runs:
             if (
                 trigger_run is not None
@@ -195,38 +261,42 @@ def select_latest_main_release(request, *, trigger_run=None, current_run_id=None
                 attempt_run = json.loads(
                     request(f"{REPOSITORY}/actions/runs/{summary_run['id']}/attempts/{summary_run['run_attempt']}")
                 )
-            result = select_release(attempt_run, request)
+            try:
+                result = select_release(attempt_run, request)
+            except ExpiredReleaseArtifactError:
+                saw_expired_manifest = True
+                continue
             if result.get('eligible') == 'true':
                 selected = result
                 break
         if selected is not None:
             break
+        if saw_expired_manifest:
+            if force_redeploy or trigger_sha == sha:
+                raise ExpiredReleaseArtifactError('release artifact expired')
+            skipped = {
+                'eligible': 'false',
+                'skip_reason': 'expired-manifest',
+                'candidate_sha': sha,
+            }
+            if staged_sha:
+                skipped['staged_sha'] = staged_sha
+            if staged_run_id is not None:
+                skipped['staged_run_id'] = str(staged_run_id)
+            return skipped
 
     if selected is None:
-        return {'eligible': 'false', 'skip_reason': 'no-releasable-main-commit'}
-
-    if not force_redeploy:
-        staged_sha, staged_run_id = find_latest_staged_commit(request, current_run_id=current_run_id)
-        if staged_sha == selected['candidate_sha']:
-            return {
-                'eligible': 'false',
-                'skip_reason': 'already-staged',
-                'candidate_sha': selected['candidate_sha'],
-                'staged_sha': staged_sha,
-                'staged_run_id': str(staged_run_id),
-            }
-        if staged_sha in main_index and main_index[staged_sha] <= main_index[selected['candidate_sha']]:
-            return {
-                'eligible': 'false',
-                'skip_reason': 'staging-ahead',
-                'candidate_sha': selected['candidate_sha'],
-                'staged_sha': staged_sha,
-                'staged_run_id': str(staged_run_id),
-            }
+        skipped = {'eligible': 'false', 'skip_reason': 'no-releasable-main-commit'}
         if staged_sha:
-            selected['staged_sha'] = staged_sha
+            skipped['staged_sha'] = staged_sha
         if staged_run_id is not None:
-            selected['staged_run_id'] = str(staged_run_id)
+            skipped['staged_run_id'] = str(staged_run_id)
+        return skipped
+
+    if staged_sha:
+        selected['staged_sha'] = staged_sha
+    if staged_run_id is not None:
+        selected['staged_run_id'] = str(staged_run_id)
 
     return selected
 

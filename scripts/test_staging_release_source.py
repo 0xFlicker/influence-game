@@ -101,19 +101,24 @@ class LatestMainSelectionTests(unittest.TestCase):
     def _make_request(
         self,
         *,
-        commits,
+        commits=None,
+        commit_pages=None,
         ci_runs,
         releasable_run_ids,
+        expired_run_ids=(),
         staging_runs=None,
         e2e_runs=None,
         staging_artifacts=None,
     ):
         policy = {'schemaVersion': 1, 'environments': {'staging': {'mode': 'remote', 'network': 'direct'}}}
+        pages = dict(commit_pages or {})
+        if commits is not None:
+            pages.setdefault('main', commits)
         runs_by_key = {(r['id'], r['run_attempt']): r for r in ci_runs}
         zips = {}
         artifacts_by_run = {}
         for idx, run in enumerate(ci_runs, start=1):
-            if run['id'] in releasable_run_ids:
+            if run['id'] in releasable_run_ids or run['id'] in expired_run_ids:
                 raw, digest = self._make_manifest_zip(run['head_sha'], run['id'], run['run_attempt'], digit=hex(idx % 16)[2:])
                 art_id = 1000 + run['id']
                 zips[art_id] = raw
@@ -123,16 +128,17 @@ class LatestMainSelectionTests(unittest.TestCase):
                     'artifacts': [{
                         'id': art_id,
                         'name': name,
-                        'expired': False,
+                        'expired': run['id'] in expired_run_ids,
                         'workflow_run': {'id': run['id']},
                         'digest': digest,
                     }],
                 }
 
         def request(endpoint):
-            if endpoint.endswith('/commits?sha=main&per_page=30'):
-                return json.dumps(commits).encode()
-            if endpoint.endswith('/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=50'):
+            if '/commits?sha=' in endpoint and endpoint.endswith('&per_page=100'):
+                cursor = endpoint.split('/commits?sha=')[1].split('&per_page=')[0]
+                return json.dumps(pages[cursor]).encode()
+            if endpoint.endswith('/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=100'):
                 return json.dumps({'workflow_runs': ci_runs}).encode()
             if endpoint.endswith('/actions/workflows/staging-release.yml/runs?branch=main&status=success&per_page=30'):
                 return json.dumps({'workflow_runs': staging_runs or []}).encode()
@@ -305,7 +311,7 @@ class LatestMainSelectionTests(unittest.TestCase):
             releasable_run_ids={202},
         )
         def lagging_request(endpoint):
-            if endpoint.endswith('/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=50'):
+            if endpoint.endswith('/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=100'):
                 return json.dumps({'workflow_runs': []}).encode()
             return request(endpoint)
 
@@ -361,6 +367,110 @@ class LatestMainSelectionTests(unittest.TestCase):
             self.assertIn(f'`{self.SHA_NEW[:8]}`', text)
             self.assertIn('skip (`already-staged`)', text)
             self.assertIn('run #905', text)
+
+    def test_tooling_only_commit_after_14_day_manifest_expiry_returns_already_staged(self):
+        commits = [
+            {'sha': self.SHA_DOCS, 'parents': [{'sha': self.SHA_NEW}]},
+            {'sha': self.SHA_NEW, 'parents': []},
+        ]
+        ci_docs = self._ci_run(305, self.SHA_DOCS)
+        ci_new_expired = self._ci_run(202, self.SHA_NEW)
+        request = self._make_request(
+            commits=commits,
+            ci_runs=[ci_docs, ci_new_expired],
+            releasable_run_ids=set(),
+            expired_run_ids={202},
+            staging_runs=[self._staging_run(905, '2026-12-09T05:00:00Z')],
+            staging_artifacts={
+                905: [{
+                    'name': f'staging-e2e-evidence-{self.SHA_NEW}-905-1',
+                    'workflow_run': {'id': 905},
+                }],
+            },
+        )
+        # Never downloads or fails on SHA_NEW's expired manifest once staged_sha == SHA_NEW is reached.
+        result = m.select_latest_main_release(request, trigger_run=ci_docs, current_run_id=920)
+        self.assertEqual(result['eligible'], 'false')
+        self.assertEqual(result['skip_reason'], 'already-staged')
+        self.assertEqual(result['staged_sha'], self.SHA_NEW)
+
+    def test_expired_unstaged_manifest_skips_for_tooling_trigger_and_fails_for_force_or_same_sha(self):
+        commits = [
+            {'sha': self.SHA_DOCS, 'parents': [{'sha': self.SHA_NEW}]},
+            {'sha': self.SHA_NEW, 'parents': [{'sha': self.SHA_OLD}]},
+            {'sha': self.SHA_OLD, 'parents': []},
+        ]
+        ci_docs = self._ci_run(305, self.SHA_DOCS)
+        ci_new_expired = self._ci_run(202, self.SHA_NEW)
+        ci_old_fresh = self._ci_run(201, self.SHA_OLD)
+        request = self._make_request(
+            commits=commits,
+            ci_runs=[ci_docs, ci_new_expired, ci_old_fresh],
+            releasable_run_ids={201},
+            expired_run_ids={202},
+        )
+        # Tooling-only trigger skips cleanly as expired-manifest instead of failing or rolling back to SHA_OLD.
+        skipped = m.select_latest_main_release(request, trigger_run=ci_docs, current_run_id=920)
+        self.assertEqual(skipped['eligible'], 'false')
+        self.assertEqual(skipped['skip_reason'], 'expired-manifest')
+        self.assertEqual(skipped['candidate_sha'], self.SHA_NEW)
+
+        # Force redeploy and direct trigger on the expired release commit still fail closed.
+        with self.assertRaises(m.ExpiredReleaseArtifactError):
+            m.select_latest_main_release(request, trigger_run=None, current_run_id=920, force_redeploy=True)
+        with self.assertRaises(m.ExpiredReleaseArtifactError):
+            m.select_latest_main_release(request, trigger_run=ci_new_expired, current_run_id=920)
+
+    def test_paginates_first_parent_main_history_past_large_merge_to_find_trigger(self):
+        merge_sha = '5' * 40
+        side_branch_shas = [f'{i:040x}' for i in range(10, 45)]
+        # Page 1 is exhausted by a merge commit + side-branch history; SHA_NEW is on Page 2 via parents[0].
+        page1 = [
+            {'sha': merge_sha, 'parents': [{'sha': self.SHA_NEW}, {'sha': side_branch_shas[0]}]},
+            *[
+                {'sha': sha, 'parents': [{'sha': side_branch_shas[idx + 1]}]}
+                for idx, sha in enumerate(side_branch_shas[:-1])
+            ],
+            {'sha': side_branch_shas[-1], 'parents': [{'sha': self.SHA_OLD}]},
+        ]
+        page2 = [
+            {'sha': self.SHA_NEW, 'parents': [{'sha': self.SHA_OLD}]},
+            {'sha': self.SHA_OLD, 'parents': []},
+        ]
+        ci_merge_docs = self._ci_run(310, merge_sha)
+        ci_new = self._ci_run(300, self.SHA_NEW)
+        request = self._make_request(
+            commit_pages={'main': page1, self.SHA_NEW: page2},
+            ci_runs=[ci_merge_docs, ci_new],
+            releasable_run_ids={300},
+            staging_runs=[self._staging_run(900, '2026-12-09T04:00:00Z')],
+            staging_artifacts={
+                900: [{
+                    'name': f'staging-e2e-evidence-{self.SHA_OLD}-900-1',
+                    'workflow_run': {'id': 900},
+                }],
+            },
+        )
+        result = m.select_latest_main_release(request, trigger_run=ci_new, current_run_id=921)
+        self.assertEqual(result['eligible'], 'true')
+        self.assertEqual(result['candidate_sha'], self.SHA_NEW)
+        self.assertEqual(result['build_run_id'], '300')
+        self.assertEqual(result['staged_sha'], self.SHA_OLD)
+
+    def test_fresh_newer_ci_run_wins_when_older_ci_run_for_same_sha_expired(self):
+        commits = [{'sha': self.SHA_NEW, 'parents': []}]
+        ci_old_expired = self._ci_run(202, self.SHA_NEW)
+        ci_new_fresh = self._ci_run(205, self.SHA_NEW, event='workflow_dispatch')
+        request = self._make_request(
+            commits=commits,
+            ci_runs=[ci_old_expired, ci_new_fresh],
+            releasable_run_ids={205},
+            expired_run_ids={202},
+        )
+        result = m.select_latest_main_release(request, trigger_run=None, current_run_id=922)
+        self.assertEqual(result['eligible'], 'true')
+        self.assertEqual(result['candidate_sha'], self.SHA_NEW)
+        self.assertEqual(result['build_run_id'], '205')
 
 
 if __name__=='__main__':unittest.main()
