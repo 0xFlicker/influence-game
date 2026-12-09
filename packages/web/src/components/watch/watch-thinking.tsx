@@ -49,7 +49,7 @@ export function WatchThinking<C extends WatchCue>({director, cueKey, enabled, sp
 }
 
 /** A scene owns placement. There is no opaque lane or separate playback clock. */
-export function ThoughtBubble({box, head, typography, padding = 18, headerStyle, wrapSpeaker = false}: {
+export function ThoughtBubble({box, head, typography, padding = 18, headerStyle}: {
   box: {left: number; top: number; width: number; height: number};
   wrapSpeaker?:boolean;
   head: {x: number; y: number}; typography?: BubbleTypography | null; padding?: number; headerStyle?: CSSProperties;
@@ -69,9 +69,9 @@ export function ThoughtBubble({box, head, typography, padding = 18, headerStyle,
       className="pointer-events-none absolute z-[180] flex flex-col rounded-[2rem] border-2 border-slate-300/70 bg-slate-950/90 text-slate-300 shadow-xl"
       style={{...box, padding, opacity: thought.opacity}}>
       <div style={headerStyle} className={`mb-2 flex shrink-0 flex-wrap items-center gap-x-2 text-base font-medium leading-5 text-slate-300 ${typography && typography.pages.length > 1 && !typography.footerHeight ? "pr-12" : ""}`}>
-        <span className={wrapSpeaker ? "min-w-0 whitespace-normal break-words [overflow-wrap:anywhere]" : "min-w-0 whitespace-normal break-words [overflow-wrap:anywhere]"}><span style={{opacity: .65 + .35 * Math.sin(thought.elapsedMs / 350) ** 2}} aria-hidden="true">••• </span>{thought.speaker} thinks</span>
-        {thought.roleLabel && <span data-thinking-role className="inline-flex min-w-0 items-center gap-2 text-amber-200">{thought.roleLabel}<ItemBadges items={thought.itemLabels} /></span>}
-        {!thought.roleLabel && thought.itemLabels?.length ? <span className="inline-flex items-center gap-2"><ItemBadges items={thought.itemLabels} /></span> : null}
+        <span className="min-w-0 whitespace-normal break-words [overflow-wrap:anywhere]"><span style={{opacity: .65 + .35 * Math.sin(thought.elapsedMs / 350) ** 2}} aria-hidden="true">••• </span>{thought.speaker} thinks</span>
+        {thought.roleLabel && <span data-thinking-role className="min-w-0 [overflow-wrap:anywhere] text-amber-200">{thought.roleLabel}</span>}
+        {Boolean(thought.itemLabels?.length) && <ItemBadges items={thought.itemLabels} />}
       </div>
       <TimedSpeech advancePart="thinking" typography={typography} text={thought.text} elapsedMs={VISUAL_SPEECH_FADE_MS + thought.elapsedMs / thought.durationMs * reading} />
     </aside>

@@ -33,9 +33,10 @@ export type ThinkingFocusLayout = ReturnType<typeof thinkingFocus>;
 
 export function ThinkingFocusOverlay({frame, layout, wrapSpeaker = false}: {wrapSpeaker?:boolean;frame: RefObject<HTMLElement | null>; layout: ThinkingFocusLayout}) {
   const thought = useSceneThinking();
-  const headerParts = thought ? [`••• ${thought.speaker} thinks`, thought.roleLabel] : undefined;
-  const itemInset = (thought?.itemLabels?.length ?? 0) * 28;
-  const fit = useBubbleTypography(frame, thought?.text ?? "", layout.box, "thought", layout.box.height < 180, undefined, headerParts, itemInset);
+  const headerParts = thought
+    ? [`••• ${thought.speaker} thinks`, thought.roleLabel, thought.itemLabels?.length ? { kind: "items" as const, items: thought.itemLabels } : null]
+    : undefined;
+  const fit = useBubbleTypography(frame, thought?.text ?? "", layout.box, "thought", layout.box.height < 180, undefined, headerParts);
   if (!thought) return null;
   const {head, radius} = layout;
   const fittedWidth = fit.typography?.width ?? layout.box.width;

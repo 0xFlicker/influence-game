@@ -4,13 +4,21 @@ import {useLayoutEffect, useState, type CSSProperties, type RefObject} from "rea
 import {BUBBLE_BORDER_INSET, bubbleChromeMetrics, bubbleFontRange, fitBubbleText, type BubbleTypography} from "./bubble-typography";
 import type {SceneFrame} from "@/app/games/[slug]/components/visual-scene-layout";
 
-export type BubbleHeaderInput = string | readonly (string | null | undefined)[];
+export type BubbleHeaderPart = string | { kind: "items"; items: readonly string[] };
+export type BubbleHeaderInput = string | readonly (BubbleHeaderPart | null | undefined)[];
 
-function normalizeHeaderParts(header?: BubbleHeaderInput): readonly string[] | undefined {
+function normalizeHeaderParts(header?: BubbleHeaderInput): readonly BubbleHeaderPart[] | undefined {
   if (header === undefined) return undefined;
-  const parts = (typeof header === "string" ? [header] : header)
-    .map(part => part?.trim() ?? "")
-    .filter(Boolean);
+  const parts: BubbleHeaderPart[] = [];
+  for (const part of typeof header === "string" ? [header] : header) {
+    if (!part) continue;
+    if (typeof part === "string") {
+      const trimmed = part.trim();
+      if (trimmed) parts.push(trimmed);
+    } else if (part.items.length > 0) {
+      parts.push({ kind: "items", items: [...part.items] });
+    }
+  }
   return parts.length > 0 ? parts : undefined;
 }
 
@@ -32,7 +40,7 @@ export function useBubbleTypography(frame: RefObject<HTMLElement | null>, text: 
     if (frozen) return;
     const element = frame.current;
     if (!element || width <= padding * 2 + BUBBLE_BORDER_INSET || height <= padding * 2 + BUBBLE_BORDER_INSET) return;
-    const headerParts = JSON.parse(headerPartsKey) as readonly string[] | null;
+    const headerParts = JSON.parse(headerPartsKey) as readonly BubbleHeaderPart[] | null;
     const probe = document.createElement("div");
     probe.setAttribute("aria-hidden", "true");
     Object.assign(probe.style, {position:"fixed", left:"-10000px", top:"0", visibility:"hidden", pointerEvents:"none",
@@ -45,7 +53,7 @@ export function useBubbleTypography(frame: RefObject<HTMLElement | null>, text: 
       Object.assign(container.style, {
         display: "flex",
         flexWrap: "nowrap",
-        alignItems: "baseline",
+        alignItems: "center",
         columnGap: "8px",
         width: "max-content",
         fontSize: `${headerFontSize}px`,
@@ -54,11 +62,44 @@ export function useBubbleTypography(frame: RefObject<HTMLElement | null>, text: 
         overflowWrap: "anywhere",
       });
       for (const part of headerParts) {
-        const span = document.createElement("span");
-        span.style.minWidth = "0";
-        span.style.overflowWrap = "anywhere";
-        span.textContent = part;
-        container.append(span);
+        if (typeof part === "string") {
+          const span = document.createElement("span");
+          span.style.minWidth = "0";
+          span.style.overflowWrap = "anywhere";
+          span.textContent = part;
+          container.append(span);
+        } else {
+          // Mirror ItemBadges' rendered icon, uppercase label, padding and border so wrapping matches DOM layout.
+          const group = document.createElement("span");
+          Object.assign(group.style, {
+            display: "inline-flex",
+            flexShrink: "0",
+            alignItems: "center",
+            columnGap: "4px",
+            verticalAlign: "middle",
+          });
+          for (const item of part.items) {
+            const badge = document.createElement("span");
+            Object.assign(badge.style, {
+              display: "inline-flex",
+              alignItems: "center",
+              columnGap: "4px",
+              border: "1px solid transparent",
+              padding: "1px 6px",
+              fontSize: "10px",
+              fontWeight: "600",
+              textTransform: "uppercase",
+              letterSpacing: "0.025em",
+              whiteSpace: "nowrap",
+              boxSizing: "border-box",
+            });
+            const icon = document.createElement("span");
+            Object.assign(icon.style, {display: "inline-block", width: "12px", height: "12px", flexShrink: "0"});
+            badge.append(icon, document.createTextNode(item));
+            group.append(badge);
+          }
+          container.append(group);
+        }
       }
       probe.replaceChildren(container);
       probe.style.width = "max-content";

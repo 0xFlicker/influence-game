@@ -88,10 +88,9 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
     ? [player.name, speech.formalLabel]
     : compactSideBySide
       ? [player.name, beat.roleLabel ?? beat.caption ?? beat.purpose]
-      : [player.name, beat.roleLabel, beat.caption ?? beat.purpose];
-  const itemInset = !speech.formalLabel && !compactSideBySide ? (player.items?.length ?? 0) * 28 : 0;
+      : [player.name, beat.roleLabel, player.items?.length ? { kind: "items" as const, items: player.items } : null, beat.caption ?? beat.purpose];
   const speechFit = useBubbleTypography(frame, speech.text, speechBox, "speech", available < 300 || size.width < 480 && available < 340,
-    undefined, headerParts, itemInset);
+    undefined, headerParts);
   const fittedSpeechWidth = speechFit.typography?.width ?? speechBox.width;
   const fittedSpeechHeight = speechFit.typography?.height ?? speechBox.height;
   const bubble = {...speechBox, width:fittedSpeechWidth, height:fittedSpeechHeight,

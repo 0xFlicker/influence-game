@@ -526,6 +526,28 @@ if (process.env.DIALOG_LAYOUT_PARITY === "1") {
     },
   };
   cases.push({name: "dialog-safety-chain-speech", cue: chainSpeechCue, reference: chainSpeechCue});
+
+  // 6. Omniscient Hunter introduction holding snipe with a brief reply (measures badge width & wrap).
+  const hunterIntroCue: ExportCue = introCue.picture.kind === "werewolf" ? {
+    ...introCue,
+    speech: introCue.speech ? {...introCue.speech, text: "Ready."} : null,
+    picture: {
+      ...introCue.picture,
+      cue: {
+        ...introCue.picture.cue,
+        moment: {
+          ...introCue.picture.cue.moment,
+          entry: introCue.picture.cue.moment.entry.kind === "speech" ? {...introCue.picture.cue.moment.entry, text: "Ready."} : introCue.picture.cue.moment.entry,
+          snapshot: {
+            ...introCue.picture.cue.moment.snapshot,
+            players: introCue.picture.cue.moment.snapshot.players.map(player =>
+              player.id === introCue.speech?.speakerId ? {...player, role: "hunter", items: ["snipe"]} : player),
+          },
+        },
+      },
+    },
+  } : introCue;
+  cases.push({name: "dialog-hunter-item-intro", cue: hunterIntroCue, reference: hunterIntroCue});
 }
 // Optional saved, already-authorized source cases let a repair prove the actual
 // changed adapter rather than replacing its evidence with unrelated fixtures.
