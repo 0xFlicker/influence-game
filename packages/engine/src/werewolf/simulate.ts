@@ -38,6 +38,7 @@ import { retrospectiveProgress } from "../retrospective-progress";
 import { createLlmProviderRuntimesFromEnv } from "../llm-client";
 import { normalizeProviderManifest, resolveProviderManifest } from "../model-catalog";
 import { getHousePersonaDetails, HOUSE_CAST } from "../house-personas";
+import { houseFullBodyUrl, housePortraitUrl } from "../house-character-art";
 import { defaultWerewolfStrategy } from "./strategy";
 import { werewolfReportEntry } from "./report";
 import { WerewolfModelAgent } from "./agent";
@@ -70,7 +71,7 @@ if (values["village-roles"] !== undefined) {
 const config = werewolfConfig(values.preset, Number(values["max-days"]), setup);
 const count = config.setup?.playerCount ?? WEREWOLF_PRESETS[config.preset].players;
 const players = HOUSE_CAST.slice(0, count).map((identity, index) => ({ id: `seat-${index + 1}`, name: identity.name, gender: identity.gender,
-  personaKey: identity.personality, personality: getHousePersonaDetails(identity.personality).personalityBlurb, backstory: "", strategy: defaultWerewolfStrategy(identity.personality), avatarUrl: null }));
+  personaKey: identity.personality, personality: getHousePersonaDetails(identity.personality).personalityBlurb, backstory: "", strategy: defaultWerewolfStrategy(identity.personality), avatarUrl: housePortraitUrl(identity.name, identity.personality), fullBodyReferenceUrl: houseFullBodyUrl(identity.name, identity.personality) }));
 const events = [startWerewolf(`werewolf-${randomUUID()}`, players, config, values.seed)];
 const directory = resolve(values.out ?? join(import.meta.dir,"../../docs/simulations",events[0]!.gameId));
 await mkdir(dirname(directory), { recursive: true });

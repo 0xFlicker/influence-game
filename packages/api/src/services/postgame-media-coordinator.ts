@@ -3,6 +3,8 @@ import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
 import {
   buildHouseHighlightsTrailerManifest,
+  getHousePortraitKey,
+  HOUSE_PORTRAIT_KEYS,
   hashHouseHighlightsTrailerManifest,
   parseHouseHighlightsTrailerManifest,
   type HouseHighlightsTrailerManifest,
@@ -383,7 +385,11 @@ async function createSnapshot(
   const [resultsResponse, highlightsResponse, avatarRows] = await Promise.all([
     getCompletedGameResults(db, gameId),
     getPostgameHighlights(db, gameId),
-    db.select({ playerId: schema.gamePlayers.id, avatarUrl: schema.agentProfiles.avatarUrl })
+    db.select({
+      playerId: schema.gamePlayers.id,
+      persona: schema.gamePlayers.persona,
+      avatarUrl: schema.agentProfiles.avatarUrl,
+    })
       .from(schema.gamePlayers)
       .leftJoin(schema.agentProfiles, eq(schema.gamePlayers.agentProfileId, schema.agentProfiles.id))
       .where(eq(schema.gamePlayers.gameId, gameId)),
@@ -403,13 +409,43 @@ async function createSnapshot(
     return buildHouseHighlightsTrailerManifest({
       highlightsResponse,
       resultsResponse,
-      avatarUrls: avatarRows.flatMap((row) => row.avatarUrl
-        ? [{ playerId: row.playerId, avatarUrl: row.avatarUrl }]
-        : []),
+      avatarUrls: avatarRows.flatMap((row) => {
+        const avatarUrl = resolveInfluenceTrailerAvatarUrl(row);
+        return avatarUrl ? [{ playerId: row.playerId, avatarUrl }] : [];
+      }),
     });
   } catch {
     return null;
   }
+}
+
+const HOUSE_PORTRAIT_KEY_SET: ReadonlySet<string> = new Set(HOUSE_PORTRAIT_KEYS);
+
+function resolveInfluenceTrailerAvatarUrl(row: {
+  persona: string;
+  avatarUrl: string | null;
+}): string | null {
+  let parsed: Record<string, unknown> = {};
+  try {
+    const value: unknown = JSON.parse(row.persona);
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      parsed = value as Record<string, unknown>;
+    }
+  } catch {
+    // Fall through to profile avatar or name fallback.
+  }
+  const frozenAvatar = typeof parsed.avatarUrl === "string" && parsed.avatarUrl.trim() ? parsed.avatarUrl.trim() : null;
+  if (frozenAvatar) return frozenAvatar;
+  const profileAvatar = row.avatarUrl?.trim() || null;
+  if (profileAvatar) return profileAvatar;
+  const personaKey = typeof parsed.personaKey === "string" && HOUSE_PORTRAIT_KEY_SET.has(parsed.personaKey.trim().toLowerCase())
+    ? parsed.personaKey.trim().toLowerCase()
+    : typeof parsed.personality === "string" && HOUSE_PORTRAIT_KEY_SET.has(parsed.personality.trim().toLowerCase())
+      ? parsed.personality.trim().toLowerCase()
+      : null;
+  const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+  if (!personaKey && !name) return null;
+  return `/avatars/personas/${getHousePortraitKey(name, personaKey)}.png`;
 }
 
 async function recordPostgameMediaAudit(

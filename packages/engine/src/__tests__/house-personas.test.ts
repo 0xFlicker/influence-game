@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { getHousePortraitGender, getHousePortraitKey, getHousePersonaDetails, HOUSE_CAST, pickHouseCast, restoreHouseCast } from "../house-personas";
+import { houseFullBodyUrl, housePortraitUrl } from "../house-character-art";
 
 describe("House persona prompt defaults", () => {
   it("resolves portrait metadata without inferring an owned character's identity", () => {
@@ -18,7 +19,11 @@ describe("House persona prompt defaults", () => {
       Echo: "observer", Sage: "diplomat", Jace: "wildcard", Rune: "provocateur", Wren: "martyr", Nyx: "contrarian", Vex: "broker",
     });
     expect(new Set(HOUSE_CAST.map(member => member.personality)).size).toBe(14);
-    for (const identity of HOUSE_CAST) expect(identity.gender).toBe(getHousePortraitGender(identity.name, identity.personality));
+    for (const identity of HOUSE_CAST) {
+      expect(identity.gender).toBe(getHousePortraitGender(identity.name, identity.personality));
+      expect(housePortraitUrl(identity.name, identity.personality)).toBe(`/avatars/personas/${identity.personality}.png`);
+      expect(houseFullBodyUrl(identity.name, identity.personality)).toBe(`/avatars/personas/full-body-v1/${identity.personality}.webp`);
+    }
   });
 
   it("shuffles complete distinct characters and respects available casting capacity", () => {

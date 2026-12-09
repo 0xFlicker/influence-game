@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { HouseCutsResponse } from "../house-cuts/publication";
 import { walkWerewolfHistory } from "../werewolf/watch";
 import type { WerewolfEvent } from "../werewolf/types";
+import { housePortraitUrl } from "../house-character-art";
 import type { HouseHighlightsTrailerAgent, HouseHighlightsTrailerCueSegment } from "./house-highlights-trailer-manifest";
 
 export const WEREWOLF_TRAILER_POLICY = "werewolf-opening-quotes-v1";
@@ -74,7 +75,7 @@ export function buildWerewolfTrailerManifest(input: {
   const cast: HouseHighlightsTrailerAgent[] = last.players.map(p => ({
     id: p.id, name: p.name, initials: p.name.split(/\s+/).slice(0, 2).map(s => s[0]).join(""),
     // Match-frozen normal identity art, never Werewolf form or scene localization art.
-    avatarUrl: p.avatarUrl ?? "/avatars/personas/observer.png", placement: null, status: "unknown",
+    avatarUrl: p.avatarUrl?.trim() || housePortraitUrl(p.name, p.personaKey), placement: null, status: "unknown",
   }));
   const quotes: WerewolfTrailerQuote[] = [];
   const seen = new Set<string>();
