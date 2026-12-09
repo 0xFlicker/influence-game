@@ -22,6 +22,7 @@ import {
   readPublicGamesOverviewSnapshot,
   readPublicLeaderboardProjection,
   readPublicPlayerProfileSnapshot,
+  readPublicPostgameTrailersSnapshot,
   readPublicRecentlyFinishedSnapshot,
   readPublicSeasonBundleSnapshot,
   readPublicSeasonsIndexSnapshot,
@@ -87,6 +88,15 @@ export function createPublicSnapshotRoutes(
   app.get("/api/public/snapshots/seasons", async (c) => {
     try {
       const result = await readPublicSeasonsIndexSnapshot(db, readOptions);
+      return respondWithProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
+
+  app.get("/api/public/snapshots/postgame-trailers", async (c) => {
+    try {
+      const result = await readPublicPostgameTrailersSnapshot(db, readOptions);
       return respondWithProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
     } catch (error) {
       return handleWakeError(c, error);

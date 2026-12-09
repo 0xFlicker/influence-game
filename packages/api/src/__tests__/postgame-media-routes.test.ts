@@ -19,7 +19,14 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { createPostgameMediaWorkerRoutes, postgameMediaPublicBaseUrl } from "../routes/postgame-media-worker.js";
+import { createGameResultsRoutes } from "../routes/game-results.js";
+import { createPublicSnapshotRoutes } from "../routes/public-snapshots.js";
 import { createUploadRoutes } from "../routes/upload.js";
+import {
+  createMemoryPublicProjectionStore,
+  PROJECTION_KEYS,
+  refreshPublicProjectionsForTransition,
+} from "../services/public-read-projections.js";
 import { appendGameEvents } from "../services/game-events.js";
 import { getAdminPostgameMedia, getPublicPostgameMedia } from "../services/postgame-media.js";
 import { reconcilePostgameMediaForGame, requestPostgameMedia } from "../services/postgame-media-coordinator.js";
@@ -89,6 +96,172 @@ describe("postgame media worker routes and leases", () => {
     expect(combined).not.toContain(row?.workerIdHash ?? "");
     expect(combined).not.toContain(row?.leaseTokenHash ?? "");
     expect(combined).not.toContain("previous-worker-token");
+  });
+
+  test("public trailer snapshot serves zero-DB S3 index, filters non-public/unsafe rows, and refreshes on hide", async () => {
+    const publicGameId = await insertGame(db, { id: "public-trailer-index", slug: "public-trailer-index", status: "completed", config: { visibility: "public" } });
+    const werewolfGameId = await insertGame(db, { id: "werewolf-trailer-index", slug: "werewolf-trailer-index", status: "completed", config: { visibility: "public" } });
+    await db.update(schema.games).set({ gameKind: "werewolf" }).where(eq(schema.games.id, werewolfGameId));
+    const unlistedGameId = await insertGame(db, { id: "unlisted-trailer-index", slug: "unlisted-trailer-index", status: "completed", config: { visibility: "unlisted" } });
+    const activeGameId = await insertGame(db, { id: "active-trailer-index", slug: "active-trailer-index", status: "in_progress", config: { visibility: "public" } });
+    const hiddenGameId = await insertGame(db, { id: "hidden-trailer-index", slug: "hidden-trailer-index", status: "completed", config: { visibility: "public" } });
+    const pendingGameId = await insertGame(db, { id: "pending-trailer-index", slug: "pending-trailer-index", status: "completed", config: { visibility: "public" } });
+    const protectedGameId = await insertGame(db, { id: "protected-trailer-index", slug: "protected-trailer-index", status: "completed", config: { visibility: "public" } });
+    await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, hiddenGameId));
+    await db.insert(schema.gameEpisodePresentations).values({
+      gameId: publicGameId,
+      title: "Bright Fox River",
+      description: "Quiet alliances crack before nightfall.",
+      status: "ready",
+    });
+    const publishedAt = "2026-11-29T12:34:56.000Z";
+    const missingSnapshotPointer = {
+      storage: "private-payload-v1" as const,
+      key: `payloads/v1/json-gzip/${"f".repeat(64)}`,
+      codec: "json-gzip" as const,
+      sha256: "f".repeat(64),
+      byteLength: 64,
+      storedSha256: "e".repeat(64),
+      storedByteLength: 48,
+    };
+    const published = (gameId: string) => ({
+      gameId,
+      mediaType: "house_highlights_trailer" as const,
+      status: "ready" as const,
+      renderInputSnapshot: missingSnapshotPointer,
+      renderInputSnapshotHash: `sha256:${"f".repeat(64)}`,
+      renderInputSnapshotVersion: 2,
+      artifactVersion: "rv_published_fixture",
+      rendererVersion: "remotion-v1",
+      timingContractVersion: "house-highlights-trailer-timing-v1",
+      musicAssetId: "golden-verdict-max",
+      currentReadyRenderVersion: 1,
+      currentReadyDurationMs: 19_800,
+      currentReadyArtifactMetadata: artifactFixture(gameId, "rv_published_fixture"),
+      currentReadyPublishedAt: publishedAt,
+    });
+    const protectedArtifacts = artifactFixture(protectedGameId, "rv_protected_fixture");
+    protectedArtifacts.video.publicUrl += "?X-Amz-Signature=private";
+    await db.insert(schema.gamePostgameMedia).values([
+      published(publicGameId),
+      published(werewolfGameId),
+      published(unlistedGameId),
+      published(activeGameId),
+      published(hiddenGameId),
+      { gameId: pendingGameId, mediaType: "house_highlights_trailer", status: "queued" },
+      { ...published(protectedGameId), currentReadyArtifactMetadata: protectedArtifacts },
+    ]);
+
+    const store = createMemoryPublicProjectionStore();
+    let wakeCalls = 0;
+    const snapshotsApp = createPublicSnapshotRoutes(db, {
+      store,
+      ensureDatabaseReady: async () => {
+        wakeCalls += 1;
+        return "warm";
+      },
+    });
+
+    // First read misses S3, wakes once, queries PostgreSQL without hydrating render snapshots, and caches.
+    const first = await snapshotsApp.request("/api/public/snapshots/postgame-trailers");
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-house-projection")).toBe("miss");
+    expect(first.headers.get("x-house-db-state")).toBe("warm");
+    expect(wakeCalls).toBe(1);
+    const etag = first.headers.get("etag");
+    expect(etag).toBeTruthy();
+
+    const body = await first.json() as {
+      schemaVersion: number;
+      trailers: Array<{ slug: string; gameKind: string; gameTitle: string; media: Record<string, unknown> }>;
+    };
+    expect(body.schemaVersion).toBe(1);
+    expect(body.trailers.map((t) => ({ slug: t.slug, gameKind: t.gameKind, gameTitle: t.gameTitle }))).toEqual([
+      { slug: "public-trailer-index", gameKind: "influence", gameTitle: "Bright Fox River" },
+      { slug: "werewolf-trailer-index", gameKind: "werewolf", gameTitle: "werewolf-trailer-index" },
+    ]);
+    expect(body.trailers[0]?.media).toMatchObject({
+      status: "ready",
+      durationSeconds: 19.8,
+      publishedAt,
+      video: { contentType: "video/mp4" },
+      poster: { contentType: "image/png" },
+    });
+    expect(body.trailers[0]?.media).not.toHaveProperty("captions");
+    expect(body.trailers[0]?.media).not.toHaveProperty("manifest");
+
+    // Second read hits S3 with zero DB wake and honors ETag 304.
+    const second = await snapshotsApp.request("/api/public/snapshots/postgame-trailers");
+    expect(second.status).toBe(200);
+    expect(second.headers.get("x-house-projection")).toBe("hit");
+    expect(second.headers.get("x-house-db-state")).toBe("bypassed");
+    expect(wakeCalls).toBe(1);
+
+    const notModified = await snapshotsApp.request("/api/public/snapshots/postgame-trailers", {
+      headers: { "If-None-Match": etag! },
+    });
+    expect(notModified.status).toBe(304);
+    expect(wakeCalls).toBe(1);
+
+    // Hiding a game immediately refreshes the S3 trailer index snapshot.
+    await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, publicGameId));
+    await refreshPublicProjectionsForTransition(db, { kind: "game_hidden", gameId: publicGameId, gameSlug: "public-trailer-index" }, { store });
+    const afterHide = await snapshotsApp.request("/api/public/snapshots/postgame-trailers");
+    expect(afterHide.status).toBe(200);
+    expect(afterHide.headers.get("x-house-projection")).toBe("hit");
+    const afterHideBody = await afterHide.json() as { trailers: Array<{ slug: string }> };
+    expect(afterHideBody.trailers.map((t) => t.slug)).toEqual(["werewolf-trailer-index"]);
+  });
+
+  test("postgame media route transparently rebuilds pre-upgrade cached media projections missing publishedAt", async () => {
+    const gameId = await insertGame(db, { id: "legacy-media-cache", slug: "legacy-media-cache", status: "completed", config: { visibility: "public" } });
+    const publishedAt = "2026-11-29T12:34:56.000Z";
+    const artifacts = artifactFixture(gameId, "rv_legacy_cache");
+    await db.insert(schema.gamePostgameMedia).values({
+      gameId,
+      mediaType: "house_highlights_trailer",
+      status: "ready",
+      currentReadyRenderVersion: 1,
+      currentReadyDurationMs: 19_800,
+      currentReadyArtifactMetadata: artifacts,
+      currentReadyPublishedAt: publishedAt,
+    });
+    const store = createMemoryPublicProjectionStore();
+    // Seed a legacy pre-upgrade S3 media projection without publishedAt.
+    await store.put(PROJECTION_KEYS.completedGameView("legacy-media-cache", "media"), JSON.stringify({
+      schemaVersion: 1,
+      generatedAt: "2026-11-28T00:00:00.000Z",
+      gameId,
+      slug: "legacy-media-cache",
+      gameKind: "influence",
+      view: "media",
+      payload: {
+        schemaVersion: 1,
+        mediaType: "house_highlights_trailer",
+        status: "ready",
+        renderVersion: 1,
+        durationSeconds: 19.8,
+        preview: artifacts.preview,
+        video: { url: artifacts.video.publicUrl, contentType: "video/mp4", width: 1920, height: 1080 },
+        poster: { url: artifacts.poster.publicUrl, contentType: "image/png", altText: artifacts.poster.altText },
+        captions: { url: artifacts.captions.publicUrl, contentType: "text/vtt", language: "en", label: "English" },
+        manifest: { url: artifacts.manifest.publicUrl, contentType: "application/json" },
+      },
+    }));
+
+    const resultsApp = createGameResultsRoutes(db, { store });
+    const rebuilt = await resultsApp.request("/api/games/legacy-media-cache/postgame/media");
+    expect(rebuilt.status).toBe(200);
+    expect(rebuilt.headers.get("x-house-projection")).toBe("miss");
+    const rebuiltBody = await rebuilt.json() as { status: string; publishedAt?: string };
+    expect(rebuiltBody.status).toBe("ready");
+    expect(rebuiltBody.publishedAt).toBe(publishedAt);
+
+    // Subsequent read hits the backfilled S3 cache with publishedAt intact.
+    const cached = await resultsApp.request("/api/games/legacy-media-cache/postgame/media");
+    expect(cached.status).toBe(200);
+    expect(cached.headers.get("x-house-projection")).toBe("hit");
+    expect((await cached.json() as { publishedAt?: string }).publishedAt).toBe(publishedAt);
   });
 
   test("assigned Batch trailer uses scoped authority and cancellation fences its bridge",async()=> {

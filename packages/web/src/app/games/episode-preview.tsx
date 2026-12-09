@@ -5,12 +5,13 @@ import Image from "next/image";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CastPreview } from "@/components/games/cast-preview";
-import { getEpisodePreview, resolveApiUrl, type EpisodeFrame, type EpisodePreview, type GameSummary } from "@/lib/api";
+import { getEpisodePreview, resolveApiUrl, type EpisodeFrame, type EpisodePreview, type GameSummary, type ReadyPostgameMediaResponse } from "@/lib/api";
 import type { WerewolfGameSummary } from "@/lib/werewolf-api";
 import { WEREWOLF_CARD_ART } from "@/lib/game-art";
 import { gameHref, gameReplayHref, gameResultsHref } from "@/lib/game-links";
 import { gameDisplayName } from "@/lib/game-identity";
 import { episodeSoundEnabled, playEpisodeVideo, rememberEpisodeSound, requestEpisodePlayback } from "@/lib/episode-media";
+import { formatDurationLabel } from "@/lib/trailer-seo";
 import "./episodes.css";
 import {WerewolfWatchChoices} from "@/components/games/werewolf/werewolf-watch-choices";
 
@@ -90,30 +91,132 @@ export function EpisodeArtwork({ frames, title, backgroundUrl = INFLUENCE_CARD_A
     </div>}
   </div>;
 }
-export function EpisodeTrailer({ preview, autoplay, onEnded }: { preview: EpisodePreview; autoplay: boolean; onEnded?: () => void }) {
+export function EpisodeTrailer({
+  media,
+  title,
+  autoplay = false,
+  onError,
+}: {
+  media: ReadyPostgameMediaResponse;
+  title: string;
+  autoplay?: boolean;
+  onError?: () => void;
+}) {
   const video = useRef<HTMLVideoElement>(null);
   const [blocked, setBlocked] = useState(false);
+  const [ended, setEnded] = useState(false);
   const [muted, setMuted] = useState(true);
-  const media = preview.media;
+  const durationLabel = formatDurationLabel(media.durationSeconds);
+
   useEffect(() => {
     const player = video.current;
     if (!player) return;
     let alive = true;
-    player.muted = !episodeSoundEnabled(); setMuted(player.muted);
-    if (autoplay) void playEpisodeVideo(player).then(ok => { if (alive) { setBlocked(!ok); setMuted(player.muted); } });
+    player.muted = !episodeSoundEnabled();
+    setMuted(player.muted);
+    if (autoplay) {
+      void playEpisodeVideo(player).then((ok) => {
+        if (alive) {
+          setBlocked(!ok);
+          setMuted(player.muted);
+        }
+      });
+    }
     const pause = () => { if (document.hidden) player.pause(); };
     document.addEventListener("visibilitychange", pause);
-    return () => { alive = false; player.pause(); document.removeEventListener("visibilitychange", pause); };
-  }, [autoplay]);
-  if (media.status !== "ready") return null;
-  return <div className="episode-video">
-    <video ref={video} playsInline controls muted={muted} preload="metadata" poster={media.poster.url} aria-label={`${preview.episode.title} trailer`} onEnded={onEnded} onError={onEnded} onVolumeChange={e => { setMuted(e.currentTarget.muted); if (document.activeElement === e.currentTarget) rememberEpisodeSound(!e.currentTarget.muted); }}>
-      <source src={media.video.url} type={media.video.contentType} /><track kind="captions" src={media.captions.url} srcLang={media.captions.language} label={media.captions.label} />
-    </video>
-    <div className="episode-video-controls"><button type="button" onClick={() => { const p = video.current; if (!p) return; const enabled = p.muted; rememberEpisodeSound(enabled); p.muted = !enabled; setMuted(p.muted); }}>{muted ? "Sound on" : "Sound off"}</button>
-    {blocked && <button type="button" onClick={() => { if (video.current) void playEpisodeVideo(video.current).then(ok => setBlocked(!ok)); }}>Play trailer</button>}
-    {onEnded && <button type="button" onClick={() => { video.current?.pause(); onEnded(); }}>Skip trailer</button>}</div>
-  </div>;
+    return () => {
+      alive = false;
+      player.pause();
+      document.removeEventListener("visibilitychange", pause);
+    };
+  }, [autoplay, media.video.url]);
+
+  const startPlayback = (restart = false) => {
+    const player = video.current;
+    if (!player) return;
+    if (restart) player.currentTime = 0;
+    setEnded(false);
+    void playEpisodeVideo(player).then((ok) => {
+      setBlocked(!ok);
+      setMuted(player.muted);
+    });
+  };
+
+  return (
+    <div className="episode-video" data-testid="episode-trailer-player">
+      <div className="episode-video-stage">
+        <video
+          ref={video}
+          playsInline
+          controls
+          crossOrigin="anonymous"
+          muted={muted}
+          preload="metadata"
+          poster={media.poster.url}
+          aria-label={`${title} trailer`}
+          onPlay={() => { setEnded(false); setBlocked(false); }}
+          onSeeked={() => setEnded(false)}
+          onEnded={() => setEnded(true)}
+          onError={onError}
+          onVolumeChange={(e) => {
+            setMuted(e.currentTarget.muted);
+            if (document.activeElement === e.currentTarget) {
+              rememberEpisodeSound(!e.currentTarget.muted);
+            }
+          }}
+        >
+          <source src={media.video.url} type={media.video.contentType} />
+          <track
+            kind="captions"
+            src={media.captions.url}
+            srcLang={media.captions.language}
+            label={media.captions.label}
+          />
+          Your browser does not support video playback.
+        </video>
+      </div>
+      <div className="episode-video-bar">
+        <div className="episode-video-meta">
+          <span className="episode-video-badge">House Highlights trailer</span>
+          {durationLabel && <span className="episode-video-duration">{durationLabel}</span>}
+        </div>
+        <div className="episode-video-controls">
+          {blocked && (
+            <button
+              type="button"
+              className="episode-video-primary"
+              onClick={() => startPlayback(false)}
+            >
+              Play trailer
+            </button>
+          )}
+          {ended && (
+            <button
+              type="button"
+              className="episode-video-primary"
+              onClick={() => startPlayback(true)}
+            >
+              Replay trailer
+            </button>
+          )}
+          <button
+            type="button"
+            aria-pressed={!muted}
+            onClick={() => {
+              const player = video.current;
+              if (!player) return;
+              const enabled = player.muted;
+              rememberEpisodeSound(enabled);
+              player.muted = !enabled;
+              setMuted(player.muted);
+            }}
+          >
+            {muted ? "Sound on" : "Sound off"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; management?: ReactNode; onJoin?: () => void }) {
@@ -147,5 +250,5 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
       actions={actions}
       management={management}
       onMouseEnter={() => { if (!waiting && matchMedia("(hover: hover) and (pointer: fine)").matches) load(); }}
-      onOpen={waiting || werewolf ? undefined : () => requestEpisodePlayback(game.slug)} />;
+      onOpen={waiting ? undefined : () => requestEpisodePlayback(game.slug)} />;
 }

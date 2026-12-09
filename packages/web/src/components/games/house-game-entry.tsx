@@ -2,16 +2,24 @@
 
 import dynamic from "next/dynamic";
 import { useQuery } from "@tanstack/react-query";
+import { EpisodeLanding } from "@/app/games/episode-landing";
+import { WerewolfEntry } from "./werewolf/werewolf-entry";
 import { GameSiteEntry } from "./game-site-entry";
 import { GameEntryError, GameEntryLoading, GameEntrySkeleton } from "./game-entry-loading";
-import { ApiError, isDatabaseWakingError, type GameDetail, type GameWatchReplayFrame, type TranscriptEntry } from "@/lib/api";
+import {
+  ApiError,
+  isDatabaseWakingError,
+  type EpisodePreview,
+  type GameDetail,
+  type GameWatchReplayFrame,
+  type PublicPostgameMediaResponse,
+  type TranscriptEntry,
+} from "@/lib/api";
 import { getGameEntry, type GameEntryIdentity } from "@/lib/game-entry";
 import { parseReplayAudience, parseReplayCursor } from "@/lib/game-links";
 import type { WerewolfLobbyData } from "@/lib/werewolf-api";
 
 const WerewolfResults = dynamic(() => import("./werewolf/werewolf-results").then(m => m.WerewolfResultsPage), { loading: () => <GameEntrySkeleton results /> });
-const WerewolfEntry = dynamic(() => import("./werewolf/werewolf-entry").then(m => m.WerewolfEntry), { loading: () => <GameEntryLoading /> });
-const EpisodeLanding = dynamic(() => import("@/app/games/episode-landing").then(m => m.EpisodeLanding), { loading: () => <GameEntryLoading /> });
 const InfluenceResults = dynamic(() => import("@/app/games/[slug]/components/influence-results-entry").then(m => m.InfluenceResultsEntry), { loading: () => <GameEntrySkeleton results /> });
 const GameViewer = dynamic(() => import("@/app/games/[slug]/game-viewer").then(m => m.GameViewer));
 const Highlights = dynamic(() => import("@/app/games/[slug]/highlights/house-cuts-client").then(m => m.HouseCutsClient));
@@ -23,6 +31,8 @@ export interface HouseGameEntryProps {
   initialStatus?: number;
   initialGame?: GameDetail;
   initialWerewolfLobby?: WerewolfLobbyData;
+  initialPreview?: EpisodePreview;
+  initialPostgameMedia?: PublicPostgameMediaResponse;
   initialMessages?: TranscriptEntry[];
   initialReplayFrames?: GameWatchReplayFrame[];
   audience?: string | string[];
@@ -63,11 +73,11 @@ export function HouseGameEntry(props: HouseGameEntryProps) {
       return <GameSiteEntry><p role="alert">Invalid replay link. Choose Mystery or Omniscient from the game page.</p></GameSiteEntry>;
     }
     return <WerewolfEntry slug={identity.slug} audience={audience}
-      replay={props.mode === "replay"} startCursor={cursor} initialGame={props.initialWerewolfLobby} />;
+      replay={props.mode === "replay"} startCursor={cursor} initialGame={props.initialWerewolfLobby} initialMedia={props.initialPostgameMedia} />;
   }
 
   if (props.mode === "entry") {
-    return <EpisodeLanding key={identity.id} slug={identity.slug} initialGame={props.initialGame} />;
+    return <EpisodeLanding key={identity.id} slug={identity.slug} initialGame={props.initialGame} initialPreview={props.initialPreview} initialMedia={props.initialPostgameMedia} />;
   }
   if (props.mode === "results") {
     return <GameSiteEntry><InfluenceResults key={identity.id} slug={identity.slug} initialGame={props.initialGame} /></GameSiteEntry>;

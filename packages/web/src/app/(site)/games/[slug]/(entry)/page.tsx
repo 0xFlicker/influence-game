@@ -2,8 +2,8 @@ import { HouseGameRoute } from "@/app/games/[slug]/house-route";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { gameReplayHref, parseReplayAudience, parseReplayCursor, werewolfMomentHref } from "@/lib/game-links";
-import {getPlayerCardMetadata} from "@/lib/server-player-card";
-import type {ReplaySearch} from "@/lib/player-card";
+import { getPlayerCardMetadata } from "@/lib/server-player-card";
+import type { ReplaySearch } from "@/lib/player-card";
 
 interface Props {
   params: Promise<{ slug: string }>;
@@ -11,7 +11,12 @@ interface Props {
 }
 
 export async function generateMetadata({ params, searchParams }: Props): Promise<Metadata> {
-  return getPlayerCardMetadata((await params).slug, searchParams ? await searchParams : {});
+  const { slug } = await params;
+  const search = searchParams ? await searchParams : {};
+  const mode = Array.isArray(search.mode) ? search.mode[0] : search.mode;
+  return getPlayerCardMetadata(slug, search, undefined, {
+    includeWatchVideo: mode !== "replay" && mode !== "results",
+  });
 }
 
 export default async function GameViewerPage({ params, searchParams }: Props) {
