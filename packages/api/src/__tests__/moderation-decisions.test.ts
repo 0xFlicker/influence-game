@@ -256,6 +256,22 @@ describe("whole-revision moderation decisions", () => {
       expect(review).toMatchObject({ status: "resolved", disposition: cmd.disposition });
     });
   }
+  test("accepting a pre-migration Ember 1.0 revision preserves an upgraded Ember 1.1 profile preference", async () => {
+    const first = await create();
+    await db.update(schema.agentProfiles).set({
+      modelPreference: { catalogId: "meta-muse:muse-ember-1.0", reasoningPolicy: "high" },
+    }).where(eq(schema.agentProfiles.id, first.profile.id));
+    const pending = await edit(first.profile.id, "Pre-migration draft");
+    // Simulate migration 0188 upgrading the live profile to Ember 1.1 while the draft is pending review.
+    await db.update(schema.agentProfiles).set({
+      modelPreference: { catalogId: "meta-muse:muse-ember-1.1", reasoningPolicy: "high" },
+    }).where(eq(schema.agentProfiles.id, first.profile.id));
+    await decideModerationReview(db, moderator, await command(pending.receipt.moderationRecordId!, "accept"));
+    expect(await profile(first.profile.id)).toMatchObject({
+      contentRevisionId: pending.profile.latestContentRevisionId,
+      modelPreference: { catalogId: "meta-muse:muse-ember-1.1", reasoningPolicy: "high" },
+    });
+  });
   test("decision persistence failure rolls publication, ratings and audit back together", async () => {
     const first = await create();
     const second = await edit(first.profile.id, "Second");
