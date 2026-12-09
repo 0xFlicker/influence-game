@@ -1,3 +1,4 @@
+import type { VisualFallbackConfig, VisualImageModelId } from "@influence/engine/visual-mode";
 import { recoverExpiredImageExecutions } from "./inference-allowances.js";
 import {
   requireImageQueueCapacity,
@@ -189,6 +190,7 @@ export async function readCharacterReference(
 export async function processCharacterReference(
   db: DrizzleDB,
   signal?: AbortSignal,
+  imageConfig?: { imageModel?: VisualImageModelId; fallback?: Partial<VisualFallbackConfig> },
 ) {
   const job = await db.transaction(async (tx) => {
     const [candidate] = await tx
@@ -269,6 +271,8 @@ export async function processCharacterReference(
           .returning({ id: jobs.id });
         if (!rows.length) throw new Error("Image job lease changed");
       },
+      ...(imageConfig?.imageModel ? { imageModel: imageConfig.imageModel } : {}),
+      ...(imageConfig?.fallback ? { fallback: imageConfig.fallback } : {}),
     };
     const result = await generateVisualProfileReference(
       db,

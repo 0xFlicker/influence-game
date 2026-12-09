@@ -198,11 +198,12 @@ export function hasCompleteVisualHeads(scene: { anchors: readonly VisualPlayerAn
 }
 
 export type VisualImageModelId =
+  | "google:gemini-nano-banana-3"
   | "openai:gpt-image-2.6"
   | "google:gemini-nano-banana-2.1"
   | "google:gemini-3-pro-image";
 
-export const DEFAULT_VISUAL_IMAGE_MODEL: VisualImageModelId = "openai:gpt-image-2.6";
+export const DEFAULT_VISUAL_IMAGE_MODEL: VisualImageModelId = "google:gemini-nano-banana-3";
 
 export interface VisualImageModelOption {
   id: VisualImageModelId;
@@ -213,24 +214,34 @@ export interface VisualImageModelOption {
 
 export const VISUAL_IMAGE_MODEL_OPTIONS: readonly VisualImageModelOption[] = [
   {
+    id: "google:gemini-nano-banana-3",
+    provider: "google",
+    label: "Google Gemini Nano Banana 3",
+    description: "Native RGBA alpha transparency and 2K scenes/harmonization; default House image model.",
+  },
+  {
     id: "openai:gpt-image-2.6",
     provider: "openai",
     label: "OpenAI GPT Image 2.6 (Flare / Sunburst)",
-    description: "Native alpha support; default House scene and character model.",
+    description: "Native alpha support; supported OpenAI scene and character model (cross-provider fallback).",
   },
   {
     id: "google:gemini-nano-banana-2.1",
     provider: "google",
     label: "Google Gemini Nano Banana 2.1",
-    description: "Fast 2K Gemini scene & harmonization model (uses BiRefNet cutout for transparent character variants).",
+    description: "Legacy 2K Gemini scene & harmonization model (uses BiRefNet cutout for transparent character variants).",
   },
   {
     id: "google:gemini-3-pro-image",
     provider: "google",
     label: "Google Gemini 3 Pro Image (Nano Banana Pro)",
-    description: "Higher-cost Gemini model for complex multi-character scenes and harmonization.",
+    description: "Higher-cost legacy Gemini model for complex multi-character scenes and harmonization.",
   },
 ];
+
+export function visualImageModelSupportsNativeAlpha(model: VisualImageModelId): boolean {
+  return model === "google:gemini-nano-banana-3" || model === "openai:gpt-image-2.6";
+}
 
 export function isVisualImageModelId(value: unknown): value is VisualImageModelId {
   return typeof value === "string" && VISUAL_IMAGE_MODEL_OPTIONS.some((option) => option.id === value);
@@ -276,7 +287,7 @@ export function visualImageModelProvider(model: VisualImageModelId): "openai" | 
 
 export function defaultVisualFallbackImageModel(primary: VisualImageModelId): VisualImageModelId {
   return visualImageModelProvider(primary) === "openai"
-    ? "google:gemini-nano-banana-2.1"
+    ? "google:gemini-nano-banana-3"
     : "openai:gpt-image-2.6";
 }
 

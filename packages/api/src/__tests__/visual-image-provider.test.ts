@@ -10,6 +10,7 @@ let begins: string[];
 let journal: VisualImageJournal;
 let png: string;
 const request = { operation: "create" as const, background: "opaque" as const, prompt: "An empty lounge", width: 1024, height: 1024, references: [] };
+const openAiRequest = { ...request, imageModel: "openai:gpt-image-2.6" as const };
 
 beforeEach(async () => {
   receipts = []; begins = [];
@@ -38,43 +39,101 @@ const googleSuccess = (data = png) => Response.json({
   },
 });
 
-test("new compositions with references still use Flare; targeted edits use Sunburst, medium, and transparent PNG", async () => {
+test("default Nano Banana 3 dispatches v1beta PNG requests with native alpha and preserves transparency prompts", async () => {
+  const seen: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  const transparentPng = (await sharp({ create: { width: 16, height: 24, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).composite([
+    { input: await sharp({ create: { width: 8, height: 12, channels: 4, background: "#fff" } }).png().toBuffer(), top: 6, left: 4 },
+  ]).png().toBuffer()).toString("base64");
+  globalThis.fetch = Object.assign(async (url: unknown, init?: RequestInit) => {
+    seen.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string>, body: JSON.parse(String(init?.body)) });
+    return googleSuccess(transparentPng);
+  }, { preconnect: originalFetch.preconnect });
+
+  const result = await generateVisualImage({
+    operation: "create",
+    background: "transparent",
+    prompt: "Create a full-body contestant, transparent background with real alpha, no scenery or floor.",
+    width: 1024,
+    height: 1536,
+    references: [],
+  }, journal);
+
+  expect(begins).toEqual(["google"]);
+  expect(seen[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+  expect(seen[0]!.headers["x-goog-api-key"]).toBe("test-gemini");
+  expect(seen[0]!.headers["Api-Revision"]).toBe("2026-05-20");
+  expect(seen[0]!.body).toMatchObject({
+    model: "gemini-nano-banana-3",
+    response_format: { type: "image", image_size: "2K", aspect_ratio: "2:3", mime_type: "image/png", background: "transparent" },
+  });
+  const sentPrompt = (seen[0]!.body.input as Array<{ content: Array<{ text?: string }> }>)[0]!.content[0]!.text!;
+  expect(sentPrompt).toContain("transparent background with real alpha");
+  expect(sentPrompt).not.toContain("#808080");
+  expect((await sharp(result.image).stats()).isOpaque).toBe(false);
+  const meta = await sharp(result.image).metadata();
+  expect([meta.width, meta.height]).toEqual([1024, 1536]);
+
+  // NB3 must reject an opaque image returned for a transparent request while retaining the raw source bytes.
+  begins = []; receipts = [];
+  const retained: Uint8Array[] = [];
+  journal.finish = async (receipt, image) => { receipts.push(receipt); if (image) retained.push(image); };
+  globalThis.fetch = Object.assign(async () => googleSuccess(png), { preconnect: originalFetch.preconnect });
+  await expect(generateVisualImage({ ...request, background: "transparent", width: 1024, height: 1536 }, journal))
+    .rejects.toThrow("Google (gemini-nano-banana-3) returned an opaque image for a transparent request");
+  expect(retained).toHaveLength(1);
+});
+
+test("OpenAI GPT Image 2.6 uses Flare for create and Sunburst for edit with medium quality and transparent PNG", async () => {
   const bodies: FormData[] = [];
   png=(await sharp({create:{width:16,height:16,channels:4,background:{r:0,g:0,b:0,alpha:0}}}).composite([{input:await sharp({create:{width:8,height:8,channels:4,background:"#fff"}}).png().toBuffer(),top:4,left:4}]).png().toBuffer()).toString("base64");
   globalThis.fetch = Object.assign(async (_url: unknown, init?: RequestInit) => { bodies.push(init!.body as FormData); return success(); }, { preconnect: originalFetch.preconnect });
-  await generateVisualImage({ ...request, background: "transparent", references: [Buffer.from(png, "base64")] }, journal);
-  await generateVisualImage({ ...request, operation: "edit", background: "transparent", references: [Buffer.from(png, "base64")] }, journal);
+  await generateVisualImage({ ...openAiRequest, background: "transparent", references: [Buffer.from(png, "base64")] }, journal);
+  await generateVisualImage({ ...openAiRequest, operation: "edit", background: "transparent", references: [Buffer.from(png, "base64")] }, journal);
   expect(bodies.map(body => body.get("model"))).toEqual(["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]);
   expect(bodies.map(body => body.get("quality"))).toEqual(["medium", "medium"]);
   expect(bodies.map(body => body.get("background"))).toEqual(["transparent", "transparent"]);
   expect(bodies.map(body => body.get("output_format"))).toEqual(["png", "png"]);
 });
 
-test("native alpha survives normalization without opaque padding", async () => {
+test("native alpha survives normalization without opaque padding on both NB3 and OpenAI 2.6", async () => {
   const transparent = await sharp({create:{width:16,height:16,channels:4,background:{r:0,g:0,b:0,alpha:0}}}).png().toBuffer();
   png=(await sharp(transparent).composite([{input:await sharp({create:{width:8,height:8,channels:4,background:"#fff"}}).png().toBuffer(),top:4,left:4}]).png().toBuffer()).toString("base64");
+  globalThis.fetch = Object.assign(async () => googleSuccess(png), { preconnect: originalFetch.preconnect });
+  const nb3Result=await generateVisualImage({...request,background:"transparent",width:1024,height:1536},journal);
+  expect((await sharp(nb3Result.image).stats()).isOpaque).toBe(false);
+
   globalThis.fetch = Object.assign(async () => success(), { preconnect: originalFetch.preconnect });
-  const result=await generateVisualImage({...request,background:"transparent",width:1024,height:1536},journal);
-  expect((await sharp(result.image).stats()).isOpaque).toBe(false);
+  const openAiResult=await generateVisualImage({...openAiRequest,background:"transparent",width:1024,height:1536},journal);
+  expect((await sharp(openAiResult.image).stats()).isOpaque).toBe(false);
 });
 
-test("journals a successful primary render without calling fallback", async () => {
-  globalThis.fetch = Object.assign(async () => success(), { preconnect: originalFetch.preconnect });
+test("journals a successful default Google primary render without calling fallback", async () => {
+  globalThis.fetch = Object.assign(async () => googleSuccess(), { preconnect: originalFetch.preconnect });
   const result = await generateVisualImage(request, journal);
-  expect(begins).toEqual(["openai"]);
+  expect(begins).toEqual(["google"]);
+  expect(receipts[0]?.model).toBe("gemini-nano-banana-3");
   expect(receipts[0]?.chargeUncertain).toBe(false);
   const metadata = await sharp(result.image).metadata();
   expect([metadata.width, metadata.height]).toEqual([1024, 1024]);
 });
 
-test("falls back once to Google Nano Banana for an OpenAI HTML service outage and records both attempts", async () => {
+test("falls back once between default Nano Banana 3 and OpenAI GPT Image 2.6 on 503 outages and records both attempts", async () => {
   let calls = 0;
-  globalThis.fetch = Object.assign(async () => ++calls === 1 ? new Response("Service unavailable", { status: 503 }) : googleSuccess(), { preconnect: originalFetch.preconnect });
+  globalThis.fetch = Object.assign(async () => ++calls === 1 ? new Response("Service unavailable", { status: 503 }) : success(), { preconnect: originalFetch.preconnect });
   await generateVisualImage(request, journal);
+  expect(begins).toEqual(["google", "openai"]);
+  expect(receipts.map((receipt) => receipt.status)).toEqual([503, 200]);
+  expect(receipts[0]?.chargeUncertain).toBe(true);
+  expect(receipts[0]?.model).toBe("gemini-nano-banana-3");
+  expect(receipts[1]?.model).toBe("gpt-image-2.6-flare");
+
+  begins = []; receipts = []; calls = 0;
+  globalThis.fetch = Object.assign(async () => ++calls === 1 ? new Response("Service unavailable", { status: 503 }) : googleSuccess(), { preconnect: originalFetch.preconnect });
+  await generateVisualImage(openAiRequest, journal);
   expect(begins).toEqual(["openai", "google"]);
   expect(receipts.map((receipt) => receipt.status)).toEqual([503, 200]);
   expect(receipts[0]?.chargeUncertain).toBe(true);
-  expect(receipts[1]?.model).toBe("gemini-nano-banana-2.1");
+  expect(receipts[1]?.model).toBe("gemini-nano-banana-3");
   expect(receipts[1]?.requestId).toBe("int_img_1");
 });
 
@@ -222,7 +281,7 @@ test("Google HTTP 200 transient failed interactions mark availabilityFailure and
   // fallback model "none" disables fallback even on 503 outages; explicit google:gemini-3-pro-image fallback uses that model.
   begins = []; receipts = [];
   globalThis.fetch = Object.assign(async () => new Response("Service unavailable", { status: 503 }), { preconnect: originalFetch.preconnect });
-  await expect(generateVisualImage(request, journal, undefined, true, { model: "none" })).rejects.toThrow("openai image response was not valid JSON (HTTP 503)");
+  await expect(generateVisualImage(openAiRequest, journal, undefined, true, { model: "none" })).rejects.toThrow("openai image response was not valid JSON (HTTP 503)");
   expect(begins).toEqual(["openai"]);
 
   begins = []; receipts = []; calls = 0;
@@ -232,7 +291,7 @@ test("Google HTTP 200 transient failed interactions mark availabilityFailure and
     googleModelSent = (JSON.parse(String(init?.body)) as { model?: string }).model;
     return googleSuccess();
   }, { preconnect: originalFetch.preconnect });
-  const customFallback = await generateVisualImage(request, journal, undefined, true, { model: "google:gemini-3-pro-image", trigger: "availability_and_moderation" });
+  const customFallback = await generateVisualImage(openAiRequest, journal, undefined, true, { model: "google:gemini-3-pro-image", trigger: "availability_and_moderation" });
   expect(begins).toEqual(["openai", "google"]);
   expect(googleModelSent).toBe("gemini-3-pro-image");
   expect(customFallback.receipt.model).toBe("gemini-3-pro-image");
@@ -278,9 +337,9 @@ test("adapts transparent character prompts to a flat neutral studio backdrop for
 
 test("retains transport evidence and never repeats an uncertain paid request", async () => {
   let calls = 0;
-  globalThis.fetch = Object.assign(async () => { if (++calls === 1) throw new TypeError("network"); return success(); }, { preconnect: originalFetch.preconnect });
+  globalThis.fetch = Object.assign(async () => { if (++calls === 1) throw new TypeError("network"); return googleSuccess(); }, { preconnect: originalFetch.preconnect });
   await expect(generateVisualImage(request, journal)).rejects.toThrow("payment outcome is uncertain");
-  expect(begins).toEqual(["openai"]);
+  expect(begins).toEqual(["google"]);
   expect(receipts[0]?.chargeUncertain).toBe(true);
   expect(receipts[0]?.failure).toMatchObject({ kind: "transport", name: "TypeError", message: "network" });
 });
@@ -289,7 +348,7 @@ test("does not mask authentication failure or malformed successful output with f
   for (const response of [Response.json({ error: "unauthorized" }, { status: 401 }), Response.json({ data: [] })]) {
     begins = []; receipts = [];
     globalThis.fetch = Object.assign(async () => response, { preconnect: originalFetch.preconnect });
-    await expect(generateVisualImage(request, journal)).rejects.toThrow();
+    await expect(generateVisualImage(openAiRequest, journal)).rejects.toThrow();
     expect(begins).toEqual(["openai"]);
     expect(receipts).toHaveLength(1);
   }
@@ -297,7 +356,7 @@ test("does not mask authentication failure or malformed successful output with f
 
 test("durable reservation failure prevents any network request", async () => {
   let calls = 0;
-  globalThis.fetch = Object.assign(async () => { calls++; return success(); }, { preconnect: originalFetch.preconnect });
+  globalThis.fetch = Object.assign(async () => { calls++; return googleSuccess(); }, { preconnect: originalFetch.preconnect });
   await expect(generateVisualImage(request, { ...journal, begin: async () => { throw new Error("Already dispatched"); } })).rejects.toThrow("Already dispatched");
   expect(calls).toBe(0);
 });
@@ -308,7 +367,7 @@ test.each(["opaque", "transparent"] as const)("retains a completed %s response a
   png = source.toString("base64");
   journal.finish = async (receipt, image) => { receipts.push(receipt); if (image) retained.push(image); };
   globalThis.fetch = Object.assign(async () => success(), { preconnect: originalFetch.preconnect });
-  await expect(generateVisualImage({ ...request, background }, journal)).rejects.toThrow();
+  await expect(generateVisualImage({ ...openAiRequest, background }, journal)).rejects.toThrow();
   expect(begins).toEqual(["openai"]);
   expect(receipts).toHaveLength(1);
   expect(receipts[0]).toMatchObject({ status: 200, chargeUncertain: false, usage: { output_tokens: 10 } });

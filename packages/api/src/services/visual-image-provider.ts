@@ -5,14 +5,17 @@ import { hasCharacterTransparency } from "./character-transparency.js";
 import type { VisualLocalization } from "@influence/engine/visual-localization";
 import {
   DEFAULT_VISUAL_IMAGE_MODEL,
+  isVisualImageModelId,
   resolveVisualFallbackConfig,
   visualImageModelProvider,
+  visualImageModelSupportsNativeAlpha,
   type VisualFallbackConfig,
   type VisualImageModelId,
 } from "@influence/engine/visual-mode";
 
 export type VisualImageProvider = "openai" | "xai" | "google";
-export const GOOGLE_FALLBACK_IMAGE_MODEL = "gemini-nano-banana-2.1" as const;
+export const GOOGLE_FALLBACK_IMAGE_MODEL = "gemini-nano-banana-3" as const;
+const GOOGLE_V1BETA_API_REVISION = "2026-05-20" as const;
 
 const OPAQUE_CUTOUT_BACKDROP =
   "solid flat uniform neutral mid-grey (#808080) studio cyclorama background, soft even edge lighting, no cast shadows on background, no scenery, no floor line, no checkerboard pattern";
@@ -41,19 +44,33 @@ export interface VisualImageRequest {
 }
 export const VISUAL_IMAGE_QUALITY = "medium" as const;
 
+export function savedVisualImageModel(request: Record<string, unknown> | null | undefined): VisualImageModelId | undefined {
+  if (isVisualImageModelId(request?.imageModel)) return request.imageModel;
+  if (typeof request?.model === "string") {
+    if (request.model.startsWith("gpt-image-")) return "openai:gpt-image-2.6";
+    const googleModel = `google:${request.model}`;
+    if (isVisualImageModelId(googleModel)) return googleModel;
+  }
+  return undefined;
+}
+
 export function visualPrimaryProvider(request: Record<string, unknown> | null | undefined): "openai" | "google" {
   if (request?.provider === "google") return "google";
-  if (typeof request?.imageModel === "string" && request.imageModel.startsWith("google:")) return "google";
+  if (request?.provider === "openai") return "openai";
+  const savedModel = savedVisualImageModel(request);
+  if (savedModel) return visualImageModelProvider(savedModel);
+  // Pre-Google historical operations stored only { prompt, width, height, references } or null.
   return "openai";
 }
 
 export function visualImageSettings(request: Pick<VisualImageRequest, "operation" | "background" | "imageModel">) {
-  if (!request.imageModel || request.imageModel === DEFAULT_VISUAL_IMAGE_MODEL) {
+  const effectiveModel = request.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
+  if (visualImageModelProvider(effectiveModel) === "openai") {
     return { model: request.operation === "edit" ? "gpt-image-2.6-sunburst" : "gpt-image-2.6-flare", quality: VISUAL_IMAGE_QUALITY, background: request.background };
   }
   return {
     provider: "google" as const,
-    model: request.imageModel.slice("google:".length),
+    model: effectiveModel.slice("google:".length),
     quality: "2K" as const,
     background: request.background,
   };
@@ -125,10 +142,15 @@ export async function generateVisualImage(
   throw new VisualImageFailure("Image providers unavailable", true);
 }
 
-export function googleImageFormat(request: Pick<VisualImageRequest, "width" | "height" | "references">): {
+export function googleImageFormat(
+  request: Pick<VisualImageRequest, "width" | "height" | "references"> & { background?: "opaque" | "transparent" },
+  model?: string,
+): {
   type: "image";
   image_size: "1K" | "2K";
   aspect_ratio?: string;
+  mime_type?: "image/png";
+  background?: "opaque" | "transparent";
 } {
   const { width, height, references } = request;
   const image_size: "1K" | "2K" = width <= 1024 && height <= 1024 ? "1K" : "2K";
@@ -144,10 +166,13 @@ export function googleImageFormat(request: Pick<VisualImageRequest, "width" | "h
     aspect_ratio = references.length > 0 ? undefined : "21:9";
   } else if (Math.abs(ratio - 0.5) < 0.03) aspect_ratio = "9:16";
   else aspect_ratio = ratio > 1 ? "16:9" : "2:3";
+  const nativeAlpha = model === "gemini-nano-banana-3";
   return {
     type: "image",
     image_size,
     ...(aspect_ratio && { aspect_ratio }),
+    ...(nativeAlpha && { mime_type: "image/png" as const }),
+    ...(nativeAlpha && request.background && { background: request.background }),
   };
 }
 
@@ -193,16 +218,23 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       body = JSON.stringify({ model, prompt: request.prompt, n: 1, quality: VISUAL_IMAGE_QUALITY, background: request.background, output_format: "png", size: `${request.width}x${request.height}` });
     }
   } else {
-    url = "https://generativelanguage.googleapis.com/v1/interactions";
+    const nativeAlpha = visualImageModelSupportsNativeAlpha(targetModel);
+    const usesV1Beta = model === "gemini-nano-banana-3";
+    url = usesV1Beta
+      ? "https://generativelanguage.googleapis.com/v1beta/interactions"
+      : "https://generativelanguage.googleapis.com/v1/interactions";
     headers["x-goog-api-key"] = key;
     headers["Content-Type"] = "application/json";
+    if (usesV1Beta) {
+      headers["Api-Revision"] = GOOGLE_V1BETA_API_REVISION;
+    }
     body = JSON.stringify({
       model,
       input: [
         {
           type: "user_input",
           content: [
-            { type: "text", text: adaptPromptForOpaqueProvider(request.prompt, request.background) },
+            { type: "text", text: nativeAlpha ? request.prompt : adaptPromptForOpaqueProvider(request.prompt, request.background) },
             ...request.references.map((bytes) => ({
               type: "image",
               mime_type: detectImageMimeType(bytes),
@@ -214,7 +246,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       store: false,
       stream: false,
       background: false,
-      response_format: googleImageFormat(request),
+      response_format: googleImageFormat(request, model),
     });
   }
 
@@ -300,9 +332,11 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
   }
 
   let image: Buffer;
+  const nativeAlpha = visualImageModelSupportsNativeAlpha(targetModel);
   try {
-    if (provider === "openai" && request.background === "transparent" && !await hasCharacterTransparency(source)) {
-      throw new Error("OpenAI returned an opaque image for a transparent request. The source is retained for inspection.");
+    if (nativeAlpha && request.background === "transparent" && !await hasCharacterTransparency(source)) {
+      const label = provider === "openai" ? "OpenAI" : `Google (${model})`;
+      throw new Error(`${label} returned an opaque image for a transparent request. The source is retained for inspection.`);
     }
     const meta = await sharp(source).metadata();
     const sourceRatio = meta.width && meta.height ? meta.width / meta.height : null;
@@ -314,13 +348,13 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     );
     // Contain preserves all people when aspect ratios diverge significantly.
     // Close aspect matches (<3%) and empty panoramas use cover to avoid border strips.
-    // Opaque transparent-destined renders pad with mid-grey (#808080) matching the cyclorama
-    // rather than dark #161616 bars so BiRefNet segmentation has clean edges.
+    // Opaque-only transparent-destined renders pad with mid-grey (#808080) matching the
+    // cyclorama rather than dark #161616 bars so BiRefNet segmentation has clean edges.
     image = await sharp(source)
       .resize(request.width, request.height, {
         fit: useCover ? "cover" : "contain",
         background: request.background === "transparent"
-          ? (provider === "openai" ? { r: 0, g: 0, b: 0, alpha: 0 } : "#808080")
+          ? (nativeAlpha ? { r: 0, g: 0, b: 0, alpha: 0 } : "#808080")
           : "#161616",
       }).png().toBuffer();
   } catch (error) {

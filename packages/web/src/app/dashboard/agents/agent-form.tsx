@@ -1433,11 +1433,14 @@ export function AgentForm({
         initialSnapshot.headPosition ||
         headSuggestion),
   );
-  const suggestedArtwork = focusedEntry && candidateImage?.avatarUrl &&
+  const candidateSuggestedArtwork =
+    candidateImage?.avatarUrl &&
     candidateImage.headSuggestion?.sourceUrl === candidateImage.fullBodyReferenceUrl &&
     candidateImage.portraitCrop?.sourceUrl === candidateImage.fullBodyReferenceUrl &&
     portraitHeadRectangle(candidateImage.headSuggestion, candidateImage.portraitCrop)
-    ? candidateImage : null;
+      ? candidateImage
+      : null;
+  const suggestedArtwork = focusedEntry ? candidateSuggestedArtwork : null;
 
   function openReview() {
     captureProductEvent("agent_editor_review_opened", { editing: isEditing });
@@ -1453,12 +1456,25 @@ export function AgentForm({
         return;
       }
       setSubmitting(true);
-      const selected = await decideCandidate("selected", true);
-      setSubmitting(false);
-      if (selected) openReview();
+      try {
+        if (await decideCandidate("selected", true)) openReview();
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
     if (reviewDisabled) return;
+    if (candidateImage) {
+      const useSuggested = !isEditing || Boolean(candidateSuggestedArtwork);
+      setSubmitting(true);
+      try {
+        if (!(await decideCandidate("selected", useSuggested))) return;
+      } finally {
+        setSubmitting(false);
+      }
+      if (useSuggested) openReview();
+      return;
+    }
     if (headConfirmationRequired && fullBodyReferenceUrl) {
       setPortraitEditor({
         sourceUrl: fullBodyReferenceUrl,
@@ -1469,14 +1485,6 @@ export function AgentForm({
     if (artworkOnly && (!focusedEntry || fullBodyReferenceUrl)) {
       await submitDraft();
       return;
-    }
-    if (!isEditing && candidateImage) {
-      setSubmitting(true);
-      try {
-        if (!(await decideCandidate("selected", true))) return;
-      } finally {
-        setSubmitting(false);
-      }
     }
     openReview();
   }
@@ -1613,6 +1621,7 @@ export function AgentForm({
     if (
       pendingRestore ||
       dirty ||
+      Boolean(candidateImage) ||
       generationBusy ||
       uploading ||
       unfinishedReplacement
@@ -1684,8 +1693,8 @@ export function AgentForm({
     requiredStrategyChangeMissing;
   const reviewDisabled =
     submissionBlocked ||
-    !dirty ||
-    ((referenceBusy || (isEditing && Boolean(candidateImage))) && !fullBodyReferenceUrl);
+    (!dirty && !candidateImage) ||
+    (referenceBusy && !fullBodyReferenceUrl);
 
   async function decideCandidate(decision: "selected" | "discarded", useSuggested = false) {
     const result = candidateImage;
@@ -3597,7 +3606,7 @@ export function AgentForm({
                     "Checking image requests…"
                   ) : moderationLabel ? (
                     <span>{moderationLabel}</span>
-                  ) : dirty && missingRequired.length ? (
+                  ) : (dirty || candidateImage) && missingRequired.length ? (
                     <>
                       <span>Required fields </span>
                       <button
@@ -3617,7 +3626,7 @@ export function AgentForm({
                     ? "Loading draft…"
                     : pendingRestore || restoreAlternatives
                       ? "Draft available"
-                      : dirty
+                      : dirty || candidateImage
                         ? draftPersisted
                           ? "Draft saved"
                           : draftStorageError
@@ -3647,9 +3656,9 @@ export function AgentForm({
               className={styles.primary}
               disabled={reviewDisabled}
             >
-              {submitting && artworkOnly
+              {submitting && artworkOnly && !candidateImage
                 ? "Saving…"
-                : artworkOnly && dirty
+                : artworkOnly && dirty && !candidateImage
                   ? headConfirmationRequired ? "Review artwork" : "Save artwork"
                   : "Review"}
             </button>}
@@ -3701,7 +3710,7 @@ export function AgentForm({
               </button>
             </p>
           )}{" "}
-          {dirty && missingRequired.length > 0 && (
+          {(dirty || candidateImage) && missingRequired.length > 0 && (
             <p className={styles.requiredHint}>
               Before review, add{" "}
               {missingRequired.map((field, index) => (
@@ -3917,6 +3926,7 @@ export function AgentForm({
                       setExplicitAvatarUrl(initialSnapshot.explicitAvatarUrl);
                       setPortraitCrop(initialSnapshot.portraitCrop);
                       setHeadPosition(initialSnapshot.headPosition);
+                      setHeadSuggestion(initialSnapshot.headSuggestion);
                     }}
                   >
                     Undo

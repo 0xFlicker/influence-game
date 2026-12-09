@@ -21,7 +21,6 @@ import { acceptTestAgent, setupTestDB } from "./test-utils.js";
 import { eq } from "drizzle-orm";
 import { joinQueue } from "../services/queue-enrollment.js";
 import { createSeason } from "../services/seasons.js";
-import { avatarProfileFingerprint } from "../services/avatar-generation.js";
 import { storeAgentDraftImage } from "../services/agent-draft-images.js";
 
 // ---------------------------------------------------------------------------
@@ -41,44 +40,6 @@ beforeAll(() => {
 
 const USER_A_ID = "user-a-id";
 const USER_B_ID = "user-b-id";
-const VALID_DRAFT_PROFILE = {
-  name: "Maris Vale",
-  gender: "female" as const,
-  backstory: null,
-  personality: "A patient mediator.",
-  strategyStyle: null,
-  personaKey: "diplomat",
-};
-
-async function insertCompletedDraft(
-  db: DrizzleDB,
-  input: {
-    id: string;
-    agentProfileId?: string | null;
-    userId?: string;
-    profile?: typeof VALID_DRAFT_PROFILE;
-  },
-) {
-  const profile = input.profile ?? VALID_DRAFT_PROFILE;
-  await db.insert(schema.avatarGenerationRequests).values({
-    id: input.id,
-    userId: input.userId ?? USER_A_ID,
-    agentProfileId: null,
-    purpose: "agent_profile_completion",
-    status: "completed",
-    triggerSource: "web_ai_help_draft",
-    provider: "katana",
-    model: "gen",
-    safeMetadata: {
-      draftProfile: profile,
-      profileFingerprint: avatarProfileFingerprint(profile),
-      avatarUrl: "/api/uploads/local?key=pfp%2Fgenerated%2Fmira.png",
-    },
-    createdAt: "2026-07-12T00:00:00.000Z",
-    updatedAt: "2026-07-12T00:01:00.000Z",
-    completedAt: "2026-07-12T00:01:00.000Z",
-  });
-}
 
 async function setupApp() {
   const db = await setupTestDB();
@@ -490,42 +451,6 @@ describe("Agent Profile API", () => {
       expect(await db.select().from(schema.agentModerationReviews)).toHaveLength(1);
     });
 
-    test("rejects an overlong draft name before generating a portrait", async () => {
-      const res = await app.request(
-        "/api/agent-profiles/avatar/generate-draft",
-        jsonReq({
-          name: "A".repeat(33),
-          gender: "female",
-          personality: "A patient mediator.",
-        }, tokenA),
-      );
-
-      expect(res.status).toBe(400);
-      expect(await db.select().from(schema.avatarGenerationRequests)).toHaveLength(0);
-    });
-
-    test("does not consume a completed draft when profile validation fails", async () => {
-      const profile = {
-        ...VALID_DRAFT_PROFILE,
-        name: "M".repeat(81),
-      };
-      await insertCompletedDraft(db, {
-        id: "invalid-profile-draft-request",
-        agentProfileId: "draft-invalid-mira",
-        profile,
-      });
-
-      const response = await app.request("/api/agent-profiles", jsonReq({
-        ...profile,
-        avatarGenerationRequestId: "invalid-profile-draft-request",
-      }, tokenA));
-      expect(response.status).toBe(400);
-
-      const [request] = await db.select().from(schema.avatarGenerationRequests)
-        .where(eq(schema.avatarGenerationRequests.id, "invalid-profile-draft-request"));
-      expect(request?.safeMetadata).not.toHaveProperty("consumedAt");
-    });
-
     test("records avatar change history when creating with an avatar", async () => {
       const res = await app.request(
         "/api/agent-profiles",
@@ -552,44 +477,18 @@ describe("Agent Profile API", () => {
       expect(await db.select().from(schema.avatarGenerationRequests)).toHaveLength(0);
     });
 
-    test("requests generated avatar completion for an owned avatarless profile", async () => {
-      delete process.env.API_KAT_IMGNAI_KEY;
-      delete process.env.API_KAT_IMGNAI_SECRET;
+    test("returns 404 for retired legacy Katana square PFP generation endpoints", async () => {
       const createRes = await app.request(
         "/api/agent-profiles",
         jsonReq({ name: "No Avatar", personality: "Strategic" }, tokenA),
       );
       const { id } = await createRes.json() as { id: string };
 
-      const res = await app.request(
-        `/api/agent-profiles/${id}/avatar/generate`,
-        jsonReq({}, tokenA),
-      );
-
-      expect(res.status).toBe(200);
-      const body = await res.json() as { avatarCompletion: { status: string; reason: string } };
-      expect(body.avatarCompletion.status).toBe("skipped");
-      expect(body.avatarCompletion.reason).toContain("not configured");
-
-      const statusRes = await app.request(`/api/agent-profiles/${id}/avatar/generation`, authGet(tokenA));
-      expect(statusRes.status).toBe(200);
-      const statusBody = await statusRes.json() as { avatarCompletion: { status: string } };
-      expect(statusBody.avatarCompletion.status).toBe("skipped");
-    });
-
-    test("does not let another user request avatar generation", async () => {
-      const createRes = await app.request(
-        "/api/agent-profiles",
-        jsonReq({ name: "Private Avatar", personality: "Hidden" }, tokenA),
-      );
-      const { id } = await createRes.json() as { id: string };
-
-      const res = await app.request(
-        `/api/agent-profiles/${id}/avatar/generate`,
-        jsonReq({}, tokenB),
-      );
-
-      expect(res.status).toBe(404);
+      expect((await app.request("/api/agent-profiles/avatar/generate-draft", jsonReq({ name: "Draft", gender: "female", personality: "Calm" }, tokenA))).status).toBe(404);
+      expect((await app.request("/api/agent-profiles/avatar/generation-drafts/draft-1", authGet(tokenA))).status).toBe(404);
+      expect((await app.request(`/api/agent-profiles/${id}/avatar/generate`, jsonReq({}, tokenA))).status).toBe(404);
+      expect((await app.request(`/api/agent-profiles/${id}/avatar/generation`, authGet(tokenA))).status).toBe(404);
+      expect((await app.request(`/api/agent-profiles/avatar-generations?ids=${id}`, authGet(tokenA))).status).toBe(404);
     });
   });
 
@@ -696,55 +595,6 @@ describe("Agent Profile API", () => {
       const bodyB = await resB.json() as Array<{ name: string }>;
       expect(bodyB).toHaveLength(1);
       expect(bodyB[0]!.name).toBe("B1");
-    });
-
-    test("includes latest avatar completion only for profiles with a generation request", async () => {
-      delete process.env.API_KAT_IMGNAI_KEY;
-      delete process.env.API_KAT_IMGNAI_SECRET;
-      const withRequestRes = await app.request(
-        "/api/agent-profiles",
-        jsonReq({ name: "Requested Avatar", personality: "Strategic" }, tokenA),
-      );
-      const withoutRequestRes = await app.request(
-        "/api/agent-profiles",
-        jsonReq({
-          name: "No Request",
-          personality: "Quiet",
-          avatarUrl: "/api/uploads/local?key=pfp%2F22222222-2222-4222-8222-222222222222.png",
-        }, tokenA),
-      );
-      const { id: withRequestId } = await withRequestRes.json() as { id: string };
-      const { id: withoutRequestId } = await withoutRequestRes.json() as { id: string };
-
-      await app.request(
-        `/api/agent-profiles/${withRequestId}/avatar/generate`,
-        jsonReq({}, tokenA),
-      );
-
-      const res = await app.request("/api/agent-profiles", authGet(tokenA));
-      expect(res.status).toBe(200);
-      const body = await res.json() as Array<{
-        id: string;
-        avatarCompletion?: { status: string; reason?: string; generationRequestId?: string };
-      }>;
-      const requested = body.find((agent) => agent.id === withRequestId);
-      const noRequest = body.find((agent) => agent.id === withoutRequestId);
-
-      expect(requested?.avatarCompletion?.status).toBe("skipped");
-      expect(requested?.avatarCompletion?.reason).toContain("not configured");
-      expect(requested?.avatarCompletion?.generationRequestId).toBeTruthy();
-      expect(noRequest?.avatarCompletion).toBeUndefined();
-
-      const statusRes = await app.request(
-        `/api/agent-profiles/avatar-generations?ids=${withRequestId},${withoutRequestId}`,
-        authGet(tokenA),
-      );
-      expect(statusRes.status).toBe(200);
-      const statusBody = await statusRes.json() as {
-        avatarCompletions: Record<string, { status: string; reason?: string }>;
-      };
-      expect(statusBody.avatarCompletions[withRequestId]?.status).toBe("skipped");
-      expect(statusBody.avatarCompletions[withoutRequestId]).toBeUndefined();
     });
   });
 
@@ -1105,7 +955,7 @@ describe("Agent Profile API", () => {
         provider: "katana",
         model: "gen",
         providerRequestId: "provider-delete-pending",
-        safeMetadata: { draftProfile: VALID_DRAFT_PROFILE },
+        safeMetadata: { draftProfile: { name: "Pending Portrait", personality: "Strategic" } },
       });
 
       const res = await app.request(`/api/agent-profiles/${id}`, authDelete(tokenA));

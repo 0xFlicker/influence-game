@@ -1,5 +1,5 @@
 import { recordAgentReady, takeAgentReadySession } from "./campaign-conversions.js";
-import { recordAvatarChange } from "./avatar-generation.js";
+import { recordAvatarChange } from "./avatar-change-events.js";
 import type { AgentMutationWaitingSeatReference } from "./agent-mutation-receipt.js";
 import { abortActiveOwnerLearningReview } from "./owner-learning-worker.js";
 import { finalizePublishedLearning } from "./owner-learning-publication.js";

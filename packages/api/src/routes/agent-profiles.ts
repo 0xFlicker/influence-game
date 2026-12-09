@@ -71,17 +71,8 @@ import {
 import {
   AgentProfileManagementError,
   createOwnedAgentProfile,
-  MAX_AGENT_DISPLAY_NAME_LENGTH,
   updateOwnedAgentProfile,
 } from "../services/agent-profile-management.js";
-import {
-  latestAvatarCompletion,
-  latestAvatarCompletionsByAgentProfileId,
-  requestAndStartAvatarCompletion,
-  requestAndStartDraftAvatarCompletion,
-  resumeOwnedDraftAvatarCompletion,
-  resumeOwnedAttachedAvatarCompletions,
-} from "../services/avatar-generation.js";
 import { archiveOwnedAgentProfile } from "../services/agent-profile-lifecycle.js";
 import { isAgentGender, type AgentGender } from "../lib/agent-gender.js";
 
@@ -286,52 +277,6 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       if(error.code === "generation_pending") return c.json({error:error.message,code:error.code,blockedBy:(await listAgentGenerations(db,c.get("user").id)).find(row=>row.blocksGeneration)},409);
       throw error;
     } return c.json({ error: error instanceof Error ? error.message : "Reference generation failed" }, 409); }
-  });
-
-  // -------------------------------------------------------------------------
-  // Draft portrait generation — starts as soon as AI Help returns profile text
-  // -------------------------------------------------------------------------
-
-  app.post("/api/agent-profiles/avatar/generate-draft", requireAuth(db), async (c) => {
-    const body = await parseJsonBody(c, "POST /api/agent-profiles/avatar/generate-draft");
-    if (!body) return c.json({ error: "Invalid JSON body" }, 400);
-    if (typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > MAX_AGENT_DISPLAY_NAME_LENGTH
-      || typeof body.personality !== "string" || !body.personality.trim() || body.personality.trim().length > AGENT_PROFILE_LIMITS.personality
-      || (body.backstory !== undefined && (typeof body.backstory !== "string" || body.backstory.length > AGENT_PROFILE_LIMITS.backstory))
-      || (body.strategyStyle !== undefined && (typeof body.strategyStyle !== "string" || body.strategyStyle.length > AGENT_PROFILE_LIMITS.strategyStyle))
-      || !isAgentGender(body.gender)) {
-      return c.json({ error: "Draft portrait fields are missing or exceed agent profile limits" }, 400);
-    }
-
-    const user = c.get("user");
-    const publicBaseUrl = new URL(c.req.url).origin;
-    const completion = await requestAndStartDraftAvatarCompletion(db, {
-      requestId: c.req.header("Idempotency-Key"),
-      userId: user.id,
-      profile: {
-        name: body.name.trim(),
-        gender: body.gender,
-        backstory: typeof body.backstory === "string" ? body.backstory : null,
-        personality: body.personality.trim(),
-        strategyStyle: typeof body.strategyStyle === "string" ? body.strategyStyle : null,
-        personaKey: isUserSelectableAgentArchetype(body.personaKey) ? body.personaKey : "strategic",
-      },
-      publicBaseUrl,
-      userRoles: c.get("userRoles") ?? [],
-    }, { publicBaseUrl });
-
-    return c.json({ avatarCompletion: completion }, completion.status === "accepted" ? 202 : 200);
-  });
-
-  app.get("/api/agent-profiles/avatar/generation-drafts/:id", requireAuth(db), async (c) => {
-    const completion = await resumeOwnedDraftAvatarCompletion(
-      db,
-      c.get("user").id,
-      c.req.param("id"),
-      { publicBaseUrl: new URL(c.req.url).origin },
-    );
-    if (!completion) return c.json({ error: "Draft portrait request not found" }, 404);
-    return c.json({ avatarCompletion: completion });
   });
 
   // -------------------------------------------------------------------------
@@ -575,92 +520,6 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
   });
 
   // -------------------------------------------------------------------------
-  // POST /api/agent-profiles/:id/avatar/generate — request generated PFP
-  // -------------------------------------------------------------------------
-
-  app.post("/api/agent-profiles/:id/avatar/generate", requireAuth(db), async (c) => {
-    const user = c.get("user");
-    const profileId = c.req.param("id");
-    const publicBaseUrl = new URL(c.req.url).origin;
-
-    const existing = (await db
-      .select()
-      .from(schema.agentProfiles)
-      .where(
-        and(
-          eq(schema.agentProfiles.id, profileId),
-          eq(schema.agentProfiles.userId, user.id),
-        ),
-      ))[0];
-
-    if (!existing) {
-      return c.json({ error: "Agent profile not found" }, 404);
-    }
-
-    const completion = await requestAndStartAvatarCompletion(db, {
-      userId: user.id,
-      agentProfileId: profileId,
-      triggerSource: "web_user_prompt",
-      publicBaseUrl,
-      userRoles: c.get("userRoles") ?? [],
-    }, { publicBaseUrl });
-
-    return c.json({ avatarCompletion: completion }, completion.status === "accepted" ? 202 : 200);
-  });
-
-  // -------------------------------------------------------------------------
-  // GET /api/agent-profiles/:id/avatar/generation — read generated PFP status
-  // -------------------------------------------------------------------------
-
-  app.get("/api/agent-profiles/:id/avatar/generation", requireAuth(db), async (c) => {
-    const user = c.get("user");
-    const profileId = c.req.param("id");
-
-    const existing = (await db
-      .select()
-      .from(schema.agentProfiles)
-      .where(
-        and(
-          eq(schema.agentProfiles.id, profileId),
-          eq(schema.agentProfiles.userId, user.id),
-        ),
-      ))[0];
-
-    if (!existing) {
-      return c.json({ error: "Agent profile not found" }, 404);
-    }
-
-    const completion = await latestAvatarCompletion(db, user.id, profileId);
-    return c.json({
-      avatarUrl: existing.avatarUrl,
-      avatarCompletion: completion ?? {
-        status: existing.avatarUrl ? "already_provided" : "skipped",
-        avatarUrl: existing.avatarUrl,
-        reason: existing.avatarUrl ? "Agent already has an avatar." : "No avatar generation has been requested.",
-      },
-    });
-  });
-
-  // -------------------------------------------------------------------------
-  // GET /api/agent-profiles/avatar-generations — batch-read generated PFP status
-  // -------------------------------------------------------------------------
-
-  app.get("/api/agent-profiles/avatar-generations", requireAuth(db), async (c) => {
-    const user = c.get("user");
-    const ids = (c.req.query("ids") ?? "")
-      .split(",")
-      .map((id) => id.trim())
-      .filter(Boolean)
-      .slice(0, 50);
-
-    await resumeOwnedAttachedAvatarCompletions(db, user.id, ids);
-    const completions = await latestAvatarCompletionsByAgentProfileId(db, user.id, ids);
-    return c.json({
-      avatarCompletions: Object.fromEntries(completions),
-    });
-  });
-
-  // -------------------------------------------------------------------------
   // GET /api/agent-profiles — list current user's agent profiles
   // -------------------------------------------------------------------------
 
@@ -675,8 +534,7 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       .orderBy(desc(schema.agentProfiles.createdAt), asc(schema.agentProfiles.id));
 
     const activityRequest = agentCollectionActivity(db, profiles);
-    const [completions, transparentBodies, activity, submittedArtwork] = await Promise.all([
-      latestAvatarCompletionsByAgentProfileId(db, user.id, profiles.map(profile => profile.id)),
+    const [transparentBodies, activity, submittedArtwork] = await Promise.all([
       readAgentTransparentBodies(db, profiles),
       activityRequest,
       activityRequest.then(activity => readSubmittedAgentArtwork(db,
@@ -689,7 +547,6 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       ...playerSafeAgentProfile(profile),
       ...activity.get(profile.id),
       profileHref: ownedAgentPublicHref(profile, user.walletAddress),
-      avatarCompletion: completions.get(profile.id),
     })));
   });
 
@@ -705,10 +562,8 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       eq(schema.agentProfiles.creationRequestId, creationRequestId),
     )).limit(1))[0];
     if (!profile) return c.json({ error: "Agent creation request not found" }, 404);
-    const avatarCompletion = await latestAvatarCompletion(db, user.id, profile.id) ?? undefined;
     return c.json({
       ...playerSafeAgentProfile(profile),
-      ...(avatarCompletion && { avatarCompletion }),
     });
   });
 
@@ -734,18 +589,15 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       return c.json({ error: "Agent profile not found" }, 404);
     }
 
-    const [avatarCompletionResult, transparentBodies, ownerContent] = await Promise.all([
-      latestAvatarCompletion(db, user.id, profile.id),
+    const [transparentBodies, ownerContent] = await Promise.all([
       readAgentTransparentBodies(db, [profile]),
       readOwnerContent(db, profile),
     ]);
-    const avatarCompletion = avatarCompletionResult ?? undefined;
     return c.json({
       ...playerSafeAgentProfile(profile),
       transparentBodyUrl: transparentBodies.get(profile.id) ?? null,
       profileHref: ownedAgentPublicHref(profile, user.walletAddress),
       ownerContent,
-      ...(avatarCompletion && { avatarCompletion }),
     });
   });
 
@@ -797,7 +649,6 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
         ...playerSafeAgentProfile(result.profile),
         statsReset: false,
         receipt: result.receipt,
-        ...(result.avatarCompletion && { avatarCompletion: result.avatarCompletion }),
       });
     } catch (error) {
       if (error instanceof AgentProfileManagementError) {

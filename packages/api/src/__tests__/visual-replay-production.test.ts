@@ -359,7 +359,7 @@ test("producer MCP generates and reviews media, publishes the exact version, and
   const operation = await reserveVisualRender(db, gameId, `media:${interrupted.receipt.jobId}:composition`, {
     operation: "create", background: "opaque", prompt: "Interrupted fixture", width: 640, height: 360, references: [],
   }, job.sceneId, interrupted.receipt.jobId);
-  await visualImageJournal(db, operation).begin({ provider: "openai", model: "gpt-image-2", requestHash: "fixture" });
+  await visualImageJournal(db, operation).begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "fixture" });
   await db.update(schema.visualRepairJobs).set({status: "needs_reconciliation", owner: null, leaseUntil: null})
     .where(eq(schema.visualRepairJobs.id, interrupted.receipt.jobId));
   const oldAttempts = await readVisualSceneAttempts(db, gameId, job.sceneId, 0, 25);

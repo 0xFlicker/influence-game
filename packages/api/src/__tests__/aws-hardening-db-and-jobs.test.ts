@@ -477,52 +477,32 @@ describe("AWS hardening — DB wake, async job leases/backoff, cutouts, and outb
             .where(eq(schema.agentVisualUpdates.id, "avu-leased"));
           sent.length = 0;
 
-          // (h) avatar_generation (active processing lease via updatedAt + 10m stale window)
-          await withSavedEnv(
-            {
-              API_KAT_IMGNAI_KEY: "kat-key",
-              API_KAT_IMGNAI_SECRET: "kat-secret",
-            },
-            async () => {
-              const avId = "av-leased";
-              await db.insert(schema.avatarGenerationRequests).values({
-                id: avId,
-                userId: "u-lease",
-                agentProfileId: null,
-                purpose: "agent_profile_completion",
-                status: "processing",
-                triggerSource: "web_ai_help_draft",
-                providerRequestId: "kat-req-active",
-                safeMetadata: {
-                  source: "web_ai_help_draft",
-                  promptVersion: 1,
-                  draftProfile: {
-                    name: "Draft",
-                    gender: null,
-                    backstory: null,
-                    personality: "Calm",
-                    strategyStyle: null,
-                    personaKey: null,
-                  },
-                },
-                updatedAt: new Date(Date.now() - 480_000).toISOString(), // 8m old -> 2m left on 10m lease
-              });
-              await executeAsyncJob(db, {
-                schema: "house.async-job.v1",
-                kind: "avatar_generation",
-                targetId: avId,
-              });
-              expect(sent).toHaveLength(1);
-              expect(sent[0]?.body.kind).toBe("avatar_generation");
-              expect(sent[0]?.delaySeconds).toBeGreaterThanOrEqual(115);
-              expect(sent[0]?.delaySeconds).toBeLessThanOrEqual(125);
-              await db
-                .update(schema.avatarGenerationRequests)
-                .set({ status: "completed" })
-                .where(eq(schema.avatarGenerationRequests.id, avId));
-              sent.length = 0;
-            },
-          );
+          // (h) avatar_generation (retired legacy Katana PFP drains cleanly with 0 follow-up wakeups)
+          {
+            const avId = "av-leased";
+            await db.insert(schema.avatarGenerationRequests).values({
+              id: avId,
+              userId: "u-lease",
+              agentProfileId: null,
+              purpose: "agent_profile_completion",
+              status: "processing",
+              triggerSource: "web_ai_help_draft",
+              providerRequestId: "kat-req-active",
+              updatedAt: new Date(Date.now() - 480_000).toISOString(),
+            });
+            await executeAsyncJob(db, {
+              schema: "house.async-job.v1",
+              kind: "avatar_generation",
+              targetId: avId,
+            });
+            expect(sent).toEqual([]);
+            const [retiredRow] = await db
+              .select()
+              .from(schema.avatarGenerationRequests)
+              .where(eq(schema.avatarGenerationRequests.id, avId));
+            expect(retiredRow?.status).toBe("skipped");
+            expect(retiredRow?.failureCode).toBe("avatar_generation_retired");
+          }
 
           // (i) championship_artwork (active processing lease)
           await db.insert(schema.championshipEvents).values({

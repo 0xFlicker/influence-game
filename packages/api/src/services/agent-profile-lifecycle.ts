@@ -4,7 +4,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { acquireDailyFreeLocks } from "./queue-enrollment.js";
 import { lockProfileAfterLiveRosterGames } from "./owned-seat-projection.js";
-import { recordAvatarChange } from "./avatar-generation.js";
+import { recordAvatarChange } from "./avatar-change-events.js";
 import { moderationAuthority, ModerationError } from "./moderation-intake.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 

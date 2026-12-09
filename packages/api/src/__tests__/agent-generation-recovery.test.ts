@@ -468,10 +468,12 @@ test("late provider success after cancellation retains charge evidence and never
     .toBuffer();
   const started = Promise.withResolvers<void>(),
     response = Promise.withResolvers<Response>();
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
   process.env.OPENAI_API_KEY = "provider-free";
+  process.env.GEMINI_API_KEY = "provider-free-gemini";
   globalThis.fetch = Object.assign(
     async (input: string | URL | Request) => {
-      if (String(input).includes("/images/")) {
+      if (String(input).includes("/v1beta/interactions") || String(input).includes("/images/")) {
         started.resolve();
         return response.promise;
       }
@@ -501,8 +503,10 @@ test("late provider success after cancellation retains charge evidence and never
     );
     response.resolve(
       Response.json({
-        data: [{ b64_json: image.toString("base64") }],
-        usage: { images: 1 },
+        id: "int_late",
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: image.toString("base64") }] }],
+        usage: { total_input_tokens: 100, output_tokens_by_modality: [{ modality: "image", tokens: 1680 }] },
       }),
     );
     await work;
@@ -526,6 +530,8 @@ test("late provider success after cancellation retains charge evidence and never
   } finally {
     response.resolve(Response.json({ error: "cancelled" }, { status: 503 }));
     globalThis.fetch = originalFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
     if (key === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = key;
   }

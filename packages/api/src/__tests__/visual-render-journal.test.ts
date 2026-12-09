@@ -18,8 +18,10 @@ const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
 let db: DrizzleDB;
 const request = { operation: "create" as const, background: "opaque" as const, prompt: "Empty warm house", width: 1024, height: 1024, references: [] };
-const reservation = { provider: "openai" as const, model: "gpt-image-2", requestHash: "request-1" };
+const reservation = { provider: "google" as const, model: "gemini-nano-banana-3", requestHash: "request-1" };
 const receipt: VisualImageReceipt = { ...reservation, requestId: "provider-1", status: 200, elapsedMs: 100, usage: { images: 1 }, chargeUncertain: false };
+const historicalOpenAiReservation = { provider: "openai" as const, model: "gpt-image-2", requestHash: "request-1" };
+const historicalOpenAiReceipt: VisualImageReceipt = { ...historicalOpenAiReservation, requestId: "provider-1", status: 200, elapsedMs: 100, usage: { images: 1 }, chargeUncertain: false };
 beforeEach(async () => {
   db = await setupTestDB();
   await db.insert(schema.games).values({ id: "visual-game", slug: "visual-test", config: "{}" });
@@ -34,14 +36,14 @@ test("image migration replays a paid historical request without rewriting eviden
   }, { request: "json-gzip" }));
   const [operation] = await loadPayloads(db.select().from(schema.visualRenderOperations));
   const journal = visualImageJournal(db, operation!);
-  await journal.begin(reservation);
+  await journal.begin(historicalOpenAiReservation);
   const image = await sharp({ create: { width: 2, height: 2, channels: 3, background: "red" } }).png().toBuffer();
-  await journal.finish(receipt, image);
+  await journal.finish(historicalOpenAiReceipt, image);
   let calls = 0;
   globalThis.fetch = Object.assign(async () => { calls++; throw Error("Historical images must be reused"); }, { preconnect: originalFetch.preconnect });
   const replay = await renderDurableVisualImage(db, { gameId: "visual-game", operationKey: operation!.operationKey, request: { ...request, prompt: "Updated deployment template" } });
   expect(replay.image).toEqual(image);
-  expect(replay.receipt).toEqual(receipt);
+  expect(replay.receipt).toEqual(historicalOpenAiReceipt);
   const [retained] = await loadPayloads(db.select().from(schema.visualRenderOperations));
   expect(retained!.inputHash).toBe(inputHash);
   expect(retained!.request).toEqual(frozen);
@@ -61,11 +63,11 @@ test("a retained owner image keeps its original allowance identity across the mo
   const reservationId = `visual:${operation!.id}`;
   await db.transaction(tx => reserveInference(tx, { id: reservationId, userId, category: "image", inputHash, visualOperationId: operation!.id }));
   const journal = visualImageJournal(db, operation!);
-  await journal.begin(reservation);
+  await journal.begin(historicalOpenAiReservation);
   const source = await sharp({ create: { width: 16, height: 16, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).composite([
     { input: await sharp({ create: { width: 8, height: 8, channels: 4, background: "white" } }).png().toBuffer(), top: 4, left: 4 },
   ]).png().toBuffer();
-  await journal.finish(receipt, source);
+  await journal.finish(historicalOpenAiReceipt, source);
   const before = (await db.select().from(schema.inferenceAccounts))[0]!.imageBalance;
   globalThis.fetch = Object.assign(async () => { throw Error("Paid image must not dispatch again"); }, { preconnect: originalFetch.preconnect });
   const replay = await renderOwnedVisualReference(db, { userId, requestId: "historical-owner-request", request: { ...request, background: "transparent" } });
@@ -74,6 +76,24 @@ test("a retained owner image keeps its original allowance identity across the mo
   const reservations = await db.select().from(schema.inferenceReservations);
   expect(reservations).toHaveLength(1);
   expect(reservations[0]).toMatchObject({ id: reservationId, state: "succeeded", inputHash });
+});
+
+test("pre-NB3 OpenAI default operations resume cleanly without hash mismatch after NB3 becomes default", async () => {
+  const preNb3Saved = { ...request, model: "gpt-image-2.6-flare", quality: "medium", background: "opaque", references: [] };
+  const inputHash = createHash("sha256").update(stableJson(preNb3Saved)).digest("hex");
+  await db.insert(schema.visualRenderOperations).values(await storeFields({
+    id: "pre-nb3-openai-op", gameId: "visual-game", operationKey: "pre-nb3-room", inputHash, request: preNb3Saved,
+  }, { request: "json-gzip" }));
+  const [operation] = await loadPayloads(db.select().from(schema.visualRenderOperations).where(eq(schema.visualRenderOperations.id, "pre-nb3-openai-op")));
+  const journal = visualImageJournal(db, operation!);
+  const openAiAttempt = { provider: "openai" as const, model: "gpt-image-2.6-flare", requestHash: "openai-req-1" };
+  const openAiReceipt: VisualImageReceipt = { ...openAiAttempt, requestId: "req_1", status: 200, elapsedMs: 50, usage: { images: 1 }, chargeUncertain: false };
+  await journal.begin(openAiAttempt);
+  const image = await sharp({ create: { width: 2, height: 2, channels: 3, background: "purple" } }).png().toBuffer();
+  await journal.finish(openAiReceipt, image);
+  const replayed = await renderDurableVisualImage(db, { gameId: "visual-game", operationKey: "pre-nb3-room", request });
+  expect(replayed.image.equals(image)).toBe(true);
+  expect(replayed.receipt).toEqual(openAiReceipt);
 });
 
 test("a never-dispatched historical allowance advances on explicit retry without erasing its refund", async () => {

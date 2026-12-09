@@ -643,10 +643,16 @@ test.each([
   fireEvent.click(mounted.getByRole("checkbox", { name: /Visual Mode/ }));
   const picker = mounted.getByLabelText("Visual image model") as HTMLSelectElement;
   const fallbackPicker = mounted.getByLabelText("Fallback image model") as HTMLSelectElement;
-  expect(picker.value).toBe("openai:gpt-image-2.6");
-  expect(fallbackPicker.value).toBe("google:gemini-nano-banana-2.1");
+  expect(picker.value).toBe("google:gemini-nano-banana-3");
+  expect(fallbackPicker.value).toBe("openai:gpt-image-2.6");
+  expect([...fallbackPicker.options].map((option) => option.value)).toEqual(["openai:gpt-image-2.6", "none"]);
 
-  // Switching primary to Google automatically selects OpenAI as cross-provider fallback.
+  // Switching primary to OpenAI automatically selects Google Nano Banana 3 as cross-provider fallback.
+  fireEvent.change(picker, { target: { value: "openai:gpt-image-2.6" } });
+  expect(picker.value).toBe("openai:gpt-image-2.6");
+  expect(fallbackPicker.value).toBe("google:gemini-nano-banana-3");
+
+  // Switching back to a Google model selects OpenAI as cross-provider fallback.
   fireEvent.change(picker, { target: { value: selectedModel } });
   expect(picker.value).toBe(selectedModel);
   expect(fallbackPicker.value).toBe("openai:gpt-image-2.6");

@@ -7,8 +7,9 @@ import type { VisualBoundaryGuard, VisualTransaction } from "./visual-execution-
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
-import { DEFAULT_VISUAL_IMAGE_MODEL, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type FrozenVisualProfile } from "@influence/engine/visual-mode";
+import { resolveVisualFallbackConfig, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type FrozenVisualProfile, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { readGameVisualImageConfig } from "./visual-policy.js";
+import { savedVisualImageModel } from "./visual-image-provider.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getHousePortraitKey, HOUSE_PORTRAIT_KEYS } from "@influence/engine";
 import { bundledHouseBody } from "@influence/engine/house-character-art";
@@ -93,7 +94,31 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
   
   if (assets.status === "ready") return assets;
   const { imageModel: gameImageModel, fallback: gameFallback } = await readGameVisualImageConfig(db, gameId);
-  const imageModelOption = gameImageModel !== DEFAULT_VISUAL_IMAGE_MODEL ? { imageModel: gameImageModel } : {};
+  const existingOperationModels = new Map<string, VisualImageModelId>();
+  const existingOperations = await loadPayloads(
+    db
+      .select({
+        operationKey: schema.visualRenderOperations.operationKey,
+        request: schema.visualRenderOperations.request,
+      })
+      .from(schema.visualRenderOperations)
+      .where(eq(schema.visualRenderOperations.gameId, gameId)),
+  );
+  for (const operation of existingOperations) {
+    const model = savedVisualImageModel(operation.request);
+    if (model) existingOperationModels.set(operation.operationKey, model);
+  }
+  const operationConfig = (operationKey: string) => {
+    const imageModel = existingOperationModels.get(operationKey) ?? gameImageModel;
+    return {
+      imageModel,
+      fallback: resolveVisualFallbackConfig({
+        visualImageModel: imageModel,
+        visualFallbackImageModel: gameFallback.model,
+        visualFallbackTrigger: gameFallback.trigger,
+      }),
+    };
+  };
   const save = async () => {
     await assertBoundary();
     await write((tx) => tx.update(schema.visualGameAssets).set({ cast: assets!.cast, portraits: assets!.portraits, backgrounds: assets!.backgrounds }).where(eq(schema.visualGameAssets.gameId, gameId)));
@@ -104,10 +129,12 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       const portraitId = assets.portraits[profile.id] ?? await storeVisualArtifact(db, gameId, await readVisualProfileImage(profile.avatarUrl, profile));
       assets.portraits[profile.id] = portraitId;
       await save();
+      const profileOpKey = `profile:${profile.id}:full-body:v1`;
+      const profileConfig = operationConfig(profileOpKey);
       const preparedReference = profile.fullBodyReferenceUrl
         ? await readVisualProfileImage(profile.fullBodyReferenceUrl, profile)
-        : (await renderVisualAssetBestEffort(db, { gameId, operationKey: `profile:${profile.id}:full-body:v1`, beforeDispatch: assertBoundary, fallback: gameFallback,
-            request: { operation: "edit", background: "transparent", width: 1024, height: 1536, references: [await readVisualArtifact(db, gameId, portraitId)], ...imageModelOption,
+        : (await renderVisualAssetBestEffort(db, { gameId, operationKey: profileOpKey, beforeDispatch: assertBoundary, fallback: profileConfig.fallback,
+            request: { operation: "edit", background: "transparent", width: 1024, height: 1536, references: [await readVisualArtifact(db, gameId, portraitId)], imageModel: profileConfig.imageModel,
               prompt: `Create a photorealistic full-body character reference of this exact contestant, ${profile.name}. Preserve their face, hair and distinguishing features. Neutral standing pose, entire body and shoes visible, simple contemporary clothing with a distinct reproducible silhouette and color palette, transparent background with real alpha, no scenery or floor. No labels or text. Performance direction: ${profile.performanceInstructions}` } }))?.image;
       const reference = preparedReference ?? await readVisualArtifact(db, gameId, portraitId);
       const head = profile.headPosition;
@@ -128,8 +155,10 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
     for (const room of Object.values(VISUAL_ROOMS)) {
       if (assets.backgrounds[room.id]) continue;
       const [saved] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, room.version))));
-      const image = saved?.image ?? (await renderVisualAssetBestEffort(db, { gameId, operationKey: `background:${room.id}:v${room.version}`, beforeDispatch: assertBoundary, fallback: gameFallback,
-        request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], ...imageModelOption, prompt: `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.` } }))?.image;
+      const roomOpKey = `background:${room.id}:v${room.version}`;
+      const roomConfig = operationConfig(roomOpKey);
+      const image = saved?.image ?? (await renderVisualAssetBestEffort(db, { gameId, operationKey: roomOpKey, beforeDispatch: assertBoundary, fallback: roomConfig.fallback,
+        request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], imageModel: roomConfig.imageModel, prompt: `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.` } }))?.image;
       if (!image) continue;
       await assertBoundary();
       await write(async (tx) => tx.insert(schema.visualRoomLibrary).values(await storeFields({ roomId: room.id, version: room.version, image: Buffer.from(image) }, {"image":"image"})).onConflictDoNothing());

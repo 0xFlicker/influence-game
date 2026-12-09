@@ -57,7 +57,6 @@ export function agentCommandOutputSchema(): Record<string, unknown> {
       },
       message: { type: "string" },
       receipt: receiptSchema,
-      avatarCompletion: { type: "object", additionalProperties: true },
     },
     additionalProperties: true,
   };
@@ -124,8 +123,7 @@ export function agentMutationReceiptOutputSchema(): Record<string, unknown> {
         properties: { unchanged: { type: "number" } },
         additionalProperties: false,
       },
-      avatarCompletion: { type: "object", additionalProperties: true },
-      warnings: { type: "array", items: { type: "string", enum: ["avatar_generation_failed"] } },
+      warnings: { type: "array", items: { type: "string" } },
     },
     additionalProperties: false,
   };

@@ -107,7 +107,7 @@ test("new wolf forms enqueue one private cutout and cached completion creates ga
 
 test("new generation cannot bypass a wolf-form request with unknown charge", async () => {
   const operation = await reserveVisualRender(db, "variants", "wolf-form:uncertain", { operation: "create" as const, background: "opaque" as const, prompt: "fixture", width: 1024, height: 1536, references: [] });
-  await visualImageJournal(db, operation).begin({ provider: "openai", model: "gpt-image-2", requestHash: "fixture" });
+  await visualImageJournal(db, operation).begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "fixture" });
   await expect(resolveCharacterVariants(db, "variants", plan("another-click"), {}, providers)).rejects.toThrow("Reconcile");
   expect(renders).toBe(0);
 });
@@ -148,4 +148,30 @@ test("forwards selected Google imageModel and skips redundant cutout demand when
   expect(resolved.cast[0]!.variant?.resolved).toBe(true);
   // Already transparent (e.g. via inline BiRefNet or OpenAI native alpha): do not enqueue a second cutout demand.
   expect(await db.select().from(schema.characterCutoutDemands)).toHaveLength(0);
+});
+
+test("resuming an existing unpinned OpenAI wolf-form reservation preserves its frozen model instead of switching to NB3", async () => {
+  const { randomUUID } = await import("node:crypto");
+  const { sha256StableJson } = await import("../services/stable-hash.js");
+  const key = `wolf-form:${sha256StableJson(["wolf", original, "v1", "pre-cutover"])}`;
+  await db.insert(schema.visualRenderOperations).values(await storeFields({
+    id: randomUUID(),
+    gameId: "variants",
+    operationKey: key,
+    inputHash: "frozen-openai-hash",
+    request: { operation: "edit", background: "transparent", width: 1024, height: 1536, model: "gpt-image-2.6-sunburst", quality: "medium" },
+  }, { request: "json-gzip" }));
+
+  let seenModel: string | undefined;
+  const resolved = await resolveCharacterVariants(db, "variants", plan("pre-cutover"), {
+    imageModel: "google:gemini-nano-banana-3",
+  }, {
+    ...providers,
+    render: async (_db, input) => {
+      seenModel = input.request.imageModel;
+      return { image: generated, receipt };
+    },
+  });
+  expect(seenModel).toBe("openai:gpt-image-2.6");
+  expect(resolved.cast[0]!.variant?.resolved).toBe(true);
 });

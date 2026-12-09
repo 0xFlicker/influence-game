@@ -7,6 +7,7 @@ import { schema } from "../db/index.js";
 import { getNextDailyFreeDrawAt } from "./free-game-schedule.js";
 import { dailyFreeDrawEligibility } from "./queue-enrollment.js";
 import { publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
+import { readPublishedAgentImages, resolvePublicArtworkUrl } from "./agent-draft-images.js";
 import { publicAgentFullBodyHref } from "./public-agent-preview.js";
 import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
 import { computePublicArtworkVersion } from "./public-agent-artwork.js";
@@ -639,8 +640,12 @@ async function readPublicOpeningAgents(db: Pick<DrizzleDB, "select">): Promise<S
 
   const visible = rows.filter(row => !isImportedSyntheticPlayer(row.walletAddress));
   const transparentBodies = await readAgentTransparentBodies(db, visible);
-  return visible.map(row => {
-    const effectiveFullBodyUrl = transparentBodies.get(row.id) ?? row.fullBodyReferenceUrl;
+  const rawBodyUrls = visible.map(
+    (row) => transparentBodies.get(row.id) ?? row.fullBodyReferenceUrl,
+  );
+  const publishedImages = await readPublishedAgentImages(db, rawBodyUrls);
+  return visible.map((row, index) => {
+    const effectiveFullBodyUrl = resolvePublicArtworkUrl(rawBodyUrls[index], publishedImages);
     const version = computePublicArtworkVersion({
       contentRevisionId: row.contentRevisionId,
       sourceUrl: effectiveFullBodyUrl,

@@ -7,6 +7,7 @@ import {
 } from "@influence/engine/house-participation";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
+import { readPublishedAgentImages, resolvePublicArtworkUrl } from "./agent-draft-images.js";
 import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
 import { computePublicArtworkVersion } from "./public-agent-artwork.js";
 import {
@@ -70,7 +71,9 @@ export async function readPublicAgentIdentity(db: Pick<DrizzleDB, "select">, id:
     .where(and(eq(schema.agentProfiles.id, id), publiclyVisibleAgentContent()));
   if (!row || isImportedSyntheticPlayer(row.wallet)) return null;
   const transparent = (await readAgentTransparentBodies(db, [row])).get(id) ?? null;
-  const effectiveFullBodyUrl = transparent ?? row.fullBodyReferenceUrl;
+  const rawFullBodyUrl = transparent ?? row.fullBodyReferenceUrl;
+  const publishedImages = await readPublishedAgentImages(db, [rawFullBodyUrl]);
+  const effectiveFullBodyUrl = resolvePublicArtworkUrl(rawFullBodyUrl, publishedImages);
   const fullBodyVersion = computePublicArtworkVersion({
     contentRevisionId: row.contentRevisionId,
     sourceUrl: effectiveFullBodyUrl,

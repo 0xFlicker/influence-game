@@ -509,3 +509,120 @@ test.each(["reviewing","held"] as const)("footer uses the canonical %s state ins
  expect(view.container.querySelector('[aria-label="Editor actions"]')!.textContent).toContain(reviewState === "reviewing" ? "Reviewing" : "Held for moderation");
  if(reviewState === "reviewing") expect(view.container.querySelector('[aria-label="Editor actions"]')!.textContent).not.toContain("Held for moderation");
 });
+
+test.each([false, true])("reviewing an edited agent accepts a ready artwork candidate without pressing Select first (profileEdited=%s)", async (profileEdited) => {
+  const sourceUrl = "/new-body.webp";
+  const avatarUrl = "/new-headshot.webp";
+  const requestId = "33333333-3333-4333-8333-333333333333";
+  const base = { ...snapshot(proposal), visualDesign: "A cream knit sweater.", fullBodyReferenceUrl: "/old-body.webp" };
+  const rect = { x: 0.35, y: 0.04, width: 0.3, height: 0.16 };
+  const headSuggestion = { sourceUrl, sourceHash: "b".repeat(64), sourceWidth: 1024, sourceHeight: 1536, rect };
+  const portraitCrop = { sourceUrl, x: 0.2, y: 0, width: 0.6, height: 0.4 };
+  const submissions: AgentProfileWriteParams[] = [];
+  const decisions: Array<{ path: string; body: unknown }> = [];
+  domWindow.sessionStorage.setItem(draftKey, JSON.stringify({
+    version: 4,
+    savedAt: new Date().toISOString(),
+    creationRequestId: "11111111-1111-4111-8111-111111111111",
+    base,
+    current: profileEdited ? { ...base, visualDesign: "A deep teal turtleneck." } : base,
+    candidateImage: { requestId, fullBodyReferenceUrl: sourceUrl, width: 1024, height: 1536, avatarUrl, portraitCrop, cropWarning: null, headSuggestion },
+  }));
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/decision")) {
+      decisions.push({ path, body: JSON.parse(String(init?.body)) });
+      return Response.json({ ok: true });
+    }
+    return Response.json([]);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, async (params) => { submissions.push(params); }, false, {
+    visualDesign: "A cream knit sweater.",
+    fullBodyReferenceUrl: "/old-body.webp",
+  });
+  // Before pressing Review, the candidate stays unselected in the draft.
+  expect(view.getByAltText("New artwork candidate")).toBeTruthy();
+  expect(decisions).toHaveLength(0);
+  const reviewButton = view.getByRole("button", { name: "Review" }) as HTMLButtonElement;
+  expect(reviewButton.disabled).toBe(false);
+
+  fireEvent.click(reviewButton);
+  const review = await view.findByRole("dialog", { name: "Review changes" });
+  expect(decisions).toEqual([{
+    path: `/api/agent-profiles/visual-references/${requestId}/decision`,
+    body: { decision: "selected" },
+  }]);
+  expect(within(review).getByAltText("Previous portrait").getAttribute("src")).toBe("/avatars/arden.png");
+  expect(within(review).getByAltText("Selected portrait").getAttribute("src")).toBe(avatarUrl);
+  if (profileEdited) {
+    expect(review.textContent).toContain("A cream knit sweater.");
+    expect(review.textContent).toContain("A deep teal turtleneck.");
+  }
+  const saveButton = within(review).getByRole("button", { name: "Save" }) as HTMLButtonElement;
+  expect(saveButton.disabled).toBe(false);
+
+  fireEvent.click(saveButton);
+  await waitFor(() => expect(submissions).toHaveLength(1));
+  expect(submissions[0]).toMatchObject({
+    fullBodyReferenceUrl: sourceUrl,
+    avatarUrl,
+    portraitCrop,
+    headPosition: headSuggestion,
+    visualDesign: profileEdited ? "A deep teal turtleneck." : "A cream knit sweater.",
+  });
+});
+
+test("undoing artwork inside review restores the full initial image state including head suggestion", async () => {
+  const sourceUrl = "/new-body.webp";
+  const avatarUrl = "/new-headshot.webp";
+  const requestId = "44444444-4444-4444-8444-444444444444";
+  const base = { ...snapshot(proposal), fullBodyReferenceUrl: "/old-body.webp" };
+  const headSuggestion = { sourceUrl, sourceHash: "c".repeat(64), sourceWidth: 1024, sourceHeight: 1536, rect: { x: 0.35, y: 0.04, width: 0.3, height: 0.16 } };
+  const portraitCrop = { sourceUrl, x: 0.2, y: 0, width: 0.6, height: 0.4 };
+  domWindow.sessionStorage.setItem(draftKey, JSON.stringify({
+    version: 4,
+    savedAt: new Date().toISOString(),
+    creationRequestId: "11111111-1111-4111-8111-111111111111",
+    base,
+    current: base,
+    candidateImage: { requestId, fullBodyReferenceUrl: sourceUrl, width: 1024, height: 1536, avatarUrl, portraitCrop, cropWarning: null, headSuggestion },
+  }));
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL) => {
+    if (String(input).endsWith("/decision")) return Response.json({ ok: true });
+    return Response.json([]);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, async () => {}, false, { fullBodyReferenceUrl: "/old-body.webp" });
+  fireEvent.click(view.getByRole("button", { name: "Review" }));
+  const review = await view.findByRole("dialog", { name: "Review changes" });
+  fireEvent.click(within(review).getByRole("button", { name: "Undo" }));
+  await waitFor(() => expect(view.queryByRole("dialog", { name: "Review changes" })).toBeNull());
+  expect((view.getByRole("button", { name: "Review" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("reviewing an edited agent whose candidate lacks a suggested headshot opens headshot framing", async () => {
+  const sourceUrl = "/new-body.webp";
+  const requestId = "55555555-5555-4555-8555-555555555555";
+  const base = snapshot(proposal);
+  domWindow.sessionStorage.setItem(draftKey, JSON.stringify({
+    version: 4,
+    savedAt: new Date().toISOString(),
+    creationRequestId: "11111111-1111-4111-8111-111111111111",
+    base,
+    current: { ...base, visualDesign: "A green coat." },
+    candidateImage: { requestId, fullBodyReferenceUrl: sourceUrl, width: 1024, height: 1536, avatarUrl: null, portraitCrop: null, cropWarning: "Manual crop required", headSuggestion: null },
+  }));
+  const decisions: string[] = [];
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL) => {
+    const path = String(input);
+    if (path.endsWith("/decision")) { decisions.push(path); return Response.json({ ok: true }); }
+    return Response.json([]);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, async () => {});
+  fireEvent.click(view.getByRole("button", { name: "Review" }));
+  await view.findByRole("dialog", { name: "Headshot preview" });
+  expect(decisions).toEqual([`/api/agent-profiles/visual-references/${requestId}/decision`]);
+  expect(view.queryByRole("dialog", { name: "Review changes" })).toBeNull();
+});

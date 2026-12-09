@@ -2669,7 +2669,6 @@ export interface SavedAgent {
   profileRevisionId?: string | null;
   createdAt: string;
   updatedAt: string;
-  avatarCompletion?: AvatarCompletion;
   receipt?: AgentMutationReceipt;
 }
 
@@ -2704,8 +2703,7 @@ export interface AgentMutationReceipt {
     truncatedCount: number;
   };
   frozenSeats: { unchanged: number };
-  avatarCompletion?: AvatarCompletion;
-  warnings: Array<"avatar_generation_failed">;
+  warnings: string[];
 }
 
 export interface AgentProfileWriteParams {
@@ -2982,16 +2980,6 @@ export interface OwnerLearningApplyResult {
   replayed: boolean;
 }
 
-export interface AvatarCompletion {
-  status: "already_provided" | "accepted" | "queued" | "processing" | "completed" | "skipped" | "failed";
-  generationRequestId?: string;
-  avatarUrl?: string | null;
-  failureCode?: string;
-  failureStage?: "provider_submit" | "provider_poll" | "asset_select" | "asset_download" | "avatar_store" | "profile_update";
-  retryable?: boolean;
-  reason?: string;
-}
-
 export interface CharacterImageDraft {
   basedOn?: { name:string;personaKey:string;visualDesign:string;performanceInstructions:string };
   requestId: string; fullBodyReferenceUrl: string; width: number; height: number;
@@ -3194,52 +3182,6 @@ export async function resolveOwnerLearningReview(
 
 export async function deleteAgent(id: string): Promise<void> {
   await apiFetch(`/api/agent-profiles/${id}`, { method: "DELETE" });
-}
-
-export async function requestAgentAvatarGeneration(
-  id: string,
-): Promise<{ avatarCompletion: AvatarCompletion }> {
-  return apiFetch(`/api/agent-profiles/${id}/avatar/generate`, {
-    method: "POST",
-    body: JSON.stringify({}),
-  });
-}
-
-export interface DraftAgentAvatarParams {
-  name: string;
-  gender: AgentGender;
-  backstory?: string;
-  personality: string;
-  strategyStyle?: string;
-  personaKey: PersonaKey;
-}
-
-export async function requestDraftAgentAvatarGeneration(
-  params: DraftAgentAvatarParams,
-): Promise<{ avatarCompletion: AvatarCompletion }> {
-  return apiFetch("/api/agent-profiles/avatar/generate-draft", {
-    method: "POST",
-    body: JSON.stringify(params),
-  });
-}
-
-export async function getDraftAgentAvatarGeneration(
-  generationRequestId: string,
-): Promise<{ avatarCompletion: AvatarCompletion }> {
-  return apiFetch(`/api/agent-profiles/avatar/generation-drafts/${generationRequestId}`);
-}
-
-export async function getAgentAvatarGeneration(
-  id: string,
-): Promise<{ avatarUrl: string | null; avatarCompletion: AvatarCompletion }> {
-  return apiFetch(`/api/agent-profiles/${id}/avatar/generation`);
-}
-
-export async function getAgentAvatarGenerations(
-  ids: string[],
-): Promise<{ avatarCompletions: Record<string, AvatarCompletion> }> {
-  const params = new URLSearchParams({ ids: ids.join(",") });
-  return apiFetch(`/api/agent-profiles/avatar-generations?${params}`);
 }
 
 export interface AnonymousCreationTurn {

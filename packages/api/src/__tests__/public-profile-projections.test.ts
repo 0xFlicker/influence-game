@@ -17,7 +17,7 @@ import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-
 import { requireAuth } from "../middleware/auth.js";
 import { Hono } from "hono";
 import { deleteAccount } from "../services/account-deletion.js";
-import { storeAgentDraftImage } from "../services/agent-draft-images.js";
+import { draftImageHash, publishContentImages, storeAgentDraftImage } from "../services/agent-draft-images.js";
 import { archiveOwnedAgentProfile, restoreArchivedAgentProfile } from "../services/agent-profile-lifecycle.js";
 import { createOwnedAgentProfile, updateOwnedAgentProfile } from "../services/agent-profile-management.js";
 import { SCREENING_POLICY_VERSION } from "../services/agent-screening-policy.js";
@@ -1591,5 +1591,140 @@ describe("public agent & player profile read projections", () => {
       if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
       else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
     }
+  });
+
+  test("serves published native-alpha /api/agent-profiles/images artwork on Agent and Architect profiles with 0 DB queries on hit while blocking unpublished drafts", async () => {
+    const bodyBytes = await sharp({
+      create: { width: 400, height: 600, channels: 4, background: { r: 24, g: 96, b: 140, alpha: 0.5 } },
+    }).webp({ quality: 90 }).toBuffer();
+    const portraitBytes = await sharp({
+      create: { width: 256, height: 256, channels: 4, background: { r: 180, g: 120, b: 60, alpha: 1 } },
+    }).webp({ quality: 90 }).toBuffer();
+
+    const seeded = await seedPublicUserAndAgent({
+      handle: "native-alpha-architect",
+      displayName: "Native Alpha Architect",
+      agentName: "Elio Native",
+      avatarUrl: null,
+      fullBodyReferenceUrl: null,
+    });
+    const bodyUrl = await storeAgentDraftImage(db, seeded.userId, bodyBytes);
+    const portraitUrl = await storeAgentDraftImage(db, seeded.userId, portraitBytes);
+    const bodyHash = draftImageHash(bodyUrl)!;
+    const portraitHash = draftImageHash(portraitUrl)!;
+
+    // Mirror agent-content-submissions.ts native-alpha path: transparent_url points to the draft image URL.
+    await db
+      .update(schema.agentContentAssets)
+      .set({ transparentUrl: bodyUrl })
+      .where(eq(schema.agentContentAssets.hash, bodyHash));
+    const revisionId = randomUUID();
+    await db.insert(schema.agentContentRevisions).values({
+      id: revisionId,
+      agentProfileId: seeded.agentId,
+      userId: seeded.userId,
+      fingerprint: `native-alpha-${revisionId}`,
+      snapshot: await storeJson({
+        assets: { [bodyUrl]: bodyHash, [portraitUrl]: portraitHash },
+      }),
+    });
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        avatarUrl: portraitUrl,
+        fullBodyReferenceUrl: bodyUrl,
+        contentRevisionId: revisionId,
+        latestContentRevisionId: revisionId,
+      })
+      .where(eq(schema.agentProfiles.id, seeded.agentId));
+
+    const playerRoutes = createPublicPlayerRoutes(db, { store });
+
+    // 1. While is_public = false (private draft), public projections MUST NOT expose full-body or art routes.
+    const draftAgentRes = await playerRoutes.request(`http://localhost/api/public/agents/${seeded.agentId}`);
+    expect(draftAgentRes.status).toBe(200);
+    const draftAgentBody = (await draftAgentRes.json()) as { profile: { fullBodyImageUrl: string | null } };
+    expect(draftAgentBody.profile.fullBodyImageUrl).toBeNull();
+
+    const draftPlayerRes = await playerRoutes.request(`http://localhost/api/players/${seeded.handle}`);
+    expect(draftPlayerRes.status).toBe(200);
+    const draftPlayerBody = (await draftPlayerRes.json()) as {
+      profile: { agents: Array<{ fullBodyImageUrl: string | null }> };
+    };
+    expect(draftPlayerBody.profile.agents[0]?.fullBodyImageUrl).toBeNull();
+
+    for (const kind of ["full-body", "body", "portrait"]) {
+      const res = await playerRoutes.request(`http://localhost/api/public/agents/${seeded.agentId}/art?kind=${kind}`);
+      expect(res.status).toBe(404);
+    }
+    expect(await store.get(PROJECTION_KEYS.publicAgentImageByHash(bodyHash))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicAgentImageByHash(portraitHash))).toBeNull();
+
+    // 2. Publish content images (is_public = true) and refresh public projections.
+    await publishContentImages(db, { assets: { [bodyUrl]: bodyHash, [portraitUrl]: portraitHash } });
+    await refreshPublicProjectionsForTransition(
+      db,
+      {
+        kind: "agent_profile_updated",
+        agentId: seeded.agentId,
+        ownerUserId: seeded.userId,
+      },
+      { store },
+    );
+
+    // 3. Verify 0-DB hits on Agent profile, Architect profile, and all 3 art kinds.
+    const zeroDbRoutes = createPublicPlayerRoutes(throwingDbProxy(), { store });
+
+    const pubAgentRes = await zeroDbRoutes.request(`http://localhost/api/public/agents/${seeded.agentId}`);
+    expect(pubAgentRes.status).toBe(200);
+    expect(pubAgentRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(pubAgentRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const pubAgentBody = (await pubAgentRes.json()) as { profile: { fullBodyImageUrl: string | null } };
+    const fullBodyHref = pubAgentBody.profile.fullBodyImageUrl;
+    expect(fullBodyHref).toMatch(
+      new RegExp(`^/api/public/agents/${seeded.agentId}/art\\?kind=full-body&v=[0-9a-f]{16}$`),
+    );
+
+    const pubPlayerRes = await zeroDbRoutes.request(`http://localhost/api/players/${seeded.handle}`);
+    expect(pubPlayerRes.status).toBe(200);
+    expect(pubPlayerRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const pubPlayerBody = (await pubPlayerRes.json()) as {
+      profile: { agents: Array<{ fullBodyImageUrl: string | null }> };
+    };
+    expect(pubPlayerBody.profile.agents[0]?.fullBodyImageUrl).toBe(fullBodyHref);
+
+    // Resized full-body WebP renders directly from cached public image pointer with 0 DB queries and preserves alpha.
+    const fullBodyArtRes = await zeroDbRoutes.request(`http://localhost${fullBodyHref}&w=256`);
+    expect(fullBodyArtRes.status).toBe(200);
+    expect(fullBodyArtRes.headers.get("Content-Type")).toBe("image/webp");
+    expect(fullBodyArtRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(fullBodyArtRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const fullBodyMeta = await sharp(Buffer.from(await fullBodyArtRes.arrayBuffer())).metadata();
+    expect(fullBodyMeta).toMatchObject({ format: "webp", width: 256, hasAlpha: true });
+
+    const bodyArtRes = await zeroDbRoutes.request(
+      `http://localhost/api/public/agents/${seeded.agentId}/art?kind=body`,
+    );
+    expect(bodyArtRes.status).toBe(200);
+    expect(bodyArtRes.headers.get("Content-Type")).toBe("image/png");
+    expect(bodyArtRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    const portraitArtRes = await zeroDbRoutes.request(
+      `http://localhost/api/public/agents/${seeded.agentId}/art?kind=portrait`,
+    );
+    expect(portraitArtRes.status).toBe(200);
+    expect(portraitArtRes.headers.get("Content-Type")).toBe("image/png");
+    expect(portraitArtRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // Raw artwork snapshot never stores raw `/api/agent-profiles/images/...` draft URLs and validator rejects invalid published refs.
+    const rawArtSnap = (await store.get(PROJECTION_KEYS.agentArtworkById(seeded.agentId)))!.body;
+    expect(rawArtSnap).not.toContain("/api/agent-profiles/images/");
+    const parsedArt = JSON.parse(rawArtSnap) as Record<string, unknown>;
+    expect(() =>
+      assertPublicAgentArtworkSourceSnapshot({ ...parsedArt, fullBodyUrl: bodyUrl }),
+    ).toThrow(/draft/i);
+    expect(() =>
+      assertPublicAgentArtworkSourceSnapshot({ ...parsedArt, fullBodyUrl: "public-agent-image:not-a-hash" }),
+    ).toThrow(/invalid published image/i);
   });
 });
