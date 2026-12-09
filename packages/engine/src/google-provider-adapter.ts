@@ -3,6 +3,7 @@ import type { LlmProviderAdapter, ModelInvocation, ProviderModelOutcome, Provide
 import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
 import { classifyProviderError, type ProviderAttemptAccountingFacts, type ProviderAttemptFailureOutcome } from "./provider-execution";
 import { parseProviderImageUri } from "./provider-images";
+import { normalizeProviderSafetyId } from "./provider-safety-id";
 
 type InteractionBody = Interactions.InteractionCreateParams.CreateModelInteractionParamsNonStreaming;
 type InteractionNativeResponse = Omit<GoogleGenAIInteraction, "sdkHttpResponse">;
@@ -168,7 +169,7 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
 
   compile(invocation: ModelInvocation, runtime: ProviderRuntimeDescriptor): ProviderNativeRequest {
     const native = runtime.modelCapabilities.google;
-    if (!native || native.apiVersion !== "v1" || native.transport !== "interactions") {
+    if (!native || (native.apiVersion !== "v1" && native.apiVersion !== "v1beta") || native.transport !== "interactions") {
       throw new Error("Google route lacks audited native capabilities");
     }
     const steps: Interactions.Step[] = [];
@@ -247,6 +248,7 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
       runtime,
       native.thinking === "level" ? effort : undefined,
     );
+    const safetyIdentifier = normalizeProviderSafetyId(invocation.safetyIdentifier ?? runtime.safetyIdentifier);
     const body: InteractionBody = {
       model: runtime.modelId,
       input: steps,
@@ -254,6 +256,7 @@ export class GoogleProviderAdapter implements LlmProviderAdapter {
       stream: false,
       background: false,
       service_tier: runtime.googleServiceTier ?? "standard",
+      ...(safetyIdentifier && { labels: { safety_identifier: safetyIdentifier } }),
       ...(system.length && { system_instruction: system.join("\n\n") }),
       ...(invocation.tools?.length && {
         tools: invocation.tools.map((tool) => ({

@@ -1,7 +1,7 @@
 # Native Google (Gemini)
 
 The `google` provider uses `@google/genai` `3.6.1` and the native Interactions API
-(`v1`) against `https://generativelanguage.googleapis.com`. Set `GEMINI_API_KEY`
+(`v1beta`, required for `labels.safety_identifier`) against `https://generativelanguage.googleapis.com`. Set `GEMINI_API_KEY`
 in both the API gateway and game worker environments. OpenAI-compatible endpoint
 variables do not redirect this client. Doppler remains the secret source.
 
@@ -37,7 +37,8 @@ and [context/thinking docs](https://aistudio.google.com/docs/thinking):
 - Requests send `store: false`, `stream: false`, `background: false`, and
   `service_tier: "flex"` by default on Flex-capable routes (falling back to
   `service_tier: "standard"` when `flexProcessing: false`, `gameConfig.serviceTier: "standard"`,
-  or health probes disable Flex). Flex dispatches are capped at a 5-minute
+  or health probes disable Flex). When a game or user safety identifier is configured,
+  requests also attach `labels: { safety_identifier }` (lowercase `[a-z0-9_-]`, ≤ 63 chars). Flex dispatches are capped at a 5-minute
   per-attempt deadline (`300_000` ms) so slow Flex queues never stall a turn for
   10–15 minutes. Because Gemini Flex has no server-side fallback and sheds excess
   load with HTTP `503`, `429`, or timeouts, the coordinator fails over the same

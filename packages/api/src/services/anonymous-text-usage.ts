@@ -21,7 +21,7 @@ export async function readAnonymousAllowance(db: DrizzleDB, visitorHash: string)
 
 /** One successful preview per browser, at most one global preview admitted per rolling minute. */
 export async function runAnonymousText<T>(db: DrizzleDB, input: {
-  visitorHash: string; requestKey: string; model: string; payload: unknown;
+  visitorHash: string; providerSafetyId?: string; requestKey: string; model: string; payload: unknown;
 }, run: (attempt: TextProviderAttempt) => Promise<T>): Promise<T> {
   if (!/^[\w:-]{1,160}$/.test(input.requestKey)) {
     throw new GenerationAdmissionError("invalid_request_id", "A valid request ID is required.", 400);
@@ -48,7 +48,9 @@ export async function runAnonymousText<T>(db: DrizzleDB, input: {
     const retryAfter = recent[0]?.retry_after ?? 0;
     if (retryAfter > 0) throw new AnonymousPoolBusyError(retryAfter);
     const id = randomUUID();
-    await tx.insert(table).values(await storeFields({ id, visitorHash: input.visitorHash, requestKey: input.requestKey, inputHash,
+    await tx.insert(table).values(await storeFields({ id, visitorHash: input.visitorHash,
+      ...(input.providerSafetyId ? { providerSafetyId: input.providerSafetyId } : {}),
+      requestKey: input.requestKey, inputHash,
       model: input.model, state: "dispatched", createdAt: sql`clock_timestamp()` }, {"result":"json-gzip"}));
     return { replay: false as const, id };
   });

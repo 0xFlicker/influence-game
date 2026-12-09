@@ -11,7 +11,7 @@ import { pauseRetrospectiveExecution } from "./game-retrospective-recovery.js";
 import { WerewolfVisualBlocked } from "./werewolf-visual-policy.js";
 import { createWerewolfVisualPreparation } from "./werewolf-visual-runtime.js";
 import { and, eq, isNotNull } from "drizzle-orm";
-import { createLlmProviderRuntimesFromEnv, normalizeOpenAIRequestServiceTier, resolveProviderManifestFromGameConfig } from "@influence/engine";
+import { createLlmProviderRuntimesFromEnv, gameSafetyIdentifier, normalizeOpenAIRequestServiceTier, resolveProviderManifestFromGameConfig } from "@influence/engine";
 import {
   applyWerewolfCognitionUpdate,
   createInitialWerewolfSeatContinuity,
@@ -236,6 +236,7 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
   const runtimeOptions = {
     openAIServiceTier: normalizeOpenAIRequestServiceTier(config.serviceTier) ?? "flex",
     timeout: providerRequestTimeoutMs(process.env),
+    safetyIdentifier: gameSafetyIdentifier(gameId),
   };
   const contestantRuntimes = new Map(Object.keys((config.modelRouting as GameModelRouting | undefined)?.contestants ?? {}).map(id => [id,
     createLlmProviderRuntimesFromEnv(actorProviderManifest(config, { id, role: "player" }), process.env, runtimeOptions) ?? []]));

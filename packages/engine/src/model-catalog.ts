@@ -28,7 +28,7 @@ export interface ModelRequestCapabilities {
   /** Native controls frozen with the route, never inferred again on recovery. */
   anthropic?: { apiVersion: "2026-10-21"; thinking: "adaptive" | "disabled" };
   /** Native Google Interactions controls frozen with the route. */
-  google?: { apiVersion: "v1"; transport: "interactions"; thinking: "level" };
+  google?: { apiVersion: "v1" | "v1beta"; transport: "interactions"; thinking: "level" };
 }
 
 export interface ProviderProfile {

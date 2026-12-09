@@ -61,6 +61,7 @@ import {
   type OwnerLearningEvidenceProjector,
 } from "./owner-learning-review.js";
 import { OWNER_LEARNING_MAX_OUTPUT_TOKENS } from "./owner-learning-provider.js";
+import { resolveUserProviderSafetyId } from "./provider-safety-id.js";
 import {
   materializeOwnerLearningEvidenceProjection,
   projectOwnerLearningEvidence,
@@ -1928,9 +1929,11 @@ export async function runClaimedOwnerLearningReview(
         reusableStagedResponseCallId = null;
         const requestInput = turn.request;
         const inputPolicyHash = ownerLearningInputPolicyHash(turn);
+        const ownerSafetyId = await resolveUserProviderSafetyId(db, review.ownerUserId);
         currentInvocationEvidence = buildOwnerLearningProviderRequest({
           input: requestInput,
           responseSchema: turn.responseSchema,
+          safetyIdentifier: ownerSafetyId,
         }) as unknown as Record<string, unknown>;
         await enterPhase("call_reservation");
         const reservation = await reserveOwnerLearningCall(db, {
@@ -1962,6 +1965,7 @@ export async function runClaimedOwnerLearningReview(
             response = await options.provider.invoke({
               input: requestInput,
               responseSchema: turn.responseSchema,
+              safetyIdentifier: ownerSafetyId,
               diagnosticContext: {
                 reviewId: review.id,
                 callOrdinal: reservation.ordinal,

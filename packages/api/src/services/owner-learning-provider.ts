@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import type { ResponseCreateParamsNonStreaming } from "openai/resources/responses/responses";
 import {
   createFlexProcessingFetch,
+  normalizeProviderSafetyId,
   type FlexProcessingObserver,
   type FlexTransportTerminalOutcome,
 } from "@influence/engine";
@@ -31,6 +32,7 @@ type ProviderWait = (ms: number, signal?: AbortSignal) => Promise<void>;
 export interface OwnerLearningProviderRequest {
   input: Record<string, unknown>;
   responseSchema: Record<string, unknown>;
+  safetyIdentifier?: string;
   diagnosticContext?: {
     reviewId: string;
     callOrdinal: number;
@@ -504,8 +506,9 @@ function logOwnerLearningProviderError(diagnostic: OwnerLearningProviderDiagnost
 }
 
 export function buildOwnerLearningProviderRequest(
-  request: Pick<OwnerLearningProviderRequest, "input" | "responseSchema">,
+  request: Pick<OwnerLearningProviderRequest, "input" | "responseSchema" | "safetyIdentifier">,
 ): ResponseCreateParamsNonStreaming {
+  const safetyId = normalizeProviderSafetyId(request.safetyIdentifier);
   return {
     model: OWNER_LEARNING_MODEL_ID,
     instructions: OWNER_LEARNING_PROVIDER_INSTRUCTIONS,
@@ -514,6 +517,7 @@ export function buildOwnerLearningProviderRequest(
     max_output_tokens: OWNER_LEARNING_MAX_OUTPUT_TOKENS,
     store: false,
     service_tier: "flex",
+    ...(safetyId && { safety_identifier: safetyId }),
     text: {
       format: {
         type: "json_schema",
