@@ -1,0 +1,403 @@
+"use client";
+
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType } from "react";
+import type { HouseCutsResponse, PublishedHouseCut } from "@influence/engine/house-cuts/publication";
+import type { WerewolfAudience } from "@influence/engine/werewolf/observation";
+import { anonymousApiFetch } from "@/lib/api";
+import type { PlayerCardGame } from "@/lib/player-card";
+import {
+  buildCanonicalReplayUrl,
+  buildEmbedReadyMessage,
+  isAllowedEmbedParentOrigin,
+  parseCutReplayTarget,
+  parseEmbedConfigMessage,
+  type EmbedAudience,
+  type EmbedCutsMode,
+  type EmbedTheme,
+  type EmbedView,
+} from "@/lib/embed-contract";
+import { EmbeddedReplay, type EmbeddedReplayJump, type ExternalMuteState } from "./embedded-replay";
+import styles from "./embed-replay-shell.module.css";
+
+export interface EmbedReplayShellProps {
+  game: Pick<PlayerCardGame, "id" | "slug" | "gameKind" | "status" | "title">;
+  initialAudience: EmbedAudience;
+  initialTheme: EmbedTheme;
+  initialView: EmbedView;
+  cutsMode: EmbedCutsMode;
+  initialCutId?: string;
+  initialCuts: PublishedHouseCut[];
+  startSequence?: number;
+  startCursor?: number;
+  startStep?: number;
+  startCue?: string;
+  canonicalOrigin: string;
+  extraAllowedOrigins: string[];
+  onBack?: () => void;
+  backLabel?: string;
+  externalThemeOverride?: EmbedTheme;
+  externalMutedOverride?: ExternalMuteState;
+  /** Optional player component override for deterministic unit testing without global module mocks. */
+  playerComponent?: ComponentType<ComponentProps<typeof EmbeddedReplay>>;
+}
+
+function resolvePostMessageTargetOrigin(extraAllowedOrigins: readonly string[]): string {
+  if (typeof window === "undefined") return "*";
+  try {
+    if (document.referrer) {
+      const refOrigin = new URL(document.referrer).origin;
+      if (isAllowedEmbedParentOrigin(refOrigin, window.location.origin, extraAllowedOrigins)) {
+        return refOrigin;
+      }
+    }
+  } catch {
+    // Malformed referrer falls back to non-sensitive broadcast.
+  }
+  return "*";
+}
+
+export function EmbedReplayShell({
+  game,
+  initialAudience,
+  initialTheme,
+  initialView,
+  cutsMode,
+  initialCutId,
+  initialCuts,
+  startSequence,
+  startCursor,
+  startStep,
+  startCue,
+  canonicalOrigin,
+  extraAllowedOrigins,
+  onBack,
+  backLabel = "Featured replays",
+  externalThemeOverride,
+  externalMutedOverride,
+  playerComponent: PlayerComponent = EmbeddedReplay,
+}: EmbedReplayShellProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const cutsTriggerRef = useRef<HTMLButtonElement>(null);
+  const [localTheme, setLocalTheme] = useState<EmbedTheme>(initialTheme);
+  const [localExternalMuted, setLocalExternalMuted] = useState<ExternalMuteState | undefined>(undefined);
+  const theme = externalThemeOverride ?? localTheme;
+  const externalMuted = externalMutedOverride ?? localExternalMuted;
+  const [containerWidth, setContainerWidth] = useState<number>(initialView === "compact" ? 375 : 860);
+  const [audience, setAudience] = useState<EmbedAudience>(initialAudience);
+  const [cuts, setCuts] = useState<PublishedHouseCut[]>(initialCuts);
+  const [activeCutId, setActiveCutId] = useState<string | undefined>(initialCutId);
+  const [jumpRequest, setJumpRequest] = useState<EmbeddedReplayJump | undefined>(undefined);
+  const jumpCounterRef = useRef(0);
+  const readySentRef = useRef(false);
+
+  const jumpableCuts = useMemo(
+    () =>
+      cuts
+        .map(cut => ({ cut, target: parseCutReplayTarget(cut.replayHref, game.gameKind) }))
+        .filter((entry): entry is { cut: PublishedHouseCut; target: NonNullable<ReturnType<typeof parseCutReplayTarget>> } =>
+          entry.target !== null,
+        ),
+    [cuts, game.gameKind],
+  );
+
+  const [cutsOpen, setCutsOpen] = useState<boolean>(
+    () => cutsMode === "open" && jumpableCuts.length > 0,
+  );
+
+  useLayoutEffect(() => {
+    const node = rootRef.current;
+    if (!node) return;
+    const measure = () => setContainerWidth(node.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  const isCompact = initialView === "compact" || containerWidth <= 440;
+  const showFullWatchLabel = !isCompact && containerWidth >= 520;
+
+  const activeCutEntry = useMemo(
+    () => jumpableCuts.find(entry => entry.cut.id === activeCutId),
+    [jumpableCuts, activeCutId],
+  );
+
+  const canonicalUrl = useMemo(() => {
+    const target = activeCutEntry?.target;
+    return buildCanonicalReplayUrl(canonicalOrigin, game.slug, game.gameKind, {
+      audience,
+      sequence: target?.sequence ?? startSequence,
+      cursor: target?.cursor ?? startCursor,
+      cue: target?.cue ?? startCue,
+    });
+  }, [canonicalOrigin, game.slug, game.gameKind, audience, activeCutEntry, startSequence, startCursor, startCue]);
+
+  const emitReady = useCallback(() => {
+    if (readySentRef.current) return;
+    readySentRef.current = true;
+    if (typeof window === "undefined" || !window.parent || window.parent === window) return;
+    const payload = buildEmbedReadyMessage({
+      slug: game.slug,
+      gameKind: game.gameKind,
+      title: game.title,
+      canonicalUrl,
+    });
+    const targetOrigin = resolvePostMessageTargetOrigin(extraAllowedOrigins);
+    try {
+      window.parent.postMessage(payload, targetOrigin);
+    } catch {
+      // Never break playback if parent frame rejects messaging.
+    }
+  }, [game.slug, game.gameKind, game.title, canonicalUrl, extraAllowedOrigins]);
+
+  // Listen for live theme / Silent Mode sync from allowed parent origins.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleMessage = (event: MessageEvent) => {
+      if (window.parent && window.parent !== window && event.source !== window.parent) return;
+      if (!isAllowedEmbedParentOrigin(event.origin, window.location.origin, extraAllowedOrigins)) return;
+      const config = parseEmbedConfigMessage(event.data);
+      if (!config) return;
+      if (config.theme !== undefined) setLocalTheme(config.theme);
+      if (config.muted !== undefined) {
+        setLocalExternalMuted(prev => ({ muted: config.muted!, version: (prev?.version ?? 0) + 1 }));
+      }
+    };
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [extraAllowedOrigins]);
+
+  // Close House Cuts drawer on Escape and return focus to trigger.
+  useEffect(() => {
+    if (!cutsOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setCutsOpen(false);
+      cutsTriggerRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [cutsOpen]);
+
+  // When Werewolf audience switches inside the embed, anonymously fetch that audience's published House Cuts.
+  const handleWerewolfAudienceChange = useCallback(
+    (nextAudience: WerewolfAudience) => {
+      setAudience(nextAudience);
+      setActiveCutId(undefined);
+      setCutsOpen(false);
+      const controller = new AbortController();
+      void anonymousApiFetch<HouseCutsResponse>(
+        `/api/games/${encodeURIComponent(game.slug)}/cuts?audience=${encodeURIComponent(nextAudience)}`,
+        { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]), cache: "no-store" },
+      )
+        .then(response => {
+          if (controller.signal.aborted) return;
+          setCuts(response.publication?.cuts ?? []);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setCuts([]);
+        });
+    },
+    [game.slug],
+  );
+
+  const handleSelectCut = useCallback(
+    (cut: PublishedHouseCut) => {
+      const target = parseCutReplayTarget(cut.replayHref, game.gameKind);
+      if (!target) return;
+      const id = ++jumpCounterRef.current;
+      setActiveCutId(cut.id);
+      setJumpRequest({
+        id,
+        sequence: target.sequence,
+        cursor: target.cursor,
+        cue: target.cue,
+      });
+      setCutsOpen(false);
+      cutsTriggerRef.current?.focus();
+    },
+    [game.gameKind],
+  );
+
+  const handleJumpToStart = useCallback(() => {
+    const id = ++jumpCounterRef.current;
+    setActiveCutId(undefined);
+    setJumpRequest(
+      game.gameKind === "werewolf"
+        ? { id, cursor: 0 }
+        : { id, sequence: undefined, cue: undefined },
+    );
+    setCutsOpen(false);
+    cutsTriggerRef.current?.focus();
+  }, [game.gameKind]);
+
+  const showCutsSwitcher = cutsMode !== "hidden" && jumpableCuts.length > 0;
+  const werewolfAudience: WerewolfAudience = audience === "omniscient" ? "omniscient" : "mystery";
+
+  return (
+    <div
+      ref={rootRef}
+      className={styles.root}
+      data-embed-root="replay"
+      data-embed-theme={theme}
+      data-embed-view={isCompact ? "compact" : "default"}
+      data-embed-game-kind={game.gameKind}
+    >
+      <header className={styles.topBar} data-embed-topbar>
+        <div className={styles.identity}>
+          {onBack ? (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label={`Back to ${backLabel}`}
+              title={`Back to ${backLabel}`}
+              className={styles.backButton}
+            >
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+            </button>
+          ) : null}
+          <span
+            className={`${styles.badge} ${
+              game.gameKind === "werewolf" ? styles.badgeWerewolf : styles.badgeInfluence
+            }`}
+          >
+            {game.gameKind === "werewolf" ? "Werewolf" : "Influence"}
+          </span>
+          {game.gameKind === "werewolf" && werewolfAudience === "omniscient" && !isCompact ? (
+            <span className={`${styles.badge} ${styles.badgeSpoiler}`}>Spoilers</span>
+          ) : null}
+          <h1 className={styles.title} title={game.title}>
+            {game.title}
+          </h1>
+        </div>
+
+        <div className={styles.actions}>
+          {showCutsSwitcher ? (
+            <button
+              ref={cutsTriggerRef}
+              type="button"
+              className={styles.cutsTrigger}
+              aria-expanded={cutsOpen}
+              aria-haspopup="dialog"
+              aria-controls="embed-house-cuts-drawer"
+              aria-label={`House Cuts (${jumpableCuts.length} moments)`}
+              onClick={() => setCutsOpen(open => !open)}
+            >
+              {activeCutId ? <span className={styles.activeDot} aria-hidden="true" /> : null}
+              <span>Cuts</span>
+              <span className={styles.cutsCount}>{jumpableCuts.length}</span>
+            </button>
+          ) : null}
+
+          <a
+            href={canonicalUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={styles.watchLink}
+            aria-label="Watch on The House (opens in new tab)"
+            title="Watch on The House"
+          >
+            <span>{showFullWatchLabel ? "Watch on The House" : "The House"}</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+        </div>
+      </header>
+
+      <div className={styles.stageArea} data-embed-stage>
+        <PlayerComponent
+          game={game}
+          audience={werewolfAudience}
+          onAudienceChange={game.gameKind === "werewolf" ? handleWerewolfAudienceChange : undefined}
+          startCursor={startCursor}
+          startStep={startStep}
+          startSequence={startSequence}
+          startCue={startCue}
+          jumpRequest={jumpRequest}
+          chromeTheme={theme}
+          readOnlyEmbed
+          externalMuted={externalMuted}
+          onReady={emitReady}
+          contained
+        />
+
+        {cutsOpen && showCutsSwitcher ? (
+          <div
+            className={styles.drawerBackdrop}
+            onClick={() => {
+              setCutsOpen(false);
+              cutsTriggerRef.current?.focus();
+            }}
+          >
+            <div
+              id="embed-house-cuts-drawer"
+              role="dialog"
+              aria-modal="true"
+              aria-label="House Cuts moments"
+              className={styles.drawer}
+              onClick={event => event.stopPropagation()}
+            >
+              <div className={styles.drawerHeader}>
+                <div className={styles.drawerTitleGroup}>
+                  <h2 className={styles.drawerHeading}>House Cuts</h2>
+                  <p className={styles.drawerSubheading}>
+                    Jump to a standout moment inside this replay
+                  </p>
+                </div>
+                <div className={styles.drawerHeaderActions}>
+                  <button
+                    type="button"
+                    className={styles.drawerAction}
+                    onClick={handleJumpToStart}
+                  >
+                    Start
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Close House Cuts"
+                    className={styles.drawerAction}
+                    onClick={() => {
+                      setCutsOpen(false);
+                      cutsTriggerRef.current?.focus();
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              <div className={styles.drawerList}>
+                {jumpableCuts.map(({ cut }, index) => (
+                  <button
+                    key={cut.id}
+                    type="button"
+                    className={styles.cutOption}
+                    aria-current={activeCutId === cut.id ? "true" : undefined}
+                    data-embed-cut-id={cut.id}
+                    onClick={() => handleSelectCut(cut)}
+                  >
+                    <span className={styles.cutIndex} aria-hidden="true">
+                      {String(index + 1).padStart(2, "0")}
+                    </span>
+                    <span className={styles.cutBody}>
+                      <span className={styles.cutTitle}>{cut.title}</span>
+                      {cut.context ? <span className={styles.cutContext}>{cut.context}</span> : null}
+                      {cut.participants.length > 0 ? (
+                        <span className={styles.cutMeta}>
+                          {cut.participants.map(p => p.name).join(" · ")}
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

@@ -98,6 +98,18 @@ interface DramaticReplayViewerProps {
   embedded?: boolean;
   /** Canonical event sequence to seek to on first load (completed replay deep-links). */
   startSequence?: number;
+  /** Exact canonical presentation cue key to seek to on first load (e.g. House Cut deep-link). */
+  startCue?: string;
+  /** In-frame seek trigger (e.g. switching House Cuts inside an embed without remounting). */
+  jumpRequest?: { id: number; sequence?: number; cue?: string };
+  /** Chrome theme for surrounding transport controls only (never alters the stage picture). */
+  chromeTheme?: "dark" | "light";
+  /** Strictly read-only embed surface: omits mutating Share button and redundant Theater toggle. */
+  readOnlyEmbed?: boolean;
+  /** External mute sync from host embed config (e.g. Pocket OS Silent Mode). Never autoplays audio. */
+  externalMuted?: { muted: boolean; version: number };
+  /** Fires once the replay cues are loaded and ready for playback. */
+  onReady?: () => void;
   onPlaybackStateChange?: (state: MatchWatchPlaybackState) => void;
 }
 
@@ -132,6 +144,12 @@ function DramaticReplayTheater({
   presentationHydrationStatus,
   embedded = false,
   startSequence,
+  startCue,
+  jumpRequest,
+  chromeTheme = "dark",
+  readOnlyEmbed = false,
+  externalMuted,
+  onReady,
   onPlaybackStateChange,
   preferences,
   anonymous = false,
@@ -206,8 +224,9 @@ function DramaticReplayTheater({
   const activeSourceIndex = activeKey ? sourceCues.findIndex(cue => cue.key === activeKey) : -1;
   const onAirResult = activeSourceIndex >= 0 && joinsHouseResult(sourceCues[activeSourceIndex]!, sourceCues[activeSourceIndex + 1]) ? activeKey : undefined;
   const presentationCues = useMemo(() => sourceCues.filter((cue, index) => cue.key === onAirResult || !joinsHouseResult(cue, sourceCues[index + 1])), [sourceCues, onAirResult]);
-  const sharedCueIndex = shared?.cue ? presentationCues.findIndex(cue => cue.key === shared.cue ||
-    cue.source === "classic" && cue.joinsPreviousResult && cue.houseResultCue?.key === shared.cue) : -1;
+  const effectiveStartCue = shared?.cue ?? startCue;
+  const sharedCueIndex = effectiveStartCue ? presentationCues.findIndex(cue => cue.key === effectiveStartCue ||
+    cue.source === "classic" && cue.joinsPreviousResult && cue.houseResultCue?.key === effectiveStartCue) : -1;
   const latestFrame = replayFrames.at(-1);
   const latestPhaseStart = replayFrames.findLast(frame => frame.eventType === "game.phase_entered")?.sequence
     ?? replayFrames.find(frame => frame.round === latestFrame?.round && frame.phase === latestFrame.phase)?.sequence ?? 0;
@@ -384,7 +403,14 @@ function DramaticReplayTheater({
     return current?.source==='endgame'&&current.kind==='endgame_winner'&&current.phase==='RETROSPECTIVE';
   },[director]);
   const {onSpeech:onHouseSpeech,houseSpeaking,houseHolding} = useGamePlayback({id:game.id,slug:game.slug,kind:"influence"},followPosition,players,{director,concluded,revealAtMs:activeCue?influencePresentationPolicy.scrubAtMs?.(activeCue)??0:0});
-  const [masterMuted, setMasterMuted] = useState(true);
+  const [userMuted, setUserMuted] = useState(true);
+  const [muteOverride, setMuteOverride] = useState<{ version: number; muted: boolean } | null>(null);
+  const externalMuteVersion = externalMuted?.version ?? 0;
+  const masterMuted = muteOverride !== null && muteOverride.version === externalMuteVersion
+    ? muteOverride.muted
+    : externalMuted?.muted === true
+      ? true
+      : userMuted;
   const voice = useWatchVoice({allowTextFallback:true,suspended:houseHolding,masterMuted,director,gameId:game.id,audience:"public",thinking:preferences.thinking,live,onPause:() => setPlayRequested(false),
     coordinate:activeCue ? coordinateForCue(activeCue) : null,coordinateForCue,onSpeech:onHouseSpeech});
   const currentStateEntry = ownsCurrentStateEntry;
@@ -413,6 +439,37 @@ function DramaticReplayTheater({
     unlockAmbient(muted); unlockOpening(muted);
   }, [unlockAmbient, unlockOpening]);
 
+  useEffect(() => {
+    if (masterMuted) suspendMusic();
+  }, [masterMuted, suspendMusic]);
+
+  const readyNotifiedRef = useRef(false);
+  useEffect(() => {
+    if (!onReady || readyNotifiedRef.current || presentationCues.length === 0) return;
+    if (directorSnapshot.cueKeys.length === 0) return;
+    readyNotifiedRef.current = true;
+    onReady();
+  }, [onReady, presentationCues.length, directorSnapshot.cueKeys.length]);
+
+  const lastJumpIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.id === lastJumpIdRef.current || presentationCues.length === 0) return;
+    if (director.getSnapshot().cueKeys.length === 0) return;
+    lastJumpIdRef.current = jumpRequest.id;
+    let targetIndex = 0;
+    if (jumpRequest.cue) {
+      const exact = presentationCues.findIndex(cue => cue.key === jumpRequest.cue ||
+        cue.source === "classic" && cue.joinsPreviousResult && cue.houseResultCue?.key === jumpRequest.cue);
+      if (exact >= 0) targetIndex = exact;
+      else if (jumpRequest.sequence !== undefined) targetIndex = findPresentationCueIndexForSequence(presentationCues, jumpRequest.sequence);
+    } else if (jumpRequest.sequence !== undefined) {
+      targetIndex = findPresentationCueIndexForSequence(presentationCues, jumpRequest.sequence);
+    }
+    suspendMusic();
+    director.seek(Math.max(0, targetIndex), 0);
+    director.play();
+  }, [jumpRequest, presentationCues, director, suspendMusic]);
+
 
   // Set data-phase on root for cinematic CSS cascade
   const scenePhase = scene?.phase;
@@ -440,13 +497,19 @@ function DramaticReplayTheater({
     ) {
       return;
     }
-    if (shared && !initialSequenceSeekAppliedRef.current && director.getSnapshot().cueKeys.length === 0) {
-      const index = shared.cue ? sharedCueIndex : startSequence === undefined ? 0 : findPresentationCueIndexForSequence(presentationCues, startSequence);
+    if ((shared || startCue) && !initialSequenceSeekAppliedRef.current && director.getSnapshot().cueKeys.length === 0) {
+      const index = effectiveStartCue
+        ? (sharedCueIndex >= 0 ? sharedCueIndex : (!shared?.cue && startSequence !== undefined ? findPresentationCueIndexForSequence(presentationCues, startSequence) : -1))
+        : startSequence === undefined ? 0 : findPresentationCueIndexForSequence(presentationCues, startSequence);
       if (index < 0) return;
-      director.setSpeed(shared.speed);
+      if (shared) director.setSpeed(shared.speed);
       director.setThinkingEnabled(showThinking);
       director.load(presentationCues, index);
-      director.seekTimeline(index, presentationCues[index]?.key === shared.cue || !shared.cue ? shared.time * 1000 : 0, showThinking);
+      if (shared) {
+        director.seekTimeline(index, presentationCues[index]?.key === shared.cue || !shared.cue ? shared.time * 1000 : 0, showThinking);
+      } else {
+        director.seek(index, 0);
+      }
       initialSequenceSeekAppliedRef.current = true;
       if (!followed) director.play();
       return;
@@ -494,6 +557,8 @@ function DramaticReplayTheater({
     presentationCues,
     presentationHydrationStatus,
     startSequence,
+    startCue,
+    effectiveStartCue,
     shared,
     sharedCueIndex,
     showThinking,
@@ -699,7 +764,7 @@ function DramaticReplayTheater({
         ref={animationScope}
         data-presentation-animation-boundary="true"
         data-reduced-motion={reducedMotion ? "reduce" : "no-preference"}
-        className={`${embedded ? "relative h-full min-h-[24rem]" : "fixed inset-0"} bg-black flex flex-col items-center justify-center gap-4`}
+        className={`${embedded ? (readOnlyEmbed ? "relative h-full min-h-0 flex-1" : "relative h-full min-h-[24rem]") : "fixed inset-0"} bg-black flex flex-col items-center justify-center gap-4`}
       >
         {formatCompilationNotice}
         {live ? (
@@ -892,20 +957,20 @@ function DramaticReplayTheater({
         onBlurCapture={event => {if (!event.currentTarget.contains(event.relatedTarget)) {controlsHovered.current = false;resetControlsTimer();}}}
         onPointerEnter={(event) => { if (event.pointerType === "mouse") controlsHovered.current = true; }}
         onPointerLeave={() => { controlsHovered.current = false; resetControlsTimer(); }}
-        className={`${expanded ? "absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/85 to-transparent" : "shrink-0 border-t border-white/5 bg-black/70"} px-3 md:px-6 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:py-2 transition-opacity duration-500 z-[60] backdrop-blur-sm ${
+        className={`${expanded ? "absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/85 to-transparent" : chromeTheme === "light" ? "shrink-0 border-t border-black/10 bg-[#f7f6f3] text-zinc-900 [color-scheme:light]" : "shrink-0 border-t border-white/5 bg-black/70"} ${readOnlyEmbed ? "px-2 sm:px-3 py-1.5" : "px-3 md:px-6 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:py-2"} transition-opacity duration-500 z-[60] backdrop-blur-sm ${
           controlsVisible || !isPlaying && !expanded ? "opacity-100" : "opacity-0 pointer-events-none"
         }`}
       >
         {shared?.cue && presentationCues.length > 0 && sharedCueIndex < 0 && <p role="alert">This replay moment is no longer available.</p>}
         {voice.error && <div role="alert">{voice.error}<button type="button" className="ml-3 underline" onClick={() => {voice.resume();setPlayRequested(true);director.play();}}>Retry voice</button><button type="button" className="ml-3 underline" onClick={() => {voice.continueWithText();setPlayRequested(true);director.play();}}>Continue with text</button></div>}
 
-        <WatchTransport getShareHref={() => {
+        <WatchTransport getShareHref={readOnlyEmbed ? undefined : () => {
           const cue = director.getActiveCue();
           const href = cue?.canonicalSequence != null ? gameReplaySequenceHref(game.slug, cue.canonicalSequence) : gameReplayHref(game.slug);
           return cue ? replayShareHref(href, cue.key, director.getTimelineElapsedBaseMs(), director.getSnapshot().speed, preferences) : href;
-        }} fullscreen={nativeFullscreen} theater={theater} theaterButton={theaterButton} toggleTheater={toggleTheater} fullscreenButton={fullscreenButton} toggleFullscreen={toggleFullscreen} fullscreenError={fullscreenError}
+        }} theme={expanded ? "dark" : chromeTheme} hideTheater={readOnlyEmbed} touchTargets={readOnlyEmbed} fullscreen={nativeFullscreen} theater={theater} theaterButton={theaterButton} toggleTheater={toggleTheater} fullscreenButton={fullscreenButton} toggleFullscreen={toggleFullscreen} fullscreenError={fullscreenError}
           isPlaying={transportPlaying} togglePlay={togglePlay} speed={speed} onSpeed={value => director.setSpeed(value)}
-          audio={{muted:masterMuted,onMute:() => {if (isPlaying) voice.resume();setMasterMuted(!masterMuted);unlockMusic(!masterMuted || preferences.musicMuted);}}}
+          audio={{muted:masterMuted,onMute:() => {const nextMuted = !masterMuted; setUserMuted(nextMuted); setMuteOverride({version:externalMuteVersion, muted:nextMuted}); if (isPlaying && !nextMuted) voice.resume(); unlockMusic(nextMuted || preferences.musicMuted);}}}
           voice={voice.available ? {muted:voice.muted,volume:voice.volume,onMute:() => voice.setMuted(!voice.muted),onVolume:voice.setVolume} : undefined}
           music={{muted:preferences.musicMuted,volume:preferences.musicVolume,status:openingCue ? openingAudio.status : ambient.status,
             onMute:() => {if (isPlaying) voice.resume();preferences.setMusicMuted(!preferences.musicMuted);unlockMusic(masterMuted || !preferences.musicMuted);},

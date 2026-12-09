@@ -2,10 +2,12 @@
 import {useRef, useState} from "react";
 
 /** A drag previews locally; only its final position may load another replay window. */
-export function ReplayScrubber({frame, frameCount, fps, onSeek, onScrubStart, onScrubEnd}: {
+export function ReplayScrubber({frame, frameCount, fps, onSeek, onScrubStart, onScrubEnd, theme = "dark", touchFriendly = false}: {
   frame: number; frameCount: number; fps: number;
   onSeek: (position: number) => void | Promise<void>;
   onScrubStart?: () => void; onScrubEnd?: () => void;
+  theme?: "dark" | "light";
+  touchFriendly?: boolean;
 }) {
   const [preview, setPreview] = useState<number | null>(null);
   const drag = useRef<{value: number | null; left: number; width: number; touch: boolean} | null>(null);
@@ -63,5 +65,5 @@ export function ReplayScrubber({frame, frameCount, fps, onSeek, onScrubStart, on
       else void seek(value);
     }}
     onClick={event => event.stopPropagation()}
-    className="mt-1 block h-4 w-full cursor-pointer touch-none accent-white disabled:cursor-default" />;
+    className={`mt-1 block ${touchFriendly ? "h-6" : "h-4"} w-full cursor-pointer touch-none ${theme === "light" ? "accent-zinc-900" : "accent-white"} disabled:cursor-default`} />;
 }
