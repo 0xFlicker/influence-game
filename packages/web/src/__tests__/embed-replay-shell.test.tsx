@@ -26,7 +26,7 @@ const savedGlobals = new Map(
 let dom: Window;
 
 function MockPlayer(props: ComponentProps<typeof EmbeddedReplay>) {
-  const { onReady } = props;
+  const { onReady, onAudienceChange } = props;
   useEffect(() => {
     onReady?.();
   }, [onReady]);
@@ -37,7 +37,18 @@ function MockPlayer(props: ComponentProps<typeof EmbeddedReplay>) {
       data-readonly={String(props.readOnlyEmbed)}
       data-external-muted={String(props.externalMuted?.muted)}
       data-jump={JSON.stringify(props.jumpRequest ?? null)}
-    />
+    >
+      {onAudienceChange ? (
+        <>
+          <button type="button" onClick={() => onAudienceChange("mystery")}>
+            Switch to Mystery
+          </button>
+          <button type="button" onClick={() => onAudienceChange("omniscient")}>
+            Switch to Omniscient
+          </button>
+        </>
+      ) : null}
+    </div>
   );
 }
 
@@ -236,5 +247,116 @@ describe("EmbedReplayShell", () => {
       id: 1,
       sequence: 6,
     });
+  });
+
+  test("clears prior Werewolf audience cuts immediately and ignores stale out-of-order fetches", async () => {
+    const omniscientCut: PublishedHouseCut = {
+      id: "omni-1",
+      title: "Secret Wolf Pack Plan",
+      context: "The wolves privately pick their Night 1 victim.",
+      angle: "Full spoilers.",
+      payoff: null,
+      quotes: [],
+      participants: [{ id: "w1", name: "Gemini Pro" }],
+      sourceRefs: ["w:11"],
+      replayHref: "/games/grim-amber-coal/replay?audience=omniscient&cursor=11",
+    };
+    const mysteryCut: PublishedHouseCut = {
+      id: "myst-1",
+      title: "The Counterclaim Comes After the Lock",
+      context: "Day 2 public ballot pressure.",
+      angle: "Spoiler-safe.",
+      payoff: null,
+      quotes: [],
+      participants: [{ id: "w2", name: "GPT Sol" }],
+      sourceRefs: ["w:71"],
+      replayHref: "/games/grim-amber-coal/replay?audience=mystery&cursor=71",
+    };
+
+    const requests: Array<{
+      url: string;
+      signal?: AbortSignal | null;
+      resolve: (res: Response) => void;
+    }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>(resolve => {
+        requests.push({ url: String(input), signal: init?.signal, resolve });
+      })) as typeof fetch;
+
+    try {
+      const view = render(
+        <EmbedReplayShell
+          game={{
+            id: "ww-1",
+            slug: "grim-amber-coal",
+            gameKind: "werewolf",
+            status: "completed",
+            title: "Grim Amber Coal",
+          }}
+          initialAudience="omniscient"
+          initialTheme="dark"
+          initialView="default"
+          cutsMode="auto"
+          initialCuts={[omniscientCut]}
+          canonicalOrigin="https://thehouse.game"
+          extraAllowedOrigins={[]}
+          playerComponent={MockPlayer}
+        />,
+      );
+
+      // Initially Omniscient cut is available.
+      expect(view.getByRole("button", { name: /House Cuts \(1 moments\)/i })).toBeTruthy();
+
+      // Switch Omniscient -> Mystery: stale Omniscient cuts vanish IMMEDIATELY while fetch is pending.
+      fireEvent.click(view.getByRole("button", { name: "Switch to Mystery" }));
+      expect(view.queryByRole("button", { name: /House Cuts/i })).toBeNull();
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.url).toContain("/cuts?audience=mystery");
+
+      // Rapidly switch Mystery -> Omniscient -> Mystery; older requests must be aborted.
+      fireEvent.click(view.getByRole("button", { name: "Switch to Omniscient" }));
+      expect(requests).toHaveLength(2);
+      expect(requests[0]?.signal?.aborted).toBe(true);
+      expect(requests[1]?.url).toContain("/cuts?audience=omniscient");
+
+      fireEvent.click(view.getByRole("button", { name: "Switch to Mystery" }));
+      expect(requests).toHaveLength(3);
+      expect(requests[1]?.signal?.aborted).toBe(true);
+      expect(requests[2]?.url).toContain("/cuts?audience=mystery");
+
+      // Resolve the latest Mystery fetch first.
+      await act(async () => {
+        requests[2]!.resolve(
+          Response.json({
+            game: { id: "ww-1", slug: "grim-amber-coal", kind: "werewolf" },
+            audience: "mystery",
+            status: "ready",
+            publication: { version: "v1", audience: "mystery", cuts: [mysteryCut] },
+          }),
+        );
+      });
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: /House Cuts \(1 moments\)/i })).toBeTruthy();
+      });
+
+      // Even if the older Omniscient response resolves late, it must NOT overwrite Mystery cuts.
+      await act(async () => {
+        requests[1]!.resolve(
+          Response.json({
+            game: { id: "ww-1", slug: "grim-amber-coal", kind: "werewolf" },
+            audience: "omniscient",
+            status: "ready",
+            publication: { version: "v1", audience: "omniscient", cuts: [omniscientCut] },
+          }),
+        );
+      });
+
+      fireEvent.click(view.getByRole("button", { name: /House Cuts \(1 moments\)/i }));
+      expect(view.getByText("The Counterclaim Comes After the Lock")).toBeTruthy();
+      expect(view.queryByText("Secret Wolf Pack Plan")).toBeNull();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

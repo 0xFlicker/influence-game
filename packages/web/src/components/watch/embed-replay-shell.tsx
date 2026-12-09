@@ -87,22 +87,30 @@ export function EmbedReplayShell({
     height: initialView === "compact" ? 640 : 560,
   }));
   const [audience, setAudience] = useState<EmbedAudience>(initialAudience);
-  const [cuts, setCuts] = useState<PublishedHouseCut[]>(initialCuts);
+  const [cutsState, setCutsState] = useState<{ audience: EmbedAudience; cuts: PublishedHouseCut[] }>({
+    audience: initialAudience,
+    cuts: initialCuts,
+  });
   const [activeCutId, setActiveCutId] = useState<string | undefined>(initialCutId);
   const [cutsPage, setCutsPage] = useState<number>(0);
   const [jumpRequest, setJumpRequest] = useState<EmbeddedReplayJump | undefined>(undefined);
   const jumpCounterRef = useRef(0);
+  const cutsAbortRef = useRef<AbortController | null>(null);
+  const cutsRequestIdRef = useRef(0);
   const readySentRef = useRef(false);
 
-  const jumpableCuts = useMemo(
-    () =>
-      cuts
-        .map(cut => ({ cut, target: parseCutReplayTarget(cut.replayHref, game.gameKind) }))
-        .filter((entry): entry is { cut: PublishedHouseCut; target: NonNullable<ReturnType<typeof parseCutReplayTarget>> } =>
-          entry.target !== null,
-        ),
-    [cuts, game.gameKind],
-  );
+  const jumpableCuts = useMemo(() => {
+    const activeCuts = cutsState.audience === audience ? cutsState.cuts : [];
+    return activeCuts
+      .map(cut => ({ cut, target: parseCutReplayTarget(cut.replayHref, game.gameKind) }))
+      .filter((entry): entry is { cut: PublishedHouseCut; target: NonNullable<ReturnType<typeof parseCutReplayTarget>> } => {
+        if (entry.target === null) return false;
+        if (game.gameKind === "werewolf" && entry.target.audience && entry.target.audience !== audience) {
+          return false;
+        }
+        return true;
+      });
+  }, [cutsState, audience, game.gameKind]);
 
   const [cutsOpen, setCutsOpen] = useState<boolean>(
     () => cutsMode === "open" && jumpableCuts.length > 0,
@@ -206,24 +214,39 @@ export function EmbedReplayShell({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [cutsOpen]);
 
-  // When Werewolf audience switches inside the embed, anonymously fetch that audience's published House Cuts.
+  useEffect(() => () => {
+    cutsAbortRef.current?.abort();
+    cutsAbortRef.current = null;
+  }, []);
+
+  // When Werewolf audience switches inside the embed, clear stale cuts immediately
+  // and abort/fence any older in-flight fetch before committing the new audience's cuts.
   const handleWerewolfAudienceChange = useCallback(
     (nextAudience: WerewolfAudience) => {
+      cutsAbortRef.current?.abort();
+      const requestId = ++cutsRequestIdRef.current;
+      const controller = new AbortController();
+      cutsAbortRef.current = controller;
+
       setAudience(nextAudience);
       setActiveCutId(undefined);
       setCutsPage(0);
       setCutsOpen(false);
-      const controller = new AbortController();
+      setCutsState({ audience: nextAudience, cuts: [] });
+
       void anonymousApiFetch<HouseCutsResponse>(
         `/api/games/${encodeURIComponent(game.slug)}/cuts?audience=${encodeURIComponent(nextAudience)}`,
         { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]), cache: "no-store" },
       )
         .then(response => {
-          if (controller.signal.aborted) return;
-          setCuts(response.publication?.cuts ?? []);
+          if (controller.signal.aborted || cutsRequestIdRef.current !== requestId) return;
+          if (response.audience !== nextAudience) return;
+          setCutsState({ audience: nextAudience, cuts: response.publication?.cuts ?? [] });
         })
         .catch(() => {
-          if (!controller.signal.aborted) setCuts([]);
+          if (!controller.signal.aborted && cutsRequestIdRef.current === requestId) {
+            setCutsState({ audience: nextAudience, cuts: [] });
+          }
         });
     },
     [game.slug],
@@ -233,6 +256,7 @@ export function EmbedReplayShell({
     (cut: PublishedHouseCut) => {
       const target = parseCutReplayTarget(cut.replayHref, game.gameKind);
       if (!target) return;
+      if (game.gameKind === "werewolf" && target.audience && target.audience !== audience) return;
       const id = ++jumpCounterRef.current;
       setActiveCutId(cut.id);
       setJumpRequest({
@@ -244,7 +268,7 @@ export function EmbedReplayShell({
       setCutsOpen(false);
       cutsTriggerRef.current?.focus();
     },
-    [game.gameKind],
+    [game.gameKind, audience],
   );
 
   const handleJumpToStart = useCallback(() => {
