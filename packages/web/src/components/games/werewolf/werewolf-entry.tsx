@@ -15,7 +15,11 @@ import { EpisodeTrailer } from "@/app/games/episode-preview";
 import { HouseShareButton } from "@/components/house-share-button";
 import { WerewolfArtwork } from "./werewolf-artwork";
 import { getPostgameMedia, type PublicPostgameMediaResponse } from "@/lib/api";
-import { consumeEpisodePlayback } from "@/lib/episode-media";
+import {
+  consumeEpisodePlayback,
+  isActivePostgameMediaJob,
+  startBoundedVisibilityPoll,
+} from "@/lib/episode-media";
 import { gameHref, gameReplayHref, gameResultsHref, gameHighlightsHref } from "@/lib/game-links";
 import { CastingHero } from "@/components/casting/casting-hero";
 import { AgentSelector } from "@/components/casting/agent-selector";
@@ -49,6 +53,8 @@ export function WerewolfEntry({
     refetchInterval: state => state.state.data?.status === "waiting" ? 5_000 : false, retry: false });
   const game = query.data;
   const [media, setMedia] = useState<PublicPostgameMediaResponse | undefined>(initialMedia);
+  const [mediaPollPaused, setMediaPollPaused] = useState(false);
+  const [mediaRefreshNonce, setMediaRefreshNonce] = useState(0);
   const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
@@ -60,35 +66,29 @@ export function WerewolfEntry({
     setAutoplay(intent.current);
   }, [slug, isCompletedEntry]);
 
+  const gameSlug = game?.slug;
   useEffect(() => {
-    if (!isCompletedEntry || !game) return;
-    const settled =
-      initialMedia?.status === "ready"
-      || initialMedia?.status === "failed"
-      || initialMedia?.status === "waiting_music"
-      || initialMedia?.status === "not_requested";
-    if (settled) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = async () => {
-      try {
-        const response = await getPostgameMedia(game.slug);
-        if (cancelled) return;
-        setMedia(response);
-        if (
-          response.status === "queued"
-          || response.status === "rendering"
-          || response.status === "waiting_inputs"
-        ) {
-          timer = setTimeout(refresh, 10_000);
+    if (!isCompletedEntry || !gameSlug) return;
+    const forceRefresh = mediaRefreshNonce > 0;
+    if (!forceRefresh && initialMedia && !isActivePostgameMediaJob(initialMedia)) return;
+    return startBoundedVisibilityPoll({
+      immediate: forceRefresh || !initialMedia,
+      onExhausted: () => setMediaPollPaused(true),
+      load: async (isCancelled) => {
+        try {
+          const response = await getPostgameMedia(gameSlug);
+          if (isCancelled()) return false;
+          setMedia(response);
+          const stillActive = isActivePostgameMediaJob(response);
+          if (!stillActive) setMediaPollPaused(false);
+          return stillActive;
+        } catch {
+          // Keep Werewolf artwork visible when trailer metadata is temporarily unavailable.
+          return false;
         }
-      } catch {
-        // Keep Werewolf artwork visible when trailer metadata is temporarily unavailable.
-      }
-    };
-    void refresh();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [game, isCompletedEntry, initialMedia]);
+      },
+    });
+  }, [gameSlug, isCompletedEntry, initialMedia, mediaRefreshNonce]);
 
   if (!game) return query.error
     ? <GameSiteEntry><div className="mx-auto max-w-6xl p-8"><Link href="/games">← All games</Link><p role="alert" className="mt-6">{query.error.message} <button onClick={() => void query.refetch()}>Try again</button></p></div></GameSiteEntry>
@@ -114,6 +114,21 @@ export function WerewolfEntry({
     ) : preparingTrailer ? (
       <p role="status" className="episode-status-notice">
         House Highlights trailer is being prepared for this completed game.
+        {mediaPollPaused && (
+          <>
+            {" "}
+            <button
+              type="button"
+              className="underline underline-offset-4 hover:text-white"
+              onClick={() => {
+                setMediaPollPaused(false);
+                setMediaRefreshNonce(value => value + 1);
+              }}
+            >
+              Check again
+            </button>
+          </>
+        )}
       </p>
     ) : undefined;
 
