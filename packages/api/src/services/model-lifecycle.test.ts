@@ -128,6 +128,7 @@ test("a draft predating consecutive migrations cannot restore its source model b
     expect(await currentPublishedModelPreference(db, saved, source, "2026-11-23T12:00:00Z")).toEqual(saved);
     expect(await currentPublishedModelPreference(db, saved, source, "2026-11-24T13:00:00Z")).toEqual(source);
     expect(await currentPublishedModelPreference(db, saved, { catalogId: "meta-muse:muse-ember-1.0", reasoningPolicy: "high" }, "2026-12-01T00:00:00Z")).toEqual(saved);
+    expect(await currentPublishedModelPreference(db, "default", { catalogId: "meta-muse:muse-ember-1.0", reasoningPolicy: "low" }, "2026-12-01T00:00:00Z")).toEqual({ catalogId: "meta-muse:muse-ember-1.1", reasoningPolicy: "low" });
 
     setSystemTime(new Date("2026-11-26T12:00:00Z"));
     const revised = { ...change, cutoffDate: "2026-11-30" };
