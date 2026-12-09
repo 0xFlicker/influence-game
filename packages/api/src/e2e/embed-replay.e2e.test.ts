@@ -490,3 +490,53 @@ test("/embed/featured showcase lists public Influence + Werewolf matches and lau
     await page.close();
   }
 }, 120_000);
+
+test("Werewolf embed shows loading copy instead of End of available conversation while watch assets load", async () => {
+  const page = await browser.newPage();
+  const pageErrors: string[] = [];
+  page.on("pageerror", err => pageErrors.push(String(err)));
+
+  let releaseWatch!: () => void;
+  const watchGate = new Promise<void>(resolve => {
+    releaseWatch = resolve;
+  });
+  let watchIntercepted = false;
+
+  await page.route("**/api/werewolf/public-embed-village/watch*", async route => {
+    watchIntercepted = true;
+    await watchGate;
+    await route.continue();
+  });
+
+  try {
+    const frame = await mountHostIframe(
+      page,
+      "/embed/games/public-embed-village/replay?cut=ww-cut-2&theme=dark",
+      860,
+      560,
+    );
+
+    await frame.waitForSelector("[data-werewolf-stage]", { timeout: 30_000 });
+    await frame.waitForFunction('document.body.innerText.includes("Preparing the village…")', undefined, {
+      timeout: 15_000,
+    });
+    const loadingText = await frame.evaluate("document.body.innerText") as string;
+    expect(watchIntercepted).toBe(true);
+    expect(loadingText).toContain("Preparing the village…");
+    expect(loadingText).not.toContain("End of available conversation");
+    expect(await frame.locator('p[role="status"]:has-text("Preparing…")').count()).toBe(0);
+    await assertEmbedGeometry(frame, 860);
+
+    releaseWatch();
+    await frame.waitForSelector('input[aria-label="Replay position"]:not([disabled])', { timeout: 60_000 });
+    await page.waitForFunction("window.__embedMessages.some(m => m.data && m.data.type === 'thehouse:embed:ready')", {
+      timeout: 30_000,
+    });
+    const loadedText = await frame.evaluate("document.body.innerText") as string;
+    expect(loadedText).not.toContain("End of available conversation");
+    expect(pageErrors).toEqual([]);
+  } finally {
+    releaseWatch();
+    await page.close();
+  }
+}, 120_000);
