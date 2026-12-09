@@ -1,6 +1,6 @@
 import { freezeChampionshipInfluenceRoster } from "./championship-game-roster.js";
 import { randomUUID } from "node:crypto";
-import { houseFullBodyUrl } from "@influence/engine/house-character-art";
+import { houseFullBodyUrl, housePortraitUrl } from "@influence/engine/house-character-art";
 import { restoreHouseCast, HouseCastCapacityError, getHousePersonaDetails } from "@influence/engine";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
@@ -217,7 +217,7 @@ async function resolveHouseRosterIdentities(
       const identity = identities[index]!, details = getHousePersonaDetails(identity.personality);
       const persona = { ...parsePersona(seat), name: identity.name, gender: identity.gender, personality: identity.personality,
         personaKey: identity.personality, personalityBlurb: details.personalityBlurb, strategyHints: details.strategyHints,
-        avatarUrl: null, fullBodyReferenceUrl: houseFullBodyUrl(identity.name, identity.personality), headPosition: null };
+        avatarUrl: housePortraitUrl(identity.name, identity.personality), fullBodyReferenceUrl: houseFullBodyUrl(identity.name, identity.personality), headPosition: null };
       const serialized = JSON.stringify(persona);
       if (serialized === seat.persona) continue;
       seat.persona = serialized;

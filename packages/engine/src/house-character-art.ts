@@ -90,6 +90,10 @@ export const HOUSE_BODY_ART = Object.freeze({
   }
 } as const satisfies Record<HousePortraitKey, { url: string; sha256: string; width: number; height: number }>);
 
+export function housePortraitUrl(name: string, personaKey?: string | null): string {
+  return `/avatars/personas/${getHousePortraitKey(name, personaKey)}.png`;
+}
+
 export function houseFullBodyUrl(name: string, personaKey?: string | null): string {
   return HOUSE_BODY_ART[getHousePortraitKey(name, personaKey)].url;
 }

@@ -1,4 +1,5 @@
 import { validateWerewolfTrailerManifest, type WerewolfTrailerManifest } from "./werewolf-trailer-manifest";
+import { housePortraitUrl } from "../house-character-art";
 import type { HouseHighlightVisualCardFactKind } from "../postgame-highlights/types";
 
 export const HOUSE_HIGHLIGHTS_TRAILER_MANIFEST_VERSION = 2 as const;
@@ -596,7 +597,9 @@ function increment(counts: Map<string, number>, key: string): void { counts.set(
 function leaders(counts: Map<string, number>): Set<string> { const max = Math.max(0, ...counts.values()); return max === 0 ? new Set() : new Set([...counts.entries()].filter(([, value]) => value === max).map(([key]) => key)); }
 function fallbackBackdropAsset(category: string): string { return BACKDROP_ASSETS[category] ?? "/house-highlights/plates/abstract-vote-board.svg"; }
 function generatedBackgroundAsset(visualType: string): string | null { return GENERATED_BACKGROUND_ASSETS[visualType] ?? null; }
-function fallbackPersonaAvatarUrl(name: string): string { let hash = 0; for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0; return `/avatars/personas/${PERSONA_AVATAR_KEYS[hash % PERSONA_AVATAR_KEYS.length] ?? "strategic"}.png`; }
+function fallbackPersonaAvatarUrl(name: string, personaKey?: string | null): string {
+  return housePortraitUrl(name, personaKey);
+}
 function initialsFor(name: string): string { return name.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase() ?? "").join("") || "?"; }
 
 const TRAILER_FACT_KINDS = new Set<HouseHighlightVisualCardFactKind>(["vote_action", "alliance_membership", "elimination", "protection", "survival", "jury_outcome", "outcome"]);
@@ -606,7 +609,6 @@ const GENERATED_BACKGROUND_ASSETS: Record<string, string> = {
 const BACKDROP_ASSETS: Record<string, string> = {
   empty_council_chamber: "/house-highlights/plates/empty-council-chamber.svg", jury_wall: "/house-highlights/plates/jury-wall.svg", abstract_vote_board: "/house-highlights/plates/abstract-vote-board.svg", fractured_alliance_table: "/house-highlights/plates/fractured-alliance-table.svg", spotlight_stage: "/house-highlights/plates/spotlight-stage.svg", surveillance_board_texture: "/house-highlights/plates/surveillance-board-texture.svg",
 };
-const PERSONA_AVATAR_KEYS = ["honest", "strategic", "deceptive", "paranoid", "social", "aggressive", "loyalist", "observer", "diplomat", "wildcard", "contrarian", "provocateur", "martyr"] as const;
 
 function validateGame(value: unknown, errors: string[]): void {
   const game = recordAt(value, "game", errors);

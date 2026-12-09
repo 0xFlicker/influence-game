@@ -2,6 +2,7 @@ import { applyWerewolfEvent, nextWerewolfStep, replayWerewolf, startWerewolf, le
 import type { WerewolfDecision } from "../werewolf/types";
 import { describe, expect, test } from "bun:test";
 import { buildWerewolfTrailerManifest, validateWerewolfTrailerManifest, werewolfTrailerCueSheet } from "../postgame-media/werewolf-trailer-manifest";
+import { getHousePortraitKey } from "../house-personas";
 import { parseHouseHighlightsTrailerManifest } from "../postgame-media/house-highlights-trailer-manifest";
 import { hashHouseHighlightsTrailerManifest } from "../postgame-media/house-highlights-trailer-manifest-hash";
 import { werewolfResultsFixture } from "../fixtures/werewolf-results";
@@ -104,6 +105,46 @@ describe("Werewolf House trailer", () => {
     expect(sheet.segments[1]!.durationSeconds).toBe(10);
     expect(sheet.totalFrames).toBe(19*30);
     expect(sheet.segments[2]!.startFrame).toBe(sheet.segments[1]!.endFrame);
+  });
+  test("resolves House agent persona portraits instead of one shared fallback image", async () => {
+    const f = await fixture("saved");
+    const started = f.events[0]!;
+    if (started.type !== "werewolf.started") throw new Error("Expected werewolf.started");
+    const houseCast = [
+      { name: "Finn", personaKey: "honest", avatarUrl: null },
+      { name: "Rune", personaKey: "provocateur", avatarUrl: null },
+      { name: "Atlas", personaKey: "strategic", avatarUrl: null },
+      { name: "Jace", personaKey: "wildcard", avatarUrl: null },
+      { name: "Lyra", personaKey: "paranoid", avatarUrl: null },
+      { name: "Kael", personaKey: "loyalist", avatarUrl: null },
+      { name: "Nyx", personaKey: null, avatarUrl: null },
+      { name: "Custom Agent", personaKey: "observer", avatarUrl: "https://media.example.test/custom.png" },
+    ];
+    const events = [
+      {
+        ...started,
+        payload: {
+          ...started.payload,
+          players: started.payload.players.map((player, index) => ({
+            ...player,
+            ...houseCast[index]!,
+          })),
+        },
+      },
+      ...f.events.slice(1),
+    ];
+    const manifest = buildWerewolfTrailerManifest({ ...f, events, cuts: { ...f.cuts, status: "failed", publication: null } });
+    expect(manifest.cast.map((p) => p.avatarUrl)).toEqual([
+      "/avatars/personas/honest.png",
+      "/avatars/personas/provocateur.png",
+      "/avatars/personas/strategic.png",
+      "/avatars/personas/wildcard.png",
+      "/avatars/personas/paranoid.png",
+      "/avatars/personas/loyalist.png",
+      `/avatars/personas/${getHousePortraitKey("Nyx")}.png`,
+      "https://media.example.test/custom.png",
+    ]);
+    expect(new Set(manifest.cast.slice(0, 6).map((p) => p.avatarUrl)).size).toBe(6);
   });
 });
 

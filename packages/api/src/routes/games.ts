@@ -1,7 +1,7 @@
 import {CURRENT_INFLUENCE_GAME_SCHEMA_VERSION} from "@influence/engine/influence-game-schema";
 import {readHistoricalHouseResults} from "../services/house-result-association.js";
 import { CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION } from "@influence/engine/influence-decision-speech";
-import { houseFullBodyUrl } from "@influence/engine/house-character-art";
+import { houseFullBodyUrl, housePortraitUrl } from "@influence/engine/house-character-art";
 import { audioReadySequence, isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import { readGamePresentation } from "../services/game-presentation.js";
 import { allianceSessionPresentation } from "@influence/engine/alliance-introductions";
@@ -746,6 +746,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           const persona = {
             name,
             gender: getHousePortraitGender(name, archetype),
+            avatarUrl: housePortraitUrl(name, archetype),
             fullBodyReferenceUrl: houseFullBodyUrl(name, archetype),
             personality: archetype,
             strategyHints: defaults.strategyHints,

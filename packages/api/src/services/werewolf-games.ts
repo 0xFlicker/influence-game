@@ -1,7 +1,7 @@
 import {werewolfHouseNarrationInput, werewolfHouseNarrationArtifact, houseNarrationCoordinate, type WerewolfHousePart} from "@influence/engine/werewolf/house-narration";
 import { providerRetryPending } from "./provider-game-retry.js";
 import {freezeLiveVoices} from "./audio-voices.js";
-import { houseFullBodyUrl } from "@influence/engine/house-character-art";
+import { houseFullBodyUrl, housePortraitUrl } from "@influence/engine/house-character-art";
 import { audioReadySequence } from "./audio-frontier.js";
 import { creationModelRouting, sealRosterModelRouting } from "./game-model-routing.js";
 import { readJson, loadPayloads } from "./payload-storage.js";
@@ -112,7 +112,7 @@ export async function freezeWerewolfRoster(tx: Tx, seats: Array<{ id: string; ag
     for (const [index, seat] of houseSeats.entries()) {
       const identity = identities[index]!, details = getHousePersonaDetails(identity.personality);
       players.push({ id: seat.id, name: identity.name, gender: identity.gender, personality: details.personalityBlurb,
-        backstory: "", strategy: resolveWerewolfStrategy(null, identity.personality), avatarUrl: null,
+        backstory: "", strategy: resolveWerewolfStrategy(null, identity.personality), avatarUrl: housePortraitUrl(identity.name, identity.personality),
         fullBodyReferenceUrl: houseFullBodyUrl(identity.name, identity.personality), personaKey: identity.personality });
     }
   } catch (error) {
@@ -129,7 +129,7 @@ export function createWerewolfHousePlayers(existing: Array<Pick<WerewolfPlayer, 
   try {
     return pickHouseCast(count, { excludeNames: existing.map(player => player.name), excludeArchetypes: existing.flatMap(player => player.personaKey ? [player.personaKey] : []),
       personaPool: casting.personaPool, fillStrategy: casting.fillStrategy }).map(identity => ({ id: randomUUID(), name: identity.name, gender: identity.gender,
-        personality: getHousePersonaDetails(identity.personality).personalityBlurb, backstory: "", strategy: resolveWerewolfStrategy(null, identity.personality), avatarUrl: null,
+        personality: getHousePersonaDetails(identity.personality).personalityBlurb, backstory: "", strategy: resolveWerewolfStrategy(null, identity.personality), avatarUrl: housePortraitUrl(identity.name, identity.personality),
         fullBodyReferenceUrl: houseFullBodyUrl(identity.name, identity.personality), personaKey: identity.personality }));
   } catch (error) {
     if (error instanceof HouseCastCapacityError) throw new WerewolfGameError(error.message);
