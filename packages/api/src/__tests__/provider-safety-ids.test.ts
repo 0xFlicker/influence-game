@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Hono } from "hono";
+import { setSignedCookie } from "hono/cookie";
 import sharp from "sharp";
 import { schema } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
@@ -8,6 +10,9 @@ import { createManagedAccountAuthentication } from "../services/account-authenti
 import {
   deriveAnonymousProviderSafetyId,
   HOUSE_PREVIEW_COOKIE,
+  HOUSE_PREVIEW_COOKIE_PATH,
+  LEGACY_HOUSE_PREVIEW_COOKIE_PATH,
+  readAnonymousProviderSafetyIdCookie,
   USER_PROVIDER_SAFETY_ID_PATTERN,
 } from "../services/provider-safety-id.js";
 import { generateVisualImage, type VisualImageJournal } from "../services/visual-image-provider.js";
@@ -257,5 +262,69 @@ describe("pre-signup anonymous cookie and signup adoption", () => {
     expect(deriveAnonymousProviderSafetyId("cookie-uuid", "secret-1")).not.toBe(
       deriveAnonymousProviderSafetyId("cookie-uuid", "secret-2"),
     );
+  });
+
+  test("migrates legacy narrow-path house_preview cookie to /api, expires old path, and preserves safetyId", async () => {
+    const secret = "test-jwt-secret-for-legacy-cookie";
+    process.env.JWT_SECRET = secret;
+    const db = await setupTestDB();
+    const legacyIdentity = "11111111-2222-4333-8444-555555555555";
+    const expectedSafetyId = deriveAnonymousProviderSafetyId(legacyIdentity, secret);
+
+    // Mint a legacy unprefixed signed cookie as issued before this deployment.
+    const issuer = new Hono();
+    issuer.get("/mint", async (c) => {
+      await setSignedCookie(c, HOUSE_PREVIEW_COOKIE, legacyIdentity, secret, {
+        httpOnly: true,
+        sameSite: "Lax",
+        path: LEGACY_HOUSE_PREVIEW_COOKIE_PATH,
+      });
+      return c.text("ok");
+    });
+    const mintRes = await issuer.request("/mint");
+    const legacyCookieHeader = mintRes.headers.get("set-cookie")!.split(";")[0]!;
+
+    const seenSafetyIds: Array<string | undefined> = [];
+    const app = createAnonymousAgentCreationRoutes(db, async (_input, _signal, _attempt, _names, safetyId) => {
+      seenSafetyIds.push(safetyId);
+      return { reply: "Legacy visitor preview.", profile: null };
+    });
+
+    const previewRes = await app.request("/api/agent-profiles/anonymous", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": "legacy-req-1",
+        Cookie: legacyCookieHeader,
+      },
+      body: JSON.stringify({ message: "A loyal ally", creationTraitIds: [] }),
+    });
+    expect(previewRes.status).toBe(200);
+    expect(seenSafetyIds[0]).toBe(expectedSafetyId);
+
+    const setCookies = previewRes.headers.getSetCookie();
+    const wideCookie = setCookies.find(header => header.includes(`Path=${HOUSE_PREVIEW_COOKIE_PATH};`) || header.endsWith(`Path=${HOUSE_PREVIEW_COOKIE_PATH}`));
+    const expiredLegacyCookie = setCookies.find(header => header.includes(`Path=${LEGACY_HOUSE_PREVIEW_COOKIE_PATH}`));
+    expect(wideCookie).toBeDefined();
+    expect(wideCookie).toContain(`${HOUSE_PREVIEW_COOKIE}=`);
+    expect(expiredLegacyCookie).toBeDefined();
+    expect(expiredLegacyCookie).toContain("Max-Age=0");
+
+    // Auth route reading the migrated /api cookie recovers the exact same safetyId.
+    const wideCookiePair = wideCookie!.split(";")[0]!;
+    const authReader = new Hono();
+    authReader.get("/api/auth/check", async (c) => c.json({ safetyId: await readAnonymousProviderSafetyIdCookie(c) }));
+    const authRes = await authReader.request("/api/auth/check", {
+      headers: { Cookie: wideCookiePair },
+    });
+    expect(await authRes.json()).toEqual({ safetyId: expectedSafetyId });
+
+    // Replaying the already-migrated wide cookie preserves allowance (used: true) and does not re-emit Set-Cookie.
+    const statusRes = await app.request("/api/agent-profiles/anonymous", {
+      headers: { Cookie: wideCookiePair },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({ used: true });
+    expect(statusRes.headers.getSetCookie()).toEqual([]);
   });
 });

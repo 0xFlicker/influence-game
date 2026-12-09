@@ -1,13 +1,5 @@
 ALTER TABLE "users"
-  ADD COLUMN IF NOT EXISTS "provider_safety_id" text;
---> statement-breakpoint
-UPDATE "users"
-  SET "provider_safety_id" = 'u_' || replace(gen_random_uuid()::text, '-', '')
-  WHERE "provider_safety_id" IS NULL;
---> statement-breakpoint
-ALTER TABLE "users"
-  ALTER COLUMN "provider_safety_id" SET DEFAULT ('u_' || replace(gen_random_uuid()::text, '-', '')),
-  ALTER COLUMN "provider_safety_id" SET NOT NULL;
+  ADD COLUMN IF NOT EXISTS "provider_safety_id" text NOT NULL DEFAULT ('u_' || replace(gen_random_uuid()::text, '-', ''));
 --> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS "users_provider_safety_id_unique"
   ON "users" USING btree ("provider_safety_id");
