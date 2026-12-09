@@ -311,6 +311,89 @@ test("asset preparation freezes portraits, generates references and all eight ba
   expect(imageCalls).toBe(9);
 });
 
+test("resuming interrupted pre-cutover asset preparation preserves an existing unpinned OpenAI reservation", async () => {
+  const { createHash, randomUUID } = await import("node:crypto");
+  const { storeFields } = await import("../services/payload-storage.js");
+  const { stableJson } = await import("../services/stable-hash.js");
+  const { prepareVisualGameAssets, readVisualProfileImage } = await import("../services/visual-game-assets.js");
+  const { readVisualArtifact } = await import("../services/visual-scene-store.js");
+
+  await db.insert(schema.gamePlayers).values({
+    id: "p0",
+    gameId: "game",
+    agentConfig: "{}",
+    persona: JSON.stringify({ name: "Arden", personaKey: "honest", performanceInstructions: "Measured delivery" }),
+  });
+  const portraitBytes = await readVisualProfileImage(null, { name: "Arden", personaKey: "honest" });
+  const portraitId = await storeVisualArtifact(db, "game", portraitBytes);
+  const storedPortraitBytes = await readVisualArtifact(db, "game", portraitId);
+  await db.insert(schema.visualGameAssets).values({
+    gameId: "game",
+    status: "preparing",
+    profiles: [{ id: "p0", name: "Arden", personaKey: "honest", avatarUrl: null, fullBodyReferenceUrl: null, performanceInstructions: "Measured delivery" }],
+    portraits: { p0: portraitId },
+    cast: [],
+    backgrounds: {},
+  });
+
+  const rgba = Buffer.alloc(16 * 24 * 4, 0);
+  for (let y = 4; y < 20; y++) {
+    for (let x = 4; x < 12; x++) {
+      const i = (y * 16 + x) * 4;
+      rgba[i] = 10; rgba[i + 1] = 80; rgba[i + 2] = 140; rgba[i + 3] = 255;
+    }
+  }
+  const savedReferenceBytes = await sharp(rgba, { raw: { width: 16, height: 24, channels: 4 } }).png().toBuffer();
+  const opId = randomUUID();
+  const prompt = "Create a photorealistic full-body character reference of this exact contestant, Arden. Preserve their face, hair and distinguishing features. Neutral standing pose, entire body and shoes visible, simple contemporary clothing with a distinct reproducible silhouette and color palette, transparent background with real alpha, no scenery or floor. No labels or text. Performance direction: Measured delivery";
+  const unpinnedRequest = {
+    operation: "edit",
+    background: "transparent",
+    width: 1024,
+    height: 1536,
+    references: [createHash("sha256").update(storedPortraitBytes).digest("hex")],
+    prompt,
+    model: "gpt-image-2.6-sunburst",
+    quality: "medium",
+  };
+  const inputHash = createHash("sha256").update(stableJson(unpinnedRequest)).digest("hex");
+  await db.insert(schema.visualRenderOperations).values(await storeFields({
+    id: opId,
+    gameId: "game",
+    operationKey: "profile:p0:full-body:v1",
+    inputHash,
+    request: unpinnedRequest,
+  }, { request: "json-gzip" }));
+  await db.insert(schema.visualRenderAttempts).values(await storeFields({
+    id: randomUUID(),
+    operationId: opId,
+    generation: 1,
+    provider: "openai",
+    model: "gpt-image-2.6-sunburst",
+    requestHash: "pre-cutover-openai-request",
+    receipt: {
+      provider: "openai",
+      model: "gpt-image-2.6-sunburst",
+      requestHash: "pre-cutover-openai-request",
+      requestId: "req-openai-1",
+      status: 200,
+      elapsedMs: 120,
+      usage: null,
+      chargeUncertain: false,
+    },
+    image: savedReferenceBytes,
+    imageHash: createHash("sha256").update(savedReferenceBytes).digest("hex"),
+  }, { image: "image" }));
+
+  // games.config has no visualImageModel, so readGameVisualImageConfig resolves default Nano Banana 3.
+  const resumed = await prepareVisualGameAssets(db, "game", async () => {});
+  expect(resumed.status).toBe("ready");
+  expect(resumed.cast).toHaveLength(1);
+  // Only the 8 unreserved room backgrounds should dispatch; p0 reuses the paid OpenAI reservation.
+  expect(imageCalls).toBe(8);
+  expect(await readVisualArtifact(db, "game", resumed.cast[0]!.referenceArtifactId)).toEqual(savedReferenceBytes);
+});
+
 test("viewer routes expose only clean accepted images and frozen portraits", async () => {
   const { createVisualRoutes } = await import("../routes/visual.js");
   await db.update(schema.games).set({ config: JSON.stringify({ visualMode: true }) }).where(eq(schema.games.id, "game"));

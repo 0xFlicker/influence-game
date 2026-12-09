@@ -5,6 +5,8 @@ import type { VisualScenePlan } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { readVisualArtifact, storeVisualArtifact } from "./visual-scene-store.js";
+import { loadPayloads } from "./payload-storage.js";
+import { savedVisualImageModel } from "./visual-image-provider.js";
 import { renderDurableVisualImage, localizeDurableVisualScene } from "./visual-render-journal.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { CUTOUT_RECIPE, cutoutMode } from "./character-cutouts.js";
@@ -33,9 +35,16 @@ export async function resolveCharacterVariants(db: DrizzleDB, gameId: string, pl
       await options.onStep?.(`wolf form: ${member.name}`);
       const original = await readVisualArtifact(db, gameId, variant.sourceArtifactId);
       const key = `wolf-form:${sha256StableJson([member.id, variant.sourceArtifactId, variant.revision, variant.generation])}`;
+      const [reserved] = await loadPayloads(
+        db
+          .select({ request: schema.visualRenderOperations.request })
+          .from(schema.visualRenderOperations)
+          .where(and(eq(schema.visualRenderOperations.gameId, gameId), eq(schema.visualRenderOperations.operationKey, key))),
+      );
+      const effectiveImageModel = (reserved ? savedVisualImageModel(reserved.request) : undefined) ?? options.imageModel;
       const common = { gameId, sceneId: options.sceneId, repairJobId: options.jobId, signal: options.signal, beforeDispatch: options.guard };
       const { image } = await providers.render(db, { ...common, operationKey: key, allowFallback: false, request: { operation: "edit", background: "transparent", width: 1024, height: 1536, references: [original],
-        ...(options.imageModel ? { imageModel: options.imageModel } : {}),
+        ...(effectiveImageModel ? { imageModel: effectiveImageModel } : {}),
         prompt: `Create a full-body werewolf form of this exact character, ${member.name}. Preserve recognizable clothing, colors, accessories, physique and silhouette while giving them a clearly lupine head, ears, fur and paws. Preserve the source rendering style: realistic sources remain realistic; anime, illustration and stylized 3D remain in that style. An existing nonhuman character retains its distinctive visual identity in a lupine interpretation. Exactly one character, neutral front or three-quarter standing pose, entire head, body and feet visible, transparent background with real alpha, no scenery or floor. No blood, injuries, text, labels or extra figures.` } });
       const localization = await providers.localize(db, { ...common, operationKey: `${key}:verify`, scene: image,
         apiKey: process.env.OPENAI_API_KEY ?? "", transformation: "werewolf",
