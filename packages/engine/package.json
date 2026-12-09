@@ -9,6 +9,7 @@
     "./operational-errors": "./src/operational-errors.ts",
     "./alliance-introductions": "./src/alliance-introduction-presentation.ts",
     "./provider-images": "./src/provider-images.ts",
+    "./provider-safety-id": "./src/provider-safety-id.ts",
     "./viewer-phase-prefix": "./src/viewer-phase-prefix.ts",
     "./game-follow": "./src/game-follow.ts",
     "./game-follow-influence": "./src/game-follow-influence.ts",

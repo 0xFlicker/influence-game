@@ -4,6 +4,7 @@ import sharp from "sharp";
 import { createHash } from "node:crypto";
 import type { VisualImageJournal, VisualImageReceipt } from "./visual-image-provider.js";
 import { decodePartialVisualLocalization, partialVisualLocalizationSchema, decodeVisualLocalization, visualLocalizationSchema, decodeVisualIdentities, visualIdentitySchema } from "@influence/engine/visual-localization";
+import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import type { VisualPlayerAnchor } from "@influence/engine/visual-mode";
 
 export const VISUAL_LOCALIZATION_VERSION = "composition-sol-v4";
@@ -24,6 +25,7 @@ export async function localizeVisualScene(input: {
   candidateAnchors?: readonly VisualPlayerAnchor[];
   transformation?: "werewolf";
   allowMissing?: boolean;
+  safetyIdentifier?: string;
 }) {
   const players = input.references.flatMap((reference) => reference.players);
   if (new Set(players.map((player) => player.id)).size !== players.length) throw new Error("Unique scene identities are required");
@@ -43,7 +45,9 @@ export async function localizeVisualScene(input: {
   content.push({ type: "input_text", text: input.candidateAnchors ? "FINAL NUMBERED SCENE: Which numbered person is each reference character? Read the reference player IDs carefully. Labels identify positions only, never reference order." : `FINAL SCENE: ${dimensions.width} pixels wide by ${dimensions.height} pixels tall. Locate heads in this image only. The cyan coordinate grid is a measurement aid, not part of the scene. Its horizontal labels are x and vertical labels are y, both normalized 0 to 1. Read the grid to determine actual top-left head coordinates; do not assume a square image or include empty space above the hair. Exclude long hair below the chin from the head rectangle.` });
   content.push({ type: "input_image", image_url: `data:image/png;base64,${inspection.toString("base64")}`, detail: "high" });
   const model = VISUAL_LOCALIZATION_MODEL;
+  const safetyIdentifier = normalizeProviderSafetyId(input.safetyIdentifier);
   const body = JSON.stringify({ model, store: false, reasoning: { effort: "medium" }, max_output_tokens: 32_768,
+    ...(safetyIdentifier && { safety_identifier: safetyIdentifier }),
     input: [{ role: "user", content }], text: { format: { type: "json_schema", name: "scene_localization", strict: true, schema: (input.allowMissing ? partialVisualLocalizationSchema : input.candidateAnchors ? visualIdentitySchema : visualLocalizationSchema)(players.map((player) => player.id)) } } });
   const reservation = { provider: "openai" as const, model, requestHash: createHash("sha256").update(body).digest("hex") };
   await input.journal?.begin(reservation);

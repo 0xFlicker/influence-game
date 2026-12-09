@@ -243,6 +243,9 @@ export const users = pgTable("users", {
   id: text("id").primaryKey(), // Private authentication/legacy account key.
   deletedAt: text("deleted_at"),
   publicId: uuid("public_id").defaultRandom().notNull(),
+  providerSafetyId: text("provider_safety_id")
+    .notNull()
+    .default(sql`'u_' || replace(gen_random_uuid()::text, '-', '')`),
   handle: text("handle"),
   walletAddress: text("wallet_address").unique(),
   legacyEmailHash: text("legacy_email_hash"),
@@ -260,6 +263,11 @@ export const users = pgTable("users", {
   index("users_legacy_email_hash_idx").on(table.legacyEmailHash),
   check("users_legacy_email_hash_check", sql`${table.legacyEmailHash} ~ '^[a-f0-9]{64}$'`),
   uniqueIndex("users_public_id_unique").on(table.publicId),
+  uniqueIndex("users_provider_safety_id_unique").on(table.providerSafetyId),
+  check(
+    "users_provider_safety_id_check",
+    sql`${table.providerSafetyId} ~ '^u_[a-f0-9]{32}$'`,
+  ),
   uniqueIndex("users_handle_lower_unique").on(sql`lower(${table.handle})`),
   check(
     "users_public_id_distinct_from_internal_id_check",
@@ -4300,6 +4308,7 @@ export const inferenceActions = pgTable("inference_actions", {
 /** The Anonymous pool is separate from human accounts and never admits images. */
 export const anonymousTextOperations = pgTable("anonymous_text_operations", {
   id: text("id").primaryKey(), visitorHash: text("visitor_hash").notNull(),
+  providerSafetyId: text("provider_safety_id"),
   requestKey: text("request_key").notNull(), inputHash: text("input_hash").notNull(),
   model: text("model").notNull(),
   state: text("state").notNull().$type<"dispatched" | "succeeded" | "failed" | "uncertain">(),

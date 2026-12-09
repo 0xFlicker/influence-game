@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { hasCharacterTransparency } from "./character-transparency.js";
 import type { VisualLocalization } from "@influence/engine/visual-localization";
+import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import {
   DEFAULT_VISUAL_IMAGE_MODEL,
   isVisualImageModelId,
@@ -110,6 +111,7 @@ export async function generateVisualImage(
   signal?: AbortSignal,
   allowFallback = true,
   fallback?: Partial<VisualFallbackConfig>,
+  safetyIdentifier?: string,
 ) {
   if (!["create", "edit"].includes(request.operation) || !["opaque", "transparent"].includes(request.background)
     || (request.operation === "edit" && !request.references.length) || !request.prompt.trim() || request.references.length > 5
@@ -129,7 +131,7 @@ export async function generateVisualImage(
     : [primaryModel, fallbackConfig.model];
   for (const [index, targetModel] of targets.entries()) {
     try {
-      return await attempt(targetModel, request, journal, signal);
+      return await attempt(targetModel, request, journal, signal, safetyIdentifier);
     } catch (error) {
       const canFallback = index === 0
         && targets.length > 1
@@ -192,10 +194,11 @@ function modelForProvider(provider: "openai" | "google", targetModel: VisualImag
   return GOOGLE_FALLBACK_IMAGE_MODEL;
 }
 
-async function attempt(targetModel: VisualImageModelId, request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal) {
+async function attempt(targetModel: VisualImageModelId, request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal, safetyIdentifier?: string) {
   const provider = visualImageModelProvider(targetModel);
   const key = process.env[provider === "openai" ? "OPENAI_API_KEY" : "GEMINI_API_KEY"]?.trim();
   if (!key) throw new VisualImageFailure(`Missing ${provider} image credential`, false);
+  const normalizedSafetyId = normalizeProviderSafetyId(safetyIdentifier);
   const settings = visualImageSettings({ ...request, imageModel: targetModel });
   const model = modelForProvider(provider, targetModel, request);
   const requestHash = createHash("sha256").update(JSON.stringify({ ...request, ...settings, provider, model,
@@ -211,11 +214,11 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     url = `https://api.openai.com/v1/images/${route}`;
     if (request.references.length) {
       body = new FormData();
-      for (const [name, value] of Object.entries({ model, prompt: request.prompt, n: "1", quality: VISUAL_IMAGE_QUALITY, background: request.background, output_format: "png", size: `${request.width}x${request.height}` })) body.append(name, value);
+      for (const [name, value] of Object.entries({ model, prompt: request.prompt, n: "1", quality: VISUAL_IMAGE_QUALITY, background: request.background, output_format: "png", size: `${request.width}x${request.height}`, ...(normalizedSafetyId && { safety_identifier: normalizedSafetyId }) })) body.append(name, value);
       for (const [index, bytes] of request.references.entries()) body.append("image[]", new Blob([new Uint8Array(bytes)], { type: "image/png" }), `reference-${index}.png`);
     } else {
       headers["Content-Type"] = "application/json";
-      body = JSON.stringify({ model, prompt: request.prompt, n: 1, quality: VISUAL_IMAGE_QUALITY, background: request.background, output_format: "png", size: `${request.width}x${request.height}` });
+      body = JSON.stringify({ model, prompt: request.prompt, n: 1, quality: VISUAL_IMAGE_QUALITY, background: request.background, output_format: "png", size: `${request.width}x${request.height}`, ...(normalizedSafetyId && { safety_identifier: normalizedSafetyId }) });
     }
   } else {
     const nativeAlpha = visualImageModelSupportsNativeAlpha(targetModel);
@@ -246,6 +249,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       store: false,
       stream: false,
       background: false,
+      ...(usesV1Beta && normalizedSafetyId && { labels: { safety_identifier: normalizedSafetyId } }),
       response_format: googleImageFormat(request, model),
     });
   }

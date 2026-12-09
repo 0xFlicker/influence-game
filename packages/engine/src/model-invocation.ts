@@ -115,6 +115,8 @@ export interface ModelInvocation<TStructuredValue = unknown> {
   toolChoice?: "auto" | "none";
   /** Bounded in-process tool executor owned by `executeModelInvocation`. */
   toolExecutor?: ModelToolExecutor;
+  /** Opaque non-PII abuse-attribution ID for providers that support it (overrides runtime default). */
+  safetyIdentifier?: string;
 }
 
 export interface ProviderRuntimeDescriptor {
@@ -128,6 +130,8 @@ export interface ProviderRuntimeDescriptor {
   openAIReasoningSummary?: ModelReasoningSummaryMode;
   openAIServiceTier?: OpenAIRequestServiceTier;
   googleServiceTier?: GoogleRequestServiceTier;
+  /** Default opaque non-PII abuse-attribution ID (e.g. `g_<gameId>` or `u_<hex>`). */
+  safetyIdentifier?: string;
 }
 
 export interface ProviderNativeRequest {

@@ -10,6 +10,10 @@ import type {
   VerifiedProviderEvidence,
 } from "./authentication-providers.js";
 import { verifiedWalletAddresses } from "./authentication-providers.js";
+import {
+  generateUserProviderSafetyId,
+  isValidUserProviderSafetyId,
+} from "./provider-safety-id.js";
 
 type AuthenticationTransaction =
   Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -51,6 +55,8 @@ export interface ResolveAccountAuthenticationInput {
     tx: AuthenticationTransaction,
     userId: string,
   ) => Promise<void>;
+  /** Optional pre-signup safety ID carried from the signed anonymous preview cookie. */
+  preferredProviderSafetyId?: string;
 }
 
 const RETRYABLE_AUTH_CONSTRAINTS = new Set([
@@ -59,6 +65,7 @@ const RETRYABLE_AUTH_CONSTRAINTS = new Set([
   "verified_email_claims_active_user_id_unique",
   "users_pkey",
   "users_wallet_address_unique",
+  "users_provider_safety_id_unique",
 ]);
 
 class InvalidInviteError extends Error {}
@@ -129,7 +136,7 @@ export async function createManagedAccountAuthentication(
   evidence: VerifiedProviderEvidence,
   creation: Pick<
     ResolveAccountAuthenticationInput,
-    "checkInviteRequired" | "redeemInvite" | "beforeCommit"
+    "checkInviteRequired" | "redeemInvite" | "beforeCommit" | "preferredProviderSafetyId"
   > = {},
 ): Promise<AccountAuthenticationOutcome> {
   if (evidence.provider !== "clerk" || evidence.owner.kind !== "email") {
@@ -414,8 +421,20 @@ async function resolveInTransaction(
       return { status: "authenticated", user: walletOwner, created: false };
     }
   }
+  let providerSafetyId = generateUserProviderSafetyId();
+  if (isValidUserProviderSafetyId(input.preferredProviderSafetyId)) {
+    const existingHolder = (await tx
+      .select({ id: schema.users.id })
+      .from(schema.users)
+      .where(eq(schema.users.providerSafetyId, input.preferredProviderSafetyId))
+      .limit(1))[0];
+    if (!existingHolder) {
+      providerSafetyId = input.preferredProviderSafetyId;
+    }
+  }
   const [createdUser] = await tx.insert(schema.users).values({
     id: userId,
+    providerSafetyId,
     walletAddress: projectedWalletAddress,
     displayName: getSafeDefaultDisplayName({ walletAddress: projectedWalletAddress }),
   }).returning();

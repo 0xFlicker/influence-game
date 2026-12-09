@@ -1,7 +1,5 @@
 import { generationFailure } from "../middleware/request-diagnostics.js";
-import { randomUUID } from "node:crypto";
-import { Hono, type Context } from "hono";
-import { getSignedCookie, setSignedCookie } from "hono/cookie";
+import { Hono } from "hono";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { isAgentCreationTraitId } from "@influence/engine/agent-creation-traits";
 import { resolveAgentCreationLlm } from "../lib/openai-budget-generation-llm.js";
@@ -9,20 +7,7 @@ import { parseJsonBody } from "../lib/parse-json-body.js";
 import { generateAnonymousCreationTurn, type AnonymousCreationInput } from "../services/anonymous-agent-creation.js";
 import { AnonymousPoolBusyError, readAnonymousAllowance, runAnonymousText } from "../services/anonymous-text-usage.js";
 import { GenerationAdmissionError } from "../services/generation-admission-error.js";
-import { sha256StableJson } from "../services/stable-hash.js";
-
-const COOKIE = "house_preview";
-async function visitorHash(c: Context) {
-  const secret = process.env.JWT_SECRET;
-  if (!secret) throw new Error("JWT_SECRET must be set");
-  const cookie = await getSignedCookie(c, secret, COOKIE);
-  const identity = cookie || randomUUID();
-  if (!cookie) await setSignedCookie(c, COOKIE, identity, secret, {
-    httpOnly: true, secure: process.env.NODE_ENV === "production" || new URL(c.req.url).protocol === "https:", sameSite: "Lax",
-    path: "/api/agent-profiles/anonymous", maxAge: 60 * 60 * 24 * 365,
-  });
-  return sha256StableJson(identity);
-}
+import { readOrIssueAnonymousVisitor } from "../services/provider-safety-id.js";
 
 export function createAnonymousAgentCreationRoutes(db: DrizzleDB, generate = generateAnonymousCreationTurn) {
   const app = new Hono();
@@ -39,7 +24,7 @@ export function createAnonymousAgentCreationRoutes(db: DrizzleDB, generate = gen
     generationFailure(c, error);
     return c.json({ error: "The House couldn't finish this preview. Your text is still here. Try again later." }, 502);
   });
-  app.get("/api/agent-profiles/anonymous", async c => c.json(await readAnonymousAllowance(db, await visitorHash(c))));
+  app.get("/api/agent-profiles/anonymous", async c => c.json(await readAnonymousAllowance(db, (await readOrIssueAnonymousVisitor(c)).visitorHash)));
   app.post("/api/agent-profiles/anonymous", async c => {
     const body = await parseJsonBody(c, "POST /api/agent-profiles/anonymous");
     if (!body || Object.keys(body).length !== 2 || typeof body.message !== "string" || !body.message.trim() || body.message.length > 2000
@@ -54,10 +39,11 @@ export function createAnonymousAgentCreationRoutes(db: DrizzleDB, generate = gen
     if (generate === generateAnonymousCreationTurn && !config) {
       throw new GenerationAdmissionError("generation_unavailable", "The House preview is unavailable. Try again later.", 503);
     }
-    return c.json(await runAnonymousText(db, { visitorHash: await visitorHash(c), requestKey,
+    const visitor = await readOrIssueAnonymousVisitor(c);
+    return c.json(await runAnonymousText(db, { visitorHash: visitor.visitorHash, providerSafetyId: visitor.safetyId, requestKey,
       model: config?.modelId ?? "test", payload: body }, async attempt => {
       const names = await db.select({ name: schema.agentProfiles.name }).from(schema.agentProfiles);
-      return generate(body as unknown as AnonymousCreationInput, c.req.raw.signal, attempt, new Set(names.map(row => row.name)));
+      return generate(body as unknown as AnonymousCreationInput, c.req.raw.signal, attempt, new Set(names.map(row => row.name)), visitor.safetyId);
     }));
   });
   return app;

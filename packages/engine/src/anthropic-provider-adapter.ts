@@ -3,6 +3,7 @@ import type { Message, MessageCreateParamsNonStreaming, MessageParam, ImageBlock
 import { claudeEnumSchema, compileAnthropicOutputSchema } from "./anthropic-output-schema";
 import type { LlmProviderAdapter, ModelInvocation, ProviderNativeRequest, ProviderModelOutcome, ProviderRuntimeDescriptor } from "./model-invocation";
 import { resolveProviderOutputTokenLimit } from "./reasoning-output-budget";
+import { normalizeProviderSafetyId } from "./provider-safety-id";
 import { classifyProviderError, type ProviderAttemptAccountingFacts, type ProviderAttemptFailureOutcome } from "./provider-execution";
 
 class AnthropicOutcomeError extends Error {
@@ -118,9 +119,11 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
     const codec = invocation.result.kind === "structured" ? compileAnthropicOutputSchema(invocation.result.artifact.providerSchema) : undefined;
     const effort = runtime.reasoningPolicy === "action-policy" ? invocation.reasoning?.effort ?? "low" : runtime.reasoningPolicy;
     const maxTokens = resolveProviderOutputTokenLimit(invocation, runtime, native.thinking === "adaptive" ? effort : undefined);
+    const safetyIdentifier = normalizeProviderSafetyId(invocation.safetyIdentifier ?? runtime.safetyIdentifier);
     const body: MessageCreateParamsNonStreaming = {
       model: runtime.modelId, max_tokens: maxTokens, messages, stream: false,
       ...(system.length && { system: system.join("\n\n") }),
+      ...(safetyIdentifier && { metadata: { user_id: safetyIdentifier } }),
       ...(invocation.tools?.length && {
         tools: invocation.tools.map((tool) => ({
           name: tool.name,

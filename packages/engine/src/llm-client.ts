@@ -12,6 +12,7 @@ import {
 } from "./model-catalog";
 import { createProviderEvidenceFetch } from "./provider-execution";
 import { createProviderAdapter } from "./provider-adapters";
+import { normalizeProviderSafetyId } from "./provider-safety-id";
 import type { LlmProviderAdapter } from "./model-invocation";
 
 export type OpenAIReasoningSummaryMode = "auto" | "concise" | "detailed";
@@ -49,6 +50,7 @@ export interface LlmProviderRuntime {
   openAIReasoningSummary?: OpenAIReasoningSummaryMode;
   openAIServiceTier?: OpenAIRequestServiceTier;
   googleServiceTier?: GoogleRequestServiceTier;
+  safetyIdentifier?: string;
   position: number;
   role: "primary" | "fallback";
   maxCallsPerGame?: number;
@@ -66,6 +68,8 @@ export interface CreateLlmClientOptions {
   openAIServiceTier?: OpenAIRequestServiceTier;
   /** Explicit native Google capacity lane. Defaults to Flex. */
   googleServiceTier?: GoogleRequestServiceTier;
+  /** Opaque non-PII abuse-attribution ID propagated to supported providers. */
+  safetyIdentifier?: string;
 }
 
 const FLEX_429_RETRY_LIMIT = 3;
@@ -345,10 +349,10 @@ export function createLlmClientFromEnv(
       client: new GoogleGenAI({
         apiKey,
         vertexai: false,
-        apiVersion: "v1",
+        apiVersion: "v1beta",
         httpOptions: {
           baseUrl: "https://generativelanguage.googleapis.com",
-          apiVersion: "v1",
+          apiVersion: "v1beta",
           timeout,
           retryOptions: { attempts: 1 },
           fetch: createProviderEvidenceFetch(fetch, [apiKey], timeout),
@@ -477,6 +481,7 @@ export function createLlmProviderRuntimesFromEnv(
   const clients = new Map<ProviderProfileId, LlmClientConfig>();
   const adapters = new Map<ProviderProfileId, LlmProviderAdapter>();
   const runtimes: LlmProviderRuntime[] = [];
+  const safetyIdentifier = normalizeProviderSafetyId(options.safetyIdentifier);
   for (const entry of manifest) {
     let config = clients.get(entry.providerProfile.id);
     if (!config) {
@@ -529,6 +534,7 @@ export function createLlmProviderRuntimesFromEnv(
           ? "standard"
           : config.googleServiceTier,
       }),
+      ...(safetyIdentifier && { safetyIdentifier }),
       position: entry.position,
       role: entry.role,
       ...(entry.maxCallsPerGame !== undefined && {

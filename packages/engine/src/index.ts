@@ -685,6 +685,11 @@ export {
   sanitizeProviderEvidence,
 } from "./provider-execution";
 export {
+  PROVIDER_SAFETY_ID_PATTERN,
+  gameSafetyIdentifier,
+  normalizeProviderSafetyId,
+} from "./provider-safety-id";
+export {
   createProviderAdapter,
   executeModelInvocation,
 } from "./provider-adapters";

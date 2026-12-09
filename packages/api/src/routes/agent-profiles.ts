@@ -17,6 +17,8 @@ import {isPlayerVoiceId,PLAYER_VOICES,VOICE_AUDITION_VERSION} from "@influence/e
 import { generationContacts } from "../services/generation-admission-error.js";
 import { randomUUID } from "node:crypto";
 import { drawAgentNameShortlist, type CharacterNaming } from "../services/generated-agent-names.js";
+import type { ChatCompletionCreateParamsNonStreaming } from "openai/resources/chat/completions";
+import { resolveUserProviderSafetyId } from "../services/provider-safety-id.js";
 import { resolveAgentNamingCountries } from "../services/agent-naming-cues.js";
 import { runAccountText, GenerationAdmissionError } from "../services/account-text-usage.js";
 import { readOwnerContent } from "../services/agent-content-submissions.js";
@@ -213,9 +215,10 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       || CHARACTER_FIELDS.some(field => typeof context[field] !== "string" || (context[field] as string).length > 12000)) return c.json({ error: "Invalid character context" }, 400);
     const requestId = c.req.header("Idempotency-Key") ?? randomUUID();
     try {
+      const safetyId = await resolveUserProviderSafetyId(db, c.get("user").id);
       return c.json(await runAccountText(db, { userId: c.get("user").id, requestKey: requestId,
         kind: "creation_assistant", model: resolveAgentCreationLlm()?.modelId ?? "unavailable", payload: body },
-        attempt => selectCharacterEdit(context as CharacterDraftContext, body.message as string, body.history as string[], c.req.raw.signal, attempt)));
+        attempt => selectCharacterEdit(context as CharacterDraftContext, body.message as string, body.history as string[], c.req.raw.signal, attempt, safetyId)));
     } catch (error) {
       if (error instanceof GenerationAdmissionError) return c.json({ error: error.message, code: error.code, contacts: generationContacts, requestId }, error.status);
       generationFailure(c, error);
@@ -237,9 +240,10 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
     try {
       const stage = body.stage;
       const message = body.message;
+      const safetyId = await resolveUserProviderSafetyId(db, c.get("user").id);
       const turn = await runAccountText(db, { userId: c.get("user").id, requestKey: requestId,
         kind: "creation_assistant", model: resolveAgentCreationLlm()?.modelId ?? "unavailable", payload: body },
-        attempt => selectCreationTurn(stage, message, body.history as string[], body.sections as string[], body.draft as Omit<CharacterDraftContext, "hasFullBody">, c.req.raw.signal, attempt));
+        attempt => selectCreationTurn(stage, message, body.history as string[], body.sections as string[], body.draft as Omit<CharacterDraftContext, "hasFullBody">, c.req.raw.signal, attempt, safetyId));
       // Meaningful creation start: first successful assistant turn per
       // account. The deterministic ID makes retries/replays count once.
       await recordAgentCreationStarted(db, { userId: c.get("user").id, channel: "web" });
@@ -389,6 +393,7 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       const needsReference = !selectedFields?.length || selectedFields.some(field => VISUAL_FIELDS.includes(field));
       const sourceUrl = needsReference ? existingProfile?.fullBodyReferenceUrl || existingProfile?.avatarUrl : null;
       const reference = sourceUrl ? await sharp(await readVisualProfileImage(sourceUrl, { name: existingProfile?.name ?? "", personaKey: existingProfile?.personaKey ?? "" })).rotate().png().toBuffer() : null;
+      const safetyId = await resolveUserProviderSafetyId(db, c.get("user").id);
       const result = await runAccountText(db, { userId: c.get("user").id, requestKey: requestId,
         kind: isRefine ? "profile_refinement" : "profile_creation", model: llmConfig.modelId, payload: body, attemptLimit: 2 }, async attempt => {
         const fixedName = explicitName || (
@@ -404,18 +409,19 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
           if (existingName) occupiedNames.add(existingName);
           const background = existingProfile?.backstory;
           const cueText = typeof background === "string" && background.trim() ? [...namingText, background] : namingText;
-          const countries = await resolveAgentNamingCountries(llmConfig, cueText, attempt, c.req.raw.signal);
+          const countries = await resolveAgentNamingCountries(llmConfig, cueText, attempt, c.req.raw.signal, safetyId);
           naming = {
             shortlist: drawAgentNameShortlist(occupiedNames, countries),
             userText: namingText,
             currentName: !editFields && existingName ? existingName : undefined,
           };
         }
-        const response = await attempt(() => openai.chat.completions.create({
+        const request = {
           model: llmConfig.modelId,
           service_tier: "default",
           reasoning_effort: "low",
           max_completion_tokens: 5200,
+          ...(safetyId && { safety_identifier: safetyId }),
           messages: [
             { role: "system", content: buildAgentProfileGenerationSystemPrompt(isRefine, allowedPersonaKeys, naming) },
             { role: "user", content: reference ? [
@@ -431,7 +437,8 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
               schema: characterProfileSchemaFor(naming, allowedPersonaKeys, editFields ?? undefined),
             },
           },
-        }, { signal: c.req.raw.signal, maxRetries: 0 }));
+        } as ChatCompletionCreateParamsNonStreaming;
+        const response = await attempt(() => openai.chat.completions.create(request, { signal: c.req.raw.signal, maxRetries: 0 }));
 
         const generated = decodeGenerationOutput(() => {
           const choice = response.choices[0];
