@@ -37,11 +37,11 @@ export interface SafetyChainThinkingBeat {
 }
 
 /** All positions derive from the accepted prefix, including when entering mid-chain. */
-export function safetyChainPosition(board: SafetyBouncePresentationSnapshot, id: string, mobile = false) {
+export function safetyChainPosition(board: SafetyBouncePresentationSnapshot, id: string, mobile = false, compactMobile = false) {
   const complete = board.benchPlayerIds.length === 0;
-  if (!complete && id === board.currentActorId) return {x: 24, y: mobile ? 58 : 48, width: 32, height: mobile ? 38 : 58, pool: false};
+  if (!complete && id === board.currentActorId) return {x: 24, y: compactMobile ? 62 : mobile ? 58 : 48, width: 32, height: compactMobile ? 30 : mobile ? 38 : 58, pool: false};
   const bench = board.benchPlayerIds.indexOf(id);
-  if (bench >= 0) return {x: 56 + (bench + .5) / board.benchPlayerIds.length * 40, y: 52, width: Math.min(23, 65 / Math.max(2, board.benchPlayerIds.length)), height: 45, pool: false};
+  if (bench >= 0) return {x: 56 + (bench + .5) / board.benchPlayerIds.length * 40, y: compactMobile ? 61 : 52, width: Math.min(23, 65 / Math.max(2, board.benchPlayerIds.length)), height: compactMobile ? 32 : 45, pool: false};
   const safe = board.safePlayerIds.includes(id);
   const ids = (safe ? board.safePlayerIds : board.vulnerablePlayerIds).filter(player => complete || player !== board.currentActorId);
   return {x: (safe ? 3 : 52) + (ids.indexOf(id) + .5) / Math.max(1, ids.length) * 44, y: 90, width: Math.min(14, 42 / Math.max(1, ids.length)), height: 14, pool: true};
@@ -61,9 +61,11 @@ export function chainCharacterHead(area: SceneFrame, image: {width:number;height
 export function chainSpeechBox(width:number,height:number,face:SceneFrame): SceneFrame {
   const desktop = width >= 640;
   const bubbleWidth = Math.max(0,desktop ? Math.min(960,width * .44) : width - 32);
-  const top = desktop ? face.top + face.height + 16 : 84;
+  const mobileGap = height > 0 && height < 520 ? 12 : 16;
+  // On short mobile stages, let the speech bubble claim the header area rather than crushing dialogue.
+  const top = desktop ? face.top + face.height + 16 : face.top - mobileGap - 84 >= 120 ? 84 : 12;
   return {left:desktop ? Math.max(16,Math.min(width * .49 - bubbleWidth,face.left + face.width / 2 - bubbleWidth / 2)) : 16,
-    top,width:bubbleWidth,height:Math.max(0,desktop ? height * .76 - top - 16 : face.top - 16 - top)};
+    top,width:bubbleWidth,height:Math.max(0,desktop ? height * .76 - top - 16 : face.top - mobileGap - top)};
 }
 
 export function SafetyChain({beat, elapsedMs, reducedMotion = false, currentStateEntry = false, controlsInset = 0}: {
@@ -105,7 +107,9 @@ export function SafetyChain({beat, elapsedMs, reducedMotion = false, currentStat
     const observer = new ResizeObserver(measure); observer.observe(element);
     return () => observer.disconnect();
   },[]);
-  const position = safetyChainPosition(board,actorId,size.width > 0 && size.width < 640);
+  const mobile = size.width > 0 && size.width < 640;
+  const compactMobile = mobile && size.height > 0 && size.height < 520;
+  const position = safetyChainPosition(board,actorId,mobile,compactMobile);
   const head = actor?.headRectangle ?? DEFAULT_HEAD;
   useLayoutEffect(() => {
     const element = frame.current;
@@ -124,12 +128,17 @@ export function SafetyChain({beat, elapsedMs, reducedMotion = false, currentStat
   },[actorId,cue?.key,size.width,size.height,mediaRevision,position.x,position.y,head]);
   const focus = thinkingFocus(size.width,size.height,face,thought?.focus ?? 0,portrait,reducedMotion);
   const beside = size.width >= 640;
+  const mobileGap = compactMobile ? 12 : 16;
   const speechBox = chainSpeechBox(size.width,size.height,face);
-  const speechFit = useBubbleTypography(frame,speech?.text ?? "",speechBox,"speech",size.height < 300);
-  const bubble = {...speechBox,width:speechFit.typography?.width ?? speechBox.width,height:speechFit.typography?.height ?? speechBox.height,
-    ...(beside ? {left:Math.max(16,Math.min(size.width * .49 - (speechFit.typography?.width ?? speechBox.width),face.left + face.width / 2 - (speechFit.typography?.width ?? speechBox.width) / 2))}
-      : {top:face.top - 16 - (speechFit.typography?.height ?? speechBox.height)})};
+  const speechFit = useBubbleTypography(frame,speech?.text ?? "",speechBox,"speech",size.height < 300 || speechBox.height < 140,undefined,speech ? [speech.speaker,"Safety Bounce"] : undefined);
+  const bubbleWidth = speechFit.typography?.width ?? speechBox.width;
+  const bubbleHeight = speechFit.typography?.height ?? speechBox.height;
+  const bubble = {...speechBox,width:bubbleWidth,height:bubbleHeight,
+    ...(beside ? {left:Math.max(16,Math.min(size.width * .49 - bubbleWidth,face.left + face.width / 2 - bubbleWidth / 2))}
+      : {left:Math.max(16,Math.min(size.width - bubbleWidth - 16,face.left + face.width / 2 - bubbleWidth / 2)),top:Math.max(8,face.top - mobileGap - bubbleHeight)})};
   const motion = soloPresentationMotion(speech?.text ?? "", elapsedMs, false, reducedMotion);
+  const showingSpeech = !thought && Boolean(speech) && !reveal && motion.speechOpacity > 0;
+  const speechCoversHeader = showingSpeech && !beside && bubble.top < 80;
   const activeIds = new Set([...after.safePlayerIds, ...after.vulnerablePlayerIds, ...after.benchPlayerIds]);
   const name = (id: string) => roster.find(player => player.id === id)?.name ?? id;
   const title = cue?.kind === "safety_bounce_started" ? `${name(cue.starterId)} starts the chain`
@@ -140,11 +149,11 @@ export function SafetyChain({beat, elapsedMs, reducedMotion = false, currentStat
     <RoomBackdrop source={INFLUENCE_ROOMS.council} />
     <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/10 to-black/40" />
     <div ref={frame} className="absolute inset-x-0 top-0" style={{bottom:controlsInset}}>
-    <header className="absolute inset-x-2 top-3 z-20 text-center"><p className="text-xs uppercase tracking-[.2em] text-amber-100"><span>Safety Bounce</span> · Round {beat.kind === "safety-chain-thinking" ? beat.round : beat.cue.round}</p><h2 className="mt-1 text-lg font-semibold sm:text-2xl" aria-live="polite">{title}</h2></header>
+    <header className="absolute inset-x-2 top-3 z-20 text-center" style={{opacity:speechCoversHeader ? Math.max(0, 1 - motion.speechOpacity) : 1}}><p className="text-xs uppercase tracking-[.2em] text-amber-100"><span>Safety Bounce</span> · Round {beat.kind === "safety-chain-thinking" ? beat.round : beat.cue.round}</p><h2 className="mt-1 text-lg font-semibold sm:text-2xl" aria-live="polite">{title}</h2></header>
     <div className="absolute bottom-0 left-[2%] h-[22%] w-[46%] rounded-t-2xl border border-emerald-300/40 bg-emerald-950/65"><p className="pt-1 text-center text-xs font-semibold uppercase tracking-widest text-emerald-200">Safe · {board.safePlayerIds.length}</p></div>
     <div className="absolute bottom-0 right-[2%] h-[22%] w-[46%] rounded-t-2xl border border-amber-300/40 bg-amber-950/65"><p className="pt-1 text-center text-xs font-semibold uppercase tracking-widest text-amber-200">Vulnerable · {board.vulnerablePlayerIds.length}</p></div>
     {roster.filter(player => activeIds.has(player.id)).map(player => {
-      const from = safetyChainPosition(before, player.id,size.width > 0 && size.width < 640), to = safetyChainPosition(after, player.id,size.width > 0 && size.width < 640);
+      const from = safetyChainPosition(before, player.id, mobile, compactMobile), to = safetyChainPosition(after, player.id, mobile, compactMobile);
       const mix = (a: number, b: number) => a + (b - a) * progress;
       const blend = from.pool === to.pool ? Number(to.pool) : from.pool ? 1 - progress : progress;
       return <div key={player.id} onLoadCapture={onMedia} onErrorCapture={onMedia} data-chain-player={player.id} data-chain-classification={after.safePlayerIds.includes(player.id) ? "safe" : after.vulnerablePlayerIds.includes(player.id) ? "vulnerable" : "unclassified"} data-chooser={player.id === board.currentActorId && board.benchPlayerIds.length > 0 || undefined} data-chain-pool={blend === 1 ? after.safePlayerIds.includes(player.id) ? "safe" : "vulnerable" : undefined}
@@ -155,7 +164,7 @@ export function SafetyChain({beat, elapsedMs, reducedMotion = false, currentStat
       </div>;
     })}
     {!thought && speech && !reveal && motion.speechOpacity > 0 && <SpeechBubble speaker={speech.speaker} caption="Safety Bounce" text={speech.text}
-      box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} elapsedMs={motion.speechElapsedMs}
+      box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} headerStyle={speechFit.headerStyle} elapsedMs={motion.speechElapsedMs}
       tail={{side:beside ? "top" : "bottom",style:{left:Math.max(16,Math.min(bubble.width - 24,face.left + face.width / 2 - bubble.left))}}}/>}
     {board.benchPlayerIds.length === 0 && <p className="absolute inset-x-2 top-[68%] text-center text-sm text-white/85">The pools are set.</p>}
     </div>

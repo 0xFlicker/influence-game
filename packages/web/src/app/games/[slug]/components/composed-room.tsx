@@ -19,7 +19,7 @@ type Dimensions = {width:number;height:number};
 export function composeRoomCast(players: readonly Player[], images: Record<string, Dimensions>, viewport?: Dimensions): SceneComposition {
   const columns = Math.min(4, players.length), rows = Math.ceil(players.length / columns);
   const roomHeight = viewport && viewport.width > 0 && viewport.height > 0 ? 1600 * viewport.height / viewport.width : 900;
-  const height = viewport ? Math.min(roomHeight * .34, 680) : Math.min(570, 660 / Math.max(1, rows) * 1.2);
+  const height = viewport ? Math.min(roomHeight * (rows === 1 ? .48 : .34), rows === 1 ? 1100 : 680) : Math.min(570, 660 / Math.max(1, rows) * 1.2);
   const cast = players.map((player,index) => {
     const row = Math.floor(index / columns), count = Math.min(columns, players.length - row * columns);
     const depth = rows - row - 1;
@@ -66,7 +66,7 @@ export function ComposedRoom({beat, backgroundUrl = DEFAULT_ROOM_BACKDROP, onIma
   const page=paged ? portraitRoomPage(props.readingElapsedMs,duration,beat.participants.length) : 0;
   const guests=actor ? beat.participants.filter(player=>player.id!==actor.id) : [];
   const visible=paged && actor ? [actor,...guests.slice(page*PORTRAIT_ROOM_PAGE_SIZE,(page+1)*PORTRAIT_ROOM_PAGE_SIZE)] : beat.participants;
-  const floor=beat.participants.length>4;
+  const floor=beat.participants.length>4 || size.width>0 && available>size.width*.7;
   const composition = {...composeRoomCast(visible,images,floor ? {width:size.width,height:available} : undefined),fitCast:visible.length>1,ensemble,floor};
   const scene: AcceptedVisualScene = {id:`composed:${backgroundUrl}:${visible.map(player=>player.id).join(":")}`,
     roomId:"lobby",version:1,imageUrl:backgroundUrl,annotatedImageUrl:"",participantIds:visible.map(player=>player.id),

@@ -10,9 +10,30 @@ export interface BubbleBudget {width: number; height: number; chrome: number; pa
 export type MeasureBubbleText = (text: string, width: number, fontSize: number) => number;
 
 /** Keep video text legible; paginate long passages instead of shrinking below this floor. */
-export function bubbleFontRange(width: number, compact: boolean) {
-  const minFont = compact ? 16 : Math.round(Math.max(20, Math.min(38, width * .055)));
-  return {minFont, maxFont: minFont + (compact ? 6 : 8)};
+export function bubbleFontRange(width: number, compact: boolean, height?: number) {
+  if (compact) return {minFont: 14, maxFont: 20};
+  const byWidth = width < 480
+    ? Math.max(14, Math.min(18, width * .04))
+    : Math.max(16, Math.min(36, width * .05));
+  const byHeight = height === undefined
+    ? byWidth
+    : Math.max(14, Math.min(36, (height - 54) / 8.5));
+  const minFont = Math.round(Math.max(14, Math.min(byWidth, byHeight)));
+  const maxFont = Math.min(44, minFont + Math.round(Math.max(6, Math.min(10, width * .014))));
+  return {minFont, maxFont};
+}
+
+/** Shared bubble padding and header scale so narrow or short stages fit more dialogue. */
+export function bubbleChromeMetrics(width: number, height: number, compact: boolean) {
+  const veryTight = compact || height < 140;
+  const tight = veryTight || width < 480 || height < 220;
+  return {
+    tight,
+    padding: veryTight ? 10 : tight ? 12 : 18,
+    headerFontSize: tight ? 14 : 16,
+    headerLineHeight: tight ? 18 : 20,
+    headerMarginBottom: veryTight ? 4 : tight ? 6 : 8,
+  };
 }
 
 /** Choose type and one frame for the entire message, never for its current page. */

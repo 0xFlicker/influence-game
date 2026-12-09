@@ -7,26 +7,25 @@ import type {SceneFrame} from "@/app/games/[slug]/components/visual-scene-layout
 import {ItemBadges} from "./item-badges";
 
 /** Shared solo/decision speech chrome, typography, pagination, and pointer. */
-export function SpeechBubble({speaker, caption, roleLabel, formalLabel, itemLabels, text, box, opacity, typography, padding, elapsedMs, staticSpeech = false, wrapSpeaker = false, tail}: {
+export function SpeechBubble({speaker, caption, roleLabel, formalLabel, itemLabels, text, box, opacity, typography, padding, headerStyle, elapsedMs, staticSpeech = false, wrapSpeaker = false, tail}: {
   speaker:string; caption?:string; roleLabel?:string; formalLabel?:string; itemLabels?:readonly string[]; text:string; box:SceneFrame; opacity:number;
-  typography?:BubbleTypography | null; padding:number; elapsedMs:number; staticSpeech?:boolean; wrapSpeaker?:boolean;
+  typography?:BubbleTypography | null; padding:number; headerStyle?:CSSProperties; elapsedMs:number; staticSpeech?:boolean; wrapSpeaker?:boolean;
   tail:{side:"left" | "top" | "bottom"; style:CSSProperties};
 }) {
   return <div data-speech-bubble style={{...box,opacity,padding}} className="absolute z-[200] flex flex-col rounded-2xl border-2 border-white/60 bg-black/85 shadow-xl">
-    <div className={`mb-2 shrink-0 text-base leading-5 ${typography && typography.pages.length > 1 && !typography.footerHeight ? "pr-12" : ""}`}>
-      {formalLabel ? <div className="font-semibold [overflow-wrap:anywhere]">
-        <p data-speaker-name>{speaker}</p>
-        <p data-formal-speech-label className="text-amber-200">{formalLabel}</p>
-      </div> : wrapSpeaker ? <p data-speaker-name data-wrapped-speaker className="whitespace-pre-wrap break-words font-semibold leading-5">{speaker}{"\n"}<span className="text-amber-200">{roleLabel ?? caption}</span></p> : itemLabels?.length ? <>
-        <p data-speaker-name className="font-semibold leading-5">{speaker}</p>
-        <p className="flex h-5 items-center gap-2 text-sm"><span data-speaker-role className="text-amber-200">{roleLabel}</span><ItemBadges items={itemLabels} /><span className="text-white/50">{caption}</span></p>
-      </> : <>
-      <p className="flex h-5 items-baseline gap-x-2 overflow-hidden font-semibold">
-        <span className="min-w-0 truncate">{speaker}</span>
-        {roleLabel ? <span data-speaker-role className="shrink-0 text-amber-200">{roleLabel}</span> : <span className="shrink-0 font-normal text-white/50">{caption}</span>}
-      </p>
-      {roleLabel && <p className="h-5 text-white/50">{caption}</p>}
-      </>}
+    <div style={headerStyle} className={`mb-2 shrink-0 text-base leading-5 ${typography && typography.pages.length > 1 && !typography.footerHeight ? "pr-12" : ""}`}>
+      {formalLabel ? <div className="flex flex-wrap items-baseline gap-x-2 font-semibold [overflow-wrap:anywhere]">
+        <span data-speaker-name data-wrapped-speaker className="min-w-0 [overflow-wrap:anywhere]">{speaker}</span>
+        <span data-formal-speech-label className="min-w-0 [overflow-wrap:anywhere] text-amber-200">{formalLabel}</span>
+      </div> : wrapSpeaker ? <div className="flex flex-wrap items-baseline gap-x-2 font-semibold [overflow-wrap:anywhere]">
+        <span data-speaker-name data-wrapped-speaker className="min-w-0 [overflow-wrap:anywhere]">{speaker}</span>
+        {(roleLabel ?? caption) && <span className="min-w-0 [overflow-wrap:anywhere] text-amber-200">{roleLabel ?? caption}</span>}
+      </div> : <div className="flex flex-wrap items-center gap-x-2 font-semibold [overflow-wrap:anywhere]">
+        <span data-speaker-name data-wrapped-speaker className="min-w-0 [overflow-wrap:anywhere]">{speaker}</span>
+        {roleLabel && <span data-speaker-role className="min-w-0 [overflow-wrap:anywhere] text-amber-200">{roleLabel}</span>}
+        {Boolean(itemLabels?.length) && <ItemBadges items={itemLabels} />}
+        {caption && <span className="min-w-0 font-normal [overflow-wrap:anywhere] text-white/50">{caption}</span>}
+      </div>}
     </div>
     <blockquote className="flex min-h-0 flex-1 flex-col">
       {staticSpeech ? <p className="break-words" style={{fontSize:typography?.fontSize,lineHeight:1.4}}>{normalizeAudioDelivery(text).cleanText}</p>

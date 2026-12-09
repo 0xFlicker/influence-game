@@ -437,8 +437,9 @@ playable with portraits until then. Existing MP4s must be encoded again.
 ## Influence formal speech
 
 Accusations, defenses, jury questions and jury answers linked by canonical
-transcript pointers or recorded correlation keys display a label below the
-speaker's name. The measured caption and new voice synthesis use the accepted
+transcript pointers or recorded correlation keys display a label alongside the
+speaker's name, flowing onto one line when space allows and wrapping cleanly
+on narrower bubbles. The measured caption and new voice synthesis use the accepted
 dialogue. The addressee comes from the same canonical event and the frozen cast.
 Historical entries without an exact link retain their archived caption.
 
@@ -455,3 +456,33 @@ local fixture audio. Pinned v3–v9 sources reopen with their original caption
 treatment. Load a fresh v10 source and reprepare the cut to adopt the labels.
 Existing audio pins still resolve to the original take. Any spoken label in
 that take needs a replacement recording, and existing MP4s need re-encoding.
+
+## Compact dialog typography, floor staging and top vote ledger
+
+Speech and thinking bubbles flow speaker names, formal labels, roles, held-item
+badges and captions onto one line when width permits, wrapping cleanly when
+narrow. Bubble typography scales down smoothly toward the 14 px readability
+floor on narrow or short stages (with tighter chrome padding and 14 px headers)
+so more dialogue fits per page before paginating. Full-body solo characters and
+narrow composed rooms stand anchored on the floor across wide and portrait
+aspect ratios, with narrow speech bubbles positioned above the speaker's head.
+Vote presentations place the vote ledger at the top of the stage (fading it out
+during thinking close-ups so viewer and isolated thought exports match) so
+voters stand on the floor below it across all aspect ratios.
+
+From `packages/web`, run:
+
+```sh
+DIALOG_LAYOUT_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/dialog-layout-parity
+```
+
+The proof covers formal speech, public ballots (including isolated ballot
+thinking cuts), solo full-body introductions, narrow composed rooms and short
+mobile Safety Bounce pointer speech (where the top title yields to speech when
+headroom is tight) across 1280×720, 900×500, 640×360, 390×700, 390×380 and
+320×480 in Viewer, Studio Source, Studio Selected cut, reverse-order sampling
+and freshly encoded H.264 clips.
+Existing selection JSONs and frozen sources can be reused directly: rebuild
+prepared bundles to capture the updated typography layout keys and top-ledger
+framing, then re-encode existing MP4s.

@@ -179,4 +179,9 @@ test("Safety Bounce speech sits below the desktop head and above the mobile head
   expect(mobile.top + mobile.height).toBe(mobileFace.top - 16);
   expect(mobile.left).toBe(16);
   expect(mobile.width).toBe(358);
+  const shortMobileFace = {left:80,top:176,width:40,height:36};
+  const shortMobile = chainSpeechBox(390,380,shortMobileFace);
+  expect(shortMobile.top).toBe(12);
+  expect(shortMobile.top + shortMobile.height).toBe(shortMobileFace.top - 12);
+  expect(shortMobile.height).toBeGreaterThanOrEqual(140);
 });

@@ -17,13 +17,14 @@ import { DEFAULT_ROOM_BACKDROP, RoomBackdrop } from "./stage-backdrop";
 import backdropStyles from "./stage-backdrop.module.css";
 
 /** Frozen character art, never a generated talking-head clip or an inferred crop. */
-export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs, paused = false, reducedMotion = false, controlsInset = 0, speechPresentation = "solo", imageOpacity, onImageReady, onReadyChange, continuousImage = false, backgroundUrl, hideSpeech = false, reserveSpeechSpace = !hideSpeech, staticSpeech = false, compactSideBySide = false }: {
+export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs, paused = false, reducedMotion = false, controlsInset = 0, topInset = 0, speechPresentation = "solo", imageOpacity, onImageReady, onReadyChange, continuousImage = false, backgroundUrl, hideSpeech = false, reserveSpeechSpace = !hideSpeech, staticSpeech = false, compactSideBySide = false }: {
   beat: Extract<VisualPresentationBeat, { kind: "portrait" }>;
   elapsedMs: number;
   readingElapsedMs?: number;
   paused?: boolean;
   reducedMotion?: boolean;
   controlsInset?: number;
+  topInset?: number;
   speechPresentation?: "solo" | "scene";
   /** The ballot collection takes over these exact pixels at the end of its reveal. */
   imageOpacity?: number;
@@ -74,21 +75,28 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   }, []);
   const thought = useSceneThinking();
   const geometry = layoutSoloPresentation(size.width, size.height, loaded.source === source ? loaded.width : 0,
-    loaded.source === source ? loaded.height : 0, Boolean(fullBody), controlsInset, 440, player.headRectangle, reserveSpeechSpace, compactSideBySide);
+    loaded.source === source ? loaded.height : 0, Boolean(fullBody), controlsInset, 440, player.headRectangle, reserveSpeechSpace, compactSideBySide, topInset);
   const headRect = validHeadRectangle(player.headRectangle) ? player.headRectangle : {x:.4, y:.04, width:.2, height:.16};
-  const available = Math.max(0, size.height - controlsInset);
+  const stageAvailable = Math.max(0, size.height - controlsInset);
+  const available = Math.max(0, stageAvailable - topInset);
   const face = fullBody ? headRect : {x:.24,y:.12,width:.52,height:.52};
-  const focus = thinkingFocus(size.width, available, {left:geometry.image.left + geometry.image.width * face.x,
+  const focus = thinkingFocus(size.width, stageAvailable, {left:geometry.image.left + geometry.image.width * face.x,
     top:geometry.image.top + geometry.image.height * face.y, width:geometry.image.width * face.width, height:geometry.image.height * face.height},
     thought?.focus ?? 0, !fullBody, reducedMotion);
   const speechBox = geometry.bubble;
-  const header = speech.formalLabel ?? (compactSideBySide ? beat.roleLabel ?? beat.caption ?? beat.purpose : undefined);
+  const headerParts = speech.formalLabel
+    ? [player.name, speech.formalLabel]
+    : compactSideBySide
+      ? [player.name, beat.roleLabel ?? beat.caption ?? beat.purpose]
+      : [player.name, beat.roleLabel, beat.caption ?? beat.purpose];
+  const itemInset = !speech.formalLabel && !compactSideBySide ? (player.items?.length ?? 0) * 28 : 0;
   const speechFit = useBubbleTypography(frame, speech.text, speechBox, "speech", available < 300 || size.width < 480 && available < 340,
-    beat.roleLabel ? 48 : 28, header ? `${player.name}\n${header}` : undefined);
+    undefined, headerParts, itemInset);
   const fittedSpeechWidth = speechFit.typography?.width ?? speechBox.width;
-  const bubble = {...speechBox, width:fittedSpeechWidth, height:speechFit.typography?.height ?? speechBox.height,
+  const fittedSpeechHeight = speechFit.typography?.height ?? speechBox.height;
+  const bubble = {...speechBox, width:fittedSpeechWidth, height:fittedSpeechHeight,
     left:speechBox.left + (geometry.beside ? 0 : (speechBox.width - fittedSpeechWidth) / 2),
-    top:speechBox.top};
+    top:geometry.above ? speechBox.top + (speechBox.height - fittedSpeechHeight) : speechBox.top};
   const tailLeft = Math.max(16, Math.min(bubble.width - 16, geometry.bubble.left + geometry.tailLeft - bubble.left));
   return <section ref={frame} aria-label={`${beat.purpose}: ${player.name}`} data-solo-image={fullBody ? "full-body" : "portrait"}
     className="relative min-h-0 w-full flex-1 overflow-hidden bg-black">
@@ -108,7 +116,7 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
       className={`absolute max-w-none ${fullBody ? `object-contain ${backdropStyles.featheredBody}` : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"}`} style={{ ...geometry.image, opacity: imageOpacity ?? (continuousImage ? 1 : portraitOpacity) }} />
     </div>
     {!thought && !hideSpeech && motion.speechOpacity > 0 && <SpeechBubble wrapSpeaker={compactSideBySide} speaker={player.name} formalLabel={speech.formalLabel} caption={beat.caption ?? beat.purpose} roleLabel={beat.roleLabel} itemLabels={player.items}
-      text={speech.text} box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} staticSpeech={staticSpeech}
+      text={speech.text} box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} headerStyle={speechFit.headerStyle} staticSpeech={staticSpeech}
       elapsedMs={speechPresentation === "scene" ? readingElapsedMs - SCENE_SPEECH_START_MS : soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs}
       tail={{side:geometry.beside ? "left" : geometry.above ? "bottom" : "top",style:geometry.beside ? {top:Math.min(bubble.height - 16,fullBody ? geometry.tailTop : bubble.height / 2) - 8} : {left:tailLeft - 8}}}/>}
     <ThinkingFocusOverlay frame={frame} layout={focus} />

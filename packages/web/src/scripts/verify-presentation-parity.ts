@@ -465,6 +465,68 @@ const pageCue = buildExportCues({kind:"werewolf",windows:[{...pageProjection,aud
   .find(item => item.picture.kind === "werewolf" && item.picture.cue.moment.entry.kind === "ballot" && item.speech?.text === pageText);
 if (!pageCue) throw new Error("Missing long ballot pagination fixture");
 cases.push({name:"page-werewolf-ballot",cue:pageCue,reference:pageCue});
+if (process.env.DIALOG_LAYOUT_PARITY === "1") {
+  cases.length = 0;
+  // 1. Formal speech in a visual scene (single-line flowing header & denser text on embedded/narrow stages).
+  const roster = players.map((player, index) => index === 1 ? {...player, name:"GPT Luna"} : index === 0 ? {...player, name:"Claude Haiku"} : player);
+  const [haiku, luna] = roster;
+  const formalMessage: TranscriptEntry = {
+    id: 1101, entrySequence: 1101, firstDurableEventSequence: 1, gameId: "g", round: 1, phase: Phase.JURY_QUESTIONS, scope: "public",
+    dialogueKind: "public_speech", speakerPlayerId: haiku!.id, fromPlayerId: haiku!.id, fromPlayerName: haiku!.name,
+    toPlayerIds: null, timestamp: 1101,
+    text: `[QUESTION to ${luna!.name}] Why did you hand the deciding vote to the person who needed it most over the one who could actually hold the room together?`,
+    formalSpeech: {kind: "jury_question", targetId: luna!.id, text: "Why did you hand the deciding vote to the person who needed it most over the one who could actually hold the room together?"},
+    visualScene: {id: "dialog-formal-room", roomId: "tribunal"},
+  };
+  const formalSource: Extract<ReplaySource, {kind: "influence"}> = {
+    kind: "influence", projectionVersion: 10,
+    game: {id: "g", slug: "dialog-formal", status: "completed", gameKernel: "format", players: roster},
+    messages: [formalMessage], thoughts: {},
+    frames: [{...frames[0]!, sequence: 1, round: 1, phase: Phase.JURY_QUESTIONS, timestamp: 1101, eventType: "judgment.speech_recorded", players: roster, viewerDecisionEvent: undefined}],
+    visual: {enabled: true, status: null, portraits: {}, scenes: [{
+      id: "dialog-formal-room", roomId: "tribunal", version: 1, afterDialogueSequence: 1100,
+      imageUrl: "/visual/influence/rooms-v1/council.jpg", participantIds: roster.map(player => player.id),
+      anchors: [{playerId: haiku!.id, label: 1, confidence: "clear", head: {x: .28, y: .42, width: .08, height: .14}}],
+    }]},
+  };
+  const formalCue = buildExportCues(formalSource).find(item => item.speech?.messageId === "1101");
+  if (!formalCue) throw new Error("Missing dialog formal speech fixture");
+  cases.push({name: "dialog-formal-speech", cue: formalCue, reference: formalCue});
+
+  // 2. Werewolf public ballot (top vote ledger + floor character + above-head narrow bubble) + isolated ballot thought.
+  cases.push({name: "dialog-werewolf-ballot", cue: pageCue, reference: pageCue});
+  cases.push({name: "dialog-werewolf-ballot-thought", cue: thinkingSegment(pageCue, "dialog-werewolf-ballot-thought", "Two votes cannot hit majority unless someone moves off abstain.", pageCue.speech!.speakerId!), reference: pageCue, reducedMotion: true});
+
+  // 3. Werewolf solo full-body introduction (floor character + above-head narrow bubble).
+  const introCue = buildExportCues({kind: "werewolf", windows: [{...pageProjection, audience: "omniscient", status: "completed", slug: "page-parity", publicationCutoff: "fixture", media: {}}], thoughts: []})
+    .find(item => item.picture.kind === "werewolf" && item.picture.cue.moment.chapterId === "introduction" && item.picture.cue.moment.entry.kind === "speech" && !item.picture.cue.ballot);
+  if (!introCue) throw new Error("Missing dialog solo introduction fixture");
+  cases.push({name: "dialog-werewolf-intro", cue: introCue, reference: introCue});
+
+  // 4. Two-player composed room (narrow floor standing + above-head bubble).
+  const pairCue = socialCues.find(item => item.speech?.text === social.text);
+  if (!pairCue) throw new Error("Missing dialog composed room fixture");
+  cases.push({name: "dialog-narrow-composed-room", cue: pairCue, reference: pairCue});
+
+  // 5. Safety Bounce pointer speech on short mobile (non-blocking title + contained pagination).
+  const chainPointer = pointers[0];
+  if (!chainPointer || chainPointer.picture.kind !== "influence" || chainPointer.picture.beat?.kind !== "safety-chain") throw new Error("Missing Safety Bounce pointer fixture");
+  const chainText = "Mira, I appreciate your support, but I’m not treating it as a blank check. Your choices still deserve scrutiny, so I’m making you vulnerable and owning that pressure.";
+  const chainActor = players.find(player => player.id === (chainPointer.picture.kind === "influence" && chainPointer.picture.beat?.kind === "safety-chain" && chainPointer.picture.beat.cue.kind === "safety_bounce_pointer" ? chainPointer.picture.beat.cue.actorId : "")) ?? players[0]!;
+  const chainSpeechCue: ExportCue = {
+    ...chainPointer,
+    speech: {messageId: "chain-speech", speakerId: chainActor.id, speaker: chainActor.name, text: chainText},
+    timing: {...chainPointer.timing, baseDurationMs: 7000},
+    picture: {
+      ...chainPointer.picture,
+      beat: {
+        ...chainPointer.picture.beat,
+        speech: {id: "chain-speech", playerId: chainActor.id, speaker: chainActor.name, text: chainText},
+      },
+    },
+  };
+  cases.push({name: "dialog-safety-chain-speech", cue: chainSpeechCue, reference: chainSpeechCue});
+}
 // Optional saved, already-authorized source cases let a repair prove the actual
 // changed adapter rather than replacing its evidence with unrelated fixtures.
 const suppliedCases = process.argv[3];
@@ -626,6 +688,7 @@ try {
   await runProcess("ffmpeg",["-y","-v","error","-f","lavfi","-i","sine=frequency=523:sample_rate=44100","-t","2",join(serveUrl,"assets/format-context-voice.wav")]);
   await mkdir(join(serveUrl,"public","assets"),{recursive:true});
   await cp(join(serveUrl,"assets/format-context-voice.wav"),join(serveUrl,"public/assets/format-context-voice.wav"));
+  const dialogLayout = process.env.DIALOG_LAYOUT_PARITY === "1";
   const browserOptions = {browserExecutable:process.env.REPLAY_BROWSER_EXECUTABLE,
     ...(process.env.WINNER_PLACEMENT_PARITY === "1" && {chromiumOptions:{gl:"swangle" as const}})};
   let browser=await openBrowser("chrome",browserOptions);
@@ -639,7 +702,10 @@ try {
     const narrow = process.env.FORMAT_CONTEXT_NARROW === "1";
     const portrait = process.env.FORMAT_CONTEXT_PORTRAIT === "1";
     const formatOnly = process.env.FORMAT_CONTEXT_ONLY === "1";
-    const geometries: readonly (readonly [number, number])[] = process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements || process.env.COMPOSED_ROOM_REAL_ART || process.env.COMPOSED_HISTORICAL_SOURCE) ? [[390,700]] : [[320,480]]
+    const customGeometries = process.env.PARITY_GEOMETRIES?.split(",").map(pair => pair.split("x").map(Number) as [number, number]);
+    const geometries: readonly (readonly [number, number])[] = customGeometries?.length ? customGeometries
+      : process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements || dialogLayout || process.env.COMPOSED_ROOM_REAL_ART || process.env.COMPOSED_HISTORICAL_SOURCE) ? [[390,700]] : [[320,480]]
+      : dialogLayout ? [[1280,720],[900,500],[640,360],[390,700],[320,480]]
       : winnerPlacements ? [[390,700],[1280,720],[640,360],[360,240]]
       : [[1280,720],[640,360],...(process.env.FORMAT_CONTEXT_CASE === "page-werewolf-ballot" ? [[320,480] as const] : []),...(formalSpeech || process.env.RESULT_PARITY === "1" || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || process.env.FORMAT_CONTEXT_CASE === "influence-winner" ? [[360,240] as const, [390,700] as const] : [])];
     const geometryCases = process.env.FORMAT_WALKTHROUGH_PARITY === "1" ? cases.filter(item => item.name.startsWith("format-rules"))
@@ -932,7 +998,7 @@ try {
           const delta = difference(await pixels(expected.export),await pixels(reverse));
           // Headless Chrome can rasterize a few glyphs differently after a fresh
           // browser launch. Require exact visible DOM content and bound the pixel delta.
-          if (!winnerPlacements || delta > .15)
+          if ((!winnerPlacements && !dialogLayout) || delta > .15)
             throw new Error(`Reverse-order render mismatch: ${item.name} ${width}×${height} frame ${frame}, difference ${delta}`);
           winnerReverseDifferences.push({name:item.name,width,height,frame,meanDifference:delta,tolerance:.15,path:reverse});
         }
@@ -945,14 +1011,15 @@ try {
       const resultCase = item.name.startsWith("format-result-");
       const encodeWalkthrough = process.env.FORMAT_WALKTHROUGH_PARITY === "1" && ["format-rules", "format-rules-two-names", "format-rules-even-votes", "format-rules-repeat"].includes(item.name);
       const encodeWinnerGallery = (width === 1280 || width === 390) && item.name === "influence-winner-recap";
-      if (encodeWinnerGallery || packEntrance && width === 360 || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
+      if (encodeWinnerGallery || packEntrance && width === 360 || (dialogLayout && (width === 640 || width === 390) && ["dialog-formal-speech", "dialog-werewolf-ballot", "dialog-werewolf-intro", "dialog-safety-chain-speech"].includes(item.name)) || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
         const recorded = item.name.endsWith("-recorded");
-        const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-");
+        const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-") || dialogLayout;
         if (process.env.COMPOSED_ROOM_PARITY === "1") await resetComparisonBrowser();
         const galleryEndFrame = Math.min(exported.durationInFrames - 1, fps * 6 - 1);
         const boundedClip = encodeWinnerGallery || item.name === "composed-real-lobby-recorded";
-        await renderMedia({serveUrl,composition:exported,inputProps,codec:"h264",imageFormat:losslessFrames ? "png" : undefined,crf:item.name === "influence-winner" || losslessFrames ? 10 : undefined,audioCodec:"aac",muted:!recorded && !winnerAudio,outputLocation:`${prefix}.mp4`,concurrency:2,puppeteerInstance:browser,
+        await renderMedia({serveUrl,composition:exported,inputProps,codec:"h264",imageFormat:losslessFrames ? "png" : undefined,crf:item.name === "influence-winner" || losslessFrames ? 10 : undefined,audioCodec:"aac",muted:!recorded && !winnerAudio,outputLocation:`${prefix}.mp4`,concurrency:dialogLayout ? 1 : 2,puppeteerInstance:browser,
           ...(boundedClip && {frameRange:[0,galleryEndFrame]})});
+        if (dialogLayout) await resetComparisonBrowser();
         for(const frame of samples.filter(frame=>!boundedClip || frame <= galleryEndFrame)) {
           const encoded=`${prefix}-${frame}-encoded.png`;
           await runProcess("ffmpeg",["-y","-v","error","-i",`${prefix}.mp4`,"-vf",`select=eq(n\\,${frame})`,"-frames:v","1",encoded]);

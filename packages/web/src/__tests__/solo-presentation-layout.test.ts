@@ -85,3 +85,32 @@ test("a lone wolf keeps substantial full-body art beside speech in a short narro
     expect(box.top+box.height).toBeLessThanOrEqual(207);
   }
 });
+
+test("narrow full-body layouts stand the player on the floor with the speech bubble above their head", () => {
+  for (const [width, height] of [[390, 700], [390, 844], [320, 455]]) {
+    const layout = layoutSoloPresentation(width!, height!, 1024, 1536, true, 0, 440);
+    expect(layout.beside).toBe(false);
+    expect(layout.above).toBe(true);
+    expect(layout.image.top + layout.image.height).toBeGreaterThanOrEqual(height! - 8);
+    expect(layout.image.top + layout.image.height).toBeLessThanOrEqual(height!);
+    expect(layout.bubble.top + layout.bubble.height).toBeLessThan(layout.image.top);
+    expect(overlaps(layout.image, layout.bubble)).toBe(false);
+  }
+});
+
+test("top vote ledger keeps full-body players standing on the floor across wide and narrow aspect ratios", () => {
+  for (const [width, height, topInset, expectedBeside] of [[1280, 720, 224, true], [1920, 1080, 224, true], [390, 700, 216, false], [320, 455, 150, false]] as const) {
+    const layout = layoutSoloPresentation(width, height, 1024, 1536, true, 0, 440, undefined, true, false, topInset);
+    expect(layout.beside).toBe(expectedBeside);
+    expect(layout.above).toBe(!expectedBeside);
+    expect(layout.image.top).toBeGreaterThanOrEqual(topInset);
+    expect(layout.bubble.top).toBeGreaterThanOrEqual(topInset);
+    expect(layout.image.top + layout.image.height).toBeGreaterThanOrEqual(height - 8);
+    expect(layout.image.top + layout.image.height).toBeLessThanOrEqual(height);
+    expect(overlaps(layout.image, layout.bubble)).toBe(false);
+    if (!expectedBeside) expect(layout.bubble.top + layout.bubble.height).toBeLessThan(layout.image.top);
+  }
+  const silent = layoutSoloPresentation(390, 700, 1024, 1536, true, 0, 440, undefined, false, false, 216);
+  expect(silent.image.top).toBeGreaterThanOrEqual(216);
+  expect(silent.image.top + silent.image.height).toBeGreaterThanOrEqual(692);
+});

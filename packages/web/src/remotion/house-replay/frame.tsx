@@ -303,7 +303,7 @@ function ThinkingFrame({picture, elapsedMs: sourceElapsedMs, reduced}: {
   return <div ref={soloStage} className="relative flex min-h-0 flex-1 flex-col"><SoloPresentation beat={{kind:"portrait", purpose:"Conversation", player:actor,
     roleLabel:picture.roleLabel, speech:{id:actor.id, playerId:actor.id, speaker:actor.name, text:""}}}
     backgroundUrl={picture.backgroundUrl} reserveSpeechSpace
-    hideSpeech elapsedMs={elapsedMs} imageOpacity={1} reducedMotion={reduced} controlsInset={picture.ballotFraming ? voteLedgerInset(soloHeight) : 0} /></div>;
+    hideSpeech elapsedMs={elapsedMs} imageOpacity={1} reducedMotion={reduced} controlsInset={0} topInset={picture.ballotFraming ? voteLedgerInset(soloHeight) : 0} /></div>;
 }
 
 /** Player buffers at the requested frame. Stale media completion cannot resume a newer seek. */

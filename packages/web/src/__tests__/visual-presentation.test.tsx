@@ -582,6 +582,19 @@ test.each([[1280,720],[640,360],[390,700],[360,200]])("responsive cast feet stay
   }
 });
 
+test("small composed rooms on narrow portrait viewports stand players on the floor", () => {
+  const participants = [
+    {id:"a",name:"Arden",persona:"",fullBodyReferenceUrl:"/a.png"},
+    {id:"b",name:"Marlow",persona:"",fullBodyReferenceUrl:"/b.png"},
+  ];
+  const room = composeRoomCast(participants, {"/a.png":{width:600,height:900},"/b.png":{width:600,height:900}}, {width:390,height:700});
+  for (const player of room.cast) {
+    const floor = (player.frame.top + player.frame.height) / room.height;
+    expect(floor).toBeGreaterThanOrEqual(.88);
+    expect(floor).toBeLessThanOrEqual(.92);
+  }
+});
+
 test("a paused composed-room seek matches a fresh frame instead of panning from the previous speaker", () => {
   const prototype = dom.HTMLElement.prototype;
   const dimensions = new Map(["clientWidth","clientHeight"].map(key=>[key,Object.getOwnPropertyDescriptor(prototype,key)]));
