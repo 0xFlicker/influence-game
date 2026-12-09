@@ -271,7 +271,7 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
         "media",
         storeOptions,
       );
-      if (cached) {
+      if (cached && (cached.payload.status !== "ready" || typeof cached.payload.publishedAt === "string")) {
         c.header(PROJECTION_HEADER, "hit");
         c.header(DATABASE_STATE_HEADER, "bypassed");
         return c.json(cached.payload);

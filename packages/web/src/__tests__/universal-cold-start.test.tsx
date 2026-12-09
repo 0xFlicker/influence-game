@@ -7,7 +7,7 @@ import {
   HouseWakeNotice,
   useColdStartStage,
 } from "../components/cold-start/house-cold-start";
-import { GameEntryError } from "../components/games/game-entry-loading";
+import { GameEntryError, GameEntryLoading } from "../components/games/game-entry-loading";
 import { SeasonsContent } from "../app/seasons/seasons-content";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import {
@@ -359,6 +359,42 @@ describe("shared cold-start UI primitives and polling discipline", () => {
     });
     await waitFor(() => {
       expect(view.getByTestId("house-cold-start-badge")).toBeTruthy();
+    });
+  });
+
+  test("GameEntryLoading mirrors the media-first GameEpisode layout and promotes wake status in place", async () => {
+    const view = render(
+      <InfluenceAuthContext.Provider
+        value={{ ready: true, authenticated: false, account: null } as InfluenceAuthState}
+      >
+        <GameEntryLoading thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }} />
+      </InfluenceAuthContext.Provider>,
+    );
+
+    const section = view.getByRole("status", { name: "Loading game" });
+    const bar = view.getByTestId("game-entry-loading-bar");
+    const media = view.getByTestId("game-entry-loading-media");
+    const stage = view.getByTestId("game-entry-loading-stage");
+    const status = view.getByTestId("game-entry-loading-status");
+    const header = view.getByTestId("game-entry-loading-header");
+    const actions = view.getByTestId("game-entry-loading-actions");
+
+    expect(section.className).toContain("episode-landing");
+    expect(bar.contains(view.getByRole("link", { name: "← All games" }))).toBe(true);
+    expect(media.contains(stage)).toBe(true);
+    expect(media.contains(status)).toBe(true);
+    // Media-first order: watch bar -> 16:9 media -> title/description header -> action buttons.
+    expect(Boolean(bar.compareDocumentPosition(media) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(media.compareDocumentPosition(header) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(header.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(view.getByTestId("house-loading-bar").getAttribute("data-wait-stage")).toBe("initial");
+
+    act(() => {
+      markHouseWaking();
+    });
+
+    await waitFor(() => {
+      expect(view.getByTestId("house-wake-notice").getAttribute("data-wait-stage")).toBe("waking");
     });
   });
 

@@ -5,15 +5,18 @@ import { CastPortraitDialog } from "@/components/casting/cast-portrait";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { WerewolfAudience } from "@influence/engine/werewolf/observation";
 import { GameSiteEntry } from "../game-site-entry";
 import { GameEntryLoading } from "../game-entry-loading";
 import { GameEpisode } from "../game-episode";
-import { PostgameTrailer } from "@/app/games/[slug]/components/postgame-trailer";
+import { EpisodeTrailer } from "@/app/games/episode-preview";
+import { HouseShareButton } from "@/components/house-share-button";
 import { WerewolfArtwork } from "./werewolf-artwork";
-import { gameReplayHref, gameResultsHref, gameHighlightsHref } from "@/lib/game-links";
+import { getPostgameMedia, type PublicPostgameMediaResponse } from "@/lib/api";
+import { consumeEpisodePlayback } from "@/lib/episode-media";
+import { gameHref, gameReplayHref, gameResultsHref, gameHighlightsHref } from "@/lib/game-links";
 import { CastingHero } from "@/components/casting/casting-hero";
 import { AgentSelector } from "@/components/casting/agent-selector";
 import { useAgentAvatarUrl } from "@/components/agent-avatar";
@@ -26,22 +29,111 @@ import { WerewolfWatchChoices } from "./werewolf-watch-choices";
 
 const WerewolfViewer = dynamic(() => import("./werewolf-viewer").then(module => module.WerewolfViewer), { loading: () => <GameEntryLoading /> });
 
-export function WerewolfEntry({ slug, audience, replay = false, startCursor, initialGame }: { slug: string; audience?: WerewolfAudience; replay?: boolean; startCursor?: number; initialGame?: WerewolfLobbyData }) {
+export function WerewolfEntry({
+  slug,
+  audience,
+  replay = false,
+  startCursor,
+  initialGame,
+  initialMedia,
+}: {
+  slug: string;
+  audience?: WerewolfAudience;
+  replay?: boolean;
+  startCursor?: number;
+  initialGame?: WerewolfLobbyData;
+  initialMedia?: PublicPostgameMediaResponse;
+}) {
   const query = useQuery({ queryKey: ["werewolf-lobby", slug], queryFn: ({ signal }) => getWerewolfLobby(slug, signal),
     initialData: initialGame, staleTime: initialGame ? 5_000 : 0,
     refetchInterval: state => state.state.data?.status === "waiting" ? 5_000 : false, retry: false });
   const game = query.data;
+  const [media, setMedia] = useState<PublicPostgameMediaResponse | undefined>(initialMedia);
+  const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
+  const intent = useRef<boolean | null>(null);
+  const [autoplay, setAutoplay] = useState(false);
+
+  const isCompletedEntry = !replay && game?.status === "completed";
+  useEffect(() => {
+    if (!isCompletedEntry) return;
+    if (intent.current === null) intent.current = consumeEpisodePlayback(slug);
+    setAutoplay(intent.current);
+  }, [slug, isCompletedEntry]);
+
+  useEffect(() => {
+    if (!isCompletedEntry || !game) return;
+    const settled =
+      initialMedia?.status === "ready"
+      || initialMedia?.status === "failed"
+      || initialMedia?.status === "waiting_music"
+      || initialMedia?.status === "not_requested";
+    if (settled) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      try {
+        const response = await getPostgameMedia(game.slug);
+        if (cancelled) return;
+        setMedia(response);
+        if (
+          response.status === "queued"
+          || response.status === "rendering"
+          || response.status === "waiting_inputs"
+        ) {
+          timer = setTimeout(refresh, 10_000);
+        }
+      } catch {
+        // Keep Werewolf artwork visible when trailer metadata is temporarily unavailable.
+      }
+    };
+    void refresh();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [game, isCompletedEntry, initialMedia]);
+
   if (!game) return query.error
     ? <GameSiteEntry><div className="mx-auto max-w-6xl p-8"><Link href="/games">← All games</Link><p role="alert" className="mt-6">{query.error.message} <button onClick={() => void query.refetch()}>Try again</button></p></div></GameSiteEntry>
     : <GameEntryLoading />;
   if (game.status === "waiting") return <WerewolfWaitingGame game={game} refresh={async () => { const result = await query.refetch(); if (result.error) throw result.error; }} refreshError={query.error?.message} />;
   if (game.status === "cancelled" && !game.started) return <GameSiteEntry><div className="mx-auto max-w-3xl p-8"><Link href="/games">← All games</Link><h1 className="mt-8 text-3xl">This game was stopped.</h1></div></GameSiteEntry>;
   if (replay && audience) return <WerewolfViewer key={slug} slug={slug} title={game.episode?.title} audience={audience} startCursor={startCursor} />;
-  if (!replay) return <GameSiteEntry><GameEpisode gameKind="werewolf" eyebrow={`The House / Werewolf · ${game.status === "in_progress" ? "Live" : game.status}`} title={game.episode?.title ?? game.slug}
-    description={game.episode?.description ?? "A village of agents. A pack hiding in plain sight. Choose how much of the story you want to know."}
-    media={game.status === "completed" ? <PostgameTrailer key={game.slug} gameId={game.slug} fallback={<WerewolfArtwork coverUrl={game.episode?.coverUrl} cast={game.episode?.cast} />} /> : <WerewolfArtwork coverUrl={game.episode?.coverUrl} cast={game.episode?.cast} />}
-    actions={<><div className="w-full max-w-sm"><WerewolfWatchChoices slug={game.slug}/></div>{game.status === "completed" && <Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>View results · Spoilers</Link>}{game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(game.slug)}>House Cuts</Link>}</>}
-    information={<p>{game.playerCount} players · {game.modelLabel}</p>} /></GameSiteEntry>;
+  if (!replay) {
+    const title = game.episode?.title ?? game.slug;
+    const description = game.episode?.description ?? "A village of agents. A pack hiding in plain sight. Choose how much of the story you want to know.";
+    const readyMedia = game.status === "completed" && media?.status === "ready" && !mediaPlaybackError ? media : null;
+    const preparingTrailer =
+      game.status === "completed"
+      && !readyMedia
+      && (media?.status === "queued" || media?.status === "rendering");
+    const notice = mediaPlaybackError ? (
+      <p role="status" className="episode-status-notice">
+        Trailer playback hit a snag.{" "}
+        <button type="button" className="underline underline-offset-4 hover:text-white" onClick={() => setMediaPlaybackError(false)}>
+          Try video again
+        </button>
+      </p>
+    ) : preparingTrailer ? (
+      <p role="status" className="episode-status-notice">
+        House Highlights trailer is being prepared for this completed game.
+      </p>
+    ) : undefined;
+
+    return <GameSiteEntry><GameEpisode gameKind="werewolf" eyebrow={`The House · ${game.status === "in_progress" ? "Live" : game.status}`} title={title}
+      description={description}
+      media={readyMedia ? (
+        <EpisodeTrailer
+          media={readyMedia}
+          title={title}
+          autoplay={autoplay}
+          onError={() => setMediaPlaybackError(true)}
+        />
+      ) : (
+        <WerewolfArtwork coverUrl={game.episode?.coverUrl} cast={game.episode?.cast} />
+      )}
+      notice={notice}
+      share={<HouseShareButton href={gameHref(game.slug)} label={readyMedia ? "Share trailer" : "Share game"} title={title} text={description} />}
+      actions={<><div className="w-full sm:w-[304px]"><WerewolfWatchChoices slug={game.slug}/></div>{game.status === "completed" && <Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>View results · Spoilers</Link>}{game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(game.slug)}>House Cuts</Link>}</>}
+      information={<p>{game.playerCount} players · {game.modelLabel}</p>} /></GameSiteEntry>;
+  }
   return <GameSiteEntry><section className="mx-auto flex min-h-[80dvh] max-w-3xl flex-col justify-center px-6 py-12">
     <Link href="/games" className="mb-10 text-sm text-white/60">← All games</Link>
     <p className="text-xs uppercase tracking-[.2em] text-white/50">The House · Werewolf</p>

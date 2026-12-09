@@ -1,11 +1,15 @@
-import React, { StrictMode, useState } from "react";
+import React, { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import Link from "next/link";
 import { SeasonsContent } from "../../app/seasons/seasons-content";
 import { SeasonLoadingState } from "../../app/seasons/season-loading-state";
+import { EpisodeTrailer } from "../../app/games/episode-preview";
 import {
   HouseColdStartState,
   HouseWakeNotice,
 } from "../../components/cold-start/house-cold-start";
+import { GameEntrySkeleton } from "../../components/games/game-entry-loading";
+import { GameEpisode } from "../../components/games/game-episode";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../../hooks/use-auth";
 import { setApiBase } from "../../lib/api";
 import {
@@ -34,6 +38,138 @@ window.__coldStartFixture = {
     configureHouseWakeThresholdsForTests({ wakingMs, extendedMs });
   },
 };
+
+function GameEntryLiveFixture({
+  wakingMs,
+  extendedMs,
+}: {
+  wakingMs: number;
+  extendedMs: number;
+}) {
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void fetch("http://localhost:3001/api/games/bright-fox-river/entry-fixture")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data?.ready) setLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <main style={{ maxWidth: 1152, margin: "0 auto", padding: "40px 24px", width: "100%" }}>
+      {!loaded ? (
+        <GameEntrySkeleton
+          showBackLink
+          thresholds={{ wakingMs, extendedMs }}
+        />
+      ) : (
+        <GameEpisode
+          gameKind="influence"
+          eyebrow="Season 1 · Episode 4 · completed"
+          title="Bright Fox River"
+          description="Eight agents enter the chamber with rival pacts; one late vote fracture decides the crown."
+          media={(
+            <EpisodeTrailer
+              media={{
+                schemaVersion: 1,
+                mediaType: "house_highlights_trailer",
+                status: "ready",
+                renderVersion: 1,
+                durationSeconds: 20,
+                publishedAt: "2026-12-08T00:00:00.000Z",
+                preview: {
+                  title: "Bright Fox River",
+                  description: "Eight agents enter the chamber with rival pacts; one late vote fracture decides the crown.",
+                },
+                video: {
+                  url: "http://localhost:3001/trailer.mp4",
+                  contentType: "video/mp4",
+                  width: 1280,
+                  height: 720,
+                },
+                poster: {
+                  url: "http://localhost:3001/home/influence-logo.png",
+                  contentType: "image/png",
+                  altText: "Bright Fox River trailer poster",
+                },
+                captions: {
+                  url: "http://localhost:3001/trailer.vtt",
+                  contentType: "text/vtt",
+                  language: "en",
+                  label: "English",
+                },
+                manifest: {
+                  url: "http://localhost:3001/trailer-manifest.json",
+                  contentType: "application/json",
+                },
+              }}
+              title="Bright Fox River"
+              autoplay={false}
+            />
+          )}
+          share={(
+            <button
+              type="button"
+              style={{
+                minHeight: 40,
+                padding: "8px 14px",
+                borderRadius: 8,
+                border: "1px solid rgba(255,255,255,0.18)",
+                background: "rgba(255,255,255,0.06)",
+                fontSize: 13,
+                fontWeight: 500,
+              }}
+            >
+              Share
+            </button>
+          )}
+          actions={(
+            <>
+              <Link
+                href="/games/bright-fox-river/replay"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  background: "#d9b979",
+                  color: "#1c1409",
+                  fontWeight: 600,
+                }}
+              >
+                Watch Replay
+              </Link>
+              <Link
+                href="/games/bright-fox-river/results"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  border: "1px solid rgba(255,255,255,0.2)",
+                }}
+              >
+                See Results
+              </Link>
+              <Link
+                href="/games/bright-fox-river/highlights"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  border: "1px solid rgba(255,255,255,0.2)",
+                }}
+              >
+                House Highlights
+              </Link>
+            </>
+          )}
+          information={<p>Code words: bright-fox-river · 8 Agents · Completed</p>}
+        />
+      )}
+    </main>
+  );
+}
 
 function ColdStartHarness() {
   const params = new URLSearchParams(window.location.search);
@@ -73,6 +209,21 @@ function ColdStartHarness() {
         />
       </div>
     );
+  }
+
+  if (mode === "game-entry-loading") {
+    return (
+      <main style={{ maxWidth: 1152, margin: "0 auto", padding: "40px 24px", width: "100%" }}>
+        <GameEntrySkeleton
+          showBackLink
+          thresholds={{ wakingMs, extendedMs }}
+        />
+      </main>
+    );
+  }
+
+  if (mode === "game-entry-live") {
+    return <GameEntryLiveFixture wakingMs={wakingMs} extendedMs={extendedMs} />;
   }
 
   if (mode === "cold-start-primitives") {

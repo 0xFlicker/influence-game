@@ -210,27 +210,91 @@
 .episode-desktop-actions {
   gap:6px;
 }
-.episode-desktop-actions>a,.episode-video-controls button {
+.episode-desktop-actions>a {
   padding:10px 14px;
   border-radius:8px;
   font-size:13px
 }
-.episode-video-controls button {
-  border:1px solid #ffffff30;
-  background:#ffffff0a
+.episode-video {
+  background:#090a0d;
+}
+.episode-video-stage {
+  position:relative;
+  background:#050608;
 }
 .episode-video video {
   display:block;
   width:100%;
   aspect-ratio:16/9;
-  background:#090b09
+  background:#050608;
+}
+.episode-video-bar {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px 16px;
+  padding:12px 16px;
+  flex-wrap:wrap;
+  border-top:1px solid rgb(255 255 255 / 0.08);
+  background:linear-gradient(180deg, rgb(255 255 255 / 0.03), rgb(255 255 255 / 0.015));
+}
+.episode-video-meta {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  min-width:0;
+}
+.episode-video-badge {
+  font-size:11px;
+  font-weight:600;
+  letter-spacing:.12em;
+  text-transform:uppercase;
+  color:#d9d4c7;
+}
+.episode-video-duration {
+  font-size:12px;
+  font-variant-numeric:tabular-nums;
+  padding:2px 8px;
+  border-radius:999px;
+  border:1px solid rgb(255 255 255 / 0.14);
+  background:rgb(255 255 255 / 0.05);
+  color:#c8c4d0;
 }
 .episode-video-controls {
   display:flex;
+  align-items:center;
   justify-content:flex-end;
-  gap:10px;
-  padding:12px;
-  flex-wrap:wrap
+  gap:8px;
+  flex-wrap:wrap;
+}
+.episode-video-controls button {
+  min-height:40px;
+  padding:8px 14px;
+  border-radius:8px;
+  font-size:13px;
+  font-weight:500;
+  color:#f2efe8;
+  border:1px solid rgb(255 255 255 / 0.18);
+  background:rgb(255 255 255 / 0.05);
+  transition:background-color .15s, border-color .15s;
+}
+.episode-video-controls button:hover {
+  background:rgb(255 255 255 / 0.11);
+  border-color:rgb(255 255 255 / 0.3);
+}
+.episode-video-controls button:focus-visible {
+  outline:2px solid #ddbf87;
+  outline-offset:2px;
+}
+.episode-video-controls button.episode-video-primary {
+  background:#d9b979;
+  border-color:#d9b979;
+  color:#1c1409;
+  font-weight:600;
+}
+.episode-video-controls button.episode-video-primary:hover {
+  background:#e5c98d;
+  border-color:#e5c98d;
 }
 .episode-shelf {
   margin-bottom:38px
@@ -325,40 +389,106 @@
 }
 .episode-landing {
   max-width:1040px;
-  margin:auto
+  margin:0 auto;
 }
-.episode-landing h1 {
-  font-size:clamp(34px,5vw,58px);
-  line-height:1.08;
-  letter-spacing:-.04em;
-  margin:15px 0
+.episode-watch-bar {
+  display:flex;
+  align-items:center;
+  gap:10px 14px;
+  flex-wrap:wrap;
+  margin-bottom:14px;
 }
-.episode-landing .episode-description {
-  color:#b2bcae;
-  max-width:680px;
-  margin-bottom:26px
+.episode-watch-bar .episode-eyebrow {
+  line-height:16px;
+}
+.episode-back-link {
+  display:inline-flex;
+  align-items:center;
+  min-height:36px;
+  margin-right:auto;
+  font-size:13px;
+  color:#b7b3bf;
+  text-decoration:none;
+  transition:color .15s;
+}
+.episode-back-link:hover {
+  color:#f4f4ea;
+}
+.episode-back-link:focus-visible {
+  outline:2px solid #ddbf87;
+  outline-offset:3px;
+  border-radius:4px;
 }
 .episode-landing-media {
-  border-radius:14px;
+  border-radius:16px;
   overflow:hidden;
-  border:1px solid #ffffff18
+  border:1px solid rgb(255 255 255 / 0.14);
+  background:#090a0d;
+  box-shadow:0 24px 64px rgb(0 0 0 / 0.45);
+}
+.episode-status-notice {
+  margin-top:12px;
+  font-size:13px;
+  line-height:1.5;
+  color:#bcb9c2;
+}
+.episode-watch-header {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:16px;
+  margin-top:22px;
+}
+.episode-watch-copy {
+  min-width:0;
+  flex:1;
+}
+.episode-watch-share {
+  flex-shrink:0;
+  padding-top:4px;
+}
+.episode-landing h1 {
+  font-size:clamp(28px,4vw,44px);
+  line-height:1.1;
+  letter-spacing:-.035em;
+  color:#f6f4ee;
+  margin:0;
+  text-wrap:balance;
+  overflow-wrap:anywhere;
+}
+.episode-landing .episode-description {
+  color:#b9c1b5;
+  font-size:15px;
+  line-height:1.6;
+  max-width:680px;
+  margin:10px 0 0;
 }
 .episode-landing-actions {
   display:flex;
-  gap:12px;
+  align-items:center;
+  gap:10px 12px;
   flex-wrap:wrap;
-  margin-top:22px
+  margin-top:20px;
 }
-.episode-landing-actions a {
-  padding:14px 20px;
-  border-radius:8px
+.episode-landing-actions > a {
+  padding:12px 18px;
+  min-height:44px;
+  border-radius:8px;
 }
-.episode-landing details {
-  margin-top:30px;
-  color:#adbaaa
+.episode-landing .episode-info {
+  margin-top:24px;
+  padding-top:16px;
+  border-top:1px solid rgb(255 255 255 / 0.08);
+  color:#adbaaa;
+  font-size:13px;
 }
-.episode-landing details p {
-  padding:12px 0
+.episode-landing details.episode-info summary {
+  cursor:pointer;
+  color:#c8c4d0;
+}
+.episode-landing details.episode-info p {
+  padding:10px 0 0;
+  line-height:1.6;
 }
 .episode-skeleton {
   background:#19191e;
@@ -370,6 +500,66 @@
 .episode-skeleton-artwork { aspect-ratio:16/9; background:#24242b; }
 .episode-skeleton-bar { display:block; border-radius:6px; background:#30303a; }
 .episode-rail.episode-skeleton-rail { overflow:hidden; }
+.episode-entry-skeleton-pulse { animation:episode-pulse 2s infinite; }
+.episode-entry-skeleton-back { width:78px; height:14px; }
+.episode-eyebrow-skeleton {
+  display:inline-flex;
+  align-items:center;
+  height:16px;
+}
+.episode-eyebrow-skeleton > .episode-skeleton-bar {
+  width:168px;
+  max-width:55vw;
+  height:12px;
+}
+.episode-entry-skeleton-stage {
+  width:100%;
+  aspect-ratio:16/9;
+  background:#141419;
+  animation:episode-pulse 2s infinite;
+}
+.episode-entry-skeleton-status {
+  border-top:1px solid rgb(255 255 255 / 0.08);
+}
+.episode-entry-skeleton-status > [role="status"] {
+  border-top:0;
+  border-right:0;
+  border-bottom:0;
+  border-radius:0;
+  min-height:64px;
+}
+.episode-entry-skeleton-title {
+  height:clamp(31px,4.4vw,48px);
+  width:min(72%,440px);
+  border-radius:8px;
+}
+.episode-entry-skeleton-description {
+  height:18px;
+  width:min(86%,560px);
+  margin-top:12px;
+}
+.episode-entry-skeleton-description-short {
+  height:18px;
+  width:min(52%,340px);
+  margin-top:8px;
+}
+.episode-entry-skeleton-share {
+  width:96px;
+  height:40px;
+  border-radius:8px;
+}
+.episode-entry-skeleton-action {
+  height:44px;
+  width:132px;
+  border-radius:8px;
+}
+.episode-entry-skeleton-action-primary {
+  width:152px;
+}
+.episode-entry-skeleton-info {
+  width:148px;
+  height:16px;
+}
 @media(min-width:1600px) {
   .game-library-content { --episode-columns:4; }
 }
@@ -412,6 +602,17 @@
   .episode-shelf-heading button { padding:8px; }
   .episode-library-toolbar input { flex-basis:100%; min-width:0; }
   .episode-library-toolbar select { flex:1; min-width:0; }
+  .episode-watch-bar { gap:6px 12px; margin-bottom:10px; }
+  .episode-watch-bar .episode-eyebrow { flex-basis:100%; }
+  .episode-game-logo { width:94px; height:24px; object-position:right center; }
+  .episode-landing-media { border-radius:12px; }
+  .episode-video-bar { padding:8px 12px; gap:8px 10px; }
+  .episode-video-meta { gap:6px; overflow:hidden; }
+  .episode-video-badge { font-size:10px; letter-spacing:.08em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .episode-video-controls { flex-shrink:0; }
+  .episode-video-controls button { min-height:36px; padding:6px 11px; font-size:12px; }
+  .episode-watch-header { margin-top:16px; gap:12px; }
+  .episode-landing-actions { margin-top:16px; }
 }
 @keyframes episode-pulse {
   50% {
@@ -422,7 +623,9 @@
   .episode-frame,.episode-scene,.episode-cast>div,.episode-card {
     transition:none
   }
-  .episode-skeleton {
+  .episode-skeleton,
+  .episode-entry-skeleton-pulse,
+  .episode-entry-skeleton-stage {
     animation:none
   }
 }
@@ -509,4 +712,4 @@
 .episode-season { max-width:150px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .episode-management { padding:0 16px 14px; font-size:12px; color:#bcb9c2; }
 .episode-management a { text-decoration:underline; text-underline-offset:3px; }
-.episode-game-logo { width:155px; height:42px; object-fit:contain; object-position:left center; margin-bottom:10px; }
+.episode-game-logo { width:110px; height:28px; object-fit:contain; object-position:left center; }

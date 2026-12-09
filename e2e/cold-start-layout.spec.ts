@@ -73,6 +73,7 @@ async function mountFixture(page: Page) {
     pageErrors.push(error.message);
   });
   const hallImage = readFileSync("packages/web/public/agent-creation-hall.webp");
+  const influenceLogo = readFileSync("packages/web/public/home/influence-logo.png");
   await page.route("http://localhost:3001/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/fixture.js") {
@@ -85,6 +86,18 @@ async function mountFixture(page: Page) {
     }
     if (url.pathname === "/agent-creation-hall.webp") {
       await route.fulfill({ contentType: "image/webp", body: hallImage });
+      return;
+    }
+    if (url.pathname === "/home/influence-logo.png") {
+      await route.fulfill({ contentType: "image/png", body: influenceLogo });
+      return;
+    }
+    if (url.pathname === "/trailer.mp4") {
+      await route.fulfill({ status: 204, body: "" });
+      return;
+    }
+    if (url.pathname === "/trailer.vtt") {
+      await route.fulfill({ contentType: "text/vtt; charset=utf-8", body: "WEBVTT\n\n" });
       return;
     }
     if (url.pathname.startsWith("/api/")) {
@@ -303,6 +316,113 @@ for (const viewport of VIEWPORTS) {
     expect(Math.abs(extendedBar.height - initialBar.height)).toBeLessThanOrEqual(1);
     expect(Math.abs(extendedInline.height - initialInline.height)).toBeLessThanOrEqual(1);
     expect(Math.abs(extendedInline.width - initialInline.width)).toBeLessThanOrEqual(1);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test(`/games/[slug] entry cold-start stages never overlap or reflow (${viewport.name})`, async ({ page }) => {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await page.clock.install();
+    const pageErrors = await mountFixture(page);
+
+    await page.goto(
+      "http://localhost:3001/games/bright-fox-river?mode=game-entry-loading&wakingMs=2500&extendedMs=10000",
+    );
+    const bar = page.getByTestId("game-entry-loading-bar");
+    const stage = page.getByTestId("game-entry-loading-stage");
+    const status = page.getByTestId("game-entry-loading-status");
+    const header = page.getByTestId("game-entry-loading-header");
+    const actions = page.getByTestId("game-entry-loading-actions");
+    const wakeBar = status.locator('[data-testid="house-loading-bar"], [data-testid="house-wake-notice"]');
+
+    await expect(wakeBar).toHaveAttribute("data-wait-stage", "initial");
+    const initialBar = await getRect(bar);
+    const initialStage = await getRect(stage);
+    const initialStatus = await getRect(status);
+    const initialHeader = await getRect(header);
+    const initialActions = await getRect(actions);
+
+    expect(rectsOverlap(initialBar, initialStage)).toBe(false);
+    expect(rectsOverlap(initialStage, initialStatus)).toBe(false);
+    expect(rectsOverlap(initialStatus, initialHeader)).toBe(false);
+    expect(rectsOverlap(initialHeader, initialActions)).toBe(false);
+    expect(initialHeader.y).toBeGreaterThanOrEqual(initialStage.bottom - 1);
+
+    await page.clock.fastForward(2_600);
+    await expect(wakeBar).toHaveAttribute("data-wait-stage", "waking");
+    const wakingStage = await getRect(stage);
+    const wakingStatus = await getRect(status);
+    const wakingHeader = await getRect(header);
+    const wakingActions = await getRect(actions);
+
+    expect(Math.abs(wakingStage.y - initialStage.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(wakingStatus.height - initialStatus.height)).toBeLessThanOrEqual(1);
+    expect(Math.abs(wakingHeader.y - initialHeader.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(wakingActions.y - initialActions.y)).toBeLessThanOrEqual(1);
+
+    await page.clock.fastForward(7_500);
+    await expect(wakeBar).toHaveAttribute("data-wait-stage", "extended");
+    const extendedStage = await getRect(stage);
+    const extendedStatus = await getRect(status);
+    const extendedHeader = await getRect(header);
+    const extendedActions = await getRect(actions);
+
+    expect(Math.abs(extendedStage.y - initialStage.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(extendedStatus.height - initialStatus.height)).toBeLessThanOrEqual(1);
+    expect(Math.abs(extendedHeader.y - initialHeader.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(extendedActions.y - initialActions.y)).toBeLessThanOrEqual(1);
+
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test(`/games/[slug] loading-to-hydrated keeps back link and 16:9 media anchored in place (${viewport.name})`, async ({ page }) => {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    const pageErrors = await mountFixture(page);
+
+    let releaseEntry!: () => void;
+    const entryGate = new Promise<void>((resolve) => {
+      releaseEntry = resolve;
+    });
+    await page.route("**/api/games/bright-fox-river/entry-fixture", async (route) => {
+      await entryGate;
+      await route.fulfill({ json: { ready: true } });
+    });
+
+    await page.goto("http://localhost:3001/games/bright-fox-river?mode=game-entry-live");
+    await expect(page.getByTestId("game-entry-loading")).toBeVisible();
+    const loadingBackRect = await getRect(page.getByRole("link", { name: "← All games" }));
+    const loadingStageRect = await getRect(page.getByTestId("game-entry-loading-stage"));
+    const loadingHeaderRect = await getRect(page.getByTestId("game-entry-loading-header"));
+
+    releaseEntry();
+
+    const loadedHeading = page.getByRole("heading", { name: "Bright Fox River", level: 1 });
+    await expect(loadedHeading).toBeVisible();
+    const loadedBackRect = await getRect(page.getByRole("link", { name: "← All games" }));
+    const loadedVideoRect = await getRect(page.locator(".episode-landing-media video"));
+    const loadedHeaderRect = await getRect(page.locator(".episode-watch-header"));
+    const loadedActionsRect = await getRect(page.locator(".episode-landing-actions"));
+
+    expect(Math.abs(loadedBackRect.x - loadingBackRect.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(loadedBackRect.y - loadingBackRect.y)).toBeLessThanOrEqual(2);
+    expect(Math.abs(loadedVideoRect.x - loadingStageRect.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(loadedVideoRect.y - loadingStageRect.y)).toBeLessThanOrEqual(2);
+    expect(Math.abs(loadedVideoRect.width - loadingStageRect.width)).toBeLessThanOrEqual(2);
+    expect(Math.abs(loadedVideoRect.height - loadingStageRect.height)).toBeLessThanOrEqual(2);
+    expect(loadedHeaderRect.y).toBeGreaterThanOrEqual(loadedVideoRect.bottom - 1);
+    expect(rectsOverlap(loadedVideoRect, loadedHeaderRect)).toBe(false);
+    expect(rectsOverlap(loadedHeaderRect, loadedActionsRect)).toBe(false);
+    if (viewport.width >= 768) {
+      expect(Math.abs(loadedHeaderRect.y - loadingHeaderRect.y)).toBeLessThanOrEqual(4);
+    }
+
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
     expect(pageErrors).toEqual([]);
   });
 }

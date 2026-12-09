@@ -17,14 +17,16 @@ library grows, and a dedicated search index remains follow-up work.
 ## Interaction and playback
 
 Mouse hover animates only the card artwork. Clicking the card opens the top-level
-game page, with one-use, 15-second playback intent. Watch live/Watch Replay links
-open `/replay`; Details opens `/results`. Direct visits and reloads do not request
-autoplay. Waiting games retain their existing join/lobby screen.
+game page, with one-use, 15-second playback intent for both Influence and Werewolf.
+Watch live/Watch Replay links open `/replay`; Details opens `/results`. Direct visits
+and reloads do not request autoplay. Waiting games retain their existing join/lobby screen.
+Completed game pages server-render the ready trailer `<video>` stage above the fold in
+the initial HTML so viewers and search crawlers receive the player immediately without a
+client fetch flash.
 
-Touch cards omit inline actions. A tap opens a native dialog styled to fill the
-viewport, with inline video, Close and all game actions. Escape/Close restores
-focus and page scrolling. Trailer completion, Skip, or a media error transitions
-to the other renditions; Replay trailer is explicit. Only one hovered card animates.
+Trailer playback stays mounted when finished and offers an explicit Replay trailer action
+alongside native `<video controls>` and cross-origin captions; only a media load error
+falls back to episode artwork with a retry option. Only one hovered card animates.
 Offscreen previews stop; backgrounded videos pause. Reduced motion disables automatic
 artwork cycling and transform animation. Native video controls and captions remain.
 
