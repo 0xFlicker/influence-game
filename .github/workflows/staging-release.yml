@@ -1,9 +1,16 @@
 name: Publish and deploy exact staging release
+run-name: "Staging release / ${{ github.event_name == 'workflow_dispatch' && (inputs.force_redeploy && 'manual force sync' || 'manual sync') || format('after CI {0}', github.event.workflow_run.id) }}"
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_redeploy:
+        description: "Redeploy even if the newest releasable main commit already passed staging E2E"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -11,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    if: github.repository_id == '1183905474' && github.repository_owner_id == '97764360' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.id == 1183905474
+    if: github.repository_id == '1183905474' && github.repository_owner_id == '97764360' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.id == 1183905474))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -35,16 +42,30 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Verify terminal source CI and exact release evidence
+      - name: Verify terminal source CI and select newest releasable main commit
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
           SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          FORCE_REDEPLOY: ${{ inputs.force_redeploy == true && 'true' || 'false' }}
         run: |
-          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/attempts/$SOURCE_ATTEMPT" > source-run.json
-          python3 scripts/staging-release-source.py --run-metadata source-run.json --output release-selection.json
+          args=(--latest-main --current-run-id "$CURRENT_RUN_ID" --output release-selection.json --write-summary)
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/attempts/$SOURCE_ATTEMPT" > source-run.json
+            args+=(--run-metadata source-run.json)
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$FORCE_REDEPLOY" = "true" ]; then
+              args+=(--force-redeploy)
+            fi
+          else
+            echo "Unsupported trigger event: $EVENT_NAME" >&2
+            exit 1
+          fi
+          python3 scripts/staging-release-source.py "${args[@]}"
   mirror:
     needs: release
     if: needs.release.outputs.eligible == 'true'

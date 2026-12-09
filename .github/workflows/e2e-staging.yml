@@ -209,7 +209,9 @@ jobs:
           fi
           git checkout --detach "$expected_sha"
           [ "$(git rev-parse HEAD)" = "$expected_sha" ] || exit 1
+          commit_subject="$(git show -s --format=%s "$expected_sha" | tr -d '\r\n')"
           echo "commit_sha=$expected_sha" >> "$GITHUB_OUTPUT"
+          echo "commit_subject=$commit_subject" >> "$GITHUB_OUTPUT"
           echo "Resolved and checked out deployed source commit $expected_sha"
 
       - name: Connect to Tailscale (legacy Linode staging only)
@@ -386,6 +388,7 @@ jobs:
           E2E_RUN_ATTEMPT: ${{ github.run_attempt }}
           REQUEST_ARTIFACT: ${{ steps.aws-promo-request.outputs.request_artifact }}
           REQUEST_DIGEST: ${{ steps.aws-promo-request.outputs.request_digest }}
+          CANDIDATE_SUBJECT: ${{ steps.source-identity.outputs.commit_subject }}
         run: python3 scripts/aws-staging-deploy.py request-approval
 
       - name: Record staging release evidence

@@ -257,13 +257,27 @@ class AwsStagingDeployTests(unittest.TestCase):
                     "E2E_RUN_ATTEMPT": "1",
                     "REQUEST_ARTIFACT": prep_out["request_artifact"],
                     "REQUEST_DIGEST": prep_out["request_digest"],
+                    "CANDIDATE_SHA": SHA,
+                    "CANDIDATE_SUBJECT": "feat(web): add read-only embed replay surface (#473)",
                 },
                 api=fake_prepare_api,
             )
             self.assertEqual(dispatched["approval_dispatch"]["event_type"], MOD.AWS_APPROVAL_EVENT_TYPE)
             self.assertEqual(
                 sorted(dispatched["approval_dispatch"]["client_payload"].keys()),
-                ["e2e_run_attempt", "e2e_run_id", "request_artifact", "request_digest"],
+                [
+                    "candidate_label",
+                    "candidate_sha",
+                    "e2e_run_attempt",
+                    "e2e_run_id",
+                    "request_artifact",
+                    "request_digest",
+                ],
+            )
+            self.assertEqual(dispatched["approval_dispatch"]["client_payload"]["candidate_sha"], SHA)
+            self.assertEqual(
+                dispatched["approval_dispatch"]["client_payload"]["candidate_label"],
+                f"{SHA[:8]} - feat(web): add read-only embed replay surface (#473) (aws-promotion-request-9002-1)",
             )
 
             raw_zip, zip_digest, _ = make_zip("aws-promotion-request.json", req_path.read_bytes())
@@ -357,6 +371,8 @@ class AwsStagingDeployTests(unittest.TestCase):
                     "E2E_RUN_ATTEMPT": "1",
                     "REQUEST_ARTIFACT": prep_out["request_artifact"],
                     "REQUEST_DIGEST": prep_out["request_digest"],
+                    "CANDIDATE_SHA": dispatched["approval_dispatch"]["client_payload"]["candidate_sha"],
+                    "CANDIDATE_LABEL": dispatched["approval_dispatch"]["client_payload"]["candidate_label"],
                     "VERIFY_POLICY": "true",
                     "POLICY_TOKEN": "pol-tok",
                     "INFRA_GH_TOKEN": "infra-tok",
@@ -637,6 +653,128 @@ class AwsStagingDeployTests(unittest.TestCase):
                 max_polls=10,
                 max_unmaterialized_polls=2,
             )
+
+    def test_format_approval_label_sanitizes_and_truncates_subject(self) -> None:
+        raw_subject = "feat(web): `embed` ${{secrets.X}}\n\t" + ("a" * 90)
+        label = MOD.format_approval_label(SHA, "aws-promotion-request-9002-1", raw_subject)
+        self.assertTrue(label.startswith(f"{SHA[:8]} - feat(web): embed secrets.X "))
+        self.assertTrue(label.endswith("... (aws-promotion-request-9002-1)"))
+        self.assertNotIn("`", label)
+        self.assertNotIn("${{", label)
+        self.assertNotIn("\n", label)
+        self.assertEqual(
+            MOD.format_approval_label(SHA, "aws-promotion-request-9002-1", ""),
+            f"{SHA[:8]} (aws-promotion-request-9002-1)",
+        )
+
+    def test_dispatch_approval_request_allows_legacy_payload_without_candidate_sha(self) -> None:
+        captured: dict = {}
+
+        def fake_api(endpoint, *, method="GET", payload=None, token=None, api_version=None):
+            captured["payload"] = payload
+            return b""
+
+        MOD.dispatch_approval_request(
+            {
+                "E2E_RUN_ID": "9002",
+                "E2E_RUN_ATTEMPT": "1",
+                "REQUEST_ARTIFACT": "aws-promotion-request-9002-1",
+                "REQUEST_DIGEST": D_RECEIPT,
+            },
+            api=fake_api,
+        )
+        self.assertEqual(
+            sorted(captured["payload"]["client_payload"].keys()),
+            ["e2e_run_attempt", "e2e_run_id", "request_artifact", "request_digest"],
+        )
+
+    def test_verify_promotion_request_rejects_mismatched_dispatch_candidate_identity(self) -> None:
+        req = {
+            "schema_version": 1,
+            "target": "aws-production",
+            "candidate_sha": SHA,
+            "migration_set": D_MIG,
+            "staging": {
+                "repository": "falsefloor/infra",
+                "run_id": 9001,
+                "run_attempt": 1,
+                "receipt_artifact": "staging-deployment-receipt-9001-1",
+                "receipt_digest": D_RECEIPT,
+            },
+            "e2e": {
+                "repository": "0xFlicker/influence-game",
+                "run_id": 9002,
+                "run_attempt": 1,
+                "evidence_artifact": f"staging-e2e-evidence-{SHA}-9002-1",
+                "evidence_digest": D_EVIDENCE,
+                "workflow_sha": SHA,
+            },
+            "images": {
+                "api": {"digest": D_API},
+                "api_lambda": {"digest": D_API_LAMBDA},
+                "web_lambda": {"digest": D_WEB_LAMBDA},
+            },
+        }
+        req_zip, req_zip_digest, req_body_digest = make_zip("aws-promotion-request.json", req)
+
+        def fake_api(endpoint, *, method="GET", payload=None, token=None, api_version=None):
+            if endpoint.endswith("/0xFlicker/influence-game/actions/runs/9002/attempts/1"):
+                return json.dumps({
+                    "id": 9002,
+                    "run_attempt": 1,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_branch": "main",
+                    "path": ".github/workflows/staging-release.yml",
+                    "repository": {"full_name": "0xFlicker/influence-game"},
+                }).encode("utf-8")
+            if "artifacts?name=aws-promotion-request-9002-1" in endpoint:
+                return json.dumps({
+                    "total_count": 1,
+                    "artifacts": [{
+                        "id": 88,
+                        "name": "aws-promotion-request-9002-1",
+                        "digest": req_zip_digest,
+                        "expired": False,
+                        "workflow_run": {"id": 9002},
+                    }],
+                }).encode("utf-8")
+            if endpoint.endswith("/0xFlicker/influence-game/actions/artifacts/88/zip"):
+                return req_zip
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaisesRegex(MOD.AwsPipelineError, "dispatch candidate_sha does not match"):
+                MOD.verify_promotion_request(
+                    {
+                        "E2E_RUN_ID": "9002",
+                        "E2E_RUN_ATTEMPT": "1",
+                        "REQUEST_ARTIFACT": "aws-promotion-request-9002-1",
+                        "REQUEST_DIGEST": req_body_digest,
+                        "CANDIDATE_SHA": "b" * 40,
+                        "INFRA_GH_TOKEN": "infra-tok",
+                    },
+                    output_path=str(pathlib.Path(tmpdir) / "out.json"),
+                    api=fake_api,
+                    sleep=lambda _: None,
+                    poll_interval=0,
+                )
+            with self.assertRaisesRegex(MOD.AwsPipelineError, "dispatch candidate_label does not match"):
+                MOD.verify_promotion_request(
+                    {
+                        "E2E_RUN_ID": "9002",
+                        "E2E_RUN_ATTEMPT": "1",
+                        "REQUEST_ARTIFACT": "aws-promotion-request-9002-1",
+                        "REQUEST_DIGEST": req_body_digest,
+                        "CANDIDATE_SHA": SHA,
+                        "CANDIDATE_LABEL": "bbbbbbbb - spoofed (aws-promotion-request-9002-1)",
+                        "INFRA_GH_TOKEN": "infra-tok",
+                    },
+                    output_path=str(pathlib.Path(tmpdir) / "out.json"),
+                    api=fake_api,
+                    sleep=lambda _: None,
+                    poll_interval=0,
+                )
 
 
 if __name__ == "__main__":

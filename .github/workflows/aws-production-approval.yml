@@ -1,5 +1,5 @@
 name: "AWS Production Approval"
-run-name: "AWS prod approval / ${{ github.event.client_payload.request_artifact }}"
+run-name: "AWS prod approval / ${{ github.event.client_payload.candidate_label || github.event.client_payload.request_artifact }}"
 
 on:
   repository_dispatch:
@@ -30,6 +30,8 @@ jobs:
       E2E_RUN_ATTEMPT: ${{ github.event.client_payload.e2e_run_attempt }}
       REQUEST_ARTIFACT: ${{ github.event.client_payload.request_artifact }}
       REQUEST_DIGEST: ${{ github.event.client_payload.request_digest }}
+      CANDIDATE_SHA: ${{ github.event.client_payload.candidate_sha }}
+      CANDIDATE_LABEL: ${{ github.event.client_payload.candidate_label }}
     steps:
       - name: Checkout trusted approval controller
         uses: actions/checkout@v5
@@ -81,6 +83,8 @@ jobs:
       E2E_RUN_ATTEMPT: ${{ github.event.client_payload.e2e_run_attempt }}
       REQUEST_ARTIFACT: ${{ github.event.client_payload.request_artifact }}
       REQUEST_DIGEST: ${{ github.event.client_payload.request_digest }}
+      CANDIDATE_SHA: ${{ github.event.client_payload.candidate_sha }}
+      CANDIDATE_LABEL: ${{ github.event.client_payload.candidate_label }}
     steps:
       - name: Checkout trusted approval controller
         uses: actions/checkout@v5
