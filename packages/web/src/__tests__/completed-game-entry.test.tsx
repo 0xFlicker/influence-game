@@ -25,6 +25,7 @@ function readyMedia(): Extract<PublicPostgameMediaResponse, { status: "ready" }>
     status: "ready",
     renderVersion: 3,
     durationSeconds: 19.8,
+    publishedAt: "2026-11-29T12:34:56.000Z",
     preview: {
       title: "House Highlights",
       description: "A completed Influence game, told through the House.",
@@ -186,7 +187,7 @@ describe("CompletedGameEntry", () => {
     } finally {globalThis.fetch=originalFetch;if(originalBase===undefined)delete process.env.WEB_BASE_URL;else process.env.WEB_BASE_URL=originalBase;}
   });
 
-  it("server-loads the game and delegates the authenticated preview to the episode landing", async () => {
+  it("server-loads the completed game and its episode preview for immediate SSR trailer rendering", async () => {
     const originalApiBackendUrl = process.env.API_BACKEND_URL;
     const originalApiBase = resolveApiUrl("/").replace(/\/$/, "");
     const originalFetch = globalThis.fetch;
@@ -195,7 +196,18 @@ describe("CompletedGameEntry", () => {
     setApiBase("http://web:3000");
     globalThis.fetch = (async (url: Parameters<typeof fetch>[0]) => {
       requestedUrls.push(String(url));
-      if (String(url).includes("/api/game-entries/")) return Response.json({id:"game-id",slug:gameId,gameKind:"influence"});
+      if (String(url).includes("/api/game-entries/")) {
+        return Response.json({
+          id: "game-id",
+          slug: gameId,
+          gameKind: "influence",
+          status: "completed",
+          visibility: "public",
+          title: "Edge Smoke Dusk",
+          description: "A completed game.",
+          coverUrl: null,
+        });
+      }
       if (String(url).endsWith(`/api/games/${gameId}`)) {
         return new Response(JSON.stringify({
           id: "game-id",
@@ -210,6 +222,23 @@ describe("CompletedGameEntry", () => {
           createdAt: "2026-07-09T00:00:00.000Z",
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
+      if (String(url).endsWith(`/api/games/${gameId}/episode`)) {
+        return Response.json({
+          episode: {
+            title: "Edge Smoke Dusk",
+            description: "Four strangers. One chair.",
+            episodeNumber: 7,
+            cast: [],
+            coverUrl: null,
+            status: "ready",
+            locked: false,
+            revision: 1,
+            frameOrder: [],
+          },
+          frames: [],
+          media: readyMedia(),
+        });
+      }
       return new Response(JSON.stringify(readyMedia()), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -217,14 +246,16 @@ describe("CompletedGameEntry", () => {
     }) as unknown as typeof fetch;
 
     try {
-      const page = await HouseGameRoute({ slug: gameId, mode:"entry" });
+      const page = await HouseGameRoute({ slug: gameId, mode: "entry" });
       const viewer = findElementByType(page, HouseGameEntry);
 
       expect(requestedUrls).toEqual([
         `http://api:3001/api/game-entries/${gameId}/card?view=metadata`,
         `http://api:3001/api/games/${gameId}`,
+        `http://api:3001/api/games/${gameId}/episode`,
       ]);
       expect(viewer?.props.initialGame?.slug).toBe(gameId);
+      expect(viewer?.props.initialPreview?.media.status).toBe("ready");
     } finally {
       if (originalApiBackendUrl === undefined) {
         delete process.env.API_BACKEND_URL;
@@ -281,12 +312,14 @@ function findElementByType(
 ): ReactElement<{
   children?: ReactNode;
   initialPostgameMedia?: PublicPostgameMediaResponse;
+  initialPreview?: { media: PublicPostgameMediaResponse };
   initialGame?: GameDetail;
 }> | null {
   if (!isValidElement<{
     children?: ReactNode;
     initialPostgameMedia?: PublicPostgameMediaResponse;
-  initialGame?: GameDetail;
+    initialPreview?: { media: PublicPostgameMediaResponse };
+    initialGame?: GameDetail;
   }>(node)) return null;
   if (node.type === type) return node;
 

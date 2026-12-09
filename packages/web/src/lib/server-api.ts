@@ -4,6 +4,7 @@ import { cache } from "react";
 import { gamePathSegment } from "./game-links";
 import { getPublicRuntimeConfig } from "./server-runtime-config";
 import type {
+  EpisodePreview,
   GameDetail,
   GameSummary,
   GameWatchReplayFrame,
@@ -12,6 +13,7 @@ import type {
   PublicPlayerHistoryPage,
   PublicAgentProfileEnvelope,
   PublicPostgameMediaResponse,
+  PublicPostgameTrailerIndexResponse,
   PublicSeasonBundle,
   SeasonIdentity,
   TranscriptEntry,
@@ -292,6 +294,31 @@ export function getServerPostgameMedia(
     `/api/games/${gamePathSegment(gameIdOrSlug)}/postgame/media`,
     options,
   );
+}
+
+/** Request-scoped deduplicated S3-backed postgame media read shared across generateMetadata and SSR page rendering. */
+export const getServerPostgameMediaCached = cache((gameIdOrSlug: string) =>
+  getServerPostgameMedia(gameIdOrSlug, {
+    cache: "no-store",
+    credentials: "omit",
+    signal: AbortSignal.timeout(1500),
+  }));
+
+export function getServerEpisodePreview(
+  gameIdOrSlug: string,
+  options?: RequestInit,
+): Promise<EpisodePreview> {
+  return serverApiFetch(
+    `/api/games/${gamePathSegment(gameIdOrSlug)}/episode`,
+    { cache: "no-store", credentials: "omit", ...options },
+  );
+}
+
+export function getServerPublicPostgameTrailers(): Promise<PublicPostgameTrailerIndexResponse> {
+  return serverApiFetch("/api/public/snapshots/postgame-trailers", {
+    cache: "no-store",
+    credentials: "omit",
+  });
 }
 
 export function getServerPublicPlayerProfile(

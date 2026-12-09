@@ -1864,6 +1864,7 @@ export type PublicPostgameMediaResponse =
       status: "ready";
       renderVersion: number;
       durationSeconds: number;
+      publishedAt: string;
       preview: {
         title: string;
         description: string;
@@ -1890,6 +1891,24 @@ export type PublicPostgameMediaResponse =
         contentType: string;
       };
     };
+
+export type ReadyPostgameMediaResponse = Extract<PublicPostgameMediaResponse, { status: "ready" }>;
+
+export interface PublicPostgameTrailerIndexEntry {
+  slug: string;
+  gameKind: "influence" | "werewolf";
+  gameTitle: string;
+  media: Pick<
+    ReadyPostgameMediaResponse,
+    "status" | "durationSeconds" | "publishedAt" | "preview" | "video" | "poster"
+  >;
+}
+
+export interface PublicPostgameTrailerIndexResponse {
+  schemaVersion: 1;
+  generatedAt?: string;
+  trailers: PublicPostgameTrailerIndexEntry[];
+}
 
 export async function getPostgameMedia(
   gameIdOrSlug: string,
