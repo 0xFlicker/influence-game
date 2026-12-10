@@ -63,6 +63,15 @@ export function buildLegacyPlayerCardFrameAncestorsCsp(extraOriginsRaw?: string 
   return `frame-ancestors ${sources.join(" ")}`;
 }
 
+/**
+ * MCP App hosts sandbox `ui://` frames on ephemeral or opaque (`null`) origins.
+ * `/embed/mcp/*` routes are strictly read-only, cookie-free, and omit mutating
+ * controls so broad framing is safe while non-embed routes stay locked down.
+ */
+export function buildMcpEmbedFrameAncestorsCsp(): string {
+  return "frame-ancestors *";
+}
+
 export function isAllowedEmbedParentOrigin(
   origin: string,
   currentOrigin?: string,

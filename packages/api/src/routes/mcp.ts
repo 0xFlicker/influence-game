@@ -20,7 +20,7 @@ import {
   type ProductionGameMcpJsonRpcServer,
 } from "../game-mcp/server.js";
 import {
-  INFLUENCE_MCP_APP_RESOURCE_URI,
+  isInfluenceMcpAppResourceUri,
 } from "../game-mcp/app-resource.js";
 import {
   parseMcpAppProviderId,
@@ -628,7 +628,9 @@ function appResourceUriForRequest(request: JsonRpcRequest | undefined): string |
   if (!request) return undefined;
   if (request.method !== "resources/read") return undefined;
   const params = isRecord(request.params) ? request.params : {};
-  return params.uri === INFLUENCE_MCP_APP_RESOURCE_URI ? INFLUENCE_MCP_APP_RESOURCE_URI : undefined;
+  return typeof params.uri === "string" && isInfluenceMcpAppResourceUri(params.uri)
+    ? params.uri
+    : undefined;
 }
 
 function providerIdHint(c: Context): McpAppProviderId | undefined {

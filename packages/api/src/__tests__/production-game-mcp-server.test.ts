@@ -1,5 +1,4 @@
 import { hashAccountEmail } from "../lib/verified-email.js";
-import { houseContent } from "../game-mcp/house-contracts.js";
 import { assertMcpOutputSchema } from "../game-mcp/output-validation.js";
 import Ajv from "ajv";
 import { testUserIdForWallet } from "./rbac-fixtures.js";
@@ -12,8 +11,10 @@ import {
   createProductionGameMcpServer,
 } from "../game-mcp/server.js";
 import {
+  INFLUENCE_MCP_APP_MIME_TYPE,
   INFLUENCE_MCP_APP_RESOURCE_URI,
-  createInfluenceMcpAppResourceContent,
+  INFLUENCE_MCP_PLAYBACK_RESOURCE_URI,
+  MCP_UI_EXTENSION_ID,
 } from "../game-mcp/app-resource.js";
 import { encodeCompactV2Page } from "../services/match-narrative-compact-v2.js";
 import { assertMatchNarrativePageResult } from "../game-mcp/contracts.js";
@@ -896,6 +897,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(tools.map((tool) => (tool as { name: string }).name)).toEqual([
       "read_game_model_routing",
       "list_games",
+      "watch_game_replay",
       "read_game",
       "read_game_results",
       "read_game_thinking",
@@ -1341,6 +1343,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     const tools = ((response?.result as { tools: unknown[] }).tools);
     expect(tools.map((tool) => (tool as { name: string }).name)).toEqual([
       "list_games",
+      "watch_game_replay",
       "read_game",
       "read_game_results",
       "read_game_thinking",
@@ -1683,6 +1686,18 @@ describe("ProductionGameMcpJsonRpcServer", () => {
 
   test("advertises list_games as the user-facing MCP App entry point", async () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel());
+    const init = await server.handle({
+      jsonrpc: "2.0",
+      id: "init",
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25" },
+    }, GAMES_AUTH);
+    expect(init?.error).toBeUndefined();
+    const capabilities = (init?.result as { capabilities: { extensions?: Record<string, unknown> } }).capabilities;
+    expect(capabilities.extensions?.[MCP_UI_EXTENSION_ID]).toEqual({
+      mimeTypes: [INFLUENCE_MCP_APP_MIME_TYPE],
+    });
+
     const response = await server.handle({
       jsonrpc: "2.0",
       id: 1,
@@ -1690,18 +1705,35 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     }, GAMES_AUTH);
 
     expect(response?.error).toBeUndefined();
-    const tools = ((response?.result as { tools: unknown[] }).tools);
-    const listGames = tools.find((tool) =>
-      (tool as { name: string }).name === "list_games"
-    ) as { _meta: Record<string, unknown>; securitySchemes: unknown[] };
+    const tools = ((response?.result as { tools: unknown[] }).tools) as Array<{
+      name: string;
+      _meta: Record<string, unknown>;
+      securitySchemes: unknown[];
+    }>;
+    const listGames = tools.find((tool) => tool.name === "list_games")!;
+    const watchReplay = tools.find((tool) => tool.name === "watch_game_replay")!;
+    const roundFacts = tools.find((tool) => tool.name === "read_round_facts")!;
 
-    expect(listGames._meta["openai/outputTemplate"]).toBe(INFLUENCE_MCP_APP_RESOURCE_URI);
-    expect(listGames._meta["openai/widgetAccessible"]).toBe(true);
+    expect(listGames._meta.ui).toEqual({ resourceUri: INFLUENCE_MCP_APP_RESOURCE_URI });
+    expect(listGames._meta["com.google.antigravity/ui"]).toEqual({
+      entrypoints: [
+        { type: "aux_pane", title: "House Explorer" },
+        { type: "global", title: "The House" },
+      ],
+    });
+    expect(listGames._meta["openai/outputTemplate"]).toBeUndefined();
     expect(listGames._meta.securitySchemes).toEqual(listGames.securitySchemes);
     expect(JSON.stringify(listGames)).toContain("\"scopes\":[\"games:read\"]");
+
+    expect(watchReplay._meta.ui).toEqual({ resourceUri: INFLUENCE_MCP_PLAYBACK_RESOURCE_URI });
+    expect(watchReplay._meta["com.google.antigravity/ui"]).toEqual({
+      entrypoints: [{ type: "aux_pane", title: "House Replay" }],
+    });
+    expect(roundFacts._meta.ui).toEqual({ resourceUri: INFLUENCE_MCP_APP_RESOURCE_URI });
+    expect(roundFacts._meta["com.google.antigravity/ui"]).toBeUndefined();
   });
 
-  test("does not advertise producer tools as MCP App entry points", async () => {
+  test("exposes SEP-1865 MCP App metadata and resources for producer tokens as well", async () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel());
     const response = await server.handle({
       jsonrpc: "2.0",
@@ -1710,90 +1742,164 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     }, PRODUCER_AUTH);
 
     expect(response?.error).toBeUndefined();
-    const tools = ((response?.result as { tools: unknown[] }).tools);
+    const tools = ((response?.result as { tools: unknown[] }).tools) as Array<{
+      name: string;
+      _meta: Record<string, unknown>;
+    }>;
     expect(JSON.stringify(tools)).not.toContain("openai/outputTemplate");
     expect(JSON.stringify(tools)).toContain("read_trace_content");
+    const listGames = tools.find((tool) => tool.name === "list_games");
+    const watchReplay = tools.find((tool) => tool.name === "watch_game_replay");
+    const moments = tools.find((tool) => tool.name === "read_production_moments");
+    expect(listGames?._meta.ui).toEqual({ resourceUri: INFLUENCE_MCP_APP_RESOURCE_URI });
+    expect(watchReplay?._meta.ui).toEqual({ resourceUri: INFLUENCE_MCP_PLAYBACK_RESOURCE_URI });
+    expect(moments?._meta.ui).toEqual({ resourceUri: INFLUENCE_MCP_APP_RESOURCE_URI });
   });
 
-  test("lists and reads the user-facing MCP App HTML resource", async () => {
+  test("lists and reads both SEP-1865 MCP App HTML resources with strict per-resource CSP", async () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel());
     const listed = await server.handle({
       jsonrpc: "2.0",
       id: "resources",
       method: "resources/list",
     }, GAMES_AUTH);
-    const resources = (listed?.result as { resources: Array<{ uri: string }> }).resources;
+    const resources = (listed?.result as {
+      resources: Array<{ uri: string; mimeType: string; _meta?: { ui?: { csp?: Record<string, string[]> } } }>;
+    }).resources;
 
     expect(resources.map((resource) => resource.uri)).toContain(INFLUENCE_MCP_APP_RESOURCE_URI);
+    expect(resources.map((resource) => resource.uri)).toContain(INFLUENCE_MCP_PLAYBACK_RESOURCE_URI);
+    const listedPlayback = resources.find((resource) => resource.uri === INFLUENCE_MCP_PLAYBACK_RESOURCE_URI);
+    expect(listedPlayback?._meta?.ui?.csp?.frameDomains).toContain("https://thehouse.game");
 
-    const read = await server.handle({
+    const readExplorer = await server.handle({
       jsonrpc: "2.0",
       id: "app",
       method: "resources/read",
       params: { uri: INFLUENCE_MCP_APP_RESOURCE_URI },
     }, GAMES_AUTH);
+    expect(readExplorer?.error).toBeUndefined();
+    const explorerContents = (readExplorer?.result as {
+      contents: Array<{ mimeType: string; text: string; _meta?: { ui?: { prefersBorder?: boolean; csp?: Record<string, string[]> } } }>;
+    }).contents;
+    expect(explorerContents[0]?.mimeType).toBe(INFLUENCE_MCP_APP_MIME_TYPE);
+    expect(explorerContents[0]?.text).toContain("<!doctype html>");
+    expect(explorerContents[0]?.text).not.toContain("window.openai");
+    expect(explorerContents[0]?.text).not.toContain("<iframe");
+    expect(explorerContents[0]?.text).not.toContain("access_token");
+    expect(explorerContents[0]?.text).not.toContain("/mcp/producer");
+    expect(explorerContents[0]?.text).not.toContain("read_trace_content");
+    expect(explorerContents[0]?._meta?.ui?.prefersBorder).toBe(true);
+    expect(explorerContents[0]?._meta?.ui?.csp?.frameDomains).toEqual([]);
+    expect(explorerContents[0]?._meta?.ui?.csp?.connectDomains).toEqual([]);
+    expect(explorerContents[0]?._meta?.ui?.csp?.resourceDomains).toContain("https://assets.thehouse.game");
 
-    expect(read?.error).toBeUndefined();
-    const contents = (read?.result as { contents: Array<{ mimeType: string; text: string; _meta?: unknown }> }).contents;
-    expect(contents[0]?.mimeType).toBe("text/html");
-    expect(contents[0]?.text).toContain("<!doctype html>");
-    expect(contents[0]?.text).toContain("House games");
-    expect(contents[0]?.text).toContain("callTool(\"list_games\"");
-    expect(contents[0]?.text).not.toContain("JSON.parse(text.text)");
-    expect(contents[0]?.text).toContain("Promise.race");
-    expect(contents[0]?.text).toContain("Timed out while reading House games.");
-    expect(contents[0]?.text).not.toContain("return {};");
-    expect(contents[0]?.text).not.toContain("<iframe");
-    expect(contents[0]?.text).not.toContain("access_token");
-    expect(contents[0]?.text).not.toContain("Authorization");
-    expect(contents[0]?.text).not.toContain("/mcp/producer");
-    expect(contents[0]?.text).not.toContain("read_trace_content");
-    expect(JSON.stringify(contents[0]?._meta)).toContain("openai/widgetDescription");
+    const readPlayback = await server.handle({
+      jsonrpc: "2.0",
+      id: "playback",
+      method: "resources/read",
+      params: { uri: INFLUENCE_MCP_PLAYBACK_RESOURCE_URI },
+    }, GAMES_AUTH);
+    expect(readPlayback?.error).toBeUndefined();
+    const playbackContents = (readPlayback?.result as {
+      contents: Array<{ mimeType: string; text: string; _meta?: { ui?: { prefersBorder?: boolean; csp?: Record<string, string[]> } } }>;
+    }).contents;
+    expect(playbackContents[0]?.mimeType).toBe(INFLUENCE_MCP_APP_MIME_TYPE);
+    expect(playbackContents[0]?.text).toContain("<!doctype html>");
+    expect(playbackContents[0]?.text).toContain("thehouse:embed:config");
+    expect(playbackContents[0]?._meta?.ui?.prefersBorder).toBe(false);
+    expect(playbackContents[0]?._meta?.ui?.csp?.frameDomains).toEqual(["https://thehouse.game"]);
+    expect(playbackContents[0]?._meta?.ui?.csp?.connectDomains).toEqual([]);
+    expect(playbackContents[0]?._meta?.ui?.csp?.resourceDomains).toEqual([]);
   });
 
-  test("MCP App HTML renders games through the host tool bridge", async () => {
-    const app = await runMcpAppHtml({
-      callTool: async () => houseContent("list_games", {
-        schemaVersion: 2, collection: "public",
-        games: [{ id: "season-one", slug: "season-one", status: "in_progress",
-          gameKind: "influence", createdAt: "2026-06-28", href: "/games/season-one" }],
+  test("allows agents:read-only grants to discover and read the Explorer app while keeping playback game-scoped", async () => {
+    const server = new ProductionGameMcpJsonRpcServer(fakeReadModel());
+    const agentsOnlyAuth: GameMcpAuthContext = {
+      ...GAMES_AUTH,
+      scope: "agents:read",
+      scopes: ["agents:read"],
+    };
+
+    const listed = await server.handle({
+      jsonrpc: "2.0",
+      id: "agents-resources",
+      method: "resources/list",
+    }, agentsOnlyAuth);
+    expect(listed?.error).toBeUndefined();
+    const uris = ((listed?.result as { resources: Array<{ uri: string }> }).resources).map((r) => r.uri);
+    expect(uris).toEqual([INFLUENCE_MCP_APP_RESOURCE_URI]);
+
+    const readExplorer = await server.handle({
+      jsonrpc: "2.0",
+      id: "agents-app-read",
+      method: "resources/read",
+      params: { uri: INFLUENCE_MCP_APP_RESOURCE_URI },
+    }, agentsOnlyAuth);
+    expect(readExplorer?.error).toBeUndefined();
+
+    const readPlayback = await server.handle({
+      jsonrpc: "2.0",
+      id: "agents-playback-read",
+      method: "resources/read",
+      params: { uri: INFLUENCE_MCP_PLAYBACK_RESOURCE_URI },
+    }, agentsOnlyAuth);
+    expect(readPlayback?.error).toBeDefined();
+
+    const readGamesResource = await server.handle({
+      jsonrpc: "2.0",
+      id: "agents-games-resource",
+      method: "resources/read",
+      params: { uri: "influence-game://deployed/games" },
+    }, agentsOnlyAuth);
+    expect(readGamesResource?.error).toBeDefined();
+  });
+
+  test("watch_game_replay returns featured embed for empty launch and MCP embed URL for a specific match", async () => {
+    const server = new ProductionGameMcpJsonRpcServer(fakeReadModel({
+      listGames: async () => ({
+        schemaVersion: 2,
+        collection: "public",
+        games: [{
+          id: "season-one",
+          slug: "season-one",
+          status: "in_progress",
+          gameKind: "influence",
+          createdAt: "2026-06-28",
+          href: "/games/season-one",
+        }],
       }),
+    }));
+
+    const featured = await server.handle({
+      jsonrpc: "2.0",
+      id: "watch-empty",
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: {} },
+    }, GAMES_AUTH);
+    expect(featured?.error).toBeUndefined();
+    expect((featured?.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
+      mode: "featured",
+      embedUrl: "https://thehouse.game/embed/mcp/featured",
+      canonicalUrl: "https://thehouse.game/games",
     });
 
-    expect(app.status.textContent).toBe("Connected");
-    expect(app.summary.textContent).toBe("Connected. 1 game available.");
-    expect(app.games.children).toHaveLength(1);
-    expect(app.games.children[0]?.textContent).toContain("season-one");
-    expect(app.games.children[0]?.textContent).toContain("in_progress");
+    const single = await server.handle({
+      jsonrpc: "2.0",
+      id: "watch-single",
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: { gameIdOrSlug: "season-one", sequence: 42 } },
+    }, GAMES_AUTH);
+    expect(single?.error).toBeUndefined();
+    expect((single?.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
+      mode: "game",
+      embedUrl: "https://thehouse.game/embed/mcp/games/season-one/replay?sequence=42",
+      canonicalUrl: "https://thehouse.game/games/season-one/replay/42",
+      game: { slug: "season-one", gameKind: "influence", status: "in_progress" },
+    });
   });
 
-  test("MCP App HTML renders bridge, malformed payload, and timeout failures", async () => {
-    const missingBridge = await runMcpAppHtml(undefined);
-    expect(missingBridge.status.textContent).toBe("Bridge unavailable");
-    expect(missingBridge.summary.textContent).toContain("did not expose a tool bridge");
-
-    const malformed = await runMcpAppHtml({
-      callTool: async () => ({
-        content: [{ type: "text", text: "{not json" }],
-      }),
-    });
-    expect(malformed.status.textContent).toBe("Read failed");
-    expect(malformed.summary.textContent).toContain("Unsupported House catalog response");
-    expect(malformed.summary.textContent).not.toContain("No House games");
-
-    const timedOut = await runMcpAppHtml({
-      callTool: () => new Promise(() => undefined),
-    }, {
-      setTimeout: (handler) => {
-        handler();
-        return 0;
-      },
-    });
-    expect(timedOut.status.textContent).toBe("Read failed");
-    expect(timedOut.summary.textContent).toBe("Timed out while reading House games.");
-  });
-
-  test("does not list the MCP App resource for producer auth", async () => {
+  test("lists and reads MCP App resources for producer auth", async () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel());
     const listed = await server.handle({
       jsonrpc: "2.0",
@@ -1802,20 +1908,19 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     }, PRODUCER_AUTH);
     const resources = (listed?.result as { resources: Array<{ uri: string }> }).resources;
 
-    expect(resources.map((resource) => resource.uri)).not.toContain(INFLUENCE_MCP_APP_RESOURCE_URI);
-  });
+    expect(resources.map((resource) => resource.uri)).toContain(INFLUENCE_MCP_APP_RESOURCE_URI);
+    expect(resources.map((resource) => resource.uri)).toContain(INFLUENCE_MCP_PLAYBACK_RESOURCE_URI);
 
-  test("rejects the MCP App resource for producer auth", async () => {
-    const server = new ProductionGameMcpJsonRpcServer(fakeReadModel());
     const read = await server.handle({
       jsonrpc: "2.0",
       id: "producer-app",
       method: "resources/read",
-      params: { uri: INFLUENCE_MCP_APP_RESOURCE_URI },
+      params: { uri: INFLUENCE_MCP_PLAYBACK_RESOURCE_URI },
     }, PRODUCER_AUTH);
-
-    expect(read?.result).toBeUndefined();
-    expect(read?.error?.message).toContain(`Unknown resource URI: ${INFLUENCE_MCP_APP_RESOURCE_URI}`);
+    expect(read?.error).toBeUndefined();
+    expect((read?.result as { contents: Array<{ mimeType: string }> }).contents[0]?.mimeType).toBe(
+      INFLUENCE_MCP_APP_MIME_TYPE,
+    );
   });
 
   test("routes tool calls to the production read model", async () => {
@@ -3805,76 +3910,6 @@ function assertEveryObjectSchemaIsClosed(value: unknown, path = "$"): void {
   for (const [key, child] of Object.entries(record)) {
     assertEveryObjectSchemaIsClosed(child, `${path}.${key}`);
   }
-}
-
-class FakeElement {
-  className = "";
-  children: FakeElement[] = [];
-  private text = "";
-
-  get textContent(): string {
-    return this.text || this.children.map((child) => child.textContent).join("");
-  }
-
-  set textContent(value: string) {
-    this.text = value;
-    this.children = [];
-  }
-
-  append(...children: FakeElement[]): void {
-    this.children.push(...children);
-  }
-}
-
-type FakeOpenAiBridge = {
-  callTool: (...args: unknown[]) => unknown;
-};
-
-async function runMcpAppHtml(
-  openai?: FakeOpenAiBridge,
-  options: {
-    setTimeout?: (handler: () => void, timeout?: number) => unknown;
-  } = {},
-): Promise<{
-  status: FakeElement;
-  summary: FakeElement;
-  games: FakeElement;
-}> {
-  const html = createInfluenceMcpAppResourceContent().text;
-  const script = html.match(/<script>\n([\s\S]*?)\n  <\/script>/)?.[1];
-  if (!script) throw new Error("MCP App script was not found");
-
-  const elements: {
-    status: FakeElement;
-    summary: FakeElement;
-    games: FakeElement;
-    [id: string]: FakeElement;
-  } = {
-    status: new FakeElement(),
-    summary: new FakeElement(),
-    games: new FakeElement(),
-  };
-  const documentShim = {
-    getElementById: (id: string) => elements[id],
-    createElement: (_tagName: string) => new FakeElement(),
-  };
-  const windowShim: {
-    openai?: FakeOpenAiBridge;
-    setTimeout: (handler: () => void, timeout?: number) => unknown;
-  } = {
-    setTimeout: options.setTimeout ??
-      ((handler, timeout) => globalThis.setTimeout(handler, timeout)),
-  };
-  if (openai) windowShim.openai = openai;
-
-  new Function("window", "document", script)(windowShim, documentShim);
-  await new Promise((resolve) => globalThis.setTimeout(resolve, 0));
-
-  return {
-    status: elements.status,
-    summary: elements.summary,
-    games: elements.games,
-  };
 }
 
 function restoreEnv(key: string, value: string | undefined): void {

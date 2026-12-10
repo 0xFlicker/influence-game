@@ -1,41 +1,27 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import type { HouseCutsResponse } from "@influence/engine/house-cuts/publication";
-import { serverApiFetch, ServerApiError } from "@/lib/server-api";
-import type { PlayerCardMetadataGame } from "@/lib/player-card";
 import {
   buildCanonicalReplayUrl,
-  parseCutReplayTarget,
-  parseEmbedReplayParams,
+  isEmbedPlayableStatus,
   parseEmbedTheme,
   parseExtraEmbedOrigins,
   type EmbedSearchParams,
+  type EmbedTheme,
 } from "@/lib/embed-contract";
+import {
+  buildEmbedReplayMetadata,
+  canonicalEmbedOrigin,
+  loadEmbedGame,
+  loadEmbedReplayState,
+} from "@/lib/embed-game-loader";
+import { isServerDatabaseWakingError } from "@/lib/server-api";
 import { EmbedReplayShell } from "@/components/watch/embed-replay-shell";
 import { EmbedEmptyState } from "@/components/watch/embed-empty-state";
+import { EmbedLoadingState } from "@/components/watch/embed-loading-state";
+import { EmbedRetryState } from "@/components/watch/embed-retry-state";
 
 export const dynamic = "force-dynamic";
-
-function canonicalOrigin(): string {
-  const configured = process.env.WEB_BASE_URL?.trim();
-  return configured ? configured.replace(/\/+$/, "") : "https://thehouse.game";
-}
-
-async function loadPublicEmbedGame(slug: string): Promise<PlayerCardMetadataGame | null> {
-  try {
-    const game = await serverApiFetch<PlayerCardMetadataGame>(
-      `/api/game-entries/${encodeURIComponent(slug)}/card?view=metadata`,
-      { cache: "no-store" },
-    );
-    if (game.visibility !== "public") return null;
-    return game;
-  } catch (error) {
-    if (error instanceof ServerApiError && [401, 403, 404].includes(error.status)) {
-      return null;
-    }
-    throw error;
-  }
-}
 
 export async function generateMetadata({
   params,
@@ -43,50 +29,48 @@ export async function generateMetadata({
   params: Promise<{ slug: string }>;
 }): Promise<Metadata> {
   const { slug } = await params;
-  try {
-    const game = await loadPublicEmbedGame(slug);
-    if (!game) {
-      return {
-        title: "Replay unavailable — The House",
-        robots: { index: false, follow: false },
-      };
-    }
-    const kindLabel = game.gameKind === "werewolf" ? "Werewolf" : "Influence";
-    return {
-      title: `${game.title} — ${kindLabel} · The House`,
-      robots: { index: false, follow: false },
-    };
-  } catch {
-    return {
-      title: "Replay — The House",
-      robots: { index: false, follow: false },
-    };
-  }
+  return buildEmbedReplayMetadata(slug);
 }
 
-export default async function EmbedGameReplayPage({
-  params,
-  searchParams,
+async function EmbedGameReplayContent({
+  slug,
+  search,
+  fallbackTheme,
 }: {
-  params: Promise<{ slug: string }>;
-  searchParams: Promise<EmbedSearchParams>;
+  slug: string;
+  search: EmbedSearchParams;
+  fallbackTheme: EmbedTheme;
 }) {
-  const [{ slug }, search] = await Promise.all([params, searchParams]);
-  const fallbackTheme = parseEmbedTheme(search.theme);
-  const game = await loadPublicEmbedGame(slug);
+  const origin = canonicalEmbedOrigin();
+  let game;
+  try {
+    game = await loadEmbedGame(slug);
+  } catch (error) {
+    if (isServerDatabaseWakingError(error)) {
+      return (
+        <EmbedRetryState
+          waking
+          theme={fallbackTheme}
+          canonicalHref={`${origin}/games/${encodeURIComponent(slug)}`}
+          canonicalLabel="Open on The House ↗"
+        />
+      );
+    }
+    throw error;
+  }
+
   if (!game) {
     notFound();
   }
 
-  const origin = canonicalOrigin();
   const canonicalFallbackHref = buildCanonicalReplayUrl(origin, game.slug, game.gameKind);
 
-  if (game.status !== "completed") {
+  if (!isEmbedPlayableStatus(game.status)) {
     return (
       <EmbedEmptyState
         eyebrow={game.gameKind === "werewolf" ? "Werewolf · The House" : "Influence · The House"}
         title="Replay not ready yet"
-        description="Only completed public matches can be watched inside this embed."
+        description="This match has not started yet. Check back once gameplay begins."
         theme={fallbackTheme}
         canonicalHref={`${origin}/games/${encodeURIComponent(game.slug)}`}
         canonicalLabel="Open on The House ↗"
@@ -94,9 +78,9 @@ export default async function EmbedGameReplayPage({
     );
   }
 
-  let parsed;
+  let loaded;
   try {
-    parsed = parseEmbedReplayParams(search, game.gameKind);
+    loaded = await loadEmbedReplayState(game, search);
   } catch (error) {
     return (
       <EmbedEmptyState
@@ -111,48 +95,43 @@ export default async function EmbedGameReplayPage({
     );
   }
 
-  let cutsResponse: HouseCutsResponse | null = null;
-  try {
-    cutsResponse = await serverApiFetch<HouseCutsResponse>(
-      `/api/games/${encodeURIComponent(game.slug)}/cuts?audience=${encodeURIComponent(parsed.audience)}`,
-      {
-        cache: "no-store",
-        signal: AbortSignal.timeout(4000),
-      },
-    );
-  } catch {
-    cutsResponse = null;
-  }
-
-  const initialCuts = cutsResponse?.publication?.cuts ?? [];
-  const matchedCut = parsed.cutId
-    ? initialCuts.find(cut => cut.id === parsed.cutId)
-    : undefined;
-  const cutTarget = matchedCut
-    ? parseCutReplayTarget(matchedCut.replayHref, game.gameKind)
-    : null;
-
-  const startSequence =
-    parsed.startSequence ?? (game.gameKind === "influence" ? cutTarget?.sequence : undefined);
-  const startCursor =
-    parsed.startCursor ?? (game.gameKind === "werewolf" ? cutTarget?.cursor : undefined);
-  const startCue = parsed.share?.cue ?? cutTarget?.cue;
-
   return (
     <EmbedReplayShell
       game={game}
-      initialAudience={parsed.audience}
-      initialTheme={parsed.theme}
-      initialView={parsed.view}
-      cutsMode={parsed.cutsMode}
-      initialCutId={matchedCut?.id}
-      initialCuts={initialCuts}
-      startSequence={startSequence}
-      startCursor={startCursor}
-      startStep={parsed.startStep}
-      startCue={startCue}
+      initialAudience={loaded.parsed.audience}
+      initialTheme={loaded.parsed.theme}
+      initialView={loaded.parsed.view}
+      cutsMode={loaded.parsed.cutsMode}
+      initialCutId={loaded.matchedCut?.id}
+      initialCuts={loaded.initialCuts}
+      startSequence={loaded.startSequence}
+      startCursor={loaded.startCursor}
+      startStep={loaded.startStep}
+      startCue={loaded.startCue}
       canonicalOrigin={origin}
       extraAllowedOrigins={parseExtraEmbedOrigins(process.env.EMBED_FRAME_ANCESTORS)}
+      embedSurface="web"
     />
+  );
+}
+
+export default async function EmbedGameReplayPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ slug: string }>;
+  searchParams: Promise<EmbedSearchParams>;
+}) {
+  const [{ slug }, search] = await Promise.all([params, searchParams]);
+  const fallbackTheme = parseEmbedTheme(search.theme);
+
+  return (
+    <Suspense fallback={<EmbedLoadingState theme={fallbackTheme} />}>
+      <EmbedGameReplayContent
+        slug={slug}
+        search={search}
+        fallbackTheme={fallbackTheme}
+      />
+    </Suspense>
   );
 }

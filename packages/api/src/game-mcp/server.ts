@@ -22,7 +22,12 @@ import { readHouseGameRetrospective, type RetrospectiveReadInput } from "../serv
 import { resumeHouseGameRetrospective, type HouseRetrospectiveResumeInput } from "../services/house-retrospective-recovery.js";
 import { houseContent, houseInputSchemas, houseOutputSchemas, isHouseTool, validateHouseInput } from "./house-contracts.js";
 import { assertMcpToolResult } from "./output-validation.js";
-import { HouseInspectionError, type HouseCollection } from "../services/house-game-access.js";
+import {
+  HouseInspectionError,
+  resolveHouseSpectatorGame,
+  type HouseCollection,
+} from "../services/house-game-access.js";
+import { storedGameVisibility } from "../services/game-visibility.js";
 import { readHouseGame, readHouseGameThinking, readHouseInspectionResults, type HouseInspectionInput, type HouseThinkingInput } from "../services/house-game-inspection.js";
 import { GenerationAdmissionError, generationContacts } from "../services/generation-admission-error.js";
 import { ModerationError } from "../services/moderation-intake.js";
@@ -56,10 +61,17 @@ import type {
   CognitiveArtifactType,
 } from "../db/schema.js";
 import {
+  INFLUENCE_MCP_APP_MIME_TYPE,
   INFLUENCE_MCP_APP_RESOURCE_URI,
+  INFLUENCE_MCP_PLAYBACK_RESOURCE_URI,
+  MCP_UI_EXTENSION_ID,
   createInfluenceMcpAppResource,
   createInfluenceMcpAppResourceContent,
-  createInfluenceMcpAppToolMeta,
+  createInfluenceMcpAppResources,
+  createInfluenceMcpExplorerEntrypointToolMeta,
+  createInfluenceMcpExplorerInlineToolMeta,
+  createInfluenceMcpPlaybackToolMeta,
+  resolveMcpAppWebOrigin,
 } from "./app-resource.js";
 import {
   getGameMcpRules,
@@ -290,6 +302,11 @@ export class ProductionGameMcpJsonRpcServer {
         capabilities: {
           resources: {},
           tools: {},
+          extensions: {
+            [MCP_UI_EXTENSION_ID]: {
+              mimeTypes: [INFLUENCE_MCP_APP_MIME_TYPE],
+            },
+          },
         },
         serverInfo: {
           name: "the-house",
@@ -328,28 +345,38 @@ export class ProductionGameMcpJsonRpcServer {
     }
 
     if (method === "resources/list") {
-      const resources = canReadGames(auth)
-        ? [
+      if (canReadGames(auth)) {
+        return {
+          resources: [
             {
               uri: "influence-game://deployed/games",
-              name: isProducer ? "House games" : "House games",
+              name: "House games",
               mimeType: "application/json",
             },
-          ]
-        : [];
-      return {
-        resources: isProducer || !hasScope(auth, "games:read")
-          ? resources
-          : [...resources, createInfluenceMcpAppResource()],
-      };
+            ...createInfluenceMcpAppResources(),
+          ],
+        };
+      }
+      if (hasScope(auth, "agents:read")) {
+        return {
+          resources: [createInfluenceMcpAppResource()],
+        };
+      }
+      return { resources: [] };
     }
 
     if (method === "resources/read") {
       const uri = String(asRecord(params).uri ?? "");
-      if (!isProducer && uri === INFLUENCE_MCP_APP_RESOURCE_URI) {
-        requireScopes(auth, ["games:read"]);
+      if (uri === INFLUENCE_MCP_APP_RESOURCE_URI) {
+        requireAnyScope(auth, ["games:read", "agents:read", "producer"]);
         return {
-          contents: [createInfluenceMcpAppResourceContent()],
+          contents: [createInfluenceMcpAppResourceContent(uri)],
+        };
+      }
+      if (uri === INFLUENCE_MCP_PLAYBACK_RESOURCE_URI) {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        return {
+          contents: [createInfluenceMcpAppResourceContent(uri)],
         };
       }
       if (uri !== "influence-game://deployed/games") {
@@ -426,6 +453,10 @@ export class ProductionGameMcpJsonRpcServer {
           if(error instanceof HouseInspectionError) return houseContent(name,{schemaVersion:1,status:error.code,message:error.message});
           throw error;
         }
+      }
+      if (name === "watch_game_replay") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        return await this.executeWatchGameReplay(auth, args);
       }
       if (name === "list_seasons") {
         requireAnyScope(auth, ["games:read", "producer"]);
@@ -770,6 +801,187 @@ export class ProductionGameMcpJsonRpcServer {
     throw new Error(`Unsupported MCP method: ${method}`);
   }
 
+  private async executeWatchGameReplay(
+    auth: GameMcpAuthContext,
+    args: Record<string, unknown>,
+  ): Promise<{ structuredContent: unknown; content: Array<{ type: "text"; text: string }> }> {
+    const webOrigin = resolveMcpAppWebOrigin();
+    const gameIdOrSlug = optionalString(args, "gameIdOrSlug");
+    const requestedAudience = optionalString(args, "audience");
+    const cutId = optionalString(args, "cutId");
+    const sequence = optionalNumber(args, "sequence");
+    const cursor = optionalNumber(args, "cursor");
+    const step = optionalNumber(args, "step");
+    const cue = optionalString(args, "cue");
+    const thinking = optionalBoolean(args, "thinking");
+
+    const catalog = await this.readModel.listGames(auth, 8, "public");
+    const recentGames = (catalog.games ?? [])
+      .filter((g) => g.status !== "waiting")
+      .slice(0, 8)
+      .map((g) => ({
+        slug: g.slug,
+        title: g.slug,
+        gameKind: g.gameKind,
+        status: g.status,
+      }));
+
+    if (!gameIdOrSlug) {
+      const embedUrl = `${webOrigin}/embed/mcp/featured`;
+      const canonicalUrl = `${webOrigin}/games`;
+      const payload = {
+        mode: "featured" as const,
+        webOrigin,
+        embedUrl,
+        canonicalUrl,
+        cuts: [],
+        recentGames,
+      };
+      return {
+        structuredContent: payload,
+        content: [{
+          type: "text",
+          text: `Featured House replays ready (${recentGames.length} recent matches). Browse on The House: ${canonicalUrl}`,
+        }],
+      };
+    }
+
+    let resolvedGame: {
+      id: string;
+      slug: string;
+      title: string;
+      gameKind: "influence" | "werewolf";
+      status: string;
+      visibility: string;
+    } | null = null;
+
+    if (this.db) {
+      try {
+        const dbGame = await resolveHouseSpectatorGame(this.db, gameIdOrSlug);
+        resolvedGame = {
+          id: dbGame.id,
+          slug: dbGame.slug,
+          title: dbGame.slug,
+          gameKind: dbGame.gameKind === "werewolf" ? "werewolf" : "influence",
+          status: dbGame.status,
+          visibility: storedGameVisibility(dbGame.config),
+        };
+      } catch (error) {
+        if (!(error instanceof HouseInspectionError)) throw error;
+      }
+    } else {
+      const matched = (catalog.games ?? []).find(
+        (g) => g.id === gameIdOrSlug || g.slug === gameIdOrSlug,
+      );
+      if (matched) {
+        resolvedGame = {
+          id: matched.id,
+          slug: matched.slug,
+          title: matched.slug,
+          gameKind: matched.gameKind === "werewolf" ? "werewolf" : "influence",
+          status: matched.status,
+          visibility: "public",
+        };
+      }
+    }
+
+    if (!resolvedGame) {
+      const canonicalUrl = `${webOrigin}/games`;
+      const payload = {
+        mode: "unavailable" as const,
+        webOrigin,
+        embedUrl: `${webOrigin}/embed/mcp/featured`,
+        canonicalUrl,
+        message: `Match "${gameIdOrSlug}" is unavailable, hidden, or does not exist.`,
+        cuts: [],
+        recentGames,
+      };
+      return {
+        structuredContent: payload,
+        content: [{ type: "text", text: payload.message }],
+      };
+    }
+
+    const audience =
+      resolvedGame.gameKind === "werewolf"
+        ? (requestedAudience === "omniscient" ? "omniscient" : "mystery")
+        : "public";
+
+    const embedParams = new URLSearchParams();
+    if (resolvedGame.gameKind === "werewolf") {
+      embedParams.set("audience", audience);
+      if (cursor !== undefined) embedParams.set("cursor", String(cursor));
+      if (step !== undefined) embedParams.set("step", String(step));
+    } else if (sequence !== undefined) {
+      embedParams.set("sequence", String(sequence));
+    } else if (step !== undefined) {
+      embedParams.set("step", String(step));
+    }
+    if (cutId) embedParams.set("cut", cutId);
+    if (cue) embedParams.set("cue", cue);
+    if (thinking !== undefined) embedParams.set("thinking", thinking ? "1" : "0");
+
+    const encodedSlug = encodeURIComponent(resolvedGame.slug);
+    const querySuffix = embedParams.toString() ? `?${embedParams.toString()}` : "";
+    const embedUrl = `${webOrigin}/embed/mcp/games/${encodedSlug}/replay${querySuffix}`;
+    const canonicalUrl =
+      resolvedGame.gameKind === "werewolf"
+        ? `${webOrigin}/games/${encodedSlug}/replay?audience=${audience}${cursor !== undefined ? `&cursor=${cursor}` : ""}${cue ? `&cue=${encodeURIComponent(cue)}` : ""}`
+        : `${webOrigin}/games/${encodedSlug}/replay${sequence !== undefined ? `/${sequence}` : ""}${cue ? `?cue=${encodeURIComponent(cue)}` : ""}`;
+
+    if (resolvedGame.status === "waiting") {
+      const payload = {
+        mode: "unavailable" as const,
+        webOrigin,
+        embedUrl,
+        canonicalUrl: `${webOrigin}/games/${encodedSlug}`,
+        message: `Match "${resolvedGame.slug}" has not started yet.`,
+        game: resolvedGame,
+        audience,
+        cuts: [],
+        recentGames,
+      };
+      return {
+        structuredContent: payload,
+        content: [{ type: "text", text: `${payload.message} ${payload.canonicalUrl}` }],
+      };
+    }
+
+    let cuts: Array<{ id: string; title: string; angle?: string }> = [];
+    if (this.db && resolvedGame.status === "completed") {
+      try {
+        const cutsResponse = await readHouseCuts(this.db, resolvedGame.slug, audience);
+        cuts = (cutsResponse?.publication?.cuts ?? []).map((cut) => ({
+          id: cut.id,
+          title: cut.title,
+          ...(cut.angle ? { angle: cut.angle } : {}),
+        }));
+      } catch {
+        cuts = [];
+      }
+    }
+
+    const payload = {
+      mode: "game" as const,
+      webOrigin,
+      embedUrl,
+      canonicalUrl,
+      game: resolvedGame,
+      audience,
+      ...(cutId ? { activeCutId: cutId } : {}),
+      cuts,
+      recentGames,
+    };
+
+    return {
+      structuredContent: payload,
+      content: [{
+        type: "text",
+        text: `Replay ready for ${resolvedGame.slug} (${resolvedGame.gameKind}, ${resolvedGame.status}). Watch on The House: ${canonicalUrl}`,
+      }],
+    };
+  }
+
   private requireManagementDb(): DrizzleDB {
     if (!this.db) {
       throw new Error("MCP management tools require a database connection");
@@ -892,6 +1104,7 @@ function productionGameMcpTools(
 
   if (sharedGameReadVariant) {
     const gameReadScopes: McpOAuthScope[] = [sharedGameReadVariant];
+    const explorerInlineMeta = createInfluenceMcpExplorerInlineToolMeta();
     tools.push(
     tool({
       name: "list_games",
@@ -901,7 +1114,25 @@ function productionGameMcpTools(
       outputSchema: houseOutputSchemas.list_games,
       scopes: gameReadScopes,
       readOnlyHint: true,
-      appMeta: includeProducerVariant ? undefined : createInfluenceMcpAppToolMeta(),
+      appMeta: createInfluenceMcpExplorerEntrypointToolMeta(),
+    }),
+    tool({
+      name: "watch_game_replay",
+      title: "Watch a House match replay",
+      description: "Open an embedded Influence or Werewolf match replay (public or unlisted, completed or in-progress) with optional House Cut, audience, sequence, cursor, or cue deep-link. Omit gameIdOrSlug to open the featured replays showcase.",
+      properties: {
+        gameIdOrSlug: { type: "string" },
+        audience: { type: "string", enum: ["public", "mystery", "omniscient"] },
+        cutId: { type: "string" },
+        sequence: { type: "integer", minimum: 0 },
+        cursor: { type: "integer", minimum: 1 },
+        step: { type: "integer", minimum: 0 },
+        cue: { type: "string" },
+        thinking: { type: "boolean" },
+      },
+      scopes: gameReadScopes,
+      readOnlyHint: true,
+      appMeta: createInfluenceMcpPlaybackToolMeta(),
     }),
     tool({
       name: "read_game",
@@ -910,6 +1141,7 @@ function productionGameMcpTools(
       inputSchema: houseInputSchemas.read_game,
       outputSchema: houseOutputSchemas.read_game,
       scopes: gameReadScopes, readOnlyHint: true,
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_game_results",
@@ -918,6 +1150,7 @@ function productionGameMcpTools(
       inputSchema: houseInputSchemas.read_game_results,
       outputSchema: houseOutputSchemas.read_game_results,
       scopes: gameReadScopes, readOnlyHint: true,
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_game_thinking",
@@ -953,6 +1186,7 @@ function productionGameMcpTools(
       properties: {},
       scopes: gameReadScopes,
       readOnlyHint: true,
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_player_profile",
@@ -962,6 +1196,7 @@ function productionGameMcpTools(
       scopes: gameReadScopes,
       readOnlyHint: true,
       outputSchema: PUBLIC_PLAYER_PROFILE_TOOL_OUTPUT_SCHEMA,
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_season_standings",
@@ -971,6 +1206,7 @@ function productionGameMcpTools(
       required: ["seasonIdOrSlug"],
       scopes: gameReadScopes,
       readOnlyHint: true,
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_season_game_receipts",
@@ -1017,6 +1253,7 @@ function productionGameMcpTools(
       scopes: gameReadScopes,
       readOnlyHint: true,
       outputSchema: postgameOutputSchema("gameBrief"),
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_jury_breakdown",
@@ -1030,6 +1267,7 @@ function productionGameMcpTools(
       scopes: gameReadScopes,
       readOnlyHint: true,
       outputSchema: postgameOutputSchema("juryBreakdown"),
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_player_game_summary",
@@ -1057,6 +1295,7 @@ function productionGameMcpTools(
       scopes: gameReadScopes,
       readOnlyHint: true,
       outputSchema: postgameOutputSchema("turningPoints"),
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_projection",
@@ -1083,6 +1322,7 @@ function productionGameMcpTools(
       scopes: gameReadScopes,
       readOnlyHint: true,
       outputSchema: roundFactsOutputSchema(),
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "read_agent_alliances",
@@ -1100,6 +1340,7 @@ function productionGameMcpTools(
       required: ["gameIdOrSlug"],
       scopes: gameReadScopes,
       readOnlyHint: true,
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "filter_events",
@@ -1142,6 +1383,7 @@ function productionGameMcpTools(
       required: ["gameIdOrSlug", "player"],
       scopes: gameReadScopes,
       readOnlyHint: true,
+      appMeta: explorerInlineMeta,
     }),
     tool({
       name: "list_cognitive_artifacts",
@@ -1208,6 +1450,7 @@ function productionGameMcpTools(
       inputSchema: editorialInputSchemas.read_production_moments,
       outputSchema: editorialOutputSchemas.read_production_moments,
       scopes: ["producer"], readOnlyHint: true,
+      appMeta: createInfluenceMcpExplorerInlineToolMeta(),
     }),
     tool({
       name: "update_production_moment_tags",
@@ -1235,6 +1478,7 @@ function productionGameMcpTools(
       inputSchema: renderReadInput,
       outputSchema: renderReadOutputs.get_production_render,
       scopes: ["producer"], readOnlyHint: true,
+      appMeta: createInfluenceMcpExplorerInlineToolMeta(),
     }),
     tool({
       name: "get_production_render_download",
@@ -1272,6 +1516,7 @@ function productionGameMcpTools(
       outputSchema: productionMediaOutputs.list_production_scenes,
       scopes: productionMediaScopes,
       readOnlyHint: true, destructiveHint: false, idempotentHint: true,
+      appMeta: createInfluenceMcpExplorerInlineToolMeta(),
     }),
     tool({
       name: "read_production_scene",
@@ -1281,6 +1526,7 @@ function productionGameMcpTools(
       outputSchema: productionMediaOutputs.read_production_scene,
       scopes: productionMediaScopes,
       readOnlyHint: true, destructiveHint: false, idempotentHint: true,
+      appMeta: createInfluenceMcpExplorerInlineToolMeta(),
     }),
     tool({
       name: "generate_production_image",
@@ -1606,6 +1852,7 @@ function userAgentReadTools(): GameMcpToolDescriptor[] {
       },
       scopes: ["agents:read"],
       readOnlyHint: true,
+      appMeta: createInfluenceMcpExplorerInlineToolMeta(),
     }),
     tool({
       name: "get_agent",
@@ -1617,6 +1864,7 @@ function userAgentReadTools(): GameMcpToolDescriptor[] {
       required: ["agentId"],
       scopes: ["agents:read"],
       readOnlyHint: true,
+      appMeta: createInfluenceMcpExplorerInlineToolMeta(),
     }),
     tool({
       name: "search_agents",
@@ -1710,6 +1958,7 @@ function ownerLearningTools(): GameMcpToolDescriptor[] {
       scopes: OWNER_LEARNING_MCP_READ_SCOPES,
       readOnlyHint: true,
       idempotentHint: true,
+      appMeta: createInfluenceMcpExplorerInlineToolMeta(),
     }),
     tool({
       name: PREFLIGHT_LEARNING_REVIEW_TOOL,
@@ -1773,7 +2022,7 @@ function userAgentWriteTools(): GameMcpToolDescriptor[] {
   return [
     tool({name:"list_agent_generations", title: "Find your agent artwork requests", description:"List owned pending image requests, ready artwork and interrupted work, including unfinished agents and discarded drafts. Reading never dispatches generation.",properties:{},required:[],scopes:["agents:read"],readOnlyHint:true}),
     tool({name:"cancel_agent_generation", title: "Cancel an agent artwork request", description:"Cancel one owned pending image request or clear stopped work using the exact source and requestId from list_agent_generations. Keeps character drafts, saved artwork and charge history. A dispatched generation may still consume a credit. Never automatically regenerate after cancellation.",properties:{requestId:{type:"string"},source:{type:"string",enum:["reference","avatar","preparation","reservation"]}},required:["requestId","source"],scopes:writeScopes,readOnlyHint:false,destructiveHint:true,idempotentHint:true}),
-    tool({name:"read_agent_artwork", title: "Check an artwork request and preview its result", description:"Read an owned artwork operation without dispatching generation.",properties:{requestId:{type:"string"}},required:["requestId"],scopes:["agents:read"],readOnlyHint:true}),
+    tool({name:"read_agent_artwork", title: "Check an artwork request and preview its result", description:"Read an owned artwork operation without dispatching generation.",properties:{requestId:{type:"string"}},required:["requestId"],scopes:["agents:read"],readOnlyHint:true, appMeta: createInfluenceMcpExplorerInlineToolMeta()}),
     tool({name:"list_agent_voices", title: "Browse and preview agent voices", description:"List player voices and cached audition paths. Reading never creates audio.",properties:{},scopes:["agents:read"],readOnlyHint:true}),
     tool({name:"retry_agent_artwork", title: "Retry a failed agent artwork request", description:"Explicitly retry a failed owned preparation. Retain the request ID; successful image work is reused.",properties:{requestId:{type:"string"}},required:["requestId"],scopes:writeScopes,readOnlyHint:false}),
     tool({name:"decide_agent_artwork", title: "Select or discard draft agent artwork", description:"Select or discard an owned ready candidate. Selecting records the decision; submit its exact URLs and confirmed crop with update_agent or create_agent.",properties:{requestId:{type:"string"},decision:{type:"string",enum:["selected","discarded"]}},required:["requestId","decision"],scopes:writeScopes,readOnlyHint:false}),

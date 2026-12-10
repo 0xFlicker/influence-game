@@ -459,6 +459,19 @@ describe("/mcp Streamable HTTP route", () => {
       method: "POST",
       headers: jsonHeaders({
         Authorization: "Bearer good-token",
+        "x-mcp-app-provider": "antigravity",
+      }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "playback-resource",
+        method: "resources/read",
+        params: { uri: "ui://influence/playback" },
+      }),
+    });
+    await app.request("/mcp", {
+      method: "POST",
+      headers: jsonHeaders({
+        Authorization: "Bearer good-token",
         "x-mcp-app-provider": "grok",
       }),
       body: JSON.stringify({
@@ -473,6 +486,12 @@ describe("/mcp Streamable HTTP route", () => {
       providerId: "grok",
       appStage: "app_resource_fetch",
       appResourceUri: "ui://influence/app",
+      method: "resources/read",
+    }));
+    expect(auditEvents).toContainEqual(expect.objectContaining({
+      providerId: "antigravity",
+      appStage: "app_resource_fetch",
+      appResourceUri: "ui://influence/playback",
       method: "resources/read",
     }));
     expect(auditEvents).toContainEqual(expect.objectContaining({

@@ -306,7 +306,7 @@ History and thinking pages default to 10 entries, max 20, and at most 64 KiB UTF
 
 Influence has independent canonical and dialogue lanes. `position.eventSequence` belongs to the board; `position.transcriptSequence` belongs to dialogue. Legacy dialogue has approximate ordering and may have no transcript sequence. A replay URL opens the canonical board position, not a fabricated dialogue moment. Current view returns the latest board and a bounded recent tail. Read-only snapshots bind game access, lifecycle and source heads; every continuation rechecks access. Cursors are validated offsets, not credentials.
 
-Shared `@influence/engine/game-links` helpers generate `/games/:slug` entry/replay/results links. Resource identities remain `influence-game://deployed/games` and `ui://influence/app`; display labels are House. The local engine artifact MCP remains an Influence simulation development tool and does not implement this deployed contract.
+Shared `@influence/engine/game-links` helpers generate `/games/:slug` entry/replay/results links. Resource identities are `influence-game://deployed/games`, `ui://influence/app` (House Explorer shell), and `ui://influence/playback` (dedicated Playback Viewer); display labels are House. The local engine artifact MCP remains an Influence simulation development tool and does not implement this deployed contract.
 
 Specialized Influence projection/round/events/timeline/alliance/jury/analysis, owner transcript/cognition/narrative, producer narrative, cognitive artifacts, durable-run and legacy visual-export tools explicitly reject Werewolf with `unsupported_game_kind` after their access gate. A visible game gets a safe `read_game` follow-up. Costs, trace manifests/content and provider health remain shared producer-only evidence. Season, queue and learning tools retain their existing Influence semantics; W2 does not claim Werewolf enrollment or review parity.
 
@@ -361,7 +361,12 @@ Active-match actions remain out of scope for MCP: voting, empower/expose, Counci
 
 Management failures return stable JSON-RPC error data with `code`, HTTP-like `statusCode`, and `retryable` where possible, such as `agent_name_taken`, `waiting_roster_name_conflict`, `unsupported_queue_type`, `invalid_archetype`, `agent_not_found`, `agent_already_queued`, `agent_already_in_active_game`, `queue_full`, `game_not_joinable`, and immutable/unsupported field errors. Saved Agent Profile names are globally unique after trim/case normalization, and canonical House-agent names are reserved. Create or rename collisions return the generic `agent_name_taken` result without revealing a foreign profile or owner. A per-game `waiting_roster_name_conflict` may still reject an update when two seats in the same waiting roster would become ambiguous. Error data must not include raw prompts from other users, tokens, provider metadata, or private trace pointers.
 
-`list_games` is the first app-backed tool. Its descriptor includes the OAuth security scheme plus the app UI resource metadata that points to `ui://influence/app`.
+## SEP-1865 MCP Apps & Pane Entrypoints
+
+The server advertises `io.modelcontextprotocol/ui` (`text/html;profile=mcp-app`) in `initialize` and serves two compiled single-file HTML resources built from `packages/mcp-apps` (available to both `games:read` and `producer` tokens):
+
+- **`ui://influence/playback`** — Lightweight replay wrapper (`prefersBorder: false`, `csp.frameDomains: [WEB_BASE_URL]`, empty `connectDomains`/`resourceDomains`). Bound to `watch_game_replay` with a `com.google.antigravity/ui` `aux_pane` entrypoint (`"House Replay"`). Frames `/embed/mcp/games/[slug]/replay` (or `/embed/mcp/featured` on empty `{}` launch) and syncs host theme/jump actions via `postMessage`.
+- **`ui://influence/app`** — Cross-navigable House Explorer (`prefersBorder: true`, `csp.resourceDomains: [public asset origins]`, empty `frameDomains`/`connectDomains`). Bound to `list_games` with `aux_pane` (`"House Explorer"`) and `global` (`"The House"`) entrypoints, and attached inline to analytical/profile/agent/producer read tools (`read_game`, `read_game_results`, `read_game_brief`, `read_round_facts`, `read_jury_breakdown`, `read_game_turning_points`, `read_player_profile`, `read_agent_alliances`, `player_timeline`, `list_seasons`, `read_season_standings`, `list_agents`, `get_agent`, `read_agent_artwork`, `read_learning_review`, `list_production_scenes`, `read_production_scene`, `read_production_moments`, `get_production_render`). All authenticated drill-downs run through `app.callServerTool(...)` over the existing OAuth bearer token.
 
 `read_trace_content` defaults to an 8 MiB raw trace read limit and clamps tool-supplied `maxBytes` at 64 MiB. `search_reasoning_traces` exposes `limit` for result count and `maxBytes` for the per-object scan prefix. Both use ranged private-storage reads, so byte caps limit object-store bandwidth and returned content rather than rejecting larger trace objects.
 
@@ -431,7 +436,7 @@ ChatGPT/App SDK compatibility depends on:
 - Authorization server metadata with authorization endpoint, token endpoint, PKCE S256, dynamic registration, and `scopes_supported`.
 - Catalog-eligible tool descriptors carrying exact OAuth security schemes before the token necessarily contains those scopes.
 - HTTP `200` errored `CallToolResult` responses with `_meta["mcp/www_authenticate"]` for eligible missing grants.
-- An app manifest/component configuration that can fetch `ui://influence/app` and render the returned HTML resource in the host iframe.
+- SEP-1865 (`io.modelcontextprotocol/ui`) hosts can fetch `ui://influence/app` and `ui://influence/playback` as `text/html;profile=mcp-app` and render the returned HTML resources in isolated iframes.
 
 Public app submission, polished app UX, per-tool linking policy, and broad tester rollout remain out of scope.
 

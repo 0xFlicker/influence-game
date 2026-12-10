@@ -117,23 +117,47 @@ function InfluenceReplay({
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    const controller = new AbortController();
-    const options = { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]), cache: "no-store" as const };
+    let active = true;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeController: AbortController | null = null;
     const path = `/api/games/${encodeURIComponent(slug)}`;
-    void Promise.all([
-      anonymousApiFetch<GameDetail>(path, options),
-      anonymousApiFetch<TranscriptEntry[]>(`${path}/transcript`, options),
-      anonymousApiFetch<GameWatchReplayFrame[]>(`${path}/replay-watch-frames`, options),
-    ])
-      .then(([game, messages, frames]) => {
-        if (controller.signal.aborted) return;
-        if (game.status !== "completed") throw new Error("This replay is not available yet.");
-        setData({ game, messages, frames });
-      })
-      .catch(cause => {
-        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Could not load replay.");
-      });
-    return () => controller.abort();
+
+    const loadSnapshot = (isInitial: boolean) => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const options = { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]), cache: "no-store" as const };
+      void Promise.all([
+        anonymousApiFetch<GameDetail>(path, options),
+        anonymousApiFetch<TranscriptEntry[]>(`${path}/transcript`, options),
+        anonymousApiFetch<GameWatchReplayFrame[]>(`${path}/replay-watch-frames`, options),
+      ])
+        .then(([game, messages, frames]) => {
+          if (!active || controller.signal.aborted) return;
+          if (game.status === "waiting") {
+            throw new Error("This match has not started yet.");
+          }
+          setData({ game, messages, frames });
+          if (game.status === "in_progress") {
+            pollTimer = setTimeout(() => loadSnapshot(false), 4000);
+          }
+        })
+        .catch(cause => {
+          if (!active || controller.signal.aborted) return;
+          if (isInitial) {
+            setError(cause instanceof Error ? cause.message : "Could not load replay.");
+          } else {
+            pollTimer = setTimeout(() => loadSnapshot(false), 6000);
+          }
+        });
+    };
+
+    loadSnapshot(true);
+    return () => {
+      active = false;
+      if (pollTimer !== null) clearTimeout(pollTimer);
+      activeController?.abort();
+    };
   }, [slug, attempt]);
   if (error) {
     return (
@@ -162,26 +186,45 @@ function InfluenceReplay({
     );
   }
   if (!data) return <WatchWaiting label="Loading replay…" />;
+  if (data.game.status === "in_progress" && data.frames.length === 0 && data.messages.length === 0) {
+    return <WatchWaiting label="Match in progress — waiting for opening scene…" />;
+  }
+  const isLive = data.game.status === "in_progress";
+  const haltedMessage =
+    data.game.status === "cancelled"
+      ? "An operator stopped this match. Committed play remains available."
+      : data.game.status === "suspended"
+        ? "This match is paused. Committed play remains available."
+        : null;
   return (
     <div
-      className={`${contained ? "relative flex h-full min-h-0 flex-1 flex-col" : "fixed inset-0"} overflow-hidden bg-black`}
+      className={`${contained ? "relative flex h-full min-h-0 flex-1 flex-col" : "fixed inset-0 flex flex-col"} overflow-hidden bg-black`}
       data-watch-mode="embed"
     >
-      <InfluencePlayer
-        game={data.game}
-        messages={data.messages}
-        players={data.game.players}
-        replayFrames={data.frames}
-        startSequence={startSequence}
-        startCue={startCue}
-        jumpRequest={jumpRequest}
-        chromeTheme={chromeTheme}
-        readOnlyEmbed={readOnlyEmbed}
-        externalMuted={externalMuted}
-        onReady={onReady}
-        embedded
-        anonymous
-      />
+      {haltedMessage ? (
+        <p role="status" className="shrink-0 bg-amber-950/80 px-3 py-1.5 text-xs text-amber-100">
+          {haltedMessage}
+        </p>
+      ) : null}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <InfluencePlayer
+          game={data.game}
+          messages={data.messages}
+          players={data.game.players}
+          replayFrames={data.frames}
+          live={isLive}
+          connStatus={isLive ? "live" : "replay"}
+          startSequence={startSequence}
+          startCue={startCue}
+          jumpRequest={jumpRequest}
+          chromeTheme={chromeTheme}
+          readOnlyEmbed={readOnlyEmbed}
+          externalMuted={externalMuted}
+          onReady={onReady}
+          embedded
+          anonymous
+        />
+      </div>
     </div>
   );
 }

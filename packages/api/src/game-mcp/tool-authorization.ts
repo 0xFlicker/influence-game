@@ -137,6 +137,7 @@ export interface GameMcpToolAccessSpec {
 
 const SHARED_GAME_READ_TOOLS = [
   "list_games",
+  "watch_game_replay",
   "read_game",
   "read_game_results",
   "read_game_retrospective",

@@ -1,6 +1,6 @@
-# Embedded Public Replays (`/embed/*`)
+# Embedded Public & Unlisted Replays (`/embed/*` and `/embed/mcp/*`)
 
-The House exposes strictly read-only, cookie-free embed routes for framing public completed **Influence** and **Werewolf** replays (including published **House Cuts**) inside approved host sites such as `https://www.flick.ing` and Pocket OS.
+The House exposes strictly read-only, cookie-free embed routes for framing **public** and direct-slug **unlisted** **Influence** and **Werewolf** matches (completed, in-progress, or halted, including published **House Cuts**) inside approved host sites (`https://www.flick.ing`, Pocket OS) and SEP-1865 MCP App hosts (`/embed/mcp/*`).
 
 ## Routes
 
@@ -37,6 +37,10 @@ Lightweight read-only showcase listing public completed Influence and Werewolf r
 | `theme` | `dark` (default), `light` | Chrome theme. |
 | `view` | `default` (default), `compact` | Forces compact layout (auto-adapts `<= 440px`). |
 
+### 3. MCP App Embed Routes — `/embed/mcp/games/[slug]/replay` and `/embed/mcp/featured`
+
+Dedicated read-only, cookie-free embed routes framed by the `ui://influence/playback` SEP-1865 MCP App (`watch_game_replay`). They accept the same query parameters as `/embed/games/[slug]/replay` and `/embed/featured`, allow `public` and direct-slug `unlisted` matches (completed, in-progress, cancelled, or suspended), and keep `/embed/mcp/featured` strictly `public`-only.
+
 ### Legacy X Player Card Routes
 
 `/embed/games/[slug]` and `/embed/games/[slug]/[sequence]` remain intact for existing `twitter:card=player` shares.
@@ -50,10 +54,15 @@ Configured in `packages/web/next.config.ts` and `packages/web/src/lib/embed-orig
   - `Content-Security-Policy: frame-ancestors 'self' https://www.flick.ing https://flick.ing http://localhost:3000 http://127.0.0.1:3000`
   - Optional extra preview origins may be supplied via `EMBED_FRAME_ANCESTORS` (comma- or whitespace-separated strict `https://` or `http://localhost` / `http://127.0.0.1` origins; wildcards and CSP metacharacters are rejected).
   - `X-Robots-Tag: noindex, nofollow` and `Referrer-Policy: strict-origin-when-cross-origin` (plus `<meta name="robots" content="noindex, nofollow">` and `robots.txt` disallow `/embed/`).
+- **MCP App embed routes (`/embed/mcp`, `/embed/mcp/:path*`):**
+  - `X-Frame-Options` is omitted.
+  - `Content-Security-Policy: frame-ancestors *` (required because MCP App hosts sandbox `ui://` frames on unique/ephemeral or opaque `null` origins).
+  - `X-Robots-Tag: noindex, nofollow` and `Referrer-Policy: strict-origin-when-cross-origin`.
 - **Non-embed routes (all ordinary site, auth, OAuth, dashboard, admin, and `/games/*` routes):**
   - Protected against clickjacking with `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`.
-- **Public-only, read-only, cookie-free:**
-  - `/embed/games/[slug]/replay` serves only `visibility === "public"` completed matches; private, unlisted, or unknown slugs return HTTP `404` with a compact unavailable state and no login prompts.
+- **Read-only, cookie-free, hidden-safe:**
+  - Direct-slug `/embed/games/[slug]/replay` and `/embed/mcp/games/[slug]/replay` serve `public` and `unlisted` matches that have started (`completed`, `in_progress`, `cancelled`, `suspended`); `waiting` matches show a compact pre-start notice, and hidden (`hiddenAt !== null`) or unknown slugs return HTTP `404` with a compact unavailable state and no login prompts.
+  - `/embed/featured` and `/embed/mcp/featured` remain strictly `public`-only.
   - Uses `anonymousApiFetch` (`credentials: "omit"`), zero cookies/storage requirements, zero analytics/auth providers, and omits mutating actions (such as share-link creation and operator controls).
 - **Audio & motion safety:**
   - Master audio always initializes muted (no autoplay audio on load; user gesture required to unmute).
@@ -73,16 +82,18 @@ Strictly non-sensitive public metadata only:
     "canonicalUrl": "https://thehouse.game/games/neat-black-orb/replay"
   }
   ```
-- **Parent → Embed (from allowed origins only):**
+- **Parent → Embed (from allowed origins on `/embed/*`, or immediate parent `event.source === window.parent` on `/embed/mcp/*`):**
   ```json
   {
     "type": "thehouse:embed:config",
     "theme": "light",
-    "muted": true
+    "muted": true,
+    "jump": { "cutId": "cut-1" }
   }
   ```
   - `theme` switches chrome live without reloading or resetting playback position.
   - `muted: true` immediately silences audio (e.g. Pocket OS Silent Mode); `muted: false` lifts the host mute override without ever autoplaying audio prior to an explicit user unmute gesture.
+  - `jump` seeks in-frame to a published `cutId` or canonical `{ sequence, cursor, step, cue }` coordinate without reloading.
 
 ## Verification
 

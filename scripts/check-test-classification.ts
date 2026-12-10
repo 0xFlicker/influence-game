@@ -137,6 +137,7 @@ export function classifyTestFile(file: string): readonly Lane[] | Error {
   if (
     file.startsWith("packages/engine/")
     || file.startsWith("packages/web/")
+    || file.startsWith("packages/mcp-apps/")
     || file.startsWith("packages/prompt-lab-protocol/")
     || file.startsWith("scripts/")
   ) {

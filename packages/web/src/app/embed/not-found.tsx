@@ -5,7 +5,7 @@ export default function NotFound() {
     <EmbedEmptyState
       eyebrow="The House"
       title="Replay unavailable"
-      description="This match is private, unlisted, or does not exist."
+      description="This match is unavailable, hidden, or does not exist."
       canonicalHref="https://thehouse.game/games"
       canonicalLabel="Browse public games ↗"
     />

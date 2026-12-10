@@ -36,6 +36,7 @@
     "@clerk/backend": "3.11.7",
     "@farcaster/quick-auth": "^0.0.8",
     "@influence/engine": "workspace:*",
+    "@influence/mcp-apps": "workspace:*",
     "@influence/prompt-lab-protocol": "workspace:*",
     "@msgpack/msgpack": "^3.1.2",
     "@privy-io/server-auth": "^1.32.5",

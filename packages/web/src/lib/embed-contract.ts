@@ -8,6 +8,7 @@ export {
   allowedEmbedHostOrigins,
   buildEmbedReplayFrameAncestorsCsp,
   buildLegacyPlayerCardFrameAncestorsCsp,
+  buildMcpEmbedFrameAncestorsCsp,
   isAllowedEmbedParentOrigin,
 } from "./embed-origins";
 
@@ -16,7 +17,18 @@ export type EmbedAudience = "public" | ReplayAudience;
 export type EmbedTheme = "light" | "dark";
 export type EmbedView = "default" | "compact";
 export type EmbedCutsMode = "auto" | "open" | "hidden";
+export type EmbedSurface = "web" | "mcp";
 export type EmbedSearchParams = Record<string, string | string[] | undefined>;
+
+const PLAYABLE_EMBED_STATUSES = new Set(["completed", "in_progress", "cancelled", "suspended"]);
+
+export function isEmbedPlayableStatus(status: string): boolean {
+  return PLAYABLE_EMBED_STATUSES.has(status);
+}
+
+export function isEmbedVisibleGame(visibility: string): boolean {
+  return visibility === "public" || visibility === "unlisted";
+}
 
 export const EMBED_READY_EVENT_TYPE = "thehouse:embed:ready" as const;
 export const EMBED_CONFIG_EVENT_TYPE = "thehouse:embed:config" as const;
@@ -29,10 +41,19 @@ export interface EmbedReadyMessage {
   canonicalUrl: string;
 }
 
+export interface EmbedJumpConfig {
+  cutId?: string;
+  sequence?: number;
+  cursor?: number;
+  step?: number;
+  cue?: string;
+}
+
 export interface EmbedConfigMessage {
   type: typeof EMBED_CONFIG_EVENT_TYPE;
   theme?: EmbedTheme;
   muted?: boolean;
+  jump?: EmbedJumpConfig;
 }
 
 export interface ParsedEmbedReplayParams {
@@ -261,6 +282,40 @@ export function parseEmbedConfigMessage(data: unknown): EmbedConfigMessage | nul
   if ("muted" in record && record.muted !== undefined) {
     if (typeof record.muted !== "boolean") return null;
     result.muted = record.muted;
+    hasField = true;
+  }
+  if ("jump" in record && record.jump !== undefined) {
+    if (!record.jump || typeof record.jump !== "object" || Array.isArray(record.jump)) return null;
+    const rawJump = record.jump as Record<string, unknown>;
+    const jump: EmbedJumpConfig = {};
+    let hasJumpField = false;
+    if ("cutId" in rawJump && rawJump.cutId !== undefined) {
+      if (typeof rawJump.cutId !== "string" || !VALID_CUT_ID_RE.test(rawJump.cutId)) return null;
+      jump.cutId = rawJump.cutId;
+      hasJumpField = true;
+    }
+    if ("sequence" in rawJump && rawJump.sequence !== undefined) {
+      if (typeof rawJump.sequence !== "number" || !Number.isInteger(rawJump.sequence) || rawJump.sequence < 0) return null;
+      jump.sequence = rawJump.sequence;
+      hasJumpField = true;
+    }
+    if ("cursor" in rawJump && rawJump.cursor !== undefined) {
+      if (typeof rawJump.cursor !== "number" || !Number.isInteger(rawJump.cursor) || rawJump.cursor < 0) return null;
+      jump.cursor = rawJump.cursor;
+      hasJumpField = true;
+    }
+    if ("step" in rawJump && rawJump.step !== undefined) {
+      if (typeof rawJump.step !== "number" || !Number.isInteger(rawJump.step) || rawJump.step < 0) return null;
+      jump.step = rawJump.step;
+      hasJumpField = true;
+    }
+    if ("cue" in rawJump && rawJump.cue !== undefined) {
+      if (typeof rawJump.cue !== "string" || rawJump.cue.length === 0 || rawJump.cue.length > 256) return null;
+      jump.cue = rawJump.cue;
+      hasJumpField = true;
+    }
+    if (!hasJumpField) return null;
+    result.jump = jump;
     hasField = true;
   }
   return hasField ? result : null;
