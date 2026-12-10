@@ -161,10 +161,31 @@ export function detectExplorerView(structured: unknown): ExplorerViewKind {
     return "season_standings";
   }
   if ("review" in rec || "proposedChanges" in rec || "before" in rec) return "learning_review";
-  if ("scenes" in rec || ("scene" in rec && "versions" in rec)) return "producer_scenes";
-  if ("moments" in rec && "sourceSnapshot" in rec) return "producer_moments";
-  if ("render" in rec || ("jobId" in rec && "downloadUrl" in rec)) return "producer_render";
-  if ("requestId" in rec && ("candidates" in rec || "fullBodyReferenceUrl" in rec || "artworkStatus" in rec)) {
+  if (
+    Array.isArray(rec.scenes)
+    || (asRecord(rec.scene) && Array.isArray(rec.versions))
+    || (Array.isArray(rec.items) && "gameId" in rec && "total" in rec)
+  ) {
+    return "producer_scenes";
+  }
+  if (Array.isArray(rec.moments) && ("snapshot" in rec || "sourceSnapshot" in rec || "studioPath" in rec)) {
+    return "producer_moments";
+  }
+  const jobRec = asRecord(rec.job);
+  if (
+    "render" in rec
+    || (jobRec && "state" in jobRec)
+    || ("jobId" in rec && "downloadUrl" in rec)
+    || ("url" in rec && "expiresAt" in rec && "sha256" in rec)
+  ) {
+    return "producer_render";
+  }
+  const artworkResult = asRecord(rec.result);
+  if (
+    ("id" in rec && "stage" in rec && "retryable" in rec)
+    || ("requestId" in rec && ("candidates" in rec || "fullBodyReferenceUrl" in rec || "artworkStatus" in rec))
+    || (artworkResult && ("fullBodyReferenceUrl" in artworkResult || "cropWarning" in artworkResult || "headSuggestion" in artworkResult))
+  ) {
     return "agent_artwork";
   }
   if (Array.isArray(rec.agents)) return "agents_roster";

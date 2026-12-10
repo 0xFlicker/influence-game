@@ -10,7 +10,8 @@ import { JuryBreakdownView } from "../explorer/views/JuryBreakdownView.js";
 import { TurningPointsView } from "../explorer/views/TurningPointsView.js";
 import { PlayerProfileView, AlliancesView, TimelineView } from "../explorer/views/PlayerProfileView.js";
 import { SeasonStandingsView } from "../explorer/views/SeasonStandingsView.js";
-import { AgentsRosterView, LearningReviewView } from "../explorer/views/AgentsAndLearningView.js";
+import { AgentsRosterView, AgentArtworkView, LearningReviewView } from "../explorer/views/AgentsAndLearningView.js";
+import { ProducerMomentsView, ProducerRenderView, ProducerScenesView } from "../explorer/views/ProducerStudioView.js";
 
 const domKeys = [
   "window",
@@ -729,5 +730,94 @@ describe("Explorer views rendering & cross-navigation", () => {
     fireEvent.click(jumpButtons[0]!);
     expect(tpReplays).toEqual([{ slug: "just-beige-spark", gameKind: "influence", sequence: 177 }]);
     tpView.unmount();
+
+    // 7. Production moments (snapshot + momentId + actorName)
+    const momentsPayload = {
+      version: 1,
+      status: "ok",
+      snapshot: { throughEventSequence: 312 },
+      studioPath: "/admin/production/games/g1",
+      moments: [
+        {
+          momentId: "m-1",
+          kind: "thinking",
+          actorName: "Lyra",
+          text: "I need to bounce Sage.",
+          tags: { "label.smart": "true" },
+        },
+      ],
+    };
+    expect(detectExplorerView(momentsPayload)).toBe("producer_moments");
+    const momentsView = render(<ProducerMomentsView data={momentsPayload} />);
+    expect(momentsView.getByText("Snapshot: seq 312")).toBeTruthy();
+    expect(momentsView.getByText("Lyra")).toBeTruthy();
+    expect(momentsView.getByText("I need to bounce Sage.")).toBeTruthy();
+    momentsView.unmount();
+
+    // 8. read_agent_artwork (id + stage + retryable + nested result)
+    const artworkPayload = {
+      id: "art-1",
+      status: "ready",
+      stage: "portrait",
+      retryable: false,
+      error: null,
+      result: {
+        requestId: "req-1",
+        fullBodyReferenceUrl: "/api/agent-profiles/images/full",
+        avatarUrl: "/api/agent-profiles/images/head",
+        cropWarning: null,
+      },
+    };
+    expect(detectExplorerView(artworkPayload)).toBe("agent_artwork");
+    expect(detectExplorerView({ id: "art-2", status: "queued", stage: "image", retryable: false, result: null })).toBe("agent_artwork");
+    const artView = render(<AgentArtworkView data={artworkPayload} nav={fakeNav({ webOrigin: "http://localhost:3001" })} />);
+    expect(artView.getByText("Request: req-1")).toBeTruthy();
+    expect(artView.container.querySelectorAll("img")).toHaveLength(2);
+    artView.unmount();
+
+    // 9. list_production_scenes (items + gameId + total) & get_production_render (job.state)
+    const scenesListPayload = {
+      status: "ok",
+      gameId: "g1",
+      total: 1,
+      items: [{ key: "r1-mingle", roomName: "Grand Hall", round: 1, available: true, latestVersion: 2, activeJob: null }],
+    };
+    expect(detectExplorerView(scenesListPayload)).toBe("producer_scenes");
+    const scenesView = render(<ProducerScenesView data={scenesListPayload} nav={fakeNav()} />);
+    expect(scenesView.getByText("Grand Hall")).toBeTruthy();
+    expect(scenesView.getByText("v2")).toBeTruthy();
+    scenesView.unmount();
+
+    const renderPayload = {
+      status: "ok",
+      job: { id: "job-9", workload: "studio-export", state: "rendering", progress: 45, failure: null },
+    };
+    expect(detectExplorerView(renderPayload)).toBe("producer_render");
+    const renderView = render(<ProducerRenderView data={renderPayload} nav={fakeNav()} />);
+    expect(renderView.getByText("rendering")).toBeTruthy();
+    expect(renderView.getByText("45%")).toBeTruthy();
+    renderView.unmount();
+
+    // 10. read_learning_review (analysisStatus + result.proposal)
+    const learningPayload = {
+      schemaVersion: 1,
+      review: {
+        id: "rev-1",
+        analysisStatus: "ready",
+        stage: "complete",
+        resolution: null,
+        result: {
+          recommendations: [{ id: "rec-1", title: { text: "Pivot earlier" }, rationale: { text: "Wait too long costs votes." } }],
+          proposal: { field: "strategyStyle", before: "Play passive.", after: { text: "Build an early trio." } },
+          noChange: null,
+        },
+      },
+    };
+    expect(detectExplorerView(learningPayload)).toBe("learning_review");
+    const lrView = render(<LearningReviewView data={learningPayload} />);
+    expect(lrView.getByText("Pivot earlier")).toBeTruthy();
+    expect(lrView.getByText("Persisted Before / Proposed Diff (strategyStyle)")).toBeTruthy();
+    expect(lrView.getByText("Build an early trio.")).toBeTruthy();
+    lrView.unmount();
   });
 });
