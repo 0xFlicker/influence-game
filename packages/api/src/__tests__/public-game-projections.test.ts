@@ -1,14 +1,19 @@
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { and, eq, sql } from "drizzle-orm";
+import OpenAI from "openai";
 import sharp from "sharp";
 import {
+  createProviderAdapter,
   DEFAULT_MODEL_CATALOG_ID,
   fixtureRetrospectiveCapacity,
   fixtureWerewolfRetrospective,
+  modelCatalogEntryById,
+  type LlmProviderRuntime,
 } from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
 import { runWerewolf, type WerewolfAgent } from "@influence/engine/werewolf";
+import { generateWerewolfHouseNarration } from "@influence/engine/werewolf/house-narration";
 import { projectWerewolfProductionWatch } from "@influence/engine/werewolf/watch";
 import type { WerewolfWatchWindow } from "@influence/engine/werewolf/watch-contract";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -73,7 +78,9 @@ import {
 import { controlVisualMedia } from "../services/visual-media-repair.js";
 import { prepareVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
 import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
+import { createApiProviderExecutionHooks } from "../services/provider-call-journal.js";
 import { getPublicWatchIntelligence } from "../services/public-watch-intelligence.js";
+import { getPublicGameCompetitionReceipts } from "../services/season-read-model.js";
 import {
   claimWerewolfGame,
   createWerewolfGame,
@@ -2652,7 +2659,93 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
 
   test("serves legacy null presentation 404, anonymous game asset delivery, Werewolf presentation, active season receipts overlay, and auth settings with 0 DB queries", async () => {
     await seedPublicHouseData();
-    const wolf = await createCompletedPublicWerewolfGame();
+    await seedRBAC(db);
+    const [adminRole] = await db
+      .select()
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: "admin-1",
+      roleId: adminRole!.id,
+      grantedBy: "admin-1",
+      grantedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    // Create a completed public Werewolf game with real journaled House narration on cursor 1
+    // (an earlier cursor before latestCursor) so cached /presentation must preserve cursor-specific houseSpeech.
+    const wolf = await createWerewolfGame(db, "admin-1", {
+      preset: "one_wolf",
+      agentProfileIds: [],
+      providerManifest: [{ catalogId: "katana:glm-5-2" }],
+      maxDays: 1,
+      visibility: "public",
+    });
+    const claim = await claimWerewolfGame(db, wolf.id);
+    if (!claim.ok) throw new Error(claim.error);
+    const wolfStore = createWerewolfStore(db, wolf.id, claim.claim.ownerEpoch);
+    const initialWolfEvents = await wolfStore.read();
+    const openingNarration = "Welcome, villagers. Watch the shadows carefully.";
+    const narrationClient = new OpenAI({
+      apiKey: "fixture",
+      baseURL: "http://fixture.invalid/v1",
+      maxRetries: 0,
+      fetch: async () =>
+        Response.json({
+          id: "house-copy",
+          object: "chat.completion",
+          created: 0,
+          model: "glm-5-2",
+          choices: [
+            {
+              index: 0,
+              finish_reason: "stop",
+              message: { role: "assistant", content: JSON.stringify({ scene: openingNarration }) },
+            },
+          ],
+          usage: { prompt_tokens: 20, completion_tokens: 20, total_tokens: 40 },
+        }),
+    });
+    const narrationModel = modelCatalogEntryById("katana:glm-5-2")!;
+    const narrationRuntime: LlmProviderRuntime = {
+      adapter: createProviderAdapter("katana", narrationClient),
+      catalogId: narrationModel.id,
+      providerProfileId: "katana",
+      modelId: narrationModel.modelId,
+      modelCapabilities: narrationModel.capabilities,
+      reasoningPolicy: "medium",
+      position: 0,
+      role: "primary",
+    };
+    const hooks = createApiProviderExecutionHooks(db, { gameId: wolf.id, ownerEpoch: claim.claim.ownerEpoch });
+    const [mysteryNarration, omniNarration] = await Promise.all([
+      generateWerewolfHouseNarration({
+        events: [initialWolfEvents[0]!],
+        audience: "mystery",
+        runtimes: [narrationRuntime],
+        ownerEpoch: claim.claim.ownerEpoch,
+        hooks,
+      }),
+      generateWerewolfHouseNarration({
+        events: [initialWolfEvents[0]!],
+        audience: "omniscient",
+        runtimes: [narrationRuntime],
+        ownerEpoch: claim.claim.ownerEpoch,
+        hooks,
+      }),
+    ]);
+    await db
+      .update(schema.werewolfEvents)
+      .set({
+        event: {
+          ...initialWolfEvents[0]!,
+          houseNarrationCallIds: {
+            mystery: mysteryNarration!.callIds,
+            omniscient: omniNarration!.callIds,
+          },
+        },
+      })
+      .where(and(eq(schema.werewolfEvents.gameId, wolf.id), eq(schema.werewolfEvents.sequence, 1)));
+    await runWerewolf(wolfStore, scriptedWerewolfAgent);
 
     // Seed an anonymous public asset with real bytes in storage (including presignDownload for download-url).
     const baseAssetStorage = createInMemoryGameAssetStorage();
@@ -2767,7 +2860,8 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(assetDl.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(assetDl.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
 
-    // 3. Completed Werewolf /presentation hits S3 across audiences & cursors with exact live parity.
+    // 3. Completed Werewolf /presentation hits S3 across audiences & cursors with exact live parity,
+    //    preserving cursor-specific houseSpeech narration on earlier cursors without leaking it onto final frames.
     const zeroWolfApp = createWerewolfRoutes(zeroDb, wakeOpts);
     for (const audience of ["mystery", "omniscient"] as const) {
       const cutoff = "2026-12-10T00:00:00.000Z";
@@ -2777,8 +2871,15 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         expect(hitRes.status).toBe(200);
         expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
         expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+        const hitBody = (await hitRes.json()) as Awaited<ReturnType<typeof readWerewolfPresentation>>["presentation"];
         const live = await readWerewolfPresentation(db, wolf.id, audience, cursor, cutoff);
-        expect(await hitRes.json()).toEqual(live.presentation);
+        expect(hitBody).toEqual(live.presentation);
+        if (cursor === 1) {
+          expect(hitBody.view.entries.at(-1)?.houseSpeech).toBe(openingNarration);
+        } else {
+          expect(hitBody.view.entries.length).toBeGreaterThan(1);
+          expect(hitBody.view.entries[0]?.houseSpeech).toBeUndefined();
+        }
       }
     }
 
@@ -2837,6 +2938,40 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(receipts2Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     const receipts2 = (await receipts2Res.json()) as { receipts: Array<{ seasonTotalPoints: number }> };
     expect(receipts2.receipts[0]?.seasonTotalPoints).toBe(27);
+
+    // Hiding the second rated game drops it from discovery standings (12 pts), but cached public
+    // receipts for gilded-alibi MUST preserve the full eligible receipt total (27 pts) zero-DB.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-06T12:00:00.000Z" })
+      .where(eq(schema.games.id, game2Id));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: game2Id, gameSlug: "silver-alibi", seasonId: "season-1" },
+      { store },
+    );
+
+    const discoverySeasonRes = await zeroSeasonsApp.request("http://localhost/api/seasons/season-one");
+    expect(discoverySeasonRes.status).toBe(200);
+    expect(discoverySeasonRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const discoverySeason = (await discoverySeasonRes.json()) as {
+      agentStandings: Array<{ agentId: string; totalPoints: number }>;
+    };
+    expect(discoverySeason.agentStandings[0]?.totalPoints).toBe(12);
+
+    const receiptsAfterHideRes = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-one/games/gilded-alibi/receipts",
+    );
+    expect(receiptsAfterHideRes.status).toBe(200);
+    expect(receiptsAfterHideRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(receiptsAfterHideRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const receiptsAfterHide = (await receiptsAfterHideRes.json()) as {
+      season: unknown;
+      receipts: Array<{ seasonTotalPoints: number }>;
+    };
+    const liveReceiptsAfterHide = await getPublicGameCompetitionReceipts(db, "season-one", "gilded-alibi");
+    expect(receiptsAfterHide.receipts[0]?.seasonTotalPoints).toBe(27);
+    expect(receiptsAfterHide.receipts).toEqual(liveReceiptsAfterHide!.receipts);
 
     // 5. Global auth settings hit S3 zero-DB without campaign cookie, wake DB with campaign cookie,
     //    and refresh cleanly on auth_settings_changed.

@@ -30,7 +30,9 @@ import {
   readPublicSeasonBundleSnapshot,
   readPublicSeasonsIndexSnapshot,
   refreshPublicProjectionsBestEffort,
+  refreshSeasonReceiptTotalsProjection,
   tryReadPublicSeasonBundleFromStore,
+  tryReadSeasonReceiptTotalsFromStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { isViewerGame } from "../services/game-visibility.js";
@@ -158,24 +160,25 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
           return c.json({ error: "Season or game not found" }, 404);
         }
         // Finalized seasons have immutable seasonTotalPoints; active/closing seasons
-        // overlay live season totals from the already-cached season bundle standings.
+        // overlay live full-scope eligible receipt totals (including any hidden or
+        // unlisted rated games) from S3 without waking PostgreSQL.
         if (cached.payload.data.season.finalizedAt) {
           c.header(PROJECTION_HEADER, "hit");
           c.header(DATABASE_STATE_HEADER, "bypassed");
           return c.json({ schemaVersion: 2, ...cached.payload.data });
         }
         if (isValidProjectionSlug(cached.payload.seasonSlug)) {
-          const bundle = await tryReadPublicSeasonBundleFromStore(
-            cached.payload.seasonSlug,
-            storeOptions,
-          );
-          if (bundle?.dashboard?.season.id === cached.payload.seasonId) {
-            const totalsByAgent = new Map(
-              bundle.dashboard.agentStandings.map((row) => [row.agentId, row.totalPoints]),
-            );
+          const [bundle, receiptTotals] = await Promise.all([
+            tryReadPublicSeasonBundleFromStore(cached.payload.seasonSlug, storeOptions),
+            tryReadSeasonReceiptTotalsFromStore(cached.payload.seasonSlug, storeOptions),
+          ]);
+          if (
+            bundle?.dashboard?.season.id === cached.payload.seasonId
+            && receiptTotals?.seasonId === cached.payload.seasonId
+          ) {
             const refreshedReceipts = cached.payload.data.receipts.map((receipt) => ({
               ...receipt,
-              seasonTotalPoints: totalsByAgent.get(receipt.agentId) ?? 0,
+              seasonTotalPoints: receiptTotals.totalsByAgent[receipt.agentId] ?? 0,
             }));
             c.header(PROJECTION_HEADER, "hit");
             c.header(DATABASE_STATE_HEADER, "bypassed");
@@ -212,6 +215,9 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
           (readDb) => buildCompletedSeasonReceiptsProjection(readDb as DrizzleDB, game),
           storeOptions,
         );
+        if (built && !built.data.season.finalizedAt && isValidProjectionSlug(built.seasonSlug)) {
+          await refreshSeasonReceiptTotalsProjection(db, built.seasonId, built.seasonSlug, storeOptions);
+        }
         if (built && (built.seasonId === seasonIdOrSlug || built.seasonSlug === seasonIdOrSlug)) {
           return c.json({ schemaVersion: 2, ...built.data });
         }

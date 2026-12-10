@@ -691,6 +691,7 @@ export interface CompletedWerewolfPresentationProjection {
       view: Omit<WerewolfPresentation["view"], "entries">;
       entryCount: number;
       sceneKey: string | null;
+      lastEntryHouseSpeech?: string;
     }
   >;
 }
@@ -731,7 +732,13 @@ export async function buildCompletedWerewolfPresentationProjection(
 
   const finalFrame = projectWerewolfPresentation(events, audience);
   const latestCursor = finalFrame.latestCursor;
-  const allEntries = finalFrame.view.entries;
+  // Store base entries without active-cursor houseSpeech so each cursor frame can
+  // reattach its own narration on its final entry without losing earlier captions.
+  const allEntries: WerewolfPresentation["view"]["entries"] = finalFrame.view.entries.map((entry) => {
+    if (entry.houseSpeech === undefined) return entry;
+    const { houseSpeech: _houseSpeech, ...base } = entry;
+    return base;
+  });
   const scenes: CompletedWerewolfPresentationProjection["scenes"] = {};
   const frames: CompletedWerewolfPresentationProjection["frames"] = {};
 
@@ -747,6 +754,7 @@ export async function buildCompletedWerewolfPresentationProjection(
     }
     const query = `audience=${audience}&cursor=${frame.view.cursor}&publishedBefore=${encodeURIComponent(publicationCutoff)}`;
     const { entries, ...restView } = frame.view;
+    const lastEntryHouseSpeech = entries[entries.length - 1]?.houseSpeech;
     const players = restView.players.map((player) => {
       const reference = referenceByPlayer.get(player.id);
       return {
@@ -762,6 +770,7 @@ export async function buildCompletedWerewolfPresentationProjection(
       view: { ...restView, players },
       entryCount: entries.length,
       sceneKey,
+      ...(lastEntryHouseSpeech !== undefined ? { lastEntryHouseSpeech } : {}),
     };
   }
 
@@ -836,6 +845,14 @@ export function resolveCompletedWerewolfPresentation(
       }
     : rawScene;
 
+  const entries = projection.allEntries.slice(0, frame.entryCount);
+  if (frame.lastEntryHouseSpeech !== undefined && entries.length > 0) {
+    entries[entries.length - 1] = {
+      ...entries[entries.length - 1]!,
+      houseSpeech: frame.lastEntryHouseSpeech,
+    };
+  }
+
   return {
     slug: projection.slug,
     status: projection.status,
@@ -844,7 +861,7 @@ export function resolveCompletedWerewolfPresentation(
     view: {
       ...frame.view,
       players: frame.view.players.map(rewritePlayer),
-      entries: projection.allEntries.slice(0, frame.entryCount),
+      entries,
     },
     scene,
   };
