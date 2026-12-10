@@ -18,14 +18,23 @@ export function PlayerProfileView({
   nav: ExplorerNav;
 }) {
   const profile = asRecord(data.profile) ?? data;
-  const displayName = asString(profile.displayName) ?? asString(profile.handle) ?? asString(profile.name) ?? "Player";
-  const handle = asString(profile.handle);
-  const avatarUrl = resolveSafeImageUrl(profile.avatarUrl, nav.webOrigin);
-  const summaryRec = asRecord(profile.summary ?? data.summary);
+  const identity = asRecord(profile.identity);
+  const displayName =
+    asString(identity?.displayName)
+    ?? asString(profile.displayName)
+    ?? asString(identity?.handle)
+    ?? asString(profile.handle)
+    ?? asString(profile.name)
+    ?? "Player";
+  const handle = asString(identity?.handle) ?? asString(profile.handle);
+  const avatarUrl = resolveSafeImageUrl(identity?.avatarUrl ?? profile.avatarUrl, nav.webOrigin);
+  const summaryRec = asRecord(profile.career ?? profile.summary ?? data.summary);
   const agents = asArray(profile.agents ?? data.agents)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
-  const participation = asArray(profile.participation ?? data.participation ?? data.recentGames)
+  const participation = asArray(
+    profile.recentResults ?? profile.participation ?? data.recentResults ?? data.participation ?? data.recentGames,
+  )
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
 

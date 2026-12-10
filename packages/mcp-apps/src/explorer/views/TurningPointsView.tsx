@@ -7,6 +7,18 @@ function playerLabel(value: unknown): string {
   return asString(rec?.name) ?? asString(rec?.id) ?? "Unknown";
 }
 
+function resolveTurningPointSequence(pt: Record<string, unknown>): number | undefined {
+  const direct = asNumber(pt.sequence) ?? asNumber(pt.eventSequence);
+  if (direct !== undefined) return direct;
+  const evidence = asRecord(pt.evidence);
+  const eventRefs = asArray(evidence?.eventRefs);
+  for (const ref of eventRefs) {
+    const seq = asNumber(asRecord(ref)?.sequence);
+    if (seq !== undefined) return seq;
+  }
+  return undefined;
+}
+
 export function TurningPointsView({
   data,
   nav,
@@ -59,7 +71,7 @@ export function TurningPointsView({
           {points.map((pt, idx) => {
             const type = asString(pt.type) ?? "moment";
             const round = asNumber(pt.round);
-            const sequence = asNumber(pt.sequence) ?? asNumber(pt.eventSequence);
+            const sequence = resolveTurningPointSequence(pt);
             const confidence = asString(pt.confidence);
             const summary = asString(pt.description) ?? asString(pt.summary) ?? "";
             const players = asArray(pt.players ?? pt.playersInvolved).map(playerLabel);
@@ -96,7 +108,7 @@ export function TurningPointsView({
                         Ask about this
                       </button>
                     ) : null}
-                    {slug ? (
+                    {slug && sequence !== undefined ? (
                       <button
                         type="button"
                         className="btn btn-chip btn-primary"

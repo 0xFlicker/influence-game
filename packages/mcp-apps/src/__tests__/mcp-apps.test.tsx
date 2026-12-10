@@ -660,5 +660,74 @@ describe("Explorer views rendering & cross-navigation", () => {
     fireEvent.click(standingsView.getByText("Flick"));
     expect(openedProfiles).toEqual(["flick"]);
     standingsView.unmount();
+
+    // 5. PublicPlayerProfile (identity, career, recentResults)
+    const publicProfileView = render(
+      <PlayerProfileView
+        data={{
+          schemaVersion: 1,
+          status: "found",
+          profile: {
+            identity: { publicId: "pub-1", handle: "flick", displayName: "Flick" },
+            career: { rating: 1320, gamesPlayed: 12, wins: 4, winRate: 0.33 },
+            recentResults: [
+              {
+                gameSlug: "just-beige-spark",
+                gameTitle: "Just Beige Spark",
+                gameKind: "influence",
+                agentName: "Elio Cipriani",
+                result: { outcome: "win", placement: 1 },
+                completedAt: "2026-12-09T19:30:15.658Z",
+              },
+            ],
+            agents: [],
+          },
+        }}
+        nav={fakeNav()}
+      />,
+    );
+    expect(publicProfileView.getByText("Flick")).toBeTruthy();
+    expect(publicProfileView.getByText("@flick")).toBeTruthy();
+    expect(publicProfileView.getByText("12")).toBeTruthy();
+    expect(publicProfileView.getByText("4")).toBeTruthy();
+    expect(publicProfileView.getByText("Just Beige Spark")).toBeTruthy();
+    publicProfileView.unmount();
+
+    // 6. TurningPointsView resolves sequence from evidence.eventRefs and hides Jump when absent
+    const tpReplays: unknown[] = [];
+    const tpView = render(
+      <TurningPointsView
+        data={{
+          game: { slug: "just-beige-spark" },
+          turningPoints: [
+            {
+              round: 2,
+              type: "safety_bounce_betrayal",
+              confidence: "high",
+              description: "Nyx exposed an ally.",
+              players: [{ id: "p1", name: "Nyx" }],
+              evidence: {
+                factRefs: ["round:2:format"],
+                eventRefs: [{ eventType: "format.safety_bounce_pointer", round: 2, sequence: 177, players: [] }],
+              },
+            },
+            {
+              round: 4,
+              type: "alliance_member_cut",
+              confidence: "medium",
+              description: "No event ref attached.",
+              players: [{ id: "p2", name: "Rex" }],
+              evidence: { factRefs: ["round:4:format"] },
+            },
+          ],
+        }}
+        nav={fakeNav({ openReplay: async opts => { tpReplays.push(opts); } })}
+      />,
+    );
+    const jumpButtons = tpView.getAllByRole("button", { name: "Jump in Replay" });
+    expect(jumpButtons).toHaveLength(1);
+    fireEvent.click(jumpButtons[0]!);
+    expect(tpReplays).toEqual([{ slug: "just-beige-spark", gameKind: "influence", sequence: 177 }]);
+    tpView.unmount();
   });
 });

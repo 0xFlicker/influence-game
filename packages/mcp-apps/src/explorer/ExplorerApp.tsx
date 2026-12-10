@@ -153,7 +153,10 @@ export function ExplorerApp() {
         await runTool("Loading jury votes…", "read_jury_breakdown", { gameIdOrSlug });
       },
       openTurningPoints: async gameIdOrSlug => {
-        await runTool("Loading turning points…", "read_game_turning_points", { gameIdOrSlug });
+        await runTool("Loading turning points…", "read_game_turning_points", {
+          gameIdOrSlug,
+          includeEvidence: true,
+        });
       },
       openPlayerProfile: async identifier => {
         await runTool("Loading player profile…", "read_player_profile", { identifier });
