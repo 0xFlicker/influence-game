@@ -78,9 +78,7 @@ export function PlaybackApp() {
       const nextState = parseLiveEmbedStateMessage(event.data);
       if (nextState) {
         setLiveState(nextState);
-        if (nextState.activeCutId !== undefined) {
-          setActiveCutId(nextState.activeCutId);
-        }
+        setActiveCutId(nextState.activeCutId);
         setContextAttached(false);
       }
     };
@@ -106,7 +104,8 @@ export function PlaybackApp() {
 
   const handleAttachContext = useCallback(async () => {
     if (!payload?.game) return;
-    const activeCut = payload.cuts.find(c => c.id === (liveState?.activeCutId ?? activeCutId));
+    const effectiveCutId = liveState ? liveState.activeCutId : activeCutId;
+    const activeCut = effectiveCutId ? payload.cuts.find(c => c.id === effectiveCutId) : undefined;
     const built = buildPlaybackMatchContext({
       game: payload.game,
       audience: payload.audience,

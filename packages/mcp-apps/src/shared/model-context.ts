@@ -307,35 +307,48 @@ export function buildPlaybackMatchContext(input: {
   cuts: Array<{ id: string; title: string; angle?: string }>;
   liveState?: LiveEmbedState | null;
 }): BuiltModelContext {
-  const { game, embedUrl, cuts, liveState } = input;
+  const { game, embedUrl, liveState } = input;
   const audience = liveState?.audience ?? input.audience;
   const canonicalUrl = liveState?.canonicalUrl ?? input.canonicalUrl;
-  const activeCut =
-    (liveState?.activeCutId ? cuts.find(c => c.id === liveState.activeCutId) : undefined)
-    ?? input.activeCut;
+  const audienceChanged =
+    Boolean(liveState?.audience && input.audience && liveState.audience !== input.audience);
+  const cuts = audienceChanged ? [] : input.cuts;
+  const activeCut = liveState
+    ? (liveState.activeCutId ? cuts.find(c => c.id === liveState.activeCutId) : undefined)
+    : input.activeCut;
   const coordinates: Record<string, string | number | boolean> = {};
-  try {
-    const parsed = new URL(embedUrl);
-    for (const key of ["sequence", "cursor", "step"] as const) {
-      const raw = parsed.searchParams.get(key);
-      if (raw !== null && /^\d+$/.test(raw)) {
-        coordinates[key] = Number(raw);
+  if (liveState) {
+    if (liveState.sequence !== undefined) coordinates.sequence = liveState.sequence;
+    if (liveState.cursor !== undefined) coordinates.cursor = liveState.cursor;
+    if (liveState.round !== undefined) coordinates.round = liveState.round;
+    if (liveState.day !== undefined) coordinates.day = liveState.day;
+    if (liveState.phase) coordinates.phase = liveState.phase;
+    if (liveState.activeCutId) coordinates.cutId = liveState.activeCutId;
+    if (liveState.canonicalUrl) {
+      try {
+        const cue = new URL(liveState.canonicalUrl).searchParams.get("cue");
+        if (cue) coordinates.cue = cue;
+      } catch {
+        // Ignore malformed canonicalUrl.
       }
     }
-    const cue = parsed.searchParams.get("cue");
-    if (cue) coordinates.cue = cue;
-    const cutParam = parsed.searchParams.get("cut");
-    if (cutParam) coordinates.cutId = cutParam;
-  } catch {
-    // Ignore malformed embedUrl.
+  } else {
+    try {
+      const parsed = new URL(embedUrl);
+      for (const key of ["sequence", "cursor", "step"] as const) {
+        const raw = parsed.searchParams.get(key);
+        if (raw !== null && /^\d+$/.test(raw)) {
+          coordinates[key] = Number(raw);
+        }
+      }
+      const cue = parsed.searchParams.get("cue");
+      if (cue) coordinates.cue = cue;
+      const cutParam = parsed.searchParams.get("cut");
+      if (cutParam) coordinates.cutId = cutParam;
+    } catch {
+      // Ignore malformed embedUrl.
+    }
   }
-
-  if (liveState?.sequence !== undefined) coordinates.sequence = liveState.sequence;
-  if (liveState?.cursor !== undefined) coordinates.cursor = liveState.cursor;
-  if (liveState?.round !== undefined) coordinates.round = liveState.round;
-  if (liveState?.day !== undefined) coordinates.day = liveState.day;
-  if (liveState?.phase) coordinates.phase = liveState.phase;
-  if (liveState?.activeCutId) coordinates.cutId = liveState.activeCutId;
 
   const positionParts = [
     coordinates.round !== undefined ? `Round ${coordinates.round}` : null,

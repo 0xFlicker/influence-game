@@ -26,6 +26,10 @@ export function ReplayView({
 
   const payload = useMemo(() => parsePlaybackPayload(data), [data]);
 
+  useEffect(() => {
+    setLiveState(null);
+  }, [payload?.embedUrl]);
+
   const iframeSrc = useMemo(() => {
     if (!payload) return null;
     if (initialThemeByUrlRef.current?.url !== payload.embedUrl) {
@@ -82,9 +86,17 @@ export function ReplayView({
     );
   }
 
-  const activeCut = payload.cuts.find(c => c.id === (liveState?.activeCutId ?? payload.activeCutId));
+  const effectiveCutId = liveState ? liveState.activeCutId : payload.activeCutId;
+  const activeCut = effectiveCutId ? payload.cuts.find(c => c.id === effectiveCutId) : undefined;
   const activeCanonicalUrl = liveState?.canonicalUrl ?? payload.canonicalUrl;
-  const currentSignature = `${payload.embedUrl}:${liveState?.sequence ?? ""}:${liveState?.cursor ?? ""}:${liveState?.activeCutId ?? ""}`;
+  const currentSignature = [
+    payload.embedUrl,
+    liveState?.audience ?? "",
+    liveState?.sequence ?? "",
+    liveState?.cursor ?? "",
+    liveState?.activeCutId ?? "",
+    liveState?.canonicalUrl ?? "",
+  ].join(":");
 
   return (
     <div className="stack">

@@ -305,6 +305,48 @@ describe("Explorer views rendering & cross-navigation", () => {
       replayPosition: { cursor: 44, cutId: "cut-1" },
     });
 
+    // When liveState supersedes initial cut/cue/step coordinates (e.g. Jump to start or audience switch),
+    // stale cut selection, cue, step, and prior-audience cuts are cleared cleanly.
+    const clearedCutCtx = buildPlaybackMatchContext({
+      game: {
+        id: "g-wolf",
+        slug: "championship-803aeb44",
+        title: "Calm Eyes, Hidden Patterns",
+        gameKind: "werewolf",
+        status: "completed",
+        visibility: "public",
+      },
+      audience: "omniscient",
+      embedUrl: "https://thehouse.game/embed/mcp/games/championship-803aeb44/replay?audience=omniscient&cursor=44&step=9&cue=wolf%3A44&cut=cut-1",
+      canonicalUrl: "https://thehouse.game/games/championship-803aeb44/replay?audience=omniscient&cursor=44&cue=wolf%3A44",
+      activeCut: { id: "cut-1", title: "Secret Wolf Pack Plan", angle: "spoilers" },
+      cuts: [{ id: "cut-1", title: "Secret Wolf Pack Plan", angle: "spoilers" }],
+      liveState: {
+        audience: "mystery",
+        cursor: 0,
+        day: 1,
+        phase: "day_discussion",
+        canonicalUrl: "https://thehouse.game/games/championship-803aeb44/replay?audience=mystery&cursor=0",
+      },
+    });
+    expect(clearedCutCtx.text).not.toContain("Secret Wolf Pack Plan");
+    expect(clearedCutCtx.text).not.toContain("cut-1");
+    expect(clearedCutCtx.text).not.toContain("wolf:44");
+    expect(clearedCutCtx.text).not.toContain("step 9");
+    expect(clearedCutCtx.text).toContain("Audience: mystery");
+    expect(clearedCutCtx.text).toContain("Replay Position: Day 1, day_discussion, cursor 0");
+    expect(clearedCutCtx.structuredContent).toMatchObject({
+      kind: "playback_match",
+      audience: "mystery",
+      replayPosition: { cursor: 0, day: 1, phase: "day_discussion" },
+      cuts: [],
+      canonicalUrl: "https://thehouse.game/games/championship-803aeb44/replay?audience=mystery&cursor=0",
+    });
+    expect("activeCut" in clearedCutCtx.structuredContent).toBe(false);
+    expect((clearedCutCtx.structuredContent.replayPosition as Record<string, unknown>).cutId).toBeUndefined();
+    expect((clearedCutCtx.structuredContent.replayPosition as Record<string, unknown>).cue).toBeUndefined();
+    expect((clearedCutCtx.structuredContent.replayPosition as Record<string, unknown>).step).toBeUndefined();
+
     const attached: Array<{ label: string; text: string; structured?: Record<string, unknown> }> = [];
     const nav = fakeNav({
       attachContext: async (label, text, structured) => {
@@ -1186,6 +1228,46 @@ describe("Explorer views rendering & cross-navigation", () => {
     fireEvent.click(replayView.getByRole("button", { name: "Open on The House ↗" }));
     expect(externalLinks).toEqual(["https://thehouse.game/games/lazy-blue-spark/replay/241"]);
     replayView.unmount();
+
+    // ReplayView opened on a House Cut drops stale cut/cue when iframe navigates away (e.g. Jump to start)
+    const cutReplayView = render(
+      <ReplayView
+        data={{
+          ...replayPayload,
+          embedUrl: "https://thehouse.game/embed/mcp/games/lazy-blue-spark/replay?sequence=288&cue=game%3A288%3Atiebreak&cut=cut-1",
+          canonicalUrl: "https://thehouse.game/games/lazy-blue-spark/replay/288?cue=game%3A288%3Atiebreak",
+          activeCutId: "cut-1",
+          cuts: [{ id: "cut-1", title: "Zero Votes, One Door", angle: "tiebreak" }],
+        }}
+        nav={nav}
+        theme="dark"
+        allowedFrameDomains={["https://thehouse.game"]}
+      />,
+    );
+    const cutIframe = cutReplayView.container.querySelector("iframe");
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "https://thehouse.game",
+          source: cutIframe?.contentWindow ?? null,
+          data: {
+            type: "thehouse:embed:state",
+            slug: "lazy-blue-spark",
+            gameKind: "influence",
+            audience: "public",
+            canonicalUrl: "https://thehouse.game/games/lazy-blue-spark/replay",
+          },
+        }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(cutReplayView.getByRole("button", { name: "Ask about this match" }));
+    });
+    expect(attached[2]?.text).not.toContain("Selected House Cut");
+    expect(attached[2]?.text).not.toContain("tiebreak");
+    expect(attached[2]?.text).toContain("Replay URL: https://thehouse.game/games/lazy-blue-spark/replay");
+    expect(attached[2]?.structured?.activeCut).toBeUndefined();
+    cutReplayView.unmount();
 
     const deniedView = render(
       <ReplayView
