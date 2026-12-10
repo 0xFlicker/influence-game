@@ -2,11 +2,19 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import Ajv from "ajv";
 import { Hono, type Context } from "hono";
 import { and, eq, gt, isNull } from "drizzle-orm";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { gameAssetAuth, requireAssetManager, type GameAssetEnv } from "../middleware/game-asset-auth.js";
 import { getMcpOAuthResourceUri } from "../services/mcp-oauth.js";
 import { GameAssetsService, assetDto, operationDto, type GameAssetMetadata, type GameAssetMutation } from "../services/game-assets.js";
 import { GAME_ASSET_LIMITS, GameAssetError, S3GameAssetStorage, normalizeGameImage, readBoundedBytes, type GameAssetStorage } from "../services/game-asset-storage.js";
+import {
+  buildAndWriteCompletedGameViewProjection,
+  readCompletedGameViewProjection,
+  refreshPublicProjectionsBestEffort,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "./public-snapshots.js";
 
 const string = { type: "string", minLength: 1, maxLength: 200 };
 const properties = {
@@ -72,9 +80,40 @@ function decodeCursor(cursor: string, binding: string): string {
   }
 }
 
-export function createGameAssetRoutes(db: DrizzleDB, storage: GameAssetStorage = new S3GameAssetStorage()) {
+export interface CompletedGameAssetsProjection {
+  gameId: string;
+  assets: ReturnType<typeof assetDto>[];
+}
+
+export async function buildCompletedGameAssetsProjection(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+): Promise<CompletedGameAssetsProjection> {
+  const rows = await db
+    .select()
+    .from(schema.gameAssets)
+    .where(and(eq(schema.gameAssets.gameId, gameId), isNull(schema.gameAssets.deletedAt)))
+    .orderBy(schema.gameAssets.id);
+  return {
+    gameId,
+    assets: rows.map((asset) => assetDto(asset)),
+  };
+}
+
+export interface GameAssetRoutesOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
+}
+
+export function createGameAssetRoutes(
+  db: DrizzleDB,
+  storage: GameAssetStorage = new S3GameAssetStorage(),
+  options: GameAssetRoutesOptions = {},
+) {
   const app = new Hono<GameAssetEnv>();
   const service = new GameAssetsService(db, storage);
+  const storeOptions = options.store ? { store: options.store } : {};
   for (const path of ["/api/game-assets/*", "/api/game-asset-operations/*", "/api/games/:idOrSlug/assets", "/api/games/:idOrSlug/assets/*"]) {
   app.use(path, async (c, next) => {
     c.header("Cache-Control", "private, no-store"); c.header("Vary", "Authorization"); c.header("X-Content-Type-Options", "nosniff");
@@ -83,6 +122,10 @@ export function createGameAssetRoutes(db: DrizzleDB, storage: GameAssetStorage =
   app.use(path, gameAssetAuth(db));
   }
   app.onError((error, c) => {
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
     if (error instanceof GameAssetError) return c.json({ code: error.code, error: error.message }, error.status);
     console.error("[game-assets] operation failed", { errorType: error.name });
     return c.json({ code: "asset_storage_unavailable", error: "Asset operation did not complete; inspect its receipt" }, 503);
@@ -101,14 +144,65 @@ export function createGameAssetRoutes(db: DrizzleDB, storage: GameAssetStorage =
     });
   });
   app.get("/api/games/:idOrSlug/assets", async (c) => {
-    const actor = c.get("assetActor");
-    const game = await service.game(c.req.param("idOrSlug"), actor);
     const query = c.req.query();
     if (Object.keys(query).some((key) => !["label", "visibility", "limit", "cursor"].includes(key)) || [...new URL(c.req.url).searchParams.keys()].some((key) => c.req.queries(key)!.length !== 1)) throw new GameAssetError("asset_invalid", 400, "Unsupported or duplicate list parameter");
     const limit = query.limit === undefined ? 20 : Number(query.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 100 || (query.label !== undefined && !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(query.label)) || (query.label?.length ?? 0) > 64) throw new GameAssetError("asset_invalid", 400, "Invalid list filters or limit");
     if (query.visibility !== undefined && !["public", "spoiler"].includes(query.visibility)) throw new GameAssetError("asset_invalid", 400, "Visibility must be public or spoiler; it is a presentation label");
+
+    const idOrSlug = c.req.param("idOrSlug");
+    const actor = c.get("assetActor");
+    if (!actor) {
+      const cached = await readCompletedGameViewProjection<CompletedGameAssetsProjection>(
+        idOrSlug,
+        "assets",
+        storeOptions,
+      );
+      if (cached && cached.payload && Array.isArray(cached.payload.assets)) {
+        const binding = createHash("sha256")
+          .update(JSON.stringify({ game: cached.payload.gameId, label: query.label, visibility: query.visibility, limit }))
+          .digest("hex");
+        const afterId = query.cursor ? decodeCursor(query.cursor, binding) : null;
+        const filtered = cached.payload.assets.filter((asset) => {
+          if (query.label && asset.label !== query.label) return false;
+          if (query.visibility && asset.visibility !== query.visibility) return false;
+          if (afterId && !(asset.id > afterId)) return false;
+          return true;
+        });
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json({
+          assets: filtered.slice(0, limit),
+          nextCursor: filtered.length > limit ? encodeCursor(filtered[limit - 1]!.id, binding) : null,
+        });
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+    }
+
+    const game = await service.game(idOrSlug, actor);
     const binding = createHash("sha256").update(JSON.stringify({ game: game.id, label: query.label, visibility: query.visibility, limit })).digest("hex");
+    if (!actor && game.status === "completed") {
+      const projected = await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "assets",
+        async (readDb) => ({ payload: await buildCompletedGameAssetsProjection(readDb, game.id) }),
+        storeOptions,
+      );
+      const afterId = query.cursor ? decodeCursor(query.cursor, binding) : null;
+      const filtered = projected.assets.filter((asset) => {
+        if (query.label && asset.label !== query.label) return false;
+        if (query.visibility && asset.visibility !== query.visibility) return false;
+        if (afterId && !(asset.id > afterId)) return false;
+        return true;
+      });
+      return c.json({
+        assets: filtered.slice(0, limit),
+        nextCursor: filtered.length > limit ? encodeCursor(filtered[limit - 1]!.id, binding) : null,
+      });
+    }
     const where = [eq(schema.gameAssets.gameId, game.id), isNull(schema.gameAssets.deletedAt)];
     if (query.label) where.push(eq(schema.gameAssets.label, query.label));
     // Explicit metadata filtering is shared by all viewers; there is no role-based asset filter.
@@ -183,6 +277,7 @@ export function createGameAssetRoutes(db: DrizzleDB, storage: GameAssetStorage =
       normalizeGameImage,
       kind === "replace" ? c.req.param("assetId") : undefined,
     );
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug }, storeOptions);
     return c.json(result, kind === "upload" ? 201 : 200);
   };
   app.post("/api/games/:idOrSlug/assets/upload-url", (c) => handleStageUrl(c));
@@ -192,19 +287,25 @@ export function createGameAssetRoutes(db: DrizzleDB, storage: GameAssetStorage =
   app.post("/api/games/:idOrSlug/assets", async (c) => {
     const actor = requireAssetManager(c.get("assetActor"));
     const game = await service.game(c.req.param("idOrSlug"), actor, true);
-    return c.json(await service.mutate(game.id, actor, "upload", await multipart(c.req.raw, "upload")), 201);
+    const result = await service.mutate(game.id, actor, "upload", await multipart(c.req.raw, "upload"));
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug }, storeOptions);
+    return c.json(result, 201);
   });
   app.put("/api/games/:idOrSlug/assets/:assetId/content", async (c) => {
     const actor = requireAssetManager(c.get("assetActor"));
     const game = await service.game(c.req.param("idOrSlug"), actor, true);
-    return c.json(await service.mutate(game.id, actor, "replace", await multipart(c.req.raw, "replace"), c.req.param("assetId")));
+    const result = await service.mutate(game.id, actor, "replace", await multipart(c.req.raw, "replace"), c.req.param("assetId"));
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug }, storeOptions);
+    return c.json(result);
   });
   for (const kind of ["update", "delete"] as const) {
     app.on(kind === "update" ? "PATCH" : "DELETE", "/api/games/:idOrSlug/assets/:assetId", async (c) => {
       const actor = requireAssetManager(c.get("assetActor"));
       const game = await service.game(c.req.param("idOrSlug"), actor, true);
       const bytes = await readBoundedBytes(c.req.raw.body, 8192);
-      return c.json(await service.mutate(game.id, actor, kind, parseMetadata(new TextDecoder().decode(bytes), kind), c.req.param("assetId")));
+      const result = await service.mutate(game.id, actor, kind, parseMetadata(new TextDecoder().decode(bytes), kind), c.req.param("assetId"));
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug }, storeOptions);
+      return c.json(result);
     });
   }
   app.get("/api/game-asset-operations/:requestId", async (c) => c.json({ operation: operationDto(await service.operation(requireAssetManager(c.get("assetActor")), c.req.param("requestId"))) }));

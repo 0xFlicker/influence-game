@@ -139,6 +139,104 @@ import { isViewerGame, publicGameFilter } from "../services/game-visibility.js";
 // Factory — creates a Hono sub-app with injected DB
 // ---------------------------------------------------------------------------
 
+export async function buildInfluenceGameDetailProjection(
+  readDb: DrizzleDB,
+  game: typeof schema.games.$inferSelect,
+) {
+  const config = JSON.parse(game.config);
+  const formatManifest = resolveFormatManifest(
+    config.formatManifest ?? LEGACY_FORMAT_MANIFEST,
+  );
+  const resultPromise = readDb
+    .select()
+    .from(schema.gameResults)
+    .where(eq(schema.gameResults.gameId, game.id));
+  const [
+    completionSettlementState,
+    result,
+    watchState,
+    competition,
+    episodeMap,
+    castLocked,
+    kernelHealth,
+  ] = await Promise.all([
+    getGameCompletionSettlementState(readDb, game.id),
+    resultPromise,
+    buildGameWatchState(readDb, game, undefined, {
+      terminalResult: resultPromise.then((rows) => rows[0] ? { winnerId: rows[0].winnerId, roundsPlayed: rows[0].roundsPlayed } : null),
+    }),
+    game.seasonId
+      ? getPublicGameCompetitionReceipts(readDb, game.seasonId, game.id, game)
+      : Promise.resolve(null),
+    readEpisodePresentations(readDb, [game]),
+    game.status === "waiting"
+      ? (game.startedAt ? Promise.resolve(true) : isChampionshipGame(readDb, game.id))
+      : Promise.resolve(false),
+    getRedactedKernelHealth(readDb, game.id),
+  ]);
+
+  const episode = episodeMap.get(game.id);
+  const detail = {
+    episode,
+    id: game.id,
+    slug: game.slug,
+    status: game.status,
+    gameKernel: watchState.gameKernel,
+    gameKernelSource: watchState.gameKernelSource,
+    gameKernelDiagnostics: watchState.gameKernelDiagnostics,
+    currentRound: watchState.currentRound,
+    maxRounds: config.maxRounds ?? 10,
+    currentPhase: watchState.currentPhase,
+    playerCount: game.maxPlayers,
+    players: watchState.players.map((player) => ({
+      id: player.id,
+      name: player.name,
+      persona: player.persona,
+      ...(player.personaKey && { personaKey: player.personaKey }),
+      status: player.status,
+      shielded: player.shielded,
+      ...(player.pressureStatus && { pressureStatus: player.pressureStatus }),
+      ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+      ...(player.avatarUrl && { avatarUrl: player.avatarUrl }),
+      currentAgent: player.currentAgent,
+      ...(player.modelPreference && { modelPreference: player.modelPreference }),
+    })),
+    modelLabel: modelLabelFromConfig(config),
+    visibility: config.visibility ?? "public",
+    audioMode: config.audioMode === true,
+    visualMode: config.visualMode === true,
+    visualFailurePolicy: config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort",
+    visualImageModel: resolveVisualImageModelId(config.visualImageModel),
+    visualFallbackImageModel: resolveVisualFallbackConfig(config).model,
+    visualFallbackTrigger: resolveVisualFallbackConfig(config).trigger,
+    visualPaused: game.status === "suspended" && Boolean(config.visualPause),
+    formatManifest,
+    empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion),
+    gameSchemaVersion: config.gameSchemaVersion ?? 1,
+    seasonId: game.seasonId ?? undefined,
+    season: competition
+      ? {
+          id: competition.season.id,
+          slug: competition.season.slug,
+          name: competition.season.name,
+        }
+      : undefined,
+    rated: Boolean(game.seasonId),
+    ...(game.status === "waiting" && { castLocked }),
+    competitionReceipts: competition?.receipts ?? [],
+    winner: watchState.winner?.name,
+    tokenUsage: result[0]?.tokenUsage ? JSON.parse(result[0].tokenUsage) : undefined,
+    errorInfo: publicErrorInfo(game.status, config, completionSettlementState),
+    kernelHealth,
+    watchState,
+    createdAt: game.createdAt,
+    startedAt: game.startedAt ?? undefined,
+    completedAt: game.endedAt ?? undefined,
+  };
+  const shouldCache = !episode || (episode.status !== "queued" && episode.status !== "generating");
+  return { payload: detail, shouldCache };
+}
+
 export interface GameRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   onDatabaseWakeFailure?: () => void;
@@ -429,106 +527,11 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
       }
 
-      const config = JSON.parse(game.config);
-      const formatManifest = resolveFormatManifest(
-        config.formatManifest ?? LEGACY_FORMAT_MANIFEST,
-      );
-      const buildDetail = async (readDb: DrizzleDB) => {
-        const resultPromise = readDb
-          .select()
-          .from(schema.gameResults)
-          .where(eq(schema.gameResults.gameId, game.id));
-        const [
-          completionSettlementState,
-          result,
-          watchState,
-          competition,
-          episodeMap,
-          castLocked,
-          kernelHealth,
-        ] = await Promise.all([
-          getGameCompletionSettlementState(readDb, game.id),
-          resultPromise,
-          buildGameWatchState(readDb, game, undefined, {
-            terminalResult: resultPromise.then((rows) => rows[0] ? { winnerId: rows[0].winnerId, roundsPlayed: rows[0].roundsPlayed } : null),
-          }),
-          game.seasonId
-            ? getPublicGameCompetitionReceipts(readDb, game.seasonId, game.id, game)
-            : Promise.resolve(null),
-          readEpisodePresentations(readDb, [game]),
-          game.status === "waiting"
-            ? (game.startedAt ? Promise.resolve(true) : isChampionshipGame(readDb, game.id))
-            : Promise.resolve(false),
-          getRedactedKernelHealth(readDb, game.id),
-        ]);
-
-        const episode = episodeMap.get(game.id);
-        const detail = {
-          episode,
-          id: game.id,
-          slug: game.slug,
-          status: game.status,
-          gameKernel: watchState.gameKernel,
-          gameKernelSource: watchState.gameKernelSource,
-          gameKernelDiagnostics: watchState.gameKernelDiagnostics,
-          currentRound: watchState.currentRound,
-          maxRounds: config.maxRounds ?? 10,
-          currentPhase: watchState.currentPhase,
-          playerCount: game.maxPlayers,
-          players: watchState.players.map((player) => ({
-            id: player.id,
-            name: player.name,
-            persona: player.persona,
-            ...(player.personaKey && { personaKey: player.personaKey }),
-            status: player.status,
-            shielded: player.shielded,
-            ...(player.pressureStatus && { pressureStatus: player.pressureStatus }),
-            ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
-            ...(player.avatarUrl && { avatarUrl: player.avatarUrl }),
-            currentAgent: player.currentAgent,
-            ...(player.modelPreference && { modelPreference: player.modelPreference }),
-          })),
-          modelLabel: modelLabelFromConfig(config),
-          visibility: config.visibility ?? "public",
-          audioMode: config.audioMode === true,
-          visualMode: config.visualMode === true,
-          visualFailurePolicy: config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort",
-          visualImageModel: resolveVisualImageModelId(config.visualImageModel),
-          visualFallbackImageModel: resolveVisualFallbackConfig(config).model,
-          visualFallbackTrigger: resolveVisualFallbackConfig(config).trigger,
-          visualPaused: game.status === "suspended" && Boolean(config.visualPause),
-          formatManifest,
-          empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion),
-          gameSchemaVersion: config.gameSchemaVersion ?? 1,
-          seasonId: game.seasonId ?? undefined,
-          season: competition
-            ? {
-                id: competition.season.id,
-                slug: competition.season.slug,
-                name: competition.season.name,
-              }
-            : undefined,
-          rated: Boolean(game.seasonId),
-          ...(game.status === "waiting" && { castLocked }),
-          competitionReceipts: competition?.receipts ?? [],
-          winner: watchState.winner?.name,
-          tokenUsage: result[0]?.tokenUsage ? JSON.parse(result[0].tokenUsage) : undefined,
-          errorInfo: publicErrorInfo(game.status, config, completionSettlementState),
-          kernelHealth,
-          watchState,
-          createdAt: game.createdAt,
-          startedAt: game.startedAt ?? undefined,
-          completedAt: game.endedAt ?? undefined,
-        };
-        const shouldCache = !episode || (episode.status !== "queued" && episode.status !== "generating");
-        return { payload: detail, shouldCache };
-      };
-
       const detail = await buildAndWriteCompletedGameViewProjection(
         db,
         game,
         "detail",
-        buildDetail,
+        (readDb) => buildInfluenceGameDetailProjection(readDb, game),
         storeOptions,
       );
 

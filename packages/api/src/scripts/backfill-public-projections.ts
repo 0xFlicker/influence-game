@@ -17,9 +17,18 @@ import { VOICE_AUDITION_VERSION, isPlayerVoiceId } from "@influence/engine/voice
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { createDB, schema, type DrizzleDB } from "../db/index.js";
 import { publicGameFilter } from "../services/game-visibility.js";
-import { readEpisodePresentations, readEpisodePreview } from "../services/episode-presentation.js";
+import { readEpisodeCast, readEpisodePresentations, readEpisodePreview } from "../services/episode-presentation.js";
 import { readHouseCuts } from "../services/house-cut-publication.js";
-import { resolvePublicWerewolfCharacter } from "../services/werewolf-presentation.js";
+import { readHouseGameResults } from "../services/house-game-results.js";
+import { getPublicPostgameMedia } from "../services/postgame-media.js";
+import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
+import {
+  buildCompletedWerewolfWatchProjection,
+  resolvePublicWerewolfCharacter,
+} from "../services/werewolf-presentation.js";
+import { buildInfluenceGameDetailProjection } from "../routes/games.js";
+import { buildCompletedGameAssetsProjection } from "../routes/game-assets.js";
+import { renderGameCardPortraitPng } from "../routes/game-entries.js";
 import {
   activePublicProjectionStore,
   backfillPublicAgentArtworkSourceInStore,
@@ -27,6 +36,7 @@ import {
   buildPublicGameEntryMetadata,
   mergeCompletedGameViewMapProjection,
   PROJECTION_KEYS,
+  readCompletedGameViewProjection,
   readPublicShareLinkProjection,
   refreshPublicProjectionsForTransition,
   writePublicAgentImagePointer,
@@ -42,7 +52,7 @@ import {
   refreshAgentProfileProjection,
   refreshPlayerProfileProjection,
 } from "../services/public-profile-projections.js";
-import type { StoredPayload } from "../services/payload-storage.js";
+import { storeImage, type StoredPayload } from "../services/payload-storage.js";
 
 type BackfillSection = "core" | "games" | "media" | "profiles" | "shares";
 const ALL_SECTIONS: readonly BackfillSection[] = ["core", "games", "media", "profiles", "shares"];
@@ -100,9 +110,16 @@ export interface BackfillPublicProjectionsSummary {
   games: {
     examined: number;
     entriesWritten: number;
+    detailsWritten: number;
+    resultsWritten: number;
+    alliancesWritten: number;
+    mediaWritten: number;
+    assetsWritten: number;
     episodesWritten: number;
     cutsWritten: number;
+    werewolfWatchWritten: number;
     werewolfCharMaps: number;
+    cardPortraitMaps: number;
     coverArtifacts: number;
     failed: number;
   };
@@ -132,9 +149,16 @@ export async function runBackfillPublicProjections(
     games: {
       examined: 0,
       entriesWritten: 0,
+      detailsWritten: 0,
+      resultsWritten: 0,
+      alliancesWritten: 0,
+      mediaWritten: 0,
+      assetsWritten: 0,
       episodesWritten: 0,
       cutsWritten: 0,
+      werewolfWatchWritten: 0,
       werewolfCharMaps: 0,
+      cardPortraitMaps: 0,
       coverArtifacts: 0,
       failed: 0,
     },
@@ -152,18 +176,10 @@ export async function runBackfillPublicProjections(
     }
   }
 
-  // 2. Completed public games: entry cards + UUID index + homepage/library media pointers
+  // 2. Completed public games: entry cards + UUID index + settled public views & media pointers
   if (sections.has("games")) {
     const query = db
-      .select({
-        id: schema.games.id,
-        slug: schema.games.slug,
-        gameKind: schema.games.gameKind,
-        status: schema.games.status,
-        seasonId: schema.games.seasonId,
-        config: schema.games.config,
-        hiddenAt: schema.games.hiddenAt,
-      })
+      .select()
       .from(schema.games)
       .where(and(eq(schema.games.status, "completed"), publicGameFilter()))
       .orderBy(asc(schema.games.createdAt), asc(schema.games.id));
@@ -171,7 +187,10 @@ export async function runBackfillPublicProjections(
     summary.games.examined = completedGames.length;
 
     if (!dryRun && completedGames.length > 0) {
-      const episodes = await readEpisodePresentations(db, completedGames);
+      const [episodes, castByGame] = await Promise.all([
+        readEpisodePresentations(db, completedGames),
+        readEpisodeCast(db, completedGames),
+      ]);
       for (const game of completedGames) {
         try {
           const entryWritten = await withGameProjectionLock(db, game.id, async (tx) => {
@@ -186,6 +205,77 @@ export async function runBackfillPublicProjections(
           if (entryWritten) {
             summary.games.entriesWritten += 1;
           }
+
+          if (game.gameKind === "influence") {
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "detail",
+              async (readDb) => {
+                const built = await buildInfluenceGameDetailProjection(readDb, game);
+                if (built.shouldCache) summary.games.detailsWritten += 1;
+                return built;
+              },
+              storeOptions,
+            );
+
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "alliances",
+              async (readDb) => {
+                const built = await getPublicGameAlliances(readDb, game.id);
+                if (built.ok) summary.games.alliancesWritten += 1;
+                return { payload: built, shouldCache: built.ok };
+              },
+              storeOptions,
+            );
+          }
+
+          await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "results",
+            async (readDb) => {
+              const built = await readHouseGameResults(readDb, game.id);
+              const retroStatus = (built as { retrospective?: { status?: string } }).retrospective?.status;
+              const shouldCache =
+                built.ok
+                && (!retroStatus || retroStatus === "completed" || retroStatus === "unavailable" || retroStatus === "not_applicable");
+              if (shouldCache) summary.games.resultsWritten += 1;
+              return { payload: built, shouldCache };
+            },
+            storeOptions,
+          );
+
+          await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "media",
+            async (readDb) => {
+              const built = await getPublicPostgameMedia(readDb, game.id);
+              const shouldCache =
+                built.status === "ready"
+                || built.status === "failed"
+                || built.status === "waiting_music"
+                || built.status === "not_requested";
+              if (shouldCache) summary.games.mediaWritten += 1;
+              return { payload: built, shouldCache };
+            },
+            storeOptions,
+          );
+
+          await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "assets",
+            async (readDb) => {
+              const built = await buildCompletedGameAssetsProjection(readDb, game.id);
+              summary.games.assetsWritten += 1;
+              return { payload: built, shouldCache: true };
+            },
+            storeOptions,
+          );
 
           await buildAndWriteCompletedGameViewProjection(
             db,
@@ -231,6 +321,86 @@ export async function runBackfillPublicProjections(
               },
               storeOptions,
             );
+          }
+
+          if (game.gameKind === "werewolf") {
+            for (const audience of ["mystery", "omniscient"] as const) {
+              const watchView: CompletedGameViewName =
+                audience === "omniscient" ? "werewolf-watch-omniscient" : "werewolf-watch-mystery";
+              await buildAndWriteCompletedGameViewProjection(
+                db,
+                game,
+                watchView,
+                async (readDb) => {
+                  const built = await buildCompletedWerewolfWatchProjection(readDb, game.id, audience);
+                  if (built.shouldCache) summary.games.werewolfWatchWritten += 1;
+                  return built;
+                },
+                storeOptions,
+              );
+            }
+          }
+
+          const openingCast = (castByGame.get(game.id) ?? []).slice(0, 4);
+          if (openingCast.length > 0) {
+            const existingCardPortraits = await readCompletedGameViewProjection<Record<string, StoredPayload<Buffer> | null>>(
+              game.slug,
+              "card-portraits",
+              storeOptions,
+            );
+            const existingPayload = existingCardPortraits?.payload ?? {};
+            const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
+            for (const member of openingCast) {
+              for (const kind of ["portrait", "cutout"] as const) {
+                const portraitKey = `${kind}:${member.id}`;
+                if (Object.hasOwn(existingPayload, portraitKey)) continue;
+                try {
+                  const png = await renderGameCardPortraitPng(db, game, member, kind);
+                  nextEntries[portraitKey] = png ? await storeImage(png) : null;
+                } catch {
+                  // Transient asset read error: leave uncached instead of pinning a false 404.
+                }
+              }
+            }
+            if (Object.keys(nextEntries).length > 0) {
+              const written = await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
+                db,
+                game,
+                "card-portraits",
+                async (existing, tx) => {
+                  let changed = false;
+                  const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
+                  let freshCastById: Map<string, (typeof openingCast)[number]> | null = null;
+                  for (const [key, value] of Object.entries(nextEntries)) {
+                    if (Object.hasOwn(merged, key)) {
+                      // Never clobber an existing positive entry with null.
+                      if (merged[key] !== null || value === null) continue;
+                    }
+                    if (value === null) {
+                      const sep = key.indexOf(":");
+                      const kind = key.slice(0, sep) as "portrait" | "cutout";
+                      const memberId = key.slice(sep + 1);
+                      if (!freshCastById) {
+                        const cast = ((await readEpisodeCast(tx, [game])).get(game.id) ?? []).slice(0, 4);
+                        freshCastById = new Map(cast.map((m) => [m.id, m]));
+                      }
+                      const freshMember = freshCastById.get(memberId);
+                      if (!freshMember) continue;
+                      try {
+                        if (await renderGameCardPortraitPng(tx, game, freshMember, kind)) continue;
+                      } catch {
+                        continue;
+                      }
+                    }
+                    merged[key] = value;
+                    changed = true;
+                  }
+                  return changed ? merged : null;
+                },
+                storeOptions,
+              );
+              if (written) summary.games.cardPortraitMaps += 1;
+            }
           }
 
           const episode = episodes.get(game.id);

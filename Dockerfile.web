@@ -90,10 +90,13 @@ CMD ["bun", "run", "packages/web/server.js"]
 # Opt-in AWS Lambda container target (`docker build --target=lambda -f Dockerfile.web .`)
 FROM runtime-base AS lambda
 COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt/extensions/lambda-adapter
+# AWS Lambda mounts the container root filesystem read-only; route Next.js
+# runtime cache writes to writable /tmp so `.next/cache` never fails with EROFS.
+RUN rm -rf /app/packages/web/.next/cache && ln -s /tmp/next-cache /app/packages/web/.next/cache
 ENV AWS_LWA_PORT=3000
 ENV AWS_LWA_INVOKE_MODE=response_stream
 ENV AWS_LWA_READINESS_CHECK_PATH=/runtime-config
-CMD ["bun", "run", "packages/web/server.js"]
+CMD ["sh", "-c", "mkdir -p /tmp/next-cache && exec bun run packages/web/server.js"]
 
 # Default runtime target remains last so standard `docker build` behavior is preserved.
 FROM runtime-base AS runtime

@@ -86,6 +86,7 @@ function createTestApp(options: {
   app.get("/api/agent-profiles/images/:hash", (c) => c.body("webp"));
   app.get("/api/agent-profiles/voice-samples/:ver/:voice", (c) => c.body("mp3"));
   app.get("/api/games/:id", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/games/:id/assets", (c) => c.json({ assets: [], nextCursor: null }));
   app.get("/api/games/:id/results", (c) => c.json({ ok: true }));
   app.get("/api/games/:id/episode", (c) => c.json({ ok: true }));
   app.get("/api/games/:id/cuts", (c) => c.json({ ok: true }));
@@ -102,6 +103,7 @@ function createTestApp(options: {
   app.get("/api/games/:id/audio/:version?", (c) => c.json(null));
   app.get("/api/werewolf/:id", (c) => c.json({ id: c.req.param("id") }));
   app.get("/api/werewolf/:id/lobby", (c) => c.json({ id: c.req.param("id") }));
+  app.get("/api/werewolf/:id/watch", (c) => c.json({ moments: [] }));
   app.get("/api/werewolf/:id/characters/:player", (c) => c.body("png"));
   app.get("/api/auth/me", (c) => c.json({ id: "user-1" }));
   app.post("/api/auth/refresh", (c) => c.json({ ok: true }));
@@ -448,6 +450,7 @@ describe("serverless Aurora database wake middleware", () => {
       "/api/public/agents/a1/art?kind=portrait",
       "/api/players/p1",
       "/api/games/alpha",
+      "/api/games/alpha/assets",
       "/api/games/alpha/results",
       "/api/games/alpha/episode",
       "/api/games/alpha/cuts",
@@ -465,6 +468,7 @@ describe("serverless Aurora database wake middleware", () => {
       "/api/games/alpha/audio/00000000-0000-0000-0000-000000000001?audience=public&thinking=off",
       "/api/werewolf/wolf-1",
       "/api/werewolf/wolf-1/lobby",
+      "/api/werewolf/wolf-1/watch?audience=mystery&fromCursor=1&limit=32",
       "/api/werewolf/wolf-1/characters/p1",
     ]) {
       const res = await app.request(`http://localhost${deferredPath}`);
@@ -496,6 +500,13 @@ describe("serverless Aurora database wake middleware", () => {
     });
     expect(authedQueueRes.status).toBe(200);
     expect(probes).toBe(3);
+
+    wake.invalidate();
+    const authedAssetsRes = await app.request("http://localhost/api/games/alpha/assets", {
+      headers: { Authorization: "Bearer test-token" },
+    });
+    expect(authedAssetsRes.status).toBe(200);
+    expect(probes).toBe(4);
   });
 
   test("emits parameterized, PII-free [db-wake] telemetry for middleware wakes and deferred S3 misses", async () => {

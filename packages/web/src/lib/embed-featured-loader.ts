@@ -33,6 +33,19 @@ const defaultDeps: FeaturedLoaderDeps = {
     }
   },
   async fetchPublicCompletedByKind(kind, limit) {
+    // Prefer the canonical S3-projected collection (`type-influence` / `type-werewolf`)
+    // so `/embed/featured` and `/embed/mcp/featured` avoid waking 0-ACU Aurora.
+    // Fall back to the DB-filtered `status=completed` query only if the first 20
+    // items contain fewer than `limit` completed games and more pages exist.
+    const canonicalRaw = await serverApiFetch<unknown>(
+      `/api/public-games/page?kind=${kind}&collection=all&status=all&category=all&limit=20`,
+      { cache: "no-store", signal: AbortSignal.timeout(12_000) },
+    );
+    const canonicalPage = decodePagedGamesPage(canonicalRaw);
+    const completed = canonicalPage.items.filter(item => item.game.status === "completed");
+    if (completed.length >= limit || !canonicalPage.nextCursor) {
+      return completed.slice(0, limit);
+    }
     const raw = await serverApiFetch<unknown>(
       `/api/public-games/page?kind=${kind}&status=completed&limit=${limit}`,
       { cache: "no-store", signal: AbortSignal.timeout(12_000) },

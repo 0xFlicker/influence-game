@@ -13,7 +13,27 @@ type AssetDB = Pick<DrizzleDB, "select" | "insert" | "update" | "execute">;
 export interface GameAssetMetadata { label: string; visibility: "public" | "spoiler"; altText: string; sourceWorkflow?: string | null; sourceRunId?: string | null }
 export interface GameAssetMutation { requestId: string; expectedRevision?: number; metadata?: Partial<GameAssetMetadata>; image?: NormalizedGameImage }
 
-export function assetDto(asset: Asset): Record<string, unknown> {
+export type GameAssetDto = {
+  id: string;
+  gameId: string;
+  label: string;
+  visibility: Asset["visibility"];
+  altText: string;
+  contentType: "image/png";
+  sha256: string;
+  width: number;
+  height: number;
+  byteLength: number;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  sourceWorkflow: string | null;
+  sourceRunId: string | null;
+  createdById: string;
+  updatedById: string;
+};
+
+export function assetDto(asset: Asset): GameAssetDto {
   const { id, gameId, label, visibility, altText, sha256, width, height, byteLength, revision, createdAt, updatedAt } = asset;
   return { id, gameId, label, visibility, altText, contentType: "image/png", sha256, width, height, byteLength, revision, createdAt, updatedAt,
     sourceWorkflow: asset.sourceWorkflow, sourceRunId: asset.sourceRunId, createdById: asset.createdById, updatedById: asset.updatedById };

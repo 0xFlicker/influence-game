@@ -81,8 +81,11 @@ export const COMPLETED_GAME_VIEW_NAMES = [
   "werewolf-lobby",
   "werewolf-view-mystery",
   "werewolf-view-omniscient",
+  "werewolf-watch-mystery",
+  "werewolf-watch-omniscient",
   "werewolf-characters",
   "visual-artifacts",
+  "assets",
 ] as const;
 
 export const IDENTITY_BEARING_COMPLETED_GAME_VIEWS = [
@@ -94,6 +97,8 @@ export const IDENTITY_BEARING_COMPLETED_GAME_VIEWS = [
   "werewolf-lobby",
   "werewolf-view-mystery",
   "werewolf-view-omniscient",
+  "werewolf-watch-mystery",
+  "werewolf-watch-omniscient",
 ] as const satisfies readonly CompletedGameViewName[];
 
 export type CompletedGameViewName = (typeof COMPLETED_GAME_VIEW_NAMES)[number];

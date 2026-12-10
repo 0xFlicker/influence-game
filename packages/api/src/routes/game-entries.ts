@@ -19,6 +19,25 @@ import { readGameCardCutout } from "../services/game-card-cutout.js";
 import sharp from "sharp";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 
+export async function renderGameCardPortraitPng(
+  db: DrizzleDB,
+  game: { id: string; gameKind: "influence" | "werewolf"; status: string },
+  player: { id: string; name: string; avatarUrl: string | null; personaKey: string | null },
+  kind: "portrait" | "cutout",
+): Promise<Buffer | null> {
+  if (kind === "portrait" && !player.avatarUrl && (game.gameKind !== "werewolf" || game.status === "waiting")) {
+    return null;
+  }
+  if (kind === "cutout") {
+    return readGameCardCutout(db, game, player.id);
+  }
+  const bytes = game.gameKind === "werewolf" && game.status !== "waiting"
+    ? await readWerewolfCharacter(db, game.id, player.id)
+    : await readVisualProfileImage(player.avatarUrl, { name: player.name, personaKey: player.personaKey ?? "" });
+  if (!bytes) return null;
+  return sharp(bytes, { limitInputPixels: 40_000_000 }).rotate().resize(360, 360, { fit: "cover" }).png().toBuffer();
+}
+
 export interface GameEntryRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   onDatabaseWakeFailure?: () => void;
@@ -178,13 +197,7 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       const [originalSeat] = kind === "cutout" && game!.gameKind === "influence"
         ? await db.select({persona:schema.gamePlayers.persona}).from(schema.gamePlayers).where(and(eq(schema.gamePlayers.id,player.id),eq(schema.gamePlayers.gameId,game!.id)))
         : [];
-      const png = kind === "cutout" ? await readGameCardCutout(db, game!, player.id) : await (async () => {
-        const bytes = game!.gameKind === "werewolf" && game!.status !== "waiting"
-          ? await readWerewolfCharacter(db, game!.id, player.id)
-          : await readVisualProfileImage(player.avatarUrl, {name:player.name, personaKey:player.personaKey ?? ""});
-        if (!bytes) return null;
-        return sharp(bytes, {limitInputPixels: 40_000_000}).rotate().resize(360, 360, {fit:"cover"}).png().toBuffer();
-      })();
+      const png = await renderGameCardPortraitPng(db, game!, player, kind);
       if (!png) {
         await cacheMissingCardPortrait();
         return c.json({error:"Portrait not found"},404);

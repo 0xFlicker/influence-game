@@ -338,4 +338,114 @@ describe("featured showcase loader error and waking preservation", () => {
     );
     expect(genuineEmptyResult).toEqual({ status: "empty", matches: [] });
   });
+
+  test("default featured loader reads canonical S3-projected collections first and only falls back to DB-filtered status=completed when needed", async () => {
+    const originalFetch = globalThis.fetch;
+    const requestedUrls: string[] = [];
+    const makeItem = (kind: "influence" | "werewolf", slug: string, status: "completed" | "waiting") => ({
+      kind,
+      game: {
+        id: `id-${slug}`,
+        slug,
+        status,
+        episode: { title: `Title ${slug}`, cast: [{ id: "p1", name: "Mira" }] },
+      },
+    });
+
+    try {
+      // Case 1: canonical page already contains >= 3 completed items -> never hits DB-filtered status=completed.
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (url.includes("/api/public-games/page?kind=influence&collection=all&status=all&category=all&limit=20")) {
+          return Response.json({
+            items: [
+              makeItem("influence", "open-lobby", "waiting"),
+              makeItem("influence", "inf-1", "completed"),
+              makeItem("influence", "inf-2", "completed"),
+              makeItem("influence", "inf-3", "completed"),
+            ],
+            nextCursor: "cursor_more",
+          });
+        }
+        if (url.includes("/cuts?")) {
+          return Response.json({ publication: null });
+        }
+        throw new Error(`Unexpected fetch URL in Case 1: ${url}`);
+      }) as typeof fetch;
+
+      const fastPath = await loadFeaturedEmbedMatches({
+        requestedSlugs: [],
+        gameFilter: "influence",
+        werewolfAudience: "mystery",
+      });
+      expect(fastPath.status).toBe("ready");
+      expect(fastPath.matches.map((m) => m.game.slug)).toEqual(["inf-1", "inf-2", "inf-3"]);
+      expect(requestedUrls.some((url) => url.includes("status=completed"))).toBe(false);
+
+      // Case 2: canonical page has < 3 completed items and nextCursor === null -> still no DB fallback.
+      requestedUrls.length = 0;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (url.includes("/api/public-games/page?kind=werewolf&collection=all&status=all&category=all&limit=20")) {
+          return Response.json({
+            items: [makeItem("werewolf", "wolf-only-1", "completed")],
+            nextCursor: null,
+          });
+        }
+        if (url.includes("/cuts?")) {
+          return Response.json({ publication: null });
+        }
+        throw new Error(`Unexpected fetch URL in Case 2: ${url}`);
+      }) as typeof fetch;
+
+      const terminalShort = await loadFeaturedEmbedMatches({
+        requestedSlugs: [],
+        gameFilter: "werewolf",
+        werewolfAudience: "mystery",
+      });
+      expect(terminalShort.status).toBe("ready");
+      expect(terminalShort.matches.map((m) => m.game.slug)).toEqual(["wolf-only-1"]);
+      expect(requestedUrls.some((url) => url.includes("status=completed"))).toBe(false);
+
+      // Case 3: canonical page has < 3 completed items AND nextCursor !== null -> falls back to status=completed.
+      requestedUrls.length = 0;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (url.includes("/api/public-games/page?kind=werewolf&collection=all&status=all&category=all&limit=20")) {
+          return Response.json({
+            items: [makeItem("werewolf", "wolf-1", "completed"), makeItem("werewolf", "wolf-wait", "waiting")],
+            nextCursor: "page_two",
+          });
+        }
+        if (url.includes("/api/public-games/page?kind=werewolf&status=completed&limit=3")) {
+          return Response.json({
+            items: [
+              makeItem("werewolf", "wolf-1", "completed"),
+              makeItem("werewolf", "wolf-2", "completed"),
+              makeItem("werewolf", "wolf-3", "completed"),
+            ],
+            nextCursor: null,
+          });
+        }
+        if (url.includes("/cuts?")) {
+          return Response.json({ publication: null });
+        }
+        throw new Error(`Unexpected fetch URL in Case 3: ${url}`);
+      }) as typeof fetch;
+
+      const fallbackPath = await loadFeaturedEmbedMatches({
+        requestedSlugs: [],
+        gameFilter: "werewolf",
+        werewolfAudience: "mystery",
+      });
+      expect(fallbackPath.status).toBe("ready");
+      expect(fallbackPath.matches.map((m) => m.game.slug)).toEqual(["wolf-1", "wolf-2", "wolf-3"]);
+      expect(requestedUrls.some((url) => url.includes("/api/public-games/page?kind=werewolf&status=completed&limit=3"))).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

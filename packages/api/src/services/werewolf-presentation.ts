@@ -1,15 +1,15 @@
-import { audioReadySequence } from "./audio-frontier.js";
+import { audioReadySequence, isCompletedGameAudioSettled } from "./audio-frontier.js";
 import { readRetrospectivePresentation } from "./retrospective-retakes.js";
 import { readPayload, type StoredPayload } from "./payload-storage.js";
 import { werewolfVisualPause } from "./werewolf-visual-policy.js";
 import { isViewerGame } from "./game-visibility.js";
-import { inArray, and, desc, eq, isNull, lte, or } from "drizzle-orm";
+import { inArray, and, desc, eq, isNotNull, isNull, lte, or } from "drizzle-orm";
 import { projectWerewolfPresentation, type WerewolfPresentation } from "@influence/engine/werewolf/presentation";
 import type { WerewolfPlayer } from "@influence/engine/werewolf";
 import type { WerewolfAudience } from "@influence/engine/werewolf/observation";
 import type { StoredVisualShot, VisualShot } from "@influence/engine/visual-mode";
 import type {WerewolfWatchWindow} from "@influence/engine/werewolf/watch-contract";
-import { mapWerewolfWatchCue, projectWerewolfWatch, type WerewolfWatchStaging } from "@influence/engine/werewolf/watch";
+import { mapWerewolfWatchCue, projectWerewolfProductionWatch, projectWerewolfWatch, type WerewolfWatchStaging } from "@influence/engine/werewolf/watch";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
 import { werewolfReferenceMetadata, WEREWOLF_AUTO_PUBLISHER } from "./werewolf-production.js";
@@ -274,4 +274,228 @@ export function materializeWerewolfWatch(projection: ReturnType<typeof projectWe
   });
   return { ...projection, slug: game.slug, status: game.status, visualPaused: game.visualPaused, audience, publicationCutoff, moments, media,
     players: projection.players.map(identity) };
+}
+
+export interface CompletedWerewolfWatchProjection {
+  /** Latest createdAt/publishedAt ISO timestamp across included public scenes and retakes, or null if none. */
+  latestPublicationAt: string | null;
+  /** Unpaginated completed watch payload (`fromCursor = 1`, all moments/media). */
+  fullWindow: WerewolfWatchWindow;
+}
+
+export function canServeCompletedWerewolfWatchProjection(
+  projection: CompletedWerewolfWatchProjection,
+  requestedCutoff?: string,
+): boolean {
+  if (requestedCutoff === undefined || projection.latestPublicationAt === null) {
+    return true;
+  }
+  const requestedMs = Date.parse(requestedCutoff);
+  const latestMs = Date.parse(projection.latestPublicationAt);
+  if (!Number.isFinite(requestedMs) || !Number.isFinite(latestMs)) {
+    return false;
+  }
+  return requestedMs >= latestMs;
+}
+
+function replacePublishedBeforeParam(url: string, oldEncoded: string, newEncoded: string): string {
+  return url.includes(`publishedBefore=${oldEncoded}`)
+    ? url.replaceAll(`publishedBefore=${oldEncoded}`, `publishedBefore=${newEncoded}`)
+    : url;
+}
+
+function rewriteVisualShotCutoff(shot: VisualShot, oldEncoded: string, newEncoded: string): VisualShot {
+  return {
+    ...shot,
+    imageUrl: replacePublishedBeforeParam(shot.imageUrl, oldEncoded, newEncoded),
+  };
+}
+
+/**
+ * Slices a cached unpaginated completed Werewolf watch projection to the exact
+ * `(fromCursor, limit, requestedCutoff)` window returned by `readWerewolfWatch`.
+ */
+export function sliceCompletedWerewolfWatchProjection(
+  projection: CompletedWerewolfWatchProjection,
+  fromCursor: number,
+  limit: number,
+  requestedCutoff?: string,
+): WerewolfWatchWindow {
+  const { fullWindow } = projection;
+  const effectiveCutoff = requestedCutoff ?? fullWindow.publicationCutoff;
+  const rewriteUrl = effectiveCutoff !== fullWindow.publicationCutoff;
+  const oldEncoded = rewriteUrl ? encodeURIComponent(fullWindow.publicationCutoff) : "";
+  const newEncoded = rewriteUrl ? encodeURIComponent(effectiveCutoff) : "";
+  const mapUrl = (value: string | null): string | null =>
+    value && rewriteUrl ? replacePublishedBeforeParam(value, oldEncoded, newEncoded) : value;
+  const mapPlayerUrls = <T extends { avatarUrl: string | null; fullBodyReferenceUrl?: string | null }>(player: T): T => {
+    if (!rewriteUrl) return player;
+    return {
+      ...player,
+      avatarUrl: mapUrl(player.avatarUrl),
+      ...(player.fullBodyReferenceUrl !== undefined
+        ? { fullBodyReferenceUrl: mapUrl(player.fullBodyReferenceUrl) }
+        : {}),
+    };
+  };
+
+  const slicedMoments = fullWindow.moments
+    .filter((moment) => moment.cursor >= fromCursor && moment.cursor < fromCursor + limit)
+    .map((moment) => {
+      if (!rewriteUrl) return moment;
+      return {
+        ...moment,
+        ...(moment.wolfForms
+          ? {
+              wolfForms: Object.fromEntries(
+                Object.entries(moment.wolfForms).map(([playerId, url]) => [
+                  playerId,
+                  replacePublishedBeforeParam(url, oldEncoded, newEncoded),
+                ]),
+              ),
+            }
+          : {}),
+        ...(moment.night
+          ? {
+              night: {
+                ...moment.night,
+                before: {
+                  ...moment.night.before,
+                  players: moment.night.before.players.map(mapPlayerUrls),
+                },
+              },
+            }
+          : {}),
+        snapshot: {
+          ...moment.snapshot,
+          players: moment.snapshot.players.map(mapPlayerUrls),
+        },
+      };
+    });
+
+  const media: WerewolfWatchWindow["media"] = {};
+  for (const moment of slicedMoments) {
+    if (!moment.mediaKey || media[moment.mediaKey]) continue;
+    const scene = fullWindow.media[moment.mediaKey];
+    if (!scene) continue;
+    media[moment.mediaKey] = rewriteUrl
+      ? {
+          ...scene,
+          imageUrl: replacePublishedBeforeParam(scene.imageUrl, oldEncoded, newEncoded),
+          ...(scene.shots
+            ? {
+                shots: {
+                  mode: scene.shots.mode,
+                  groups: scene.shots.groups.map((shot) => rewriteVisualShotCutoff(shot, oldEncoded, newEncoded)),
+                  overview: scene.shots.overview
+                    ? rewriteVisualShotCutoff(scene.shots.overview, oldEncoded, newEncoded)
+                    : null,
+                },
+              }
+            : {}),
+        }
+      : scene;
+  }
+
+  return {
+    ...fullWindow,
+    fromCursor,
+    throughCursor: slicedMoments.at(-1)?.cursor ?? Math.min(fullWindow.latestCursor, fromCursor - 1),
+    publicationCutoff: effectiveCutoff,
+    players: rewriteUrl ? fullWindow.players.map(mapPlayerUrls) : fullWindow.players,
+    moments: slicedMoments,
+    media,
+  };
+}
+
+/**
+ * Builds the full unpaginated completed public Werewolf watch projection for S3
+ * caching when the game is completed and its audio frontier is settled.
+ */
+export async function buildCompletedWerewolfWatchProjection(
+  db: DrizzleDB,
+  id: string,
+  audience: WerewolfAudience,
+  publicationCutoff = new Date().toISOString(),
+): Promise<{ payload: CompletedWerewolfWatchProjection | null; shouldCache: boolean }> {
+  const [game] = await db
+    .select()
+    .from(schema.games)
+    .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
+  if (!game || !isViewerGame(game) || game.status !== "completed" || !game.startedAt) {
+    return { payload: null, shouldCache: false };
+  }
+  if (!(await isCompletedGameAudioSettled(db, game))) {
+    return { payload: null, shouldCache: false };
+  }
+  const [ready, rawEvents, rows, seats, retakeTimestamps] = await Promise.all([
+    audioReadySequence(db, game.id, game.config),
+    readWerewolfNarratedEvents(db, game.id, audience),
+    publishedWerewolfScenes(db, game.id, publicationCutoff, false, game.config),
+    db
+      .select({ id: schema.werewolfLobbySeats.id, modelPreference: schema.werewolfLobbySeats.modelPreference })
+      .from(schema.werewolfLobbySeats)
+      .where(eq(schema.werewolfLobbySeats.gameId, game.id)),
+    db
+      .select({ publishedAt: schema.productionRetrospectiveRetakes.publishedAt })
+      .from(schema.productionRetrospectiveRetakes)
+      .where(and(eq(schema.productionRetrospectiveRetakes.gameId, game.id), isNotNull(schema.productionRetrospectiveRetakes.publishedAt))),
+  ]);
+  const events = rawEvents.filter((event) => ready === null || event.sequence <= ready || (ready === 0 && event.type === "werewolf.started"));
+  const config = JSON.parse(game.config);
+  const awaitingOpening = config.houseNarrationVersion === 1 && events.length === 1 && !events[0]?.houseNarrationCallIds;
+  if (ready === 0 || awaitingOpening || events.length === 0) {
+    return { payload: null, shouldCache: false };
+  }
+  const openingPlayers = events.find((event) => event.type === "werewolf.started")?.payload.players;
+  const [retakes, references] = await Promise.all([
+    readRetrospectivePresentation(db, game.id, events, publicationCutoff),
+    werewolfReferenceMetadata(db, game.id, openingPlayers),
+  ]);
+  const projection = projectWerewolfProductionWatch(
+    events,
+    audience,
+    (staging, cursor, ids) => {
+      const { wolfForms } = bindWerewolfScene(rows, game.id, audience, cursor, publicationCutoff, staging);
+      return ids.some((playerId) => Boolean(wolfForms[playerId]));
+    },
+    retakes,
+  );
+  const preferences = new Map(seats.map((seat) => [seat.id, seat.modelPreference]));
+  const watch = materializeWerewolfWatch(
+    projection,
+    { id: game.id, slug: game.slug, status: game.status, visualPaused: false },
+    audience,
+    publicationCutoff,
+    rows,
+    references,
+  );
+  const fullWindow: WerewolfWatchWindow = {
+    ...watch,
+    players: watch.players.map((player) => ({
+      ...player,
+      ...gamePlayerModelPreference(config, player.id, preferences.get(player.id)),
+    })),
+  };
+
+  let latestPublicationMs = -1;
+  const recordTimestamp = (value: string | Date | null | undefined) => {
+    if (!value) return;
+    const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+    if (Number.isFinite(ms) && ms > latestPublicationMs) {
+      latestPublicationMs = ms;
+    }
+  };
+  for (const row of rows) {
+    recordTimestamp(row.publication.createdAt);
+  }
+  for (const row of retakeTimestamps) {
+    recordTimestamp(row.publishedAt);
+  }
+  const latestPublicationAt = latestPublicationMs >= 0 ? new Date(latestPublicationMs).toISOString() : null;
+
+  return {
+    payload: { latestPublicationAt, fullWindow },
+    shouldCache: true,
+  };
 }
