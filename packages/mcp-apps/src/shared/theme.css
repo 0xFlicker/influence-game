@@ -511,3 +511,45 @@ button:disabled {
   font: inherit;
   font-size: 12px;
 }
+
+.chain-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chain-step {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--house-surface-alt);
+  border: 1px solid var(--house-border-subtle);
+  flex-wrap: wrap;
+}
+
+.chain-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--house-bg);
+  border: 1px solid var(--house-border);
+  color: var(--house-text-subtle);
+}
+
+.plea-quote {
+  margin: 4px 0 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--house-accent);
+  color: var(--house-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

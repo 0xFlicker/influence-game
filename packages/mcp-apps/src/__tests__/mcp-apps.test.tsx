@@ -328,4 +328,167 @@ describe("Explorer views rendering & cross-navigation", () => {
       "http://localhost:3001/api/agent-profiles/images/abc",
     );
   });
+
+  test("RoundFactsView renders Safety Bounce, Two Names, Save-or-Exit, Short List, Even Votes, Restricted History, and Endgame", () => {
+    // Safety Bounce
+    const sbView = render(
+      <RoundFactsView
+        data={{
+          game: { slug: "just-beige-spark", gameKernel: "format" },
+          canonicalGameFacts: {
+            roundFacts: {
+              round: 2,
+              phase: "FORMAT_RESOLVE",
+              players: {
+                alive: [{ id: "1", name: "Nyx" }, { id: "2", name: "Sage" }, { id: "3", name: "Vera" }],
+                eliminated: [],
+              },
+              format: {
+                empowered: { id: "4", name: "Lyra" },
+                offeredFormatIds: ["safety_bounce", "short_list"],
+                selectedFormatId: "safety_bounce",
+                resolutionKind: "clear",
+                eliminated: { id: "2", name: "Sage" },
+                tied: [],
+                tiebreaker: null,
+                safetyBounce: {
+                  starter: { id: "1", name: "Nyx" },
+                  pointers: [
+                    { actor: { id: "1", name: "Nyx" }, target: { id: "2", name: "Sage" }, classification: "vulnerable" },
+                    { actor: { id: "2", name: "Sage" }, target: { id: "3", name: "Vera" }, classification: "safe" },
+                  ],
+                  safe: [{ id: "1", name: "Nyx" }, { id: "3", name: "Vera" }],
+                  vulnerable: [{ id: "2", name: "Sage" }],
+                  voteTotals: [{ player: { id: "2", name: "Sage" }, votes: 5 }],
+                },
+                acceptedBallots: [],
+                ballotPresentation: { status: "revealed", rollCall: [] },
+              },
+            },
+          },
+        }}
+        nav={fakeNav()}
+      />,
+    );
+    expect(sbView.getByText("Safety Bounce Chain")).toBeTruthy();
+    expect(sbView.getByText("Starter (Safe): Nyx")).toBeTruthy();
+    expect(sbView.getByText("Safe Pool (2)")).toBeTruthy();
+    expect(sbView.getByText("Vulnerable Pool (1)")).toBeTruthy();
+    sbView.unmount();
+
+    // Two Names with Override used + Pleas + Tiebreaker
+    const tnView = render(
+      <RoundFactsView
+        data={{
+          game: { slug: "two-names-test", gameKernel: "format" },
+          canonicalGameFacts: {
+            roundFacts: {
+              round: 3,
+              phase: "FORMAT_RESOLVE",
+              players: { alive: [{ id: "1", name: "Rex" }, { id: "2", name: "Finn" }], eliminated: [] },
+              format: {
+                empowered: { id: "3", name: "Lyra" },
+                offeredFormatIds: ["two_names", "save_or_exit"],
+                selectedFormatId: "two_names",
+                resolutionKind: "clear",
+                eliminated: { id: "4", name: "Vera" },
+                tied: [{ id: "2", name: "Finn" }, { id: "4", name: "Vera" }],
+                tiebreaker: { id: "3", name: "Lyra" },
+                twoNames: {
+                  initialNominees: [{ id: "1", name: "Rex" }, { id: "2", name: "Finn" }],
+                  overrideHolder: { id: "5", name: "Nyx" },
+                  overrideAction: "used",
+                  removedNominee: { id: "1", name: "Rex" },
+                  replacementNominee: { id: "4", name: "Vera" },
+                  finalists: [{ id: "2", name: "Finn" }, { id: "4", name: "Vera" }],
+                  completedMingleWindows: ["initial_names", "final_names"],
+                  pleas: [
+                    { speaker: { id: "2", name: "Finn" }, ordinal: 0, status: "accepted", text: "Keep me for endgame." },
+                    { speaker: { id: "4", name: "Vera" }, ordinal: 1, status: "accepted", text: "<b>Vote Finn</b>" },
+                  ],
+                  eligibleVoters: [{ id: "1", name: "Rex" }, { id: "5", name: "Nyx" }],
+                  totals: [{ player: { id: "2", name: "Finn" }, votes: 1 }, { player: { id: "4", name: "Vera" }, votes: 1 }],
+                },
+                acceptedBallots: [],
+                ballotPresentation: { status: "revealed", rollCall: [] },
+              },
+            },
+          },
+        }}
+        nav={fakeNav()}
+      />,
+    );
+    expect(tnView.getByText("Two Names Breakdown")).toBeTruthy();
+    expect(tnView.getByText("Override Used")).toBeTruthy();
+    expect(tnView.getByText("Keep me for endgame.")).toBeTruthy();
+    expect(tnView.getByText("<b>Vote Finn</b>")).toBeTruthy();
+    expect(tnView.getByText("Tied (Finn, Vera)")).toBeTruthy();
+    tnView.unmount();
+
+    // Save-or-Exit + Short List + Even Votes + Restricted History + Endgame
+    const soeView = render(
+      <RoundFactsView
+        data={{
+          game: { slug: "formats-test", gameKernel: "format" },
+          canonicalGameFacts: {
+            roundFacts: {
+              round: 4,
+              phase: "FORMAT_RESOLVE",
+              players: { alive: [{ id: "1", name: "Vera" }, { id: "2", name: "Rex" }], eliminated: [] },
+              format: {
+                selectedFormatId: "save_or_exit",
+                saveOrExit: {
+                  nets: [{ player: { id: "1", name: "Vera" }, votes: -5 }, { player: { id: "2", name: "Rex" }, votes: 1 }],
+                  savesReceived: [{ player: { id: "2", name: "Rex" }, votes: 1 }],
+                  eliminateReceived: [{ player: { id: "1", name: "Vera" }, votes: 5 }],
+                },
+                shortList: {
+                  totals: [{ player: { id: "1", name: "Vera" }, votes: 1 }, { player: { id: "2", name: "Rex" }, votes: 0 }],
+                  zeroSafe: [{ id: "2", name: "Rex" }],
+                },
+                evenVotes: {
+                  totals: [{ player: { id: "1", name: "Vera" }, votes: 2 }, { player: { id: "2", name: "Rex" }, votes: 1 }],
+                  eligible: [{ id: "1", name: "Vera" }],
+                },
+                restrictedHistory: {
+                  totals: [{ player: { id: "1", name: "Vera" }, votes: 2 }],
+                  forfeited: [{ id: "2", name: "Rex" }],
+                },
+                acceptedBallots: [],
+                ballotPresentation: {
+                  status: "revealed",
+                  rollCall: [{ voter: { id: "2", name: "Rex" }, target: null, polarity: null, forfeited: true }],
+                },
+              },
+              endgame: {
+                stage: "judgment",
+                lastEmpoweredFromRegularRounds: { id: "2", name: "Rex" },
+                eliminationVotes: [],
+                eliminated: null,
+                eliminationMethod: null,
+                juryVotes: [{ voter: { id: "1", name: "Vera" }, target: { id: "2", name: "Rex" } }],
+                juryWinner: { id: "2", name: "Rex" },
+                juryMethod: "majority",
+                progression: { kind: "winner", winner: { id: "2", name: "Rex" } },
+              },
+            },
+          },
+        }}
+        nav={fakeNav()}
+      />,
+    );
+    expect(soeView.getByText("Save-or-Exit Net Scores")).toBeTruthy();
+    expect(soeView.getByText("-5")).toBeTruthy();
+    expect(soeView.getByText("+1")).toBeTruthy();
+    expect(soeView.getByText("The Short List Qualification")).toBeTruthy();
+    expect(soeView.getByText("Zero-Vote Safe (1):")).toBeTruthy();
+    expect(soeView.getByText("Even Votes Qualification")).toBeTruthy();
+    expect(soeView.getByText("even · eligible")).toBeTruthy();
+    expect(soeView.getByText("odd · safe")).toBeTruthy();
+    expect(soeView.getByText("Forfeited Ballots (1):")).toBeTruthy();
+    expect(soeView.getByText("forfeited")).toBeTruthy();
+    expect(soeView.getByText("Endgame · Judgment")).toBeTruthy();
+    expect(soeView.getByText("Winner: Rex")).toBeTruthy();
+    soeView.unmount();
+  });
 });
