@@ -2,8 +2,14 @@ import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import sharp from "sharp";
-import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
+import {
+  DEFAULT_MODEL_CATALOG_ID,
+  fixtureRetrospectiveCapacity,
+  fixtureWerewolfRetrospective,
+} from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
+import { runWerewolf, type WerewolfAgent } from "@influence/engine/werewolf";
+import type { WerewolfWatchWindow } from "@influence/engine/werewolf/watch-contract";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import { createSessionToken } from "../middleware/auth.js";
@@ -12,6 +18,7 @@ import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import { createAudioRoutes } from "../routes/audio.js";
 import { createChampionshipRoutes } from "../routes/championships.js";
 import { createFreeQueueRoutes } from "../routes/free-queue.js";
+import { createGameAssetRoutes } from "../routes/game-assets.js";
 import { createGameEntryRoutes } from "../routes/game-entries.js";
 import { createGameResultsRoutes } from "../routes/game-results.js";
 import { createGameRoutes } from "../routes/games.js";
@@ -24,6 +31,7 @@ import { createSeasonRoutes } from "../routes/seasons.js";
 import { createVisualRoutes } from "../routes/visual.js";
 import { createVisualReplayProductionRoutes } from "../routes/visual-replay-production.js";
 import { createWatchIntelligenceRoutes } from "../routes/watch-intelligence.js";
+import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
@@ -31,6 +39,12 @@ import {
   flushPendingCloudDispatches,
   setCloudJobTransportForTests,
 } from "../services/cloud-job-dispatcher.js";
+import {
+  GameAssetError,
+  type GameAssetStorage,
+  type NormalizedGameImage,
+} from "../services/game-asset-storage.js";
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from "../services/legal-acceptance.js";
 import { storeFields, storeImage, storeJson } from "../services/payload-storage.js";
 import { requestPostgameMedia } from "../services/postgame-media-coordinator.js";
 import { hashPostgameMediaToken } from "../services/postgame-media-worker-auth.js";
@@ -53,6 +67,12 @@ import {
 } from "../services/public-read-projections.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
 import { prepareVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
+import {
+  claimWerewolfGame,
+  createWerewolfGame,
+  createWerewolfStore,
+} from "../services/werewolf-games.js";
+import { readWerewolfWatch } from "../services/werewolf-presentation.js";
 import { setupTestDB } from "./test-utils.js";
 
 const GAME_UUID = "11111111-1111-4111-8111-111111111111";
@@ -96,6 +116,68 @@ async function makeTestWebp(r: number, g: number, b: number): Promise<Buffer> {
   })
     .webp()
     .toBuffer();
+}
+
+function createInMemoryGameAssetStorage(): GameAssetStorage {
+  const objects = new Map<string, Uint8Array>();
+  return {
+    async put(key: string, image: NormalizedGameImage) {
+      objects.set(key, image.bytes);
+    },
+    async get(key: string) {
+      const bytes = objects.get(key);
+      if (!bytes) throw new GameAssetError("asset_storage_unavailable", 503, "Missing test object");
+      return bytes;
+    },
+    async getIfPresent(key: string) {
+      return objects.get(key) ?? null;
+    },
+    async delete(key: string) {
+      objects.delete(key);
+    },
+  };
+}
+
+const scriptedWerewolfAgent: WerewolfAgent = {
+  prepareRetrospectiveCapacity: fixtureRetrospectiveCapacity,
+  getRetrospectiveStatement: fixtureWerewolfRetrospective,
+  async decide({ request }) {
+    if ("solo" in request && request.solo) {
+      return { kind: "solo_target", targetId: request.legalTargetIds[0]!, text: "My choice tonight.", cue: null };
+    }
+    if (request.action === "pack_propose") {
+      return { kind: "spoken_target", targetId: request.legalTargetIds[0]!, text: "Let us strike.", cue: null, thinking: "Pick a target." };
+    }
+    if (request.action === "public_vote") {
+      return { kind: "spoken_target", targetId: request.legalTargetIds[0] ?? null, text: "I cast my vote.", cue: null, thinking: "Vote cleanly." };
+    }
+    if (request.action === "speaking_priority") {
+      return { kind: "speaking_priority", priority: 50 };
+    }
+    if (request.action === "conversation") {
+      return { kind: "conversation", text: null, cue: null, recipientId: null, replyToContributionId: null };
+    }
+    if (request.action === "open_thread") {
+      return { kind: "opening", text: null, cue: null, recipientIds: [] };
+    }
+    return request.legalTargetIds.length
+      ? { kind: "target", targetId: request.legalTargetIds[0]!, thinking: "Fixture choice." }
+      : { kind: "speech", text: "Hello everyone.", cue: null };
+  },
+};
+
+async function createCompletedPublicWerewolfGame() {
+  const created = await createWerewolfGame(db, "admin-1", {
+    preset: "one_wolf",
+    agentProfileIds: [],
+    maxDays: 1,
+    visibility: "public",
+  });
+  const claim = await claimWerewolfGame(db, created.id);
+  if (!claim.ok) throw new Error(claim.error);
+  const wwStore = createWerewolfStore(db, created.id, claim.claim.ownerEpoch);
+  await runWerewolf(wwStore, scriptedWerewolfAgent);
+  return created;
 }
 
 async function seedPublicHouseData() {
@@ -369,27 +451,78 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
 
   test("backfill script warms core, games, media, and share projections so immediate reads execute 0 DB queries", async () => {
     await seedPublicHouseData();
-    const publicBytes = await makeTestWebp(40, 200, 80);
-    const publicRef = await storeImage(publicBytes);
-    await db.insert(schema.agentContentAssets).values({
-      hash: publicRef.sha256,
-      bytes: publicRef,
-      isPublic: true,
-    });
+    const prevJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = prevJwtSecret ?? "backfill-test-jwt-secret";
+    try {
+      const publicBytes = await makeTestWebp(40, 200, 80);
+      const publicRef = await storeImage(publicBytes);
+      await db.insert(schema.agentContentAssets).values({
+        hash: publicRef.sha256,
+        bytes: publicRef,
+        isPublic: true,
+      });
+      await db.insert(schema.gameAssets).values({
+        id: "asset-backfill-1",
+        gameId: GAME_UUID,
+        label: "banner",
+        visibility: "public",
+        altText: "Backfill banner",
+        objectKey: "game-assets/backfill-1.png",
+        sha256: "a".repeat(64),
+        width: 16,
+        height: 16,
+        byteLength: 128,
+        revision: 1,
+        createdById: "admin-1",
+        updatedById: "admin-1",
+        createdAt: "2026-12-06T12:00:00.000Z",
+        updatedAt: "2026-12-06T12:00:00.000Z",
+      });
 
-    const summary = await runBackfillPublicProjections(db, { store });
-    expect(summary.core.updatedKeys).toBeGreaterThan(0);
-    expect(summary.games.entriesWritten).toBe(1);
-    expect(summary.media.agentImages).toBe(1);
-    expect(summary.shares.warmed).toBe(1);
+      const wolf = await createCompletedPublicWerewolfGame();
 
-    const zeroDb = throwingDbProxy();
-    const wakeOpts = { store };
-    expect((await createSeasonRoutes(zeroDb, wakeOpts).request("http://localhost/api/seasons")).status).toBe(200);
-    expect((await createChampionshipRoutes(zeroDb, wakeOpts).request("http://localhost/api/championships/winter-crown")).status).toBe(200);
-    expect((await createGameEntryRoutes(zeroDb, wakeOpts).request(`http://localhost/api/game-entries/${GAME_UUID}/card`)).status).toBe(200);
-    expect((await createHouseShareRoutes(zeroDb, wakeOpts).request("http://localhost/api/share-links/G2kM9pQ3rT")).status).toBe(200);
-    expect((await createAgentProfileRoutes(zeroDb, wakeOpts).request(`http://localhost/api/agent-profiles/images/${publicRef.sha256}`)).status).toBe(200);
+      const summary = await runBackfillPublicProjections(db, { store });
+      expect(summary.core.updatedKeys).toBeGreaterThan(0);
+      expect(summary.games.entriesWritten).toBe(2);
+      expect(summary.games.detailsWritten).toBe(1);
+      expect(summary.games.alliancesWritten).toBe(1);
+      expect(summary.games.resultsWritten).toBe(1);
+      expect(summary.games.mediaWritten).toBe(1);
+      expect(summary.games.assetsWritten).toBe(2);
+      expect(summary.games.episodesWritten).toBe(1);
+      expect(summary.games.cutsWritten).toBeGreaterThanOrEqual(1);
+      expect(summary.games.werewolfWatchWritten).toBe(2);
+      expect(summary.games.cardPortraitMaps).toBeGreaterThanOrEqual(1);
+      expect(summary.media.agentImages).toBe(1);
+      expect(summary.shares.warmed).toBe(1);
+
+      const zeroDb = throwingDbProxy();
+      const wakeOpts = { store };
+      const assetStorage = createInMemoryGameAssetStorage();
+      for (const [app, path, expectedStatus] of [
+        [createSeasonRoutes(zeroDb, wakeOpts), "/api/seasons", 200],
+        [createChampionshipRoutes(zeroDb, wakeOpts), "/api/championships/winter-crown", 200],
+        [createGameEntryRoutes(zeroDb, wakeOpts), `/api/game-entries/${GAME_UUID}/card`, 200],
+        [createGameEntryRoutes(zeroDb, wakeOpts), "/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout", 404],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi", 200],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/alliances", 200],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/postgame/media", 200],
+        [createGameResultsRoutes(zeroDb, wakeOpts), `/api/games/${wolf.slug}/results`, 200],
+        [createGameAssetRoutes(zeroDb, assetStorage, wakeOpts), "/api/games/gilded-alibi/assets", 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/watch?audience=mystery&fromCursor=1&limit=4`, 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/watch?audience=omniscient&fromCursor=1&limit=4`, 200],
+        [createHouseShareRoutes(zeroDb, wakeOpts), "/api/share-links/G2kM9pQ3rT", 200],
+        [createAgentProfileRoutes(zeroDb, wakeOpts), `/api/agent-profiles/images/${publicRef.sha256}`, 200],
+      ] as const) {
+        const res = await app.request(`http://localhost${path}`);
+        expect(res.status).toBe(expectedStatus);
+        expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+        expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      }
+    } finally {
+      if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwtSecret;
+    }
   });
 
   test("bypasses games.ts eager middleware for watch-intelligence when mounted in index.ts order and refreshes leaderboard on player_profile_updated", async () => {
@@ -1669,5 +1802,277 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       { store },
     );
     expect(await store.get(PROJECTION_KEYS.playerHistoryByPublicId(publicId))).toBeNull();
+  });
+
+  test("serves completed public Werewolf /watch windows from S3 with pagination & cutoff parity, falls back on historical cutoffs, and purges on game_hidden", async () => {
+    await seedPublicHouseData();
+    const wolf = await createCompletedPublicWerewolfGame();
+    const wakeOpts = { store };
+    const liveApp = createWerewolfRoutes(db, wakeOpts);
+
+    // 1. Prime mystery and omniscient completed watch projections via cache miss.
+    const mysteryMiss = await liveApp.request(`http://localhost/api/werewolf/${wolf.slug}/watch?audience=mystery&fromCursor=1&limit=2`);
+    expect(mysteryMiss.status).toBe(200);
+    expect(mysteryMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const mysteryMissBody = (await mysteryMiss.json()) as WerewolfWatchWindow;
+    expect(mysteryMissBody.moments.length).toBeGreaterThan(0);
+
+    const omniMiss = await liveApp.request(`http://localhost/api/werewolf/${wolf.slug}/watch?audience=omniscient&fromCursor=1&limit=2`);
+    expect(omniMiss.status).toBe(200);
+    expect(omniMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    // 2. Serve paginated follow-up windows (by slug and UUID) from throwingDbProxy with exact parity to live readWerewolfWatch.
+    const zeroApp = createWerewolfRoutes(throwingDbProxy(), wakeOpts);
+    const cutoff = "2026-12-10T12:00:00.000Z";
+    for (const [locator, audience, fromCursor, limit] of [
+      [wolf.slug, "mystery", 1, 2],
+      [wolf.slug, "mystery", 3, 2],
+      [wolf.id, "omniscient", 1, 3],
+      [wolf.slug, "omniscient", 4, 3],
+    ] as const) {
+      const hitRes = await zeroApp.request(
+        `http://localhost/api/werewolf/${locator}/watch?audience=${audience}&fromCursor=${fromCursor}&limit=${limit}&publishedBefore=${encodeURIComponent(cutoff)}`,
+      );
+      expect(hitRes.status).toBe(200);
+      expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      const hitBody = (await hitRes.json()) as WerewolfWatchWindow;
+      const liveBody = await readWerewolfWatch(db, wolf.id, audience, fromCursor, limit, cutoff);
+      expect(hitBody).toEqual(liveBody);
+    }
+
+    // 3. When a visual publication exists at T_pub, an older publishedBefore (< T_pub) bypasses S3 and falls back to DB.
+    const pubArtifact = await storeVisualArtifact(
+      db,
+      wolf.id,
+      await sharp({ create: { width: 4, height: 4, channels: 4, background: { r: 100, g: 50, b: 50, alpha: 1 } } }).png().toBuffer(),
+    );
+    const scenePlan = planVisualScene({
+      roomId: "lobby",
+      backgroundArtifactId: pubArtifact,
+      cast: [{ id: "p-hist", name: "Hist", referenceArtifactId: pubArtifact, performanceInstructions: "" }],
+    });
+    const scene = await prepareVisualScene(db, { gameId: wolf.id, boundarySequence: 1, plan: scenePlan });
+    const [version] = await db
+      .insert(schema.visualMediaVersions)
+      .values({
+        id: "ww-hist-version-1",
+        gameId: wolf.id,
+        sceneId: scene.id,
+        version: 1,
+        imageArtifactId: pubArtifact,
+        annotatedArtifactId: pubArtifact,
+        plan: scenePlan,
+        localization: { count: 0, anchors: [] },
+        verificationVersion: "v1",
+        createdAt: "2026-12-08T12:00:00.000Z",
+      })
+      .returning();
+    await db.insert(schema.visualMediaPublications).values({
+      id: "ww-hist-pub-1",
+      gameId: wolf.id,
+      sceneId: scene.id,
+      audience: "public",
+      revision: 1,
+      versionId: version!.id,
+      operatorId: "admin-1",
+      createdAt: "2026-12-08T12:00:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: wolf.id, gameSlug: wolf.slug },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-watch-mystery"))).toBeNull();
+
+    // Repopulate with latestPublicationAt = 2026-12-08T12:00:00.000Z.
+    expect((await liveApp.request(`http://localhost/api/werewolf/${wolf.slug}/watch?audience=mystery&fromCursor=1&limit=2`)).status).toBe(200);
+    // Cutoff >= 2026-12-08T12:00:00.000Z hits S3 with zero DB queries.
+    const afterPubHit = await zeroApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/watch?audience=mystery&fromCursor=1&limit=2&publishedBefore=${encodeURIComponent("2026-12-09T00:00:00.000Z")}`,
+    );
+    expect(afterPubHit.status).toBe(200);
+    expect(afterPubHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+
+    // Historical cutoff < 2026-12-08T12:00:00.000Z misses S3 and falls back to live DB read.
+    const historicalMiss = await liveApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/watch?audience=mystery&fromCursor=1&limit=2&publishedBefore=${encodeURIComponent("2026-12-07T00:00:00.000Z")}`,
+    );
+    expect(historicalMiss.status).toBe(200);
+    expect(historicalMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    // 4. Hiding the game purges both Werewolf watch projections immediately.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T12:00:00.000Z" })
+      .where(eq(schema.games.id, wolf.id));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: wolf.id, gameSlug: wolf.slug },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-watch-mystery"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-watch-omniscient"))).toBeNull();
+  });
+
+  test("serves anonymous completed public /api/games/:idOrSlug/assets from S3 with filter/cursor parity and invalidates on mutation", async () => {
+    const prevJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = prevJwtSecret ?? "assets-projection-test-secret";
+    try {
+      await seedPublicHouseData();
+      await seedRBAC(db);
+      const [producerRole] = await db
+        .select()
+        .from(schema.roles)
+        .where(eq(schema.roles.name, "producer"));
+      await db.insert(schema.userRoles).values({
+        userId: "admin-1",
+        roleId: producerRole!.id,
+        grantedBy: "test",
+      });
+      await db.insert(schema.legalAcceptances).values({
+        id: "77777777-7777-4777-8777-777777777777",
+        userId: "admin-1",
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+        deploymentSha: "0123456789abcdef0123456789abcdef01234567",
+        source: "existing_account",
+        acceptedAt: "2026-12-06T12:00:00.000Z",
+      });
+      const producerToken = await createSessionToken("admin-1", {
+        roles: ["producer"],
+        permissions: ["view_admin"],
+      });
+
+      await db.insert(schema.gameAssets).values([
+        {
+          id: "00000000-0000-4000-8000-000000000001",
+          gameId: GAME_UUID,
+          label: "banner",
+          visibility: "public",
+          altText: "Hero banner",
+          objectKey: "game-assets/gilded-1.png",
+          sha256: "1".repeat(64),
+          width: 16,
+          height: 16,
+          byteLength: 100,
+          revision: 1,
+          createdById: "admin-1",
+          updatedById: "admin-1",
+          createdAt: "2026-12-06T12:00:00.000Z",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000002",
+          gameId: GAME_UUID,
+          label: "promo-shot",
+          visibility: "public",
+          altText: "Promo shot",
+          objectKey: "game-assets/gilded-2.png",
+          sha256: "2".repeat(64),
+          width: 16,
+          height: 16,
+          byteLength: 100,
+          revision: 1,
+          createdById: "admin-1",
+          updatedById: "admin-1",
+          createdAt: "2026-12-06T12:01:00.000Z",
+          updatedAt: "2026-12-06T12:01:00.000Z",
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000003",
+          gameId: GAME_UUID,
+          label: "finale-card",
+          visibility: "spoiler",
+          altText: "Winner reveal",
+          objectKey: "game-assets/gilded-3.png",
+          sha256: "3".repeat(64),
+          width: 16,
+          height: 16,
+          byteLength: 100,
+          revision: 1,
+          createdById: "admin-1",
+          updatedById: "admin-1",
+          createdAt: "2026-12-06T12:02:00.000Z",
+          updatedAt: "2026-12-06T12:02:00.000Z",
+        },
+      ]);
+
+      const assetStorage = createInMemoryGameAssetStorage();
+      const liveApp = createGameAssetRoutes(db, assetStorage, { store });
+
+      // 1. Prime cache via anonymous miss.
+      const page1Miss = await liveApp.request("http://localhost/api/games/gilded-alibi/assets?limit=2");
+      expect(page1Miss.status).toBe(200);
+      expect(page1Miss.headers.get(PROJECTION_HEADER)).toBe("miss");
+      const page1Body = (await page1Miss.json()) as {
+        assets: Array<{ id: string; label: string; visibility: string; altText: string }>;
+        nextCursor: string | null;
+      };
+      expect(page1Body.assets.map((a) => a.id)).toEqual([
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+      ]);
+      expect(page1Body.nextCursor).toBeTruthy();
+
+      // 2. Serve paginated, filtered, and UUID requests directly from S3 with 0 DB queries.
+      const zeroApp = createGameAssetRoutes(throwingDbProxy(), assetStorage, { store });
+
+      const page2Hit = await zeroApp.request(
+        `http://localhost/api/games/gilded-alibi/assets?limit=2&cursor=${encodeURIComponent(page1Body.nextCursor!)}`,
+      );
+      expect(page2Hit.status).toBe(200);
+      expect(page2Hit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(page2Hit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      const page2Body = (await page2Hit.json()) as {
+        assets: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      expect(page2Body.assets.map((a) => a.id)).toEqual(["00000000-0000-4000-8000-000000000003"]);
+      expect(page2Body.nextCursor).toBeNull();
+
+      const labelHit = await zeroApp.request(`http://localhost/api/games/${GAME_UUID}/assets?label=promo-shot`);
+      expect(labelHit.status).toBe(200);
+      expect(labelHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(((await labelHit.json()) as { assets: Array<{ label: string }> }).assets.map((a) => a.label)).toEqual(["promo-shot"]);
+
+      const spoilerHit = await zeroApp.request("http://localhost/api/games/gilded-alibi/assets?visibility=spoiler");
+      expect(spoilerHit.status).toBe(200);
+      expect(spoilerHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(((await spoilerHit.json()) as { assets: Array<{ id: string }> }).assets.map((a) => a.id)).toEqual([
+        "00000000-0000-4000-8000-000000000003",
+      ]);
+
+      // Tampered cursor rejects 400 without touching DB.
+      const badCursor = await zeroApp.request("http://localhost/api/games/gilded-alibi/assets?limit=2&cursor=invalid.sig");
+      expect(badCursor.status).toBe(400);
+
+      // 3. Asset metadata mutation invalidates the cached assets view immediately.
+      const patchRes = await liveApp.request(
+        "http://localhost/api/games/gilded-alibi/assets/00000000-0000-4000-8000-000000000001",
+        {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${producerToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            requestId: "patch-asset-1",
+            expectedRevision: 1,
+            altText: "Updated hero banner",
+          }),
+        },
+      );
+      expect(patchRes.status).toBe(200);
+      expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "assets"))).toBeNull();
+
+      const refreshed = await liveApp.request("http://localhost/api/games/gilded-alibi/assets?label=banner");
+      expect(refreshed.status).toBe(200);
+      expect(refreshed.headers.get(PROJECTION_HEADER)).toBe("miss");
+      expect(((await refreshed.json()) as { assets: Array<{ altText: string }> }).assets[0]?.altText).toBe("Updated hero banner");
+    } finally {
+      if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwtSecret;
+    }
   });
 });

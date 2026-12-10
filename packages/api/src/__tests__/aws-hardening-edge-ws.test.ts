@@ -109,6 +109,10 @@ describe("AWS hardening — Edge auth, role isolation, WebSockets, render auth &
     expect(indexSource).toContain("if (!isLambdaPlatform)");
     expect(indexSource).toContain("shouldEnableLambdaSqsEventsRoute({ isLambdaPlatform, apiRuntimeRole })");
     expect(indexSource).toContain("validateLambdaGatewayEdgeSecretConfig");
+
+    const webDockerfile = readFileSync(resolve(repoRoot, "Dockerfile.web"), "utf8");
+    expect(webDockerfile).toContain("ln -s /tmp/next-cache /app/packages/web/.next/cache");
+    expect(webDockerfile).toContain("mkdir -p /tmp/next-cache && exec bun run packages/web/server.js");
   });
 
   test("#11: job-worker role capabilities, Lambda SQS isolation, fail-closed edge secret, and dual-secret rotation", async () => {

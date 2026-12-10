@@ -10,7 +10,16 @@ import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/inde
 import { requireAuth, requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { createWerewolfGame, readWerewolfEvents, readWerewolfLiveView, readWerewolfViewWithLatest, WerewolfGameError } from "../services/werewolf-games.js";
-import { readWerewolfPresentation, resolvePublicWerewolfCharacter, readWerewolfWatch, readWerewolfWatchPosition } from "../services/werewolf-presentation.js";
+import {
+  buildCompletedWerewolfWatchProjection,
+  canServeCompletedWerewolfWatchProjection,
+  readWerewolfPresentation,
+  resolvePublicWerewolfCharacter,
+  readWerewolfWatch,
+  readWerewolfWatchPosition,
+  sliceCompletedWerewolfWatchProjection,
+  type CompletedWerewolfWatchProjection,
+} from "../services/werewolf-presentation.js";
 import { readWerewolfDecisions } from "../services/werewolf-decisions.js";
 import { readWerewolfThinking } from "../services/werewolf-thinking.js";
 import { createWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, readWerewolfLobby, startWerewolfLobby } from "../services/werewolf-lobbies.js";
@@ -263,13 +272,52 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
     return c.json(await readWerewolfWatchPosition(db, c.req.param("id"), from, to, cursor, key));
   });
   app.get("/api/werewolf/:id/watch", async c => {
+    const id = c.req.param("id");
     const audience = c.req.query("audience") ?? "mystery";
     if (audience !== "mystery" && audience !== "omniscient") return c.json({ error: "Choose mystery or omniscient" }, 400);
     const fromCursor = Number(c.req.query("fromCursor") ?? 1), limit = Number(c.req.query("limit") ?? 32);
     if (!Number.isSafeInteger(fromCursor) || fromCursor < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 64) return c.json({error: "Invalid watch window"}, 400);
     const cutoff = c.req.query("publishedBefore");
     if (cutoff !== undefined && (!Number.isFinite(Date.parse(cutoff)) || new Date(cutoff).toISOString() !== cutoff)) return c.json({error: "Invalid publication snapshot"}, 400);
-    return c.json(await readWerewolfWatch(db, c.req.param("id"), audience, fromCursor, limit, cutoff));
+
+    const viewName = audience === "omniscient" ? "werewolf-watch-omniscient" : "werewolf-watch-mystery";
+    const cached = await readCompletedGameViewProjection<CompletedWerewolfWatchProjection>(
+      id,
+      viewName,
+      storeOptions,
+    );
+    if (
+      cached
+      && cached.gameKind === "werewolf"
+      && cached.payload?.fullWindow
+      && canServeCompletedWerewolfWatchProjection(cached.payload, cutoff)
+    ) {
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.json(sliceCompletedWerewolfWatchProjection(cached.payload, fromCursor, limit, cutoff));
+    }
+
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
+    const [game] = await db
+      .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+      .from(schema.games)
+      .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))))
+      .limit(1);
+    if (game && isViewerGame(game) && game.status === "completed") {
+      const built = await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        viewName,
+        async (readDb) => buildCompletedWerewolfWatchProjection(readDb, game.id, audience),
+        storeOptions,
+      );
+      if (built && canServeCompletedWerewolfWatchProjection(built, cutoff)) {
+        return c.json(sliceCompletedWerewolfWatchProjection(built, fromCursor, limit, cutoff));
+      }
+    }
+    return c.json(await readWerewolfWatch(db, id, audience, fromCursor, limit, cutoff));
   });
   app.get("/api/werewolf/:id/decisions", async c => c.json(await readWerewolfDecisions(db, c.req.param("id"), c.req.query("audience") ?? "mystery", Number(c.req.query("cursor")), c.req.query("actorId") ?? "")));
   app.get("/api/werewolf/:id/thinking", async c => {

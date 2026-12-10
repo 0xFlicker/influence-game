@@ -121,7 +121,8 @@ export function isDeferredDatabaseWakePath(
   // Completed public game viewer, replay, audio & media endpoints check S3 read projections first.
   if (
     /^\/api\/games\/[^/]+(?:\/(?:results|episode|cuts|alliances|retrospective|visual|transcript|presentation|replay-watch-frames|watch-intelligence|postgame\/(?:highlights|media)|visual\/artifacts\/[^/]+|audio(?:\/[^/]+)?))?$/.test(path)
-    || /^\/api\/werewolf\/[^/]+(?:\/(?:lobby|characters\/[^/]+))?$/.test(path)
+    || (!hasAuth && /^\/api\/games\/[^/]+\/assets$/.test(path))
+    || /^\/api\/werewolf\/[^/]+(?:\/(?:lobby|watch|characters\/[^/]+))?$/.test(path)
   ) {
     return true;
   }
