@@ -119,7 +119,7 @@ beforeAll(async () => {
     ),
   );
 
-  // Unlisted completed Werewolf game — MUST be rejected (404) by /embed/games/[slug]/replay.
+  // Unlisted completed Werewolf game — ALLOWED by direct-slug embed routes (never listed in /embed/featured).
   const unlistedWerewolfId = "unlisted-embed-village";
   const unlistedEvents = await completedCurrentWerewolfFixture(unlistedWerewolfId);
   await database.db.insert(schema.games).values({
@@ -138,6 +138,22 @@ beforeAll(async () => {
   await database.db
     .insert(schema.werewolfEvents)
     .values(unlistedEvents.map(event => ({ gameId: unlistedWerewolfId, sequence: event.sequence, event })));
+
+  // Hidden Werewolf game — MUST be rejected (404) by every embed route.
+  await database.db.insert(schema.games).values({
+    id: "hidden-embed-village",
+    slug: "hidden-embed-village",
+    gameKind: "werewolf",
+    status: "completed",
+    hiddenAt: new Date().toISOString(),
+    startedAt: new Date().toISOString(),
+    config: JSON.stringify({
+      visibility: "public",
+      preset: "one_wolf",
+      rulesVersion: 9,
+      providerManifest: [{ catalogId: "openai:gpt-6-luna" }],
+    }),
+  });
 
   // Waiting public Influence game — MUST render unavailable state, not replay.
   await database.db.insert(schema.games).values({
@@ -306,10 +322,30 @@ test("strict framing, robots, and access-control HTTP headers on embed vs normal
     expect(res.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
   }
 
-  // Unlisted & unknown slugs MUST return 404 compact unavailable state inside embed (never leak!)
+  // Dedicated MCP embed routes serve broad frame-ancestors * for ephemeral sandbox hosts
+  for (const mcpPath of [
+    "/embed/mcp/games/dark-coral-horn/replay",
+    "/embed/mcp/games/unlisted-embed-village/replay",
+    "/embed/mcp/featured",
+  ]) {
+    const res = await fetch(`${servers.webUrl}${mcpPath}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-frame-options")).toBeNull();
+    expect(res.headers.get("content-security-policy")).toBe("frame-ancestors *");
+    expect(res.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(res.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+  }
+
+  // Unlisted games are playable by direct slug on /embed/games/[slug]/replay too
+  const unlistedRes = await fetch(`${servers.webUrl}/embed/games/unlisted-embed-village/replay`);
+  expect(unlistedRes.status).toBe(200);
+
+  // Hidden & unknown slugs MUST return 404 compact unavailable state inside embed (never leak!)
   for (const deniedPath of [
-    "/embed/games/unlisted-embed-village/replay",
+    "/embed/games/hidden-embed-village/replay",
+    "/embed/mcp/games/hidden-embed-village/replay",
     "/embed/games/definitely-unknown-slug/replay",
+    "/embed/mcp/games/definitely-unknown-slug/replay",
   ]) {
     const res = await fetch(`${servers.webUrl}${deniedPath}`);
     expect(res.status).toBe(404);

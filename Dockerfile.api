@@ -9,6 +9,7 @@ RUN apt-get update \
 COPY package.json bun.lock bunfig.toml ./
 COPY packages/api/package.json packages/api/
 COPY packages/engine/package.json packages/engine/
+COPY packages/mcp-apps/package.json packages/mcp-apps/
 COPY packages/prompt-lab-protocol/package.json packages/prompt-lab-protocol/
 COPY packages/made-for-video/package.json packages/made-for-video/
 COPY packages/web/package.json packages/web/
@@ -25,12 +26,16 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json bun.lock bunfig.toml tsconfig.json ./
 COPY packages/api/ packages/api/
 COPY packages/engine/ packages/engine/
+COPY packages/mcp-apps/ packages/mcp-apps/
 COPY packages/prompt-lab-protocol/ packages/prompt-lab-protocol/
 COPY packages/web/package.json packages/web/
 
 # Restore workspace-specific node_modules (bun creates symlinks into root .bun cache)
 COPY --from=deps /app/packages/api/node_modules ./packages/api/node_modules
 COPY --from=deps /app/packages/engine/node_modules ./packages/engine/node_modules
+COPY --from=deps /app/packages/mcp-apps/node_modules ./packages/mcp-apps/node_modules
+
+RUN bun run --cwd packages/mcp-apps build
 
 WORKDIR /app/packages/api
 RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcemap=external \

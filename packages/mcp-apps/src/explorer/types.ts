@@ -1,0 +1,31 @@
+import type { HostFeatureFlags } from "../shared/mcp-client.js";
+
+export interface ReplayHandoffOptions {
+  slug: string;
+  title?: string;
+  gameKind?: string;
+  sequence?: number;
+  cursor?: number;
+  cutId?: string;
+  audience?: string;
+  canonicalUrl?: string;
+}
+
+export interface ExplorerNav {
+  webOrigin: string;
+  features: HostFeatureFlags;
+  openCatalog: (collection?: "public" | "mine", gameKind?: "influence" | "werewolf") => Promise<void>;
+  openGame: (gameIdOrSlug: string, gameKind?: string) => Promise<void>;
+  openRoundFacts: (gameIdOrSlug: string, round?: number) => Promise<void>;
+  openJuryBreakdown: (gameIdOrSlug: string) => Promise<void>;
+  openTurningPoints: (gameIdOrSlug: string) => Promise<void>;
+  openPlayerProfile: (identifier: string) => Promise<void>;
+  openAlliances: (gameIdOrSlug: string, player?: string) => Promise<void>;
+  openTimeline: (gameIdOrSlug: string, player: string) => Promise<void>;
+  openSeasons: (seasonIdOrSlug?: string) => Promise<void>;
+  openAgents: () => Promise<void>;
+  openAgentDetail: (agentId: string) => Promise<void>;
+  openReplay: (opts: ReplayHandoffOptions) => Promise<void>;
+  attachContext: (label: string, text: string) => Promise<boolean>;
+  openExternal: (url: string) => Promise<boolean>;
+}

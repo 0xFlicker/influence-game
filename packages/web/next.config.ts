@@ -5,6 +5,7 @@ import { withPostHogConfig } from "@posthog/nextjs-config";
 import {
   buildEmbedReplayFrameAncestorsCsp,
   buildLegacyPlayerCardFrameAncestorsCsp,
+  buildMcpEmbedFrameAncestorsCsp,
 } from "./src/lib/embed-origins";
 
 const nextConfig: NextConfig = {
@@ -48,6 +49,11 @@ const nextConfig: NextConfig = {
       { key: "X-Robots-Tag", value: "noindex, nofollow" },
       { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
     ];
+    const mcpEmbedHeaders = [
+      { key: "Content-Security-Policy", value: buildMcpEmbedFrameAncestorsCsp() },
+      { key: "X-Robots-Tag", value: "noindex, nofollow" },
+      { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+    ];
     return [
       {
         // Protect all non-embed pages against clickjacking. Exclude /embed/*,
@@ -74,6 +80,14 @@ const nextConfig: NextConfig = {
       {
         source: "/embed/featured",
         headers: replayEmbedHeaders,
+      },
+      {
+        source: "/embed/mcp",
+        headers: mcpEmbedHeaders,
+      },
+      {
+        source: "/embed/mcp/:path*",
+        headers: mcpEmbedHeaders,
       },
     ];
   },

@@ -11,7 +11,10 @@ import {
   buildEmbedReadyMessage,
   buildEmbedReplayFrameAncestorsCsp,
   buildLegacyPlayerCardFrameAncestorsCsp,
+  buildMcpEmbedFrameAncestorsCsp,
   isAllowedEmbedParentOrigin,
+  isEmbedPlayableStatus,
+  isEmbedVisibleGame,
   parseCutReplayTarget,
   parseEmbedConfigMessage,
   parseEmbedReplayParams,
@@ -202,10 +205,30 @@ describe("embed framing origins, CSP, and postMessage validation", () => {
       type: "thehouse:embed:config",
       theme: "dark",
     });
+    expect(parseEmbedConfigMessage({ type: "thehouse:embed:config", jump: { cutId: "cut-1" } })).toEqual({
+      type: "thehouse:embed:config",
+      jump: { cutId: "cut-1" },
+    });
+    expect(parseEmbedConfigMessage({ type: "thehouse:embed:config", jump: { sequence: 12, cue: "g:12:vote" } })).toEqual({
+      type: "thehouse:embed:config",
+      jump: { sequence: 12, cue: "g:12:vote" },
+    });
+    expect(parseEmbedConfigMessage({ type: "thehouse:embed:config", jump: {} })).toBeNull();
+    expect(parseEmbedConfigMessage({ type: "thehouse:embed:config", jump: { sequence: -1 } })).toBeNull();
     expect(parseEmbedConfigMessage({ type: "thehouse:embed:config" })).toBeNull();
     expect(parseEmbedConfigMessage({ type: "thehouse:embed:config", theme: "neon" })).toBeNull();
     expect(parseEmbedConfigMessage({ type: "thehouse:embed:config", muted: "yes" })).toBeNull();
     expect(parseEmbedConfigMessage({ type: "other:event", theme: "light" })).toBeNull();
+
+    expect(buildMcpEmbedFrameAncestorsCsp()).toBe("frame-ancestors *");
+    expect(isEmbedVisibleGame("public")).toBe(true);
+    expect(isEmbedVisibleGame("unlisted")).toBe(true);
+    expect(isEmbedVisibleGame("private")).toBe(false);
+    expect(isEmbedPlayableStatus("completed")).toBe(true);
+    expect(isEmbedPlayableStatus("in_progress")).toBe(true);
+    expect(isEmbedPlayableStatus("cancelled")).toBe(true);
+    expect(isEmbedPlayableStatus("suspended")).toBe(true);
+    expect(isEmbedPlayableStatus("waiting")).toBe(false);
 
     expect(
       buildEmbedReadyMessage({
@@ -257,6 +280,13 @@ describe("embed framing origins, CSP, and postMessage validation", () => {
       expect(headers["content-security-policy"]).toBe(
         "frame-ancestors 'self' https://www.flick.ing https://flick.ing http://localhost:3000 http://127.0.0.1:3000",
       );
+    }
+
+    for (const mcpPath of ["/embed/mcp", "/embed/mcp/featured", "/embed/mcp/games/neat-black-orb/replay"]) {
+      const headers = resolveHeaders(mcpPath);
+      expect(headers["x-frame-options"]).toBeUndefined();
+      expect(headers["x-robots-tag"]).toBe("noindex, nofollow");
+      expect(headers["content-security-policy"]).toBe("frame-ancestors *");
     }
 
     const legacyCard = resolveHeaders("/embed/games/dark-coral-horn");

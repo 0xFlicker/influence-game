@@ -13,6 +13,7 @@ import {
   parseEmbedConfigMessage,
   type EmbedAudience,
   type EmbedCutsMode,
+  type EmbedSurface,
   type EmbedTheme,
   type EmbedView,
 } from "@/lib/embed-contract";
@@ -33,6 +34,7 @@ export interface EmbedReplayShellProps {
   startCue?: string;
   canonicalOrigin: string;
   extraAllowedOrigins: string[];
+  embedSurface?: EmbedSurface;
   onBack?: () => void;
   backLabel?: string;
   externalThemeOverride?: EmbedTheme;
@@ -70,6 +72,7 @@ export function EmbedReplayShell({
   startCue,
   canonicalOrigin,
   extraAllowedOrigins,
+  embedSurface = "web",
   onBack,
   backLabel = "Featured replays",
   externalThemeOverride,
@@ -175,30 +178,72 @@ export function EmbedReplayShell({
       title: game.title,
       canonicalUrl,
     });
-    const targetOrigin = resolvePostMessageTargetOrigin(extraAllowedOrigins);
+    const targetOrigin =
+      embedSurface === "mcp" ? "*" : resolvePostMessageTargetOrigin(extraAllowedOrigins);
     try {
       window.parent.postMessage(payload, targetOrigin);
     } catch {
       // Never break playback if parent frame rejects messaging.
     }
-  }, [game.slug, game.gameKind, game.title, canonicalUrl, extraAllowedOrigins]);
+  }, [game.slug, game.gameKind, game.title, canonicalUrl, extraAllowedOrigins, embedSurface]);
 
-  // Listen for live theme / Silent Mode sync from allowed parent origins.
+  // Listen for live theme / Silent Mode / jump sync from allowed parent origins
+  // (or the immediate parent frame on read-only `/embed/mcp/*` routes).
   useEffect(() => {
     if (typeof window === "undefined") return;
     const handleMessage = (event: MessageEvent) => {
       if (window.parent && window.parent !== window && event.source !== window.parent) return;
-      if (!isAllowedEmbedParentOrigin(event.origin, window.location.origin, extraAllowedOrigins)) return;
+      if (
+        embedSurface !== "mcp"
+        && !isAllowedEmbedParentOrigin(event.origin, window.location.origin, extraAllowedOrigins)
+      ) {
+        return;
+      }
       const config = parseEmbedConfigMessage(event.data);
       if (!config) return;
       if (config.theme !== undefined) setLocalTheme(config.theme);
       if (config.muted !== undefined) {
         setLocalExternalMuted(prev => ({ muted: config.muted!, version: (prev?.version ?? 0) + 1 }));
       }
+      if (config.jump) {
+        const requestedJump = config.jump;
+        if (requestedJump.cutId) {
+          const match = jumpableCuts.find(entry => entry.cut.id === requestedJump.cutId);
+          if (match) {
+            const id = ++jumpCounterRef.current;
+            setActiveCutId(match.cut.id);
+            setJumpRequest({
+              id,
+              sequence: match.target.sequence,
+              cursor: match.target.cursor,
+              cue: match.target.cue,
+            });
+            setCutsOpen(false);
+            return;
+          }
+        }
+        if (
+          requestedJump.sequence !== undefined
+          || requestedJump.cursor !== undefined
+          || requestedJump.step !== undefined
+          || requestedJump.cue !== undefined
+        ) {
+          const id = ++jumpCounterRef.current;
+          setActiveCutId(undefined);
+          setJumpRequest({
+            id,
+            sequence: requestedJump.sequence,
+            cursor: requestedJump.cursor,
+            step: requestedJump.step,
+            cue: requestedJump.cue,
+          });
+          setCutsOpen(false);
+        }
+      }
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [extraAllowedOrigins]);
+  }, [extraAllowedOrigins, embedSurface, jumpableCuts]);
 
   // Close House Cuts drawer on Escape and return focus to trigger.
   useEffect(() => {

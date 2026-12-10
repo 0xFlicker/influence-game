@@ -359,4 +359,65 @@ describe("EmbedReplayShell", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  test("mcp embed surface accepts theme, mute, and jump postMessages from opaque sandbox parent", async () => {
+    const posted: Array<{ data: unknown; targetOrigin: string }> = [];
+    const fakeParent = {
+      postMessage: (data: unknown, targetOrigin: string) => {
+        posted.push({ data, targetOrigin });
+      },
+    };
+    Object.defineProperty(window, "parent", { configurable: true, value: fakeParent });
+
+    const view = render(
+      <EmbedReplayShell
+        game={{
+          id: "game-1",
+          slug: "neat-black-orb",
+          gameKind: "influence",
+          status: "in_progress",
+          title: "Neat Black Orb",
+        }}
+        initialAudience="public"
+        initialTheme="dark"
+        initialView="default"
+        cutsMode="auto"
+        initialCuts={sampleCuts}
+        canonicalOrigin="https://thehouse.game"
+        extraAllowedOrigins={[]}
+        embedSurface="mcp"
+        playerComponent={MockPlayer}
+      />,
+    );
+
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]?.targetOrigin).toBe("*");
+
+    // Reject messages from a non-parent window even on MCP surface
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "null",
+          source: {} as unknown as MessageEventSource,
+          data: { type: "thehouse:embed:config", theme: "light" },
+        }),
+      );
+    });
+    expect(view.getByTestId("mock-embedded-replay").getAttribute("data-chrome-theme")).toBe("dark");
+
+    // Accept theme + jump from the immediate parent on an opaque ("null") sandbox origin
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "null",
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: "thehouse:embed:config", theme: "light", muted: true, jump: { cutId: "cut-2" } },
+        }),
+      );
+    });
+    const player = view.getByTestId("mock-embedded-replay");
+    expect(player.getAttribute("data-chrome-theme")).toBe("light");
+    expect(player.getAttribute("data-external-muted")).toBe("true");
+    expect(JSON.parse(player.getAttribute("data-jump") ?? "null")).toMatchObject({ sequence: 1419 });
+  });
 });

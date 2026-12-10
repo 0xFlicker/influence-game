@@ -1,0 +1,341 @@
+import { useCallback, useMemo, useState } from "react";
+import {
+  extractTextSummary,
+  useHouseMcpApp,
+  type McpToolCallResult,
+} from "../shared/mcp-client.js";
+import {
+  asRecord,
+  detectExplorerView,
+  extractErrorMessage,
+  type ExplorerViewKind,
+} from "../shared/data-helpers.js";
+import type { ExplorerNav, ReplayHandoffOptions } from "./types.js";
+import { GamesCatalogView } from "./views/GamesCatalogView.js";
+import { GameOverviewView } from "./views/GameOverviewView.js";
+import { RoundFactsView } from "./views/RoundFactsView.js";
+import { JuryBreakdownView } from "./views/JuryBreakdownView.js";
+import { TurningPointsView } from "./views/TurningPointsView.js";
+import {
+  AlliancesView,
+  PlayerProfileView,
+  TimelineView,
+} from "./views/PlayerProfileView.js";
+import { SeasonStandingsView } from "./views/SeasonStandingsView.js";
+import {
+  AgentArtworkView,
+  AgentDetailView,
+  AgentsRosterView,
+  LearningReviewView,
+} from "./views/AgentsAndLearningView.js";
+import {
+  ProducerMomentsView,
+  ProducerRenderView,
+  ProducerScenesView,
+} from "./views/ProducerStudioView.js";
+
+interface HistoryEntry {
+  view: ExplorerViewKind;
+  data: Record<string, unknown>;
+  fallbackText: string;
+}
+
+const DEFAULT_WEB_ORIGIN = "https://thehouse.game";
+
+function resolveInjectedWebOrigin(): string {
+  if (typeof document === "undefined") return DEFAULT_WEB_ORIGIN;
+  const meta = document.querySelector('meta[name="house-web-origin"]')?.getAttribute("content")?.trim();
+  return meta && /^https?:\/\//i.test(meta) ? meta.replace(/\/+$/, "") : DEFAULT_WEB_ORIGIN;
+}
+
+export function ExplorerApp() {
+  const webOrigin = useMemo(resolveInjectedWebOrigin, []);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [loadingLabel, setLoadingLabel] = useState<string | null>("Connecting to The House…");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const pushResult = useCallback((result: McpToolCallResult, replace = false) => {
+    setLoadingLabel(null);
+    setNotice(null);
+    const text = extractTextSummary(result);
+    if (result.isError) {
+      setErrorMessage(text || "Tool call failed.");
+      return;
+    }
+    const err = extractErrorMessage(result.structuredContent, text);
+    if (err) {
+      setErrorMessage(err);
+      return;
+    }
+    const rec = asRecord(result.structuredContent);
+    if (!rec) {
+      setErrorMessage(text || "Received non-structured tool response.");
+      return;
+    }
+    setErrorMessage(null);
+    const view = detectExplorerView(rec);
+    const entry: HistoryEntry = { view, data: rec, fallbackText: text };
+    setHistory(prev => (replace || prev.length === 0 ? [entry] : [...prev.slice(-15), entry]));
+  }, []);
+
+  const mcp = useHouseMcpApp({
+    appName: "The House Explorer",
+    onToolInput: () => {
+      setLoadingLabel("Loading House data…");
+      setErrorMessage(null);
+    },
+    onToolResult: result => {
+      pushResult(result, true);
+    },
+    onToolCancelled: reason => {
+      setLoadingLabel(null);
+      setErrorMessage(reason ? `Cancelled: ${reason}` : "Request cancelled.");
+    },
+  });
+
+  const runTool = useCallback(
+    async (label: string, name: string, args: Record<string, unknown> = {}) => {
+      setLoadingLabel(label);
+      setErrorMessage(null);
+      try {
+        const result = await mcp.callTool(name, args);
+        pushResult(result, false);
+      } catch (err) {
+        setLoadingLabel(null);
+        setErrorMessage(err instanceof Error ? err.message : `Failed to call ${name}.`);
+      }
+    },
+    [mcp, pushResult],
+  );
+
+  const nav = useMemo<ExplorerNav>(
+    () => ({
+      webOrigin,
+      features: mcp.features,
+      openCatalog: async (collection = "public", gameKind) => {
+        await runTool("Loading games…", "list_games", {
+          collection,
+          ...(gameKind ? { gameKind } : {}),
+          limit: 20,
+        });
+      },
+      openGame: async (gameIdOrSlug, gameKind) => {
+        if (gameKind === "werewolf") {
+          await runTool("Loading Werewolf match…", "read_game_results", { gameIdOrSlug });
+          return;
+        }
+        setLoadingLabel("Loading match brief…");
+        setErrorMessage(null);
+        try {
+          const brief = await mcp.callTool("read_game_brief", {
+            gameIdOrSlug,
+            detailLevel: "standard",
+          });
+          if (!brief.isError && !extractErrorMessage(brief.structuredContent)) {
+            pushResult(brief, false);
+            return;
+          }
+          const fallback = await mcp.callTool("read_game", { gameIdOrSlug });
+          pushResult(fallback, false);
+        } catch (err) {
+          setLoadingLabel(null);
+          setErrorMessage(err instanceof Error ? err.message : "Could not load match.");
+        }
+      },
+      openRoundFacts: async (gameIdOrSlug, round) => {
+        await runTool(`Loading Round ${round ?? "latest"}…`, "read_round_facts", {
+          gameIdOrSlug,
+          ...(round !== undefined ? { round } : {}),
+        });
+      },
+      openJuryBreakdown: async gameIdOrSlug => {
+        await runTool("Loading jury votes…", "read_jury_breakdown", { gameIdOrSlug });
+      },
+      openTurningPoints: async gameIdOrSlug => {
+        await runTool("Loading turning points…", "read_game_turning_points", { gameIdOrSlug });
+      },
+      openPlayerProfile: async identifier => {
+        await runTool("Loading player profile…", "read_player_profile", { identifier });
+      },
+      openAlliances: async (gameIdOrSlug, player) => {
+        await runTool("Loading alliances…", "read_agent_alliances", {
+          gameIdOrSlug,
+          ...(player ? { player } : {}),
+        });
+      },
+      openTimeline: async (gameIdOrSlug, player) => {
+        await runTool(`Loading ${player}'s timeline…`, "player_timeline", {
+          gameIdOrSlug,
+          player,
+          limit: 40,
+        });
+      },
+      openSeasons: async seasonIdOrSlug => {
+        if (seasonIdOrSlug) {
+          await runTool("Loading standings…", "read_season_standings", { seasonIdOrSlug });
+        } else {
+          await runTool("Loading seasons…", "list_seasons", {});
+        }
+      },
+      openAgents: async () => {
+        await runTool("Loading owned agents…", "list_agents", { limit: 25 });
+      },
+      openAgentDetail: async agentId => {
+        await runTool("Loading agent details…", "get_agent", { agentId });
+      },
+      openReplay: async (opts: ReplayHandoffOptions) => {
+        const canonical =
+          opts.canonicalUrl
+          ?? `${webOrigin}/games/${encodeURIComponent(opts.slug)}/replay${
+            opts.sequence !== undefined ? `/${opts.sequence}` : ""
+          }`;
+        if (mcp.features.canSendMessage) {
+          const coordParts = [
+            opts.sequence !== undefined ? `at sequence ${opts.sequence}` : null,
+            opts.cursor !== undefined ? `at cursor ${opts.cursor}` : null,
+            opts.cutId ? `at cut ${opts.cutId}` : null,
+            opts.audience ? `(audience: ${opts.audience})` : null,
+          ].filter(Boolean);
+          const sent = await mcp.sendMessage(
+            `Open the replay for ${opts.slug}${coordParts.length > 0 ? ` ${coordParts.join(" ")}` : ""} using watch_game_replay.`,
+          );
+          if (sent) {
+            setNotice(`Requested replay for ${opts.title ?? opts.slug} in the replay pane.`);
+            return;
+          }
+        }
+        await mcp.openLink(canonical);
+      },
+      attachContext: async (label, text) => {
+        const ok = await mcp.updateContext(label, text);
+        if (ok) setNotice(`Attached "${label}" to your next message.`);
+        return ok;
+      },
+      openExternal: url => mcp.openLink(url),
+    }),
+    [mcp, runTool, pushResult, webOrigin],
+  );
+
+  const current = history[history.length - 1] ?? null;
+  const canGoBack = history.length > 1;
+
+  const renderCurrentView = () => {
+    if (!current) {
+      return (
+        <div className="empty-state">
+          <span className="brand-mark">The House</span>
+          <p className="muted">{loadingLabel ?? "Ready for House game data."}</p>
+        </div>
+      );
+    }
+
+    switch (current.view) {
+      case "catalog":
+        return <GamesCatalogView data={current.data} nav={nav} />;
+      case "game_overview":
+        return <GameOverviewView data={current.data} nav={nav} />;
+      case "round_facts":
+        return <RoundFactsView data={current.data} nav={nav} />;
+      case "jury_breakdown":
+        return <JuryBreakdownView data={current.data} nav={nav} />;
+      case "turning_points":
+        return <TurningPointsView data={current.data} nav={nav} />;
+      case "player_profile":
+        return <PlayerProfileView data={current.data} nav={nav} />;
+      case "alliances":
+        return <AlliancesView data={current.data} nav={nav} />;
+      case "timeline":
+        return <TimelineView data={current.data} nav={nav} />;
+      case "season_standings":
+        return <SeasonStandingsView data={current.data} nav={nav} />;
+      case "agents_roster":
+        return <AgentsRosterView data={current.data} nav={nav} />;
+      case "agent_detail":
+        return <AgentDetailView data={current.data} nav={nav} />;
+      case "agent_artwork":
+        return <AgentArtworkView data={current.data} nav={nav} />;
+      case "learning_review":
+        return <LearningReviewView data={current.data} />;
+      case "producer_scenes":
+        return <ProducerScenesView data={current.data} nav={nav} />;
+      case "producer_moments":
+        return <ProducerMomentsView data={current.data} />;
+      case "producer_render":
+        return <ProducerRenderView data={current.data} nav={nav} />;
+      default:
+        return (
+          <div className="card stack">
+            <h2 className="section-title">House Data</h2>
+            <pre className="diff-box">
+              {current.fallbackText || JSON.stringify(current.data, null, 2)}
+            </pre>
+          </div>
+        );
+    }
+  };
+
+  return (
+    <div className="explorer-shell" data-inline={String(mcp.features.isInline)}>
+      {!mcp.features.isInline || canGoBack ? (
+        <header className="explorer-header">
+          <div className="explorer-brand">
+            {canGoBack ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setHistory(prev => prev.slice(0, -1))}
+              >
+                ← Back
+              </button>
+            ) : null}
+            <span className="brand-mark">The House</span>
+          </div>
+
+          {!mcp.features.isInline && mcp.features.canCallTools ? (
+            <nav className="nav-tabs" aria-label="House Explorer sections">
+              <button
+                type="button"
+                className="nav-tab"
+                aria-current={current?.view === "catalog" ? "page" : undefined}
+                onClick={() => void nav.openCatalog("public")}
+              >
+                Games
+              </button>
+              <button
+                type="button"
+                className="nav-tab"
+                aria-current={current?.view === "season_standings" ? "page" : undefined}
+                onClick={() => void nav.openSeasons()}
+              >
+                Seasons
+              </button>
+              <button
+                type="button"
+                className="nav-tab"
+                aria-current={current?.view === "agents_roster" || current?.view === "agent_detail" ? "page" : undefined}
+                onClick={() => void nav.openAgents()}
+              >
+                Agents
+              </button>
+            </nav>
+          ) : null}
+        </header>
+      ) : null}
+
+      <main className="explorer-main">
+        {mcp.connectionError ? (
+          <div className="banner banner-error">
+            MCP host connection failed: {mcp.connectionError}
+          </div>
+        ) : null}
+        {errorMessage ? <div className="banner banner-error">{errorMessage}</div> : null}
+        {notice ? <div className="banner banner-info">{notice}</div> : null}
+        {loadingLabel && current ? (
+          <div className="subtle" role="status">{loadingLabel}</div>
+        ) : null}
+        {renderCurrentView()}
+      </main>
+    </div>
+  );
+}

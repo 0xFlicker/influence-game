@@ -11,6 +11,7 @@ import {
   parseEmbedConfigMessage,
   type EmbedAudience,
   type EmbedGameKind,
+  type EmbedSurface,
   type EmbedTheme,
   type EmbedView,
 } from "@/lib/embed-contract";
@@ -32,6 +33,7 @@ export function EmbedFeaturedShell({
   initialFilter = "all",
   canonicalOrigin,
   extraAllowedOrigins,
+  embedSurface = "web",
 }: {
   matches: FeaturedEmbedMatch[];
   initialTheme: EmbedTheme;
@@ -39,6 +41,7 @@ export function EmbedFeaturedShell({
   initialFilter?: "all" | EmbedGameKind;
   canonicalOrigin: string;
   extraAllowedOrigins: string[];
+  embedSurface?: EmbedSurface;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const [theme, setTheme] = useState<EmbedTheme>(initialTheme);
@@ -66,7 +69,12 @@ export function EmbedFeaturedShell({
     if (typeof window === "undefined") return;
     const handleMessage = (event: MessageEvent) => {
       if (window.parent && window.parent !== window && event.source !== window.parent) return;
-      if (!isAllowedEmbedParentOrigin(event.origin, window.location.origin, extraAllowedOrigins)) return;
+      if (
+        embedSurface !== "mcp"
+        && !isAllowedEmbedParentOrigin(event.origin, window.location.origin, extraAllowedOrigins)
+      ) {
+        return;
+      }
       const config = parseEmbedConfigMessage(event.data);
       if (!config) return;
       if (config.theme !== undefined) setTheme(config.theme);
@@ -76,7 +84,7 @@ export function EmbedFeaturedShell({
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [extraAllowedOrigins]);
+  }, [extraAllowedOrigins, embedSurface]);
 
   useEffect(() => {
     if (readySentRef.current || matches.length === 0) return;
@@ -92,22 +100,24 @@ export function EmbedFeaturedShell({
       }),
     });
     let targetOrigin = "*";
-    try {
-      if (document.referrer) {
-        const refOrigin = new URL(document.referrer).origin;
-        if (isAllowedEmbedParentOrigin(refOrigin, window.location.origin, extraAllowedOrigins)) {
-          targetOrigin = refOrigin;
+    if (embedSurface !== "mcp") {
+      try {
+        if (document.referrer) {
+          const refOrigin = new URL(document.referrer).origin;
+          if (isAllowedEmbedParentOrigin(refOrigin, window.location.origin, extraAllowedOrigins)) {
+            targetOrigin = refOrigin;
+          }
         }
+      } catch {
+        targetOrigin = "*";
       }
-    } catch {
-      targetOrigin = "*";
     }
     try {
       window.parent.postMessage(payload, targetOrigin);
     } catch {
       // Ignore postMessage errors from host environments.
     }
-  }, [matches, canonicalOrigin, extraAllowedOrigins]);
+  }, [matches, canonicalOrigin, extraAllowedOrigins, embedSurface]);
 
   const hasInfluence = matches.some(m => m.game.gameKind === "influence");
   const hasWerewolf = matches.some(m => m.game.gameKind === "werewolf");
@@ -135,6 +145,7 @@ export function EmbedFeaturedShell({
         startCue={cutTarget?.cue}
         canonicalOrigin={canonicalOrigin}
         extraAllowedOrigins={extraAllowedOrigins}
+        embedSurface={embedSurface}
         externalThemeOverride={theme}
         externalMutedOverride={externalMuted}
         onBack={() => setSelected(null)}
