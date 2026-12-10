@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import { asRecord, formatGameKind, statusPillClass } from "../../shared/data-helpers.js";
-import { buildPlaybackMatchContext } from "../../shared/model-context.js";
+import { buildPlaybackMatchContext, parseLiveEmbedStateMessage, type LiveEmbedState } from "../../shared/model-context.js";
 import {
   isFrameOriginDenied,
   parsePlaybackPayload,
@@ -20,15 +20,19 @@ export function ReplayView({
   allowedFrameDomains?: readonly string[];
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const initialThemeRef = useRef<"light" | "dark">(theme);
-  const [attachedUrl, setAttachedUrl] = useState<string | null>(null);
+  const initialThemeByUrlRef = useRef<{ url: string; theme: "light" | "dark" } | null>(null);
+  const [liveState, setLiveState] = useState<LiveEmbedState | null>(null);
+  const [attachedSignature, setAttachedSignature] = useState<string | null>(null);
 
   const payload = useMemo(() => parsePlaybackPayload(data), [data]);
 
   const iframeSrc = useMemo(() => {
     if (!payload) return null;
-    return withThemeParam(payload.embedUrl, initialThemeRef.current);
-  }, [payload]);
+    if (initialThemeByUrlRef.current?.url !== payload.embedUrl) {
+      initialThemeByUrlRef.current = { url: payload.embedUrl, theme };
+    }
+    return withThemeParam(payload.embedUrl, initialThemeByUrlRef.current.theme);
+  }, [payload, theme]);
 
   const hostDeniedFraming = useMemo(() => {
     if (!payload || payload.mode === "unavailable") return false;
@@ -50,14 +54,20 @@ export function ReplayView({
     const onMessage = (event: MessageEvent) => {
       if (!payload || event.source !== iframeRef.current?.contentWindow) return;
       const msg = asRecord(event.data);
-      if (msg?.type !== "thehouse:embed:ready") return;
-      try {
-        iframeRef.current?.contentWindow?.postMessage(
-          { type: "thehouse:embed:config", theme },
-          payload.webOrigin,
-        );
-      } catch {
-        // Ignore postMessage failure.
+      if (msg?.type === "thehouse:embed:ready") {
+        try {
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: "thehouse:embed:config", theme },
+            payload.webOrigin,
+          );
+        } catch {
+          // Ignore postMessage failure.
+        }
+        return;
+      }
+      const nextState = parseLiveEmbedStateMessage(event.data);
+      if (nextState) {
+        setLiveState(nextState);
       }
     };
     window.addEventListener("message", onMessage);
@@ -72,7 +82,9 @@ export function ReplayView({
     );
   }
 
-  const activeCut = payload.cuts.find(c => c.id === payload.activeCutId);
+  const activeCut = payload.cuts.find(c => c.id === (liveState?.activeCutId ?? payload.activeCutId));
+  const activeCanonicalUrl = liveState?.canonicalUrl ?? payload.canonicalUrl;
+  const currentSignature = `${payload.embedUrl}:${liveState?.sequence ?? ""}:${liveState?.cursor ?? ""}:${liveState?.activeCutId ?? ""}`;
 
   return (
     <div className="stack">
@@ -108,21 +120,22 @@ export function ReplayView({
                     canonicalUrl: payload.canonicalUrl,
                     activeCut,
                     cuts: payload.cuts,
+                    liveState,
                   });
-                  const currentUrl = payload.embedUrl;
+                  const signature = currentSignature;
                   void nav.attachContext(built.label, built.text, built.structuredContent)
                     .then(ok => {
-                      if (ok) setAttachedUrl(currentUrl);
+                      if (ok) setAttachedSignature(signature);
                     });
                 }}
               >
-                {attachedUrl === payload.embedUrl ? "Attached ✓" : "Ask about this match"}
+                {attachedSignature === currentSignature ? "Attached ✓" : "Ask about this match"}
               </button>
             ) : null}
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => void nav.openExternal(payload.canonicalUrl)}
+              onClick={() => void nav.openExternal(activeCanonicalUrl)}
             >
               Open on The House ↗
             </button>

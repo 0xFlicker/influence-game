@@ -1288,7 +1288,7 @@ function productionGameMcpTools(
     tool({
       name: "read_game_turning_points",
       title: "Find turning points in a completed game",
-      description: "Read deterministic turning points for one completed game, with type enums, players involved, evidence refs when requested, confidence, and generated-safe descriptions.",
+      description: "Read deterministic turning points for one completed game, with type enums, players involved, evidence refs when requested, confidence, and generated-safe descriptions. Pass includeEvidence: true to include canonical event sequences for replay deep-links.",
       properties: {
         gameIdOrSlug: { type: "string" },
         includeEvidence: { type: "boolean" },

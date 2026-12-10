@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import {
   asArray,
@@ -6,6 +7,7 @@ import {
   resolveSafeImageUrl,
   statusPillClass,
 } from "../../shared/data-helpers.js";
+import { buildLearningReviewContext } from "../../shared/model-context.js";
 
 export function AgentsRosterView({
   data,
@@ -215,10 +217,15 @@ function generatedText(value: unknown): string | undefined {
 
 export function LearningReviewView({
   data,
+  nav,
 }: {
   data: Record<string, unknown>;
+  nav?: ExplorerNav;
 }) {
+  const [attachedId, setAttachedId] = useState<string | null>(null);
   const review = asRecord(data.review) ?? data;
+  const reviewId = asString(review.id) ?? asString(data.reviewId);
+  const agentId = asString(review.agentId) ?? asString(review.agentProfileId) ?? asString(data.agentId);
   const resultRec = asRecord(review.result);
   const proposalRec = asRecord(resultRec?.proposal);
   const noChangeRec = asRecord(resultRec?.noChange);
@@ -250,7 +257,35 @@ export function LearningReviewView({
             {stage ? <span className="pill">{stage.replace(/_/g, " ")}</span> : null}
             {resolution ? <span className="pill pill-info">{resolution.replace(/_/g, " ")}</span> : null}
           </div>
-          <span className={statusPillClass(status)}>{status}</span>
+          <div className="row">
+            {nav?.features.canUpdateModelContext ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const key = reviewId ?? status;
+                  const built = buildLearningReviewContext({
+                    reviewId,
+                    agentId,
+                    status,
+                    stage,
+                    proposalField,
+                    recommendationTitles: recommendations.map(
+                      (rec, idx) => generatedText(rec.title) ?? asString(rec.id) ?? `Recommendation ${idx + 1}`,
+                    ),
+                    summary,
+                  });
+                  void nav.attachContext(built.label, built.text, built.structuredContent)
+                    .then(ok => {
+                      if (ok) setAttachedId(key);
+                    });
+                }}
+              >
+                {attachedId === (reviewId ?? status) ? "Attached ✓" : "Ask about this"}
+              </button>
+            ) : null}
+            <span className={statusPillClass(status)}>{status}</span>
+          </div>
         </div>
         <div className="banner banner-info">
           Read-only preview. Review prose is model-generated data; confirm explicitly in chat before applying any agent update.

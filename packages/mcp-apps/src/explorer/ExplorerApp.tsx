@@ -294,7 +294,7 @@ export function ExplorerApp() {
       case "agent_artwork":
         return <AgentArtworkView data={current.data} nav={nav} />;
       case "learning_review":
-        return <LearningReviewView data={current.data} />;
+        return <LearningReviewView data={current.data} nav={nav} />;
       case "producer_scenes":
         return <ProducerScenesView data={current.data} nav={nav} />;
       case "producer_moments":

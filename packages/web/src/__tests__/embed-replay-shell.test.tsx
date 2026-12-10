@@ -27,7 +27,7 @@ const savedGlobals = new Map(
 let dom: Window;
 
 function MockPlayer(props: ComponentProps<typeof EmbeddedReplay>) {
-  const { onReady, onAudienceChange } = props;
+  const { onReady, onAudienceChange, onPositionChange } = props;
   useEffect(() => {
     onReady?.();
   }, [onReady]);
@@ -39,6 +39,14 @@ function MockPlayer(props: ComponentProps<typeof EmbeddedReplay>) {
       data-external-muted={String(props.externalMuted?.muted)}
       data-jump={JSON.stringify(props.jumpRequest ?? null)}
     >
+      {onPositionChange ? (
+        <button
+          type="button"
+          onClick={() => onPositionChange({ sequence: 241, round: 7, phase: "VOTE" })}
+        >
+          Scrub To R7
+        </button>
+      ) : null}
       {onAudienceChange ? (
         <>
           <button type="button" onClick={() => onAudienceChange("mystery")}>
@@ -143,15 +151,42 @@ describe("EmbedReplayShell", () => {
     expect(canonicalLink.target).toBe("_blank");
     expect(canonicalLink.rel).toContain("noopener");
 
-    // Ready message emitted once
-    await waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]?.data).toEqual({
+    // Ready message emitted once alongside initial live state sync
+    const readyMessages = () => posted.filter(entry => (entry.data as { type?: string } | null)?.type === "thehouse:embed:ready");
+    const stateMessages = () => posted.filter(entry => (entry.data as { type?: string } | null)?.type === "thehouse:embed:state");
+    await waitFor(() => expect(readyMessages()).toHaveLength(1));
+    expect(readyMessages()[0]?.data).toEqual({
       type: "thehouse:embed:ready",
       slug: "neat-black-orb",
       gameKind: "influence",
       title: "Neat Black Orb",
       canonicalUrl: "https://thehouse.game/games/neat-black-orb/replay",
     });
+    expect(stateMessages().at(-1)?.data).toEqual({
+      type: "thehouse:embed:state",
+      slug: "neat-black-orb",
+      gameKind: "influence",
+      audience: "public",
+      canonicalUrl: "https://thehouse.game/games/neat-black-orb/replay",
+    });
+
+    // Live scrubbing updates canonical URL and posts updated thehouse:embed:state
+    fireEvent.click(view.getByRole("button", { name: "Scrub To R7" }));
+    await waitFor(() => {
+      expect(stateMessages().at(-1)?.data).toEqual({
+        type: "thehouse:embed:state",
+        slug: "neat-black-orb",
+        gameKind: "influence",
+        audience: "public",
+        sequence: 241,
+        round: 7,
+        phase: "VOTE",
+        canonicalUrl: "https://thehouse.game/games/neat-black-orb/replay/241",
+      });
+    });
+    expect((view.getByRole("link", { name: /Watch on The House/i }) as HTMLAnchorElement).href).toBe(
+      "https://thehouse.game/games/neat-black-orb/replay/241",
+    );
 
     // Open House Cuts switcher: mounts OUTSIDE data-embed-stage, then jumps to Cut 1
     fireEvent.click(view.getByRole("button", { name: /House Cuts \(2 moments\)/i }));
@@ -172,6 +207,17 @@ describe("EmbedReplayShell", () => {
     expect((view.getByRole("link", { name: /Watch on The House/i }) as HTMLAnchorElement).href).toBe(
       "https://thehouse.game/games/neat-black-orb/replay/288?cue=game%3A288%3Atiebreak",
     );
+    await waitFor(() => {
+      expect(stateMessages().at(-1)?.data).toEqual({
+        type: "thehouse:embed:state",
+        slug: "neat-black-orb",
+        gameKind: "influence",
+        audience: "public",
+        sequence: 288,
+        activeCutId: "cut-1",
+        canonicalUrl: "https://thehouse.game/games/neat-black-orb/replay/288?cue=game%3A288%3Atiebreak",
+      });
+    });
 
     // Disallowed origin message is ignored
     act(() => {
@@ -391,8 +437,11 @@ describe("EmbedReplayShell", () => {
       />,
     );
 
-    await waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]?.targetOrigin).toBe("*");
+    const readyMessages = () => posted.filter(entry => (entry.data as { type?: string } | null)?.type === "thehouse:embed:ready");
+    const stateMessages = () => posted.filter(entry => (entry.data as { type?: string } | null)?.type === "thehouse:embed:state");
+    await waitFor(() => expect(readyMessages()).toHaveLength(1));
+    expect(readyMessages()[0]?.targetOrigin).toBe("*");
+    expect(stateMessages().at(-1)?.targetOrigin).toBe("*");
 
     // Reject messages from a non-parent window even on MCP surface
     act(() => {

@@ -27,6 +27,8 @@ export function TurningPointsView({
   const points = asArray(data.turningPoints)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
+  const missingEvidence =
+    points.length > 0 && points.every(pt => resolveTurningPointSequence(pt) === undefined);
 
   return (
     <div className="stack">
@@ -37,6 +39,15 @@ export function TurningPointsView({
           {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
         </div>
         <div className="row">
+          {nav.features.canCallTools && slug && missingEvidence ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void nav.openTurningPoints(slug)}
+            >
+              Load replay links
+            </button>
+          ) : null}
           {nav.features.canCallTools && slug ? (
             <>
               <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>

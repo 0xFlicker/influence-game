@@ -257,6 +257,40 @@ export function buildTurningPointContext(input: {
   };
 }
 
+export interface LiveEmbedState {
+  audience?: string;
+  sequence?: number;
+  cursor?: number;
+  round?: number;
+  day?: number;
+  phase?: string;
+  activeCutId?: string;
+  canonicalUrl?: string;
+}
+
+export function parseLiveEmbedStateMessage(data: unknown): LiveEmbedState | null {
+  const rec = asRecord(data);
+  if (!rec || rec.type !== "thehouse:embed:state") return null;
+  const audience = asString(rec.audience);
+  const sequence = asNumber(rec.sequence);
+  const cursor = asNumber(rec.cursor);
+  const round = asNumber(rec.round);
+  const day = asNumber(rec.day);
+  const phase = asString(rec.phase);
+  const activeCutId = asString(rec.activeCutId);
+  const canonicalUrl = asString(rec.canonicalUrl);
+  return {
+    ...(audience ? { audience } : {}),
+    ...(sequence !== undefined ? { sequence } : {}),
+    ...(cursor !== undefined ? { cursor } : {}),
+    ...(round !== undefined ? { round } : {}),
+    ...(day !== undefined ? { day } : {}),
+    ...(phase ? { phase } : {}),
+    ...(activeCutId ? { activeCutId } : {}),
+    ...(canonicalUrl ? { canonicalUrl } : {}),
+  };
+}
+
 export function buildPlaybackMatchContext(input: {
   game: {
     id: string;
@@ -271,8 +305,14 @@ export function buildPlaybackMatchContext(input: {
   canonicalUrl: string;
   activeCut?: { id: string; title: string; angle?: string };
   cuts: Array<{ id: string; title: string; angle?: string }>;
+  liveState?: LiveEmbedState | null;
 }): BuiltModelContext {
-  const { game, audience, embedUrl, canonicalUrl, activeCut, cuts } = input;
+  const { game, embedUrl, cuts, liveState } = input;
+  const audience = liveState?.audience ?? input.audience;
+  const canonicalUrl = liveState?.canonicalUrl ?? input.canonicalUrl;
+  const activeCut =
+    (liveState?.activeCutId ? cuts.find(c => c.id === liveState.activeCutId) : undefined)
+    ?? input.activeCut;
   const coordinates: Record<string, string | number | boolean> = {};
   try {
     const parsed = new URL(embedUrl);
@@ -290,7 +330,17 @@ export function buildPlaybackMatchContext(input: {
     // Ignore malformed embedUrl.
   }
 
+  if (liveState?.sequence !== undefined) coordinates.sequence = liveState.sequence;
+  if (liveState?.cursor !== undefined) coordinates.cursor = liveState.cursor;
+  if (liveState?.round !== undefined) coordinates.round = liveState.round;
+  if (liveState?.day !== undefined) coordinates.day = liveState.day;
+  if (liveState?.phase) coordinates.phase = liveState.phase;
+  if (liveState?.activeCutId) coordinates.cutId = liveState.activeCutId;
+
   const positionParts = [
+    coordinates.round !== undefined ? `Round ${coordinates.round}` : null,
+    coordinates.day !== undefined ? `Day ${coordinates.day}` : null,
+    typeof coordinates.phase === "string" ? coordinates.phase : null,
     coordinates.sequence !== undefined ? `event sequence ${coordinates.sequence}` : null,
     coordinates.cursor !== undefined ? `cursor ${coordinates.cursor}` : null,
     coordinates.step !== undefined ? `step ${coordinates.step}` : null,
@@ -300,11 +350,17 @@ export function buildPlaybackMatchContext(input: {
   const label = activeCut
     ? `${game.title} — ${activeCut.title}`
     : positionParts.length > 0
-      ? `${game.title} (${positionParts[0]})`
+      ? `${game.title} (${positionParts.slice(0, 2).join(" · ")})`
       : `${game.title} (${formatGameKind(game.gameKind)})`;
 
   const suggestedTools: Array<{ tool: string; arguments: Record<string, unknown> }> = [];
   if (game.gameKind === "influence") {
+    if (typeof coordinates.round === "number") {
+      suggestedTools.push({
+        tool: "read_round_facts",
+        arguments: { gameIdOrSlug: game.slug, round: coordinates.round },
+      });
+    }
     if (typeof coordinates.sequence === "number") {
       suggestedTools.push({
         tool: "filter_events",
@@ -520,6 +576,308 @@ export function buildJuryBreakdownContext(input: {
       finalists,
       jurorVotes,
       ...(replayUrl ? { replayUrl } : {}),
+      suggestedTools,
+    },
+  };
+}
+
+export function buildGameOverviewContext(input: {
+  webOrigin: string;
+  gameId?: string;
+  slug: string;
+  gameTitle?: string;
+  gameKind: string;
+  status: string;
+  kernel?: string;
+  winnerName?: string;
+  scoreLine?: string;
+  playerCount?: number;
+  roundCount?: number;
+  executiveBullets?: string[];
+}): BuiltModelContext {
+  const {
+    webOrigin,
+    gameId,
+    slug,
+    gameTitle,
+    gameKind,
+    status,
+    kernel,
+    winnerName,
+    scoreLine,
+    playerCount,
+    roundCount,
+    executiveBullets = [],
+  } = input;
+  const gameRef = slug || gameId || "";
+  const canonicalUrl = slug
+    ? status === "waiting"
+      ? `${webOrigin}/games/${encodeURIComponent(slug)}`
+      : gameKind === "werewolf"
+        ? `${webOrigin}/games/${encodeURIComponent(slug)}/replay?audience=mystery`
+        : `${webOrigin}/games/${encodeURIComponent(slug)}/replay`
+    : undefined;
+  const suggestedTools: Array<{ tool: string; arguments: Record<string, unknown> }> = [];
+  if (gameRef) {
+    if (gameKind === "influence") {
+      if (status === "completed") {
+        suggestedTools.push({ tool: "read_game_brief", arguments: { gameIdOrSlug: gameRef, detailLevel: "standard" } });
+        suggestedTools.push({ tool: "read_game_turning_points", arguments: { gameIdOrSlug: gameRef, includeEvidence: true } });
+        suggestedTools.push({ tool: "read_jury_breakdown", arguments: { gameIdOrSlug: gameRef, includeEvidence: true } });
+      } else {
+        suggestedTools.push({ tool: "read_game", arguments: { gameIdOrSlug: gameRef, view: "current" } });
+      }
+    } else {
+      suggestedTools.push({ tool: "read_game", arguments: { gameIdOrSlug: gameRef, audience: "mystery", view: "replay" } });
+      if (status === "completed") {
+        suggestedTools.push({ tool: "read_game_results", arguments: { gameIdOrSlug: gameRef } });
+      }
+    }
+    if (status !== "waiting") {
+      suggestedTools.push({ tool: "watch_game_replay", arguments: { gameIdOrSlug: gameRef } });
+    }
+  }
+
+  const label = `${gameTitle ?? (slug || "House Match")} (${formatGameKind(gameKind)})`;
+  const lines: string[] = [
+    "Selected Surface: House Explorer — Match Overview",
+    `Game: ${formatGameLine({ title: gameTitle, slug, gameId })}`,
+    [
+      `Game Kind: ${gameKind}`,
+      `Status: ${status}`,
+      kernel ? `Kernel: ${kernel}` : null,
+      playerCount ? `Cast: ${playerCount}` : null,
+      roundCount ? `${gameKind === "werewolf" ? "Days" : "Rounds"}: ${roundCount}` : null,
+    ].filter(Boolean).join(" | "),
+    ...(winnerName ? [`Winner: ${winnerName}`] : []),
+    ...(scoreLine ? [`Final Vote: ${scoreLine}`] : []),
+    ...executiveBullets.slice(0, 4).map(bullet => `Summary: ${bullet}`),
+    ...(canonicalUrl ? [`URL: ${canonicalUrl}`] : []),
+    ...(suggestedTools.length > 0
+      ? ["Suggested MCP Follow-up Tools:", ...suggestedTools.map(entry => formatToolHint(entry.tool, entry.arguments))]
+      : []),
+  ];
+
+  return {
+    label,
+    text: lines.join("\n"),
+    structuredContent: {
+      kind: "game_overview",
+      game: {
+        ...(gameId ? { id: gameId } : {}),
+        slug,
+        ...(gameTitle ? { title: gameTitle } : {}),
+        gameKind,
+        status,
+        ...(kernel ? { gameKernel: kernel } : {}),
+      },
+      ...(winnerName ? { winner: winnerName } : {}),
+      ...(scoreLine ? { finalVote: scoreLine } : {}),
+      ...(playerCount ? { playerCount } : {}),
+      ...(roundCount ? { roundCount } : {}),
+      ...(canonicalUrl ? { canonicalUrl } : {}),
+      suggestedTools,
+    },
+  };
+}
+
+export function buildTimelineContext(input: {
+  webOrigin: string;
+  gameId?: string;
+  slug: string;
+  gameTitle?: string;
+  player: string;
+  eventCount: number;
+  firstSequence?: number;
+  lastSequence?: number;
+}): BuiltModelContext {
+  const { webOrigin, gameId, slug, gameTitle, player, eventCount, firstSequence, lastSequence } = input;
+  const gameRef = slug || gameId || "";
+  const replayUrl = slug
+    ? `${webOrigin}/games/${encodeURIComponent(slug)}/replay${firstSequence !== undefined ? `/${firstSequence}` : ""}`
+    : undefined;
+  const suggestedTools: Array<{ tool: string; arguments: Record<string, unknown> }> = gameRef
+    ? [
+        { tool: "player_timeline", arguments: { gameIdOrSlug: gameRef, player, limit: 40 } },
+        { tool: "read_player_game_summary", arguments: { gameIdOrSlug: gameRef, player } },
+        ...(firstSequence !== undefined
+          ? [{
+              tool: "filter_events",
+              arguments: {
+                gameIdOrSlug: gameRef,
+                fromSequence: firstSequence,
+                toSequence: lastSequence ?? firstSequence + 20,
+              },
+            }]
+          : []),
+      ]
+    : [];
+
+  const label = `${player} — Timeline (${gameTitle ?? (slug || "Match")})`;
+  const lines: string[] = [
+    "Selected Surface: House Explorer — Player Event Timeline",
+    `Game: ${formatGameLine({ title: gameTitle, slug, gameId })}`,
+    `Player: ${player} | Events shown: ${eventCount}`,
+    ...(firstSequence !== undefined
+      ? [`Sequence Span: ${firstSequence}${lastSequence !== undefined && lastSequence !== firstSequence ? `–${lastSequence}` : ""}`]
+      : []),
+    ...(replayUrl ? [`Replay URL: ${replayUrl}`] : []),
+    ...(suggestedTools.length > 0
+      ? ["Suggested MCP Follow-up Tools:", ...suggestedTools.map(entry => formatToolHint(entry.tool, entry.arguments))]
+      : []),
+  ];
+
+  return {
+    label,
+    text: lines.join("\n"),
+    structuredContent: {
+      kind: "player_timeline",
+      game: { ...(gameId ? { id: gameId } : {}), slug, ...(gameTitle ? { title: gameTitle } : {}) },
+      player,
+      eventCount,
+      ...(firstSequence !== undefined
+        ? { sequenceRange: { from: firstSequence, to: lastSequence ?? firstSequence } }
+        : {}),
+      ...(replayUrl ? { replayUrl } : {}),
+      suggestedTools,
+    },
+  };
+}
+
+export function buildAlliancesContext(input: {
+  gameId?: string;
+  slug: string;
+  gameTitle?: string;
+  playerName?: string;
+  allianceNames: string[];
+  proposalCount: number;
+  huddleCount: number;
+}): BuiltModelContext {
+  const { gameId, slug, gameTitle, playerName, allianceNames, proposalCount, huddleCount } = input;
+  const gameRef = slug || gameId || "";
+  const suggestedTools: Array<{ tool: string; arguments: Record<string, unknown> }> = gameRef
+    ? [
+        {
+          tool: "read_agent_alliances",
+          arguments: { gameIdOrSlug: gameRef, ...(playerName ? { player: playerName } : {}), detailLevel: "full" },
+        },
+        { tool: "read_game_brief", arguments: { gameIdOrSlug: gameRef, detailLevel: "standard" } },
+      ]
+    : [];
+  const label = `${playerName ? `${playerName} · ` : ""}Alliances (${gameTitle ?? (slug || "Match")})`;
+  const lines: string[] = [
+    "Selected Surface: House Explorer — Alliances & Huddles",
+    `Game: ${formatGameLine({ title: gameTitle, slug, gameId })}`,
+    ...(playerName ? [`Player: ${playerName}`] : []),
+    `Alliances (${allianceNames.length}): ${allianceNames.length > 0 ? allianceNames.join(", ") : "none"}`,
+    `Proposals: ${proposalCount} | Huddles: ${huddleCount}`,
+    ...(suggestedTools.length > 0
+      ? ["Suggested MCP Follow-up Tools:", ...suggestedTools.map(entry => formatToolHint(entry.tool, entry.arguments))]
+      : []),
+  ];
+
+  return {
+    label,
+    text: lines.join("\n"),
+    structuredContent: {
+      kind: "alliances",
+      game: { ...(gameId ? { id: gameId } : {}), slug, ...(gameTitle ? { title: gameTitle } : {}) },
+      ...(playerName ? { player: playerName } : {}),
+      allianceNames,
+      proposalCount,
+      huddleCount,
+      suggestedTools,
+    },
+  };
+}
+
+export function buildPlayerProfileContext(input: {
+  webOrigin: string;
+  displayName: string;
+  handle?: string;
+  publicId?: string;
+  agentNames: string[];
+  matchesCount: number;
+  wins?: number;
+}): BuiltModelContext {
+  const { webOrigin, displayName, handle, publicId, agentNames, matchesCount, wins } = input;
+  const identifier = handle ?? publicId;
+  const profileUrl = handle ? `${webOrigin}/players/${encodeURIComponent(handle)}` : undefined;
+  const suggestedTools: Array<{ tool: string; arguments: Record<string, unknown> }> = identifier
+    ? [{ tool: "read_player_profile", arguments: { identifier } }]
+    : [];
+  const label = `${displayName}${handle ? ` (@${handle})` : ""} — Profile`;
+  const lines: string[] = [
+    "Selected Surface: House Explorer — Player Profile",
+    `Player: ${displayName}${handle ? ` (@${handle})` : ""}${publicId ? ` (id: ${publicId})` : ""}`,
+    `Agents (${agentNames.length}): ${agentNames.slice(0, 8).join(", ") || "none"}`,
+    `Matches: ${matchesCount}${wins !== undefined ? ` | Wins: ${wins}` : ""}`,
+    ...(profileUrl ? [`Profile URL: ${profileUrl}`] : []),
+    ...(suggestedTools.length > 0
+      ? ["Suggested MCP Follow-up Tools:", ...suggestedTools.map(entry => formatToolHint(entry.tool, entry.arguments))]
+      : []),
+  ];
+
+  return {
+    label,
+    text: lines.join("\n"),
+    structuredContent: {
+      kind: "player_profile",
+      displayName,
+      ...(handle ? { handle } : {}),
+      ...(publicId ? { publicId } : {}),
+      agentNames: agentNames.slice(0, 8),
+      matchesCount,
+      ...(wins !== undefined ? { wins } : {}),
+      ...(profileUrl ? { profileUrl } : {}),
+      suggestedTools,
+    },
+  };
+}
+
+export function buildLearningReviewContext(input: {
+  reviewId?: string;
+  agentId?: string;
+  status: string;
+  stage?: string;
+  proposalField?: string;
+  recommendationTitles: string[];
+  summary?: string;
+}): BuiltModelContext {
+  const { reviewId, agentId, status, stage, proposalField, recommendationTitles, summary } = input;
+  const suggestedTools: Array<{ tool: string; arguments: Record<string, unknown> }> = reviewId
+    ? [{ tool: "read_learning_review", arguments: { reviewId } }]
+    : [];
+  const label = `Learning review${reviewId ? ` (${reviewId.slice(0, 8)})` : ""}${proposalField ? ` · ${proposalField}` : ""}`;
+  const lines: string[] = [
+    "Selected Surface: House Explorer — Owner Learning Review",
+    [
+      reviewId ? `Review ID: ${reviewId}` : null,
+      agentId ? `Agent ID: ${agentId}` : null,
+      `Status: ${status}`,
+      stage ? `Stage: ${stage}` : null,
+    ].filter(Boolean).join(" | "),
+    ...(proposalField ? [`Proposed Field: ${proposalField}`] : []),
+    ...(summary ? [`Summary: ${summary}`] : []),
+    ...(recommendationTitles.length > 0
+      ? [`Recommendations: ${recommendationTitles.slice(0, 6).join("; ")}`]
+      : []),
+    ...(suggestedTools.length > 0
+      ? ["Suggested MCP Follow-up Tools:", ...suggestedTools.map(entry => formatToolHint(entry.tool, entry.arguments))]
+      : []),
+  ];
+
+  return {
+    label,
+    text: lines.join("\n"),
+    structuredContent: {
+      kind: "learning_review",
+      ...(reviewId ? { reviewId } : {}),
+      ...(agentId ? { agentId } : {}),
+      status,
+      ...(stage ? { stage } : {}),
+      ...(proposalField ? { proposalField } : {}),
+      recommendationTitles: recommendationTitles.slice(0, 6),
       suggestedTools,
     },
   };

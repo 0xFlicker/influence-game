@@ -20,6 +20,14 @@ export interface EmbeddedReplayJump {
   cue?: string;
 }
 
+export interface EmbeddedReplayPosition {
+  sequence?: number;
+  cursor?: number;
+  round?: number;
+  day?: number;
+  phase?: string;
+}
+
 export function EmbeddedReplay({
   game,
   audience,
@@ -33,6 +41,7 @@ export function EmbeddedReplay({
   readOnlyEmbed = false,
   externalMuted,
   onReady,
+  onPositionChange,
   contained = false,
 }: {
   game: Pick<PlayerCardGame, "id" | "slug" | "gameKind" | "status" | "title">;
@@ -47,6 +56,7 @@ export function EmbeddedReplay({
   readOnlyEmbed?: boolean;
   externalMuted?: ExternalMuteState;
   onReady?: () => void;
+  onPositionChange?: (position: EmbeddedReplayPosition) => void;
   contained?: boolean;
 }) {
   if (game.gameKind === "werewolf") {
@@ -68,6 +78,7 @@ export function EmbeddedReplay({
         readOnlyEmbed={readOnlyEmbed}
         externalMuted={externalMuted}
         onReady={onReady}
+        onPositionChange={onPositionChange}
         contained={contained}
         embedded
       />
@@ -89,6 +100,7 @@ export function EmbeddedReplay({
       readOnlyEmbed={readOnlyEmbed}
       externalMuted={externalMuted}
       onReady={onReady}
+      onPositionChange={onPositionChange}
     />
   );
 }
@@ -101,6 +113,7 @@ function InfluenceReplay({
   readOnlyEmbed,
   externalMuted,
   onReady,
+  onPositionChange,
   contained,
 }: {
   slug: string;
@@ -111,6 +124,7 @@ function InfluenceReplay({
   readOnlyEmbed: boolean;
   externalMuted?: ExternalMuteState;
   onReady?: () => void;
+  onPositionChange?: (position: EmbeddedReplayPosition) => void;
   contained: boolean;
 }) {
   const [data, setData] = useState<{ game: GameDetail; messages: TranscriptEntry[]; frames: GameWatchReplayFrame[] }>();
@@ -221,6 +235,17 @@ function InfluenceReplay({
           readOnlyEmbed={readOnlyEmbed}
           externalMuted={externalMuted}
           onReady={onReady}
+          onPlaybackStateChange={
+            onPositionChange
+              ? state => {
+                  onPositionChange({
+                    sequence: state.canonicalSequence ?? undefined,
+                    round: state.round,
+                    phase: state.phase,
+                  });
+                }
+              : undefined
+          }
           embedded
           anonymous
         />

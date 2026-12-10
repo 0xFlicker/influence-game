@@ -11482,6 +11482,7 @@
         "type": "object",
         "properties": {
           "game": {
+            "additionalProperties": false,
             "type": "object",
             "properties": {
               "id": {
@@ -11496,9 +11497,11 @@
                   "werewolf"
                 ],
                 "type": "string"
+              },
+              "title": {
+                "type": "string"
               }
             },
-            "additionalProperties": false,
             "required": [
               "id",
               "kind",

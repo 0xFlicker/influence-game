@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import {
   asArray,
@@ -7,6 +8,7 @@ import {
   formatGameKind,
   statusPillClass,
 } from "../../shared/data-helpers.js";
+import { buildGameOverviewContext } from "../../shared/model-context.js";
 
 function playerName(value: unknown): string {
   if (typeof value === "string") return value;
@@ -28,6 +30,7 @@ export function GameOverviewView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
+  const [attachedSlug, setAttachedSlug] = useState<string | null>(null);
   const resultEnvelope = asRecord(data.result);
   const nestedResults = asRecord(resultEnvelope?.results ?? data.results);
   const snapshotRec = asRecord(data.snapshot);
@@ -40,7 +43,8 @@ export function GameOverviewView({
   );
   const recapRec = asRecord(nestedResults?.recap);
 
-  const slug = asString(gameRec.slug) ?? asString(gameRec.gameSlug) ?? asString(gameRec.id) ?? "";
+  const gameId = asString(gameRec.id) ?? asString(data.gameId);
+  const slug = asString(gameRec.slug) ?? asString(gameRec.gameSlug) ?? gameId ?? "";
   const title = asString(gameRec.title) ?? asString(episodeRec?.title) ?? (slug || "House Match");
   const gameKind =
     asString(gameRec.gameKind)
@@ -104,7 +108,11 @@ export function GameOverviewView({
     ?? asNumber(snapshotRec?.day)
     ?? asNumber(snapshotRec?.round)
     ?? roundSummaries.length;
-  const canonicalUrl = `${nav.webOrigin}/games/${encodeURIComponent(slug || "match")}/replay`;
+  const lobbyUrl = `${nav.webOrigin}/games/${encodeURIComponent(slug || "match")}`;
+  const canonicalUrl =
+    gameKind === "werewolf"
+      ? `${lobbyUrl}/replay?audience=mystery`
+      : `${lobbyUrl}/replay`;
 
   return (
     <div className="stack">
@@ -117,7 +125,7 @@ export function GameOverviewView({
           </div>
           {slug ? (
             <div className="row">
-              {nav.features.canCallTools && gameKind === "influence" ? (
+              {nav.features.canCallTools && gameKind === "influence" && status !== "waiting" ? (
                 <>
                   <button type="button" className="btn" onClick={() => void nav.openRoundFacts(slug, 1)}>
                     Round Stats
@@ -130,13 +138,59 @@ export function GameOverviewView({
                   </button>
                 </>
               ) : null}
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void nav.openReplay({ slug, title, gameKind, canonicalUrl })}
-              >
-                Watch Replay
-              </button>
+              {nav.features.canUpdateModelContext ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    const built = buildGameOverviewContext({
+                      webOrigin: nav.webOrigin,
+                      gameId,
+                      slug,
+                      gameTitle: title !== slug ? title : undefined,
+                      gameKind,
+                      status,
+                      kernel,
+                      winnerName,
+                      scoreLine,
+                      playerCount: playerCount > 0 ? playerCount : undefined,
+                      roundCount: roundCount > 0 ? roundCount : undefined,
+                      executiveBullets,
+                    });
+                    void nav.attachContext(built.label, built.text, built.structuredContent)
+                      .then(ok => {
+                        if (ok) setAttachedSlug(slug);
+                      });
+                  }}
+                >
+                  {attachedSlug === slug ? "Attached ✓" : "Ask about this"}
+                </button>
+              ) : null}
+              {status === "waiting" ? (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void nav.openExternal(lobbyUrl)}
+                >
+                  Open Lobby ↗
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() =>
+                    void nav.openReplay({
+                      slug,
+                      title,
+                      gameKind,
+                      ...(gameKind === "werewolf" ? { audience: "mystery" } : {}),
+                      canonicalUrl,
+                    })
+                  }
+                >
+                  {status === "in_progress" ? "Watch Live" : "Watch Replay"}
+                </button>
+              )}
             </div>
           ) : null}
         </div>

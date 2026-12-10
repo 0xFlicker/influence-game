@@ -8,6 +8,7 @@ import type { PlayerCardGame } from "@/lib/player-card";
 import {
   buildCanonicalReplayUrl,
   buildEmbedReadyMessage,
+  buildEmbedStateMessage,
   isAllowedEmbedParentOrigin,
   parseCutReplayTarget,
   parseEmbedConfigMessage,
@@ -17,7 +18,7 @@ import {
   type EmbedTheme,
   type EmbedView,
 } from "@/lib/embed-contract";
-import { EmbeddedReplay, type EmbeddedReplayJump, type ExternalMuteState } from "./embedded-replay";
+import { EmbeddedReplay, type EmbeddedReplayJump, type EmbeddedReplayPosition, type ExternalMuteState } from "./embedded-replay";
 import styles from "./embed-replay-shell.module.css";
 
 export interface EmbedReplayShellProps {
@@ -95,12 +96,14 @@ export function EmbedReplayShell({
     cuts: initialCuts,
   });
   const [activeCutId, setActiveCutId] = useState<string | undefined>(initialCutId);
+  const [livePosition, setLivePosition] = useState<EmbeddedReplayPosition>({});
   const [cutsPage, setCutsPage] = useState<number>(0);
   const [jumpRequest, setJumpRequest] = useState<EmbeddedReplayJump | undefined>(undefined);
   const jumpCounterRef = useRef(0);
   const cutsAbortRef = useRef<AbortController | null>(null);
   const cutsRequestIdRef = useRef(0);
   const readySentRef = useRef(false);
+  const lastStateSignatureRef = useRef<string | null>(null);
 
   const jumpableCuts = useMemo(() => {
     const activeCuts = cutsState.audience === audience ? cutsState.cuts : [];
@@ -158,15 +161,74 @@ export function EmbedReplayShell({
     [jumpableCuts, activeCutId],
   );
 
+  const effectiveSequence = livePosition.sequence ?? activeCutEntry?.target.sequence ?? startSequence;
+  const effectiveCursor = livePosition.cursor ?? activeCutEntry?.target.cursor ?? startCursor;
+
   const canonicalUrl = useMemo(() => {
     const target = activeCutEntry?.target;
     return buildCanonicalReplayUrl(canonicalOrigin, game.slug, game.gameKind, {
       audience,
-      sequence: target?.sequence ?? startSequence,
-      cursor: target?.cursor ?? startCursor,
-      cue: target?.cue ?? startCue,
+      sequence: effectiveSequence,
+      cursor: effectiveCursor,
+      cue: livePosition.sequence === undefined && livePosition.cursor === undefined
+        ? (target?.cue ?? startCue)
+        : undefined,
     });
-  }, [canonicalOrigin, game.slug, game.gameKind, audience, activeCutEntry, startSequence, startCursor, startCue]);
+  }, [canonicalOrigin, game.slug, game.gameKind, audience, activeCutEntry, effectiveSequence, effectiveCursor, livePosition.sequence, livePosition.cursor, startCue]);
+
+  const handlePositionChange = useCallback((next: EmbeddedReplayPosition) => {
+    setLivePosition(prev => {
+      if (
+        prev.sequence === next.sequence
+        && prev.cursor === next.cursor
+        && prev.round === next.round
+        && prev.day === next.day
+        && prev.phase === next.phase
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.parent || window.parent === window) return;
+    const message = buildEmbedStateMessage({
+      slug: game.slug,
+      gameKind: game.gameKind,
+      audience,
+      sequence: effectiveSequence,
+      cursor: effectiveCursor,
+      round: livePosition.round,
+      day: livePosition.day,
+      phase: livePosition.phase,
+      activeCutId,
+      canonicalUrl,
+    });
+    const signature = JSON.stringify(message);
+    if (signature === lastStateSignatureRef.current) return;
+    lastStateSignatureRef.current = signature;
+    const targetOrigin =
+      embedSurface === "mcp" ? "*" : resolvePostMessageTargetOrigin(extraAllowedOrigins);
+    try {
+      window.parent.postMessage(message, targetOrigin);
+    } catch {
+      // Never break playback if parent frame rejects messaging.
+    }
+  }, [
+    game.slug,
+    game.gameKind,
+    audience,
+    effectiveSequence,
+    effectiveCursor,
+    livePosition.round,
+    livePosition.day,
+    livePosition.phase,
+    activeCutId,
+    canonicalUrl,
+    embedSurface,
+    extraAllowedOrigins,
+  ]);
 
   const emitReady = useCallback(() => {
     if (readySentRef.current) return;
@@ -211,6 +273,7 @@ export function EmbedReplayShell({
           const match = jumpableCuts.find(entry => entry.cut.id === requestedJump.cutId);
           if (match) {
             const id = ++jumpCounterRef.current;
+            setLivePosition({});
             setActiveCutId(match.cut.id);
             setJumpRequest({
               id,
@@ -229,6 +292,10 @@ export function EmbedReplayShell({
           || requestedJump.cue !== undefined
         ) {
           const id = ++jumpCounterRef.current;
+          setLivePosition({
+            sequence: requestedJump.sequence,
+            cursor: requestedJump.cursor,
+          });
           setActiveCutId(undefined);
           setJumpRequest({
             id,
@@ -274,6 +341,7 @@ export function EmbedReplayShell({
       cutsAbortRef.current = controller;
 
       setAudience(nextAudience);
+      setLivePosition({});
       setActiveCutId(undefined);
       setCutsPage(0);
       setCutsOpen(false);
@@ -303,6 +371,7 @@ export function EmbedReplayShell({
       if (!target) return;
       if (game.gameKind === "werewolf" && target.audience && target.audience !== audience) return;
       const id = ++jumpCounterRef.current;
+      setLivePosition({});
       setActiveCutId(cut.id);
       setJumpRequest({
         id,
@@ -318,6 +387,7 @@ export function EmbedReplayShell({
 
   const handleJumpToStart = useCallback(() => {
     const id = ++jumpCounterRef.current;
+    setLivePosition({});
     setActiveCutId(undefined);
     setJumpRequest(
       game.gameKind === "werewolf"
@@ -419,6 +489,7 @@ export function EmbedReplayShell({
           readOnlyEmbed
           externalMuted={externalMuted}
           onReady={emitReady}
+          onPositionChange={handlePositionChange}
           contained
         />
       </div>

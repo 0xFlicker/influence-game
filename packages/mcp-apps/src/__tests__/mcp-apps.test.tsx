@@ -24,6 +24,7 @@ const domKeys = [
   "Element",
   "Node",
   "Event",
+  "MessageEvent",
 ] as const;
 
 const savedGlobals = new Map(
@@ -1046,7 +1047,11 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(catalogView.getByText("Calm Eyes, Hidden Patterns")).toBeTruthy();
     expect(catalogView.queryByText(/championship-803aeb44/)).toBeNull();
     expect(catalogView.getByText("grim-navy-gem")).toBeTruthy();
+    // Waiting game renders "Open Lobby ↗" and hides "Rounds"
+    expect(catalogView.getByRole("button", { name: "Open Lobby ↗" })).toBeTruthy();
+    expect(catalogView.queryByRole("button", { name: "Rounds" })).toBeNull();
     const watchButtons = catalogView.getAllByRole("button", { name: "Watch Replay" });
+    expect(watchButtons).toHaveLength(1);
     fireEvent.click(watchButtons[0]!);
     expect(replays[0]).toMatchObject({
       slug: "championship-803aeb44-a1cf-4018-b5b9-9c7d8d5eb022-f75efe94-5a91-4143-bdbf-5785022c3f0c",
@@ -1152,6 +1157,34 @@ describe("Explorer views rendering & cross-navigation", () => {
       fireEvent.click(replayView.getByRole("button", { name: "Ask about this match" }));
     });
     expect(attached[0]?.text).toContain("Replay Position: event sequence 113");
+
+    // Live postMessage from the embedded replay updates canonical URL and Ask-about context
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "https://thehouse.game",
+          source: iframe?.contentWindow ?? null,
+          data: {
+            type: "thehouse:embed:state",
+            slug: "lazy-blue-spark",
+            gameKind: "influence",
+            audience: "public",
+            sequence: 241,
+            round: 7,
+            phase: "VOTE",
+            canonicalUrl: "https://thehouse.game/games/lazy-blue-spark/replay/241",
+          },
+        }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(replayView.getByRole("button", { name: "Ask about this match" }));
+    });
+    expect(attached[1]?.text).toContain("Replay Position: Round 7, VOTE, event sequence 241");
+    expect(attached[1]?.text).toContain("Replay URL: https://thehouse.game/games/lazy-blue-spark/replay/241");
+    expect(attached[1]?.text).toContain('read_round_facts({"gameIdOrSlug":"lazy-blue-spark","round":7})');
+    fireEvent.click(replayView.getByRole("button", { name: "Open on The House ↗" }));
+    expect(externalLinks).toEqual(["https://thehouse.game/games/lazy-blue-spark/replay/241"]);
     replayView.unmount();
 
     const deniedView = render(
@@ -1165,7 +1198,10 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(deniedView.container.querySelector("iframe")).toBeNull();
     expect(deniedView.getByText(/did not grant embedded frame access/i)).toBeTruthy();
     fireEvent.click(deniedView.getAllByRole("button", { name: "Open on The House ↗" })[0]!);
-    expect(externalLinks).toEqual(["https://thehouse.game/games/lazy-blue-spark/replay/113"]);
+    expect(externalLinks).toEqual([
+      "https://thehouse.game/games/lazy-blue-spark/replay/241",
+      "https://thehouse.game/games/lazy-blue-spark/replay/113",
+    ]);
     deniedView.unmount();
 
     const timelineView = render(
@@ -1199,5 +1235,181 @@ describe("Explorer views rendering & cross-navigation", () => {
       gameKind: "influence",
     }]);
     timelineView.unmount();
+  });
+
+  test("handles waiting/live controls, TurningPoints evidence loader, and Ask-about across remaining Explorer views", async () => {
+    const externalLinks: string[] = [];
+    const reloadedTurningPoints: string[] = [];
+    const attached: Array<{ label: string; text: string; structured?: Record<string, unknown> }> = [];
+    const nav = fakeNav({
+      openExternal: async url => { externalLinks.push(url); return true; },
+      openTurningPoints: async slug => { reloadedTurningPoints.push(slug); },
+      attachContext: async (label, text, structured) => {
+        attached.push({ label, text, structured });
+        return true;
+      },
+    });
+
+    // 1. Waiting & in-progress controls in GamesCatalogView + GameOverviewView
+    const catalogView = render(
+      <GamesCatalogView
+        data={{
+          collection: "public",
+          games: [
+            { id: "g-wait", slug: "waiting-lobby", gameKind: "influence", status: "waiting", href: "/games/waiting-lobby" },
+            { id: "g-live", slug: "live-wolf", gameKind: "werewolf", status: "in_progress", href: "/games/live-wolf" },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+    fireEvent.click(catalogView.getByRole("button", { name: "Open Lobby ↗" }));
+    expect(externalLinks).toEqual(["https://thehouse.game/games/waiting-lobby"]);
+    expect(catalogView.getByRole("button", { name: "Watch Live" })).toBeTruthy();
+    catalogView.unmount();
+
+    const waitingOverview = render(
+      <GameOverviewView
+        data={{
+          game: { id: "g-wait", slug: "waiting-lobby", title: "Lobby Match", gameKind: "influence", status: "waiting" },
+        }}
+        nav={nav}
+      />,
+    );
+    expect(waitingOverview.getByRole("button", { name: "Open Lobby ↗" })).toBeTruthy();
+    expect(waitingOverview.queryByRole("button", { name: "Round Stats" })).toBeNull();
+    expect(waitingOverview.queryByRole("button", { name: "Jury Votes" })).toBeNull();
+    expect(waitingOverview.queryByRole("button", { name: "Turning Points" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(waitingOverview.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(attached.at(-1)?.structured).toMatchObject({ kind: "game_overview" });
+    expect(attached.at(-1)?.text).toContain("Lobby Match (slug: waiting-lobby, id: g-wait)");
+    waitingOverview.unmount();
+
+    // 2. Werewolf GameOverviewView passes ?audience=mystery fallback canonicalUrl to openReplay
+    const werewolfReplays: unknown[] = [];
+    const werewolfOverview = render(
+      <GameOverviewView
+        data={{
+          game: { id: "g-ww", slug: "wolf-night", gameKind: "werewolf", status: "completed" },
+        }}
+        nav={fakeNav({
+          openReplay: async opts => { werewolfReplays.push(opts); },
+        })}
+      />,
+    );
+    fireEvent.click(werewolfOverview.getByRole("button", { name: "Watch Replay" }));
+    expect(werewolfReplays.at(-1)).toMatchObject({
+      slug: "wolf-night",
+      gameKind: "werewolf",
+      canonicalUrl: "https://thehouse.game/games/wolf-night/replay?audience=mystery",
+    });
+    werewolfOverview.unmount();
+
+    // 3. TurningPointsView shows "Load replay links" when evidence/sequences are absent
+    const tpNoEvidence = render(
+      <TurningPointsView
+        data={{
+          game: { slug: "lazy-blue-spark", title: "Lanterns in the Hall" },
+          turningPoints: [
+            {
+              round: 10,
+              type: "alliance_member_cut",
+              confidence: "high",
+              description: "Violetta cut Velvet.",
+              players: [{ id: "p1", name: "Violetta" }],
+            },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+    fireEvent.click(tpNoEvidence.getByRole("button", { name: "Load replay links" }));
+    expect(reloadedTurningPoints).toEqual(["lazy-blue-spark"]);
+    tpNoEvidence.unmount();
+
+    // 4. Ask about this on PlayerProfileView, AlliancesView, TimelineView, and LearningReviewView
+    const profileView = render(
+      <PlayerProfileView
+        data={{
+          profile: {
+            identity: { publicId: "pub-1", handle: "flick", displayName: "Flick" },
+            career: { rating: 1320, gamesPlayed: 12, wins: 4 },
+            agents: [],
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(profileView.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(attached.at(-1)?.structured).toMatchObject({ kind: "player_profile", handle: "flick" });
+    profileView.unmount();
+
+    const alliancesView = render(
+      <AlliancesView
+        data={{
+          game: { id: "g1", slug: "lazy-blue-spark", title: "Lanterns in the Hall" },
+          player: { id: "p1", name: "Violetta" },
+          allianceFacts: {
+            alliances: [{ id: "a1", name: "The Standing Pair", status: "broken", memberNames: ["Violetta", "Velvet"], createdRound: 3 }],
+            proposals: [],
+            huddles: [],
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(alliancesView.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(attached.at(-1)?.structured).toMatchObject({ kind: "alliances", player: "Violetta" });
+    expect(attached.at(-1)?.text).toContain("The Standing Pair");
+    alliancesView.unmount();
+
+    const timelineView = render(
+      <TimelineView
+        data={{
+          game: { id: "g1", slug: "lazy-blue-spark", title: "Lanterns in the Hall" },
+          canonicalGameFacts: {
+            player: { id: "p1", name: "Violetta" },
+            events: [
+              { sequence: 113, round: 3, phase: "VOTE", eventType: "game.phase_entered", event: { payload: { phase: "VOTE" } } },
+            ],
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(timelineView.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(attached.at(-1)?.structured).toMatchObject({ kind: "player_timeline", player: "Violetta", eventCount: 1 });
+    timelineView.unmount();
+
+    const learningView = render(
+      <LearningReviewView
+        data={{
+          review: {
+            id: "rev-1",
+            analysisStatus: "ready",
+            stage: "complete",
+            result: {
+              recommendations: [{ id: "rec-1", title: { text: "Pivot earlier" }, rationale: { text: "Do not wait." } }],
+              proposal: { field: "strategyStyle", before: "Passive.", after: { text: "Active." } },
+            },
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(learningView.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(attached.at(-1)?.structured).toMatchObject({ kind: "learning_review", reviewId: "rev-1" });
+    expect(attached.at(-1)?.text).toContain("read_learning_review");
+    learningView.unmount();
   });
 });

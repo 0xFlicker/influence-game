@@ -32,12 +32,27 @@ export function isEmbedVisibleGame(visibility: string): boolean {
 
 export const EMBED_READY_EVENT_TYPE = "thehouse:embed:ready" as const;
 export const EMBED_CONFIG_EVENT_TYPE = "thehouse:embed:config" as const;
+export const EMBED_STATE_EVENT_TYPE = "thehouse:embed:state" as const;
 
 export interface EmbedReadyMessage {
   type: typeof EMBED_READY_EVENT_TYPE;
   slug: string;
   gameKind: EmbedGameKind;
   title: string;
+  canonicalUrl: string;
+}
+
+export interface EmbedStateMessage {
+  type: typeof EMBED_STATE_EVENT_TYPE;
+  slug: string;
+  gameKind: EmbedGameKind;
+  audience: EmbedAudience;
+  sequence?: number;
+  cursor?: number;
+  round?: number;
+  day?: number;
+  phase?: string;
+  activeCutId?: string;
   canonicalUrl: string;
 }
 
@@ -264,6 +279,33 @@ export function buildEmbedReadyMessage(input: {
     slug: input.slug,
     gameKind: input.gameKind,
     title: input.title,
+    canonicalUrl: input.canonicalUrl,
+  };
+}
+
+export function buildEmbedStateMessage(input: {
+  slug: string;
+  gameKind: EmbedGameKind;
+  audience: EmbedAudience;
+  sequence?: number;
+  cursor?: number;
+  round?: number;
+  day?: number;
+  phase?: string;
+  activeCutId?: string;
+  canonicalUrl: string;
+}): EmbedStateMessage {
+  return {
+    type: EMBED_STATE_EVENT_TYPE,
+    slug: input.slug,
+    gameKind: input.gameKind,
+    audience: input.audience,
+    ...(input.sequence !== undefined ? { sequence: input.sequence } : {}),
+    ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+    ...(input.round !== undefined ? { round: input.round } : {}),
+    ...(input.day !== undefined ? { day: input.day } : {}),
+    ...(input.phase ? { phase: input.phase } : {}),
+    ...(input.activeCutId ? { activeCutId: input.activeCutId } : {}),
     canonicalUrl: input.canonicalUrl,
   };
 }
