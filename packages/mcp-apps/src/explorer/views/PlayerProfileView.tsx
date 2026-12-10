@@ -161,10 +161,25 @@ export function AlliancesView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
-  const alliances = asArray(data.alliances)
+  const factsRec = asRecord(data.allianceFacts) ?? data;
+  const playerRec = asRecord(data.player);
+  const playerName = asString(playerRec?.name) ?? asString(data.player);
+  const availabilityRec = asRecord(data.availability);
+  const availabilityStatus = asString(availabilityRec?.status);
+  const diagnostics = asArray(availabilityRec?.diagnostics)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
-  const proposals = asArray(data.proposals)
+  const selectablePlayers = asArray(data.selectablePlayers)
+    .map(item => (typeof item === "string" ? item : asString(asRecord(item)?.name)))
+    .filter((name): name is string => Boolean(name));
+
+  const alliances = asArray(factsRec.alliances)
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => item !== null);
+  const proposals = asArray(factsRec.proposals)
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => item !== null);
+  const huddles = asArray(factsRec.huddles)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
   const slug = asString(asRecord(data.game)?.slug) ?? asString(data.gameSlug) ?? "";
@@ -172,7 +187,14 @@ export function AlliancesView({
   return (
     <div className="stack">
       <div className="row-between">
-        <h2 className="section-title">Alliances &amp; Huddles</h2>
+        <div className="row">
+          <h2 className="section-title">
+            {playerName ? `${playerName} — Alliances & Huddles` : "Alliances & Huddles"}
+          </h2>
+          {availabilityStatus && availabilityStatus !== "available" ? (
+            <span className="pill pill-warning">{availabilityStatus.replace(/_/g, " ")}</span>
+          ) : null}
+        </div>
         {slug && nav.features.canCallTools ? (
           <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
             Back to Match
@@ -180,7 +202,35 @@ export function AlliancesView({
         ) : null}
       </div>
 
-      {alliances.length === 0 && proposals.length === 0 ? (
+      {diagnostics.length > 0 ? (
+        <div className="card stack">
+          {diagnostics.map((diag, idx) => (
+            <div key={idx} className="banner banner-info">
+              {asString(diag.message) ?? asString(diag.code) ?? "Alliance status notice"}
+            </div>
+          ))}
+          {selectablePlayers.length > 0 ? (
+            <div className="row">
+              <span className="subtle">Inspect player:</span>
+              {selectablePlayers.map(name => (
+                <button
+                  key={name}
+                  type="button"
+                  className="btn btn-chip"
+                  disabled={!nav.features.canCallTools || !slug}
+                  onClick={() => {
+                    if (slug) void nav.openAlliances(slug, name);
+                  }}
+                >
+                  {name}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {alliances.length === 0 && proposals.length === 0 && huddles.length === 0 && diagnostics.length === 0 ? (
         <div className="card empty-state">
           <p className="muted">No alliances or proposals recorded.</p>
         </div>
@@ -189,15 +239,22 @@ export function AlliancesView({
       {alliances.map((alliance, idx) => {
         const name = asString(alliance.name) ?? `Alliance ${idx + 1}`;
         const status = asString(alliance.status) ?? "active";
-        const members = asArray(alliance.members).map(m =>
+        const members = asArray(alliance.memberNames ?? alliance.members).map(m =>
           typeof m === "string" ? m : asString(asRecord(m)?.name) ?? "Member",
         );
-        const huddles = asArray(alliance.huddles ?? alliance.messages).slice(0, 6);
+        const purpose = asString(alliance.purpose);
+        const timebox = asString(alliance.timebox);
+        const createdRound = asNumber(alliance.createdRound);
+        const allianceHuddles = asArray(alliance.huddles ?? alliance.messages).slice(0, 6);
 
         return (
           <article key={name + idx} className="card stack">
             <div className="row-between">
-              <strong>{name}</strong>
+              <div className="row">
+                <strong>{name}</strong>
+                {createdRound !== undefined ? <span className="pill">R{createdRound}</span> : null}
+                {timebox ? <span className="pill">{timebox}</span> : null}
+              </div>
               <span className={statusPillClass(status)}>{status}</span>
             </div>
             {members.length > 0 ? (
@@ -205,9 +262,10 @@ export function AlliancesView({
                 {members.map(m => <span key={m} className="pill">{m}</span>)}
               </div>
             ) : null}
-            {huddles.length > 0 ? (
+            {purpose ? <p className="prose-block muted">{purpose}</p> : null}
+            {allianceHuddles.length > 0 ? (
               <div className="stack">
-                {huddles.map((msg, i) => {
+                {allianceHuddles.map((msg, i) => {
                   const rec = asRecord(msg);
                   const speaker = asString(rec?.speakerName) ?? asString(rec?.senderName) ?? "Member";
                   const text = asString(rec?.text) ?? asString(rec?.content) ?? asString(rec?.summary) ?? "";
@@ -223,6 +281,68 @@ export function AlliancesView({
           </article>
         );
       })}
+
+      {proposals.length > 0 ? (
+        <div className="card stack">
+          <h3 className="subsection-title">Alliance Proposals ({proposals.length})</h3>
+          <div className="stack">
+            {proposals.map((prop, idx) => {
+              const terms = asRecord(prop.currentTerms);
+              const name = asString(prop.name) ?? asString(terms?.name) ?? `Proposal ${idx + 1}`;
+              const status = asString(prop.status) ?? "pending";
+              const proposedRound = asNumber(prop.proposedRound);
+              const members = asArray(prop.memberNames ?? terms?.memberNames).map(m =>
+                typeof m === "string" ? m : asString(asRecord(m)?.name) ?? "Member",
+              );
+              const finalResult = asString(prop.finalResult);
+              return (
+                <div key={`${name}-${idx}`} className="card-subtle stack">
+                  <div className="row-between">
+                    <div className="row">
+                      <strong>{name}</strong>
+                      {proposedRound !== undefined ? <span className="pill">R{proposedRound}</span> : null}
+                    </div>
+                    <span className={statusPillClass(status)}>{finalResult ?? status}</span>
+                  </div>
+                  {members.length > 0 ? (
+                    <div className="row">
+                      {members.map(m => <span key={m} className="pill">{m}</span>)}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {huddles.length > 0 ? (
+        <div className="card stack">
+          <h3 className="subsection-title">Huddle Transcripts ({huddles.length})</h3>
+          <div className="stack">
+            {huddles.slice(0, 6).map((huddle, idx) => {
+              const round = asNumber(huddle.round);
+              const messages = asArray(huddle.messages)
+                .map(asRecord)
+                .filter((m): m is Record<string, unknown> => m !== null);
+              return (
+                <div key={idx} className="card-subtle stack">
+                  <div className="row-between">
+                    <strong>{asString(huddle.allianceName) ?? `Huddle ${idx + 1}`}</strong>
+                    {round !== undefined ? <span className="pill">R{round}</span> : null}
+                  </div>
+                  {messages.slice(0, 4).map((msg, mi) => (
+                    <div key={mi}>
+                      <strong>{asString(msg.speakerName) ?? asString(msg.senderName) ?? "Member"}:</strong>{" "}
+                      <span className="muted">{asString(msg.text) ?? asString(msg.content) ?? ""}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -234,9 +354,14 @@ export function TimelineView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
-  const player = asString(data.player) ?? asString(data.playerName) ?? "Player";
+  const canonicalRec = asRecord(data.canonicalGameFacts);
+  const rawPlayer = canonicalRec?.player ?? data.player ?? data.playerName;
+  const player =
+    asString(rawPlayer)
+    ?? asString(asRecord(rawPlayer)?.name)
+    ?? "Player";
   const slug = asString(asRecord(data.game)?.slug) ?? asString(data.gameSlug) ?? "";
-  const events = asArray(data.events)
+  const events = asArray(canonicalRec?.events ?? data.events)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
 
@@ -275,8 +400,23 @@ export function TimelineView({
                   const seq = asNumber(evt.sequence);
                   const round = asNumber(evt.round);
                   const phase = asString(evt.phase);
-                  const type = asString(evt.type) ?? asString(evt.eventType) ?? "event";
-                  const summary = asString(evt.summary) ?? asString(evt.text) ?? "";
+                  const innerEvent = asRecord(evt.event);
+                  const innerPayload = asRecord(innerEvent?.payload);
+                  const type =
+                    asString(evt.eventType)
+                    ?? asString(evt.type)
+                    ?? asString(innerEvent?.type)
+                    ?? "event";
+                  const matchSources = asArray(evt.matchSources).filter((s): s is string => typeof s === "string");
+                  const summary =
+                    asString(evt.summary)
+                    ?? asString(evt.text)
+                    ?? asString(innerEvent?.summary)
+                    ?? asString(innerEvent?.text)
+                    ?? asString(innerPayload?.summary)
+                    ?? asString(innerPayload?.message)
+                    ?? asString(innerPayload?.text)
+                    ?? (matchSources.length > 0 ? matchSources.join(", ") : "");
                   return (
                     <tr
                       key={seq ?? idx}

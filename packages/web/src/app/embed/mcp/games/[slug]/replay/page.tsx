@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import {
@@ -5,42 +6,57 @@ import {
   isEmbedPlayableStatus,
   parseEmbedTheme,
   type EmbedSearchParams,
+  type EmbedTheme,
 } from "@/lib/embed-contract";
 import {
-  buildEmbedReplayMetadata,
   canonicalEmbedOrigin,
   loadEmbedGame,
   loadEmbedReplayState,
 } from "@/lib/embed-game-loader";
+import { isServerDatabaseWakingError } from "@/lib/server-api";
 import { EmbedReplayShell } from "@/components/watch/embed-replay-shell";
 import { EmbedEmptyState } from "@/components/watch/embed-empty-state";
+import { EmbedLoadingState } from "@/components/watch/embed-loading-state";
+import { EmbedRetryState } from "@/components/watch/embed-retry-state";
 
 export const dynamic = "force-dynamic";
 
-export async function generateMetadata({
-  params,
-}: {
-  params: Promise<{ slug: string }>;
-}): Promise<Metadata> {
-  const { slug } = await params;
-  return buildEmbedReplayMetadata(slug);
-}
+export const metadata: Metadata = {
+  title: "Replay — The House",
+  robots: { index: false, follow: false },
+};
 
-export default async function McpEmbedGameReplayPage({
-  params,
-  searchParams,
+async function McpEmbedGameReplayContent({
+  slug,
+  search,
+  fallbackTheme,
 }: {
-  params: Promise<{ slug: string }>;
-  searchParams: Promise<EmbedSearchParams>;
+  slug: string;
+  search: EmbedSearchParams;
+  fallbackTheme: EmbedTheme;
 }) {
-  const [{ slug }, search] = await Promise.all([params, searchParams]);
-  const fallbackTheme = parseEmbedTheme(search.theme);
-  const game = await loadEmbedGame(slug);
+  const origin = canonicalEmbedOrigin();
+  let game;
+  try {
+    game = await loadEmbedGame(slug);
+  } catch (error) {
+    if (isServerDatabaseWakingError(error)) {
+      return (
+        <EmbedRetryState
+          waking
+          theme={fallbackTheme}
+          canonicalHref={`${origin}/games/${encodeURIComponent(slug)}`}
+          canonicalLabel="Open on The House ↗"
+        />
+      );
+    }
+    throw error;
+  }
+
   if (!game) {
     notFound();
   }
 
-  const origin = canonicalEmbedOrigin();
   const canonicalFallbackHref = buildCanonicalReplayUrl(origin, game.slug, game.gameKind);
 
   if (!isEmbedPlayableStatus(game.status)) {
@@ -90,5 +106,26 @@ export default async function McpEmbedGameReplayPage({
       extraAllowedOrigins={[]}
       embedSurface="mcp"
     />
+  );
+}
+
+export default async function McpEmbedGameReplayPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ slug: string }>;
+  searchParams: Promise<EmbedSearchParams>;
+}) {
+  const [{ slug }, search] = await Promise.all([params, searchParams]);
+  const fallbackTheme = parseEmbedTheme(search.theme);
+
+  return (
+    <Suspense fallback={<EmbedLoadingState theme={fallbackTheme} />}>
+      <McpEmbedGameReplayContent
+        slug={slug}
+        search={search}
+        fallbackTheme={fallbackTheme}
+      />
+    </Suspense>
   );
 }

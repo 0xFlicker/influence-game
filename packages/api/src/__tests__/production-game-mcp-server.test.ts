@@ -1813,6 +1813,48 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(playbackContents[0]?._meta?.ui?.csp?.resourceDomains).toEqual([]);
   });
 
+  test("allows agents:read-only grants to discover and read the Explorer app while keeping playback game-scoped", async () => {
+    const server = new ProductionGameMcpJsonRpcServer(fakeReadModel());
+    const agentsOnlyAuth: GameMcpAuthContext = {
+      ...GAMES_AUTH,
+      scope: "agents:read",
+      scopes: ["agents:read"],
+    };
+
+    const listed = await server.handle({
+      jsonrpc: "2.0",
+      id: "agents-resources",
+      method: "resources/list",
+    }, agentsOnlyAuth);
+    expect(listed?.error).toBeUndefined();
+    const uris = ((listed?.result as { resources: Array<{ uri: string }> }).resources).map((r) => r.uri);
+    expect(uris).toEqual([INFLUENCE_MCP_APP_RESOURCE_URI]);
+
+    const readExplorer = await server.handle({
+      jsonrpc: "2.0",
+      id: "agents-app-read",
+      method: "resources/read",
+      params: { uri: INFLUENCE_MCP_APP_RESOURCE_URI },
+    }, agentsOnlyAuth);
+    expect(readExplorer?.error).toBeUndefined();
+
+    const readPlayback = await server.handle({
+      jsonrpc: "2.0",
+      id: "agents-playback-read",
+      method: "resources/read",
+      params: { uri: INFLUENCE_MCP_PLAYBACK_RESOURCE_URI },
+    }, agentsOnlyAuth);
+    expect(readPlayback?.error).toBeDefined();
+
+    const readGamesResource = await server.handle({
+      jsonrpc: "2.0",
+      id: "agents-games-resource",
+      method: "resources/read",
+      params: { uri: "influence-game://deployed/games" },
+    }, agentsOnlyAuth);
+    expect(readGamesResource?.error).toBeDefined();
+  });
+
   test("watch_game_replay returns featured embed for empty launch and MCP embed URL for a specific match", async () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel({
       listGames: async () => ({

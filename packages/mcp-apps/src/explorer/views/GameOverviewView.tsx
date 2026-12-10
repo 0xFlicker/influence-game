@@ -28,14 +28,22 @@ export function GameOverviewView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
-  const gameRec = asRecord(data.game) ?? data;
+  const resultEnvelope = asRecord(data.result);
+  const nestedResults = asRecord(resultEnvelope?.results ?? data.results);
+  const gameRec = asRecord(resultEnvelope?.game) ?? asRecord(data.game) ?? data;
+  const episodeRec = asRecord(gameRec.episode);
   const postgameRec = asRecord(data.postgame);
-  const summaryRec = asRecord(postgameRec?.summary);
-  const outcomeRec = asRecord(data.outcome);
+  const summaryRec = asRecord(postgameRec?.summary ?? nestedResults?.summary);
+  const outcomeRec = asRecord(nestedResults?.outcome ?? resultEnvelope?.outcome ?? data.outcome);
+  const recapRec = asRecord(nestedResults?.recap);
 
   const slug = asString(gameRec.slug) ?? asString(gameRec.gameSlug) ?? asString(gameRec.id) ?? "";
-  const title = asString(gameRec.title) ?? slug ?? "House Match";
-  const gameKind = asString(gameRec.gameKind) ?? asString(data.gameKind) ?? "influence";
+  const title = asString(gameRec.title) ?? asString(episodeRec?.title) ?? slug ?? "House Match";
+  const gameKind =
+    asString(gameRec.gameKind)
+    ?? asString(resultEnvelope?.gameKind)
+    ?? asString(data.gameKind)
+    ?? "influence";
   const status = asString(gameRec.status) ?? asString(data.status) ?? "completed";
   const kernel = asString(gameRec.gameKernel) ?? asString(data.gameKernel);
 
@@ -45,7 +53,8 @@ export function GameOverviewView({
     ?? asString(data.winner)
     ?? asString(asRecord(outcomeRec?.winner)?.name)
     ?? asString(outcomeRec?.winnerName)
-    ?? asString(outcomeRec?.winningFaction);
+    ?? asString(outcomeRec?.winningFaction)
+    ?? asString(outcomeRec?.winner);
 
   const finalVoteRec = asRecord(summaryRec?.finalVote);
   const voteCounts = asArray(finalVoteRec?.voteCounts)
@@ -56,6 +65,7 @@ export function GameOverviewView({
     : undefined;
 
   const execRaw = postgameRec?.executiveSummary ?? data.executiveSummary;
+  const recapSummary = asString(recapRec?.summary) ?? asString(recapRec?.headline) ?? asString(outcomeRec?.reason);
   const executiveBullets: string[] = Array.isArray(execRaw)
     ? execRaw
         .map(item => (typeof item === "string" ? item : asString(asRecord(item)?.text)))
@@ -64,18 +74,24 @@ export function GameOverviewView({
       ? [asString(execRaw)!]
       : asString(outcomeRec?.summary)
         ? [asString(outcomeRec?.summary)!]
-        : [];
+        : recapSummary
+          ? [recapSummary]
+          : [];
 
   const finalists = asArray(summaryRec?.finalists ?? data.finalists);
   const bootOrder = asArray(summaryRec?.bootOrder ?? data.bootOrder);
-  const players = asArray(gameRec.players ?? data.players);
-  const roundSummaries = asArray(postgameRec?.roundSummaries ?? data.roundSummaries);
+  const players = asArray(nestedResults?.players ?? resultEnvelope?.players ?? gameRec.players ?? data.players);
+  const roundSummaries = asArray(postgameRec?.roundSummaries ?? nestedResults?.rounds ?? data.roundSummaries);
   const namedAlliances = asArray(asRecord(postgameRec?.allianceSummary)?.topNamedAlliances)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
   const entries = asArray(data.entries);
   const playerCount = asNumber(gameRec.playerCount) ?? asNumber(summaryRec?.playerCount) ?? (players.length || bootOrder.length);
-  const roundCount = asNumber(gameRec.roundCount) ?? asNumber(summaryRec?.roundCount) ?? roundSummaries.length;
+  const roundCount =
+    asNumber(gameRec.roundCount)
+    ?? asNumber(summaryRec?.roundCount)
+    ?? asNumber(nestedResults?.day)
+    ?? roundSummaries.length;
   const canonicalUrl = `${nav.webOrigin}/games/${encodeURIComponent(slug || "match")}/replay`;
 
   return (
@@ -146,7 +162,7 @@ export function GameOverviewView({
           ) : null}
           {roundCount > 0 ? (
             <div className="stat-tile">
-              <div className="stat-label">Rounds</div>
+              <div className="stat-label">{gameKind === "werewolf" ? "Days" : "Rounds"}</div>
               <div className="stat-value">{roundCount}</div>
             </div>
           ) : null}
@@ -290,20 +306,21 @@ export function GameOverviewView({
               const rec = asRecord(p);
               const name = playerName(p);
               const role = asString(rec?.role) ?? asString(rec?.archetype);
-              const alive = rec?.alive === true || rec?.status === "alive";
+              const alive = rec?.alive === true || rec?.survived === true || rec?.status === "alive";
+              const hasAliveFlag = rec?.alive !== undefined || rec?.survived !== undefined || rec?.status !== undefined;
               return (
                 <button
                   key={`${name}-${idx}`}
                   type="button"
                   className="btn btn-chip"
-                  disabled={!nav.features.canCallTools || !slug}
+                  disabled={!nav.features.canCallTools || !slug || gameKind !== "influence"}
                   onClick={() => {
-                    if (slug) void nav.openTimeline(slug, name);
+                    if (slug && gameKind === "influence") void nav.openTimeline(slug, name);
                   }}
                 >
                   {name}
                   {role ? ` · ${role}` : ""}
-                  {rec?.alive !== undefined || rec?.status !== undefined ? (alive ? " · Alive" : " · Out") : ""}
+                  {hasAliveFlag ? (alive ? " · Alive" : " · Out") : ""}
                 </button>
               );
             })}

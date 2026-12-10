@@ -106,22 +106,48 @@ export function SeasonStandingsView({
                   <th>{tab === "agents" ? "Agent" : "Architect"}</th>
                   <th>Points</th>
                   <th>Wins</th>
-                  <th>Games</th>
+                  <th>{tab === "agents" ? "Games" : "Contributors"}</th>
                 </tr>
               </thead>
               <tbody>
                 {rows.slice(0, 30).map((entry, idx) => {
                   const rank = asNumber(entry.rank) ?? idx + 1;
-                  const name =
-                    asString(entry.agentName)
-                    ?? asString(entry.displayName)
+                  const ownerRec = asRecord(entry.owner);
+                  const ownerLabel =
+                    asString(entry.ownerName)
+                    ?? asString(ownerRec?.displayName)
+                    ?? asString(ownerRec?.handle);
+                  const name = tab === "architects"
+                    ? (
+                        ownerLabel
+                        ?? asString(entry.displayName)
+                        ?? asString(entry.handle)
+                        ?? asString(entry.name)
+                        ?? "Architect"
+                      )
+                    : (
+                        asString(entry.agentName)
+                        ?? asString(entry.displayName)
+                        ?? asString(entry.handle)
+                        ?? asString(entry.name)
+                        ?? "Agent"
+                      );
+                  const profileId =
+                    asString(ownerRec?.handle)
+                    ?? asString(ownerRec?.publicId)
                     ?? asString(entry.handle)
-                    ?? asString(entry.name)
-                    ?? "Entry";
-                  const profileId = asString(entry.handle) ?? asString(entry.userId) ?? asString(entry.publicUserId);
-                  const points = asNumber(entry.points) ?? asNumber(entry.totalPoints) ?? 0;
+                    ?? asString(entry.publicUserId)
+                    ?? asString(entry.userId);
+                  const pointsHundredths = asNumber(entry.totalPointsHundredths);
+                  const pointsDisplay =
+                    tab === "architects" && pointsHundredths !== undefined
+                      ? Number((pointsHundredths / 100).toFixed(2)).toString()
+                      : String(asNumber(entry.totalPoints) ?? asNumber(entry.points) ?? 0);
                   const wins = asNumber(entry.wins) ?? 0;
-                  const games = asNumber(entry.gamesPlayed) ?? asNumber(entry.games) ?? 0;
+                  const contributions = asArray(entry.contributions);
+                  const trailingMetric = tab === "architects"
+                    ? (asNumber(entry.gamesPlayed) ?? contributions.length)
+                    : (asNumber(entry.gamesPlayed) ?? asNumber(entry.games) ?? 0);
 
                   return (
                     <tr
@@ -134,10 +160,15 @@ export function SeasonStandingsView({
                       }}
                     >
                       <td><strong>#{rank}</strong></td>
-                      <td><strong>{name}</strong></td>
-                      <td>{points}</td>
+                      <td>
+                        <strong>{name}</strong>
+                        {tab === "agents" && ownerLabel ? (
+                          <div className="subtle">{ownerLabel}</div>
+                        ) : null}
+                      </td>
+                      <td>{pointsDisplay}</td>
                       <td>{wins}</td>
-                      <td>{games}</td>
+                      <td>{trailingMetric}</td>
                     </tr>
                   );
                 })}

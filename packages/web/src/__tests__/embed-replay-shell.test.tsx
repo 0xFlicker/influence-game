@@ -5,6 +5,7 @@ import type { PublishedHouseCut } from "@influence/engine/house-cuts/publication
 import { useEffect, type ComponentProps } from "react";
 import type { EmbeddedReplay } from "../components/watch/embedded-replay";
 import { EmbedReplayShell } from "../components/watch/embed-replay-shell";
+import { EmbedLoadingState } from "../components/watch/embed-loading-state";
 
 const domKeys = [
   "window",
@@ -419,5 +420,14 @@ describe("EmbedReplayShell", () => {
     expect(player.getAttribute("data-chrome-theme")).toBe("light");
     expect(player.getAttribute("data-external-muted")).toBe("true");
     expect(JSON.parse(player.getAttribute("data-jump") ?? "null")).toMatchObject({ sequence: 1419 });
+  });
+
+  test("EmbedLoadingState renders a geometry-reserved waking-aware loading shell", () => {
+    const view = render(<EmbedLoadingState theme="dark" />);
+    const main = view.container.querySelector("main");
+    expect(main?.getAttribute("data-embed-state")).toBe("loading");
+    expect(main?.getAttribute("aria-busy")).toBe("true");
+    expect(view.getByTestId("house-cold-start-state").getAttribute("data-wait-stage")).toBe("initial");
+    expect(view.getByText("Opening replay…")).toBeTruthy();
   });
 });

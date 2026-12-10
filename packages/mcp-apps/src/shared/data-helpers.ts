@@ -129,7 +129,9 @@ export function detectExplorerView(structured: unknown): ExplorerViewKind {
   if (!rec) return "unknown";
 
   if (Array.isArray(rec.games) && "collection" in rec) return "catalog";
-  if ("canonicalGameFacts" in rec && asRecord(rec.canonicalGameFacts)?.roundFacts) return "round_facts";
+  const canonicalFacts = asRecord(rec.canonicalGameFacts);
+  if (canonicalFacts?.roundFacts) return "round_facts";
+  if (canonicalFacts && Array.isArray(canonicalFacts.events)) return "timeline";
   if (
     ("finalists" in rec && ("jurorVotes" in rec || "jurors" in rec || "votes" in rec))
     || (asRecord(rec.jury) && Array.isArray(asRecord(rec.jury)?.perJurorVotes))
@@ -138,11 +140,22 @@ export function detectExplorerView(structured: unknown): ExplorerViewKind {
   }
   if ("turningPoints" in rec && !("bootOrder" in rec) && !("postgame" in rec)) return "turning_points";
   if ("postgame" in rec || "bootOrder" in rec || "executiveSummary" in rec) return "game_overview";
+  const resultRec = asRecord(rec.result);
+  if (resultRec && ("gameKind" in rec || "game" in resultRec || "results" in resultRec)) {
+    return "game_overview";
+  }
   if ("outcome" in rec || "retrospective" in rec || ("game" in rec && ("entries" in rec || "winner" in rec || "players" in rec))) {
     return "game_overview";
   }
   if ("profile" in rec || ("participation" in rec && "agents" in rec)) return "player_profile";
-  if ("alliances" in rec || "proposals" in rec) return "alliances";
+  if (
+    "allianceFacts" in rec
+    || "alliances" in rec
+    || "proposals" in rec
+    || (asRecord(rec.availability) && "game" in rec && ("selectablePlayers" in rec || "player" in rec))
+  ) {
+    return "alliances";
+  }
   if ("events" in rec && ("player" in rec || "playerName" in rec)) return "timeline";
   if ("agentStandings" in rec || "architectStandings" in rec || ("season" in rec && "standings" in rec) || Array.isArray(rec.seasons)) {
     return "season_standings";

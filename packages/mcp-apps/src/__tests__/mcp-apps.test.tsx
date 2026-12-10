@@ -8,7 +8,8 @@ import { RoundFactsView } from "../explorer/views/RoundFactsView.js";
 import { GameOverviewView } from "../explorer/views/GameOverviewView.js";
 import { JuryBreakdownView } from "../explorer/views/JuryBreakdownView.js";
 import { TurningPointsView } from "../explorer/views/TurningPointsView.js";
-import { PlayerProfileView } from "../explorer/views/PlayerProfileView.js";
+import { PlayerProfileView, AlliancesView, TimelineView } from "../explorer/views/PlayerProfileView.js";
+import { SeasonStandingsView } from "../explorer/views/SeasonStandingsView.js";
 import { AgentsRosterView, LearningReviewView } from "../explorer/views/AgentsAndLearningView.js";
 
 const domKeys = [
@@ -490,5 +491,174 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(soeView.getByText("Endgame · Judgment")).toBeTruthy();
     expect(soeView.getByText("Winner: Rex")).toBeTruthy();
     soeView.unmount();
+  });
+
+  test("normalizes production read_game_results, player_timeline, read_agent_alliances, and PublicArchitectStanding envelopes", () => {
+    // 1. read_game_results (Werewolf)
+    const werewolfResultsPayload = {
+      schemaVersion: 1,
+      gameKind: "werewolf",
+      result: {
+        ok: true,
+        gameKind: "werewolf",
+        schemaVersion: 2,
+        game: {
+          id: "ww-1",
+          slug: "idle-slate-edge",
+          status: "completed",
+          episode: { title: "Truth, Misdirection, and Chaos" },
+        },
+        results: {
+          day: 5,
+          outcome: { winner: "werewolves", reason: "Wolves reached parity on Day 5." },
+          players: [
+            { id: "p1", name: "Vera", role: "werewolf", survived: true },
+            { id: "p2", name: "Finn", role: "villager", survived: false },
+          ],
+          recap: { summary: "Vera carried the pack to parity." },
+        },
+      },
+      href: "/games/idle-slate-edge/results",
+    };
+    expect(detectExplorerView(werewolfResultsPayload)).toBe("game_overview");
+    const wwView = render(<GameOverviewView data={werewolfResultsPayload} nav={fakeNav()} />);
+    expect(wwView.getByText("Truth, Misdirection, and Chaos")).toBeTruthy();
+    expect(wwView.getByText("werewolves")).toBeTruthy();
+    expect(wwView.getByText("Days")).toBeTruthy();
+    expect(wwView.getByText("Vera · werewolf · Alive")).toBeTruthy();
+    wwView.unmount();
+
+    // 2. player_timeline (canonicalGameFacts)
+    const timelinePayload = {
+      schemaVersion: 2,
+      game: { id: "g1", slug: "just-beige-spark" },
+      canonicalGameFacts: {
+        player: "Lyra",
+        eventLogStatus: "complete",
+        validPrefixLength: 10,
+        events: [
+          {
+            sequence: 42,
+            eventType: "format.ballot_submitted",
+            round: 2,
+            phase: "FORMAT_VOTE",
+            event: { type: "format.ballot_submitted", summary: "Lyra voted for Sage." },
+            matchSources: ["actor"],
+          },
+        ],
+      },
+    };
+    expect(detectExplorerView(timelinePayload)).toBe("timeline");
+    const replays: unknown[] = [];
+    const tlView = render(
+      <TimelineView
+        data={timelinePayload}
+        nav={fakeNav({ openReplay: async opts => { replays.push(opts); } })}
+      />,
+    );
+    expect(tlView.getByText("Lyra — Event Timeline")).toBeTruthy();
+    expect(tlView.getByText("Lyra voted for Sage.")).toBeTruthy();
+    fireEvent.click(tlView.getByText("Lyra voted for Sage."));
+    expect(replays).toEqual([{ slug: "just-beige-spark", sequence: 42, gameKind: "influence" }]);
+    tlView.unmount();
+
+    // 3. read_agent_alliances (allianceFacts + availability)
+    const alliancesPayload = {
+      schemaVersion: 1,
+      game: { id: "g1", slug: "just-beige-spark" },
+      player: { id: "p1", name: "Lyra" },
+      allianceFacts: {
+        alliances: [
+          {
+            id: "a1",
+            name: "Night Watch",
+            status: "active",
+            memberNames: ["Lyra", "Rex"],
+            purpose: "Control Round 2 safety bounce.",
+            createdRound: 1,
+          },
+        ],
+        proposals: [
+          {
+            lineageId: "prop-1",
+            name: "Final Four Pact",
+            status: "accepted",
+            proposedRound: 3,
+            memberNames: ["Lyra", "Rex", "Finn"],
+            finalResult: "formed",
+          },
+        ],
+        huddles: [],
+      },
+      availability: { status: "available", diagnostics: [] },
+    };
+    expect(detectExplorerView(alliancesPayload)).toBe("alliances");
+    const alView = render(<AlliancesView data={alliancesPayload} nav={fakeNav()} />);
+    expect(alView.getByText("Lyra — Alliances & Huddles")).toBeTruthy();
+    expect(alView.getByText("Night Watch")).toBeTruthy();
+    expect(alView.getByText("Final Four Pact")).toBeTruthy();
+    alView.unmount();
+
+    // Unavailable alliances envelope with selectablePlayers
+    const ambiguousAlliances = {
+      schemaVersion: 1,
+      game: { id: "g1", slug: "just-beige-spark" },
+      selectablePlayers: [{ id: "p1", name: "Lyra" }, { id: "p2", name: "Rex" }],
+      availability: {
+        status: "agent_ambiguous",
+        diagnostics: [{ code: "agent_ambiguous", severity: "info", message: "Choose a player to inspect." }],
+      },
+    };
+    expect(detectExplorerView(ambiguousAlliances)).toBe("alliances");
+    const selected: Array<{ slug: string; player?: string }> = [];
+    const ambView = render(
+      <AlliancesView
+        data={ambiguousAlliances}
+        nav={fakeNav({ openAlliances: async (slug, player) => { selected.push({ slug, player }); } })}
+      />,
+    );
+    expect(ambView.getByText("Choose a player to inspect.")).toBeTruthy();
+    fireEvent.click(ambView.getByRole("button", { name: "Lyra" }));
+    expect(selected).toEqual([{ slug: "just-beige-spark", player: "Lyra" }]);
+    ambView.unmount();
+
+    // 4. SeasonStandingsView Architects tab (PublicArchitectStanding)
+    const openedProfiles: string[] = [];
+    const standingsView = render(
+      <SeasonStandingsView
+        data={{
+          season: { name: "Season 1", status: "active" },
+          agentStandings: [
+            {
+              rank: 1,
+              agentId: "ag1",
+              agentName: "Elio Cipriani",
+              owner: { publicId: "pub-1", handle: "flick", displayName: "Flick" },
+              ownerName: "Flick",
+              totalPoints: 42,
+              gamesPlayed: 5,
+              wins: 2,
+            },
+          ],
+          architectStandings: [
+            {
+              rank: 1,
+              owner: { publicId: "pub-1", handle: "flick", displayName: "Flick" },
+              ownerName: "Flick",
+              totalPointsHundredths: 6750,
+              wins: 3,
+              contributions: [{ agentId: "ag1", agentName: "Elio Cipriani", sourcePoints: 42, weightPercent: 100, weightedPointsHundredths: 4200 }],
+            },
+          ],
+        }}
+        nav={fakeNav({ openPlayerProfile: async id => { openedProfiles.push(id); } })}
+      />,
+    );
+    fireEvent.click(standingsView.getByRole("button", { name: "Architects (1)" }));
+    expect(standingsView.getByText("Flick")).toBeTruthy();
+    expect(standingsView.getByText("67.5")).toBeTruthy();
+    fireEvent.click(standingsView.getByText("Flick"));
+    expect(openedProfiles).toEqual(["flick"]);
+    standingsView.unmount();
   });
 });

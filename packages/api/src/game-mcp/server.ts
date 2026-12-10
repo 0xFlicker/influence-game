@@ -62,13 +62,15 @@ import type {
 } from "../db/schema.js";
 import {
   INFLUENCE_MCP_APP_MIME_TYPE,
+  INFLUENCE_MCP_APP_RESOURCE_URI,
+  INFLUENCE_MCP_PLAYBACK_RESOURCE_URI,
   MCP_UI_EXTENSION_ID,
+  createInfluenceMcpAppResource,
   createInfluenceMcpAppResourceContent,
   createInfluenceMcpAppResources,
   createInfluenceMcpExplorerEntrypointToolMeta,
   createInfluenceMcpExplorerInlineToolMeta,
   createInfluenceMcpPlaybackToolMeta,
-  isInfluenceMcpAppResourceUri,
   resolveMcpAppWebOrigin,
 } from "./app-resource.js";
 import {
@@ -343,22 +345,35 @@ export class ProductionGameMcpJsonRpcServer {
     }
 
     if (method === "resources/list") {
-      const resources = canReadGames(auth)
-        ? [
+      if (canReadGames(auth)) {
+        return {
+          resources: [
             {
               uri: "influence-game://deployed/games",
               name: "House games",
               mimeType: "application/json",
             },
             ...createInfluenceMcpAppResources(),
-          ]
-        : [];
-      return { resources };
+          ],
+        };
+      }
+      if (hasScope(auth, "agents:read")) {
+        return {
+          resources: [createInfluenceMcpAppResource()],
+        };
+      }
+      return { resources: [] };
     }
 
     if (method === "resources/read") {
       const uri = String(asRecord(params).uri ?? "");
-      if (isInfluenceMcpAppResourceUri(uri)) {
+      if (uri === INFLUENCE_MCP_APP_RESOURCE_URI) {
+        requireAnyScope(auth, ["games:read", "agents:read", "producer"]);
+        return {
+          contents: [createInfluenceMcpAppResourceContent(uri)],
+        };
+      }
+      if (uri === INFLUENCE_MCP_PLAYBACK_RESOURCE_URI) {
         requireAnyScope(auth, ["games:read", "producer"]);
         return {
           contents: [createInfluenceMcpAppResourceContent(uri)],

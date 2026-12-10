@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import {
@@ -6,6 +7,7 @@ import {
   parseEmbedTheme,
   parseExtraEmbedOrigins,
   type EmbedSearchParams,
+  type EmbedTheme,
 } from "@/lib/embed-contract";
 import {
   buildEmbedReplayMetadata,
@@ -13,8 +15,11 @@ import {
   loadEmbedGame,
   loadEmbedReplayState,
 } from "@/lib/embed-game-loader";
+import { isServerDatabaseWakingError } from "@/lib/server-api";
 import { EmbedReplayShell } from "@/components/watch/embed-replay-shell";
 import { EmbedEmptyState } from "@/components/watch/embed-empty-state";
+import { EmbedLoadingState } from "@/components/watch/embed-loading-state";
+import { EmbedRetryState } from "@/components/watch/embed-retry-state";
 
 export const dynamic = "force-dynamic";
 
@@ -27,21 +32,37 @@ export async function generateMetadata({
   return buildEmbedReplayMetadata(slug);
 }
 
-export default async function EmbedGameReplayPage({
-  params,
-  searchParams,
+async function EmbedGameReplayContent({
+  slug,
+  search,
+  fallbackTheme,
 }: {
-  params: Promise<{ slug: string }>;
-  searchParams: Promise<EmbedSearchParams>;
+  slug: string;
+  search: EmbedSearchParams;
+  fallbackTheme: EmbedTheme;
 }) {
-  const [{ slug }, search] = await Promise.all([params, searchParams]);
-  const fallbackTheme = parseEmbedTheme(search.theme);
-  const game = await loadEmbedGame(slug);
+  const origin = canonicalEmbedOrigin();
+  let game;
+  try {
+    game = await loadEmbedGame(slug);
+  } catch (error) {
+    if (isServerDatabaseWakingError(error)) {
+      return (
+        <EmbedRetryState
+          waking
+          theme={fallbackTheme}
+          canonicalHref={`${origin}/games/${encodeURIComponent(slug)}`}
+          canonicalLabel="Open on The House ↗"
+        />
+      );
+    }
+    throw error;
+  }
+
   if (!game) {
     notFound();
   }
 
-  const origin = canonicalEmbedOrigin();
   const canonicalFallbackHref = buildCanonicalReplayUrl(origin, game.slug, game.gameKind);
 
   if (!isEmbedPlayableStatus(game.status)) {
@@ -91,5 +112,26 @@ export default async function EmbedGameReplayPage({
       extraAllowedOrigins={parseExtraEmbedOrigins(process.env.EMBED_FRAME_ANCESTORS)}
       embedSurface="web"
     />
+  );
+}
+
+export default async function EmbedGameReplayPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ slug: string }>;
+  searchParams: Promise<EmbedSearchParams>;
+}) {
+  const [{ slug }, search] = await Promise.all([params, searchParams]);
+  const fallbackTheme = parseEmbedTheme(search.theme);
+
+  return (
+    <Suspense fallback={<EmbedLoadingState theme={fallbackTheme} />}>
+      <EmbedGameReplayContent
+        slug={slug}
+        search={search}
+        fallbackTheme={fallbackTheme}
+      />
+    </Suspense>
   );
 }
