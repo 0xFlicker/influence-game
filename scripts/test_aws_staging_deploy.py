@@ -100,6 +100,106 @@ class AwsStagingDeployTests(unittest.TestCase):
         self.assertEqual(out["discord_codex_digest"], D_CODEX)
         self.assertEqual(len(calls), 5)
 
+    def test_deploy_forwards_prebuilt_compute_digests_and_rejects_receipt_mismatch(self) -> None:
+        receipt = {
+            "schema_version": 2,
+            "environment": "staging",
+            "staging_repository": "falsefloor/infra",
+            "staging_workflow": ".github/workflows/house-compute-staging-deploy.yml",
+            "staging_base_url": "https://staging.thehouse.game",
+            "staging_run_id": 9001,
+            "staging_run_attempt": 1,
+            "infra_sha": "b" * 40,
+            "candidate_sha": SHA,
+            "migration_set": D_MIG,
+            "images": {
+                "api": {"digest": D_API},
+                "api_lambda": {"digest": D_API_LAMBDA},
+                "web_lambda": {"digest": D_WEB_LAMBDA},
+                "discord_gateway": {"digest": D_GW},
+                "discord_codex": {"digest": D_CODEX},
+                "render_worker": {"digest": D_WORKER},
+            },
+        }
+        raw_zip, zip_digest, _ = make_zip("staging-receipt.json", receipt)
+        dispatched_inputs: dict = {}
+
+        def fake_api(endpoint, *, method="GET", payload=None, token=None, api_version=None):
+            if endpoint.endswith("/house-compute-staging-deploy.yml/dispatches"):
+                dispatched_inputs.update(payload["inputs"])
+                return json.dumps({"workflow_run_id": 9001}).encode("utf-8")
+            if endpoint.endswith("/actions/runs/9001/attempts/1"):
+                return json.dumps({"id": 9001, "run_attempt": 1, "status": "completed", "conclusion": "success"}).encode("utf-8")
+            if "artifacts?name=staging-deployment-receipt-9001-1" in endpoint:
+                return json.dumps({
+                    "total_count": 1,
+                    "artifacts": [{
+                        "id": 77,
+                        "name": "staging-deployment-receipt-9001-1",
+                        "digest": zip_digest,
+                        "expired": False,
+                        "workflow_run": {"id": 9001},
+                    }],
+                }).encode("utf-8")
+            if endpoint.endswith("/actions/artifacts/77/zip"):
+                return raw_zip
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        out = MOD.run_staging_deploy(
+            {
+                "CANDIDATE_SHA": SHA,
+                "API_DIGEST": D_API,
+                "API_LAMBDA_DIGEST": D_API_LAMBDA,
+                "WEB_LAMBDA_DIGEST": D_WEB_LAMBDA,
+                "WORKER_DIGEST": D_WORKER,
+                "MIGRATION_SET": D_MIG,
+            },
+            api=fake_api,
+            sleep=lambda _: None,
+            poll_interval=0,
+        )
+        self.assertEqual(dispatched_inputs["api_digest"], D_API)
+        self.assertEqual(dispatched_inputs["api_lambda_digest"], D_API_LAMBDA)
+        self.assertEqual(dispatched_inputs["web_lambda_digest"], D_WEB_LAMBDA)
+        self.assertEqual(out["api_digest"], D_API)
+        self.assertEqual(out["api_lambda_digest"], D_API_LAMBDA)
+        self.assertEqual(out["web_lambda_digest"], D_WEB_LAMBDA)
+
+        # Legacy 3-image manifests (no API_LAMBDA_DIGEST) must not forward GHCR api/web digests to AWS deploy.
+        dispatched_inputs.clear()
+        MOD.run_staging_deploy(
+            {
+                "CANDIDATE_SHA": SHA,
+                "API_DIGEST": "sha256:" + "f" * 64,
+                "API_LAMBDA_DIGEST": "",
+                "WEB_LAMBDA_DIGEST": "sha256:" + "e" * 64,
+                "WORKER_DIGEST": D_WORKER,
+                "MIGRATION_SET": D_MIG,
+            },
+            api=fake_api,
+            sleep=lambda _: None,
+            poll_interval=0,
+        )
+        self.assertNotIn("api_digest", dispatched_inputs)
+        self.assertNotIn("api_lambda_digest", dispatched_inputs)
+        self.assertNotIn("web_lambda_digest", dispatched_inputs)
+
+        # Mismatched receipt digest fails closed when expected pre-built compute digests are supplied.
+        with self.assertRaisesRegex(MOD.AwsPipelineError, "staging receipt web_lambda digest mismatch"):
+            MOD.run_staging_deploy(
+                {
+                    "CANDIDATE_SHA": SHA,
+                    "API_DIGEST": D_API,
+                    "API_LAMBDA_DIGEST": D_API_LAMBDA,
+                    "WEB_LAMBDA_DIGEST": "sha256:" + "f" * 64,
+                    "WORKER_DIGEST": D_WORKER,
+                    "MIGRATION_SET": D_MIG,
+                },
+                api=fake_api,
+                sleep=lambda _: None,
+                poll_interval=0,
+            )
+
     def test_verify_staging_receipt_rejects_candidate_sha_mismatch(self) -> None:
         receipt = {
             "schema_version": 2,

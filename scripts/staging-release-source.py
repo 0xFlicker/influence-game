@@ -150,6 +150,7 @@ def select_release(run, request):
             'build_run_attempt': str(run['run_attempt']), 'release_manifest_artifact': name,
             'release_manifest_digest': 'sha256:' + hashlib.sha256(manifest_raw).hexdigest(),
             'migration_set': manifest['migration_set'],
+            'api_lambda_digest': manifest['images'].get('api_lambda', {}).get('digest', ''),
             **{key + '_digest': manifest['images'][service]['digest'] for key, service in
                [('api', 'api'), ('web', 'web'), ('worker', 'render_worker')]}}
 

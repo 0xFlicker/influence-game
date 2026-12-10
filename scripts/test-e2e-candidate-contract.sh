@@ -40,6 +40,7 @@ require_literal "$ci_workflow" "release input comparison" 'git diff --quiet "$co
 require_literal "$ci_workflow" "API image inputs" "packages/api/"
 require_literal "$ci_workflow" "web image inputs" "packages/web/"
 require_literal "$ci_workflow" "engine image inputs" "packages/engine/"
+require_literal "$ci_workflow" "MCP apps image inputs" "packages/mcp-apps/"
 require_literal "$ci_workflow" "render-worker media inputs" "music/house-highlights-variants/"
 require_literal "$ci_workflow" "release-owned environment policy" "deployment/"
 require_literal "$ci_workflow" "Werewolf renderer music" "music/werewolf/"
@@ -51,10 +52,11 @@ require_literal "$ci_workflow" "render-worker digest artifact" "digest-render-wo
 require_literal "$ci_workflow" "rerunnable stable digest artifacts" 'name: ${{ matrix.digest_artifact }}'
 require_literal "$ci_workflow" "idempotent failed-matrix replacement" "overwrite: true"
 require_literal "$ci_workflow" "cross-attempt digest aggregation" "pattern: digest-*"
-require_literal "$ci_workflow" "three-digest completeness check" 'expected exactly three service digest artifacts'
+require_literal "$ci_workflow" "digest completeness check" 'expected exactly ${expected_digest_count} service digest artifacts'
 require_literal "$ci_workflow" "migration-set identity" "migration_set"
 require_literal "$ci_workflow" "full candidate SHA" "candidate_sha"
 require_literal "$ci_workflow" "staging API digest" "api_digest"
+require_literal "$ci_workflow" "staging API Lambda digest" "api_lambda_digest"
 require_literal "$ci_workflow" "staging web digest" "web_digest"
 require_literal "$ci_workflow" "staging worker digest" "worker_digest"
 require_literal "$ci_workflow" "manifest content identity" "manifest_digest"
