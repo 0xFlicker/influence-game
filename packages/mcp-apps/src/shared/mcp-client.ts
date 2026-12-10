@@ -13,11 +13,16 @@ export interface McpToolCallResult {
   isError?: boolean;
 }
 
+export type McpDisplayMode = "inline" | "fullscreen" | "pip";
+
 export interface HostFeatureFlags {
   canCallTools: boolean;
   canSendMessage: boolean;
   canUpdateModelContext: boolean;
   canOpenLinks: boolean;
+  canToggleFullscreen: boolean;
+  displayMode?: McpDisplayMode;
+  isFixedHeight: boolean;
   isInline: boolean;
   maxInlineHeight?: number;
 }
@@ -44,6 +49,7 @@ export interface HouseMcpAppHandle {
     structuredContent?: Record<string, unknown>,
   ) => Promise<boolean>;
   openLink: (url: string) => Promise<boolean>;
+  requestDisplayMode: (mode: "inline" | "fullscreen") => Promise<McpDisplayMode | null>;
 }
 
 export function extractTextSummary(result: McpToolCallResult | undefined): string {
@@ -104,16 +110,28 @@ export function useHouseMcpApp(options: UseHouseMcpAppOptions): HouseMcpAppHandl
 
   const features = useMemo<HostFeatureFlags>(() => {
     const caps = app?.getHostCapabilities();
-    const maxHeight = hostContext?.containerDimensions && "maxHeight" in hostContext.containerDimensions
-      ? hostContext.containerDimensions.maxHeight
+    const dims = hostContext?.containerDimensions;
+    const fixedHeight = dims && "height" in dims && typeof dims.height === "number"
+      ? dims.height
       : undefined;
+    const maxHeight = dims && "maxHeight" in dims && typeof dims.maxHeight === "number"
+      ? dims.maxHeight
+      : undefined;
+    const displayMode = hostContext?.displayMode;
+    const availableModes = hostContext?.availableDisplayModes;
+    const isFixedHeight = displayMode === "fullscreen" || fixedHeight !== undefined;
+    const isInline = displayMode === "inline"
+      || (!isFixedHeight && typeof maxHeight === "number" && maxHeight <= 900);
     return {
       canCallTools: Boolean(caps?.serverTools),
       canSendMessage: Boolean(caps?.message),
       canUpdateModelContext: Boolean(caps?.updateModelContext),
       canOpenLinks: Boolean(caps?.openLinks),
-      isInline: typeof maxHeight === "number" && maxHeight <= 900,
-      maxInlineHeight: typeof maxHeight === "number" ? maxHeight : undefined,
+      canToggleFullscreen: Array.isArray(availableModes) && availableModes.includes("fullscreen"),
+      displayMode,
+      isFixedHeight,
+      isInline,
+      maxInlineHeight: maxHeight,
     };
   }, [app, isConnected, hostContext]);
 
@@ -180,6 +198,23 @@ export function useHouseMcpApp(options: UseHouseMcpAppOptions): HouseMcpAppHandl
     [app, features.canOpenLinks],
   );
 
+  const requestDisplayMode = useCallback(
+    async (mode: "inline" | "fullscreen"): Promise<McpDisplayMode | null> => {
+      if (!app) return null;
+      try {
+        const res = await app.requestDisplayMode({ mode });
+        if (res?.mode) {
+          setHostContext(prev => ({ ...prev, displayMode: res.mode }));
+          return res.mode;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+    [app],
+  );
+
   return {
     app,
     isConnected,
@@ -191,5 +226,6 @@ export function useHouseMcpApp(options: UseHouseMcpAppOptions): HouseMcpAppHandl
     sendMessage,
     updateContext,
     openLink,
+    requestDisplayMode,
   };
 }

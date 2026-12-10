@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useHouseMcpApp, type McpToolCallResult } from "../shared/mcp-client.js";
 import { asRecord, formatGameKind, statusPillClass } from "../shared/data-helpers.js";
 import { buildPlaybackMatchContext, parseLiveEmbedStateMessage, type LiveEmbedState } from "../shared/model-context.js";
@@ -124,10 +124,35 @@ export function PlaybackApp() {
     if (initialThemeByUrlRef.current?.url !== payload.embedUrl) {
       initialThemeByUrlRef.current = { url: payload.embedUrl, theme: mcp.theme };
     }
-    return withThemeParam(payload.embedUrl, initialThemeByUrlRef.current.theme);
+    return withThemeParam(payload.embedUrl, initialThemeByUrlRef.current.theme, {
+      minimalChrome: payload.mode === "game",
+    });
   }, [payload, mcp.theme]);
 
+  const handleToggleCuts = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win || !payload) return;
+    try {
+      win.postMessage(
+        { type: "thehouse:embed:config", cutsOpen: "toggle" },
+        payload.webOrigin,
+      );
+    } catch {
+      // Ignore cross-origin messaging errors before iframe finishes mounting.
+    }
+  }, [payload]);
+
   const activeCanonicalUrl = liveState?.canonicalUrl ?? payload?.canonicalUrl ?? "";
+  const effectiveCutsCount = liveState?.cutsCount ?? payload?.cuts.length ?? 0;
+  const cutsOpen = liveState?.cutsOpen ?? false;
+  const isFullscreen = mcp.features.displayMode === "fullscreen";
+  const shellStyle = useMemo<CSSProperties | undefined>(() => {
+    if (mcp.features.isFixedHeight || mcp.features.maxInlineHeight === undefined) {
+      return undefined;
+    }
+    const capped = Math.max(400, Math.floor(mcp.features.maxInlineHeight));
+    return { "--playback-max-height": `${capped}px` } as CSSProperties;
+  }, [mcp.features.isFixedHeight, mcp.features.maxInlineHeight]);
 
   const sandboxCsp = mcp.app?.getHostCapabilities()?.sandbox?.csp;
   const hostDeniedFraming = useMemo(() => {
@@ -162,7 +187,13 @@ export function PlaybackApp() {
   }
 
   return (
-    <div className="playback-shell" data-mode={payload.mode}>
+    <div
+      className="playback-shell"
+      data-mode={payload.mode}
+      data-fixed-height={String(mcp.features.isFixedHeight)}
+      data-display-mode={mcp.features.displayMode ?? "inline"}
+      style={shellStyle}
+    >
       <header className="playback-bar">
         <div className="playback-bar-left">
           <span className="brand-mark">
@@ -184,6 +215,19 @@ export function PlaybackApp() {
           ) : null}
         </div>
         <div className="playback-actions">
+          {payload.mode === "game" && effectiveCutsCount > 0 ? (
+            <button
+              type="button"
+              className="btn"
+              aria-expanded={cutsOpen}
+              aria-label={`House Cuts (${effectiveCutsCount} moments)`}
+              onClick={handleToggleCuts}
+            >
+              {activeCutId ? <span className="cuts-active-dot" aria-hidden="true" /> : null}
+              <span>Cuts</span>
+              <span className="cuts-count-badge">{effectiveCutsCount}</span>
+            </button>
+          ) : null}
           {payload.game && mcp.features.canUpdateModelContext ? (
             <button
               type="button"
@@ -196,7 +240,7 @@ export function PlaybackApp() {
           {payload.recentGames.length > 0 && payload.mode === "game" && mcp.features.canCallTools ? (
             <select
               aria-label="Switch match"
-              className="input-field"
+              className="input-field playback-match-select"
               value={payload.game?.slug ?? ""}
               onChange={event => {
                 if (event.target.value) void handleSelectRecent(event.target.value);
@@ -213,6 +257,17 @@ export function PlaybackApp() {
                   </option>
                 ))}
             </select>
+          ) : null}
+          {mcp.features.canToggleFullscreen ? (
+            <button
+              type="button"
+              className="btn"
+              aria-label={isFullscreen ? "Exit fullscreen" : "Expand fullscreen"}
+              title={isFullscreen ? "Exit fullscreen" : "Expand fullscreen"}
+              onClick={() => void mcp.requestDisplayMode(isFullscreen ? "inline" : "fullscreen")}
+            >
+              {isFullscreen ? "Exit ⤡" : "⤢"}
+            </button>
           ) : null}
           <button
             type="button"

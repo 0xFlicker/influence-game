@@ -35,7 +35,9 @@ export function ReplayView({
     if (initialThemeByUrlRef.current?.url !== payload.embedUrl) {
       initialThemeByUrlRef.current = { url: payload.embedUrl, theme };
     }
-    return withThemeParam(payload.embedUrl, initialThemeByUrlRef.current.theme);
+    return withThemeParam(payload.embedUrl, initialThemeByUrlRef.current.theme, {
+      minimalChrome: payload.mode === "game",
+    });
   }, [payload, theme]);
 
   const hostDeniedFraming = useMemo(() => {
@@ -87,8 +89,19 @@ export function ReplayView({
   }
 
   const effectiveCutId = liveState ? liveState.activeCutId : payload.activeCutId;
+  const effectiveCutsCount = liveState?.cutsCount ?? payload.cuts.length;
+  const cutsOpen = liveState?.cutsOpen ?? false;
   const activeCut = effectiveCutId ? payload.cuts.find(c => c.id === effectiveCutId) : undefined;
   const activeCanonicalUrl = liveState?.canonicalUrl ?? payload.canonicalUrl;
+  const handleToggleCuts = () => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage({ type: "thehouse:embed:config", cutsOpen: "toggle" }, payload.webOrigin);
+    } catch {
+      // Ignore cross-origin messaging errors before iframe finishes mounting.
+    }
+  };
   const currentSignature = [
     payload.embedUrl,
     liveState?.audience ?? "",
@@ -119,6 +132,19 @@ export function ReplayView({
             ) : null}
           </div>
           <div className="row">
+            {payload.mode === "game" && effectiveCutsCount > 0 ? (
+              <button
+                type="button"
+                className="btn"
+                aria-expanded={cutsOpen}
+                aria-label={`House Cuts (${effectiveCutsCount} moments)`}
+                onClick={handleToggleCuts}
+              >
+                {effectiveCutId ? <span className="cuts-active-dot" aria-hidden="true" /> : null}
+                <span>Cuts</span>
+                <span className="cuts-count-badge">{effectiveCutsCount}</span>
+              </button>
+            ) : null}
             {payload.game && nav.features.canUpdateModelContext ? (
               <button
                 type="button"

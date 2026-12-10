@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { Window } from "happy-dom";
 import { EXPLORER_APP_HTML, PLAYBACK_APP_HTML } from "../index.js";
 import { detectExplorerView, extractErrorMessage, resolveSafeImageUrl } from "../shared/data-helpers.js";
-import { buildPlaybackMatchContext } from "../shared/model-context.js";
+import { buildPlaybackMatchContext, parseLiveEmbedStateMessage } from "../shared/model-context.js";
+import { withThemeParam } from "../shared/playback-helpers.js";
 import type { ExplorerNav } from "../explorer/types.js";
 import { RoundFactsView } from "../explorer/views/RoundFactsView.js";
 import { GamesCatalogView } from "../explorer/views/GamesCatalogView.js";
@@ -41,6 +42,8 @@ function fakeNav(overrides: Partial<ExplorerNav> = {}): ExplorerNav {
       canSendMessage: true,
       canUpdateModelContext: true,
       canOpenLinks: true,
+      canToggleFullscreen: false,
+      isFixedHeight: false,
       isInline: false,
     },
     openCatalog: async () => {},
@@ -96,6 +99,9 @@ describe("compiled SEP-1865 MCP App bundles", () => {
       expect(html).not.toContain("access_token");
     }
     expect(PLAYBACK_APP_HTML).toContain("thehouse:embed:config");
+    expect(PLAYBACK_APP_HTML).toContain("--playback-max-height");
+    expect(PLAYBACK_APP_HTML).toContain("requestDisplayMode");
+    expect(PLAYBACK_APP_HTML).toContain("cutsOpen");
     expect(EXPLORER_APP_HTML).toContain("thehouse:embed:config");
   });
 });
@@ -1193,7 +1199,7 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(replayView.getByText("Lanterns in the Hall")).toBeTruthy();
     const iframe = replayView.container.querySelector("iframe");
     expect(iframe?.getAttribute("src")).toBe(
-      "https://thehouse.game/embed/mcp/games/lazy-blue-spark/replay?sequence=113&theme=dark",
+      "https://thehouse.game/embed/mcp/games/lazy-blue-spark/replay?sequence=113&theme=dark&chrome=minimal",
     );
     await act(async () => {
       fireEvent.click(replayView.getByRole("button", { name: "Ask about this match" }));
@@ -1520,5 +1526,92 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(attached.at(-1)?.structured).toMatchObject({ kind: "learning_review", reviewId: "rev-1" });
     expect(attached.at(-1)?.text).toContain("read_learning_review");
     learningView.unmount();
+  });
+
+  test("withThemeParam appends chrome=minimal for MCP game embeds and ReplayView syncs Cuts toggle over postMessage", async () => {
+    expect(
+      withThemeParam("https://thehouse.game/embed/mcp/games/g1/replay", "dark", { minimalChrome: true }),
+    ).toBe("https://thehouse.game/embed/mcp/games/g1/replay?theme=dark&chrome=minimal");
+    expect(
+      withThemeParam("https://thehouse.game/embed/mcp/games/g1/replay?chrome=default", "light", { minimalChrome: true }),
+    ).toBe("https://thehouse.game/embed/mcp/games/g1/replay?chrome=default&theme=light");
+    expect(
+      parseLiveEmbedStateMessage({
+        type: "thehouse:embed:state",
+        audience: "mystery",
+        cutsCount: 3,
+        cutsOpen: true,
+        canonicalUrl: "https://thehouse.game/games/g1/replay",
+      }),
+    ).toEqual({
+      audience: "mystery",
+      cutsCount: 3,
+      cutsOpen: true,
+      canonicalUrl: "https://thehouse.game/games/g1/replay",
+    });
+
+    const posted: Array<{ data: unknown; origin: string }> = [];
+    const view = render(
+      <ReplayView
+        data={{
+          mode: "game",
+          webOrigin: "https://thehouse.game",
+          embedUrl: "https://thehouse.game/embed/mcp/games/g1/replay",
+          canonicalUrl: "https://thehouse.game/games/g1/replay",
+          game: {
+            id: "g1",
+            slug: "g1",
+            title: "Favors, Questions, and Fine Print",
+            gameKind: "influence",
+            status: "completed",
+            visibility: "public",
+          },
+          cuts: [
+            { id: "c1", title: "Cut One" },
+            { id: "c2", title: "Cut Two" },
+          ],
+          recentGames: [],
+        }}
+        nav={fakeNav()}
+        theme="dark"
+      />,
+    );
+
+    const iframe = view.container.querySelector("iframe") as HTMLIFrameElement;
+    expect(iframe.src).toBe("https://thehouse.game/embed/mcp/games/g1/replay?theme=dark&chrome=minimal");
+
+    const fakeContentWindow = {
+      postMessage: (data: unknown, origin: string) => {
+        posted.push({ data, origin });
+      },
+    };
+    Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeContentWindow });
+
+    const cutsButton = view.getByRole("button", { name: "House Cuts (2 moments)" });
+    expect(cutsButton.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(cutsButton);
+    expect(posted.at(-1)).toEqual({
+      data: { type: "thehouse:embed:config", cutsOpen: "toggle" },
+      origin: "https://thehouse.game",
+    });
+
+    // Live state updates from the iframe keep Cuts count and open state synced
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "https://thehouse.game",
+          source: fakeContentWindow as unknown as MessageEventSource,
+          data: {
+            type: "thehouse:embed:state",
+            audience: "public",
+            cutsCount: 4,
+            cutsOpen: true,
+            canonicalUrl: "https://thehouse.game/games/g1/replay",
+          },
+        }),
+      );
+    });
+    const updatedCutsButton = view.getByRole("button", { name: "House Cuts (4 moments)" });
+    expect(updatedCutsButton.getAttribute("aria-expanded")).toBe("true");
   });
 });

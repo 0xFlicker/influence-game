@@ -95,6 +95,7 @@ async function McpEmbedGameReplayContent({
       initialAudience={loaded.parsed.audience}
       initialTheme={loaded.parsed.theme}
       initialView={loaded.parsed.view}
+      chromeMode={loaded.parsed.chromeMode}
       cutsMode={loaded.parsed.cutsMode}
       initialCutId={loaded.matchedCut?.id}
       initialCuts={loaded.initialCuts}

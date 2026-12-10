@@ -471,6 +471,108 @@ describe("EmbedReplayShell", () => {
     expect(JSON.parse(player.getAttribute("data-jump") ?? "null")).toMatchObject({ sequence: 1419 });
   });
 
+  test("minimal chrome mode hides duplicate topBar on MCP embeds and syncs House Cuts drawer over postMessage", async () => {
+    const posted: Array<{ data: unknown; targetOrigin: string }> = [];
+    const fakeParent = {
+      postMessage: (data: unknown, targetOrigin: string) => {
+        posted.push({ data, targetOrigin });
+      },
+    };
+    Object.defineProperty(window, "parent", { configurable: true, value: fakeParent });
+
+    const view = render(
+      <EmbedReplayShell
+        game={{
+          id: "game-1",
+          slug: "neat-black-orb",
+          gameKind: "influence",
+          status: "completed",
+          title: "Favors, Questions, and Fine Print",
+        }}
+        initialAudience="public"
+        initialTheme="dark"
+        initialView="default"
+        chromeMode="minimal"
+        cutsMode="auto"
+        initialCuts={sampleCuts}
+        canonicalOrigin="https://thehouse.game"
+        extraAllowedOrigins={[]}
+        embedSurface="mcp"
+        playerComponent={MockPlayer}
+      />,
+    );
+
+    expect(view.container.querySelector("[data-embed-root]")?.getAttribute("data-embed-chrome")).toBe("minimal");
+    expect(view.container.querySelector("[data-embed-topbar]")).toBeNull();
+
+    const stateMessages = () => posted.filter(entry => (entry.data as { type?: string } | null)?.type === "thehouse:embed:state");
+    await waitFor(() => {
+      expect(stateMessages().at(-1)?.data).toMatchObject({
+        type: "thehouse:embed:state",
+        cutsCount: 2,
+        cutsOpen: false,
+      });
+    });
+
+    // Parent toggles House Cuts drawer open over postMessage
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "null",
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: "thehouse:embed:config", cutsOpen: "toggle" },
+        }),
+      );
+    });
+    expect(view.getByRole("dialog", { name: "House Cuts moments" })).toBeTruthy();
+    await waitFor(() => {
+      expect(stateMessages().at(-1)?.data).toMatchObject({
+        type: "thehouse:embed:state",
+        cutsCount: 2,
+        cutsOpen: true,
+      });
+    });
+
+    // Explicit false closes the drawer
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "null",
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: "thehouse:embed:config", cutsOpen: false },
+        }),
+      );
+    });
+    expect(view.queryByRole("dialog", { name: "House Cuts moments" })).toBeNull();
+    view.unmount();
+
+    // Featured gallery drill-down (with onBack) keeps topBar visible even if minimal is passed
+    const withBack = render(
+      <EmbedReplayShell
+        game={{
+          id: "game-1",
+          slug: "neat-black-orb",
+          gameKind: "influence",
+          status: "completed",
+          title: "Favors, Questions, and Fine Print",
+        }}
+        initialAudience="public"
+        initialTheme="dark"
+        initialView="default"
+        chromeMode="minimal"
+        cutsMode="auto"
+        initialCuts={sampleCuts}
+        canonicalOrigin="https://thehouse.game"
+        extraAllowedOrigins={[]}
+        embedSurface="mcp"
+        onBack={() => {}}
+        playerComponent={MockPlayer}
+      />,
+    );
+    expect(withBack.container.querySelector("[data-embed-root]")?.getAttribute("data-embed-chrome")).toBe("default");
+    expect(withBack.container.querySelector("[data-embed-topbar]")).not.toBeNull();
+  });
+
   test("EmbedLoadingState renders a geometry-reserved waking-aware loading shell", () => {
     const view = render(<EmbedLoadingState theme="dark" />);
     const main = view.container.querySelector("main");

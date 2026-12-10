@@ -34,6 +34,7 @@ describe("embed replay query parsing", () => {
       startStep: undefined,
       theme: "dark",
       view: "default",
+      chromeMode: "default",
       cutsMode: "auto",
       share: undefined,
     });
@@ -45,6 +46,7 @@ describe("embed replay query parsing", () => {
       startStep: undefined,
       theme: "dark",
       view: "default",
+      chromeMode: "default",
       cutsMode: "auto",
       share: undefined,
     });
@@ -60,6 +62,7 @@ describe("embed replay query parsing", () => {
           cut: "cut-2",
           theme: "light",
           view: "compact",
+          chrome: "minimal",
           cuts: "1",
           speed: "2",
           thinking: "1",
@@ -73,6 +76,7 @@ describe("embed replay query parsing", () => {
       cutId: "cut-2",
       theme: "light",
       view: "compact",
+      chromeMode: "minimal",
       cutsMode: "open",
       share: {
         cue: "game-1:288:tiebreak",
@@ -112,9 +116,10 @@ describe("embed replay query parsing", () => {
   });
 
   test("falls back cleanly on omitted or unknown theme/view hints and rejects invalid playback params", () => {
-    expect(parseEmbedReplayParams({ theme: "sepia", view: "wide" }, "influence")).toMatchObject({
+    expect(parseEmbedReplayParams({ theme: "sepia", view: "wide", chrome: "none" }, "influence")).toMatchObject({
       theme: "dark",
       view: "default",
+      chromeMode: "default",
     });
 
     expect(() => parseEmbedReplayParams({ audience: "omniscient" }, "influence")).toThrow();

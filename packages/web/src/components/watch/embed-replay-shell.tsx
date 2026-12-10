@@ -13,6 +13,7 @@ import {
   parseCutReplayTarget,
   parseEmbedConfigMessage,
   type EmbedAudience,
+  type EmbedChromeMode,
   type EmbedCutsMode,
   type EmbedSurface,
   type EmbedTheme,
@@ -26,6 +27,7 @@ export interface EmbedReplayShellProps {
   initialAudience: EmbedAudience;
   initialTheme: EmbedTheme;
   initialView: EmbedView;
+  chromeMode?: EmbedChromeMode;
   cutsMode: EmbedCutsMode;
   initialCutId?: string;
   initialCuts: PublishedHouseCut[];
@@ -64,6 +66,7 @@ export function EmbedReplayShell({
   initialAudience,
   initialTheme,
   initialView,
+  chromeMode = "default",
   cutsMode,
   initialCutId,
   initialCuts,
@@ -141,9 +144,11 @@ export function EmbedReplayShell({
   const containerHeight = containerSize.height;
   const isCompact = initialView === "compact" || containerWidth <= 440;
   const showFullWatchLabel = !isCompact && containerWidth >= 520;
+  const hideTopBar = chromeMode === "minimal" && !onBack;
+  const showCutsSwitcher = cutsMode !== "hidden" && jumpableCuts.length > 0;
 
   // Non-scroll pagination sized to available viewport height below the top bar.
-  const availableCutsHeight = Math.max(108, containerHeight - 144);
+  const availableCutsHeight = Math.max(108, containerHeight - (hideTopBar ? 96 : 144));
   const singlePageCapacity = Math.max(1, Math.floor(availableCutsHeight / 106));
   const needsCutsPaging = jumpableCuts.length > singlePageCapacity;
   const cutsPerPage = needsCutsPaging
@@ -203,6 +208,12 @@ export function EmbedReplayShell({
       day: livePosition.day,
       phase: livePosition.phase,
       activeCutId,
+      ...(chromeMode === "minimal"
+        ? {
+            cutsCount: showCutsSwitcher ? jumpableCuts.length : 0,
+            cutsOpen: cutsOpen && showCutsSwitcher,
+          }
+        : {}),
       canonicalUrl,
     });
     const signature = JSON.stringify(message);
@@ -225,6 +236,10 @@ export function EmbedReplayShell({
     livePosition.day,
     livePosition.phase,
     activeCutId,
+    chromeMode,
+    showCutsSwitcher,
+    jumpableCuts.length,
+    cutsOpen,
     canonicalUrl,
     embedSurface,
     extraAllowedOrigins,
@@ -266,6 +281,17 @@ export function EmbedReplayShell({
       if (config.theme !== undefined) setLocalTheme(config.theme);
       if (config.muted !== undefined) {
         setLocalExternalMuted(prev => ({ muted: config.muted!, version: (prev?.version ?? 0) + 1 }));
+      }
+      if (config.cutsOpen !== undefined) {
+        if (!showCutsSwitcher) {
+          setCutsOpen(false);
+        } else if (config.cutsOpen === "toggle") {
+          setCutsPage(0);
+          setCutsOpen(open => !open);
+        } else {
+          if (config.cutsOpen) setCutsPage(0);
+          setCutsOpen(config.cutsOpen);
+        }
       }
       if (config.jump) {
         const requestedJump = config.jump;
@@ -310,7 +336,7 @@ export function EmbedReplayShell({
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [extraAllowedOrigins, embedSurface, jumpableCuts]);
+  }, [extraAllowedOrigins, embedSurface, jumpableCuts, showCutsSwitcher]);
 
   // Close House Cuts drawer on Escape and return focus to trigger.
   useEffect(() => {
@@ -398,7 +424,6 @@ export function EmbedReplayShell({
     cutsTriggerRef.current?.focus();
   }, [game.gameKind]);
 
-  const showCutsSwitcher = cutsMode !== "hidden" && jumpableCuts.length > 0;
   const werewolfAudience: WerewolfAudience = audience === "omniscient" ? "omniscient" : "mystery";
 
   return (
@@ -408,9 +433,11 @@ export function EmbedReplayShell({
       data-embed-root="replay"
       data-embed-theme={theme}
       data-embed-view={isCompact ? "compact" : "default"}
+      data-embed-chrome={hideTopBar ? "minimal" : "default"}
       data-embed-game-kind={game.gameKind}
     >
-      <header className={styles.topBar} data-embed-topbar>
+      {!hideTopBar ? (
+        <header className={styles.topBar} data-embed-topbar>
         <div className={styles.identity}>
           {onBack ? (
             <button
@@ -474,6 +501,7 @@ export function EmbedReplayShell({
           </a>
         </div>
       </header>
+      ) : null}
 
       <div className={styles.stageArea} data-embed-stage>
         <PlayerComponent
