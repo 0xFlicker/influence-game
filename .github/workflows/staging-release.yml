@@ -35,6 +35,7 @@ jobs:
       release_manifest_digest: ${{ steps.release.outputs.release_manifest_digest }}
       migration_set: ${{ steps.release.outputs.migration_set }}
       api_digest: ${{ steps.release.outputs.api_digest }}
+      api_lambda_digest: ${{ steps.release.outputs.api_lambda_digest }}
       web_digest: ${{ steps.release.outputs.web_digest }}
       worker_digest: ${{ steps.release.outputs.worker_digest }}
     steps:
@@ -209,6 +210,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.aws-infra-token.outputs.token }}
           CANDIDATE_SHA: ${{ needs.release.outputs.candidate_sha }}
+          API_DIGEST: ${{ needs.release.outputs.api_digest }}
+          API_LAMBDA_DIGEST: ${{ needs.release.outputs.api_lambda_digest }}
+          WEB_LAMBDA_DIGEST: ${{ needs.release.outputs.web_digest }}
           WORKER_DIGEST: ${{ needs.release.outputs.worker_digest }}
           MIGRATION_SET: ${{ needs.release.outputs.migration_set }}
         run: python3 scripts/aws-staging-deploy.py deploy

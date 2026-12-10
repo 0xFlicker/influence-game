@@ -28,6 +28,13 @@ class SourceTests(unittest.TestCase):
         result=m.select_release(self.run,self.request)
         self.assertEqual(result['build_run_id'],'123');self.assertEqual(result['build_run_attempt'],'2')
         self.assertEqual(result['worker_digest'],'sha256:'+'e'*64);self.assertEqual(result['mode'],'remote')
+        self.assertEqual(result['api_lambda_digest'],'')
+    def test_four_image_manifest_emits_api_lambda_digest(self):
+        self.manifest['images']['api_lambda']={'digest':'sha256:'+'f'*64}
+        result=m.select_release(self.run,self.request)
+        self.assertEqual(result['api_lambda_digest'],'sha256:'+'f'*64)
+        self.assertEqual(result['api_digest'],'sha256:'+'c'*64)
+        self.assertEqual(result['web_digest'],'sha256:'+'d'*64)
     def test_tooling_only_ci_does_not_redeploy(self):
         self.count=0;self.assertEqual(m.select_release(self.run,self.request),{'eligible':'false'})
     def test_untrusted_or_nonterminal_source_never_downloads(self):

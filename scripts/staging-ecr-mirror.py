@@ -61,7 +61,11 @@ def evidence_identity(kind, evidence, run):
         require(set(evidence) == {'schema_version', 'candidate_sha', 'build_run_id', 'build_run_attempt', 'migration_set', 'images'} and
                 evidence['schema_version'] == 1 and evidence['candidate_sha'] == sha and
                 evidence['build_run_id'] == run['id'] and evidence['build_run_attempt'] == run['run_attempt'], 'release manifest provenance mismatch')
-        require(set(evidence['images']) == {'api', 'web', 'render_worker'} and DIGEST.fullmatch(evidence['migration_set']), 'incomplete release family')
+        require(
+            set(evidence['images']) in ({'api', 'web', 'render_worker'}, {'api', 'api_lambda', 'web', 'render_worker'})
+            and DIGEST.fullmatch(evidence['migration_set']),
+            'incomplete release family',
+        )
         for image in evidence['images'].values():
             require(set(image) == {'digest'} and DIGEST.fullmatch(image['digest']), 'invalid release image identity')
         digest = evidence['images']['render_worker']['digest']

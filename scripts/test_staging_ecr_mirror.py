@@ -185,6 +185,13 @@ class EvidenceTests(unittest.TestCase):
                          'images':{name:{'digest':'sha256:'+c*64} for name,c in [('api','c'),('web','d'),('render_worker','e')]}}
     def test_exact_three_image_release_family_selects_only_original_worker_digest(self):
         self.assertEqual(m.evidence_identity('worker',self.evidence,self.run),('a'*40,'sha256:'+'e'*64))
+    def test_four_image_arm64_release_family_with_api_lambda_is_accepted_and_validated(self):
+        with_lambda = {**self.evidence, 'images': {**self.evidence['images'], 'api_lambda': {'digest': 'sha256:' + 'f' * 64}}}
+        self.assertEqual(m.evidence_identity('worker', with_lambda, self.run), ('a' * 40, 'sha256:' + 'e' * 64))
+        bad_lambda = {**self.evidence, 'images': {**self.evidence['images'], 'api_lambda': {'digest': 'bad'}}}
+        with self.assertRaises(ValueError): m.evidence_identity('worker', bad_lambda, self.run)
+        extra_key = {**self.evidence, 'images': {**self.evidence['images'], 'unexpected': {'digest': 'sha256:' + 'f' * 64}}}
+        with self.assertRaises(ValueError): m.evidence_identity('worker', extra_key, self.run)
     def test_wrong_repo_branch_run_attempt_or_incomplete_family_fails(self):
         for field,value in [('head_branch','other'),('event','pull_request'),('conclusion','failure'),('repository',{'id':1}),('run_attempt',3)]:
             with self.subTest(field=field), self.assertRaises(ValueError): m.evidence_identity('worker',self.evidence,{**self.run,field:value})

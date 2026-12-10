@@ -4,8 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-type Step = { name?: string; run?: string; env?: Record<string, string> };
-type Workflow = { jobs: Record<string, { if: string; needs: string[]; steps: Step[]; strategy: { matrix: { include: { target: string }[] } } }> };
+type Step = { name?: string; if?: string; uses?: string; with?: Record<string, string>; run?: string; env?: Record<string, string> };
+type Workflow = { jobs: Record<string, { if: string; 'runs-on'?: string; permissions?: Record<string, string>; needs: string[]; steps: Step[]; strategy: { matrix: { include: { target: string; runner?: string }[] } } }> };
 const ci = Bun.YAML.parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as Workflow;
 const mirror = Bun.YAML.parse(readFileSync('.github/workflows/staging-renderer-ecr.yml', 'utf8')) as Workflow;
 function allowed(job: string, event: string, ref: string, proof = false, actor = '97764360', repo = '1183905474') {
@@ -29,6 +29,16 @@ test('proof publication builds all three images but can never dispatch ordinary 
   }
   expect(ci.jobs['trigger-deploy']).toBeUndefined();
   expect(ci.jobs['docker-build-push'].strategy.matrix.include.map((x) => x.target).sort()).toEqual(['api', 'render-worker', 'web']);
+  const matrixByTarget = Object.fromEntries(ci.jobs['docker-build-push'].strategy.matrix.include.map((x) => [x.target, x]));
+  expect(matrixByTarget.api.runner).toBe('ubuntu-24.04-arm');
+  expect(matrixByTarget.web.runner).toBe('ubuntu-24.04-arm');
+  expect(matrixByTarget['render-worker'].runner).toBe('ubuntu-latest');
+  expect(ci.jobs['docker-build-push']['runs-on']).toContain('inputs.proof_publication');
+  expect(ci.jobs['docker-build-push'].permissions?.['id-token']).toBe('write');
+  const awsOidcStep = ci.jobs['docker-build-push'].steps.find((x) => x.name === 'Configure AWS OIDC credentials for compute ECR publish')!;
+  expect(awsOidcStep.if).toContain('!inputs.proof_publication');
+  expect(awsOidcStep.if).toContain("github.ref == 'refs/heads/main'");
+  expect(awsOidcStep.with?.['role-to-assume']).toBe('arn:aws:iam::978355607658:role/house/compute/staging/publish/HouseComputeStagingImagePublisher');
   expect(ci.jobs['release-manifest'].needs).toEqual(['check', 'provider-free', 'api-postgres', 'docker-build-push']);
   const build = ci.jobs['docker-build-push'].steps.find((x) => x.name === 'Build and push ${{ matrix.target }}')!;
   expect(build.run!).toContain('if [ "$PROOF_PUBLICATION" != true ]; then\n            docker push'.replaceAll('            ', '  '));
@@ -81,13 +91,15 @@ test('actual release-scope command excludes only the policy test, while policy e
     run('git', ['init', '--quiet']);
     mkdirSync(join(root, 'deployment'), { recursive: true });
     mkdirSync(join(root, 'packages/engine/src/__tests__'), { recursive: true });
+    mkdirSync(join(root, 'packages/mcp-apps/src'), { recursive: true });
     const testFile = join(root, 'packages/engine/src/__tests__/render-execution-config.test.ts');
     const policyFile = join(root, 'deployment/render-execution.json');
-    writeFileSync(testFile, 'first'); writeFileSync(policyFile, 'local');
+    const mcpAppsFile = join(root, 'packages/mcp-apps/src/index.ts');
+    writeFileSync(testFile, 'first'); writeFileSync(policyFile, 'local'); writeFileSync(mcpAppsFile, 'v1');
     const commit = () => { run('git', ['add', '.']); run('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'fixture']); return run('git', ['rev-parse', 'HEAD']); };
     let base = commit();
     const scope = ci.jobs['release-scope'].steps.find(s => s.name === 'Detect release image input changes')!.run!;
-    for (const [file, content, expected] of [[testFile, 'second', 'false'], [policyFile, 'remote', 'true']] as const) {
+    for (const [file, content, expected] of [[testFile, 'second', 'false'], [policyFile, 'remote', 'true'], [mcpAppsFile, 'v2', 'true']] as const) {
       writeFileSync(file, content); const head = commit(); const output = join(root, 'output');
       writeFileSync(output, ''); run('bash', ['-c', scope], { ...process.env, GITHUB_EVENT_NAME: 'push', GITHUB_SHA: head, BASE_SHA: base, PROOF_PUBLICATION: 'false', GITHUB_OUTPUT: output });
       expect(readFileSync(output, 'utf8').trim()).toBe(`release_required=${expected}`); base = head;
@@ -171,6 +183,10 @@ test('ordinary staging activates only after successful source CI and verified mi
   expect(trigger).toContain('batch_admission_receipt_digest: process.env.BATCH_ADMISSION_RECEIPT_DIGEST');
   expect(JSON.stringify(release.jobs['trigger-deploy'].env)).not.toContain('github.run_id');
   expect(JSON.stringify(release.jobs.release.steps)).not.toContain('workflow_run.head_sha');
+  const awsDeployStep = release.jobs['aws-staging-deploy'].steps.find((step: Step) => step.name === 'Deploy AWS staging and verify immutable staging receipt');
+  expect(awsDeployStep.env.API_DIGEST).toBe('${{ needs.release.outputs.api_digest }}');
+  expect(awsDeployStep.env.API_LAMBDA_DIGEST).toBe('${{ needs.release.outputs.api_lambda_digest }}');
+  expect(awsDeployStep.env.WEB_LAMBDA_DIGEST).toBe('${{ needs.release.outputs.web_digest }}');
   expect(approval['run-name']).toContain('github.event.client_payload.candidate_label');
   expect(approval.jobs.validate.env.CANDIDATE_SHA).toBe('${{ github.event.client_payload.candidate_sha }}');
   expect(approval.jobs['approve-and-promote'].env.CANDIDATE_SHA).toBe('${{ github.event.client_payload.candidate_sha }}');
