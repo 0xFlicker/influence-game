@@ -11,6 +11,7 @@ import {
 import {
   resolveHouseSpectatorGame,
   houseGameIdentity,
+  readHouseGameTitles,
   HouseInspectionError,
   type HouseGame,
 } from "./house-game-access.js";
@@ -123,9 +124,11 @@ export async function readHouseGame(
       const trailerPromise = game.status === "completed"
         ? getPublicPostgameMedia(tx, game.id).then((media) => ({ ...media, shareHref: gameHref(game.slug) }))
         : Promise.resolve(null);
+      const titlePromise = readHouseGameTitles(tx, [game.id]).then((titles) => titles.get(game.id));
       if (game.gameKind === "werewolf" && audience !== "public") {
-        const [trailer, casting, frames] = await Promise.all([
+        const [trailer, title, casting, frames] = await Promise.all([
           trailerPromise,
+          titlePromise,
           !game.startedAt
             ? readWerewolfCastingPlayers(tx, [game.id]).then((map) =>
                 (map.get(game.id) ?? []).map(({ id, name, personaKey, available }) => ({
@@ -140,7 +143,7 @@ export async function readHouseGame(
         ]);
         const base = {
           schemaVersion: 1 as const,
-          game: houseGameIdentity(game),
+          game: houseGameIdentity(game, title),
           audience,
           view,
           contentTrust: "untrusted_game_authored" as const,
@@ -192,13 +195,14 @@ export async function readHouseGame(
           Math.min(limit, c.through[0]! - c.after[0]!),
         );
       }
-      const [trailer, { facts, dialogue }] = await Promise.all([
+      const [trailer, title, { facts, dialogue }] = await Promise.all([
         trailerPromise,
+        titlePromise,
         loadHouseInfluenceHistory(tx, game),
       ]);
       const base = {
         schemaVersion: 1 as const,
-        game: houseGameIdentity(game),
+        game: houseGameIdentity(game, title),
         audience,
         view,
         contentTrust: "untrusted_game_authored" as const,
@@ -313,9 +317,10 @@ export async function readHouseGameThinking(
           "invalid_input",
           "Invalid thinking position or limit",
         );
+      const title = (await readHouseGameTitles(tx, [game.id])).get(game.id);
       const base = {
         schemaVersion: 1 as const,
-        game: houseGameIdentity(game),
+        game: houseGameIdentity(game, title),
         audience,
         contentTrust: "untrusted_game_authored" as const,
       };

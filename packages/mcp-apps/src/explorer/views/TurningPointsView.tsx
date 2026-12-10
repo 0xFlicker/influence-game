@@ -1,22 +1,15 @@
+import { useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import { asArray, asNumber, asRecord, asString } from "../../shared/data-helpers.js";
+import {
+  buildTurningPointContext,
+  resolveTurningPointSequence,
+} from "../../shared/model-context.js";
 
 function playerLabel(value: unknown): string {
   if (typeof value === "string") return value;
   const rec = asRecord(value);
   return asString(rec?.name) ?? asString(rec?.id) ?? "Unknown";
-}
-
-function resolveTurningPointSequence(pt: Record<string, unknown>): number | undefined {
-  const direct = asNumber(pt.sequence) ?? asNumber(pt.eventSequence);
-  if (direct !== undefined) return direct;
-  const evidence = asRecord(pt.evidence);
-  const eventRefs = asArray(evidence?.eventRefs);
-  for (const ref of eventRefs) {
-    const seq = asNumber(asRecord(ref)?.sequence);
-    if (seq !== undefined) return seq;
-  }
-  return undefined;
 }
 
 export function TurningPointsView({
@@ -26,11 +19,16 @@ export function TurningPointsView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
+  const [attachedKey, setAttachedKey] = useState<string | null>(null);
   const gameRec = asRecord(data.game);
-  const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? asString(data.gameId) ?? "";
+  const gameId = asString(gameRec?.id) ?? asString(data.gameId);
+  const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? gameId ?? "";
+  const gameTitle = asString(gameRec?.title);
   const points = asArray(data.turningPoints)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
+  const missingEvidence =
+    points.length > 0 && points.every(pt => resolveTurningPointSequence(pt) === undefined);
 
   return (
     <div className="stack">
@@ -38,8 +36,18 @@ export function TurningPointsView({
         <div className="row">
           <h2 className="section-title">Turning Points</h2>
           <span className="pill">{points.length}</span>
+          {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
         </div>
         <div className="row">
+          {nav.features.canCallTools && slug && missingEvidence ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void nav.openTurningPoints(slug)}
+            >
+              Load replay links
+            </button>
+          ) : null}
           {nav.features.canCallTools && slug ? (
             <>
               <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
@@ -54,7 +62,7 @@ export function TurningPointsView({
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => void nav.openReplay({ slug, gameKind: "influence" })}
+              onClick={() => void nav.openReplay({ slug, title: gameTitle, gameKind: "influence" })}
             >
               Watch Replay
             </button>
@@ -98,14 +106,22 @@ export function TurningPointsView({
                       <button
                         type="button"
                         className="btn btn-chip"
-                        onClick={() =>
-                          void nav.attachContext(
-                            `Turning point${round ? ` R${round}` : ""}: ${type.replace(/_/g, " ")}`,
-                            `Game: ${slug}\nRound: ${round ?? "?"}\nType: ${type}\nPlayers: ${players.join(", ")}\n${summary}`,
-                          )
-                        }
+                        onClick={() => {
+                          const built = buildTurningPointContext({
+                            webOrigin: nav.webOrigin,
+                            gameId,
+                            slug,
+                            gameTitle,
+                            point: pt,
+                          });
+                          const itemKey = `${slug}:${idx}`;
+                          void nav.attachContext(built.label, built.text, built.structuredContent)
+                            .then(ok => {
+                              if (ok) setAttachedKey(itemKey);
+                            });
+                        }}
                       >
-                        Ask about this
+                        {attachedKey === `${slug}:${idx}` ? "Attached ✓" : "Ask about this"}
                       </button>
                     ) : null}
                     {slug && sequence !== undefined ? (
@@ -115,6 +131,7 @@ export function TurningPointsView({
                         onClick={() =>
                           void nav.openReplay({
                             slug,
+                            title: gameTitle,
                             gameKind: "influence",
                             sequence,
                           })

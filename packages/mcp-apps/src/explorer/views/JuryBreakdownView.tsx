@@ -1,5 +1,7 @@
+import { useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import { asArray, asNumber, asRecord, asString } from "../../shared/data-helpers.js";
+import { buildJuryBreakdownContext } from "../../shared/model-context.js";
 
 function nameOf(value: unknown): string {
   if (typeof value === "string") return value;
@@ -14,10 +16,13 @@ export function JuryBreakdownView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
+  const [attachedSlug, setAttachedSlug] = useState<string | null>(null);
   const gameRec = asRecord(data.game);
   const juryRec = asRecord(data.jury) ?? data;
   const finalVoteRec = asRecord(juryRec.finalVote);
-  const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? asString(data.gameId) ?? "";
+  const gameId = asString(gameRec?.id) ?? asString(data.gameId);
+  const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? gameId ?? "";
+  const gameTitle = asString(gameRec?.title);
   const winnerId = asString(asRecord(juryRec.winner)?.id) ?? asString(asRecord(finalVoteRec?.winner)?.id);
   const winnerName = asString(asRecord(juryRec.winner)?.name) ?? asString(asRecord(finalVoteRec?.winner)?.name);
 
@@ -61,7 +66,7 @@ export function JuryBreakdownView({
         <div className="row-between">
           <div className="row">
             <h2 className="section-title">Jury Vote Breakdown</h2>
-            {slug ? <span className="subtle">{slug}</span> : null}
+            {gameTitle || slug ? <span className="subtle">{gameTitle ?? slug}</span> : null}
           </div>
           <div className="row">
             {nav.features.canCallTools && slug ? (
@@ -74,11 +79,37 @@ export function JuryBreakdownView({
                 </button>
               </>
             ) : null}
+            {nav.features.canUpdateModelContext && slug ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const built = buildJuryBreakdownContext({
+                    webOrigin: nav.webOrigin,
+                    gameId,
+                    slug,
+                    gameTitle,
+                    winnerName,
+                    finalists,
+                    jurorVotes: jurors.map(juror => ({
+                      juror: nameOf(juror.juror ?? juror.voter ?? juror.jurorName),
+                      votedFor: nameOf(juror.finalist ?? juror.votedFor ?? juror.target),
+                    })),
+                  });
+                  void nav.attachContext(built.label, built.text, built.structuredContent)
+                    .then(ok => {
+                      if (ok) setAttachedSlug(slug);
+                    });
+                }}
+              >
+                {attachedSlug === slug ? "Attached ✓" : "Ask about this"}
+              </button>
+            ) : null}
             {slug ? (
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => void nav.openReplay({ slug, gameKind: "influence" })}
+                onClick={() => void nav.openReplay({ slug, title: gameTitle, gameKind: "influence" })}
               >
                 Watch Replay
               </button>

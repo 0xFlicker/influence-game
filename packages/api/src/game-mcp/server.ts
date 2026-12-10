@@ -24,6 +24,7 @@ import { houseContent, houseInputSchemas, houseOutputSchemas, isHouseTool, valid
 import { assertMcpToolResult } from "./output-validation.js";
 import {
   HouseInspectionError,
+  readHouseGameTitles,
   resolveHouseSpectatorGame,
   type HouseCollection,
 } from "../services/house-game-access.js";
@@ -370,7 +371,7 @@ export class ProductionGameMcpJsonRpcServer {
       if (uri === INFLUENCE_MCP_APP_RESOURCE_URI) {
         requireAnyScope(auth, ["games:read", "agents:read", "producer"]);
         return {
-          contents: [createInfluenceMcpAppResourceContent(uri)],
+          contents: [createInfluenceMcpAppResourceContent(uri, { allowReplayFrame: canReadGames(auth) })],
         };
       }
       if (uri === INFLUENCE_MCP_PLAYBACK_RESOURCE_URI) {
@@ -821,7 +822,7 @@ export class ProductionGameMcpJsonRpcServer {
       .slice(0, 8)
       .map((g) => ({
         slug: g.slug,
-        title: g.slug,
+        title: g.title ?? g.slug,
         gameKind: g.gameKind,
         status: g.status,
       }));
@@ -858,10 +859,11 @@ export class ProductionGameMcpJsonRpcServer {
     if (this.db) {
       try {
         const dbGame = await resolveHouseSpectatorGame(this.db, gameIdOrSlug);
+        const title = (await readHouseGameTitles(this.db, [dbGame.id])).get(dbGame.id);
         resolvedGame = {
           id: dbGame.id,
           slug: dbGame.slug,
-          title: dbGame.slug,
+          title: title ?? dbGame.slug,
           gameKind: dbGame.gameKind === "werewolf" ? "werewolf" : "influence",
           status: dbGame.status,
           visibility: storedGameVisibility(dbGame.config),
@@ -877,7 +879,7 @@ export class ProductionGameMcpJsonRpcServer {
         resolvedGame = {
           id: matched.id,
           slug: matched.slug,
-          title: matched.slug,
+          title: matched.title ?? matched.slug,
           gameKind: matched.gameKind === "werewolf" ? "werewolf" : "influence",
           status: matched.status,
           visibility: "public",
@@ -935,7 +937,7 @@ export class ProductionGameMcpJsonRpcServer {
         webOrigin,
         embedUrl,
         canonicalUrl: `${webOrigin}/games/${encodedSlug}`,
-        message: `Match "${resolvedGame.slug}" has not started yet.`,
+        message: `Match "${resolvedGame.title}" has not started yet.`,
         game: resolvedGame,
         audience,
         cuts: [],
@@ -977,7 +979,7 @@ export class ProductionGameMcpJsonRpcServer {
       structuredContent: payload,
       content: [{
         type: "text",
-        text: `Replay ready for ${resolvedGame.slug} (${resolvedGame.gameKind}, ${resolvedGame.status}). Watch on The House: ${canonicalUrl}`,
+        text: `Replay ready for ${resolvedGame.title}${resolvedGame.title !== resolvedGame.slug ? ` (${resolvedGame.slug})` : ""} (${resolvedGame.gameKind}, ${resolvedGame.status}). Watch on The House: ${canonicalUrl}`,
       }],
     };
   }
@@ -1286,7 +1288,7 @@ function productionGameMcpTools(
     tool({
       name: "read_game_turning_points",
       title: "Find turning points in a completed game",
-      description: "Read deterministic turning points for one completed game, with type enums, players involved, evidence refs when requested, confidence, and generated-safe descriptions.",
+      description: "Read deterministic turning points for one completed game, with type enums, players involved, evidence refs when requested, confidence, and generated-safe descriptions. Pass includeEvidence: true to include canonical event sequences for replay deep-links.",
       properties: {
         gameIdOrSlug: { type: "string" },
         includeEvidence: { type: "boolean" },
@@ -2228,6 +2230,7 @@ function roundFactsOutputSchema(): Record<string, unknown> {
         type: "object",
         required: ["gameKernel", "gameKernelSource", "gameKernelDiagnostics"],
         properties: {
+          title: { type: "string" },
           gameKernel: { type: "string", enum: ["classic", "format"] },
           gameKernelSource: { type: "string", enum: ["stored", "inferred"] },
           gameKernelDiagnostics: {
@@ -2429,6 +2432,7 @@ function postgameOutputSchema(kind: string): Record<string, unknown> {
     properties: {
       id: { type: "string" },
       slug: { type: "string" },
+      title: { type: "string" },
       status: { type: "string" },
       trackType: { type: "string" },
       playerCount: { type: "number" },

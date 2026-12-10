@@ -38,7 +38,11 @@ export interface HouseMcpAppHandle {
   features: HostFeatureFlags;
   callTool: (name: string, args?: Record<string, unknown>) => Promise<McpToolCallResult>;
   sendMessage: (text: string) => Promise<boolean>;
-  updateContext: (label: string, text: string) => Promise<boolean>;
+  updateContext: (
+    label: string,
+    text: string,
+    structuredContent?: Record<string, unknown>,
+  ) => Promise<boolean>;
   openLink: (url: string) => Promise<boolean>;
 }
 
@@ -137,7 +141,11 @@ export function useHouseMcpApp(options: UseHouseMcpAppOptions): HouseMcpAppHandl
   );
 
   const updateContext = useCallback(
-    async (label: string, text: string): Promise<boolean> => {
+    async (
+      label: string,
+      text: string,
+      structuredContent?: Record<string, unknown>,
+    ): Promise<boolean> => {
       if (!app || !features.canUpdateModelContext) return false;
       await app.updateModelContext({
         content: [
@@ -149,6 +157,7 @@ export function useHouseMcpApp(options: UseHouseMcpAppOptions): HouseMcpAppHandl
             },
           },
         ],
+        ...(structuredContent ? { structuredContent } : {}),
       });
       return true;
     },

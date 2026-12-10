@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import {
   asArray,
@@ -9,6 +10,11 @@ import {
   resolveSafeImageUrl,
   statusPillClass,
 } from "../../shared/data-helpers.js";
+import {
+  buildAlliancesContext,
+  buildPlayerProfileContext,
+  buildTimelineContext,
+} from "../../shared/model-context.js";
 
 export function PlayerProfileView({
   data,
@@ -17,8 +23,10 @@ export function PlayerProfileView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
+  const [attachedId, setAttachedId] = useState<string | null>(null);
   const profile = asRecord(data.profile) ?? data;
   const identity = asRecord(profile.identity);
+  const publicId = asString(identity?.publicId) ?? asString(profile.publicId);
   const displayName =
     asString(identity?.displayName)
     ?? asString(profile.displayName)
@@ -41,14 +49,40 @@ export function PlayerProfileView({
   return (
     <div className="stack">
       <div className="card stack">
-        <div className="row">
-          {avatarUrl ? (
-            <img src={avatarUrl} alt={displayName} className="avatar avatar-lg" />
-          ) : null}
-          <div>
-            <h2 className="section-title">{displayName}</h2>
-            {handle ? <span className="subtle">@{handle}</span> : null}
+        <div className="row-between">
+          <div className="row">
+            {avatarUrl ? (
+              <img src={avatarUrl} alt={displayName} className="avatar avatar-lg" />
+            ) : null}
+            <div>
+              <h2 className="section-title">{displayName}</h2>
+              {handle ? <span className="subtle">@{handle}</span> : null}
+            </div>
           </div>
+          {nav.features.canUpdateModelContext ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                const profileKey = handle ?? publicId ?? displayName;
+                const built = buildPlayerProfileContext({
+                  webOrigin: nav.webOrigin,
+                  displayName,
+                  handle,
+                  publicId,
+                  agentNames: agents.map(a => asString(a.name) ?? "Agent"),
+                  matchesCount: asNumber(summaryRec?.gamesPlayed) ?? participation.length,
+                  wins: asNumber(summaryRec?.wins),
+                });
+                void nav.attachContext(built.label, built.text, built.structuredContent)
+                  .then(ok => {
+                    if (ok) setAttachedId(profileKey);
+                  });
+              }}
+            >
+              {attachedId === (handle ?? publicId ?? displayName) ? "Attached ✓" : "Ask about this"}
+            </button>
+          ) : null}
         </div>
 
         <div className="grid-stats">
@@ -191,7 +225,11 @@ export function AlliancesView({
   const huddles = asArray(factsRec.huddles)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
-  const slug = asString(asRecord(data.game)?.slug) ?? asString(data.gameSlug) ?? "";
+  const [attachedKey, setAttachedKey] = useState<string | null>(null);
+  const gameRec = asRecord(data.game);
+  const gameId = asString(gameRec?.id) ?? asString(data.gameId);
+  const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? "";
+  const gameTitle = asString(gameRec?.title);
 
   return (
     <div className="stack">
@@ -200,15 +238,42 @@ export function AlliancesView({
           <h2 className="section-title">
             {playerName ? `${playerName} — Alliances & Huddles` : "Alliances & Huddles"}
           </h2>
+          {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
           {availabilityStatus && availabilityStatus !== "available" ? (
             <span className="pill pill-warning">{availabilityStatus.replace(/_/g, " ")}</span>
           ) : null}
         </div>
-        {slug && nav.features.canCallTools ? (
-          <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
-            Back to Match
-          </button>
-        ) : null}
+        <div className="row">
+          {nav.features.canUpdateModelContext && slug ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                const key = `${slug}:${playerName ?? ""}`;
+                const built = buildAlliancesContext({
+                  gameId,
+                  slug,
+                  gameTitle,
+                  playerName,
+                  allianceNames: alliances.map((a, i) => asString(a.name) ?? `Alliance ${i + 1}`),
+                  proposalCount: proposals.length,
+                  huddleCount: huddles.length,
+                });
+                void nav.attachContext(built.label, built.text, built.structuredContent)
+                  .then(ok => {
+                    if (ok) setAttachedKey(key);
+                  });
+              }}
+            >
+              {attachedKey === `${slug}:${playerName ?? ""}` ? "Attached ✓" : "Ask about this"}
+            </button>
+          ) : null}
+          {slug && nav.features.canCallTools ? (
+            <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
+              Back to Match
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {diagnostics.length > 0 ? (
@@ -356,6 +421,56 @@ export function AlliancesView({
   );
 }
 
+function formatTimelineEventSummary(
+  type: string,
+  round: number | undefined,
+  phase: string | undefined,
+  payload: Record<string, unknown> | null,
+): string {
+  const direct =
+    asString(payload?.summary)
+    ?? asString(payload?.message)
+    ?? asString(payload?.text);
+  if (direct) return direct;
+
+  if (type === "game.phase_entered") {
+    const nextPhase = asString(payload?.phase) ?? phase;
+    const label = nextPhase ? nextPhase.replace(/_/g, " ") : "next phase";
+    return `Entered ${label}${round !== undefined ? ` (Round ${round})` : ""}`;
+  }
+  const actor =
+    asString(payload?.actorName)
+    ?? asString(payload?.voterName)
+    ?? asString(asRecord(payload?.voter)?.name)
+    ?? asString(payload?.playerName)
+    ?? asString(asRecord(payload?.player)?.name);
+  const target =
+    asString(payload?.targetName)
+    ?? asString(asRecord(payload?.target)?.name)
+    ?? asString(payload?.eliminatedName)
+    ?? asString(asRecord(payload?.eliminated)?.name);
+  if (type === "player.eliminated" && (target || actor)) {
+    return `${target ?? actor} eliminated`;
+  }
+  if (type === "format.selected") {
+    const format = asString(payload?.formatName) ?? asString(payload?.formatId) ?? asString(payload?.selectedFormat);
+    if (format) return `${actor ? `${actor} chose ` : "Selected "}${format.replace(/_/g, " ")}`;
+  }
+  if (type === "format.ballot_cast" || type === "council.vote_cast" || type === "endgame.elimination_vote_cast" || type === "jury.vote_cast") {
+    const polarity = asString(payload?.polarity);
+    if (actor && target) return `${actor} voted${polarity ? ` (${polarity})` : ""} for ${target}`;
+    if (target) return `Vote for ${target}`;
+  }
+  const allianceName = asString(payload?.allianceName) ?? asString(payload?.name);
+  if (type.startsWith("alliance.") && allianceName) {
+    return `${type.slice("alliance.".length).replace(/_/g, " ")}: ${allianceName}`;
+  }
+  if (actor && target) return `${actor} → ${target}`;
+  if (actor) return actor;
+  if (target) return target;
+  return type.replace(/[._]/g, " ");
+}
+
 export function TimelineView({
   data,
   nav,
@@ -363,16 +478,26 @@ export function TimelineView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
+  const [attachedKey, setAttachedKey] = useState<string | null>(null);
   const canonicalRec = asRecord(data.canonicalGameFacts);
   const rawPlayer = canonicalRec?.player ?? data.player ?? data.playerName;
   const player =
     asString(rawPlayer)
     ?? asString(asRecord(rawPlayer)?.name)
     ?? "Player";
-  const slug = asString(asRecord(data.game)?.slug) ?? asString(data.gameSlug) ?? "";
+  const gameRec = asRecord(data.game);
+  const gameId = asString(gameRec?.id) ?? asString(data.gameId);
+  const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? "";
+  const gameTitle = asString(gameRec?.title);
   const events = asArray(canonicalRec?.events ?? data.events)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
+  const visibleEvents = events.slice(0, 40);
+  const sequences = visibleEvents
+    .map(evt => asNumber(evt.sequence))
+    .filter((seq): seq is number => seq !== undefined);
+  const firstSequence = sequences[0];
+  const lastSequence = sequences[sequences.length - 1];
 
   return (
     <div className="stack">
@@ -380,12 +505,40 @@ export function TimelineView({
         <div className="row">
           <h2 className="section-title">{player} — Event Timeline</h2>
           <span className="pill">{events.length} events</span>
+          {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
         </div>
-        {slug && nav.features.canCallTools ? (
-          <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
-            Match Overview
-          </button>
-        ) : null}
+        <div className="row">
+          {nav.features.canUpdateModelContext && slug ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                const key = `${slug}:${player}`;
+                const built = buildTimelineContext({
+                  webOrigin: nav.webOrigin,
+                  gameId,
+                  slug,
+                  gameTitle,
+                  player,
+                  eventCount: events.length,
+                  firstSequence,
+                  lastSequence,
+                });
+                void nav.attachContext(built.label, built.text, built.structuredContent)
+                  .then(ok => {
+                    if (ok) setAttachedKey(key);
+                  });
+              }}
+            >
+              {attachedKey === `${slug}:${player}` ? "Attached ✓" : "Ask about this"}
+            </button>
+          ) : null}
+          {slug && nav.features.canCallTools ? (
+            <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
+              Match Overview
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {events.length === 0 ? (
@@ -393,7 +546,8 @@ export function TimelineView({
           <p className="muted">No timeline events found for {player}.</p>
         </div>
       ) : (
-        <div className="card">
+        <div className="card stack">
+          {slug ? <span className="subtle">Click any row to open the replay at that event sequence</span> : null}
           <div className="data-table-wrap">
             <table className="data-table">
               <thead>
@@ -416,23 +570,19 @@ export function TimelineView({
                     ?? asString(evt.type)
                     ?? asString(innerEvent?.type)
                     ?? "event";
-                  const matchSources = asArray(evt.matchSources).filter((s): s is string => typeof s === "string");
                   const summary =
                     asString(evt.summary)
                     ?? asString(evt.text)
                     ?? asString(innerEvent?.summary)
                     ?? asString(innerEvent?.text)
-                    ?? asString(innerPayload?.summary)
-                    ?? asString(innerPayload?.message)
-                    ?? asString(innerPayload?.text)
-                    ?? (matchSources.length > 0 ? matchSources.join(", ") : "");
+                    ?? formatTimelineEventSummary(type, round, phase, innerPayload);
                   return (
                     <tr
                       key={seq ?? idx}
                       className={slug && seq !== undefined ? "clickable-row" : undefined}
                       onClick={() => {
                         if (slug && seq !== undefined) {
-                          void nav.openReplay({ slug, sequence: seq, gameKind: "influence" });
+                          void nav.openReplay({ slug, title: gameTitle, sequence: seq, gameKind: "influence" });
                         }
                       }}
                     >

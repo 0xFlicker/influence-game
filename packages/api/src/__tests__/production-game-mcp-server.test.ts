@@ -1785,12 +1785,11 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(explorerContents[0]?.mimeType).toBe(INFLUENCE_MCP_APP_MIME_TYPE);
     expect(explorerContents[0]?.text).toContain("<!doctype html>");
     expect(explorerContents[0]?.text).not.toContain("window.openai");
-    expect(explorerContents[0]?.text).not.toContain("<iframe");
     expect(explorerContents[0]?.text).not.toContain("access_token");
     expect(explorerContents[0]?.text).not.toContain("/mcp/producer");
     expect(explorerContents[0]?.text).not.toContain("read_trace_content");
     expect(explorerContents[0]?._meta?.ui?.prefersBorder).toBe(true);
-    expect(explorerContents[0]?._meta?.ui?.csp?.frameDomains).toEqual([]);
+    expect(explorerContents[0]?._meta?.ui?.csp?.frameDomains).toEqual(["https://thehouse.game"]);
     expect(explorerContents[0]?._meta?.ui?.csp?.connectDomains).toEqual([]);
     expect(explorerContents[0]?._meta?.ui?.csp?.resourceDomains).toContain("https://assets.thehouse.game");
 
@@ -1837,6 +1836,11 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       params: { uri: INFLUENCE_MCP_APP_RESOURCE_URI },
     }, agentsOnlyAuth);
     expect(readExplorer?.error).toBeUndefined();
+    const agentsExplorerMeta = (readExplorer?.result as {
+      contents: Array<{ _meta?: { ui?: { csp?: Record<string, string[]> } } }>;
+    }).contents[0]?._meta?.ui?.csp;
+    expect(agentsExplorerMeta?.frameDomains).toEqual([]);
+    expect(agentsExplorerMeta?.connectDomains).toEqual([]);
 
     const readPlayback = await server.handle({
       jsonrpc: "2.0",
@@ -1860,14 +1864,25 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       listGames: async () => ({
         schemaVersion: 2,
         collection: "public",
-        games: [{
-          id: "season-one",
-          slug: "season-one",
-          status: "in_progress",
-          gameKind: "influence",
-          createdAt: "2026-06-28",
-          href: "/games/season-one",
-        }],
+        games: [
+          {
+            id: "season-one",
+            slug: "season-one",
+            title: "Glass House Reckoning",
+            status: "in_progress",
+            gameKind: "influence",
+            createdAt: "2026-06-28",
+            href: "/games/season-one",
+          },
+          {
+            id: "untitled-one",
+            slug: "grim-navy-gem",
+            status: "completed",
+            gameKind: "werewolf",
+            createdAt: "2026-06-27",
+            href: "/games/grim-navy-gem",
+          },
+        ],
       }),
     }));
 
@@ -1882,6 +1897,10 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       mode: "featured",
       embedUrl: "https://thehouse.game/embed/mcp/featured",
       canonicalUrl: "https://thehouse.game/games",
+      recentGames: [
+        { slug: "season-one", title: "Glass House Reckoning", gameKind: "influence", status: "in_progress" },
+        { slug: "grim-navy-gem", title: "grim-navy-gem", gameKind: "werewolf", status: "completed" },
+      ],
     });
 
     const single = await server.handle({
@@ -1895,7 +1914,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       mode: "game",
       embedUrl: "https://thehouse.game/embed/mcp/games/season-one/replay?sequence=42",
       canonicalUrl: "https://thehouse.game/games/season-one/replay/42",
-      game: { slug: "season-one", gameKind: "influence", status: "in_progress" },
+      game: { slug: "season-one", title: "Glass House Reckoning", gameKind: "influence", status: "in_progress" },
     });
   });
 

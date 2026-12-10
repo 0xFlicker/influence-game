@@ -780,3 +780,41 @@ test("read_game includes bounded trailer state without unpublished assets or wri
   }
   expect(await loadPayloads(db.select().from(schema.houseCutJobs))).toHaveLength(0);
 });
+
+test("list_games and read_game expose trimmed episode titles when available and omit blank/missing titles", async () => {
+  const { id: wolfId } = await wolf();
+  await db.insert(schema.games).values([
+    { id: "titled-public", slug: "championship-titled-public", config: "{}" },
+    { id: "blank-public", slug: "blank-title-slug", config: "{}" },
+    { id: "untitled-public", slug: "untitled-slug", config: "{}" },
+  ]);
+  await db.insert(schema.gameEpisodePresentations).values([
+    { gameId: wolfId, title: "  Calm Eyes, Hidden Patterns  ", status: "ready" },
+    { gameId: "titled-public", title: "The Last Promise", status: "ready" },
+    { gameId: "blank-public", title: "   ", status: "ready" },
+  ]);
+
+  const catalog = await listHouseGames(
+    db,
+    { limit: 10 },
+    { userId: "stranger", producer: false },
+  );
+  houseContent("list_games", catalog);
+  const byId = new Map(catalog.games.map((g) => [g.id, g]));
+  expect(byId.get("titled-public")?.title).toBe("The Last Promise");
+  expect(byId.get("blank-public")?.title).toBeUndefined();
+  expect(byId.get("untitled-public")?.title).toBeUndefined();
+
+  const wolfRead = await readHouseGame(db, { gameIdOrSlug: wolfId, limit: 1 });
+  houseContent("read_game", wolfRead);
+  expect(wolfRead.game.title).toBe("Calm Eyes, Hidden Patterns");
+
+  const wolfThinking = await readHouseGameThinking(db, {
+    gameIdOrSlug: wolfId,
+    audience: "omniscient",
+    position: [0],
+    limit: 1,
+  });
+  houseContent("read_game_thinking", wolfThinking);
+  expect(wolfThinking.game.title).toBe("Calm Eyes, Hidden Patterns");
+});

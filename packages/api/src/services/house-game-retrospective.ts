@@ -8,7 +8,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { readWerewolfEvents } from "./werewolf-games.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { HouseInspectionError, houseGameIdentity, resolveHouseSpectatorGame } from "./house-game-access.js";
+import { HouseInspectionError, houseGameIdentity, readHouseGameTitles, resolveHouseSpectatorGame } from "./house-game-access.js";
 import { HOUSE_PAGE_BYTES, houseJsonBytes } from "./house-read-cursor.js";
 
 export interface RetrospectiveReadInput { gameIdOrSlug: string; gameKind?: "influence" | "werewolf"; cursor?: string; limit?: number }
@@ -117,10 +117,11 @@ export async function readHouseGameRetrospective(db: DrizzleDB, input: Retrospec
     const after = previous?.afterOrdinal ?? 0, config = JSON.parse(game.config) as Record<string, unknown>;
     const failure = config.retrospectiveFailure as { id: string; code: string; head: { sequence: number; hash: string } } | null | undefined;
     const recovery = game.status === "suspended" && head!.sequence === latestSequence ? { expectedHead: head!, expectedFailureId: failure?.id ?? null, reasonCode: failure?.code ?? "retrospective_paused" } : null;
+    const title = (await readHouseGameTitles(tx, [game.id])).get(game.id);
     for (let count = Math.min(limit, accepted.length - after); count >= 0; count--) {
       const end = after + count, cursor: Cursor = { version: 1, gameId: game.id, gameKind: game.gameKind, throughSequence: head!.sequence, throughHash: head!.hash,
         definitionHash, statementCount: accepted.length, afterOrdinal: end, poll: false };
-      const value = { schemaVersion: 1 as const, game: houseGameIdentity(game), gameKind: game.gameKind, outcome: outcome!, source: head!, initialized: retrospective !== null,
+      const value = { schemaVersion: 1 as const, game: houseGameIdentity(game, title), gameKind: game.gameKind, outcome: outcome!, source: head!, initialized: retrospective !== null,
         progress: retrospectiveProgress(outcome!, retrospective, requiredStatements, executionWithoutRetrospective), speakers,
         statements: accepted.slice(after, end).map(statement => {
           const href = links.get(statement.eventSequence);

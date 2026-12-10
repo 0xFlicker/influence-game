@@ -1,128 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHouseMcpApp, type McpToolCallResult } from "../shared/mcp-client.js";
-import { asArray, asRecord, asString, formatGameKind, statusPillClass } from "../shared/data-helpers.js";
-
-interface PlaybackCutItem {
-  id: string;
-  title: string;
-  angle?: string;
-}
-
-interface PlaybackRecentGame {
-  slug: string;
-  title: string;
-  gameKind: "influence" | "werewolf";
-  status: string;
-}
-
-interface PlaybackPayload {
-  mode: "game" | "featured" | "unavailable";
-  webOrigin: string;
-  embedUrl: string;
-  canonicalUrl: string;
-  message?: string;
-  game?: {
-    id: string;
-    slug: string;
-    title: string;
-    gameKind: "influence" | "werewolf";
-    status: string;
-    visibility: string;
-  };
-  audience?: string;
-  activeCutId?: string;
-  cuts: PlaybackCutItem[];
-  recentGames: PlaybackRecentGame[];
-}
-
-function parsePlaybackPayload(structured: unknown): PlaybackPayload | null {
-  const rec = asRecord(structured);
-  if (!rec) return null;
-
-  const mode = rec.mode === "game" || rec.mode === "featured" || rec.mode === "unavailable"
-    ? rec.mode
-    : null;
-  if (!mode) return null;
-
-  const webOrigin = asString(rec.webOrigin) ?? "https://thehouse.game";
-  const embedUrl = asString(rec.embedUrl) ?? `${webOrigin}/embed/mcp/featured`;
-  const canonicalUrl = asString(rec.canonicalUrl) ?? `${webOrigin}/games`;
-
-  const gameRec = asRecord(rec.game);
-  const game = gameRec && asString(gameRec.slug)
-    ? {
-        id: asString(gameRec.id) ?? asString(gameRec.slug) ?? "",
-        slug: asString(gameRec.slug) ?? "",
-        title: asString(gameRec.title) ?? asString(gameRec.slug) ?? "House Match",
-        gameKind: (gameRec.gameKind === "werewolf" ? "werewolf" : "influence") as "influence" | "werewolf",
-        status: asString(gameRec.status) ?? "completed",
-        visibility: asString(gameRec.visibility) ?? "public",
-      }
-    : undefined;
-
-  const cuts: PlaybackCutItem[] = asArray(rec.cuts)
-    .map((item): PlaybackCutItem | null => {
-      const cutRec = asRecord(item);
-      const id = asString(cutRec?.id);
-      const title = asString(cutRec?.title);
-      if (!id || !title) return null;
-      const angle = asString(cutRec?.angle);
-      return { id, title, ...(angle !== undefined ? { angle } : {}) };
-    })
-    .filter((item): item is PlaybackCutItem => item !== null);
-
-  const recentGames: PlaybackRecentGame[] = asArray(rec.recentGames)
-    .map(item => {
-      const g = asRecord(item);
-      const slug = asString(g?.slug);
-      if (!slug) return null;
-      return {
-        slug,
-        title: asString(g?.title) ?? slug,
-        gameKind: (g?.gameKind === "werewolf" ? "werewolf" : "influence") as "influence" | "werewolf",
-        status: asString(g?.status) ?? "completed",
-      };
-    })
-    .filter((item): item is PlaybackRecentGame => item !== null);
-
-  return {
-    mode,
-    webOrigin,
-    embedUrl,
-    canonicalUrl,
-    message: asString(rec.message),
-    game,
-    audience: asString(rec.audience),
-    activeCutId: asString(rec.activeCutId),
-    cuts,
-    recentGames,
-  };
-}
-
-function withThemeParam(rawUrl: string, theme: "light" | "dark"): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (!parsed.searchParams.has("theme")) {
-      parsed.searchParams.set("theme", theme);
-    }
-    return parsed.toString();
-  } catch {
-    return rawUrl;
-  }
-}
+import { asRecord, formatGameKind, statusPillClass } from "../shared/data-helpers.js";
+import { buildPlaybackMatchContext, parseLiveEmbedStateMessage, type LiveEmbedState } from "../shared/model-context.js";
+import {
+  isFrameOriginDenied,
+  parsePlaybackPayload,
+  withThemeParam,
+  type PlaybackPayload,
+} from "../shared/playback-helpers.js";
 
 export function PlaybackApp() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const initialThemeCapturedRef = useRef<"light" | "dark" | null>(null);
+  const initialThemeByUrlRef = useRef<{ url: string; theme: "light" | "dark" } | null>(null);
   const [payload, setPayload] = useState<PlaybackPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activeCutId, setActiveCutId] = useState<string | undefined>(undefined);
+  const [liveState, setLiveState] = useState<LiveEmbedState | null>(null);
   const [contextAttached, setContextAttached] = useState(false);
 
   const handleToolResult = useCallback((result: McpToolCallResult) => {
     setLoading(false);
     setContextAttached(false);
+    setLiveState(null);
     const parsed = parsePlaybackPayload(result.structuredContent);
     if (parsed) {
       setPayload(parsed);
@@ -144,10 +44,6 @@ export function PlaybackApp() {
     onToolResult: handleToolResult,
   });
 
-  if (initialThemeCapturedRef.current === null) {
-    initialThemeCapturedRef.current = mcp.theme;
-  }
-
   // Sync live host theme changes into the MCP embed iframe without reloading playback.
   useEffect(() => {
     const win = iframeRef.current?.contentWindow;
@@ -162,20 +58,28 @@ export function PlaybackApp() {
     }
   }, [mcp.theme, payload]);
 
-  // Listen for `thehouse:embed:ready` so we immediately sync the current host theme.
+  // Listen for `thehouse:embed:ready` (sync theme) and `thehouse:embed:state` (live scrub/cut/audience).
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onMessage = (event: MessageEvent) => {
       if (!payload || event.source !== iframeRef.current?.contentWindow) return;
       const data = asRecord(event.data);
-      if (data?.type !== "thehouse:embed:ready") return;
-      try {
-        iframeRef.current?.contentWindow?.postMessage(
-          { type: "thehouse:embed:config", theme: mcp.theme },
-          payload.webOrigin,
-        );
-      } catch {
-        // Ignore postMessage failure.
+      if (data?.type === "thehouse:embed:ready") {
+        try {
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: "thehouse:embed:config", theme: mcp.theme },
+            payload.webOrigin,
+          );
+        } catch {
+          // Ignore postMessage failure.
+        }
+        return;
+      }
+      const nextState = parseLiveEmbedStateMessage(event.data);
+      if (nextState) {
+        setLiveState(nextState);
+        setActiveCutId(nextState.activeCutId);
+        setContextAttached(false);
       }
     };
     window.addEventListener("message", onMessage);
@@ -200,40 +104,35 @@ export function PlaybackApp() {
 
   const handleAttachContext = useCallback(async () => {
     if (!payload?.game) return;
-    const activeCut = payload.cuts.find(c => c.id === activeCutId);
-    const label = activeCut
-      ? `${payload.game.title} — ${activeCut.title}`
-      : `${payload.game.title} (${formatGameKind(payload.game.gameKind)})`;
-    const detailLines = [
-      `House Match: ${payload.game.title} (${payload.game.slug})`,
-      `Game Kind: ${payload.game.gameKind} | Status: ${payload.game.status}`,
-      ...(payload.audience ? [`Audience: ${payload.audience}`] : []),
-      ...(activeCut ? [`Selected House Cut: ${activeCut.title} (${activeCut.id})`] : []),
-      `Canonical URL: ${payload.canonicalUrl}`,
-    ];
-    const ok = await mcp.updateContext(label, detailLines.join("\n"));
+    const effectiveCutId = liveState ? liveState.activeCutId : activeCutId;
+    const activeCut = effectiveCutId ? payload.cuts.find(c => c.id === effectiveCutId) : undefined;
+    const built = buildPlaybackMatchContext({
+      game: payload.game,
+      audience: payload.audience,
+      embedUrl: payload.embedUrl,
+      canonicalUrl: payload.canonicalUrl,
+      activeCut,
+      cuts: payload.cuts,
+      liveState,
+    });
+    const ok = await mcp.updateContext(built.label, built.text, built.structuredContent);
     if (ok) setContextAttached(true);
-  }, [payload, activeCutId, mcp]);
+  }, [payload, activeCutId, liveState, mcp]);
 
   const iframeSrc = useMemo(() => {
     if (!payload) return null;
-    return withThemeParam(payload.embedUrl, initialThemeCapturedRef.current ?? mcp.theme);
+    if (initialThemeByUrlRef.current?.url !== payload.embedUrl) {
+      initialThemeByUrlRef.current = { url: payload.embedUrl, theme: mcp.theme };
+    }
+    return withThemeParam(payload.embedUrl, initialThemeByUrlRef.current.theme);
   }, [payload, mcp.theme]);
+
+  const activeCanonicalUrl = liveState?.canonicalUrl ?? payload?.canonicalUrl ?? "";
 
   const sandboxCsp = mcp.app?.getHostCapabilities()?.sandbox?.csp;
   const hostDeniedFraming = useMemo(() => {
     if (!payload || payload.mode === "unavailable" || !sandboxCsp) return false;
-    const allowedFrames = sandboxCsp.frameDomains;
-    if (!Array.isArray(allowedFrames)) return false;
-    const normalize = (value: string) => {
-      try {
-        return new URL(value).origin;
-      } catch {
-        return value.replace(/\/+$/, "");
-      }
-    };
-    const expectedOrigin = normalize(payload.webOrigin);
-    return !allowedFrames.some(domain => typeof domain === "string" && normalize(domain) === expectedOrigin);
+    return isFrameOriginDenied(payload.webOrigin, sandboxCsp.frameDomains);
   }, [payload, sandboxCsp]);
 
   if (mcp.connectionError) {
@@ -269,7 +168,10 @@ export function PlaybackApp() {
           <span className="brand-mark">
             {payload.game ? formatGameKind(payload.game.gameKind) : "The House"}
           </span>
-          <h1 className="playback-title">
+          <h1
+            className="playback-title"
+            title={payload.game ? payload.game.title : "Featured Replays"}
+          >
             {payload.game ? payload.game.title : "Featured Replays"}
           </h1>
           {payload.game ? (
@@ -315,7 +217,7 @@ export function PlaybackApp() {
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void mcp.openLink(payload.canonicalUrl)}
+            onClick={() => void mcp.openLink(activeCanonicalUrl)}
           >
             Open on The House ↗
           </button>
@@ -331,7 +233,7 @@ export function PlaybackApp() {
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void mcp.openLink(payload.canonicalUrl)}
+            onClick={() => void mcp.openLink(activeCanonicalUrl)}
           >
             Open on The House ↗
           </button>
@@ -345,7 +247,7 @@ export function PlaybackApp() {
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void mcp.openLink(payload.canonicalUrl)}
+            onClick={() => void mcp.openLink(activeCanonicalUrl)}
           >
             Open on The House ↗
           </button>

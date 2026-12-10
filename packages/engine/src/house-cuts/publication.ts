@@ -11,7 +11,7 @@ export interface HouseCutsPublication {
   version: string; audience: CutSource["audience"]; cuts: PublishedHouseCut[];
 }
 export interface HouseCutsResponse {
-  game: CutSource["game"]; audience: CutSource["audience"];
+  game: CutSource["game"] & { title?: string }; audience: CutSource["audience"];
   status: "not_prepared" | "pending" | "ready" | "failed"; publication: HouseCutsPublication | null;
 }
 export function publishCutSelection(report: DiscoveryReport, selection: CutProposalBatch, version: string): HouseCutsPublication {

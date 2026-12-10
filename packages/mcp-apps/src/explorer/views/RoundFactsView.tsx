@@ -1,5 +1,7 @@
+import { useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import { asArray, asNumber, asRecord, asString } from "../../shared/data-helpers.js";
+import { buildRoundFactsContext } from "../../shared/model-context.js";
 
 interface BallotRow {
   voter: string;
@@ -123,8 +125,11 @@ export function RoundFactsView({
   data: Record<string, unknown>;
   nav: ExplorerNav;
 }) {
+  const [attachedKey, setAttachedKey] = useState<string | null>(null);
   const gameRec = asRecord(data.game);
-  const slug = asString(gameRec?.slug) ?? asString(gameRec?.id) ?? "";
+  const gameId = asString(gameRec?.id);
+  const slug = asString(gameRec?.slug) ?? gameId ?? "";
+  const gameTitle = asString(gameRec?.title);
   const gameKernel = asString(gameRec?.gameKernel) ?? "format";
   const canonical = asRecord(data.canonicalGameFacts);
   const roundFacts = asRecord(canonical?.roundFacts);
@@ -372,6 +377,7 @@ export function RoundFactsView({
         <div className="row-between">
           <div className="row">
             <h2 className="section-title">Round {round} Stat Sheet</h2>
+            {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
             <span className="pill">{gameKernel}</span>
             {formatName ? <span className="pill pill-info">{formatName}</span> : null}
             {endgameStage ? <span className="pill pill-warning">{formatStageLabel(endgameStage)}</span> : null}
@@ -394,11 +400,38 @@ export function RoundFactsView({
                 </button>
               </>
             ) : null}
+            {nav.features.canUpdateModelContext && slug ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const built = buildRoundFactsContext({
+                    webOrigin: nav.webOrigin,
+                    gameId,
+                    slug,
+                    gameTitle,
+                    round,
+                    gameKernel,
+                    formatName,
+                    phase,
+                    empowered: empoweredName,
+                    eliminated: roundEliminated.length > 0 ? roundEliminated.join(", ") : undefined,
+                  });
+                  const currentKey = `${slug}:${round}`;
+                  void nav.attachContext(built.label, built.text, built.structuredContent)
+                    .then(ok => {
+                      if (ok) setAttachedKey(currentKey);
+                    });
+                }}
+              >
+                {attachedKey === `${slug}:${round}` ? "Attached ✓" : "Ask about this"}
+              </button>
+            ) : null}
             {slug ? (
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => void nav.openReplay({ slug, gameKind: "influence" })}
+                onClick={() => void nav.openReplay({ slug, title: gameTitle, gameKind: "influence" })}
               >
                 Watch Replay
               </button>

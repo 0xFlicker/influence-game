@@ -104,6 +104,7 @@ export function extractErrorMessage(structured: unknown, fallbackText?: string):
 
 export type ExplorerViewKind =
   | "catalog"
+  | "replay"
   | "game_overview"
   | "round_facts"
   | "jury_breakdown"
@@ -129,6 +130,9 @@ export function detectExplorerView(structured: unknown): ExplorerViewKind {
   if (!rec) return "unknown";
 
   if (Array.isArray(rec.games) && "collection" in rec) return "catalog";
+  if ("embedUrl" in rec && "canonicalUrl" in rec && (rec.mode === "game" || rec.mode === "featured" || rec.mode === "unavailable")) {
+    return "replay";
+  }
   const canonicalFacts = asRecord(rec.canonicalGameFacts);
   if (canonicalFacts?.roundFacts) return "round_facts";
   if (canonicalFacts && Array.isArray(canonicalFacts.events)) return "timeline";

@@ -1,5 +1,5 @@
 import { guardInfluenceInspection } from "../services/house-game-kind-guard.js";
-import { listHouseGames, type HouseCollection } from "../services/house-game-access.js";
+import { listHouseGames, normalizeGameTitle, type HouseCollection } from "../services/house-game-access.js";
 import { and, asc, eq, or } from "drizzle-orm";
 import {
   buildRevealedRoundFacts,
@@ -116,6 +116,7 @@ export type ProductionGameMcpAccess = Pick<GameMcpAuthContext, "authProfile" | "
 export interface ProductionGameMcpGameIdentity {
   id: string;
   slug: string;
+  title?: string;
   status: string;
   trackType: string;
   rated: boolean;
@@ -537,6 +538,7 @@ export class ProductionGameMcpReadModel {
       .select({
         id: schema.games.id,
         slug: schema.games.slug,
+        episodeTitle: schema.gameEpisodePresentations.title,
         status: schema.games.status,
         trackType: schema.games.trackType,
         seasonId: schema.games.seasonId,
@@ -546,6 +548,10 @@ export class ProductionGameMcpReadModel {
         endedAt: schema.games.endedAt,
       })
       .from(schema.games)
+      .leftJoin(
+        schema.gameEpisodePresentations,
+        eq(schema.gameEpisodePresentations.gameId, schema.games.id),
+      )
       .where(and(eq(schema.games.gameKind, "influence"), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))))
       .limit(1))[0];
 
@@ -1153,6 +1159,7 @@ export class ProductionGameMcpReadModel {
     row: {
       id: string;
       slug: string;
+      episodeTitle: string | null;
       gameKind: string;
       status: string;
       trackType: string;
@@ -1168,6 +1175,7 @@ export class ProductionGameMcpReadModel {
       .select({
         id: schema.games.id,
         slug: schema.games.slug,
+        episodeTitle: schema.gameEpisodePresentations.title,
         gameKind: schema.games.gameKind,
         status: schema.games.status,
         trackType: schema.games.trackType,
@@ -1178,6 +1186,10 @@ export class ProductionGameMcpReadModel {
         endedAt: schema.games.endedAt,
       })
       .from(schema.games)
+      .leftJoin(
+        schema.gameEpisodePresentations,
+        eq(schema.gameEpisodePresentations.gameId, schema.games.id),
+      )
       .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
       .limit(1))[0];
     if (row?.gameKind === "werewolf") {
@@ -1859,6 +1871,7 @@ function gameIdentity(
   row: {
     id: string;
     slug: string;
+    episodeTitle?: string | null;
     status: string;
     trackType: string;
     seasonId: string | null;
@@ -1870,9 +1883,11 @@ function gameIdentity(
   events: readonly CanonicalGameEvent[] = [],
 ): ProductionGameMcpGameIdentity {
   const resolved = resolveGameKernel({ stored: row.gameKernel, events });
+  const title = normalizeGameTitle(row.episodeTitle);
   return {
     id: row.id,
     slug: row.slug,
+    ...(title ? { title } : {}),
     status: row.status,
     trackType: row.trackType,
     rated: row.seasonId !== null,

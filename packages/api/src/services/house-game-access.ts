@@ -1,4 +1,4 @@
-import { and, desc, eq, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { gameHref } from "@influence/engine/game-links";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
@@ -38,10 +38,40 @@ export async function resolveHouseSpectatorGame(
     throw new HouseInspectionError("not_accessible", "Game is unavailable");
   return game;
 }
-export function houseGameIdentity(game: Pick<HouseGame, "id" | "slug" | "gameKind" | "status" | "createdAt">) {
+export function normalizeGameTitle(title?: string | null): string | undefined {
+  if (typeof title !== "string") return undefined;
+  const trimmed = title.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+export async function readHouseGameTitles(
+  db: HouseReadDB,
+  gameIds: readonly string[],
+): Promise<Map<string, string>> {
+  const uniqueIds = [...new Set(gameIds.filter((id) => id.length > 0))];
+  if (uniqueIds.length === 0) return new Map();
+  const rows = await db
+    .select({
+      gameId: schema.gameEpisodePresentations.gameId,
+      title: schema.gameEpisodePresentations.title,
+    })
+    .from(schema.gameEpisodePresentations)
+    .where(inArray(schema.gameEpisodePresentations.gameId, uniqueIds));
+  const titles = new Map<string, string>();
+  for (const row of rows) {
+    const normalized = normalizeGameTitle(row.title);
+    if (normalized) titles.set(row.gameId, normalized);
+  }
+  return titles;
+}
+export function houseGameIdentity(
+  game: Pick<HouseGame, "id" | "slug" | "gameKind" | "status" | "createdAt">,
+  title?: string | null,
+) {
+  const normalizedTitle = normalizeGameTitle(title);
   return {
     id: game.id,
     slug: game.slug,
+    ...(normalizedTitle ? { title: normalizedTitle } : {}),
     gameKind: game.gameKind,
     status: game.status,
     createdAt: game.createdAt,
@@ -118,7 +148,7 @@ export async function listHouseGames(
       ),
     )
     .orderBy(desc(schema.games.createdAt), desc(schema.games.id));
-  const games = rows
+  const selected = rows
     .filter((game) => {
       if (collection === "producer") return true;
       if (!isViewerGame(game)) return false;
@@ -126,7 +156,13 @@ export async function listHouseGames(
         ? owned!.has(game.id)
         : storedGameVisibility(game.config) === "public";
     })
-    .slice(0, input.limit ?? 20)
-    .map(houseGameIdentity);
+    .slice(0, input.limit ?? 20);
+  const titles = await readHouseGameTitles(
+    db,
+    selected.map((game) => game.id),
+  );
+  const games = selected.map((game) =>
+    houseGameIdentity(game, titles.get(game.id)),
+  );
   return { schemaVersion: 2 as const, collection, games };
 }

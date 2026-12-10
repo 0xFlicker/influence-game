@@ -26,6 +26,10 @@ export interface ExplorerNav {
   openAgents: () => Promise<void>;
   openAgentDetail: (agentId: string) => Promise<void>;
   openReplay: (opts: ReplayHandoffOptions) => Promise<void>;
-  attachContext: (label: string, text: string) => Promise<boolean>;
+  attachContext: (
+    label: string,
+    text: string,
+    structuredContent?: Record<string, unknown>,
+  ) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
 }

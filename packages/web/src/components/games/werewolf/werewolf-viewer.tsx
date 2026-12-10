@@ -56,6 +56,7 @@ type WerewolfViewerProps = {
   readOnlyEmbed?: boolean;
   externalMuted?: { muted: boolean; version: number };
   onReady?: () => void;
+  onPositionChange?: (position: { cursor?: number; day?: number; phase?: string }) => void;
   embedded?:boolean;
   contained?:boolean;
 };
@@ -64,15 +65,15 @@ export function WerewolfViewer(props:WerewolfViewerProps) {
   if (!shared.ready) return <WatchWaiting label="Preparing the player…" />;
   return <WerewolfPrepared key={props.slug} {...props} share={{state:shared.state,preferences:shared.preferences,error:shared.error}} />;
 }
-function WerewolfPrepared({slug, title, audience, onAudienceChange, preferenceScope = "viewer", startCursor, startStep, startCue, jumpRequest, chromeTheme = "dark", readOnlyEmbed = false, externalMuted, onReady, embedded = false, contained = false, share}:WerewolfViewerProps & {share:{state?:ReplayShareState;preferences?:ReplayShareState;error?:string}}) {
+function WerewolfPrepared({slug, title, audience, onAudienceChange, preferenceScope = "viewer", startCursor, startStep, startCue, jumpRequest, chromeTheme = "dark", readOnlyEmbed = false, externalMuted, onReady, onPositionChange, embedded = false, contained = false, share}:WerewolfViewerProps & {share:{state?:ReplayShareState;preferences?:ReplayShareState;error?:string}}) {
   const [initialShare] = useState(() => share);
   const preferences = useWatchPreferences(preferenceScope, initialShare.preferences, embedded);
   const [publication] = useState(() => new Date().toISOString());
   if (initialShare.error) return <p role="alert">{initialShare.error}</p>;
   if (!preferences.ready) return <WatchWaiting label="Preparing the player…" />;
-  return <WerewolfSession contained={contained} embedded={embedded} readOnlyEmbed={readOnlyEmbed} chromeTheme={chromeTheme} externalMuted={externalMuted} onReady={onReady} jumpRequest={jumpRequest} shared={initialShare.state} startCursor={startCursor} startStep={startStep} startCue={startCue} preferences={preferences} slug={slug} title={title} initialAudience={audience} onAudienceChange={onAudienceChange} cutoff={publication} />;
+  return <WerewolfSession contained={contained} embedded={embedded} readOnlyEmbed={readOnlyEmbed} chromeTheme={chromeTheme} externalMuted={externalMuted} onReady={onReady} onPositionChange={onPositionChange} jumpRequest={jumpRequest} shared={initialShare.state} startCursor={startCursor} startStep={startStep} startCue={startCue} preferences={preferences} slug={slug} title={title} initialAudience={audience} onAudienceChange={onAudienceChange} cutoff={publication} />;
 }
-function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff, preferences, startCursor, startStep, startCue, jumpRequest, chromeTheme, readOnlyEmbed, externalMuted, onReady, embedded, contained, shared}: {slug: string; title?: string; initialAudience: WerewolfAudience; onAudienceChange?: (audience:WerewolfAudience)=>void; cutoff: string; preferences: ReturnType<typeof useWatchPreferences>; startCursor?:number; startStep?:number; startCue?:string; jumpRequest?:{ id: number; cursor: number; step?: number; cue?: string }; chromeTheme: "dark" | "light"; readOnlyEmbed: boolean; externalMuted?: { muted: boolean; version: number }; onReady?: () => void; embedded:boolean; contained:boolean; shared?:ReplayShareState}) {
+function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff, preferences, startCursor, startStep, startCue, jumpRequest, chromeTheme, readOnlyEmbed, externalMuted, onReady, onPositionChange, embedded, contained, shared}: {slug: string; title?: string; initialAudience: WerewolfAudience; onAudienceChange?: (audience:WerewolfAudience)=>void; cutoff: string; preferences: ReturnType<typeof useWatchPreferences>; startCursor?:number; startStep?:number; startCue?:string; jumpRequest?:{ id: number; cursor: number; step?: number; cue?: string }; chromeTheme: "dark" | "light"; readOnlyEmbed: boolean; externalMuted?: { muted: boolean; version: number }; onReady?: () => void; onPositionChange?: (position: { cursor?: number; day?: number; phase?: string }) => void; embedded:boolean; contained:boolean; shared?:ReplayShareState}) {
   const followed=useIsFollowPlayer();
   const watch = useWerewolfWatch(slug, initialAudience, cutoff, startCursor, title, shared, embedded, followed, startStep, startCue);
   const {audience} = watch;
@@ -129,6 +130,13 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
     readyNotifiedRef.current = true;
     onReady();
   }, [onReady, data, watch.preparing]);
+  const activeCursor = active?.cursor;
+  const activeDay = active?.snapshot.day;
+  const activePhase = active?.snapshot.phase;
+  useEffect(() => {
+    if (!onPositionChange || activeCursor === undefined) return;
+    onPositionChange({ cursor: activeCursor, day: activeDay, phase: activePhase });
+  }, [onPositionChange, activeCursor, activeDay, activePhase]);
   const lastJumpIdRef = useRef<number | null>(null);
   const seekWatch = watch.seek;
   const seekOpeningWatch = watch.seekOpening;

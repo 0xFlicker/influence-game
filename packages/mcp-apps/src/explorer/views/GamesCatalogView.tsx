@@ -83,9 +83,13 @@ export function GamesCatalogView({
             const gameKind = asString(game.gameKind) ?? "influence";
             const createdAt = formatShortDate(game.createdAt);
             const href = asString(game.href);
-            const canonicalUrl = href
+            const lobbyUrl = href
               ? `${nav.webOrigin}${href.startsWith("/") ? href : `/${href}`}`
               : `${nav.webOrigin}/games/${encodeURIComponent(slug)}`;
+            const replayUrl =
+              gameKind === "werewolf"
+                ? `${nav.webOrigin}/games/${encodeURIComponent(slug)}/replay?audience=mystery`
+                : `${nav.webOrigin}/games/${encodeURIComponent(slug)}/replay`;
 
             return (
               <article key={asString(game.id) ?? slug} className="card stack">
@@ -94,10 +98,13 @@ export function GamesCatalogView({
                   <span className={statusPillClass(status)}>{status.replace(/_/g, " ")}</span>
                 </div>
                 <div>
-                  <strong style={{ fontSize: "14px", display: "block" }}>{title}</strong>
-                  <span className="subtle">
-                    {[slug !== title ? slug : null, createdAt].filter(Boolean).join(" · ")}
-                  </span>
+                  <strong
+                    style={{ fontSize: "14px", display: "block" }}
+                    title={slug !== title ? `${title} (${slug})` : title}
+                  >
+                    {title}
+                  </strong>
+                  {createdAt ? <span className="subtle">{createdAt}</span> : null}
                 </div>
                 <div className="row">
                   {nav.features.canCallTools ? (
@@ -109,7 +116,7 @@ export function GamesCatalogView({
                       Inspect
                     </button>
                   ) : null}
-                  {nav.features.canCallTools && gameKind === "influence" ? (
+                  {nav.features.canCallTools && gameKind === "influence" && status !== "waiting" ? (
                     <button
                       type="button"
                       className="btn"
@@ -118,20 +125,31 @@ export function GamesCatalogView({
                       Rounds
                     </button>
                   ) : null}
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() =>
-                      void nav.openReplay({
-                        slug,
-                        title,
-                        gameKind,
-                        canonicalUrl,
-                      })
-                    }
-                  >
-                    Watch Replay
-                  </button>
+                  {status === "waiting" ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void nav.openExternal(lobbyUrl)}
+                    >
+                      Open Lobby ↗
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() =>
+                        void nav.openReplay({
+                          slug,
+                          title,
+                          gameKind,
+                          ...(gameKind === "werewolf" ? { audience: "mystery" } : {}),
+                          canonicalUrl: replayUrl,
+                        })
+                      }
+                    >
+                      {status === "in_progress" ? "Watch Live" : "Watch Replay"}
+                    </button>
+                  )}
                 </div>
               </article>
             );

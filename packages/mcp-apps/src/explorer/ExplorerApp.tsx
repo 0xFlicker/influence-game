@@ -12,6 +12,7 @@ import {
 } from "../shared/data-helpers.js";
 import type { ExplorerNav, ReplayHandoffOptions } from "./types.js";
 import { GamesCatalogView } from "./views/GamesCatalogView.js";
+import { ReplayView } from "./views/ReplayView.js";
 import { GameOverviewView } from "./views/GameOverviewView.js";
 import { RoundFactsView } from "./views/RoundFactsView.js";
 import { JuryBreakdownView } from "./views/JuryBreakdownView.js";
@@ -191,6 +192,30 @@ export function ExplorerApp() {
           ?? `${webOrigin}/games/${encodeURIComponent(opts.slug)}/replay${
             opts.sequence !== undefined ? `/${opts.sequence}` : ""
           }`;
+        if (mcp.features.canCallTools) {
+          setLoadingLabel(`Loading replay for ${opts.title ?? opts.slug}…`);
+          setErrorMessage(null);
+          try {
+            const args: Record<string, unknown> = {
+              gameIdOrSlug: opts.slug,
+              ...(opts.sequence !== undefined ? { sequence: opts.sequence } : {}),
+              ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
+              ...(opts.cutId ? { cutId: opts.cutId } : {}),
+              ...(opts.audience ? { audience: opts.audience } : {}),
+            };
+            const result = await mcp.callTool("watch_game_replay", args);
+            if (!result.isError && asRecord(result.structuredContent)?.embedUrl) {
+              pushResult(result, false);
+              return;
+            }
+          } catch {
+            // Fall through to link/message handoff below.
+          } finally {
+            setLoadingLabel(null);
+          }
+        }
+        const opened = await mcp.openLink(canonical);
+        if (opened) return;
         if (mcp.features.canSendMessage) {
           const coordParts = [
             opts.sequence !== undefined ? `at sequence ${opts.sequence}` : null,
@@ -198,18 +223,21 @@ export function ExplorerApp() {
             opts.cutId ? `at cut ${opts.cutId}` : null,
             opts.audience ? `(audience: ${opts.audience})` : null,
           ].filter(Boolean);
+          const label = opts.title && opts.title !== opts.slug
+            ? `${opts.title} (${opts.slug})`
+            : opts.slug;
           const sent = await mcp.sendMessage(
-            `Open the replay for ${opts.slug}${coordParts.length > 0 ? ` ${coordParts.join(" ")}` : ""} using watch_game_replay.`,
+            `Open the replay for ${label}${coordParts.length > 0 ? ` ${coordParts.join(" ")}` : ""}: ${canonical}`,
           );
           if (sent) {
-            setNotice(`Requested replay for ${opts.title ?? opts.slug} in the replay pane.`);
+            setNotice(`Sent replay link for ${opts.title ?? opts.slug} to chat.`);
             return;
           }
         }
-        await mcp.openLink(canonical);
+        setNotice(`Replay URL: ${canonical}`);
       },
-      attachContext: async (label, text) => {
-        const ok = await mcp.updateContext(label, text);
+      attachContext: async (label, text, structuredContent) => {
+        const ok = await mcp.updateContext(label, text, structuredContent);
         if (ok) setNotice(`Attached "${label}" to your next message.`);
         return ok;
       },
@@ -234,6 +262,15 @@ export function ExplorerApp() {
     switch (current.view) {
       case "catalog":
         return <GamesCatalogView data={current.data} nav={nav} />;
+      case "replay":
+        return (
+          <ReplayView
+            data={current.data}
+            nav={nav}
+            theme={mcp.theme}
+            allowedFrameDomains={mcp.app?.getHostCapabilities()?.sandbox?.csp?.frameDomains}
+          />
+        );
       case "game_overview":
         return <GameOverviewView data={current.data} nav={nav} />;
       case "round_facts":
@@ -257,7 +294,7 @@ export function ExplorerApp() {
       case "agent_artwork":
         return <AgentArtworkView data={current.data} nav={nav} />;
       case "learning_review":
-        return <LearningReviewView data={current.data} />;
+        return <LearningReviewView data={current.data} nav={nav} />;
       case "producer_scenes":
         return <ProducerScenesView data={current.data} nav={nav} />;
       case "producer_moments":
