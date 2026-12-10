@@ -265,6 +265,8 @@ export interface LiveEmbedState {
   day?: number;
   phase?: string;
   activeCutId?: string;
+  cutsCount?: number;
+  cutsOpen?: boolean;
   canonicalUrl?: string;
 }
 
@@ -278,6 +280,8 @@ export function parseLiveEmbedStateMessage(data: unknown): LiveEmbedState | null
   const day = asNumber(rec.day);
   const phase = asString(rec.phase);
   const activeCutId = asString(rec.activeCutId);
+  const cutsCount = asNumber(rec.cutsCount);
+  const cutsOpen = typeof rec.cutsOpen === "boolean" ? rec.cutsOpen : undefined;
   const canonicalUrl = asString(rec.canonicalUrl);
   return {
     ...(audience ? { audience } : {}),
@@ -287,6 +291,8 @@ export function parseLiveEmbedStateMessage(data: unknown): LiveEmbedState | null
     ...(day !== undefined ? { day } : {}),
     ...(phase ? { phase } : {}),
     ...(activeCutId ? { activeCutId } : {}),
+    ...(cutsCount !== undefined ? { cutsCount } : {}),
+    ...(cutsOpen !== undefined ? { cutsOpen } : {}),
     ...(canonicalUrl ? { canonicalUrl } : {}),
   };
 }

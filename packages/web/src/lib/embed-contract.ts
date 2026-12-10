@@ -16,6 +16,7 @@ export type EmbedGameKind = "influence" | "werewolf";
 export type EmbedAudience = "public" | ReplayAudience;
 export type EmbedTheme = "light" | "dark";
 export type EmbedView = "default" | "compact";
+export type EmbedChromeMode = "default" | "minimal";
 export type EmbedCutsMode = "auto" | "open" | "hidden";
 export type EmbedSurface = "web" | "mcp";
 export type EmbedSearchParams = Record<string, string | string[] | undefined>;
@@ -53,6 +54,8 @@ export interface EmbedStateMessage {
   day?: number;
   phase?: string;
   activeCutId?: string;
+  cutsCount?: number;
+  cutsOpen?: boolean;
   canonicalUrl: string;
 }
 
@@ -68,6 +71,7 @@ export interface EmbedConfigMessage {
   type: typeof EMBED_CONFIG_EVENT_TYPE;
   theme?: EmbedTheme;
   muted?: boolean;
+  cutsOpen?: boolean | "toggle";
   jump?: EmbedJumpConfig;
 }
 
@@ -79,6 +83,7 @@ export interface ParsedEmbedReplayParams {
   startStep?: number;
   theme: EmbedTheme;
   view: EmbedView;
+  chromeMode: EmbedChromeMode;
   cutsMode: EmbedCutsMode;
   share?: ReplayShareState;
 }
@@ -103,6 +108,10 @@ export function parseEmbedTheme(value: string | string[] | undefined): EmbedThem
 
 export function parseEmbedView(value: string | string[] | undefined): EmbedView {
   return value === "compact" ? "compact" : "default";
+}
+
+export function parseEmbedChrome(value: string | string[] | undefined): EmbedChromeMode {
+  return value === "minimal" ? "minimal" : "default";
 }
 
 export function parseEmbedCutsMode(value: string | string[] | undefined): EmbedCutsMode {
@@ -197,6 +206,7 @@ export function parseEmbedReplayParams(
     startStep,
     theme: parseEmbedTheme(search.theme),
     view: parseEmbedView(search.view),
+    chromeMode: parseEmbedChrome(search.chrome),
     cutsMode: parseEmbedCutsMode(search.cuts),
     share,
   };
@@ -293,6 +303,8 @@ export function buildEmbedStateMessage(input: {
   day?: number;
   phase?: string;
   activeCutId?: string;
+  cutsCount?: number;
+  cutsOpen?: boolean;
   canonicalUrl: string;
 }): EmbedStateMessage {
   return {
@@ -306,6 +318,8 @@ export function buildEmbedStateMessage(input: {
     ...(input.day !== undefined ? { day: input.day } : {}),
     ...(input.phase ? { phase: input.phase } : {}),
     ...(input.activeCutId ? { activeCutId: input.activeCutId } : {}),
+    ...(input.cutsCount !== undefined ? { cutsCount: input.cutsCount } : {}),
+    ...(input.cutsOpen !== undefined ? { cutsOpen: input.cutsOpen } : {}),
     canonicalUrl: input.canonicalUrl,
   };
 }
@@ -324,6 +338,11 @@ export function parseEmbedConfigMessage(data: unknown): EmbedConfigMessage | nul
   if ("muted" in record && record.muted !== undefined) {
     if (typeof record.muted !== "boolean") return null;
     result.muted = record.muted;
+    hasField = true;
+  }
+  if ("cutsOpen" in record && record.cutsOpen !== undefined) {
+    if (typeof record.cutsOpen !== "boolean" && record.cutsOpen !== "toggle") return null;
+    result.cutsOpen = record.cutsOpen;
     hasField = true;
   }
   if ("jump" in record && record.jump !== undefined) {

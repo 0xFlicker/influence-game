@@ -97,11 +97,18 @@ export function parsePlaybackPayload(structured: unknown): PlaybackPayload | nul
   };
 }
 
-export function withThemeParam(rawUrl: string, theme: "light" | "dark"): string {
+export function withThemeParam(
+  rawUrl: string,
+  theme: "light" | "dark",
+  options?: { minimalChrome?: boolean },
+): string {
   try {
     const parsed = new URL(rawUrl);
     if (!parsed.searchParams.has("theme")) {
       parsed.searchParams.set("theme", theme);
+    }
+    if (options?.minimalChrome && !parsed.searchParams.has("chrome")) {
+      parsed.searchParams.set("chrome", "minimal");
     }
     return parsed.toString();
   } catch {

@@ -270,6 +270,10 @@
   padding: 0.5rem;
 }
 
+.root[data-embed-chrome="minimal"] .drawerBackdrop {
+  top: 0;
+}
+
 .drawer {
   width: 100%;
   max-width: 460px;
