@@ -9,6 +9,7 @@ import {
 } from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
 import { runWerewolf, type WerewolfAgent } from "@influence/engine/werewolf";
+import { projectWerewolfProductionWatch } from "@influence/engine/werewolf/watch";
 import type { WerewolfWatchWindow } from "@influence/engine/werewolf/watch-contract";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
@@ -67,12 +68,20 @@ import {
 } from "../services/public-read-projections.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
 import { prepareVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
+import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
+import { getPublicWatchIntelligence } from "../services/public-watch-intelligence.js";
 import {
   claimWerewolfGame,
   createWerewolfGame,
   createWerewolfStore,
+  readWerewolfEvents,
 } from "../services/werewolf-games.js";
-import { readWerewolfWatch } from "../services/werewolf-presentation.js";
+import { readWerewolfDecisions } from "../services/werewolf-decisions.js";
+import {
+  readWerewolfWatch,
+  readWerewolfWatchPosition,
+} from "../services/werewolf-presentation.js";
+import { readWerewolfThinking } from "../services/werewolf-thinking.js";
 import { setupTestDB } from "./test-utils.js";
 
 const GAME_UUID = "11111111-1111-4111-8111-111111111111";
@@ -479,6 +488,10 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         updatedAt: "2026-12-06T12:00:00.000Z",
       });
 
+      await db
+        .update(schema.games)
+        .set({ gameKernel: "format" })
+        .where(eq(schema.games.id, GAME_UUID));
       const wolf = await createCompletedPublicWerewolfGame();
 
       const summary = await runBackfillPublicProjections(db, { store });
@@ -486,15 +499,33 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       expect(summary.games.entriesWritten).toBe(2);
       expect(summary.games.detailsWritten).toBe(1);
       expect(summary.games.alliancesWritten).toBe(1);
+      expect(summary.games.watchIntelligenceWritten).toBe(1);
+      expect(summary.games.transcriptsWritten).toBe(1);
+      expect(summary.games.presentationsWritten).toBe(1);
+      expect(summary.games.replayFramesWritten).toBe(2);
+      expect(summary.games.visualsWritten).toBe(1);
+      expect(summary.games.retrospectivesWritten).toBe(1);
+      expect(summary.games.audioViewsWritten).toBe(5);
       expect(summary.games.resultsWritten).toBe(1);
       expect(summary.games.mediaWritten).toBe(1);
       expect(summary.games.assetsWritten).toBe(2);
       expect(summary.games.episodesWritten).toBe(1);
       expect(summary.games.cutsWritten).toBeGreaterThanOrEqual(1);
+      expect(summary.games.werewolfLobbiesWritten).toBe(1);
+      expect(summary.games.werewolfViewsWritten).toBe(2);
       expect(summary.games.werewolfWatchWritten).toBe(2);
+      expect(summary.games.werewolfMediaWritten).toBe(1);
+      expect(summary.games.werewolfWatchPositionsWritten).toBe(1);
+      expect(summary.games.werewolfThinkingWritten).toBe(1);
+      expect(summary.games.werewolfDecisionsWritten).toBe(2);
       expect(summary.games.cardPortraitMaps).toBeGreaterThanOrEqual(1);
       expect(summary.media.agentImages).toBe(1);
       expect(summary.shares.warmed).toBe(1);
+
+      const wolfEvents = await readWerewolfEvents(db, wolf.id);
+      const wolfMysteryWatch = projectWerewolfProductionWatch(wolfEvents, "mystery");
+      const sampleCue = wolfMysteryWatch.playback[0]!;
+      const sampleActorId = wolfMysteryWatch.players[0]!.id;
 
       const zeroDb = throwingDbProxy();
       const wakeOpts = { store };
@@ -506,11 +537,27 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         [createGameEntryRoutes(zeroDb, wakeOpts), "/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout", 404],
         [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi", 200],
         [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/alliances", 200],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/alliances?throughEventSequence=0&throughTranscriptSequence=0", 200],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/transcript", 200],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/presentation?afterSequence=0", 200],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/replay-watch-frames", 200],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/replay-watch-frames?presentationOnly=true", 200],
+        [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/visual", 200],
         [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/postgame/media", 200],
+        [createWatchIntelligenceRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/watch-intelligence?actorPlayerId=player-1&round=1&phase=LOBBY&throughEventSequence=0&throughTranscriptSequence=0&limit=4", 200],
+        [createAudioRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/audio?audience=public&thinking=off", 200],
+        [createAudioRoutes(zeroDb, wakeOpts), `/api/games/${wolf.slug}/audio?audience=mystery&thinking=off`, 200],
         [createGameResultsRoutes(zeroDb, wakeOpts), `/api/games/${wolf.slug}/results`, 200],
+        [createGameResultsRoutes(zeroDb, wakeOpts), `/api/games/${wolf.slug}/retrospective`, 200],
         [createGameAssetRoutes(zeroDb, assetStorage, wakeOpts), "/api/games/gilded-alibi/assets", 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}`, 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/lobby`, 200],
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/watch?audience=mystery&fromCursor=1&limit=4`, 200],
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/watch?audience=omniscient&fromCursor=1&limit=4`, 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/watch-position?from=mystery&to=omniscient&cursor=${sampleCue.cursor}&cue=${encodeURIComponent(sampleCue.keys[0]!)}`, 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/thinking?audience=omniscient&cursor=${sampleCue.cursor}`, 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/decisions?audience=mystery&cursor=${sampleCue.cursor}&actorId=${encodeURIComponent(sampleActorId)}`, 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/decisions?audience=omniscient&cursor=${sampleCue.cursor}&actorId=${encodeURIComponent(sampleActorId)}`, 200],
         [createHouseShareRoutes(zeroDb, wakeOpts), "/api/share-links/G2kM9pQ3rT", 200],
         [createAgentProfileRoutes(zeroDb, wakeOpts), `/api/agent-profiles/images/${publicRef.sha256}`, 200],
       ] as const) {
@@ -2074,5 +2121,390 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = prevJwtSecret;
     }
+  });
+
+  test("serves completed public Werewolf media, watch-position, thinking, and decisions from S3 with exact parity and purges on game_hidden", async () => {
+    await seedPublicHouseData();
+    const wolf = await createCompletedPublicWerewolfGame();
+    const events = await readWerewolfEvents(db, wolf.id);
+    const mysteryWatch = projectWerewolfProductionWatch(events, "mystery");
+    const omniWatch = projectWerewolfProductionWatch(events, "omniscient");
+
+    // Seed a real published village scene matching an actual village moment in this game.
+    const villageMoment = mysteryWatch.moments.find((m) => m.staging.roomId !== null && m.staging.purpose === "village");
+    expect(villageMoment).toBeDefined();
+    const scenePng = await sharp({
+      create: { width: 8, height: 8, channels: 4, background: { r: 24, g: 120, b: 190, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const villageArtifact = await storeVisualArtifact(db, wolf.id, scenePng);
+    const villagePlan = planVisualScene({
+      roomId: villageMoment!.staging.roomId!,
+      backgroundArtifactId: villageArtifact,
+      cast: villageMoment!.staging.participantIds.map((pid) => ({
+        id: pid,
+        name: mysteryWatch.players.find((p) => p.id === pid)?.name ?? pid,
+        referenceArtifactId: villageArtifact,
+        performanceInstructions: "",
+      })),
+    });
+    const villageScene = await prepareVisualScene(db, {
+      gameId: wolf.id,
+      boundarySequence: villageMoment!.staging.boundary,
+      plan: villagePlan,
+    });
+    const [villageVersion] = await db
+      .insert(schema.visualMediaVersions)
+      .values({
+        id: "ww-media-version-1",
+        gameId: wolf.id,
+        sceneId: villageScene.id,
+        version: 1,
+        imageArtifactId: villageArtifact,
+        annotatedArtifactId: villageArtifact,
+        plan: villagePlan,
+        localization: { count: 0, anchors: [] },
+        verificationVersion: "v1",
+        createdAt: "2026-12-08T12:00:00.000Z",
+      })
+      .returning();
+    await db.insert(schema.visualMediaPublications).values({
+      id: "ww-media-pub-1",
+      gameId: wolf.id,
+      sceneId: villageScene.id,
+      audience: "public",
+      revision: 1,
+      versionId: villageVersion!.id,
+      operatorId: "admin-1",
+      createdAt: "2026-12-08T12:00:00.000Z",
+    });
+
+    const wakeOpts = { store };
+    const liveApp = createWerewolfRoutes(db, wakeOpts);
+    const zeroApp = createWerewolfRoutes(throwingDbProxy(), wakeOpts);
+
+    // 1. /media/:asset — prime via miss, then serve PNG bytes with 0 DB queries on hit & enforce cursor boundary.
+    const mediaPath = `/api/werewolf/${wolf.slug}/media/${villageArtifact}?audience=mystery&cursor=${villageMoment!.cursor}&publishedBefore=${encodeURIComponent("2026-12-09T00:00:00.000Z")}`;
+    const mediaMiss = await liveApp.request(`http://localhost${mediaPath}`);
+    expect(mediaMiss.status).toBe(200);
+    expect(mediaMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(Buffer.from(await mediaMiss.arrayBuffer()).equals(scenePng)).toBe(true);
+
+    const mediaHit = await zeroApp.request(`http://localhost${mediaPath}`);
+    expect(mediaHit.status).toBe(200);
+    expect(mediaHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(mediaHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(Buffer.from(await mediaHit.arrayBuffer()).equals(scenePng)).toBe(true);
+
+    // Unpermitted cursor (introduction cursor=1) rejects 404 from S3 with 0 DB queries.
+    const introDenied = await zeroApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/media/${villageArtifact}?audience=mystery&cursor=1&publishedBefore=${encodeURIComponent("2026-12-09T00:00:00.000Z")}`,
+    );
+    expect(introDenied.status).toBe(404);
+    expect(introDenied.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(introDenied.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // Historical cutoff (< latestPublicationAt) bypasses S3 and falls back to live DB.
+    const historicalMedia = await liveApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/media/${villageArtifact}?audience=mystery&cursor=${villageMoment!.cursor}&publishedBefore=${encodeURIComponent("2026-12-07T00:00:00.000Z")}`,
+    );
+    expect(historicalMedia.status).toBe(404);
+    expect(historicalMedia.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    // 2. /watch-position — prime via miss, then resolve switches & boundary with 0 DB queries and exact parity.
+    const mysteryCue = mysteryWatch.playback[Math.min(2, mysteryWatch.playback.length - 1)]!;
+    const omniCue = omniWatch.playback[Math.min(3, omniWatch.playback.length - 1)]!;
+    const posMiss = await liveApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/watch-position?from=mystery&to=omniscient&cursor=${mysteryCue.cursor}&cue=${encodeURIComponent(mysteryCue.keys[0]!)}`,
+    );
+    expect(posMiss.status).toBe(200);
+    expect(posMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    for (const [from, to, cursor, cue] of [
+      ["mystery", "omniscient", mysteryCue.cursor, mysteryCue.keys[0]!],
+      ["omniscient", "mystery", omniCue.cursor, omniCue.keys[0]!],
+      ["mystery", "omniscient", mysteryWatch.latestCursor, `${wolf.id}:mystery:${mysteryWatch.latestCursor}:boundary`],
+    ] as const) {
+      const hitRes = await zeroApp.request(
+        `http://localhost/api/werewolf/${wolf.slug}/watch-position?from=${from}&to=${to}&cursor=${cursor}&cue=${encodeURIComponent(cue)}`,
+      );
+      expect(hitRes.status).toBe(200);
+      expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(await hitRes.json()).toEqual(await readWerewolfWatchPosition(db, wolf.id, from, to, cursor, cue));
+    }
+    const invalidCueHit = await zeroApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/watch-position?from=mystery&to=omniscient&cursor=${mysteryCue.cursor}&cue=${encodeURIComponent("bogus:cue")}`,
+    );
+    expect(invalidCueHit.status).toBe(400);
+
+    // 3. /thinking — non-omniscient rejects 403 with 0 DB; omniscient serves exact prefix slices from S3.
+    const mysteryThinking = await zeroApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/thinking?audience=mystery&cursor=1`,
+    );
+    expect(mysteryThinking.status).toBe(403);
+    expect(mysteryThinking.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    const thinkingMiss = await liveApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/thinking?audience=omniscient&cursor=${omniWatch.latestCursor}`,
+    );
+    expect(thinkingMiss.status).toBe(200);
+    expect(thinkingMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    for (const testCursor of [1, Math.max(1, Math.floor(omniWatch.latestCursor / 2)), omniWatch.latestCursor, omniWatch.latestCursor + 10]) {
+      const hitRes = await zeroApp.request(
+        `http://localhost/api/werewolf/${wolf.slug}/thinking?audience=omniscient&cursor=${testCursor}`,
+      );
+      expect(hitRes.status).toBe(200);
+      expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(await hitRes.json()).toEqual(await readWerewolfThinking(db, wolf.id, "omniscient", testCursor));
+    }
+
+    // 4. /decisions — mystery and omniscient serve exact prefix slices from S3 without leaking thinking into mystery.
+    const actorId = omniWatch.players[0]!.id;
+    for (const audience of ["mystery", "omniscient"] as const) {
+      const maxCursor = audience === "omniscient" ? omniWatch.latestCursor : mysteryWatch.latestCursor;
+      const missRes = await liveApp.request(
+        `http://localhost/api/werewolf/${wolf.slug}/decisions?audience=${audience}&cursor=${maxCursor}&actorId=${encodeURIComponent(actorId)}`,
+      );
+      expect(missRes.status).toBe(200);
+      expect(missRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+      for (const testCursor of [1, Math.max(1, Math.floor(maxCursor / 2)), maxCursor]) {
+        const hitRes = await zeroApp.request(
+          `http://localhost/api/werewolf/${wolf.slug}/decisions?audience=${audience}&cursor=${testCursor}&actorId=${encodeURIComponent(actorId)}`,
+        );
+        expect(hitRes.status).toBe(200);
+        expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+        expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+        const body = (await hitRes.json()) as Awaited<ReturnType<typeof readWerewolfDecisions>>;
+        expect(body).toEqual(await readWerewolfDecisions(db, wolf.id, audience, testCursor, actorId));
+        if (audience === "mystery") {
+          expect(body.entries.every((entry) => entry.thinking === undefined)).toBe(true);
+        }
+      }
+    }
+    const unknownActor = await zeroApp.request(
+      `http://localhost/api/werewolf/${wolf.slug}/decisions?audience=mystery&cursor=1&actorId=nonexistent-player`,
+    );
+    expect(unknownActor.status).toBe(404);
+
+    // 5. Hiding the game purges all 5 new Werewolf playback views immediately.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T18:00:00.000Z" })
+      .where(eq(schema.games.id, wolf.id));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: wolf.id, gameSlug: wolf.slug },
+      { store },
+    );
+    for (const view of [
+      "werewolf-media",
+      "werewolf-watch-positions",
+      "werewolf-thinking-omniscient",
+      "werewolf-decisions-mystery",
+      "werewolf-decisions-omniscient",
+    ] as const) {
+      expect(await store.get(PROJECTION_KEYS.completedGameView(wolf.slug, view))).toBeNull();
+    }
+  });
+
+  test("serves cutoff-filtered Influence /alliances and /watch-intelligence directly from S3 with exact parity to live DB queries", async () => {
+    await seedPublicHouseData();
+    await db.insert(schema.gameRunOwners).values({
+      id: "owner-playback-1",
+      ownerEpoch: "epoch-playback-1",
+      gameId: GAME_UUID,
+      status: "closed",
+      acquiredAt: "2026-12-05T10:05:00.000Z",
+      heartbeatAt: "2026-12-05T11:00:00.000Z",
+      closedAt: "2026-12-05T11:00:00.000Z",
+    });
+    await db.insert(schema.gameEvents).values([
+      {
+        gameId: GAME_UUID,
+        sequence: 1,
+        eventType: "phase.changed",
+        eventHash: "h".repeat(64),
+        ownerEpoch: "epoch-playback-1",
+        visibility: "public",
+        envelope: {
+          schemaVersion: 1,
+          payloadVersion: 1,
+          sequence: 1,
+          gameId: GAME_UUID,
+          round: 1,
+          phase: "LOBBY",
+          timestamp: 1733393100000,
+          type: "phase.changed",
+          visibility: "public",
+          payload: { fromPhase: "INIT", toPhase: "LOBBY", round: 1 },
+        },
+        createdAt: "2026-12-05T10:05:00.000Z",
+      },
+      {
+        gameId: GAME_UUID,
+        sequence: 2,
+        eventType: "phase.changed",
+        eventHash: "i".repeat(64),
+        ownerEpoch: "epoch-playback-1",
+        visibility: "public",
+        envelope: {
+          schemaVersion: 1,
+          payloadVersion: 1,
+          sequence: 2,
+          gameId: GAME_UUID,
+          round: 1,
+          phase: "MINGLE",
+          timestamp: 1733393200000,
+          type: "phase.changed",
+          visibility: "public",
+          payload: { fromPhase: "LOBBY", toPhase: "MINGLE", round: 1 },
+        },
+        createdAt: "2026-12-05T10:06:00.000Z",
+      },
+    ]);
+
+    const thinkingPayload = await storeJson({ thinking: "Observe who allies first in the lobby." });
+    const strategyPayload = await storeJson({
+      stage: "belief_update",
+      cognitionCandidate: { tacticalNote: "Keep votes flexible until Mingle." },
+    });
+    await db.insert(schema.gameCognitiveArtifacts).values([
+      {
+        id: "cog-think-1",
+        gameId: GAME_UUID,
+        eventSequence: 1,
+        artifactType: "thinking",
+        actorRole: "player",
+        actorPlayerId: "player-1",
+        action: "lobby-speak",
+        phase: "LOBBY",
+        round: 1,
+        visibilityStatus: "active",
+        redactionStatus: "active",
+        payloadByteLength: thinkingPayload.byteLength,
+        payload: thinkingPayload,
+        createdAt: "2026-12-05T10:05:10.000Z",
+      },
+      {
+        id: "cog-strat-2",
+        gameId: GAME_UUID,
+        eventSequence: 2,
+        artifactType: "strategy",
+        actorRole: "player",
+        actorPlayerId: "player-1",
+        action: "mingle-reflect",
+        phase: "MINGLE",
+        round: 1,
+        visibilityStatus: "active",
+        redactionStatus: "active",
+        payloadByteLength: strategyPayload.byteLength,
+        payload: strategyPayload,
+        createdAt: "2026-12-05T10:06:10.000Z",
+      },
+    ]);
+    await db.insert(schema.transcripts).values([
+      {
+        gameId: GAME_UUID,
+        round: 1,
+        phase: "LOBBY",
+        fromPlayerId: "player-1",
+        speakerPlayerId: "player-1",
+        scope: "public",
+        text: "Good evening everyone.",
+        thinking: "Sound calm and approachable.",
+        timestamp: 1733393115000,
+        entrySequence: 1,
+        firstDurableEventSequence: 1,
+        createdAt: "2026-12-05T10:05:15.000Z",
+      },
+      {
+        gameId: GAME_UUID,
+        round: 1,
+        phase: "MINGLE",
+        fromPlayerId: "player-1",
+        speakerPlayerId: "player-1",
+        scope: "public",
+        text: "Let's compare reads.",
+        thinking: "Probe who is nervous.",
+        timestamp: 1733393215000,
+        entrySequence: 2,
+        firstDurableEventSequence: 2,
+        createdAt: "2026-12-05T10:06:15.000Z",
+      },
+    ]);
+
+    const wakeOpts = { store };
+    const liveGamesApp = createGameRoutes(db, wakeOpts);
+    const liveIntelApp = createWatchIntelligenceRoutes(db, wakeOpts);
+    const zeroGamesApp = createGameRoutes(throwingDbProxy(), wakeOpts);
+    const zeroIntelApp = createWatchIntelligenceRoutes(throwingDbProxy(), wakeOpts);
+
+    // 1. Cutoff-filtered /alliances populates alliances-playback and serves subsequent cutoffs with 0 DB queries.
+    const allianceMiss = await liveGamesApp.request(
+      "http://localhost/api/games/gilded-alibi/alliances?throughEventSequence=1&throughTranscriptSequence=1",
+    );
+    expect(allianceMiss.status).toBe(200);
+    expect(allianceMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    for (const [query, cutoff] of [
+      ["", undefined],
+      ["?throughEventSequence=1&throughTranscriptSequence=1", { throughEventSequence: 1, throughTranscriptSequence: 1 }],
+      ["?throughEventSequence=2&throughTranscriptSequence=2", { throughEventSequence: 2, throughTranscriptSequence: 2 }],
+    ] as const) {
+      const hitRes = await zeroGamesApp.request(`http://localhost/api/games/gilded-alibi/alliances${query}`);
+      expect(hitRes.status).toBe(200);
+      expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(await hitRes.json()).toEqual(await getPublicGameAlliances(db, "gilded-alibi", cutoff));
+    }
+
+    // 2. Filtered /watch-intelligence populates watch-intelligence-playback and serves every cue query with 0 DB queries.
+    const intelMiss = await liveIntelApp.request(
+      "http://localhost/api/games/gilded-alibi/watch-intelligence?actorPlayerId=player-1&round=1&phase=LOBBY&throughEventSequence=1&throughTranscriptSequence=1&limit=4",
+    );
+    expect(intelMiss.status).toBe(200);
+    expect(intelMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    for (const [query, params] of [
+      ["", {}],
+      [
+        "?actorPlayerId=player-1&round=1&phase=LOBBY&throughEventSequence=1&throughTranscriptSequence=1&limit=4",
+        { actorPlayerId: "player-1", round: 1, phase: "LOBBY", throughEventSequence: 1, throughTranscriptSequence: 1, limit: 4 },
+      ],
+      [
+        "?actorPlayerId=player-1&round=1&phase=MINGLE&throughEventSequence=2&throughTranscriptSequence=2&limit=4",
+        { actorPlayerId: "player-1", round: 1, phase: "MINGLE", throughEventSequence: 2, throughTranscriptSequence: 2, limit: 4 },
+      ],
+      [
+        "?actorPlayerId=unknown-player&round=1&phase=LOBBY&throughEventSequence=1&limit=4",
+        { actorPlayerId: "unknown-player", round: 1, phase: "LOBBY", throughEventSequence: 1, limit: 4 },
+      ],
+    ] as const) {
+      const hitRes = await zeroIntelApp.request(`http://localhost/api/games/gilded-alibi/watch-intelligence${query}`);
+      expect(hitRes.status).toBe(200);
+      expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      const hitBody = await hitRes.json();
+      const liveBody = await getPublicWatchIntelligence(db, { gameIdOrSlug: "gilded-alibi", ...params });
+      expect(hitBody).toEqual(liveBody);
+    }
+
+    // 3. Hiding the game purges both playback views immediately.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T19:00:00.000Z" })
+      .where(eq(schema.games.id, GAME_UUID));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "alliances-playback"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "watch-intelligence-playback"))).toBeNull();
   });
 });

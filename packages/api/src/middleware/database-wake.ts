@@ -122,7 +122,7 @@ export function isDeferredDatabaseWakePath(
   if (
     /^\/api\/games\/[^/]+(?:\/(?:results|episode|cuts|alliances|retrospective|visual|transcript|presentation|replay-watch-frames|watch-intelligence|postgame\/(?:highlights|media)|visual\/artifacts\/[^/]+|audio(?:\/[^/]+)?))?$/.test(path)
     || (!hasAuth && /^\/api\/games\/[^/]+\/assets$/.test(path))
-    || /^\/api\/werewolf\/[^/]+(?:\/(?:lobby|watch|characters\/[^/]+))?$/.test(path)
+    || /^\/api\/werewolf\/[^/]+(?:\/(?:lobby|watch|watch-position|thinking|decisions|characters\/[^/]+|media\/[^/]+))?$/.test(path)
   ) {
     return true;
   }

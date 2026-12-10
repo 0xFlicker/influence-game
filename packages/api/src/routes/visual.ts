@@ -32,6 +32,68 @@ export interface VisualRoutesOptions {
   store?: PublicProjectionStore;
 }
 
+/** Shared builder for the Influence public viewer `/visual` payload (live miss & backfill). */
+export async function buildCompletedInfluenceVisualProjection(
+  readDb: DrizzleDB,
+  game: Pick<typeof schema.games.$inferSelect, "id" | "status" | "config">,
+  snapshot?: Record<string, number>,
+) {
+  const enabled = (JSON.parse(game.config) as { visualMode?: boolean }).visualMode === true;
+  const [rows, assets, players] = await Promise.all([
+    readDb.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, game.id)).orderBy(asc(schema.visualScenes.boundarySequence)),
+    readDb.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, game.id)),
+    readCharacterArtwork(readDb, game.id),
+  ]);
+  const url = (id: string) => `/api/games/${game.id}/visual/artifacts/${id}`;
+  // Each frozen picture may use its own transparent derivative.
+  const fullBodies: Record<string, string> = {};
+  const fullBodyHeads: Record<string, HeadRectangle> = {};
+  for (const player of players) {
+    const profile = player;
+    if (typeof profile.fullBodyReferenceUrl === "string" && profile.fullBodyReferenceUrl) fullBodies[player.id] = profile.fullBodyReferenceUrl;
+    if (validHeadRectangle(player.headRectangle)) fullBodyHeads[player.id] = player.headRectangle;
+  }
+  for (const member of assets[0]?.cast ?? []) {
+    if (!member.portraitFallback && !fullBodies[member.id]) {
+      fullBodies[member.id] = url(member.referenceArtifactId);
+      delete fullBodyHeads[member.id];
+      if (validHeadRectangle(member.headRectangle)) fullBodyHeads[member.id] = member.headRectangle;
+    }
+  }
+  const viewerMedia = await readViewerMedia(readDb, game.id, snapshot);
+  const portraits = Object.fromEntries(Object.entries(assets[0]?.portraits ?? {}).map(([id, artifact]) => [id, url(artifact)]));
+  return {
+    enabled: enabled || viewerMedia.scenes.length > 0,
+    status: game.status !== "completed" && rows.some(row => row.status === "preparing") ? "preparing" : null,
+    fullBodies,
+    fullBodyHeads,
+    portraits,
+    ...viewerMedia,
+  };
+}
+
+/** Collect every Influence visual artifact ID referenced in a viewer `/visual` payload. */
+export function collectInfluenceVisualArtifactIds(
+  payload: Awaited<ReturnType<typeof buildCompletedInfluenceVisualProjection>>,
+): string[] {
+  const ids = new Set<string>();
+  const addUrl = (raw: string | null | undefined) => {
+    if (!raw) return;
+    const match = /\/api\/games\/[^/]+\/visual\/artifacts\/([^/?#]+)/.exec(raw);
+    if (match?.[1]) ids.add(match[1]);
+  };
+  for (const url of Object.values(payload.fullBodies)) addUrl(url);
+  for (const url of Object.values(payload.portraits)) addUrl(url);
+  for (const scene of payload.scenes) {
+    addUrl(scene.imageUrl);
+    if (scene.shots) {
+      for (const shot of scene.shots.groups) addUrl(shot.imageUrl);
+      if (scene.shots.overview) addUrl(scene.shots.overview.imageUrl);
+    }
+  }
+  return [...ids];
+}
+
 /** Viewer surface intentionally excludes numbered copies, references and private cues. */
 export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
@@ -74,50 +136,15 @@ export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions =
       c.header(DATABASE_STATE_HEADER, dbState);
       const [game] = await db.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)));
       if (!game || game.gameKind === "werewolf" || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
-      const enabled = (JSON.parse(game.config) as { visualMode?: boolean }).visualMode === true;
-
-      const buildVisualPayload = async (readDb: DrizzleDB) => {
-        const [rows, assets, players] = await Promise.all([
-          readDb.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, game.id)).orderBy(asc(schema.visualScenes.boundarySequence)),
-          readDb.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, game.id)),
-          readCharacterArtwork(readDb, game.id),
-        ]);
-        const url = (id: string) => `/api/games/${game.id}/visual/artifacts/${id}`;
-        // Each frozen picture may use its own transparent derivative.
-        const fullBodies: Record<string, string> = {};
-        const fullBodyHeads: Record<string, HeadRectangle> = {};
-        for (const player of players) {
-          const profile = player;
-          if (typeof profile.fullBodyReferenceUrl === "string" && profile.fullBodyReferenceUrl) fullBodies[player.id] = profile.fullBodyReferenceUrl;
-          if (validHeadRectangle(player.headRectangle)) fullBodyHeads[player.id] = player.headRectangle;
-        }
-        for (const member of assets[0]?.cast ?? []) {
-          if (!member.portraitFallback && !fullBodies[member.id]) {
-            fullBodies[member.id] = url(member.referenceArtifactId);
-            delete fullBodyHeads[member.id];
-            if (validHeadRectangle(member.headRectangle)) fullBodyHeads[member.id] = member.headRectangle;
-          }
-        }
-        const viewerMedia = await readViewerMedia(readDb, game.id, snapshot);
-        const portraits = Object.fromEntries(Object.entries(assets[0]?.portraits ?? {}).map(([id, artifact]) => [id, url(artifact)]));
-        return {
-          enabled: enabled || viewerMedia.scenes.length > 0,
-          status: game.status !== "completed" && rows.some(row => row.status === "preparing") ? "preparing" : null,
-          fullBodies,
-          fullBodyHeads,
-          portraits,
-          ...viewerMedia,
-        };
-      };
       const payload = !snapshot && game.status === "completed"
         ? await buildAndWriteCompletedGameViewProjection(
             db,
             game,
             "visual",
-            async (readDb) => ({ payload: await buildVisualPayload(readDb) }),
+            async (readDb) => ({ payload: await buildCompletedInfluenceVisualProjection(readDb, game) }),
             storeOptions,
           )
-        : await buildVisualPayload(db);
+        : await buildCompletedInfluenceVisualProjection(db, game, snapshot);
       return c.json(payload);
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {

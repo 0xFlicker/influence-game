@@ -21,12 +21,12 @@ export interface AudioRoutesOptions {
   store?: PublicProjectionStore;
 }
 
-interface AudioViewPayload {
+export interface AudioViewPayload {
   publication: PublishedAudioTrack | null;
   versionPayloads: Record<string, StoredPayload<Buffer>>;
 }
 
-function audioViewName(
+export function audioViewName(
   audience: ProductionAudience,
   thinking: boolean,
 ): CompletedGameViewName | null {
@@ -34,6 +34,36 @@ function audioViewName(
   if (audience === "mystery") return thinking ? null : "audio-mystery-off";
   if (audience === "omniscient") return thinking ? "audio-omniscient-on" : "audio-omniscient-off";
   return null;
+}
+
+/** Shared builder for settled completed-game audio publication + clip pointers (live miss & backfill). */
+export async function buildCompletedGameAudioViewProjection(
+  readDb: DrizzleDB,
+  game: Pick<typeof schema.games.$inferSelect, "id" | "gameKind" | "status" | "config">,
+  audience: ProductionAudience,
+  includeThinking: boolean,
+): Promise<{ payload: AudioViewPayload; shouldCache: boolean }> {
+  const publication = await readAudioPublication(readDb, game.id, audience, includeThinking);
+  const settled = game.status === "completed" && (await isCompletedGameAudioSettled(readDb, game));
+  const versionPayloads: Record<string, StoredPayload<Buffer>> = {};
+  if (settled) {
+    const versionIds = publication ? [...new Set(publication.clips.map(clip => clip.versionId))] : [];
+    if (versionIds.length > 0) {
+      const versionRows = await readDb
+        .select({ id: schema.gameAudioVersions.id, audio: schema.gameAudioVersions.audio })
+        .from(schema.gameAudioVersions)
+        .where(inArray(schema.gameAudioVersions.id, versionIds));
+      for (const row of versionRows) {
+        if (row.audio && typeof row.audio === "object" && "storage" in row.audio && row.audio.storage === "private-payload-v1") {
+          versionPayloads[row.id] = row.audio;
+        }
+      }
+    }
+  }
+  return {
+    payload: { publication, versionPayloads },
+    shouldCache: settled,
+  };
 }
 
 export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {}) {
@@ -93,29 +123,7 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
               db,
               game,
               viewName,
-              async (readDb) => {
-                const publication = await readAudioPublication(readDb, idOrSlug, typedAudience, includeThinking);
-                const settled = await isCompletedGameAudioSettled(readDb, game);
-                const versionPayloads: Record<string, StoredPayload<Buffer>> = {};
-                if (settled) {
-                  const versionIds = publication ? [...new Set(publication.clips.map(clip => clip.versionId))] : [];
-                  if (versionIds.length > 0) {
-                    const versionRows = await readDb
-                      .select({ id: schema.gameAudioVersions.id, audio: schema.gameAudioVersions.audio })
-                      .from(schema.gameAudioVersions)
-                      .where(inArray(schema.gameAudioVersions.id, versionIds));
-                    for (const row of versionRows) {
-                      if (row.audio && typeof row.audio === "object" && "storage" in row.audio && row.audio.storage === "private-payload-v1") {
-                        versionPayloads[row.id] = row.audio;
-                      }
-                    }
-                  }
-                }
-                return {
-                  payload: { publication, versionPayloads } satisfies AudioViewPayload,
-                  shouldCache: settled,
-                };
-              },
+              async (readDb) => buildCompletedGameAudioViewProjection(readDb, game, typedAudience, includeThinking),
               storeOptions,
             );
             return c.json(audioView.publication);

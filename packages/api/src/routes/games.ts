@@ -80,7 +80,12 @@ import {
   buildGameWatchState,
   getGameWatchReplayFrames,
 } from "../services/game-watch-state.js";
-import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
+import {
+  buildCompletedGameAlliancesPlaybackProjection,
+  evaluateCompletedGameAlliancesProjection,
+  getPublicGameAlliances,
+  type CompletedGameAlliancesPlaybackProjection,
+} from "../services/public-alliance-read-model.js";
 import {
   buildAndWriteCompletedGameViewProjection,
   readCompletedGameEntryMetadataProjection,
@@ -1063,9 +1068,25 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     const idOrSlug = c.req.param("id");
     const raw = c.req.query("throughEventSequence"), rawTranscript = c.req.query("throughTranscriptSequence");
     for (const value of [raw, rawTranscript]) if (value !== undefined && (value.trim() === "" || !Number.isSafeInteger(Number(value)) || Number(value) < 0)) return c.json({error:"Invalid replay cutoff"},400);
+    const cutoff = raw === undefined ? undefined : { throughEventSequence: Number(raw), throughTranscriptSequence: Number(rawTranscript ?? 0) };
     c.header("Cache-Control", "private, no-store");
     try {
-      if (raw === undefined) {
+      const cachedPlayback = await readCompletedGameViewProjection<CompletedGameAlliancesPlaybackProjection>(
+        idOrSlug,
+        "alliances-playback",
+        storeOptions,
+      );
+      if (cachedPlayback) {
+        if (cachedPlayback.gameKind === "werewolf") {
+          return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
+        }
+        if (cachedPlayback.payload?.unfilteredResult) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json(evaluateCompletedGameAlliancesProjection(cachedPlayback.payload, cutoff));
+        }
+      }
+      if (!cutoff) {
         const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof getPublicGameAlliances>>>(
           idOrSlug,
           "alliances",
@@ -1090,13 +1111,26 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
-      const result = await getPublicGameAlliances(db, idOrSlug, raw === undefined ? undefined : {throughEventSequence: Number(raw), throughTranscriptSequence: Number(rawTranscript ?? 0)});
+      if (game.status === "completed") {
+        const built = await buildAndWriteCompletedGameViewProjection(
+          db,
+          game,
+          "alliances-playback",
+          async (readDb) => buildCompletedGameAlliancesPlaybackProjection(readDb, game.id),
+          storeOptions,
+        );
+        if (built) {
+          if (!cutoff) {
+            await writeCompletedGameViewProjection(db, game, "alliances", built.unfilteredResult, storeOptions);
+          }
+          return c.json(evaluateCompletedGameAlliancesProjection(built, cutoff));
+        }
+      }
+
+      const result = await getPublicGameAlliances(db, idOrSlug, cutoff);
 
       if (!result.ok) {
         return c.json({ error: result.error }, 404);
-      }
-      if (raw === undefined && game.status === "completed") {
-        await writeCompletedGameViewProjection(db, game, "alliances", result, storeOptions);
       }
 
       return c.json(result);
@@ -1285,92 +1319,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         return c.json({ error: "Transcript is only available after replay is public" }, 403);
       }
 
-      const gameId = game.id;
-
-      const [players, audioReady] = await Promise.all([
-        db
-          .select()
-          .from(schema.gamePlayers)
-          .where(eq(schema.gamePlayers.gameId, gameId)),
-        audioReadySequence(db, gameId, game.config),
-      ]);
-
-      // Build lookup by both UUID and name: the engine stores player names (not UUIDs)
-      // in transcript.from, so we need both keys to resolve fromPlayerName correctly.
-      const playerNameMap = new Map<string, string>();
-      for (const p of players) {
-        const persona = JSON.parse(p.persona);
-        const name = persona.name as string | undefined;
-        if (name) {
-          playerNameMap.set(p.id, name);   // UUID → name (future-proof)
-          playerNameMap.set(name, name);   // name → name (current engine behavior)
-        }
-      }
-
-      const query = db
-        .select()
-        .from(schema.transcripts)
-        .where(and(
-          eq(schema.transcripts.gameId, gameId),
-          audioReady === null ? undefined : sql`${schema.transcripts.firstDurableEventSequence} <= ${audioReady}`,
-          // Filter before pagination so private/legacy huddle rows cannot end a page early.
-          or(ne(schema.transcripts.scope, "huddle"), and(
-            eq(schema.transcripts.dialogueKind, "huddle_speech"),
-            sql`${schema.transcripts.text} ~ '[^[:space:]]'`,
-            sql`length(${schema.transcripts.safeContext}->>'sessionId') > 0`,
-            sql`(${schema.transcripts.safeContext}->'sessionAudiencePlayerIds') @> jsonb_build_array(${schema.transcripts.speakerPlayerId})`,
-          )),
-        ))
-        .orderBy(asc(schema.transcripts.timestamp), asc(schema.transcripts.id));
-      const rows = await (limit === undefined ? query : query.limit(limit).offset(offset));
-
-      const parseJsonOrNull = (value: string | null): Record<string, unknown> | null => {
-        if (!value) return null;
-        try {
-          return JSON.parse(value) as Record<string, unknown>;
-        } catch {
-          return null;
-        }
-      };
-
-      const needsHistory = rows.some(row => row.safeContext?.sessionId && !row.safeContext.allianceName || isLabeledFormalSpeechRow(row));
-      const [historicalResults, history] = await Promise.all([
-        readHistoricalHouseResults(db, gameId, rows.filter(row => !row.safeContext?.houseResult)),
-        needsHistory ? getPersistedGameEvents(db, gameId) : Promise.resolve(null),
-      ]);
-      const acceptedEvents = history?.status === "complete" ? history.events.map(event => event.envelope) : [];
-      const formalSpeech = indexFormalSpeech(acceptedEvents);
-      const entries = rows.filter(row => row.scope !== "huddle" || isSpectatorHuddleSpeech({ ...row, dialogueContext: row.safeContext })).map((row) => {
-        const roomMetadata = parseJsonOrNull(row.roomMetadata);
-        return {
-          id: row.id,
-          entrySequence: row.entrySequence ?? undefined,
-          dialogueKind: row.dialogueKind,
-          allianceIntroduction: row.safeContext?.allianceIntroduction,
-          allianceSession: allianceSessionPresentation(row.safeContext, acceptedEvents, row.firstDurableEventSequence ?? undefined),
-          firstDurableEventSequence: row.firstDurableEventSequence,
-          speakerPlayerId: row.safeContext?.anonymous ? null : row.speakerPlayerId,
-          anonymous: row.safeContext?.anonymous === true,
-          presentationPurpose: row.safeContext?.presentationPurpose,
-          acceptedBallot: row.safeContext?.acceptedBallot,
-          houseResult: row.safeContext?.houseResult ?? historicalResults.get(row.id),
-          decisionSpeech: row.safeContext?.decisionSpeech,
-          formalSpeech: formalSpeech(row),
-          visualScene: row.safeContext?.visualScene,
-          gameId: row.gameId,
-          round: row.round,
-          phase: row.phase,
-          fromPlayerId: row.safeContext?.anonymous ? null : row.fromPlayerId,
-          fromPlayerName: !row.safeContext?.anonymous && row.fromPlayerId ? (playerNameMap.get(row.fromPlayerId) ?? null) : null,
-          scope: row.scope,
-          toPlayerIds: row.toPlayerIds ? JSON.parse(row.toPlayerIds) : null,
-          ...(row.roomId != null && { roomId: row.roomId }),
-          ...(roomMetadata && { roomMetadata }),
-          text: row.text,
-          thinking: row.thinking,
-          timestamp: row.timestamp,
-        };
-      });
+      const entries = await readPublicInfluenceTranscriptEntries(db, game, { limit, offset });
 
       if (
         isFullUnpaged
@@ -1535,6 +1484,107 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
 
   app.route("/", createVisualRoutes(db, options));
   return app;
+}
+
+async function readPublicInfluenceTranscriptEntries(
+  readDb: DrizzleDB,
+  game: Pick<typeof schema.games.$inferSelect, "id" | "config">,
+  pagination: { limit?: number; offset?: number } = {},
+) {
+  const gameId = game.id;
+  const { limit, offset = 0 } = pagination;
+  const [players, audioReady] = await Promise.all([
+    readDb
+      .select()
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.gameId, gameId)),
+    audioReadySequence(readDb, gameId, game.config),
+  ]);
+
+  const playerNameMap = new Map<string, string>();
+  for (const p of players) {
+    const persona = JSON.parse(p.persona);
+    const name = persona.name as string | undefined;
+    if (name) {
+      playerNameMap.set(p.id, name);
+      playerNameMap.set(name, name);
+    }
+  }
+
+  const query = readDb
+    .select()
+    .from(schema.transcripts)
+    .where(and(
+      eq(schema.transcripts.gameId, gameId),
+      audioReady === null ? undefined : sql`${schema.transcripts.firstDurableEventSequence} <= ${audioReady}`,
+      // Filter before pagination so private/legacy huddle rows cannot end a page early.
+      or(ne(schema.transcripts.scope, "huddle"), and(
+        eq(schema.transcripts.dialogueKind, "huddle_speech"),
+        sql`${schema.transcripts.text} ~ '[^[:space:]]'`,
+        sql`length(${schema.transcripts.safeContext}->>'sessionId') > 0`,
+        sql`(${schema.transcripts.safeContext}->'sessionAudiencePlayerIds') @> jsonb_build_array(${schema.transcripts.speakerPlayerId})`,
+      )),
+    ))
+    .orderBy(asc(schema.transcripts.timestamp), asc(schema.transcripts.id));
+  const rows = await (limit === undefined ? query : query.limit(limit).offset(offset));
+
+  const parseJsonOrNull = (value: string | null): Record<string, unknown> | null => {
+    if (!value) return null;
+    try {
+      return JSON.parse(value) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  };
+
+  const needsHistory = rows.some(row => row.safeContext?.sessionId && !row.safeContext.allianceName || isLabeledFormalSpeechRow(row));
+  const [historicalResults, history] = await Promise.all([
+    readHistoricalHouseResults(readDb, gameId, rows.filter(row => !row.safeContext?.houseResult)),
+    needsHistory ? getPersistedGameEvents(readDb, gameId) : Promise.resolve(null),
+  ]);
+  const acceptedEvents = history?.status === "complete" ? history.events.map(event => event.envelope) : [];
+  const formalSpeech = indexFormalSpeech(acceptedEvents);
+  return rows.filter(row => row.scope !== "huddle" || isSpectatorHuddleSpeech({ ...row, dialogueContext: row.safeContext })).map((row) => {
+    const roomMetadata = parseJsonOrNull(row.roomMetadata);
+    return {
+      id: row.id,
+      entrySequence: row.entrySequence ?? undefined,
+      dialogueKind: row.dialogueKind,
+      allianceIntroduction: row.safeContext?.allianceIntroduction,
+      allianceSession: allianceSessionPresentation(row.safeContext, acceptedEvents, row.firstDurableEventSequence ?? undefined),
+      firstDurableEventSequence: row.firstDurableEventSequence,
+      speakerPlayerId: row.safeContext?.anonymous ? null : row.speakerPlayerId,
+      anonymous: row.safeContext?.anonymous === true,
+      presentationPurpose: row.safeContext?.presentationPurpose,
+      acceptedBallot: row.safeContext?.acceptedBallot,
+      houseResult: row.safeContext?.houseResult ?? historicalResults.get(row.id),
+      decisionSpeech: row.safeContext?.decisionSpeech,
+      formalSpeech: formalSpeech(row),
+      visualScene: row.safeContext?.visualScene,
+      gameId: row.gameId,
+      round: row.round,
+      phase: row.phase,
+      fromPlayerId: row.safeContext?.anonymous ? null : row.fromPlayerId,
+      fromPlayerName: !row.safeContext?.anonymous && row.fromPlayerId ? (playerNameMap.get(row.fromPlayerId) ?? null) : null,
+      scope: row.scope,
+      toPlayerIds: row.toPlayerIds ? JSON.parse(row.toPlayerIds) : null,
+      ...(row.roomId != null && { roomId: row.roomId }),
+      ...(roomMetadata && { roomMetadata }),
+      text: row.text,
+      thinking: row.thinking,
+      timestamp: row.timestamp,
+    };
+  });
+}
+
+/** Shared builder for completed public Influence transcript projections (live miss & backfill). */
+export async function buildCompletedInfluenceTranscriptProjection(
+  readDb: DrizzleDB,
+  game: Pick<typeof schema.games.$inferSelect, "id" | "gameKind" | "status" | "config">,
+): Promise<{ payload: Awaited<ReturnType<typeof readPublicInfluenceTranscriptEntries>>; shouldCache: boolean }> {
+  const entries = await readPublicInfluenceTranscriptEntries(readDb, game);
+  const shouldCache = game.status === "completed" && (await isCompletedGameAudioSettled(readDb, game));
+  return { payload: entries, shouldCache };
 }
 
 function parsePostgameDetailLevel(value: string | undefined): "brief" | "standard" | "full" | undefined {

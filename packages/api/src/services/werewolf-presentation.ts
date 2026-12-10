@@ -9,9 +9,16 @@ import type { WerewolfPlayer } from "@influence/engine/werewolf";
 import type { WerewolfAudience } from "@influence/engine/werewolf/observation";
 import type { StoredVisualShot, VisualShot } from "@influence/engine/visual-mode";
 import type {WerewolfWatchWindow} from "@influence/engine/werewolf/watch-contract";
-import { mapWerewolfWatchCue, projectWerewolfProductionWatch, projectWerewolfWatch, type WerewolfWatchStaging } from "@influence/engine/werewolf/watch";
+import {
+  buildWerewolfWatchPositionIndex,
+  mapWerewolfWatchCue,
+  projectWerewolfProductionWatch,
+  projectWerewolfWatch,
+  type WerewolfWatchPositionIndex,
+  type WerewolfWatchStaging,
+} from "@influence/engine/werewolf/watch";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
+import { readWerewolfEvents, readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
 import { werewolfReferenceMetadata, WEREWOLF_AUTO_PUBLISHER } from "./werewolf-production.js";
 import { readVisualProfileImage, visualProfileImageSource } from "./visual-game-assets.js";
 import { draftImageHash, readAgentDraftImageReference } from "./agent-draft-images.js";
@@ -496,6 +503,176 @@ export async function buildCompletedWerewolfWatchProjection(
 
   return {
     payload: { latestPublicationAt, fullWindow },
+    shouldCache: true,
+  };
+}
+
+export interface CompletedWerewolfMediaProjection {
+  /** Latest createdAt ISO timestamp across included public scene publications, or null if none. */
+  latestPublicationAt: string | null;
+  latestCursor: { mystery: number; omniscient: number };
+  /** Sparse cursor -> permitted visual artifact IDs map per audience. */
+  permitted: {
+    mystery: Record<string, string[]>;
+    omniscient: Record<string, string[]>;
+  };
+  /** Private S3 payload pointers for every permitted visual artifact in this completed game. */
+  assets: Record<string, StoredPayload<Buffer>>;
+}
+
+export function canServeCompletedWerewolfMediaProjection(
+  projection: Pick<CompletedWerewolfMediaProjection, "latestPublicationAt">,
+  requestedCutoff?: string,
+): boolean {
+  if (requestedCutoff === undefined || projection.latestPublicationAt === null) {
+    return true;
+  }
+  const requestedMs = Date.parse(requestedCutoff);
+  const latestMs = Date.parse(projection.latestPublicationAt);
+  if (!Number.isFinite(requestedMs) || !Number.isFinite(latestMs)) {
+    return false;
+  }
+  return requestedMs >= latestMs;
+}
+
+export function resolveCompletedWerewolfMediaAsset(
+  projection: CompletedWerewolfMediaProjection,
+  audience: WerewolfAudience,
+  cursor: number | undefined,
+  assetId: string,
+): { permitted: false } | { permitted: true; payload: StoredPayload<Buffer> | null } {
+  const maxCursor = projection.latestCursor[audience];
+  const effectiveCursor = cursor === undefined ? maxCursor : Math.min(cursor, maxCursor);
+  const allowed = projection.permitted[audience][String(effectiveCursor)];
+  if (!allowed || !allowed.includes(assetId)) {
+    return { permitted: false };
+  }
+  const payload = projection.assets[assetId];
+  return {
+    permitted: true,
+    payload: payload && payload.storage === "private-payload-v1" ? payload : null,
+  };
+}
+
+/**
+ * Builds the completed public Werewolf media permission + S3 asset pointer
+ * projection so `GET /api/werewolf/:id/media/:asset` can serve scene and
+ * wolf-form PNGs directly from S3 with exact audience & cursor isolation.
+ */
+export async function buildCompletedWerewolfMediaProjection(
+  db: Pick<DrizzleDB, "select">,
+  id: string,
+  publicationCutoff = new Date().toISOString(),
+): Promise<{ payload: CompletedWerewolfMediaProjection | null; shouldCache: boolean }> {
+  const [game] = await db
+    .select()
+    .from(schema.games)
+    .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
+  if (!game || !isViewerGame(game) || game.status !== "completed" || !game.startedAt) {
+    return { payload: null, shouldCache: false };
+  }
+  if (!(await isCompletedGameAudioSettled(db, game))) {
+    return { payload: null, shouldCache: false };
+  }
+  const [ready, rawEvents, rows] = await Promise.all([
+    audioReadySequence(db, game.id, game.config),
+    readWerewolfEvents(db, game.id),
+    publishedWerewolfScenes(db, game.id, publicationCutoff, false, game.config),
+  ]);
+  const events = rawEvents.filter((event) => ready === null || event.sequence <= ready || (ready === 0 && event.type === "werewolf.started"));
+  const config = JSON.parse(game.config);
+  const awaitingOpening = config.houseNarrationVersion === 1 && events.length === 1 && !events[0]?.houseNarrationCallIds;
+  if (ready === 0 || awaitingOpening || events.length === 0) {
+    return { payload: null, shouldCache: false };
+  }
+
+  const permitted: CompletedWerewolfMediaProjection["permitted"] = {
+    mystery: {},
+    omniscient: {},
+  };
+  const latestCursor = { mystery: 0, omniscient: 0 };
+  const allAssetIds = new Set<string>();
+
+  for (const audience of ["mystery", "omniscient"] as const) {
+    const watch = projectWerewolfProductionWatch(events, audience);
+    latestCursor[audience] = watch.latestCursor;
+    const stagingCache = new Map<string, string[]>();
+    for (const moment of watch.moments) {
+      const stagingKey = JSON.stringify(moment.staging);
+      let allowed = stagingCache.get(stagingKey);
+      if (allowed === undefined) {
+        const bound = bindWerewolfScene(rows, game.id, audience, moment.cursor, publicationCutoff, moment.staging);
+        allowed = [...bound.permitted].sort();
+        stagingCache.set(stagingKey, allowed);
+      }
+      if (allowed.length > 0) {
+        permitted[audience][String(moment.cursor)] = allowed;
+        for (const assetId of allowed) allAssetIds.add(assetId);
+      }
+    }
+  }
+
+  const assets: Record<string, StoredPayload<Buffer>> = {};
+  if (allAssetIds.size > 0) {
+    const artifactRows = await db
+      .select({ id: schema.visualArtifacts.id, image: schema.visualArtifacts.image })
+      .from(schema.visualArtifacts)
+      .where(and(eq(schema.visualArtifacts.gameId, game.id), inArray(schema.visualArtifacts.id, [...allAssetIds])));
+    for (const row of artifactRows) {
+      if (row.image && typeof row.image === "object" && "storage" in row.image && row.image.storage === "private-payload-v1") {
+        assets[row.id] = row.image as StoredPayload<Buffer>;
+      }
+    }
+  }
+
+  let latestPublicationMs = -1;
+  for (const row of rows) {
+    const ms = Date.parse(row.publication.createdAt);
+    if (Number.isFinite(ms) && ms > latestPublicationMs) {
+      latestPublicationMs = ms;
+    }
+  }
+  const latestPublicationAt = latestPublicationMs >= 0 ? new Date(latestPublicationMs).toISOString() : null;
+
+  return {
+    payload: {
+      latestPublicationAt,
+      latestCursor,
+      permitted,
+      assets,
+    },
+    shouldCache: true,
+  };
+}
+
+/**
+ * Builds the completed public Werewolf cue-position mapping index so Mystery ↔
+ * Omniscient audience switches resolve directly from S3 with zero DB queries.
+ */
+export async function buildCompletedWerewolfWatchPositionsProjection(
+  db: Pick<DrizzleDB, "select">,
+  id: string,
+): Promise<{ payload: WerewolfWatchPositionIndex | null; shouldCache: boolean }> {
+  const [game] = await db
+    .select()
+    .from(schema.games)
+    .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
+  if (!game || !isViewerGame(game) || game.status !== "completed" || !game.startedAt) {
+    return { payload: null, shouldCache: false };
+  }
+  if (!(await isCompletedGameAudioSettled(db, game))) {
+    return { payload: null, shouldCache: false };
+  }
+  const [ready, rawEvents] = await Promise.all([
+    audioReadySequence(db, game.id, game.config),
+    readWerewolfEvents(db, game.id),
+  ]);
+  const events = rawEvents.filter((event) => ready === null || event.sequence <= ready || (ready === 0 && event.type === "werewolf.started"));
+  if (ready === 0 || events.length === 0) {
+    return { payload: null, shouldCache: false };
+  }
+  return {
+    payload: buildWerewolfWatchPositionIndex(events),
     shouldCache: true,
   };
 }

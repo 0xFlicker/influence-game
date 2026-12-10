@@ -198,10 +198,188 @@ export async function getPublicGameAlliances(
   };
 }
 
+type HuddleTranscriptProjectionRow = Pick<
+  TranscriptRow,
+  "id" | "entrySequence" | "round" | "phase" | "fromPlayerId" | "toPlayerIds" | "text" | "timestamp"
+>;
+
+const ALLIANCE_EVENT_TYPES = new Set<CanonicalGameEvent["type"]>([
+  "alliance.proposal_submitted",
+  "alliance.response_recorded",
+  "alliance.counter_submitted",
+  "alliance.proposal_expired",
+  "alliance.activated",
+  "alliance.amendment_resolved",
+  "alliance.closed",
+  "alliance.archived",
+  "alliance.huddle_completed",
+  "alliance.huddle_outcome_recorded",
+]);
+
+export interface CompletedGameAlliancesPlaybackProjection {
+  game: {
+    id: string;
+    slug: string;
+    status: GameStatus;
+    createdAt: string;
+    startedAt?: string;
+    endedAt?: string;
+  };
+  players: PublicAlliancePlayerRead[];
+  playerNames: Record<string, string>;
+  eventLogStatus: string;
+  eventDiagnostics: unknown[];
+  allianceEvents: Array<{ sequence: number; envelope: CanonicalGameEvent }>;
+  huddleTranscriptRows: HuddleTranscriptProjectionRow[];
+  unfilteredResult: Extract<PublicAllianceReadResult, { ok: true }>;
+}
+
+export function evaluateCompletedGameAlliancesProjection(
+  projection: CompletedGameAlliancesPlaybackProjection,
+  cutoff?: { throughEventSequence: number; throughTranscriptSequence: number },
+): Extract<PublicAllianceReadResult, { ok: true }> {
+  if (!cutoff) {
+    return projection.unfilteredResult;
+  }
+  const playerNames = new Map(Object.entries(projection.playerNames));
+  const facts = buildPublicAllianceFacts({
+    events: projection.allianceEvents
+      .filter((row) => row.sequence <= cutoff.throughEventSequence)
+      .map((row) => row.envelope),
+    playerNames,
+    transcriptRows: projection.huddleTranscriptRows.filter(
+      (row) => row.entrySequence !== null && row.entrySequence <= cutoff.throughTranscriptSequence,
+    ),
+    consequencesByAllianceId: new Map(),
+  });
+  return {
+    ok: true,
+    schemaVersion: 1,
+    game: projection.game,
+    players: projection.players,
+    allianceFacts: facts,
+    availability: {
+      status: "available",
+      eventLogStatus: projection.eventLogStatus,
+      transcriptStatus: facts.huddles.some((huddle) => huddle.messages.length > 0) ? "available" : "not_available",
+      diagnostics: [
+        ...projection.eventDiagnostics.map((diagnostic) => ({
+          code: "event_log_diagnostic",
+          severity: "warning" as const,
+          message: JSON.stringify(diagnostic),
+        })),
+        ...(facts.huddles.length > 0 && facts.huddles.every((huddle) => huddle.messages.length === 0)
+          ? [{
+            code: "missing_huddle_chat",
+            severity: "info" as const,
+            message: "Alliance huddle sessions were recorded, but no persisted huddle transcript rows were available.",
+          }]
+          : []),
+      ],
+    },
+  };
+}
+
+/**
+ * Builds the compact cutoff-aware alliance projection for a completed public
+ * Influence game so replay viewers stepping through `throughEventSequence` and
+ * `throughTranscriptSequence` execute zero PostgreSQL queries.
+ */
+export async function buildCompletedGameAlliancesPlaybackProjection(
+  db: PublicAllianceDB,
+  idOrSlug: string,
+): Promise<{ payload: CompletedGameAlliancesPlaybackProjection | null; shouldCache: boolean }> {
+  const game = await loadGame(db, idOrSlug);
+  if (!game || game.status !== "completed") {
+    return { payload: null, shouldCache: false };
+  }
+  const [players, eventRead, transcriptRows, terminalResult] = await Promise.all([
+    loadPlayers(db, game.id),
+    getPersistedGameEvents(db, game.id),
+    loadHuddleTranscriptRows(db, game.id),
+    db
+      .select({ winnerId: schema.gameResults.winnerId, roundsPlayed: schema.gameResults.roundsPlayed })
+      .from(schema.gameResults)
+      .where(eq(schema.gameResults.gameId, game.id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+  ]);
+  const consequencesByAllianceId = await loadPublicAllianceConsequences(db, game, players, terminalResult, eventRead);
+  const playerNames = playerNameMap(players);
+  const allianceEvents = eventRead.events
+    .filter((row) => ALLIANCE_EVENT_TYPES.has(row.envelope.type))
+    .map((row) => ({ sequence: row.sequence, envelope: row.envelope }));
+  const huddleTranscriptRows: HuddleTranscriptProjectionRow[] = transcriptRows.map((row) => ({
+    id: row.id,
+    entrySequence: row.entrySequence,
+    round: row.round,
+    phase: row.phase,
+    fromPlayerId: row.fromPlayerId,
+    toPlayerIds: row.toPlayerIds,
+    text: row.text,
+    timestamp: row.timestamp,
+  }));
+  const unfilteredFacts = buildPublicAllianceFacts({
+    events: allianceEvents.map((row) => row.envelope),
+    playerNames,
+    transcriptRows: huddleTranscriptRows,
+    consequencesByAllianceId,
+  });
+  const gameSummary = {
+    id: game.id,
+    slug: game.slug,
+    status: game.status,
+    createdAt: game.createdAt,
+    ...(game.startedAt && { startedAt: game.startedAt }),
+    ...(game.endedAt && { endedAt: game.endedAt }),
+  };
+  const playerReads = players.map((player) => playerRead(player, playerNames));
+  const unfilteredResult: Extract<PublicAllianceReadResult, { ok: true }> = {
+    ok: true,
+    schemaVersion: 1,
+    game: gameSummary,
+    players: playerReads,
+    allianceFacts: unfilteredFacts,
+    availability: {
+      status: "available",
+      eventLogStatus: eventRead.status,
+      transcriptStatus: unfilteredFacts.huddles.some((huddle) => huddle.messages.length > 0) ? "available" : "not_available",
+      diagnostics: [
+        ...eventRead.diagnostics.map((diagnostic) => ({
+          code: "event_log_diagnostic",
+          severity: "warning" as const,
+          message: JSON.stringify(diagnostic),
+        })),
+        ...(unfilteredFacts.huddles.length > 0 && unfilteredFacts.huddles.every((huddle) => huddle.messages.length === 0)
+          ? [{
+            code: "missing_huddle_chat",
+            severity: "info" as const,
+            message: "Alliance huddle sessions were recorded, but no persisted huddle transcript rows were available.",
+          }]
+          : []),
+      ],
+    },
+  };
+
+  return {
+    payload: {
+      game: gameSummary,
+      players: playerReads,
+      playerNames: Object.fromEntries(playerNames.entries()),
+      eventLogStatus: eventRead.status,
+      eventDiagnostics: eventRead.diagnostics,
+      allianceEvents,
+      huddleTranscriptRows,
+      unfilteredResult,
+    },
+    shouldCache: true,
+  };
+}
+
 function buildPublicAllianceFacts(params: {
   events: readonly CanonicalGameEvent[];
   playerNames: Map<string, string>;
-  transcriptRows: readonly TranscriptRow[];
+  transcriptRows: readonly HuddleTranscriptProjectionRow[];
   consequencesByAllianceId: ReadonlyMap<string, PublicAllianceConsequenceRead[]>;
 }): PublicAllianceFactsRead {
   const proposalByLineageId = new Map<string, PublicAllianceProposalRead>();
@@ -467,7 +645,7 @@ function proposalReadFromLineage(
 }
 
 function huddleMessagesForSession(
-  rows: readonly TranscriptRow[],
+  rows: readonly HuddleTranscriptProjectionRow[],
   session: { round: number; window: string; speakerIds: string[] },
   playerNames: Map<string, string>,
 ): PublicAllianceHuddleRead["messages"] {
