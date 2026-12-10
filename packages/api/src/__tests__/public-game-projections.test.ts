@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import sharp from "sharp";
 import {
   DEFAULT_MODEL_CATALOG_ID,
@@ -494,6 +494,29 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         .where(eq(schema.games.id, GAME_UUID));
       const wolf = await createCompletedPublicWerewolfGame();
 
+      // Strip personaKey & avatarUrl on one opening Werewolf player to exercise negative
+      // (portrait: null, body: null) character slot pre-warming during backfill.
+      const wolfStartRows = await db
+        .select()
+        .from(schema.werewolfEvents)
+        .where(and(eq(schema.werewolfEvents.gameId, wolf.id), eq(schema.werewolfEvents.sequence, 1)));
+      const wolfStartEvent = wolfStartRows[0]!.event;
+      if (wolfStartEvent.type !== "werewolf.started") throw new Error("Expected werewolf.started");
+      const nullArtPlayer = wolfStartEvent.payload.players[0]!;
+      const strippedStartEvent = {
+        ...wolfStartEvent,
+        payload: {
+          ...wolfStartEvent.payload,
+          players: wolfStartEvent.payload.players.map((p, idx) =>
+            idx === 0 ? { ...p, personaKey: undefined, avatarUrl: null } : p,
+          ),
+        },
+      };
+      await db
+        .update(schema.werewolfEvents)
+        .set({ event: strippedStartEvent })
+        .where(and(eq(schema.werewolfEvents.gameId, wolf.id), eq(schema.werewolfEvents.sequence, 1)));
+
       const summary = await runBackfillPublicProjections(db, { store });
       expect(summary.core.updatedKeys).toBeGreaterThan(0);
       expect(summary.games.entriesWritten).toBe(2);
@@ -558,6 +581,8 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/thinking?audience=omniscient&cursor=${sampleCue.cursor}`, 200],
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/decisions?audience=mystery&cursor=${sampleCue.cursor}&actorId=${encodeURIComponent(sampleActorId)}`, 200],
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/decisions?audience=omniscient&cursor=${sampleCue.cursor}&actorId=${encodeURIComponent(sampleActorId)}`, 200],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(nullArtPlayer.id)}`, 404],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(nullArtPlayer.id)}?image=body`, 404],
         [createHouseShareRoutes(zeroDb, wakeOpts), "/api/share-links/G2kM9pQ3rT", 200],
         [createAgentProfileRoutes(zeroDb, wakeOpts), `/api/agent-profiles/images/${publicRef.sha256}`, 200],
       ] as const) {

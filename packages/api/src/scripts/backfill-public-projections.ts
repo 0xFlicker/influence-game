@@ -672,24 +672,64 @@ export async function runBackfillPublicProjections(
           }
 
           const episode = episodes.get(game.id);
-          if (game.gameKind === "werewolf" && episode && episode.cast.length > 0) {
+          const werewolfCast =
+            game.gameKind === "werewolf"
+              ? (episode?.cast.length ? episode.cast : (castByGame.get(game.id) ?? []))
+              : [];
+          if (werewolfCast.length > 0) {
             const charMap: Record<string, { portrait?: unknown; body?: unknown }> = {};
-            for (const member of episode.cast) {
-              const portrait = await resolvePublicWerewolfCharacter(db, game.id, member.id, "portrait");
-              const body = await resolvePublicWerewolfCharacter(db, game.id, member.id, "body");
-              if (portrait || body) {
-                charMap[member.id] = { portrait: portrait ?? null, body: body ?? null };
+            for (const member of werewolfCast) {
+              const entry: { portrait?: unknown; body?: unknown } = {};
+              for (const imageKind of ["portrait", "body"] as const) {
+                try {
+                  const resolved = await resolvePublicWerewolfCharacter(db, game.id, member.id, imageKind);
+                  entry[imageKind] = resolved ?? null;
+                } catch {
+                  // Transient asset read error: leave uncached instead of pinning a false 404.
+                }
+              }
+              if (Object.keys(entry).length > 0) {
+                charMap[member.id] = entry;
               }
             }
             if (Object.keys(charMap).length > 0) {
-              await mergeCompletedGameViewMapProjection(
+              const written = await mergeCompletedGameViewMapProjection<{ portrait?: unknown; body?: unknown }>(
                 db,
                 game,
                 "werewolf-characters",
-                (existing) => ({ ...existing, ...charMap }),
+                async (existing, tx) => {
+                  let changed = false;
+                  const merged: Record<string, { portrait?: unknown; body?: unknown }> = { ...existing };
+                  for (const [memberId, nextEntry] of Object.entries(charMap)) {
+                    const current = { ...(merged[memberId] ?? {}) };
+                    let memberChanged = false;
+                    for (const imageKind of ["portrait", "body"] as const) {
+                      if (!Object.hasOwn(nextEntry, imageKind)) continue;
+                      const value = nextEntry[imageKind];
+                      if (Object.hasOwn(current, imageKind)) {
+                        // Never clobber an existing positive entry with null.
+                        if (current[imageKind] !== null || value === null) continue;
+                      }
+                      if (value === null) {
+                        try {
+                          if (await resolvePublicWerewolfCharacter(tx, game.id, memberId, imageKind)) continue;
+                        } catch {
+                          continue;
+                        }
+                      }
+                      current[imageKind] = value;
+                      memberChanged = true;
+                    }
+                    if (memberChanged) {
+                      merged[memberId] = current;
+                      changed = true;
+                    }
+                  }
+                  return changed ? merged : null;
+                },
                 storeOptions,
               );
-              summary.games.werewolfCharMaps += 1;
+              if (written) summary.games.werewolfCharMaps += 1;
             }
           }
 
