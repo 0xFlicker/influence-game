@@ -561,12 +561,6 @@
           "game": {
             "type": "object",
             "properties": {
-              "id": {
-                "type": "string"
-              },
-              "slug": {
-                "type": "string"
-              },
               "gameKind": {
                 "enum": [
                   "influence",
@@ -581,6 +575,15 @@
                 "type": "string"
               },
               "href": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "slug": {
                 "type": "string"
               }
             },
@@ -1543,12 +1546,6 @@
           "game": {
             "type": "object",
             "properties": {
-              "id": {
-                "type": "string"
-              },
-              "slug": {
-                "type": "string"
-              },
               "gameKind": {
                 "enum": [
                   "influence",
@@ -1563,6 +1560,15 @@
                 "type": "string"
               },
               "href": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "slug": {
                 "type": "string"
               }
             },
@@ -6438,12 +6444,6 @@
           "game": {
             "type": "object",
             "properties": {
-              "id": {
-                "type": "string"
-              },
-              "slug": {
-                "type": "string"
-              },
               "gameKind": {
                 "enum": [
                   "influence",
@@ -6458,6 +6458,15 @@
                 "type": "string"
               },
               "href": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "slug": {
                 "type": "string"
               }
             },
@@ -6543,12 +6552,6 @@
           "game": {
             "type": "object",
             "properties": {
-              "id": {
-                "type": "string"
-              },
-              "slug": {
-                "type": "string"
-              },
               "gameKind": {
                 "enum": [
                   "influence",
@@ -6563,6 +6566,15 @@
                 "type": "string"
               },
               "href": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "slug": {
                 "type": "string"
               }
             },
@@ -7059,6 +7071,9 @@
                         "type": "string"
                       },
                       "slug": {
+                        "type": "string"
+                      },
+                      "title": {
                         "type": "string"
                       },
                       "status": {
@@ -10424,12 +10439,6 @@
           "game": {
             "type": "object",
             "properties": {
-              "id": {
-                "type": "string"
-              },
-              "slug": {
-                "type": "string"
-              },
               "gameKind": {
                 "enum": [
                   "influence",
@@ -10444,6 +10453,15 @@
                 "type": "string"
               },
               "href": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "slug": {
                 "type": "string"
               }
             },
@@ -11942,12 +11960,6 @@
             "items": {
               "type": "object",
               "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "slug": {
-                  "type": "string"
-                },
                 "gameKind": {
                   "enum": [
                     "influence",
@@ -11962,6 +11974,15 @@
                   "type": "string"
                 },
                 "href": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "slug": {
                   "type": "string"
                 }
               },

@@ -19,6 +19,7 @@ import {
   type PersistedGameEventsRead,
 } from "./game-event-read-model.js";
 import { replayPersistedGameProjection } from "./game-projection-read-model.js";
+import { normalizeGameTitle, readHouseGameTitles } from "./house-game-access.js";
 
 const DEFAULT_AGENT_GAME_LIMIT = 20;
 const MAX_AGENT_GAME_LIMIT = 100;
@@ -47,6 +48,7 @@ export interface PostgameGameReadOptions {
 export interface PostgameGameMetadata {
   id: string;
   slug?: string;
+  title?: string;
   status: GameStatus;
   trackType: string;
   startedAt?: string;
@@ -121,6 +123,7 @@ export interface ListAgentGamesInput {
 export type PostgameAgentGameRow = {
   gameId: string;
   slug?: string;
+  title?: string;
   status: GameStatus;
   trackType: string;
   startedAt?: string;
@@ -164,7 +167,9 @@ export type PostgameAgentGamesResult =
 type GameRow = Pick<
   typeof schema.games.$inferSelect,
   "id" | "slug" | "status" | "trackType" | "startedAt" | "endedAt"
->;
+> & {
+  episodeTitle?: string | null;
+};
 type PlayerRow = Pick<
   typeof schema.gamePlayers.$inferSelect,
   "id" | "gameId" | "userId" | "agentProfileId" | "persona"
@@ -289,7 +294,13 @@ export async function listPostgameAgentGames(
           trackType: schema.games.trackType,
           startedAt: schema.games.startedAt,
           endedAt: schema.games.endedAt,
-        }).from(schema.games).where(inArray(schema.games.id, gameIds)),
+          episodeTitle: schema.gameEpisodePresentations.title,
+        }).from(schema.games)
+          .leftJoin(
+            schema.gameEpisodePresentations,
+            eq(schema.gameEpisodePresentations.gameId, schema.games.id),
+          )
+          .where(inArray(schema.games.id, gameIds)),
         db.select({
           id: schema.gamePlayers.id,
           gameId: schema.gamePlayers.gameId,
@@ -353,6 +364,7 @@ export async function listPostgameAgentGames(
     games.push({
       gameId: analysis.game.id,
       ...(analysis.game.slug && { slug: analysis.game.slug }),
+      ...(analysis.game.title && { title: analysis.game.title }),
       status: analysis.game.status,
       trackType: analysis.game.trackType,
       ...(analysis.game.startedAt && { startedAt: analysis.game.startedAt }),
@@ -480,10 +492,13 @@ async function loadPostgameAnalysis(
     };
   }
 
-  const [players, terminalResult, persistedEvents] = await Promise.all([
+  const [players, terminalResult, persistedEvents, resolvedTitle] = await Promise.all([
     options.preloaded?.players !== undefined ? Promise.resolve(options.preloaded.players) : loadPlayers(db, game.id),
     options.preloaded?.terminalResult !== undefined ? Promise.resolve(options.preloaded.terminalResult) : loadTerminalResult(db, game.id),
     options.preloaded?.persistedEvents !== undefined ? Promise.resolve(options.preloaded.persistedEvents) : getPersistedGameEvents(db, game.id),
+    game.episodeTitle !== undefined
+      ? Promise.resolve(normalizeGameTitle(game.episodeTitle))
+      : readHouseGameTitles(db, [game.id]).then((titles) => titles.get(game.id)),
   ]);
   const persistedProjection = replayPersistedGameProjection(persistedEvents, { collectRoundSnapshots: true });
   const playerNames = playerNameMap(players);
@@ -522,6 +537,7 @@ async function loadPostgameAnalysis(
     game: {
       id: game.id,
       ...(game.slug && { slug: game.slug }),
+      ...(resolvedTitle && { title: resolvedTitle }),
       status: game.status,
       trackType: game.trackType,
       ...(game.startedAt && { startedAt: game.startedAt }),
@@ -542,8 +558,13 @@ async function loadGame(db: PostgameDB, idOrSlug: string): Promise<GameRow | nul
       trackType: schema.games.trackType,
       startedAt: schema.games.startedAt,
       endedAt: schema.games.endedAt,
+      episodeTitle: schema.gameEpisodePresentations.title,
     })
     .from(schema.games)
+    .leftJoin(
+      schema.gameEpisodePresentations,
+      eq(schema.gameEpisodePresentations.gameId, schema.games.id),
+    )
     .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
     .limit(1))[0] ?? null;
 }

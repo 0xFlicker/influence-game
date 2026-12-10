@@ -16,6 +16,7 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { ProductionGameMcpReadModel } from "../game-mcp/read-model.js";
+import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
 import { PrivateTraceReadModel } from "../services/private-trace-read-model.js";
 import {
   PRIVATE_TRACE_CONTENT_TYPE,
@@ -3529,6 +3530,90 @@ describe("ProductionGameMcpReadModel match manifest (U6)", () => {
       { userId: "", authProfile: "subject" },
     );
     expect(result).toMatchObject({ ok: false, status: "not_accessible" });
+  });
+
+  test("includes human-friendly episode titles on MCP game reads when available", async () => {
+    const gameId = await insertGame(db, {
+      slug: "championship-00000000-0000-0000-0000-000000000001",
+      status: "completed",
+      config: { visibility: "public" },
+    });
+    const ownerEpoch = await insertOwner(db, gameId);
+    const events = withRetrospective(withJuryWinner(createResolvedRoundCanonicalEventFixture(gameId), "mira"));
+    await appendGameEvents(db, { gameId, ownerEpoch, events });
+    await db.insert(schema.gameEpisodePresentations).values({
+      gameId,
+      title: "Lanterns in the Grand Hall",
+      status: "ready",
+    });
+
+    const readModel = new ProductionGameMcpReadModel(db);
+    const catalog = await readModel.listGames(PRODUCER_ACCESS, 20, "public");
+    expect(catalog.games.find((g) => g.id === gameId)?.title).toBe("Lanterns in the Grand Hall");
+
+    const roundFacts = await readModel.readRoundFacts({ gameIdOrSlug: gameId, round: 1 }, PRODUCER_ACCESS);
+    expect(roundFacts.game.title).toBe("Lanterns in the Grand Hall");
+
+    const brief = await readModel.readGameBrief({ gameIdOrSlug: gameId }, PRODUCER_ACCESS);
+    expect(brief.ok).toBe(true);
+    if (brief.ok) expect(brief.game.title).toBe("Lanterns in the Grand Hall");
+
+    const jury = await readModel.readJuryBreakdown({ gameIdOrSlug: gameId }, PRODUCER_ACCESS);
+    expect(jury.ok).toBe(true);
+    if (jury.ok) expect(jury.game.title).toBe("Lanterns in the Grand Hall");
+
+    const turningPoints = await readModel.readGameTurningPoints({ gameIdOrSlug: gameId }, PRODUCER_ACCESS);
+    expect(turningPoints.ok).toBe(true);
+    if (turningPoints.ok) expect(turningPoints.game.title).toBe("Lanterns in the Grand Hall");
+
+    const untitledId = await insertGame(db, {
+      slug: "untitled-replay-slug",
+      status: "in_progress",
+    });
+    const server = new ProductionGameMcpJsonRpcServer(readModel, db, async () => ({
+      clientScopes: ["games:read", "producer"],
+      hasProducerRole: true,
+    }));
+    const replayAuth = {
+      userId: PRODUCER_ACCESS.userId,
+      clientId: "test-client",
+      resource: "http://127.0.0.1:3000/mcp",
+      scope: "producer",
+      scopes: ["producer" as const],
+      authProfile: "producer" as const,
+      expiresAt: 1_800_000_000,
+    };
+    const titledReplay = await server.handle({
+      jsonrpc: "2.0",
+      id: "replay-titled",
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: { gameIdOrSlug: gameId } },
+    }, replayAuth);
+    expect(titledReplay?.error).toBeUndefined();
+    expect((titledReplay?.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
+      mode: "game",
+      game: {
+        id: gameId,
+        slug: "championship-00000000-0000-0000-0000-000000000001",
+        title: "Lanterns in the Grand Hall",
+      },
+    });
+
+    const untitledReplay = await server.handle({
+      jsonrpc: "2.0",
+      id: "replay-untitled",
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: { gameIdOrSlug: untitledId } },
+    }, replayAuth);
+    expect(untitledReplay?.error).toBeUndefined();
+    expect((untitledReplay?.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
+      mode: "game",
+      game: {
+        id: untitledId,
+        slug: "untitled-replay-slug",
+        title: "untitled-replay-slug",
+      },
+    });
   });
 });
 

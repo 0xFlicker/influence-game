@@ -191,7 +191,9 @@ export function AlliancesView({
   const huddles = asArray(factsRec.huddles)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
-  const slug = asString(asRecord(data.game)?.slug) ?? asString(data.gameSlug) ?? "";
+  const gameRec = asRecord(data.game);
+  const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? "";
+  const gameTitle = asString(gameRec?.title);
 
   return (
     <div className="stack">
@@ -200,6 +202,7 @@ export function AlliancesView({
           <h2 className="section-title">
             {playerName ? `${playerName} — Alliances & Huddles` : "Alliances & Huddles"}
           </h2>
+          {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
           {availabilityStatus && availabilityStatus !== "available" ? (
             <span className="pill pill-warning">{availabilityStatus.replace(/_/g, " ")}</span>
           ) : null}
@@ -356,6 +359,56 @@ export function AlliancesView({
   );
 }
 
+function formatTimelineEventSummary(
+  type: string,
+  round: number | undefined,
+  phase: string | undefined,
+  payload: Record<string, unknown> | null,
+): string {
+  const direct =
+    asString(payload?.summary)
+    ?? asString(payload?.message)
+    ?? asString(payload?.text);
+  if (direct) return direct;
+
+  if (type === "game.phase_entered") {
+    const nextPhase = asString(payload?.phase) ?? phase;
+    const label = nextPhase ? nextPhase.replace(/_/g, " ") : "next phase";
+    return `Entered ${label}${round !== undefined ? ` (Round ${round})` : ""}`;
+  }
+  const actor =
+    asString(payload?.actorName)
+    ?? asString(payload?.voterName)
+    ?? asString(asRecord(payload?.voter)?.name)
+    ?? asString(payload?.playerName)
+    ?? asString(asRecord(payload?.player)?.name);
+  const target =
+    asString(payload?.targetName)
+    ?? asString(asRecord(payload?.target)?.name)
+    ?? asString(payload?.eliminatedName)
+    ?? asString(asRecord(payload?.eliminated)?.name);
+  if (type === "player.eliminated" && (target || actor)) {
+    return `${target ?? actor} eliminated`;
+  }
+  if (type === "format.selected") {
+    const format = asString(payload?.formatName) ?? asString(payload?.formatId) ?? asString(payload?.selectedFormat);
+    if (format) return `${actor ? `${actor} chose ` : "Selected "}${format.replace(/_/g, " ")}`;
+  }
+  if (type === "format.ballot_cast" || type === "council.vote_cast" || type === "endgame.elimination_vote_cast" || type === "jury.vote_cast") {
+    const polarity = asString(payload?.polarity);
+    if (actor && target) return `${actor} voted${polarity ? ` (${polarity})` : ""} for ${target}`;
+    if (target) return `Vote for ${target}`;
+  }
+  const allianceName = asString(payload?.allianceName) ?? asString(payload?.name);
+  if (type.startsWith("alliance.") && allianceName) {
+    return `${type.slice("alliance.".length).replace(/_/g, " ")}: ${allianceName}`;
+  }
+  if (actor && target) return `${actor} → ${target}`;
+  if (actor) return actor;
+  if (target) return target;
+  return type.replace(/[._]/g, " ");
+}
+
 export function TimelineView({
   data,
   nav,
@@ -369,7 +422,9 @@ export function TimelineView({
     asString(rawPlayer)
     ?? asString(asRecord(rawPlayer)?.name)
     ?? "Player";
-  const slug = asString(asRecord(data.game)?.slug) ?? asString(data.gameSlug) ?? "";
+  const gameRec = asRecord(data.game);
+  const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? "";
+  const gameTitle = asString(gameRec?.title);
   const events = asArray(canonicalRec?.events ?? data.events)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
@@ -380,6 +435,7 @@ export function TimelineView({
         <div className="row">
           <h2 className="section-title">{player} — Event Timeline</h2>
           <span className="pill">{events.length} events</span>
+          {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
         </div>
         {slug && nav.features.canCallTools ? (
           <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
@@ -393,7 +449,8 @@ export function TimelineView({
           <p className="muted">No timeline events found for {player}.</p>
         </div>
       ) : (
-        <div className="card">
+        <div className="card stack">
+          {slug ? <span className="subtle">Click any row to open the replay at that event sequence</span> : null}
           <div className="data-table-wrap">
             <table className="data-table">
               <thead>
@@ -416,23 +473,19 @@ export function TimelineView({
                     ?? asString(evt.type)
                     ?? asString(innerEvent?.type)
                     ?? "event";
-                  const matchSources = asArray(evt.matchSources).filter((s): s is string => typeof s === "string");
                   const summary =
                     asString(evt.summary)
                     ?? asString(evt.text)
                     ?? asString(innerEvent?.summary)
                     ?? asString(innerEvent?.text)
-                    ?? asString(innerPayload?.summary)
-                    ?? asString(innerPayload?.message)
-                    ?? asString(innerPayload?.text)
-                    ?? (matchSources.length > 0 ? matchSources.join(", ") : "");
+                    ?? formatTimelineEventSummary(type, round, phase, innerPayload);
                   return (
                     <tr
                       key={seq ?? idx}
                       className={slug && seq !== undefined ? "clickable-row" : undefined}
                       onClick={() => {
                         if (slug && seq !== undefined) {
-                          void nav.openReplay({ slug, sequence: seq, gameKind: "influence" });
+                          void nav.openReplay({ slug, title: gameTitle, sequence: seq, gameKind: "influence" });
                         }
                       }}
                     >

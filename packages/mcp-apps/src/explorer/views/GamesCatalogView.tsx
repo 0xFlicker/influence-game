@@ -94,10 +94,13 @@ export function GamesCatalogView({
                   <span className={statusPillClass(status)}>{status.replace(/_/g, " ")}</span>
                 </div>
                 <div>
-                  <strong style={{ fontSize: "14px", display: "block" }}>{title}</strong>
-                  <span className="subtle">
-                    {[slug !== title ? slug : null, createdAt].filter(Boolean).join(" · ")}
-                  </span>
+                  <strong
+                    style={{ fontSize: "14px", display: "block" }}
+                    title={slug !== title ? `${title} (${slug})` : title}
+                  >
+                    {title}
+                  </strong>
+                  {createdAt ? <span className="subtle">{createdAt}</span> : null}
                 </div>
                 <div className="row">
                   {nav.features.canCallTools ? (

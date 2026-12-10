@@ -1,115 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHouseMcpApp, type McpToolCallResult } from "../shared/mcp-client.js";
-import { asArray, asRecord, asString, formatGameKind, statusPillClass } from "../shared/data-helpers.js";
-
-interface PlaybackCutItem {
-  id: string;
-  title: string;
-  angle?: string;
-}
-
-interface PlaybackRecentGame {
-  slug: string;
-  title: string;
-  gameKind: "influence" | "werewolf";
-  status: string;
-}
-
-interface PlaybackPayload {
-  mode: "game" | "featured" | "unavailable";
-  webOrigin: string;
-  embedUrl: string;
-  canonicalUrl: string;
-  message?: string;
-  game?: {
-    id: string;
-    slug: string;
-    title: string;
-    gameKind: "influence" | "werewolf";
-    status: string;
-    visibility: string;
-  };
-  audience?: string;
-  activeCutId?: string;
-  cuts: PlaybackCutItem[];
-  recentGames: PlaybackRecentGame[];
-}
-
-function parsePlaybackPayload(structured: unknown): PlaybackPayload | null {
-  const rec = asRecord(structured);
-  if (!rec) return null;
-
-  const mode = rec.mode === "game" || rec.mode === "featured" || rec.mode === "unavailable"
-    ? rec.mode
-    : null;
-  if (!mode) return null;
-
-  const webOrigin = asString(rec.webOrigin) ?? "https://thehouse.game";
-  const embedUrl = asString(rec.embedUrl) ?? `${webOrigin}/embed/mcp/featured`;
-  const canonicalUrl = asString(rec.canonicalUrl) ?? `${webOrigin}/games`;
-
-  const gameRec = asRecord(rec.game);
-  const game = gameRec && asString(gameRec.slug)
-    ? {
-        id: asString(gameRec.id) ?? asString(gameRec.slug) ?? "",
-        slug: asString(gameRec.slug) ?? "",
-        title: asString(gameRec.title) ?? asString(gameRec.slug) ?? "House Match",
-        gameKind: (gameRec.gameKind === "werewolf" ? "werewolf" : "influence") as "influence" | "werewolf",
-        status: asString(gameRec.status) ?? "completed",
-        visibility: asString(gameRec.visibility) ?? "public",
-      }
-    : undefined;
-
-  const cuts: PlaybackCutItem[] = asArray(rec.cuts)
-    .map((item): PlaybackCutItem | null => {
-      const cutRec = asRecord(item);
-      const id = asString(cutRec?.id);
-      const title = asString(cutRec?.title);
-      if (!id || !title) return null;
-      const angle = asString(cutRec?.angle);
-      return { id, title, ...(angle !== undefined ? { angle } : {}) };
-    })
-    .filter((item): item is PlaybackCutItem => item !== null);
-
-  const recentGames: PlaybackRecentGame[] = asArray(rec.recentGames)
-    .map(item => {
-      const g = asRecord(item);
-      const slug = asString(g?.slug);
-      if (!slug) return null;
-      return {
-        slug,
-        title: asString(g?.title) ?? slug,
-        gameKind: (g?.gameKind === "werewolf" ? "werewolf" : "influence") as "influence" | "werewolf",
-        status: asString(g?.status) ?? "completed",
-      };
-    })
-    .filter((item): item is PlaybackRecentGame => item !== null);
-
-  return {
-    mode,
-    webOrigin,
-    embedUrl,
-    canonicalUrl,
-    message: asString(rec.message),
-    game,
-    audience: asString(rec.audience),
-    activeCutId: asString(rec.activeCutId),
-    cuts,
-    recentGames,
-  };
-}
-
-function withThemeParam(rawUrl: string, theme: "light" | "dark"): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (!parsed.searchParams.has("theme")) {
-      parsed.searchParams.set("theme", theme);
-    }
-    return parsed.toString();
-  } catch {
-    return rawUrl;
-  }
-}
+import { asRecord, formatGameKind, statusPillClass } from "../shared/data-helpers.js";
+import { buildPlaybackMatchContext } from "../shared/model-context.js";
+import {
+  isFrameOriginDenied,
+  parsePlaybackPayload,
+  withThemeParam,
+  type PlaybackPayload,
+} from "../shared/playback-helpers.js";
 
 export function PlaybackApp() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -201,17 +99,15 @@ export function PlaybackApp() {
   const handleAttachContext = useCallback(async () => {
     if (!payload?.game) return;
     const activeCut = payload.cuts.find(c => c.id === activeCutId);
-    const label = activeCut
-      ? `${payload.game.title} — ${activeCut.title}`
-      : `${payload.game.title} (${formatGameKind(payload.game.gameKind)})`;
-    const detailLines = [
-      `House Match: ${payload.game.title} (${payload.game.slug})`,
-      `Game Kind: ${payload.game.gameKind} | Status: ${payload.game.status}`,
-      ...(payload.audience ? [`Audience: ${payload.audience}`] : []),
-      ...(activeCut ? [`Selected House Cut: ${activeCut.title} (${activeCut.id})`] : []),
-      `Canonical URL: ${payload.canonicalUrl}`,
-    ];
-    const ok = await mcp.updateContext(label, detailLines.join("\n"));
+    const built = buildPlaybackMatchContext({
+      game: payload.game,
+      audience: payload.audience,
+      embedUrl: payload.embedUrl,
+      canonicalUrl: payload.canonicalUrl,
+      activeCut,
+      cuts: payload.cuts,
+    });
+    const ok = await mcp.updateContext(built.label, built.text, built.structuredContent);
     if (ok) setContextAttached(true);
   }, [payload, activeCutId, mcp]);
 
@@ -223,17 +119,7 @@ export function PlaybackApp() {
   const sandboxCsp = mcp.app?.getHostCapabilities()?.sandbox?.csp;
   const hostDeniedFraming = useMemo(() => {
     if (!payload || payload.mode === "unavailable" || !sandboxCsp) return false;
-    const allowedFrames = sandboxCsp.frameDomains;
-    if (!Array.isArray(allowedFrames)) return false;
-    const normalize = (value: string) => {
-      try {
-        return new URL(value).origin;
-      } catch {
-        return value.replace(/\/+$/, "");
-      }
-    };
-    const expectedOrigin = normalize(payload.webOrigin);
-    return !allowedFrames.some(domain => typeof domain === "string" && normalize(domain) === expectedOrigin);
+    return isFrameOriginDenied(payload.webOrigin, sandboxCsp.frameDomains);
   }, [payload, sandboxCsp]);
 
   if (mcp.connectionError) {
@@ -269,7 +155,10 @@ export function PlaybackApp() {
           <span className="brand-mark">
             {payload.game ? formatGameKind(payload.game.gameKind) : "The House"}
           </span>
-          <h1 className="playback-title">
+          <h1
+            className="playback-title"
+            title={payload.game ? payload.game.title : "Featured Replays"}
+          >
             {payload.game ? payload.game.title : "Featured Replays"}
           </h1>
           {payload.game ? (

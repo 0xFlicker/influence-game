@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { Window } from "happy-dom";
 import { EXPLORER_APP_HTML, PLAYBACK_APP_HTML } from "../index.js";
 import { detectExplorerView, extractErrorMessage, resolveSafeImageUrl } from "../shared/data-helpers.js";
+import { buildPlaybackMatchContext } from "../shared/model-context.js";
 import type { ExplorerNav } from "../explorer/types.js";
 import { RoundFactsView } from "../explorer/views/RoundFactsView.js";
+import { GamesCatalogView } from "../explorer/views/GamesCatalogView.js";
+import { ReplayView } from "../explorer/views/ReplayView.js";
 import { GameOverviewView } from "../explorer/views/GameOverviewView.js";
 import { JuryBreakdownView } from "../explorer/views/JuryBreakdownView.js";
 import { TurningPointsView } from "../explorer/views/TurningPointsView.js";
@@ -92,13 +95,14 @@ describe("compiled SEP-1865 MCP App bundles", () => {
       expect(html).not.toContain("access_token");
     }
     expect(PLAYBACK_APP_HTML).toContain("thehouse:embed:config");
-    expect(EXPLORER_APP_HTML).not.toContain("<iframe");
+    expect(EXPLORER_APP_HTML).toContain("thehouse:embed:config");
   });
 });
 
 describe("Explorer view detection & helpers", () => {
   test("maps canonical tool payloads to the right view", () => {
     expect(detectExplorerView({ collection: "public", games: [] })).toBe("catalog");
+    expect(detectExplorerView({ mode: "game", embedUrl: "https://thehouse.game/embed/mcp/games/g/replay", canonicalUrl: "https://thehouse.game/games/g/replay" })).toBe("replay");
     expect(detectExplorerView({ canonicalGameFacts: { roundFacts: { round: 2 } } })).toBe("round_facts");
     expect(detectExplorerView({ finalists: [], jurorVotes: [] })).toBe("jury_breakdown");
     expect(detectExplorerView({ jury: { perJurorVotes: [] } })).toBe("jury_breakdown");
@@ -188,37 +192,187 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(view.getByText("former ally")).toBeTruthy();
   });
 
-  test("TurningPointsView triggers replay handoff and context attachment", () => {
+  test("TurningPointsView triggers replay handoff and attaches rich context with replay coordinates and tool hints", async () => {
     const replays: unknown[] = [];
-    const contexts: Array<{ label: string; text: string }> = [];
+    const contexts: Array<{ label: string; text: string; structured?: Record<string, unknown> }> = [];
     const view = render(
       <TurningPointsView
         data={{
-          game: { slug: "neat-black-orb" },
+          game: { id: "g-orb", slug: "neat-black-orb", title: "Glass House Reckoning" },
           turningPoints: [
             {
               type: "alliance_member_cut",
-              round: 4,
-              sequence: 288,
+              round: 10,
               confidence: "high",
-              description: "Nova blindsided Vega at the Round 4 vote.",
-              players: [{ name: "Nova" }, { name: "Vega" }],
+              derivationMethod: "named_alliance_member_voted_to_eliminate",
+              description: "Violetta Ashcombe helped eliminate Velvet Marlowe after sharing The Standing Pair.",
+              players: [
+                { id: "p-violetta", name: "Violetta Ashcombe" },
+                { id: "p-velvet", name: "Velvet Marlowe" },
+              ],
+              criteria: {
+                eliminatedPlayerId: "p-velvet",
+                alliedVoterIds: ["p-violetta"],
+                allianceIds: ["a-standing-pair"],
+              },
+              evidence: {
+                factRefs: ["round:10:eliminated:p-velvet", "alliance:a-standing-pair"],
+                eventRefs: [
+                  {
+                    sequence: 288,
+                    eventType: "endgame.elimination_vote_cast",
+                    round: 10,
+                    players: [{ id: "p-violetta", name: "Violetta Ashcombe" }],
+                  },
+                  {
+                    sequence: 291,
+                    eventType: "player.eliminated",
+                    round: 10,
+                    players: [{ id: "p-velvet", name: "Velvet Marlowe" }],
+                  },
+                ],
+              },
             },
           ],
         }}
         nav={fakeNav({
           openReplay: async opts => { replays.push(opts); },
-          attachContext: async (label, text) => { contexts.push({ label, text }); return true; },
+          attachContext: async (label, text, structured) => {
+            contexts.push({ label, text, structured });
+            return true;
+          },
         })}
       />,
     );
 
     fireEvent.click(view.getByRole("button", { name: "Jump in Replay" }));
-    expect(replays).toEqual([{ slug: "neat-black-orb", gameKind: "influence", sequence: 288 }]);
+    expect(replays).toEqual([{
+      slug: "neat-black-orb",
+      title: "Glass House Reckoning",
+      gameKind: "influence",
+      sequence: 288,
+    }]);
 
-    fireEvent.click(view.getByRole("button", { name: "Ask about this" }));
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(view.getByRole("button", { name: "Attached ✓" })).toBeTruthy();
     expect(contexts).toHaveLength(1);
-    expect(contexts[0]?.label).toContain("R4");
+    const ctx = contexts[0]!;
+    expect(ctx.label).toContain("R10");
+    expect(ctx.label).toContain("seq 288");
+    expect(ctx.text).toContain("Glass House Reckoning (slug: neat-black-orb, id: g-orb)");
+    expect(ctx.text).toContain("Replay Position: event sequence 288 (evidence span: sequences 288–291)");
+    expect(ctx.text).toContain("#288 endgame.elimination_vote_cast R10, #291 player.eliminated R10");
+    expect(ctx.text).toContain("Replay URL: https://thehouse.game/games/neat-black-orb/replay/288");
+    expect(ctx.text).toContain("filter_events");
+    expect(ctx.text).toContain("read_round_facts");
+    expect(ctx.text).toContain("watch_game_replay");
+    expect(ctx.text).toContain("player_timeline");
+    expect(ctx.structured).toMatchObject({
+      kind: "turning_point",
+      round: 10,
+      sequence: 288,
+      sequenceRange: { from: 288, to: 291 },
+      replayUrl: "https://thehouse.game/games/neat-black-orb/replay/288",
+      game: { id: "g-orb", slug: "neat-black-orb", title: "Glass House Reckoning" },
+    });
+  });
+
+  test("Playback, RoundFacts, and JuryBreakdown attach actionable structured context", async () => {
+    const playbackCtx = buildPlaybackMatchContext({
+      game: {
+        id: "g-wolf",
+        slug: "championship-803aeb44",
+        title: "Calm Eyes, Hidden Patterns",
+        gameKind: "werewolf",
+        status: "completed",
+        visibility: "public",
+      },
+      audience: "mystery",
+      embedUrl: "https://thehouse.game/embed/mcp/games/championship-803aeb44/replay?audience=mystery&cursor=44&cut=cut-1",
+      canonicalUrl: "https://thehouse.game/games/championship-803aeb44/replay?audience=mystery&cursor=44",
+      activeCut: { id: "cut-1", title: "Night 2 Standstill", angle: "tension" },
+      cuts: [{ id: "cut-1", title: "Night 2 Standstill", angle: "tension" }],
+    });
+    expect(playbackCtx.text).toContain("Calm Eyes, Hidden Patterns (slug: championship-803aeb44, id: g-wolf)");
+    expect(playbackCtx.text).toContain("Replay Position: cursor 44");
+    expect(playbackCtx.text).toContain("Selected House Cut: Night 2 Standstill");
+    expect(playbackCtx.text).toContain("read_game_results");
+    expect(playbackCtx.structuredContent).toMatchObject({
+      kind: "playback_match",
+      replayPosition: { cursor: 44, cutId: "cut-1" },
+    });
+
+    const attached: Array<{ label: string; text: string; structured?: Record<string, unknown> }> = [];
+    const nav = fakeNav({
+      attachContext: async (label, text, structured) => {
+        attached.push({ label, text, structured });
+        return true;
+      },
+    });
+
+    const juryView = render(
+      <JuryBreakdownView
+        data={{
+          game: { id: "g-1", slug: "lazy-blue-spark", title: "Lanterns and Lies" },
+          jury: {
+            winner: { id: "p-v", name: "Violetta Ashcombe" },
+            finalVote: {
+              voteCounts: [
+                { player: { id: "p-v", name: "Violetta Ashcombe" }, votes: 4 },
+                { player: { id: "p-m", name: "Mireille" }, votes: 3 },
+              ],
+            },
+            perJurorVotes: [
+              { juror: { name: "Velvet Marlowe" }, finalist: { name: "Violetta Ashcombe" } },
+            ],
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(juryView.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(juryView.getByRole("button", { name: "Attached ✓" })).toBeTruthy();
+    expect(attached[0]?.text).toContain("Winner: Violetta Ashcombe");
+    expect(attached[0]?.text).toContain("Violetta Ashcombe: 4 (Winner) – Mireille: 3");
+    expect(attached[0]?.text).toContain("read_jury_breakdown");
+    expect(attached[0]?.structured).toMatchObject({ kind: "jury_breakdown", winner: "Violetta Ashcombe" });
+    juryView.unmount();
+
+    const roundView = render(
+      <RoundFactsView
+        data={{
+          game: { id: "g-1", slug: "lazy-blue-spark", title: "Lanterns and Lies", gameKernel: "format" },
+          canonicalGameFacts: {
+            roundFacts: {
+              round: 9,
+              phase: "resolution",
+              players: { alive: [], eliminated: [], shielded: [] },
+              format: {
+                formatName: "Vote Bomb",
+                empowered: { name: "Violetta Ashcombe" },
+                eliminated: { name: "Velvet Marlowe" },
+                acceptedBallots: [],
+                ballotPresentation: { status: "revealed", rollCall: [] },
+              },
+            },
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(roundView.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(roundView.getByRole("button", { name: "Attached ✓" })).toBeTruthy();
+    expect(attached[1]?.text).toContain("Round: 9 | Kernel: format | Format: Vote Bomb | Phase: resolution");
+    expect(attached[1]?.text).toContain("Empowered: Violetta Ashcombe");
+    expect(attached[1]?.text).toContain("Eliminated: Velvet Marlowe");
+    expect(attached[1]?.structured).toMatchObject({ kind: "round_facts", round: 9 });
+    roundView.unmount();
   });
 
   test("PlayerProfileView and LearningReviewView escape untrusted prose safely", () => {
@@ -853,5 +1007,197 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(liveInfView.getByText("live-inf-match")).toBeTruthy();
     expect(liveInfView.getByText("Let's compare notes.")).toBeTruthy();
     liveInfView.unmount();
+  });
+
+  test("renders human-friendly episode titles when available and falls back to slug cleanly", () => {
+    const replays: unknown[] = [];
+    const nav = fakeNav({
+      openReplay: async opts => { replays.push(opts); },
+    });
+
+    const catalogView = render(
+      <GamesCatalogView
+        data={{
+          collection: "public",
+          games: [
+            {
+              id: "f75efe94-5a91-4143-bdbf-5785022c3f0c",
+              slug: "championship-803aeb44-a1cf-4018-b5b9-9c7d8d5eb022-f75efe94-5a91-4143-bdbf-5785022c3f0c",
+              title: "Calm Eyes, Hidden Patterns",
+              gameKind: "werewolf",
+              status: "completed",
+              createdAt: "2026-11-19T12:00:00.000Z",
+              href: "/games/championship-803aeb44-a1cf-4018-b5b9-9c7d8d5eb022-f75efe94-5a91-4143-bdbf-5785022c3f0c",
+            },
+            {
+              id: "g-waiting",
+              slug: "grim-navy-gem",
+              gameKind: "influence",
+              status: "waiting",
+              createdAt: "2026-11-28T12:00:00.000Z",
+              href: "/games/grim-navy-gem",
+            },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+
+    expect(catalogView.getByText("Calm Eyes, Hidden Patterns")).toBeTruthy();
+    expect(catalogView.queryByText(/championship-803aeb44/)).toBeNull();
+    expect(catalogView.getByText("grim-navy-gem")).toBeTruthy();
+    const watchButtons = catalogView.getAllByRole("button", { name: "Watch Replay" });
+    fireEvent.click(watchButtons[0]!);
+    expect(replays[0]).toMatchObject({
+      slug: "championship-803aeb44-a1cf-4018-b5b9-9c7d8d5eb022-f75efe94-5a91-4143-bdbf-5785022c3f0c",
+      title: "Calm Eyes, Hidden Patterns",
+      gameKind: "werewolf",
+    });
+    catalogView.unmount();
+
+    const juryView = render(
+      <JuryBreakdownView
+        data={{
+          game: { slug: "championship-1234", title: "Lanterns and Lies" },
+          finalists: [{ name: "Nova", votes: 5, winner: true }],
+          jurorVotes: [],
+        }}
+        nav={nav}
+      />,
+    );
+    expect(juryView.getByText("Lanterns and Lies")).toBeTruthy();
+    expect(juryView.queryByText("championship-1234")).toBeNull();
+    fireEvent.click(juryView.getByRole("button", { name: "Watch Replay" }));
+    expect(replays[1]).toMatchObject({ slug: "championship-1234", title: "Lanterns and Lies" });
+    juryView.unmount();
+
+    const roundView = render(
+      <RoundFactsView
+        data={{
+          game: { slug: "championship-1234", title: "Lanterns and Lies", gameKernel: "format" },
+          canonicalGameFacts: {
+            roundFacts: {
+              round: 1,
+              phase: "resolution",
+              players: { alive: [], eliminated: [], shielded: [] },
+              format: { acceptedBallots: [], ballotPresentation: { status: "revealed", rollCall: [] } },
+            },
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    expect(roundView.getByText("Lanterns and Lies")).toBeTruthy();
+    fireEvent.click(roundView.getByRole("button", { name: "Watch Replay" }));
+    expect(replays[2]).toMatchObject({ slug: "championship-1234", title: "Lanterns and Lies" });
+    roundView.unmount();
+
+    const turningView = render(
+      <TurningPointsView
+        data={{
+          game: { slug: "championship-1234", title: "Lanterns and Lies" },
+          turningPoints: [],
+        }}
+        nav={nav}
+      />,
+    );
+    expect(turningView.getByText("Lanterns and Lies")).toBeTruthy();
+    turningView.unmount();
+  });
+
+  test("ReplayView renders in-place replay iframe, respects host CSP denial, and TimelineView formats readable summaries", async () => {
+    const externalLinks: string[] = [];
+    const attached: Array<{ label: string; text: string; structured?: Record<string, unknown> }> = [];
+    const replays: unknown[] = [];
+    const nav = fakeNav({
+      openExternal: async url => { externalLinks.push(url); return true; },
+      openReplay: async opts => { replays.push(opts); },
+      attachContext: async (label, text, structured) => {
+        attached.push({ label, text, structured });
+        return true;
+      },
+    });
+
+    const replayPayload = {
+      mode: "game",
+      webOrigin: "https://thehouse.game",
+      embedUrl: "https://thehouse.game/embed/mcp/games/lazy-blue-spark/replay?sequence=113",
+      canonicalUrl: "https://thehouse.game/games/lazy-blue-spark/replay/113",
+      game: {
+        id: "g-spark",
+        slug: "lazy-blue-spark",
+        title: "Lanterns in the Hall",
+        gameKind: "influence",
+        status: "completed",
+        visibility: "public",
+      },
+      cuts: [],
+      recentGames: [],
+    };
+
+    const replayView = render(
+      <ReplayView
+        data={replayPayload}
+        nav={nav}
+        theme="dark"
+        allowedFrameDomains={["https://thehouse.game"]}
+      />,
+    );
+    expect(replayView.getByText("Lanterns in the Hall")).toBeTruthy();
+    const iframe = replayView.container.querySelector("iframe");
+    expect(iframe?.getAttribute("src")).toBe(
+      "https://thehouse.game/embed/mcp/games/lazy-blue-spark/replay?sequence=113&theme=dark",
+    );
+    await act(async () => {
+      fireEvent.click(replayView.getByRole("button", { name: "Ask about this match" }));
+    });
+    expect(attached[0]?.text).toContain("Replay Position: event sequence 113");
+    replayView.unmount();
+
+    const deniedView = render(
+      <ReplayView
+        data={replayPayload}
+        nav={nav}
+        theme="dark"
+        allowedFrameDomains={[]}
+      />,
+    );
+    expect(deniedView.container.querySelector("iframe")).toBeNull();
+    expect(deniedView.getByText(/did not grant embedded frame access/i)).toBeTruthy();
+    fireEvent.click(deniedView.getAllByRole("button", { name: "Open on The House ↗" })[0]!);
+    expect(externalLinks).toEqual(["https://thehouse.game/games/lazy-blue-spark/replay/113"]);
+    deniedView.unmount();
+
+    const timelineView = render(
+      <TimelineView
+        data={{
+          game: { slug: "lazy-blue-spark", title: "Lanterns in the Hall" },
+          canonicalGameFacts: {
+            player: { id: "p-1", name: "Violetta Ashcombe" },
+            events: [
+              {
+                sequence: 113,
+                round: 3,
+                phase: "VOTE",
+                eventType: "game.phase_entered",
+                matchSources: ["canonicalPayload"],
+                event: { type: "game.phase_entered", payload: { phase: "VOTE" } },
+              },
+            ],
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    expect(timelineView.getByText("Entered VOTE (Round 3)")).toBeTruthy();
+    expect(timelineView.queryByText("canonicalPayload")).toBeNull();
+    fireEvent.click(timelineView.getByText("Entered VOTE (Round 3)"));
+    expect(replays).toEqual([{
+      slug: "lazy-blue-spark",
+      title: "Lanterns in the Hall",
+      sequence: 113,
+      gameKind: "influence",
+    }]);
+    timelineView.unmount();
   });
 });

@@ -41,7 +41,7 @@ export function GameOverviewView({
   const recapRec = asRecord(nestedResults?.recap);
 
   const slug = asString(gameRec.slug) ?? asString(gameRec.gameSlug) ?? asString(gameRec.id) ?? "";
-  const title = asString(gameRec.title) ?? asString(episodeRec?.title) ?? slug ?? "House Match";
+  const title = asString(gameRec.title) ?? asString(episodeRec?.title) ?? (slug || "House Match");
   const gameKind =
     asString(gameRec.gameKind)
     ?? asString(resultEnvelope?.gameKind)
@@ -143,7 +143,9 @@ export function GameOverviewView({
 
         <div>
           <h2 className="section-title">{title}</h2>
-          {slug && slug !== title ? <span className="subtle">{slug}</span> : null}
+          {slug && slug !== title ? (
+            <span className="subtle" style={{ overflowWrap: "anywhere" }}>{slug}</span>
+          ) : null}
         </div>
 
         <div className="grid-stats">

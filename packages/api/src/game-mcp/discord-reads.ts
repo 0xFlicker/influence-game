@@ -533,8 +533,16 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
     const allowed = grant.lane === "owner" ? await discordOwnedGameIds(db, grant.userId) : undefined;
     if (allowed?.size === 0) return { games: [], nextAfter: null };
     const g = schema.games;
-    const page = await db.select({ id: g.id, slug: g.slug, gameKind: g.gameKind, status: g.status, createdAt: g.createdAt })
+    const page = await db.select({
+      id: g.id,
+      slug: g.slug,
+      title: schema.gameEpisodePresentations.title,
+      gameKind: g.gameKind,
+      status: g.status,
+      createdAt: g.createdAt,
+    })
       .from(g)
+      .leftJoin(schema.gameEpisodePresentations, eq(schema.gameEpisodePresentations.gameId, g.id))
       .where(and(
         input.gameKind ? eq(g.gameKind, kind) : undefined,
         discordViewerGameFilter(grant.lane === "room"),
@@ -543,7 +551,7 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
       .orderBy(desc(g.createdAt), desc(g.id))
       .limit(21)
       .offset(after);
-    return { games: page.slice(0, 20).map(houseGameIdentity), nextAfter: page.length > 20 ? after + 20 : null };
+    return { games: page.slice(0, 20).map((row) => houseGameIdentity(row, row.title)), nextAfter: page.length > 20 ? after + 20 : null };
   }
   if (name === "list_agents") {
     if (grant.lane === "room" || (input.player !== undefined && grant.lane !== "staff")) return discordUnavailable();

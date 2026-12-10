@@ -81,8 +81,13 @@ export function resolveMcpAppAssetOrigins(): string[] {
   return origins;
 }
 
+export interface InfluenceMcpAppResourceOptions {
+  allowReplayFrame?: boolean;
+}
+
 export function createInfluenceMcpResourceMeta(
   uri: InfluenceMcpAppResourceUri,
+  options: InfluenceMcpAppResourceOptions = {},
 ): Record<string, unknown> {
   if (uri === INFLUENCE_MCP_PLAYBACK_RESOURCE_URI) {
     return {
@@ -101,7 +106,7 @@ export function createInfluenceMcpResourceMeta(
     ui: {
       prefersBorder: true,
       csp: {
-        frameDomains: [],
+        frameDomains: options.allowReplayFrame ? resolveMcpAppFrameOrigins() : [],
         resourceDomains: resolveMcpAppAssetOrigins(),
         connectDomains: [],
       },
@@ -124,14 +129,16 @@ function loadAppHtml(uri: InfluenceMcpAppResourceUri): string {
     : EXPLORER_APP_HTML;
 }
 
-export function createInfluenceMcpAppResource() {
+export function createInfluenceMcpAppResource(
+  options: InfluenceMcpAppResourceOptions = {},
+) {
   return {
     uri: INFLUENCE_MCP_APP_RESOURCE_URI,
     name: "The House Explorer",
     mimeType: INFLUENCE_MCP_APP_MIME_TYPE,
     description:
       "Interactive House Explorer for games, round stat sheets, vote breakdowns, jury tallies, player profiles, standings, and owned agents.",
-    _meta: createInfluenceMcpResourceMeta(INFLUENCE_MCP_APP_RESOURCE_URI),
+    _meta: createInfluenceMcpResourceMeta(INFLUENCE_MCP_APP_RESOURCE_URI, options),
   };
 }
 
@@ -148,7 +155,7 @@ export function createInfluenceMcpPlaybackResource() {
 
 export function createInfluenceMcpAppResources() {
   return [
-    createInfluenceMcpAppResource(),
+    createInfluenceMcpAppResource({ allowReplayFrame: true }),
     createInfluenceMcpPlaybackResource(),
   ];
 }
@@ -160,6 +167,7 @@ function injectWebOriginMeta(html: string, webOrigin: string): string {
 
 export function createInfluenceMcpAppResourceContent(
   uri: InfluenceMcpAppResourceUri = INFLUENCE_MCP_APP_RESOURCE_URI,
+  options: InfluenceMcpAppResourceOptions = {},
 ): {
   uri: string;
   mimeType: string;
@@ -170,7 +178,7 @@ export function createInfluenceMcpAppResourceContent(
     uri,
     mimeType: INFLUENCE_MCP_APP_MIME_TYPE,
     text: injectWebOriginMeta(loadAppHtml(uri), resolveMcpAppWebOrigin()),
-    _meta: createInfluenceMcpResourceMeta(uri),
+    _meta: createInfluenceMcpResourceMeta(uri, options),
   };
 }
 
