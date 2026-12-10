@@ -819,5 +819,39 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(lrView.getByText("Persisted Before / Proposed Diff (strategyStyle)")).toBeTruthy();
     expect(lrView.getByText("Build an early trio.")).toBeTruthy();
     lrView.unmount();
+
+    // 11. Unfinished read_game fallback envelopes (Werewolf snapshot/casting + Influence facts/dialogue)
+    const liveWerewolfRead = {
+      schemaVersion: 1,
+      gameKind: "werewolf",
+      game: { id: "ww-live", slug: "live-wolf-match", gameKind: "werewolf", status: "in_progress" },
+      snapshot: {
+        day: 2,
+        outcome: null,
+        players: [{ id: "p1", name: "Kael", status: "alive" }],
+      },
+      casting: null,
+      entries: [{ speakerName: "Kael", text: "Day 2 discussion begins." }],
+    };
+    expect(detectExplorerView(liveWerewolfRead)).toBe("game_overview");
+    const liveWwView = render(<GameOverviewView data={liveWerewolfRead} nav={fakeNav()} />);
+    expect(liveWwView.getByText("live-wolf-match")).toBeTruthy();
+    expect(liveWwView.getByText("Kael · Alive")).toBeTruthy();
+    expect(liveWwView.getByText("Day 2 discussion begins.")).toBeTruthy();
+    liveWwView.unmount();
+
+    const liveInfluenceRead = {
+      schemaVersion: 1,
+      gameKind: "influence",
+      game: { id: "inf-live", slug: "live-inf-match", gameKind: "influence", status: "in_progress" },
+      snapshot: { round: 2, players: [{ id: "p1", name: "Nova", status: "alive" }] },
+      facts: [],
+      dialogue: [{ speakerName: "Nova", text: "Let's compare notes." }],
+    };
+    expect(detectExplorerView(liveInfluenceRead)).toBe("game_overview");
+    const liveInfView = render(<GameOverviewView data={liveInfluenceRead} nav={fakeNav()} />);
+    expect(liveInfView.getByText("live-inf-match")).toBeTruthy();
+    expect(liveInfView.getByText("Let's compare notes.")).toBeTruthy();
+    liveInfView.unmount();
   });
 });

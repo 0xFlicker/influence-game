@@ -30,11 +30,14 @@ export function GameOverviewView({
 }) {
   const resultEnvelope = asRecord(data.result);
   const nestedResults = asRecord(resultEnvelope?.results ?? data.results);
+  const snapshotRec = asRecord(data.snapshot);
   const gameRec = asRecord(resultEnvelope?.game) ?? asRecord(data.game) ?? data;
   const episodeRec = asRecord(gameRec.episode);
   const postgameRec = asRecord(data.postgame);
   const summaryRec = asRecord(postgameRec?.summary ?? nestedResults?.summary);
-  const outcomeRec = asRecord(nestedResults?.outcome ?? resultEnvelope?.outcome ?? data.outcome);
+  const outcomeRec = asRecord(
+    nestedResults?.outcome ?? resultEnvelope?.outcome ?? snapshotRec?.outcome ?? data.outcome,
+  );
   const recapRec = asRecord(nestedResults?.recap);
 
   const slug = asString(gameRec.slug) ?? asString(gameRec.gameSlug) ?? asString(gameRec.id) ?? "";
@@ -80,17 +83,26 @@ export function GameOverviewView({
 
   const finalists = asArray(summaryRec?.finalists ?? data.finalists);
   const bootOrder = asArray(summaryRec?.bootOrder ?? data.bootOrder);
-  const players = asArray(nestedResults?.players ?? resultEnvelope?.players ?? gameRec.players ?? data.players);
+  const players = asArray(
+    nestedResults?.players
+      ?? resultEnvelope?.players
+      ?? snapshotRec?.players
+      ?? data.casting
+      ?? gameRec.players
+      ?? data.players,
+  );
   const roundSummaries = asArray(postgameRec?.roundSummaries ?? nestedResults?.rounds ?? data.roundSummaries);
   const namedAlliances = asArray(asRecord(postgameRec?.allianceSummary)?.topNamedAlliances)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
-  const entries = asArray(data.entries);
+  const entries = asArray(data.entries ?? data.dialogue ?? data.facts);
   const playerCount = asNumber(gameRec.playerCount) ?? asNumber(summaryRec?.playerCount) ?? (players.length || bootOrder.length);
   const roundCount =
     asNumber(gameRec.roundCount)
     ?? asNumber(summaryRec?.roundCount)
     ?? asNumber(nestedResults?.day)
+    ?? asNumber(snapshotRec?.day)
+    ?? asNumber(snapshotRec?.round)
     ?? roundSummaries.length;
   const canonicalUrl = `${nav.webOrigin}/games/${encodeURIComponent(slug || "match")}/replay`;
 

@@ -121,19 +121,17 @@ export function ExplorerApp() {
         });
       },
       openGame: async (gameIdOrSlug, gameKind) => {
-        if (gameKind === "werewolf") {
-          await runTool("Loading Werewolf match…", "read_game_results", { gameIdOrSlug });
-          return;
-        }
-        setLoadingLabel("Loading match brief…");
+        setLoadingLabel(gameKind === "werewolf" ? "Loading Werewolf match…" : "Loading match brief…");
         setErrorMessage(null);
         try {
-          const brief = await mcp.callTool("read_game_brief", {
-            gameIdOrSlug,
-            detailLevel: "standard",
-          });
-          if (!brief.isError && !extractErrorMessage(brief.structuredContent)) {
-            pushResult(brief, false);
+          const primary = gameKind === "werewolf"
+            ? await mcp.callTool("read_game_results", { gameIdOrSlug })
+            : await mcp.callTool("read_game_brief", {
+                gameIdOrSlug,
+                detailLevel: "standard",
+              });
+          if (!primary.isError && !extractErrorMessage(primary.structuredContent)) {
+            pushResult(primary, false);
             return;
           }
           const fallback = await mcp.callTool("read_game", { gameIdOrSlug });

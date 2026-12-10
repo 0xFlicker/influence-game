@@ -144,7 +144,22 @@ export function detectExplorerView(structured: unknown): ExplorerViewKind {
   if (resultRec && ("gameKind" in rec || "game" in resultRec || "results" in resultRec)) {
     return "game_overview";
   }
-  if ("outcome" in rec || "retrospective" in rec || ("game" in rec && ("entries" in rec || "winner" in rec || "players" in rec))) {
+  if (
+    "outcome" in rec
+    || "retrospective" in rec
+    || (
+      "game" in rec
+      && (
+        "entries" in rec
+        || "winner" in rec
+        || "players" in rec
+        || "snapshot" in rec
+        || "facts" in rec
+        || "dialogue" in rec
+        || "casting" in rec
+      )
+    )
+  ) {
     return "game_overview";
   }
   if ("profile" in rec || ("participation" in rec && "agents" in rec)) return "player_profile";
