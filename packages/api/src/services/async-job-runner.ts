@@ -1242,6 +1242,8 @@ function parsePublicProjectionTransition(
       return { kind: "queue_changed" };
     case "award_definitions_changed":
       return { kind: "award_definitions_changed" };
+    case "auth_settings_changed":
+      return { kind: "auth_settings_changed" };
     case "season_changed":
       return { kind: "season_changed", seasonId, seasonSlug };
     case "championship_changed":

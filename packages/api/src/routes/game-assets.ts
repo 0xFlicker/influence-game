@@ -14,7 +14,7 @@ import {
   refreshPublicProjectionsBestEffort,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 
 const string = { type: "string", minLength: 1, maxLength: 200 };
 const properties = {
@@ -80,9 +80,16 @@ function decodeCursor(cursor: string, binding: string): string {
   }
 }
 
+export interface CompletedGameAssetStorageEntry {
+  objectKey: string;
+  sha256: string;
+  byteLength: number;
+}
+
 export interface CompletedGameAssetsProjection {
   gameId: string;
   assets: ReturnType<typeof assetDto>[];
+  objectsById?: Record<string, CompletedGameAssetStorageEntry>;
 }
 
 export async function buildCompletedGameAssetsProjection(
@@ -94,9 +101,18 @@ export async function buildCompletedGameAssetsProjection(
     .from(schema.gameAssets)
     .where(and(eq(schema.gameAssets.gameId, gameId), isNull(schema.gameAssets.deletedAt)))
     .orderBy(schema.gameAssets.id);
+  const objectsById: Record<string, CompletedGameAssetStorageEntry> = {};
+  for (const row of rows) {
+    objectsById[row.id] = {
+      objectKey: row.objectKey,
+      sha256: row.sha256,
+      byteLength: row.byteLength,
+    };
+  }
   return {
     gameId,
     assets: rows.map((asset) => assetDto(asset)),
+    objectsById,
   };
 }
 
@@ -212,26 +228,146 @@ export function createGameAssetRoutes(
     return c.json({ assets: rows.slice(0, limit).map((asset) => assetDto(asset)), nextCursor: rows.length > limit ? encodeCursor(rows[limit - 1]!.id, binding) : null });
   });
   app.get("/api/games/:idOrSlug/assets/:assetId/download-url", async (c) => {
-    const game = await service.game(c.req.param("idOrSlug"), c.get("assetActor"));
-    return c.json(await service.downloadUrl(game.id, c.req.param("assetId"), c.get("assetActor")));
+    const idOrSlug = c.req.param("idOrSlug");
+    const assetId = c.req.param("assetId");
+    const actor = c.get("assetActor");
+    if (!actor) {
+      const cached = await readCompletedGameViewProjection<CompletedGameAssetsProjection>(
+        idOrSlug,
+        "assets",
+        storeOptions,
+      );
+      if (cached?.payload && Array.isArray(cached.payload.assets)) {
+        const asset = cached.payload.assets.find((item) => item.id === assetId);
+        const obj = cached.payload.objectsById?.[assetId];
+        if (!asset) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          throw new GameAssetError("asset_not_found", 404, "Game asset not found");
+        }
+        if (obj) {
+          if (!storage.presignDownload) {
+            throw new GameAssetError("asset_direct_unsupported", 501, "Presigned downloads are not enabled for this storage adapter");
+          }
+          const signed = await storage.presignDownload(obj.objectKey);
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json({
+            ...signed,
+            sha256: obj.sha256,
+            byteLength: obj.byteLength,
+            contentType: "image/png" as const,
+          });
+        }
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+    }
+    const game = await service.game(idOrSlug, actor);
+    if (!actor && game.status === "completed") {
+      await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "assets",
+        async (readDb) => ({ payload: await buildCompletedGameAssetsProjection(readDb, game.id) }),
+        storeOptions,
+      );
+    }
+    return c.json(await service.downloadUrl(game.id, assetId, actor));
   });
   app.get("/api/games/:idOrSlug/assets/:assetId/content", async (c) => {
-    const game = await service.game(c.req.param("idOrSlug"), c.get("assetActor"));
-    const asset = await service.read(game.id, c.req.param("assetId"));
+    const idOrSlug = c.req.param("idOrSlug");
+    const assetId = c.req.param("assetId");
+    const actor = c.get("assetActor");
+    if (!actor) {
+      const cached = await readCompletedGameViewProjection<CompletedGameAssetsProjection>(
+        idOrSlug,
+        "assets",
+        storeOptions,
+      );
+      if (cached?.payload && Array.isArray(cached.payload.assets)) {
+        const asset = cached.payload.assets.find((item) => item.id === assetId);
+        const obj = cached.payload.objectsById?.[assetId];
+        if (!asset) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          throw new GameAssetError("asset_not_found", 404, "Game asset not found");
+        }
+        if (obj) {
+          if (
+            storage.presignDownload
+            && (c.req.query("redirect") === "1" || (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" && obj.byteLength > 5 * 1024 * 1024))
+          ) {
+            const { downloadUrl } = await storage.presignDownload(obj.objectKey);
+            c.header(PROJECTION_HEADER, "hit");
+            c.header(DATABASE_STATE_HEADER, "bypassed");
+            return c.redirect(downloadUrl, 307);
+          }
+          const bytes = await storage.get(obj.objectKey);
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          c.header("Content-Type", "image/png");
+          return c.body(Buffer.from(bytes));
+        }
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+    }
+    const game = await service.game(idOrSlug, actor);
+    if (!actor && game.status === "completed") {
+      await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "assets",
+        async (readDb) => ({ payload: await buildCompletedGameAssetsProjection(readDb, game.id) }),
+        storeOptions,
+      );
+    }
+    const asset = await service.read(game.id, assetId);
     if (
       storage.presignDownload
       && (c.req.query("redirect") === "1" || (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" && asset.byteLength > 5 * 1024 * 1024))
     ) {
-      const { downloadUrl } = await service.downloadUrl(game.id, asset.id, c.get("assetActor"));
+      const { downloadUrl } = await service.downloadUrl(game.id, asset.id, actor);
       return c.redirect(downloadUrl, 307);
     }
-    const bytes = await service.content(game.id, c.req.param("assetId"), c.get("assetActor"));
+    const bytes = await service.content(game.id, assetId, actor);
     c.header("Content-Type", "image/png"); return c.body(Buffer.from(bytes));
   });
   app.get("/api/games/:idOrSlug/assets/:assetId", async (c) => {
+    const idOrSlug = c.req.param("idOrSlug");
+    const assetId = c.req.param("assetId");
     const actor = c.get("assetActor");
-    const game = await service.game(c.req.param("idOrSlug"), actor);
-    return c.json({ asset: assetDto(await service.read(game.id, c.req.param("assetId"))) });
+    if (!actor) {
+      const cached = await readCompletedGameViewProjection<CompletedGameAssetsProjection>(
+        idOrSlug,
+        "assets",
+        storeOptions,
+      );
+      if (cached?.payload && Array.isArray(cached.payload.assets)) {
+        const asset = cached.payload.assets.find((item) => item.id === assetId);
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        if (!asset) throw new GameAssetError("asset_not_found", 404, "Game asset not found");
+        return c.json({ asset });
+      }
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+    }
+    const game = await service.game(idOrSlug, actor);
+    if (!actor && game.status === "completed") {
+      await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "assets",
+        async (readDb) => ({ payload: await buildCompletedGameAssetsProjection(readDb, game.id) }),
+        storeOptions,
+      );
+    }
+    return c.json({ asset: assetDto(await service.read(game.id, assetId)) });
   });
   const handleStageUrl = async (c: Context<GameAssetEnv>) => {
     const actor = requireAssetManager(c.get("assetActor"));

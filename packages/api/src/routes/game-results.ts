@@ -16,12 +16,17 @@ import {
   buildAndWriteCompletedGameViewProjection,
   readCompletedGameEntryMetadataProjection,
   readCompletedGameViewProjection,
+  readPublicPostgameTrailersSnapshot,
   refreshPublicProjectionsBestEffort,
   writeCompletedGameViewProjection,
   type CompletedGameViewName,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import {
+  MUTABLE_PUBLIC_CACHE_CONTROL,
+  PROJECTION_HEADER,
+  respondWithPublicProjection,
+} from "../lib/public-projection-http.js";
 
 export interface GameResultsRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
@@ -32,6 +37,10 @@ export interface GameResultsRoutesOptions {
 export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
   const storeOptions = options.store ? { store: options.store } : {};
+  const readOptions = {
+    ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+    ...(options.store ? { store: options.store } : {}),
+  };
   const handleWakeError = (c: Context, error: unknown): Response => {
     if (isTransientDatabaseWakeError(error)) {
       options.onDatabaseWakeFailure?.();
@@ -39,6 +48,14 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
     }
     throw error;
   };
+  app.get("/api/postgame/trailers", async c => {
+    try {
+      const result = await readPublicPostgameTrailersSnapshot(db, readOptions);
+      return respondWithPublicProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
   const loadGameRow = async (idOrSlug: string) =>
     (await db
       .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })

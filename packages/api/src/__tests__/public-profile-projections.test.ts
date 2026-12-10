@@ -13,7 +13,7 @@ import { createAdminAccountRoutes } from "../routes/admin-accounts.js";
 import { createChampionshipRoutes } from "../routes/championships.js";
 import { createProfileRoutes } from "../routes/profile.js";
 import { createPublicPlayerRoutes } from "../routes/public-players.js";
-import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-snapshots.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { requireAuth } from "../middleware/auth.js";
 import { Hono } from "hono";
 import { deleteAccount } from "../services/account-deletion.js";
@@ -227,7 +227,6 @@ describe("public agent & player profile read projections", () => {
     };
 
     const playerRoutes = createPublicPlayerRoutes(db, { store, ensureDatabaseReady });
-    const snapshotRoutes = createPublicSnapshotRoutes(db, { store, ensureDatabaseReady });
 
     // 1. Cold misses wake DB and backfill S3 keyed by stable public ID (plus handle pointer).
     const missAgent = await playerRoutes.request(`http://localhost/api/public/agents/${seeded.agentId}`);
@@ -276,10 +275,6 @@ describe("public agent & player profile read projections", () => {
     // 3. Swap DB to throwing proxy and verify EVERY ordinary profile view executes 0 DB queries and 0 wakes.
     const wakeBeforeHits = wakeCalls;
     const zeroDbPlayerRoutes = createPublicPlayerRoutes(throwingDbProxy(), {
-      store,
-      ensureDatabaseReady,
-    });
-    const zeroDbSnapshotRoutes = createPublicSnapshotRoutes(throwingDbProxy(), {
       store,
       ensureDatabaseReady,
     });
@@ -353,22 +348,22 @@ describe("public agent & player profile read projections", () => {
     expect(hitPlayerByHandle.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(hitPlayerByHandle.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
 
-    const hitSnapAgent = await zeroDbSnapshotRoutes.request(
-      `http://localhost/api/public/snapshots/agents/${seeded.agentId}?game=werewolf`,
+    const hitAgentWerewolf = await zeroDbPlayerRoutes.request(
+      `http://localhost/api/public/agents/${seeded.agentId}?game=werewolf`,
     );
-    expect(hitSnapAgent.status).toBe(200);
-    expect(hitSnapAgent.headers.get("Cache-Control")).toBe("private, no-store");
-    expect(hitSnapAgent.headers.get(PROJECTION_HEADER)).toBe("hit");
-    expect(hitSnapAgent.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-    expect(((await hitSnapAgent.json()) as { profile: { recentResults: unknown[] } }).profile.recentResults).toEqual([]);
+    expect(hitAgentWerewolf.status).toBe(200);
+    expect(hitAgentWerewolf.headers.get("Cache-Control")).toBe("no-store");
+    expect(hitAgentWerewolf.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitAgentWerewolf.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(((await hitAgentWerewolf.json()) as { profile: { recentResults: unknown[] } }).profile.recentResults).toEqual([]);
 
-    const hitSnapPlayer = await zeroDbSnapshotRoutes.request(
-      `http://localhost/api/public/snapshots/players/${seeded.handle}?game=all`,
+    const hitPlayerAll = await zeroDbPlayerRoutes.request(
+      `http://localhost/api/players/${seeded.handle}?game=all`,
     );
-    expect(hitSnapPlayer.status).toBe(200);
-    expect(hitSnapPlayer.headers.get("Cache-Control")).toBe("private, no-store");
-    expect(hitSnapPlayer.headers.get(PROJECTION_HEADER)).toBe("hit");
-    expect(hitSnapPlayer.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(hitPlayerAll.status).toBe(200);
+    expect(hitPlayerAll.headers.get("Cache-Control")).toBe("no-store");
+    expect(hitPlayerAll.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitPlayerAll.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
 
     // 4. Invalid identifiers reject before touching S3 or DB, and absent valid IDs never pollute S3.
     const invalidAgent = await zeroDbPlayerRoutes.request("http://localhost/api/public/agents/bad.id!");
@@ -382,9 +377,9 @@ describe("public agent & player profile read projections", () => {
     expect(wakeCalls).toBe(wakeBeforeHits);
 
     const absentId = randomUUID();
-    const absentRes = await snapshotRoutes.request(`http://localhost/api/public/snapshots/agents/${absentId}`);
+    const absentRes = await playerRoutes.request(`http://localhost/api/public/agents/${absentId}`);
     expect(absentRes.status).toBe(404);
-    expect(absentRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(absentRes.headers.get("Cache-Control")).toBe("no-store");
     expect(store.keys()).not.toContain(PROJECTION_KEYS.agentProfileById(absentId));
 
     // 5. Runtime closed-object allowlist validators reject injected private fields and draft URLs.
@@ -1726,5 +1721,122 @@ describe("public agent & player profile read projections", () => {
     expect(() =>
       assertPublicAgentArtworkSourceSnapshot({ ...parsedArt, fullBodyUrl: "public-agent-image:not-a-hash" }),
     ).toThrow(/invalid published image/i);
+  });
+
+  test("serves full multi-page cursor pagination on GET /api/players/:identifier/history with 0 DB queries across all game filters", async () => {
+    const seeded = await seedPublicUserAndAgent({
+      handle: "prolific-architect",
+      displayName: "Prolific Architect",
+      agentName: "Prolific Agent",
+    });
+    const opponent = await seedPublicUserAndAgent({
+      handle: "opponent-architect",
+      displayName: "Opponent Architect",
+      agentName: "Opponent Agent",
+    });
+
+    // Seed 21 completed public Influence games and 4 completed public Werewolf games (25 total: page 1 = 20, page 2 = 5).
+    const gameRows: Array<typeof schema.games.$inferInsert> = [];
+    const playerRows: Array<typeof schema.gamePlayers.$inferInsert> = [];
+    for (let i = 0; i < 21; i += 1) {
+      const id = randomUUID();
+      const createdAt = new Date(Date.UTC(2026, 11, 1, 0, i, 0)).toISOString();
+      const endedAt = new Date(Date.UTC(2026, 11, 1, 1, i, 0)).toISOString();
+      gameRows.push({
+        id,
+        slug: `history-inf-${String(i).padStart(2, "0")}`,
+        gameKind: "influence",
+        trackType: "custom",
+        status: "completed",
+        config: PUBLIC_GAME_CONFIG,
+        createdAt,
+        endedAt,
+      });
+      playerRows.push({
+        id: randomUUID(),
+        gameId: id,
+        userId: seeded.userId,
+        agentProfileId: seeded.agentId,
+        persona: JSON.stringify({ name: "Prolific Agent", personality: "honest" }),
+        agentConfig: "{}",
+      });
+    }
+    await db.insert(schema.games).values(gameRows);
+    await db.insert(schema.gamePlayers).values(playerRows);
+    for (let i = 0; i < 4; i += 1) {
+      await insertWerewolfGame(seeded.agentId, opponent.agentId, `history-ww-${String(i).padStart(2, "0")}`);
+    }
+
+    const liveRoutes = createPublicPlayerRoutes(db, { store });
+    const zeroRoutes = createPublicPlayerRoutes(throwingDbProxy(), { store });
+
+    // Prime player history projection via first-page miss.
+    const primeRes = await liveRoutes.request(`http://localhost/api/players/${seeded.handle}/history`);
+    expect(primeRes.status).toBe(200);
+    expect(primeRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const primeBody = (await primeRes.json()) as {
+      items: Array<{ gameSlug: string }>;
+      nextCursor: string | null;
+    };
+    expect(primeBody.items).toHaveLength(20);
+    expect(primeBody.nextCursor).toBeTruthy();
+
+    // Page 1 and Page 2 both serve directly from S3 with 0 DB queries.
+    const page1Hit = await zeroRoutes.request(`http://localhost/api/players/${seeded.handle}/history`);
+    expect(page1Hit.status).toBe(200);
+    expect(page1Hit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(page1Hit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const page1 = (await page1Hit.json()) as {
+      items: Array<{ gameSlug: string }>;
+      nextCursor: string | null;
+    };
+    expect(page1.items).toEqual(primeBody.items);
+    expect(page1.nextCursor).toBe(primeBody.nextCursor);
+
+    const page2Hit = await zeroRoutes.request(
+      `http://localhost/api/players/${seeded.handle}/history?cursor=${encodeURIComponent(page1.nextCursor!)}`,
+    );
+    expect(page2Hit.status).toBe(200);
+    expect(page2Hit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(page2Hit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const page2 = (await page2Hit.json()) as {
+      items: Array<{ gameSlug: string }>;
+      nextCursor: string | null;
+    };
+    expect(page2.items).toHaveLength(5);
+    expect(page2.nextCursor).toBeNull();
+    const combinedSlugs = [...page1.items, ...page2.items].map((item) => item.gameSlug);
+    expect(new Set(combinedSlugs).size).toBe(25);
+
+    // Filtered game=influence (2 pages: 20 + 1) and game=werewolf (4 items) also serve from S3 with 0 DB queries.
+    const influencePage1Res = await zeroRoutes.request(
+      `http://localhost/api/players/${seeded.publicId}/history?game=influence`,
+    );
+    expect(influencePage1Res.status).toBe(200);
+    expect(influencePage1Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(influencePage1Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const influencePage1 = (await influencePage1Res.json()) as { items: unknown[]; nextCursor: string | null };
+    expect(influencePage1.items).toHaveLength(20);
+    expect(influencePage1.nextCursor).toBeTruthy();
+
+    const influencePage2Res = await zeroRoutes.request(
+      `http://localhost/api/players/${seeded.publicId}/history?game=influence&cursor=${encodeURIComponent(influencePage1.nextCursor!)}`,
+    );
+    expect(influencePage2Res.status).toBe(200);
+    expect(influencePage2Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(influencePage2Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const influencePage2 = (await influencePage2Res.json()) as { items: unknown[]; nextCursor: string | null };
+    expect(influencePage2.items).toHaveLength(1);
+    expect(influencePage2.nextCursor).toBeNull();
+
+    const werewolfHit = await zeroRoutes.request(
+      `http://localhost/api/players/${seeded.publicId}/history?game=werewolf`,
+    );
+    expect(werewolfHit.status).toBe(200);
+    expect(werewolfHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(werewolfHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const werewolfBody = (await werewolfHit.json()) as { items: unknown[]; nextCursor: string | null };
+    expect(werewolfBody.items).toHaveLength(4);
+    expect(werewolfBody.nextCursor).toBeNull();
   });
 });

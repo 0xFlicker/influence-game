@@ -2,14 +2,21 @@ import { Hono } from "hono";
 import { and, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
-import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
+import { databaseWakingResponse } from "../middleware/database-wake.js";
 import { readPublicInfluenceSummaries, readPublicWerewolfSummaries } from "../services/public-library-summaries.js";
 import { decodePublicGamesCursor, encodePublicGamesCursor, type PublicGamesFilter, type PublicGamesPosition } from "../services/public-games-page.js";
-import { readPublicGamesPageProjection, type PublicProjectionStore } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import {
+  readPublicGamesOverviewSnapshot,
+  readPublicGamesPageProjection,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
+import {
+  MUTABLE_PUBLIC_CACHE_CONTROL,
+  respondWithPublicProjection,
+} from "../lib/public-projection-http.js";
 
 const fields = new Set(["kind","status","collection","season","category","excludeSeason","limit","cursor"]);
-function parse(query: URLSearchParams): { filter: PublicGamesFilter; cursor: string | null; limit: number } {
+export function parsePublicGamesPageQuery(query: URLSearchParams): { filter: PublicGamesFilter; cursor: string | null; limit: number } {
   for (const key of query.keys()) if (!fields.has(key) || query.getAll(key).length!==1) throw new Error("Invalid query");
   const kind=query.get("kind")??"all", status=query.get("status")??"all", collection=query.get("collection")??"all";
   const season=query.get("season"), category=query.get("category")??"all", excludeSeason=query.get("excludeSeason"), cursor=query.get("cursor");
@@ -43,10 +50,10 @@ export async function readPublicGamesPage(
   db: DrizzleDB,
   searchParams: URLSearchParams,
 ): Promise<PublicGamesPageResult> {
-  let request: ReturnType<typeof parse>;
+  let request: ReturnType<typeof parsePublicGamesPageQuery>;
   let position: PublicGamesPosition | null;
   try {
-    request = parse(searchParams);
+    request = parsePublicGamesPageQuery(searchParams);
     position = request.cursor ? decodePublicGamesCursor(request.filter, request.cursor) : null;
     if (request.cursor && !position) throw new Error("Invalid cursor");
   } catch {
@@ -98,28 +105,39 @@ export interface PublicGamesPageRoutesOptions {
 /** Public direct seek; no user credentials, global totals or automatic page traversal. */
 export function createPublicGamesPageRoutes(db: DrizzleDB, options: PublicGamesPageRoutesOptions = {}) {
   const app = new Hono();
+  const readOptions = {
+    ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+    ...(options.store ? { store: options.store } : {}),
+  };
+  app.get("/api/public-games/overview", async c => {
+    try {
+      const result = await readPublicGamesOverviewSnapshot(db, readOptions);
+      return respondWithPublicProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
+  });
   app.get("/api/public-games/page", async c => {
-    c.header("Cache-Control", "private, no-store");
     const searchParams = new URL(c.req.url).searchParams;
     try {
       // Validate query shape before touching S3 or waking PostgreSQL.
-      const parsed = parse(searchParams);
+      const parsed = parsePublicGamesPageQuery(searchParams);
       if (parsed.cursor && !decodePublicGamesCursor(parsed.filter, parsed.cursor)) {
         throw new InvalidPublicGamesQueryError();
       }
     } catch {
+      c.header("Cache-Control", "private, no-store");
       return c.json({ error: "Invalid game page query" }, 400);
     }
     try {
-      const result = await readPublicGamesPageProjection(db, searchParams, {
-        ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
-        ...(options.store ? { store: options.store } : {}),
-      });
-      c.header(PROJECTION_HEADER, result.source);
-      c.header(DATABASE_STATE_HEADER, result.dbState);
-      c.header("Content-Type", "application/json; charset=utf-8");
-      return c.body(result.body, 200);
+      const result = await readPublicGamesPageProjection(db, searchParams, readOptions);
+      return respondWithPublicProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
     } catch (error) {
+      c.header("Cache-Control", "private, no-store");
       if (error instanceof InvalidPublicGamesQueryError) {
         return c.json({ error: error.message }, 400);
       }

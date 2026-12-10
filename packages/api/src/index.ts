@@ -67,7 +67,7 @@ import { calculateMigrationSet, runMigrations } from "./db/migrate.js";
 import { seedRBAC } from "./db/rbac-seed.js";
 import { createGameRoutes } from "./routes/games.js";
 import { createPublicGamesPageRoutes } from "./routes/public-games-page.js";
-import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "./routes/public-snapshots.js";
+import { PROJECTION_HEADER } from "./lib/public-projection-http.js";
 import { flushPendingPublicProjectionRefreshes } from "./services/public-read-projections.js";
 import { createProviderModelRoutes } from "./routes/provider-models.js";
 import {
@@ -789,8 +789,14 @@ app.get("/", (c) => {
   });
 });
 
+// Public S3-backed read projections (zero-DB on hit; deferred wake on miss)
+const wakeRouteOptions = {
+  ensureDatabaseReady: databaseWake.ensureReady,
+  onDatabaseWakeFailure: databaseWake.invalidate,
+};
+
 // Auth routes
-const authRoutes = createAuthRoutes(db);
+const authRoutes = createAuthRoutes(db, wakeRouteOptions);
 app.route("/", authRoutes);
 
 // MCP OAuth routes
@@ -800,13 +806,6 @@ app.route("/", mcpOAuthRoutes);
 // Production Game MCP route
 const mcpRoutes = createMcpRoutes(db);
 app.route("/", mcpRoutes);
-
-// Public S3-backed read projections (zero-DB on hit; deferred wake on miss)
-const wakeRouteOptions = {
-  ensureDatabaseReady: databaseWake.ensureReady,
-  onDatabaseWakeFailure: databaseWake.invalidate,
-};
-app.route("/", createPublicSnapshotRoutes(db, wakeRouteOptions));
 
 // Game routes
 app.route("/", createPublicGamesPageRoutes(db, wakeRouteOptions));
@@ -847,7 +846,7 @@ app.route("/", cognitiveArtifactRoutes);
 // Agent profile routes
 const agentProfileRoutes = createAgentProfileRoutes(db, wakeRouteOptions);
 app.route("/", agentProfileRoutes);
-app.route("/", createAnonymousAgentCreationRoutes(db));
+app.route("/", createAnonymousAgentCreationRoutes(db, undefined, wakeRouteOptions));
 app.route("/", createVisualReplayProductionRoutes(db));
 app.route("/",createProductionStudioRoutes(db));
 app.route("/",createRenderJobRoutes(db));

@@ -26,6 +26,7 @@ import { readHouseCuts } from "../services/house-cut-publication.js";
 import { HouseInspectionError } from "../services/house-game-access.js";
 import { readHouseGameResults } from "../services/house-game-results.js";
 import { readHouseGameRetrospective } from "../services/house-game-retrospective.js";
+import { getPostgameHighlights } from "../services/postgame-highlights.js";
 import { getPublicPostgameMedia } from "../services/postgame-media.js";
 import { buildCompletedGameAlliancesPlaybackProjection } from "../services/public-alliance-read-model.js";
 import {
@@ -36,6 +37,7 @@ import { readWerewolfLiveView } from "../services/werewolf-games.js";
 import { readWerewolfLobby } from "../services/werewolf-lobbies.js";
 import {
   buildCompletedWerewolfMediaProjection,
+  buildCompletedWerewolfPresentationProjection,
   buildCompletedWerewolfWatchPositionsProjection,
   buildCompletedWerewolfWatchProjection,
   resolvePublicWerewolfCharacter,
@@ -45,8 +47,10 @@ import { buildCompletedWerewolfThinkingProjection } from "../services/werewolf-t
 import { audioViewName, buildCompletedGameAudioViewProjection } from "../routes/audio.js";
 import {
   buildCompletedInfluenceTranscriptProjection,
+  buildCompletedPostgameAnalysisProjection,
   buildInfluenceGameDetailProjection,
 } from "../routes/games.js";
+import { buildCompletedSeasonReceiptsProjection } from "../routes/seasons.js";
 import { buildCompletedGameAssetsProjection } from "../routes/game-assets.js";
 import { renderGameCardPortraitPng } from "../routes/game-entries.js";
 import {
@@ -141,6 +145,9 @@ export interface BackfillPublicProjectionsSummary {
     watchIntelligenceWritten: number;
     transcriptsWritten: number;
     presentationsWritten: number;
+    highlightsWritten: number;
+    postgameAnalysisWritten: number;
+    seasonReceiptsWritten: number;
     replayFramesWritten: number;
     visualsWritten: number;
     retrospectivesWritten: number;
@@ -151,6 +158,7 @@ export interface BackfillPublicProjectionsSummary {
     cutsWritten: number;
     werewolfLobbiesWritten: number;
     werewolfViewsWritten: number;
+    werewolfPresentationsWritten: number;
     werewolfWatchWritten: number;
     werewolfMediaWritten: number;
     werewolfWatchPositionsWritten: number;
@@ -194,6 +202,9 @@ export async function runBackfillPublicProjections(
       watchIntelligenceWritten: 0,
       transcriptsWritten: 0,
       presentationsWritten: 0,
+      highlightsWritten: 0,
+      postgameAnalysisWritten: 0,
+      seasonReceiptsWritten: 0,
       replayFramesWritten: 0,
       visualsWritten: 0,
       retrospectivesWritten: 0,
@@ -204,6 +215,7 @@ export async function runBackfillPublicProjections(
       cutsWritten: 0,
       werewolfLobbiesWritten: 0,
       werewolfViewsWritten: 0,
+      werewolfPresentationsWritten: 0,
       werewolfWatchWritten: 0,
       werewolfMediaWritten: 0,
       werewolfWatchPositionsWritten: 0,
@@ -328,10 +340,34 @@ export async function runBackfillPublicProjections(
               "presentation",
               async (readDb) => {
                 const built = await readGamePresentation(readDb, game.id, 0);
-                if (!built) return { payload: null, shouldCache: false };
                 const shouldCache = await isCompletedGameAudioSettled(readDb, game);
                 if (shouldCache) summary.games.presentationsWritten += 1;
                 return { payload: built, shouldCache };
+              },
+              storeOptions,
+            );
+
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "highlights",
+              async (readDb) => {
+                const built = await getPostgameHighlights(readDb, game.id);
+                const shouldCache = built.ok || built.status === "unavailable";
+                if (shouldCache) summary.games.highlightsWritten += 1;
+                return { payload: built, shouldCache };
+              },
+              storeOptions,
+            );
+
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "postgame-analysis",
+              async (readDb) => {
+                const built = await buildCompletedPostgameAnalysisProjection(readDb, game.id);
+                if (built.shouldCache) summary.games.postgameAnalysisWritten += 1;
+                return built;
               },
               storeOptions,
             );
@@ -375,6 +411,18 @@ export async function runBackfillPublicProjections(
               }
             }
           }
+
+          await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "season-receipts",
+            async (readDb) => {
+              const built = await buildCompletedSeasonReceiptsProjection(readDb, game);
+              if (built.shouldCache) summary.games.seasonReceiptsWritten += 1;
+              return built;
+            },
+            storeOptions,
+          );
 
           await buildAndWriteCompletedGameViewProjection(
             db,
@@ -538,6 +586,22 @@ export async function runBackfillPublicProjections(
                       payload: { slug: game.slug, status: game.status, latestCursor: view.cursor, view, voteProgress },
                       shouldCache: true,
                     };
+                  },
+                  storeOptions,
+                );
+
+                const presView: CompletedGameViewName =
+                  audience === "omniscient"
+                    ? "werewolf-presentation-omniscient"
+                    : "werewolf-presentation-mystery";
+                await buildAndWriteCompletedGameViewProjection(
+                  db,
+                  game,
+                  presView,
+                  async (readDb) => {
+                    const built = await buildCompletedWerewolfPresentationProjection(readDb, game.id, audience);
+                    if (built.shouldCache) summary.games.werewolfPresentationsWritten += 1;
+                    return built;
                   },
                   storeOptions,
                 );

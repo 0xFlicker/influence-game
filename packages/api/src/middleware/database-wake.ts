@@ -58,27 +58,26 @@ const DATABASE_WAKE_BYPASS_PATHS = new Set([
 ]);
 
 /**
- * Snapshot and projection-backed endpoints bypass proactive DB wake so cache
- * hits never touch PostgreSQL and never wake a 0-ACU Aurora cluster. On a cache
- * miss, the route explicitly invokes `controller.ensureReady()` before reading
+ * Projection-backed endpoints bypass proactive DB wake so cache hits never
+ * touch PostgreSQL and never wake a 0-ACU Aurora cluster. On a cache miss,
+ * the route explicitly invokes `controller.ensureReady()` before reading
  * PostgreSQL (automatically logging a `deferred_miss` `[db-wake]` event via
  * the active request's AsyncLocalStorage context).
  */
-const DATABASE_WAKE_DEFERRED_PREFIXES = [
-  "/api/public/snapshots/",
-] as const;
-
 export function isDeferredDatabaseWakePath(
   path: string,
   queryView?: string | null,
   method = "GET",
   hasAuth = false,
   hasCursor = false,
+  hasCampaignCookie = false,
 ): boolean {
-  if (method !== "GET" && method !== "HEAD") return false;
-  if (DATABASE_WAKE_DEFERRED_PREFIXES.some((prefix) => path.startsWith(prefix))) {
+  // Anonymous agent creation checks input validity, LLM config, and DynamoDB
+  // cooldown before touching PostgreSQL; wake DB only when dispatching.
+  if (path === "/api/agent-profiles/anonymous" && method === "POST") {
     return true;
   }
+  if (method !== "GET" && method !== "HEAD") return false;
   // Social-card metadata, full card reads, and card portraits check S3
   // completed-game projections first and wake PostgreSQL only on cache miss.
   if (
@@ -88,45 +87,56 @@ export function isDeferredDatabaseWakePath(
   ) {
     return true;
   }
-  // Public agent and user/player profile endpoints (plus first-page player
-  // history without a pagination cursor) check S3 read projections first so
-  // ordinary profile views never wake a 0-ACU Aurora cluster. Deep cursor
-  // pagination (`/api/players/:id/history?cursor=...`) wakes proactively.
+  // Public agent and user/player profile endpoints (including all pages of
+  // cursor-paginated player history) check S3 read projections first so
+  // ordinary profile views never wake a 0-ACU Aurora cluster.
   if (
     /^\/api\/public\/agents\/[^/]+(?:\/(?:card|art))?$/.test(path)
-    || /^\/api\/players\/[^/]+$/.test(path)
-    || (!hasCursor && /^\/api\/players\/[^/]+\/history$/.test(path))
+    || /^\/api\/players\/[^/]+(?:\/history)?$/.test(path)
   ) {
     return true;
   }
-  // Public seasons, championships, leaderboard, award definitions, and
-  // collection/recently-finished listings check S3 read projections first.
+  // Public seasons, championships, leaderboard, award definitions, unified
+  // game catalog/discovery listings, auth settings, and anonymous visitor
+  // allowance check S3 / DynamoDB first.
   if (
     path === "/api/seasons"
+    || path === "/api/seasons/bundle"
     || /^\/api\/seasons\/[^/]+(?:\/games)?$/.test(path)
+    || /^\/api\/seasons\/[^/]+\/games\/[^/]+\/receipts$/.test(path)
     || /^\/api\/championships\/[^/]+$/.test(path)
+    || path === "/api/games"
     || path === "/api/games/recently-finished"
+    || path === "/api/public-games/overview"
     || path === "/api/public-games/page"
+    || path === "/api/public-games/preview"
+    || path === "/api/werewolf"
+    || path === "/api/werewolf-search"
+    || path === "/api/postgame/trailers"
     || path === "/api/leaderboard"
     || path === "/api/free-queue/leaderboard"
     || path === "/api/award-definitions"
     || /^\/api\/awards\/(?:agents|accounts)\/[^/]+$/.test(path)
     || (path === "/api/free-queue" && !hasAuth)
     || /^\/api\/share-links\/[^/]+$/.test(path)
+    || path === "/api/agent-profiles/anonymous"
     || /^\/api\/agent-profiles\/images\/[a-f0-9]{64}$/i.test(path)
     || /^\/api\/agent-profiles\/voice-samples\/[^/]+\/[^/]+$/.test(path)
+    || path === "/api/auth/invite-required"
+    || (path === "/api/auth/signup-availability" && !hasCampaignCookie)
   ) {
     return true;
   }
-  // Completed public game viewer, replay, audio & media endpoints check S3 read projections first.
+  // Completed public game viewer, replay, postgame, audio & media endpoints check S3 read projections first.
   if (
-    /^\/api\/games\/[^/]+(?:\/(?:results|episode|cuts|alliances|retrospective|visual|transcript|presentation|replay-watch-frames|watch-intelligence|postgame\/(?:highlights|media)|visual\/artifacts\/[^/]+|audio(?:\/[^/]+)?))?$/.test(path)
-    || (!hasAuth && /^\/api\/games\/[^/]+\/assets$/.test(path))
-    || /^\/api\/werewolf\/[^/]+(?:\/(?:lobby|watch|watch-position|thinking|decisions|characters\/[^/]+|media\/[^/]+))?$/.test(path)
+    /^\/api\/games\/[^/]+(?:\/(?:results|episode|cuts|alliances|retrospective|visual|transcript|presentation|replay-watch-frames|watch-intelligence|postgame\/(?:brief|jury|turning-points|highlights|media)|postgame\/players\/[^/]+\/summary|visual\/artifacts\/[^/]+|audio(?:\/[^/]+)?))?$/.test(path)
+    || (!hasAuth && /^\/api\/games\/[^/]+\/assets(?:\/[^/]+(?:\/(?:content|download-url))?)?$/.test(path))
+    || /^\/api\/werewolf\/[^/]+(?:\/(?:lobby|presentation|watch|watch-position|thinking|decisions|characters\/[^/]+|media\/[^/]+))?$/.test(path)
   ) {
     return true;
   }
   void queryView;
+  void hasCursor;
   return false;
 }
 
@@ -139,6 +149,8 @@ const AUTH_REQUIRED_EXACT_PATHS = new Set([
   "/api/profile",
   "/api/provider-models",
   "/api/game-assets/capabilities",
+  "/api/agent-profiles",
+  "/api/discord/connection",
   "/mcp",
 ]);
 
@@ -149,6 +161,9 @@ const AUTH_REQUIRED_PREFIXES = [
   "/api/agent-learning/",
   "/api/moderation/",
   "/api/model-routing/",
+  "/api/discord/",
+  "/api/internal/discord/",
+  "/api/game-asset-operations/",
   "/mcp/",
 ] as const;
 
@@ -160,6 +175,11 @@ function hasAuthorizationHeader(c: Context): boolean {
 function hasRefreshCookieHeader(c: Context): boolean {
   const cookie = c.req.header("Cookie");
   return typeof cookie === "string" && /\bhouse_web_refresh=/.test(cookie);
+}
+
+function hasSignupCampaignCookie(c: Context): boolean {
+  const cookie = c.req.header("Cookie");
+  return typeof cookie === "string" && /\bhouse_signup_campaign=/.test(cookie);
 }
 
 /**
@@ -176,7 +196,25 @@ export function isUnauthenticatedCredentialRequiredRequest(c: Context): boolean 
   if (AUTH_REQUIRED_EXACT_PATHS.has(path) || path === "/api/admin" || path === "/api/moderation") {
     return true;
   }
-  return AUTH_REQUIRED_PREFIXES.some((prefix) => path.startsWith(prefix));
+  if (AUTH_REQUIRED_PREFIXES.some((prefix) => path.startsWith(prefix))) {
+    return true;
+  }
+  if (
+    path.startsWith("/api/agent-profiles/")
+    && path !== "/api/agent-profiles/anonymous"
+    && !path.startsWith("/api/agent-profiles/images/")
+    && !path.startsWith("/api/agent-profiles/voice-samples/")
+  ) {
+    return true;
+  }
+  if (
+    /^\/api\/games\/[^/]+\/cognitive-artifacts(?:\/[^/]+)?$/.test(path)
+    || /^\/api\/games\/[^/]+\/cuts\/diagnostics$/.test(path)
+    || /^\/api\/seasons\/[^/]+\/(?:agents\/[^/]+|export)$/.test(path)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function hasMatchedConcreteRoute(c: Context): boolean {
@@ -421,6 +459,7 @@ export function createDatabaseWakeController(
         c.req.method,
         reqCtx.hasAuth,
         c.req.query("cursor") !== undefined,
+        hasSignupCampaignCookie(c),
       )
     ) {
       await activeWakeRequestStorage.run(reqCtx, () => next());

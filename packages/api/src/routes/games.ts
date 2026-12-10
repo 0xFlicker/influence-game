@@ -27,7 +27,7 @@ import {
   resolveVisualFallbackConfig,
   resolveVisualImageModelId,
 } from "@influence/engine/visual-mode";
-import { publicErrorInfo, readPublicInfluenceSummaries } from "../services/public-library-summaries.js";
+import { publicErrorInfo } from "../services/public-library-summaries.js";
 /**
  * Game REST API routes.
  *
@@ -48,20 +48,27 @@ import { publicErrorInfo, readPublicInfluenceSummaries } from "../services/publi
 
 import { createVisualRoutes } from "./visual.js";
 import { Hono, type Context } from "hono";
-import { eq, inArray, asc, desc, or, and, ne, sql } from "drizzle-orm";
+import { eq, asc, or, and, ne, sql } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import type { DrizzleDB } from "../db/index.js";
 import { isTransientDatabaseWakeError, schema } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
 import {
   requireAuth,
-  optionalAuth,
   requirePermission,
   requireRole,
   type AuthEnv,
 } from "../middleware/auth.js";
-import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import {
+  DATABASE_STATE_HEADER,
+  databaseWakingResponse,
+  isUnauthenticatedCredentialRequiredRequest,
+} from "../middleware/database-wake.js";
+import {
+  MUTABLE_PUBLIC_CACHE_CONTROL,
+  PROJECTION_HEADER,
+  respondWithPublicJson,
+} from "../lib/public-projection-http.js";
 import {
   abortGame,
   validateGameStartReadiness,
@@ -90,8 +97,10 @@ import {
   buildAndWriteCompletedGameViewProjection,
   readCompletedGameEntryMetadataProjection,
   readCompletedGameViewProjection,
+  readPublicGamesCatalogProjection,
   readPublicRecentlyFinishedSnapshot,
   refreshPublicProjectionsBestEffort,
+  slicePublicGamesCatalogForInfluenceList,
   writeCompletedGameViewProjection,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
@@ -138,7 +147,7 @@ import {
 import type { Personality } from "@influence/engine";
 
 import { parseGameVisibility } from "@influence/engine/game-visibility";
-import { isViewerGame, publicGameFilter } from "../services/game-visibility.js";
+import { isViewerGame } from "../services/game-visibility.js";
 
 // ---------------------------------------------------------------------------
 // Factory — creates a Hono sub-app with injected DB
@@ -250,11 +259,54 @@ export interface GameRoutesOptions {
 
 function isDeferredPublicGameGetRoute(method: string, path: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
-  if (path === "/api/games/recently-finished") return true;
+  if (path === "/api/games" || path === "/api/games/recently-finished") return true;
   if (/^\/api\/games\/[^/]+$/.test(path)) return true;
-  if (/^\/api\/games\/[^/]+\/(alliances|postgame\/highlights|visual|transcript|presentation|replay-watch-frames|watch-intelligence)$/.test(path)) return true;
+  if (/^\/api\/games\/[^/]+\/(alliances|postgame\/(brief|jury|turning-points|highlights)|visual|transcript|presentation|replay-watch-frames|watch-intelligence)$/.test(path)) return true;
+  if (/^\/api\/games\/[^/]+\/postgame\/players\/[^/]+\/summary$/.test(path)) return true;
   if (/^\/api\/games\/[^/]+\/visual\/artifacts\/[^/]+$/.test(path)) return true;
   return false;
+}
+
+export type CompletedPostgameAnalysisProjection =
+  | {
+      ok: true;
+      game: Extract<Awaited<ReturnType<typeof getPostgameAnalysis>>, { ok: true }>["game"];
+      standard: Extract<Awaited<ReturnType<typeof getPostgameAnalysis>>, { ok: true }>["analysis"];
+      withEvidence: Extract<Awaited<ReturnType<typeof getPostgameAnalysis>>, { ok: true }>["analysis"];
+    }
+  | {
+      ok: false;
+      status: "unavailable";
+      error: string;
+    };
+
+export async function buildCompletedPostgameAnalysisProjection(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+): Promise<{ payload: CompletedPostgameAnalysisProjection | null; shouldCache: boolean }> {
+  const standard = await getPostgameAnalysis(db, gameId, { includeEvidence: false });
+  if (!standard.ok) {
+    if (standard.status === "unavailable") {
+      return {
+        payload: { ok: false, status: "unavailable", error: standard.error },
+        shouldCache: true,
+      };
+    }
+    return { payload: null, shouldCache: false };
+  }
+  const withEvidence = await getPostgameAnalysis(db, gameId, { includeEvidence: true });
+  if (!withEvidence.ok) {
+    return { payload: null, shouldCache: false };
+  }
+  return {
+    payload: {
+      ok: true,
+      game: standard.game,
+      standard: standard.analysis,
+      withEvidence: withEvidence.analysis,
+    },
+    shouldCache: true,
+  };
 }
 
 export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {}) {
@@ -272,7 +324,10 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   // public GET routes (which enforce identical visibility and gameKind guards
   // against the projection on hit or against Postgres on miss).
   app.use("/api/games/*", async (c, next) => {
-    if (isDeferredPublicGameGetRoute(c.req.method, c.req.path)) {
+    if (
+      isDeferredPublicGameGetRoute(c.req.method, c.req.path)
+      || isUnauthenticatedCredentialRequiredRequest(c)
+    ) {
       await next();
       return;
     }
@@ -444,13 +499,16 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
 
   // A bounded, spoiler-free homepage selection, ordered by completion rather than creation.
   app.get("/api/games/recently-finished", async (c) => {
-    c.header("Cache-Control", "private, no-store");
     try {
       const result = await readPublicRecentlyFinishedSnapshot(db, readOptions);
-      c.header(PROJECTION_HEADER, result.source);
-      c.header(DATABASE_STATE_HEADER, result.dbState);
-      return c.json(result.data.games);
+      return respondWithPublicJson(c, result.data.games, {
+        source: result.source,
+        dbState: result.dbState,
+        cacheablePublic: result.cacheablePublic,
+        cacheControl: MUTABLE_PUBLIC_CACHE_CONTROL,
+      });
     } catch (error) {
+      c.header("Cache-Control", "private, no-store");
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();
         return databaseWakingResponse(c, error);
@@ -460,28 +518,48 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   });
 
   const listPublicGames = async (c: Context<AuthEnv>, preview: boolean) => {
-    if (!enabledGameKinds().includes("influence")) return c.json([]);
+    if (!enabledGameKinds().includes("influence")) {
+      c.header("Cache-Control", preview ? MUTABLE_PUBLIC_CACHE_CONTROL : "private, no-store");
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.json([]);
+    }
     const statusParam = c.req.query("status");
     const rawLimit = preview ? c.req.query("limit") ?? "6" : undefined;
     const limit = rawLimit === undefined ? undefined : Number(rawLimit);
-    if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(limit) || limit! < 1 || limit! > 20)) return c.json({ error: "limit must be an integer from 1 to 20" }, 400);
+    if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(limit) || limit! < 1 || limit! > 20)) {
+      c.header("Cache-Control", "private, no-store");
+      return c.json({ error: "limit must be an integer from 1 to 20" }, 400);
+    }
 
     const statuses = statusParam ? statusParam.split(",").map((s) => s.trim()) as GameStatus[] : undefined;
-    const condition = and(eq(schema.games.gameKind, "influence"), statuses ? inArray(schema.games.status, statuses) : undefined, publicGameFilter());
-    const rows = limit === undefined ? await db.select().from(schema.games).where(condition) : await db.transaction(async tx => {
-      await tx.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
-      return tx.select().from(schema.games).where(condition).orderBy(sql`CASE
-        WHEN ${schema.games.createdAt} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
-          AND pg_input_is_valid(${schema.games.createdAt}, 'timestamp with time zone')
-        THEN ${schema.games.createdAt}::timestamptz END DESC NULLS LAST`, desc(schema.games.id)).limit(limit);
-    }, { isolationLevel: "repeatable read", accessMode: "read only" });
-
-    c.header("Cache-Control", "private, no-store");
-    return c.json(await readPublicInfluenceSummaries(db, rows, { includeEpisodeNumbers: limit === undefined }));
+    try {
+      const catalog = await readPublicGamesCatalogProjection(db, readOptions);
+      const summaries = slicePublicGamesCatalogForInfluenceList(catalog.data, { statuses, limit });
+      if (preview) {
+        return respondWithPublicJson(c, summaries, {
+          source: catalog.source,
+          dbState: catalog.dbState,
+          cacheablePublic: catalog.cacheablePublic,
+          cacheControl: MUTABLE_PUBLIC_CACHE_CONTROL,
+        });
+      }
+      c.header("Cache-Control", "private, no-store");
+      c.header(PROJECTION_HEADER, catalog.source);
+      c.header(DATABASE_STATE_HEADER, catalog.dbState);
+      return c.json(summaries);
+    } catch (error) {
+      c.header("Cache-Control", "private, no-store");
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   };
   // A separate route preserves the old list endpoint's ignored query params.
-  app.get("/api/public-games/preview", optionalAuth(db), (c) => listPublicGames(c, true));
-  app.get("/api/games", optionalAuth(db), (c) => listPublicGames(c, false));
+  app.get("/api/public-games/preview", (c) => listPublicGames(c, true));
+  app.get("/api/games", (c) => listPublicGames(c, false));
 
   // -------------------------------------------------------------------------
   // GET /api/games/:id — get game details
@@ -1143,6 +1221,71 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     }
   });
 
+  const loadOrProjectPostgameAnalysis = async (
+    c: Context<AuthEnv>,
+    idOrSlug: string,
+  ): Promise<
+    | { kind: "response"; response: Response }
+    | { kind: "cached"; data: CompletedPostgameAnalysisProjection }
+    | { kind: "live" }
+  > => {
+    const cached = await readCompletedGameViewProjection<CompletedPostgameAnalysisProjection>(
+      idOrSlug,
+      "postgame-analysis",
+      storeOptions,
+    );
+    if (cached) {
+      if (cached.gameKind === "werewolf") {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return {
+          kind: "response",
+          response: c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409),
+        };
+      }
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return { kind: "cached", data: cached.payload };
+    }
+    const cachedEntry = await readCompletedGameEntryMetadataProjection(idOrSlug, storeOptions);
+    if (cachedEntry?.gameKind === "werewolf") {
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return {
+        kind: "response",
+        response: c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409),
+      };
+    }
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
+    const [game] = await db
+      .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+      .from(schema.games)
+      .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+      .limit(1);
+    if (!game || !isViewerGame(game)) {
+      return { kind: "response", response: c.json({ error: "Game not found" }, 404) };
+    }
+    if (game.gameKind === "werewolf") {
+      return {
+        kind: "response",
+        response: c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409),
+      };
+    }
+    if (game.status === "completed") {
+      const built = await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "postgame-analysis",
+        (readDb) => buildCompletedPostgameAnalysisProjection(readDb, game.id),
+        storeOptions,
+      );
+      if (built) return { kind: "cached", data: built };
+    }
+    return { kind: "live" };
+  };
+
   // -------------------------------------------------------------------------
   // GET /api/games/:id/postgame/brief — compact postgame analysis
   // -------------------------------------------------------------------------
@@ -1154,19 +1297,40 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     if (detailLevelValue !== undefined && detailLevel === undefined) {
       return invalidPostgameDetailLevelResponse(c);
     }
-    const result = await getPostgameAnalysis(db, idOrSlug, {
-      detailLevel,
-      includeEvidence: c.req.query("includeEvidence") === "true",
-    });
+    const includeEvidence = c.req.query("includeEvidence") === "true";
+    try {
+      const loaded = await loadOrProjectPostgameAnalysis(c, idOrSlug);
+      if (loaded.kind === "response") return loaded.response;
+      if (loaded.kind === "cached") {
+        if (!loaded.data.ok) return postgameErrorResponse(c, loaded.data);
+        const analysis = includeEvidence ? loaded.data.withEvidence : loaded.data.standard;
+        return c.json({
+          schemaVersion: 1,
+          ok: true,
+          game: loaded.data.game,
+          postgame: buildCompactPostgameBrief(analysis, detailLevel ?? "standard"),
+        });
+      }
+      const result = await getPostgameAnalysis(db, idOrSlug, {
+        detailLevel,
+        includeEvidence,
+      });
 
-    if (!result.ok) return postgameErrorResponse(c, result);
+      if (!result.ok) return postgameErrorResponse(c, result);
 
-    return c.json({
-      schemaVersion: 1,
-      ok: true,
-      game: result.game,
-      postgame: buildCompactPostgameBrief(result.analysis, detailLevel ?? "standard"),
-    });
+      return c.json({
+        schemaVersion: 1,
+        ok: true,
+        game: result.game,
+        postgame: buildCompactPostgameBrief(result.analysis, detailLevel ?? "standard"),
+      });
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1176,11 +1340,31 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   app.get("/api/games/:id/postgame/jury", async (c) => {
     const unsupportedDetailLevel = unsupportedPostgameDetailLevelResponse(c);
     if (unsupportedDetailLevel) return unsupportedDetailLevel;
-    const result = await getPostgameJuryBreakdown(db, c.req.param("id"), {
-      includeEvidence: c.req.query("includeEvidence") === "true",
-    });
-    if (!result.ok) return postgameErrorResponse(c, result);
-    return c.json(result);
+    const idOrSlug = c.req.param("id");
+    const includeEvidence = c.req.query("includeEvidence") === "true";
+    try {
+      const loaded = await loadOrProjectPostgameAnalysis(c, idOrSlug);
+      if (loaded.kind === "response") return loaded.response;
+      if (loaded.kind === "cached") {
+        if (!loaded.data.ok) return postgameErrorResponse(c, loaded.data);
+        const analysis = includeEvidence ? loaded.data.withEvidence : loaded.data.standard;
+        return c.json({
+          ok: true,
+          schemaVersion: 1,
+          game: loaded.data.game,
+          jury: analysis.jury,
+        });
+      }
+      const result = await getPostgameJuryBreakdown(db, idOrSlug, { includeEvidence });
+      if (!result.ok) return postgameErrorResponse(c, result);
+      return c.json(result);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1190,11 +1374,42 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   app.get("/api/games/:id/postgame/players/:player/summary", async (c) => {
     const unsupportedDetailLevel = unsupportedPostgameDetailLevelResponse(c);
     if (unsupportedDetailLevel) return unsupportedDetailLevel;
-    const result = await getPostgamePlayerSummary(db, c.req.param("id"), c.req.param("player"), {
-      includeEvidence: c.req.query("includeEvidence") === "true",
-    });
-    if (!result.ok) return postgameErrorResponse(c, result);
-    return c.json(result);
+    const idOrSlug = c.req.param("id");
+    const playerQuery = c.req.param("player");
+    const includeEvidence = c.req.query("includeEvidence") === "true";
+    try {
+      const loaded = await loadOrProjectPostgameAnalysis(c, idOrSlug);
+      if (loaded.kind === "response") return loaded.response;
+      if (loaded.kind === "cached") {
+        if (!loaded.data.ok) return postgameErrorResponse(c, loaded.data);
+        const analysis = includeEvidence ? loaded.data.withEvidence : loaded.data.standard;
+        const normalized = playerQuery.trim().toLowerCase();
+        const player = analysis.playerSummaries.find(
+          (entry) => entry.player.id === playerQuery || entry.player.name.trim().toLowerCase() === normalized,
+        );
+        if (!player) {
+          return postgameErrorResponse(c, {
+            status: "player_not_found",
+            error: `Player not found in postgame analysis: ${playerQuery}`,
+          });
+        }
+        return c.json({
+          ok: true,
+          schemaVersion: 1,
+          game: loaded.data.game,
+          player,
+        });
+      }
+      const result = await getPostgamePlayerSummary(db, idOrSlug, playerQuery, { includeEvidence });
+      if (!result.ok) return postgameErrorResponse(c, result);
+      return c.json(result);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1204,11 +1419,32 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   app.get("/api/games/:id/postgame/turning-points", async (c) => {
     const unsupportedDetailLevel = unsupportedPostgameDetailLevelResponse(c);
     if (unsupportedDetailLevel) return unsupportedDetailLevel;
-    const result = await getPostgameTurningPoints(db, c.req.param("id"), {
-      includeEvidence: c.req.query("includeEvidence") === "true",
-    });
-    if (!result.ok) return postgameErrorResponse(c, result);
-    return c.json(result);
+    const idOrSlug = c.req.param("id");
+    const includeEvidence = c.req.query("includeEvidence") === "true";
+    try {
+      const loaded = await loadOrProjectPostgameAnalysis(c, idOrSlug);
+      if (loaded.kind === "response") return loaded.response;
+      if (loaded.kind === "cached") {
+        if (!loaded.data.ok) return postgameErrorResponse(c, loaded.data);
+        const analysis = includeEvidence ? loaded.data.withEvidence : loaded.data.standard;
+        return c.json({
+          ok: true,
+          schemaVersion: 1,
+          game: loaded.data.game,
+          turningPoints: analysis.turningPoints,
+          diagnostics: analysis.diagnostics,
+        });
+      }
+      const result = await getPostgameTurningPoints(db, idOrSlug, { includeEvidence });
+      if (!result.ok) return postgameErrorResponse(c, result);
+      return c.json(result);
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1233,6 +1469,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         }
         c.header(PROJECTION_HEADER, "hit");
         c.header(DATABASE_STATE_HEADER, "bypassed");
+        if (!cached.payload.ok) return postgameErrorResponse(c, cached.payload);
         return c.json(cached.payload);
       }
 
@@ -1253,10 +1490,10 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
       const result = await getPostgameHighlights(db, idOrSlug);
-      if (!result.ok) return postgameErrorResponse(c, result);
-      if (game.status === "completed") {
+      if (game.status === "completed" && (result.ok || result.status === "unavailable")) {
         await writeCompletedGameViewProjection(db, game, "highlights", result, storeOptions);
       }
+      if (!result.ok) return postgameErrorResponse(c, result);
       return c.json(result);
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
@@ -1349,17 +1586,22 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     const idOrSlug = c.req.param("id");
     try {
       if (afterSequence === 0) {
-        const cached = await readCompletedGameViewProjection<NonNullable<Awaited<ReturnType<typeof readGamePresentation>>>>(
+        const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readGamePresentation>>>(
           idOrSlug,
           "presentation",
           storeOptions,
         );
         if (cached) {
           if (cached.gameKind === "werewolf") {
+            c.header(PROJECTION_HEADER, "hit");
+            c.header(DATABASE_STATE_HEADER, "bypassed");
             return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
           }
           c.header(PROJECTION_HEADER, "hit");
           c.header(DATABASE_STATE_HEADER, "bypassed");
+          if (cached.payload === null) {
+            return c.json({ error: "Game presentation not found" }, 404);
+          }
           return c.json(cached.payload);
         }
       }
@@ -1380,7 +1622,6 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
             "presentation",
             async (readDb) => {
               const built = await readGamePresentation(readDb, idOrSlug, afterSequence);
-              if (!built) return { payload: null, shouldCache: false };
               const shouldCache = await isCompletedGameAudioSettled(readDb, game);
               return { payload: built, shouldCache };
             },

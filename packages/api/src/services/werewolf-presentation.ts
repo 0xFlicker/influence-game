@@ -676,3 +676,176 @@ export async function buildCompletedWerewolfWatchPositionsProjection(
     shouldCache: true,
   };
 }
+
+export interface CompletedWerewolfPresentationProjection {
+  latestPublicationAt: string | null;
+  slug: string;
+  status: string;
+  latestCursor: number;
+  publicationCutoff: string;
+  allEntries: WerewolfPresentation["view"]["entries"];
+  scenes: Record<string, NonNullable<WerewolfPresentation["scene"]>>;
+  frames: Record<
+    string,
+    {
+      view: Omit<WerewolfPresentation["view"], "entries">;
+      entryCount: number;
+      sceneKey: string | null;
+    }
+  >;
+}
+
+export async function buildCompletedWerewolfPresentationProjection(
+  db: Pick<DrizzleDB, "select">,
+  id: string,
+  audience: WerewolfAudience,
+  publicationCutoff = new Date().toISOString(),
+): Promise<{ payload: CompletedWerewolfPresentationProjection | null; shouldCache: boolean }> {
+  const [game] = await db
+    .select()
+    .from(schema.games)
+    .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
+  if (!game || !isViewerGame(game) || game.status !== "completed" || !game.startedAt) {
+    return { payload: null, shouldCache: false };
+  }
+  if (!(await isCompletedGameAudioSettled(db, game))) {
+    return { payload: null, shouldCache: false };
+  }
+  const [ready, rawEvents, rows] = await Promise.all([
+    audioReadySequence(db, game.id, game.config),
+    readWerewolfNarratedEvents(db, game.id, audience),
+    publishedWerewolfScenes(db, game.id, publicationCutoff, false, game.config),
+  ]);
+  const events = rawEvents.filter((event) => ready === null || event.sequence <= ready || (ready === 0 && event.type === "werewolf.started"));
+  const awaitingOpening = JSON.parse(game.config).houseNarrationVersion === 1 && events.length === 1 && !events[0]?.houseNarrationCallIds;
+  if (ready === 0 || awaitingOpening || events.length === 0) {
+    return { payload: null, shouldCache: false };
+  }
+  const references = await werewolfReferenceMetadata(
+    db,
+    game.id,
+    events.find((event) => event.type === "werewolf.started")?.payload.players,
+  );
+  const referenceByPlayer = new Map(references.map((ref) => [ref.profile.id, ref]));
+  const root = `/api/werewolf/${encodeURIComponent(game.id)}`;
+
+  const finalFrame = projectWerewolfPresentation(events, audience);
+  const latestCursor = finalFrame.latestCursor;
+  const allEntries = finalFrame.view.entries;
+  const scenes: CompletedWerewolfPresentationProjection["scenes"] = {};
+  const frames: CompletedWerewolfPresentationProjection["frames"] = {};
+
+  for (let cursor = 1; cursor <= Math.max(1, latestCursor); cursor += 1) {
+    const frame = cursor === latestCursor
+      ? finalFrame
+      : projectWerewolfPresentation(events, audience, cursor);
+    const { scene } = bindWerewolfScene(rows, game.id, audience, frame.view.cursor, publicationCutoff, frame);
+    let sceneKey: string | null = null;
+    if (scene) {
+      sceneKey = `${scene.id}:${scene.version}:${frame.view.cursor}`;
+      scenes[sceneKey] = scene;
+    }
+    const query = `audience=${audience}&cursor=${frame.view.cursor}&publishedBefore=${encodeURIComponent(publicationCutoff)}`;
+    const { entries, ...restView } = frame.view;
+    const players = restView.players.map((player) => {
+      const reference = referenceByPlayer.get(player.id);
+      return {
+        ...player,
+        avatarUrl: `${root}/characters/${encodeURIComponent(player.id)}?${query}`,
+        fullBodyReferenceUrl: reference?.kind === "full_body"
+          ? reference.transparentUrl ?? `${root}/characters/${encodeURIComponent(player.id)}?${query}&image=body`
+          : null,
+        ...(reference?.profile.headPosition ? { headRectangle: reference.profile.headPosition.rect } : {}),
+      };
+    });
+    frames[String(frame.view.cursor)] = {
+      view: { ...restView, players },
+      entryCount: entries.length,
+      sceneKey,
+    };
+  }
+
+  let latestPublicationMs = -1;
+  for (const row of rows) {
+    const ms = Date.parse(row.publication.createdAt);
+    if (Number.isFinite(ms) && ms > latestPublicationMs) {
+      latestPublicationMs = ms;
+    }
+  }
+  const latestPublicationAt = latestPublicationMs >= 0 ? new Date(latestPublicationMs).toISOString() : null;
+
+  return {
+    payload: {
+      latestPublicationAt,
+      slug: game.slug,
+      status: game.status,
+      latestCursor,
+      publicationCutoff,
+      allEntries,
+      scenes,
+      frames,
+    },
+    shouldCache: true,
+  };
+}
+
+export function resolveCompletedWerewolfPresentation(
+  projection: CompletedWerewolfPresentationProjection,
+  cursor?: number,
+  requestedCutoff?: string,
+): WerewolfPresentation {
+  const effectiveCursor = cursor === undefined
+    ? projection.latestCursor
+    : Math.min(Math.max(1, cursor), Math.max(1, projection.latestCursor));
+  const frame = projection.frames[String(effectiveCursor)]
+    ?? projection.frames[String(projection.latestCursor)]!;
+  const effectiveCutoff = requestedCutoff ?? projection.publicationCutoff;
+  const oldEncoded = encodeURIComponent(projection.publicationCutoff);
+  const newEncoded = encodeURIComponent(effectiveCutoff);
+  const needsRewrite = oldEncoded !== newEncoded;
+
+  const rewritePlayer = <T extends { avatarUrl?: string | null; fullBodyReferenceUrl?: string | null }>(player: T): T => {
+    if (!needsRewrite) return player;
+    return {
+      ...player,
+      ...(typeof player.avatarUrl === "string"
+        ? { avatarUrl: replacePublishedBeforeParam(player.avatarUrl, oldEncoded, newEncoded) }
+        : {}),
+      ...(typeof player.fullBodyReferenceUrl === "string"
+        ? { fullBodyReferenceUrl: replacePublishedBeforeParam(player.fullBodyReferenceUrl, oldEncoded, newEncoded) }
+        : {}),
+    };
+  };
+
+  const rawScene = frame.sceneKey ? projection.scenes[frame.sceneKey] ?? null : null;
+  const rewriteShot = <T extends { imageUrl: string }>(shot: T): T =>
+    needsRewrite ? { ...shot, imageUrl: replacePublishedBeforeParam(shot.imageUrl, oldEncoded, newEncoded) } : shot;
+  const scene: WerewolfPresentation["scene"] = rawScene && needsRewrite
+    ? {
+        ...rawScene,
+        imageUrl: replacePublishedBeforeParam(rawScene.imageUrl, oldEncoded, newEncoded),
+        ...(rawScene.shots
+          ? {
+              shots: {
+                ...rawScene.shots,
+                groups: rawScene.shots.groups.map(rewriteShot),
+                overview: rawScene.shots.overview ? rewriteShot(rawScene.shots.overview) : null,
+              },
+            }
+          : {}),
+      }
+    : rawScene;
+
+  return {
+    slug: projection.slug,
+    status: projection.status,
+    latestCursor: projection.latestCursor,
+    publicationCutoff: effectiveCutoff,
+    view: {
+      ...frame.view,
+      players: frame.view.players.map(rewritePlayer),
+      entries: projection.allEntries.slice(0, frame.entryCount),
+    },
+    scene,
+  };
+}

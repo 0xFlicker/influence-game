@@ -10,7 +10,7 @@ import {
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { readPayload, storeImage, type StoredPayload } from "../services/payload-storage.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { isViewerGame } from "../services/game-visibility.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";

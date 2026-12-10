@@ -74,6 +74,7 @@ import {
   readPublicAgentCardSnapshot as readAgentCardFromStore,
   readPublicAgentProfileSnapshot as readAgentProfileFromStore,
   readPublicPlayerHistoryFirstPageSnapshot as readPlayerHistoryFirstPageFromStore,
+  readPublicPlayerHistoryPageSnapshot as readPlayerHistoryPageFromStore,
   readPublicPlayerProfileSnapshot as readPlayerProfileFromStore,
   refreshAgentProfileProjection,
   refreshPlayerProfileProjection,
@@ -90,7 +91,9 @@ import {
 import {
   buildAndWriteCompletedGameViewToStore,
   buildPublicAwardDefinitionsSnapshot,
+  buildPublicInviteRequiredSnapshot,
   buildPublicLeaderboardSnapshot,
+  buildPublicSignupBucketSnapshot,
   canonicalPublicGamesCollectionKey,
   COMPLETED_GAME_VIEW_NAMES,
   defaultCanonicalCollectionSpecs,
@@ -104,13 +107,19 @@ import {
   readPublicAgentImagePointerFromStore,
   readPublicAwardDefinitionsSnapshot as readAwardDefinitionsFromStore,
   readPublicChampionshipSnapshot as readChampionshipFromStore,
+  readPublicGamesCatalogSnapshot as readGamesCatalogFromStore,
   readPublicGamesPageSnapshot as readGamesPageFromStore,
+  readPublicInviteRequiredSnapshot as readInviteRequiredFromStore,
   readPublicLeaderboardSnapshot as readLeaderboardFromStore,
   readPublicShareLinkSnapshot as readShareLinkFromStore,
+  readPublicSignupBucketSnapshot as readSignupBucketFromStore,
   readVoiceSamplePointerFromStore,
   refreshPublicChampionshipSnapshots,
+  refreshPublicGamesCatalogSnapshot,
   refreshPublicGamesCollectionSnapshots,
   resolveCompletedGameSlugFromStore,
+  slicePublicGamesCatalogForInfluenceList,
+  slicePublicGamesCatalogForWerewolfList,
   withGameProjectionLock,
   withSnapshotProjectionLock,
   writeCompletedGameIdIndexToStore,
@@ -121,6 +130,7 @@ import {
   type CompletedGameViewName,
   type PublicAwardDefinitionsSnapshot,
   type PublicChampionshipDocumentSnapshot,
+  type PublicGamesCatalogSnapshot,
   type PublicGamesCollectionSnapshot,
   type PublicLeaderboardEntry,
   type PublicLeaderboardSnapshot,
@@ -141,6 +151,8 @@ export {
   COMPLETED_GAME_VIEW_NAMES,
   defaultCanonicalCollectionSpecs,
   purgeCompletedGameViewProjections,
+  slicePublicGamesCatalogForInfluenceList,
+  slicePublicGamesCatalogForWerewolfList,
   type CompletedGameViewEnvelope,
   type CompletedGameViewName,
   type PublicAgentArtworkSourceSnapshot,
@@ -148,6 +160,7 @@ export {
   type PublicAgentProfileSnapshot,
   type PublicAwardDefinitionsSnapshot,
   type PublicChampionshipDocumentSnapshot,
+  type PublicGamesCatalogSnapshot,
   type PublicGamesCollectionSnapshot,
   type PublicLeaderboardEntry,
   type PublicLeaderboardSnapshot,
@@ -1337,6 +1350,22 @@ export async function readPublicSeasonsIndexSnapshot(
   };
 }
 
+export async function tryReadPublicSeasonBundleFromStore(
+  seasonSlug: string,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<PublicSeasonBundleSnapshot | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled" || !isValidProjectionSlug(seasonSlug)) return null;
+  const cached = await store.get(PROJECTION_KEYS.seasonBundleBySlug(seasonSlug));
+  if (!cached) return null;
+  try {
+    const parsed: unknown = JSON.parse(cached.body);
+    return isSeasonBundleSnapshot(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function readPublicSeasonBundleSnapshot(
   db: DrizzleDB,
   requestedSlug?: string | null,
@@ -1561,6 +1590,14 @@ export async function readPublicGameEntrySnapshot(
   };
 }
 
+export async function readPublicGamesCatalogProjection(
+  db: DrizzleDB,
+  options: ReadProjectionOptions = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return readGamesCatalogFromStore(db, { ...options, store });
+}
+
 export async function readPublicGamesPageProjection(
   db: DrizzleDB,
   searchParams: URLSearchParams,
@@ -1593,6 +1630,22 @@ export async function readPublicAwardDefinitionsProjection(
 ) {
   const store = options.store ?? activePublicProjectionStore();
   return readAwardDefinitionsFromStore(db, { ...options, store });
+}
+
+export async function readPublicSignupBucketProjection(
+  db: DrizzleDB,
+  options: ReadProjectionOptions = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return readSignupBucketFromStore(db, { ...options, store });
+}
+
+export async function readPublicInviteRequiredProjection(
+  db: DrizzleDB,
+  options: ReadProjectionOptions = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return readInviteRequiredFromStore(db, { ...options, store });
 }
 
 export async function readPublicShareLinkProjection(
@@ -1847,6 +1900,20 @@ export async function readPublicPlayerProfileSnapshot(
   });
 }
 
+export async function readPublicPlayerHistoryPageSnapshot(
+  db: DrizzleDB,
+  identifier: string,
+  gameKind: ParticipationFilter = "all",
+  cursor: import("./house-participation.js").HistoryCursor | null = null,
+  options: ReadProjectionOptions = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return readPlayerHistoryPageFromStore(db, identifier, gameKind, cursor, {
+    ...options,
+    store,
+  });
+}
+
 export async function readPublicPlayerHistoryFirstPageSnapshot(
   db: DrizzleDB,
   identifier: string,
@@ -1869,6 +1936,7 @@ export type PublicProjectionTransition =
   | { kind: "season_changed"; seasonId?: string | null; seasonSlug?: string | null }
   | { kind: "championship_changed"; seasonId?: string | null; eventId?: string | null }
   | { kind: "award_definitions_changed" }
+  | { kind: "auth_settings_changed" }
   | { kind: "game_changed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_completed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_hidden"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
@@ -2036,6 +2104,20 @@ export async function refreshPublicProjectionsForTransition(
       break;
     }
 
+    case "auth_settings_changed": {
+      await Promise.all([
+        withSnapshotProjectionLock(db, "auth-signup-bucket", async (tx) => {
+          const bucketSnap = await buildPublicSignupBucketSnapshot(tx as unknown as DrizzleDB, now);
+          await put(PROJECTION_KEYS.authSignupBucket, bucketSnap);
+        }),
+        withSnapshotProjectionLock(db, "auth-invite-required", async (tx) => {
+          const inviteSnap = await buildPublicInviteRequiredSnapshot(tx as unknown as DrizzleDB, now);
+          await put(PROJECTION_KEYS.authInviteRequired, inviteSnap);
+        }),
+      ]);
+      break;
+    }
+
     case "season_changed":
     case "championship_changed":
     case "all": {
@@ -2057,20 +2139,27 @@ export async function refreshPublicProjectionsForTransition(
         }),
       );
       if (transition.kind !== "championship_changed") {
-        const [, , collectionKeys] = await Promise.all([
+        const [, , collectionKeys, catalogKeys] = await Promise.all([
           refreshGamesOverview(),
           refreshRecentlyFinished(),
           refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
+          refreshPublicGamesCatalogSnapshot(db, store, now),
         ]);
-        updatedKeys.push(...collectionKeys);
+        updatedKeys.push(...collectionKeys, ...catalogKeys);
       }
       if (transition.kind === "all") {
-        const [, , defs] = await Promise.all([
+        const [, , defs, signupBucket, inviteReq] = await Promise.all([
           refreshLeaderboard(),
           refreshPostgameTrailers(),
           buildPublicAwardDefinitionsSnapshot(db, now),
+          buildPublicSignupBucketSnapshot(db, now),
+          buildPublicInviteRequiredSnapshot(db, now),
         ]);
-        await put(PROJECTION_KEYS.awardDefinitions, defs);
+        await Promise.all([
+          put(PROJECTION_KEYS.awardDefinitions, defs),
+          put(PROJECTION_KEYS.authSignupBucket, signupBucket),
+          put(PROJECTION_KEYS.authInviteRequired, inviteReq),
+        ]);
       }
       if (transition.kind === "season_changed") {
         const targetSeasonId =
@@ -2177,13 +2266,14 @@ export async function refreshPublicProjectionsForTransition(
         buildPublicQueueSnapshot(db, now),
       ]);
 
-      const [, , , collectionKeys] = await Promise.all([
+      const [, , , collectionKeys, catalogKeys] = await Promise.all([
         refreshGamesOverview(),
         refreshRecentlyFinished(),
         refreshPostgameTrailers(),
         refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
+        refreshPublicGamesCatalogSnapshot(db, store, now),
       ]);
-      updatedKeys.push(...collectionKeys);
+      updatedKeys.push(...collectionKeys, ...catalogKeys);
 
       const seasonSlugs = new Set<string>();
       for (const season of seasons) {
@@ -2404,6 +2494,7 @@ async function invalidateStaleKeysAfterFailure(
       bestEffort: true,
     });
     keys.add(PROJECTION_KEYS.gamesOverviewDefault);
+    keys.add(PROJECTION_KEYS.gamesCatalog);
     keys.add(PROJECTION_KEYS.gamesRecentlyFinished);
     keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
     keys.add(PROJECTION_KEYS.leaderboardGlobal);

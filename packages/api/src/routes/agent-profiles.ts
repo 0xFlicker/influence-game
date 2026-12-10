@@ -61,7 +61,7 @@ import {
   writeVoiceSamplePointer,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import {
   resolveAgentCreationLlm,

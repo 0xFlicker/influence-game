@@ -9,7 +9,7 @@ import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/dat
 import { accountAnalyticsAllowed } from "../services/campaign-conversions.js";
 import { admitShareCreation, recordShareOpen, saveShareLink, ShareRateLimitError, validateShareTarget } from "../services/house-share-links.js";
 import { readPublicShareLinkProjection, type PublicProjectionStore } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 
 export interface HouseShareRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
@@ -32,7 +32,7 @@ export function createHouseShareRoutes(db: DrizzleDB, options: HouseShareRoutesO
       await admitShareCreation(db, hash(visitor), hash(c.env?.clientAddress ?? "ingress"));
     } catch (error) {
       if (!(error instanceof ShareRateLimitError)) throw error;
-      c.header("Retry-After", "60");
+      c.header("Retry-After", String(error.retryAfterSeconds));
       return c.json({ error: error.message }, 429);
     }
     await setSignedCookie(c, "house_share", visitor, secret, {

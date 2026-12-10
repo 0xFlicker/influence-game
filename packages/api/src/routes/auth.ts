@@ -9,12 +9,11 @@ import { createHmac } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import {
-  admitSignup, CAMPAIGN_COOKIE, createLocalDevSignupProofDigest,
-  isLocalDevTurnstileDisabled, issueCampaignSession, SignupAdmissionError,
-  signupAvailability, verifySignupHuman,
+  admitSignup, CAMPAIGN_COOKIE, computeSignupAvailabilityFromBucketState,
+  createLocalDevSignupProofDigest, isLocalDevTurnstileDisabled, issueCampaignSession,
+  SignupAdmissionError, signupAvailability, verifySignupHuman,
 } from "../services/signup-admission.js";
-import type { DrizzleDB } from "../db/index.js";
-import { schema } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { eq } from "drizzle-orm";
 import { deleteAccount, ProtectedAccountError } from "../services/account-deletion.js";
 import {
@@ -25,6 +24,15 @@ import {
   type AuthEnv,
 } from "../middleware/auth.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
+import { consumeCloudFixedWindowRateLimit } from "../lib/aws-dynamodb-rate-limits.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
+import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
+import {
+  readPublicInviteRequiredProjection,
+  readPublicSignupBucketProjection,
+  refreshPublicProjectionsBestEffort,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
 import { extractBearerToken } from "../game-mcp/auth.js";
 import { isInviteRequired, redeemInviteCode } from "../lib/invite-codes.js";
 import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
@@ -96,6 +104,9 @@ interface AuthRouteDependencies {
   privyTimeoutMs?: number;
   verifySignupHuman?: typeof verifySignupHuman;
   now?: () => number;
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
 }
 
 /** Unknown regional permission must not become a persisted rejection. */
@@ -122,6 +133,10 @@ export function createAuthRoutes(
   });
 
   const nowMs = dependencies.now ?? Date.now;
+  const projectionReadOptions = {
+    ...(dependencies.ensureDatabaseReady ? { ensureDatabaseReady: dependencies.ensureDatabaseReady } : {}),
+    ...(dependencies.store ? { store: dependencies.store } : {}),
+  };
 
   async function issueBrowserSessionResponse(
     c: Context,
@@ -150,7 +165,25 @@ export function createAuthRoutes(
 
   app.get("/api/auth/signup-availability", async c => {
     c.header("Cache-Control", "private, no-store");
-    return c.json(await signupAvailability(db, getCookie(c, CAMPAIGN_COOKIE)));
+    const campaignCookie = getCookie(c, CAMPAIGN_COOKIE);
+    try {
+      if (!campaignCookie) {
+        const result = await readPublicSignupBucketProjection(db, projectionReadOptions);
+        c.header(PROJECTION_HEADER, result.source);
+        c.header(DATABASE_STATE_HEADER, result.dbState);
+        return c.json(computeSignupAvailabilityFromBucketState(result.data.bucket, nowMs()));
+      }
+      const dbState = dependencies.ensureDatabaseReady ? await dependencies.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      return c.json(await signupAvailability(db, campaignCookie));
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        dependencies.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   app.post("/api/auth/signup-campaign/session", async c => {
@@ -363,6 +396,13 @@ export function createAuthRoutes(
     if (body.intent === "create_account" && !authentication.created) {
       return accountAlreadyExistsResponse(c);
     }
+    if (authentication.created) {
+      await refreshPublicProjectionsBestEffort(
+        db,
+        { kind: "auth_settings_changed" },
+        dependencies.store ? { store: dependencies.store } : {},
+      );
+    }
     await recordAuthenticationTracking(db, {
       userId: authentication.user.id, publicId: authentication.user.publicId,
       created: authentication.created, analytics: requestedAnalytics(c, body.analytics), analyticsExplicit: body.analyticsExplicit, advertising: requestedAnalytics(c, body.advertising), advertisingExplicit: body.advertisingExplicit, attribution: body.attribution, userAgent: c.req.header("User-Agent"),
@@ -454,6 +494,11 @@ export function createAuthRoutes(
       }, 409);
     }
     if (authentication.created) {
+      await refreshPublicProjectionsBestEffort(
+        db,
+        { kind: "auth_settings_changed" },
+        dependencies.store ? { store: dependencies.store } : {},
+      );
       await recordAuthenticationTracking(db, {
         userId: authentication.user.id, publicId: authentication.user.publicId,
         created: authentication.created, analytics: requestedAnalytics(c, body.analytics), analyticsExplicit: body.analyticsExplicit,
@@ -548,6 +593,11 @@ export function createAuthRoutes(
       return accountAlreadyExistsResponse(c);
     }
     if (outcome.status === "authenticated" && outcome.created) {
+      await refreshPublicProjectionsBestEffort(
+        db,
+        { kind: "auth_settings_changed" },
+        dependencies.store ? { store: dependencies.store } : {},
+      );
       await recordAuthenticationTracking(db, {
         userId: outcome.user.id, publicId: outcome.user.publicId, created: true,
         analytics: requestedAnalytics(c, request.body.analytics), analyticsExplicit: request.body.analyticsExplicit, advertising: requestedAnalytics(c, request.body.advertising), advertisingExplicit: request.body.advertisingExplicit, attribution: request.body.attribution, userAgent: c.req.header("User-Agent"),
@@ -679,8 +729,23 @@ export function createAuthRoutes(
   // -------------------------------------------------------------------------
 
   app.get("/api/auth/invite-required", async (c) => {
-    const required = await inviteIsRequired(db);
-    return c.json({ required });
+    c.header("Cache-Control", "private, no-store");
+    try {
+      if (dependencies.isInviteRequired) {
+        const required = await inviteIsRequired(db);
+        return c.json({ required });
+      }
+      const result = await readPublicInviteRequiredProjection(db, projectionReadOptions);
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      return c.json({ required: result.data.required });
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        dependencies.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1172,7 +1237,7 @@ async function verifyManagedEvidence(
   | { ok: true; evidence: VerifiedProviderEvidence }
   | { ok: false; response: Response }
 > {
-  const limited = enforcePreVerificationLimit(c, limiter);
+  const limited = await enforcePreVerificationLimit(c, limiter);
   if (limited) return { ok: false, response: limited };
 
   const verification = await verifier.verify(token);
@@ -1183,7 +1248,7 @@ async function verifyManagedEvidence(
     };
   }
 
-  const postLimited = enforcePostVerificationLimit(
+  const postLimited = await enforcePostVerificationLimit(
     c,
     limiter,
     postVerificationKey(verification.evidence),
@@ -1251,18 +1316,25 @@ class AuthRateLimiter {
     private readonly now: () => number,
   ) {}
 
-  take(kind: "pre" | "post", key: string): number | null {
+  async take(kind: "pre" | "post", key: string): Promise<number | null> {
     const now = this.now();
     const bucketKey = `${kind}:${key}`;
+    const limit = kind === "pre"
+      ? this.limits.preVerification
+      : this.limits.postVerification;
+    const cloudResult = await consumeCloudFixedWindowRateLimit(
+      { key: `auth:${bucketKey}`, limit, windowMs: this.limits.windowMs },
+      { nowMs: now },
+    );
+    if (cloudResult) {
+      return cloudResult.allowed ? null : cloudResult.retryAfterSeconds;
+    }
     let bucket = this.buckets.get(bucketKey);
     if (!bucket || bucket.resetAt <= now) {
       this.makeRoom(now);
       bucket = { count: 0, resetAt: now + this.limits.windowMs };
       this.buckets.set(bucketKey, bucket);
     }
-    const limit = kind === "pre"
-      ? this.limits.preVerification
-      : this.limits.postVerification;
     if (bucket.count >= limit) {
       return Math.max(1, Math.ceil((bucket.resetAt - now) / 1_000));
     }
@@ -1283,24 +1355,24 @@ class AuthRateLimiter {
   }
 }
 
-function enforcePreVerificationLimit(
+async function enforcePreVerificationLimit(
   c: Context,
   limiter: AuthRateLimiter,
-): Response | null {
+): Promise<Response | null> {
   const source = c.req.header("cf-connecting-ip")
     ?? c.req.header("x-forwarded-for")?.split(",")[0]?.trim()
     ?? "unknown";
-  return rateLimitResponse(c, limiter.take("pre", privacyBucket(source)));
+  return rateLimitResponse(c, await limiter.take("pre", privacyBucket(source)));
 }
 
-function enforcePostVerificationLimit(
+async function enforcePostVerificationLimit(
   c: Context,
   limiter: AuthRateLimiter,
   subjectOrUserId: string,
-): Response | null {
+): Promise<Response | null> {
   return rateLimitResponse(
     c,
-    limiter.take("post", privacyBucket(subjectOrUserId)),
+    await limiter.take("post", privacyBucket(subjectOrUserId)),
   );
 }
 
