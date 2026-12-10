@@ -1427,8 +1427,35 @@ describe("Explorer views rendering & cross-navigation", () => {
     await act(async () => {
       fireEvent.click(profileView.getByRole("button", { name: "Ask about this" }));
     });
-    expect(attached.at(-1)?.structured).toMatchObject({ kind: "player_profile", handle: "flick" });
+    expect(attached.at(-1)?.structured).toMatchObject({
+      kind: "player_profile",
+      handle: "flick",
+      profileUrl: "https://thehouse.game/profile/flick",
+    });
+    expect(attached.at(-1)?.text).toContain("Profile URL: https://thehouse.game/profile/flick");
     profileView.unmount();
+
+    const publicIdOnlyProfileView = render(
+      <PlayerProfileView
+        data={{
+          profile: {
+            identity: { publicId: "pub-2", displayName: "No Handle Player" },
+            career: { rating: 1100, gamesPlayed: 3, wins: 1 },
+            agents: [],
+          },
+        }}
+        nav={nav}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(publicIdOnlyProfileView.getByRole("button", { name: "Ask about this" }));
+    });
+    expect(attached.at(-1)?.structured).toMatchObject({
+      kind: "player_profile",
+      publicId: "pub-2",
+      profileUrl: "https://thehouse.game/profile/pub-2",
+    });
+    publicIdOnlyProfileView.unmount();
 
     const alliancesView = render(
       <AlliancesView

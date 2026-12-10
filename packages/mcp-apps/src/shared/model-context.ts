@@ -815,7 +815,7 @@ export function buildPlayerProfileContext(input: {
 }): BuiltModelContext {
   const { webOrigin, displayName, handle, publicId, agentNames, matchesCount, wins } = input;
   const identifier = handle ?? publicId;
-  const profileUrl = handle ? `${webOrigin}/players/${encodeURIComponent(handle)}` : undefined;
+  const profileUrl = identifier ? `${webOrigin}/profile/${encodeURIComponent(identifier)}` : undefined;
   const suggestedTools: Array<{ tool: string; arguments: Record<string, unknown> }> = identifier
     ? [{ tool: "read_player_profile", arguments: { identifier } }]
     : [];
