@@ -10,6 +10,7 @@ COPY package.json bun.lock bunfig.toml ./
 COPY packages/web/package.json packages/web/
 COPY packages/api/package.json packages/api/
 COPY packages/engine/package.json packages/engine/
+COPY packages/mcp-apps/package.json packages/mcp-apps/
 COPY packages/prompt-lab-protocol/package.json packages/prompt-lab-protocol/
 COPY packages/made-for-video/package.json packages/made-for-video/
 # Serialize lifecycle scripts so concurrent ARM64 node-gyp builds (bufferutil,
@@ -26,6 +27,7 @@ COPY packages/engine/ packages/engine/
 COPY packages/prompt-lab-protocol/ packages/prompt-lab-protocol/
 # Workspace resolution
 COPY packages/api/package.json packages/api/
+COPY packages/mcp-apps/package.json packages/mcp-apps/
 
 # Restore workspace-specific node_modules (bun creates symlinks into root .bun cache)
 COPY --from=deps /app/packages/web/node_modules ./packages/web/node_modules
