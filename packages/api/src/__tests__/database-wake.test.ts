@@ -104,6 +104,10 @@ function createTestApp(options: {
   app.get("/api/werewolf/:id", (c) => c.json({ id: c.req.param("id") }));
   app.get("/api/werewolf/:id/lobby", (c) => c.json({ id: c.req.param("id") }));
   app.get("/api/werewolf/:id/watch", (c) => c.json({ moments: [] }));
+  app.get("/api/werewolf/:id/watch-position", (c) => c.json({ cursor: 1 }));
+  app.get("/api/werewolf/:id/thinking", (c) => c.json({ entries: [] }));
+  app.get("/api/werewolf/:id/decisions", (c) => c.json({ entries: [] }));
+  app.get("/api/werewolf/:id/media/:asset", (c) => c.body("png"));
   app.get("/api/werewolf/:id/characters/:player", (c) => c.body("png"));
   app.get("/api/auth/me", (c) => c.json({ id: "user-1" }));
   app.post("/api/auth/refresh", (c) => c.json({ ok: true }));
@@ -469,6 +473,10 @@ describe("serverless Aurora database wake middleware", () => {
       "/api/werewolf/wolf-1",
       "/api/werewolf/wolf-1/lobby",
       "/api/werewolf/wolf-1/watch?audience=mystery&fromCursor=1&limit=32",
+      "/api/werewolf/wolf-1/watch-position?from=mystery&to=omniscient&cursor=1&cue=c1",
+      "/api/werewolf/wolf-1/thinking?audience=omniscient&cursor=1",
+      "/api/werewolf/wolf-1/decisions?audience=mystery&cursor=1&actorId=p1",
+      "/api/werewolf/wolf-1/media/art-1?audience=mystery&cursor=1",
       "/api/werewolf/wolf-1/characters/p1",
     ]) {
       const res = await app.request(`http://localhost${deferredPath}`);

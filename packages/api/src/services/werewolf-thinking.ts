@@ -1,4 +1,4 @@
-import { audioReadySequence } from "./audio-frontier.js";
+import { audioReadySequence, isCompletedGameAudioSettled } from "./audio-frontier.js";
 import { loadPayloads, mapPayloadBatch } from "./payload-storage.js";
 import { isViewerGame } from "./game-visibility.js";
 import { and, eq, isNotNull, isNull, or } from "drizzle-orm";
@@ -108,4 +108,46 @@ export async function readWerewolfProductionThinking(
     }
     return thinking?.trim() ? [{ eventSequence: event.sequence, cursor, day, actorId: request.actorId, action: request.action, thinking }] : [];
   }) };
+}
+
+export function sliceCompletedWerewolfThinking(
+  projection: WerewolfThinking,
+  cursor: number,
+): WerewolfThinking {
+  const effectiveCursor = Math.min(cursor, projection.cursor);
+  return {
+    cursor: effectiveCursor,
+    entries: projection.entries.filter((entry) => entry.cursor <= effectiveCursor),
+  };
+}
+
+/**
+ * Builds the full completed public Omniscient thinking projection (already
+ * integrity-verified and stripped of private prompts/native reasoning/sequence
+ * IDs) so replay viewers never hit PostgreSQL per cue.
+ */
+export async function buildCompletedWerewolfThinkingProjection(
+  db: Pick<DrizzleDB, "select">,
+  id: string,
+): Promise<{ payload: WerewolfThinking | null; shouldCache: boolean }> {
+  const [game] = await db
+    .select({
+      id: schema.games.id,
+      slug: schema.games.slug,
+      gameKind: schema.games.gameKind,
+      status: schema.games.status,
+      hiddenAt: schema.games.hiddenAt,
+      config: schema.games.config,
+      startedAt: schema.games.startedAt,
+    })
+    .from(schema.games)
+    .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
+  if (!game || !isViewerGame(game) || game.status !== "completed" || !game.startedAt) {
+    return { payload: null, shouldCache: false };
+  }
+  if (!(await isCompletedGameAudioSettled(db, game))) {
+    return { payload: null, shouldCache: false };
+  }
+  const payload = await readWerewolfThinking(db, game.id, "omniscient", undefined, { preloadedGame: game });
+  return { payload, shouldCache: true };
 }

@@ -12,23 +12,47 @@
  *   bun run packages/api/src/scripts/backfill-public-projections.ts --limit=100
  */
 
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import type { ProductionAudience } from "@influence/engine/production-moments";
 import { VOICE_AUDITION_VERSION, isPlayerVoiceId } from "@influence/engine/voice-catalog";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { createDB, schema, type DrizzleDB } from "../db/index.js";
+import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import { publicGameFilter } from "../services/game-visibility.js";
 import { readEpisodeCast, readEpisodePresentations, readEpisodePreview } from "../services/episode-presentation.js";
+import { getGameWatchReplayFrames } from "../services/game-watch-state.js";
+import { readGamePresentation } from "../services/game-presentation.js";
 import { readHouseCuts } from "../services/house-cut-publication.js";
+import { HouseInspectionError } from "../services/house-game-access.js";
 import { readHouseGameResults } from "../services/house-game-results.js";
+import { readHouseGameRetrospective } from "../services/house-game-retrospective.js";
 import { getPublicPostgameMedia } from "../services/postgame-media.js";
-import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
+import { buildCompletedGameAlliancesPlaybackProjection } from "../services/public-alliance-read-model.js";
 import {
+  buildCompletedWatchIntelligencePlaybackProjection,
+  evaluateCompletedWatchIntelligenceProjection,
+} from "../services/public-watch-intelligence.js";
+import { readWerewolfLiveView } from "../services/werewolf-games.js";
+import { readWerewolfLobby } from "../services/werewolf-lobbies.js";
+import {
+  buildCompletedWerewolfMediaProjection,
+  buildCompletedWerewolfWatchPositionsProjection,
   buildCompletedWerewolfWatchProjection,
   resolvePublicWerewolfCharacter,
 } from "../services/werewolf-presentation.js";
-import { buildInfluenceGameDetailProjection } from "../routes/games.js";
+import { buildCompletedWerewolfDecisionsProjection } from "../services/werewolf-decisions.js";
+import { buildCompletedWerewolfThinkingProjection } from "../services/werewolf-thinking.js";
+import { audioViewName, buildCompletedGameAudioViewProjection } from "../routes/audio.js";
+import {
+  buildCompletedInfluenceTranscriptProjection,
+  buildInfluenceGameDetailProjection,
+} from "../routes/games.js";
 import { buildCompletedGameAssetsProjection } from "../routes/game-assets.js";
 import { renderGameCardPortraitPng } from "../routes/game-entries.js";
+import {
+  buildCompletedInfluenceVisualProjection,
+  collectInfluenceVisualArtifactIds,
+} from "../routes/visual.js";
 import {
   activePublicProjectionStore,
   backfillPublicAgentArtworkSourceInStore,
@@ -39,6 +63,7 @@ import {
   readCompletedGameViewProjection,
   readPublicShareLinkProjection,
   refreshPublicProjectionsForTransition,
+  writeCompletedGameViewProjection,
   writePublicAgentImagePointer,
   writeVoiceSamplePointer,
   type CompletedGameViewName,
@@ -113,14 +138,28 @@ export interface BackfillPublicProjectionsSummary {
     detailsWritten: number;
     resultsWritten: number;
     alliancesWritten: number;
+    watchIntelligenceWritten: number;
+    transcriptsWritten: number;
+    presentationsWritten: number;
+    replayFramesWritten: number;
+    visualsWritten: number;
+    retrospectivesWritten: number;
+    audioViewsWritten: number;
     mediaWritten: number;
     assetsWritten: number;
     episodesWritten: number;
     cutsWritten: number;
+    werewolfLobbiesWritten: number;
+    werewolfViewsWritten: number;
     werewolfWatchWritten: number;
+    werewolfMediaWritten: number;
+    werewolfWatchPositionsWritten: number;
+    werewolfThinkingWritten: number;
+    werewolfDecisionsWritten: number;
     werewolfCharMaps: number;
     cardPortraitMaps: number;
     coverArtifacts: number;
+    visualArtifactMaps: number;
     failed: number;
   };
   media: { agentImages: number; voiceSamples: number; failed: number };
@@ -152,14 +191,28 @@ export async function runBackfillPublicProjections(
       detailsWritten: 0,
       resultsWritten: 0,
       alliancesWritten: 0,
+      watchIntelligenceWritten: 0,
+      transcriptsWritten: 0,
+      presentationsWritten: 0,
+      replayFramesWritten: 0,
+      visualsWritten: 0,
+      retrospectivesWritten: 0,
+      audioViewsWritten: 0,
       mediaWritten: 0,
       assetsWritten: 0,
       episodesWritten: 0,
       cutsWritten: 0,
+      werewolfLobbiesWritten: 0,
+      werewolfViewsWritten: 0,
       werewolfWatchWritten: 0,
+      werewolfMediaWritten: 0,
+      werewolfWatchPositionsWritten: 0,
+      werewolfThinkingWritten: 0,
+      werewolfDecisionsWritten: 0,
       werewolfCharMaps: 0,
       cardPortraitMaps: 0,
       coverArtifacts: 0,
+      visualArtifactMaps: 0,
       failed: 0,
     },
     media: { agentImages: 0, voiceSamples: 0, failed: 0 },
@@ -206,6 +259,8 @@ export async function runBackfillPublicProjections(
             summary.games.entriesWritten += 1;
           }
 
+          const visualArtifactIdsToWarm = new Set<string>();
+
           if (game.gameKind === "influence") {
             await buildAndWriteCompletedGameViewProjection(
               db,
@@ -219,17 +274,106 @@ export async function runBackfillPublicProjections(
               storeOptions,
             );
 
-            await buildAndWriteCompletedGameViewProjection(
+            const builtAlliances = await buildAndWriteCompletedGameViewProjection(
               db,
               game,
-              "alliances",
+              "alliances-playback",
               async (readDb) => {
-                const built = await getPublicGameAlliances(readDb, game.id);
-                if (built.ok) summary.games.alliancesWritten += 1;
-                return { payload: built, shouldCache: built.ok };
+                const built = await buildCompletedGameAlliancesPlaybackProjection(readDb, game.id);
+                if (built.shouldCache) summary.games.alliancesWritten += 1;
+                return built;
               },
               storeOptions,
             );
+            if (builtAlliances) {
+              await writeCompletedGameViewProjection(db, game, "alliances", builtAlliances.unfilteredResult, storeOptions);
+            }
+
+            const builtIntel = await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "watch-intelligence-playback",
+              async (readDb) => {
+                const built = await buildCompletedWatchIntelligencePlaybackProjection(readDb, game.id);
+                if (built.shouldCache) summary.games.watchIntelligenceWritten += 1;
+                return built;
+              },
+              storeOptions,
+            );
+            if (builtIntel) {
+              await writeCompletedGameViewProjection(
+                db,
+                game,
+                "watch-intelligence",
+                evaluateCompletedWatchIntelligenceProjection(builtIntel),
+                storeOptions,
+              );
+            }
+
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "transcript",
+              async (readDb) => {
+                const built = await buildCompletedInfluenceTranscriptProjection(readDb, game);
+                if (built.shouldCache) summary.games.transcriptsWritten += 1;
+                return built;
+              },
+              storeOptions,
+            );
+
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "presentation",
+              async (readDb) => {
+                const built = await readGamePresentation(readDb, game.id, 0);
+                if (!built) return { payload: null, shouldCache: false };
+                const shouldCache = await isCompletedGameAudioSettled(readDb, game);
+                if (shouldCache) summary.games.presentationsWritten += 1;
+                return { payload: built, shouldCache };
+              },
+              storeOptions,
+            );
+
+            for (const presentationOnly of [false, true] as const) {
+              const frameView: CompletedGameViewName = presentationOnly
+                ? "replay-frames-presentation"
+                : "replay-frames-full";
+              await buildAndWriteCompletedGameViewProjection(
+                db,
+                game,
+                frameView,
+                async (readDb) => {
+                  const built = await getGameWatchReplayFrames(readDb, game.id, {
+                    afterSequence: 0,
+                    presentationOnly,
+                  });
+                  if (!built) return { payload: null, shouldCache: false };
+                  const shouldCache = await isCompletedGameAudioSettled(readDb, game);
+                  if (shouldCache) summary.games.replayFramesWritten += 1;
+                  return { payload: built, shouldCache };
+                },
+                storeOptions,
+              );
+            }
+
+            const builtVisual = await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "visual",
+              async (readDb) => {
+                const built = await buildCompletedInfluenceVisualProjection(readDb, game);
+                summary.games.visualsWritten += 1;
+                return { payload: built, shouldCache: true };
+              },
+              storeOptions,
+            );
+            if (builtVisual) {
+              for (const artifactId of collectInfluenceVisualArtifactIds(builtVisual)) {
+                visualArtifactIdsToWarm.add(artifactId);
+              }
+            }
           }
 
           await buildAndWriteCompletedGameViewProjection(
@@ -247,6 +391,46 @@ export async function runBackfillPublicProjections(
             },
             storeOptions,
           );
+
+          try {
+            const retro = await readHouseGameRetrospective(db, { gameIdOrSlug: game.id });
+            if (
+              retro.pollCursor === null
+              && (retro.progress.status === "completed" || retro.progress.status === "unavailable")
+            ) {
+              await writeCompletedGameViewProjection(db, game, "retrospective", retro, storeOptions);
+              summary.games.retrospectivesWritten += 1;
+            }
+          } catch (error) {
+            if (!(error instanceof HouseInspectionError)) throw error;
+          }
+
+          const audioSpecs: Array<{ audience: ProductionAudience; thinking: boolean }> =
+            game.gameKind === "werewolf"
+              ? [
+                  { audience: "mystery", thinking: false },
+                  { audience: "omniscient", thinking: false },
+                  { audience: "omniscient", thinking: true },
+                ]
+              : [
+                  { audience: "public", thinking: false },
+                  { audience: "public", thinking: true },
+                ];
+          for (const spec of audioSpecs) {
+            const view = audioViewName(spec.audience, spec.thinking);
+            if (!view) continue;
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              view,
+              async (readDb) => {
+                const built = await buildCompletedGameAudioViewProjection(readDb, game, spec.audience, spec.thinking);
+                if (built.shouldCache) summary.games.audioViewsWritten += 1;
+                return built;
+              },
+              storeOptions,
+            );
+          }
 
           await buildAndWriteCompletedGameViewProjection(
             db,
@@ -324,7 +508,41 @@ export async function runBackfillPublicProjections(
           }
 
           if (game.gameKind === "werewolf") {
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "werewolf-lobby",
+              async (readDb) => {
+                const lobby = await readWerewolfLobby(readDb, game.id);
+                summary.games.werewolfLobbiesWritten += 1;
+                return { payload: lobby, shouldCache: true };
+              },
+              storeOptions,
+            );
+
             for (const audience of ["mystery", "omniscient"] as const) {
+              const viewName: CompletedGameViewName =
+                audience === "omniscient" ? "werewolf-view-omniscient" : "werewolf-view-mystery";
+              if (game.startedAt) {
+                await buildAndWriteCompletedGameViewProjection(
+                  db,
+                  game,
+                  viewName,
+                  async (readDb) => {
+                    if (!(await isCompletedGameAudioSettled(readDb, game))) {
+                      return { payload: null, shouldCache: false };
+                    }
+                    const { view, voteProgress } = await readWerewolfLiveView(readDb, game.id, audience, false, game.config);
+                    summary.games.werewolfViewsWritten += 1;
+                    return {
+                      payload: { slug: game.slug, status: game.status, latestCursor: view.cursor, view, voteProgress },
+                      shouldCache: true,
+                    };
+                  },
+                  storeOptions,
+                );
+              }
+
               const watchView: CompletedGameViewName =
                 audience === "omniscient" ? "werewolf-watch-omniscient" : "werewolf-watch-mystery";
               await buildAndWriteCompletedGameViewProjection(
@@ -338,7 +556,57 @@ export async function runBackfillPublicProjections(
                 },
                 storeOptions,
               );
+
+              const decisionsView: CompletedGameViewName =
+                audience === "omniscient" ? "werewolf-decisions-omniscient" : "werewolf-decisions-mystery";
+              await buildAndWriteCompletedGameViewProjection(
+                db,
+                game,
+                decisionsView,
+                async (readDb) => {
+                  const built = await buildCompletedWerewolfDecisionsProjection(readDb, game.id, audience);
+                  if (built.shouldCache) summary.games.werewolfDecisionsWritten += 1;
+                  return built;
+                },
+                storeOptions,
+              );
             }
+
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "werewolf-media",
+              async (readDb) => {
+                const built = await buildCompletedWerewolfMediaProjection(readDb, game.id);
+                if (built.shouldCache) summary.games.werewolfMediaWritten += 1;
+                return built;
+              },
+              storeOptions,
+            );
+
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "werewolf-watch-positions",
+              async (readDb) => {
+                const built = await buildCompletedWerewolfWatchPositionsProjection(readDb, game.id);
+                if (built.shouldCache) summary.games.werewolfWatchPositionsWritten += 1;
+                return built;
+              },
+              storeOptions,
+            );
+
+            await buildAndWriteCompletedGameViewProjection(
+              db,
+              game,
+              "werewolf-thinking-omniscient",
+              async (readDb) => {
+                const built = await buildCompletedWerewolfThinkingProjection(readDb, game.id);
+                if (built.shouldCache) summary.games.werewolfThinkingWritten += 1;
+                return built;
+              },
+              storeOptions,
+            );
           }
 
           const openingCast = (castByGame.get(game.id) ?? []).slice(0, 4);
@@ -425,29 +693,42 @@ export async function runBackfillPublicProjections(
             }
           }
 
-          if (game.gameKind === "influence" && episode?.coverUrl) {
-            const match = /^\/api\/games\/([^/]+)\/visual\/artifacts\/([^/?#]+)$/.exec(episode.coverUrl);
-            const artifactId = match?.[2];
-            if (artifactId) {
-              const [rawArtifact] = await db
-                .select({ image: schema.visualArtifacts.image })
+          if (game.gameKind === "influence") {
+            const coverMatch = episode?.coverUrl
+              ? /^\/api\/games\/([^/]+)\/visual\/artifacts\/([^/?#]+)$/.exec(episode.coverUrl)
+              : null;
+            const coverArtifactId = coverMatch?.[2];
+            if (coverArtifactId) {
+              visualArtifactIdsToWarm.add(coverArtifactId);
+            }
+            if (visualArtifactIdsToWarm.size > 0) {
+              const rawArtifacts = await db
+                .select({ id: schema.visualArtifacts.id, image: schema.visualArtifacts.image })
                 .from(schema.visualArtifacts)
-                .where(and(eq(schema.visualArtifacts.id, artifactId), eq(schema.visualArtifacts.gameId, game.id)));
-              if (
-                rawArtifact?.image
-                && typeof rawArtifact.image === "object"
-                && "storage" in rawArtifact.image
-                && rawArtifact.image.storage === "private-payload-v1"
-              ) {
-                const artifactPointer = rawArtifact.image as StoredPayload<Buffer>;
+                .where(and(eq(schema.visualArtifacts.gameId, game.id), inArray(schema.visualArtifacts.id, [...visualArtifactIdsToWarm])));
+              const artifactPointers: Record<string, StoredPayload<Buffer>> = {};
+              for (const rawArtifact of rawArtifacts) {
+                if (
+                  rawArtifact.image
+                  && typeof rawArtifact.image === "object"
+                  && "storage" in rawArtifact.image
+                  && rawArtifact.image.storage === "private-payload-v1"
+                ) {
+                  artifactPointers[rawArtifact.id] = rawArtifact.image as StoredPayload<Buffer>;
+                }
+              }
+              if (Object.keys(artifactPointers).length > 0) {
                 await mergeCompletedGameViewMapProjection<StoredPayload<Buffer>>(
                   db,
                   game,
                   "visual-artifacts",
-                  (existing) => ({ ...existing, [artifactId]: artifactPointer }),
+                  (existing) => ({ ...existing, ...artifactPointers }),
                   storeOptions,
                 );
-                summary.games.coverArtifacts += 1;
+                summary.games.visualArtifactMaps += 1;
+                if (coverArtifactId && artifactPointers[coverArtifactId]) {
+                  summary.games.coverArtifacts += 1;
+                }
               }
             }
           }

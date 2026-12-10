@@ -3,8 +3,14 @@ import { eq, or } from "drizzle-orm";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { isViewerGame } from "../services/game-visibility.js";
-import { getPublicWatchIntelligence } from "../services/public-watch-intelligence.js";
 import {
+  buildCompletedWatchIntelligencePlaybackProjection,
+  evaluateCompletedWatchIntelligenceProjection,
+  getPublicWatchIntelligence,
+  type CompletedWatchIntelligencePlaybackProjection,
+} from "../services/public-watch-intelligence.js";
+import {
+  buildAndWriteCompletedGameViewProjection,
   readCompletedGameViewProjection,
   writeCompletedGameViewProjection,
   type PublicProjectionStore,
@@ -46,6 +52,31 @@ export function createWatchIntelligenceRoutes(
       && limit === undefined;
 
     try {
+      const cachedPlayback = await readCompletedGameViewProjection<CompletedWatchIntelligencePlaybackProjection>(
+        idOrSlug,
+        "watch-intelligence-playback",
+        storeOptions,
+      );
+      if (cachedPlayback) {
+        if (cachedPlayback.gameKind === "werewolf") {
+          return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
+        }
+        if (cachedPlayback.payload?.game) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json(
+            evaluateCompletedWatchIntelligenceProjection(cachedPlayback.payload, {
+              actorPlayerId,
+              round,
+              phase,
+              throughEventSequence,
+              throughTranscriptSequence,
+              limit,
+            }),
+            200,
+          );
+        }
+      }
       if (isUnfiltered) {
         const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof getPublicWatchIntelligence>>>(
           idOrSlug,
@@ -74,6 +105,29 @@ export function createWatchIntelligenceRoutes(
       }
       if (game?.gameKind === "werewolf") {
         return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
+      }
+      if (game && game.status === "completed") {
+        const built = await buildAndWriteCompletedGameViewProjection(
+          db,
+          game,
+          "watch-intelligence-playback",
+          async (readDb) => buildCompletedWatchIntelligencePlaybackProjection(readDb, game.id),
+          storeOptions,
+        );
+        if (built) {
+          const evaluated = evaluateCompletedWatchIntelligenceProjection(built, {
+            actorPlayerId,
+            round,
+            phase,
+            throughEventSequence,
+            throughTranscriptSequence,
+            limit,
+          });
+          if (isUnfiltered) {
+            await writeCompletedGameViewProjection(db, game, "watch-intelligence", evaluated, storeOptions);
+          }
+          return c.json(evaluated, 200);
+        }
       }
       const result = await getPublicWatchIntelligence(db, {
         gameIdOrSlug: idOrSlug,

@@ -1,27 +1,43 @@
 import { GameModelRoutingError } from "../services/game-model-routing.js";
-import { loadPayloads, PORTRAIT_URL_TTL_SECONDS, readImageDelivery } from "../services/payload-storage.js";
+import { loadPayloads, PORTRAIT_URL_TTL_SECONDS, readImageDelivery, readPayload } from "../services/payload-storage.js";
 import { readPublicWerewolfSummaries } from "../services/public-library-summaries.js";
 import { isViewerGame, publicGameFilter } from "../services/game-visibility.js";
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import { Hono } from "hono";
 import { and, desc, eq, isNull, or } from "drizzle-orm";
 import { WerewolfRulesVersionError, replayWerewolf } from "@influence/engine/werewolf";
+import { resolveWerewolfWatchPosition, type WerewolfWatchPositionIndex } from "@influence/engine/werewolf/watch";
+import type { WerewolfThinking } from "@influence/engine/werewolf/thinking";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { requireAuth, requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { createWerewolfGame, readWerewolfEvents, readWerewolfLiveView, readWerewolfViewWithLatest, WerewolfGameError } from "../services/werewolf-games.js";
 import {
+  buildCompletedWerewolfMediaProjection,
+  buildCompletedWerewolfWatchPositionsProjection,
   buildCompletedWerewolfWatchProjection,
+  canServeCompletedWerewolfMediaProjection,
   canServeCompletedWerewolfWatchProjection,
   readWerewolfPresentation,
+  resolveCompletedWerewolfMediaAsset,
   resolvePublicWerewolfCharacter,
   readWerewolfWatch,
   readWerewolfWatchPosition,
   sliceCompletedWerewolfWatchProjection,
+  type CompletedWerewolfMediaProjection,
   type CompletedWerewolfWatchProjection,
 } from "../services/werewolf-presentation.js";
-import { readWerewolfDecisions } from "../services/werewolf-decisions.js";
-import { readWerewolfThinking } from "../services/werewolf-thinking.js";
+import {
+  buildCompletedWerewolfDecisionsProjection,
+  readWerewolfDecisions,
+  sliceCompletedWerewolfDecisions,
+  type CompletedWerewolfDecisionsProjection,
+} from "../services/werewolf-decisions.js";
+import {
+  buildCompletedWerewolfThinkingProjection,
+  readWerewolfThinking,
+  sliceCompletedWerewolfThinking,
+} from "../services/werewolf-thinking.js";
 import { createWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, readWerewolfLobby, startWerewolfLobby } from "../services/werewolf-lobbies.js";
 import {
   buildAndWriteCompletedGameViewProjection,
@@ -254,22 +270,114 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
         }
         return deliverWerewolfCharacter(image, "miss", dbState);
       }
-      const { presentation, permitted } = await readWerewolfPresentation(db, c.req.param("id")!, audience, cursor, publishedBefore);
       const asset = c.req.param("asset");
       if (asset) {
+        const gameKey = c.req.param("id")!;
+        const cachedMedia = await readCompletedGameViewProjection<CompletedWerewolfMediaProjection>(
+          gameKey,
+          "werewolf-media",
+          storeOptions,
+        );
+        if (
+          cachedMedia
+          && cachedMedia.gameKind === "werewolf"
+          && cachedMedia.payload?.permitted
+          && canServeCompletedWerewolfMediaProjection(cachedMedia.payload, publishedBefore)
+        ) {
+          const resolved = resolveCompletedWerewolfMediaAsset(cachedMedia.payload, audience, cursor, asset);
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          if (!resolved.permitted) return c.json({ error: "Image not available at this replay position" }, 404);
+          if (!resolved.payload) return c.json({ error: "Image not found" }, 404);
+          const bytes = await readPayload(resolved.payload);
+          c.header("Content-Type", "image/png");
+          return c.body(new Uint8Array(bytes));
+        }
+
+        const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+        c.header(PROJECTION_HEADER, "miss");
+        c.header(DATABASE_STATE_HEADER, dbState);
+        const [gameRow] = await db
+          .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+          .from(schema.games)
+          .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, gameKey), eq(schema.games.slug, gameKey))))
+          .limit(1);
+        if (gameRow && isViewerGame(gameRow) && gameRow.status === "completed") {
+          const built = await buildAndWriteCompletedGameViewProjection(
+            db,
+            gameRow,
+            "werewolf-media",
+            async (readDb) => buildCompletedWerewolfMediaProjection(readDb, gameRow.id),
+            storeOptions,
+          );
+          if (built && canServeCompletedWerewolfMediaProjection(built, publishedBefore)) {
+            const resolved = resolveCompletedWerewolfMediaAsset(built, audience, cursor, asset);
+            if (!resolved.permitted) return c.json({ error: "Image not available at this replay position" }, 404);
+            if (!resolved.payload) return c.json({ error: "Image not found" }, 404);
+            const bytes = await readPayload(resolved.payload);
+            c.header("Content-Type", "image/png");
+            return c.body(new Uint8Array(bytes));
+          }
+        }
+        const { presentation, permitted } = await readWerewolfPresentation(db, gameKey, audience, cursor, publishedBefore);
         if (!permitted.has(asset)) return c.json({ error: "Image not available at this replay position" }, 404);
         const [image] = await loadPayloads(db.select({ bytes: schema.visualArtifacts.image }).from(schema.visualArtifacts)
           .where(and(eq(schema.visualArtifacts.id, asset), eq(schema.visualArtifacts.gameId, presentation.view.gameId))));
         if (!image) return c.json({ error: "Image not found" }, 404);
         c.header("Content-Type", "image/png"); return c.body(new Uint8Array(image.bytes));
       }
+      const { presentation } = await readWerewolfPresentation(db, c.req.param("id")!, audience, cursor, publishedBefore);
       return c.json(presentation);
     });
   }
   app.get("/api/werewolf/:id/watch-position", async c => {
+    const id = c.req.param("id");
     const from = c.req.query("from"), to = c.req.query("to"), rawCursor = c.req.query("cursor"), cursor = Number(rawCursor), key = c.req.query("cue");
     if (["from","to","cursor","cue"].some(name => c.req.queries(name)?.length !== 1) || (from !== "mystery" && from !== "omniscient") || (to !== "mystery" && to !== "omniscient") || !rawCursor || !/^[1-9]\d*$/.test(rawCursor) || !Number.isSafeInteger(cursor) || !key || key.length > 512) return c.json({error:"Invalid watch position"}, 400);
-    return c.json(await readWerewolfWatchPosition(db, c.req.param("id"), from, to, cursor, key));
+
+    const resolveFromIndex = (index: WerewolfWatchPositionIndex) => {
+      try {
+        return resolveWerewolfWatchPosition(index, from, to, cursor, key);
+      } catch (error) {
+        if (error instanceof Error && ["Invalid watch position", "Unavailable watch cue", "Unavailable watch position", "Invalid watch cue"].includes(error.message)) {
+          throw new WerewolfGameError(error.message, 400);
+        }
+        throw error;
+      }
+    };
+
+    const cached = await readCompletedGameViewProjection<WerewolfWatchPositionIndex>(
+      id,
+      "werewolf-watch-positions",
+      storeOptions,
+    );
+    if (cached && cached.gameKind === "werewolf" && cached.payload?.gameId) {
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.json(resolveFromIndex(cached.payload));
+    }
+
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
+    const [gameRow] = await db
+      .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+      .from(schema.games)
+      .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))))
+      .limit(1);
+    if (gameRow && isViewerGame(gameRow) && gameRow.status === "completed") {
+      const built = await buildAndWriteCompletedGameViewProjection(
+        db,
+        gameRow,
+        "werewolf-watch-positions",
+        async (readDb) => buildCompletedWerewolfWatchPositionsProjection(readDb, gameRow.id),
+        storeOptions,
+      );
+      if (built) {
+        return c.json(resolveFromIndex(built));
+      }
+    }
+    return c.json(await readWerewolfWatchPosition(db, id, from, to, cursor, key));
   });
   app.get("/api/werewolf/:id/watch", async c => {
     const id = c.req.param("id");
@@ -319,11 +427,90 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
     }
     return c.json(await readWerewolfWatch(db, id, audience, fromCursor, limit, cutoff));
   });
-  app.get("/api/werewolf/:id/decisions", async c => c.json(await readWerewolfDecisions(db, c.req.param("id"), c.req.query("audience") ?? "mystery", Number(c.req.query("cursor")), c.req.query("actorId") ?? "")));
+  app.get("/api/werewolf/:id/decisions", async c => {
+    const id = c.req.param("id");
+    const audience = c.req.query("audience") ?? "mystery";
+    const cursor = Number(c.req.query("cursor"));
+    const actorId = c.req.query("actorId") ?? "";
+    if (audience !== "mystery" && audience !== "omniscient") return c.json({ error: "Choose mystery or omniscient" }, 400);
+    if (!Number.isSafeInteger(cursor) || cursor < 1 || !actorId.trim()) return c.json({ error: "Choose a player and replay position" }, 400);
+
+    const viewName = audience === "omniscient" ? "werewolf-decisions-omniscient" : "werewolf-decisions-mystery";
+    const cached = await readCompletedGameViewProjection<CompletedWerewolfDecisionsProjection>(
+      id,
+      viewName,
+      storeOptions,
+    );
+    if (cached && cached.gameKind === "werewolf" && cached.payload?.byActor) {
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.json(sliceCompletedWerewolfDecisions(cached.payload, cursor, actorId));
+    }
+
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
+    const [gameRow] = await db
+      .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+      .from(schema.games)
+      .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))))
+      .limit(1);
+    if (gameRow && isViewerGame(gameRow) && gameRow.status === "completed") {
+      const built = await buildAndWriteCompletedGameViewProjection(
+        db,
+        gameRow,
+        viewName,
+        async (readDb) => buildCompletedWerewolfDecisionsProjection(readDb, gameRow.id, audience),
+        storeOptions,
+      );
+      if (built) {
+        return c.json(sliceCompletedWerewolfDecisions(built, cursor, actorId));
+      }
+    }
+    return c.json(await readWerewolfDecisions(db, id, audience, cursor, actorId));
+  });
   app.get("/api/werewolf/:id/thinking", async c => {
+    const id = c.req.param("id");
+    const audience = c.req.query("audience") ?? "mystery";
     const cursor = Number(c.req.query("cursor"));
     if (!Number.isSafeInteger(cursor) || cursor < 1) return c.json({ error: "Choose a replay position" }, 400);
-    return c.json(await readWerewolfThinking(db, c.req.param("id"), c.req.query("audience") ?? "mystery", cursor));
+    if (audience !== "omniscient") {
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.json({ error: "Thinking is available only in Omniscient mode" }, 403);
+    }
+
+    const cached = await readCompletedGameViewProjection<WerewolfThinking>(
+      id,
+      "werewolf-thinking-omniscient",
+      storeOptions,
+    );
+    if (cached && cached.gameKind === "werewolf" && Array.isArray(cached.payload?.entries)) {
+      c.header(PROJECTION_HEADER, "hit");
+      c.header(DATABASE_STATE_HEADER, "bypassed");
+      return c.json(sliceCompletedWerewolfThinking(cached.payload, cursor));
+    }
+
+    const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+    c.header(PROJECTION_HEADER, "miss");
+    c.header(DATABASE_STATE_HEADER, dbState);
+    const [gameRow] = await db
+      .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+      .from(schema.games)
+      .where(and(eq(schema.games.gameKind, "werewolf"), isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id))))
+      .limit(1);
+    if (gameRow && isViewerGame(gameRow) && gameRow.status === "completed") {
+      const built = await buildAndWriteCompletedGameViewProjection(
+        db,
+        gameRow,
+        "werewolf-thinking-omniscient",
+        async (readDb) => buildCompletedWerewolfThinkingProjection(readDb, gameRow.id),
+        storeOptions,
+      );
+      if (built) {
+        return c.json(sliceCompletedWerewolfThinking(built, cursor));
+      }
+    }
+    return c.json(await readWerewolfThinking(db, id, audience, cursor));
   });
   app.get("/api/werewolf/:id", async (c) => {
     const id = c.req.param("id");

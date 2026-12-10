@@ -1,4 +1,4 @@
-import {audioReadySequence} from "./audio-frontier.js";
+import { audioReadySequence, isCompletedGameAudioSettled } from "./audio-frontier.js";
 import { Hydrated, loadPayloads } from "./payload-storage.js";
 import {
   and,
@@ -641,4 +641,326 @@ function cardsSection(
         cards,
       }
     : unavailableSection(emptyReason);
+}
+
+export interface SerializedWatchIntelligenceArtifactCard {
+  id: string;
+  kind: PublicWatchIntelligenceCardKind;
+  actorPlayerId: string;
+  title: string;
+  text: string;
+  round: number | null;
+  phase: string | null;
+  action: string;
+  eventSequence: number | null;
+  createdAt: string;
+}
+
+export interface SerializedWatchIntelligenceTranscriptCard {
+  id: string;
+  actorPlayerId: string;
+  text: string;
+  round: number;
+  phase: string;
+  entrySequence: number | null;
+  createdAt: string;
+}
+
+export interface CompletedWatchIntelligencePlaybackProjection {
+  game: PublicWatchIntelligenceGame;
+  defaultRound: number;
+  defaultPhase: string;
+  source: string;
+  players: Array<{ id: string; name: string }>;
+  persistedEvents: PersistedGameEventsRead;
+  /** Already filtered to active/unredacted public-safe artifacts, ordered desc by (eventSequence, createdAt, id). */
+  artifactCards: SerializedWatchIntelligenceArtifactCard[];
+  /** Already filtered to public non-huddle/non-thinking transcript thoughts, ordered desc by (timestamp, id). */
+  transcriptCards: SerializedWatchIntelligenceTranscriptCard[];
+}
+
+export function evaluateCompletedWatchIntelligenceProjection(
+  projection: CompletedWatchIntelligencePlaybackProjection,
+  params: Omit<PublicWatchIntelligenceParams, "gameIdOrSlug"> = {},
+): Extract<PublicWatchIntelligenceResult, { ok: true }> {
+  const selectedPlayer = params.actorPlayerId
+    ? projection.players.find((player) => player.id === params.actorPlayerId)
+    : undefined;
+  const contextRound = params.round ?? projection.defaultRound;
+  const contextPhase = params.phase ?? projection.defaultPhase;
+  const context: PublicWatchIntelligenceContext = {
+    ...(params.actorPlayerId && { selectedPlayerId: params.actorPlayerId }),
+    ...(selectedPlayer && { selectedPlayerName: selectedPlayer.name }),
+    round: contextRound,
+    phase: contextPhase,
+    source: projection.source,
+  };
+  const limit = normalizeLimit(params.limit);
+  const receipts = buildPublicReceiptsFromEvents(
+    projection.persistedEvents,
+    contextRound,
+    params.throughEventSequence,
+  );
+
+  if (!params.actorPlayerId) {
+    return {
+      ok: true,
+      schemaVersion: 1,
+      game: projection.game,
+      context,
+      intelligence: {
+        thinking: selectPlayerSection(),
+        strategy: selectPlayerSection(),
+        receipts,
+      },
+    };
+  }
+
+  if (!selectedPlayer) {
+    const reason = "Selected player is not in this game.";
+    return {
+      ok: true,
+      schemaVersion: 1,
+      game: projection.game,
+      context,
+      intelligence: {
+        thinking: unavailableSection(reason),
+        strategy: unavailableSection(reason),
+        receipts,
+      },
+    };
+  }
+
+  const artifactCards: PublicWatchIntelligenceCard[] = [];
+  for (const card of projection.artifactCards) {
+    if (card.actorPlayerId !== params.actorPlayerId) continue;
+    if (params.throughEventSequence !== undefined && (card.eventSequence === null || card.eventSequence > params.throughEventSequence)) {
+      continue;
+    }
+    if (card.round !== null && card.round > contextRound) continue;
+    if (!isAtOrBeforeReplayContext(card.round, card.phase, contextRound, contextPhase)) continue;
+    artifactCards.push({
+      id: card.id,
+      kind: card.kind,
+      source: "cognitive_artifact",
+      actorPlayerId: card.actorPlayerId,
+      title: card.title,
+      text: card.text,
+      context: contextPrecision(card.round, card.phase, contextRound, contextPhase),
+      ...(card.round !== null && { round: card.round }),
+      ...(card.phase && { phase: card.phase }),
+      action: card.action,
+      ...(card.eventSequence !== null && { eventSequence: card.eventSequence }),
+      createdAt: card.createdAt,
+    });
+  }
+
+  const transcriptCards: PublicWatchIntelligenceCard[] = [];
+  for (const card of projection.transcriptCards) {
+    if (card.actorPlayerId !== params.actorPlayerId) continue;
+    if (params.throughTranscriptSequence !== undefined) {
+      if (card.entrySequence === null || card.entrySequence > params.throughTranscriptSequence) continue;
+    } else if (params.throughEventSequence !== undefined) {
+      if (card.entrySequence === null || card.entrySequence > 0) continue;
+    }
+    if (card.round > contextRound) continue;
+    if (!isAtOrBeforeReplayContext(card.round, card.phase, contextRound, contextPhase)) continue;
+    transcriptCards.push({
+      id: card.id,
+      kind: "thinking",
+      source: "transcript",
+      actorPlayerId: card.actorPlayerId,
+      title: "Message Thought",
+      text: card.text,
+      context: contextPrecision(card.round, card.phase, contextRound, contextPhase),
+      round: card.round,
+      phase: card.phase,
+      action: "message",
+      createdAt: card.createdAt,
+    });
+  }
+
+  const thinkingCards = rankCards(
+    [
+      ...artifactCards.filter((card) => card.kind === "thinking"),
+      ...transcriptCards,
+    ],
+    contextRound,
+    contextPhase,
+  ).slice(0, limit);
+  const strategyCards = rankCards(
+    artifactCards.filter((card) => card.kind === "strategy"),
+    contextRound,
+    contextPhase,
+  ).slice(0, limit);
+
+  return {
+    ok: true,
+    schemaVersion: 1,
+    game: projection.game,
+    context,
+    intelligence: {
+      thinking: cardsSection(thinkingCards, "No public thinking has been captured for this player yet."),
+      strategy: cardsSection(strategyCards, "No strategy deltas have been captured for this player at this point in the replay."),
+      receipts,
+    },
+  };
+}
+
+/**
+ * Builds the public-safe, cutoff-aware watch-intelligence playback projection
+ * for a completed public Influence game so Show Thinking and the replay
+ * inspector evaluate every cue directly from S3 with zero PostgreSQL queries.
+ */
+export async function buildCompletedWatchIntelligencePlaybackProjection(
+  db: PublicWatchIntelligenceDB,
+  gameIdOrSlug: string,
+): Promise<{ payload: CompletedWatchIntelligencePlaybackProjection | null; shouldCache: boolean }> {
+  const game = (await db
+    .select({
+      id: schema.games.id,
+      slug: schema.games.slug,
+      config: schema.games.config,
+      status: schema.games.status,
+      gameKind: schema.games.gameKind,
+      gameKernel: schema.games.gameKernel,
+      hiddenAt: schema.games.hiddenAt,
+    })
+    .from(schema.games)
+    .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
+    .limit(1))[0];
+  if (!game || game.gameKind === "werewolf" || game.status !== "completed" || game.hiddenAt) {
+    return { payload: null, shouldCache: false };
+  }
+  if (!(await isCompletedGameAudioSettled(db, game))) {
+    return { payload: null, shouldCache: false };
+  }
+
+  const [players, terminalResult, persistedEvents, audioReady, rawArtifacts, rawTranscripts] = await Promise.all([
+    loadGameWatchPlayerIdentities(db, game.id, game.config),
+    loadGameWatchTerminalResult(db, game.id),
+    getPersistedGameEvents(db, game.id),
+    audioReadySequence(db, game.id, game.config),
+    loadPayloads(
+      db
+        .select()
+        .from(schema.gameCognitiveArtifacts)
+        .where(and(
+          eq(schema.gameCognitiveArtifacts.gameId, game.id),
+          eq(schema.gameCognitiveArtifacts.visibilityStatus, "active"),
+          eq(schema.gameCognitiveArtifacts.redactionStatus, "active"),
+          inArray(schema.gameCognitiveArtifacts.artifactType, ["thinking", "strategy"]),
+          inArray(schema.gameCognitiveArtifacts.actorRole, ["player", "juror"]),
+          isNotNull(schema.gameCognitiveArtifacts.actorPlayerId),
+          ne(schema.gameCognitiveArtifacts.action, "alliance-action"),
+          not(like(schema.gameCognitiveArtifacts.action, "alliance-huddle-%")),
+          ne(schema.gameCognitiveArtifacts.action, "format-ballot"),
+          ne(schema.gameCognitiveArtifacts.action, "format-save-or-eliminate-ballot"),
+          ne(schema.gameCognitiveArtifacts.action, "format-vote-bomb-ballot"),
+          ne(schema.gameCognitiveArtifacts.action, "format-majority-elimination-ballot"),
+          ne(schema.gameCognitiveArtifacts.action, "format-even-votes-ballot"),
+          ne(schema.gameCognitiveArtifacts.action, "format-safety-bounce-vote"),
+          or(
+            isNull(schema.gameCognitiveArtifacts.phase),
+            and(
+              ne(schema.gameCognitiveArtifacts.phase, "MINGLE_I"),
+              ne(schema.gameCognitiveArtifacts.phase, "PRE_VOTE_HUDDLE"),
+              ne(schema.gameCognitiveArtifacts.phase, "PRE_COUNCIL_HUDDLE"),
+            ),
+          ),
+        ))
+        .orderBy(
+          desc(schema.gameCognitiveArtifacts.eventSequence),
+          desc(schema.gameCognitiveArtifacts.createdAt),
+          desc(schema.gameCognitiveArtifacts.id),
+        ),
+    ),
+    db
+      .select({
+        id: schema.transcripts.id,
+        fromPlayerId: schema.transcripts.fromPlayerId,
+        thinking: schema.transcripts.thinking,
+        round: schema.transcripts.round,
+        phase: schema.transcripts.phase,
+        entrySequence: schema.transcripts.entrySequence,
+        createdAt: schema.transcripts.createdAt,
+      })
+      .from(schema.transcripts)
+      .where(and(
+        eq(schema.transcripts.gameId, game.id),
+        isNotNull(schema.transcripts.fromPlayerId),
+        isNotNull(schema.transcripts.thinking),
+        ne(schema.transcripts.scope, "thinking"),
+        ne(schema.transcripts.scope, "huddle"),
+      ))
+      .orderBy(desc(schema.transcripts.timestamp), desc(schema.transcripts.id)),
+  ]);
+
+  const watchState = await buildGameWatchState(db, game, undefined, {
+    players,
+    terminalResult,
+    persistedEvents,
+    audioReady,
+  });
+
+  const artifactCards: SerializedWatchIntelligenceArtifactCard[] = [];
+  for (const row of rawArtifacts) {
+    if (!row.actorPlayerId) continue;
+    const extracted = artifactCardsFromRow(row, {
+      actorPlayerId: row.actorPlayerId,
+      round: watchState.currentRound,
+      phase: watchState.currentPhase,
+    });
+    for (const card of extracted) {
+      artifactCards.push({
+        id: card.id,
+        kind: card.kind,
+        actorPlayerId: row.actorPlayerId,
+        title: card.title,
+        text: card.text,
+        round: row.round,
+        phase: row.phase,
+        action: row.action,
+        eventSequence: row.eventSequence,
+        createdAt: row.createdAt,
+      });
+    }
+  }
+
+  const transcriptCards: SerializedWatchIntelligenceTranscriptCard[] = [];
+  for (const row of rawTranscripts) {
+    if (!row.fromPlayerId) continue;
+    const text = normalizeText(row.thinking);
+    if (!text) continue;
+    transcriptCards.push({
+      id: `transcript:${row.id}`,
+      actorPlayerId: row.fromPlayerId,
+      text,
+      round: row.round,
+      phase: row.phase,
+      entrySequence: row.entrySequence,
+      createdAt: row.createdAt,
+    });
+  }
+
+  const filteredPersistedEvents: PersistedGameEventsRead = audioReady === null
+    ? persistedEvents
+    : {
+        ...persistedEvents,
+        events: persistedEvents.events.filter((event) => event.sequence <= audioReady),
+      };
+
+  return {
+    payload: {
+      game: gameIdentity(watchState),
+      defaultRound: watchState.currentRound,
+      defaultPhase: watchState.currentPhase,
+      source: watchState.source,
+      players: watchState.players.map((player) => ({ id: player.id, name: player.name })),
+      persistedEvents: filteredPersistedEvents,
+      artifactCards,
+      transcriptCards,
+    },
+    shouldCache: true,
+  };
 }
