@@ -259,7 +259,7 @@ jobs:
           if git diff --quiet "$comparison_base" "$GITHUB_SHA" -- \
             Dockerfile.api Dockerfile.web Dockerfile.render-worker \
             .dockerignore package.json bun.lock bunfig.toml tsconfig.json scripts/test-api-image.sh \
-            packages/api/ packages/engine/ packages/prompt-lab-protocol/ packages/web/ \
+            packages/api/ packages/engine/ packages/mcp-apps/ packages/prompt-lab-protocol/ packages/web/ \
             deployment/ music/house-highlights-variants/ music/werewolf/ \
             ':(exclude)packages/engine/src/__tests__/render-execution-config.test.ts'; then
             echo "release_required=false" >> "$GITHUB_OUTPUT"
@@ -270,25 +270,29 @@ jobs:
   docker-build-push:
     if: (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !inputs.proof_publication) || (github.event_name == 'workflow_dispatch' && inputs.proof_publication && startsWith(github.ref, 'refs/heads/proof/staging-render-') && github.repository_id == '1183905474' && github.actor_id == '97764360')) && needs.release-scope.outputs.release_required == 'true'
     needs: [check, release-scope]
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.proof_publication && 'ubuntu-latest' || matrix.runner }}
     permissions:
       contents: read
       packages: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: api
+            runner: ubuntu-24.04-arm
             dockerfile: Dockerfile.api
             image: ghcr.io/0xflicker/influence-api
             digest_artifact: digest-api
             build_args: ""
           - target: web
+            runner: ubuntu-24.04-arm
             dockerfile: Dockerfile.web
             image: ghcr.io/0xflicker/influence-web
             digest_artifact: digest-web
             build_args: '--build-arg PRIVY_APP_ID="$PRIVY_APP_ID"'
           - target: render-worker
+            runner: ubuntu-latest
             dockerfile: Dockerfile.render-worker
             image: ghcr.io/0xflicker/influence-render-worker
             digest_artifact: digest-render-worker
@@ -296,7 +300,24 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Configure AWS OIDC credentials for compute ECR publish
+        if: ${{ !inputs.proof_publication && github.ref == 'refs/heads/main' && (matrix.target == 'api' || matrix.target == 'web') }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::978355607658:role/house/compute/staging/publish/HouseComputeStagingImagePublisher
+          aws-region: us-west-1
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        if: ${{ !inputs.proof_publication && github.ref == 'refs/heads/main' && (matrix.target == 'api' || matrix.target == 'web') }}
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx (ARM64)
+        if: ${{ !inputs.proof_publication && github.ref == 'refs/heads/main' && (matrix.target == 'api' || matrix.target == 'web') }}
+        uses: docker/setup-buildx-action@v3
+
       - name: Log in to GHCR
+        if: ${{ inputs.proof_publication || matrix.target == 'render-worker' }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -319,7 +340,89 @@ jobs:
           PRIVY_APP_ID: ${{ secrets.PRIVY_APP_ID }}
           POSTHOG_PERSONAL_API_KEY: ${{ !inputs.proof_publication && matrix.target == 'web' && secrets.POSTHOG_PERSONAL_API_KEY || '' }}
           PROOF_PUBLICATION: ${{ inputs.proof_publication }}
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
+          set -euo pipefail
+          if [ "$PROOF_PUBLICATION" != true ] && { [ "${{ matrix.target }}" = "api" ] || [ "${{ matrix.target }}" = "web" ]; }; then
+            if [ -z "$ECR_REGISTRY" ]; then
+              echo "ECR_REGISTRY must be set for main compute image publication" >&2
+              exit 1
+            fi
+            ecr_tag="sha-${GITHUB_SHA}"
+            lookup_ecr_digest() {
+              aws ecr describe-images \
+                --repository-name "$1" \
+                --image-ids imageTag="$ecr_tag" \
+                --query 'imageDetails[0].imageDigest' \
+                --output text 2>/dev/null || true
+            }
+
+            if [ "${{ matrix.target }}" = "api" ]; then
+              api_digest="$(lookup_ecr_digest house-api)"
+              if [[ "$api_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "Reusing existing immutable ECR image house-api:$ecr_tag ($api_digest)"
+              else
+                docker buildx build --platform linux/arm64 --provenance=false \
+                  --target runtime -f Dockerfile.api \
+                  --build-arg GIT_SHA="${{ github.sha }}" \
+                  --cache-from "type=gha,scope=house-api" \
+                  --cache-to "type=gha,scope=house-api,mode=max" \
+                  --load -t "$ECR_REGISTRY/house-api:$ecr_tag" .
+                bash scripts/test-api-image.sh "$ECR_REGISTRY/house-api:$ecr_tag"
+                push_output="$(docker push "$ECR_REGISTRY/house-api:$ecr_tag")"
+                printf '%s\n' "$push_output"
+                api_digest="$(awk '$2 == "digest:" { print $3 }' <<< "$push_output" | tail -n 1)"
+                if ! [[ "$api_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  echo "immutable ECR push did not report a valid digest for house-api" >&2
+                  exit 1
+                fi
+              fi
+              printf '%s\n' "$api_digest" > api.digest
+
+              api_lambda_digest="$(lookup_ecr_digest house-api-lambda)"
+              if [[ "$api_lambda_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "Reusing existing immutable ECR image house-api-lambda:$ecr_tag ($api_lambda_digest)"
+              else
+                docker buildx build --platform linux/arm64 --provenance=false \
+                  --target lambda -f Dockerfile.api \
+                  --build-arg GIT_SHA="${{ github.sha }}" \
+                  --cache-from "type=gha,scope=house-api" \
+                  --cache-to "type=gha,scope=house-api,mode=max" \
+                  --tag "$ECR_REGISTRY/house-api-lambda:$ecr_tag" \
+                  --metadata-file /tmp/api-lambda-meta.json --push .
+                api_lambda_digest="$(jq -r '."containerimage.digest"' /tmp/api-lambda-meta.json)"
+                if ! [[ "$api_lambda_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  echo "immutable ECR push did not report a valid digest for house-api-lambda" >&2
+                  exit 1
+                fi
+              fi
+              printf '%s\n' "$api_lambda_digest" > api-lambda.digest
+            else
+              web_digest="$(lookup_ecr_digest house-web-lambda)"
+              if [[ "$web_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "Reusing existing immutable ECR image house-web-lambda:$ecr_tag ($web_digest)"
+              else
+                docker buildx build --platform linux/arm64 --provenance=false \
+                  --target lambda -f Dockerfile.web \
+                  --build-arg GIT_SHA="${{ github.sha }}" \
+                  --build-arg PRIVY_APP_ID="$PRIVY_APP_ID" \
+                  --build-arg POSTHOG_UPLOAD_SOURCEMAPS=1 \
+                  --secret id=posthog_api_key,env=POSTHOG_PERSONAL_API_KEY \
+                  --cache-from "type=gha,scope=house-web-lambda" \
+                  --cache-to "type=gha,scope=house-web-lambda,mode=max" \
+                  --tag "$ECR_REGISTRY/house-web-lambda:$ecr_tag" \
+                  --metadata-file /tmp/web-lambda-meta.json --push .
+                web_digest="$(jq -r '."containerimage.digest"' /tmp/web-lambda-meta.json)"
+                if ! [[ "$web_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  echo "immutable ECR push did not report a valid digest for house-web-lambda" >&2
+                  exit 1
+                fi
+              fi
+              printf '%s\n' "$web_digest" > web.digest
+            fi
+            exit 0
+          fi
+
           posthog_args=()
           mutable_tag_args=()
           dockerfile=${{ matrix.dockerfile }}
@@ -371,7 +474,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.digest_artifact }}
-          path: ${{ matrix.target }}.digest
+          path: "*.digest"
           if-no-files-found: error
           retention-days: 14
           overwrite: true
@@ -386,6 +489,7 @@ jobs:
     outputs:
       candidate_sha: ${{ steps.manifest.outputs.candidate_sha }}
       api_digest: ${{ steps.manifest.outputs.api_digest }}
+      api_lambda_digest: ${{ steps.manifest.outputs.api_lambda_digest }}
       web_digest: ${{ steps.manifest.outputs.web_digest }}
       worker_digest: ${{ steps.manifest.outputs.worker_digest }}
       migration_set: ${{ steps.manifest.outputs.migration_set }}
@@ -405,6 +509,7 @@ jobs:
         id: manifest
         env:
           CANDIDATE_SHA: ${{ github.sha }}
+          PROOF_PUBLICATION: ${{ inputs.proof_publication }}
         run: |
           if ! [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "candidate SHA must be a full lowercase git SHA" >&2
@@ -412,15 +517,26 @@ jobs:
           fi
 
           mapfile -t digest_files < <(find release-digests -maxdepth 1 -type f -name '*.digest' -print | LC_ALL=C sort)
-          if [ "${#digest_files[@]}" -ne 3 ]; then
-            echo "expected exactly three service digest artifacts, found ${#digest_files[@]}" >&2
+          if [ "$PROOF_PUBLICATION" = true ]; then
+            expected_digest_count=3
+          else
+            expected_digest_count=4
+          fi
+          if [ "${#digest_files[@]}" -ne "$expected_digest_count" ]; then
+            echo "expected exactly ${expected_digest_count} service digest artifacts, found ${#digest_files[@]}" >&2
             exit 1
           fi
 
           api_digest="$(tr -d '\n' < release-digests/api.digest)"
           web_digest="$(tr -d '\n' < release-digests/web.digest)"
           worker_digest="$(tr -d '\n' < release-digests/render-worker.digest)"
-          for digest in "$api_digest" "$web_digest" "$worker_digest"; do
+          api_lambda_digest=""
+          digests_to_check=("$api_digest" "$web_digest" "$worker_digest")
+          if [ "$PROOF_PUBLICATION" != true ]; then
+            api_lambda_digest="$(tr -d '\n' < release-digests/api-lambda.digest)"
+            digests_to_check+=("$api_lambda_digest")
+          fi
+          for digest in "${digests_to_check[@]}"; do
             if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "release manifest contains an invalid service digest" >&2
               exit 1
@@ -437,6 +553,7 @@ jobs:
           jq -n \
             --arg candidate_sha "$CANDIDATE_SHA" \
             --arg api_digest "$api_digest" \
+            --arg api_lambda_digest "$api_lambda_digest" \
             --arg web_digest "$web_digest" \
             --arg worker_digest "$worker_digest" \
             --arg migration_set "$migration_set" \
@@ -448,17 +565,21 @@ jobs:
               build_run_id: $build_run_id,
               build_run_attempt: $build_run_attempt,
               migration_set: $migration_set,
-              images: {
-                api: { digest: $api_digest },
-                web: { digest: $web_digest },
-                render_worker: { digest: $worker_digest }
-              }
+              images: (
+                {
+                  api: { digest: $api_digest },
+                  web: { digest: $web_digest },
+                  render_worker: { digest: $worker_digest }
+                }
+                + (if $api_lambda_digest != "" then { api_lambda: { digest: $api_lambda_digest } } else {} end)
+              )
             }' > release-manifest.json
 
           manifest_digest="sha256:$(sha256sum release-manifest.json | awk '{ print $1 }')"
           {
             echo "candidate_sha=$CANDIDATE_SHA"
             echo "api_digest=$api_digest"
+            echo "api_lambda_digest=$api_lambda_digest"
             echo "web_digest=$web_digest"
             echo "worker_digest=$worker_digest"
             echo "migration_set=$migration_set"

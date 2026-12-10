@@ -158,6 +158,9 @@ def verify_staging_receipt(
     expected_sha: str,
     expected_migration_set: str = "",
     expected_worker_digest: str = "",
+    expected_api_digest: str = "",
+    expected_api_lambda_digest: str = "",
+    expected_web_lambda_digest: str = "",
 ) -> tuple[dict, str]:
     require(len(raw_zip) <= 2 * 1024 * 1024, "staging receipt archive exceeds size bound")
     archive_digest = "sha256:" + hashlib.sha256(raw_zip).hexdigest()
@@ -193,6 +196,17 @@ def verify_staging_receipt(
         digest = str((images.get(key) or {}).get("digest") or "")
         require(bool(DIGEST_RE.fullmatch(digest)), f"staging receipt missing valid images.{key}.digest")
 
+    for key, expected_digest in (
+        ("api", expected_api_digest),
+        ("api_lambda", expected_api_lambda_digest),
+        ("web_lambda", expected_web_lambda_digest),
+    ):
+        if expected_digest:
+            require(
+                str((images.get(key) or {}).get("digest") or "") == expected_digest,
+                f"staging receipt {key} digest mismatch",
+            )
+
     receipt_worker = str((images.get("render_worker") or {}).get("digest") or "")
     if expected_worker_digest:
         require(receipt_worker == expected_worker_digest, "staging receipt render_worker digest mismatch")
@@ -209,6 +223,9 @@ def fetch_and_verify_staging_receipt(
     expected_receipt_digest: str = "",
     expected_migration_set: str = "",
     expected_worker_digest: str = "",
+    expected_api_digest: str = "",
+    expected_api_lambda_digest: str = "",
+    expected_web_lambda_digest: str = "",
     infra_token: str | None = None,
     verify_run_completed: bool = False,
     api=gh_api,
@@ -270,6 +287,9 @@ def fetch_and_verify_staging_receipt(
         expected_sha=expected_sha,
         expected_migration_set=expected_migration_set,
         expected_worker_digest=expected_worker_digest,
+        expected_api_digest=expected_api_digest,
+        expected_api_lambda_digest=expected_api_lambda_digest,
+        expected_web_lambda_digest=expected_web_lambda_digest,
     )
     if expected_receipt_digest:
         require(receipt_digest == expected_receipt_digest, "staging receipt content digest mismatch")
@@ -285,6 +305,9 @@ def run_staging_deploy(
     max_polls: int = 135,
 ) -> dict[str, str]:
     sha = (env.get("CANDIDATE_SHA") or "").strip()
+    api_digest = (env.get("API_DIGEST") or "").strip()
+    api_lambda_digest = (env.get("API_LAMBDA_DIGEST") or "").strip()
+    web_lambda_digest = (env.get("WEB_LAMBDA_DIGEST") or "").strip()
     worker_digest = (env.get("WORKER_DIGEST") or "").strip()
     migration_set = (env.get("MIGRATION_SET") or "").strip()
     require(bool(SHA_RE.fullmatch(sha)), "invalid CANDIDATE_SHA")
@@ -293,11 +316,27 @@ def run_staging_deploy(
     if migration_set:
         require(bool(DIGEST_RE.fullmatch(migration_set)), "invalid MIGRATION_SET")
 
+    # Pre-built ARM64 ECR compute digests are forwarded only when api_lambda_digest is present,
+    # keeping legacy 3-image GHCR-only manifests backward compatible.
+    expected_api_digest = ""
+    expected_api_lambda_digest = ""
+    expected_web_lambda_digest = ""
+    if api_lambda_digest:
+        require(bool(DIGEST_RE.fullmatch(api_digest)), "invalid API_DIGEST")
+        require(bool(DIGEST_RE.fullmatch(api_lambda_digest)), "invalid API_LAMBDA_DIGEST")
+        require(bool(DIGEST_RE.fullmatch(web_lambda_digest)), "invalid WEB_LAMBDA_DIGEST")
+        expected_api_digest = api_digest
+        expected_api_lambda_digest = api_lambda_digest
+        expected_web_lambda_digest = web_lambda_digest
+
     inputs = {
         "candidate_sha": sha,
         "run_migrations": "true",
         **({"worker_digest": worker_digest} if worker_digest else {}),
         **({"migration_set": migration_set} if migration_set else {}),
+        **({"api_digest": expected_api_digest} if expected_api_digest else {}),
+        **({"api_lambda_digest": expected_api_lambda_digest} if expected_api_lambda_digest else {}),
+        **({"web_lambda_digest": expected_web_lambda_digest} if expected_web_lambda_digest else {}),
     }
     raw_started = api(
         f"{INFRA_REPO}/actions/workflows/house-compute-staging-deploy.yml/dispatches",
@@ -336,6 +375,9 @@ def run_staging_deploy(
         expected_sha=sha,
         expected_migration_set=migration_set,
         expected_worker_digest=worker_digest,
+        expected_api_digest=expected_api_digest,
+        expected_api_lambda_digest=expected_api_lambda_digest,
+        expected_web_lambda_digest=expected_web_lambda_digest,
         api=api,
         sleep=sleep,
     )
