@@ -1412,8 +1412,9 @@ test.describe("format-aware game viewer", () => {
         await expect(solo.getByRole("img")).toHaveCSS("object-fit", "contain");
         const bubble = solo.locator("blockquote");
         await expect(bubble).toContainText("I intend to win your trust.");
-        // Character art keeps its aspect ratio and makes room for speech;
-        // it no longer fills the viewport behind the text.
+        // Character art keeps its aspect ratio and makes room for speech:
+        // side-by-side on wide screens, or floor-staged beneath speech on narrow portrait screens.
+        const expectBeside = size.width >= 760;
         await expect.poll(async () => {
           const image = (await solo.getByRole("img").boundingBox())!;
           const text = (await bubble.boundingBox())!;
@@ -1421,7 +1422,9 @@ test.describe("format-aware game viewer", () => {
             && Math.abs(image.width / image.height - 2 / 3) < .01
             && image.x >= 0 && image.y >= 0
             && image.x + image.width <= size.width + 1 && image.y + image.height <= size.height
-            && (image.x + image.width <= text.x + 1 || image.y + image.height <= text.y + 1);
+            && (expectBeside
+              ? image.x + image.width <= text.x + 1
+              : text.y + text.height <= image.y + 1);
         }).toBe(true);
         const bounds = await bubble.evaluate(el => ({ top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom, viewport: innerHeight, scroll: el.firstElementChild!.scrollHeight, client: el.firstElementChild!.clientHeight }));
         expect(bounds.top).toBeGreaterThanOrEqual(0);
