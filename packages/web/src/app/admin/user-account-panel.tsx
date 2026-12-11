@@ -61,6 +61,7 @@ export function UserDirectory() {
   const [identityBansOffset, setIdentityBansOffset] = useState(0);
   const [identityBansQuery, setIdentityBansQuery] = useState("");
   const [identityBansError, setIdentityBansError] = useState("");
+  const identityBansFilterRef = useRef({ offset: 0, query: "" });
   const identityBansRequest = useRef(0);
   const identityBansAbort = useRef<AbortController | null>(null);
   const [banProvider, setBanProvider] = useState<"clerk" | "privy" | "farcaster">("clerk");
@@ -70,7 +71,21 @@ export function UserDirectory() {
   const [banStatus, setBanStatus] = useState("");
   const [banBusy, setBanBusy] = useState(false);
 
-  const loadIdentityBans = useCallback(async (nextOffset = identityBansOffset, nextQuery = identityBansQuery) => {
+  function changeIdentityBansQuery(nextQuery: string) {
+    identityBansFilterRef.current = { offset: 0, query: nextQuery };
+    setIdentityBansQuery(nextQuery);
+    setIdentityBansOffset(0);
+  }
+
+  function changeIdentityBansOffset(nextOffset: number) {
+    identityBansFilterRef.current = { ...identityBansFilterRef.current, offset: nextOffset };
+    setIdentityBansOffset(nextOffset);
+  }
+
+  const loadIdentityBans = useCallback(async (
+    nextOffset = identityBansFilterRef.current.offset,
+    nextQuery = identityBansFilterRef.current.query,
+  ) => {
     if (!operator) return;
     identityBansAbort.current?.abort();
     const controller = new AbortController();
@@ -91,7 +106,7 @@ export function UserDirectory() {
       if (sequence !== identityBansRequest.current || controller.signal.aborted) return;
       setIdentityBansError(message(error));
     }
-  }, [operator, identityBansOffset, identityBansQuery]);
+  }, [operator]);
 
   useEffect(() => {
     let current = true;
@@ -101,9 +116,9 @@ export function UserDirectory() {
 
   useEffect(() => {
     if (!operator) return;
-    void loadIdentityBans();
+    void loadIdentityBans(identityBansOffset, identityBansQuery);
     return () => { identityBansAbort.current?.abort(); };
-  }, [operator, loadIdentityBans]);
+  }, [operator, identityBansOffset, identityBansQuery, loadIdentityBans]);
 
   async function lookup(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -283,7 +298,7 @@ export function UserDirectory() {
               aria-label="Search banned provider IDs"
               placeholder="Find banned ID…"
               value={identityBansQuery}
-              onChange={event => { setIdentityBansQuery(event.target.value); setIdentityBansOffset(0); }}
+              onChange={event => changeIdentityBansQuery(event.target.value)}
               className="min-h-9 rounded-lg border border-white/25 bg-black/30 px-3 text-xs text-white"
             />
             {identityBansError && (
@@ -342,12 +357,12 @@ export function UserDirectory() {
         {(identityBansOffset > 0 || identityBansNextOffset != null) && (
           <div className="mt-3 flex gap-2">
             <button type="button" disabled={banBusy || identityBansOffset === 0}
-              onClick={() => setIdentityBansOffset(Math.max(0, identityBansOffset - 50))}
+              onClick={() => changeIdentityBansOffset(Math.max(0, identityBansOffset - 50))}
               className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40">
               Previous
             </button>
             <button type="button" disabled={banBusy || identityBansNextOffset == null}
-              onClick={() => { if (identityBansNextOffset != null) setIdentityBansOffset(identityBansNextOffset); }}
+              onClick={() => { if (identityBansNextOffset != null) changeIdentityBansOffset(identityBansNextOffset); }}
               className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40">
               Next
             </button>
