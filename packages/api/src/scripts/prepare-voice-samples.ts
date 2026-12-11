@@ -1,4 +1,5 @@
-import { createDB, closeDB } from "../db/index.js";
+import { closeDB, createDB, resolveDatabaseUrl, waitForDatabaseReady } from "../db/index.js";
+import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { prepareVoiceSamples } from "../services/voice-samples.js";
 import type { VoiceProvider } from "@influence/engine/voice-catalog";
 
@@ -14,8 +15,11 @@ if (providerValue !== undefined && providerValue !== "google" && providerValue !
   throw new Error(`Invalid --provider=${providerValue}. Expected "google" or "xai".`);
 }
 
+await loadSsmEnvironmentIfConfigured();
+const db = createDB(resolveDatabaseUrl());
 try {
-  await prepareVoiceSamples(createDB(), {
+  await waitForDatabaseReady(db);
+  await prepareVoiceSamples(db, {
     provider: providerValue as VoiceProvider | undefined,
   });
 } finally {
