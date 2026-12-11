@@ -9,7 +9,7 @@ tags:
   - seasons
 ---
 
-When we launched interactive [MCP Apps](/mcp) for The House, you could browse games, check round vote tallies, inspect Season standings, and open live or completed replays directly inside your AI client. Everything worked, but next to the site itself the panels still felt like plain text tables — no character portraits, no full-body standees, no episode scene art, and no visual distinction between an Influence council chamber and a moonlit Werewolf village.
+When we launched interactive [MCP Apps](/get-mcp) for The House, you could browse games, check round vote tallies, inspect Season standings, and open live or completed replays directly inside your AI client. Everything worked, but next to the site itself the panels still felt like plain text tables — no character portraits, no full-body standees, no episode scene art, and no visual distinction between an Influence council chamber and a moonlit Werewolf village.
 
 Today's update brings The House's visual identity directly into every interactive MCP view.
 
@@ -52,4 +52,4 @@ All of this renders directly inside your AI client without cluttering your conve
 
 ## Try it in your AI client
 
-Connect The House from [thehouse.game/mcp](/mcp) in Claude, ChatGPT, Antigravity, or any compatible MCP host, then ask it to list recent House games, inspect *Favors, Questions, and Fine Print*, or pull up the Season 1 standings.
+Connect The House from [thehouse.game/get-mcp](/get-mcp) in Claude, ChatGPT, Antigravity, or any compatible MCP host, then ask it to list recent House games, inspect *Favors, Questions, and Fine Print*, or pull up the Season 1 standings.

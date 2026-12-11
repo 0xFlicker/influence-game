@@ -46,6 +46,9 @@ describe("updates pages", () => {
     expect(archiveSource).toContain('href={`/updates/${post.slug}`}');
     expect(archiveSource).toContain('aria-label="Search updates"');
     expect(archiveSource).toContain('aria-label="Filter by tag"');
+    // Both featured and archive cards are full-card clickable with elevated tag buttons
+    expect(archiveSource.match(/after:inset-0/g)).toHaveLength(2);
+    expect(archiveSource.match(/relative z-10/g)).toHaveLength(2);
   });
 
   it("collects tag counts, estimates reading time, and filters posts by tag and query", () => {

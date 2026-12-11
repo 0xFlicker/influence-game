@@ -42,5 +42,7 @@ describe("MCP Apps visual experience update post", () => {
     expect(html).toContain("/updates/mcp-apps/jury-breakdown.png");
     expect(html).toContain("/updates/mcp-apps/season-standings.png");
     expect(html).toContain("/updates/mcp-apps/player-profile.png");
+    expect(html).toContain('href="/get-mcp"');
+    expect(html).not.toContain('href="/mcp"');
   });
 });
