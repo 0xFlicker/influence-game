@@ -221,7 +221,7 @@ export function UpdatesArchive({ posts }: UpdatesArchiveProps) {
         <div className="space-y-8">
           {/* Featured latest update when viewing unfiltered index */}
           {featured ? (
-            <article className="group relative rounded-2xl border border-indigo-400/25 bg-gradient-to-br from-indigo-500/[0.08] via-white/[0.025] to-transparent p-6 sm:p-8 transition-colors hover:border-indigo-400/45 shadow-panel">
+            <article className="group relative cursor-pointer rounded-2xl border border-indigo-400/25 bg-gradient-to-br from-indigo-500/[0.08] via-white/[0.025] to-transparent p-6 sm:p-8 transition-colors hover:border-indigo-400/45 shadow-panel">
               <div className="flex flex-wrap items-center gap-2.5 text-xs uppercase tracking-wider text-text-secondary mb-3">
                 <span className="rounded-full border border-indigo-400/40 bg-indigo-500/20 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-indigo-200">
                   Latest
@@ -233,7 +233,7 @@ export function UpdatesArchive({ posts }: UpdatesArchiveProps) {
               <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-text-primary mb-3">
                 <Link
                   href={`/updates/${featured.slug}`}
-                  className="hover:text-indigo-200 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-indigo-300 rounded"
+                  className="group-hover:text-indigo-200 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-indigo-300 rounded after:absolute after:inset-0 after:content-['']"
                 >
                   {featured.title}
                 </Link>
@@ -243,25 +243,25 @@ export function UpdatesArchive({ posts }: UpdatesArchiveProps) {
               </p>
               <div className="flex flex-wrap items-center justify-between gap-4">
                 {featured.tags.length > 0 ? (
-                  <div className="flex flex-wrap gap-2">
+                  <div className="relative z-10 flex flex-wrap gap-2">
                     {featured.tags.map((tag) => (
                       <button
                         key={tag}
                         type="button"
                         onClick={() => handleToggleTag(tag.toLowerCase())}
-                        className="rounded-full border border-white/15 bg-black/30 px-2.5 py-0.5 text-xs text-text-secondary hover:border-indigo-400/50 hover:text-indigo-100 transition-colors"
+                        className="cursor-pointer rounded-full border border-white/15 bg-black/30 px-2.5 py-0.5 text-xs text-text-secondary hover:border-indigo-400/50 hover:text-indigo-100 transition-colors"
                       >
                         {tag}
                       </button>
                     ))}
                   </div>
                 ) : null}
-                <Link
-                  href={`/updates/${featured.slug}`}
-                  className="text-sm font-medium text-indigo-300 hover:text-indigo-200 transition-colors"
+                <span
+                  aria-hidden="true"
+                  className="text-sm font-medium text-indigo-300 group-hover:text-indigo-200 transition-colors"
                 >
                   Read update →
-                </Link>
+                </span>
               </div>
             </article>
           ) : null}
@@ -271,7 +271,7 @@ export function UpdatesArchive({ posts }: UpdatesArchiveProps) {
             <ul className="grid grid-cols-1 md:grid-cols-2 gap-5 list-none p-0 m-0">
               {remaining.map((post) => (
                 <li key={post.slug} className="flex">
-                  <article className="flex flex-col justify-between w-full rounded-2xl border border-white/[0.08] bg-white/[0.02] p-6 transition-colors hover:border-white/20 hover:bg-white/[0.035]">
+                  <article className="group relative cursor-pointer flex flex-col justify-between w-full rounded-2xl border border-white/[0.08] bg-white/[0.02] p-6 transition-colors hover:border-white/20 hover:bg-white/[0.035]">
                     <div>
                       <div className="flex items-center gap-2 text-xs uppercase tracking-wide text-text-secondary mb-2.5">
                         <span>{formatUpdateDate(post.date)}</span>
@@ -281,7 +281,7 @@ export function UpdatesArchive({ posts }: UpdatesArchiveProps) {
                       <h2 className="text-xl font-semibold tracking-tight text-text-primary leading-snug mb-2.5">
                         <Link
                           href={`/updates/${post.slug}`}
-                          className="hover:text-indigo-200 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-indigo-300 rounded"
+                          className="group-hover:text-indigo-200 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-indigo-300 rounded after:absolute after:inset-0 after:content-['']"
                         >
                           {post.title}
                         </Link>
@@ -292,7 +292,7 @@ export function UpdatesArchive({ posts }: UpdatesArchiveProps) {
                     </div>
 
                     {post.tags.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5 pt-2 border-t border-white/[0.06]">
+                      <div className="relative z-10 flex flex-wrap gap-1.5 pt-2 border-t border-white/[0.06]">
                         {post.tags.map((tag) => {
                           const normalized = tag.toLowerCase();
                           const active = selectedTag === normalized;
@@ -301,7 +301,7 @@ export function UpdatesArchive({ posts }: UpdatesArchiveProps) {
                               key={tag}
                               type="button"
                               onClick={() => handleToggleTag(normalized)}
-                              className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
+                              className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
                                 active
                                   ? "border-indigo-400/60 bg-indigo-500/20 text-indigo-100"
                                   : "border-white/10 bg-white/[0.02] text-text-secondary hover:border-indigo-400/40 hover:text-text-primary"
