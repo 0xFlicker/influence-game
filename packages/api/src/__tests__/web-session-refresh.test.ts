@@ -95,7 +95,7 @@ describe("web session refresh tokens", () => {
     await db.insert(schema.legalAcceptances).values({
       userId: "refresh-user-1",
       termsVersion: "2026-11-12",
-      privacyVersion: "2026-11-12",
+      privacyVersion: "2026-12-11",
       deploymentSha: TEST_DEPLOYMENT_SHA,
       source: "existing_account",
     });

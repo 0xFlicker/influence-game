@@ -69,3 +69,17 @@ test("only public compiled coordinates and valid native debug IDs survive SDK fr
     in_app: true, platform: "web:javascript",
   }]);
 });
+
+test("classifies React error codes, hydration mismatches, and network fetch failures safely", () => {
+  const reactErr = browserDiagnostic(new Error("Minified React error #418; visit https://react.dev/errors/418?args[]=secret"), "route_boundary", "/");
+  expect(reactErr.properties.error_code).toBe("react_error_418");
+  expect(reactErr.summary).toBe("React runtime error #418.");
+  expect(JSON.stringify(reactErr.properties)).not.toContain("secret");
+  expect(JSON.stringify(browserDiagnosticFrames(reactErr, parse(reactErr.stack!)))).not.toContain("secret");
+
+  const hydration = browserDiagnostic(new Error("Hydration failed because server rendered text didn't match"), "route_boundary", "/games");
+  expect(hydration.properties.error_code).toBe("hydration_mismatch");
+
+  const network = browserDiagnostic(new TypeError("Failed to fetch"), "unhandled_rejection", "/agents/create");
+  expect(network.properties.error_code).toBe("network_fetch_failed");
+});

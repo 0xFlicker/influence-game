@@ -459,8 +459,9 @@ export function AuthenticationWrapper({
         role="dialog"
         aria-modal="true"
         aria-label="Influence authentication"
+        data-analytics-private
         tabIndex={-1}
-        className={`house-auth-panel relative max-h-full w-full max-w-lg overflow-y-auto rounded-3xl p-6 shadow-2xl outline-none sm:p-8 ${primaryTabs ? `${primaryPanelHeight} [scrollbar-gutter:stable]` : ""}`}
+        className={`house-auth-panel ph-no-capture relative max-h-full w-full max-w-lg overflow-y-auto rounded-3xl p-6 shadow-2xl outline-none sm:p-8 ${primaryTabs ? `${primaryPanelHeight} [scrollbar-gutter:stable]` : ""}`}
       >
         <div className="mb-6 flex items-center gap-4 border-b border-amber-100/15 pb-6">
           <div className="flex size-20 shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-[#100d18]/80">

@@ -361,3 +361,43 @@ test("identity sparkle queues the existing field without applying or sending the
   expect(document.activeElement).toBe(view.getByLabelText("Message the character assistant"));
   expect(fetchCalls).toBe(0);
 });
+
+test("session replay masks creation conversation and private prompt/strategy previews", async () => {
+  const view = render(
+    <AgentCreationChat
+      profile={profile}
+      conversation={{
+        stage: "review",
+        messages: [{ role: "user", text: "Private user character prompt" }],
+        input: "",
+        sections: [],
+        ended: false,
+      }}
+      onIdentityChange={() => {}}
+      onGenerate={async () => true}
+      onAppearance={async () => true}
+      busy={false}
+      blocked={false}
+      headRequired={false}
+      hasImage
+      onHeadshot={() => {}}
+    />,
+  );
+  const chatLog = view.getByRole("log", { name: "Character creation conversation" });
+  const maskedStack = chatLog.querySelector("[data-analytics-mask]");
+  expect(maskedStack?.textContent).toContain("Private user character prompt");
+  expect(maskedStack?.classList.contains("ph-no-capture")).toBe(true);
+  const backstoryButton = view.getByRole("button", { name: "Revise Backstory" });
+  expect(backstoryButton.classList.contains("ph-no-capture")).toBe(true);
+  expect(backstoryButton.querySelector("[data-analytics-mask]")?.textContent).toContain(profile.backstory);
+  const nameButton = view.getByRole("button", { name: "Revise Name" });
+  expect(nameButton.classList.contains("ph-no-capture")).toBe(false);
+  expect(nameButton.querySelector("[data-analytics-mask]")).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "View full Backstory" }));
+  const dialog = await view.findByRole("dialog", { name: "Backstory" });
+  expect(dialog.querySelector("[data-analytics-mask]")?.textContent).toContain(profile.backstory);
+  fireEvent.click(view.getByRole("button", { name: "Close" }));
+  fireEvent.click(backstoryButton);
+  const selected = view.getByLabelText("Selected sections");
+  expect(selected.querySelector("[data-analytics-mask]")?.textContent).toContain(profile.backstory);
+});

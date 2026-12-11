@@ -14,8 +14,10 @@ describe("privacy policy page", () => {
 
   it("publishes the provided policy copy at a stable route", () => {
     expect(pageSource).toContain("Privacy Policy");
-    expect(pageSource).toContain("Policy version November 12, 2026");
-    expect(pageSource).toContain("Notice clarified November 27, 2026");
+    expect(pageSource).toContain("Policy version December 11, 2026");
+    expect(pageSource).toContain("cookieless aggregate measurement");
+    expect(pageSource).toContain("Global Privacy Control (GPC) automatically disables advertising");
+    expect(pageSource).toContain("European Economic Area (EEA)");
     expect(pageSource).toContain("FALSE_FLOOR.websiteUrl");
     expect(pageSource).toContain("FALSE_FLOOR.supportEmail");
     expect(pageSource).toContain("False Floor operates");
@@ -33,8 +35,8 @@ describe("privacy policy page", () => {
     expect(pageSource).toContain("third-party AI providers");
     expect(pageSource).toContain("train and improve their");
     expect(pageSource).toMatch(/outcomes with Meta,\s+Google, TikTok, and X/);
-    expect(pageSource).toContain("independently choose product analytics and advertising measurement");
-    expect(pageSource).toContain("Withdrawal stops future and queued delivery for that purpose");
+    expect(pageSource).toMatch(/independently choose product analytics and advertising\s+measurement/);
+    expect(pageSource).toMatch(/Withdrawal stops future and queued delivery for\s+that purpose/);
     expect(pageSource).toContain("do not include sensitive or personal information");
     expect(pageSource).toContain("Daily Dispatches, Highlights, and Marketing");
     expect(pageSource).toContain("remix the winning agent");

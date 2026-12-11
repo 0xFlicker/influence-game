@@ -5,6 +5,7 @@ import {
   campaignAttributionProperties,
   campaignTouchProperties,
   getStoredCampaignAttribution,
+  parseCampaignTouch,
   retainCampaignTouch,
 } from "./campaign-attribution";
 import { browserDiagnostic, browserDiagnosticFrames, diagnosticSdkContext, type ErrorSource } from "./analytics-errors";
@@ -16,22 +17,53 @@ let retryOnNamedInstance = false;
 let initializing: Promise<boolean> | null = null;
 
 type Properties = Record<string, string | number | boolean | null | Record<string, string>>;
+type CaptureMode = "full" | "cookieless" | "off";
+type BufferedException = {
+  error: unknown;
+  source: ErrorSource;
+  pathname: string;
+  locationHint?: { filename: string; lineno: number; colno: number };
+};
+const MAX_BUFFERED_EXCEPTIONS = 10;
 let initialized = false;
 let excluded = true;
 let allowedRevision: number | undefined;
 let identity: string | null = null;
+const pendingExceptions: BufferedException[] = [];
 const activityListeners = new Set<() => void>();
+
 export function analyticsExcludedPath(pathname: string) {
-  return /^\/(admin|auth|oauth|discord|sign-in|sign-up|callback|embed)(\/|$)/.test(pathname);
+  return /^\/(admin|oauth|callback)(\/|$)/.test(pathname);
 }
 
-export function analyticsActive() {
+/** Session replay covers product & discovery routes while excluding auth, settings, and private prompt editors. */
+export function recordingAllowedPath(pathname: string) {
+  if (analyticsExcludedPath(pathname)) return false;
+  if (/^\/(auth|sign-in|sign-up|discord|privacy|embed)(\/|$)/.test(pathname)) return false;
+  if (/^\/dashboard\/(profile|agents\/[^/]+\/(edit|review))(\/|$)/.test(pathname)) return false;
+  return true;
+}
+
+export function analyticsCaptureMode(): CaptureMode {
   const consent = getAnalyticsConsent();
-  return initialized && !excluded && consent.analytics && consent.choiceRevision === allowedRevision &&
-    (typeof location === "undefined" || !analyticsExcludedPath(location.pathname));
+  if (!initialized || excluded || consent.choiceRevision !== allowedRevision) return "off";
+  if (typeof location !== "undefined" && analyticsExcludedPath(location.pathname)) return "off";
+  if (consent.analytics) return "full";
+  if (consent.cookieless) return "cookieless";
+  return "off";
 }
 
-/** Use the SDK's current browser session under the same gate as pageviews. */
+/** Full persistent analytics (cookies/storage, session IDs, identify, recordings). */
+export function analyticsActive() {
+  return analyticsCaptureMode() === "full";
+}
+
+/** Active telemetry in either full or cookieless aggregate mode. */
+export function analyticsTelemetryActive() {
+  return analyticsCaptureMode() !== "off";
+}
+
+/** Use the SDK's current browser session under the full-analytics gate. */
 export function getConversionSessionId(): string | undefined {
   if (!analyticsActive()) return undefined;
   try {
@@ -63,13 +95,15 @@ export function subscribeAnalyticsActivity(listener: () => void) {
 function notifyActivity() {
   activityListeners.forEach(listener => sdkOperation("activity_listener_failed", listener));
 }
-export function suspendAnalytics() {
+export function suspendAnalytics(options?: { keepBufferedExceptions?: boolean }) {
   excluded = true;
   identity = null;
+  if (!options?.keepBufferedExceptions) pendingExceptions.length = 0;
   if (initialized) {
-    // Route/staff exclusions are tab-local. Only a privacy preference may write
-    // the SDK's shared opt-out marker and clear its persistence.
-    if (!getAnalyticsConsent().analytics) sdkOperation("sdk_opt_out_failed", () => posthog.opt_out_capturing());
+    const consent = getAnalyticsConsent();
+    // Route/staff exclusions are tab-local. Only an explicit privacy opt-out writes
+    // the SDK's shared opt-out marker and clears its persistence.
+    if (!consent.analytics && !consent.cookieless) sdkOperation("sdk_opt_out_failed", () => posthog.opt_out_capturing());
     sdkOperation("recording_stop_failed", () => posthog.stopSessionRecording());
   }
   notifyActivity();
@@ -83,23 +117,30 @@ export function clearDeletedAccountAnalytics() {
 
 // Stop immediately on local or cross-tab rejection, before React's next effect.
 subscribeAnalyticsConsent(() => {
-  if (!getAnalyticsConsent().analytics) suspendAnalytics();
-  else if (!getAnalyticsConsent().recordings && initialized) recordBrowserSession(false);
+  const consent = getAnalyticsConsent();
+  if (!consent.analytics && !consent.cookieless) suspendAnalytics();
+  else if (!consent.recordings && initialized) recordBrowserSession(false);
 });
 
 export async function initializeAnalytics(key: string, host: string): Promise<boolean> {
   const projectToken = key.trim();
-  if (!projectToken || !getAnalyticsConsent().analytics) return false;
+  const consent = getAnalyticsConsent();
+  if (!projectToken || (!consent.analytics && !consent.cookieless)) return false;
   if (initialized) return true;
   if (initializing) return initializing;
   initializing = import("posthog-js").then(module => {
-    if (!getAnalyticsConsent().analytics) return false;
+    const current = getAnalyticsConsent();
+    if (!current.analytics && !current.cookieless) return false;
     const sdk = module.default;
     const config: Partial<PostHogConfig> = {
       api_host: host,
       ui_host: "https://us.posthog.com",
       defaults: "2026-05-30",
-      autocapture: false,
+      autocapture: {
+        css_selector_ignorelist: ["[data-analytics-private]", "[data-analytics-mask]"],
+      },
+      capture_dead_clicks: true,
+      enable_heatmaps: true,
       on_request_error: () => warnOnce("sdk_delivery_failed"),
       capture_pageview: false,
       // SPA pageviews already carry previous-page duration; capture the final
@@ -111,16 +152,19 @@ export async function initializeAnalytics(key: string, host: string): Promise<bo
       // before the sanitized before_send callback runs.
       error_tracking: { captureExtensionExceptions: true },
       // Leave capture_performance unset so Web Vitals follows project settings.
-      disable_surveys: true,
-      respect_dnt: true,
+      disable_surveys: false,
+      // GPC is scoped to advertising measurement (sale/sharing); deprecated DNT is ignored.
+      respect_dnt: false,
+      cookieless_mode: "on_reject",
+      opt_out_capturing_by_default: true,
       opt_out_persistence_by_default: true,
       disable_session_recording: true,
-      enable_recording_console_log: false,
+      enable_recording_console_log: true,
       person_profiles: "identified_only",
       session_recording: {
         maskAllInputs: true,
-        maskTextSelector: "*",
-        blockSelector: '[data-analytics-private], form, input, textarea, video, canvas, img, iframe, [role="dialog"]',
+        maskTextSelector: "[data-analytics-mask]",
+        blockSelector: '[data-analytics-private], iframe',
         recordHeaders: false,
         recordBody: false,
         maskCapturedNetworkRequestFn: request => {
@@ -134,7 +178,18 @@ export async function initializeAnalytics(key: string, host: string): Promise<bo
         },
       },
       before_send: event => {
-        if (!event || !analyticsActive()) return null;
+        const mode = analyticsCaptureMode();
+        if (!event || mode === "off") return null;
+        if (mode === "cookieless" && event.event === "$snapshot") return null;
+        if (["$autocapture", "$dead_click", "$rageclick"].includes(event.event)) {
+          const chain = typeof event.properties.$elements_chain === "string" ? event.properties.$elements_chain : "";
+          const elements = Array.isArray(event.properties.$elements) ? event.properties.$elements : [];
+          const touchesPrivate = chain.includes("data-analytics-private") || chain.includes("data-analytics-mask")
+            || elements.some(el => el && typeof el === "object" && (
+              "attr__data-analytics-private" in el || "attr__data-analytics-mask" in el
+            ));
+          if (touchesPrivate) return null;
+        }
         if (event.event === "$exception") {
           const diagnostic = sendingException;
           if (!diagnostic) return null;
@@ -171,6 +226,11 @@ export async function initializeAnalytics(key: string, host: string): Promise<bo
         // SDK-generated events must use the same dashboard filters as ours.
         event.properties.channel = "web";
         event.properties.environment = "production";
+        if (mode === "cookieless") {
+          delete event.properties.$set;
+          delete event.properties.$set_once;
+          delete event.properties.$user_id;
+        }
         // SDK defaults can contain full URLs; never send query strings, fragments,
         // OAuth codes, private editor text or request bodies.
         sanitizeAnalyticsProperties(event.properties);
@@ -196,36 +256,76 @@ export async function initializeAnalytics(key: string, host: string): Promise<bo
   return initializing;
 }
 
-export function setAnalyticsIdentity(publicId: string | null, internal: boolean): boolean {
-  if (!initialized || internal || !getAnalyticsConsent().analytics) { suspendAnalytics(); return false; }
-  const ready = sdkOperation("sdk_identity_failed", () => {
-    if (getAnalyticsConsent().choice?.analytics === true) {
-      posthog.opt_in_capturing({ captureEventName: false });
-    } else {
-      posthog.clear_opt_in_out_capturing();
-    }
-    const previousId = identity ?? posthog.get_property("$user_id");
-    if (previousId && previousId !== publicId) posthog.reset();
-    // Opt-in/out and resets run behind the gate. Identify needs capture active
-    // to preserve first-touch attribution and anonymous-to-account stitching.
-    allowedRevision = getAnalyticsConsent().choiceRevision;
-    excluded = false;
-    if (publicId && identity !== publicId) {
-      const firstTouch = campaignTouchProperties(getStoredCampaignAttribution().firstTouch, "initial_");
-      posthog.identify(publicId, undefined, firstTouch);
-    }
-    identity = publicId;
+function sendProductException(
+  error: unknown,
+  source: ErrorSource,
+  pathname: string,
+  locationHint?: { filename: string; lineno: number; colno: number },
+): void {
+  if (!analyticsTelemetryActive() || sendingException) return;
+  if (error && typeof error === "object" && reported.has(error)) return;
+  sdkOperation("exception_capture_failed", () => {
+    const diagnostic = browserDiagnostic(error, source, pathname, locationHint);
+    sendingException = diagnostic;
+    try {
+      posthog.captureException(diagnostic.localError);
+      if (error && typeof error === "object") reported.add(error);
+    } finally { sendingException = undefined; }
   });
-  if (ready) notifyActivity();
-  else suspendAnalytics();
+}
+
+function flushBufferedExceptions(): void {
+  if (!analyticsTelemetryActive() || !pendingExceptions.length) return;
+  const queued = pendingExceptions.splice(0, pendingExceptions.length);
+  for (const item of queued) {
+    sendProductException(item.error, item.source, item.pathname, item.locationHint);
+  }
+}
+
+export function setAnalyticsIdentity(publicId: string | null, internal: boolean): boolean {
+  const consent = getAnalyticsConsent();
+  if (!initialized || internal || (!consent.analytics && !consent.cookieless)) { suspendAnalytics(); return false; }
+  const ready = sdkOperation("sdk_identity_failed", () => {
+    if (consent.analytics) {
+      const previousId = identity ?? posthog.get_property("$user_id");
+      if (previousId && previousId !== publicId) posthog.reset();
+      // With opt_out_capturing_by_default + cookieless_mode: "on_reject",
+      // opt_in_capturing must run (including after reset) to activate full mode.
+      posthog.opt_in_capturing({ captureEventName: false });
+      allowedRevision = consent.choiceRevision;
+      excluded = false;
+      if (publicId && identity !== publicId) {
+        const firstTouch = campaignTouchProperties(getStoredCampaignAttribution().firstTouch, "initial_");
+        posthog.identify(publicId, undefined, firstTouch);
+      }
+      identity = publicId;
+    } else {
+      // Cookieless aggregate mode (opt-in region prior to explicit choice):
+      // never write consent storage, never identify, never record sessions.
+      posthog.stopSessionRecording();
+      allowedRevision = consent.choiceRevision;
+      excluded = false;
+      identity = null;
+    }
+  });
+  if (ready) {
+    flushBufferedExceptions();
+    notifyActivity();
+  } else {
+    suspendAnalytics();
+  }
   return ready;
 }
 
 export function captureProductEvent(event: string, properties: Properties = {}, timestamp?: Date): void {
-  if (!analyticsActive()) return;
+  const mode = analyticsCaptureMode();
+  if (mode === "off") return;
   try {
+    const attribution = mode === "full"
+      ? campaignAttributionProperties()
+      : (typeof location !== "undefined" ? campaignTouchProperties(parseCampaignTouch(location.search)) : {});
     posthog.capture(event, {
-      ...campaignAttributionProperties(),
+      ...attribution,
       ...properties,
       channel: "web",
       environment: "production",
@@ -237,16 +337,19 @@ export function captureProductException(
   error: unknown, source: ErrorSource = "route_boundary",
   locationHint?: { filename: string; lineno: number; colno: number },
 ): void {
-  if (!analyticsActive() || sendingException) return;
-  if (error && typeof error === "object" && reported.has(error)) return;
-  sdkOperation("exception_capture_failed", () => {
-    const diagnostic = browserDiagnostic(error, source, globalThis.location?.pathname ?? "/", locationHint);
-    sendingException = diagnostic;
-    try {
-      posthog.captureException(diagnostic.localError);
-      if (error && typeof error === "object") reported.add(error);
-    } finally { sendingException = undefined; }
-  });
+  const pathname = globalThis.location?.pathname ?? "/";
+  if (analyticsTelemetryActive()) {
+    sendProductException(error, source, pathname, locationHint);
+    return;
+  }
+  // Buffer cold-start errors briefly until consent and SDK initialize;
+  // discarded immediately if the visitor opts out or is excluded.
+  const consent = getAnalyticsConsent();
+  if (!initialized && (!consent.ready || consent.analytics || consent.cookieless) && !analyticsExcludedPath(pathname)) {
+    if (pendingExceptions.length < MAX_BUFFERED_EXCEPTIONS) {
+      pendingExceptions.push({ error, source, pathname, locationHint });
+    }
+  }
 }
 
 export function markReportedRequest(error: unknown): void {
@@ -254,7 +357,7 @@ export function markReportedRequest(error: unknown): void {
 }
 
 export function captureRequestFailure(properties: Properties): void {
-  if (!analyticsActive() || sendingRequest) return;
+  if (!analyticsTelemetryActive() || sendingRequest) return;
   sdkOperation("request_capture_failed", () => {
     sendingRequest = properties;
     try { posthog.capture("api_request_failed", properties); }
@@ -263,12 +366,13 @@ export function captureRequestFailure(properties: Properties): void {
 }
 
 export function capturePage(pathname: string): void {
+  const mode = analyticsCaptureMode();
+  if (mode === "off") return;
   const params = new URLSearchParams(location.search);
-  // Consent-gated first-party retention: no pre-consent queue or backfill.
-  // Server conversions remain authoritative; this only attributes interaction.
-  if (analyticsActive()) retainCampaignTouch(location.search);
-  const stored = getStoredCampaignAttribution();
-  const firstTouchOnce = campaignTouchProperties(stored.firstTouch, "initial_");
+  if (mode === "full") retainCampaignTouch(location.search);
+  const firstTouchOnce = mode === "full"
+    ? campaignTouchProperties(getStoredCampaignAttribution().firstTouch, "initial_")
+    : {};
   captureProductEvent("$pageview", {
     $current_url: `${location.origin}${pathname}`,
     ...(Object.keys(firstTouchOnce).length ? { $set_once: firstTouchOnce } : {}),

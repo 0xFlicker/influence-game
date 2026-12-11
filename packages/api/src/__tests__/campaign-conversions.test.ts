@@ -163,7 +163,8 @@ test("withdrawal removes a submitted revision's session before publication even 
   }, "DNT");
   expect(created.status).toBe(201);
   const agent = await created.json() as { id: string; latestContentRevisionId: string };
-  expect(await db.select().from(schema.campaignAgentReadySessions)).toEqual([]);
+  // Deprecated DNT header does not suppress first-party analytics session capture.
+  expect(await db.select().from(schema.campaignAgentReadySessions)).toHaveLength(1);
   const session = randomUUID();
   const updated = await request(`/api/agent-profiles/${agent.id}`, "PATCH", {
     personality: "Calm", submissionId: randomUUID(), expectedContentRevisionId: agent.latestContentRevisionId, posthogSessionId: session,
@@ -348,7 +349,7 @@ test("signup issues a session despite conversion write failure, then recovers an
   try {
     const response = await app.request("/api/auth/login", { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ token: "test", intent: "create_account", turnstileToken: "fixture-proof", acceptTerms: true,
-        termsVersion: "2026-11-12", privacyVersion: "2026-11-12", deploymentSha: "0123456789abcdef0123456789abcdef01234567",
+        termsVersion: "2026-11-12", privacyVersion: "2026-12-11", deploymentSha: "0123456789abcdef0123456789abcdef01234567",
         analytics: true, attribution: { campaign: "season1" } }) });
     expect(response.status).toBe(200);
     const body = await response.json() as { token: string };
@@ -395,12 +396,14 @@ test("authenticated preference endpoint persists rejection and lets GPC override
   const [retained] = await db.select().from(schema.userCampaignAttribution);
   expect(retained?.firstTouch?.utm_campaign).toBe("current");
   expect((await db.select().from(schema.userAnalyticsPreferences))[0]?.webUserAgent).toBe("Mozilla/5.0 RouteBrowser/1.0");
-  expect(await (await post({ advertising: true, analytics: true, analyticsExplicit: true, explicitChoice: true }, { "Sec-GPC": "1" })).json()).toMatchObject({ analytics: false, advertising: false });
-  expect(await (await post({ advertising: true, analytics: true, analyticsExplicit: true, explicitChoice: true }, { DNT: "1" })).json()).toMatchObject({ analytics: false, advertising: false });
-  expect((await db.select().from(schema.userAnalyticsPreferences))[0]?.analyticsExplicit).toBe(false);
+  // GPC disables advertising only (clearing browser UA and suppressing ad destinations),
+  // while first-party product analytics stays permitted; deprecated DNT is ignored.
+  const gpc = await (await post({ advertising: true, analytics: true, analyticsExplicit: true, explicitChoice: true, expectedVersion: enabled.version }, { "Sec-GPC": "1" })).json() as { analytics: boolean; advertising: boolean; version: string };
+  expect(gpc).toMatchObject({ analytics: true, advertising: false });
   expect((await db.select().from(schema.userAnalyticsPreferences))[0]?.webUserAgent).toBeNull();
   const [suppressed] = await db.select().from(schema.campaignConversionEvents);
   expect(suppressed).toMatchObject({ googleStatus: "suppressed", tiktokStatus: "suppressed", xStatus: "suppressed" });
+  expect(await (await post({ advertising: true, analytics: true, analyticsExplicit: true, explicitChoice: true, expectedVersion: gpc.version }, { DNT: "1" })).json()).toMatchObject({ analytics: true, advertising: true });
 });
 
 test("concurrent delivery workers serialize the account and do not resend a committed success", async () => {

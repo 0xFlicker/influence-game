@@ -1,15 +1,19 @@
 import { expect, test } from "bun:test";
-import { analyticsOperation, measureProductRequest } from "../lib/product-analytics";
+import { analyticsExcludedPath, analyticsOperation, measureProductRequest, recordingAllowedPath } from "../lib/product-analytics";
 import { sanitizeAnalyticsProperties } from "../lib/analytics-privacy";
 
-test("URL scrubbing removes credentials from direct and persisted acquisition properties", () => {
+test("URL scrubbing removes credentials from direct and persisted acquisition properties while retaining referrer paths", () => {
   const properties = {
     $current_url: "https://thehouse.game/agents/create?code=secret#token",
-    $referrer: "https://example.com/private?secret=value",
+    $referrer: "https://reddit.com/r/LocalLLaMA/comments/abc123?secret=value#frag",
     $set_once: { $initial_current_url: "https://thehouse.game/?access_token=secret" },
   };
   sanitizeAnalyticsProperties(properties);
-  expect(properties).toEqual({ $current_url: "https://thehouse.game/agents/create", $referrer: "https://example.com", $set_once: { $initial_current_url: "https://thehouse.game/" } });
+  expect(properties).toEqual({
+    $current_url: "https://thehouse.game/agents/create",
+    $referrer: "https://reddit.com/r/LocalLLaMA/comments/abc123",
+    $set_once: { $initial_current_url: "https://thehouse.game/" },
+  });
 });
 
 test("only known product operations are instrumented", () => {
@@ -58,4 +62,28 @@ test("analytics strips email fields and addresses while retaining campaign metad
     utm_campaign: "season-1",
     gclid: "test-click",
   });
+});
+
+test("route exclusions allow auth/embed funnel telemetry while excluding sensitive routes from session replay", () => {
+  expect(analyticsExcludedPath("/admin")).toBe(true);
+  expect(analyticsExcludedPath("/oauth/mcp/authorize")).toBe(true);
+  expect(analyticsExcludedPath("/callback")).toBe(true);
+  expect(analyticsExcludedPath("/sign-in")).toBe(false);
+  expect(analyticsExcludedPath("/sign-up")).toBe(false);
+  expect(analyticsExcludedPath("/embed/games/demo")).toBe(false);
+
+  expect(recordingAllowedPath("/")).toBe(true);
+  expect(recordingAllowedPath("/season-1/create")).toBe(true);
+  expect(recordingAllowedPath("/games/demo-slug")).toBe(true);
+  expect(recordingAllowedPath("/agents/create")).toBe(true);
+  expect(recordingAllowedPath("/dashboard")).toBe(true);
+  expect(recordingAllowedPath("/rules")).toBe(true);
+  expect(recordingAllowedPath("/sign-in")).toBe(false);
+  expect(recordingAllowedPath("/sign-up")).toBe(false);
+  expect(recordingAllowedPath("/auth/callback")).toBe(false);
+  expect(recordingAllowedPath("/privacy")).toBe(false);
+  expect(recordingAllowedPath("/dashboard/profile")).toBe(false);
+  expect(recordingAllowedPath("/dashboard/agents/abc/edit")).toBe(false);
+  expect(recordingAllowedPath("/dashboard/agents/abc/review")).toBe(false);
+  expect(recordingAllowedPath("/embed/games/demo")).toBe(false);
 });

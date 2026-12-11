@@ -110,8 +110,13 @@ interface AuthRouteDependencies {
 }
 
 /** Unknown regional permission must not become a persisted rejection. */
-function requestedAnalytics(c: Context, value: unknown): boolean | undefined {
-  if (c.req.header("Sec-GPC") === "1" || c.req.header("DNT") === "1") return false;
+function requestedAnalytics(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+/** GPC signals opt-out of advertising measurement / sharing, not first-party analytics. */
+function requestedAdvertising(c: Context, value: unknown): boolean | undefined {
+  if (c.req.header("Sec-GPC") === "1") return false;
   return typeof value === "boolean" ? value : undefined;
 }
 
@@ -405,7 +410,7 @@ export function createAuthRoutes(
     }
     await recordAuthenticationTracking(db, {
       userId: authentication.user.id, publicId: authentication.user.publicId,
-      created: authentication.created, analytics: requestedAnalytics(c, body.analytics), analyticsExplicit: body.analyticsExplicit, advertising: requestedAnalytics(c, body.advertising), advertisingExplicit: body.advertisingExplicit, attribution: body.attribution, userAgent: c.req.header("User-Agent"),
+      created: authentication.created, analytics: requestedAnalytics(body.analytics), analyticsExplicit: body.analyticsExplicit, advertising: requestedAdvertising(c, body.advertising), advertisingExplicit: body.advertisingExplicit, attribution: body.attribution, userAgent: c.req.header("User-Agent"),
       posthogSessionId: requestPosthogSessionId(c.req.raw.headers, body.posthogSessionId),
     });
     return issueBrowserSessionResponse(c, authentication.user);
@@ -501,8 +506,8 @@ export function createAuthRoutes(
       );
       await recordAuthenticationTracking(db, {
         userId: authentication.user.id, publicId: authentication.user.publicId,
-        created: authentication.created, analytics: requestedAnalytics(c, body.analytics), analyticsExplicit: body.analyticsExplicit,
-        advertising: requestedAnalytics(c, body.advertising), advertisingExplicit: body.advertisingExplicit,
+        created: authentication.created, analytics: requestedAnalytics(body.analytics), analyticsExplicit: body.analyticsExplicit,
+        advertising: requestedAdvertising(c, body.advertising), advertisingExplicit: body.advertisingExplicit,
         attribution: body.attribution, userAgent: c.req.header("User-Agent"),
         posthogSessionId: requestPosthogSessionId(c.req.raw.headers, body.posthogSessionId),
       });
@@ -600,7 +605,7 @@ export function createAuthRoutes(
       );
       await recordAuthenticationTracking(db, {
         userId: outcome.user.id, publicId: outcome.user.publicId, created: true,
-        analytics: requestedAnalytics(c, request.body.analytics), analyticsExplicit: request.body.analyticsExplicit, advertising: requestedAnalytics(c, request.body.advertising), advertisingExplicit: request.body.advertisingExplicit, attribution: request.body.attribution, userAgent: c.req.header("User-Agent"),
+        analytics: requestedAnalytics(request.body.analytics), analyticsExplicit: request.body.analyticsExplicit, advertising: requestedAdvertising(c, request.body.advertising), advertisingExplicit: request.body.advertisingExplicit, attribution: request.body.attribution, userAgent: c.req.header("User-Agent"),
         posthogSessionId: requestPosthogSessionId(c.req.raw.headers, request.body.posthogSessionId),
       });
     }

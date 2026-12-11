@@ -6,6 +6,7 @@ import {
   copyCampaignQuery,
   getStoredCampaignAttribution,
   isWithinAttributionWindow,
+  observeLandingCampaignTouch,
   parseCampaignTouch,
   retainCampaignTouch,
 } from "../lib/campaign-attribution";
@@ -109,4 +110,18 @@ test("X click attribution survives the browser-to-account payload and is cleared
   clearCampaignAttribution();
   expect(campaignAttributionProperties()).toEqual({});
   expect(parseCampaignTouch("?twclid=bad%20id")).toBeNull();
+});
+
+test("in-memory landing touch is promoted on later consent without pre-consent storage", () => {
+  observeLandingCampaignTouch("?utm_source=reddit&utm_campaign=launch&gclid=landing-123", new Date("2026-01-01T00:00:00Z"));
+  expect(store.size).toBe(0);
+  expect(getStoredCampaignAttribution().firstTouch).toBeNull();
+  // Visitor navigates to a clean URL, then clicks Accept all.
+  retainCampaignTouch("", new Date("2026-01-01T00:01:00Z"));
+  expect(getStoredCampaignAttribution().firstTouch).toMatchObject({
+    source: "reddit",
+    campaign: "launch",
+    clickId: "landing-123",
+    clickIdParam: "gclid",
+  });
 });

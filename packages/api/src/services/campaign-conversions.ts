@@ -32,8 +32,7 @@ export type { ConversionFetch } from "./campaign-ad-delivery.js";
 
 export type CampaignChannel = "web" | "mcp" | "api";
 
-export function requestPosthogSessionId(headers: Headers, value: unknown): string | undefined {
-  if (headers.get("Sec-GPC") === "1" || headers.get("DNT") === "1") return undefined;
+export function requestPosthogSessionId(_headers: Headers, value: unknown): string | undefined {
   return uuid(value);
 }
 
@@ -312,11 +311,24 @@ async function publicIdFor(db: DbOrTx, userId: string): Promise<string> {
 
 async function retainedAttribution(db: DbOrTx, userId: string): Promise<Record<string, string> | null> {
   const [row] = await db
-    .select({ firstTouch: schema.userCampaignAttribution.firstTouch })
+    .select({
+      firstTouch: schema.userCampaignAttribution.firstTouch,
+      lastTouch: schema.userCampaignAttribution.lastTouch,
+    })
     .from(schema.userCampaignAttribution)
     .where(eq(schema.userCampaignAttribution.userId, userId))
     .limit(1);
-  return row?.firstTouch ?? null;
+  if (!row?.firstTouch) return row?.lastTouch ?? null;
+  if (!row.lastTouch) return row.firstTouch;
+  const firstHasClickId = [...CLICK_ID_PARAMS].some(param => Boolean(row.firstTouch?.[param]));
+  if (firstHasClickId) return row.firstTouch;
+  const lastClickParam = [...CLICK_ID_PARAMS].find(param => Boolean(row.lastTouch?.[param]));
+  if (!lastClickParam) return row.firstTouch;
+  return {
+    ...row.firstTouch,
+    [lastClickParam]: row.lastTouch[lastClickParam]!,
+    ...(row.lastTouch.touch_at ? { touch_at: row.lastTouch.touch_at } : {}),
+  };
 }
 
 async function shareOpenForConversion(tx: Tx, input: ConversionInput, attribution: Record<string, string> | null) {

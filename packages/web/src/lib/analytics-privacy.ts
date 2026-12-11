@@ -71,7 +71,11 @@ export function sanitizeAnalyticsProperties(properties: Record<string, unknown>)
       try {
         const url = new URL(value);
         if (!["https:", "http:"].includes(url.protocol)) { delete properties[key]; continue; }
-        properties[key] = key.includes("referrer") ? url.origin : `${url.origin}${redactShareCode(url.pathname).split("/").map(redactEmail).join("/")}`;
+        // Preserve pathname on both URLs and referrers (stripping query/fragment
+        // and redacting emails) so referral threads/posts remain visible without
+        // leaking tokens, OAuth codes, or PII.
+        const cleanPath = redactShareCode(url.pathname).split("/").map(redactEmail).join("/");
+        properties[key] = `${url.origin}${cleanPath === "/" && key.includes("referrer") ? "" : cleanPath}`;
       } catch { delete properties[key]; }
     } else if (key === "$pathname" && typeof value === "string") {
       properties[key] = redactEmail(redactShareCode(value));

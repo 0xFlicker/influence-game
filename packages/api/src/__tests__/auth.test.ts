@@ -53,7 +53,7 @@ const TEST_DEPLOYMENT_SHA = "0123456789abcdef0123456789abcdef01234567";
 const CURRENT_LEGAL_CONSENT = {
   acceptTerms: true,
   termsVersion: "2026-11-12",
-  privacyVersion: "2026-11-12",
+  privacyVersion: "2026-12-11",
   deploymentSha: TEST_DEPLOYMENT_SHA,
 } as const;
 
@@ -1102,7 +1102,7 @@ describe("managed authentication routes", () => {
   test.each([
     { name: "both purposes allowed", analytics: true, advertising: true, gpc: false },
     { name: "advertising only", analytics: false, advertising: true, gpc: false },
-    { name: "GPC overrides both choices", analytics: true, advertising: true, gpc: true },
+    { name: "GPC overrides advertising only", analytics: true, advertising: true, gpc: true },
   ])("managed signup records its tracking choices and attribution: $name", async ({ analytics, advertising, gpc }) => {
     const app = new Hono();
     app.route("/", createAuthRoutes(db, {
@@ -1140,7 +1140,7 @@ describe("managed authentication routes", () => {
     });
     expect(response.status).toBe(200);
 
-    const analyticsAllowed = analytics && !gpc;
+    const analyticsAllowed = analytics;
     const advertisingAllowed = advertising && !gpc;
     const preferences = await db.select().from(schema.userAnalyticsPreferences);
     expect(preferences).toHaveLength(1);
@@ -1233,7 +1233,7 @@ describe("managed authentication routes", () => {
     expect(acceptances[0]).toMatchObject({
       userId: firstBody.user.id,
       termsVersion: "2026-11-12",
-      privacyVersion: "2026-11-12",
+      privacyVersion: "2026-12-11",
       deploymentSha: TEST_DEPLOYMENT_SHA,
       source: "account_creation",
     });
@@ -1432,7 +1432,7 @@ describe("managed authentication routes", () => {
     };
     expect(acceptedBody.user.legal).toMatchObject({
       termsVersion: "2026-11-12",
-      privacyVersion: "2026-11-12",
+      privacyVersion: "2026-12-11",
       accepted: true,
     });
     expect((await verifySessionToken(acceptedBody.token))?.legalAcceptance)

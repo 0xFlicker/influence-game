@@ -1,6 +1,6 @@
 "use client";
 
-import { analyticsActive, captureProductEvent, subscribeAnalyticsActivity } from "@/lib/product-analytics";
+import { analyticsTelemetryActive, captureProductEvent, subscribeAnalyticsActivity } from "@/lib/product-analytics";
 import Image from "next/image";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
@@ -27,7 +27,7 @@ interface AgentSelectorProps {
 export function AgentSelector({ description, createHref, onClose, onSelect, excludedIds = [], gameKind = "influence", submitLabel, pendingLabel, intent }: AgentSelectorProps) {
   const router = useRouter();
   const resolveAgentAvatarUrl = useAgentAvatarUrl();
-  const analyticsEnabled = useSyncExternalStore(subscribeAnalyticsActivity, analyticsActive, () => false);
+  const analyticsEnabled = useSyncExternalStore(subscribeAnalyticsActivity, analyticsTelemetryActive, () => false);
   const capturedOpening = useRef<string | null>(null);
   useEffect(() => {
     if (!analyticsEnabled || capturedOpening.current === gameKind) return;

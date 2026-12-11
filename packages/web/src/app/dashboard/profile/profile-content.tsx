@@ -77,7 +77,7 @@ export function InviteCodesSection({
   if (!inviteCodes?.enabled || inviteCodes.available.length === 0) return null;
 
   return (
-    <section className="influence-panel rounded-xl p-6">
+    <section className="influence-panel ph-no-capture rounded-xl p-6" data-analytics-private>
       <h2 className="influence-section-title mb-4">Invite Codes</h2>
       <p className="influence-copy text-sm mb-4">
         Share these codes with friends so they can sign up.
@@ -116,7 +116,7 @@ export function LoginMethodsSection({
   canAddPassword?: boolean;
 }) {
   return (
-    <section className="influence-panel rounded-xl p-6">
+    <section className="influence-panel ph-no-capture rounded-xl p-6" data-analytics-private>
       <h2 className="influence-section-title mb-4">Sign-in methods</h2>
       <div className="space-y-4">
         {loginMethods.privy && (
@@ -282,7 +282,7 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
     && handleInput.trim().toLowerCase() !== profile.handle.toLowerCase();
 
   return (
-    <div className="space-y-0">
+    <div className="ph-no-capture space-y-0" data-analytics-private>
       {/* Public identity */}
       <section className="influence-panel rounded-xl p-6">
         <h2 className="influence-section-title mb-4">

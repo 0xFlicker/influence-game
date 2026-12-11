@@ -3,7 +3,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 
 export const CURRENT_TERMS_VERSION = "2026-11-12";
-export const CURRENT_PRIVACY_VERSION = "2026-11-12";
+export const CURRENT_PRIVACY_VERSION = "2026-12-11";
 
 export interface LegalAcceptanceVersions {
   termsVersion: string;

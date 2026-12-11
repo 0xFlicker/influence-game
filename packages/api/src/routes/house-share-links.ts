@@ -57,8 +57,7 @@ export function createHouseShareRoutes(db: DrizzleDB, options: HouseShareRoutesO
   app.post("/api/share-links/open", bodyLimit({ maxSize: 1024 }), optionalAuth(db), async c => {
     c.header("Cache-Control", "private, no-store");
     const user = c.get("user");
-    if (c.req.header("Sec-GPC") === "1" || c.req.header("DNT") === "1" ||
-        (user && !await accountAnalyticsAllowed(db, user.id))) return c.json(null);
+    if (user && !await accountAnalyticsAllowed(db, user.id)) return c.json(null);
     let body: { ticket?: unknown; analytics?: unknown } | null;
     try { body = await c.req.json(); }
     catch (error) {

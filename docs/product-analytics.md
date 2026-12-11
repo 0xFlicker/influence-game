@@ -21,12 +21,20 @@ before releasing. Source-map uploads still use `https://us.posthog.com`.
 The SDK's UI host also stays at `https://us.posthog.com` for toolbar links.
 
 Collection is limited to `thehouse.game`; localhost, previews and staging do not
-pollute the production project. Browser SDK loading happens after auth hydration.
-Admin, sysop and producer accounts and admin/auth routes are excluded. Signed-out
-visits cannot be classified as staff. Identify uses only the public account UUID;
-logout/account switching resets the analytics identity. Do Not Track and the
-Global Privacy Control and privacy-page browser opt-out disable collection.
-Regional consent gates SDK initialization as described below.
+pollute the production project. Signed-out visitors initialize PostHog as soon as
+regional consent and runtime configuration resolve (without waiting for auth
+hydration); visitors with a stored browser session token wait for auth hydration
+so admin, sysop, and producer accounts are excluded before any event fires.
+Admin, OAuth, and callback routes are excluded. Identify uses only the public
+account UUID; logout/account switching resets the analytics identity. Global
+Privacy Control (GPC) disables advertising measurement (sale/sharing opt-out)
+while leaving first-party product analytics governed by regional rules and
+user preferences; deprecated Do Not Track (DNT) is ignored. Regional consent
+and cookieless fallback rules are described below.
+
+> **PostHog project requirement:** Enable **Cookieless tracking (server hash mode)**
+> in PostHog Project 671431 (**Settings → Project → Web analytics**) so pre-consent
+> cookieless events from EEA/UK/Switzerland are ingested instead of dropped.
 
 ## Event contract
 
@@ -361,14 +369,17 @@ Use ordered funnels, production/web filters, and raw counts alongside percentage
 ## Privacy and reliability
 
 Analytics omits request/response bodies, agent text, wallet addresses and emails.
-Browser error messages follow the rules below. Automatic clicks and surveys
-are disabled. SDK-generated URLs, including nested acquisition properties, lose
-queries/fragments; referrers retain origin only. The recorder's URL masking hook
+Browser error messages follow the controlled classifier rules below. Autocapture,
+dead clicks, heatmaps, and surveys are enabled (console log capture is enabled for
+session replays). SDK-generated URLs lose queries and fragments; referrers retain
+origin and cleaned pathname (query/fragment stripped, emails redacted) so referral
+posts remain attributable without leaking secrets. The recorder's URL masking hook
 also strips credentials, queries and fragments from rrweb metadata and SPA URLs.
-DOM session recording on `/agents/create` and `/dashboard` masks all text/inputs
-and blocks whole forms, dialogs, iframes, images, video and canvas. Agent editor
-and review routes are not recorded. Playback
-itself uses explicit events instead of recording media. Review actual masking
+DOM session recording runs across general public and gameplay pages (excluding
+`/admin`, `/auth`, `/sign-in`, `/sign-up`, `/oauth`, `/callback`, `/discord`,
+`/privacy`, `/embed`, `/dashboard/profile`, and `/dashboard/agents/*/edit|review`)
+with `maskAllInputs: true`, `maskTextSelector: "[data-analytics-mask]"`, and
+`blockSelector: '[data-analytics-private], iframe'`. Review actual masking
 with a controlled account before relying on recordings for diagnosis.
 
 Analytics failure never retries or blocks a product mutation. Tests cover private
@@ -377,17 +388,17 @@ repeat coverage, pauses, stalled clocks and browser sleep.
 
 ## Error reports and source maps
 
-Browser diagnostics use the same safe classifications and controlled summaries
-under an explicit opt-in and default-on US collection. Reports exclude original
-exception messages, rejected values, arbitrary properties, request and response
-bodies, credentials, cookies and user or agent text. The Next.js browser entry
-installs listeners before hydration. It starts regional preference lookup early
-and keeps capture behind the existing regional, storage, account and page gates.
-The browser uses its usual error handling for events before those gates resolve.
-It keeps no early event queue. A mounted React error boundary can report its
-currently displayed failure when the gate activates, if the failure was observed
-under the same preference and had no known denial. A fatal cold start that
-prevents consent or SDK initialization has no browser report.
+Browser diagnostics use safe classifications (including React error codes,
+hydration mismatches, chunk load failures, and network fetch failures) under
+full or pre-consent cookieless telemetry. Reports exclude arbitrary exception
+messages, rejected values, request and response bodies, credentials, cookies,
+and user or agent text. The Next.js browser entry installs listeners before
+hydration, starts regional preference lookup early, and buffers up to 10
+cold-start errors in volatile memory until consent and SDK initialization
+resolve; the buffer is flushed if telemetry activates and discarded immediately
+if the visitor opts out or is excluded. A mounted React error boundary can
+report its currently displayed failure when telemetry activates, if the failure
+was observed under the same preference and had no known denial.
 
 The root fallback includes its own styles and serves the House Host portrait
 as a static asset. Retry makes a fresh request for Next.js server-render
@@ -468,83 +479,36 @@ properties and obey the same exclusions, URL sanitization and opt-out as custom
 events. Verify the opt-out stops events. Dashboard empty/sample states
 before production collection are not traffic evidence.
 
-## Regional consent (reviewed October 17, 2026)
+## Regional consent (updated December 11, 2026)
 
-The banner discloses three purposes: essential functionality (always active),
-product analytics and diagnostics (PostHog events, performance/error reports,
-and masked recordings), and advertising measurement (Meta, Google, TikTok, X).
-A compact bottom bar keeps two independent checkboxes and all three actions
-visible. Related choices and supporting links stay grouped; the three actions
-have equal visual weight. Purpose details expand separately, with bounded
-scrolling for descriptions on short screens and pinned actions when needed.
-The Privacy page uses a stacked layout rather than the banner’s desktop columns. The controls accompany Accept all,
-Reject optional, and Save choices. There are no per-vendor controls. A Tracking preferences link in the site footer leads to the controls on the
-Privacy page. No floating control remains after the banner is dismissed.
+Strict opt-in applies only to the **EEA (EU-27 + IS, LI, NO), the United Kingdom (`GB`),
+and Switzerland (`CH`)**, plus unknown/unclassified country values (`null`, `XX`, `T1`).
+The **United States and Rest of World** default to **opt-out** (both optional purposes
+enabled by default, no bottom banner; users manage choices anytime via **Tracking
+preferences** in the site footer or `/privacy#analytics`).
 
-The existing regional defaults are unchanged: both optional purposes default on
-in the US, and off elsewhere or when country is unknown. DNT/GPC and inaccessible
-storage override both. The US notice retains its once-per-storage-lifetime and
-navigation dismissal rules; Close never creates consent. Outside the US, an
-incomplete choice remains visible until the newly disclosed purpose is chosen.
+In opt-in regions prior to an explicit choice, the banner displays **Accept all**,
+**Reject optional**, and **Customize** (revealing independent checkboxes for Product
+analytics and Advertising measurement, **Save choices**, **Purpose details**, and the
+Privacy Policy link). While undecided in an opt-in region, PostHog runs in
+`cookieless_mode: "on_reject"` with `opt_out_capturing_by_default: true` and
+`opt_out_persistence_by_default: true` — zero cookies or localStorage, no `identify()`,
+no person profiles, and no session recordings — providing aggregate audience counts,
+Web Vitals, and site-reliability diagnostics. Choosing **Reject optional** disables
+all optional measurement, including cookieless measurement.
 
-Browser storage version 2 records both choices. Version 1 rejection means both
-purposes rejected; version 1 acceptance permits PostHog only, leaving advertising
-subject to regional defaults, never an affirmative advertising grant. The account
-migration preserves existing rejections, leaves legacy advertising acceptance
-unknown, and suppresses queued legacy ad deliveries. A later preference cannot
-revive those deliveries. No legal acceptance versions change.
+Landing campaign parameters are held in volatile memory (never browser storage) until
+consent resolves so accepting on an opt-in banner preserves the initial touch.
+Global Privacy Control (`navigator.globalPrivacyControl` / `Sec-GPC: 1`) disables
+**advertising measurement** only; first-party product analytics and share attribution
+remain governed by regional rules and explicit user choices. Deprecated Do Not Track
+(`DNT`) is ignored. Blocked `localStorage` falls back to in-memory session preferences
+rather than disabling analytics completely.
 
-| Analytics | Advertising | Permitted optional delivery |
-| --- | --- | --- |
-| Off | Off | None |
-| On | Off | PostHog only |
-| Off | On | Meta, Google, TikTok, X only |
-| On | On | Both purposes |
-
-Campaign labels, variants, starter identities and click attribution support both
-first-party analytics and advertising measurement; they remain while either
-purpose permits their use. They are not sent to an advertising platform without
-advertising permission. Meta browser user-agent metadata serves advertising only.
-It is removed from retained preferences and event snapshots on ad withdrawal.
-When both purposes are off, retained browser/account touches and event attribution
-are cleared. Operational outcomes and deterministic deduplication IDs survive.
-
-Sources and limits:
-- California AG: https://oag.ca.gov/privacy/ccpa
-- Colorado AG: https://coag.gov/resources/colorado-privacy-act/
-- Australia APP 3: https://www.oaic.gov.au/privacy/australian-privacy-principles/australian-privacy-principles-guidelines/chapter-3-app-3-collection-of-solicited-personal-information
-- UK statistical exemption excludes tracking individual visitors; our identified
-  funnels do not rely on it: https://ico.org.uk/for-organisations/direct-marketing-and-privacy-and-electronic-communications/guidance-on-the-use-of-storage-and-access-technologies/what-are-the-exceptions/
-- France's narrow audience-measurement exemption is not assumed:
-  https://www.cnil.fr/fr/node/677
-- Australia, Canada and other jurisdictions have not been cleared for default-on collection
-  in this implementation. They use consent, not a guessed global exemption.
-
-`/analytics-region` reads Cloudflare's `CF-IPCountry` on requests carrying
-`CF-Ray`, and returns only country and policy mode. Both browser and CDN caching
-are disabled; this endpoint must never be put behind a cache-everything rule.
-Cloudflare proxying and its IP Geolocation setting were verified enabled in the
-production dashboard. Actual origin header delivery still needs post-deployment
-verification. No IP lookup vendor or browser location permission is used. The
-application does not store the IP or country for consent decisions. Cloudflare's
-country estimate is not residence and can be affected by VPNs. Missing, malformed,
-Tor and unknown values require consent. Direct-origin clients can forge headers;
-this is a preference hint, never an authorization or residency proof.
-
-The versioned browser preference persists until changed or browser storage is
-cleared. DNT and Global Privacy Control override acceptance. Blocked storage
-fails closed. Rejection stops capture/recording and clears SDK persistence;
-other tabs receive the storage event. No page reload interrupts unsaved forms.
-Temporary route and staff exclusions stop recording and capture in that tab
-without writing a shared SDK opt-out preference that would affect other tabs.
-No pre-consent event queue is retained. Watch measurement starts only when SDK
-capture is active, so accepting cannot backfill earlier viewing. Acquisition and
-funnel steps before consent may be missing; report that limitation alongside
-conversion rates. The Privacy page always offers the same controls.
-
-Verify US, Australia/EU/UK, missing country, explicit rejection, acceptance, GPC/DNT,
-cross-tab rejection, and reload persistence. Test location policy using request
-headers locally; production requests must use Cloudflare's actual header.
+`/analytics-region` reads `CF-IPCountry` (with `CF-Ray`) or `CloudFront-Viewer-Country`
+(with `X-Amz-Cf-Id`) and returns only country and policy mode with caching disabled.
+Privacy Policy version was bumped to `2026-12-11` (`CURRENT_PRIVACY_VERSION` /
+`PRESENTED_LEGAL_ACCEPTANCE.privacyVersion`) to reflect these updates.
 
 ## Account preference and operational reporting
 

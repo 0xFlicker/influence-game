@@ -25,7 +25,7 @@ export function McpSetupCard({ hasHistory }: { hasHistory: boolean }) {
 function SettingsDialog({ onClose }: { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { const element = dialog.current; element?.showModal(); return () => element?.close(); }, []);
-  return <dialog ref={dialog} className={styles.dialog} aria-labelledby="dashboard-settings-title" onCancel={event => { event.preventDefault(); onClose(); }}>
+  return <dialog ref={dialog} className={`${styles.dialog} ph-no-capture`} data-analytics-private aria-labelledby="dashboard-settings-title" onCancel={event => { event.preventDefault(); onClose(); }}>
     <div className={styles.dialogHeader}><div><p className={styles.eyebrow}>Your account</p><h2 id="dashboard-settings-title">Settings</h2></div><button type="button" className={styles.close} onClick={onClose}>Close</button></div>
     <div className={styles.settingsContent}><ProfileContent onAuthAction={onClose} /></div>
   </dialog>;
