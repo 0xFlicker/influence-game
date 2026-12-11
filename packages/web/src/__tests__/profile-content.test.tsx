@@ -71,6 +71,9 @@ describe("private profile public identity controls", () => {
     }));
     expect(available).toContain("Invite Codes");
     expect(available).toContain("JOIN-US");
+    expect(available).toContain("data-analytics-private");
+    expect(available).toContain("ph-no-capture");
+    expect(source).toContain('className="ph-no-capture space-y-0" data-analytics-private');
     const disabled = renderToString(createElement(InviteCodesSection, {
       inviteCodes: { enabled: false, available: [{ code: "JOIN-US", createdAt: "2026-07-16T00:00:00Z" }], used: [], totalAvailable: 1, totalUsed: 0 },
       copiedCode: null,

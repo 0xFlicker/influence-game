@@ -28,8 +28,8 @@ export function InviteCodeModal() {
 
   return (
     <div className="house-auth-backdrop fixed inset-0 flex items-center justify-center z-50 p-4">
-      <div role="dialog" aria-modal="true" aria-label="Signup invite"
-        className="house-auth-panel max-h-full w-full max-w-lg overflow-y-auto rounded-3xl p-6 sm:p-8">
+      <div role="dialog" aria-modal="true" aria-label="Signup invite" data-analytics-private
+        className="house-auth-panel ph-no-capture max-h-full w-full max-w-lg overflow-y-auto rounded-3xl p-6 sm:p-8">
         <div hidden={showingSignupStep}>
           <h2 className="text-xl font-bold text-text-primary mb-2">Invite Code Required</h2>
           <SignupAvailabilityGate>
