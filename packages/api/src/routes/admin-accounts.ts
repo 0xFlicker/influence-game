@@ -151,6 +151,13 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
   });
 
   app.get("/api/admin/bans/identities", operator, async c => {
+    const rawOffset = c.req.query("offset");
+    const offset = rawOffset === undefined ? 0 : Number(rawOffset);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000) {
+      return c.json({ error: "Invalid offset." }, 400);
+    }
+    const query = c.req.query("q")?.trim() ?? "";
+    const pageSize = 50;
     const rows = await db
       .select({
         id: schema.bannedIdentities.id,
@@ -165,10 +172,15 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       .where(and(
         isNull(schema.bannedIdentities.revokedAt),
         inArray(schema.bannedIdentities.kind, ["clerk", "privy", "farcaster"]),
+        query ? sql`lower(${schema.bannedIdentities.value}) LIKE ${`%${query.toLowerCase().replace(/[%_\\]/g, "\\$&")}%`} ESCAPE '\\'` : undefined,
       ))
       .orderBy(desc(schema.bannedIdentities.createdAt), desc(schema.bannedIdentities.id))
-      .limit(100);
-    return c.json({ items: rows });
+      .limit(pageSize + 1)
+      .offset(offset);
+    return c.json({
+      items: rows.slice(0, pageSize),
+      nextOffset: rows.length > pageSize ? offset + pageSize : null,
+    });
   });
 
   app.post("/api/admin/bans/identities", operator, async c => {

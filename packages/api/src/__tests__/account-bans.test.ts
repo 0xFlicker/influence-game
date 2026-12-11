@@ -261,12 +261,17 @@ describe("account and Clerk ID bans", () => {
     });
     expect(signupBlocked).toEqual({ status: "support_blocked" });
 
-    // List active identity bans never exposes email hashes
+    // List active identity bans never exposes email hashes and supports search & pagination
     const listRes = await app.request("/api/admin/bans/identities", { headers: adminAuth });
     expect(listRes.status).toBe(200);
-    const listBody = await listRes.json() as { items: { id: string; kind: string; value: string }[] };
+    const listBody = await listRes.json() as { items: { id: string; kind: string; value: string }[]; nextOffset: number | null };
     expect(listBody.items.every(item => item.kind !== "email_hash")).toBe(true);
     expect(listBody.items.map(item => item.value)).toContain("user_3PreBannedClerkId");
+    expect(listBody.nextOffset).toBeNull();
+    const filteredRes = await app.request("/api/admin/bans/identities?q=PreBannedClerkId", { headers: adminAuth });
+    expect(filteredRes.status).toBe(200);
+    expect((await filteredRes.json() as { items: { value: string }[] }).items.map(item => item.value)).toEqual(["user_3PreBannedClerkId"]);
+    expect((await app.request("/api/admin/bans/identities?offset=-1", { headers: adminAuth })).status).toBe(400);
 
     // Revoking the standalone identity ban unblocks signup
     const revokeRes = await app.request(`/api/admin/bans/identities/${standalone.id}`, {
