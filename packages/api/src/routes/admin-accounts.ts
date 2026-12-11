@@ -124,7 +124,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       kind: "player_visibility_changed",
       ...result.projectionTarget,
     });
-    await bestEffortRevokeClerkSessions(result.clerkSubjects);
+    await bestEffortRevokeClerkSessions(db, result.clerkBanTargets);
     return c.json({
       bannedAt: result.bannedAt,
       banReason: result.banReason,
@@ -215,9 +215,10 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
         id: schema.bannedIdentities.id,
         kind: schema.bannedIdentities.kind,
         value: schema.bannedIdentities.value,
+        providerBanAppliedAt: schema.bannedIdentities.providerBanAppliedAt,
       });
     if (!revoked) return c.json({ error: "Ban record not found." }, 404);
-    if (revoked.kind === "clerk") {
+    if (revoked.kind === "clerk" && revoked.providerBanAppliedAt !== null) {
       await bestEffortRestoreClerkUsers([revoked.value]);
     }
     return c.json({ revoked: true, id: revoked.id });

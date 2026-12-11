@@ -551,6 +551,7 @@ export const bannedIdentities = pgTable("banned_identities", {
   createdAt: text("created_at")
     .notNull()
     .default(sql`now()::text`),
+  providerBanAppliedAt: text("provider_ban_applied_at"),
   revokedAt: text("revoked_at"),
   revokedByUserId: text("revoked_by_user_id").references(() => users.id),
 }, (table) => [

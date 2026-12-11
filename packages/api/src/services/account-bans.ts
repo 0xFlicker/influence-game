@@ -25,12 +25,17 @@ export class AccountBanError extends Error {
   }
 }
 
+export interface ClerkBanTarget {
+  banId: string;
+  subject: string;
+}
+
 export interface BanAccountResult {
   bannedAt: string;
   banReason: string;
   archivedAgentCount: number;
   bannedIdentitiesCount: number;
-  clerkSubjects: string[];
+  clerkBanTargets: ClerkBanTarget[];
   projectionTarget: DeletedAccountProjectionTarget;
 }
 
@@ -213,7 +218,7 @@ export async function banAccountInTransaction(
     .from(schema.verifiedEmailClaims)
     .where(eq(schema.verifiedEmailClaims.userId, user.id));
 
-  const clerkSubjects: string[] = [];
+  const clerkBanTargets: ClerkBanTarget[] = [];
   let bannedIdentitiesCount = 0;
 
   for (const credential of credentials) {
@@ -227,7 +232,7 @@ export async function banAccountInTransaction(
     });
     if (res.inserted) bannedIdentitiesCount += 1;
     if (credential.provider === "clerk") {
-      clerkSubjects.push(credential.providerSubject);
+      clerkBanTargets.push({ banId: res.id, subject: credential.providerSubject });
     }
   }
   const emailHashes = new Set<string>();
@@ -383,7 +388,7 @@ export async function banAccountInTransaction(
     banReason: reason,
     archivedAgentCount,
     bannedIdentitiesCount,
-    clerkSubjects,
+    clerkBanTargets,
     projectionTarget,
   };
 }
@@ -424,14 +429,6 @@ export async function unbanAccountInTransaction(
     })
     .where(eq(schema.users.id, user.id));
 
-  const credentials = await tx
-    .select({
-      provider: schema.authenticationCredentials.provider,
-      providerSubject: schema.authenticationCredentials.providerSubject,
-    })
-    .from(schema.authenticationCredentials)
-    .where(eq(schema.authenticationCredentials.userId, user.id));
-
   const revokedRows = await tx
     .update(schema.bannedIdentities)
     .set({ revokedAt: now, revokedByUserId: input.actorId })
@@ -442,16 +439,14 @@ export async function unbanAccountInTransaction(
     .returning({
       kind: schema.bannedIdentities.kind,
       value: schema.bannedIdentities.value,
+      providerBanAppliedAt: schema.bannedIdentities.providerBanAppliedAt,
     });
 
-  const clerkSubjects = [...new Set([
-    ...credentials
-      .filter((cred) => cred.provider === "clerk")
-      .map((cred) => cred.providerSubject),
-    ...revokedRows
-      .filter((row) => row.kind === "clerk")
+  const clerkSubjects = [...new Set(
+    revokedRows
+      .filter((row) => row.kind === "clerk" && row.providerBanAppliedAt !== null)
       .map((row) => row.value),
-  ])];
+  )];
 
   return { unbanned: true, clerkSubjects, projectionTarget };
 }
@@ -478,7 +473,7 @@ export async function banProviderIdentity(
   }
 
   let projectionTarget: DeletedAccountProjectionTarget | null = null;
-  let clerkSubjects: string[] = input.provider === "clerk" ? [subject] : [];
+  const clerkBanTargets = new Map<string, ClerkBanTarget>();
 
   const outcome = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
@@ -517,7 +512,9 @@ export async function banProviderIdentity(
         accountBanned = true;
         archivedAgentCount = banned.archivedAgentCount;
         projectionTarget = banned.projectionTarget;
-        clerkSubjects = [...new Set([...clerkSubjects, ...banned.clerkSubjects])];
+        for (const target of banned.clerkBanTargets) {
+          clerkBanTargets.set(target.subject, target);
+        }
       }
     }
 
@@ -530,6 +527,9 @@ export async function banProviderIdentity(
       bannedByUserId: input.actorId,
       createdAt: now,
     });
+    if (input.provider === "clerk") {
+      clerkBanTargets.set(subject, { banId: id, subject });
+    }
 
     const [row] = await tx
       .select()
@@ -554,19 +554,26 @@ export async function banProviderIdentity(
       ...(projectionTarget as DeletedAccountProjectionTarget),
     });
   }
-  await bestEffortRevokeClerkSessions(clerkSubjects);
+  await bestEffortRevokeClerkSessions(db, [...clerkBanTargets.values()]);
 
   return outcome;
 }
 
-export async function bestEffortRevokeClerkSessions(clerkSubjects: string[]): Promise<void> {
+export async function bestEffortRevokeClerkSessions(
+  db: DrizzleDB,
+  targets: ClerkBanTarget[],
+): Promise<void> {
   const secretKey = process.env.CLERK_SECRET_KEY?.trim();
-  if (!secretKey || clerkSubjects.length === 0) return;
+  if (!secretKey || targets.length === 0) return;
   const headers = { Authorization: `Bearer ${secretKey}` };
-  for (const subject of new Set(clerkSubjects)) {
+  const uniqueTargets = new Map<string, ClerkBanTarget>();
+  for (const target of targets) {
+    uniqueTargets.set(target.subject, target);
+  }
+  for (const target of uniqueTargets.values()) {
     try {
       const sessionsRes = await fetch(
-        `https://api.clerk.com/v1/sessions?user_id=${encodeURIComponent(subject)}`,
+        `https://api.clerk.com/v1/sessions?user_id=${encodeURIComponent(target.subject)}`,
         { headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
       );
       if (sessionsRes.ok) {
@@ -590,12 +597,53 @@ export async function bestEffortRevokeClerkSessions(clerkSubjects: string[]): Pr
         }
       }
       // Best-effort remote ban in Clerk if supported by the current Clerk plan.
-      // Never fall back to Clerk's temporary brute-force /lock endpoint so
-      // independent Clerk Protect lockouts remain strictly separate from bans.
-      await fetch(
-        `https://api.clerk.com/v1/users/${encodeURIComponent(subject)}/ban`,
+      // Check current Clerk ban state first so we only record and later reverse
+      // a Clerk ban transition that The House actually initiated, never clearing
+      // a pre-existing independent Clerk ban or brute-force lockout.
+      const userRes = await fetch(
+        `https://api.clerk.com/v1/users/${encodeURIComponent(target.subject)}`,
+        { headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
+      );
+      if (!userRes.ok) continue;
+      const clerkUser = await userRes.json() as unknown;
+      if (
+        !clerkUser
+        || typeof clerkUser !== "object"
+        || !("banned" in clerkUser)
+        || clerkUser.banned !== false
+      ) {
+        continue;
+      }
+      const banRes = await fetch(
+        `https://api.clerk.com/v1/users/${encodeURIComponent(target.subject)}/ban`,
         { method: "POST", headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
-      ).catch(() => {});
+      );
+      if (!banRes.ok) continue;
+      const bannedUser = await banRes.json().catch(() => null) as unknown;
+      if (
+        !bannedUser
+        || typeof bannedUser !== "object"
+        || !("banned" in bannedUser)
+        || bannedUser.banned !== true
+      ) {
+        continue;
+      }
+      const updated = await db
+        .update(schema.bannedIdentities)
+        .set({ providerBanAppliedAt: new Date().toISOString() })
+        .where(and(
+          eq(schema.bannedIdentities.id, target.banId),
+          isNull(schema.bannedIdentities.revokedAt),
+        ))
+        .returning({ id: schema.bannedIdentities.id });
+      if (updated.length === 0) {
+        // The House ban was revoked while the Clerk /ban call was in flight;
+        // reverse only the transition we just applied.
+        await fetch(
+          `https://api.clerk.com/v1/users/${encodeURIComponent(target.subject)}/unban`,
+          { method: "POST", headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
+        ).catch(() => {});
+      }
     } catch {
       // App-level ban is authoritative; Clerk remote revocation is best-effort.
     }
