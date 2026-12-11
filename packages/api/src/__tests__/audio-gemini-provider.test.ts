@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { assignPlayerVoice, HOUSE_VOICE, type VoiceAssignment } from "@influence/engine/voice-catalog";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
-import { readJson, readPayload, storeJson } from "../services/payload-storage.js";
+import { readJson, readPayload, storeBinary, storeJson } from "../services/payload-storage.js";
 import { audioRecipe, audioSourceHash, type AudioSourceManifest } from "../services/audio-source.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 import {
@@ -610,4 +610,156 @@ test("executeAsyncJob polls pending Gemini batch jobs with zero DB queries via s
     if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
     else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
   }
+});
+
+test("Gemini batch requeues cleanly on pre-dispatch upload abort, renews lease during ingestion, and preserves already accepted clips on resume", async () => {
+  const gameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: gameId, slug: "gemini-batch-preemption", status: "completed", config: "{}" });
+  const googleVoice = assignPlayerVoice("preempt-p1", "female", "google-sulafat");
+  const voices: Record<string, VoiceAssignment> = { house: HOUSE_VOICE, p1: googleVoice };
+  const source: AudioSourceManifest = {
+    version: 1,
+    gameId,
+    throughEventSequence: 20,
+    lines: [
+      { momentId: "m-1", eventSequence: 10, speakerId: "p1", context: "speech", text: "First line.", synthesisText: "First line.", audiences: ["public"] },
+      { momentId: "m-2", eventSequence: 20, speakerId: "p1", context: "thinking", text: "Second line.", synthesisText: "Second line.", audiences: ["public"] },
+    ],
+  };
+  const totalChars = source.lines.reduce((sum, l) => sum + l.synthesisText.length, 0);
+  const [track] = await db.insert(schema.gameAudioTracks).values({
+    gameId,
+    mode: "backfill",
+    geminiDeliveryMode: "batch",
+    active: false,
+    status: "queued",
+    voices: await storeJson(voices),
+    manifest: await storeJson(source),
+    budgetUsd: estimateAudioClipRetryBudgetUsd(totalChars, "google", "batch"),
+    throughEventSequence: 20,
+  }).returning();
+  const insertedClips: Array<typeof schema.gameAudioClips.$inferSelect> = [];
+  for (const line of source.lines) {
+    const recipe = audioRecipe(line, googleVoice);
+    const [clip] = await db.insert(schema.gameAudioClips).values({
+      trackId: track!.id,
+      momentId: line.momentId,
+      sourceHash: audioSourceHash(line),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    }).returning();
+    insertedClips.push(clip!);
+  }
+
+  // 1. Pre-dispatch SIGTERM during uploadJsonl releases reservations, restores clip attempts/status, and requeues.
+  const uploadAbort = new AbortController();
+  let createBatchCalled = false;
+  const abortingUploadClient: GeminiBatchClient = {
+    async uploadJsonl() {
+      uploadAbort.abort(new Error("SIGTERM"));
+      throw new Error("aborted during upload");
+    },
+    async createBatch() {
+      createBatchCalled = true;
+      return { name: "batches/never", state: "JOB_STATE_PENDING", raw: {} };
+    },
+    async getBatch(jobName) { return { name: jobName, state: "JOB_STATE_PENDING", raw: {} }; },
+    async downloadFile() { return ""; },
+  };
+  const uploadRes = await runAudioTrack(db, undefined, uploadAbort.signal, track!.id, { batchClient: abortingUploadClient });
+  expect(uploadRes).toBe(false);
+  expect(createBatchCalled).toBe(false);
+  let [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+  expect(trackRow!.status).toBe("queued");
+  expect(trackRow!.reservedCharacters).toBe(0);
+  expect(trackRow!.geminiBatchState).toBeNull();
+  const clipsAfterUploadAbort = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.trackId, track!.id));
+  expect(clipsAfterUploadAbort.every(c => c.status === "pending" && c.attempts === 0)).toBe(true);
+
+  // 2. Submit batch cleanly.
+  const wavBase64 = Buffer.from(synthWavBytes()).toString("base64");
+  const jsonlOutput = insertedClips.map(c => JSON.stringify({
+    key: c.id,
+    response: { candidates: [{ content: { parts: [{ inlineData: { mimeType: "audio/wav", data: wavBase64 } }] } }] },
+  })).join("\n") + "\n";
+
+  const submitClient: GeminiBatchClient = {
+    async uploadJsonl() { return { name: "files/in-preempt" }; },
+    async createBatch() { return { name: "batches/preempt-1", state: "JOB_STATE_PENDING", raw: {} }; },
+    async getBatch(jobName) { return { name: jobName, state: "JOB_STATE_SUCCEEDED", outputFileName: "files/out-preempt", raw: {} }; },
+    async downloadFile() { return jsonlOutput; },
+  };
+  await runAudioTrack(db, undefined, undefined, track!.id, {
+    batchClient: submitClient,
+    batchPollDelaySeconds: () => 0,
+  });
+
+  // 3. SIGTERM during downloadFile requeues with geminiBatchState intact instead of failing.
+  const downloadAbort = new AbortController();
+  const abortingDownloadClient: GeminiBatchClient = {
+    ...submitClient,
+    async downloadFile() {
+      downloadAbort.abort(new Error("SIGTERM"));
+      throw new Error("aborted during download");
+    },
+  };
+  const dlRes = await runAudioTrack(db, undefined, downloadAbort.signal, track!.id, {
+    batchClient: abortingDownloadClient,
+    ignoreBatchPollSchedule: true,
+  });
+  expect(dlRes).toBe(false);
+  [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+  expect(trackRow!.status).toBe("queued");
+  expect(trackRow!.geminiBatchState?.jobName).toBe("batches/preempt-1");
+
+  // 4. Simulate partial ingestion: clip 0 was already accepted before a worker died, then worker 2 resumes
+  //    and heartbeats its lease during slow download/ingestion without marking clip 0 failed.
+  const firstClip = insertedClips[0]!;
+  const mp3 = await transcodeAudioToMp3(synthWavBytes(), "audio/wav", 24000);
+  const firstAudio = await storeBinary(mp3);
+  const [firstVersion] = await db.insert(schema.gameAudioVersions).values({
+    clipId: firstClip.id,
+    recipeHash: firstClip.recipeHash,
+    audio: firstAudio,
+    durationMs: 250,
+  }).returning();
+  await db.update(schema.gameAudioClips).set({ status: "ready", activeVersionId: firstVersion!.id, error: null }).where(eq(schema.gameAudioClips.id, firstClip.id));
+  const firstAttemptId = trackRow!.geminiBatchState!.attemptIdsByClipId[firstClip.id]!;
+  await db.update(schema.gameAudioAttempts).set({ status: "succeeded" }).where(eq(schema.gameAudioAttempts.id, firstAttemptId));
+  expect(mp3.byteLength).toBeGreaterThan(0);
+
+  let leaseDuringDownload: Date | null = null;
+  let initialLease: Date | null = null;
+  const slowResumeClient: GeminiBatchClient = {
+    ...submitClient,
+    async downloadFile() {
+      const [before] = await db.select({ leaseExpiresAt: schema.gameAudioTracks.leaseExpiresAt }).from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+      initialLease = before!.leaseExpiresAt;
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const [after] = await db.select({ leaseExpiresAt: schema.gameAudioTracks.leaseExpiresAt }).from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+      leaseDuringDownload = after!.leaseExpiresAt;
+      return jsonlOutput;
+    },
+  };
+  await runAudioTrack(db, undefined, undefined, track!.id, {
+    batchClient: slowResumeClient,
+    ignoreBatchPollSchedule: true,
+    leaseHeartbeatIntervalMs: 30,
+  });
+
+  expect(initialLease).not.toBeNull();
+  expect(leaseDuringDownload).not.toBeNull();
+  expect(leaseDuringDownload!.getTime()).toBeGreaterThan(initialLease!.getTime());
+
+  [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+  expect(trackRow!.status).toBe("ready");
+  expect(trackRow!.active).toBe(true);
+  expect(trackRow!.geminiBatchState).toBeNull();
+
+  const finalClips = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.trackId, track!.id));
+  expect(finalClips).toHaveLength(2);
+  expect(finalClips.every(c => c.status === "ready" && c.activeVersionId !== null)).toBe(true);
+  expect(finalClips.find(c => c.id === firstClip.id)!.activeVersionId).toBe(firstVersion!.id);
+  const [firstAttemptFinal] = await db.select().from(schema.gameAudioAttempts).where(eq(schema.gameAudioAttempts.id, firstAttemptId));
+  expect(firstAttemptFinal!.status).toBe("succeeded");
 });

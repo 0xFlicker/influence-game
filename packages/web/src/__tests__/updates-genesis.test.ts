@@ -71,11 +71,19 @@ describe("genesis architecture update", () => {
     }
   });
 
-  it("publishes the Gemini + Nano Banana, V2 cognition, and serverless AWS updates with verified hero art and lightbox diagrams", () => {
+  it("publishes the Gemini TTS voices, serverless AWS, V2 cognition, and Gemini + Nano Banana updates with verified hero art and lightbox diagrams", () => {
     const allSlugs = getAllPosts().map((p) => p.slug);
-    expect(allSlugs[0]).toBe("2026-12-06-scale-to-zero-serverless-architecture");
-    expect(allSlugs[1]).toBe("2026-12-04-agent-memory-and-reasoning-engine");
-    expect(allSlugs[2]).toBe("2026-12-03-gemini-models-and-nano-banana");
+    expect(allSlugs[0]).toBe("2026-12-10-gemini-voices-and-audio-pipeline");
+    expect(allSlugs[1]).toBe("2026-12-06-scale-to-zero-serverless-architecture");
+    expect(allSlugs[2]).toBe("2026-12-04-agent-memory-and-reasoning-engine");
+    expect(allSlugs[3]).toBe("2026-12-03-gemini-models-and-nano-banana");
+
+    const geminiTtsPost = getPostBySlug("2026-12-10-gemini-voices-and-audio-pipeline");
+    expect(geminiTtsPost).not.toBeNull();
+    expect(geminiTtsPost!.date).toBe("2026-12-10");
+    expect(existsSync(join(webRoot, "public/updates/gemini-tts-voices/hero.webp"))).toBe(true);
+    expect(geminiTtsPost!.body.match(/> \*\*In plain terms:\*\*/g)).toHaveLength(1);
+    expect(geminiTtsPost!.body.match(/### Technical view/g)).toHaveLength(1);
 
     const serverlessPost = getPostBySlug("2026-12-06-scale-to-zero-serverless-architecture");
     expect(serverlessPost).not.toBeNull();
@@ -97,6 +105,7 @@ describe("genesis architecture update", () => {
     expect(v2Post!.body.match(/### Technical view/g)).toHaveLength(5);
 
     const newDiagrams = [
+      ["gemini-tts-voices", "dual-provider-audio-pipeline", geminiTtsPost!.body],
       ["serverless-architecture", "serverless-topology", serverlessPost!.body],
       ["serverless-architecture", "read-projections-and-wake", serverlessPost!.body],
       ["serverless-architecture", "durable-game-dispatch", serverlessPost!.body],
@@ -127,6 +136,10 @@ describe("genesis architecture update", () => {
       expect(svg).toContain("<desc");
       expect(svg).not.toContain("mono:");
     }
+
+    const geminiTtsHtml = renderToStaticMarkup(createElement(UpdateMarkdown, { body: geminiTtsPost!.body }));
+    expect(geminiTtsHtml).toContain('src="/updates/gemini-tts-voices/hero.webp"');
+    expect(geminiTtsHtml.match(/<dialog/g)).toHaveLength(1);
 
     const serverlessHtml = renderToStaticMarkup(createElement(UpdateMarkdown, { body: serverlessPost!.body }));
     expect(serverlessHtml).toContain('src="/updates/serverless-architecture/hero.webp"');

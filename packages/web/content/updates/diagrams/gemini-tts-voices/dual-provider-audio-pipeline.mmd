@@ -1,0 +1,16 @@
+%%{init: {"theme":"base","flowchart":{"htmlLabels":false,"curve":"basis"}}}%%
+flowchart LR
+  accTitle: Dual-provider Gemini 3.8 Flash TTS and xAI audio pipeline
+  accDescr: Accepted game speech and thinking cues route through the gendered 57-voice catalog to xAI TTS or Google Gemini 3.8 Flash TTS, translating delivery tags into verbatim text plus style metadata, executing via Flex with Standard fallback or zero-DB SQS-polled Gemini Batch API, and transcoding codec-only to 44.1 kHz MP3 for viewer, Studio, and video export parity.
+
+  Catalog["Gendered 57-Voice Catalog (27 xAI + 30 Gemini)"] --> Route{"Voice Provider"}
+  Route -->|"xAI voices & House"| XAI["xAI TTS (44.1 kHz / 192 kbps MP3)"]
+  Route -->|"Google studio voices"| Compiler["compileGeminiAudioDelivery (Verbatim Text + Style + Inline Bursts)"]
+  Compiler -->|"Live Audio Mode (flex_fallback)"| Flex["Interactions API Flex (50% off, 429 pacing, Standard attempt 3)"]
+  Compiler -->|"Backfill (batch)"| Batch["Files API JSONL + :batchGenerateContent (Part.speechMetadata.style)"]
+  Batch -. "Stateless SQS payload (0 Aurora queries while pending)" .-> Poll["SQS Job Worker Lambda (60s -> 180s -> 300s)"]
+  Poll -->|"JOB_STATE_SUCCEEDED"| Transcode["ffmpeg WAV/PCM -> 44.1 kHz MP3 (codec-only) + ffprobe"]
+  Flex --> Transcode
+  XAI --> Bucket["S3 Object Storage + PostgreSQL Clip Version"]
+  Transcode --> Bucket
+  Bucket --> Parity["Viewer, Studio & Remotion Video Exports"]
