@@ -784,18 +784,62 @@ export function slicePublicGamesCatalogForWerewolfList(
   return sliced.map((entry) => entry.summary as PublicWerewolfListSummary);
 }
 
+export const ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS = 15_000;
+
+function isGeneratedAtOlderThan(generatedAt: string | undefined, nowMs: number, maxAgeMs: number): boolean {
+  if (!generatedAt) return true;
+  const generatedMs = Date.parse(generatedAt);
+  if (!Number.isFinite(generatedMs)) return true;
+  return nowMs - generatedMs >= maxAgeMs;
+}
+
+export function isPublicGamesCatalogStaleForActiveInfluence(
+  catalog: PublicGamesCatalogSnapshot,
+  nowMs: number,
+): boolean {
+  const hasActiveInfluence = catalog.entries.some(
+    (entry) => entry.kind === "influence" && entry.status === "in_progress",
+  );
+  if (!hasActiveInfluence) return false;
+  return isGeneratedAtOlderThan(catalog.generatedAt, nowMs, ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS);
+}
+
+export function isPublicGamesPageStaleForActiveInfluence(
+  generatedAt: string | undefined,
+  page: PublicGamesPageResult,
+  nowMs: number,
+): boolean {
+  const hasActiveInfluence = page.items.some(
+    (item) => item.kind === "influence" && item.game.status === "in_progress",
+  );
+  if (!hasActiveInfluence) return false;
+  return isGeneratedAtOlderThan(generatedAt, nowMs, ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS);
+}
+
+export function isPublicGamesOverviewStaleForActiveInfluence(
+  overview: PublicGamesOverviewSnapshot,
+  nowMs: number,
+): boolean {
+  const hasActiveInfluence = Object.values(overview.pages).some((page) =>
+    page.items.some((item) => item.kind === "influence" && item.game.status === "in_progress"),
+  );
+  if (!hasActiveInfluence) return false;
+  return isGeneratedAtOlderThan(overview.generatedAt, nowMs, ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS);
+}
+
 export async function readPublicGamesCatalogSnapshot(
   db: DrizzleDB,
   options: GameProjectionReadOptions,
 ): Promise<ProjectionReadResult<PublicGamesCatalogSnapshot>> {
   const { store } = options;
+  const now = options.now?.() ?? new Date();
   if (store.backend !== "disabled") {
     const cached = await storeGetJson(
       store,
       GAME_PROJECTION_KEYS.gamesCatalog,
       isPublicGamesCatalogSnapshot,
     );
-    if (cached) {
+    if (cached && !isPublicGamesCatalogStaleForActiveInfluence(cached, now.getTime())) {
       const body = JSON.stringify(cached);
       return {
         data: cached,
@@ -809,7 +853,6 @@ export async function readPublicGamesCatalogSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const now = options.now?.() ?? new Date();
   const built = store.backend !== "disabled"
     ? await withSnapshotProjectionLock(db, "games-catalog", async (tx) => {
         const snapshot = await buildPublicGamesCatalogSnapshot(tx as unknown as DrizzleDB, now);
@@ -847,13 +890,14 @@ export async function readPublicGamesPageSnapshot(
   options: GameProjectionReadOptions,
 ): Promise<ProjectionReadResult<PublicGamesPageResult>> {
   const { store } = options;
+  const nowMs = (options.now?.() ?? new Date()).getTime();
 
   // 1. Check whether this matches one of the pre-built `/games` overview shelves.
   const overviewLookup = normalizedOverviewLookupKey(searchParams);
   if (overviewLookup) {
     const overview = await storeGetJson(store, GAMES_OVERVIEW_DEFAULT_KEY, isGamesOverviewLike);
     const matched = overview?.pages[overviewLookup];
-    if (matched) {
+    if (matched && !isPublicGamesPageStaleForActiveInfluence(overview?.generatedAt, matched, nowMs)) {
       const body = JSON.stringify(matched);
       return {
         data: matched,
@@ -874,7 +918,7 @@ export async function readPublicGamesPageSnapshot(
       GAME_PROJECTION_KEYS.gamesCollection(collectionKey),
       isGamesCollectionSnapshot,
     );
-    if (cached) {
+    if (cached && !isPublicGamesPageStaleForActiveInfluence(cached.generatedAt, cached.page, nowMs)) {
       const body = JSON.stringify(cached.page);
       return {
         data: cached.page,
@@ -894,7 +938,7 @@ export async function readPublicGamesPageSnapshot(
       GAME_PROJECTION_KEYS.gamesCatalog,
       isPublicGamesCatalogSnapshot,
     );
-    if (catalog) {
+    if (catalog && !isPublicGamesCatalogStaleForActiveInfluence(catalog, nowMs)) {
       const page = slicePublicGamesCatalogForPage(catalog, searchParams);
       const body = JSON.stringify(page);
       return {

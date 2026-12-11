@@ -60,6 +60,7 @@ import { requestPostgameMedia } from "../services/postgame-media-coordinator.js"
 import { hashPostgameMediaToken } from "../services/postgame-media-worker-auth.js";
 import { failPostgameMediaAttempt } from "../services/postgame-media-worker.js";
 import {
+  ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS,
   canonicalPublicGamesCollectionKey,
   defaultCanonicalCollectionSpecs,
   withGameProjectionLock,
@@ -68,6 +69,9 @@ import {
   createMemoryPublicProjectionStore,
   mergeCompletedGameViewMapProjection,
   PROJECTION_KEYS,
+  readPublicGamesCatalogProjection,
+  readPublicGamesOverviewSnapshot,
+  readPublicGamesPageProjection,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
@@ -75,6 +79,7 @@ import {
   type MemoryPublicProjectionStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
+import { GAME_WATCH_STATE_SUMMARY_SCHEMA_VERSION } from "../services/game-watch-state-summary.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
 import { prepareVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
 import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
@@ -3008,5 +3013,181 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     });
     expect(availWithCookie.status).toBe(200);
     expect(availWithCookie.headers.get(PROJECTION_HEADER)).toBe("miss");
+  });
+
+  test("refreshes games catalog and overview on live Influence watch-summary updates and expires active-game snapshots after TTL while keeping idle catalogs indefinitely cached", async () => {
+    await seedPublicHouseData();
+    const liveGameId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const t0 = new Date();
+
+    // 1. Idle catalog (no in_progress Influence games) stays indefinitely valid even hours later with 0 DB queries.
+    await refreshPublicProjectionsForTransition(db, { kind: "all" }, { store, now: t0 });
+    const idleLater = new Date(t0.getTime() + 6 * 60 * 60 * 1000);
+    const idleCatalog = await readPublicGamesCatalogProjection(throwingDbProxy(), {
+      store,
+      now: () => idleLater,
+    });
+    expect(idleCatalog.source).toBe("hit");
+    expect(idleCatalog.dbState).toBe("bypassed");
+    const idleOverview = await readPublicGamesOverviewSnapshot(throwingDbProxy(), {
+      store,
+      now: () => idleLater,
+    });
+    expect(idleOverview.source).toBe("hit");
+    expect(idleOverview.dbState).toBe("bypassed");
+
+    // 2. Seed an active public Influence game at round 1, LOBBY, 2 alive players.
+    await db.insert(schema.games).values({
+      id: liveGameId,
+      slug: "live-watch-parlor",
+      config: PUBLIC_CONFIG,
+      status: "in_progress",
+      gameKernel: "format",
+      trackType: "custom",
+      createdAt: "2026-12-10T11:55:00.000Z",
+      startedAt: "2026-12-10T11:56:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "live-p1",
+        gameId: liveGameId,
+        persona: JSON.stringify({ name: "Sera", personality: "honest" }),
+        agentConfig: "{}",
+        joinedAt: "2026-12-10T11:55:10.000Z",
+      },
+      {
+        id: "live-p2",
+        gameId: liveGameId,
+        persona: JSON.stringify({ name: "Vex", personality: "strategic" }),
+        agentConfig: "{}",
+        joinedAt: "2026-12-10T11:55:20.000Z",
+      },
+    ]);
+    const upsertLiveSummary = async (
+      round: number,
+      phase: string,
+      alivePlayers: number,
+      eliminatedPlayers: number,
+      seq: number,
+    ) => {
+      const row = {
+        gameId: liveGameId,
+        slug: "live-watch-parlor",
+        schemaVersion: GAME_WATCH_STATE_SUMMARY_SCHEMA_VERSION,
+        status: "in_progress" as const,
+        source: "durable_projection" as const,
+        currentRound: round,
+        currentPhase: phase,
+        maxRounds: 10,
+        totalPlayers: alivePlayers + eliminatedPlayers,
+        alivePlayers,
+        eliminatedPlayers,
+        unknownPlayers: 0,
+        eventCursorSequence: seq,
+        eventCursorSource: "trusted_prefix" as const,
+        eventCursorEventType: "phase.changed",
+        projectionAvailability: "available" as const,
+        projectionEventLogStatus: "complete" as const,
+        projectionStatus: "complete" as const,
+        projectionEventCount: seq,
+        projectionTrustedEventCount: seq,
+        projectionValidPrefixLength: seq,
+        projectionLastTrustedSequence: seq,
+        projectionDiagnostics: [],
+        finalStatus: "not_final" as const,
+        lastRefreshReason: "durable_turn_committed",
+      };
+      await db
+        .insert(schema.gameWatchStateSummaries)
+        .values(row)
+        .onConflictDoUpdate({
+          target: schema.gameWatchStateSummaries.gameId,
+          set: row,
+        });
+    };
+
+    await upsertLiveSummary(1, "LOBBY", 2, 0, 1);
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_live_summary_changed", gameId: liveGameId },
+      { store, now: t0 },
+    );
+
+    const zeroDb = throwingDbProxy();
+    const zeroGamesApp = createGameRoutes(zeroDb, { store });
+    const firstListRes = await zeroGamesApp.request("http://localhost/api/games");
+    expect(firstListRes.status).toBe(200);
+    expect(firstListRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const firstList = (await firstListRes.json()) as Array<{
+      id: string;
+      currentRound: number;
+      currentPhase: string;
+      alivePlayers: number;
+    }>;
+    expect(firstList.find((g) => g.id === liveGameId)).toMatchObject({
+      currentRound: 1,
+      currentPhase: "LOBBY",
+      alivePlayers: 2,
+    });
+
+    // 3. Advance the live game to round 2 VOTE with 1 elimination and fire game_live_summary_changed
+    //    (same transition fired on durable_turn_committed in game-lifecycle.ts).
+    const t1 = new Date(t0.getTime() + 1_000);
+    await upsertLiveSummary(2, "VOTE", 1, 1, 3);
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_live_summary_changed", gameId: liveGameId },
+      { store, now: t1 },
+    );
+
+    const updatedPreviewRes = await zeroGamesApp.request("http://localhost/api/public-games/preview?limit=10");
+    expect(updatedPreviewRes.status).toBe(200);
+    expect(updatedPreviewRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(updatedPreviewRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const updatedPreview = (await updatedPreviewRes.json()) as Array<{
+      id: string;
+      currentRound: number;
+      currentPhase: string;
+      alivePlayers: number;
+    }>;
+    expect(updatedPreview.find((g) => g.id === liveGameId)).toMatchObject({
+      currentRound: 2,
+      currentPhase: "VOTE",
+      alivePlayers: 1,
+    });
+
+    // 4. Even if a live turn commit misses the push refresh, advancing past ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS
+    //    forces a fresh DB rebuild across catalog, overview, and page projections.
+    const t2 = new Date(t1.getTime() + ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS + 1_000);
+    await upsertLiveSummary(3, "COUNCIL", 1, 1, 4);
+
+    const refreshedCatalog = await readPublicGamesCatalogProjection(db, {
+      store,
+      now: () => t2,
+    });
+    expect(refreshedCatalog.source).toBe("miss");
+    const refreshedEntry = refreshedCatalog.data.entries.find((e) => e.id === liveGameId);
+    expect(refreshedEntry?.summary).toMatchObject({
+      currentRound: 3,
+      currentPhase: "COUNCIL",
+      alivePlayers: 1,
+    });
+
+    const refreshedOverview = await readPublicGamesOverviewSnapshot(db, {
+      store,
+      now: () => t2,
+    });
+    expect(refreshedOverview.source).toBe("miss");
+
+    const refreshedPage = await readPublicGamesPageProjection(
+      db,
+      new URLSearchParams("kind=all&status=in_progress&limit=20"),
+      { store, now: () => t2 },
+    );
+    expect(refreshedPage.source).toBe("hit"); // overview was just refreshed at t2, so shelf hit is fresh!
+    expect(refreshedPage.data.items.find((i) => i.game.id === liveGameId)?.game).toMatchObject({
+      currentRound: 3,
+      currentPhase: "COUNCIL",
+    });
   });
 });

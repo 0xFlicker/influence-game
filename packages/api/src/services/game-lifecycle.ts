@@ -1085,6 +1085,12 @@ async function startGameWithOwner(
           "durable turn commit",
           refresh?.watchState,
         );
+        if (refresh) {
+          await refreshPublicProjectionsBestEffort(db, {
+            kind: "game_live_summary_changed",
+            gameId,
+          });
+        }
       },
     }),
     beforeAcceptedCommit: () => assertOwnerActive(db, gameId, ownerEpoch),

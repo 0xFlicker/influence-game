@@ -1248,6 +1248,10 @@ function parsePublicProjectionTransition(
       return { kind: "season_changed", seasonId, seasonSlug };
     case "championship_changed":
       return { kind: "championship_changed", seasonId, eventId };
+    case "game_live_summary_changed":
+      return gameId
+        ? { kind: "game_live_summary_changed", gameId, gameSlug, seasonId }
+        : { kind: "all" };
     case "game_changed":
       return { kind: "game_changed", gameId, gameSlug, seasonId };
     case "game_completed":

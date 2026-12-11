@@ -99,6 +99,7 @@ import {
   defaultCanonicalCollectionSpecs,
   deletePublicAgentImagePointerFromStore,
   GAME_PROJECTION_KEYS,
+  isPublicGamesOverviewStaleForActiveInfluence,
   mergeCompletedGameViewMapToStore,
   purgeCompletedGameIdentityViewsForAgents,
   purgeCompletedGameViewProjections,
@@ -1555,12 +1556,13 @@ export async function readPublicGamesOverviewSnapshot(
   options: ReadProjectionOptions = {},
 ): Promise<ProjectionReadResult<PublicGamesOverviewSnapshot>> {
   const store = options.store ?? activePublicProjectionStore();
+  const now = options.now?.() ?? new Date();
   const cached = await tryStoreGetJson(
     store,
     PROJECTION_KEYS.gamesOverviewDefault,
     isGamesOverviewSnapshot,
   );
-  if (cached) {
+  if (cached && !isPublicGamesOverviewStaleForActiveInfluence(cached, now.getTime())) {
     const body = JSON.stringify(cached);
     return {
       data: cached,
@@ -1575,7 +1577,7 @@ export async function readPublicGamesOverviewSnapshot(
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const buildAndPersist = async (readDb: DrizzleDB) => {
     const snapshot = await buildPublicGamesOverviewSnapshot(readDb, {
-      now: options.now?.() ?? new Date(),
+      now,
     });
     const { body, etag } = await tryStorePutJson(
       store,
@@ -2055,6 +2057,7 @@ export type PublicProjectionTransition =
   | { kind: "championship_changed"; seasonId?: string | null; eventId?: string | null }
   | { kind: "award_definitions_changed" }
   | { kind: "auth_settings_changed" }
+  | { kind: "game_live_summary_changed"; gameId: string; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_changed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_completed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_hidden"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
@@ -2308,6 +2311,29 @@ export async function refreshPublicProjectionsForTransition(
       break;
     }
 
+    case "game_live_summary_changed": {
+      const [game] = await db
+        .select({
+          id: schema.games.id,
+          hiddenAt: schema.games.hiddenAt,
+          config: schema.games.config,
+        })
+        .from(schema.games)
+        .where(eq(schema.games.id, transition.gameId))
+        .limit(1);
+      if (!game || !isViewerGame(game) || storedGameVisibility(game.config) !== "public") {
+        break;
+      }
+      const seasons = await listPublicSeasons(db);
+      const [, collectionKeys, catalogKeys] = await Promise.all([
+        refreshGamesOverview(),
+        refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
+        refreshPublicGamesCatalogSnapshot(db, store, now),
+      ]);
+      updatedKeys.push(...collectionKeys, ...catalogKeys);
+      break;
+    }
+
     case "game_changed":
     case "game_completed":
     case "game_hidden": {
@@ -2548,6 +2574,7 @@ export async function refreshPublicProjectionsForTransition(
 
 function transitionRetryTargetId(transition: PublicProjectionTransition): string {
   switch (transition.kind) {
+    case "game_live_summary_changed":
     case "game_changed":
     case "game_completed":
     case "game_hidden":
@@ -2613,7 +2640,16 @@ async function invalidateStaleKeysAfterFailure(
     if (normalized) keys.add(PROJECTION_KEYS.playerHandlePointer(normalized));
   };
 
-  if (transition.kind === "game_hidden" || transition.kind === "game_completed") {
+  if (transition.kind === "game_live_summary_changed") {
+    keys.add(PROJECTION_KEYS.gamesOverviewDefault);
+    keys.add(PROJECTION_KEYS.gamesCatalog);
+    for (const spec of defaultCanonicalCollectionSpecs([])) {
+      keys.add(PROJECTION_KEYS.gamesCollection(spec.key));
+    }
+    if (transition.seasonId && isValidProjectionSlug(transition.seasonId)) {
+      keys.add(PROJECTION_KEYS.gamesCollection(`season-influence-${transition.seasonId}`));
+    }
+  } else if (transition.kind === "game_hidden" || transition.kind === "game_completed") {
     await purgeCompletedGameViewProjections(store, {
       gameId: transition.gameId,
       gameSlug: transition.gameSlug,
