@@ -7,6 +7,12 @@ import {
   resolveSafeImageUrl,
   statusPillClass,
 } from "../../shared/data-helpers.js";
+import {
+  HOUSE_STATIC_ASSETS,
+  resolveHouseAssetUrl,
+  resolvePlayerVisual,
+} from "../../shared/visual-helpers.js";
+import { ContestantAvatar, HouseHeroBanner } from "../../shared/visual-components.js";
 
 function formatSnapshotLabel(raw: unknown): string | undefined {
   if (typeof raw === "string" && raw.length > 0) return raw.slice(0, 16);
@@ -43,15 +49,21 @@ export function ProducerScenesView({
   const jobs = asArray(data.jobs)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
+  const backdrop = resolveHouseAssetUrl(
+    nav.visuals?.backdropUrl ?? HOUSE_STATIC_ASSETS.houseHallBackdrop,
+    nav.webOrigin,
+  );
 
   return (
     <div className="stack">
-      <div className="row-between">
-        <div className="row">
-          <h2 className="section-title">Production Scenes</h2>
-          {asNumber(data.total) !== undefined ? <span className="pill">{asNumber(data.total)}</span> : null}
+      <HouseHeroBanner compact backdropUrl={backdrop} gameKind={nav.visuals?.gameKind ?? "influence"}>
+        <div className="row-between">
+          <div className="row">
+            <h2 className="section-title">Production Scenes</h2>
+            {asNumber(data.total) !== undefined ? <span className="pill">{asNumber(data.total)}</span> : null}
+          </div>
         </div>
-      </div>
+      </HouseHeroBanner>
 
       {singleScene ? (
         <div className="card stack">
@@ -123,17 +135,31 @@ export function ProducerScenesView({
               ?? (scene.available === true ? "available" : scene.available === false ? "missing" : "scene");
             const img = resolveSafeImageUrl(scene.publishedImageUrl ?? scene.imageUrl, nav.webOrigin);
             return (
-              <article key={key ?? `${label}-${idx}`} className="card stack">
-                <div className="row-between">
-                  <div className="row">
-                    <strong>{label}</strong>
-                    {round !== undefined ? <span className="pill">R{round}</span> : null}
-                    {latestVersion !== undefined ? <span className="pill">v{latestVersion}</span> : null}
+              <article key={key ?? `${label}-${idx}`} className="episode-card">
+                {img ? (
+                  <div className="episode-card-media">
+                    <img src={img} alt={label} className="episode-card-bg" />
+                    <div className="episode-card-vignette" aria-hidden="true" />
+                    <div className="episode-card-top">
+                      <div className="row">
+                        {round !== undefined ? <span className="pill">R{round}</span> : null}
+                        {latestVersion !== undefined ? <span className="pill">v{latestVersion}</span> : null}
+                      </div>
+                      <span className={statusPillClass(statusText)}>{statusText}</span>
+                    </div>
                   </div>
-                  <span className={statusPillClass(statusText)}>{statusText}</span>
+                ) : null}
+                <div className="episode-card-body">
+                  <div className="row-between">
+                    <div className="row">
+                      <strong>{label}</strong>
+                      {!img && round !== undefined ? <span className="pill">R{round}</span> : null}
+                      {!img && latestVersion !== undefined ? <span className="pill">v{latestVersion}</span> : null}
+                    </div>
+                    {!img ? <span className={statusPillClass(statusText)}>{statusText}</span> : null}
+                  </div>
+                  {key && key !== label ? <span className="subtle">{key}</span> : null}
                 </div>
-                {key && key !== label ? <span className="subtle">{key}</span> : null}
-                {img ? <img src={img} alt={label} className="scene-thumb" /> : null}
               </article>
             );
           })}
@@ -143,21 +169,32 @@ export function ProducerScenesView({
   );
 }
 
-export function ProducerMomentsView({ data }: { data: Record<string, unknown> }) {
+export function ProducerMomentsView({
+  data,
+  nav,
+}: {
+  data: Record<string, unknown>;
+  nav?: ExplorerNav;
+}) {
   const moments = asArray(data.moments)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
   const snapshot = formatSnapshotLabel(data.sourceSnapshot ?? data.snapshot);
+  const backdrop = nav
+    ? resolveHouseAssetUrl(nav.visuals?.backdropUrl ?? HOUSE_STATIC_ASSETS.houseHallBackdrop, nav.webOrigin)
+    : undefined;
 
   return (
     <div className="stack">
-      <div className="row-between">
-        <div className="row">
-          <h2 className="section-title">Production Moments</h2>
-          <span className="pill">{moments.length}</span>
+      <HouseHeroBanner compact backdropUrl={backdrop} gameKind={nav?.visuals?.gameKind ?? "influence"}>
+        <div className="row-between">
+          <div className="row">
+            <h2 className="section-title">Production Moments</h2>
+            <span className="pill">{moments.length}</span>
+          </div>
+          {snapshot ? <span className="subtle">Snapshot: {snapshot}</span> : null}
         </div>
-        {snapshot ? <span className="subtle">Snapshot: {snapshot}</span> : null}
-      </div>
+      </HouseHeroBanner>
       <div className="card">
         <div className="data-table-wrap">
           <table className="data-table">
@@ -174,14 +211,31 @@ export function ProducerMomentsView({ data }: { data: Record<string, unknown> })
                 const id = asString(m.momentId) ?? asString(m.id) ?? String(idx);
                 const kind = asString(m.kind) ?? "moment";
                 const actor = asString(m.actorName) ?? asString(m.speakerName);
+                const actorVisual = actor && nav
+                  ? resolvePlayerVisual(nav.visuals, { name: actor }, nav.webOrigin)
+                  : undefined;
                 const text = asString(m.text) ?? asString(m.summary) ?? "";
                 const tags = asRecord(m.tags);
                 return (
                   <tr key={id}>
                     <td className="subtle">{id}</td>
                     <td>
-                      <strong>{actor ?? kind}</strong>
-                      {actor && kind ? <div className="subtle">{kind}</div> : null}
+                      <div className="row" style={{ gap: "6px", flexWrap: "nowrap" }}>
+                        {actorVisual ? (
+                          <ContestantAvatar
+                            name={actorVisual.name}
+                            avatarUrl={actorVisual.avatarUrl}
+                            personaKey={actorVisual.personaKey}
+                            webOrigin={nav?.webOrigin}
+                            size="xs"
+                            decorative
+                          />
+                        ) : null}
+                        <div>
+                          <strong>{actor ?? kind}</strong>
+                          {actor && kind ? <div className="subtle">{kind}</div> : null}
+                        </div>
+                      </div>
                     </td>
                     <td className="muted">{text}</td>
                     <td>
@@ -216,30 +270,41 @@ export function ProducerRenderView({
   const workload = asString(renderRec.workload);
   const failure = asString(renderRec.failure);
   const downloadUrl = asString(renderRec.downloadUrl) ?? asString(data.url);
+  const backdrop = resolveHouseAssetUrl(
+    nav.visuals?.backdropUrl ?? HOUSE_STATIC_ASSETS.houseHallBackdrop,
+    nav.webOrigin,
+  );
 
   return (
-    <div className="card stack">
-      <div className="row-between">
-        <div className="row">
-          <h2 className="section-title">Production Render</h2>
-          {workload ? <span className="pill">{workload}</span> : null}
-          {progress !== undefined ? <span className="pill pill-info">{progress}%</span> : null}
+    <div className="stack">
+      <HouseHeroBanner compact backdropUrl={backdrop} gameKind={nav.visuals?.gameKind ?? "influence"}>
+        <div className="row-between">
+          <div className="row">
+            <h2 className="section-title">Production Render</h2>
+            {workload ? <span className="pill">{workload}</span> : null}
+            {progress !== undefined ? <span className="pill pill-info">{progress}%</span> : null}
+          </div>
+          <span className={statusPillClass(status)}>{status}</span>
         </div>
-        <span className={statusPillClass(status)}>{status}</span>
+        <span className="subtle">Job ID: {jobId}</span>
+      </HouseHeroBanner>
+
+      <div className="card stack">
+        {failure ? <div className="banner banner-error">{failure}</div> : null}
+        {downloadUrl ? (
+          <div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void nav.openExternal(downloadUrl)}
+            >
+              Download Render ↗
+            </button>
+          </div>
+        ) : !failure ? (
+          <p className="muted">Render job status will update as encoding progresses.</p>
+        ) : null}
       </div>
-      <span className="subtle">Job ID: {jobId}</span>
-      {failure ? <div className="banner banner-error">{failure}</div> : null}
-      {downloadUrl ? (
-        <div>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void nav.openExternal(downloadUrl)}
-          >
-            Download Render ↗
-          </button>
-        </div>
-      ) : null}
     </div>
   );
 }

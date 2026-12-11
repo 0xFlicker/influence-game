@@ -15,6 +15,18 @@ import {
   buildPlayerProfileContext,
   buildTimelineContext,
 } from "../../shared/model-context.js";
+import {
+  HOUSE_STATIC_ASSETS,
+  resolveHouseAssetUrl,
+  resolvePlayerVisual,
+} from "../../shared/visual-helpers.js";
+import {
+  CastAvatarStrip,
+  CharacterStandee,
+  ContestantAvatar,
+  HouseHeroBanner,
+  PlayerChip,
+} from "../../shared/visual-components.js";
 
 export function PlayerProfileView({
   data,
@@ -46,16 +58,22 @@ export function PlayerProfileView({
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
 
+  const heroBackdrop = resolveHouseAssetUrl(HOUSE_STATIC_ASSETS.houseHallBackdrop, nav.webOrigin);
+
   return (
     <div className="stack">
-      <div className="card stack">
+      <HouseHeroBanner backdropUrl={heroBackdrop} gameKind="influence">
         <div className="row-between">
-          <div className="row">
-            {avatarUrl ? (
-              <img src={avatarUrl} alt={displayName} className="avatar avatar-lg" />
-            ) : null}
+          <div className="row" style={{ gap: "12px" }}>
+            <ContestantAvatar
+              name={displayName}
+              avatarUrl={avatarUrl}
+              webOrigin={nav.webOrigin}
+              size="lg"
+              ring="winner"
+            />
             <div>
-              <h2 className="section-title">{displayName}</h2>
+              <h2 className="display-title">{displayName}</h2>
               {handle ? <span className="subtle">@{handle}</span> : null}
             </div>
           </div>
@@ -103,7 +121,7 @@ export function PlayerProfileView({
             </div>
           ) : null}
         </div>
-      </div>
+      </HouseHeroBanner>
 
       {agents.length > 0 ? (
         <div className="card stack">
@@ -112,31 +130,41 @@ export function PlayerProfileView({
             {agents.map((agent, idx) => {
               const name = asString(agent.name) ?? "Agent";
               const img = resolveSafeImageUrl(agent.avatarUrl, nav.webOrigin);
+              const fullBody = resolveSafeImageUrl(
+                agent.fullBodyImageUrl ?? agent.fullBodyReferenceUrl ?? agent.fullBodyUrl,
+                nav.webOrigin,
+              );
               const roleLabel = asString(asRecord(agent.role)?.label);
               const comp = asRecord(agent.competition);
               const ww = asRecord(agent.werewolfRecord);
               return (
-                <div key={`${name}-${idx}`} className="card-subtle stack">
-                  <div className="row">
-                    {img ? <img src={img} alt={name} className="avatar" /> : null}
+                <article key={`${name}-${idx}`} className="character-card">
+                  <CharacterStandee
+                    name={name}
+                    fullBodyUrl={fullBody}
+                    avatarUrl={img}
+                    webOrigin={nav.webOrigin}
+                    variant="full"
+                  />
+                  <div className="stack" style={{ gap: "6px", minWidth: 0 }}>
                     <div>
-                      <strong>{name}</strong>
+                      <strong style={{ fontSize: "14px" }}>{name}</strong>
                       {roleLabel ? <div className="subtle">{roleLabel}</div> : null}
                     </div>
+                    <div className="row" style={{ marginTop: "auto" }}>
+                      {comp ? (
+                        <span className="pill">
+                          Influence: {asNumber(comp.wins) ?? 0}W / {asNumber(comp.gamesPlayed) ?? 0}G
+                        </span>
+                      ) : null}
+                      {ww ? (
+                        <span className="pill">
+                          Werewolf: {asNumber(ww.wins) ?? 0}W-{asNumber(ww.losses) ?? 0}L
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
-                  <div className="row">
-                    {comp ? (
-                      <span className="pill">
-                        Influence: {asNumber(comp.wins) ?? 0}W / {asNumber(comp.gamesPlayed) ?? 0}G
-                      </span>
-                    ) : null}
-                    {ww ? (
-                      <span className="pill">
-                        Werewolf: {asNumber(ww.wins) ?? 0}W-{asNumber(ww.losses) ?? 0}L
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
+                </article>
               );
             })}
           </div>
@@ -177,7 +205,15 @@ export function PlayerProfileView({
                       }}
                     >
                       <td><strong>{title}</strong></td>
-                      <td><span className="pill">{formatGameKind(kind)}</span></td>
+                      <td>
+                        <span
+                          className={`brand-mark ${
+                            kind === "werewolf" ? "brand-mark-werewolf" : "brand-mark-influence"
+                          }`}
+                        >
+                          {formatGameKind(kind)}
+                        </span>
+                      </td>
                       <td>{agentName}</td>
                       <td>
                         <span className={outcome === "win" ? "pill pill-success" : "pill"}>
@@ -231,50 +267,72 @@ export function AlliancesView({
   const slug = asString(gameRec?.slug) ?? asString(data.gameSlug) ?? "";
   const gameTitle = asString(gameRec?.title);
 
+  const resolvePlayer = (name: string) =>
+    resolvePlayerVisual(nav.visuals, { name }, nav.webOrigin);
+  const focusPlayerVisual = playerName ? resolvePlayer(playerName) : undefined;
+  const heroBackdrop =
+    resolveHouseAssetUrl(nav.visuals?.backdropUrl, nav.webOrigin)
+    ?? resolveHouseAssetUrl(HOUSE_STATIC_ASSETS.influenceBackdrop, nav.webOrigin);
+
   return (
     <div className="stack">
-      <div className="row-between">
-        <div className="row">
-          <h2 className="section-title">
-            {playerName ? `${playerName} — Alliances & Huddles` : "Alliances & Huddles"}
-          </h2>
-          {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
-          {availabilityStatus && availabilityStatus !== "available" ? (
-            <span className="pill pill-warning">{availabilityStatus.replace(/_/g, " ")}</span>
-          ) : null}
-        </div>
-        <div className="row">
-          {nav.features.canUpdateModelContext && slug ? (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                const key = `${slug}:${playerName ?? ""}`;
-                const built = buildAlliancesContext({
-                  gameId,
-                  slug,
-                  gameTitle,
-                  playerName,
-                  allianceNames: alliances.map((a, i) => asString(a.name) ?? `Alliance ${i + 1}`),
-                  proposalCount: proposals.length,
-                  huddleCount: huddles.length,
-                });
-                void nav.attachContext(built.label, built.text, built.structuredContent)
-                  .then(ok => {
-                    if (ok) setAttachedKey(key);
+      <HouseHeroBanner compact backdropUrl={heroBackdrop} gameKind="influence" phase="MINGLE">
+        <div className="row-between">
+          <div className="row" style={{ gap: "10px" }}>
+            {focusPlayerVisual ? (
+              <ContestantAvatar
+                name={focusPlayerVisual.name}
+                avatarUrl={focusPlayerVisual.avatarUrl}
+                personaKey={focusPlayerVisual.personaKey}
+                webOrigin={nav.webOrigin}
+                size="md"
+              />
+            ) : null}
+            <div>
+              <h2 className="section-title">
+                {playerName ? `${playerName} — Alliances & Huddles` : "Alliances & Huddles"}
+              </h2>
+              <div className="row" style={{ marginTop: "2px" }}>
+                {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
+                {availabilityStatus && availabilityStatus !== "available" ? (
+                  <span className="pill pill-warning">{availabilityStatus.replace(/_/g, " ")}</span>
+                ) : null}
+              </div>
+            </div>
+          </div>
+          <div className="row">
+            {nav.features.canUpdateModelContext && slug ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const key = `${slug}:${playerName ?? ""}`;
+                  const built = buildAlliancesContext({
+                    gameId,
+                    slug,
+                    gameTitle,
+                    playerName,
+                    allianceNames: alliances.map((a, i) => asString(a.name) ?? `Alliance ${i + 1}`),
+                    proposalCount: proposals.length,
+                    huddleCount: huddles.length,
                   });
-              }}
-            >
-              {attachedKey === `${slug}:${playerName ?? ""}` ? "Attached ✓" : "Ask about this"}
-            </button>
-          ) : null}
-          {slug && nav.features.canCallTools ? (
-            <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
-              Back to Match
-            </button>
-          ) : null}
+                  void nav.attachContext(built.label, built.text, built.structuredContent)
+                    .then(ok => {
+                      if (ok) setAttachedKey(key);
+                    });
+                }}
+              >
+                {attachedKey === `${slug}:${playerName ?? ""}` ? "Attached ✓" : "Ask about this"}
+              </button>
+            ) : null}
+            {slug && nav.features.canCallTools ? (
+              <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
+                Back to Match
+              </button>
+            ) : null}
+          </div>
         </div>
-      </div>
+      </HouseHeroBanner>
 
       {diagnostics.length > 0 ? (
         <div className="card stack">
@@ -286,19 +344,23 @@ export function AlliancesView({
           {selectablePlayers.length > 0 ? (
             <div className="row">
               <span className="subtle">Inspect player:</span>
-              {selectablePlayers.map(name => (
-                <button
-                  key={name}
-                  type="button"
-                  className="btn btn-chip"
-                  disabled={!nav.features.canCallTools || !slug}
-                  onClick={() => {
-                    if (slug) void nav.openAlliances(slug, name);
-                  }}
-                >
-                  {name}
-                </button>
-              ))}
+              {selectablePlayers.map(name => {
+                const pv = resolvePlayer(name);
+                return (
+                  <PlayerChip
+                    key={name}
+                    name={name}
+                    avatarUrl={pv.avatarUrl}
+                    personaKey={pv.personaKey}
+                    webOrigin={nav.webOrigin}
+                    onClick={
+                      nav.features.canCallTools && slug
+                        ? () => void nav.openAlliances(slug, name)
+                        : undefined
+                    }
+                  />
+                );
+              })}
             </div>
           ) : null}
         </div>
@@ -316,6 +378,7 @@ export function AlliancesView({
         const members = asArray(alliance.memberNames ?? alliance.members).map(m =>
           typeof m === "string" ? m : asString(asRecord(m)?.name) ?? "Member",
         );
+        const memberVisuals = members.map(resolvePlayer);
         const purpose = asString(alliance.purpose);
         const timebox = asString(alliance.timebox);
         const createdRound = asNumber(alliance.createdRound);
@@ -325,6 +388,9 @@ export function AlliancesView({
           <article key={name + idx} className="card stack">
             <div className="row-between">
               <div className="row">
+                {memberVisuals.length > 0 ? (
+                  <CastAvatarStrip cast={memberVisuals} webOrigin={nav.webOrigin} maxVisible={5} size="xs" />
+                ) : null}
                 <strong>{name}</strong>
                 {createdRound !== undefined ? <span className="pill">R{createdRound}</span> : null}
                 {timebox ? <span className="pill">{timebox}</span> : null}
@@ -333,7 +399,23 @@ export function AlliancesView({
             </div>
             {members.length > 0 ? (
               <div className="row">
-                {members.map(m => <span key={m} className="pill">{m}</span>)}
+                {members.map(m => {
+                  const mv = resolvePlayer(m);
+                  return (
+                    <PlayerChip
+                      key={m}
+                      name={m}
+                      avatarUrl={mv.avatarUrl}
+                      personaKey={mv.personaKey}
+                      webOrigin={nav.webOrigin}
+                      onClick={
+                        nav.features.canCallTools && slug
+                          ? () => void nav.openAlliances(slug, m)
+                          : undefined
+                      }
+                    />
+                  );
+                })}
               </div>
             ) : null}
             {purpose ? <p className="prose-block muted">{purpose}</p> : null}
@@ -342,10 +424,21 @@ export function AlliancesView({
                 {allianceHuddles.map((msg, i) => {
                   const rec = asRecord(msg);
                   const speaker = asString(rec?.speakerName) ?? asString(rec?.senderName) ?? "Member";
+                  const sv = resolvePlayer(speaker);
                   const text = asString(rec?.text) ?? asString(rec?.content) ?? asString(rec?.summary) ?? "";
                   return (
                     <div key={i} className="card-subtle">
-                      <strong>{speaker}</strong>
+                      <div className="row" style={{ gap: "6px" }}>
+                        <ContestantAvatar
+                          name={speaker}
+                          avatarUrl={sv.avatarUrl}
+                          personaKey={sv.personaKey}
+                          webOrigin={nav.webOrigin}
+                          size="xs"
+                          decorative
+                        />
+                        <strong>{speaker}</strong>
+                      </div>
                       {text ? <p className="prose-block muted" style={{ marginTop: "2px" }}>{text}</p> : null}
                     </div>
                   );
@@ -380,7 +473,18 @@ export function AlliancesView({
                   </div>
                   {members.length > 0 ? (
                     <div className="row">
-                      {members.map(m => <span key={m} className="pill">{m}</span>)}
+                      {members.map(m => {
+                        const mv = resolvePlayer(m);
+                        return (
+                          <PlayerChip
+                            key={m}
+                            name={m}
+                            avatarUrl={mv.avatarUrl}
+                            personaKey={mv.personaKey}
+                            webOrigin={nav.webOrigin}
+                          />
+                        );
+                      })}
                     </div>
                   ) : null}
                 </div>
@@ -405,12 +509,26 @@ export function AlliancesView({
                     <strong>{asString(huddle.allianceName) ?? `Huddle ${idx + 1}`}</strong>
                     {round !== undefined ? <span className="pill">R{round}</span> : null}
                   </div>
-                  {messages.slice(0, 4).map((msg, mi) => (
-                    <div key={mi}>
-                      <strong>{asString(msg.speakerName) ?? asString(msg.senderName) ?? "Member"}:</strong>{" "}
-                      <span className="muted">{asString(msg.text) ?? asString(msg.content) ?? ""}</span>
-                    </div>
-                  ))}
+                  {messages.slice(0, 4).map((msg, mi) => {
+                    const speaker = asString(msg.speakerName) ?? asString(msg.senderName) ?? "Member";
+                    const sv = resolvePlayer(speaker);
+                    return (
+                      <div key={mi} className="row" style={{ alignItems: "flex-start", gap: "6px" }}>
+                        <ContestantAvatar
+                          name={speaker}
+                          avatarUrl={sv.avatarUrl}
+                          personaKey={sv.personaKey}
+                          webOrigin={nav.webOrigin}
+                          size="xs"
+                          decorative
+                        />
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <strong>{speaker}:</strong>{" "}
+                          <span className="muted">{asString(msg.text) ?? asString(msg.content) ?? ""}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })}
@@ -499,47 +617,69 @@ export function TimelineView({
   const firstSequence = sequences[0];
   const lastSequence = sequences[sequences.length - 1];
 
+  const playerVisual = resolvePlayerVisual(
+    nav.visuals,
+    { id: asString(asRecord(rawPlayer)?.id), name: player },
+    nav.webOrigin,
+  );
+  const heroBackdrop =
+    resolveHouseAssetUrl(nav.visuals?.backdropUrl, nav.webOrigin)
+    ?? resolveHouseAssetUrl(HOUSE_STATIC_ASSETS.influenceBackdrop, nav.webOrigin);
+
   return (
     <div className="stack">
-      <div className="row-between">
-        <div className="row">
-          <h2 className="section-title">{player} — Event Timeline</h2>
-          <span className="pill">{events.length} events</span>
-          {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
-        </div>
-        <div className="row">
-          {nav.features.canUpdateModelContext && slug ? (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                const key = `${slug}:${player}`;
-                const built = buildTimelineContext({
-                  webOrigin: nav.webOrigin,
-                  gameId,
-                  slug,
-                  gameTitle,
-                  player,
-                  eventCount: events.length,
-                  firstSequence,
-                  lastSequence,
-                });
-                void nav.attachContext(built.label, built.text, built.structuredContent)
-                  .then(ok => {
-                    if (ok) setAttachedKey(key);
+      <HouseHeroBanner compact backdropUrl={heroBackdrop} gameKind="influence">
+        <div className="row-between">
+          <div className="row" style={{ gap: "10px" }}>
+            <ContestantAvatar
+              name={player}
+              avatarUrl={playerVisual.avatarUrl}
+              personaKey={playerVisual.personaKey}
+              webOrigin={nav.webOrigin}
+              size="lg"
+            />
+            <div>
+              <h2 className="section-title">{player} — Event Timeline</h2>
+              <div className="row" style={{ marginTop: "3px" }}>
+                <span className="pill">{events.length} events</span>
+                {gameTitle ? <span className="subtle">{gameTitle}</span> : null}
+              </div>
+            </div>
+          </div>
+          <div className="row">
+            {nav.features.canUpdateModelContext && slug ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const key = `${slug}:${player}`;
+                  const built = buildTimelineContext({
+                    webOrigin: nav.webOrigin,
+                    gameId,
+                    slug,
+                    gameTitle,
+                    player,
+                    eventCount: events.length,
+                    firstSequence,
+                    lastSequence,
                   });
-              }}
-            >
-              {attachedKey === `${slug}:${player}` ? "Attached ✓" : "Ask about this"}
-            </button>
-          ) : null}
-          {slug && nav.features.canCallTools ? (
-            <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
-              Match Overview
-            </button>
-          ) : null}
+                  void nav.attachContext(built.label, built.text, built.structuredContent)
+                    .then(ok => {
+                      if (ok) setAttachedKey(key);
+                    });
+                }}
+              >
+                {attachedKey === `${slug}:${player}` ? "Attached ✓" : "Ask about this"}
+              </button>
+            ) : null}
+            {slug && nav.features.canCallTools ? (
+              <button type="button" className="btn" onClick={() => void nav.openGame(slug)}>
+                Match Overview
+              </button>
+            ) : null}
+          </div>
         </div>
-      </div>
+      </HouseHeroBanner>
 
       {events.length === 0 ? (
         <div className="card empty-state">

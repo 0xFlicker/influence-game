@@ -190,13 +190,23 @@ export function PlaybackApp() {
     <div
       className="playback-shell"
       data-mode={payload.mode}
+      data-game-kind={payload.game?.gameKind === "werewolf" ? "werewolf" : "influence"}
+      data-theme={mcp.theme}
       data-fixed-height={String(mcp.features.isFixedHeight)}
       data-display-mode={mcp.features.displayMode ?? "inline"}
       style={shellStyle}
     >
       <header className="playback-bar">
         <div className="playback-bar-left">
-          <span className="brand-mark">
+          <span
+            className={`brand-mark ${
+              payload.game?.gameKind === "werewolf"
+                ? "brand-mark-werewolf"
+                : payload.game
+                  ? "brand-mark-influence"
+                  : ""
+            }`.trim()}
+          >
             {payload.game ? formatGameKind(payload.game.gameKind) : "The House"}
           </span>
           <h1

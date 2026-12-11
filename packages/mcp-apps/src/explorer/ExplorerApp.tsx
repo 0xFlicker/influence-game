@@ -10,6 +10,7 @@ import {
   extractErrorMessage,
   type ExplorerViewKind,
 } from "../shared/data-helpers.js";
+import { parseHouseVisualsMeta, type HouseVisualsMeta } from "../shared/visual-helpers.js";
 import type { ExplorerNav, ReplayHandoffOptions } from "./types.js";
 import { GamesCatalogView } from "./views/GamesCatalogView.js";
 import { ReplayView } from "./views/ReplayView.js";
@@ -39,6 +40,7 @@ interface HistoryEntry {
   view: ExplorerViewKind;
   data: Record<string, unknown>;
   fallbackText: string;
+  visuals?: HouseVisualsMeta;
 }
 
 const DEFAULT_WEB_ORIGIN = "https://thehouse.game";
@@ -76,7 +78,8 @@ export function ExplorerApp() {
     }
     setErrorMessage(null);
     const view = detectExplorerView(rec);
-    const entry: HistoryEntry = { view, data: rec, fallbackText: text };
+    const visuals = parseHouseVisualsMeta(result._meta);
+    const entry: HistoryEntry = { view, data: rec, fallbackText: text, visuals };
     setHistory(prev => (replace || prev.length === 0 ? [entry] : [...prev.slice(-15), entry]));
   }, []);
 
@@ -110,10 +113,14 @@ export function ExplorerApp() {
     [mcp, pushResult],
   );
 
+  const current = history[history.length - 1] ?? null;
+  const canGoBack = history.length > 1;
+
   const nav = useMemo<ExplorerNav>(
     () => ({
       webOrigin,
       features: mcp.features,
+      visuals: current?.visuals,
       openCatalog: async (collection = "public", gameKind) => {
         await runTool("Loading games…", "list_games", {
           collection,
@@ -243,11 +250,8 @@ export function ExplorerApp() {
       },
       openExternal: url => mcp.openLink(url),
     }),
-    [mcp, runTool, pushResult, webOrigin],
+    [mcp, runTool, pushResult, webOrigin, current?.visuals],
   );
-
-  const current = history[history.length - 1] ?? null;
-  const canGoBack = history.length > 1;
 
   const renderCurrentView = () => {
     if (!current) {
@@ -298,7 +302,7 @@ export function ExplorerApp() {
       case "producer_scenes":
         return <ProducerScenesView data={current.data} nav={nav} />;
       case "producer_moments":
-        return <ProducerMomentsView data={current.data} />;
+        return <ProducerMomentsView data={current.data} nav={nav} />;
       case "producer_render":
         return <ProducerRenderView data={current.data} nav={nav} />;
       default:
@@ -314,7 +318,12 @@ export function ExplorerApp() {
   };
 
   return (
-    <div className="explorer-shell" data-inline={String(mcp.features.isInline)}>
+    <div
+      className="explorer-shell"
+      data-inline={String(mcp.features.isInline)}
+      data-theme={mcp.theme}
+      data-game-kind={current?.visuals?.gameKind ?? "influence"}
+    >
       {!mcp.features.isInline || canGoBack ? (
         <header className="explorer-header">
           <div className="explorer-brand">

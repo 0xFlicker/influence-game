@@ -116,7 +116,15 @@ export function ReplayView({
       <div className="card stack">
         <div className="row-between">
           <div className="row">
-            <span className="pill">
+            <span
+              className={`brand-mark ${
+                payload.game?.gameKind === "werewolf"
+                  ? "brand-mark-werewolf"
+                  : payload.game
+                    ? "brand-mark-influence"
+                    : ""
+              }`.trim()}
+            >
               {payload.game ? formatGameKind(payload.game.gameKind) : "The House"}
             </span>
             <h2 className="section-title" title={payload.game?.title ?? "Featured Replays"}>
