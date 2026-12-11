@@ -70,6 +70,7 @@ export async function resolvePublicPlayer(
   const row = (await db.select({
     id: schema.users.id,
     deletedAt: schema.users.deletedAt,
+    bannedAt: schema.users.bannedAt,
     publicId: schema.users.publicId,
     handle: schema.users.handle,
     walletAddress: schema.users.walletAddress,
@@ -84,7 +85,7 @@ export async function resolvePublicPlayer(
       : eq(schema.users.handle, parsed.value),
   ).limit(1))[0];
 
-  if (!row || row.deletedAt || isImportedSyntheticPlayer(row.walletAddress)) return null;
+  if (!row || row.deletedAt || row.bannedAt || isImportedSyntheticPlayer(row.walletAddress)) return null;
   return {
     internalUserId: row.id,
     identity: {
@@ -107,6 +108,7 @@ export async function findPublicPlayersByDisplayName(db: DrizzleDB, name: string
     id: u.id, publicId: u.publicId, handle: u.handle, walletAddress: u.walletAddress, displayName: u.displayName,
   }).from(u).where(and(
     isNull(u.deletedAt),
+    isNull(u.bannedAt),
     sql`lower(btrim(${u.displayName})) = lower(${name})`,
   )).orderBy(u.publicId).limit(6);
   return rows.flatMap(row => {
@@ -145,7 +147,7 @@ export async function getPublicPlayerIdentityMap(
       handle: schema.users.handle,
       walletAddress: schema.users.walletAddress,
       displayName: schema.users.displayName,
-    }).from(schema.users).where(and(inArray(schema.users.id, ids), isNull(schema.users.deletedAt))));
+    }).from(schema.users).where(and(inArray(schema.users.id, ids), isNull(schema.users.deletedAt), isNull(schema.users.bannedAt))));
   }
 
   const identities = new Map<string, PublicPlayerIdentityRef>();

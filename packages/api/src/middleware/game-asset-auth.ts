@@ -32,7 +32,7 @@ export function gameAssetAuth(db: DrizzleDB) {
         id = validation.context.userId; authority = "oauth"; scope = validation.context.scope;
       }
       const [user] = await db.select().from(schema.users).where(eq(schema.users.id, id));
-      if (!user || user.deletedAt) throw new GameAssetError("asset_unauthorized", 401, "Account is unavailable");
+      if (!user || user.deletedAt || user.bannedAt) throw new GameAssetError("asset_unauthorized", 401, "Account is unavailable");
       const canManageAssets = await hasGameAssetPermission(db, user);
       if (authority === "oauth" && !canManageAssets) throw new GameAssetError("asset_forbidden", 403, "Producer or Sysop with game asset permission required");
       c.set("assetActor", { id, canManageAssets, authority, scope });

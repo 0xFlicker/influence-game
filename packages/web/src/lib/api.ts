@@ -3844,6 +3844,7 @@ export interface AdminUser {
   publicId: string;
   handle: string | null;
   deletedAt: string | null;
+  bannedAt?: string | null;
   publicProfileId: string | null;
   walletAddress: string | null;
   displayName: string | null;

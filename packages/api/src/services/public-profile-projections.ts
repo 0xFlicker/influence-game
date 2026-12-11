@@ -2096,6 +2096,7 @@ export async function refreshPlayerProfileProjection(
       publicId: string;
       handle: string | null;
       deletedAt: string | null;
+      bannedAt: string | null;
       walletAddress: string | null;
     } | undefined;
 
@@ -2111,6 +2112,7 @@ export async function refreshPlayerProfileProjection(
           publicId: schema.users.publicId,
           handle: schema.users.handle,
           deletedAt: schema.users.deletedAt,
+          bannedAt: schema.users.bannedAt,
           walletAddress: schema.users.walletAddress,
         })
         .from(schema.users)
@@ -2120,7 +2122,7 @@ export async function refreshPlayerProfileProjection(
 
     const finalPublicId = user ? user.publicId.toLowerCase() : resolvedPublicId;
     const isVisible = Boolean(
-      user && !user.deletedAt && !isImportedSyntheticPlayer(user.walletAddress),
+      user && !user.deletedAt && !user.bannedAt && !isImportedSyntheticPlayer(user.walletAddress),
     );
     const currentHandle = isVisible ? normalizePublicPlayerHandleKey(user?.handle) : null;
 

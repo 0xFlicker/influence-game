@@ -48,7 +48,7 @@ function fingerprint(kind: Operation["kind"], gameId: string, assetId: string | 
 async function lock(db: AssetDB, key: string): Promise<void> { await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`); }
 async function freshManager(db: AssetDB, actor: GameAssetActor): Promise<void> {
   const [user] = await db.select().from(schema.users).where(eq(schema.users.id, actor.id));
-  if (!user || user.deletedAt || !await hasGameAssetPermission(db, user)) {
+  if (!user || user.deletedAt || user.bannedAt || !await hasGameAssetPermission(db, user)) {
     throw new GameAssetError("asset_forbidden", 403, "Current game asset permission is required");
   }
 }
@@ -76,7 +76,7 @@ export class GameAssetsService {
     // Recheck the game and live association after storage; replacements/deletions may race the read.
     if (actor) {
       const [user] = await this.db.select().from(schema.users).where(eq(schema.users.id, actor.id));
-      if (!user || user.deletedAt) notFound();
+      if (!user || user.deletedAt || user.bannedAt) notFound();
     }
     const currentGame = await this.game(gameId, actor);
     const current = await this.read(currentGame.id, assetId);
@@ -90,7 +90,7 @@ export class GameAssetsService {
     }
     if (actor) {
       const [user] = await this.db.select().from(schema.users).where(eq(schema.users.id, actor.id));
-      if (!user || user.deletedAt) notFound();
+      if (!user || user.deletedAt || user.bannedAt) notFound();
     }
     const currentGame = await this.game(gameId, actor);
     const asset = await this.read(currentGame.id, assetId);

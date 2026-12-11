@@ -1,4 +1,5 @@
 import { hashAccountEmail } from "../lib/verified-email.js";
+import { isIdentityBanned } from "./account-bans.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
@@ -114,6 +115,13 @@ export async function exchangeExistingAccountAuthentication(
   evidence: VerifiedProviderEvidence,
 ): Promise<AccountAuthenticationOutcome> {
   return runAuthenticationTransaction(db, async (tx) => {
+    if (await isIdentityBanned(tx, {
+      provider: evidence.provider,
+      subject: evidence.subject,
+      emailHash: evidence.owner.kind === "email" ? hashAccountEmail(evidence.owner.normalizedEmail) : null,
+    })) {
+      return { status: "support_blocked" };
+    }
     const credential = await findCredential(tx, evidence.provider, evidence.subject);
     if (credential) {
       return authenticateKnownCredential(tx, credential, evidence);
@@ -166,6 +174,13 @@ export async function linkManagedAuthenticationCredential(
   }
   const normalizedEmail = input.evidence.owner.normalizedEmail;
   return runAuthenticationTransaction(db, async (tx) => {
+    if (await isIdentityBanned(tx, {
+      provider: input.evidence.provider,
+      subject: input.evidence.subject,
+      emailHash: hashAccountEmail(normalizedEmail),
+    })) {
+      return { status: "support_blocked" };
+    }
     const credential = await findCredential(
       tx,
       input.evidence.provider,
@@ -248,6 +263,16 @@ export async function linkPrivyAuthenticationCredential(
     return { status: "support_blocked" };
   }
   return runAuthenticationTransaction(db, async (tx) => {
+    if (
+      input.evidence.owner.kind === "email"
+      && await isIdentityBanned(tx, {
+        provider: "privy",
+        subject: input.evidence.subject,
+        emailHash: hashAccountEmail(input.evidence.owner.normalizedEmail),
+      })
+    ) {
+      return { status: "support_blocked" };
+    }
     const credential = await findCredential(tx, "privy", input.evidence.subject);
     if (credential) {
       if (credential.userId !== input.userId) return { status: "support_blocked" };
@@ -313,6 +338,15 @@ async function resolveInTransaction(
   tx: AuthenticationTransaction,
   input: ResolveAccountAuthenticationInput,
 ): Promise<AccountAuthenticationOutcome> {
+  if (await isIdentityBanned(tx, {
+    provider: input.provider,
+    subject: input.subject,
+    emailHash: input.evidence?.owner.kind === "email"
+      ? hashAccountEmail(input.evidence.owner.normalizedEmail)
+      : null,
+  })) {
+    return { status: "support_blocked" };
+  }
   const [deletion] = input.provider === "farcaster" ? [] : await tx.select({ id: schema.accountDeletionTasks.id }).from(schema.accountDeletionTasks)
     .where(and(eq(schema.accountDeletionTasks.provider, input.provider),
       eq(schema.accountDeletionTasks.target, input.subject), isNull(schema.accountDeletionTasks.completedAt)));
@@ -506,7 +540,11 @@ async function loadUser(
   return (await tx
     .select()
     .from(schema.users)
-    .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt))).for("no key update"))[0] ?? null;
+    .where(and(
+      eq(schema.users.id, userId),
+      isNull(schema.users.deletedAt),
+      isNull(schema.users.bannedAt),
+    )).for("no key update"))[0] ?? null;
 }
 
 async function knownEvidenceIsConsistent(

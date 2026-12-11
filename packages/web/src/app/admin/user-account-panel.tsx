@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { apiFetch, listAdminUsers, type AdminUser } from "@/lib/api";
 import { formatRoleName } from "@/lib/role-display";
 import { usePermissions } from "@/hooks/use-permissions";
@@ -16,6 +16,13 @@ const buttonStyle = "influence-button-secondary min-h-11 rounded-lg px-4";
 const dateLabel = (value: string) => new Date(value).toLocaleDateString(undefined, { dateStyle: "medium" });
 const accountPath = (publicId: string) => `/api/admin/accounts/${encodeURIComponent(publicId)}`;
 const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed.";
+const providerLabel = (provider: string) => ({ clerk: "Clerk", privy: "Privy", farcaster: "Farcaster" }[provider] ?? provider);
+const BAN_REASON_PRESETS = [
+  "Offensive handle or character content",
+  "Hate speech or racial slurs",
+  "Outside-game collusion or abuse",
+  "Harassment or spam",
+];
 
 function updateRoles(roles: string[], name: string, assigned: boolean) {
   return assigned ? [...new Set([...roles, name])] : roles.filter(role => role !== name);
@@ -26,6 +33,15 @@ function JoinedDate({ value }: { value: string }) {
   if (!Number.isFinite(date.getTime())) return <span>Join date unavailable</span>;
   return <time dateTime={date.toISOString()}>Joined {dateLabel(value)}</time>;
 }
+
+type IdentityBanRow = {
+  id: string;
+  kind: "clerk" | "privy" | "farcaster";
+  value: string;
+  reason: string;
+  createdAt: string;
+  linkedUserPublicId: string | null;
+};
 
 export function UserDirectory() {
   const router = useRouter();
@@ -39,11 +55,33 @@ export function UserDirectory() {
   const [search, setSearch] = useState("");
   const [order, setOrder] = useState<"newest" | "oldest">("newest");
   const [editingRolesFor, setEditingRolesFor] = useState<string | null>(null);
+  const [identityBans, setIdentityBans] = useState<IdentityBanRow[] | null>(null);
+  const [banProvider, setBanProvider] = useState<"clerk" | "privy" | "farcaster">("clerk");
+  const [banSubject, setBanSubject] = useState("");
+  const [banReason, setBanReason] = useState("");
+  const [banError, setBanError] = useState("");
+  const [banStatus, setBanStatus] = useState("");
+  const [banBusy, setBanBusy] = useState(false);
+
+  const loadIdentityBans = useCallback(async () => {
+    if (!operator) return;
+    try {
+      const response = await apiFetch<{ items: IdentityBanRow[] }>("/api/admin/bans/identities");
+      setIdentityBans(response.items);
+    } catch {
+      setIdentityBans([]);
+    }
+  }, [operator]);
+
   useEffect(() => {
     let current = true;
     void listAdminUsers().then(rows => { if (current) setUsers(rows); }, error => { if (current) setLoadError(message(error)); });
     return () => { current = false; };
   }, []);
+
+  useEffect(() => {
+    if (operator) void loadIdentityBans();
+  }, [operator, loadIdentityBans]);
 
   async function lookup(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -56,6 +94,55 @@ export function UserDirectory() {
       router.push(`/admin/users/${publicId}`);
     } catch (error) { setLookupError(message(error)); }
     finally { setBusy(false); setEmail(""); }
+  }
+
+  async function submitIdentityBan(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!banSubject.trim() || !banReason.trim()) return;
+    setBanBusy(true);
+    setBanError("");
+    setBanStatus("");
+    try {
+      const result = await apiFetch<{
+        value: string;
+        accountBanned: boolean;
+        archivedAgentCount: number;
+        linkedUserPublicId: string | null;
+      }>("/api/admin/bans/identities", {
+        method: "POST",
+        body: JSON.stringify({ provider: banProvider, subject: banSubject.trim(), reason: banReason.trim() }),
+      });
+      setBanSubject("");
+      setBanReason("");
+      setBanStatus(
+        result.accountBanned
+          ? `Banned ${result.value}, closed active sessions, and archived ${result.archivedAgentCount} agent(s).`
+          : `Banned ${result.value}. Future sign-ins and signups for this ID are blocked.`,
+      );
+      await Promise.all([
+        loadIdentityBans(),
+        listAdminUsers().then(setUsers, () => {}),
+      ]);
+    } catch (error) {
+      setBanError(message(error));
+    } finally {
+      setBanBusy(false);
+    }
+  }
+
+  async function revokeBan(id: string) {
+    setBanBusy(true);
+    setBanError("");
+    setBanStatus("");
+    try {
+      await apiFetch(`/api/admin/bans/identities/${encodeURIComponent(id)}`, { method: "DELETE" });
+      setBanStatus("Identity ban revoked.");
+      await loadIdentityBans();
+    } catch (error) {
+      setBanError(message(error));
+    } finally {
+      setBanBusy(false);
+    }
   }
 
   const query = search.trim().toLowerCase();
@@ -71,15 +158,73 @@ export function UserDirectory() {
     });
   return <div className="space-y-6">
     <h1 className="text-2xl font-semibold">Users</h1>
-    {operator && <form className={panelStyle} onSubmit={lookup} data-analytics-private>
-      <label htmlFor="account-email" className="block font-medium">Find by email</label>
-      <div className="mt-3 flex flex-wrap gap-3">
-        <input id="account-email" type="email" value={email} onChange={event => setEmail(event.target.value)}
-          required maxLength={320} autoComplete="off" className={`${inputStyle} max-w-md`} />
-        <button disabled={busy} className="influence-button-primary min-h-11 rounded-lg px-4">{busy ? "Looking up…" : "Find user"}</button>
-      </div>
-      {lookupError && <p role="alert" className="mt-3 text-red-300">{lookupError}</p>}
-    </form>}
+    {operator && <div className="grid gap-4 lg:grid-cols-2">
+      <form className={panelStyle} onSubmit={lookup} data-analytics-private>
+        <label htmlFor="account-email" className="block font-medium">Find by email</label>
+        <div className="mt-3 flex flex-wrap gap-3">
+          <input id="account-email" type="email" value={email} onChange={event => setEmail(event.target.value)}
+            required maxLength={320} autoComplete="off" className={`${inputStyle} max-w-md`} />
+          <button disabled={busy} className="influence-button-primary min-h-11 rounded-lg px-4">{busy ? "Looking up…" : "Find user"}</button>
+        </div>
+        {lookupError && <p role="alert" className="mt-3 text-red-300">{lookupError}</p>}
+      </form>
+      <form className="rounded-xl border border-red-400/25 bg-red-950/15 p-5" onSubmit={submitIdentityBan}>
+        <h2 className="font-medium text-red-100">Ban by Clerk / provider ID</h2>
+        <p className="mt-1 text-xs text-white/65">Blocks sign-in and new signups at The House API layer, revokes sessions/MCP tokens, and archives linked agents.</p>
+        <div className="mt-3 grid gap-3 sm:grid-cols-[8rem_minmax(0,1fr)]">
+          <select aria-label="Provider" value={banProvider} onChange={event => setBanProvider(event.target.value as "clerk" | "privy" | "farcaster")}
+            className={`${inputStyle} bg-neutral-950 text-sm`}>
+            <option value="clerk">Clerk</option>
+            <option value="privy">Privy</option>
+            <option value="farcaster">Farcaster</option>
+          </select>
+          <input aria-label="Provider user ID" placeholder="e.g. user_3NBJ..." value={banSubject} onChange={event => setBanSubject(event.target.value)}
+            required maxLength={255} autoComplete="off" className={inputStyle} />
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {BAN_REASON_PRESETS.map(preset => (
+            <button key={preset} type="button" onClick={() => setBanReason(preset)}
+              className="rounded-md border border-white/15 bg-white/[0.04] px-2.5 py-1 text-xs text-white/80 hover:bg-white/10">
+              {preset}
+            </button>
+          ))}
+        </div>
+        <div className="mt-3 flex flex-wrap gap-3">
+          <input aria-label="Ban reason" placeholder="Reason (required)" value={banReason} onChange={event => setBanReason(event.target.value)}
+            required maxLength={500} className={`${inputStyle} flex-1`} />
+          <button disabled={banBusy || !banSubject.trim() || !banReason.trim()} className="influence-button-danger min-h-11 rounded-lg px-4 disabled:opacity-40">
+            {banBusy ? "Banning…" : "Ban ID"}
+          </button>
+        </div>
+        {banError && <p role="alert" className="mt-3 text-sm text-red-300">{banError}</p>}
+        {banStatus && <p role="status" className="mt-3 text-sm text-emerald-300">{banStatus}</p>}
+      </form>
+    </div>}
+    {operator && identityBans && identityBans.length > 0 && (
+      <section aria-label="Active identity bans" className={panelStyle}>
+        <h2 className="text-lg font-medium">Active banned IDs ({identityBans.length})</h2>
+        <ul className="mt-3 divide-y divide-white/10">
+          {identityBans.map(ban => (
+            <li key={ban.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-mono text-white">
+                  <span className="mr-2 rounded bg-red-500/20 px-1.5 py-0.5 font-sans text-xs text-red-200">{providerLabel(ban.kind)}</span>
+                  {ban.value}
+                </p>
+                <p className="text-xs text-white/65">
+                  {ban.reason} · Banned {dateLabel(ban.createdAt)}
+                  {ban.linkedUserPublicId && <> · <Link className="influence-link" href={`/admin/users/${ban.linkedUserPublicId}`}>View account</Link></>}
+                </p>
+              </div>
+              <button type="button" disabled={banBusy} onClick={() => void revokeBan(ban.id)}
+                className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
+                Revoke ID ban
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+    )}
     <section aria-label="Account directory" className={panelStyle}>
       <div className="flex flex-wrap items-end gap-3">
         <div className="min-w-0 flex-1 basis-60">
@@ -111,7 +256,11 @@ export function UserDirectory() {
                 </div>
                 <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm text-white/65">
                   <JoinedDate value={user.createdAt} />
-                  <span>{user.deletedAt ? "Closed" : user.roles.map(formatRoleName).join(", ") || "Active"}</span>
+                  {user.bannedAt ? (
+                    <span className="rounded bg-red-500/20 px-2 py-0.5 text-xs font-medium text-red-200">Banned</span>
+                  ) : (
+                    <span>{user.deletedAt ? "Closed" : user.roles.map(formatRoleName).join(", ") || "Active"}</span>
+                  )}
                   {user.canManageRoles && <button type="button" aria-expanded={expanded} aria-label={`Manage roles for ${name}`}
                     className="influence-button-secondary min-h-11 rounded-lg px-3"
                     onClick={() => setEditingRolesFor(expanded ? null : user.publicId)}>Manage roles</button>}
@@ -131,8 +280,11 @@ export function UserDirectory() {
 
 type Account = {
   publicId: string; name: string | null; handle: string | null; createdAt: string; deletedAt: string | null;
-  roles: string[]; providers: string[]; agents: { id: string; name: string; archivedAt: string | null }[];
-  canDelete: boolean; canManageRoles: boolean; confirmationName: string;
+  bannedAt: string | null; banReason: string | null;
+  roles: string[]; providers: string[];
+  identities?: { provider: string; subject: string; retiredAt: string | null }[];
+  agents: { id: string; name: string; archivedAt: string | null }[];
+  canDelete: boolean; canManageRoles: boolean; canBan?: boolean; canUnban?: boolean; confirmationName: string;
 };
 type Games = { items: HouseParticipation[]; nextCursor: string | null };
 
@@ -143,7 +295,17 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
   const [gamesError, setGamesError] = useState("");
   const [gamesBusy, setGamesBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  const [banReason, setBanReason] = useState("");
+  const [banConfirmOpen, setBanConfirmOpen] = useState(false);
+  const [banBusy, setBanBusy] = useState(false);
+  const [banError, setBanError] = useState("");
+  const [banNotice, setBanNotice] = useState("");
   const path = accountPath(publicId);
+
+  const reloadAccount = useCallback(async () => {
+    const fresh = await apiFetch<Account>(path);
+    setAccount(fresh);
+  }, [path]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -175,20 +337,72 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
     const result = await apiFetch<{ deletedAt: string }>(`${path}/deletion`, {
       method: "POST", body: JSON.stringify({ confirmation }),
     });
-    setAccount(current => current && { ...current, deletedAt: result.deletedAt, canDelete: false, canManageRoles: false, providers: [], roles: [], handle: null, name: null });
+    setAccount(current => current && { ...current, deletedAt: result.deletedAt, canDelete: false, canBan: false, canUnban: false, canManageRoles: false, providers: [], roles: [], handle: null, name: null });
     setConfirm(false);
+  }
+
+  async function banAccount() {
+    if (!banReason.trim() || banBusy) return;
+    setBanBusy(true);
+    setBanError("");
+    setBanNotice("");
+    try {
+      const result = await apiFetch<{
+        bannedAt: string;
+        banReason: string;
+        archivedAgentCount: number;
+        bannedIdentitiesCount: number;
+      }>(`${path}/ban`, {
+        method: "POST",
+        body: JSON.stringify({ reason: banReason.trim() }),
+      });
+      setBanConfirmOpen(false);
+      setBanReason("");
+      setBanNotice(`Account banned. Blocked ${result.bannedIdentitiesCount} identity record(s) and archived ${result.archivedAgentCount} agent(s).`);
+      await reloadAccount();
+    } catch (failure) {
+      setBanError(message(failure));
+    } finally {
+      setBanBusy(false);
+    }
+  }
+
+  async function unbanAccount() {
+    if (banBusy) return;
+    setBanBusy(true);
+    setBanError("");
+    setBanNotice("");
+    try {
+      await apiFetch(`${path}/unban`, { method: "POST", body: JSON.stringify({}) });
+      setBanNotice("Account unbanned. Archived agents and rejected revisions remain hidden unless explicitly restored.");
+      await reloadAccount();
+    } catch (failure) {
+      setBanError(message(failure));
+    } finally {
+      setBanBusy(false);
+    }
   }
 
   return <div className="space-y-6">
     <header>
       <Link className="influence-link text-sm" href="/admin/users">Back to users</Link>
-      <h1 className="mt-3 break-words text-3xl font-semibold">{title}</h1>
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        <h1 className="break-words text-3xl font-semibold">{title}</h1>
+        {account.bannedAt && <span className="rounded-md border border-red-400/40 bg-red-500/20 px-2.5 py-1 text-xs font-semibold text-red-200">BANNED</span>}
+      </div>
       <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm text-white/70">
         {account.handle && <span>@{account.handle}</span>}
-        <span>{account.deletedAt ? "Closed" : "Active"}</span>
+        <span>{account.deletedAt ? "Closed" : account.bannedAt ? `Banned on ${dateLabel(account.bannedAt)}` : "Active"}</span>
         <JoinedDate value={account.createdAt} />
       </p>
+      {account.bannedAt && account.banReason && (
+        <p role="status" className="mt-3 rounded-lg border border-red-400/35 bg-red-950/30 px-4 py-3 text-sm text-red-200">
+          <strong>Ban reason:</strong> {account.banReason}
+        </p>
+      )}
     </header>
+    {banNotice && <p role="status" className="rounded-lg border border-emerald-400/35 bg-emerald-950/25 px-4 py-3 text-sm text-emerald-200">{banNotice}</p>}
+    {banError && <p role="alert" className="rounded-lg border border-red-400/40 bg-red-950/30 px-4 py-3 text-sm text-red-200">{banError}</p>}
     <div className="grid gap-4 sm:grid-cols-2">
       <section aria-labelledby="account-roles" className={panelStyle}>
         <h2 id="account-roles" className="text-lg font-medium">Roles</h2>
@@ -199,8 +413,22 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
               ? { ...current, roles: updateRoles(current.roles, role, assigned) } : current)} />
         </div>}
       </section>
-      <section className={panelStyle}><h2 className="text-lg font-medium">Sign-in providers</h2><p className="mt-2 text-white/70">{account.providers.map(provider =>
-        ({ clerk: "Clerk", privy: "Privy", farcaster: "Farcaster" }[provider] ?? provider)).join(", ") || "No active sign-in providers"}</p></section>
+      <section className={panelStyle}>
+        <h2 className="text-lg font-medium">Sign-in providers</h2>
+        {account.identities && account.identities.length > 0 ? (
+          <ul className="mt-2 space-y-2 text-sm text-white/75">
+            {account.identities.map(identity => (
+              <li key={`${identity.provider}:${identity.subject}`} className="flex flex-wrap items-center gap-2 break-all">
+                <span className="rounded bg-white/10 px-2 py-0.5 text-xs font-medium text-white">{providerLabel(identity.provider)}</span>
+                <code className="font-mono text-xs text-white/85">{identity.subject}</code>
+                {identity.retiredAt && <span className="text-xs text-white/50">(Retired)</span>}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-2 text-white/70">{account.providers.map(providerLabel).join(", ") || "No active sign-in providers"}</p>
+        )}
+      </section>
     </div>
     <section className={panelStyle}><h2 className="text-lg font-medium">Agents</h2>
       {account.agents.length ? <ul className="mt-2 divide-y divide-white/10">
@@ -219,6 +447,51 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
       </ul> : <p className="mt-2 text-white/70">No completed games.</p>)}
       {games?.nextCursor && <button className={`${buttonStyle} mt-3`} disabled={gamesBusy} onClick={() => void loadMore()}>{gamesBusy ? "Loading…" : "Load more games"}</button>}
     </section>
+    {account.canBan && <section className="rounded-xl border border-red-400/35 bg-red-950/15 p-5">
+      <h2 className="text-lg font-medium text-red-100">Ban account</h2>
+      <p className="mt-2 text-sm text-white/70">
+        Permanently blocks sign-in for this account, its Clerk/provider IDs, and its verified email. Immediately revokes active sessions and MCP tokens, clears the handle, rejects pending reviews, and archives all agents.
+      </p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        {BAN_REASON_PRESETS.map(preset => (
+          <button key={preset} type="button" onClick={() => setBanReason(preset)}
+            className="rounded-md border border-white/15 bg-white/[0.04] px-2.5 py-1 text-xs text-white/80 hover:bg-white/10">
+            {preset}
+          </button>
+        ))}
+      </div>
+      <div className="mt-3 space-y-3">
+        <label htmlFor="account-ban-reason" className="block text-sm font-medium text-white/85">Ban reason (required)</label>
+        <input id="account-ban-reason" value={banReason} onChange={event => setBanReason(event.target.value)}
+          maxLength={500} placeholder="Explain why this account is being banned" className={inputStyle} />
+        {!banConfirmOpen ? (
+          <button type="button" disabled={banBusy || !banReason.trim()} onClick={() => setBanConfirmOpen(true)}
+            className="influence-button-danger min-h-11 rounded-lg px-4 disabled:opacity-40">
+            Ban account & remove agents
+          </button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-red-400/40 bg-black/30 p-3">
+            <span className="text-sm text-red-200">Confirm permanent ban of {title}?</span>
+            <button type="button" disabled={banBusy} onClick={() => void banAccount()}
+              className="influence-button-danger min-h-10 rounded-lg px-4 text-sm">
+              {banBusy ? "Banning…" : "Confirm ban"}
+            </button>
+            <button type="button" disabled={banBusy} onClick={() => setBanConfirmOpen(false)}
+              className="influence-button-secondary min-h-10 rounded-lg px-3 text-sm">
+              Cancel
+            </button>
+          </div>
+        )}
+      </div>
+    </section>}
+    {account.canUnban && <section className="rounded-xl border border-amber-300/30 bg-amber-950/15 p-5">
+      <h2 className="text-lg font-medium">Unban account</h2>
+      <p className="mt-2 text-sm text-white/70">Restores sign-in access and lifts identity bans linked to this account. Archived agents and rejected revisions remain hidden unless recovered separately.</p>
+      <button type="button" disabled={banBusy} onClick={() => void unbanAccount()}
+        className={`${buttonStyle} mt-4`}>
+        {banBusy ? "Unbanning…" : "Unban account"}
+      </button>
+    </section>}
     {account.canDelete && <section className="rounded-xl border border-red-300/25 p-5">
       <h2 className="text-lg font-medium">Delete account</h2>
       <p className="mt-2 text-sm text-white/70">Closes access and queues removal from connected sign-in providers. Recorded game participation is kept.</p>

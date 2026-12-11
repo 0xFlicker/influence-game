@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import sharp from "sharp";
 import { type DrizzleDB } from "../db/index.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
-import { ModerationError, moderationAuthority, readModerationReceipt, listModerationRecovery, listModerationQueue, readModerationReview, readModerationEvidence } from "../services/moderation-intake.js";
+import { ModerationError, bulkApproveLegacyModerationQueue, moderationAuthority, readModerationReceipt, listModerationRecovery, listModerationQueue, readModerationReview, readModerationEvidence } from "../services/moderation-intake.js";
 
 function object(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !keys.includes(key))) throw new ModerationError("invalid_input", "Invalid command fields.", 400);
@@ -53,9 +53,14 @@ export function createModerationRoutes(db: DrizzleDB) {
     const q = object(c.req.query(), ["route", "filter", "offset"]);
     return c.json(await listModerationQueue(db, c.get("user").id, {
       route: q.route === undefined ? undefined : choice(q, "route", ["ordinary", "escalated"]),
-      filter: q.filter === undefined ? undefined : choice(q, "filter", ["all", "available", "mine", "flagged", "ai_review", "screening_incomplete"]),
+      filter: q.filter === undefined ? undefined : choice(q, "filter", ["all", "available", "mine", "flagged", "ai_review", "screening_incomplete", "legacy_unscreened"]),
       offset: q.offset === undefined ? undefined : Number(q.offset),
     }));
+  });
+  app.post("/api/moderation/bulk-approve-legacy", async c => {
+    const raw = await c.req.text();
+    const b = raw.trim() ? object(JSON.parse(raw), ["reason"]) : {};
+    return c.json(await bulkApproveLegacyModerationQueue(db, c.get("user").id, optionalText(b, "reason", 2000)));
   });
   app.get("/api/moderation/reviews/:id", async c => c.json(await readModerationReview(db, c.get("user").id, c.req.param("id"))));
   app.get("/api/moderation/reviews/:id/evidence/:hash", async c => {
