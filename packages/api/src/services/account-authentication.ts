@@ -1,5 +1,5 @@
 import { hashAccountEmail } from "../lib/verified-email.js";
-import { isIdentityBanned } from "./account-bans.js";
+import { isIdentityBanned, lockAuthenticationIdentity } from "./account-bans.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
@@ -115,10 +115,12 @@ export async function exchangeExistingAccountAuthentication(
   evidence: VerifiedProviderEvidence,
 ): Promise<AccountAuthenticationOutcome> {
   return runAuthenticationTransaction(db, async (tx) => {
+    const emailHash = evidence.owner.kind === "email" ? hashAccountEmail(evidence.owner.normalizedEmail) : null;
+    await lockAuthenticationIdentity(tx, { provider: evidence.provider, subject: evidence.subject, emailHash });
     if (await isIdentityBanned(tx, {
       provider: evidence.provider,
       subject: evidence.subject,
-      emailHash: evidence.owner.kind === "email" ? hashAccountEmail(evidence.owner.normalizedEmail) : null,
+      emailHash,
     })) {
       return { status: "support_blocked" };
     }
@@ -174,10 +176,12 @@ export async function linkManagedAuthenticationCredential(
   }
   const normalizedEmail = input.evidence.owner.normalizedEmail;
   return runAuthenticationTransaction(db, async (tx) => {
+    const emailHash = hashAccountEmail(normalizedEmail);
+    await lockAuthenticationIdentity(tx, { provider: input.evidence.provider, subject: input.evidence.subject, emailHash });
     if (await isIdentityBanned(tx, {
       provider: input.evidence.provider,
       subject: input.evidence.subject,
-      emailHash: hashAccountEmail(normalizedEmail),
+      emailHash,
     })) {
       return { status: "support_blocked" };
     }
@@ -263,12 +267,14 @@ export async function linkPrivyAuthenticationCredential(
     return { status: "support_blocked" };
   }
   return runAuthenticationTransaction(db, async (tx) => {
+    const emailHash = input.evidence.owner.kind === "email" ? hashAccountEmail(input.evidence.owner.normalizedEmail) : null;
+    await lockAuthenticationIdentity(tx, { provider: "privy", subject: input.evidence.subject, emailHash });
     if (
-      input.evidence.owner.kind === "email"
+      emailHash
       && await isIdentityBanned(tx, {
         provider: "privy",
         subject: input.evidence.subject,
-        emailHash: hashAccountEmail(input.evidence.owner.normalizedEmail),
+        emailHash,
       })
     ) {
       return { status: "support_blocked" };
@@ -338,12 +344,14 @@ async function resolveInTransaction(
   tx: AuthenticationTransaction,
   input: ResolveAccountAuthenticationInput,
 ): Promise<AccountAuthenticationOutcome> {
+  const emailHash = input.evidence?.owner.kind === "email"
+    ? hashAccountEmail(input.evidence.owner.normalizedEmail)
+    : null;
+  await lockAuthenticationIdentity(tx, { provider: input.provider, subject: input.subject, emailHash });
   if (await isIdentityBanned(tx, {
     provider: input.provider,
     subject: input.subject,
-    emailHash: input.evidence?.owner.kind === "email"
-      ? hashAccountEmail(input.evidence.owner.normalizedEmail)
-      : null,
+    emailHash,
   })) {
     return { status: "support_blocked" };
   }

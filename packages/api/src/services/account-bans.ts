@@ -51,6 +51,27 @@ export interface BanIdentityResult {
   archivedAgentCount: number;
 }
 
+export async function lockAuthenticationIdentity(
+  tx: Transaction,
+  input: {
+    provider?: AuthenticationProviderName;
+    subject?: string;
+    emailHash?: string | null;
+  },
+): Promise<void> {
+  const keys: string[] = [];
+  if (input.provider && input.subject) {
+    keys.push(`influence:identity:${input.provider}:${input.subject}`);
+  }
+  if (input.emailHash) {
+    keys.push(`influence:identity:email_hash:${input.emailHash}`);
+  }
+  // Always lock in canonical lexicographic order to prevent deadlocks.
+  for (const key of [...new Set(keys)].sort()) {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+  }
+}
+
 export async function isIdentityBanned(
   db: Reader,
   input: {
@@ -461,6 +482,7 @@ export async function banProviderIdentity(
 
   const outcome = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
+    await lockAuthenticationIdentity(tx, { provider: input.provider, subject });
     const actor = await getPermissionsForUser(tx, input.actorId);
     if (!actor.roles.includes("sysop") && !actor.roles.includes("admin")) {
       throw new AccountBanError("insufficient_role", "Admin or sysop access is required.", 403);
@@ -567,17 +589,13 @@ export async function bestEffortRevokeClerkSessions(clerkSubjects: string[]): Pr
           }
         }
       }
-      // Best-effort lock/ban in Clerk if supported by the current Clerk plan.
-      const banRes = await fetch(
+      // Best-effort remote ban in Clerk if supported by the current Clerk plan.
+      // Never fall back to Clerk's temporary brute-force /lock endpoint so
+      // independent Clerk Protect lockouts remain strictly separate from bans.
+      await fetch(
         `https://api.clerk.com/v1/users/${encodeURIComponent(subject)}/ban`,
         { method: "POST", headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
-      );
-      if (!banRes.ok && banRes.status === 402) {
-        await fetch(
-          `https://api.clerk.com/v1/users/${encodeURIComponent(subject)}/lock`,
-          { method: "POST", headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
-        ).catch(() => {});
-      }
+      ).catch(() => {});
     } catch {
       // App-level ban is authoritative; Clerk remote revocation is best-effort.
     }
@@ -590,12 +608,10 @@ export async function bestEffortRestoreClerkUsers(clerkSubjects: string[]): Prom
   const headers = { Authorization: `Bearer ${secretKey}` };
   for (const subject of new Set(clerkSubjects)) {
     try {
+      // Only reverse Clerk's ban state; never call /unlock so independent
+      // Clerk Protect brute-force lockouts are preserved.
       await fetch(
         `https://api.clerk.com/v1/users/${encodeURIComponent(subject)}/unban`,
-        { method: "POST", headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
-      ).catch(() => {});
-      await fetch(
-        `https://api.clerk.com/v1/users/${encodeURIComponent(subject)}/unlock`,
         { method: "POST", headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
       ).catch(() => {});
     } catch {

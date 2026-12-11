@@ -283,7 +283,7 @@ describe("account and Clerk ID bans", () => {
     expect(signupAllowed.status).toBe("authenticated");
   });
 
-  test("unbanning an account and revoking a standalone Clerk identity ban best-effort restore Clerk remote lock/ban state", async () => {
+  test("unbanning an account and revoking a standalone Clerk identity ban reverse only Clerk ban state without touching independent Clerk locks", async () => {
     const admin = await seedUser({ role: "admin", displayName: "Admin" });
     const target = await seedUser({
       handle: "restore-clerk",
@@ -313,7 +313,7 @@ describe("account and Clerk ID bans", () => {
         body: JSON.stringify({ reason: "Temp ban" }),
       })).status).toBe(200);
       expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/ban");
-      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/lock");
+      expect(calls).not.toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/lock");
 
       calls.length = 0;
       expect((await app.request(`/api/admin/accounts/${target.publicId}/unban`, {
@@ -322,7 +322,7 @@ describe("account and Clerk ID bans", () => {
         body: JSON.stringify({}),
       })).status).toBe(200);
       expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/unban");
-      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/unlock");
+      expect(calls).not.toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/unlock");
 
       calls.length = 0;
       const standaloneRes = await app.request("/api/admin/bans/identities", {
@@ -337,7 +337,7 @@ describe("account and Clerk ID bans", () => {
         headers: adminAuth,
       })).status).toBe(200);
       expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3StandaloneClerkRestore/unban");
-      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3StandaloneClerkRestore/unlock");
+      expect(calls).not.toContain("POST https://api.clerk.com/v1/users/user_3StandaloneClerkRestore/unlock");
     } finally {
       globalThis.fetch = originalFetch;
       if (originalClerkKey === undefined) delete process.env.CLERK_SECRET_KEY;

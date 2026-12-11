@@ -56,6 +56,7 @@ export function UserDirectory() {
   const [order, setOrder] = useState<"newest" | "oldest">("newest");
   const [editingRolesFor, setEditingRolesFor] = useState<string | null>(null);
   const [identityBans, setIdentityBans] = useState<IdentityBanRow[] | null>(null);
+  const [identityBansError, setIdentityBansError] = useState("");
   const [banProvider, setBanProvider] = useState<"clerk" | "privy" | "farcaster">("clerk");
   const [banSubject, setBanSubject] = useState("");
   const [banReason, setBanReason] = useState("");
@@ -65,11 +66,12 @@ export function UserDirectory() {
 
   const loadIdentityBans = useCallback(async () => {
     if (!operator) return;
+    setIdentityBansError("");
     try {
       const response = await apiFetch<{ items: IdentityBanRow[] }>("/api/admin/bans/identities");
       setIdentityBans(response.items);
-    } catch {
-      setIdentityBans([]);
+    } catch (error) {
+      setIdentityBansError(message(error));
     }
   }, [operator]);
 
@@ -200,29 +202,45 @@ export function UserDirectory() {
         {banStatus && <p role="status" className="mt-3 text-sm text-emerald-300">{banStatus}</p>}
       </form>
     </div>}
-    {operator && identityBans && identityBans.length > 0 && (
+    {operator && (identityBansError || (identityBans && identityBans.length > 0)) && (
       <section aria-label="Active identity bans" className={panelStyle}>
-        <h2 className="text-lg font-medium">Active banned IDs ({identityBans.length})</h2>
-        <ul className="mt-3 divide-y divide-white/10">
-          {identityBans.map(ban => (
-            <li key={ban.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
-              <div className="min-w-0 space-y-0.5">
-                <p className="font-mono text-white">
-                  <span className="mr-2 rounded bg-red-500/20 px-1.5 py-0.5 font-sans text-xs text-red-200">{providerLabel(ban.kind)}</span>
-                  {ban.value}
-                </p>
-                <p className="text-xs text-white/65">
-                  {ban.reason} · Banned {dateLabel(ban.createdAt)}
-                  {ban.linkedUserPublicId && <> · <Link className="influence-link" href={`/admin/users/${ban.linkedUserPublicId}`}>View account</Link></>}
-                </p>
-              </div>
-              <button type="button" disabled={banBusy} onClick={() => void revokeBan(ban.id)}
-                className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
-                Revoke ID ban
-              </button>
-            </li>
-          ))}
-        </ul>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-medium">
+            Active banned IDs{identityBans ? ` (${identityBans.length})` : ""}
+          </h2>
+          {identityBansError && (
+            <button type="button" onClick={() => void loadIdentityBans()} className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
+              Try again
+            </button>
+          )}
+        </div>
+        {identityBansError && (
+          <p role="alert" className="mt-3 rounded-lg border border-red-400/35 bg-red-950/25 px-3 py-2 text-sm text-red-200">
+            Could not refresh active identity bans: {identityBansError}
+          </p>
+        )}
+        {identityBans && identityBans.length > 0 && (
+          <ul className="mt-3 divide-y divide-white/10">
+            {identityBans.map(ban => (
+              <li key={ban.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+                <div className="min-w-0 space-y-0.5">
+                  <p className="font-mono text-white">
+                    <span className="mr-2 rounded bg-red-500/20 px-1.5 py-0.5 font-sans text-xs text-red-200">{providerLabel(ban.kind)}</span>
+                    {ban.value}
+                  </p>
+                  <p className="text-xs text-white/65">
+                    {ban.reason} · Banned {dateLabel(ban.createdAt)}
+                    {ban.linkedUserPublicId && <> · <Link className="influence-link" href={`/admin/users/${ban.linkedUserPublicId}`}>View account</Link></>}
+                  </p>
+                </div>
+                <button type="button" disabled={banBusy} onClick={() => void revokeBan(ban.id)}
+                  className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
+                  Revoke ID ban
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
     )}
     <section aria-label="Account directory" className={panelStyle}>
