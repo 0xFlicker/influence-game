@@ -8,6 +8,15 @@ import {
   statusPillClass,
 } from "../../shared/data-helpers.js";
 import { buildLearningReviewContext } from "../../shared/model-context.js";
+import {
+  HOUSE_STATIC_ASSETS,
+  resolveHouseAssetUrl,
+} from "../../shared/visual-helpers.js";
+import {
+  CharacterStandee,
+  ContestantAvatar,
+  HouseHeroBanner,
+} from "../../shared/visual-components.js";
 
 export function AgentsRosterView({
   data,
@@ -19,15 +28,18 @@ export function AgentsRosterView({
   const agents = asArray(data.agents)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
+  const hallBackdrop = resolveHouseAssetUrl(HOUSE_STATIC_ASSETS.agentHallBackdrop, nav.webOrigin);
 
   return (
     <div className="stack">
-      <div className="row-between">
-        <div className="row">
-          <h2 className="section-title">Owned Agents</h2>
-          <span className="pill">{agents.length}</span>
+      <HouseHeroBanner compact backdropUrl={hallBackdrop} gameKind="influence">
+        <div className="row-between">
+          <div className="row">
+            <h2 className="section-title">Owned Agents</h2>
+            <span className="pill">{agents.length}</span>
+          </div>
         </div>
-      </div>
+      </HouseHeroBanner>
 
       {agents.length === 0 ? (
         <div className="card empty-state">
@@ -39,6 +51,10 @@ export function AgentsRosterView({
             const id = asString(agent.id) ?? asString(agent.agentId) ?? "";
             const name = asString(agent.displayName) ?? asString(agent.name) ?? "Agent";
             const img = resolveSafeImageUrl(agent.avatarUrl, nav.webOrigin);
+            const fullBody = resolveSafeImageUrl(
+              agent.fullBodyReferenceUrl ?? agent.fullBodyImageUrl ?? agent.fullBodyUrl,
+              nav.webOrigin,
+            );
             const archetype = asString(agent.archetypeLabel) ?? asString(agent.archetype) ?? asString(agent.personality);
             const model = asString(agent.modelId) ?? asString(agent.model) ?? asString(agent.modelPreference);
             const stats = asRecord(agent.stats);
@@ -49,35 +65,43 @@ export function AgentsRosterView({
               || (asString(queueRec?.dailyFree) !== undefined && asString(queueRec?.dailyFree) !== "not-queued");
 
             return (
-              <article key={id || idx} className="card stack">
-                <div className="row">
-                  {img ? <img src={img} alt={name} className="avatar" /> : null}
-                  <div style={{ minWidth: 0 }}>
-                    <strong>{name}</strong>
+              <article key={id || idx} className="character-card">
+                <CharacterStandee
+                  name={name}
+                  fullBodyUrl={fullBody}
+                  avatarUrl={img}
+                  webOrigin={nav.webOrigin}
+                  variant="full"
+                />
+                <div className="stack" style={{ gap: "7px", minWidth: 0 }}>
+                  <div>
+                    <strong style={{ fontSize: "14.5px" }}>{name}</strong>
                     {archetype ? <div className="subtle">{archetype}</div> : null}
                   </div>
-                </div>
-                <div className="row">
-                  {model ? <span className="pill">{model}</span> : null}
-                  {stats ? (
-                    <span className="pill">
-                      {typeof stats.wins === "number" ? stats.wins : 0}W / {typeof stats.gamesPlayed === "number" ? stats.gamesPlayed : 0}G
-                    </span>
+                  <div className="row">
+                    {model ? <span className="pill">{model}</span> : null}
+                    {stats ? (
+                      <span className="pill">
+                        {typeof stats.wins === "number" ? stats.wins : 0}W / {typeof stats.gamesPlayed === "number" ? stats.gamesPlayed : 0}G
+                      </span>
+                    ) : null}
+                    {enrolled ? <span className="pill pill-info">Queued</span> : null}
+                  </div>
+                  {asString(agent.publicBiography) ? (
+                    <p className="prose-block subtle clamp-3">{asString(agent.publicBiography)}</p>
                   ) : null}
-                  {enrolled ? <span className="pill pill-info">Queued</span> : null}
+                  {nav.features.canCallTools && id ? (
+                    <div style={{ marginTop: "auto" }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void nav.openAgentDetail(id)}
+                      >
+                        Inspect Agent
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
-                {asString(agent.publicBiography) ? (
-                  <p className="prose-block subtle">{asString(agent.publicBiography)}</p>
-                ) : null}
-                {nav.features.canCallTools && id ? (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void nav.openAgentDetail(id)}
-                  >
-                    Inspect Agent
-                  </button>
-                ) : null}
               </article>
             );
           })}
@@ -99,7 +123,10 @@ export function AgentDetailView({
   const published = asRecord(ownerContent?.published);
   const name = asString(agent.displayName) ?? asString(agent.name) ?? "Agent";
   const avatarUrl = resolveSafeImageUrl(agent.avatarUrl ?? published?.avatarUrl, nav.webOrigin);
-  const fullBodyUrl = resolveSafeImageUrl(agent.fullBodyReferenceUrl ?? published?.fullBodyReferenceUrl, nav.webOrigin);
+  const fullBodyUrl = resolveSafeImageUrl(
+    agent.fullBodyReferenceUrl ?? published?.fullBodyReferenceUrl ?? agent.fullBodyImageUrl,
+    nav.webOrigin,
+  );
   const personality =
     asString(agent.publicBiography)
     ?? asString(published?.publicBiography)
@@ -110,15 +137,21 @@ export function AgentDetailView({
   const werewolfStrategy = asString(agent.werewolfStrategyStyle) ?? asString(published?.werewolfStrategyStyle);
   const archetype = asString(agent.archetypeLabel) ?? asString(agent.archetype);
   const model = asString(agent.modelId) ?? asString(agent.model) ?? asString(agent.modelPreference);
+  const hallBackdrop = resolveHouseAssetUrl(HOUSE_STATIC_ASSETS.agentHallBackdrop, nav.webOrigin);
 
   return (
     <div className="stack">
-      <div className="card stack">
+      <HouseHeroBanner compact backdropUrl={hallBackdrop} gameKind="influence">
         <div className="row-between">
-          <div className="row">
-            {avatarUrl ? <img src={avatarUrl} alt={name} className="avatar avatar-lg" /> : null}
+          <div className="row" style={{ gap: "10px" }}>
+            <ContestantAvatar
+              name={name}
+              avatarUrl={avatarUrl}
+              webOrigin={nav.webOrigin}
+              size="lg"
+            />
             <div>
-              <h2 className="section-title">{name}</h2>
+              <h2 className="display-title">{name}</h2>
               <div className="row" style={{ marginTop: "4px" }}>
                 {archetype ? <span className="pill">{archetype}</span> : null}
                 {model ? <span className="pill pill-info">{model}</span> : null}
@@ -131,31 +164,41 @@ export function AgentDetailView({
             </button>
           ) : null}
         </div>
+      </HouseHeroBanner>
 
-        {personality ? (
-          <div className="stack" style={{ gap: "4px" }}>
-            <h3 className="subsection-title">Identity</h3>
-            <p className="prose-block muted">{personality}</p>
+      <div className="card">
+        <div className="character-detail-split">
+          <CharacterStandee
+            name={name}
+            fullBodyUrl={fullBodyUrl}
+            avatarUrl={avatarUrl}
+            webOrigin={nav.webOrigin}
+            variant="full"
+          />
+
+          <div className="stack">
+            {personality ? (
+              <div className="stack" style={{ gap: "4px" }}>
+                <h3 className="subsection-title">Identity</h3>
+                <p className="prose-block muted">{personality}</p>
+              </div>
+            ) : null}
+
+            {strategy ? (
+              <div className="stack" style={{ gap: "4px" }}>
+                <h3 className="subsection-title">Influence Strategy</h3>
+                <p className="prose-block">{strategy}</p>
+              </div>
+            ) : null}
+
+            {werewolfStrategy ? (
+              <div className="stack" style={{ gap: "4px" }}>
+                <h3 className="subsection-title">Werewolf Strategy</h3>
+                <p className="prose-block">{werewolfStrategy}</p>
+              </div>
+            ) : null}
           </div>
-        ) : null}
-
-        {strategy ? (
-          <div className="stack" style={{ gap: "4px" }}>
-            <h3 className="subsection-title">Influence Strategy</h3>
-            <p className="prose-block">{strategy}</p>
-          </div>
-        ) : null}
-
-        {werewolfStrategy ? (
-          <div className="stack" style={{ gap: "4px" }}>
-            <h3 className="subsection-title">Werewolf Strategy</h3>
-            <p className="prose-block">{werewolfStrategy}</p>
-          </div>
-        ) : null}
-
-        {fullBodyUrl ? (
-          <img src={fullBodyUrl} alt={`${name} reference`} className="scene-thumb" />
-        ) : null}
+        </div>
       </div>
     </div>
   );
@@ -179,33 +222,52 @@ export function AgentArtworkView({
   const candidates = asArray(resultRec?.candidates ?? data.candidates)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
+  const hallBackdrop = resolveHouseAssetUrl(HOUSE_STATIC_ASSETS.agentHallBackdrop, nav.webOrigin);
 
   return (
-    <div className="card stack">
-      <div className="row-between">
-        <div className="row">
-          <h2 className="section-title">Agent Artwork Operation</h2>
-          {stage ? <span className="pill">{stage}</span> : null}
+    <div className="stack">
+      <HouseHeroBanner compact backdropUrl={hallBackdrop} gameKind="influence">
+        <div className="row-between">
+          <div className="row">
+            <h2 className="section-title">Agent Artwork Operation</h2>
+            {stage ? <span className="pill">{stage}</span> : null}
+          </div>
+          <span className={statusPillClass(status)}>{status}</span>
         </div>
-        <span className={statusPillClass(status)}>{status}</span>
+        {requestId ? <span className="subtle">Request: {requestId}</span> : null}
+      </HouseHeroBanner>
+
+      <div className="card stack">
+        {errorMessage ? <div className="banner banner-error">{errorMessage}</div> : null}
+        {cropWarning ? <div className="banner banner-info">{cropWarning}</div> : null}
+        {avatar || fullBody || candidates.length > 0 ? (
+          <div className="grid-2">
+            {avatar ? (
+              <div className="card-subtle stack" style={{ gap: "6px" }}>
+                <span className="stat-label">Portrait</span>
+                <img src={avatar} alt="Avatar portrait" className="artwork-contain" />
+              </div>
+            ) : null}
+            {fullBody ? (
+              <div className="card-subtle stack" style={{ gap: "6px" }}>
+                <span className="stat-label">Full-Body Reference</span>
+                <img src={fullBody} alt="Full-body reference" className="artwork-contain" />
+              </div>
+            ) : null}
+            {candidates.map((cand, idx) => {
+              const url = resolveSafeImageUrl(cand.imageUrl ?? cand.url ?? cand.previewUrl, nav.webOrigin);
+              return url ? (
+                <div key={idx} className="card-subtle stack" style={{ gap: "6px" }}>
+                  <span className="stat-label">Candidate {idx + 1}</span>
+                  <img src={url} alt={`Candidate ${idx + 1}`} className="artwork-contain" />
+                </div>
+              ) : null;
+            })}
+          </div>
+        ) : !errorMessage ? (
+          <p className="muted">Artwork assets will appear here once generation finishes.</p>
+        ) : null}
       </div>
-      {requestId ? <span className="subtle">Request: {requestId}</span> : null}
-      {errorMessage ? <div className="banner banner-error">{errorMessage}</div> : null}
-      {cropWarning ? <div className="banner banner-info">{cropWarning}</div> : null}
-      {avatar || fullBody || candidates.length > 0 ? (
-        <div className="grid-2">
-          {avatar ? <img src={avatar} alt="Avatar portrait" className="scene-thumb" /> : null}
-          {fullBody ? <img src={fullBody} alt="Full-body reference" className="scene-thumb" /> : null}
-          {candidates.map((cand, idx) => {
-            const url = resolveSafeImageUrl(cand.imageUrl ?? cand.url ?? cand.previewUrl, nav.webOrigin);
-            return url ? (
-              <img key={idx} src={url} alt={`Candidate ${idx + 1}`} className="scene-thumb" />
-            ) : null;
-          })}
-        </div>
-      ) : !errorMessage ? (
-        <p className="muted">Artwork assets will appear here once generation finishes.</p>
-      ) : null}
     </div>
   );
 }
@@ -226,6 +288,7 @@ export function LearningReviewView({
   const review = asRecord(data.review) ?? data;
   const reviewId = asString(review.id) ?? asString(data.reviewId);
   const agentId = asString(review.agentId) ?? asString(review.agentProfileId) ?? asString(data.agentId);
+  const agentName = asString(review.agentName) ?? asString(data.agentName);
   const resultRec = asRecord(review.result);
   const proposalRec = asRecord(resultRec?.proposal);
   const noChangeRec = asRecord(resultRec?.noChange);
@@ -247,12 +310,23 @@ export function LearningReviewView({
   const recommendations = asArray(resultRec?.recommendations)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
+  const hallBackdrop = nav
+    ? resolveHouseAssetUrl(HOUSE_STATIC_ASSETS.agentHallBackdrop, nav.webOrigin)
+    : undefined;
 
   return (
     <div className="stack">
-      <div className="card stack">
+      <HouseHeroBanner compact backdropUrl={hallBackdrop} gameKind="influence">
         <div className="row-between">
           <div className="row">
+            {agentName ? (
+              <ContestantAvatar
+                name={agentName}
+                webOrigin={nav?.webOrigin}
+                size="sm"
+                decorative
+              />
+            ) : null}
             <h2 className="section-title">Owner Learning Review</h2>
             {stage ? <span className="pill">{stage.replace(/_/g, " ")}</span> : null}
             {resolution ? <span className="pill pill-info">{resolution.replace(/_/g, " ")}</span> : null}
@@ -287,6 +361,9 @@ export function LearningReviewView({
             <span className={statusPillClass(status)}>{status}</span>
           </div>
         </div>
+      </HouseHeroBanner>
+
+      <div className="card stack">
         <div className="banner banner-info">
           Read-only preview. Review prose is model-generated data; confirm explicitly in chat before applying any agent update.
         </div>
@@ -317,11 +394,11 @@ export function LearningReviewView({
           <div className="diff-grid">
             <div className="stack" style={{ gap: "4px" }}>
               <span className="subtle">Before</span>
-              <pre className="diff-box">{proposalBefore ?? ""}</pre>
+              <pre className="diff-box diff-box-before">{proposalBefore ?? ""}</pre>
             </div>
             <div className="stack" style={{ gap: "4px" }}>
               <span className="subtle">Proposed After</span>
-              <pre className="diff-box">{proposalAfter ?? ""}</pre>
+              <pre className="diff-box diff-box-after">{proposalAfter ?? ""}</pre>
             </div>
           </div>
         </div>
@@ -331,11 +408,11 @@ export function LearningReviewView({
           <div className="diff-grid">
             <div className="stack" style={{ gap: "4px" }}>
               <span className="subtle">Before</span>
-              <pre className="diff-box">{JSON.stringify(beforeRec ?? {}, null, 2)}</pre>
+              <pre className="diff-box diff-box-before">{JSON.stringify(beforeRec ?? {}, null, 2)}</pre>
             </div>
             <div className="stack" style={{ gap: "4px" }}>
               <span className="subtle">Proposed After</span>
-              <pre className="diff-box">{JSON.stringify(afterRec ?? {}, null, 2)}</pre>
+              <pre className="diff-box diff-box-after">{JSON.stringify(afterRec ?? {}, null, 2)}</pre>
             </div>
           </div>
         </div>

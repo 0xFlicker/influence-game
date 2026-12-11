@@ -6,10 +6,19 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { centeredScrollLeft } from "../components/updates/update-diagram-lightbox";
 import { UpdateMarkdown } from "../components/updates/update-markdown";
 import { getPostBySlug } from "../lib/updates";
+import {
+  collectUpdateTags,
+  estimateReadingMinutes,
+  filterUpdatePosts,
+} from "../lib/updates-helpers";
 import { UpdateMarkdownAnchor } from "../components/updates/update-markdown-anchor";
 
 const indexSource = readFileSync(
   join(import.meta.dir, "../app/(site)/updates/page.tsx"),
+  "utf8",
+);
+const archiveSource = readFileSync(
+  join(import.meta.dir, "../components/updates/updates-archive.tsx"),
   "utf8",
 );
 const postSource = readFileSync(
@@ -26,14 +35,42 @@ const sidebarSource = readFileSync(
 );
 
 describe("updates pages", () => {
-  it("publishes a static Updates index with list fields", () => {
+  it("publishes a static Updates index with searchable archive and tag index", () => {
     expect(indexSource).toContain('export const dynamic = "force-static"');
     expect(indexSource).toContain("getAllPosts");
     expect(indexSource).toContain("Updates");
-    expect(indexSource).toContain("post.summary");
-    expect(indexSource).toContain("post.tags");
-    expect(indexSource).toContain('href={`/updates/${post.slug}`}');
     expect(indexSource).toContain("UpdatesShell");
+    expect(indexSource).toContain("UpdatesArchive");
+    expect(archiveSource).toContain("post.summary");
+    expect(archiveSource).toContain("post.tags");
+    expect(archiveSource).toContain('href={`/updates/${post.slug}`}');
+    expect(archiveSource).toContain('aria-label="Search updates"');
+    expect(archiveSource).toContain('aria-label="Filter by tag"');
+  });
+
+  it("collects tag counts, estimates reading time, and filters posts by tag and query", () => {
+    const sample = [
+      {
+        title: "MCP Apps Visual Experience",
+        date: "2026-12-10",
+        summary: "Full-body standees inside Claude and ChatGPT.",
+        tags: ["mcp", "design", "replays"],
+      },
+      {
+        title: "Season 0 Championship",
+        date: "2026-11-28",
+        summary: "Sixteen nights of Werewolf and one Influence finale.",
+        tags: ["seasons", "replays", "werewolf"],
+      },
+    ];
+    const tags = collectUpdateTags(sample);
+    expect(tags[0]).toEqual({ tag: "replays", count: 2 });
+    expect(filterUpdatePosts(sample, { tag: "mcp" })).toHaveLength(1);
+    expect(filterUpdatePosts(sample, { query: "werewolf finale" })).toHaveLength(1);
+    expect(filterUpdatePosts(sample, { tag: "replays", query: "standees" })).toHaveLength(1);
+    expect(filterUpdatePosts(sample, { tag: "werewolf", query: "standees" })).toHaveLength(0);
+    expect(estimateReadingMinutes("word ".repeat(440))).toBe(2);
+    expect(estimateReadingMinutes("short")).toBe(1);
   });
 
   it("publishes static post pages with Next 16 async params", () => {
@@ -153,19 +190,22 @@ describe("updates pages", () => {
     );
   });
 
-  it("uses a desktop sidebar only on article pages, with a back link to the archive", () => {
+  it("uses a searchable, custom-scrolled desktop sidebar on article pages and links tags to the index", () => {
     expect(shellSource).toContain("isArticle");
     expect(shellSource).toContain("UpdatesSidebar");
     expect(shellSource).toContain("lg:sticky");
     expect(shellSource).toContain('href="/updates"');
     expect(shellSource).toContain("← All updates");
     expect(sidebarSource).toContain("All updates");
+    expect(sidebarSource).toContain("house-scrollbar");
     expect(sidebarSource).toContain("post.summary");
     expect(sidebarSource).toContain('href={`/updates/${post.slug}`}');
     expect(sidebarSource).toContain("aria-current");
-    // Index is full-width list, not the single-latest desktop teaser
+    expect(sidebarSource).toContain('aria-label="Filter updates"');
+    expect(postSource).toContain("/updates?tag=");
+    expect(postSource).toContain("Adjacent updates");
+    // Index renders the searchable archive rather than a mobile-only teaser
     expect(indexSource).not.toContain("Read full update");
     expect(indexSource).not.toContain("lg:hidden");
-    expect(indexSource).toContain("space-y-8");
   });
 });

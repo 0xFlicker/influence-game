@@ -1,4 +1,5 @@
 import type { HostFeatureFlags } from "../shared/mcp-client.js";
+import type { HouseVisualsMeta } from "../shared/visual-helpers.js";
 
 export interface ReplayHandoffOptions {
   slug: string;
@@ -14,6 +15,7 @@ export interface ReplayHandoffOptions {
 export interface ExplorerNav {
   webOrigin: string;
   features: HostFeatureFlags;
+  visuals?: HouseVisualsMeta;
   openCatalog: (collection?: "public" | "mine", gameKind?: "influence" | "werewolf") => Promise<void>;
   openGame: (gameIdOrSlug: string, gameKind?: string) => Promise<void>;
   openRoundFacts: (gameIdOrSlug: string, round?: number) => Promise<void>;

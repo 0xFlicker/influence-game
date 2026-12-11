@@ -9,6 +9,18 @@ import {
   statusPillClass,
 } from "../../shared/data-helpers.js";
 import { buildGameOverviewContext } from "../../shared/model-context.js";
+import {
+  HOUSE_STATIC_ASSETS,
+  resolveHouseAssetUrl,
+  resolvePlayerVisual,
+} from "../../shared/visual-helpers.js";
+import {
+  CastAvatarStrip,
+  CharacterStandee,
+  ContestantAvatar,
+  HouseHeroBanner,
+  PlayerChip,
+} from "../../shared/visual-components.js";
 
 function playerName(value: unknown): string {
   if (typeof value === "string") return value;
@@ -21,6 +33,11 @@ function playerName(value: unknown): string {
     ?? asString(rec?.id)
     ?? "Unknown"
   );
+}
+
+function playerId(value: unknown): string | undefined {
+  const rec = asRecord(value);
+  return asString(rec?.id) ?? asString(rec?.playerId) ?? asString(asRecord(rec?.player)?.id);
 }
 
 export function GameOverviewView({
@@ -54,6 +71,7 @@ export function GameOverviewView({
   const status = asString(gameRec.status) ?? asString(data.status) ?? "completed";
   const kernel = asString(gameRec.gameKernel) ?? asString(data.gameKernel);
 
+  const winnerRaw = summaryRec?.winner ?? data.winner ?? outcomeRec?.winner;
   const winnerName =
     asString(asRecord(summaryRec?.winner)?.name)
     ?? asString(asRecord(data.winner)?.name)
@@ -114,12 +132,65 @@ export function GameOverviewView({
       ? `${lobbyUrl}/replay?audience=mystery`
       : `${lobbyUrl}/replay`;
 
+  const resolvePlayer = (name: string, id?: string) =>
+    resolvePlayerVisual(nav.visuals, { id, name }, nav.webOrigin);
+
+  const heroBackdrop =
+    resolveHouseAssetUrl(nav.visuals?.backdropUrl, nav.webOrigin)
+    ?? resolveHouseAssetUrl(
+      gameKind === "werewolf"
+        ? HOUSE_STATIC_ASSETS.werewolfBackdrop
+        : winnerName
+          ? HOUSE_STATIC_ASSETS.winnerBackdrop
+          : HOUSE_STATIC_ASSETS.influenceBackdrop,
+      nav.webOrigin,
+    );
+
+  // Show an intentional `/seasons`-inspired waist-up standee for Influence winners when visual art exists.
+  const winnerVisual =
+    gameKind === "influence" && winnerName
+      ? resolvePlayer(winnerName, playerId(winnerRaw))
+      : undefined;
+  const showWinnerStandee = Boolean(
+    winnerVisual && (winnerVisual.fullBodyUrl || winnerVisual.avatarUrl),
+  );
+
+  // Build cast preview strip for Werewolf or in-progress matches without a winner standee.
+  const heroCastVisuals = !showWinnerStandee
+    ? players
+        .slice(0, 6)
+        .map(p => resolvePlayer(playerName(p), playerId(p)))
+    : [];
+
   return (
     <div className="stack">
-      <div className="card stack">
+      <HouseHeroBanner
+        backdropUrl={heroBackdrop}
+        gameKind={gameKind}
+        phase={winnerName ? "END" : undefined}
+        standee={
+          showWinnerStandee && winnerVisual ? (
+            <CharacterStandee
+              name={winnerVisual.name}
+              fullBodyUrl={winnerVisual.fullBodyUrl}
+              avatarUrl={winnerVisual.avatarUrl}
+              personaKey={winnerVisual.personaKey}
+              webOrigin={nav.webOrigin}
+              variant="hero"
+              ring="winner"
+            />
+          ) : undefined
+        }
+      >
         <div className="row-between">
           <div className="row">
-            <span className="pill">{formatGameKind(gameKind)}</span>
+            <span
+              className={`brand-mark ${
+                gameKind === "werewolf" ? "brand-mark-werewolf" : "brand-mark-influence"
+              }`}
+            >
+              {formatGameKind(gameKind)}
+            </span>
             <span className={statusPillClass(status)}>{status.replace(/_/g, " ")}</span>
             {kernel ? <span className="pill">{kernel}</span> : null}
           </div>
@@ -196,17 +267,41 @@ export function GameOverviewView({
         </div>
 
         <div>
-          <h2 className="section-title">{title}</h2>
+          <h2 className="display-title">{title}</h2>
           {slug && slug !== title ? (
             <span className="subtle" style={{ overflowWrap: "anywhere" }}>{slug}</span>
           ) : null}
         </div>
 
+        {heroCastVisuals.length > 0 ? (
+          <CastAvatarStrip
+            cast={heroCastVisuals}
+            webOrigin={nav.webOrigin}
+            maxVisible={6}
+            size="sm"
+          />
+        ) : null}
+
         <div className="grid-stats">
           {winnerName ? (
             <div className="stat-tile">
               <div className="stat-label">Winner</div>
-              <div className="stat-value" style={{ fontSize: "15px" }}>{winnerName}</div>
+              <div className="row" style={{ marginTop: "3px", gap: "6px" }}>
+                {winnerVisual ? (
+                  <ContestantAvatar
+                    name={winnerVisual.name}
+                    avatarUrl={winnerVisual.avatarUrl}
+                    personaKey={winnerVisual.personaKey}
+                    webOrigin={nav.webOrigin}
+                    size="xs"
+                    ring="winner"
+                    decorative
+                  />
+                ) : null}
+                <span className="stat-value" style={{ fontSize: "15px", marginTop: 0 }}>
+                  {winnerName}
+                </span>
+              </div>
             </div>
           ) : null}
           {scoreLine ? (
@@ -235,15 +330,16 @@ export function GameOverviewView({
             </div>
           ) : null}
         </div>
+      </HouseHeroBanner>
 
-        {executiveBullets.length > 0 ? (
-          <div className="stack" style={{ gap: "4px" }}>
-            {executiveBullets.map((line, i) => (
-              <p key={i} className="prose-block muted">• {line}</p>
-            ))}
-          </div>
-        ) : null}
-      </div>
+      {executiveBullets.length > 0 ? (
+        <div className="card stack" style={{ gap: "4px" }}>
+          <h3 className="subsection-title">Executive Summary</h3>
+          {executiveBullets.map((line, i) => (
+            <p key={i} className="prose-block muted">• {line}</p>
+          ))}
+        </div>
+      ) : null}
 
       {roundSummaries.length > 0 ? (
         <div className="card stack">
@@ -269,6 +365,8 @@ export function GameOverviewView({
                   const eliminated = rec?.eliminated
                     ? playerName(rec.eliminated)
                     : asString(rec?.eliminatedName) ?? "—";
+                  const empoweredVisual = empowered !== "—" ? resolvePlayer(empowered, playerId(rec?.empowered)) : undefined;
+                  const eliminatedVisual = eliminated !== "—" ? resolvePlayer(eliminated, playerId(rec?.eliminated)) : undefined;
                   const headline =
                     asString(asRecord(rec?.headline)?.text)
                     ?? asString(rec?.summary)
@@ -287,8 +385,38 @@ export function GameOverviewView({
                       }}
                     >
                       <td><strong>R{roundNum}</strong></td>
-                      <td>{empowered}</td>
-                      <td>{eliminated}</td>
+                      <td>
+                        {empoweredVisual ? (
+                          <span className="row" style={{ gap: "6px", flexWrap: "nowrap" }}>
+                            <ContestantAvatar
+                              name={empoweredVisual.name}
+                              avatarUrl={empoweredVisual.avatarUrl}
+                              personaKey={empoweredVisual.personaKey}
+                              webOrigin={nav.webOrigin}
+                              size="xs"
+                              ring="empowered"
+                              decorative
+                            />
+                            <span>{empowered}</span>
+                          </span>
+                        ) : "—"}
+                      </td>
+                      <td>
+                        {eliminatedVisual ? (
+                          <span className="row" style={{ gap: "6px", flexWrap: "nowrap" }}>
+                            <ContestantAvatar
+                              name={eliminatedVisual.name}
+                              avatarUrl={eliminatedVisual.avatarUrl}
+                              personaKey={eliminatedVisual.personaKey}
+                              webOrigin={nav.webOrigin}
+                              size="xs"
+                              ring="eliminated"
+                              decorative
+                            />
+                            <span>{eliminated}</span>
+                          </span>
+                        ) : "—"}
+                      </td>
                       <td className="muted">
                         <div>{headline}</div>
                         {alliances.length > 0 ? (
@@ -315,24 +443,29 @@ export function GameOverviewView({
             {bootOrder.map((entry, idx) => {
               const rec = asRecord(entry);
               const name = playerName(entry);
+              const visual = resolvePlayer(name, playerId(entry));
               const round = asNumber(rec?.round) ?? asNumber(rec?.eliminatedRound);
               const method = asString(rec?.method);
               const jury = rec?.juryMember === true;
+              const badge = [round ? `R${round}` : null, jury ? "Jury" : null]
+                .filter(Boolean)
+                .join(" · ");
               return (
-                <button
-                  key={`${name}-${idx}`}
-                  type="button"
-                  className="btn btn-chip"
-                  disabled={!nav.features.canCallTools || !slug}
-                  onClick={() => {
-                    if (slug) void nav.openTimeline(slug, name);
-                  }}
-                  title={method}
-                >
-                  {name}
-                  {round ? ` (R${round})` : ""}
-                  {jury ? " · Jury" : ""}
-                </button>
+                <div key={`${name}-${idx}`} title={method}>
+                  <PlayerChip
+                    name={name}
+                    avatarUrl={visual.avatarUrl}
+                    personaKey={visual.personaKey}
+                    webOrigin={nav.webOrigin}
+                    ring="eliminated"
+                    badge={badge || undefined}
+                    onClick={
+                      nav.features.canCallTools && slug
+                        ? () => void nav.openTimeline(slug, name)
+                        : undefined
+                    }
+                  />
+                </div>
               );
             })}
           </div>
@@ -355,7 +488,23 @@ export function GameOverviewView({
                   </div>
                   {memberNames.length > 0 ? (
                     <div className="row">
-                      {memberNames.map(m => <span key={m} className="pill">{m}</span>)}
+                      {memberNames.map(m => {
+                        const mv = resolvePlayer(m);
+                        return (
+                          <PlayerChip
+                            key={m}
+                            name={m}
+                            avatarUrl={mv.avatarUrl}
+                            personaKey={mv.personaKey}
+                            webOrigin={nav.webOrigin}
+                            onClick={
+                              nav.features.canCallTools && slug
+                                ? () => void nav.openAlliances(slug, m)
+                                : undefined
+                            }
+                          />
+                        );
+                      })}
                     </div>
                   ) : null}
                   {purpose ? <p className="prose-block subtle">{purpose}</p> : null}
@@ -373,23 +522,31 @@ export function GameOverviewView({
             {players.map((p, idx) => {
               const rec = asRecord(p);
               const name = playerName(p);
+              const visual = resolvePlayer(name, playerId(p));
               const role = asString(rec?.role) ?? asString(rec?.archetype);
               const alive = rec?.alive === true || rec?.survived === true || rec?.status === "alive";
               const hasAliveFlag = rec?.alive !== undefined || rec?.survived !== undefined || rec?.status !== undefined;
+              const badge = [
+                role ?? null,
+                hasAliveFlag ? (alive ? "Alive" : "Out") : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
               return (
-                <button
+                <PlayerChip
                   key={`${name}-${idx}`}
-                  type="button"
-                  className="btn btn-chip"
-                  disabled={!nav.features.canCallTools || !slug || gameKind !== "influence"}
-                  onClick={() => {
-                    if (slug && gameKind === "influence") void nav.openTimeline(slug, name);
-                  }}
-                >
-                  {name}
-                  {role ? ` · ${role}` : ""}
-                  {hasAliveFlag ? (alive ? " · Alive" : " · Out") : ""}
-                </button>
+                  name={name}
+                  avatarUrl={visual.avatarUrl}
+                  personaKey={visual.personaKey}
+                  webOrigin={nav.webOrigin}
+                  ring={hasAliveFlag && !alive ? "eliminated" : "default"}
+                  badge={badge || undefined}
+                  onClick={
+                    nav.features.canCallTools && slug && gameKind === "influence"
+                      ? () => void nav.openTimeline(slug, name)
+                      : undefined
+                  }
+                />
               );
             })}
           </div>
@@ -403,10 +560,23 @@ export function GameOverviewView({
             {entries.slice(0, 8).map((entry, idx) => {
               const rec = asRecord(entry);
               const speaker = asString(rec?.speakerName) ?? asString(rec?.actorName) ?? asString(rec?.type) ?? "House";
+              const speakerVisual = speaker !== "House" ? resolvePlayer(speaker) : undefined;
               const text = asString(rec?.text) ?? asString(rec?.summary) ?? asString(rec?.message) ?? "";
               return (
                 <div key={idx} className="card-subtle">
-                  <strong>{speaker}</strong>
+                  <div className="row" style={{ gap: "6px" }}>
+                    {speakerVisual ? (
+                      <ContestantAvatar
+                        name={speakerVisual.name}
+                        avatarUrl={speakerVisual.avatarUrl}
+                        personaKey={speakerVisual.personaKey}
+                        webOrigin={nav.webOrigin}
+                        size="xs"
+                        decorative
+                      />
+                    ) : null}
+                    <strong>{speaker}</strong>
+                  </div>
                   {text ? <p className="prose-block muted" style={{ marginTop: "3px" }}>{text}</p> : null}
                 </div>
               );

@@ -2,6 +2,18 @@ import { useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import { asArray, asNumber, asRecord, asString } from "../../shared/data-helpers.js";
 import { buildRoundFactsContext } from "../../shared/model-context.js";
+import {
+  HOUSE_STATIC_ASSETS,
+  normalizePhaseAttr,
+  resolveHouseAssetUrl,
+  resolvePlayerVisual,
+} from "../../shared/visual-helpers.js";
+import {
+  ContestantAvatar,
+  HouseHeroBanner,
+  PlayerChip,
+  type AvatarRing,
+} from "../../shared/visual-components.js";
 
 interface BallotRow {
   voter: string;
@@ -351,29 +363,66 @@ export function RoundFactsView({
     || councilRec,
   );
 
+  const phaseAttr = normalizePhaseAttr(phase ?? endgameStage);
+  const roundBackdrop =
+    resolveHouseAssetUrl(nav.visuals?.backdropUrl, nav.webOrigin)
+    ?? resolveHouseAssetUrl(
+      endgameRec ? HOUSE_STATIC_ASSETS.juryBackdrop : HOUSE_STATIC_ASSETS.councilBackdrop,
+      nav.webOrigin,
+    );
+
+  const resolvePlayer = (name: string) =>
+    resolvePlayerVisual(nav.visuals, { name }, nav.webOrigin);
+
   const jumpRound = (nextRound: number) => {
     if (!slug || nextRound < 1 || !nav.features.canCallTools) return;
     void nav.openRoundFacts(slug, nextRound);
   };
 
-  const renderPlayerButton = (name: string, pillClass?: string) => {
-    if (nav.features.canCallTools && slug) {
-      return (
-        <button
-          type="button"
-          className={pillClass ? `pill ${pillClass}` : "btn btn-chip"}
-          onClick={() => void nav.openTimeline(slug, name)}
-        >
-          {name}
-        </button>
-      );
-    }
-    return <span className={pillClass ? `pill ${pillClass}` : "pill"}>{name}</span>;
+  const renderPlayerButton = (name: string, ring: AvatarRing = "default", badge?: string) => {
+    const visual = resolvePlayer(name);
+    return (
+      <PlayerChip
+        name={name}
+        avatarUrl={visual.avatarUrl}
+        personaKey={visual.personaKey}
+        webOrigin={nav.webOrigin}
+        ring={ring}
+        badge={badge}
+        onClick={
+          nav.features.canCallTools && slug
+            ? () => void nav.openTimeline(slug, name)
+            : undefined
+        }
+      />
+    );
   };
 
+  const renderInlinePlayer = (name: string, ring: AvatarRing = "default") => {
+    const visual = resolvePlayer(name);
+    return (
+      <span className="row" style={{ gap: "6px", flexWrap: "nowrap" }}>
+        <ContestantAvatar
+          name={name}
+          avatarUrl={visual.avatarUrl}
+          personaKey={visual.personaKey}
+          webOrigin={nav.webOrigin}
+          size="xs"
+          ring={ring}
+          decorative
+        />
+        <strong>{name}</strong>
+      </span>
+    );
+  };
+
+  const empoweredVisual = empoweredName ? resolvePlayer(empoweredName) : undefined;
+  const firstEliminatedVisual = roundEliminated[0] ? resolvePlayer(roundEliminated[0]) : undefined;
+  const firstShieldedVisual = shieldedNames[0] ? resolvePlayer(shieldedNames[0]) : undefined;
+
   return (
-    <div className="stack">
-      <div className="card stack">
+    <div className="stack" data-phase={phaseAttr}>
+      <HouseHeroBanner compact backdropUrl={roundBackdrop} gameKind="influence" phase={phaseAttr}>
         <div className="row-between">
           <div className="row">
             <h2 className="section-title">Round {round} Stat Sheet</h2>
@@ -462,48 +511,78 @@ export function RoundFactsView({
             {formatRuleHint ? <div className="subtle">{formatRuleHint}</div> : null}
           </div>
         ) : null}
+      </HouseHeroBanner>
 
-        <div className="grid-stats">
-          <div className="stat-tile">
-            <div className="stat-label">Alive</div>
-            <div className="stat-value">{alive.length}</div>
-          </div>
-          {empoweredName ? (
-            <div className="stat-tile">
+      <div className="spotlight-grid">
+        <div className="stat-tile">
+          <div className="stat-label">Alive</div>
+          <div className="stat-value">{alive.length}</div>
+        </div>
+        {empoweredName && empoweredVisual ? (
+          <div className="spotlight-tile spotlight-tile-empowered">
+            <ContestantAvatar
+              name={empoweredName}
+              avatarUrl={empoweredVisual.avatarUrl}
+              personaKey={empoweredVisual.personaKey}
+              webOrigin={nav.webOrigin}
+              size="md"
+              ring="empowered"
+            />
+            <div style={{ minWidth: 0 }}>
               <div className="stat-label">{gameKernel === "classic" ? "Power Holder" : "Empowered"}</div>
               <div className="stat-value" style={{ fontSize: "14px" }}>{empoweredName}</div>
             </div>
-          ) : null}
-          {roundEliminated.length > 0 ? (
-            <div className="stat-tile">
+          </div>
+        ) : null}
+        {roundEliminated.length > 0 && firstEliminatedVisual ? (
+          <div className="spotlight-tile spotlight-tile-eliminated">
+            <ContestantAvatar
+              name={roundEliminated[0]!}
+              avatarUrl={firstEliminatedVisual.avatarUrl}
+              personaKey={firstEliminatedVisual.personaKey}
+              webOrigin={nav.webOrigin}
+              size="md"
+              ring="eliminated"
+            />
+            <div style={{ minWidth: 0 }}>
               <div className="stat-label">Eliminated</div>
               <div className="stat-value" style={{ fontSize: "14px" }}>
                 {roundEliminated.join(", ")}
               </div>
             </div>
-          ) : null}
-          <div className="stat-tile">
-            <div className="stat-label">Ballots Cast</div>
-            <div className="stat-value">{ballots.length}</div>
           </div>
-          {shieldedNames.length > 0 ? (
-            <div className="stat-tile">
+        ) : null}
+        <div className="stat-tile">
+          <div className="stat-label">Ballots Cast</div>
+          <div className="stat-value">{ballots.length}</div>
+        </div>
+        {shieldedNames.length > 0 && firstShieldedVisual ? (
+          <div className="spotlight-tile spotlight-tile-shielded">
+            <ContestantAvatar
+              name={shieldedNames[0]!}
+              avatarUrl={firstShieldedVisual.avatarUrl}
+              personaKey={firstShieldedVisual.personaKey}
+              webOrigin={nav.webOrigin}
+              size="md"
+              ring="shielded"
+            />
+            <div style={{ minWidth: 0 }}>
               <div className="stat-label">Shielded</div>
               <div className="stat-value" style={{ fontSize: "14px" }}>
                 {shieldedNames.join(", ")}
               </div>
             </div>
-          ) : null}
-        </div>
-
-        {formatTied.length > 0 || formatTiebreaker ? (
-          <div className="banner banner-info row">
-            <strong>Tiebreaker:</strong>
-            {formatTied.length > 0 ? <span>Tied ({formatTied.join(", ")})</span> : null}
-            {formatTiebreaker ? <span>· Broken by <strong>{formatTiebreaker}</strong></span> : null}
           </div>
         ) : null}
       </div>
+
+      {formatTied.length > 0 || formatTiebreaker ? (
+        <div className="banner banner-info row">
+          <strong>Tiebreaker:</strong>
+          {formatTied.length > 0 ? <span>Tied ({formatTied.join(", ")})</span> : null}
+          {formatTiebreaker ? <span>· Broken by <strong>{formatTiebreaker}</strong></span> : null}
+        </div>
+      ) : null}
 
       {/* Safety Bounce */}
       {safetyBounceRec ? (
@@ -526,7 +605,10 @@ export function RoundFactsView({
                     <span className="chain-index">{idx + 1}</span>
                     {renderPlayerButton(step.actor)}
                     <span className="subtle">→</span>
-                    {renderPlayerButton(step.target)}
+                    {renderPlayerButton(
+                      step.target,
+                      step.classification === "safe" ? "shielded" : "eliminated",
+                    )}
                   </div>
                   <span className={step.classification === "safe" ? "pill pill-success" : "pill pill-danger"}>
                     {step.classification}
@@ -541,7 +623,7 @@ export function RoundFactsView({
               <div className="stat-label">Safe Pool ({sbSafe.length})</div>
               <div className="row">
                 {sbSafe.length > 0
-                  ? sbSafe.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "pill-success")}</span>)
+                  ? sbSafe.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "shielded")}</span>)
                   : <span className="subtle">None</span>}
               </div>
             </div>
@@ -549,7 +631,7 @@ export function RoundFactsView({
               <div className="stat-label">Vulnerable Pool ({sbVulnerable.length})</div>
               <div className="row">
                 {sbVulnerable.length > 0
-                  ? sbVulnerable.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "pill-danger")}</span>)
+                  ? sbVulnerable.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "eliminated")}</span>)
                   : <span className="subtle">None</span>}
               </div>
             </div>
@@ -560,7 +642,7 @@ export function RoundFactsView({
               <div className="stat-label">Vulnerable Vote Totals</div>
               {sbVoteTotals.map(row => (
                 <div key={row.player} className="row-between">
-                  <strong>{row.player}</strong>
+                  {renderInlinePlayer(row.player)}
                   <span className="subtle">{row.votes} vote{row.votes === 1 ? "" : "s"}</span>
                 </div>
               ))}
@@ -595,7 +677,7 @@ export function RoundFactsView({
                 {tnInitialNominees.length > 0
                   ? tnInitialNominees.map((name, i) => (
                       <span key={`${name}-${i}`}>
-                        {renderPlayerButton(name, name === tnRemovedNominee ? "pill-success" : "pill-warning")}
+                        {renderPlayerButton(name, name === tnRemovedNominee ? "shielded" : "empowered")}
                       </span>
                     ))
                   : <span className="subtle">Pending</span>}
@@ -605,7 +687,7 @@ export function RoundFactsView({
             <div className="card-subtle stack">
               <div className="stat-label">Override Holder</div>
               <div className="row">
-                {tnOverrideHolder ? renderPlayerButton(tnOverrideHolder, "pill-info") : <span className="subtle">Pending</span>}
+                {tnOverrideHolder ? renderPlayerButton(tnOverrideHolder, "empowered") : <span className="subtle">Pending</span>}
                 {tnOverrideAction === "used" && tnRemovedNominee ? (
                   <span className="subtle">
                     Saved <strong>{tnRemovedNominee}</strong>
@@ -623,7 +705,7 @@ export function RoundFactsView({
               <div className="stat-label">Final Two on the Block</div>
               <div className="row">
                 {tnFinalists.length > 0
-                  ? tnFinalists.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "pill-danger")}</span>)
+                  ? tnFinalists.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "eliminated")}</span>)
                   : <span className="subtle">Pending</span>}
               </div>
             </div>
@@ -645,7 +727,7 @@ export function RoundFactsView({
                 <div key={`${plea.speaker}-${plea.ordinal}-${idx}`} className="card-subtle stack" style={{ gap: "4px" }}>
                   <div className="row-between">
                     <div className="row">
-                      <strong>{plea.speaker}</strong>
+                      {renderInlinePlayer(plea.speaker)}
                       <span className="pill">Plea {plea.ordinal + 1}</span>
                     </div>
                     {plea.status !== "accepted" ? <span className="pill">{plea.status}</span> : null}
@@ -665,7 +747,7 @@ export function RoundFactsView({
               <div className="stat-label">Finalist Vote Totals</div>
               {tnTotals.map(row => (
                 <div key={row.player} className="row-between">
-                  <strong>{row.player}</strong>
+                  {renderInlinePlayer(row.player)}
                   <span className="subtle">{row.votes} vote{row.votes === 1 ? "" : "s"}</span>
                 </div>
               ))}
@@ -700,7 +782,7 @@ export function RoundFactsView({
                       if (nav.features.canCallTools && slug) void nav.openTimeline(slug, row.player);
                     }}
                   >
-                    <td><strong>{row.player}</strong></td>
+                    <td>{renderInlinePlayer(row.player, row.net < 0 ? "eliminated" : row.net > 0 ? "shielded" : "default")}</td>
                     <td>
                       <span className={row.net > 0 ? "pill pill-success" : row.net < 0 ? "pill pill-danger" : "pill"}>
                         {row.net > 0 ? `+${row.net}` : `${row.net}`}
@@ -726,7 +808,7 @@ export function RoundFactsView({
           {slZeroSafe.length > 0 ? (
             <div className="row">
               <span className="subtle">Zero-Vote Safe ({slZeroSafe.length}):</span>
-              {slZeroSafe.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "pill-success")}</span>)}
+              {slZeroSafe.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "shielded")}</span>)}
             </div>
           ) : null}
           {slPositiveTotals.length > 0 ? (
@@ -735,7 +817,7 @@ export function RoundFactsView({
               {slPositiveTotals.map((row, idx) => (
                 <div key={row.player} className="row-between">
                   <div className="row">
-                    <strong>{row.player}</strong>
+                    {renderInlinePlayer(row.player, idx === 0 ? "eliminated" : "default")}
                     {idx === 0 ? <span className="pill pill-danger">Lowest positive</span> : null}
                   </div>
                   <span className="subtle">{row.votes} vote{row.votes === 1 ? "" : "s"}</span>
@@ -756,7 +838,7 @@ export function RoundFactsView({
           {evEligible.length > 0 ? (
             <div className="row">
               <span className="subtle">Eligible (Even Totals):</span>
-              {evEligible.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "pill-warning")}</span>)}
+              {evEligible.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "empowered")}</span>)}
             </div>
           ) : (
             <div className="banner banner-info">
@@ -778,7 +860,7 @@ export function RoundFactsView({
                     const eligible = evEligibleSet.has(row.player) || row.votes % 2 === 0;
                     return (
                       <tr key={row.player}>
-                        <td><strong>{row.player}</strong></td>
+                        <td>{renderInlinePlayer(row.player)}</td>
                         <td>{row.votes}</td>
                         <td>
                           <span className={eligible ? "pill pill-warning" : "pill pill-success"}>
@@ -805,7 +887,7 @@ export function RoundFactsView({
           {rhForfeited.length > 0 ? (
             <div className="row">
               <span className="subtle">Forfeited Ballots ({rhForfeited.length}):</span>
-              {rhForfeited.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "pill-warning")}</span>)}
+              {rhForfeited.map((name, i) => <span key={`${name}-${i}`}>{renderPlayerButton(name, "empowered")}</span>)}
             </div>
           ) : (
             <span className="subtle">All voters had a legal target this round.</span>
@@ -814,7 +896,7 @@ export function RoundFactsView({
             <div className="stack" style={{ gap: "6px" }}>
               {rhTotals.map(row => (
                 <div key={row.player} className="row-between">
-                  <strong>{row.player}</strong>
+                  {renderInlinePlayer(row.player)}
                   <span className="subtle">{row.votes} vote{row.votes === 1 ? "" : "s"}</span>
                 </div>
               ))}
@@ -832,7 +914,7 @@ export function RoundFactsView({
           </div>
           {hcTotals.map(row => (
             <div key={row.player} className="row-between">
-              <strong>{row.player}</strong>
+              {renderInlinePlayer(row.player)}
               <span className="subtle">{row.votes} vote{row.votes === 1 ? "" : "s"}</span>
             </div>
           ))}
@@ -944,7 +1026,10 @@ export function RoundFactsView({
               <div key={entry.target} className="stack" style={{ gap: "4px" }}>
                 <div className="row-between">
                   <div className="row">
-                    <strong>{entry.target}</strong>
+                    {renderInlinePlayer(
+                      entry.target,
+                      roundEliminated.includes(entry.target) ? "eliminated" : "default",
+                    )}
                     {entry.save > 0 ? <span className="pill pill-success">+{entry.save} save</span> : null}
                     {entry.exit > 0 ? <span className="pill pill-danger">{entry.exit} exit</span> : null}
                   </div>
@@ -987,8 +1072,14 @@ export function RoundFactsView({
                       }
                     }}
                   >
-                    <td><strong>{b.voter}</strong></td>
-                    <td>{b.forfeited ? <span className="subtle">—</span> : (b.target ?? "—")}</td>
+                    <td>{renderInlinePlayer(b.voter)}</td>
+                    <td>
+                      {b.forfeited
+                        ? <span className="subtle">—</span>
+                        : b.target
+                          ? renderInlinePlayer(b.target)
+                          : "—"}
+                    </td>
                     <td>
                       {b.forfeited ? (
                         <span className="pill pill-warning">forfeited</span>
@@ -1047,7 +1138,7 @@ export function RoundFactsView({
           {nominees.length > 0 ? (
             <div className="row">
               <span className="subtle">Nominees:</span>
-              {nominees.map((n, i) => <span key={`${n}-${i}`} className="pill pill-warning">{n}</span>)}
+              {nominees.map((n, i) => <span key={`${n}-${i}`}>{renderPlayerButton(n, "empowered")}</span>)}
             </div>
           ) : null}
           {alive.length > 0 ? (
@@ -1061,7 +1152,9 @@ export function RoundFactsView({
           {eliminated.length > 0 ? (
             <div className="row">
               <span className="subtle">Previously Out ({eliminated.length}):</span>
-              {eliminated.map((p, i) => <span key={i} className="pill">{refName(p)}</span>)}
+              {eliminated.map((p, i) => (
+                <span key={i}>{renderPlayerButton(refName(p), "eliminated")}</span>
+              ))}
             </div>
           ) : null}
         </div>

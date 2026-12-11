@@ -10,6 +10,7 @@ import {
 export interface McpToolCallResult {
   content?: Array<{ type: string; text?: string }>;
   structuredContent?: unknown;
+  _meta?: Record<string, unknown>;
   isError?: boolean;
 }
 

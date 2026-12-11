@@ -2,11 +2,26 @@ import { useState } from "react";
 import type { ExplorerNav } from "../types.js";
 import { asArray, asNumber, asRecord, asString } from "../../shared/data-helpers.js";
 import { buildJuryBreakdownContext } from "../../shared/model-context.js";
+import {
+  HOUSE_STATIC_ASSETS,
+  resolveHouseAssetUrl,
+  resolvePlayerVisual,
+} from "../../shared/visual-helpers.js";
+import {
+  CharacterStandee,
+  ContestantAvatar,
+  HouseHeroBanner,
+} from "../../shared/visual-components.js";
 
 function nameOf(value: unknown): string {
   if (typeof value === "string") return value;
   const rec = asRecord(value);
   return asString(rec?.name) ?? asString(rec?.playerName) ?? asString(rec?.id) ?? "Unknown";
+}
+
+function idOf(value: unknown): string | undefined {
+  const rec = asRecord(value);
+  return asString(rec?.id) ?? asString(rec?.playerId);
 }
 
 export function JuryBreakdownView({
@@ -36,6 +51,7 @@ export function JuryBreakdownView({
         const name = nameOf(player);
         const id = asString(player?.id);
         return {
+          id,
           name,
           votes: asNumber(vc.votes) ?? 0,
           winner: (winnerId !== undefined && id === winnerId) || (winnerName !== undefined && name === winnerName),
@@ -45,6 +61,7 @@ export function JuryBreakdownView({
         const rec = asRecord(item);
         const name = nameOf(item);
         return {
+          id: idOf(item),
           name,
           votes: asNumber(rec?.votes) ?? asNumber(rec?.voteCount) ?? 0,
           winner: rec?.winner === true || rec?.isWinner === true || (winnerName !== undefined && name === winnerName),
@@ -59,10 +76,13 @@ export function JuryBreakdownView({
     .filter((h): h is string => typeof h === "string");
 
   const maxVotes = Math.max(1, ...finalists.map(f => f.votes));
+  const juryBackdrop =
+    resolveHouseAssetUrl(nav.visuals?.backdropUrl, nav.webOrigin)
+    ?? resolveHouseAssetUrl(HOUSE_STATIC_ASSETS.juryBackdrop, nav.webOrigin);
 
   return (
     <div className="stack">
-      <div className="card stack">
+      <HouseHeroBanner compact backdropUrl={juryBackdrop} gameKind="influence" phase="JURY_VOTE">
         <div className="row-between">
           <div className="row">
             <h2 className="section-title">Jury Vote Breakdown</h2>
@@ -116,37 +136,60 @@ export function JuryBreakdownView({
             ) : null}
           </div>
         </div>
+      </HouseHeroBanner>
 
-        {finalists.length > 0 ? (
-          <div className="stack">
-            {finalists.map(finalist => (
-              <div key={finalist.name} className="stack" style={{ gap: "4px" }}>
-                <div className="row-between">
-                  <div className="row">
-                    <strong>{finalist.name}</strong>
-                    {finalist.winner ? <span className="pill pill-success">Winner</span> : null}
-                  </div>
-                  <strong>{finalist.votes} vote{finalist.votes === 1 ? "" : "s"}</strong>
-                </div>
-                <div className="tally-bar-track">
-                  <div
-                    className="tally-bar-fill"
-                    style={{ width: `${Math.round((finalist.votes / maxVotes) * 100)}%` }}
+      {finalists.length > 0 ? (
+        <div className="card stack">
+          <div className="finalist-grid">
+            {finalists.map(finalist => {
+              const visual = resolvePlayerVisual(
+                nav.visuals,
+                { id: finalist.id, name: finalist.name },
+                nav.webOrigin,
+              );
+              return (
+                <div
+                  key={finalist.name}
+                  className={`finalist-card ${finalist.winner ? "finalist-card-winner" : ""}`.trim()}
+                >
+                  <CharacterStandee
+                    name={finalist.name}
+                    fullBodyUrl={visual.fullBodyUrl}
+                    avatarUrl={visual.avatarUrl}
+                    personaKey={visual.personaKey}
+                    webOrigin={nav.webOrigin}
+                    variant="full"
+                    ring={finalist.winner ? "winner" : "default"}
                   />
+                  <div className="stack" style={{ gap: "6px", minWidth: 0 }}>
+                    <div className="row" style={{ gap: "6px" }}>
+                      <strong style={{ fontSize: "15px" }}>{finalist.name}</strong>
+                      {finalist.winner ? <span className="pill pill-success">Winner</span> : null}
+                    </div>
+                    <div className="stat-value" style={{ fontSize: "16px" }}>
+                      {finalist.votes} vote{finalist.votes === 1 ? "" : "s"}
+                    </div>
+                    <div className="tally-bar-track">
+                      <div
+                        className="tally-bar-fill"
+                        style={{ width: `${Math.round((finalist.votes / maxVotes) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
-        ) : null}
 
-        {narrativeHints.length > 0 ? (
-          <div className="row">
-            {narrativeHints.map((hint, idx) => (
-              <span key={idx} className="pill">{hint}</span>
-            ))}
-          </div>
-        ) : null}
-      </div>
+          {narrativeHints.length > 0 ? (
+            <div className="row">
+              {narrativeHints.map((hint, idx) => (
+                <span key={idx} className="pill">{hint}</span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {jurors.length > 0 ? (
         <div className="card stack">
@@ -163,8 +206,20 @@ export function JuryBreakdownView({
               </thead>
               <tbody>
                 {jurors.map((juror, idx) => {
-                  const jurorName = nameOf(juror.juror ?? juror.voter ?? juror.jurorName);
-                  const votedFor = nameOf(juror.finalist ?? juror.votedFor ?? juror.target);
+                  const jurorRaw = juror.juror ?? juror.voter ?? juror.jurorName;
+                  const votedForRaw = juror.finalist ?? juror.votedFor ?? juror.target;
+                  const jurorName = nameOf(jurorRaw);
+                  const votedFor = nameOf(votedForRaw);
+                  const jurorVisual = resolvePlayerVisual(
+                    nav.visuals,
+                    { id: idOf(jurorRaw), name: jurorName },
+                    nav.webOrigin,
+                  );
+                  const targetVisual = resolvePlayerVisual(
+                    nav.visuals,
+                    { id: idOf(votedForRaw), name: votedFor },
+                    nav.webOrigin,
+                  );
                   const elimRound = asNumber(juror.jurorEliminatedRound);
                   const flags = asArray(juror.relationshipFlags ?? juror.flags)
                     .map(f => (typeof f === "string" ? f : asString(asRecord(f)?.label)))
@@ -173,9 +228,34 @@ export function JuryBreakdownView({
 
                   return (
                     <tr key={`${jurorName}-${idx}`}>
-                      <td><strong>{jurorName}</strong></td>
+                      <td>
+                        <span className="row" style={{ gap: "7px", flexWrap: "nowrap" }}>
+                          <ContestantAvatar
+                            name={jurorName}
+                            avatarUrl={jurorVisual.avatarUrl}
+                            personaKey={jurorVisual.personaKey}
+                            webOrigin={nav.webOrigin}
+                            size="sm"
+                            decorative
+                          />
+                          <strong>{jurorName}</strong>
+                        </span>
+                      </td>
                       <td className="subtle">{elimRound !== undefined ? `R${elimRound}` : "—"}</td>
-                      <td><span className="pill pill-info">{votedFor}</span></td>
+                      <td>
+                        <span className="pill pill-info" style={{ gap: "5px" }}>
+                          <ContestantAvatar
+                            name={votedFor}
+                            avatarUrl={targetVisual.avatarUrl}
+                            personaKey={targetVisual.personaKey}
+                            webOrigin={nav.webOrigin}
+                            size="xs"
+                            ring={votedFor === winnerName ? "winner" : "default"}
+                            decorative
+                          />
+                          {votedFor}
+                        </span>
+                      </td>
                       <td>
                         <div className="stack" style={{ gap: "4px" }}>
                           {flags.length > 0 ? (

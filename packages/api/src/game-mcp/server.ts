@@ -61,6 +61,7 @@ import type {
   CognitiveArtifactActorRole,
   CognitiveArtifactType,
 } from "../db/schema.js";
+import { resolveToolHouseVisuals } from "./visual-meta.js";
 import {
   INFLUENCE_MCP_APP_MIME_TYPE,
   INFLUENCE_MCP_APP_RESOURCE_URI,
@@ -259,6 +260,23 @@ export class ProductionGameMcpJsonRpcServer {
       if (request.method === "tools/call" && toolName && eligibility) {
         const descriptor = productionGameMcpTools(auth, eligibility).find(tool => tool.name === toolName);
         if (descriptor?.outputSchema) assertMcpToolResult(toolName, descriptor.outputSchema, result);
+        const resultRecord = asRecord(result);
+        if (resultRecord && resultRecord.isError !== true && "structuredContent" in resultRecord) {
+          const callArgs = asRecord(asRecord(request.params)?.arguments);
+          const houseVisuals = await resolveToolHouseVisuals(
+            toolName,
+            callArgs,
+            resultRecord.structuredContent,
+            { db: this.db },
+          );
+          if (houseVisuals) {
+            const existingMeta = asRecord(resultRecord._meta);
+            resultRecord._meta = {
+              ...(existingMeta ?? {}),
+              houseVisuals,
+            };
+          }
+        }
       }
       return {
         jsonrpc: "2.0",

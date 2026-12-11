@@ -5,6 +5,8 @@ import { EXPLORER_APP_HTML, PLAYBACK_APP_HTML } from "../index.js";
 import { detectExplorerView, extractErrorMessage, resolveSafeImageUrl } from "../shared/data-helpers.js";
 import { buildPlaybackMatchContext, parseLiveEmbedStateMessage } from "../shared/model-context.js";
 import { withThemeParam } from "../shared/playback-helpers.js";
+import { parseHouseVisualsMeta, resolveTurningPointPlateUrl } from "../shared/visual-helpers.js";
+import { CharacterStandee, ContestantAvatar } from "../shared/visual-components.js";
 import type { ExplorerNav } from "../explorer/types.js";
 import { RoundFactsView } from "../explorer/views/RoundFactsView.js";
 import { GamesCatalogView } from "../explorer/views/GamesCatalogView.js";
@@ -729,7 +731,8 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(wwView.getByText("Truth, Misdirection, and Chaos")).toBeTruthy();
     expect(wwView.getByText("werewolves")).toBeTruthy();
     expect(wwView.getByText("Days")).toBeTruthy();
-    expect(wwView.getByText("Vera · werewolf · Alive")).toBeTruthy();
+    expect(wwView.getByText("Vera")).toBeTruthy();
+    expect(wwView.getByText(/werewolf · Alive/)).toBeTruthy();
     wwView.unmount();
 
     // 2. player_timeline (canonicalGameFacts)
@@ -1039,7 +1042,8 @@ describe("Explorer views rendering & cross-navigation", () => {
     expect(detectExplorerView(liveWerewolfRead)).toBe("game_overview");
     const liveWwView = render(<GameOverviewView data={liveWerewolfRead} nav={fakeNav()} />);
     expect(liveWwView.getByText("live-wolf-match")).toBeTruthy();
-    expect(liveWwView.getByText("Kael · Alive")).toBeTruthy();
+    expect(liveWwView.getAllByText("Kael").length).toBeGreaterThanOrEqual(1);
+    expect(liveWwView.getByText(/Alive/)).toBeTruthy();
     expect(liveWwView.getByText("Day 2 discussion begins.")).toBeTruthy();
     liveWwView.unmount();
 
@@ -1613,5 +1617,254 @@ describe("Explorer views rendering & cross-navigation", () => {
     });
     const updatedCutsButton = view.getByRole("button", { name: "House Cuts (4 moments)" });
     expect(updatedCutsButton.getAttribute("aria-expanded")).toBe("true");
+  });
+});
+
+describe("House Visuals enrichment & standee primitives", () => {
+  beforeEach(() => {
+    dom = new Window({ url: "https://thehouse.game/" });
+    Object.defineProperty(globalThis, "window", { configurable: true, value: dom });
+    Object.defineProperty(globalThis, "document", { configurable: true, value: dom.document });
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: dom.navigator });
+    Object.defineProperty(globalThis, "HTMLElement", { configurable: true, value: dom.HTMLElement });
+    Object.defineProperty(globalThis, "Element", { configurable: true, value: dom.Element });
+    Object.defineProperty(globalThis, "Node", { configurable: true, value: dom.Node });
+    Object.defineProperty(globalThis, "Event", { configurable: true, value: dom.Event });
+    Object.defineProperty(globalThis, "MessageEvent", { configurable: true, value: dom.MessageEvent });
+  });
+
+  afterEach(() => {
+    cleanup();
+    dom.close();
+    for (const [key, descriptor] of savedGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  });
+
+  test("parseHouseVisualsMeta parses v1 payload and ignores invalid versions", () => {
+    expect(parseHouseVisualsMeta(undefined)).toBeUndefined();
+    expect(parseHouseVisualsMeta({ houseVisuals: { schemaVersion: 2 } })).toBeUndefined();
+
+    const parsed = parseHouseVisualsMeta({
+      houseVisuals: {
+        schemaVersion: 1,
+        gameKind: "influence",
+        backdropUrl: "/api/games/g1/visual/artifacts/main.webp",
+        players: {
+          "finn": {
+            id: "p1",
+            name: "Finn",
+            avatarUrl: "/api/public/agents/a1/art?kind=portrait",
+            fullBodyUrl: "/api/public/agents/a1/art?kind=full-body",
+            personaKey: "finn",
+          },
+        },
+        games: {
+          "spark-match": {
+            gameId: "g1",
+            slug: "spark-match",
+            gameKind: "werewolf",
+            backdropUrl: "/visual/werewolf/lantern-village.webp",
+            cast: [{ name: "Vera", avatarUrl: "/avatars/personas/vera.png" }],
+          },
+        },
+      },
+    });
+
+    expect(parsed?.schemaVersion).toBe(1);
+    expect(parsed?.gameKind).toBe("influence");
+    expect(parsed?.players?.finn?.fullBodyUrl).toBe("/api/public/agents/a1/art?kind=full-body");
+    expect(parsed?.games?.["spark-match"]?.cast[0]?.name).toBe("Vera");
+    expect(resolveTurningPointPlateUrl("betrayal_vote", "https://thehouse.game")).toBe(
+      "https://thehouse.game/house-highlights/generated/betrayal-vote.jpg",
+    );
+  });
+
+  test("ContestantAvatar cascades from broken portrait to persona avatar to monogram", () => {
+    const view = render(
+      <ContestantAvatar
+        name="Lyra Vance"
+        avatarUrl="https://thehouse.game/broken.png"
+        personaKey="lyra"
+        webOrigin="https://thehouse.game"
+      />,
+    );
+    const img1 = view.container.querySelector("img") as HTMLImageElement;
+    expect(img1.src).toBe("https://thehouse.game/broken.png");
+
+    fireEvent.error(img1);
+    const img2 = view.container.querySelector("img") as HTMLImageElement;
+    expect(img2.src).toBe("https://thehouse.game/avatars/personas/lyra.png");
+
+    fireEvent.error(img2);
+    expect(view.container.querySelector("img")).toBeNull();
+    expect(view.getByText("LV")).toBeTruthy();
+  });
+
+  test("CharacterStandee supports hero cutoff and full 4:5 studio framing with fallback", () => {
+    const heroView = render(
+      <CharacterStandee
+        name="Finn"
+        fullBodyUrl="https://thehouse.game/api/public/agents/a1/art?kind=full-body"
+        avatarUrl="https://thehouse.game/api/public/agents/a1/art?kind=portrait"
+        variant="hero"
+        ring="winner"
+      />,
+    );
+    const wrapper = heroView.container.querySelector(".house-standee-hero") as HTMLElement;
+    expect(wrapper.getAttribute("data-standee-variant")).toBe("hero");
+    expect(wrapper.getAttribute("data-standee-kind")).toBe("full-body");
+    const bodyImg = heroView.container.querySelector("img.house-standee-body") as HTMLImageElement;
+    expect(bodyImg.src).toContain("kind=full-body");
+
+    // Fall back from full-body to portrait on error
+    fireEvent.error(bodyImg);
+    expect(wrapper.getAttribute("data-standee-kind")).toBe("portrait");
+    const portraitImg = heroView.container.querySelector("img.house-standee-portrait") as HTMLImageElement;
+    expect(portraitImg.src).toContain("kind=portrait");
+    heroView.unmount();
+
+    const fullView = render(
+      <CharacterStandee
+        name="Nova"
+        variant="full"
+      />,
+    );
+    expect(fullView.container.querySelector(".house-standee-full")).toBeTruthy();
+    expect(fullView.getByText("NO")).toBeTruthy();
+  });
+
+  test("GamesCatalogView, GameOverviewView, JuryBreakdownView, SeasonStandingsView, and PlayerProfileView render House visuals", () => {
+    const visuals = parseHouseVisualsMeta({
+      houseVisuals: {
+        schemaVersion: 1,
+        gameKind: "influence",
+        backdropUrl: "/api/games/g1/visual/artifacts/main.webp",
+        players: {
+          finn: {
+            id: "p1",
+            name: "Finn",
+            avatarUrl: "/api/public/agents/a1/art?kind=portrait",
+            fullBodyUrl: "/api/public/agents/a1/art?kind=full-body",
+          },
+          nyx: {
+            id: "p2",
+            name: "Nyx",
+            avatarUrl: "/api/public/agents/a2/art?kind=portrait",
+            fullBodyUrl: "/api/public/agents/a2/art?kind=full-body",
+          },
+          lyra: {
+            id: "p3",
+            name: "Lyra",
+            avatarUrl: "/api/public/agents/a3/art?kind=portrait",
+            fullBodyUrl: "/api/public/agents/a3/art?kind=full-body",
+          },
+        },
+        games: {
+          "spark-1": {
+            gameId: "g1",
+            slug: "spark-1",
+            gameKind: "influence",
+            backdropUrl: "/api/games/g1/visual/artifacts/main.webp",
+            cast: [
+              { id: "p1", name: "Finn", avatarUrl: "/api/public/agents/a1/art?kind=portrait" },
+              { id: "p2", name: "Nyx", avatarUrl: "/api/public/agents/a2/art?kind=portrait" },
+            ],
+          },
+        },
+      },
+    });
+
+    const catalog = render(
+      <GamesCatalogView
+        data={{
+          collection: "public",
+          games: [{ id: "g1", slug: "spark-1", title: "Favors & Fine Print", gameKind: "influence", status: "completed" }],
+        }}
+        nav={fakeNav({ visuals })}
+      />,
+    );
+    expect(catalog.container.querySelector(".episode-card-bg")?.getAttribute("src")).toBe(
+      "https://thehouse.game/api/games/g1/visual/artifacts/main.webp",
+    );
+    expect(catalog.container.querySelectorAll(".episode-card-cast img").length).toBe(2);
+    catalog.unmount();
+
+    const overview = render(
+      <GameOverviewView
+        data={{
+          game: { id: "g1", slug: "spark-1", title: "Favors & Fine Print", gameKind: "influence", status: "completed" },
+          postgame: { summary: { winner: { id: "p1", name: "Finn" } } },
+        }}
+        nav={fakeNav({ visuals })}
+      />,
+    );
+    expect(overview.container.querySelector(".house-standee-hero img.house-standee-body")?.getAttribute("src")).toBe(
+      "https://thehouse.game/api/public/agents/a1/art?kind=full-body",
+    );
+    overview.unmount();
+
+    const jury = render(
+      <JuryBreakdownView
+        data={{
+          game: { id: "g1", slug: "spark-1", title: "Favors & Fine Print" },
+          jury: {
+            winner: { id: "p1", name: "Finn" },
+            finalVote: {
+              voteCounts: [
+                { player: { id: "p1", name: "Finn" }, votes: 3 },
+                { player: { id: "p2", name: "Nyx" }, votes: 2 },
+              ],
+            },
+            perJurorVotes: [{ juror: { id: "p3", name: "Lyra" }, finalist: { id: "p1", name: "Finn" } }],
+          },
+        }}
+        nav={fakeNav({ visuals })}
+      />,
+    );
+    expect(jury.container.querySelectorAll(".finalist-card").length).toBe(2);
+    expect(jury.container.querySelector(".finalist-card-winner")).toBeTruthy();
+    jury.unmount();
+
+    const standings = render(
+      <SeasonStandingsView
+        data={{
+          season: { name: "Season 1", status: "active" },
+          agentStandings: [
+            { rank: 1, agentName: "Finn", totalPoints: 40, wins: 3, gamesPlayed: 5 },
+            { rank: 2, agentName: "Nyx", totalPoints: 32, wins: 2, gamesPlayed: 5 },
+            { rank: 3, agentName: "Lyra", totalPoints: 28, wins: 1, gamesPlayed: 5 },
+          ],
+          architectStandings: [],
+        }}
+        nav={fakeNav({ visuals })}
+      />,
+    );
+    expect(standings.container.querySelectorAll(".podium-card").length).toBe(3);
+    standings.unmount();
+
+    const profile = render(
+      <PlayerProfileView
+        data={{
+          profile: {
+            identity: { displayName: "Flick", handle: "flick" },
+            agents: [
+              {
+                name: "Finn",
+                avatarUrl: "/api/public/agents/a1/art?kind=portrait",
+                fullBodyImageUrl: "/api/public/agents/a1/art?kind=full-body",
+                competition: { wins: 3, gamesPlayed: 5 },
+              },
+            ],
+          },
+        }}
+        nav={fakeNav()}
+      />,
+    );
+    expect(profile.container.querySelector(".character-card img.house-standee-body")?.getAttribute("src")).toBe(
+      "https://thehouse.game/api/public/agents/a1/art?kind=full-body",
+    );
+    profile.unmount();
   });
 });
