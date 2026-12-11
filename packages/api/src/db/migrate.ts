@@ -9,12 +9,17 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createDB, resolveDatabaseUrl } from "./index.js";
+import { createDB, withDatabaseAuthRetry } from "./index.js";
+import { isAwsDbSecretConfigured } from "../lib/aws-db-credentials.js";
+import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { applyMigrationsSerialized } from "./serialized-migrations.js";
 
 export async function runMigrations(connectionString?: string, options?: { accountEmailCutover?: boolean; verifyWritersStopped?: boolean }) {
   const migrationsFolder = resolveMigrationsFolder();
-  await applyMigrationsSerialized(resolveDatabaseUrl(connectionString), migrationsFolder, options);
+  await withDatabaseAuthRetry(
+    (resolvedUrl) => applyMigrationsSerialized(resolvedUrl, migrationsFolder, options),
+    connectionString,
+  );
   console.log("Migrations applied successfully.");
   return createDB(connectionString);
 }
@@ -300,12 +305,15 @@ if (import.meta.main) {
       `Release migration policy accepted ${files.length} changed migration file(s).`,
     );
   } else if (command === "--account-email-cutover") {
-    await runMigrations(process.env.DATABASE_URL, { accountEmailCutover: true, verifyWritersStopped: true });
+    await loadSsmEnvironmentIfConfigured();
+    const url = isAwsDbSecretConfigured() ? undefined : process.env.DATABASE_URL;
+    await runMigrations(url, { accountEmailCutover: true, verifyWritersStopped: true });
   } else if (command) {
     console.error(`Unknown migration command: ${command}`);
     process.exit(64);
   } else {
-    const url = process.env.DATABASE_URL;
+    await loadSsmEnvironmentIfConfigured();
+    const url = isAwsDbSecretConfigured() ? undefined : process.env.DATABASE_URL;
     await runMigrations(url);
   }
 }

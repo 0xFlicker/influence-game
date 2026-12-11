@@ -24,6 +24,12 @@ const RESERVED_RUNTIME_ENV_KEYS = new Set([
   "HOUSE_OBJECT_STORAGE_SESSION_TOKEN",
   "HOUSE_STORAGE_MIGRATION_ACCESS_KEY",
   "HOUSE_STORAGE_MIGRATION_SECRET_KEY",
+  "HOUSE_DB_SECRET_ARN",
+  "HOUSE_DB_SECRET_REGION",
+  "HOUSE_DB_HOST",
+  "HOUSE_DB_PORT",
+  "HOUSE_DB_NAME",
+  "HOUSE_DB_SSL_MODE",
   "HOST",
   "PORT",
   "HOSTNAME",
@@ -302,9 +308,12 @@ export async function loadSsmEnvironmentIfConfigured(
     }
   }
 
+  const hasDynamicDbSecret = Boolean(targetEnv.HOUSE_DB_SECRET_ARN?.trim());
   let loadedKeys = 0;
   for (const [key, value] of merged) {
     if (isBlockedSyncedKey(key)) continue;
+    // Never let a static SSM DATABASE_URL shadow dynamic Secrets Manager resolution.
+    if (hasDynamicDbSecret && key === "DATABASE_URL") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
     targetEnv[key] = value;
     loadedKeys += 1;

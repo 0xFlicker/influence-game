@@ -58,6 +58,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { eq, or } from "drizzle-orm";
 import { createDB, isTransientDatabaseWakeError, schema } from "./db/index.js";
+import { isAwsDbSecretConfigured } from "./lib/aws-db-credentials.js";
 import {
   DATABASE_STATE_HEADER,
   createDatabaseWakeController,
@@ -327,7 +328,7 @@ function getAllowedCorsOrigins(): string[] {
 // Database — run migrations on startup, then connect
 // ---------------------------------------------------------------------------
 
-const databaseUrl = process.env.DATABASE_URL;
+const databaseUrl = isAwsDbSecretConfigured() ? undefined : process.env.DATABASE_URL;
 if (!isLambdaPlatform) {
   await runMigrations(databaseUrl);
 }

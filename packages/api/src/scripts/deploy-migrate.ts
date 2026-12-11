@@ -5,11 +5,13 @@ import {
   ensurePublicBrowseIndexes,
 } from "../db/public-browse-indexes.js";
 import { seedRBAC } from "../db/rbac-seed.js";
+import { isAwsDbSecretConfigured } from "../lib/aws-db-credentials.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 
 export interface DeployMigrateDependencies {
   loadSsmEnvironment?: typeof loadSsmEnvironmentIfConfigured;
-  resolveDatabaseUrlFn?: typeof resolveDatabaseUrl;
+  isAwsDbSecretConfiguredFn?: typeof isAwsDbSecretConfigured;
+  resolveDatabaseUrlFn?: (connectionString?: string) => string | Promise<string>;
   createDBFn?: typeof createDB;
   waitForDatabaseReadyFn?: typeof waitForDatabaseReady;
   runMigrationsFn?: typeof runMigrations;
@@ -24,6 +26,7 @@ export async function runDeployMigrations(
   deps: DeployMigrateDependencies = {},
 ): Promise<{ migrationSet: string }> {
   const loadSsm = deps.loadSsmEnvironment ?? loadSsmEnvironmentIfConfigured;
+  const isSecretConfigured = deps.isAwsDbSecretConfiguredFn ?? isAwsDbSecretConfigured;
   const resolveUrl = deps.resolveDatabaseUrlFn ?? resolveDatabaseUrl;
   const createDb = deps.createDBFn ?? createDB;
   const waitReady = deps.waitForDatabaseReadyFn ?? waitForDatabaseReady;
@@ -35,7 +38,11 @@ export async function runDeployMigrations(
   const close = deps.closeDBFn ?? closeDB;
 
   await loadSsm();
-  const databaseUrl = resolveUrl();
+  // When using AWS Secrets Manager (and no explicit resolver override was supplied),
+  // pass `undefined` so `createDB`, `runMigrations`, and index builders all resolve
+  // live credentials lazily with automatic `28P01` refresh + retry.
+  const useDynamicSecret = deps.resolveDatabaseUrlFn === undefined && isSecretConfigured();
+  const databaseUrl = useDynamicSecret ? undefined : await resolveUrl();
   const db = createDb(databaseUrl);
   try {
     await waitReady(db);

@@ -1,4 +1,7 @@
 import postgres from "postgres";
+import { withDatabaseAuthRetry } from "./index.js";
+import { isAwsDbSecretConfigured } from "../lib/aws-db-credentials.js";
+import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 
 /** These indexes are built separately because the normal migrator is transactional. */
 const INDEXES = [
@@ -33,18 +36,20 @@ async function indexExists(connection: CatalogConnection, index: Index): Promise
 }
 
 /** Check the complete set using one read-only snapshot; this does not build or repair anything. */
-export async function checkPublicBrowseIndexes(databaseUrl: string): Promise<void> {
-  const client = postgres(databaseUrl, { max: 1, connection: { application_name: "public-browse-index-check" } });
-  try {
-    await client.begin("isolation level repeatable read read only", async tx => {
-      await tx.unsafe("SET LOCAL search_path = pg_catalog");
-      await tx.unsafe("SET LOCAL lock_timeout = '2s'");
-      await tx.unsafe("SET LOCAL statement_timeout = '15s'");
-      for (const index of INDEXES) {
-        if (!await indexExists(tx, index)) throw new Error(`Required index ${index.name} is missing`);
-      }
-    });
-  } finally { await client.end({ timeout: 5 }); }
+export async function checkPublicBrowseIndexes(databaseUrl?: string): Promise<void> {
+  await withDatabaseAuthRetry(async (resolvedUrl) => {
+    const client = postgres(resolvedUrl, { max: 1, connection: { application_name: "public-browse-index-check" } });
+    try {
+      await client.begin("isolation level repeatable read read only", async tx => {
+        await tx.unsafe("SET LOCAL search_path = pg_catalog");
+        await tx.unsafe("SET LOCAL lock_timeout = '2s'");
+        await tx.unsafe("SET LOCAL statement_timeout = '15s'");
+        for (const index of INDEXES) {
+          if (!await indexExists(tx, index)) throw new Error(`Required index ${index.name} is missing`);
+        }
+      });
+    } finally { await client.end({ timeout: 5 }); }
+  }, databaseUrl);
 }
 
 /**
@@ -52,39 +57,43 @@ export async function checkPublicBrowseIndexes(databaseUrl: string): Promise<voi
  * advisory lock. An invalid or differently defined existing name is an error:
  * an operator can inspect it before any explicit repair. No index is dropped.
  */
-export async function ensurePublicBrowseIndexes(databaseUrl: string): Promise<void> {
-  let disconnected = false;
-  const client = postgres(databaseUrl, { max: 1, connection: { application_name: "public-browse-index-builder" }, onclose: () => { disconnected = true; } });
-  try {
-    const connection = await client.reserve();
-    let locked = false;
-    const requireConnection = () => { if (disconnected) throw new Error("Public browse index builder lost its database session"); };
+export async function ensurePublicBrowseIndexes(databaseUrl?: string): Promise<void> {
+  await withDatabaseAuthRetry(async (resolvedUrl) => {
+    let disconnected = false;
+    const client = postgres(resolvedUrl, { max: 1, connection: { application_name: "public-browse-index-builder" }, onclose: () => { disconnected = true; } });
     try {
-      const [lock] = await connection<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(${0x494e464c}::integer, ${0x50424958}::integer) AS acquired`;
-      if (!lock?.acquired) throw new Error("Another public browse index build is running");
-      locked = true;
-      await connection.unsafe("SET search_path = pg_catalog");
-      await connection.unsafe("SET lock_timeout = '2s'");
-      await connection.unsafe("SET statement_timeout = '15min'");
-      for (const index of INDEXES) {
-        requireConnection();
-        if (await indexExists(connection, index)) continue;
-        await connection.unsafe(`CREATE INDEX CONCURRENTLY ${index.name} ON public.games (${index.prefix}${rank} DESC, (coalesce(public.public_game_sort_time(CASE status WHEN 'completed' THEN ended_at ELSE created_at END),'-infinity'::timestamptz)) DESC, id COLLATE "C" DESC) WHERE hidden_at IS NULL AND public.public_game_is_public(config)`);
-        requireConnection();
-        if (!await indexExists(connection, index)) throw new Error(`Index ${index.name} was not found after creation`);
+      const connection = await client.reserve();
+      let locked = false;
+      const requireConnection = () => { if (disconnected) throw new Error("Public browse index builder lost its database session"); };
+      try {
+        const [lock] = await connection<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(${0x494e464c}::integer, ${0x50424958}::integer) AS acquired`;
+        if (!lock?.acquired) throw new Error("Another public browse index build is running");
+        locked = true;
+        await connection.unsafe("SET search_path = pg_catalog");
+        await connection.unsafe("SET lock_timeout = '2s'");
+        await connection.unsafe("SET statement_timeout = '15min'");
+        for (const index of INDEXES) {
+          requireConnection();
+          if (await indexExists(connection, index)) continue;
+          await connection.unsafe(`CREATE INDEX CONCURRENTLY ${index.name} ON public.games (${index.prefix}${rank} DESC, (coalesce(public.public_game_sort_time(CASE status WHEN 'completed' THEN ended_at ELSE created_at END),'-infinity'::timestamptz)) DESC, id COLLATE "C" DESC) WHERE hidden_at IS NULL AND public.public_game_is_public(config)`);
+          requireConnection();
+          if (!await indexExists(connection, index)) throw new Error(`Index ${index.name} was not found after creation`);
+        }
+      } finally {
+        if (locked && !disconnected) await connection`SELECT pg_advisory_unlock(${0x494e464c}::integer, ${0x50424958}::integer)`.catch(() => undefined);
+        connection.release();
       }
     } finally {
-      if (locked && !disconnected) await connection`SELECT pg_advisory_unlock(${0x494e464c}::integer, ${0x50424958}::integer)`.catch(() => undefined);
-      connection.release();
+      await client.end({ timeout: 5 });
     }
-  } finally {
-    await client.end({ timeout: 5 });
-  }
+  }, databaseUrl);
 }
 
 if (import.meta.main) {
-  const url = process.env.DATABASE_URL;
-  if (!url) throw new Error("DATABASE_URL is required for the public browse index build");
+  await loadSsmEnvironmentIfConfigured();
+  const useAwsSecret = isAwsDbSecretConfigured();
+  const url = useAwsSecret ? undefined : process.env.DATABASE_URL;
+  if (!useAwsSecret && !url) throw new Error("DATABASE_URL or HOUSE_DB_SECRET_ARN is required for the public browse index build");
   const args = process.argv.slice(2);
   if (args.length > 1 || (args[0] && args[0] !== "--check")) throw new Error("Usage: public-browse-indexes.js [--check]");
   if (args[0] === "--check") await checkPublicBrowseIndexes(url);

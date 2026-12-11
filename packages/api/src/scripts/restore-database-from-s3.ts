@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { DeleteObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
-import { closeDB, createDB, resolveDatabaseUrl, waitForDatabaseReady } from "../db/index.js";
+import { closeDB, createDB, resolveDatabaseUrlAsync, waitForDatabaseReady } from "../db/index.js";
 import { calculateMigrationSet, runMigrations } from "../db/migrate.js";
 import {
   checkPublicBrowseIndexes,
@@ -398,7 +398,7 @@ export async function runDatabaseRestoreFromS3() {
     }
     console.info(`[db-restore] Verified SHA-256 (${downloaded.byteLength} bytes). Waking Aurora...`);
 
-    const databaseUrl = resolveDatabaseUrl();
+    const databaseUrl = await resolveDatabaseUrlAsync();
     const bootstrapDb = createDB(databaseUrl);
     await waitForDatabaseReady(bootstrapDb);
     await closeDB(databaseUrl);

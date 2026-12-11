@@ -7,7 +7,6 @@ import { and, inArray, isNull } from "drizzle-orm";
 import {
   closeDB,
   createDB,
-  resolveDatabaseUrl,
   schema,
   waitForDatabaseReady,
   type DrizzleDB,
@@ -119,8 +118,7 @@ export async function runFargateJobWorker(
   }
 
   const ownsDb = !options.db;
-  const databaseUrl = ownsDb ? resolveDatabaseUrl() : "";
-  const db = options.db ?? createDB(databaseUrl);
+  const db = options.db ?? createDB();
   const abortController = new AbortController();
 
   const handleSignal = (signalName: string) => {
@@ -217,7 +215,7 @@ export async function runFargateJobWorker(
       });
     });
     if (ownsDb) {
-      await closeDB(databaseUrl).catch(() => {});
+      await closeDB().catch(() => {});
     }
   }
 }

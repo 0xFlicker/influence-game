@@ -968,7 +968,7 @@ export async function runBackfillPublicProjections(
 if (import.meta.main) {
   await loadSsmEnvironmentIfConfigured();
   const args = parseArgs(process.argv.slice(2));
-  const db = createDB(process.env.DATABASE_URL);
+  const db = createDB();
   const summary = await runBackfillPublicProjections(db, args);
   console.log(JSON.stringify(summary, null, 2));
   const totalFailed =
