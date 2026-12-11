@@ -44,6 +44,7 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/save-character-art.ts --target=bun --external sharp --outdir=dist --entry-naming=save-character-art.js --sourcemap=external \
   && bun build src/scripts/backfill-character-cutouts.ts --target=bun --external sharp --outdir=dist --entry-naming=backfill-character-cutouts.js --sourcemap=external \
   && bun build src/scripts/backfill-public-projections.ts --target=bun --external sharp --outdir=dist --entry-naming=backfill-public-projections.js --sourcemap=external \
+  && bun build src/scripts/prepare-voice-samples.ts --target=bun --external sharp --outdir=dist --entry-naming=prepare-voice-samples.js --sourcemap=external \
   && bun build src/scripts/rotate-private-avatar-storage-keys.ts --target=bun --external sharp --outdir=dist --entry-naming=rotate-private-avatar-storage-keys.js --sourcemap=external \
   && bun build src/scripts/bootstrap-initial-operator.ts --target=bun --outdir=dist --entry-naming=bootstrap-initial-operator.js --sourcemap=external \
   && bun build src/scripts/preflight-auth-identities.ts --target=bun --external sharp --outdir=dist --entry-naming=preflight-auth-identities.js --sourcemap=external \
