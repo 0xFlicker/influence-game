@@ -140,4 +140,27 @@ describe("updates loader", () => {
     );
     expect(loadPostsFromDir(dir)[0]?.slug).toBe("2026-07-25-sample-slug");
   });
+
+  it("ignores non-post guide files like AGENTS.md and README.md", () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, "AGENTS.md"), "# Updates Style Guide\n", "utf8");
+    writeFileSync(join(dir, "README.md"), "# Updates README\n", "utf8");
+    writePost(
+      dir,
+      "2026-07-25-live.md",
+      'title: "Live"\ndate: 2026-07-25\nsummary: s\ntags: [play]',
+    );
+
+    expect(loadPostsFromDir(dir).map((p) => p.slug)).toEqual(["2026-07-25-live"]);
+    expect(getAllPosts(dir).map((p) => p.slug)).toEqual(["2026-07-25-live"]);
+    expect(getPostBySlug("AGENTS", dir)).toBeNull();
+    expect(getPostBySlug("README", dir)).toBeNull();
+  });
+
+  it("loads the repository updates directory without publishing AGENTS.md", () => {
+    const slugs = getAllPosts().map((p) => p.slug);
+    expect(slugs.length).toBeGreaterThan(0);
+    expect(slugs).not.toContain("AGENTS");
+    expect(getPostBySlug("AGENTS")).toBeNull();
+  });
 });
