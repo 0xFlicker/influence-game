@@ -4498,6 +4498,7 @@ export const gameAudioTracks = pgTable("game_audio_tracks", {
   readyEventSequence: integer("ready_event_sequence").notNull().default(0),
   leaseId: uuid("lease_id"),
   leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+  retryAfterAt: timestamp("retry_after_at", { withTimezone: true }),
   error: text("error"),
   createdById: text("created_by_id").references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -4539,12 +4540,14 @@ export const gameAudioClips = pgTable("game_audio_clips", {
   recipe: payloadColumn("recipe_object", "json-gzip").notNull().$type<StoredPayload<import("../services/audio-source.js").AudioClipRecipe>>(),
   activeVersionId: uuid("active_version_id"),
   attempts: integer("attempts").notNull().default(0),
+  rateLimitRetries: integer("rate_limit_retries").notNull().default(0),
   status: text("status").notNull().default("pending").$type<"pending" | "generating" | "failed" | "ready">(),
   error: text("error"),
 }, table => [
   unique("audio_clips_moment_unique").on(table.trackId, table.momentId),
   foreignKey({name:"audio_clip_active_version",columns:[table.id,table.activeVersionId],foreignColumns:[gameAudioVersions.clipId,gameAudioVersions.id]}),
   check("audio_clips_status", sql`${table.status} in ('pending','generating','failed','ready')`),
+  check("audio_clips_rate_limit_retries", sql`${table.rateLimitRetries} >= 0`),
   ...payloadChecks("game_audio_clips", { recipe: [table.recipe, "json-gzip"] }),
 ]);
 

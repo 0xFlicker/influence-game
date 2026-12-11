@@ -41,6 +41,7 @@ export interface AudioTrackRunOptions {
   backoffMs?: (attempt: number, provider: "xai" | "google", retryAfterMs?: number) => number;
   batchPollDelaySeconds?: (pollCount: number) => number;
   leaseHeartbeatIntervalMs?: number;
+  deferBackoffThresholdMs?: number;
   expectedBatchJobName?: string;
   prefetchedBatchStatus?: GeminiBatchStatusResult;
   ignoreBatchPollSchedule?: boolean;
@@ -177,11 +178,12 @@ export async function retryAudioTrack(
       track.geminiDeliveryMode === "standard" ? "google" : "xai",
       track.geminiDeliveryMode,
     );
-    await tx.update(clips).set({ status: "pending", attempts: 0, error: null }).where(and(eq(clips.trackId, trackId), sql`${clips.activeVersionId} IS NULL`));
+    await tx.update(clips).set({ status: "pending", attempts: 0, rateLimitRetries: 0, error: null }).where(and(eq(clips.trackId, trackId), sql`${clips.activeVersionId} IS NULL`));
     await tx.update(tracks).set({
       status: "queued",
       geminiDeliveryMode: nextDeliveryMode,
       geminiBatchState: null,
+      retryAfterAt: null,
       error: null,
       leaseId: null,
       leaseExpiresAt: null,
@@ -208,12 +210,21 @@ class RequeueBatchPollAudioTrack extends Error {
   }
 }
 
+class RequeueDelayedAudioTrack extends Error {
+  constructor(readonly delaySeconds: number) {
+    super(`Audio synthesis rate-limited or backing off; retrying in ${delaySeconds}s`);
+  }
+}
+
 function defaultBackoffMs(attempt: number, provider: "xai" | "google", retryAfterMs?: number): number {
-  const base = provider === "google" ? 5_000 * 3 ** attempt : 1_000 * 2 ** attempt;
-  return Math.max(base, retryAfterMs ?? 0);
+  const base = provider === "google"
+    ? Math.min(180_000, 5_000 * 3 ** attempt)
+    : Math.min(60_000, 1_000 * 2 ** attempt);
+  return Math.min(300_000, Math.max(base, retryAfterMs ?? 0));
 }
 
 const MAX_RATE_LIMIT_RETRIES_PER_CLIP = 6;
+const DEFAULT_DEFER_BACKOFF_THRESHOLD_MS = 10_000;
 
 /** One fenced track, durable dispatch intent, three bounded attempts per clip.
  * SIGTERM preemptions re-queue automatically while bounded attempts (3) and
@@ -239,6 +250,7 @@ export async function runAudioTrack(
         : sql`(${tracks.active} OR ${tracks.mode} = 'backfill')
           AND (
             (${tracks.status} = 'queued'
+              AND (${tracks.retryAfterAt} IS NULL OR ${tracks.retryAfterAt} <= now())
               AND (${tracks.geminiBatchState} IS NULL
                 OR ${tracks.geminiBatchState}->>'nextPollAt' IS NULL
                 OR (${tracks.geminiBatchState}->>'nextPollAt')::timestamptz <= now()))
@@ -246,7 +258,7 @@ export async function runAudioTrack(
           )`,
     )).orderBy(asc(tracks.createdAt)).for("update", { skipLocked: true }).limit(1);
     if (!next) return null;
-    const [claimed] = await tx.update(tracks).set({ status: "running", leaseId: crypto.randomUUID(), leaseExpiresAt: new Date(Date.now() + 300_000), updatedAt: new Date() }).where(eq(tracks.id, next.id)).returning();
+    const [claimed] = await tx.update(tracks).set({ status: "running", leaseId: crypto.randomUUID(), leaseExpiresAt: new Date(Date.now() + 300_000), retryAfterAt: null, updatedAt: new Date() }).where(eq(tracks.id, next.id)).returning();
     return claimed!;
   });
   if (!track) return false;
@@ -268,6 +280,7 @@ export async function runAudioTrack(
   };
   const backoffFor = options?.backoffMs ?? defaultBackoffMs;
   const batchPollDelayFor = options?.batchPollDelaySeconds ?? nextBatchPollDelaySeconds;
+  const deferBackoffThresholdMs = options?.deferBackoffThresholdMs ?? DEFAULT_DEFER_BACKOFF_THRESHOLD_MS;
 
   try {
     const pending = await db.select().from(clips).where(and(eq(clips.trackId, track.id), sql`${clips.activeVersionId} IS NULL`)).orderBy(asc(clips.id));
@@ -291,7 +304,7 @@ export async function runAudioTrack(
       const characters = audioCharacters(recipe.synthesisText);
       let succeeded = false;
       let attempt = clip.attempts;
-      let rateLimitRetries = 0;
+      let rateLimitRetries = clip.rateLimitRetries;
       while (attempt < 3) {
         if (signal?.aborted) throw new RequeueAbortedAudioTrack(signal.reason);
         const geminiTier = recipe.voice.provider === "google"
@@ -381,7 +394,7 @@ export async function runAudioTrack(
             }
             await tx.update(clips).set({
               status: canRetry ? "pending" : "failed",
-              ...(isUnbilledRateLimit ? { attempts: attempt } : {}),
+              ...(isUnbilledRateLimit ? { attempts: attempt, rateLimitRetries: rateLimitRetries + 1 } : {}),
               error: error instanceof Error ? error.message : "Audio generation failed",
             }).where(eq(clips.id, clip.id));
           });
@@ -392,6 +405,10 @@ export async function runAudioTrack(
             rateLimitRetries++;
           } else {
             attempt++;
+          }
+          if (delayMs >= deferBackoffThresholdMs) {
+            const delaySeconds = Math.max(1, Math.min(900, Math.ceil(delayMs / 1000)));
+            throw new RequeueDelayedAudioTrack(delaySeconds);
           }
           // Backoff is abortable and keeps the track lease alive during 429 Retry-After waits.
           const stopWaitHeartbeat = startLeaseHeartbeat();
@@ -758,12 +775,27 @@ export async function runAudioTrack(
         if (game?.status !== "completed" || prior?.id !== track.predecessorId) throw new AudioTrackConflict("Audio refresh predecessor changed");
         await tx.update(tracks).set({ active: false, updatedAt: new Date() }).where(eq(tracks.id, prior.id));
       }
-      await tx.update(tracks).set({ status: "ready", active: true, readyEventSequence: track.throughEventSequence, geminiBatchState: null, leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: null }).where(guard);
+      await tx.update(tracks).set({ status: "ready", active: true, readyEventSequence: track.throughEventSequence, geminiBatchState: null, retryAfterAt: null, leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: null }).where(guard);
       await tx.update(schema.productionRetrospectiveRetakes).set({ publishedAt: new Date() })
         .where(and(eq(schema.productionRetrospectiveRetakes.trackId, track.id), sql`${schema.productionRetrospectiveRetakes.publishedAt} IS NULL`));
     });
     await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: track.gameId });
   } catch (error) {
+    if (error instanceof RequeueDelayedAudioTrack) {
+      const retryAfterAt = new Date(Date.now() + error.delaySeconds * 1000);
+      const requeued = await db.update(tracks).set({
+        status: "queued",
+        leaseId: null,
+        leaseExpiresAt: null,
+        retryAfterAt,
+        error: null,
+        updatedAt: new Date(),
+      }).where(guard).returning({ id: tracks.id });
+      if (requeued.length > 0) {
+        fireAndForgetAsyncJob("audio_track", track.id, { delaySeconds: error.delaySeconds });
+      }
+      return true;
+    }
     if (error instanceof RequeueBatchPollAudioTrack) {
       const requeued = await db.update(tracks).set({ status: "queued", leaseId: null, leaseExpiresAt: null, error: null, updatedAt: new Date() }).where(guard).returning({ id: tracks.id });
       if (requeued.length > 0) {

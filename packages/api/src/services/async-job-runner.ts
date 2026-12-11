@@ -688,6 +688,7 @@ export async function executeAsyncJob(
           sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
             AND (
               (${schema.gameAudioTracks.status} = 'queued'
+                AND (${schema.gameAudioTracks.retryAfterAt} IS NULL OR ${schema.gameAudioTracks.retryAfterAt} <= now())
                 AND (${schema.gameAudioTracks.geminiBatchState} IS NULL
                   OR ${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt' IS NULL
                   OR (${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt')::timestamptz <= now()))
@@ -719,6 +720,20 @@ export async function executeAsyncJob(
           const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseExpiresAt) ?? 2;
           await enqueueAsyncJobIfConfigured("audio_track", activeLease.id, { delaySeconds });
         } else if (!claimed) {
+          const [delayedRetry] = await db
+            .select({
+              id: schema.gameAudioTracks.id,
+              retryAfterAt: schema.gameAudioTracks.retryAfterAt,
+            })
+            .from(schema.gameAudioTracks)
+            .where(
+              sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
+                AND ${schema.gameAudioTracks.status} = 'queued'
+                AND ${schema.gameAudioTracks.retryAfterAt} IS NOT NULL
+                AND ${schema.gameAudioTracks.retryAfterAt} > now()`,
+            )
+            .orderBy(asc(schema.gameAudioTracks.retryAfterAt))
+            .limit(1);
           const [delayedBatch] = await db
             .select({
               id: schema.gameAudioTracks.id,
@@ -733,11 +748,15 @@ export async function executeAsyncJob(
             )
             .orderBy(sql`(${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt')::timestamptz ASC`)
             .limit(1);
-          const nextPollMs = delayedBatch?.geminiBatchState?.nextPollAt
+          const retryMs = delayedRetry?.retryAfterAt ? delayedRetry.retryAfterAt.getTime() : Number.POSITIVE_INFINITY;
+          const batchMs = delayedBatch?.geminiBatchState?.nextPollAt
             ? Date.parse(delayedBatch.geminiBatchState.nextPollAt)
-            : Number.NaN;
-          if (delayedBatch && Number.isFinite(nextPollMs)) {
-            const delaySeconds = Math.max(2, Math.min(900, Math.ceil((nextPollMs - Date.now()) / 1000)));
+            : Number.POSITIVE_INFINITY;
+          if (Number.isFinite(retryMs) && retryMs <= batchMs && delayedRetry) {
+            const delaySeconds = Math.max(2, Math.min(900, Math.ceil((retryMs - Date.now()) / 1000)));
+            await enqueueAsyncJobIfConfigured("audio_track", delayedRetry.id, { delaySeconds });
+          } else if (delayedBatch && Number.isFinite(batchMs)) {
+            const delaySeconds = Math.max(2, Math.min(900, Math.ceil((batchMs - Date.now()) / 1000)));
             await enqueueAsyncJobIfConfigured("audio_track", delayedBatch.id, {
               delaySeconds,
               ...(delayedBatch.geminiBatchState?.jobName
