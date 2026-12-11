@@ -239,7 +239,7 @@ for (const viewport of VIEWPORTS) {
     const snapshotGate = new Promise<void>((resolve) => {
       releaseSnapshot = resolve;
     });
-    await page.route("**/api/public/snapshots/seasons/bundle*", async (route) => {
+    await page.route("**/api/seasons/bundle*", async (route) => {
       await snapshotGate;
       await route.fulfill({ json: seasonSnapshotBundle() });
     });
