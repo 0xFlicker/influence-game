@@ -14,7 +14,8 @@
 
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import type { ProductionAudience } from "@influence/engine/production-moments";
-import { VOICE_AUDITION_VERSION, isPlayerVoiceId } from "@influence/engine/voice-catalog";
+import { PLAYER_VOICES } from "@influence/engine/voice-catalog";
+import { voiceSampleId } from "../services/voice-samples.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { createDB, schema, type DrizzleDB } from "../db/index.js";
 import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
@@ -871,18 +872,19 @@ export async function runBackfillPublicProjections(
       .select({ id: schema.voiceSamples.id, status: schema.voiceSamples.status, audio: schema.voiceSamples.audio })
       .from(schema.voiceSamples)
       .where(eq(schema.voiceSamples.status, "ready"));
+    const voiceBySampleId = new Map(
+      PLAYER_VOICES.map((voice) => [voiceSampleId(voice.id), voice]),
+    );
     for (const sample of sampleRows) {
-      const prefix = `${VOICE_AUDITION_VERSION}:`;
-      if (!sample.id.startsWith(prefix)) continue;
-      const voice = sample.id.slice(prefix.length);
-      if (!isPlayerVoiceId(voice)) continue;
+      const voice = voiceBySampleId.get(sample.id);
+      if (!voice) continue;
       if (dryRun) {
         summary.media.voiceSamples += 1;
         continue;
       }
       try {
         if (sample.audio && typeof sample.audio === "object" && "storage" in sample.audio && sample.audio.storage === "private-payload-v1") {
-          await writeVoiceSamplePointer(VOICE_AUDITION_VERSION, voice, sample.audio, storeOptions);
+          await writeVoiceSamplePointer(voice.auditionVersion, voice.id, sample.audio, storeOptions);
           summary.media.voiceSamples += 1;
         }
       } catch (error) {

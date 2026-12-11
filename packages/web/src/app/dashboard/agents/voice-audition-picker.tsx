@@ -2,12 +2,16 @@
 import { useEffect, useRef, useState, useId } from "react";
 import {
   PLAYER_VOICES,
-  VOICE_AUDITION_VERSION,
+  voiceSamplePath,
+  type StockVoiceGender,
 } from "@influence/engine/voice-catalog";
 import { apiFetchMedia } from "@/lib/api";
 import { captureProductEvent } from "@/lib/product-analytics";
 import { AgentIssueNotice, useAgentIssue } from "./agent-issue";
 import styles from "./agent-workspace.module.css";
+
+type GenderFilter = "all" | StockVoiceGender;
+
 export function AgentVoicePicker({
   value,
   onChange,
@@ -20,6 +24,7 @@ export function AgentVoicePicker({
   const selectedVoice = PLAYER_VOICES.find((voice) => voice.id === value);
   const [open, setOpen] = useState(false),
     [query, setQuery] = useState(""),
+    [genderFilter, setGenderFilter] = useState<GenderFilter>("all"),
     [playing, setPlaying] = useState<string | null>(null);
   const [error, setError] = useAgentIssue("voice");
   const id = useId(),
@@ -70,17 +75,17 @@ export function AgentVoicePicker({
       document.removeEventListener("keydown", escape);
     };
   }, [open]);
-  async function audition(id: string) {
+  async function audition(voiceId: string) {
     stop();
-    if (playing === id) return;
-    captureProductEvent("agent_voice_audition_played", { voice_id: id });
+    if (playing === voiceId) return;
+    const voice = PLAYER_VOICES.find((option) => option.id === voiceId);
+    if (!voice) return;
+    captureProductEvent("agent_voice_audition_played", { voice_id: voiceId });
     const request = epoch.current;
-    setPlaying(id);
+    setPlaying(voiceId);
     setError(null);
     try {
-      const blob = await apiFetchMedia(
-        `/api/agent-profiles/voice-samples/${VOICE_AUDITION_VERSION}/${id}`,
-      );
+      const blob = await apiFetchMedia(voiceSamplePath(voice));
       if (request !== epoch.current) return;
       url.current = URL.createObjectURL(blob);
       const audio = new Audio(url.current);
@@ -96,6 +101,17 @@ export function AgentVoicePicker({
       }
     }
   }
+  const normalizedQuery = query.trim().toLowerCase();
+  const filteredVoices = PLAYER_VOICES.filter((voice) => {
+    if (genderFilter !== "all" && voice.gender !== genderFilter) return false;
+    if (!normalizedQuery) return true;
+    const trait = "trait" in voice ? voice.trait.toLowerCase() : "";
+    return (
+      voice.name.toLowerCase().includes(normalizedQuery)
+      || voice.gender.includes(normalizedQuery)
+      || trait.includes(normalizedQuery)
+    );
+  });
   return (
     <div ref={root} className={styles.voice}>
       <label htmlFor={id}>Voice</label>
@@ -113,7 +129,7 @@ export function AgentVoicePicker({
       >
         <span>
           {selectedVoice
-            ? `${selectedVoice.name} · ${selectedVoice.gender === "male" ? "Male" : "Female"}`
+            ? `${selectedVoice.name} · ${selectedVoice.gender === "male" ? "Male" : "Female"}${"trait" in selectedVoice ? ` · ${selectedVoice.trait}` : ""}`
             : "Automatic"}
         </span>
         <svg
@@ -145,10 +161,23 @@ export function AgentVoicePicker({
         >
           <input
             aria-label="Find a voice"
-            placeholder="Find a voice…"
+            placeholder="Find a voice or style…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
+          <div className={styles.voiceFilters} role="group" aria-label="Filter voices by gender">
+            {(["all", "female", "male"] as const).map((filter) => (
+              <button
+                key={filter}
+                type="button"
+                aria-pressed={genderFilter === filter}
+                className={genderFilter === filter ? styles.voiceFilterActive : undefined}
+                onClick={() => setGenderFilter(filter)}
+              >
+                {filter === "all" ? "All" : filter === "female" ? "Female" : "Male"}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             onClick={() => {
@@ -159,9 +188,7 @@ export function AgentVoicePicker({
           >
             Automatic
           </button>
-          {PLAYER_VOICES.filter((voice) =>
-            voice.name.toLowerCase().includes(query.toLowerCase()),
-          ).map((voice) => (
+          {filteredVoices.map((voice) => (
             <div key={voice.id} className={styles.voiceOption}>
               <button
                 type="button"
@@ -172,17 +199,28 @@ export function AgentVoicePicker({
                   setOpen(false);
                 }}
               >
-                {voice.name}{" "}
+                <span>{voice.name}</span>
                 <span className={styles.voiceGender}>
                   {voice.gender === "male" ? "Male" : "Female"}
+                  {"trait" in voice ? ` · ${voice.trait}` : ""}
                 </span>
               </button>
               <button
                 type="button"
+                className={styles.voicePlayButton}
                 aria-label={`${playing === voice.id ? "Stop" : "Play"} ${voice.name}`}
+                title={playing === voice.id ? "Stop" : "Play"}
                 onClick={() => void audition(voice.id)}
               >
-                {playing === voice.id ? "Stop" : "Play"}
+                {playing === voice.id ? (
+                  <svg width="28" height="28" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                    <rect x="3" y="3" width="10" height="10" rx="1.5" />
+                  </svg>
+                ) : (
+                  <svg width="28" height="28" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                    <path d="M4.5 2.75a.75.75 0 0 1 1.13-.65l8 4.75a.75.75 0 0 1 0 1.3l-8 4.75A.75.75 0 0 1 4.5 12.25v-9.5Z" />
+                  </svg>
+                )}
               </button>
             </div>
           ))}

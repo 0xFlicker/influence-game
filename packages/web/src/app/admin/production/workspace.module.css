@@ -8,8 +8,10 @@
 .studio button,.dialog button { min-height:34px; padding:7px 10px; border:1px solid rgb(var(--border-strong)/.7); border-radius:6px; background:rgb(var(--glass-fill)/.04); color:inherit; font:inherit; cursor:pointer; transition:background-color 160ms,border-color 160ms; }
 .studio button:hover:not(:disabled),.dialog button:hover:not(:disabled) { background:rgb(var(--glass-fill)/.09); border-color:rgb(var(--brand-silver)/.5); }
 .studio button:disabled,.dialog button:disabled { opacity:.38; cursor:not-allowed; }
-.studio button:focus-visible,.studio input:focus-visible,.dialog button:focus-visible,.dialog input:focus-visible,.timeline:focus-visible,.monitorStage:focus-visible { outline:2px solid rgb(var(--accent-rgb)); outline-offset:2px; }
-.studio input:not([type=range]):not([type=checkbox]),.dialog input:not([type=range]):not([type=checkbox]) { width:100%; min-width:0; min-height:38px; background:rgb(var(--void)); border:1px solid rgb(var(--border-strong)); border-radius:6px; padding:8px 10px; color:inherit; font:inherit; }
+.studio button:focus-visible,.studio input:focus-visible,.studio select:focus-visible,.dialog button:focus-visible,.dialog input:focus-visible,.dialog select:focus-visible,.timeline:focus-visible,.monitorStage:focus-visible { outline:2px solid rgb(var(--accent-rgb)); outline-offset:2px; }
+.studio input:not([type=range]):not([type=checkbox]),.dialog input:not([type=range]):not([type=checkbox]),.studio select,.dialog select { width:100%; min-width:0; min-height:38px; background:rgb(var(--void)); border:1px solid rgb(var(--border-strong)); border-radius:6px; padding:8px 10px; color:rgb(var(--text-primary)); font:inherit; color-scheme:dark; }
+.studio select:disabled,.dialog select:disabled { opacity:.38; cursor:not-allowed; }
+.studio select option,.dialog select option { background:rgb(var(--void)); color:rgb(var(--text-primary)); }
 .studio input[type=range],.studio input[type=checkbox],.dialog input[type=checkbox] { accent-color:rgb(var(--brand-silver)); }
 .studio .primary,.dialog .primary { background:rgb(var(--accent-rgb-strong)/.9); border-color:rgb(var(--accent-rgb)/.65); font-weight:500; }
 .commandBar { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:12px 20px; border-bottom:1px solid rgb(var(--border-active)); flex:none; }
@@ -166,6 +168,10 @@
 .cutsAudience { display:flex; flex-direction:column; align-items:flex-start; gap:10px; padding:16px; border:1px solid rgb(var(--border-active)); border-radius:8px; font-size:13px; overflow-wrap:anywhere; }
 .cutsAudience h3 { font-size:15px; font-weight:600; }
 .cutsAudience a { text-decoration:underline; text-underline-offset:3px; }
+.audioPanel { display:flex; flex-direction:column; gap:10px; }
+.audioPanel h3 { font-size:15px; font-weight:600; }
+.audioPanel p { font-size:12px; line-height:1.55; color:rgb(var(--text-secondary)); }
+.audioPanel .settingField select { max-width:340px; }
 .settingsGrid { display:grid; grid-template-columns:1fr 1fr; gap:22px 18px; }
 .settingField { display:flex; flex-direction:column; gap:8px; font-size:12px; }
 .settingField small { font-size:10px; color:rgb(var(--text-secondary)); line-height:1.5; }

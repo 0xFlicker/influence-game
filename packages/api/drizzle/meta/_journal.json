@@ -1324,6 +1324,20 @@
       "when": 1796840400000,
       "tag": "0188_upgrade_muse_ember_1_1",
       "breakpoints": true
+    },
+    {
+      "idx": 189,
+      "version": "7",
+      "when": 1796932800000,
+      "tag": "0189_gemini_tts_delivery_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 190,
+      "version": "7",
+      "when": 1796959200000,
+      "tag": "0190_audio_rate_limit_deferral",
+      "breakpoints": true
     }
   ]
 }

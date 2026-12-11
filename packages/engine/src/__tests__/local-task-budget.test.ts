@@ -443,3 +443,21 @@ test("withLocalTaskBudget gates tool-loop continuations before Round 2 dispatch 
   expect(uncertainEntry.continuationRounds).toEqual([1]);
   expect(uncertainEntry.charged).toBeCloseTo(uncertainEntry.reserved, 10);
 }));
+
+test("reserveLocalTaskAudio routes Gemini TTS reservations to googleUsd with tier-aware bounds", () => fixture(async (path, env) => {
+  const sample = "Every promise matters. Let's see who keeps theirs.";
+  await expect(
+    reserveLocalTaskAudio("gem-blocked", sample, "g", { provider: "google", serviceTier: "flex", env }),
+  ).rejects.toThrow("googleUsd allowance exhausted");
+
+  await updateLocalTaskLedger(path, ledger => {
+    ledger.limits.googleUsd = 1;
+  });
+  await reserveLocalTaskAudio("gem-flex", sample, "g", { provider: "google", serviceTier: "flex", env });
+  await reserveLocalTaskAudio("gem-std", sample, "g", { provider: "google", serviceTier: "standard", env });
+  const ledger = JSON.parse(await readFile(path, "utf8")) as LocalTaskLedger;
+  expect(ledger.entries).toHaveLength(2);
+  expect(ledger.entries[0]).toMatchObject({ id: "gem-flex", currency: "googleUsd", catalogId: "google:gemini-3.8-flash-tts" });
+  expect(ledger.entries[1]).toMatchObject({ id: "gem-std", currency: "googleUsd", catalogId: "google:gemini-3.8-flash-tts" });
+  expect(ledger.entries[1]!.reserved).toBeCloseTo(ledger.entries[0]!.reserved * 2, 10);
+}));

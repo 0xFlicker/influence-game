@@ -13,7 +13,7 @@ import { readPayload } from "../services/payload-storage.js";
 import { hasEligibleAgentContent } from "../services/agent-content-eligibility.js";
 import { isImportedSyntheticPlayer } from "../services/public-player-identity.js";
 import { agentCollectionActivity } from "../services/agent-collection-activity.js";
-import {isPlayerVoiceId,PLAYER_VOICES,VOICE_AUDITION_VERSION} from "@influence/engine/voice-catalog";
+import {PLAYER_VOICES,playerVoiceById} from "@influence/engine/voice-catalog";
 import { generationContacts } from "../services/generation-admission-error.js";
 import { randomUUID } from "node:crypto";
 import { drawAgentNameShortlist, type CharacterNaming } from "../services/generated-agent-names.js";
@@ -149,7 +149,8 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
   app.get("/api/agent-profiles/voice-samples/:version/:voice", async c => {
     const version = c.req.param("version");
     const voice = c.req.param("voice");
-    if (version!==VOICE_AUDITION_VERSION || !isPlayerVoiceId(voice)) return c.json({error:"Voice not found"},404);
+    const catalogVoice = playerVoiceById(voice);
+    if (!catalogVoice || version !== catalogVoice.auditionVersion) return c.json({error:"Voice not found"},404);
     const cachedPointer = await readVoiceSamplePointer(version, voice, storeOptions);
     if (cachedPointer) {
       c.header("Content-Type","audio/mpeg");

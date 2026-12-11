@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   AUDIO_INLINE_TAGS, AUDIO_WRAPPING_TAGS, audioDeliveryGuidance,
-  compileAudioDelivery, normalizeAudioDelivery, normalizeAudioPayload, type AudioDeliveryContext,
+  compileAudioDelivery, compileGeminiAudioDelivery, normalizeAudioDelivery, normalizeAudioPayload, type AudioDeliveryContext,
 } from "../audio-delivery";
 
 describe("audio delivery normalization", () => {
@@ -208,4 +208,40 @@ test("schema-owned paths clean nested speech without interpreting decision field
   expect(result.audioDelivery.fields.map(field => field.path)).toEqual([["thinking"], ["whispers", "0", "text"]]);
   expect(result.audioDelivery.fields[0]!.delivery.synthesisText).toBe("<lower-pitch><emphasis>Be careful.</emphasis></lower-pitch>");
   expect(result.audioDelivery.fields[1]!.delivery.context).toBe("night-speech");
+});
+
+describe("Gemini audio delivery compiler", () => {
+  test("translates inline cues to Gemini vocal bursts and folds wrappers + context into style without leaking xAI XML", () => {
+    const compiled = compileGeminiAudioDelivery(
+      "<whisper>[sigh] Stay quiet.[pause] Trust no one.[hum-tune]</whisper>",
+      "night-speech",
+    );
+    expect(compiled.cleanText).toBe(" Stay quiet. Trust no one.");
+    expect(compiled.text).toBe("<sigh> Stay quiet. <short pause> Trust no one.");
+    expect(compiled.text).not.toContain("<whisper>");
+    expect(compiled.text).not.toContain("[hum-tune]");
+    expect(compiled.style).toBe("whispering urgently");
+  });
+
+  test("maps xAI-compiled thinking and night-thinking synthesis text cleanly without duplicate pitch directions", () => {
+    const dayThought = compileAudioDelivery("Wait [chuckle] she voted for Marcus?", "thinking");
+    const geminiDay = compileGeminiAudioDelivery(dayThought.synthesisText, "thinking");
+    expect(geminiDay.text).toBe("Wait <chuckle> she voted for Marcus?");
+    expect(geminiDay.style).toBe("quiet internal monologue, slightly higher pitch");
+
+    const nightThought = compileAudioDelivery("<slow>Keep calm.[long-pause] Hold the line.</slow>", "night-thinking");
+    const geminiNight = compileGeminiAudioDelivery(nightThought.synthesisText, "night-thinking");
+    expect(geminiNight.text).toBe("Keep calm. <long pause> Hold the line.");
+    expect(geminiNight.style).toBe("hushed nighttime internal monologue, lower pitch, tense; speaking slowly");
+  });
+
+  test("keeps neutral speech style null and handles empty content safely", () => {
+    const plain = compileGeminiAudioDelivery("I vote for Sera.", "speech");
+    expect(plain.text).toBe("I vote for Sera.");
+    expect(plain.style).toBeNull();
+
+    const empty = compileGeminiAudioDelivery("  ", "thinking");
+    expect(empty.style).toBeNull();
+    expect(empty.text).toBe("  ");
+  });
 });

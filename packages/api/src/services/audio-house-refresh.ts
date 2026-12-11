@@ -1,7 +1,7 @@
 import {and, eq, inArray} from "drizzle-orm";
 import {schema, type DrizzleDB} from "../db/index.js";
 import {audioRecipe, audioSourceHash, readAudioSource} from "./audio-source.js";
-import {audioCharacters, audioEstimateUsd} from "./audio-provider.js";
+import {audioCharacters, estimateAudioClipRetryBudgetUsd, estimateAudioClipUsd} from "./audio-provider.js";
 import {AudioTrackConflict} from "./audio-tracks.js";
 import {readJson, readPayload, storeJson} from "./payload-storage.js";
 import {sha256StableJson} from "./stable-hash.js";
@@ -29,15 +29,17 @@ async function refreshState(db: DrizzleDB | Parameters<Parameters<DrizzleDB["tra
   const ids = new Set(source.lines.map(line => line.momentId));
   for (const {clip} of prior) if (!ids.has(clip.momentId) && (await readJson(clip.recipe)).speakerId !== null) throw new AudioTrackConflict("House refresh cannot remove contestant audio");
   const characters = rows.reduce((sum, row) => sum + (row.reuse ? 0 : audioCharacters(row.recipe.synthesisText)), 0);
+  const estimateUsd = rows.reduce((sum, row) => sum + (row.reuse ? 0 : estimateAudioClipUsd(audioCharacters(row.recipe.synthesisText), row.recipe.voice.provider, "flex")), 0);
+  const retryBudgetUsd = rows.reduce((sum, row) => sum + (row.reuse ? 0 : estimateAudioClipRetryBudgetUsd(audioCharacters(row.recipe.synthesisText), row.recipe.voice.provider, "flex")), 0);
   const previewHash = sha256StableJson({source, voices, trackId: track.id, rows: rows.map(row => ({recipeHash: row.recipeHash, versionId: row.reuse?.id}))});
-  return {track, source, rows, characters, previewHash};
+  return {track, source, rows, characters, estimateUsd, retryBudgetUsd, previewHash};
 }
 
 export async function previewHouseAudioRefresh(db: DrizzleDB, gameId: string) {
   const state = await refreshState(db, gameId);
   return {gameId, predecessorId: state.track.id, previewHash: state.previewHash, reuse: state.rows.filter(row => row.reuse).length,
     generate: state.rows.filter(row => !row.reuse).map(row => ({text: row.line.text, audiences: row.line.audiences})),
-    characters: state.characters, estimateUsd: audioEstimateUsd(state.characters), retryBudgetUsd: audioEstimateUsd(state.characters * 3)};
+    characters: state.characters, estimateUsd: state.estimateUsd, retryBudgetUsd: state.retryBudgetUsd};
 }
 
 export async function queueHouseAudioRefresh(db: DrizzleDB, gameId: string, previewHash: string) {
@@ -51,9 +53,9 @@ export async function queueHouseAudioRefresh(db: DrizzleDB, gameId: string, prev
       if (row.reuse) await readPayload(row.reuse.audio);
       return {...row, stored: await storeJson(row.recipe)};
     }));
-    const [track] = await tx.insert(schema.gameAudioTracks).values({gameId, mode: "backfill", predecessorId: state.track.id,
+    const [track] = await tx.insert(schema.gameAudioTracks).values({gameId, mode: "backfill", geminiDeliveryMode: "flex", predecessorId: state.track.id,
       voices: state.track.voices, manifest, throughEventSequence: state.source.throughEventSequence,
-      budgetUsd: audioEstimateUsd(state.characters * 3)}).returning();
+      budgetUsd: state.retryBudgetUsd}).returning();
     for (const row of prepared) {
       const [clip] = await tx.insert(schema.gameAudioClips).values({trackId: track!.id, momentId: row.line.momentId,
         sourceHash: audioSourceHash(row.line), recipeHash: row.recipeHash, recipe: row.stored}).returning();

@@ -2,6 +2,7 @@ import Ajv from "ajv";
 import sharp from "sharp";
 import type { DrizzleDB } from "../db/index.js";
 import { AudioTrackConflict, previewAudioTrack, queueAudioBackfill, retryAudioTrack } from "../services/audio-tracks.js";
+import { GEMINI_AUDIO_DELIVERY_MODES, type GeminiAudioDeliveryMode } from "../services/audio-provider.js";
 import { productionGame } from "../services/production-editorial-source.js";
 import { readProductionScene, readProductionScenes, type ProductionSceneAudience } from "../services/production-scenes.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
@@ -35,11 +36,13 @@ const imageRequest = { ...scene, requestId: id };
 const publicationAudience = { enum: ["public", "private"] };
 const page = { offset: integer, limit: { type: "integer", minimum: 1, maximum: 50 } };
 
+const geminiDeliveryMode = { enum: [...GEMINI_AUDIO_DELIVERY_MODES] };
+
 export const productionMediaInputs = {
   read_production_audio: object(game),
   generate_production_audio: { type: "object", oneOf: [
-    object({ ...game, action: { const: "generate" }, previewHash: hash }),
-    object({ ...game, action: { const: "retry" }, trackId: { type: "string", format: "uuid" } }),
+    object({ ...game, action: { const: "generate" }, previewHash: hash, geminiDeliveryMode }, ["gameIdOrSlug", "action", "previewHash"]),
+    object({ ...game, action: { const: "retry" }, trackId: { type: "string", format: "uuid" }, geminiDeliveryMode }, ["gameIdOrSlug", "action", "trackId"]),
   ] },
   list_production_scenes: object({ ...scenes, ...page }, ["gameIdOrSlug", "audience"]),
   read_production_scene: {
@@ -56,7 +59,16 @@ export const productionMediaInputs = {
 };
 
 const status = { status: { const: "ok" }, gameId: id };
-const track = object({ id, status: { enum: ["queued", "running", "ready", "failed"] }, active: bool, retryable: bool });
+const batchState = object({ jobName: id, state: text, submittedAt: text, lastPolledAt: text, pollCount: integer });
+const track = object({
+  id,
+  status: { enum: ["queued", "running", "ready", "failed"] },
+  active: bool,
+  retryable: bool,
+  geminiDeliveryMode,
+  batchState: nullable(batchState),
+});
+const modeEstimate = object({ estimateUsd: amount, retryBudgetUsd: amount });
 const job = object({ id, status: text, step: text, version: integer });
 const sceneSummary = object({
   key: id, previewHash: hash, sceneId: nullable(id), roomName: text, round: nullable(integer),
@@ -72,7 +84,8 @@ const output = (fields: Record<string, unknown>) => ({ type: "object", oneOf: [o
 
 export const productionMediaOutputs = {
   read_production_audio: output({
-    previewHash: hash, clipCount: integer, characters: integer, estimateUsd: amount, retryBudgetUsd: amount,
+    previewHash: hash, clipCount: integer, characters: integer, hasGeminiClips: bool, estimateUsd: amount, retryBudgetUsd: amount,
+    estimatesByMode: object({ flex: modeEstimate, batch: modeEstimate, flex_fallback: modeEstimate, standard: modeEstimate }),
     voices: { type: "object", additionalProperties: id }, tracks: { type: "array", items: track },
   }),
   generate_production_audio: output({ trackId: id }),
@@ -93,6 +106,7 @@ const inputs = new Map(productionMediaToolNames.map(name => [name, ajv.compile(p
 type MediaArgs = {
   gameIdOrSlug: string; audience: ProductionSceneAudience; sceneKey: string;
   offset?: number; limit?: number; previewHash: string; trackId: string; action?: "generate" | "retry" | "missing" | "regenerate";
+  geminiDeliveryMode?: GeminiAudioDeliveryMode;
   requestId: string; expectedVersion: number; expectedPublication: number; versionId?: string; groupIndex?: number;
   publicationAudience: "public" | "private";
 };
@@ -125,14 +139,16 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
     if (status !== "completed") throw new ReplayVisualError("Production media tools require a completed game.", "game_not_completed");
     const ok = { status: "ok", gameId };
     if (name === "read_production_audio") {
-      const { source, previewHash, characters, estimateUsd, retryBudgetUsd, existing, voices } = await previewAudioTrack(db, gameId);
-      return result({ ...ok, previewHash, clipCount: source.lines.length, characters, estimateUsd, retryBudgetUsd,
+      const { source, previewHash, characters, hasGeminiClips, estimateUsd, retryBudgetUsd, estimatesByMode, existing, voices } = await previewAudioTrack(db, gameId);
+      return result({ ...ok, previewHash, clipCount: source.lines.length, characters, hasGeminiClips, estimateUsd, retryBudgetUsd, estimatesByMode,
         voices: Object.fromEntries(Object.entries(voices).map(([speakerId, voice]) => [speakerId, voice.voiceId])),
-        tracks: existing.map(({ id, status, active, retryable }) => ({ id, status, active, retryable })) });
+        tracks: existing.map(({ id, status, active, retryable, geminiDeliveryMode: mode, batchState: batch }) => ({ id, status, active, retryable, geminiDeliveryMode: mode, batchState: batch })) });
     }
     if (name === "generate_production_audio") {
-      if (args.action === "generate") return result({ ...ok, trackId: await queueAudioBackfill(db, gameId, userId, args.previewHash) });
-      await retryAudioTrack(db, gameId, args.trackId);
+      if (args.action === "generate") {
+        return result({ ...ok, trackId: await queueAudioBackfill(db, gameId, userId, args.previewHash, { geminiDeliveryMode: args.geminiDeliveryMode }) });
+      }
+      await retryAudioTrack(db, gameId, args.trackId, { geminiDeliveryMode: args.geminiDeliveryMode });
       return result({ ...ok, trackId: args.trackId });
     }
 

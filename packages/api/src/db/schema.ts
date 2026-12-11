@@ -4485,6 +4485,8 @@ export const gameAudioTracks = pgTable("game_audio_tracks", {
   id: uuid("id").primaryKey().defaultRandom(),
   gameId: text("game_id").notNull().references(() => games.id, { onDelete: "cascade" }),
   mode: text("mode").notNull().$type<"live" | "backfill">(),
+  geminiDeliveryMode: text("gemini_delivery_mode").notNull().default("flex").$type<import("../services/audio-provider.js").GeminiAudioDeliveryMode>(),
+  geminiBatchState: jsonb("gemini_batch_state").$type<import("../services/audio-gemini-batch.js").GeminiAudioBatchState | null>(),
   status: text("status").notNull().default("queued").$type<"queued" | "running" | "failed" | "ready">(),
   active: boolean("active").notNull().default(false),
   predecessorId: uuid("predecessor_id").references(():AnyPgColumn => gameAudioTracks.id),
@@ -4496,6 +4498,7 @@ export const gameAudioTracks = pgTable("game_audio_tracks", {
   readyEventSequence: integer("ready_event_sequence").notNull().default(0),
   leaseId: uuid("lease_id"),
   leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+  retryAfterAt: timestamp("retry_after_at", { withTimezone: true }),
   error: text("error"),
   createdById: text("created_by_id").references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -4506,6 +4509,7 @@ export const gameAudioTracks = pgTable("game_audio_tracks", {
   check("audio_tracks_budget",sql`${table.budgetUsd} >= 0 and ${table.budgetUsd} < 'Infinity'::float8`),
   check("audio_tracks_characters",sql`${table.reservedCharacters} >= 0`),
   check("audio_tracks_mode", sql`${table.mode} in ('live','backfill')`),
+  check("audio_tracks_gemini_delivery_mode", sql`${table.geminiDeliveryMode} in ('flex','flex_fallback','standard','batch')`),
   check("audio_tracks_status", sql`${table.status} in ('queued','running','failed','ready')`),
   ...payloadChecks("game_audio_tracks", { voices: [table.voices, "json-gzip"], manifest: [table.manifest, "json-gzip"] }),
 ]);
@@ -4536,12 +4540,14 @@ export const gameAudioClips = pgTable("game_audio_clips", {
   recipe: payloadColumn("recipe_object", "json-gzip").notNull().$type<StoredPayload<import("../services/audio-source.js").AudioClipRecipe>>(),
   activeVersionId: uuid("active_version_id"),
   attempts: integer("attempts").notNull().default(0),
+  rateLimitRetries: integer("rate_limit_retries").notNull().default(0),
   status: text("status").notNull().default("pending").$type<"pending" | "generating" | "failed" | "ready">(),
   error: text("error"),
 }, table => [
   unique("audio_clips_moment_unique").on(table.trackId, table.momentId),
   foreignKey({name:"audio_clip_active_version",columns:[table.id,table.activeVersionId],foreignColumns:[gameAudioVersions.clipId,gameAudioVersions.id]}),
   check("audio_clips_status", sql`${table.status} in ('pending','generating','failed','ready')`),
+  check("audio_clips_rate_limit_retries", sql`${table.rateLimitRetries} >= 0`),
   ...payloadChecks("game_audio_clips", { recipe: [table.recipe, "json-gzip"] }),
 ]);
 

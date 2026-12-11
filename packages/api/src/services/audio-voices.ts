@@ -39,7 +39,7 @@ export async function freezeLiveVoices(tx:Pick<DrizzleDB,"select"|"insert">,game
   const assignments=await previewGameVoices(tx,gameId);
   await persistGameVoiceDefaults(tx,gameId,assignments);
   const voices = await storeJson(assignments);
-  await tx.insert(schema.gameAudioTracks).values({gameId,mode:"live",status:"ready",active:true,voices,budgetUsd:0});
+  await tx.insert(schema.gameAudioTracks).values({gameId,mode:"live",geminiDeliveryMode:"flex_fallback",status:"ready",active:true,voices,budgetUsd:0});
 }
 
 export async function persistGameVoiceDefaults(tx:Pick<DrizzleDB,"select"|"insert">,gameId:string,voices:Record<string,VoiceAssignment>) {

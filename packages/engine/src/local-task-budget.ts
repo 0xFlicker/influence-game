@@ -211,12 +211,48 @@ export function withLocalTaskBudget(base: ProviderExecutionHooks, env: NodeJS.Pr
   };
 }
 
+export interface LocalTaskAudioBudgetOptions {
+  provider?: "xai" | "google";
+  serviceTier?: "flex" | "standard" | "batch";
+  env?: NodeJS.ProcessEnv;
+}
+
 /** Charge every TTS dispatch, including retries and uncertain responses, in full. */
-export async function reserveLocalTaskAudio(id: string, text: string, gameId: string, env: NodeJS.ProcessEnv = process.env) {
-  const path = localTaskBudgetPath(env);
+export async function reserveLocalTaskAudio(
+  id: string,
+  text: string,
+  gameId: string,
+  envOrOptions: NodeJS.ProcessEnv | LocalTaskAudioBudgetOptions = process.env,
+) {
+  const isOptions =
+    envOrOptions !== process.env
+    && typeof envOrOptions === "object"
+    && envOrOptions !== null
+    && ("provider" in envOrOptions || "serviceTier" in envOrOptions || "env" in envOrOptions);
+  const options: LocalTaskAudioBudgetOptions = isOptions
+    ? (envOrOptions as LocalTaskAudioBudgetOptions)
+    : { env: envOrOptions as NodeJS.ProcessEnv };
+  const path = localTaskBudgetPath(options.env ?? process.env);
   if (!path) return;
+  const provider = options.provider ?? "xai";
+  const bytes = Buffer.byteLength(text);
+  if (provider === "google") {
+    // 2x conservative ceiling against Jan 1, 2027 standard/flex Gemini 3.8 Flash TTS rates.
+    const usdPerMillionBytes = options.serviceTier === "standard" ? 80 : 40;
+    const amount = (bytes * usdPerMillionBytes) / 1_000_000;
+    await reserve(path, {
+      id,
+      gameId,
+      catalogId: "google:gemini-3.8-flash-tts",
+      currency: "googleUsd",
+      reserved: amount,
+      charged: amount,
+      state: "reserved",
+    });
+    return;
+  }
   // UTF-8 bytes conservatively cover character billing, including all delivery markup.
-  const amount = Buffer.byteLength(text) * 30 / 1_000_000;
+  const amount = (bytes * 30) / 1_000_000;
   await reserve(path, { id, gameId, catalogId: "xai:tts", currency: "xaiUsd", reserved: amount, charged: amount, state: "reserved" });
 }
 

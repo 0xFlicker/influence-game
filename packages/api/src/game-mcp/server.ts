@@ -1,6 +1,6 @@
 import { listAgentGenerations, cancelAgentGeneration } from "../services/agent-generations.js";
 import { requestCharacterReference, readCharacterReference, retryCharacterReference, decideCharacterReference } from "../services/character-reference-jobs.js";
-import { PLAYER_VOICES, VOICE_AUDITION_VERSION } from "@influence/engine/voice-catalog";
+import { PLAYER_VOICES, voiceSamplePath } from "@influence/engine/voice-catalog";
 import {productionEditorial} from "../services/production-editorial.js";
 import {renderReadTools,renderReadInput,renderReadOutputs,readProductionRender} from "./render-contracts.js";
 import {renderOrderTools,renderOrderInputs,writeProductionRender} from "./render-order-contracts.js";
@@ -696,7 +696,7 @@ export class ProductionGameMcpJsonRpcServer {
       if(name === "read_agent_artwork") {requireScopes(auth,["agents:read"]);return content(await readCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId")));}
       if(name === "retry_agent_artwork") {requireScopes(auth,["agents:read","agents:write"]);return content(await retryCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId")));}
       if(name === "decide_agent_artwork") {requireScopes(auth,["agents:read","agents:write"]);if(args.decision!=="selected"&&args.decision!=="discarded")throw new Error("Choose selected or discarded");await decideCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId"),args.decision);return content({ok:true});}
-      if(name === "list_agent_voices") {requireScopes(auth,["agents:read"]);return content({voices:PLAYER_VOICES.map(voice=>({...voice,samplePath:"/api/agent-profiles/voice-samples/"+VOICE_AUDITION_VERSION+"/"+voice.id}))});}
+      if(name === "list_agent_voices") {requireScopes(auth,["agents:read"]);return content({voices:PLAYER_VOICES.map(voice=>({...voice,samplePath:voiceSamplePath(voice)}))});}
       if (name === "create_agent") {
         requireScopes(auth, ["agents:read", "agents:write"]);
         const db = this.requireManagementDb();

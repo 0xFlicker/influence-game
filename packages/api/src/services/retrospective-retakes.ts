@@ -9,7 +9,7 @@ import {readJson, readPayload, storeJson} from "./payload-storage.js";
 import {readWerewolfEvents} from "./werewolf-games.js";
 import {sha256StableJson} from "./stable-hash.js";
 import {audioRecipe, audioSourceHash} from "./audio-source.js";
-import {audioCharacters, audioEstimateUsd} from "./audio-provider.js";
+import {audioCharacters, estimateAudioClipRetryBudgetUsd, estimateAudioClipUsd} from "./audio-provider.js";
 import {AudioTrackConflict} from "./audio-tracks.js";
 import {fireAndForgetAsyncJob} from "./cloud-job-dispatcher.js";
 
@@ -72,10 +72,11 @@ export async function queueRetrospectiveRetake(db: DrizzleDB, input: {gameId: st
       return {line, recipe, prior, changed, stored: changed ? await storeJson(recipe) : prior.clip.recipe};
     }));
     const document = await storeJson(doc), manifest = await storeJson(source);
-    const characters = audioCharacters(rows.find(row => row.changed)!.recipe.synthesisText);
-    const [track] = await tx.insert(schema.gameAudioTracks).values({gameId: input.gameId, mode: "backfill", predecessorId: state.track.id,
+    const changedRow = rows.find(row => row.changed)!;
+    const characters = audioCharacters(changedRow.recipe.synthesisText);
+    const [track] = await tx.insert(schema.gameAudioTracks).values({gameId: input.gameId, mode: "backfill", geminiDeliveryMode: "flex", predecessorId: state.track.id,
       voices: state.track.voices, manifest, throughEventSequence: state.track.throughEventSequence,
-      budgetUsd: audioEstimateUsd(characters * 3), createdById: input.userId}).returning();
+      budgetUsd: estimateAudioClipRetryBudgetUsd(characters, changedRow.recipe.voice.provider, "flex"), createdById: input.userId}).returning();
     for (const row of rows) {
       const [clip] = await tx.insert(schema.gameAudioClips).values({trackId: track!.id, momentId: row.line.momentId,
         sourceHash: row.changed ? audioSourceHash(row.line) : row.prior.clip.sourceHash,
@@ -89,7 +90,7 @@ export async function queueRetrospectiveRetake(db: DrizzleDB, input: {gameId: st
     }
     const [retake] = await tx.insert(schema.productionRetrospectiveRetakes).values({gameId: input.gameId, actorId: input.actorId,
       sourceEventSequence: state.original.sequence, sourceEventHash: sha256StableJson(state.original), trackId: track!.id, document}).returning();
-    return {retakeId: retake!.id, trackId: track!.id, reusedClips: rows.length - 1, generatedClips: 1, estimateUsd: audioEstimateUsd(characters)};
+    return {retakeId: retake!.id, trackId: track!.id, reusedClips: rows.length - 1, generatedClips: 1, estimateUsd: estimateAudioClipUsd(characters, changedRow.recipe.voice.provider, "flex")};
   }).then((result) => {
     fireAndForgetAsyncJob("audio_track", result.trackId);
     return result;
