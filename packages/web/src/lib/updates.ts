@@ -14,6 +14,7 @@ export type UpdatePost = {
 };
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const NON_POST_MARKDOWN_FILES = new Set(["AGENTS.MD", "README.MD"]);
 
 /**
  * Resolve content dir for Bun tests, Next/Turbopack dev, and monorepo roots.
@@ -115,7 +116,12 @@ export function loadPostsFromDir(dir: string): UpdatePost[] {
     throw error;
   }
 
-  const mdFiles = entries.filter((name) => name.endsWith(".md")).sort();
+  const mdFiles = entries
+    .filter(
+      (name) =>
+        name.endsWith(".md") && !NON_POST_MARKDOWN_FILES.has(name.toUpperCase()),
+    )
+    .sort();
   const posts: UpdatePost[] = [];
   const seenSlugs = new Set<string>();
 
