@@ -557,15 +557,23 @@ export async function runAudioTrack(
               }
               throw new RequeueAbortedAudioTrack(error);
             }
-            if (!batchDispatched) {
-              const priorUploadRetries = batchQueue.reduce((max, { clip }) => Math.max(max, clip.rateLimitRetries), 0);
-              const canRetryUpload = error instanceof AudioProviderFailure
-                && error.retryable
-                && priorUploadRetries < MAX_RATE_LIMIT_RETRIES_PER_CLIP;
-              const uploadEvidence = await storeJson(
+            const isUncreatedRejection = !batchDispatched
+              || (error instanceof AudioProviderFailure && error.retryable && error.status === 429);
+            const isRetryableCreate5xx = batchDispatched
+              && error instanceof AudioProviderFailure
+              && error.retryable
+              && error.status !== undefined
+              && error.status >= 500;
+            if (isUncreatedRejection || isRetryableCreate5xx) {
+              const priorRateLimitRetries = batchQueue.reduce((max, { clip }) => Math.max(max, clip.rateLimitRetries), 0);
+              const maxAttemptsAfter = batchQueue.reduce((max, { clip }) => Math.max(max, clip.attempts + 1), 0);
+              const canRetrySubmission = isUncreatedRejection
+                ? (error instanceof AudioProviderFailure && error.retryable && priorRateLimitRetries < MAX_RATE_LIMIT_RETRIES_PER_CLIP)
+                : maxAttemptsAfter < 3;
+              const submissionEvidence = await storeJson(
                 error instanceof AudioProviderFailure
                   ? error.evidence
-                  : { provider: "google", mode: "batch", dispatched: false, failure: error instanceof Error ? error.message : "Gemini batch upload failed" },
+                  : { provider: "google", mode: "batch", dispatched: batchDispatched, failure: error instanceof Error ? error.message : "Gemini batch submission failed" },
               );
               const attemptIds = Object.values(attemptIdsByClipId);
               await db.transaction(async tx => {
@@ -573,28 +581,31 @@ export async function runAudioTrack(
                 if (attemptIds.length > 0) {
                   await tx.update(schema.gameAudioAttempts).set({
                     status: "failed",
-                    billableCharacters: 0,
-                    evidence: uploadEvidence,
+                    ...(isUncreatedRejection ? { billableCharacters: 0 } : {}),
+                    evidence: submissionEvidence,
                   }).where(inArray(schema.gameAudioAttempts.id, attemptIds));
                 }
-                await tx.update(tracks).set({
-                  reservedCharacters: sql`GREATEST(0, ${tracks.reservedCharacters} - ${totalChars})`,
-                  updatedAt: new Date(),
-                }).where(guard);
+                if (isUncreatedRejection) {
+                  await tx.update(tracks).set({
+                    reservedCharacters: sql`GREATEST(0, ${tracks.reservedCharacters} - ${totalChars})`,
+                    updatedAt: new Date(),
+                  }).where(guard);
+                }
                 for (const { clip } of batchQueue) {
                   await tx.update(clips).set({
-                    status: canRetryUpload ? "pending" : "failed",
-                    attempts: clip.attempts,
-                    ...(canRetryUpload ? { rateLimitRetries: clip.rateLimitRetries + 1 } : {}),
-                    error: error instanceof Error ? error.message : "Gemini batch upload failed",
+                    status: canRetrySubmission ? "pending" : "failed",
+                    ...(isUncreatedRejection ? { attempts: clip.attempts } : {}),
+                    ...(isUncreatedRejection && canRetrySubmission ? { rateLimitRetries: clip.rateLimitRetries + 1 } : {}),
+                    error: error instanceof Error ? error.message : "Gemini batch submission failed",
                   }).where(and(eq(clips.id, clip.id), sql`${clips.activeVersionId} IS NULL`));
                 }
               });
-              if (canRetryUpload) {
+              if (canRetrySubmission && error instanceof AudioProviderFailure) {
+                const retryCount = isUncreatedRejection ? priorRateLimitRetries : Math.max(0, maxAttemptsAfter - 1);
                 const retryAfterSeconds = error.retryAfterMs !== undefined ? Math.ceil(error.retryAfterMs / 1000) : 0;
-                const defaultDelay = Math.min(180, 15 * 2 ** priorUploadRetries);
+                const defaultDelay = Math.min(180, 15 * 2 ** retryCount);
                 const delaySeconds = options?.batchPollDelaySeconds
-                  ? batchPollDelayFor(priorUploadRetries + 1)
+                  ? batchPollDelayFor(retryCount + 1)
                   : Math.min(300, Math.max(defaultDelay, retryAfterSeconds));
                 throw new RequeueDelayedAudioTrack(Math.max(1, delaySeconds));
               }

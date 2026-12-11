@@ -1065,6 +1065,9 @@ test("transient pre-dispatch uploadJsonl 503 releases reservations, increments r
     },
     async createBatch() {
       createCalls++;
+      if (createCalls === 1) {
+        throw new AudioProviderFailure("Gemini batch creation failed (429)", true, { status: 429 }, { status: 429, retryAfterMs: 30_000 });
+      }
       return { name: "batches/upload-ok-1", state: "JOB_STATE_PENDING", raw: {} };
     },
     async getBatch(jobName) { return { name: jobName, state: "JOB_STATE_PENDING", raw: {} }; },
@@ -1085,11 +1088,25 @@ test("transient pre-dispatch uploadJsonl 503 releases reservations, increments r
   expect(clipAfterUpload503!.attempts).toBe(0);
   expect(clipAfterUpload503!.rateLimitRetries).toBe(1);
 
-  // Fast-forward retryAfterAt -> Pass 2 uploads and submits the batch cleanly.
+  // Pass 2: uploadJsonl succeeds, createBatch rejects with HTTP 429 -> releases unbilled reservation, increments rateLimitRetries=2, defers cleanly.
   await db.update(schema.gameAudioTracks).set({ retryAfterAt: new Date(Date.now() - 1_000) }).where(eq(schema.gameAudioTracks.id, track!.id));
-  await runAudioTrack(db, undefined, undefined, track!.id, { batchClient: flakyUploadClient, batchPollDelaySeconds: () => 0 });
+  await runAudioTrack(db, undefined, undefined, track!.id, { batchClient: flakyUploadClient });
   expect(uploadCalls).toBe(2);
   expect(createCalls).toBe(1);
+  [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+  expect(trackRow!.status).toBe("queued");
+  expect(trackRow!.reservedCharacters).toBe(0);
+  expect(trackRow!.retryAfterAt).not.toBeNull();
+  const [clipAfterCreate429] = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, clip!.id));
+  expect(clipAfterCreate429!.status).toBe("pending");
+  expect(clipAfterCreate429!.attempts).toBe(0);
+  expect(clipAfterCreate429!.rateLimitRetries).toBe(2);
+
+  // Fast-forward retryAfterAt -> Pass 3 uploads and submits the batch cleanly.
+  await db.update(schema.gameAudioTracks).set({ retryAfterAt: new Date(Date.now() - 1_000) }).where(eq(schema.gameAudioTracks.id, track!.id));
+  await runAudioTrack(db, undefined, undefined, track!.id, { batchClient: flakyUploadClient, batchPollDelaySeconds: () => 0 });
+  expect(uploadCalls).toBe(3);
+  expect(createCalls).toBe(2);
   [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
   expect(trackRow!.status).toBe("queued");
   expect(trackRow!.geminiBatchState?.jobName).toBe("batches/upload-ok-1");

@@ -221,10 +221,13 @@ export function createGeminiBatchClient(
         signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
       });
       if (!res.ok) {
+        const bodyText = (await res.text()).slice(0, 4000);
+        const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
         throw new AudioProviderFailure(
           `Gemini batch creation failed (${res.status})`,
           res.status === 429 || res.status >= 500,
-          { provider: "google", mode: "batch", status: res.status, response: (await res.text()).slice(0, 4000) },
+          { provider: "google", mode: "batch", status: res.status, response: bodyText },
+          { status: res.status, retryAfterMs },
         );
       }
       const raw = await res.json() as Record<string, unknown>;
