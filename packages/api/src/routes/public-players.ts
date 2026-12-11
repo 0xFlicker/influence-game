@@ -14,7 +14,7 @@ import {
   resolvePublicArtworkUrl,
 } from "../services/agent-draft-images.js";
 import { readAgentTransparentBodies } from "../services/agent-transparent-bodies.js";
-import { HistoryPageUnavailable, parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
+import { HistoryPageUnavailable, parseHistoryCursor } from "../services/house-participation.js";
 import { readPayload } from "../services/payload-storage.js";
 import { isValidPublicAgentId } from "../services/public-agent-profile.js";
 import {
@@ -31,7 +31,7 @@ import {
   type PublicAgentArtworkWidth,
 } from "../services/public-agent-artwork.js";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
-import { isImportedSyntheticPlayer, resolvePublicPlayer } from "../services/public-player-identity.js";
+import { isImportedSyntheticPlayer } from "../services/public-player-identity.js";
 import {
   backfillPublicAgentArtworkSourceInStore,
   deletePublicAgentArtworkDerivativeInStore,
@@ -41,14 +41,14 @@ import {
   readPublicAgentCardSnapshot,
   readPublicAgentImagePointer,
   readPublicAgentProfileSnapshot,
-  readPublicPlayerHistoryFirstPageSnapshot,
+  readPublicPlayerHistoryPageSnapshot,
   readPublicPlayerProfileSnapshot,
   writePublicAgentArtworkDerivativeInStore,
   writePublicAgentImagePointer,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 
 export interface PublicPlayerRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
@@ -101,26 +101,18 @@ export function createPublicPlayerRoutes(
     const cursor = rawCursor === undefined ? null : parseHistoryCursor(rawCursor);
     if (rawCursor !== undefined && cursor?.gameKind !== kind) return c.json({ error: "Invalid history cursor" }, 400);
     try {
-      if (rawCursor === undefined) {
-        const result = await readPublicPlayerHistoryFirstPageSnapshot(
-          db,
-          c.req.param("identifier"),
-          kind,
-          readOptions,
-        );
-        c.header(PROJECTION_HEADER, result.source);
-        c.header(DATABASE_STATE_HEADER, result.dbState);
-        if (result.status === "not_found") return c.notFound();
-        c.header("Content-Type", "application/json; charset=utf-8");
-        return c.body(result.body, 200);
-      }
-      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-      c.header(PROJECTION_HEADER, "miss");
-      c.header(DATABASE_STATE_HEADER, dbState);
-      const player = await resolvePublicPlayer(db, c.req.param("identifier"));
-      if (!player) return c.notFound();
-      const page = await readHouseParticipationPage(db, player.internalUserId, 20, cursor, kind, { publicOnly: true });
-      return c.json({ identity: player.identity, ...page });
+      const result = await readPublicPlayerHistoryPageSnapshot(
+        db,
+        c.req.param("identifier"),
+        kind,
+        cursor,
+        readOptions,
+      );
+      c.header(PROJECTION_HEADER, result.source);
+      c.header(DATABASE_STATE_HEADER, result.dbState);
+      if (result.status === "not_found") return c.notFound();
+      c.header("Content-Type", "application/json; charset=utf-8");
+      return c.body(result.body, 200);
     } catch (error) {
       if (error instanceof HistoryPageUnavailable) return c.json({ error: error.message }, 503);
       return handleWakeError(c, error);

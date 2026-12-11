@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { isSignupCampaignLinkCode, SHARE_CODE_PATTERN, SIGNUP_CAMPAIGN_CODE_PATTERN } from "@influence/engine/house-share-target";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readSignupCampaignSharePath } from "./house-share-links.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 const DAY = 86_400_000n;
@@ -50,14 +51,52 @@ async function writeBucket(tx: Transaction, rate: number, balance: bigint, now: 
     updated_ms = ${now.toString()}::bigint WHERE id = true`);
 }
 
+export interface SignupBucketState {
+  rate: number;
+  balance: string;
+  updatedMs: string;
+}
+
+export async function readSignupBucketState(db: Executor): Promise<SignupBucketState> {
+  const [stored] = await db.execute<Bucket>(sql`SELECT rate, balance, updated_ms, ${clockMs} AS now_ms
+    FROM signup_bucket WHERE id = true`);
+  if (!stored) {
+    return { rate: 25, balance: (25n * DAY).toString(), updatedMs: "0" };
+  }
+  return {
+    rate: Number(stored.rate),
+    balance: String(stored.balance),
+    updatedMs: String(stored.updated_ms),
+  };
+}
+
+export function computeSignupAvailabilityFromBucketState(
+  state: SignupBucketState,
+  nowMs = Date.now(),
+): { rate: number; available: boolean; nextAvailableAt: string | null } {
+  const observed = BigInt(Math.floor(nowMs));
+  const updated = BigInt(state.updatedMs);
+  const now = observed > updated ? observed : updated;
+  const rateBig = BigInt(state.rate);
+  const filled = BigInt(state.balance) + (now - updated) * rateBig;
+  const capacity = DAY * rateBig;
+  const balance = filled < capacity ? filled : capacity;
+  return {
+    rate: state.rate,
+    ...availability({ rate: state.rate, balance, now }),
+  };
+}
+
 export async function changeSignupRate(db: DrizzleDB, rate: number) {
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     const bucket = await readBucket(tx, true);
     const capacity = BigInt(rate) * DAY;
     const balance = bucket.balance < capacity ? bucket.balance : capacity;
     await writeBucket(tx, rate, balance, bucket.now);
     return { rate, ...availability({ ...bucket, rate, balance }) };
   });
+  await refreshPublicProjectionsBestEffort(db, { kind: "auth_settings_changed" });
+  return result;
 }
 
 export async function signupAvailability(db: Executor, campaignToken?: string) {

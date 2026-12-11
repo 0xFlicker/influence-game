@@ -24,7 +24,7 @@ import {
   readCompletedGameViewProjection,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 
 export interface VisualRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;

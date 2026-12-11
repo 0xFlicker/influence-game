@@ -28,7 +28,11 @@ import {
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { correctAwardRecipient, grantAward, revokeAward, reinstateAward, publicAgentAwards, publicAccountAwards, createAwardDefinition } from "../services/awards.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import {
+  MUTABLE_PUBLIC_CACHE_CONTROL,
+  PROJECTION_HEADER,
+  respondWithPublicProjection,
+} from "../lib/public-projection-http.js";
 
 async function refreshAwardRecipientProfile(
   db: DrizzleDB,
@@ -87,11 +91,11 @@ export function createChampionshipRoutes(db: DrizzleDB, options: ChampionshipRou
   app.get("/api/championships/:slug", async c => {
     try {
       const result = await readPublicChampionshipProjection(db, c.req.param("slug"), readOptions);
-      if (!result) return c.json({ error: "Event not found" }, 404);
-      c.header(PROJECTION_HEADER, result.source);
-      c.header(DATABASE_STATE_HEADER, result.dbState);
-      c.header("Content-Type", "application/json; charset=utf-8");
-      return c.body(result.body, 200);
+      if (!result) {
+        c.header("Cache-Control", "private, no-store");
+        return c.json({ error: "Event not found" }, 404);
+      }
+      return respondWithPublicProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
     } catch (error) {
       return handleWakeError(c, error);
     }

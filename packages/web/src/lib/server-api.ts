@@ -64,7 +64,7 @@ export async function getServerPublicSeasonBundle(
   const query = seasonSlug ? `?season=${encodeURIComponent(seasonSlug)}` : "";
   try {
     return await serverApiFetch<PublicSeasonBundle>(
-      `/api/public/snapshots/seasons/bundle${query}`,
+      `/api/seasons/bundle${query}`,
       {
         cache: "no-store",
         credentials: "omit",
@@ -81,7 +81,7 @@ export async function getServerPublicSeasonsSnapshot(
 ): Promise<SeasonIdentity[] | undefined> {
   try {
     const response = await serverApiFetch<{ schemaVersion: 1; seasons: SeasonIdentity[] }>(
-      "/api/public/snapshots/seasons",
+      "/api/seasons",
       {
         cache: "no-store",
         credentials: "omit",
@@ -99,7 +99,7 @@ export async function getServerPublicGamesOverview(
 ): Promise<ServerPublicGamesOverviewSnapshot | null> {
   try {
     return await serverApiFetch<ServerPublicGamesOverviewSnapshot>(
-      "/api/public/snapshots/games/overview",
+      "/api/public-games/overview",
       {
         cache: "no-store",
         credentials: "omit",
@@ -315,7 +315,7 @@ export function getServerEpisodePreview(
 }
 
 export function getServerPublicPostgameTrailers(): Promise<PublicPostgameTrailerIndexResponse> {
-  return serverApiFetch("/api/public/snapshots/postgame-trailers", {
+  return serverApiFetch("/api/postgame/trailers", {
     cache: "no-store",
     credentials: "omit",
   });

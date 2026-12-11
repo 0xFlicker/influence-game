@@ -20,7 +20,6 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { createPostgameMediaWorkerRoutes, postgameMediaPublicBaseUrl } from "../routes/postgame-media-worker.js";
 import { createGameResultsRoutes } from "../routes/game-results.js";
-import { createPublicSnapshotRoutes } from "../routes/public-snapshots.js";
 import { createUploadRoutes } from "../routes/upload.js";
 import {
   createMemoryPublicProjectionStore,
@@ -154,7 +153,7 @@ describe("postgame media worker routes and leases", () => {
 
     const store = createMemoryPublicProjectionStore();
     let wakeCalls = 0;
-    const snapshotsApp = createPublicSnapshotRoutes(db, {
+    const trailersApp = createGameResultsRoutes(db, {
       store,
       ensureDatabaseReady: async () => {
         wakeCalls += 1;
@@ -163,7 +162,7 @@ describe("postgame media worker routes and leases", () => {
     });
 
     // First read misses S3, wakes once, queries PostgreSQL without hydrating render snapshots, and caches.
-    const first = await snapshotsApp.request("/api/public/snapshots/postgame-trailers");
+    const first = await trailersApp.request("/api/postgame/trailers");
     expect(first.status).toBe(200);
     expect(first.headers.get("x-house-projection")).toBe("miss");
     expect(first.headers.get("x-house-db-state")).toBe("warm");
@@ -191,13 +190,13 @@ describe("postgame media worker routes and leases", () => {
     expect(body.trailers[0]?.media).not.toHaveProperty("manifest");
 
     // Second read hits S3 with zero DB wake and honors ETag 304.
-    const second = await snapshotsApp.request("/api/public/snapshots/postgame-trailers");
+    const second = await trailersApp.request("/api/postgame/trailers");
     expect(second.status).toBe(200);
     expect(second.headers.get("x-house-projection")).toBe("hit");
     expect(second.headers.get("x-house-db-state")).toBe("bypassed");
     expect(wakeCalls).toBe(1);
 
-    const notModified = await snapshotsApp.request("/api/public/snapshots/postgame-trailers", {
+    const notModified = await trailersApp.request("/api/postgame/trailers", {
       headers: { "If-None-Match": etag! },
     });
     expect(notModified.status).toBe(304);
@@ -206,7 +205,7 @@ describe("postgame media worker routes and leases", () => {
     // Hiding a game immediately refreshes the S3 trailer index snapshot.
     await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, publicGameId));
     await refreshPublicProjectionsForTransition(db, { kind: "game_hidden", gameId: publicGameId, gameSlug: "public-trailer-index" }, { store });
-    const afterHide = await snapshotsApp.request("/api/public/snapshots/postgame-trailers");
+    const afterHide = await trailersApp.request("/api/postgame/trailers");
     expect(afterHide.status).toBe(200);
     expect(afterHide.headers.get("x-house-projection")).toBe("hit");
     const afterHideBody = await afterHide.json() as { trailers: Array<{ slug: string }> };

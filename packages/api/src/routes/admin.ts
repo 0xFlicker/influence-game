@@ -1225,6 +1225,8 @@ export function createAdminRoutes(
         set: { value, updatedAt: now },
       });
 
+    await refreshPublicProjectionsBestEffort(db, { kind: "auth_settings_changed" });
+
     return c.json({ inviteRequired: body.inviteRequired });
   });
 

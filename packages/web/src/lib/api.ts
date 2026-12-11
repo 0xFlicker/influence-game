@@ -1006,11 +1006,10 @@ export interface RecentlyFinishedGame {
 }
 
 export async function listRecentlyFinishedGames(signal?: AbortSignal): Promise<RecentlyFinishedGame[]> {
-  const response = await anonymousApiFetch<{ schemaVersion: 1; games: RecentlyFinishedGame[] }>(
-    "/api/public/snapshots/games/recently-finished",
+  return anonymousApiFetch<RecentlyFinishedGame[]>(
+    "/api/games/recently-finished",
     { signal },
   );
-  return response.games;
 }
 
 export interface AdminHouseCutsSummary {
@@ -4419,7 +4418,7 @@ export function publicQueueToFreeQueueStatus(publicQueue: PublicQueueSnapshot): 
 
 export async function listPublicSeasonsSnapshot(signal?: AbortSignal): Promise<SeasonIdentity[]> {
   const response = await anonymousApiFetch<{ schemaVersion: 1; seasons: SeasonIdentity[] }>(
-    "/api/public/snapshots/seasons",
+    "/api/seasons",
     { signal },
   );
   return response.seasons;
@@ -4431,7 +4430,7 @@ export async function getPublicSeasonBundle(
 ): Promise<PublicSeasonBundle> {
   const query = seasonSlug ? `?season=${encodeURIComponent(seasonSlug)}` : "";
   return anonymousApiFetch<PublicSeasonBundle>(
-    `/api/public/snapshots/seasons/bundle${query}`,
+    `/api/seasons/bundle${query}`,
     { signal },
   );
 }

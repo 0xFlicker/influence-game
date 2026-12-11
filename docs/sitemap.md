@@ -1,6 +1,6 @@
 # Search sitemap
 
-The web app generates `/sitemap.xml` on request from the main public entry points, enabled game collections, non-draft update articles, and zero-DB S3 public snapshot endpoints (`/api/public/snapshots/seasons` and `/api/public/snapshots/postgame-trailers`). The sitemap lists the distinct Influence and Werewolf rules URLs. Each season has a dashboard link and a season-games link.
+The web app generates `/sitemap.xml` on request from the main public entry points, enabled game collections, non-draft update articles, and zero-DB S3-projected public API endpoints (`/api/seasons` and `/api/postgame/trailers`). The sitemap lists the distinct Influence and Werewolf rules URLs. Each season has a dashboard link and a season-games link.
 
 Completed, public games with a ready published House Highlights trailer are also listed at their canonical `/games/[slug]` watch page URL alongside a Google `<video:video>` entry using the stored publication timestamp, integer rounded duration, unique game-specific title and spoiler-safe description, poster thumbnail, and public MP4 URL. Unlisted, hidden, unfinished, and unpublished trailers are omitted. New seasons and newly published trailers appear via S3 public projection refreshes without a deployment; new update articles appear after the web app is rebuilt and deployed. The sitemap request fails if either public snapshot read fails, rather than publishing an incomplete sitemap. Account, admin, and other private routes are omitted.
 

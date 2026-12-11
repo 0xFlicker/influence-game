@@ -14,7 +14,7 @@ import {
   requireAuth,
   type AuthEnv,
 } from "../middleware/auth.js";
-import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
+import { databaseWakingResponse } from "../middleware/database-wake.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isInviteRequired } from "../lib/invite-codes.js";
 import {
@@ -33,7 +33,10 @@ import {
   refreshPublicProjectionsBestEffort,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import {
+  MUTABLE_PUBLIC_CACHE_CONTROL,
+  respondWithPublicProjection,
+} from "../lib/public-projection-http.js";
 
 export interface ProfileRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
@@ -171,10 +174,7 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
         ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
         ...(options.store ? { store: options.store } : {}),
       });
-      c.header(PROJECTION_HEADER, result.source);
-      c.header(DATABASE_STATE_HEADER, result.dbState);
-      c.header("Content-Type", "application/json; charset=utf-8");
-      return c.body(result.body, 200);
+      return respondWithPublicProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();

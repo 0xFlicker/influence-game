@@ -4,7 +4,7 @@ Every user-facing page in The House must load fast when Aurora PostgreSQL Server
 
 ## 1. Data-Loading Architecture
 
-- **Public snapshots & SSR first:** Public discovery and profile pages (`/`, `/seasons`, `/games`, `/games/[slug]` metadata cards, `/agents/[id]`, `/profile/[id]`, static pages) must render immediately from SSR + S3-backed public projections (`/api/public/snapshots/*`, `/api/public/agents/:id{,/card,/art}`, `/api/players/:id`) without waking PostgreSQL on cache hit.
+- **Public projections & SSR first:** Public discovery and profile pages (`/`, `/seasons`, `/games`, `/games/[slug]` metadata cards, `/agents/[id]`, `/profile/[id]`, static pages) must render immediately from SSR + S3-backed canonical public APIs (`/api/seasons{,/bundle}`, `/api/public-games/{overview,page,preview}`, `/api/games/recently-finished`, `/api/postgame/trailers`, `/api/championships/:slug`, `/api/leaderboard`, `/api/public/agents/:id{,/card,/art}`, `/api/players/:id`) without waking PostgreSQL on cache hit.
 - **Segment user-scoped hydration:** Hydrate authenticated data asynchronously inside pre-reserved slots without blocking or hiding rendered public content.
 - **No idle background polling:** Never add `setInterval` or TanStack `refetchInterval` loops on idle pages — continuous requests prevent Aurora Serverless v2 from auto-pausing to `0.0 ACU`. Poll only during active jobs, live matches, or waiting lobbies (`refetchIntervalInBackground: false`).
 - **No browser-storage API caching:** Never cache API payloads in `localStorage` or `sessionStorage`; use S3 projections, HTTP `Cache-Control`/`ETag`, and CloudFront caching.

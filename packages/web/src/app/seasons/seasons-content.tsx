@@ -39,9 +39,9 @@ const ChampionshipEventView = dynamic(() => import("@/app/events/championship-vi
 
 export interface SeasonsContentProps {
   /**
-   * Optional SSR snapshot bundle from `/api/public/snapshots/seasons/bundle`.
+   * Optional SSR snapshot bundle from `/api/seasons/bundle`.
    * - Object: instant SSR render with zero client fetches for anonymous visitors.
-   * - `null`: snapshot mode enabled after an SSR cache-miss timeout; client loads via `/api/public/snapshots/seasons/bundle`.
+   * - `null`: snapshot mode enabled after an SSR cache-miss timeout; client loads via `/api/seasons/bundle`.
    * - `undefined`: direct client mount (legacy/test fallback).
    */
   initialBundle?: PublicSeasonBundle | null;

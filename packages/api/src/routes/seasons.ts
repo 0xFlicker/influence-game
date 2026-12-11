@@ -1,6 +1,7 @@
 import { previewSeasonAwards, reconcileSeasonAwards } from "../services/season-awards.js";
 import { Hono, type Context } from "hono";
-import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
+import { eq, or } from "drizzle-orm";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isPostgresUniqueViolation } from "../lib/postgres-errors.js";
 import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
@@ -23,24 +24,66 @@ import {
   updateSeasonModelManifest,
 } from "../services/seasons.js";
 import {
+  buildAndWriteCompletedGameViewProjection,
   isValidProjectionSlug,
+  readCompletedGameViewProjection,
   readPublicSeasonBundleSnapshot,
   readPublicSeasonsIndexSnapshot,
   refreshPublicProjectionsBestEffort,
+  refreshSeasonReceiptTotalsProjection,
+  tryReadPublicSeasonBundleFromStore,
+  tryReadSeasonReceiptTotalsFromStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import { isViewerGame } from "../services/game-visibility.js";
+import {
+  MUTABLE_PUBLIC_CACHE_CONTROL,
+  PROJECTION_HEADER,
+  respondWithPublicProjection,
+} from "../lib/public-projection-http.js";
 
 export interface SeasonRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   onDatabaseWakeFailure?: () => void;
+  now?: () => Date;
   store?: PublicProjectionStore;
+}
+
+export type CompletedSeasonReceiptsProjection =
+  | {
+      seasonId: string;
+      seasonSlug: string;
+      data: NonNullable<Awaited<ReturnType<typeof getPublicGameCompetitionReceipts>>>;
+    }
+  | null;
+
+export async function buildCompletedSeasonReceiptsProjection(
+  db: DrizzleDB,
+  game: Pick<typeof schema.games.$inferSelect, "id" | "config" | "hiddenAt" | "seasonId">,
+): Promise<{ payload: CompletedSeasonReceiptsProjection; shouldCache: boolean }> {
+  if (!game.seasonId) {
+    return { payload: null, shouldCache: true };
+  }
+  const result = await getPublicGameCompetitionReceipts(db, game.seasonId, game.id, game);
+  if (!result) {
+    return { payload: null, shouldCache: true };
+  }
+  return {
+    payload: {
+      seasonId: result.season.id,
+      seasonSlug: result.season.slug,
+      data: result,
+    },
+    shouldCache: true,
+  };
 }
 
 export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
+  const storeOptions = options.store ? { store: options.store } : {};
   const readOptions = {
     ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+    ...(options.now ? { now: options.now } : {}),
     ...(options.store ? { store: options.store } : {}),
   };
   const handleWakeError = (c: Context, error: unknown): Response => {
@@ -54,12 +97,17 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
   app.get("/api/seasons", async (c) => {
     try {
       const result = await readPublicSeasonsIndexSnapshot(db, readOptions);
-      c.header(PROJECTION_HEADER, result.source);
-      c.header(DATABASE_STATE_HEADER, result.dbState);
-      return c.json({
-        schemaVersion: 1,
-        seasons: result.data.seasons,
-      });
+      return respondWithPublicProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
+  });
+
+  app.get("/api/seasons/bundle", async (c) => {
+    try {
+      const requestedSlug = c.req.query("season") ?? null;
+      const result = await readPublicSeasonBundleSnapshot(db, requestedSlug, readOptions);
+      return respondWithPublicProjection(c, result, MUTABLE_PUBLIC_CACHE_CONTROL);
     } catch (error) {
       return handleWakeError(c, error);
     }
@@ -90,12 +138,101 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
   });
 
   app.get("/api/seasons/:seasonIdOrSlug/games/:gameIdOrSlug/receipts", async (c) => {
-    const result = await getPublicGameCompetitionReceipts(
-      db,
-      c.req.param("seasonIdOrSlug"),
-      c.req.param("gameIdOrSlug"),
-    );
-    return result ? c.json({ schemaVersion: 2, ...result }) : c.json({ error: "Season or game not found" }, 404);
+    const seasonIdOrSlug = c.req.param("seasonIdOrSlug").trim();
+    const gameIdOrSlug = c.req.param("gameIdOrSlug").trim();
+    try {
+      const cached = await readCompletedGameViewProjection<CompletedSeasonReceiptsProjection>(
+        gameIdOrSlug,
+        "season-receipts",
+        storeOptions,
+      );
+      if (cached) {
+        if (cached.payload === null) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json({ error: "Season or game not found" }, 404);
+        }
+        const matchesSeason =
+          cached.payload.seasonId === seasonIdOrSlug || cached.payload.seasonSlug === seasonIdOrSlug;
+        if (!matchesSeason) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json({ error: "Season or game not found" }, 404);
+        }
+        // Finalized seasons have immutable seasonTotalPoints; active/closing seasons
+        // overlay live full-scope eligible receipt totals (including any hidden or
+        // unlisted rated games) from S3 without waking PostgreSQL.
+        if (cached.payload.data.season.finalizedAt) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json({ schemaVersion: 2, ...cached.payload.data });
+        }
+        if (isValidProjectionSlug(cached.payload.seasonSlug)) {
+          const [bundle, receiptTotals] = await Promise.all([
+            tryReadPublicSeasonBundleFromStore(cached.payload.seasonSlug, storeOptions),
+            tryReadSeasonReceiptTotalsFromStore(cached.payload.seasonSlug, storeOptions),
+          ]);
+          if (
+            bundle?.dashboard?.season.id === cached.payload.seasonId
+            && receiptTotals?.seasonId === cached.payload.seasonId
+          ) {
+            const refreshedReceipts = cached.payload.data.receipts.map((receipt) => ({
+              ...receipt,
+              seasonTotalPoints: receiptTotals.totalsByAgent[receipt.agentId] ?? 0,
+            }));
+            c.header(PROJECTION_HEADER, "hit");
+            c.header(DATABASE_STATE_HEADER, "bypassed");
+            return c.json({
+              schemaVersion: 2,
+              season: bundle.dashboard.season,
+              receipts: refreshedReceipts,
+            });
+          }
+        }
+      }
+
+      const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+      c.header(PROJECTION_HEADER, "miss");
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const [game] = await db
+        .select({
+          id: schema.games.id,
+          slug: schema.games.slug,
+          gameKind: schema.games.gameKind,
+          status: schema.games.status,
+          hiddenAt: schema.games.hiddenAt,
+          config: schema.games.config,
+          seasonId: schema.games.seasonId,
+        })
+        .from(schema.games)
+        .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
+        .limit(1);
+      if (game && isViewerGame(game) && game.status === "completed") {
+        const built = await buildAndWriteCompletedGameViewProjection(
+          db,
+          game,
+          "season-receipts",
+          (readDb) => buildCompletedSeasonReceiptsProjection(readDb as DrizzleDB, game),
+          storeOptions,
+        );
+        if (built && !built.data.season.finalizedAt && isValidProjectionSlug(built.seasonSlug)) {
+          await refreshSeasonReceiptTotalsProjection(db, built.seasonId, built.seasonSlug, storeOptions);
+        }
+        if (built && (built.seasonId === seasonIdOrSlug || built.seasonSlug === seasonIdOrSlug)) {
+          return c.json({ schemaVersion: 2, ...built.data });
+        }
+        return c.json({ error: "Season or game not found" }, 404);
+      }
+
+      const result = await getPublicGameCompetitionReceipts(
+        db,
+        seasonIdOrSlug,
+        gameIdOrSlug,
+      );
+      return result ? c.json({ schemaVersion: 2, ...result }) : c.json({ error: "Season or game not found" }, 404);
+    } catch (error) {
+      return handleWakeError(c, error);
+    }
   });
 
   app.get("/api/seasons/:seasonIdOrSlug/games", async c => {

@@ -2,6 +2,11 @@ import { loadPayloads, storeFields } from "./payload-storage.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
+import {
+  readCloudAnonymousAllowance,
+  recordCloudAnonymousGlobalAdmission,
+  syncCloudAnonymousAllowance,
+} from "../lib/aws-dynamodb-rate-limits.js";
 import { GenerationAdmissionError } from "./generation-admission-error.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { textProviderAttempts, type TextProviderAttempt } from "./text-provider-attempts.js";
@@ -14,6 +19,8 @@ export class AnonymousPoolBusyError extends GenerationAdmissionError {
 
 /** Cookie identities are opaque browser identities, not verified people. */
 export async function readAnonymousAllowance(db: DrizzleDB, visitorHash: string) {
+  const cloud = await readCloudAnonymousAllowance(visitorHash);
+  if (cloud) return cloud;
   const rows = await db.select({ state: schema.anonymousTextOperations.state })
     .from(schema.anonymousTextOperations).where(eq(schema.anonymousTextOperations.visitorHash, visitorHash));
   return { used: rows.some(row => row.state !== "failed") };
@@ -55,6 +62,10 @@ export async function runAnonymousText<T>(db: DrizzleDB, input: {
     return { replay: false as const, id };
   });
   if (admission.replay) return admission.value;
+  await Promise.all([
+    syncCloudAnonymousAllowance(input.visitorHash, true).catch(() => {}),
+    recordCloudAnonymousGlobalAdmission(60_000).catch(() => {}),
+  ]);
   const attempts = textProviderAttempts(2, async usage => {
     await db.update(table).set(usage).where(eq(table.id, admission.id));
   });
@@ -65,6 +76,9 @@ export async function runAnonymousText<T>(db: DrizzleDB, input: {
   } catch (error) {
     const state = attempts.uncertain ? "uncertain" : "failed";
     await db.update(table).set(await storeFields({ state, completedAt: state === "failed" ? sql`clock_timestamp()` : null }, {"result":"json-gzip"})).where(eq(table.id, admission.id));
+    if (state === "failed") {
+      await syncCloudAnonymousAllowance(input.visitorHash, false).catch(() => {});
+    }
     throw error;
   }
 }

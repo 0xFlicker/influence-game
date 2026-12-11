@@ -25,7 +25,7 @@ test("overview snapshot hydrates all shelves in one zero-DB read without per-she
     const url = new URL(String(input));
     requests.push(url.pathname);
     expect(init?.credentials).toBe("omit");
-    if (url.pathname === "/api/public/snapshots/games/overview") {
+    if (url.pathname === "/api/public-games/overview") {
       return Promise.resolve(Response.json({
         schemaVersion: 1,
         generatedAt: "2026-12-06T00:00:00.000Z",
@@ -42,7 +42,7 @@ test("overview snapshot hydrates all shelves in one zero-DB read without per-she
   }, { preconnect: originalFetch.preconnect }) as typeof fetch;
 
   const element = await PagedGamesInitial();
-  expect(requests).toEqual(["/api/public/snapshots/games/overview"]);
+  expect(requests).toEqual(["/api/public-games/overview"]);
   expect(element.props.initialSeasons).toEqual([activeSeason]);
   const pages = element.props.initialOverview as Record<string, Promise<{ items: unknown[] } | undefined>>;
   expect(Object.keys(pages)).toHaveLength(4);
@@ -56,7 +56,7 @@ test("independent shelf reads start before seasons when overview snapshot is una
   globalThis.fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     expect(init?.credentials).toBe("omit");
-    if (url.pathname === "/api/public/snapshots/games/overview") {
+    if (url.pathname === "/api/public-games/overview") {
       return Promise.resolve(Response.json({ error: "Unavailable" }, { status: 503 }));
     }
     if (url.pathname === "/api/seasons") return seasons.promise;

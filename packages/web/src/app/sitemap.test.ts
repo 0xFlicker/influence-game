@@ -70,11 +70,11 @@ function mockSitemapEndpoints(options: {
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     expect(init?.credentials).toBe("omit");
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-    if (url.pathname === "/api/public/snapshots/seasons") {
+    if (url.pathname === "/api/seasons") {
       if (typeof options.seasons === "function") return options.seasons();
       return options.seasons ?? Response.json({ seasons: [{ slug: "season-0" }, { slug: "a season" }] });
     }
-    if (url.pathname === "/api/public/snapshots/postgame-trailers") {
+    if (url.pathname === "/api/postgame/trailers") {
       if (typeof options.trailers === "function") return options.trailers();
       return options.trailers ?? defaultTrailers();
     }

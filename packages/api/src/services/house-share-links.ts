@@ -3,16 +3,34 @@ import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { isSignupCampaignLanding, parseHouseShareTarget, SHARE_CODE_PATTERN, type HouseShareTarget, type SignupCampaignLanding } from "@influence/engine/house-share-target";
 import { uuid } from "@influence/engine/operational-errors";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { consumeCloudMultiFixedWindowRateLimits } from "../lib/aws-dynamodb-rate-limits.js";
 import { isViewerGame } from "./game-visibility.js";
 import { readPublicAgentIdentity } from "./public-agent-profile.js";
 import { resolvePublicPlayer } from "./public-player-identity.js";
 
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const CAMPAIGN_PATH_PREFIX = "/_signup-campaign/";
-export class ShareRateLimitError extends Error {}
+export class ShareRateLimitError extends Error {
+  constructor(message: string, public readonly retryAfterSeconds = 60) {
+    super(message);
+  }
+}
 
-/** Row locks make admission atomic across all API instances. No daily quota. */
+/** Atomic admission across all API instances (DynamoDB in AWS, Postgres row locks locally). No daily quota. */
 export async function admitShareCreation(db: DrizzleDB, visitor: string, source: string) {
+  const cloudResult = await consumeCloudMultiFixedWindowRateLimits([
+    { key: `share:source:${source}`, limit: 6000, windowMs: 60_000 },
+    { key: `share:visitor:${visitor}`, limit: 120, windowMs: 60_000 },
+  ]);
+  if (cloudResult) {
+    if (!cloudResult.allowed) {
+      throw new ShareRateLimitError(
+        "Too many share requests. Try again in a minute.",
+        cloudResult.retryAfterSeconds,
+      );
+    }
+    return;
+  }
   await db.transaction(async tx => {
     await tx.execute(sql`DELETE FROM house_share_rate_limits WHERE reset_at < now()`);
     for (const [key, limit] of [[`source:${source}`, 6000], [`visitor:${visitor}`, 120]] as const) {

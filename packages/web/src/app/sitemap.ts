@@ -19,7 +19,7 @@ export const dynamic = "force-dynamic";
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const [data, trailerData] = await Promise.all([
-    serverApiFetch<unknown>("/api/public/snapshots/seasons", {
+    serverApiFetch<unknown>("/api/seasons", {
       cache: "no-store",
       credentials: "omit",
     }),

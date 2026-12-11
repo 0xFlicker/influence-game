@@ -11,7 +11,7 @@ import {
   type CompletedGameViewName,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { PROJECTION_HEADER } from "./public-snapshots.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import type { ProductionAudience } from "@influence/engine/production-moments";
 import type { PublishedAudioTrack } from "@influence/engine/audio-track";
 

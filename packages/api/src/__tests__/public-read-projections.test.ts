@@ -8,10 +8,13 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, DATABASE_WAKING_ERROR_CODE } from "../middleware/database-wake.js";
+import { Hono } from "hono";
 import { createEpisodeRoutes } from "../routes/episodes.js";
 import { createGameEntryRoutes } from "../routes/game-entries.js";
 import { createGameRoutes } from "../routes/games.js";
-import { createPublicSnapshotRoutes, PROJECTION_HEADER } from "../routes/public-snapshots.js";
+import { createPublicGamesPageRoutes } from "../routes/public-games-page.js";
+import { createSeasonRoutes } from "../routes/seasons.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import {
   flushPendingCloudDispatches,
@@ -127,13 +130,30 @@ function throwingDbProxy(): DrizzleDB {
   });
 }
 
-describe("S3 public read projections & /api/public/snapshots/* routes", () => {
+function mountUnifiedPublicRoutes(
+  targetDb: DrizzleDB,
+  opts: {
+    store: PublicProjectionStore;
+    now?: () => Date;
+    ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+    onDatabaseWakeFailure?: () => void;
+  },
+) {
+  const app = new Hono();
+  app.route("/", createSeasonRoutes(targetDb, opts));
+  app.route("/", createPublicGamesPageRoutes(targetDb, opts));
+  app.route("/", createGameEntryRoutes(targetDb, opts));
+  app.route("/", createGameRoutes(targetDb, opts));
+  return app;
+}
+
+describe("S3 public read projections & unified canonical public routes", () => {
   test("serves season bundle, games overview, recently-finished, and completed entry with 0 DB queries on cache hit", async () => {
     await seedSeasonAndGames();
     let wakeCalls = 0;
     let currentClock = new Date("2026-12-06T12:00:00.000Z");
 
-    const app = createPublicSnapshotRoutes(db, {
+    const app = mountUnifiedPublicRoutes(db, {
       store,
       now: () => currentClock,
       ensureDatabaseReady: async () => {
@@ -143,7 +163,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
     });
 
     // 1. Cold misses wake DB once per uncached projection and backfill storage.
-    const missBundle = await app.request("http://localhost/api/public/snapshots/seasons/bundle");
+    const missBundle = await app.request("http://localhost/api/seasons/bundle");
     expect(missBundle.status).toBe(200);
     expect(missBundle.headers.get(PROJECTION_HEADER)).toBe("miss");
     expect(missBundle.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
@@ -157,7 +177,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
     expect(bundleBody.publicQueue.acceptingSeasonId).toBe("season-1");
     expect(wakeCalls).toBe(1);
 
-    const missOverview = await app.request("http://localhost/api/public/snapshots/games/overview");
+    const missOverview = await app.request("http://localhost/api/public-games/overview");
     expect(missOverview.status).toBe(200);
     expect(missOverview.headers.get(PROJECTION_HEADER)).toBe("miss");
     const overviewBody = (await missOverview.json()) as {
@@ -168,29 +188,27 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
     expect(Object.keys(overviewBody.pages).length).toBeGreaterThanOrEqual(2);
 
     const missRecent = await app.request(
-      "http://localhost/api/public/snapshots/games/recently-finished",
+      "http://localhost/api/games/recently-finished",
     );
     expect(missRecent.status).toBe(200);
     expect(missRecent.headers.get(PROJECTION_HEADER)).toBe("miss");
-    const recentBody = (await missRecent.json()) as {
-      games: Array<{ slug: string; title: string }>;
-    };
-    expect(recentBody.games).toHaveLength(1);
-    expect(recentBody.games[0]).toMatchObject({
+    expect(missRecent.headers.get("Cache-Control")).toContain("s-maxage=60");
+    const recentBody = (await missRecent.json()) as Array<{ slug: string; title: string }>;
+    expect(recentBody).toHaveLength(1);
+    expect(recentBody[0]).toMatchObject({
       slug: "crimson-crown",
       title: "The Crimson Crown",
     });
 
     const missEntry = await app.request(
-      "http://localhost/api/public/snapshots/games/crimson-crown/entry",
+      "http://localhost/api/game-entries/crimson-crown/card?view=metadata",
     );
     expect(missEntry.status).toBe(200);
     expect(missEntry.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(missEntry.headers.get("Cache-Control")).toContain("s-maxage=3600");
 
     // 2. Now replace DB with a throwing proxy and verify EVERY cached route executes 0 DB queries and 0 wakes.
     const wakeBeforeHits = wakeCalls;
-    const zeroDbApp = createPublicSnapshotRoutes(throwingDbProxy(), {
+    const zeroDbApp = mountUnifiedPublicRoutes(throwingDbProxy(), {
       store,
       now: () => currentClock,
       ensureDatabaseReady: async () => {
@@ -206,7 +224,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
     });
 
     const hitBundle = await zeroDbApp.request(
-      "http://localhost/api/public/snapshots/seasons/bundle",
+      "http://localhost/api/seasons/bundle",
     );
     expect(hitBundle.status).toBe(200);
     expect(hitBundle.headers.get(PROJECTION_HEADER)).toBe("hit");
@@ -215,7 +233,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
 
     // Conditional 304 Not Modified on matching ETag (including weak ETag).
     const notModified = await zeroDbApp.request(
-      "http://localhost/api/public/snapshots/seasons/bundle",
+      "http://localhost/api/seasons/bundle",
       { headers: { "If-None-Match": `W/${missEtag}` } },
     );
     expect(notModified.status).toBe(304);
@@ -225,7 +243,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
     // Clock-derived draw timestamps refresh automatically on cache hits without touching DB.
     currentClock = new Date("2026-12-14T12:00:00.000Z");
     const laterHitBundle = await zeroDbApp.request(
-      "http://localhost/api/public/snapshots/seasons/bundle",
+      "http://localhost/api/seasons/bundle",
     );
     expect(laterHitBundle.status).toBe(200);
     const laterBody = (await laterHitBundle.json()) as PublicSeasonBundleSnapshot;
@@ -234,19 +252,19 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
 
     // Overview, recently-finished, completed entry, and social metadata card all hit S3 with 0 DB queries.
     const hitOverview = await zeroDbApp.request(
-      "http://localhost/api/public/snapshots/games/overview",
+      "http://localhost/api/public-games/overview",
     );
     expect(hitOverview.status).toBe(200);
     expect(hitOverview.headers.get(PROJECTION_HEADER)).toBe("hit");
 
     const hitRecent = await zeroDbApp.request(
-      "http://localhost/api/public/snapshots/games/recently-finished",
+      "http://localhost/api/games/recently-finished",
     );
     expect(hitRecent.status).toBe(200);
     expect(hitRecent.headers.get(PROJECTION_HEADER)).toBe("hit");
 
     const hitEntry = await zeroDbApp.request(
-      "http://localhost/api/public/snapshots/games/crimson-crown/entry",
+      "http://localhost/api/game-entries/crimson-crown",
     );
     expect(hitEntry.status).toBe(200);
     expect(hitEntry.headers.get(PROJECTION_HEADER)).toBe("hit");
@@ -268,18 +286,18 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
 
   test("never caches waiting or unlisted games, purges hidden games immediately, and prevents unknown-slug key pollution", async () => {
     await seedSeasonAndGames();
-    const app = createPublicSnapshotRoutes(db, { store });
+    const app = mountUnifiedPublicRoutes(db, { store });
 
     // Waiting and unlisted games return private, no-store and are NOT stored in S3.
     const openEntry = await app.request(
-      "http://localhost/api/public/snapshots/games/open-table/entry",
+      "http://localhost/api/game-entries/open-table/card?view=metadata",
     );
     expect(openEntry.status).toBe(200);
     expect(openEntry.headers.get("Cache-Control")).toBe("private, no-store");
     expect(store.keys()).not.toContain(PROJECTION_KEYS.completedGameEntry("open-table"));
 
     const unlistedEntry = await app.request(
-      "http://localhost/api/public/snapshots/games/secret-table/entry",
+      "http://localhost/api/game-entries/secret-table/card?view=metadata",
     );
     expect(unlistedEntry.status).toBe(200);
     expect(unlistedEntry.headers.get("Cache-Control")).toBe("private, no-store");
@@ -287,7 +305,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
 
     // Unknown season slug falls back to default season without polluting S3 with garbage keys.
     const bogusSeason = await app.request(
-      "http://localhost/api/public/snapshots/seasons/bundle?season=bot-junk-slug",
+      "http://localhost/api/seasons/bundle?season=bot-junk-slug",
     );
     expect(bogusSeason.status).toBe(200);
     expect(((await bogusSeason.json()) as PublicSeasonBundleSnapshot).selectedSlug).toBe(
@@ -297,7 +315,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
 
     // Cache completed public game, then hide it and verify immediate purge.
     const completedBefore = await app.request(
-      "http://localhost/api/public/snapshots/games/crimson-crown/entry",
+      "http://localhost/api/game-entries/crimson-crown/card?view=metadata",
     );
     expect(completedBefore.status).toBe(200);
     expect(store.keys()).toContain(PROJECTION_KEYS.completedGameEntry("crimson-crown"));
@@ -314,14 +332,14 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
 
     expect(store.keys()).not.toContain(PROJECTION_KEYS.completedGameEntry("crimson-crown"));
     const afterHide = await app.request(
-      "http://localhost/api/public/snapshots/games/crimson-crown/entry",
+      "http://localhost/api/game-entries/crimson-crown/card?view=metadata",
     );
     expect(afterHide.status).toBe(404);
 
     const recentAfterHide = (await (
-      await app.request("http://localhost/api/public/snapshots/games/recently-finished")
-    ).json()) as { games: unknown[] };
-    expect(recentAfterHide.games).toHaveLength(0);
+      await app.request("http://localhost/api/games/recently-finished")
+    ).json()) as unknown[];
+    expect(recentAfterHide).toHaveLength(0);
   });
 
   test("invalidates cached season bundle automatically once a scheduled admission boundary passes", async () => {
@@ -337,16 +355,16 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
     });
 
     let now = new Date("2026-12-06T14:00:00.000Z");
-    const app = createPublicSnapshotRoutes(db, { store, now: () => now });
+    const app = mountUnifiedPublicRoutes(db, { store, now: () => now });
 
-    const beforeOpen = await app.request("http://localhost/api/public/snapshots/seasons/bundle");
+    const beforeOpen = await app.request("http://localhost/api/seasons/bundle");
     const beforeBody = (await beforeOpen.json()) as PublicSeasonBundleSnapshot;
     expect(beforeBody.publicQueue.acceptingSeasonId).toBeNull();
     expect(beforeBody.admissionBoundaryAt).toBe("2026-12-06T15:00:00.000Z");
 
     // Advance past admissionStartsAt: snapshot expires automatically and rebuilds with acceptingSeasonId set.
     now = new Date("2026-12-06T15:01:00.000Z");
-    const afterOpen = await app.request("http://localhost/api/public/snapshots/seasons/bundle");
+    const afterOpen = await app.request("http://localhost/api/seasons/bundle");
     expect(afterOpen.headers.get(PROJECTION_HEADER)).toBe("miss");
     const afterBody = (await afterOpen.json()) as PublicSeasonBundleSnapshot;
     expect(afterBody.publicQueue.acceptingSeasonId).toBe("season-scheduled");
@@ -355,7 +373,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
 
   test("returns structured 503 database_waking on transient DB wake failure during cache miss", async () => {
     let invalidated = 0;
-    const app = createPublicSnapshotRoutes(db, {
+    const app = mountUnifiedPublicRoutes(db, {
       store,
       ensureDatabaseReady: async () => {
         throw Object.assign(new Error("the database system is starting up"), { code: "57P03" });
@@ -365,7 +383,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
       },
     });
 
-    const res = await app.request("http://localhost/api/public/snapshots/seasons/bundle");
+    const res = await app.request("http://localhost/api/seasons/bundle");
     expect(res.status).toBe(503);
     expect(res.headers.get("Cache-Control")).toBe("no-store");
     expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("waking");
@@ -548,13 +566,13 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
         "Content-Type": "application/json",
       };
 
-      const snapshotsApp = createPublicSnapshotRoutes(db, { store });
+      const unifiedApp = mountUnifiedPublicRoutes(db, { store });
       const gamesApp = createGameRoutes(db);
       const episodesApp = createEpisodeRoutes(db);
 
       // 1. Prime cached overview & completed entry snapshots.
       const initialOverview = (await (
-        await snapshotsApp.request("http://localhost/api/public/snapshots/games/overview")
+        await unifiedApp.request("http://localhost/api/public-games/overview")
       ).json()) as {
         pages: Record<
           string,
@@ -576,7 +594,7 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
       ).toHaveLength(0);
 
       const initialEntry = (await (
-        await snapshotsApp.request("http://localhost/api/public/snapshots/games/crimson-crown/entry")
+        await unifiedApp.request("http://localhost/api/game-entries/crimson-crown/card?view=metadata")
       ).json()) as { title: string; description: string };
       expect(initialEntry.title).toBe("The Crimson Crown");
 
@@ -587,9 +605,9 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
       });
       expect(fillRes.status).toBe(200);
 
-      const zeroDbSnapshots = createPublicSnapshotRoutes(throwingDbProxy(), { store });
+      const zeroDbUnified = mountUnifiedPublicRoutes(throwingDbProxy(), { store });
       const updatedOverview = (await (
-        await zeroDbSnapshots.request("http://localhost/api/public/snapshots/games/overview")
+        await zeroDbUnified.request("http://localhost/api/public-games/overview")
       ).json()) as {
         pages: Record<
           string,
@@ -623,15 +641,15 @@ describe("S3 public read projections & /api/public/snapshots/* routes", () => {
       expect(patchRes.status).toBe(200);
 
       const editedEntry = (await (
-        await zeroDbSnapshots.request("http://localhost/api/public/snapshots/games/crimson-crown/entry")
+        await zeroDbUnified.request("http://localhost/api/game-entries/crimson-crown/card?view=metadata")
       ).json()) as { title: string; description: string };
       expect(editedEntry.title).toBe("Crown of Embers");
       expect(editedEntry.description).toBe("A corrected editorial summary.");
 
       const editedRecent = (await (
-        await zeroDbSnapshots.request("http://localhost/api/public/snapshots/games/recently-finished")
-      ).json()) as { games: Array<{ slug: string; title: string }> };
-      expect(editedRecent.games[0]).toMatchObject({
+        await zeroDbUnified.request("http://localhost/api/games/recently-finished")
+      ).json()) as Array<{ slug: string; title: string }>;
+      expect(editedRecent[0]).toMatchObject({
         slug: "crimson-crown",
         title: "Crown of Embers",
       });

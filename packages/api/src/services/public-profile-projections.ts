@@ -37,8 +37,11 @@ import { publicAccountAwards, publicAgentAwards } from "./awards.js";
 import {
   readHouseParticipation,
   readHouseParticipationInTransaction,
-  readHouseParticipationPage,
-  readHouseParticipationPageInTransaction,
+  readPublicHouseParticipationAllWithCursors,
+  readPublicHouseParticipationAllWithCursorsInTransaction,
+  slicePublicHouseParticipationEntries,
+  type HistoryCursor,
+  type PublicParticipationEntryWithCursor,
 } from "./house-participation.js";
 import {
   getPublicPlayerCompetitionFacts,
@@ -181,6 +184,7 @@ export interface PublicPlayerHistorySnapshot {
     influence: PublicPlayerHistoryPageData;
     werewolf: PublicPlayerHistoryPageData;
   };
+  allEntries?: PublicParticipationEntryWithCursor[];
 }
 
 export interface PublicPlayerHandlePointerSnapshot {
@@ -935,6 +939,9 @@ function isPublicPlayerHistorySnapshot(value: unknown): value is PublicPlayerHis
     return false;
   }
   const pages = r.pagesByGameKind as Record<string, unknown>;
+  if (r.allEntries !== undefined && !Array.isArray(r.allEntries)) {
+    return false;
+  }
   return (
     isPublicPlayerHistoryPageData(pages.all)
     && isPublicPlayerHistoryPageData(pages.influence)
@@ -950,13 +957,18 @@ async function buildPublicPlayerHistorySnapshotInternal(
 ): Promise<PublicPlayerHistorySnapshot | null> {
   const player = await resolvePublicPlayer(db as DrizzleDB, identifier);
   if (!player) return null;
-  const readPage = (gameKind: ParticipationFilter) =>
-    inTransaction
-      ? readHouseParticipationPageInTransaction(db as ProfileProjectionTx, player.internalUserId, 20, null, gameKind, { publicOnly: true })
-      : readHouseParticipationPage(db as DrizzleDB, player.internalUserId, 20, null, gameKind, { publicOnly: true });
-  const [allPage, influencePage, werewolfPage] = inTransaction
-    ? [await readPage("all"), await readPage("influence"), await readPage("werewolf")]
-    : await Promise.all([readPage("all"), readPage("influence"), readPage("werewolf")]);
+  const allEntries = inTransaction
+    ? await readPublicHouseParticipationAllWithCursorsInTransaction(
+        db as ProfileProjectionTx,
+        player.internalUserId,
+      )
+    : await readPublicHouseParticipationAllWithCursors(
+        db as DrizzleDB,
+        player.internalUserId,
+      );
+  const allPage = slicePublicHouseParticipationEntries(allEntries, "all", null, 20);
+  const influencePage = slicePublicHouseParticipationEntries(allEntries, "influence", null, 20);
+  const werewolfPage = slicePublicHouseParticipationEntries(allEntries, "werewolf", null, 20);
   const snapshot: PublicPlayerHistorySnapshot = {
     schemaVersion: 1,
     generatedAt: now.toISOString(),
@@ -967,6 +979,7 @@ async function buildPublicPlayerHistorySnapshotInternal(
       influence: influencePage,
       werewolf: werewolfPage,
     },
+    allEntries,
   };
   if (!isPublicPlayerHistorySnapshot(snapshot)) {
     throw new Error("Invalid public player history snapshot");
@@ -974,10 +987,11 @@ async function buildPublicPlayerHistorySnapshotInternal(
   return snapshot;
 }
 
-export async function readPublicPlayerHistoryFirstPageSnapshot(
+export async function readPublicPlayerHistoryPageSnapshot(
   db: DrizzleDB,
   identifier: string,
   gameKind: ParticipationFilter = "all",
+  cursor: HistoryCursor | null = null,
   options: ProfileProjectionReadOptions,
 ): Promise<
   | {
@@ -1026,23 +1040,41 @@ export async function readPublicPlayerHistoryFirstPageSnapshot(
   }
 
   if (cached) {
-    const data = { identity: cached.identity, ...cached.pagesByGameKind[gameKind] };
-    return {
-      status: "found",
-      data,
-      body: JSON.stringify(data),
-      source: "hit",
-      dbState: "bypassed",
-    };
+    if (cursor === null) {
+      const data = { identity: cached.identity, ...cached.pagesByGameKind[gameKind] };
+      return {
+        status: "found",
+        data,
+        body: JSON.stringify(data),
+        source: "hit",
+        dbState: "bypassed",
+      };
+    }
+    if (Array.isArray(cached.allEntries)) {
+      const page = slicePublicHouseParticipationEntries(cached.allEntries, gameKind, cursor, 20);
+      const data = { identity: cached.identity, ...page };
+      return {
+        status: "found",
+        data,
+        body: JSON.stringify(data),
+        source: "hit",
+        dbState: "bypassed",
+      };
+    }
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const now = options.now?.() ?? new Date();
 
+  const extractPage = (snapshot: PublicPlayerHistorySnapshot) =>
+    cursor === null
+      ? snapshot.pagesByGameKind[gameKind]
+      : slicePublicHouseParticipationEntries(snapshot.allEntries ?? [], gameKind, cursor, 20);
+
   if (store.backend === "disabled") {
     const built = await buildPublicPlayerHistorySnapshotInternal(db, identifier, now, false);
     if (!built) return { status: "not_found", source: "miss", dbState };
-    const data = { identity: built.identity, ...built.pagesByGameKind[gameKind] };
+    const data = { identity: built.identity, ...extractPage(built) };
     return {
       status: "found",
       data,
@@ -1113,7 +1145,7 @@ export async function readPublicPlayerHistoryFirstPageSnapshot(
 
     if (lockedOutcome.kind === "handle_moved") continue;
     if (lockedOutcome.kind === "not_found") return { status: "not_found", source: "miss", dbState };
-    const data = { identity: lockedOutcome.snapshot.identity, ...lockedOutcome.snapshot.pagesByGameKind[gameKind] };
+    const data = { identity: lockedOutcome.snapshot.identity, ...extractPage(lockedOutcome.snapshot) };
     return {
       status: "found",
       data,
@@ -1124,6 +1156,15 @@ export async function readPublicPlayerHistoryFirstPageSnapshot(
   }
 
   return { status: "not_found", source: "miss", dbState };
+}
+
+export async function readPublicPlayerHistoryFirstPageSnapshot(
+  db: DrizzleDB,
+  identifier: string,
+  gameKind: ParticipationFilter = "all",
+  options: ProfileProjectionReadOptions,
+) {
+  return readPublicPlayerHistoryPageSnapshot(db, identifier, gameKind, null, options);
 }
 
 export async function buildPublicPlayerProfileSnapshot(

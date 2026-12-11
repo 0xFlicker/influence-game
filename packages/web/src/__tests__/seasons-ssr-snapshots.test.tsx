@@ -239,7 +239,7 @@ describe("SSR public snapshots & zero-DB hydration", () => {
         const url = new URL(String(input), "http://localhost");
         requests.push(`${url.pathname}${url.search}`);
         expect(init?.credentials).toBe("omit");
-        if (url.pathname === "/api/public/snapshots/seasons/bundle") {
+        if (url.pathname === "/api/seasons/bundle") {
           return Response.json(seasonZeroBundle);
         }
         throw new Error(`Unexpected request: ${url.pathname}`);
@@ -264,7 +264,7 @@ describe("SSR public snapshots & zero-DB hydration", () => {
     await waitFor(() => {
       expect(view.getByRole("heading", { name: "Season 0" })).toBeTruthy();
     });
-    expect(requests).toEqual(["/api/public/snapshots/seasons/bundle?season=season-zero"]);
+    expect(requests).toEqual(["/api/seasons/bundle?season=season-zero"]);
   });
 
   test("SSR cold-miss handoff (initialBundle={null}) renders loading state and loads via public snapshot bundle", async () => {
@@ -273,7 +273,7 @@ describe("SSR public snapshots & zero-DB hydration", () => {
       async (input: string | URL | Request) => {
         const url = new URL(String(input), "http://localhost");
         requests.push(url.pathname);
-        if (url.pathname === "/api/public/snapshots/seasons/bundle") {
+        if (url.pathname === "/api/seasons/bundle") {
           return Response.json(sampleBundle);
         }
         throw new Error(`Unexpected request: ${url.pathname}`);
@@ -296,7 +296,7 @@ describe("SSR public snapshots & zero-DB hydration", () => {
     await waitFor(() => {
       expect(view.getByRole("heading", { name: "Season 1" })).toBeTruthy();
     });
-    expect(requests).toEqual(["/api/public/snapshots/seasons/bundle"]);
+    expect(requests).toEqual(["/api/seasons/bundle"]);
   });
 
   test("SeasonLoadingState drops agent-art headroom when switching to a closed/final season", () => {
@@ -308,25 +308,21 @@ describe("SSR public snapshots & zero-DB hydration", () => {
     expect(view.queryByText("Season enrollment")).toBeNull();
   });
 
-  test("listRecentlyFinishedGames calls the anonymous S3 snapshot endpoint", async () => {
+  test("listRecentlyFinishedGames calls the canonical anonymous S3-backed endpoint", async () => {
     const seen: Array<{ url: string; credentials?: RequestCredentials }> = [];
     globalThis.fetch = Object.assign(
       async (input: string | URL | Request, init?: RequestInit) => {
         seen.push({ url: String(input), credentials: init?.credentials });
-        return Response.json({
-          schemaVersion: 1,
-          generatedAt: "2026-12-06T12:00:00.000Z",
-          games: [
-            {
-              id: "g1",
-              slug: "crimson-crown",
-              gameKind: "influence",
-              completedAt: "2026-12-05T11:00:00.000Z",
-              title: "The Crimson Crown",
-              cast: [],
-            },
-          ],
-        });
+        return Response.json([
+          {
+            id: "g1",
+            slug: "crimson-crown",
+            gameKind: "influence",
+            completedAt: "2026-12-05T11:00:00.000Z",
+            title: "The Crimson Crown",
+            cast: [],
+          },
+        ]);
       },
       { preconnect: originalFetch.preconnect },
     );
@@ -335,7 +331,7 @@ describe("SSR public snapshots & zero-DB hydration", () => {
     expect(games).toHaveLength(1);
     expect(games[0]?.slug).toBe("crimson-crown");
     expect(seen).toHaveLength(1);
-    expect(seen[0]?.url).toEndWith("/api/public/snapshots/games/recently-finished");
+    expect(seen[0]?.url).toEndWith("/api/games/recently-finished");
     expect(seen[0]?.credentials).toBe("omit");
   });
 
