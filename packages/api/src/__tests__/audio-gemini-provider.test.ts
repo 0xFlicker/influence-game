@@ -763,3 +763,115 @@ test("Gemini batch requeues cleanly on pre-dispatch upload abort, renews lease d
   const [firstAttemptFinal] = await db.select().from(schema.gameAudioAttempts).where(eq(schema.gameAudioAttempts.id, firstAttemptId));
   expect(firstAttemptFinal!.status).toBe("succeeded");
 });
+
+test("Gemini batch recovers in-flight createBatch SIGTERM within bounded attempts and retries transient 503 downloadFile without resubmitting paid work", async () => {
+  const gameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: gameId, slug: "gemini-batch-create-and-read-retry", status: "completed", config: "{}" });
+  const googleVoice = assignPlayerVoice("retry-p1", "female", "google-sulafat");
+  const voices: Record<string, VoiceAssignment> = { house: HOUSE_VOICE, p1: googleVoice };
+  const source: AudioSourceManifest = {
+    version: 1,
+    gameId,
+    throughEventSequence: 10,
+    lines: [
+      { momentId: "m-1", eventSequence: 10, speakerId: "p1", context: "speech", text: "Hold steady.", synthesisText: "Hold steady.", audiences: ["public"] },
+    ],
+  };
+  const chars = source.lines[0]!.synthesisText.length;
+  const [track] = await db.insert(schema.gameAudioTracks).values({
+    gameId,
+    mode: "backfill",
+    geminiDeliveryMode: "batch",
+    active: false,
+    status: "queued",
+    voices: await storeJson(voices),
+    manifest: await storeJson(source),
+    budgetUsd: estimateAudioClipRetryBudgetUsd(chars, "google", "batch"),
+    throughEventSequence: 10,
+  }).returning();
+  const recipe = audioRecipe(source.lines[0]!, googleVoice);
+  const [clip] = await db.insert(schema.gameAudioClips).values({
+    trackId: track!.id,
+    momentId: "m-1",
+    sourceHash: audioSourceHash(source.lines[0]!),
+    recipeHash: sha256StableJson(recipe),
+    recipe: await storeJson(recipe),
+  }).returning();
+
+  // 1. In-flight SIGTERM during createBatch consumes 1 bounded attempt/spend and requeues instead of failing.
+  const createAbort = new AbortController();
+  const abortingCreateClient: GeminiBatchClient = {
+    async uploadJsonl() { return { name: "files/in-create-abort" }; },
+    async createBatch() {
+      createAbort.abort(new Error("SIGTERM"));
+      throw new Error("aborted during createBatch");
+    },
+    async getBatch(jobName) { return { name: jobName, state: "JOB_STATE_PENDING", raw: {} }; },
+    async downloadFile() { return ""; },
+  };
+  const createAbortRes = await runAudioTrack(db, undefined, createAbort.signal, track!.id, { batchClient: abortingCreateClient });
+  expect(createAbortRes).toBe(false);
+  let [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+  expect(trackRow!.status).toBe("queued");
+  expect(trackRow!.reservedCharacters).toBe(chars);
+  expect(trackRow!.geminiBatchState).toBeNull();
+  const [clipAfterCreateAbort] = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, clip!.id));
+  expect(clipAfterCreateAbort!.status).toBe("pending");
+  expect(clipAfterCreateAbort!.attempts).toBe(1);
+
+  // 2. Next worker submits batch cleanly (attempt 2).
+  const wavBase64 = Buffer.from(synthWavBytes()).toString("base64");
+  const jsonlOutput = `${JSON.stringify({
+    key: clip!.id,
+    response: { candidates: [{ content: { parts: [{ inlineData: { mimeType: "audio/wav", data: wavBase64 } }] } }] },
+  })}\n`;
+  let createCalls = 0;
+  let downloadCalls = 0;
+  const flakyDownloadClient: GeminiBatchClient = {
+    async uploadJsonl() { return { name: "files/in-retry-dl" }; },
+    async createBatch() {
+      createCalls++;
+      return { name: "batches/retry-dl-1", state: "JOB_STATE_PENDING", raw: {} };
+    },
+    async getBatch(jobName) {
+      return { name: jobName, state: "JOB_STATE_SUCCEEDED", outputFileName: "files/out-retry-dl", raw: {} };
+    },
+    async downloadFile() {
+      downloadCalls++;
+      if (downloadCalls === 1) {
+        throw new AudioProviderFailure("Gemini batch result download failed (503)", true, { status: 503 }, { status: 503, retryAfterMs: 15_000 });
+      }
+      return jsonlOutput;
+    },
+  };
+  await runAudioTrack(db, undefined, undefined, track!.id, {
+    batchClient: flakyDownloadClient,
+    batchPollDelaySeconds: () => 0,
+  });
+  expect(createCalls).toBe(1);
+
+  // 3. First downloadFile throws retryable 503 -> requeues with persisted jobName + readRetries=1 (no failure, no resubmit).
+  await runAudioTrack(db, undefined, undefined, track!.id, {
+    batchClient: flakyDownloadClient,
+    ignoreBatchPollSchedule: true,
+    batchPollDelaySeconds: () => 0,
+  });
+  expect(downloadCalls).toBe(1);
+  [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+  expect(trackRow!.status).toBe("queued");
+  expect(trackRow!.geminiBatchState?.jobName).toBe("batches/retry-dl-1");
+  expect(trackRow!.geminiBatchState?.readRetries).toBe(1);
+
+  // 4. Second downloadFile succeeds -> publishes track without ever calling createBatch a second time.
+  await runAudioTrack(db, undefined, undefined, track!.id, {
+    batchClient: flakyDownloadClient,
+    ignoreBatchPollSchedule: true,
+    batchPollDelaySeconds: () => 0,
+  });
+  expect(createCalls).toBe(1);
+  expect(downloadCalls).toBe(2);
+  [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+  expect(trackRow!.status).toBe("ready");
+  expect(trackRow!.active).toBe(true);
+  expect(trackRow!.geminiBatchState).toBeNull();
+});

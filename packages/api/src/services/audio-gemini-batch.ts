@@ -1,7 +1,7 @@
 import { compileGeminiAudioDelivery } from "@influence/engine/audio-delivery";
 import { GOOGLE_TTS_MODEL } from "@influence/engine/voice-catalog";
 import type { AudioClipRecipe } from "./audio-source.js";
-import { AudioProviderFailure } from "./audio-provider.js";
+import { AudioProviderFailure, parseRetryAfterMs } from "./audio-provider.js";
 
 export type GeminiBatchJobState =
   | "JOB_STATE_PENDING"
@@ -21,6 +21,7 @@ export interface GeminiAudioBatchState {
   lastPolledAt: string;
   nextPollAt?: string;
   pollCount: number;
+  readRetries?: number;
 }
 
 export interface GeminiBatchStatusResult {
@@ -226,10 +227,13 @@ export function createGeminiBatchClient(
         signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
       });
       if (!res.ok) {
+        const bodyText = (await res.text()).slice(0, 4000);
+        const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
         throw new AudioProviderFailure(
           `Gemini batch status check failed (${res.status})`,
           res.status === 429 || res.status >= 500,
-          { provider: "google", mode: "batch", jobName, status: res.status, response: (await res.text()).slice(0, 4000) },
+          { provider: "google", mode: "batch", jobName, status: res.status, response: bodyText },
+          { status: res.status, retryAfterMs },
         );
       }
       const raw = await res.json() as Record<string, unknown>;
@@ -264,10 +268,13 @@ export function createGeminiBatchClient(
         signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
       });
       if (!res.ok) {
+        const bodyText = (await res.text()).slice(0, 4000);
+        const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
         throw new AudioProviderFailure(
           `Gemini batch result download failed (${res.status})`,
           res.status === 429 || res.status >= 500,
-          { provider: "google", mode: "batch", fileName, status: res.status, response: (await res.text()).slice(0, 4000) },
+          { provider: "google", mode: "batch", fileName, status: res.status, response: bodyText },
+          { status: res.status, retryAfterMs },
         );
       }
       return await res.text();

@@ -500,13 +500,14 @@ export async function runAudioTrack(
               displayName,
             }, signal);
           } catch (error) {
-            if (signal?.aborted && !batchDispatched) {
+            if (signal?.aborted) {
+              const exhausted = batchDispatched && batchQueue.some(({ clip }) => clip.attempts + 1 >= 3);
               const abortedEvidence = await storeJson({
                 provider: "google",
                 mode: "batch",
                 aborted: true,
-                dispatched: false,
-                failure: error instanceof Error ? error.message : "Gemini batch upload aborted",
+                dispatched: batchDispatched,
+                failure: error instanceof Error ? error.message : "Gemini batch submission aborted",
               });
               const attemptIds = Object.values(attemptIdsByClipId);
               await db.transaction(async tx => {
@@ -514,22 +515,29 @@ export async function runAudioTrack(
                 if (attemptIds.length > 0) {
                   await tx.update(schema.gameAudioAttempts).set({
                     status: "failed",
-                    billableCharacters: 0,
+                    ...(batchDispatched ? {} : { billableCharacters: 0 }),
                     evidence: abortedEvidence,
                   }).where(inArray(schema.gameAudioAttempts.id, attemptIds));
                 }
-                await tx.update(tracks).set({
-                  reservedCharacters: sql`${tracks.reservedCharacters} - ${totalChars}`,
-                  updatedAt: new Date(),
-                }).where(guard);
+                if (!batchDispatched) {
+                  await tx.update(tracks).set({
+                    reservedCharacters: sql`${tracks.reservedCharacters} - ${totalChars}`,
+                    updatedAt: new Date(),
+                  }).where(guard);
+                }
                 for (const { clip } of batchQueue) {
-                  await tx.update(clips).set({
-                    status: "pending",
-                    attempts: clip.attempts,
-                    error: null,
-                  }).where(and(eq(clips.id, clip.id), sql`${clips.activeVersionId} IS NULL`));
+                  await tx.update(clips).set(
+                    !batchDispatched
+                      ? { status: "pending", attempts: clip.attempts, error: null }
+                      : !exhausted
+                        ? { status: "pending", error: null }
+                        : { status: "failed", error: "Audio clip exhausted its attempts" },
+                  ).where(and(eq(clips.id, clip.id), sql`${clips.activeVersionId} IS NULL`));
                 }
               });
+              if (exhausted) {
+                throw new Error("Audio clip exhausted its attempts");
+              }
               throw new RequeueAbortedAudioTrack(error);
             }
             throw error;
@@ -707,6 +715,30 @@ export async function runAudioTrack(
             }
             if (signal?.aborted) {
               throw new RequeueAbortedAudioTrack(error);
+            }
+            const MAX_BATCH_READ_RETRIES = 5;
+            if (error instanceof AudioProviderFailure && error.retryable && (batchState.readRetries ?? 0) < MAX_BATCH_READ_RETRIES) {
+              const nextReadRetries = (batchState.readRetries ?? 0) + 1;
+              const defaultDelay = Math.min(300, 15 * 2 ** (nextReadRetries - 1));
+              const retryAfterSeconds = error.retryAfterMs !== undefined ? Math.ceil(error.retryAfterMs / 1000) : 0;
+              const delaySeconds = options?.batchPollDelaySeconds
+                ? batchPollDelayFor(nextReadRetries)
+                : Math.min(300, Math.max(defaultDelay, retryAfterSeconds));
+              const nowMs = Date.now();
+              const nowIso = new Date(nowMs).toISOString();
+              await db.transaction(async tx => {
+                await fence(tx);
+                await tx.update(tracks).set({
+                  geminiBatchState: {
+                    ...batchState,
+                    lastPolledAt: nowIso,
+                    nextPollAt: new Date(nowMs + delaySeconds * 1000).toISOString(),
+                    readRetries: nextReadRetries,
+                  },
+                  updatedAt: new Date(),
+                }).where(guard);
+              });
+              throw new RequeueBatchPollAudioTrack(delaySeconds, batchState.jobName, Math.max(1, batchState.pollCount + 1));
             }
             throw error;
           }
