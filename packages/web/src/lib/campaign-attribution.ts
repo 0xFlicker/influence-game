@@ -41,6 +41,7 @@ export interface StoredCampaignAttribution {
 }
 
 const STORAGE_KEY = "house:campaign-attribution";
+let pendingLandingTouch: CampaignTouch | null = null;
 const LABEL_VALUE = /^[a-zA-Z0-9_. -]{1,100}$/;
 const CLICK_ID_VALUE = /^[a-zA-Z0-9_.-]{1,512}$/;
 const CLICK_ID_PARAMS = ["gclid", "fbclid", "msclkid", "ttclid", "twclid", "dclid", "gbraid", "wbraid"] as const;
@@ -119,21 +120,38 @@ function readStored(): StoredCampaignAttribution {
 }
 
 /**
- * Record a touch from the current URL. Call only when analytics consent allows
- * collection. Returns the stored attribution after this touch.
+ * Hold the initial campaign touch in volatile memory (never storage) before
+ * consent resolves so accepting on an opt-in banner preserves the landing touch.
+ */
+export function observeLandingCampaignTouch(search: string, now = new Date()): void {
+  if (pendingLandingTouch) return;
+  const touch = parseCampaignTouch(search, now);
+  if (touch) pendingLandingTouch = touch;
+}
+
+/**
+ * Record a touch from the current URL (or an in-memory landing touch captured
+ * earlier in this page session). Call only when analytics or advertising
+ * permission allows collection. Returns the stored attribution after this touch.
  */
 export function retainCampaignTouch(search: string, now = new Date()): StoredCampaignAttribution {
   const stored = readStored();
-  const touch = parseCampaignTouch(search, now);
+  const currentTouch = parseCampaignTouch(search, now);
+  const bufferedTouch = pendingLandingTouch;
+  pendingLandingTouch = null;
+  const touch = currentTouch ?? bufferedTouch;
   if (!touch) return stored;
+  const firstTouch = stored.firstTouch ?? bufferedTouch ?? currentTouch;
+  const lastNonDirectTouch = currentTouch ?? bufferedTouch ?? stored.lastNonDirectTouch;
   const next: StoredCampaignAttribution = {
-    firstTouch: stored.firstTouch ?? touch,
-    lastNonDirectTouch: touch,
+    firstTouch,
+    lastNonDirectTouch,
   };
   try {
     globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(next));
   } catch {
-    // Blocked storage fails closed: attribution stays unknown, never guessed.
+    // Blocked storage falls back to in-memory touch for this visit.
+    pendingLandingTouch = touch;
   }
   return next;
 }
@@ -143,6 +161,7 @@ export function getStoredCampaignAttribution(): StoredCampaignAttribution {
 }
 
 export function clearCampaignAttribution(): void {
+  pendingLandingTouch = null;
   clearShareAttribution();
   try {
     globalThis.localStorage?.removeItem(STORAGE_KEY);

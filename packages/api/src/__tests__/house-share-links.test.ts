@@ -177,12 +177,11 @@ test("owned links deduplicate per account, and only eligible browser opens creat
   })).json() as Promise<{ openId: string; sharing_account_id: string; share_link_id: string; openedAt: string | null } | null>;
   const ticket = landing.openTicket!;
   expect(await open(ticket, false)).toBeNull();
-  expect(await open(ticket, true, { "Sec-GPC": "1" })).toBeNull();
-  expect(await open(ticket, true, { DNT: "1" })).toBeNull();
   expect(await open(ticket.replace(a.code, b.code), true)).toBeNull();
   await db.transaction(tx => syncAnalyticsPreference(tx, first.user.id, true));
   expect(await open(ticket, true, first.headers)).toBeNull();
-  const [one, two] = await Promise.all([open(ticket, true), open(ticket, true)]);
+  // First-party share opens are governed by analytics permission, not GPC/DNT.
+  const [one, two] = await Promise.all([open(ticket, true, { "Sec-GPC": "1", DNT: "1" }), open(ticket, true)]);
   const [sharingIdentity] = await db.select().from(schema.houseShareAccounts).where(eq(schema.houseShareAccounts.userId, first.user.id));
   expect(one?.sharing_account_id).toBe(sharingIdentity?.analyticsId);
   expect(one?.sharing_account_id).not.toBe(first.user.publicId);

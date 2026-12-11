@@ -2,22 +2,32 @@ import { expect, test } from "bun:test";
 import { analyticsMode, analyticsPermission, countryFromCloudFront, countryFromCloudflare, countryFromEdge, parseAnalyticsChoice, visitAnalyticsNotice } from "../lib/analytics-policy";
 import { GET } from "../app/analytics-region/route";
 
-test("US analytics and recordings default on; every other region requires acceptance", () => {
-  for (const country of ["US"]) {
+test("US and Rest of World default on; EEA, UK, Switzerland, and unknown use opt-in with cookieless aggregate fallback", () => {
+  for (const country of ["US", "AU", "CA", "NZ", "JP", "BR", "IN", "SG"]) {
     expect(analyticsMode(country)).toBe("opt-out");
-    expect(analyticsPermission(country, null, false)).toEqual({ analytics: true, advertising: true, recordings: true });
+    expect(analyticsPermission(country, null, false)).toEqual({ analytics: true, advertising: true, recordings: true, cookieless: false });
   }
-  for (const country of [null, "AU", "XX", "T1", "GB", "DE", "FR", "CA", "NZ", "us", "invalid"]) {
-    expect(analyticsPermission(country, null, false)).toEqual({ analytics: false, advertising: false, recordings: false });
+  for (const country of [null, "XX", "T1", "GB", "DE", "FR", "CH", "NO", "IS", "LI", "NL", "us", "invalid"]) {
+    expect(analyticsMode(country)).toBe("opt-in");
+    expect(analyticsPermission(country, null, false)).toEqual({ analytics: false, advertising: false, recordings: false, cookieless: true });
   }
 });
 
-test("explicit rejection wins in every region; browser signals override acceptance", () => {
-  for (const country of [null, "US", "AU", "DE"]) {
-    expect(analyticsPermission(country, { analytics: false, advertising: false }, false)).toEqual({ analytics: false, advertising: false, recordings: false });
-    expect(analyticsPermission(country, { analytics: true, advertising: true }, false)).toEqual({ analytics: true, advertising: true, recordings: true });
-    expect(analyticsPermission(country, { analytics: true, advertising: true }, true)).toEqual({ analytics: false, advertising: false, recordings: false });
+test("explicit rejection stops all capture including cookieless; GPC disables advertising only", () => {
+  for (const country of [null, "US", "AU", "DE", "GB"]) {
+    expect(analyticsPermission(country, { analytics: false, advertising: false }, false)).toEqual({
+      analytics: false, advertising: false, recordings: false, cookieless: false,
+    });
+    expect(analyticsPermission(country, { analytics: true, advertising: true }, false)).toEqual({
+      analytics: true, advertising: true, recordings: true, cookieless: false,
+    });
+    expect(analyticsPermission(country, { analytics: true, advertising: true }, true)).toEqual({
+      analytics: true, advertising: false, recordings: true, cookieless: false,
+    });
   }
+  expect(analyticsPermission("US", null, true)).toEqual({
+    analytics: true, advertising: false, recordings: true, cookieless: false,
+  });
 });
 
 test("unrecognized consent never counts as acceptance", () => {
@@ -61,14 +71,17 @@ test("US notice is shown once and navigation never creates an analytics choice",
 });
 
 test("independent purpose choices and legacy consent", () => {
-  for (const country of ["US", "DE", null]) for (const analytics of [false, true]) for (const advertising of [false, true]) {
+  for (const country of ["US", "AU", "DE", null]) for (const analytics of [false, true]) for (const advertising of [false, true]) {
     const choice = parseAnalyticsChoice(JSON.stringify({ version: 2, analytics, advertising }));
-    expect(analyticsPermission(country, choice, false)).toEqual({ analytics, advertising, recordings: analytics });
-    expect(analyticsPermission(country, choice, true)).toEqual({ analytics: false, advertising: false, recordings: false });
+    expect(analyticsPermission(country, choice, false)).toEqual({ analytics, advertising, recordings: analytics, cookieless: false });
+    expect(analyticsPermission(country, choice, true)).toEqual({ analytics, advertising: false, recordings: analytics, cookieless: false });
   }
   const legacy = parseAnalyticsChoice('{"version":1,"analytics":true}');
-  expect(analyticsPermission("DE", legacy, false)).toEqual({ analytics: true, advertising: false, recordings: true });
+  expect(analyticsPermission("DE", legacy, false)).toEqual({ analytics: true, advertising: false, recordings: true, cookieless: false });
   expect(analyticsPermission("US", legacy, false).advertising).toBe(true);
+  expect(analyticsPermission("AU", legacy, false).advertising).toBe(true);
   expect(legacy?.advertising).toBeUndefined();
-  expect(analyticsPermission("US", parseAnalyticsChoice('{"version":1,"analytics":false}'), false).advertising).toBe(false);
+  expect(analyticsPermission("US", parseAnalyticsChoice('{"version":1,"analytics":false}'), false)).toEqual({
+    analytics: false, advertising: false, recordings: false, cookieless: false,
+  });
 });

@@ -11,11 +11,12 @@ test("React errors report once for their original preference and never backfill 
       Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
     }
     let active = false;
-    let consent = { ready: false, analytics: false, choiceRevision: 0 };
+    let consent = { ready: false, analytics: false, cookieless: false, choiceRevision: 0 };
     mock.module("@/lib/analytics-consent", () => ({ getAnalyticsConsent: () => consent }));
     const listeners = new Set(), captured = [];
     mock.module("@/lib/product-analytics", () => ({
       analyticsActive: () => active,
+      analyticsTelemetryActive: () => active,
       subscribeAnalyticsActivity: listener => { listeners.add(listener); return () => listeners.delete(listener); },
       captureProductException: error => captured.push(error),
     }));

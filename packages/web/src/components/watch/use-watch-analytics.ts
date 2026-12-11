@@ -1,12 +1,12 @@
 "use client";
 
 import { useEffect, useSyncExternalStore } from "react";
-import { captureProductEvent, analyticsActive, subscribeAnalyticsActivity } from "@/lib/product-analytics";
+import { captureProductEvent, analyticsTelemetryActive, subscribeAnalyticsActivity } from "@/lib/product-analytics";
 import { WatchAnalytics } from "@/lib/watch-analytics";
 import type { PresentationDirector, WatchCue } from "./watch-director";
 
 export function useWatchAnalytics<C extends WatchCue>(director: PresentationDirector<C>, gameId: string, gameKind: "influence" | "werewolf", mode: "live" | "replay" | null) {
-  const enabled = useSyncExternalStore(subscribeAnalyticsActivity, analyticsActive, () => false);
+  const enabled = useSyncExternalStore(subscribeAnalyticsActivity, analyticsTelemetryActive, () => false);
   useEffect(() => {
     if (mode === null || !enabled) return;
     const tracker = new WatchAnalytics();

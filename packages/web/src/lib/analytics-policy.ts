@@ -1,6 +1,22 @@
-/** Regional product policy; see docs/product-analytics.md for scope and limitations. */
+/**
+ * Regional product policy; see docs/product-analytics.md for scope and limitations.
+ * Strict opt-in applies to EEA + UK + Switzerland (and unknown/unclassified regions).
+ * All other regions (US and Rest of World) default to opt-out with GPC honoring
+ * opt-out of advertising measurement / sharing.
+ */
+export const OPT_IN_COUNTRIES = new Set([
+  // EU-27
+  "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU",
+  "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE",
+  // Non-EU EEA
+  "IS", "LI", "NO",
+  // UK & Switzerland
+  "GB", "CH",
+]);
+
 export function analyticsMode(country: string | null): "opt-out" | "opt-in" {
-  return country === "US" ? "opt-out" : "opt-in";
+  if (!country || !/^[A-Z]{2}$/.test(country) || country === "XX") return "opt-in";
+  return OPT_IN_COUNTRIES.has(country) ? "opt-in" : "opt-out";
 }
 
 export type AnalyticsChoice = { analytics: boolean; advertising?: boolean };
@@ -15,10 +31,19 @@ export function parseAnalyticsChoice(raw: string | null): AnalyticsChoice | null
   } catch { return null; }
 }
 
-export function analyticsPermission(country: string | null, choice: AnalyticsChoice | null, blocked: boolean) {
-  const analytics = !blocked && (choice?.analytics ?? analyticsMode(country) === "opt-out");
-  const advertising = !blocked && (choice?.advertising ?? analyticsMode(country) === "opt-out");
-  return { analytics, advertising, recordings: analytics };
+/**
+ * Evaluate effective tracking permissions.
+ * - `gpc` (Global Privacy Control) disables advertising measurement / ad sharing,
+ *   without blocking first-party product analytics or site-reliability diagnostics.
+ * - `cookieless` enables zero-cookie aggregate measurement in opt-in regions prior
+ *   to an explicit choice; explicit rejection stops all optional measurement.
+ */
+export function analyticsPermission(country: string | null, choice: AnalyticsChoice | null, gpc: boolean) {
+  const optOutRegion = analyticsMode(country) === "opt-out";
+  const analytics = choice?.analytics ?? optOutRegion;
+  const advertising = !gpc && (choice?.advertising ?? optOutRegion);
+  const cookieless = !analytics && choice?.analytics !== false;
+  return { analytics, advertising, recordings: analytics, cookieless };
 }
 
 export type AnalyticsNotice = { seen: boolean; path: string | null };

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 test("purpose controls, disclosure, footer access, and advertising-only retention", async () => {
   if (process.env.TRACKING_PREFERENCES_TEST !== "1") {
-    const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url)], {
+    const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url), "--test-name-pattern", "purpose controls"], {
       env: { ...process.env, TRACKING_PREFERENCES_TEST: "1" }, stdout: "pipe", stderr: "pipe",
     });
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -26,17 +26,24 @@ test("purpose controls, disclosure, footer access, and advertising-only retentio
   try {
     await consent.loadAnalyticsConsent();
     const view = render(<><AnalyticsPreference banner /><SiteFooter /></>);
-    expect(view.getByText(/advertising measurement shares outcomes with Meta, Google, TikTok, and X/)).toBeTruthy();
+    expect(view.getByText(/essential cookies to run The House/i)).toBeTruthy();
+    // Customize panel reveals the two independent checkboxes on opt-in banners.
+    expect(view.queryAllByRole("checkbox")).toHaveLength(0);
+    const customize = view.getByRole("button", { name: "Customize" });
+    expect(customize.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(customize);
+    expect(customize.getAttribute("aria-expanded")).toBe("true");
     expect(view.getAllByRole("checkbox")).toHaveLength(2);
     const details = view.getByRole("button", { name: "Purpose details" });
     expect(details.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(details);
     expect(details.getAttribute("aria-expanded")).toBe("true");
     expect(document.getElementById(details.getAttribute("aria-controls")!)?.hidden).toBe(false);
+    expect(view.getByText(/Meta, Google, TikTok, and X/)).toBeTruthy();
     fireEvent.click(details);
     fireEvent.click(view.getByRole("checkbox", { name: "Advertising measurement" }));
     fireEvent.click(view.getByRole("button", { name: "Save choices" }));
-    expect(consent.getAnalyticsConsent()).toMatchObject({ analytics: false, advertising: true });
+    expect(consent.getAnalyticsConsent()).toMatchObject({ analytics: false, advertising: true, cookieless: false });
     attribution.retainCampaignTouch(location.search);
     await act(async () => consent.setAccountAnalyticsAllowed(false, true));
     expect(attribution.getStoredCampaignAttribution().firstTouch?.campaign).toBe("tagged");
@@ -82,5 +89,41 @@ test("purpose controls, disclosure, footer access, and advertising-only retentio
     await waitFor(() => expect(writes.some(write => write.account === "account-b")).toBe(true));
     expect(writes.filter(write => write.account === "account-b").every(write => write.campaign === undefined)).toBe(true);
 
+  } finally { cleanup(); dom.close(); }
+});
+
+test("opt-out regions hide the bottom banner and GPC disables advertising only", async () => {
+  if (process.env.TRACKING_OPTOUT_TEST !== "1") {
+    const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url), "--test-name-pattern", "opt-out regions hide"], {
+      env: { ...process.env, TRACKING_OPTOUT_TEST: "1" }, stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect({ code, errors: code ? stdout + stderr : "" }).toEqual({ code: 0, errors: "" });
+    return;
+  }
+  const { Window } = await import("happy-dom");
+  const dom = new Window({ url: "https://thehouse.game/" });
+  for (const key of ["window", "document", "navigator", "location", "localStorage", "HTMLElement", "Element", "Node", "Event"] as const) {
+    Object.defineProperty(globalThis, key, { configurable: true, value: key === "window" ? dom : dom[key] });
+  }
+  Object.defineProperty(dom.navigator, "globalPrivacyControl", { configurable: true, value: true });
+  globalThis.fetch = Object.assign(async () => Response.json({ country: "AU" }), { preconnect: fetch.preconnect });
+  const consent = await import("../lib/analytics-consent");
+  const { AnalyticsPreference } = await import("../components/analytics-preference");
+  const { render, cleanup } = await import("@testing-library/react/pure");
+  try {
+    await consent.loadAnalyticsConsent();
+    expect(consent.getAnalyticsConsent()).toMatchObject({ analytics: true, advertising: false, gpc: true, cookieless: false });
+    const bannerView = render(<AnalyticsPreference banner />);
+    expect(bannerView.queryByRole("region", { name: "Tracking preferences" })).toBeNull();
+    cleanup();
+    const inlineView = render(<AnalyticsPreference />);
+    const analyticsBox = inlineView.getByRole("checkbox", { name: "Product analytics and diagnostics" }) as HTMLInputElement;
+    const adsBox = inlineView.getByRole("checkbox", { name: "Advertising measurement" }) as HTMLInputElement;
+    expect(analyticsBox.checked).toBe(true);
+    expect(analyticsBox.disabled).toBe(false);
+    expect(adsBox.checked).toBe(false);
+    expect(adsBox.disabled).toBe(true);
+    expect(inlineView.getByText(/Global Privacy Control signal disables advertising measurement/)).toBeTruthy();
   } finally { cleanup(); dom.close(); }
 });

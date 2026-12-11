@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AccountLegalConsent } from "@/components/account-legal-consent";
 import { acceptCurrentLegalTerms } from "@/lib/api";
+import { captureProductEvent } from "@/lib/product-analytics";
 import { FALSE_FLOOR } from "@/lib/product-identity";
 
 export function LegalAcceptancePrompt({
@@ -16,12 +17,17 @@ export function LegalAcceptancePrompt({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    captureProductEvent("legal_acceptance_shown");
+  }, []);
+
   async function continueToInfluence() {
     if (!accepted || busy) return;
     setBusy(true);
     setError(null);
     try {
       await acceptCurrentLegalTerms();
+      captureProductEvent("legal_acceptance_accepted");
       onAccepted();
     } catch (caught) {
       setError(

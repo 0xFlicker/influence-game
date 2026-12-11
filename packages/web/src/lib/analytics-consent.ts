@@ -8,9 +8,32 @@ import { analyticsPermission, parseAnalyticsChoice, visitAnalyticsNotice, type A
 const key = "house:analytics-consent";
 const noticeKey = "house:analytics-us-notice-shown";
 const listeners = new Set<() => void>();
-const initial = { accountAllowed: null as boolean | null, accountAdvertisingAllowed: null as boolean | null, choiceRevision: 0, ready: false, country: null as string | null, choice: null as AnalyticsChoice | null, blocked: false, analytics: false, advertising: false, recordings: false, notice: { seen: false, path: null } as AnalyticsNotice };
+const initial = {
+  accountAllowed: null as boolean | null,
+  accountAdvertisingAllowed: null as boolean | null,
+  choiceRevision: 0,
+  ready: false,
+  country: null as string | null,
+  choice: null as AnalyticsChoice | null,
+  gpc: false,
+  storageUnavailable: false,
+  analytics: false,
+  advertising: false,
+  recordings: false,
+  cookieless: false,
+  notice: { seen: false, path: null } as AnalyticsNotice,
+};
 let state = initial;
 let loading: Promise<void> | null = null;
+
+function readGpc(): boolean {
+  try {
+    return (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true;
+  } catch {
+    console.warn("[Analytics] Browser privacy signal unavailable");
+    return true;
+  }
+}
 
 function notifyListeners() {
   if (!state.analytics) clearShareAttribution();
@@ -21,23 +44,31 @@ function notifyListeners() {
 }
 
 function refresh(fromStorage = false) {
-  let choice: AnalyticsChoice | null = null;
-  let blocked = false;
+  let choice: AnalyticsChoice | null = state.choice;
+  let storageUnavailable = false;
   let seen = state.notice.seen;
+  const gpc = readGpc();
   try {
-    blocked = navigator.doNotTrack === "1" || (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true;
     choice = parseAnalyticsChoice(localStorage.getItem(key));
     seen = localStorage.getItem(noticeKey) === "true";
-  }
-  catch {
-    blocked = true;
-    console.warn("[Analytics] Browser preferences unavailable");
+  } catch {
+    storageUnavailable = true;
+    console.warn("[Analytics] Browser preferences unavailable; using session memory");
   }
   const changed = fromStorage && choice?.advertising !== undefined && JSON.stringify(choice) !== JSON.stringify(state.choice);
   const accountAllowed = changed ? null : state.accountAllowed;
   const accountAdvertisingAllowed = changed ? null : state.accountAdvertisingAllowed;
-  state = { ...state, accountAllowed, accountAdvertisingAllowed, choiceRevision: state.choiceRevision + (changed ? 1 : 0),
-    choice, blocked, notice: { ...state.notice, seen }, ...permissions(choice, blocked, accountAllowed, accountAdvertisingAllowed) };
+  state = {
+    ...state,
+    accountAllowed,
+    accountAdvertisingAllowed,
+    choiceRevision: state.choiceRevision + (changed ? 1 : 0),
+    choice,
+    gpc,
+    storageUnavailable,
+    notice: { ...state.notice, seen },
+    ...permissions(choice, gpc, accountAllowed, accountAdvertisingAllowed),
+  };
   if (!state.analytics && !state.advertising) clearCampaignAttribution();
   notifyListeners();
 }
@@ -58,17 +89,13 @@ export function loadAnalyticsConsent(): Promise<void> {
       if (!response.ok) throw new Error("Region request failed");
       const data = await response.json();
       country = typeof data?.country === "string" && /^[A-Z]{2}$/.test(data.country) ? data.country : null;
-    } catch { console.warn("[Analytics] Region unavailable; explicit preference required"); }
+    } catch { console.warn("[Analytics] Region unavailable; opt-in region defaults apply"); }
     finally { clearTimeout(timeout); }
     state = { ...state, ready: true, country };
     try {
       window.addEventListener("storage", event => { if (event.key === key || event.key === noticeKey || event.key === null) refresh(true); });
     } catch {
-      state = { ...state, blocked: true, analytics: false, advertising: false, recordings: false };
-      clearCampaignAttribution();
-      notifyListeners();
       console.warn("[Analytics] Consent change listener unavailable");
-      return;
     }
     refresh();
   })();
@@ -95,8 +122,17 @@ export function saveAnalyticsChoice(choice: AnalyticsChoice & { advertising: boo
   let saved = true;
   try { localStorage.setItem(key, JSON.stringify({ version: 2, ...choice })); }
   catch { saved = false; }
-  state = { ...state, choice, accountAllowed: null, accountAdvertisingAllowed: null, choiceRevision: state.choiceRevision + 1,
-    ...analyticsPermission(state.country, choice, state.blocked) };
+  const gpc = readGpc();
+  state = {
+    ...state,
+    choice,
+    gpc,
+    storageUnavailable: !saved,
+    accountAllowed: null,
+    accountAdvertisingAllowed: null,
+    choiceRevision: state.choiceRevision + 1,
+    ...analyticsPermission(state.country, choice, gpc),
+  };
   if (!state.analytics && !state.advertising) clearCampaignAttribution();
   notifyListeners();
   return saved;
@@ -105,14 +141,22 @@ export function saveAnalyticsChoice(choice: AnalyticsChoice & { advertising: boo
 /** Apply the signed-in account preference without rewriting the browser's explicit choice. */
 export function setAccountAnalyticsAllowed(allowed: boolean | null, advertising: boolean | null = null): void {
   if (state.accountAllowed === allowed && state.accountAdvertisingAllowed === advertising) return;
-  state = { ...state, accountAllowed: allowed, accountAdvertisingAllowed: advertising,
-    ...permissions(state.choice, state.blocked, allowed, advertising) };
+  state = {
+    ...state,
+    accountAllowed: allowed,
+    accountAdvertisingAllowed: advertising,
+    ...permissions(state.choice, state.gpc, allowed, advertising),
+  };
   if (!state.analytics && !state.advertising) clearCampaignAttribution();
   notifyListeners();
 }
 
-function permissions(choice: AnalyticsChoice | null, blocked: boolean, analytics = state.accountAllowed, advertising = state.accountAdvertisingAllowed) {
-  const permitted = analyticsPermission(state.country, choice, blocked);
-  return { analytics: permitted.analytics && analytics !== false, recordings: permitted.recordings && analytics !== false,
-    advertising: permitted.advertising && advertising !== false };
+function permissions(choice: AnalyticsChoice | null, gpc: boolean, analytics = state.accountAllowed, advertising = state.accountAdvertisingAllowed) {
+  const permitted = analyticsPermission(state.country, choice, gpc);
+  return {
+    analytics: permitted.analytics && analytics !== false,
+    recordings: permitted.recordings && analytics !== false,
+    cookieless: permitted.cookieless && analytics !== false,
+    advertising: permitted.advertising && advertising !== false,
+  };
 }

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 
 // SDK mocks stay in a child process so they cannot poison other web tests.
-test("consent gates SDK, drops earlier activity, and revokes across tabs", () => {
+test("consent gates SDK across opt-out (US/AU) and opt-in cookieless (DE), scopes GPC to advertising, and revokes across tabs", () => {
   for (const country of ["US", "AU", "DE"]) {
     const result = Bun.spawnSync([process.execPath, "-e", `
       import { mock } from "bun:test";
@@ -10,7 +10,8 @@ test("consent gates SDK, drops earlier activity, and revokes across tabs", () =>
       const values = new Map();
       globalThis.localStorage = { getItem: k => values.get(k) ?? null, setItem: (k,v) => values.set(k,v), removeItem: k => values.delete(k) };
       globalThis.window = new EventTarget();
-      Object.defineProperty(globalThis, "navigator", { value: { doNotTrack: "0", globalPrivacyControl: false }, configurable: true });
+      // Deprecated DNT=1 must not block analytics or advertising.
+      Object.defineProperty(globalThis, "navigator", { value: { doNotTrack: "1", globalPrivacyControl: false }, configurable: true });
       globalThis.fetch = async () => Response.json({ country: ${JSON.stringify(country)} });
       let initialized = 0, stopped = 0, optedOut = 0, optedIn = 0;
       let sdkConfig;
@@ -36,29 +37,53 @@ test("consent gates SDK, drops earlier activity, and revokes across tabs", () =>
       assert.equal(initialized, 0);
       await consent.loadAnalyticsConsent();
       await analytics.initializeAnalytics("test", "https://invalid.example");
-      assert.equal(initialized, ${country === "US" ? 1 : 0});
-      if (consent.getAnalyticsConsent().country === "US") {
+      // All regions initialize: US/AU in full mode, DE in cookieless pre-consent mode.
+      assert.equal(initialized, 1);
+      const optOutRegion = ${JSON.stringify(country !== "DE")};
+      if (optOutRegion) {
+        assert.equal(consent.getAnalyticsConsent().analytics, true);
         assert.equal(consent.getAnalyticsConsent().recordings, true);
-        consent.showAnalyticsNotice("/");
-        consent.showAnalyticsNotice("/games");
-        assert.equal(consent.getAnalyticsConsent().notice.path, null);
-        assert.equal(consent.getAnalyticsConsent().choice, null);
-        assert.equal(values.has("house:analytics-consent"), false);
-        assert.equal(values.get("house:analytics-us-notice-shown"), "true");
+        assert.equal(consent.getAnalyticsConsent().cookieless, false);
         analytics.setAnalyticsIdentity(null, false);
-        assert.equal(optedIn, 0);
+        assert.equal(optedIn, 1);
+        // Buffered cold-start error flushed once telemetry activated.
+        assert.equal(errors.length, 1);
+        errors.length = 0;
         analytics.captureProductException(new TypeError("Cannot read properties of undefined (reading 'SECRET')"));
         assert.equal(errors.pop().properties.$exception_list[0].value, "Code tried to read a property from a missing value.");
+      } else {
+        assert.equal(consent.getAnalyticsConsent().analytics, false);
+        assert.equal(consent.getAnalyticsConsent().recordings, false);
+        assert.equal(consent.getAnalyticsConsent().cookieless, true);
+        analytics.setAnalyticsIdentity(null, false);
+        assert.equal(analytics.analyticsCaptureMode(), "cookieless");
+        assert.equal(analytics.analyticsActive(), false);
+        assert.equal(analytics.analyticsTelemetryActive(), true);
+        // Cookieless mode must never call opt_in_capturing or write consent storage.
+        assert.equal(optedIn, 0);
+        // Buffered cold-start error flushed in cookieless mode; recordings dropped.
+        assert.equal(errors.length, 1);
+        errors.length = 0;
+        assert.equal(sdkConfig.before_send({ event: "$snapshot", properties: {} }), null);
       }
       consent.saveAnalyticsChoice({ analytics: true, advertising: false });
       await analytics.initializeAnalytics("test", "https://invalid.example");
       analytics.setAnalyticsIdentity(null, false);
       analytics.captureProductEvent("allowed");
       assert.deepEqual(events, ["allowed"]);
+      assert.equal(sdkConfig.autocapture, true);
+      assert.equal(sdkConfig.capture_dead_clicks, true);
+      assert.equal(sdkConfig.enable_heatmaps, true);
+      assert.equal(sdkConfig.respect_dnt, false);
+      assert.equal(sdkConfig.cookieless_mode, "on_reject");
+      assert.equal(sdkConfig.opt_out_capturing_by_default, true);
+      assert.equal(sdkConfig.opt_out_persistence_by_default, true);
       assert.equal(sdkConfig.capture_pageleave, true);
       assert.equal(sdkConfig.capture_performance, undefined);
       assert.equal(sdkConfig.capture_exceptions, false);
-      assert.equal(sdkConfig.opt_out_persistence_by_default, true);
+      assert.equal(sdkConfig.enable_recording_console_log, true);
+      assert.equal(sdkConfig.session_recording.maskTextSelector, "[data-analytics-mask]");
+      assert.equal(sdkConfig.session_recording.blockSelector, "[data-analytics-private], iframe");
       analytics.captureProductException(new Error("Replay source failed to load"));
       assert.equal(errors.length, 1);
       assert.equal(errors[0].properties.$exception_list[0].value, "Browser exception without a usable application stack.");
@@ -88,7 +113,7 @@ test("consent gates SDK, drops earlier activity, and revokes across tabs", () =>
       }
       assert.equal(maskReplayUrl({ name: "data:text/plain,secret" }), undefined);
       assert.equal(maskReplayUrl({ name: "not a URL" }), undefined);
-      // An auth/private-route or staff exclusion must not write the SDK's
+      // A private-route or staff exclusion must not write the SDK's
       // persistent opt-out flag, which every other tab reads on capture.
       const optOutsBeforeRouteChange = optedOut;
       analytics.suspendAnalytics();
@@ -98,6 +123,7 @@ test("consent gates SDK, drops earlier activity, and revokes across tabs", () =>
       assert.equal(sdkConfig.before_send(automaticEvent("$pageleave")), null);
       analytics.captureProductEvent("private-page");
       assert.equal(analytics.analyticsActive(), false);
+      assert.equal(analytics.analyticsTelemetryActive(), false);
       assert.equal(optedOut, optOutsBeforeRouteChange);
       analytics.setAnalyticsIdentity(null, true);
       assert.equal(sdkConfig.before_send(automaticEvent("$web_vitals")), null);
@@ -111,6 +137,7 @@ test("consent gates SDK, drops earlier activity, and revokes across tabs", () =>
       const event = new Event("storage"); Object.defineProperty(event, "key", { value: "house:analytics-consent" });
       window.dispatchEvent(event);
       assert.equal(values.has("house:campaign-attribution"), false);
+      assert.equal(consent.getAnalyticsConsent().cookieless, false);
       assert.equal(sdkConfig.before_send(automaticEvent("$pageleave")), null);
       assert.equal(sdkConfig.before_send(automaticEvent("$web_vitals")), null);
       analytics.captureProductEvent("after-rejection");
@@ -118,6 +145,7 @@ test("consent gates SDK, drops earlier activity, and revokes across tabs", () =>
       assert.equal(errors.length, 1);
       assert.equal(sdkConfig.before_send({ event: "$exception", properties: {} }), null);
       assert.equal(analytics.analyticsActive(), false);
+      assert.equal(analytics.analyticsTelemetryActive(), false);
       assert.deepEqual(events, ["allowed"]);
       assert.ok(stopped > 0 && optedOut > optOutsBeforeRouteChange);
       consent.setAccountAnalyticsAllowed(false, false);
@@ -126,12 +154,16 @@ test("consent gates SDK, drops earlier activity, and revokes across tabs", () =>
       window.dispatchEvent(event);
       assert.equal(consent.getAnalyticsConsent().choiceRevision, revision);
       assert.equal(consent.getAnalyticsConsent().analytics, false);
+      assert.equal(consent.getAnalyticsConsent().cookieless, false);
       assert.equal(consent.getAnalyticsConsent().advertising, false);
+      // GPC disables advertising only; first-party product analytics follows explicit consent.
+      consent.setAccountAnalyticsAllowed(null, null);
       navigator.globalPrivacyControl = true;
-      values.set("house:analytics-consent", JSON.stringify({ version: 1, analytics: true }));
+      values.set("house:analytics-consent", JSON.stringify({ version: 2, analytics: true, advertising: true }));
       window.dispatchEvent(event);
-      assert.equal(consent.getAnalyticsConsent().analytics, false);
-      assert.equal(consent.getAnalyticsConsent().recordings, false);
+      assert.equal(consent.getAnalyticsConsent().gpc, true);
+      assert.equal(consent.getAnalyticsConsent().analytics, true);
+      assert.equal(consent.getAnalyticsConsent().recordings, true);
       assert.equal(consent.getAnalyticsConsent().advertising, false);
     `], { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" });
     expect(result.stderr.toString()).toBe("");
@@ -187,17 +219,21 @@ test("startup storage and SDK failures are contained, with recovery through the 
     assert.equal(events[0].$set_once, undefined);
     assert.equal(consent.saveAnalyticsChoice({analytics: false, advertising: false}), true);
     assert.equal(analytics.analyticsActive(), false);
+    assert.equal(analytics.analyticsTelemetryActive(), false);
     analytics.captureProductException(new Error("SECRET after withdrawal"));
     assert.equal(events.length, 1);
     assert.ok(warnings.some(args => args.includes("sdk_initialization_failed")));
     assert.ok(warnings.some(args => args.includes("sdk_opt_out_failed")));
+    // Unreadable browser privacy signal fails closed on GPC (disabling advertising),
+    // while keeping first-party product analytics governed by explicit consent.
     Object.defineProperty(navigator, "globalPrivacyControl", { get() { throw new Error("SECRET browser preferences"); } });
     const storageEvent = new Event("storage");
     Object.defineProperty(storageEvent, "key", { value: "house:analytics-consent" });
     window.dispatchEvent(storageEvent);
     consent.saveAnalyticsChoice({analytics: true, advertising: true});
-    assert.equal(consent.getAnalyticsConsent().blocked, true);
-    assert.equal(analytics.analyticsActive(), false);
+    assert.equal(consent.getAnalyticsConsent().gpc, true);
+    assert.equal(consent.getAnalyticsConsent().advertising, false);
+    assert.equal(consent.getAnalyticsConsent().analytics, true);
     assert.ok(!JSON.stringify({warnings, events}).includes("SECRET"));
   `], { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" });
   expect({ exit: result.exitCode, stderr: result.stderr.toString() }).toEqual({ exit: 0, stderr: "" });

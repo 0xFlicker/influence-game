@@ -46,11 +46,21 @@ function classify(type: string, message: string, source: ErrorSource, digest?: s
   if (source === "runtime_config") return ["runtime_config_failed", "Browser runtime configuration could not load."];
   if (source === "game_socket_closed") return ["game_socket_disconnected", "The live game connection closed unexpectedly."];
   if (source === "game_socket_message") return ["game_socket_message_failed", "The browser could not process a live game message."];
+  const reactCode = message.match(/Minified React error #(\d{1,5})\b/i)?.[1];
+  if (reactCode) return [`react_error_${reactCode}`, `React runtime error #${reactCode}.`];
+  if (/hydrat(?:e|ion)/i.test(message)) return ["hydration_mismatch", "React hydration did not match server-rendered markup."];
   if (/^(?:ResizeObserver loop limit exceeded|ResizeObserver loop completed with undelivered notifications)\.?$/.test(message)) {
     return ["resize_observer_loop", "ResizeObserver could not deliver all notifications."];
   }
-  if (/^(?:ChunkLoadError\b|Loading chunk\b|Failed to load chunk\b|Failed to fetch dynamically imported module\b|Importing a module script failed\b|error loading dynamically imported module\b|Load failed for module\b)/i.test(message)) {
+  if (/^(?:ChunkLoadError\b|Loading chunk\b|Loading CSS chunk\b|Failed to load chunk\b|Failed to fetch dynamically imported module\b|Importing a module script failed\b|error loading dynamically imported module\b|Load failed for module\b)/i.test(message)) {
     return ["chunk_load_failed", "A web application bundle could not load."];
+  }
+  if (type === "TypeError" && /^(?:Failed to fetch|Load failed|NetworkError when attempting to fetch resource)\.?$/i.test(message)) {
+    return ["network_fetch_failed", "A browser network request failed before receiving a response."];
+  }
+  if (type === "AbortError" || /\bAbortError\b/i.test(message)) return ["request_aborted", "A browser operation was aborted."];
+  if (type === "DOMException" && /NotAllowedError|play\(\) failed because the user didn't interact/i.test(message)) {
+    return ["media_autoplay_blocked", "The browser blocked media playback before user interaction."];
   }
   if (type === "TypeError" && /^(?:Cannot read propert(?:y|ies) of (?:null|undefined)|(?:null|undefined) is not an object|can't access property)/i.test(message)) {
     return ["nullish_property_access", "Code tried to read a property from a missing value."];

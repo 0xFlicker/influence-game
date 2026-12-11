@@ -1,64 +1,124 @@
 "use client";
 import { useEffect, useId, useState } from "react";
-import { usePathname } from "next/navigation";
-import { dismissAnalyticsNotice, loadAnalyticsConsent, saveAnalyticsChoice, showAnalyticsNotice, useAnalyticsConsent } from "@/lib/analytics-consent";
+import { analyticsMode } from "@/lib/analytics-policy";
+import { loadAnalyticsConsent, saveAnalyticsChoice, useAnalyticsConsent } from "@/lib/analytics-consent";
 
 export function AnalyticsPreference({ banner = false }: { banner?: boolean }) {
   const consent = useAnalyticsConsent();
-  const pathname = usePathname();
   const [error, setError] = useState(false);
+  const [customizeOpen, setCustomizeOpen] = useState(!banner);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const customizeId = useId();
   const detailsId = useId();
   const [draft, setDraft] = useState<{ analytics: boolean; advertising: boolean } | null>(null);
-  const analytics = !consent.blocked && (draft?.analytics ?? consent.analytics);
-  const advertising = !consent.blocked && (draft?.advertising ?? consent.advertising);
+  const analytics = draft?.analytics ?? consent.analytics;
+  const advertising = !consent.gpc && (draft?.advertising ?? consent.advertising);
   useEffect(() => { void loadAnalyticsConsent(); }, []);
   const complete = consent.choice?.advertising !== undefined;
-  useEffect(() => {
-    if (banner && consent.ready && consent.country === "US" && !complete && !consent.blocked) showAnalyticsNotice(pathname);
-  }, [banner, consent.ready, consent.country, complete, consent.blocked, pathname]);
   if (!consent.ready) return null;
-  const hidden = banner && !error && (complete || consent.blocked || (consent.country === "US" && consent.notice.seen && consent.notice.path !== pathname));
+  const optOutRegion = analyticsMode(consent.country) === "opt-out";
+  // Opt-out regions (US & Rest of World) use the footer Tracking preferences link instead of a bottom banner.
+  const hidden = banner && !error && (complete || optOutRegion);
   const focus = "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary";
-  const button = `influence-button-secondary min-h-11 rounded-lg px-2 py-2 text-xs sm:text-sm ${focus}`;
+  const primaryButton = `influence-button-primary min-h-11 rounded-lg px-3 py-2 text-xs sm:text-sm ${focus}`;
+  const secondaryButton = `influence-button-secondary min-h-11 rounded-lg px-3 py-2 text-xs sm:text-sm ${focus}`;
   if (hidden) return null;
-  const choose = (analytics: boolean, advertising: boolean) => {
-    const saved = saveAnalyticsChoice({ analytics, advertising });
+  const choose = (nextAnalytics: boolean, nextAdvertising: boolean) => {
+    const saved = saveAnalyticsChoice({
+      analytics: nextAnalytics,
+      advertising: consent.gpc ? false : nextAdvertising,
+    });
     setError(!saved);
     if (saved) setDraft(null);
   };
+  const showControls = !banner || customizeOpen;
   return <section aria-label="Tracking preferences" data-analytics-private className={banner
     ? "fixed bottom-0 left-0 right-0 z-50 max-h-[100dvh] overflow-y-auto border-t border-border-strong bg-surface-raised px-4 py-3 text-text-primary shadow-2xl"
     : "text-text-primary"}>
-    <div className={`grid gap-x-8 gap-y-2 ${banner ? "lg:grid-cols-[minmax(0,1fr)_clamp(24rem,36vw,40rem)] lg:items-center" : ""}`}>
+    <div className={`grid gap-x-8 gap-y-2 ${banner ? "lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center" : ""}`}>
       <div className="min-w-0">
         <h2 className="sr-only">Cookies &amp; tracking</h2>
-        <p className="text-sm leading-snug text-text-secondary">Essential cookies stay on. Optional analytics improve The House; advertising measurement shares outcomes with Meta, Google, TikTok, and X.</p>
-        <div className="flex flex-wrap items-center gap-x-6">
-          <fieldset className="grid min-w-0 w-full max-w-sm grid-cols-2 gap-x-4 text-sm sm:w-auto sm:flex sm:gap-x-6">
-            <legend className="sr-only">Optional tracking purposes</legend>
-            <label className="flex min-h-11 cursor-pointer items-center gap-2 leading-snug"><input className={`h-4 w-4 shrink-0 [color-scheme:dark] accent-[rgb(var(--accent-rgb))] ${focus}`} type="checkbox" aria-label="Product analytics and diagnostics" checked={analytics} disabled={consent.blocked} onChange={event => setDraft({ analytics: event.target.checked, advertising })} />Product analytics</label>
-            <label className="flex min-h-11 cursor-pointer items-center gap-2 leading-snug"><input className={`h-4 w-4 shrink-0 [color-scheme:dark] accent-[rgb(var(--accent-rgb))] ${focus}`} type="checkbox" aria-label="Advertising measurement" checked={advertising} disabled={consent.blocked} onChange={event => setDraft({ analytics, advertising: event.target.checked })} />Advertising measurement</label>
-          </fieldset>
-          <div className="flex flex-wrap items-center gap-x-4 text-xs">
-            <button type="button" aria-expanded={detailsOpen} aria-controls={detailsId} className={`flex min-h-8 items-center gap-1.5 ${focus}`} onClick={() => setDetailsOpen(value => !value)}><span aria-hidden="true">{detailsOpen ? "▾" : "▸"}</span><span className="underline underline-offset-4">Purpose details</span></button>
-            <a className={`flex min-h-8 items-center underline underline-offset-4 ${focus}`} href="/privacy#analytics">Privacy policy</a>
-            {banner && consent.country === "US" && <button type="button" className={`min-h-8 underline underline-offset-4 ${focus}`} onClick={() => dismissAnalyticsNotice()}>Close</button>}
-          </div>
+        <p className="text-sm leading-snug text-text-secondary">
+          {banner
+            ? "We use essential cookies to run The House, plus optional analytics and advertising measurement to improve the site and games."
+            : "Essential cookies stay on. Manage optional product analytics and advertising measurement independently below."}
+        </p>
+        <div className="mt-1 flex flex-wrap items-center gap-x-4 text-xs">
+          {banner && (
+            <button
+              type="button"
+              aria-expanded={customizeOpen}
+              aria-controls={customizeId}
+              className={`flex min-h-8 items-center gap-1.5 ${focus}`}
+              onClick={() => setCustomizeOpen(value => !value)}
+            >
+              <span aria-hidden="true">{customizeOpen ? "▾" : "▸"}</span>
+              <span className="underline underline-offset-4">Customize</span>
+            </button>
+          )}
+          <button
+            type="button"
+            aria-expanded={detailsOpen}
+            aria-controls={detailsId}
+            className={`flex min-h-8 items-center gap-1.5 ${focus}`}
+            onClick={() => setDetailsOpen(value => !value)}
+          >
+            <span aria-hidden="true">{detailsOpen ? "▾" : "▸"}</span>
+            <span className="underline underline-offset-4">Purpose details</span>
+          </button>
+          <a className={`flex min-h-8 items-center underline underline-offset-4 ${focus}`} href="/privacy#analytics">Privacy policy</a>
         </div>
-        {consent.blocked && <p className="text-sm">Your browser privacy signal or storage settings disable both optional purposes.</p>}
+        {consent.gpc && (
+          <p className="mt-1 text-xs text-text-secondary">
+            Your browser&rsquo;s Global Privacy Control signal disables advertising measurement.
+          </p>
+        )}
       </div>
-      <div id={detailsId} hidden={!detailsOpen} className="order-1 max-h-[25dvh] space-y-2 overflow-y-auto border-t border-border-strong py-2 text-sm leading-snug lg:order-2 lg:col-span-full" tabIndex={detailsOpen ? 0 : undefined}>
+
+      <div className={`flex flex-wrap items-center gap-2 ${banner ? "sticky bottom-0 bg-surface-raised lg:static" : ""}`}>
+        <button type="button" className={primaryButton} onClick={() => choose(true, !consent.gpc)}>Accept all</button>
+        <button type="button" className={secondaryButton} onClick={() => choose(false, false)}>Reject optional</button>
+        {showControls && (
+          <button type="button" className={secondaryButton} onClick={() => choose(analytics, advertising)}>Save choices</button>
+        )}
+      </div>
+
+      {showControls && (
+        <div id={customizeId} className="lg:col-span-full">
+          <fieldset className="mt-1 flex flex-wrap gap-x-6 gap-y-1 text-sm">
+            <legend className="sr-only">Optional tracking purposes</legend>
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 leading-snug">
+              <input
+                className={`h-4 w-4 shrink-0 [color-scheme:dark] accent-[rgb(var(--accent-rgb))] ${focus}`}
+                type="checkbox"
+                aria-label="Product analytics and diagnostics"
+                checked={analytics}
+                onChange={event => setDraft({ analytics: event.target.checked, advertising })}
+              />
+              Product analytics
+            </label>
+            <label className={`flex min-h-11 items-center gap-2 leading-snug ${consent.gpc ? "cursor-not-allowed opacity-60" : "cursor-pointer"}`}>
+              <input
+                className={`h-4 w-4 shrink-0 [color-scheme:dark] accent-[rgb(var(--accent-rgb))] ${focus}`}
+                type="checkbox"
+                aria-label="Advertising measurement"
+                checked={advertising}
+                disabled={consent.gpc}
+                onChange={event => setDraft({ analytics, advertising: event.target.checked })}
+              />
+              Advertising measurement
+            </label>
+          </fieldset>
+        </div>
+      )}
+
+      <div id={detailsId} hidden={!detailsOpen} className="max-h-[25dvh] space-y-2 overflow-y-auto border-t border-border-strong py-2 text-sm leading-snug lg:col-span-full" tabIndex={detailsOpen ? 0 : undefined}>
         <p><strong>Essential functionality — always active.</strong> Sign-in, security, and remembering your preferences.</p>
-        <p><strong>Product analytics and diagnostics.</strong> PostHog usage analytics, performance and error reports, and masked session recordings help improve The House.</p>
+        <p><strong>Product analytics and diagnostics.</strong> PostHog usage analytics, click heatmaps, performance and error reports, and session recordings (with inputs and sensitive fields masked) help improve The House. In opt-in regions prior to your choice, we use privacy-preserving cookieless aggregate measurement with no browser storage.</p>
         <p><strong>Advertising measurement.</strong> Campaign attribution and conversion delivery to Meta, Google, TikTok, and X measure which ads lead to signups, agent readiness, and season entry.</p>
       </div>
-      {!consent.blocked && <div className={`order-2 grid grid-cols-3 gap-2 lg:order-1 ${banner ? "sticky bottom-0 bg-surface-raised lg:static" : ""}`}>
-        <button type="button" className={`${button} min-w-0`} onClick={() => choose(true, true)}>Accept all</button>
-        <button type="button" className={`${button} min-w-0`} onClick={() => choose(false, false)}>Reject optional</button>
-        <button type="button" className={`${button} min-w-0`} onClick={() => choose(analytics, advertising)}>Save choices</button>
-      </div>}
-      {error && <p role="alert" className="order-3 text-sm lg:col-span-full">Your choices apply for this visit but could not be saved in this browser.</p>}
+
+      {error && <p role="alert" className="text-sm lg:col-span-full">Your choices apply for this visit but could not be saved in this browser.</p>}
     </div>
   </section>;
 }

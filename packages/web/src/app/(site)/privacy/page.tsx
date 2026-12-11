@@ -37,7 +37,7 @@ export default function PrivacyPage() {
       <main className="flex-1 px-6 py-16 max-w-3xl mx-auto w-full">
         <section className="mb-14">
           <p className="influence-table-header mb-3 text-xs font-semibold uppercase tracking-wider">
-            Policy version November 12, 2026 · Notice clarified November 27, 2026
+            Policy version December 11, 2026
           </p>
           <h1 className="influence-phase-title mb-5 text-4xl font-bold tracking-tight">
             Privacy Policy
@@ -334,7 +334,15 @@ export default function PrivacyPage() {
         </Section>
 
         <Section title="Sharing Information">
-          <P>We do not sell your personal information.</P>
+          <P>
+            We do not sell your personal information for money. Certain
+            advertising measurement tools described under Tracking Preferences
+            may be considered &ldquo;sharing&rdquo; or &ldquo;targeted
+            advertising&rdquo; under applicable US state privacy laws. You can
+            opt out of advertising measurement at any time using Tracking
+            preferences below or by enabling Global Privacy Control (GPC) in
+            your browser.
+          </P>
           <P>We may share information with:</P>
           <BulletList
             items={[
@@ -441,59 +449,86 @@ export default function PrivacyPage() {
 
         <Section title="Cookies">
           <P>
-            The House uses cookies and similar technologies necessary for
-            authentication, security, preferences, and basic site functionality.
+            The House uses cookies and similar browser storage technologies
+            necessary for authentication, security, preferences, and core site
+            functionality. Subject to your regional rules and the Tracking
+            Preferences below, we also use optional cookies and browser storage
+            for product analytics, site-reliability diagnostics, and campaign
+            attribution.
           </P>
         </Section>
 
         <Section id="analytics" title="Tracking Preferences">
           <P>
             Essential cookies support sign-in, security, and your preferences.
-            You can independently choose product analytics and advertising measurement below.
+            You can independently choose product analytics and advertising
+            measurement below.
           </P>
           <P>
-            Product analytics uses PostHog, hosted in the United States, to measure
-            visits, campaign sources, feature use, and game viewing. It includes
-            performance and error reporting and masked session recordings on
-            onboarding and dashboard pages. Text, inputs, and media in recordings
-            are masked or blocked. Visits may be linked to your public account ID
-            after sign-in. When product analytics is enabled, PostHog may associate
-            a web signup, the publication of an agent submitted on the web, or
-            season entry with the browser session. Browser error reports use
-            predefined error categories, diagnostic summaries, and limited
-            request details such as a route label and response status. We do not
-            send email, wallet addresses, private agent prompts, strategy, or form
-            contents to analytics providers.
+            Product analytics uses PostHog, hosted in the United States, to
+            measure visits, referral pages, campaign sources, interactions
+            (including clicks, heatmaps, and feature use), and game viewing. It
+            includes web performance and browser error/API reliability
+            reporting, optional in-app feedback prompts, and session recordings
+            across general site and gameplay pages (excluding sign-in, account
+            settings, and private agent prompt editors or reviews). Form inputs
+            and designated private fields are masked in recordings. Visits may
+            be linked to your public account ID after sign-in. When full product
+            analytics is enabled, PostHog may associate a web signup, the
+            publication of an agent submitted on the web, or season entry with
+            the browser session. Browser error reports use controlled error
+            classifications, diagnostic summaries, and limited request details
+            such as a route label and response status. We do not send email
+            addresses, passwords, wallet addresses, private agent prompts, or
+            strategy configurations to analytics providers.
           </P>
           <P>
             Advertising measurement connects campaign visits with signups, agent
             readiness, and season entry, and shares these outcomes with Meta,
-            Google, TikTok, and X. Events may include advertising click identifiers
-            and a hashed public account ID. Meta web events also include browser
-            information. We do not include phone numbers or IP addresses in these events.
+            Google, TikTok, and X. Events may include advertising click
+            identifiers and a hashed public account ID. Meta web events also
+            include browser information. We do not include phone numbers or IP
+            addresses in these server conversion events.
           </P>
           <P>
-            Both optional purposes start on for visitors detected in the United
-            States and wait for permission elsewhere or when location is unknown.
-            Cloudflare estimates country from your IP; this is not precise location.
-            Closing the US notice or navigating away does not record consent.
-            Do Not Track and Global Privacy Control turn both purposes off.
+            For visitors detected in the European Economic Area (EEA), the
+            United Kingdom, and Switzerland — or when country cannot be
+            determined — both optional cookie-based purposes wait for your
+            permission via our consent banner. Before you make a choice in those
+            regions, we use privacy-preserving cookieless aggregate measurement
+            (with no browser cookies or local storage, no session recordings,
+            and no account linking) for aggregate audience counts and site
+            reliability; choosing Reject optional disables all optional
+            measurement, including cookieless measurement. For visitors in the
+            United States and other regions, both optional purposes start on by
+            default and can be turned off at any time using Tracking preferences
+            in the site footer or on this page. Our CDN/edge network estimates
+            country from your IP address; this is not precise location.
           </P>
           <P>
-            Use Tracking preferences or this page to change either choice at any
-            time. Signed-in preferences also apply to API and MCP activity.
-            Withdrawal stops future and queued delivery for that purpose. Campaign
-            attribution remains only while a permitted purpose uses it; browser
-            information used only for advertising is removed when advertising is off.
-            Enabling a purpose later does not send events suppressed while it was off.
-            This setting cannot recall events already delivered.
+            Global Privacy Control (GPC) automatically disables advertising
+            measurement (opt-out of sharing and targeted advertising). First-party
+            product analytics and reliability diagnostics remain governed by your
+            regional setting and the controls below. We do not respond to
+            deprecated browser Do Not Track (DNT) signals.
           </P>
           <P>
-            Turning optional tracking off does not remove account, agent, enrollment,
-            or game records needed to provide the service. Internal operational
-            outcome counts remain available and are not automatically shared with
-            analytics or advertising providers. Tracking choices are separate from
-            agreement to our Terms and Privacy Policy.
+            Use Tracking preferences in the site footer or this page to change
+            either choice at any time. Signed-in preferences also apply to API
+            and MCP activity. Withdrawal stops future and queued delivery for
+            that purpose. Campaign attribution remains only while a permitted
+            purpose uses it; browser information used only for advertising is
+            removed when advertising is off. Enabling a purpose later does not
+            send events suppressed while it was off. This setting cannot recall
+            events already delivered.
+          </P>
+          <P>
+            Turning optional tracking off does not remove account, agent,
+            enrollment, or game records needed to provide the service. Internal
+            operational outcome counts remain available and are not
+            automatically shared with analytics or advertising providers.
+            Tracking choices are separate from agreement to our Terms and
+            Privacy Policy.
           </P>
           <AnalyticsPreference />
         </Section>

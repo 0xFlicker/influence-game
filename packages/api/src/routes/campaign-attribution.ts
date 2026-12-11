@@ -39,7 +39,8 @@ export function createCampaignAttributionRoutes(db: DrizzleDB) {
       return c.json({ error: "analytics and advertising must be booleans; preference metadata must have valid types" }, 400);
     }
     const preference = await db.transaction(async tx => {
-      const allowed = await syncAnalyticsPreference(tx, user.id, body.analytics === true && c.req.header("Sec-GPC") !== "1" && c.req.header("DNT") !== "1", body.explicitChoice === true, typeof body.expectedVersion === "string" ? body.expectedVersion : undefined, body.analyticsExplicit === true, body.advertising === true && c.req.header("Sec-GPC") !== "1" && c.req.header("DNT") !== "1", body.advertisingExplicit === true);
+      // GPC applies to advertising measurement / sharing, not first-party product analytics.
+      const allowed = await syncAnalyticsPreference(tx, user.id, body.analytics === true, body.explicitChoice === true, typeof body.expectedVersion === "string" ? body.expectedVersion : undefined, body.analyticsExplicit === true, body.advertising === true && c.req.header("Sec-GPC") !== "1", body.advertisingExplicit === true);
       const [saved] = await tx.select().from(schema.userAnalyticsPreferences).where(eq(schema.userAnalyticsPreferences.userId, user.id));
       // A delayed touch from before withdrawal cannot reappear after re-enabling.
       // Initial sync returns the version; the next browser write supplies it.

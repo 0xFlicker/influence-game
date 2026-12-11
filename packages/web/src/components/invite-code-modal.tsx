@@ -1,10 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useInvite } from "@/app/providers";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useSignupPromptOutlet } from "@/components/signup-admission";
 import { SignupAvailabilityGate } from "@/components/signup-availability";
+import { captureProductEvent } from "@/lib/product-analytics";
 
 export function InviteCodeModal() {
   const {
@@ -18,6 +19,10 @@ export function InviteCodeModal() {
   const { suppressWebsiteAuthChrome } = useMiniApp();
   const { showing: showingSignupStep, outletRef: signupOutletRef } = useSignupPromptOutlet("invite");
   const [code, setCode] = useState("");
+
+  useEffect(() => {
+    if (needsInvite) captureProductEvent("invite_modal_shown");
+  }, [needsInvite]);
 
   if (!needsInvite) return null;
 
@@ -33,7 +38,10 @@ export function InviteCodeModal() {
             </p>
             <form onSubmit={event => {
               event.preventDefault();
-              if (code.trim()) void submitInvite(code.trim());
+              if (code.trim()) {
+                captureProductEvent("invite_modal_submitted");
+                void submitInvite(code.trim());
+              }
             }}>
               <input
                 aria-label="Invite code"

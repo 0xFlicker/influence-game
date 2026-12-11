@@ -4,9 +4,18 @@ import { useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import { useAuth } from "@/hooks/use-auth";
 import { useRuntimeConfig } from "@/lib/runtime-config";
-import { analyticsExcludedPath, capturePage, captureProductEvent, initializeAnalytics, recordBrowserSession, setAnalyticsIdentity, suspendAnalytics } from "@/lib/product-analytics";
-import { dismissAnalyticsNotice, getAnalyticsConsent, loadAnalyticsConsent, setAccountAnalyticsAllowed, useAnalyticsConsent } from "@/lib/analytics-consent";
-import { bindCampaignAccount, clearCampaignAttribution, retainCampaignTouch } from "@/lib/campaign-attribution";
+import {
+  analyticsExcludedPath,
+  capturePage,
+  captureProductEvent,
+  initializeAnalytics,
+  recordBrowserSession,
+  recordingAllowedPath,
+  setAnalyticsIdentity,
+  suspendAnalytics,
+} from "@/lib/product-analytics";
+import { getAnalyticsConsent, loadAnalyticsConsent, setAccountAnalyticsAllowed, useAnalyticsConsent } from "@/lib/analytics-consent";
+import { bindCampaignAccount, clearCampaignAttribution, observeLandingCampaignTouch, retainCampaignTouch } from "@/lib/campaign-attribution";
 import { removeShareOpenTicket } from "@/lib/share-attribution";
 import { AnalyticsPreference } from "./analytics-preference";
 
@@ -19,18 +28,19 @@ export function ProductAnalytics() {
   const privateRoute = analyticsExcludedPath(pathname);
   useEffect(() => { void loadAnalyticsConsent(); }, []);
   useEffect(() => {
-    if (consent.notice.path !== null && consent.notice.path !== pathname) dismissAnalyticsNotice();
-  }, [pathname, consent.notice.path]);
+    if (!privateRoute && typeof location !== "undefined") observeLandingCampaignTouch(location.search);
+  }, [pathname, privateRoute]);
   const [retryAttempt, setRetryAttempt] = useState(0);
   const work = useRef<Promise<void>>(Promise.resolve());
   const lastAccount = useRef<string | null | undefined>(undefined);
   const lastChoiceRevision = useRef(0);
   const accountPreferenceVersion = useRef<string | undefined>(undefined);
+  const lastPageCapture = useRef<string | null>(null);
   useEffect(() => {
     suspendAnalytics();
-    if (!ready || !consent.ready) return;
-    const publicId = account?.publicId ?? null;
-    if (lastAccount.current !== publicId) {
+    if (!consent.ready) return;
+    const publicId = ready ? (account?.publicId ?? null) : null;
+    if (ready && lastAccount.current !== publicId) {
       if (lastAccount.current) clearCampaignAttribution();
       bindCampaignAccount(publicId, false);
       lastAccount.current = publicId;
@@ -38,7 +48,7 @@ export function ProductAnalytics() {
       setAccountAnalyticsAllowed(null);
       lastChoiceRevision.current = consent.choiceRevision;
     }
-    const explicitChoice = lastChoiceRevision.current !== consent.choiceRevision;
+    const explicitChoice = ready && lastChoiceRevision.current !== consent.choiceRevision;
     let active = true;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const retry = () => {
@@ -52,7 +62,10 @@ export function ProductAnalytics() {
       const api = await import("@/lib/api");
       if (!active) return;
       const token = api.getAuthToken();
-      if (publicId && token) {
+      // If a browser session token exists, wait for auth hydration so staff accounts
+      // are classified before any event fires. Anonymous visitors start immediately.
+      if (!ready && token) return;
+      if (ready && publicId && token) {
         const result = await api.retainCampaignAttribution(explicitChoice, accountPreferenceVersion.current);
         if (!active || api.getAuthToken() !== token) return;
         accountPreferenceVersion.current = result.version;
@@ -64,26 +77,33 @@ export function ProductAnalytics() {
       } else {
         removeShareOpenTicket();
       }
-      if (active && (!publicId || token) && !internal && !privateRoute && location.hostname === "thehouse.game" && (getAnalyticsConsent().analytics || getAnalyticsConsent().advertising)) {
+      const currentConsent = getAnalyticsConsent();
+      if (active && (!publicId || token) && !internal && !privateRoute && location.hostname === "thehouse.game" && (currentConsent.analytics || currentConsent.advertising)) {
         bindCampaignAccount(publicId);
         retainCampaignTouch(location.search);
-        if (publicId) {
+        if (ready && publicId) {
           const result = await api.retainCampaignAttribution(false, accountPreferenceVersion.current);
           if (!active || api.getAuthToken() !== token) return;
           accountPreferenceVersion.current = result.version;
           setAccountAnalyticsAllowed(result.analytics, result.advertising);
         }
       }
+      const effective = getAnalyticsConsent();
       if (!active || (publicId && !token) || !config.ready || !config.POSTHOG_PROJECT_TOKEN ||
-        location.hostname !== "thehouse.game" || !getAnalyticsConsent().analytics || internal || privateRoute) return;
-      bindCampaignAccount(publicId);
+        location.hostname !== "thehouse.game" || (!effective.analytics && !effective.cookieless) || internal || privateRoute) return;
+      if (effective.analytics) bindCampaignAccount(publicId);
       const initialized = await initializeAnalytics(config.POSTHOG_PROJECT_TOKEN, "https://k.thehouse.game");
-      if (!active || api.getAuthToken() !== token || !getAnalyticsConsent().analytics) return;
-      if (!initialized || !setAnalyticsIdentity(publicId, false)) { retry(); return; }
-      const shareEvent = api.takeShareLinkOpenEvent();
+      const afterInit = getAnalyticsConsent();
+      if (!active || api.getAuthToken() !== token || (!afterInit.analytics && !afterInit.cookieless)) return;
+      if (!initialized || !setAnalyticsIdentity(afterInit.analytics ? publicId : null, false)) { retry(); return; }
+      const shareEvent = afterInit.analytics ? api.takeShareLinkOpenEvent() : undefined;
       if (shareEvent) captureProductEvent("share_link_opened", shareEvent.properties, shareEvent.timestamp);
-      capturePage(pathname);
-      if (active && getAnalyticsConsent().recordings) recordBrowserSession(pathname === "/agents/create" || pathname === "/dashboard");
+      const pageKey = `${pathname}:${afterInit.analytics ? "full" : "cookieless"}`;
+      if (lastPageCapture.current !== pageKey) {
+        lastPageCapture.current = pageKey;
+        capturePage(pathname);
+      }
+      if (active && afterInit.recordings) recordBrowserSession(recordingAllowedPath(pathname));
     }).catch(() => {
       // A failed preference sync cannot authorize optional tracking.
       retry();
@@ -91,7 +111,7 @@ export function ProductAnalytics() {
     });
     return () => { active = false; clearTimeout(retryTimer); recordBrowserSession(false); };
   }, [ready, config.ready, config.POSTHOG_PROJECT_TOKEN, pathname, account?.publicId, internal, privateRoute,
-    consent.ready, consent.analytics, consent.advertising, consent.choiceRevision, retryAttempt]);
-  if (!ready || internal || privateRoute || pathname === "/privacy") return null;
+    consent.ready, consent.analytics, consent.cookieless, consent.advertising, consent.choiceRevision, retryAttempt]);
+  if (internal || privateRoute || pathname === "/privacy") return null;
   return <AnalyticsPreference banner />;
 }

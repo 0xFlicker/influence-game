@@ -28,7 +28,7 @@ test("early browser listeners and real apiFetch report only while permitted", ()
         }});
         if (clean) transmitted.push(clean);
       },
-      clear_opt_in_out_capturing: () => {}, get_property: () => null,
+      clear_opt_in_out_capturing: () => {}, opt_in_capturing: () => {}, get_property: () => null,
       stopSessionRecording: () => {}, opt_out_capturing: () => {},
     }}));
     const requests = [];
@@ -46,12 +46,13 @@ test("early browser listeners and real apiFetch report only while permitted", ()
     const emit = () => dom.dispatchEvent(new dom.ErrorEvent("error", {
       message: "PRIVATE", filename: "/_next/static/chunks/0123456789abcdef.js", lineno: 12, colno: 20,
     }));
+    // Cold-start error observed before init is buffered and flushed once telemetry activates.
     emit();
+    assert.equal(transmitted.length, 0);
     await consent.loadAnalyticsConsent();
     await analytics.initializeAnalytics("public-project-key", "https://invalid.example");
     analytics.setAnalyticsIdentity(null, false);
-    assert.equal(transmitted.length, 0);
-    emit();
+    assert.equal(transmitted.length, 1);
     const firstParty = new Error("PRIVATE entered value");
     firstParty.stack = "Error: PRIVATE\\n    at PRIVATE (https://thehouse.game/_next/static/chunks/app/agent-creator-v2.js?email=PRIVATE:22:9)";
     dom.dispatchEvent(new dom.ErrorEvent("error", { message: firstParty.message, error: firstParty }));
