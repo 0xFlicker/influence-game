@@ -145,51 +145,66 @@ export function createGeminiBatchClient(
     async uploadJsonl(displayName, jsonl, signal) {
       const key = requireKey();
       const bodyBytes = Buffer.from(jsonl, "utf8");
-      const startRes = await fetchImpl(`${GEMINI_API_BASE}/upload/v1beta/files`, {
-        method: "POST",
-        headers: {
-          "x-goog-api-key": key,
-          "X-Goog-Upload-Protocol": "resumable",
-          "X-Goog-Upload-Command": "start",
-          "X-Goog-Upload-Header-Content-Length": String(bodyBytes.byteLength),
-          "X-Goog-Upload-Header-Content-Type": "application/jsonl",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ file: { display_name: displayName } }),
-        signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
-      });
-      if (!startRes.ok) {
+      try {
+        const startRes = await fetchImpl(`${GEMINI_API_BASE}/upload/v1beta/files`, {
+          method: "POST",
+          headers: {
+            "x-goog-api-key": key,
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": String(bodyBytes.byteLength),
+            "X-Goog-Upload-Header-Content-Type": "application/jsonl",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ file: { display_name: displayName } }),
+          signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
+        });
+        if (!startRes.ok) {
+          const bodyText = (await startRes.text()).slice(0, 4000);
+          const retryAfterMs = startRes.status === 429 || startRes.status === 503 ? parseRetryAfterMs(startRes, bodyText) : undefined;
+          throw new AudioProviderFailure(
+            `Gemini batch file upload init failed (${startRes.status})`,
+            startRes.status === 429 || startRes.status >= 500,
+            { provider: "google", mode: "batch", status: startRes.status, response: bodyText },
+            { status: startRes.status, retryAfterMs },
+          );
+        }
+        const uploadUrl = startRes.headers.get("x-goog-upload-url");
+        if (!uploadUrl) {
+          throw new AudioProviderFailure("Gemini batch file upload URL missing", false, { provider: "google", mode: "batch" });
+        }
+        const uploadRes = await fetchImpl(uploadUrl, {
+          method: "POST",
+          headers: {
+            "Content-Length": String(bodyBytes.byteLength),
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+          },
+          body: bodyBytes,
+          signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
+        });
+        if (!uploadRes.ok) {
+          const bodyText = (await uploadRes.text()).slice(0, 4000);
+          const retryAfterMs = uploadRes.status === 429 || uploadRes.status === 503 ? parseRetryAfterMs(uploadRes, bodyText) : undefined;
+          throw new AudioProviderFailure(
+            `Gemini batch file upload failed (${uploadRes.status})`,
+            uploadRes.status === 429 || uploadRes.status >= 500,
+            { provider: "google", mode: "batch", status: uploadRes.status, response: bodyText },
+            { status: uploadRes.status, retryAfterMs },
+          );
+        }
+        const payload = await uploadRes.json() as { file?: { name?: string; uri?: string }; name?: string; uri?: string };
+        const name = payload.file?.name ?? payload.name;
+        if (!name) throw new AudioProviderFailure("Gemini batch upload response missing file name", false, { provider: "google", mode: "batch", payload });
+        return { name, uri: payload.file?.uri ?? payload.uri };
+      } catch (error) {
+        if (signal?.aborted || error instanceof AudioProviderFailure) throw error;
         throw new AudioProviderFailure(
-          `Gemini batch file upload init failed (${startRes.status})`,
-          startRes.status === 429 || startRes.status >= 500,
-          { provider: "google", mode: "batch", status: startRes.status, response: (await startRes.text()).slice(0, 4000) },
+          `Gemini batch file upload transport failed: ${error instanceof Error ? error.message : String(error)}`,
+          true,
+          { provider: "google", mode: "batch", transport: error instanceof Error ? error.name : "unknown" },
         );
       }
-      const uploadUrl = startRes.headers.get("x-goog-upload-url");
-      if (!uploadUrl) {
-        throw new AudioProviderFailure("Gemini batch file upload URL missing", false, { provider: "google", mode: "batch" });
-      }
-      const uploadRes = await fetchImpl(uploadUrl, {
-        method: "POST",
-        headers: {
-          "Content-Length": String(bodyBytes.byteLength),
-          "X-Goog-Upload-Offset": "0",
-          "X-Goog-Upload-Command": "upload, finalize",
-        },
-        body: bodyBytes,
-        signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
-      });
-      if (!uploadRes.ok) {
-        throw new AudioProviderFailure(
-          `Gemini batch file upload failed (${uploadRes.status})`,
-          uploadRes.status === 429 || uploadRes.status >= 500,
-          { provider: "google", mode: "batch", status: uploadRes.status, response: (await uploadRes.text()).slice(0, 4000) },
-        );
-      }
-      const payload = await uploadRes.json() as { file?: { name?: string; uri?: string }; name?: string; uri?: string };
-      const name = payload.file?.name ?? payload.name;
-      if (!name) throw new AudioProviderFailure("Gemini batch upload response missing file name", false, { provider: "google", mode: "batch", payload });
-      return { name, uri: payload.file?.uri ?? payload.uri };
     },
 
     async createBatch({ model = GOOGLE_TTS_MODEL, inputFileName, displayName }, signal) {

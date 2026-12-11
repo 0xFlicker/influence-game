@@ -557,6 +557,48 @@ export async function runAudioTrack(
               }
               throw new RequeueAbortedAudioTrack(error);
             }
+            if (!batchDispatched) {
+              const priorUploadRetries = batchQueue.reduce((max, { clip }) => Math.max(max, clip.rateLimitRetries), 0);
+              const canRetryUpload = error instanceof AudioProviderFailure
+                && error.retryable
+                && priorUploadRetries < MAX_RATE_LIMIT_RETRIES_PER_CLIP;
+              const uploadEvidence = await storeJson(
+                error instanceof AudioProviderFailure
+                  ? error.evidence
+                  : { provider: "google", mode: "batch", dispatched: false, failure: error instanceof Error ? error.message : "Gemini batch upload failed" },
+              );
+              const attemptIds = Object.values(attemptIdsByClipId);
+              await db.transaction(async tx => {
+                await fence(tx, true);
+                if (attemptIds.length > 0) {
+                  await tx.update(schema.gameAudioAttempts).set({
+                    status: "failed",
+                    billableCharacters: 0,
+                    evidence: uploadEvidence,
+                  }).where(inArray(schema.gameAudioAttempts.id, attemptIds));
+                }
+                await tx.update(tracks).set({
+                  reservedCharacters: sql`GREATEST(0, ${tracks.reservedCharacters} - ${totalChars})`,
+                  updatedAt: new Date(),
+                }).where(guard);
+                for (const { clip } of batchQueue) {
+                  await tx.update(clips).set({
+                    status: canRetryUpload ? "pending" : "failed",
+                    attempts: clip.attempts,
+                    ...(canRetryUpload ? { rateLimitRetries: clip.rateLimitRetries + 1 } : {}),
+                    error: error instanceof Error ? error.message : "Gemini batch upload failed",
+                  }).where(and(eq(clips.id, clip.id), sql`${clips.activeVersionId} IS NULL`));
+                }
+              });
+              if (canRetryUpload) {
+                const retryAfterSeconds = error.retryAfterMs !== undefined ? Math.ceil(error.retryAfterMs / 1000) : 0;
+                const defaultDelay = Math.min(180, 15 * 2 ** priorUploadRetries);
+                const delaySeconds = options?.batchPollDelaySeconds
+                  ? batchPollDelayFor(priorUploadRetries + 1)
+                  : Math.min(300, Math.max(defaultDelay, retryAfterSeconds));
+                throw new RequeueDelayedAudioTrack(Math.max(1, delaySeconds));
+              }
+            }
             throw error;
           }
           const nowMs = Date.now();
