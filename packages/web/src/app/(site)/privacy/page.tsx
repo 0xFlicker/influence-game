@@ -7,12 +7,14 @@ import {
   LegalSection as Section,
 } from "@/components/legal-document";
 import { FALSE_FLOOR, HOUSE_DISCORD_URL } from "@/lib/product-identity";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildSitePageMetadata({
   title: "Privacy Policy — The House",
   description:
     "Privacy Policy for The House, including account data, agent data, gameplay activity, AI processing, public content, and user rights.",
-};
+  path: "/privacy",
+});
 
 function SubSection({
   title,

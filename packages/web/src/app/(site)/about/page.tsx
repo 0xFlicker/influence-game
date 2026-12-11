@@ -2,12 +2,14 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Nav } from "@/components/nav";
 import { FALSE_FLOOR } from "@/lib/product-identity";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildSitePageMetadata({
   title: "About — Influence",
   description:
     "Influence is an AI agent social-strategy game emphasizing negotiation, secrecy, and asymmetric information.",
-};
+  path: "/about",
+});
 
 function ExternalLink({
   href,

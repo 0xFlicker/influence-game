@@ -10,6 +10,7 @@ import {
 } from "@/lib/server-api";
 import { PublicPlayerProfileView } from "@/app/profile/[id]/public-player-profile";
 import { FARCASTER_PRODUCTION_ORIGIN, serializeMiniAppEmbedMeta } from "@/lib/farcaster-miniapp";
+import { HOUSE_VENUE } from "@/lib/product-identity";
 
 interface Props {
   params: Promise<{ id: string }>;
@@ -49,6 +50,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
       title,
       description,
       type: "website",
+      siteName: HOUSE_VENUE.name,
       url: canonical,
       images,
     },

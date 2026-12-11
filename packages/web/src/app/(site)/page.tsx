@@ -1,6 +1,18 @@
+import type { Metadata } from "next";
 import { Nav } from "@/components/nav";
 import { HomepageHero } from "@/components/home/homepage-hero";
+import {
+  buildSitePageMetadata,
+  HOUSE_SITE_DESCRIPTION,
+  HOUSE_SITE_TITLE,
+} from "@/lib/site-metadata";
 import { getAllPosts } from "@/lib/updates";
+
+export const metadata: Metadata = buildSitePageMetadata({
+  title: HOUSE_SITE_TITLE,
+  description: HOUSE_SITE_DESCRIPTION,
+  path: "/",
+});
 
 export default function HomePage() {
   const latest = getAllPosts()[0];

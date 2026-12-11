@@ -7,6 +7,7 @@ import { Nav } from "@/components/nav";
 import { ParticipationRows, participationFilters } from "@/components/participation-history";
 import { playerProfileHref } from "@/lib/player-profile-links";
 import { getServerPublicPlayerHistory, ServerApiError } from "@/lib/server-api";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
 type Props = {
   params: Promise<{ id: string }>;
@@ -31,10 +32,17 @@ async function read({ params, searchParams }: Props) {
 
 export async function generateMetadata(props: Props): Promise<Metadata> {
   const { page, profileHref } = await read(props);
-  return {
+  return buildSitePageMetadata({
     title: `${page.identity.displayName}'s game history | The House`,
-    alternates: { canonical: `${profileHref}/history` },
-  };
+    description: `Browse ${page.identity.displayName}'s Influence and Werewolf match history at The House.`,
+    path: `${profileHref}/history`,
+    image: {
+      url: `${profileHref}/card-image`,
+      width: 1200,
+      height: 630,
+      alt: `${page.identity.displayName} — player profile at The House`,
+    },
+  });
 }
 
 export default async function PublicPlayerHistoryPage(props: Props) {

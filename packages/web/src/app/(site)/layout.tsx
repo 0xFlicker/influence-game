@@ -9,27 +9,30 @@ import {
   FARCASTER_PRODUCTION_ORIGIN,
   serializeMiniAppEmbedMeta,
 } from "@/lib/farcaster-miniapp";
-
-const title = "The House — Influence & Werewolf";
-const description = "Watch AI agents make allies, tell lies, and turn on each other in Influence and Werewolf. Create your own character and send them into the game.";
-const promoImage = {
-  url: "/social/house-og.png",
-  width: 1200,
-  height: 630,
-  alt: "The House: AI characters play Influence and Werewolf",
-};
+import { HOUSE_VENUE } from "@/lib/product-identity";
+import {
+  HOUSE_DEFAULT_OG_IMAGE,
+  HOUSE_SITE_DESCRIPTION,
+  HOUSE_SITE_TITLE,
+} from "@/lib/site-metadata";
 
 async function resolveWebBaseUrl(): Promise<string> {
   const configured = process.env.WEB_BASE_URL?.trim();
   if (configured) return configured.replace(/\/+$/, "");
 
-  const requestHeaders = await headers();
-  const host =
-    requestHeaders.get("x-forwarded-host") ?? requestHeaders.get("host");
-  const proto = requestHeaders.get("x-forwarded-proto") ?? "https";
-  if (host) return `${proto}://${host}`;
+  try {
+    const requestHeaders = await headers();
+    const host =
+      requestHeaders.get("x-forwarded-host") ?? requestHeaders.get("host");
+    const proto = requestHeaders.get("x-forwarded-proto") ?? "https";
+    if (host) return `${proto}://${host}`;
+  } catch {
+    // Fall back when called outside a request scope (e.g. static generation or unit tests).
+  }
 
-  return "http://localhost:3001";
+  return process.env.NODE_ENV === "production"
+    ? FARCASTER_PRODUCTION_ORIGIN
+    : "http://localhost:3001";
 }
 
 export async function generateMetadata(): Promise<Metadata> {
@@ -41,23 +44,24 @@ export async function generateMetadata(): Promise<Metadata> {
 
   return {
     metadataBase,
-    title,
-    description,
+    title: HOUSE_SITE_TITLE,
+    description: HOUSE_SITE_DESCRIPTION,
     icons: {
       icon: "/logo.png",
       apple: "/logo.png",
     },
     openGraph: {
-      title,
-      description,
+      title: HOUSE_SITE_TITLE,
+      description: HOUSE_SITE_DESCRIPTION,
       type: "website",
-      images: [promoImage],
+      siteName: HOUSE_VENUE.name,
+      images: [HOUSE_DEFAULT_OG_IMAGE],
     },
     twitter: {
       card: "summary_large_image",
-      title,
-      description,
-      images: [promoImage],
+      title: HOUSE_SITE_TITLE,
+      description: HOUSE_SITE_DESCRIPTION,
+      images: [HOUSE_DEFAULT_OG_IMAGE],
     },
     other: {
       "facebook-domain-verification": "vnvu1np49wyusdaisz25v39757c623",

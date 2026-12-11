@@ -1,4 +1,68 @@
+import { HOUSE_DEFAULT_OG_IMAGE, type SiteOgImage } from "./site-metadata";
 import type { UpdatePost } from "./updates";
+
+const RASTER_IMAGE_EXT = /\.(?:png|jpe?g|webp|gif)$/i;
+const MARKDOWN_IMAGE_RE = /!\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g;
+
+/** True when `path` is a safe root-relative raster image path suitable for Open Graph cards. */
+export function isRootRelativeRasterImagePath(path: string): boolean {
+  if (!path.startsWith("/") || path.startsWith("//") || /\s/.test(path)) {
+    return false;
+  }
+  const cleanPath = path.split(/[?#]/, 1)[0] ?? "";
+  if (cleanPath.split("/").includes("..")) {
+    return false;
+  }
+  return RASTER_IMAGE_EXT.test(cleanPath);
+}
+
+/**
+ * Extract the first public, non-spoiler raster image from a post's Markdown body
+ * (skipping fenced code blocks, spoiler blocks, and SVGs that social scrapers ignore).
+ */
+export function extractUpdateLeadImage(
+  body: string,
+): { url: string; alt: string } | null {
+  const scrubbed = body
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/<!--\s*spoilers:start\s*-->[\s\S]*?(?:<!--\s*spoilers:end\s*-->|$)/gi, " ");
+
+  MARKDOWN_IMAGE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MARKDOWN_IMAGE_RE.exec(scrubbed)) !== null) {
+    const rawAlt = (match[1] ?? "").trim();
+    const rawSrc = (match[2] ?? match[3] ?? "").trim();
+    if (isRootRelativeRasterImagePath(rawSrc)) {
+      return { url: rawSrc, alt: rawAlt };
+    }
+  }
+  return null;
+}
+
+/** Resolve the best Open Graph / Twitter share image for an update post. */
+export function resolveUpdateOgImage(
+  post: Pick<UpdatePost, "title" | "body" | "image" | "imageAlt">,
+): SiteOgImage {
+  const fallbackAlt = `${post.title} — The House`;
+  if (post.image && isRootRelativeRasterImagePath(post.image)) {
+    return {
+      url: post.image,
+      alt: post.imageAlt || fallbackAlt,
+    };
+  }
+  const lead = extractUpdateLeadImage(post.body);
+  if (lead) {
+    return {
+      url: lead.url,
+      alt: post.imageAlt || lead.alt || fallbackAlt,
+    };
+  }
+  return {
+    ...HOUSE_DEFAULT_OG_IMAGE,
+    alt: post.imageAlt || fallbackAlt,
+  };
+}
 
 export type UpdatePostSummary = {
   slug: string;

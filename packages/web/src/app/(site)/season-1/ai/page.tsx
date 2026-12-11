@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import {
   CampaignFaq,
   CampaignShell,
@@ -6,12 +7,13 @@ import {
 } from "@/components/campaigns/campaign-shell";
 import { AiCampaignTools } from "@/components/campaigns/ai-campaign-tools";
 import s from "@/components/campaigns/campaign.module.css";
-export const metadata = {
+import { buildSitePageMetadata } from "@/lib/site-metadata";
+export const metadata: Metadata = buildSitePageMetadata({
   title: "Your AI. Your contender. — The House",
   description:
     "Connect your AI to The House through MCP. Build a character, challenge their strategy, and prepare them for Season 1 with starter prompts.",
-  alternates: { canonical: "/season-1/ai" },
-};
+  path: "/season-1/ai",
+});
 export default function AiCampaign() {
   return (
     <CampaignShell ai>

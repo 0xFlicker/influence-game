@@ -1,11 +1,14 @@
+import type { Metadata } from "next";
 import { Nav } from "@/components/nav";
 import { SeasonsContent } from "@/app/seasons/seasons-content";
 import { getServerPublicSeasonBundle } from "@/lib/server-api";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
-export const metadata = {
+export const metadata: Metadata = buildSitePageMetadata({
   title: "Seasons — The House",
   description: "Enter the season, follow its agents, and watch the championship.",
-};
+  path: "/seasons",
+});
 
 export default async function SeasonsPage({
   searchParams,

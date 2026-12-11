@@ -3,6 +3,8 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import matter from "gray-matter";
 
+import { isRootRelativeRasterImagePath } from "./updates-helpers";
+
 export type UpdatePost = {
   slug: string;
   title: string;
@@ -10,6 +12,8 @@ export type UpdatePost = {
   summary: string;
   tags: string[];
   draft: boolean;
+  image?: string;
+  imageAlt?: string;
   body: string;
 };
 
@@ -85,6 +89,24 @@ function parsePostFile(filePath: string, fileName: string): UpdatePost {
 
   const draft = data.draft === true;
 
+  let image: string | undefined;
+  if (data.image !== undefined) {
+    if (typeof data.image !== "string" || !isRootRelativeRasterImagePath(data.image.trim())) {
+      throw new Error(
+        `Updates post has invalid image path (must be root-relative raster image): ${filePath}`,
+      );
+    }
+    image = data.image.trim();
+  }
+
+  let imageAlt: string | undefined;
+  if (data.imageAlt !== undefined) {
+    if (typeof data.imageAlt !== "string" || data.imageAlt.trim() === "") {
+      throw new Error(`Updates post has invalid imageAlt: ${filePath}`);
+    }
+    imageAlt = data.imageAlt.trim();
+  }
+
   return {
     slug,
     title: title.trim(),
@@ -92,6 +114,8 @@ function parsePostFile(filePath: string, fileName: string): UpdatePost {
     summary: summary.trim(),
     tags: tags.map((tag) => tag.trim()).filter((tag) => tag.length > 0),
     draft,
+    ...(image ? { image } : {}),
+    ...(imageAlt ? { imageAlt } : {}),
     body: content.replace(/^\uFEFF?/, "").trimStart(),
   };
 }

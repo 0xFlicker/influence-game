@@ -1,10 +1,13 @@
+import type { Metadata } from "next";
 import { Nav } from "@/components/nav";
 import { AgentCreateContent, type AgentCreateFlow } from "@/app/dashboard/agents/agent-create-content";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
-export const metadata = {
+export const metadata: Metadata = buildSitePageMetadata({
   title: "Create your Agent — The House",
   description: "Meet The House and shape an Influence character. Your first message is free; create an account to keep building and bring them to life.",
-};
+  path: "/agents/create",
+});
 
 function createFlow(value: string | undefined): AgentCreateFlow {
   return value === "join_game" || value === "daily_free" ? value : "manage";

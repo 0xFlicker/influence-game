@@ -5,7 +5,12 @@ import { formatUpdateDate } from "@/components/updates/format-update-date";
 import { UpdateMarkdown } from "@/components/updates/update-markdown";
 import { UpdatesShell } from "@/components/updates/updates-shell";
 import { getAllPosts, getAllPostSlugs, getPostBySlug } from "@/lib/updates";
-import { estimateReadingMinutes, toUpdatePostSummary } from "@/lib/updates-helpers";
+import {
+  estimateReadingMinutes,
+  resolveUpdateOgImage,
+  toUpdatePostSummary,
+} from "@/lib/updates-helpers";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
 export const dynamic = "force-static";
 export const dynamicParams = false;
@@ -22,12 +27,20 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { slug } = await params;
   const post = getPostBySlug(slug);
   if (!post) {
-    return { title: "Update — The House" };
+    return {
+      title: "Update — The House",
+      robots: { index: false, follow: false },
+    };
   }
-  return {
+  return buildSitePageMetadata({
     title: `${post.title} — The House`,
     description: post.summary,
-  };
+    path: `/updates/${encodeURIComponent(post.slug)}`,
+    type: "article",
+    publishedTime: `${post.date}T00:00:00.000Z`,
+    tags: post.tags,
+    image: resolveUpdateOgImage(post),
+  });
 }
 
 export default async function UpdatePostPage({ params }: Props) {
