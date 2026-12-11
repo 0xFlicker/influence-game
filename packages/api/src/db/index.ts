@@ -324,6 +324,23 @@ function defaultPostgresPoolFactory(
 interface ActiveRotatingPool {
   client: RotatingPostgresClientLike;
   connection: ResolvedDatabaseConnection;
+  inFlightCount: number;
+  retired: boolean;
+  closing: boolean;
+}
+
+function hasSameConnectionCredentials(
+  a: ResolvedDatabaseConnection,
+  b: ResolvedDatabaseConnection,
+): boolean {
+  return (
+    a.host === b.host
+    && a.port === b.port
+    && a.database === b.database
+    && a.username === b.username
+    && a.password === b.password
+    && a.sslMode === b.sslMode
+  );
 }
 
 interface DeferredQueryHandle {
@@ -400,9 +417,37 @@ export function createRotatingPostgresClient(options: {
     minGeneration: number;
     promise: Promise<ActiveRotatingPool>;
   } | null = null;
+  const retiringPools = new Set<ActiveRotatingPool>();
 
-  const evictPoolInBackground = (stale: ActiveRotatingPool) => {
-    void stale.client.end({ timeout: 5 }).catch(() => {});
+  const closePoolIfDrained = (pool: ActiveRotatingPool) => {
+    if (!pool.retired || pool.inFlightCount > 0 || pool.closing) return;
+    pool.closing = true;
+    retiringPools.delete(pool);
+    void pool.client.end({ timeout: 5 }).catch(() => {});
+  };
+
+  const retirePool = (pool: ActiveRotatingPool) => {
+    if (pool.retired) return;
+    pool.retired = true;
+    if (pool.inFlightCount === 0) {
+      pool.closing = true;
+      void pool.client.end({ timeout: 5 }).catch(() => {});
+    } else {
+      retiringPools.add(pool);
+    }
+  };
+
+  const withPoolLease = async <T>(
+    pool: ActiveRotatingPool,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    pool.inFlightCount += 1;
+    try {
+      return await run();
+    } finally {
+      pool.inFlightCount -= 1;
+      closePoolIfDrained(pool);
+    }
   };
 
   const applySharedDrizzleTypeCodecs = (client: RotatingPostgresClientLike) => {
@@ -411,8 +456,21 @@ export function createRotatingPostgresClient(options: {
     Object.assign(client.options.serializers, sharedClientOptions.serializers);
   };
 
-  const installPool = (connection: ResolvedDatabaseConnection): ActiveRotatingPool => {
+  const installPool = (
+    connection: ResolvedDatabaseConnection,
+    installOptions: { forceReplace?: boolean } = {},
+  ): ActiveRotatingPool => {
     if (activePool && activePool.connection.generation === connection.generation) {
+      return activePool;
+    }
+    // Ordinary TTL refresh without a credential change reuses the live pool
+    // so long-running queries and advisory-lock transactions are never disturbed.
+    if (
+      activePool
+      && !installOptions.forceReplace
+      && hasSameConnectionCredentials(activePool.connection, connection)
+    ) {
+      activePool.connection = connection;
       return activePool;
     }
     const previous = activePool;
@@ -421,10 +479,13 @@ export function createRotatingPostgresClient(options: {
     const next: ActiveRotatingPool = {
       client: nextClient,
       connection,
+      inFlightCount: 0,
+      retired: false,
+      closing: false,
     };
     activePool = next;
     if (previous) {
-      evictPoolInBackground(previous);
+      retirePool(previous);
     }
     return next;
   };
@@ -455,7 +516,7 @@ export function createRotatingPostgresClient(options: {
 
     if (activePool === failedPool) {
       activePool = null;
-      evictPoolInBackground(failedPool);
+      retirePool(failedPool);
     }
 
     const minGeneration = failedPool.connection.generation + 1;
@@ -468,7 +529,7 @@ export function createRotatingPostgresClient(options: {
       if (!refreshed) {
         throw new Error("HOUSE_DB_SECRET_ARN is not configured");
       }
-      return installPool(refreshed);
+      return installPool(refreshed, { forceReplace: true });
     })().finally(() => {
       if (inFlightInit?.promise === refreshPromise) {
         inFlightInit = null;
@@ -492,13 +553,13 @@ export function createRotatingPostgresClient(options: {
 
         const pool = await ensurePool();
         try {
-          return await executeOnce(pool);
+          return await withPoolLease(pool, () => executeOnce(pool));
         } catch (error) {
           if (!isPostgresInvalidPasswordError(error)) {
             throw error;
           }
           const refreshed = await refreshPoolAfterAuthFailure(pool);
-          return executeOnce(refreshed);
+          return withPoolLease(refreshed, () => executeOnce(refreshed));
         }
       });
     },
@@ -509,7 +570,7 @@ export function createRotatingPostgresClient(options: {
       const originalCallback = args[callbackIndex];
       if (typeof originalCallback !== "function") {
         const pool = await ensurePool();
-        return pool.client.begin(...args);
+        return withPoolLease(pool, () => pool.client.begin(...args));
       }
 
       const runBegin = async (pool: ActiveRotatingPool) => {
@@ -522,7 +583,7 @@ export function createRotatingPostgresClient(options: {
         try {
           return {
             ok: true as const,
-            value: await pool.client.begin(...wrappedArgs),
+            value: await withPoolLease(pool, () => pool.client.begin(...wrappedArgs)),
           };
         } catch (error) {
           return {
@@ -550,9 +611,20 @@ export function createRotatingPostgresClient(options: {
       const current = activePool;
       activePool = null;
       inFlightInit = null;
-      if (current) {
-        await current.client.end(endOptions);
+      const poolsToClose: ActiveRotatingPool[] = [];
+      if (current && !current.closing) {
+        current.retired = true;
+        current.closing = true;
+        poolsToClose.push(current);
       }
+      for (const retiredPool of retiringPools) {
+        if (!retiredPool.closing) {
+          retiredPool.closing = true;
+          poolsToClose.push(retiredPool);
+        }
+      }
+      retiringPools.clear();
+      await Promise.all(poolsToClose.map((p) => p.client.end(endOptions)));
     },
   };
 }

@@ -548,6 +548,106 @@ describe("AWS Secrets Manager DB credential resolution & 28P01 rotation recovery
     expect(targetEnv.HOUSE_DB_SECRET_ARN).toBe(TEST_SECRET_ARN);
   });
 
+  test("reuses live pool on TTL refresh with unchanged credentials and drains in-flight transactions before closing a retired pool on rotation", async () => {
+    let currentTime = 1_000_000;
+    let secretPassword = "pw-v1";
+    let fetchCount = 0;
+
+    const env: NodeJS.ProcessEnv = {
+      ...BASE_SECRET_ENV,
+      HOUSE_DB_SECRET_CACHE_TTL_MS: "60000",
+    };
+
+    const fakeFetch = async () => {
+      fetchCount += 1;
+      return new Response(
+        JSON.stringify({
+          VersionId: `ver-${fetchCount}`,
+          SecretString: JSON.stringify({ username: "house_admin", password: secretPassword }),
+        }),
+        { status: 200 },
+      );
+    };
+
+    const createdPools: Array<{ password: string; ended: boolean }> = [];
+    const client = createRotatingPostgresClient({
+      poolConfig: TEST_POOL_CONFIG,
+      resolveConnection: (opts) =>
+        resolveAwsDbConnection({
+          env,
+          fetchFn: fakeFetch,
+          resolveCredentials: async () => TEST_AWS_CREDS,
+          now: () => currentTime,
+          ...opts,
+        }),
+      createPool: (conn: ResolvedDatabaseConnection) => {
+        const record = { password: conn.password, ended: false };
+        createdPools.push(record);
+        return makeFakePool({
+          async unsafe(query) {
+            return [{ query, pw: conn.password }];
+          },
+          async begin(...args) {
+            const cb = typeof args[1] === "function" ? args[1] : args[0];
+            return (cb as (tx: unknown) => Promise<unknown>)({ pw: conn.password });
+          },
+          onEnd() {
+            record.ended = true;
+          },
+        });
+      },
+    });
+
+    // 1. Cold query creates pool 0 (pw-v1).
+    expect(await client.unsafe("SELECT 1")).toEqual([{ query: "SELECT 1", pw: "pw-v1" }]);
+    expect(createdPools).toEqual([{ password: "pw-v1", ended: false }]);
+
+    // 2. Ordinary 15m TTL expiry with unchanged password re-fetches secret but reuses pool 0 (zero churn!).
+    currentTime += 65_000;
+    expect(await client.unsafe("SELECT 2")).toEqual([{ query: "SELECT 2", pw: "pw-v1" }]);
+    expect(fetchCount).toBe(2);
+    expect(createdPools).toEqual([{ password: "pw-v1", ended: false }]);
+
+    // 3. Start a long-running transaction on pool 0, then rotate secret while it is still open.
+    let releaseTx!: () => void;
+    const txGate = new Promise<void>((resolve) => {
+      releaseTx = resolve;
+    });
+    let txEntered!: () => void;
+    const txStarted = new Promise<void>((resolve) => {
+      txEntered = resolve;
+    });
+
+    const inFlightTx = client.begin(async (tx: unknown) => {
+      txEntered();
+      await txGate;
+      return tx;
+    });
+    await txStarted;
+
+    // Secret rotates + TTL expires while transaction is still in flight.
+    secretPassword = "pw-v2";
+    currentTime += 65_000;
+
+    // New query routes to replacement pool 1 (pw-v2), while retired pool 0 remains open for the active tx!
+    expect(await client.unsafe("SELECT 3")).toEqual([{ query: "SELECT 3", pw: "pw-v2" }]);
+    expect(createdPools).toEqual([
+      { password: "pw-v1", ended: false },
+      { password: "pw-v2", ended: false },
+    ]);
+
+    // Once the in-flight transaction completes, retired pool 0 drains and closes automatically.
+    releaseTx();
+    expect(await inFlightTx).toEqual({ pw: "pw-v1" });
+    expect(createdPools).toEqual([
+      { password: "pw-v1", ended: true },
+      { password: "pw-v2", ended: false },
+    ]);
+
+    await client.end();
+    expect(createdPools[1]!.ended).toBe(true);
+  });
+
   test("runDeployMigrations uses dynamic Secrets Manager path (undefined static URL) when HOUSE_DB_SECRET_ARN is configured", async () => {
     const receivedUrls: Array<string | undefined> = [];
     const fakeDb = {} as never;
