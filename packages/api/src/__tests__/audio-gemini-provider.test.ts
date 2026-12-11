@@ -19,7 +19,7 @@ import { retryAudioTrack, runAudioTrack } from "../services/audio-tracks.js";
 import { executeAsyncJob } from "../services/async-job-runner.js";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
 import { prepareVoiceSamples, voiceSampleId } from "../services/voice-samples.js";
-import type { GeminiBatchClient } from "../services/audio-gemini-batch.js";
+import { createGeminiBatchClient, type GeminiBatchClient } from "../services/audio-gemini-batch.js";
 
 let db: DrizzleDB;
 beforeEach(async () => { db = await setupTestDB(); });
@@ -971,4 +971,50 @@ test("long HTTP 429 rate-limit backoffs defer via retryAfterAt + delayed SQS job
     if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
     else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
   }
+});
+
+test("createGeminiBatchClient wraps download/status transport failures as retryable AudioProviderFailure while preserving caller aborts", async () => {
+  const transportClient = createGeminiBatchClient("test-key", (async () => {
+    throw new Error("ECONNRESET");
+  }) as unknown as typeof fetch);
+
+  await expect(transportClient.downloadFile("files/out-1")).rejects.toMatchObject({
+    name: "Error",
+    retryable: true,
+    message: expect.stringContaining("transport failed"),
+  });
+  await expect(transportClient.getBatch("batches/job-1")).rejects.toMatchObject({
+    retryable: true,
+    message: expect.stringContaining("transport failed"),
+  });
+
+  // Body read failure after 200 OK also wraps as retryable AudioProviderFailure.
+  const brokenBodyClient = createGeminiBatchClient("test-key", (async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    async text() { throw new Error("socket closed mid-stream"); },
+  }) as unknown as Response) as unknown as typeof fetch);
+  let caughtBodyError: unknown;
+  try {
+    await brokenBodyClient.downloadFile("files/out-2");
+  } catch (error) {
+    caughtBodyError = error;
+  }
+  expect(caughtBodyError).toBeInstanceOf(AudioProviderFailure);
+  expect((caughtBodyError as AudioProviderFailure).retryable).toBe(true);
+
+  // Caller abort is preserved directly (not wrapped as AudioProviderFailure) so RequeueAbortedAudioTrack fires.
+  const callerAbort = new AbortController();
+  const abortClient = createGeminiBatchClient("test-key", (async () => {
+    callerAbort.abort(new Error("SIGTERM"));
+    throw new Error("caller aborted");
+  }) as unknown as typeof fetch);
+  let caughtAbortError: unknown;
+  try {
+    await abortClient.downloadFile("files/out-3", callerAbort.signal);
+  } catch (error) {
+    caughtAbortError = error;
+  }
+  expect(caughtAbortError).not.toBeInstanceOf(AudioProviderFailure);
 });

@@ -221,22 +221,33 @@ export function createGeminiBatchClient(
     async getBatch(jobName, signal) {
       const key = requireKey();
       const normalized = jobName.replace(/^\/+/, "");
-      const res = await fetchImpl(`${GEMINI_API_BASE}/v1beta/${normalized}`, {
-        method: "GET",
-        headers: { "x-goog-api-key": key },
-        signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
-      });
-      if (!res.ok) {
-        const bodyText = (await res.text()).slice(0, 4000);
-        const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
+      let res: Response;
+      let raw: Record<string, unknown>;
+      try {
+        res = await fetchImpl(`${GEMINI_API_BASE}/v1beta/${normalized}`, {
+          method: "GET",
+          headers: { "x-goog-api-key": key },
+          signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
+        });
+        if (!res.ok) {
+          const bodyText = (await res.text()).slice(0, 4000);
+          const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
+          throw new AudioProviderFailure(
+            `Gemini batch status check failed (${res.status})`,
+            res.status === 429 || res.status >= 500,
+            { provider: "google", mode: "batch", jobName, status: res.status, response: bodyText },
+            { status: res.status, retryAfterMs },
+          );
+        }
+        raw = await res.json() as Record<string, unknown>;
+      } catch (error) {
+        if (signal?.aborted || error instanceof AudioProviderFailure) throw error;
         throw new AudioProviderFailure(
-          `Gemini batch status check failed (${res.status})`,
-          res.status === 429 || res.status >= 500,
-          { provider: "google", mode: "batch", jobName, status: res.status, response: bodyText },
-          { status: res.status, retryAfterMs },
+          `Gemini batch status transport failed: ${error instanceof Error ? error.message : String(error)}`,
+          true,
+          { provider: "google", mode: "batch", jobName, transport: error instanceof Error ? error.name : "unknown" },
         );
       }
-      const raw = await res.json() as Record<string, unknown>;
       const responseObj = raw.response && typeof raw.response === "object" ? raw.response as Record<string, unknown> : undefined;
       const dest = (raw.dest ?? responseObj?.dest) as Record<string, unknown> | undefined;
       const outputFileName =
@@ -262,22 +273,31 @@ export function createGeminiBatchClient(
     async downloadFile(fileName, signal) {
       const key = requireKey();
       const normalized = fileName.replace(/^\/+/, "");
-      const res = await fetchImpl(`${GEMINI_API_BASE}/download/v1beta/${normalized}:download?alt=media`, {
-        method: "GET",
-        headers: { "x-goog-api-key": key },
-        signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
-      });
-      if (!res.ok) {
-        const bodyText = (await res.text()).slice(0, 4000);
-        const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
+      try {
+        const res = await fetchImpl(`${GEMINI_API_BASE}/download/v1beta/${normalized}:download?alt=media`, {
+          method: "GET",
+          headers: { "x-goog-api-key": key },
+          signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
+        });
+        if (!res.ok) {
+          const bodyText = (await res.text()).slice(0, 4000);
+          const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
+          throw new AudioProviderFailure(
+            `Gemini batch result download failed (${res.status})`,
+            res.status === 429 || res.status >= 500,
+            { provider: "google", mode: "batch", fileName, status: res.status, response: bodyText },
+            { status: res.status, retryAfterMs },
+          );
+        }
+        return await res.text();
+      } catch (error) {
+        if (signal?.aborted || error instanceof AudioProviderFailure) throw error;
         throw new AudioProviderFailure(
-          `Gemini batch result download failed (${res.status})`,
-          res.status === 429 || res.status >= 500,
-          { provider: "google", mode: "batch", fileName, status: res.status, response: bodyText },
-          { status: res.status, retryAfterMs },
+          `Gemini batch result download transport failed: ${error instanceof Error ? error.message : String(error)}`,
+          true,
+          { provider: "google", mode: "batch", fileName, transport: error instanceof Error ? error.name : "unknown" },
         );
       }
-      return await res.text();
     },
   };
 }
