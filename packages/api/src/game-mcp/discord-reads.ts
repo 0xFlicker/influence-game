@@ -296,7 +296,7 @@ async function portrait(db: DrizzleDB, grant: DiscordGrant, id: string, privateA
   const a = schema.agentProfiles;
   const [profile] = await db.select({ avatarUrl: a.avatarUrl, name: a.name, ownerId: a.userId })
     .from(a).innerJoin(schema.users, eq(schema.users.id, a.userId))
-    .where(and(eq(a.id, id), isNull(schema.users.deletedAt), grant.lane === "owner" ? eq(a.userId, grant.userId) : undefined));
+    .where(and(eq(a.id, id), isNull(schema.users.deletedAt), isNull(schema.users.bannedAt), grant.lane === "owner" ? eq(a.userId, grant.userId) : undefined));
   return profile;
 }
 
@@ -325,7 +325,7 @@ async function discordAgent(db: DrizzleDB, grant: DiscordGrant, secret: string, 
           performanceInstructions: p.performanceInstructions, modelPreference: p.modelPreference, avatarUrl: p.avatarUrl,
           revisionId: p.currentRevisionId, contentRevisionId: p.contentRevisionId,
         }).from(p).innerJoin(schema.users, eq(schema.users.id, p.userId))
-        .where(and(eq(p.id, agentId), isNull(schema.users.deletedAt), grant.lane === "owner" ? eq(p.userId, grant.userId) : undefined)),
+        .where(and(eq(p.id, agentId), isNull(schema.users.deletedAt), isNull(schema.users.bannedAt), grant.lane === "owner" ? eq(p.userId, grant.userId) : undefined)),
   ]);
   const [profile] = profileRows;
   if (revisionId !== undefined && !profile) return discordUnavailable();
@@ -524,7 +524,7 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
     if (grant.lane !== "staff") return discordUnavailable();
     const u = schema.users, identifier = String(input.player);
     const [found] = await db.select({ id: u.id, publicId: u.publicId, name: u.displayName, handle: u.handle, joinedAt: u.createdAt })
-      .from(u).where(and(isNull(u.deletedAt), or(sql`${u.publicId}::text = ${identifier}`, eq(u.handle, identifier)))).limit(1);
+      .from(u).where(and(isNull(u.deletedAt), isNull(u.bannedAt), or(sql`${u.publicId}::text = ${identifier}`, eq(u.handle, identifier)))).limit(1);
     if (!found) return discordUnavailable();
     const { id, ...account } = found;
     return { ...account, roles: (await getPermissionsForUser(db, id)).roles };
@@ -558,7 +558,7 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
     const p = schema.agentProfiles;
     return db.select({ id: p.id, name: p.name, revisionId: p.currentRevisionId })
       .from(p).innerJoin(schema.users, eq(schema.users.id, p.userId))
-      .where(and(isNull(schema.users.deletedAt), input.player ? sql`${schema.users.publicId}::text = ${ref(input.player)}`
+      .where(and(isNull(schema.users.deletedAt), isNull(schema.users.bannedAt), input.player ? sql`${schema.users.publicId}::text = ${ref(input.player)}`
         : grant.lane === "owner" ? eq(p.userId, grant.userId) : undefined)).orderBy(desc(p.updatedAt)).limit(20);
   }
   if (name === "read_agent") return discordAgent(db, grant, secret, ref(input.agent), input.revision === undefined ? undefined : ref(input.revision));

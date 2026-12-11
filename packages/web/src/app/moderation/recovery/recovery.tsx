@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 import { apiFetch } from "@/lib/api";
 
 type ResolvedItem = { id: string; name: string; version: number; disposition: string; status: string; createdAt?: string };
@@ -19,6 +20,24 @@ function formatDate(value?: string) {
   return Number.isFinite(parsed.getTime()) ? parsed.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) : "";
 }
 
+function RecoveryListSkeleton({ count, label }: { count: number; label: string }) {
+  return (
+    <div aria-label={label} aria-busy="true" className="space-y-2">
+      {Array.from({ length: count }, (_, index) => (
+        <div key={index} className="rounded-xl border border-border-active p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="h-5 w-64 max-w-full animate-pulse rounded bg-white/10" />
+              <div className="h-3.5 w-32 animate-pulse rounded bg-white/10" />
+            </div>
+            <div className="h-10 w-32 animate-pulse rounded-lg bg-white/10" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function Recovery() {
   const [data, setData] = useState<Inventory | null>(null);
   const [offset, setOffset] = useState(0);
@@ -29,15 +48,21 @@ export function Recovery() {
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
   const pending = useRef(false);
+
+  const retryLoad = useCallback(() => {
+    setError(null);
+    setReloadTick(tick => tick + 1);
+  }, []);
 
   useEffect(() => {
     let active = true;
     apiFetch<Inventory>(`/api/moderation/recovery?offset=${offset}`)
-      .then(result => { if (active) setData(result); })
+      .then(result => { if (active) { setError(null); setData(result); } })
       .catch(cause => { if (active) setError(cause.message); });
     return () => { active = false; };
-  }, [offset]);
+  }, [offset, reloadTick]);
 
   async function submitRecover() {
     if (!activeTarget || pending.current || !reason.trim()) return;
@@ -62,6 +87,7 @@ export function Recovery() {
   }
 
   const button = "influence-button-secondary min-h-10 rounded-lg px-3.5 text-sm disabled:opacity-40";
+  const loading = data === null && !error;
   const query = search.trim().toLowerCase();
   const visibleResolved = data?.resolved.filter(item => {
     if (query && !item.name.toLowerCase().includes(query) && !item.id.toLowerCase().includes(query)) return false;
@@ -80,8 +106,16 @@ export function Recovery() {
         <p className="mt-1 text-sm text-white/60">Newest items appear first. Click &ldquo;Reopen review&rdquo; or &ldquo;Restore archive&rdquo; on any row to enter a reason and confirm.</p>
       </header>
 
-      {error && <p role="alert" className="rounded-lg border border-red-400/40 bg-red-950/25 p-4 text-sm text-red-200">{error}</p>}
+      {error && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-400/40 bg-red-950/25 p-4 text-sm text-red-200">
+          <span>{error}</span>
+          {data === null && (
+            <button type="button" className={button} onClick={retryLoad}>Try again</button>
+          )}
+        </div>
+      )}
       {receipt && <p role="status" className="rounded-lg border border-emerald-400/35 bg-emerald-950/20 p-4 text-sm text-emerald-100">{receipt}</p>}
+      {loading && <HouseWakeNotice active variant="bar" subject="admin recovery" />}
 
       <div className="flex flex-wrap gap-3">
         <input
@@ -106,7 +140,8 @@ export function Recovery() {
 
       <section className="space-y-2">
         <h2 className="text-xl font-semibold">Closed reviews</h2>
-        {!visibleResolved ? <p className="text-sm text-white/60">Loading…</p>
+        {loading ? <RecoveryListSkeleton count={5} label="Loading closed reviews" />
+          : !visibleResolved ? null
           : visibleResolved.length === 0 ? <p className="text-sm text-white/60">No closed reviews match this filter.</p>
           : visibleResolved.map(item => {
             const isOpen = activeTarget?.kind === "reopen" && activeTarget.id === item.id;
@@ -176,7 +211,8 @@ export function Recovery() {
 
       <section className="space-y-2">
         <h2 className="text-xl font-semibold">Archived characters</h2>
-        {!visibleArchived ? <p className="text-sm text-white/60">Loading…</p>
+        {loading ? <RecoveryListSkeleton count={2} label="Loading archived characters" />
+          : !visibleArchived ? null
           : visibleArchived.length === 0 ? <p className="text-sm text-white/60">No archived characters.</p>
           : visibleArchived.map(item => {
             const isOpen = activeTarget?.kind === "restore" && activeTarget.id === item.id;

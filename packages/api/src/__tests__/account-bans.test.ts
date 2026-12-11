@@ -12,6 +12,7 @@ import {
   exchangeExistingAccountAuthentication,
 } from "../services/account-authentication.js";
 import { createOwnedAgentProfile } from "../services/agent-profile-management.js";
+import { resolveDiscordLinkedAccount } from "../services/discord-verification.js";
 import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from "../services/legal-acceptance.js";
 import { getPublicAgentPreviewsByProfileIds } from "../services/public-agent-preview.js";
 import { resolvePublicPlayer } from "../services/public-player-identity.js";
@@ -280,5 +281,138 @@ describe("account and Clerk ID bans", () => {
       productWalletAddress: null,
     });
     expect(signupAllowed.status).toBe("authenticated");
+  });
+
+  test("unbanning an account and revoking a standalone Clerk identity ban best-effort restore Clerk remote lock/ban state", async () => {
+    const admin = await seedUser({ role: "admin", displayName: "Admin" });
+    const target = await seedUser({
+      handle: "restore-clerk",
+      clerkId: "user_3RestoreClerkTest",
+      email: "restore.clerk@example.test",
+    });
+    const app = new Hono().route("/", createAdminRoutes(db));
+    const adminAuth = await authHeaders(admin.id);
+
+    const calls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    const originalClerkKey = process.env.CLERK_SECRET_KEY;
+    process.env.CLERK_SECRET_KEY = "sk_test_mock";
+    globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url.endsWith("/ban")) {
+        return new Response(JSON.stringify({ errors: [] }), { status: 402 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+    try {
+      expect((await app.request(`/api/admin/accounts/${target.publicId}/ban`, {
+        method: "POST",
+        headers: adminAuth,
+        body: JSON.stringify({ reason: "Temp ban" }),
+      })).status).toBe(200);
+      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/ban");
+      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/lock");
+
+      calls.length = 0;
+      expect((await app.request(`/api/admin/accounts/${target.publicId}/unban`, {
+        method: "POST",
+        headers: adminAuth,
+        body: JSON.stringify({}),
+      })).status).toBe(200);
+      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/unban");
+      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3RestoreClerkTest/unlock");
+
+      calls.length = 0;
+      const standaloneRes = await app.request("/api/admin/bans/identities", {
+        method: "POST",
+        headers: adminAuth,
+        body: JSON.stringify({ provider: "clerk", subject: "user_3StandaloneClerkRestore", reason: "Standalone test" }),
+      });
+      const standalone = await standaloneRes.json() as { id: string };
+      calls.length = 0;
+      expect((await app.request(`/api/admin/bans/identities/${standalone.id}`, {
+        method: "DELETE",
+        headers: adminAuth,
+      })).status).toBe(200);
+      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3StandaloneClerkRestore/unban");
+      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3StandaloneClerkRestore/unlock");
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalClerkKey === undefined) delete process.env.CLERK_SECRET_KEY;
+      else process.env.CLERK_SECRET_KEY = originalClerkKey;
+    }
+  });
+
+  test("banning a Discord-linked moderator revokes Discord connection, increments revision for role removal, and immediately disconnects Discord authority", async () => {
+    const admin = await seedUser({ role: "admin", displayName: "Admin" });
+    const mod = await seedUser({
+      role: "moderator",
+      handle: "linked-mod",
+      displayName: "Linked Mod",
+      clerkId: "user_3LinkedModBan",
+    });
+
+    const guildId = "123456789012345678";
+    await db.insert(schema.discordConnections).values({
+      userId: mod.id,
+      discordId: "998877665544332211",
+      username: "linkedmod",
+      guildId,
+      revision: 3,
+      deliveredRevision: 3,
+      disconnecting: false,
+    });
+    await db.insert(schema.discordVerificationAttempts).values({
+      stateHash: "a".repeat(64),
+      nonceHash: "b".repeat(64),
+      userId: mod.id,
+      applicationId: "223456789012345678",
+      redirectUri: "https://thehouse.game/callback",
+      guildId,
+      status: "pending",
+      expiresAt: new Date(Date.now() + 600_000),
+    });
+
+    const before = await resolveDiscordLinkedAccount(db, "998877665544332211", guildId);
+    expect(before.connected).toBe(true);
+    if (before.connected) {
+      expect(before.communityRoles).toContain("moderator");
+    }
+
+    const app = new Hono().route("/", createAdminRoutes(db));
+    const adminAuth = await authHeaders(admin.id);
+    const banRes = await app.request(`/api/admin/accounts/${mod.publicId}/ban`, {
+      method: "POST",
+      headers: adminAuth,
+      body: JSON.stringify({ reason: "Compromised moderator account" }),
+    });
+    expect(banRes.status).toBe(200);
+
+    // Discord authority immediately resolves as disconnected
+    const after = await resolveDiscordLinkedAccount(db, "998877665544332211", guildId);
+    expect(after).toEqual({ connected: false });
+
+    // Connection is marked disconnecting with incremented revision so the role-sync worker removes Discord roles
+    const [conn] = await db
+      .select()
+      .from(schema.discordConnections)
+      .where(eq(schema.discordConnections.userId, mod.id));
+    expect(conn).toMatchObject({
+      disconnecting: true,
+      username: "",
+      revision: 4,
+      attempts: 0,
+      lastError: null,
+    });
+
+    // Pending verification attempts are cleared and disconnect audit is recorded
+    expect(await db.select().from(schema.discordVerificationAttempts).where(eq(schema.discordVerificationAttempts.userId, mod.id))).toHaveLength(0);
+    const audits = await db
+      .select()
+      .from(schema.discordConnectionAudit)
+      .where(eq(schema.discordConnectionAudit.userId, mod.id));
+    expect(audits.some((row) => row.action === "disconnect" && row.discordId === "998877665544332211")).toBe(true);
   });
 });

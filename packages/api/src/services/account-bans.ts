@@ -6,6 +6,7 @@ import type { BannedIdentityKind } from "../db/schema.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { countSysops, type DeletedAccountProjectionTarget } from "./account-deletion.js";
 import type { AuthenticationProviderName } from "./authentication-providers.js";
+import { fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { sha256StableJson } from "./stable-hash.js";
 
@@ -35,6 +36,7 @@ export interface BanAccountResult {
 
 export interface UnbanAccountResult {
   unbanned: boolean;
+  clerkSubjects: string[];
   projectionTarget: DeletedAccountProjectionTarget;
 }
 
@@ -244,6 +246,29 @@ export async function banAccountInTransaction(
   await tx.delete(schema.mcpOauthAccessTokens).where(eq(schema.mcpOauthAccessTokens.userId, user.id));
   await tx.delete(schema.mcpOauthRefreshTokens).where(eq(schema.mcpOauthRefreshTokens.userId, user.id));
   await tx.delete(schema.userRoles).where(eq(schema.userRoles.userId, user.id));
+  await tx.delete(schema.discordVerificationAttempts).where(eq(schema.discordVerificationAttempts.userId, user.id));
+  const activeDiscord = await tx
+    .update(schema.discordConnections)
+    .set({
+      disconnecting: true,
+      username: "",
+      revision: sql`revision + 1`,
+      nextAttemptAt: sql`now()`,
+      attempts: 0,
+      lastError: null,
+    })
+    .where(eq(schema.discordConnections.userId, user.id))
+    .returning({ discordId: schema.discordConnections.discordId });
+  for (const conn of activeDiscord) {
+    await tx.insert(schema.discordConnectionAudit).values({
+      userId: user.id,
+      discordId: conn.discordId,
+      action: "disconnect",
+    });
+  }
+  if (activeDiscord.length > 0) {
+    fireAndForgetDiscordRoleSync(user.id, { delaySeconds: 2 });
+  }
   await tx.delete(schema.inviteCodes).where(and(eq(schema.inviteCodes.ownerId, user.id), isNull(schema.inviteCodes.usedById)));
   await tx.delete(schema.agentEntryIntents).where(eq(schema.agentEntryIntents.userId, user.id));
   await tx.update(schema.competitionReceipts).set({ ownerDisplayNameSnapshot: null }).where(eq(schema.competitionReceipts.ownerId, user.id));
@@ -366,7 +391,7 @@ export async function unbanAccountInTransaction(
     agentIds: ownedAgents.map((agent) => agent.id),
   };
   if (!user.bannedAt) {
-    return { unbanned: false, projectionTarget };
+    return { unbanned: false, clerkSubjects: [], projectionTarget };
   }
   const now = new Date().toISOString();
   await tx
@@ -378,15 +403,36 @@ export async function unbanAccountInTransaction(
     })
     .where(eq(schema.users.id, user.id));
 
-  await tx
+  const credentials = await tx
+    .select({
+      provider: schema.authenticationCredentials.provider,
+      providerSubject: schema.authenticationCredentials.providerSubject,
+    })
+    .from(schema.authenticationCredentials)
+    .where(eq(schema.authenticationCredentials.userId, user.id));
+
+  const revokedRows = await tx
     .update(schema.bannedIdentities)
     .set({ revokedAt: now, revokedByUserId: input.actorId })
     .where(and(
       eq(schema.bannedIdentities.userId, user.id),
       isNull(schema.bannedIdentities.revokedAt),
-    ));
+    ))
+    .returning({
+      kind: schema.bannedIdentities.kind,
+      value: schema.bannedIdentities.value,
+    });
 
-  return { unbanned: true, projectionTarget };
+  const clerkSubjects = [...new Set([
+    ...credentials
+      .filter((cred) => cred.provider === "clerk")
+      .map((cred) => cred.providerSubject),
+    ...revokedRows
+      .filter((row) => row.kind === "clerk")
+      .map((row) => row.value),
+  ])];
+
+  return { unbanned: true, clerkSubjects, projectionTarget };
 }
 
 export async function banProviderIdentity(
@@ -534,6 +580,26 @@ export async function bestEffortRevokeClerkSessions(clerkSubjects: string[]): Pr
       }
     } catch {
       // App-level ban is authoritative; Clerk remote revocation is best-effort.
+    }
+  }
+}
+
+export async function bestEffortRestoreClerkUsers(clerkSubjects: string[]): Promise<void> {
+  const secretKey = process.env.CLERK_SECRET_KEY?.trim();
+  if (!secretKey || clerkSubjects.length === 0) return;
+  const headers = { Authorization: `Bearer ${secretKey}` };
+  for (const subject of new Set(clerkSubjects)) {
+    try {
+      await fetch(
+        `https://api.clerk.com/v1/users/${encodeURIComponent(subject)}/unban`,
+        { method: "POST", headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
+      ).catch(() => {});
+      await fetch(
+        `https://api.clerk.com/v1/users/${encodeURIComponent(subject)}/unlock`,
+        { method: "POST", headers, signal: AbortSignal.timeout(5_000), redirect: "error" },
+      ).catch(() => {});
+    } catch {
+      // App-level unban is authoritative; Clerk remote restoration is best-effort.
     }
   }
 }

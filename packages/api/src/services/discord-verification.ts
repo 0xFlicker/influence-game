@@ -27,8 +27,8 @@ export function discordCommunityRoles(roles: string[]): string[] {
 }
 
 async function lockAccount(tx: Transaction, userId: string) {
-  const [user] = await tx.select({ id: schema.users.id, deletedAt: schema.users.deletedAt }).from(schema.users).where(eq(schema.users.id, userId)).for("update");
-  if (!user || user.deletedAt) invalidAttempt();
+  const [user] = await tx.select({ id: schema.users.id, deletedAt: schema.users.deletedAt, bannedAt: schema.users.bannedAt }).from(schema.users).where(eq(schema.users.id, userId)).for("update");
+  if (!user || user.deletedAt || user.bannedAt) invalidAttempt();
 }
 
 export async function startDiscordVerification(db: DrizzleDB, userId: string, nonce: string, config: DiscordOAuthConfig) {
@@ -136,6 +136,7 @@ async function resolveLinkedUserAuthority(
       userId: schema.users.id,
       publicId: schema.users.publicId,
       deletedAt: schema.users.deletedAt,
+      bannedAt: schema.users.bannedAt,
       walletAddress: schema.users.walletAddress,
       servicePrincipalUserId: schema.servicePrincipals.userId,
     })
@@ -143,7 +144,7 @@ async function resolveLinkedUserAuthority(
     .leftJoin(schema.servicePrincipals, eq(schema.servicePrincipals.userId, schema.users.id))
     .where(eq(schema.users.id, userId))
     .limit(1);
-  if (!account || account.deletedAt || account.servicePrincipalUserId || account.walletAddress === ZERO_WALLET) {
+  if (!account || account.deletedAt || account.bannedAt || account.servicePrincipalUserId || account.walletAddress === ZERO_WALLET) {
     return { connected: false as const };
   }
   const authority = await getPermissionsForUser(db, account.userId);
@@ -166,6 +167,7 @@ export async function resolveDiscordLinkedAccount(db: DrizzleDB | Transaction, d
       userId: schema.users.id,
       publicId: schema.users.publicId,
       deletedAt: schema.users.deletedAt,
+      bannedAt: schema.users.bannedAt,
       walletAddress: schema.users.walletAddress,
       servicePrincipalUserId: schema.servicePrincipals.userId,
     })
@@ -174,7 +176,7 @@ export async function resolveDiscordLinkedAccount(db: DrizzleDB | Transaction, d
     .leftJoin(schema.servicePrincipals, eq(schema.servicePrincipals.userId, schema.users.id))
     .where(and(eq(connections.discordId, discordId), eq(connections.guildId, guildId), eq(connections.disconnecting, false)))
     .limit(1);
-  if (!linked || linked.deletedAt || linked.servicePrincipalUserId || linked.walletAddress === ZERO_WALLET) return { connected: false as const };
+  if (!linked || linked.deletedAt || linked.bannedAt || linked.servicePrincipalUserId || linked.walletAddress === ZERO_WALLET) return { connected: false as const };
   const authority = await getPermissionsForUser(db, linked.userId);
   return { connected: true as const, connectionId: linked.connectionId, userId: linked.userId, publicId: linked.publicId, roles: authority.roles, permissions: authority.permissions,
     communityRoles: discordCommunityRoles(authority.roles) };

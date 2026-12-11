@@ -12,6 +12,7 @@ import {
   AccountBanError,
   banAccountInTransaction,
   banProviderIdentity,
+  bestEffortRestoreClerkUsers,
   bestEffortRevokeClerkSessions,
   unbanAccountInTransaction,
 } from "../services/account-bans.js";
@@ -143,6 +144,9 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       kind: "player_visibility_changed",
       ...result.projectionTarget,
     });
+    if (result.unbanned) {
+      await bestEffortRestoreClerkUsers(result.clerkSubjects);
+    }
     return c.json({ unbanned: result.unbanned });
   });
 
@@ -195,8 +199,15 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
         eq(schema.bannedIdentities.id, id),
         isNull(schema.bannedIdentities.revokedAt),
       ))
-      .returning({ id: schema.bannedIdentities.id });
+      .returning({
+        id: schema.bannedIdentities.id,
+        kind: schema.bannedIdentities.kind,
+        value: schema.bannedIdentities.value,
+      });
     if (!revoked) return c.json({ error: "Ban record not found." }, 404);
+    if (revoked.kind === "clerk") {
+      await bestEffortRestoreClerkUsers([revoked.value]);
+    }
     return c.json({ revoked: true, id: revoked.id });
   });
 
