@@ -12,6 +12,13 @@ import { reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { claimAgentScreening, executeAgentScreening } from "./agent-screening-worker.js";
 import { processAgentVisualUpdate } from "./agent-visual-updates.js";
 import { runAudioTrack } from "./audio-tracks.js";
+import {
+  createGeminiBatchClient,
+  nextBatchPollDelaySeconds,
+  type GeminiBatchClient,
+  type GeminiBatchStatusResult,
+} from "./audio-gemini-batch.js";
+import { AudioProviderFailure } from "./audio-provider.js";
 import { settleInference } from "./inference-allowances.js";
 import {
   conversionDeliveryEnvFromProcess,
@@ -317,6 +324,7 @@ export async function executeAsyncJob(
   options: {
     signal?: AbortSignal;
     runtime?: "lambda" | "fargate";
+    geminiBatchClient?: GeminiBatchClient;
   } = {},
 ): Promise<{ kind: AsyncJobKind; targetId: string; status: string }> {
   const signal = options.signal ?? new AbortController().signal;
@@ -611,15 +619,81 @@ export async function executeAsyncJob(
     }
 
     case "audio_track": {
-      const claimed = await runAudioTrack(db, undefined, signal);
+      const batchJobName = typeof envelope.payload?.geminiBatchJobName === "string"
+        ? envelope.payload.geminiBatchJobName.trim()
+        : "";
+      const batchPollCount = typeof envelope.payload?.pollCount === "number" && Number.isFinite(envelope.payload.pollCount)
+        ? Math.max(1, Math.floor(envelope.payload.pollCount))
+        : 1;
+      let prefetchedBatchStatus: GeminiBatchStatusResult | undefined;
+      let expectedBatchJobName: string | undefined;
+      let ignoreBatchPollSchedule = false;
+
+      if (batchJobName && batchPollCount <= 320) {
+        const batchClient = options.geminiBatchClient ?? createGeminiBatchClient();
+        try {
+          const status = await batchClient.getBatch(batchJobName, signal);
+          if (status.state === "JOB_STATE_PENDING" || status.state === "JOB_STATE_RUNNING") {
+            const nextPollCount = batchPollCount + 1;
+            const delaySeconds = nextBatchPollDelaySeconds(nextPollCount);
+            await enqueueAsyncJobIfConfigured("audio_track", envelope.targetId, {
+              delaySeconds,
+              payload: {
+                geminiBatchJobName: batchJobName,
+                pollCount: nextPollCount,
+              },
+            });
+            return {
+              kind: envelope.kind,
+              targetId: envelope.targetId,
+              status: "batch_pending",
+            };
+          }
+          prefetchedBatchStatus = status;
+          expectedBatchJobName = batchJobName;
+          ignoreBatchPollSchedule = true;
+        } catch (error) {
+          if (error instanceof AudioProviderFailure && !error.retryable) {
+            expectedBatchJobName = batchJobName;
+            ignoreBatchPollSchedule = true;
+          } else {
+            throw error;
+          }
+        }
+      } else if (batchJobName) {
+        expectedBatchJobName = batchJobName;
+        ignoreBatchPollSchedule = true;
+      }
+
+      const claimed = await runAudioTrack(
+        db,
+        undefined,
+        signal,
+        expectedBatchJobName ? envelope.targetId : undefined,
+        expectedBatchJobName
+          ? {
+              batchClient: options.geminiBatchClient,
+              expectedBatchJobName,
+              prefetchedBatchStatus,
+              ignoreBatchPollSchedule,
+            }
+          : options.geminiBatchClient
+            ? { batchClient: options.geminiBatchClient }
+            : undefined,
+      );
       const [remaining] = await db
         .select({ id: schema.gameAudioTracks.id })
         .from(schema.gameAudioTracks)
         .where(
           sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
-            AND (${schema.gameAudioTracks.status} = 'queued'
+            AND (
+              (${schema.gameAudioTracks.status} = 'queued'
+                AND (${schema.gameAudioTracks.geminiBatchState} IS NULL
+                  OR ${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt' IS NULL
+                  OR (${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt')::timestamptz <= now()))
               OR (${schema.gameAudioTracks.status} = 'running'
-                AND (${schema.gameAudioTracks.leaseExpiresAt} IS NULL OR ${schema.gameAudioTracks.leaseExpiresAt} <= now())))`,
+                AND (${schema.gameAudioTracks.leaseExpiresAt} IS NULL OR ${schema.gameAudioTracks.leaseExpiresAt} <= now()))
+            )`,
         )
         .limit(1);
       if (remaining) {
@@ -644,6 +718,38 @@ export async function executeAsyncJob(
         if (activeLease) {
           const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseExpiresAt) ?? 2;
           await enqueueAsyncJobIfConfigured("audio_track", activeLease.id, { delaySeconds });
+        } else if (!claimed) {
+          const [delayedBatch] = await db
+            .select({
+              id: schema.gameAudioTracks.id,
+              geminiBatchState: schema.gameAudioTracks.geminiBatchState,
+            })
+            .from(schema.gameAudioTracks)
+            .where(
+              sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
+                AND ${schema.gameAudioTracks.status} = 'queued'
+                AND ${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt' IS NOT NULL
+                AND (${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt')::timestamptz > now()`,
+            )
+            .orderBy(sql`(${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt')::timestamptz ASC`)
+            .limit(1);
+          const nextPollMs = delayedBatch?.geminiBatchState?.nextPollAt
+            ? Date.parse(delayedBatch.geminiBatchState.nextPollAt)
+            : Number.NaN;
+          if (delayedBatch && Number.isFinite(nextPollMs)) {
+            const delaySeconds = Math.max(2, Math.min(900, Math.ceil((nextPollMs - Date.now()) / 1000)));
+            await enqueueAsyncJobIfConfigured("audio_track", delayedBatch.id, {
+              delaySeconds,
+              ...(delayedBatch.geminiBatchState?.jobName
+                ? {
+                    payload: {
+                      geminiBatchJobName: delayedBatch.geminiBatchState.jobName,
+                      pollCount: Math.max(1, (delayedBatch.geminiBatchState.pollCount ?? 0) + 1),
+                    },
+                  }
+                : {}),
+            });
+          }
         }
       }
       return {

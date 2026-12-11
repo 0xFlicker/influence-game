@@ -161,9 +161,10 @@
 .voiceMenu {
   position: absolute;
   z-index: 40;
+  left: 0;
   right: 0;
-  width: 300px;
-  max-width: min(300px, calc(100vw - 48px));
+  width: 100%;
+  box-sizing: border-box;
   background: #20221e;
   border: 1px solid var(--rule);
   padding: 12px;
@@ -173,16 +174,36 @@
 .voiceMenu input {
   width: 100%;
 }
+.voiceFilters {
+  display: flex;
+  gap: 6px;
+  margin: 8px 0;
+}
+.voiceFilters button {
+  flex: 1;
+  padding: 4px 8px;
+  font-size: 12px;
+  border: 1px solid var(--rule);
+  background: transparent;
+  color: var(--muted);
+}
+.voiceFilters .voiceFilterActive {
+  color: var(--ink, #f4f1e8);
+  border-color: currentColor;
+  background: #2b2e28;
+}
 .voiceMenu > button {
   width: 100%;
   text-align: left;
 }
 .voiceOption {
   display: flex;
+  align-items: center;
   border-bottom: 1px solid var(--rule);
 }
 .voiceOption button:first-child {
   flex: 1;
+  min-width: 0;
   text-align: left;
   display: flex;
   align-items: center;
@@ -192,9 +213,19 @@
 .voiceGender {
   color: var(--muted);
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .voiceOption button {
   border: 0;
+}
+.voicePlayButton {
+  flex: 0 0 44px;
+  width: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .hint,
 .meta {

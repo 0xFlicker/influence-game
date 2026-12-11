@@ -1,16 +1,154 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AudioClipRecipe } from "./audio-source.js";
+import { compileGeminiAudioDelivery } from "@influence/engine/audio-delivery";
+import { GOOGLE_TTS_MODEL, type VoiceAssignment, type VoiceProvider } from "@influence/engine/voice-catalog";
+import type { AudioClipRecipe, AudioSourceLine } from "./audio-source.js";
+
+export const GEMINI_AUDIO_DELIVERY_MODES = ["flex", "flex_fallback", "standard", "batch"] as const;
+export type GeminiAudioDeliveryMode = typeof GEMINI_AUDIO_DELIVERY_MODES[number];
+export type GeminiAudioServiceTier = "flex" | "standard";
+
+export function isGeminiAudioDeliveryMode(value: unknown): value is GeminiAudioDeliveryMode {
+  return typeof value === "string" && (GEMINI_AUDIO_DELIVERY_MODES as readonly string[]).includes(value);
+}
 
 /** Published xAI price checked 2026-10-24. Estimates include markup conservatively. */
 export const AUDIO_USD_PER_MILLION_CHARACTERS = 15;
+/** Conservative Jan 1, 2027 Gemini 3.8 Flash TTS ceilings (25 audio tokens/sec, ~12 chars/sec worst-case). */
+export const AUDIO_GEMINI_FLEX_USD_PER_MILLION_CHARACTERS = 20;
+export const AUDIO_GEMINI_STANDARD_USD_PER_MILLION_CHARACTERS = 40;
+
+const GOOGLE_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const GOOGLE_API_REVISION = "2026-05-20";
+
 export const audioCharacters = (text: string) => Array.from(text).length;
 export const audioEstimateUsd = (characters: number) => characters * AUDIO_USD_PER_MILLION_CHARACTERS / 1_000_000;
+
+export function estimateAudioClipUsd(
+  characters: number,
+  provider: VoiceProvider,
+  deliveryMode: GeminiAudioDeliveryMode = "flex",
+): number {
+  if (provider === "xai") return (characters * AUDIO_USD_PER_MILLION_CHARACTERS) / 1_000_000;
+  const rate = deliveryMode === "standard"
+    ? AUDIO_GEMINI_STANDARD_USD_PER_MILLION_CHARACTERS
+    : AUDIO_GEMINI_FLEX_USD_PER_MILLION_CHARACTERS;
+  return (characters * rate) / 1_000_000;
+}
+
+export function estimateAudioClipRetryBudgetUsd(
+  characters: number,
+  provider: VoiceProvider,
+  deliveryMode: GeminiAudioDeliveryMode = "flex",
+): number {
+  if (provider === "xai") return (characters * AUDIO_USD_PER_MILLION_CHARACTERS * 3) / 1_000_000;
+  if (deliveryMode === "flex_fallback") {
+    // 2 Flex attempts + 1 Standard fallback attempt.
+    return (characters * (AUDIO_GEMINI_FLEX_USD_PER_MILLION_CHARACTERS * 2 + AUDIO_GEMINI_STANDARD_USD_PER_MILLION_CHARACTERS)) / 1_000_000;
+  }
+  const rate = deliveryMode === "standard"
+    ? AUDIO_GEMINI_STANDARD_USD_PER_MILLION_CHARACTERS
+    : AUDIO_GEMINI_FLEX_USD_PER_MILLION_CHARACTERS;
+  return (characters * rate * 3) / 1_000_000;
+}
+
+export function estimateAudioLinesUsd(
+  lines: readonly Pick<AudioSourceLine, "speakerId" | "synthesisText">[],
+  voices: Record<string, VoiceAssignment>,
+  deliveryMode: GeminiAudioDeliveryMode = "flex",
+) {
+  let characters = 0;
+  let geminiCharacters = 0;
+  let xaiCharacters = 0;
+  let estimateUsd = 0;
+  let retryBudgetUsd = 0;
+  for (const line of lines) {
+    const voice = voices[line.speakerId ?? "house"];
+    if (!voice) throw new Error("Audio speaker has no frozen game identity");
+    const chars = audioCharacters(line.synthesisText);
+    characters += chars;
+    if (voice.provider === "google") geminiCharacters += chars;
+    else xaiCharacters += chars;
+    estimateUsd += estimateAudioClipUsd(chars, voice.provider, deliveryMode);
+    retryBudgetUsd += estimateAudioClipRetryBudgetUsd(chars, voice.provider, deliveryMode);
+  }
+  return {
+    characters,
+    geminiCharacters,
+    xaiCharacters,
+    hasGeminiClips: geminiCharacters > 0,
+    estimateUsd,
+    retryBudgetUsd,
+  };
+}
+
+export function resolveGeminiAttemptTier(
+  deliveryMode: GeminiAudioDeliveryMode,
+  attempt: number,
+): GeminiAudioServiceTier {
+  if (deliveryMode === "standard") return "standard";
+  if (deliveryMode === "flex_fallback" && attempt >= 2) return "standard";
+  return "flex";
+}
+
+export interface AudioProviderOptions {
+  geminiServiceTier?: GeminiAudioServiceTier;
+  fetchImpl?: typeof fetch;
+}
 export interface AudioProviderResult { bytes: Uint8Array; durationMs?: number; evidence: Record<string, unknown> }
-export type AudioProvider = (recipe: AudioClipRecipe, signal?: AbortSignal) => Promise<AudioProviderResult>;
+export type AudioProvider = (recipe: AudioClipRecipe, signal?: AbortSignal, options?: AudioProviderOptions) => Promise<AudioProviderResult>;
+export interface AudioProviderFailureOptions {
+  retryAfterMs?: number;
+  status?: number;
+}
 export class AudioProviderFailure extends Error {
-  constructor(message: string, readonly retryable: boolean, readonly evidence: Record<string, unknown>) { super(message); }
+  readonly retryAfterMs?: number;
+  readonly status?: number;
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+    readonly evidence: Record<string, unknown>,
+    options?: AudioProviderFailureOptions,
+  ) {
+    super(message);
+    this.retryAfterMs = options?.retryAfterMs;
+    this.status = options?.status;
+  }
+}
+
+const MAX_RETRY_AFTER_MS = 120_000;
+const RETRY_AFTER_CUSHION_MS = 1_500;
+
+export function parseRetryAfterMs(response: Pick<Response, "headers">, bodyText: string): number | undefined {
+  const clamp = (ms: number) =>
+    Math.min(MAX_RETRY_AFTER_MS, Math.max(1_000, Math.ceil(ms) + RETRY_AFTER_CUSHION_MS));
+
+  const header = response.headers.get("retry-after")?.trim();
+  if (header) {
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds > 0) return clamp(seconds * 1_000);
+    const parsedDate = Date.parse(header);
+    if (Number.isFinite(parsedDate) && parsedDate > Date.now()) {
+      return clamp(parsedDate - Date.now());
+    }
+  }
+
+  const retryDelayMatch = bodyText.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (retryDelayMatch) {
+    const seconds = Number(retryDelayMatch[1]);
+    if (Number.isFinite(seconds) && seconds > 0) return clamp(seconds * 1_000);
+  }
+
+  const messageMatch = bodyText.match(/retry in\s+(?:(\d+)m\s*)?(\d+(?:\.\d+)?)s/i);
+  if (messageMatch) {
+    const mins = messageMatch[1] ? Number(messageMatch[1]) : 0;
+    const secs = Number(messageMatch[2]);
+    const totalSec = mins * 60 + secs;
+    if (Number.isFinite(totalSec) && totalSec > 0) return clamp(totalSec * 1_000);
+  }
+
+  return undefined;
 }
 
 /** Probe only. No resampling, normalization, filtering, speed or pitch changes. */
@@ -32,22 +170,244 @@ export async function measureAudio(bytes: Uint8Array): Promise<number> {
     } finally { clearTimeout(timer); }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
-export const generateXaiAudio: AudioProvider = async (recipe, signal) => {
+
+/** Codec-only transcode from WAV or raw 16-bit signed LE PCM to 44.1 kHz / 192 kbps MP3. No DSP. */
+export async function transcodeAudioToMp3(
+  bytes: Uint8Array,
+  mimeType: string,
+  sampleRate = 24000,
+): Promise<Uint8Array> {
+  if (!bytes.byteLength) throw new Error("Empty audio buffer for MP3 transcode");
+  const normalizedMime = mimeType.toLowerCase();
+  const isMp3 = normalizedMime.includes("audio/mpeg") || normalizedMime.includes("audio/mp3");
+  if (isMp3) return bytes;
+
+  const isWav =
+    normalizedMime.includes("audio/wav")
+    || normalizedMime.includes("audio/x-wav")
+    || (bytes.byteLength >= 12
+      && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+      && bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45);
+  const isRawPcm = normalizedMime.includes("audio/l16") || normalizedMime.includes("audio/pcm");
+  if (!isWav && !isRawPcm) {
+    throw new Error(`Unsupported Gemini audio mime type: ${mimeType}`);
+  }
+
+  const rateMatch = normalizedMime.match(/rate=(\d+)/);
+  const effectiveSampleRate = rateMatch ? Number(rateMatch[1]) : sampleRate;
+  const directory = await mkdtemp(join(tmpdir(), "house-audio-transcode-"));
+  try {
+    const inputPath = join(directory, isWav ? "input.wav" : "input.pcm");
+    const outputPath = join(directory, "output.mp3");
+    await writeFile(inputPath, bytes);
+    const inputArgs = isWav
+      ? ["-f", "wav", "-i", inputPath]
+      : ["-f", "s16le", "-ar", String(effectiveSampleRate), "-ac", "1", "-i", inputPath];
+    const child = Bun.spawn(
+      ["ffmpeg", "-v", "error", "-y", ...inputArgs, "-codec:a", "libmp3lame", "-ar", "44100", "-b:a", "192k", "-f", "mp3", outputPath],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const timer = setTimeout(() => child.kill(), 30_000);
+    try {
+      const [stderr, status] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+      if (status !== 0) throw new Error(`Audio MP3 transcode failed: ${stderr.slice(0, 300)}`);
+      const mp3Bytes = new Uint8Array(await Bun.file(outputPath).arrayBuffer());
+      if (!mp3Bytes.byteLength) throw new Error("Audio MP3 transcode produced empty output");
+      return mp3Bytes;
+    } finally { clearTimeout(timer); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+export function extractGeminiInteractionAudio(payload: unknown): {
+  bytes: Uint8Array;
+  mimeType: string;
+  interactionId?: string;
+  serviceTier?: string;
+  usage?: Record<string, unknown>;
+} {
+  if (!payload || typeof payload !== "object") {
+    throw new Error("Gemini audio response was not a JSON object");
+  }
+  const record = payload as Record<string, unknown>;
+  const interactionId = typeof record.id === "string" ? record.id : undefined;
+  const serviceTier = typeof record.service_tier === "string" ? record.service_tier : undefined;
+  const usage = record.usage && typeof record.usage === "object" && !Array.isArray(record.usage)
+    ? record.usage as Record<string, unknown>
+    : undefined;
+
+  const readAudioBlock = (block: unknown): { data: string; mimeType: string } | null => {
+    if (!block || typeof block !== "object") return null;
+    const item = block as Record<string, unknown>;
+    if (typeof item.data === "string" && item.data.length > 0 && (item.type === undefined || item.type === "audio")) {
+      const mimeType = typeof item.mime_type === "string"
+        ? item.mime_type
+        : typeof item.mimeType === "string"
+          ? item.mimeType
+          : "audio/wav";
+      return { data: item.data, mimeType };
+    }
+    return null;
+  };
+
+  let found = readAudioBlock(record.output_audio);
+  if (!found && Array.isArray(record.outputs)) {
+    for (let i = record.outputs.length - 1; i >= 0; i--) {
+      found = readAudioBlock(record.outputs[i]);
+      if (found) break;
+    }
+  }
+  if (!found && Array.isArray(record.steps)) {
+    for (let i = record.steps.length - 1; i >= 0; i--) {
+      const step = record.steps[i] as Record<string, unknown> | undefined;
+      if (step?.type !== "model_output" || !Array.isArray(step.content)) continue;
+      for (let j = step.content.length - 1; j >= 0; j--) {
+        found = readAudioBlock(step.content[j]);
+        if (found) break;
+      }
+      if (found) break;
+    }
+  }
+  if (!found) {
+    throw new Error("Gemini audio response contained no audio payload");
+  }
+  const bytes = new Uint8Array(Buffer.from(found.data, "base64"));
+  if (!bytes.byteLength) {
+    throw new Error("Gemini audio response decoded to empty bytes");
+  }
+  return { bytes, mimeType: found.mimeType, interactionId, serviceTier, usage };
+}
+
+export const generateXaiAudio: AudioProvider = async (recipe, signal, options) => {
   const key = process.env.XAI_API_KEY;
   if (!key) throw new AudioProviderFailure("XAI_API_KEY is unavailable", false, {});
+  const fetchImpl = options?.fetchImpl ?? fetch;
   const request = { text: recipe.synthesisText, voice_id: recipe.voice.voiceId, language: "en",
     output_format: { codec: recipe.codec, sample_rate: recipe.sampleRate, bit_rate: recipe.bitRate } };
   let response: Response;
   try {
-    response = await fetch("https://api.x.ai/v1/tts", { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    response = await fetchImpl("https://api.x.ai/v1/tts", { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify(request), signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]) });
   } catch (error) {
     // A lost response can already have been billed. Require an explicit retry.
     throw new AudioProviderFailure("xAI audio response unavailable; inspect before retrying", false, { request, transport: error instanceof Error ? error.name : "unknown" });
   }
-  const evidence = { request, status: response.status, requestId: response.headers.get("x-request-id") };
-  if (!response.ok) throw new AudioProviderFailure(`xAI audio request failed (${response.status})`, response.status === 429 || response.status >= 500,
-    { ...evidence, response: (await response.text()).slice(0, 8000) });
+  const evidence = { provider: "xai", request, status: response.status, requestId: response.headers.get("x-request-id") };
+  if (!response.ok) {
+    const bodyText = (await response.text()).slice(0, 8000);
+    const retryAfterMs = response.status === 429 || response.status === 503
+      ? parseRetryAfterMs(response, bodyText)
+      : undefined;
+    throw new AudioProviderFailure(
+      `xAI audio request failed (${response.status})`,
+      response.status === 429 || response.status >= 500,
+      { ...evidence, response: bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) },
+      { status: response.status, retryAfterMs },
+    );
+  }
   const bytes = new Uint8Array(await response.arrayBuffer());
   return { bytes, evidence };
+};
+
+export const generateGeminiAudio: AudioProvider = async (recipe, signal, options) => {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key) throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google" });
+  if (recipe.voice.provider !== "google") {
+    throw new AudioProviderFailure("Gemini audio provider requires a Google voice assignment", false, { voice: recipe.voice });
+  }
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const serviceTier: GeminiAudioServiceTier = options?.geminiServiceTier ?? "flex";
+  const model = recipe.voice.model ?? GOOGLE_TTS_MODEL;
+  const compiled = compileGeminiAudioDelivery(recipe.synthesisText, recipe.context);
+  const contentPart: Record<string, unknown> = {
+    type: "text",
+    text: compiled.text,
+    ...(compiled.style ? { annotations: [{ type: "speech_metadata", style: compiled.style }] } : {}),
+  };
+  const request: Record<string, unknown> = {
+    model,
+    ...(serviceTier === "flex" ? { service_tier: "flex" } : {}),
+    input: [{ type: "user_input", content: [contentPart] }],
+    response_format: { type: "audio", mime_type: "audio/wav", sample_rate: 24000 },
+    generation_config: {
+      speech_config: [{ voice: recipe.voice.providerVoiceId }],
+    },
+  };
+  const timeoutMs = serviceTier === "flex" ? 240_000 : 120_000;
+  let response: Response;
+  try {
+    response = await fetchImpl(GOOGLE_INTERACTIONS_URL, {
+      method: "POST",
+      headers: {
+        "x-goog-api-key": key,
+        "Content-Type": "application/json",
+        "Api-Revision": GOOGLE_API_REVISION,
+      },
+      body: JSON.stringify(request),
+      signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
+    });
+  } catch (error) {
+    throw new AudioProviderFailure(
+      "Gemini audio response unavailable; inspect before retrying",
+      false,
+      { provider: "google", model, requestedServiceTier: serviceTier, request, transport: error instanceof Error ? error.name : "unknown" },
+    );
+  }
+  const baseEvidence = {
+    provider: "google",
+    model,
+    requestedServiceTier: serviceTier,
+    request,
+    status: response.status,
+  };
+  if (!response.ok) {
+    const bodyText = (await response.text()).slice(0, 8000);
+    const retryAfterMs = response.status === 429 || response.status === 503
+      ? parseRetryAfterMs(response, bodyText)
+      : undefined;
+    throw new AudioProviderFailure(
+      `Gemini audio request failed (${response.status})`,
+      response.status === 429 || response.status >= 500,
+      { ...baseEvidence, response: bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) },
+      { status: response.status, retryAfterMs },
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch (error) {
+    throw new AudioProviderFailure(
+      "Gemini audio response was invalid JSON",
+      false,
+      { ...baseEvidence, parseError: error instanceof Error ? error.message : "unknown" },
+    );
+  }
+  let extracted: ReturnType<typeof extractGeminiInteractionAudio>;
+  try {
+    extracted = extractGeminiInteractionAudio(payload);
+  } catch (error) {
+    throw new AudioProviderFailure(
+      error instanceof Error ? error.message : "Gemini audio payload extraction failed",
+      false,
+      { ...baseEvidence, responseKeys: payload && typeof payload === "object" ? Object.keys(payload as Record<string, unknown>) : [] },
+    );
+  }
+  const mp3Bytes = await transcodeAudioToMp3(extracted.bytes, extracted.mimeType, 24000);
+  return {
+    bytes: mp3Bytes,
+    evidence: {
+      ...baseEvidence,
+      interactionId: extracted.interactionId ?? null,
+      effectiveServiceTier: extracted.serviceTier ?? serviceTier,
+      sourceMimeType: extracted.mimeType,
+      usage: extracted.usage ?? null,
+      compiledDelivery: { text: compiled.text, style: compiled.style },
+    },
+  };
+};
+
+export const generateClipAudio: AudioProvider = async (recipe, signal, options) => {
+  if (recipe.voice.provider === "google") {
+    return generateGeminiAudio(recipe, signal, options);
+  }
+  return generateXaiAudio(recipe, signal, options);
 };

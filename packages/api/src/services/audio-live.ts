@@ -4,7 +4,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { freezeLiveVoices } from "./audio-voices.js";
 import { readJson, storeJson } from "./payload-storage.js";
 import { audioRecipe, audioSourceHash, readAudioSource } from "./audio-source.js";
-import { audioCharacters, audioEstimateUsd } from "./audio-provider.js";
+import { audioCharacters, estimateAudioClipRetryBudgetUsd } from "./audio-provider.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { fireAndForgetAsyncJob, withCloudGameLaunch } from "./cloud-job-dispatcher.js";
 
@@ -35,7 +35,7 @@ async function generateRequiredLiveAudio(db: DrizzleDB, gameId: string, ownerEpo
   const voices = await readJson(track.voices), manifest = await storeJson(source);
   const existing = new Map((await db.select().from(clips).where(eq(clips.trackId, track.id))).map(clip => [clip.momentId, clip]));
   const additions: (typeof clips.$inferInsert)[] = [];
-  let characters = 0;
+  let addedBudgetUsd = 0;
   for (const line of source.lines) {
     const voice = voices[line.speakerId ?? "house"];
     if (!voice) throw new LiveAudioBlocked("A required speaker has no frozen voice");
@@ -52,7 +52,11 @@ async function generateRequiredLiveAudio(db: DrizzleDB, gameId: string, ownerEpo
       }
       continue;
     }
-    characters += audioCharacters(recipe.synthesisText) * 3;
+    addedBudgetUsd += estimateAudioClipRetryBudgetUsd(
+      audioCharacters(recipe.synthesisText),
+      voice.provider,
+      track.geminiDeliveryMode,
+    );
     additions.push({ trackId: track.id, momentId: line.momentId, sourceHash: audioSourceHash(line), recipeHash, recipe: await storeJson(recipe) });
   }
   // Dialogue and editorial copy may commit without advancing the canonical head.
@@ -70,7 +74,7 @@ async function generateRequiredLiveAudio(db: DrizzleDB, gameId: string, ownerEpo
     if (additions.length) await tx.insert(clips).values(additions);
     await tx.update(tracks).set({ manifest, throughEventSequence: source.throughEventSequence,
       status: additions.length ? "queued" : "ready", readyEventSequence: additions.length ? current.readyEventSequence : source.throughEventSequence,
-      budgetUsd: current.budgetUsd + audioEstimateUsd(characters), updatedAt: new Date() }).where(eq(tracks.id, track.id));
+      budgetUsd: current.budgetUsd + addedBudgetUsd, updatedAt: new Date() }).where(eq(tracks.id, track.id));
     if (additions.length) shouldDispatchTrack = true;
   });
   if (shouldDispatchTrack) {

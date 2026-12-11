@@ -4485,6 +4485,8 @@ export const gameAudioTracks = pgTable("game_audio_tracks", {
   id: uuid("id").primaryKey().defaultRandom(),
   gameId: text("game_id").notNull().references(() => games.id, { onDelete: "cascade" }),
   mode: text("mode").notNull().$type<"live" | "backfill">(),
+  geminiDeliveryMode: text("gemini_delivery_mode").notNull().default("flex").$type<import("../services/audio-provider.js").GeminiAudioDeliveryMode>(),
+  geminiBatchState: jsonb("gemini_batch_state").$type<import("../services/audio-gemini-batch.js").GeminiAudioBatchState | null>(),
   status: text("status").notNull().default("queued").$type<"queued" | "running" | "failed" | "ready">(),
   active: boolean("active").notNull().default(false),
   predecessorId: uuid("predecessor_id").references(():AnyPgColumn => gameAudioTracks.id),
@@ -4506,6 +4508,7 @@ export const gameAudioTracks = pgTable("game_audio_tracks", {
   check("audio_tracks_budget",sql`${table.budgetUsd} >= 0 and ${table.budgetUsd} < 'Infinity'::float8`),
   check("audio_tracks_characters",sql`${table.reservedCharacters} >= 0`),
   check("audio_tracks_mode", sql`${table.mode} in ('live','backfill')`),
+  check("audio_tracks_gemini_delivery_mode", sql`${table.geminiDeliveryMode} in ('flex','flex_fallback','standard','batch')`),
   check("audio_tracks_status", sql`${table.status} in ('queued','running','failed','ready')`),
   ...payloadChecks("game_audio_tracks", { voices: [table.voices, "json-gzip"], manifest: [table.manifest, "json-gzip"] }),
 ]);

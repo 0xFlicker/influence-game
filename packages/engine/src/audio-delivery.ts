@@ -275,6 +275,124 @@ export function compileAudioDelivery(sourceText: string, context: AudioDeliveryC
   };
 }
 
+export interface CompiledGeminiAudioDelivery extends AudioDeliveryDocument {
+  context: AudioDeliveryContext;
+  /** Turn-level natural-language direction for Gemini `speech_metadata.style`. */
+  style: string | null;
+  /** Verbatim transcript with Gemini `<...>` inline vocal bursts; no xAI XML wrappers. */
+  text: string;
+}
+
+const GEMINI_INLINE_TAG_MAP: Readonly<Partial<Record<AudioInlineTag, string>>> = {
+  pause: "<short pause>",
+  "long-pause": "<long pause>",
+  laugh: "<laugh>",
+  chuckle: "<chuckle>",
+  giggle: "<giggle>",
+  cry: "<cry>",
+  sigh: "<sigh>",
+  breath: "<breath>",
+  inhale: "<breath>",
+  exhale: "<exhales>",
+  tsk: "<tsk>",
+};
+
+const GEMINI_WRAP_STYLE_MAP: Readonly<Partial<Record<AudioWrappingTag, string>>> = {
+  whisper: "whispering",
+  soft: "softly",
+  loud: "loud and forceful",
+  "build-intensity": "building intensity",
+  "decrease-intensity": "winding down calmly",
+  slow: "speaking slowly",
+  fast: "speaking quickly",
+  "sing-song": "playful sing-song cadence",
+  singing: "melodic singing cadence",
+  emphasis: "with firm emphasis",
+};
+
+/**
+ * Compile normalized delivery annotations into Gemini 3.8 TTS inputs:
+ * - Context + wrapping tags become concise turn-level `speech_metadata.style`.
+ * - Supported inline cues map to Gemini's documented `<...>` vocal burst tags.
+ * - All xAI XML wrappers are omitted so Gemini never speaks or misreads them.
+ */
+export function compileGeminiAudioDelivery(
+  sourceText: string,
+  context: AudioDeliveryContext,
+): CompiledGeminiAudioDelivery {
+  const document = normalizeAudioDelivery(sourceText);
+  const hasSpokenContent = Boolean(document.cleanText.trim());
+  const inlines = document.annotations
+    .filter((annotation): annotation is Extract<AudioDeliveryAnnotation, { kind: "inline" }> => annotation.kind === "inline")
+    .map((annotation) => ({
+      textStart: annotation.textStart,
+      replacement: GEMINI_INLINE_TAG_MAP[annotation.tag] ?? null,
+    }))
+    .filter((entry): entry is { textStart: number; replacement: string } => entry.replacement !== null);
+
+  let cursor = 0;
+  const parts: string[] = [];
+  for (const entry of inlines) {
+    if (entry.textStart > cursor) {
+      parts.push(document.cleanText.slice(cursor, entry.textStart));
+      cursor = entry.textStart;
+    }
+    const prev = parts.at(-1);
+    const needsLeadingSpace = Boolean(prev && !/\s$/u.test(prev));
+    const nextChar = document.cleanText.slice(cursor, cursor + 1);
+    const needsTrailingSpace = Boolean(nextChar && !/^\s/u.test(nextChar));
+    parts.push(`${needsLeadingSpace ? " " : ""}${entry.replacement}${needsTrailingSpace ? " " : ""}`);
+  }
+  if (cursor < document.cleanText.length) {
+    parts.push(document.cleanText.slice(cursor));
+  }
+  const text = parts.join("");
+
+  const styles: string[] = [];
+  const addStyle = (value: string | undefined) => {
+    if (value && !styles.includes(value)) styles.push(value);
+  };
+
+  if (hasSpokenContent) {
+    const wraps = document.annotations.filter(
+      (annotation): annotation is Extract<AudioDeliveryAnnotation, { kind: "wrap" }> =>
+        annotation.kind === "wrap",
+    );
+    const fullWhisper = wraps.some(
+      (annotation) =>
+        annotation.tag === "whisper"
+        && !document.cleanText.slice(0, annotation.textStart).trim()
+        && !document.cleanText.slice(annotation.textEnd).trim(),
+    );
+
+    if (context === "thinking") {
+      addStyle("quiet internal monologue, slightly higher pitch");
+    } else if (context === "night-thinking") {
+      addStyle("hushed nighttime internal monologue, lower pitch, tense");
+    } else if (context === "night-speech") {
+      addStyle(fullWhisper ? "whispering urgently" : "soft, hushed, low volume");
+    }
+
+    for (const wrap of wraps) {
+      if (context === "thinking" || context === "night-thinking") {
+        if (wrap.tag === "higher-pitch" || wrap.tag === "lower-pitch") continue;
+      }
+      if (context === "night-speech" && (wrap.tag === "soft" || (fullWhisper && wrap.tag === "whisper"))) {
+        continue;
+      }
+      addStyle(GEMINI_WRAP_STYLE_MAP[wrap.tag]);
+      if (styles.length >= 3) break;
+    }
+  }
+
+  return {
+    ...document,
+    context,
+    style: styles.length ? styles.join("; ") : null,
+    text,
+  };
+}
+
 /**
  * Phase-invariant delivery tag palette for both audio and non-audio games so
  * `m0:system` stays identical across day, night, and non-speech turns while

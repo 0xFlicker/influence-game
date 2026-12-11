@@ -11,6 +11,7 @@ import {resumeLiveAudio,LiveAudioBlocked} from "../services/audio-live.js";
 import {readAudioPublication, readPublishedAudioBytes} from "../services/audio-publication.js";
 import {audioBytesResponse} from "./audio.js";
 import { previewAudioTrack, queueAudioBackfill, retryAudioTrack, AudioTrackConflict } from "../services/audio-tracks.js";
+import { isGeminiAudioDeliveryMode, type GeminiAudioDeliveryMode } from "../services/audio-provider.js";
 import {Hono} from "hono";
 import {createMiddleware} from "hono/factory";
 import {eq,or} from "drizzle-orm";
@@ -112,14 +113,20 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     c.env?.allowAudioPreparation?.();
     const preview = await previewAudioTrack(db,game.id);
     return c.json({previewHash:preview.previewHash, voices:preview.voices, clipCount:preview.source.lines.length,
-      characters:preview.characters, estimateUsd:preview.estimateUsd, retryBudgetUsd:preview.retryBudgetUsd, tracks:preview.existing,resumeOwnerEpoch:preview.resumeOwnerEpoch});
+      characters:preview.characters, hasGeminiClips:preview.hasGeminiClips, estimateUsd:preview.estimateUsd, retryBudgetUsd:preview.retryBudgetUsd,
+      estimatesByMode:preview.estimatesByMode, tracks:preview.existing,resumeOwnerEpoch:preview.resumeOwnerEpoch});
   });
   app.post(`${root}/audio`, async c => {
-    const body = object(await c.req.json()); fields(body,["previewHash"]);
+    const body = object(await c.req.json()); fields(body,["previewHash","geminiDeliveryMode"]);
     if (typeof body.previewHash !== "string") throw new StudioInputError("Review the audio preview before generating");
+    let geminiDeliveryMode: GeminiAudioDeliveryMode | undefined;
+    if (body.geminiDeliveryMode !== undefined) {
+      if (!isGeminiAudioDeliveryMode(body.geminiDeliveryMode)) throw new StudioInputError("Invalid Gemini audio delivery mode");
+      geminiDeliveryMode = body.geminiDeliveryMode;
+    }
     const game = await kind(db,c.req.param("id"));
     c.env?.allowAudioPreparation?.();
-    return c.json({trackId:await queueAudioBackfill(db,game.id,c.get("user").id,body.previewHash)},202);
+    return c.json({trackId:await queueAudioBackfill(db,game.id,c.get("user").id,body.previewHash,{geminiDeliveryMode})},202);
   });
   app.post(`${root}/audio/resume`,async c => {
     const body=object(await c.req.json());fields(body,["ownerEpoch"]);
@@ -129,8 +136,18 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     return c.json({resumed:true});
   });
   app.post(`${root}/audio/:track/retry`, async c => {
+    const rawBody = await c.req.text();
+    let geminiDeliveryMode: GeminiAudioDeliveryMode | undefined;
+    if (rawBody.trim()) {
+      const body = object(JSON.parse(rawBody));
+      fields(body,["geminiDeliveryMode"]);
+      if (body.geminiDeliveryMode !== undefined) {
+        if (!isGeminiAudioDeliveryMode(body.geminiDeliveryMode)) throw new StudioInputError("Invalid Gemini audio delivery mode");
+        geminiDeliveryMode = body.geminiDeliveryMode;
+      }
+    }
     const game = await kind(db,c.req.param("id"));
-    await retryAudioTrack(db,game.id,c.req.param("track"));
+    await retryAudioTrack(db,game.id,c.req.param("track"),{geminiDeliveryMode});
     return c.json({queued:true},202);
   });
   app.get(`${root}/recovery`,async c => {

@@ -5,7 +5,7 @@ import { gameVoiceRoster } from "./audio-voices.js";
 import { audioRecipe, type AudioClipRecipe } from "./audio-source.js";
 import { readJson, readPayload, storeJson } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { audioCharacters, audioEstimateUsd } from "./audio-provider.js";
+import { audioCharacters, estimateAudioClipRetryBudgetUsd, estimateAudioClipUsd } from "./audio-provider.js";
 import { AudioTrackConflict } from "./audio-tracks.js";
 
 type Reader = Pick<DrizzleDB,"select">;
@@ -50,22 +50,29 @@ async function recoveryState(db: Reader, gameId: string, selections: Record<stri
     return {clip,recipe,recipeHash,reuse};
   }));
   const characters=replacements.reduce((sum,row)=>sum+(row.reuse ? 0 : audioCharacters(row.recipe.synthesisText)),0);
+  const estimateUsd=replacements.reduce((sum,row)=>sum+(row.reuse ? 0 : estimateAudioClipUsd(audioCharacters(row.recipe.synthesisText),row.recipe.voice.provider,"flex_fallback")),0);
+  const retryBudgetUsd=replacements.reduce((sum,row)=>sum+(row.reuse ? 0 : estimateAudioClipRetryBudgetUsd(audioCharacters(row.recipe.synthesisText),row.recipe.voice.provider,"flex_fallback")),0);
   const previewHash=sha256StableJson({gameId,trackId:track.id,ownerEpoch:owner.ownerEpoch,voices,manifest:track.manifest?.sha256,
     clips:replacements.map(row=>({id:row.clip.id,recipe:row.clip.recipeHash,version:row.clip.activeVersionId,reuse:row.reuse?.id}))});
-  return {game,track,owner,voices,assignments,replacements,characters,previewHash};
+  return {game,track,owner,voices,assignments,replacements,characters,estimateUsd,retryBudgetUsd,previewHash};
 }
 
 // Assignment provenance does not change delivery. Reusing the exact provider
 // bytes still creates a new version with the successor recipe and identity.
 function deliveryHash(recipe:AudioClipRecipe) {
-  return sha256StableJson({...recipe,voice:{provider:recipe.voice.provider,voiceId:recipe.voice.voiceId}});
+  return sha256StableJson({
+    ...recipe,
+    voice: recipe.voice.provider === "google"
+      ? { provider: recipe.voice.provider, model: recipe.voice.model, voiceId: recipe.voice.voiceId }
+      : { provider: recipe.voice.provider, voiceId: recipe.voice.voiceId },
+  });
 }
 
 export async function previewLiveVoiceRecovery(db:DrizzleDB,gameId:string,selections:Record<string,string>) {
   const state=await recoveryState(db,gameId,selections);
   return {gameId,trackId:state.track.id,ownerEpoch:state.owner.ownerEpoch,previewHash:state.previewHash,voices:state.voices,
     regenerate:state.replacements.filter(row=>!row.reuse).length,reuse:state.replacements.filter(row=>row.reuse).length,
-    characters:state.characters,estimateUsd:audioEstimateUsd(state.characters),retryBudgetUsd:audioEstimateUsd(state.characters*3)};
+    characters:state.characters,estimateUsd:state.estimateUsd,retryBudgetUsd:state.retryBudgetUsd};
 }
 
 /** Operator-only repair. Does not invoke providers, queue paid work, rewrite
@@ -86,9 +93,9 @@ export async function prepareLiveVoiceRecovery(db:DrizzleDB,gameId:string,select
     await tx.update(schema.games).set({status:"suspended"}).where(eq(schema.games.id,gameId));
     await tx.update(schema.gameRunOwners).set({status:"revoked",revokedAt:now,closedAt:now,kernelHealth:"suspended",failureReason:"required_audio_failed"}).where(eq(schema.gameRunOwners.id,state.owner.id));
     await tx.update(tracks).set({active:false,status:"failed",leaseId:null,leaseExpiresAt:null,error:"Superseded by explicit voice correction",updatedAt:new Date()}).where(eq(tracks.id,state.track.id));
-    const [next]=await tx.insert(tracks).values({gameId,mode:"live",active:true,status:"failed",predecessorId:state.track.id,
+    const [next]=await tx.insert(tracks).values({gameId,mode:"live",geminiDeliveryMode:"flex_fallback",active:true,status:"failed",predecessorId:state.track.id,
       voices,manifest:state.track.manifest,throughEventSequence:state.track.throughEventSequence,readyEventSequence:0,
-      budgetUsd:audioEstimateUsd(state.characters*3),error:"Voice correction prepared. Explicitly retry missing clips before resuming."}).returning();
+      budgetUsd:state.retryBudgetUsd,error:"Voice correction prepared. Explicitly retry missing clips before resuming."}).returning();
     for (const row of recipes) {
       const [clip]=await tx.insert(clips).values({trackId:next!.id,momentId:row.clip.momentId,sourceHash:row.clip.sourceHash,recipeHash:row.recipeHash,recipe:row.stored}).returning();
       if (row.reuse) {

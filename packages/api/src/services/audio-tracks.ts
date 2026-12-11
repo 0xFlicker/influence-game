@@ -1,34 +1,116 @@
 import { reserveLocalTaskAudio } from "@influence/engine";
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { GOOGLE_TTS_MODEL } from "@influence/engine/voice-catalog";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { readAudioSource, audioRecipe, audioSourceHash } from "./audio-source.js";
+import { readAudioSource, audioRecipe, audioSourceHash, type AudioClipRecipe } from "./audio-source.js";
 import { previewGameVoices, persistGameVoiceDefaults } from "./audio-voices.js";
 import { mapPayloadBatch, readJson, storeJson, storeBinary, readPayload } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { audioCharacters, audioEstimateUsd, generateXaiAudio, measureAudio, AudioProviderFailure, type AudioProvider } from "./audio-provider.js";
+import {
+  audioCharacters,
+  estimateAudioClipRetryBudgetUsd,
+  estimateAudioClipUsd,
+  estimateAudioLinesUsd,
+  GEMINI_AUDIO_DELIVERY_MODES,
+  generateClipAudio,
+  isGeminiAudioDeliveryMode,
+  measureAudio,
+  resolveGeminiAttemptTier,
+  transcodeAudioToMp3,
+  AudioProviderFailure,
+  type AudioProvider,
+  type GeminiAudioDeliveryMode,
+} from "./audio-provider.js";
+import {
+  buildGeminiBatchJsonlLine,
+  createGeminiBatchClient,
+  extractGeminiBatchResponseAudio,
+  nextBatchPollDelaySeconds,
+  type GeminiAudioBatchState,
+  type GeminiBatchClient,
+  type GeminiBatchStatusResult,
+} from "./audio-gemini-batch.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 const tracks = schema.gameAudioTracks, clips = schema.gameAudioClips, versions = schema.gameAudioVersions;
 export class AudioTrackConflict extends Error {}
+
+export interface AudioTrackRunOptions {
+  batchClient?: GeminiBatchClient;
+  backoffMs?: (attempt: number, provider: "xai" | "google", retryAfterMs?: number) => number;
+  batchPollDelaySeconds?: (pollCount: number) => number;
+  expectedBatchJobName?: string;
+  prefetchedBatchStatus?: GeminiBatchStatusResult;
+  ignoreBatchPollSchedule?: boolean;
+}
+
 export async function previewAudioTrack(db: DrizzleDB, gameId: string) {
-  const existingRows = await db.select().from(tracks).where(eq(tracks.gameId,gameId));
+  const existingRows = await db.select().from(tracks).where(eq(tracks.gameId, gameId));
   const stored = existingRows.find(track => track.active) ?? existingRows[0];
   const source = stored?.manifest ? await readJson(stored.manifest) : await readAudioSource(db, gameId);
   const voices = stored ? await readJson(stored.voices) : await previewGameVoices(db, gameId);
   for (const line of source.lines) if (!voices[line.speakerId ?? "house"]) throw new Error("Audio speaker has no frozen game identity");
-  const characters = source.lines.reduce((sum, line) => sum + audioCharacters(line.synthesisText), 0);
-  const [game] = await db.select({status:schema.games.status}).from(schema.games).where(eq(schema.games.id,gameId));
-  const [owner] = await db.select({epoch:schema.gameRunOwners.ownerEpoch,reason:schema.gameRunOwners.failureReason}).from(schema.gameRunOwners).where(eq(schema.gameRunOwners.gameId,gameId)).orderBy(desc(schema.gameRunOwners.createdAt)).limit(1);
+
+  const defaultMode: GeminiAudioDeliveryMode = stored?.geminiDeliveryMode ?? "flex";
+  const estimatesByMode = Object.fromEntries(
+    GEMINI_AUDIO_DELIVERY_MODES.map((mode) => {
+      const est = estimateAudioLinesUsd(source.lines, voices, mode);
+      return [mode, { estimateUsd: est.estimateUsd, retryBudgetUsd: est.retryBudgetUsd }];
+    }),
+  ) as Record<GeminiAudioDeliveryMode, { estimateUsd: number; retryBudgetUsd: number }>;
+  const defaultEstimate = estimateAudioLinesUsd(source.lines, voices, defaultMode);
+
+  const [game] = await db.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, gameId));
+  const [owner] = await db.select({ epoch: schema.gameRunOwners.ownerEpoch, reason: schema.gameRunOwners.failureReason }).from(schema.gameRunOwners).where(eq(schema.gameRunOwners.gameId, gameId)).orderBy(desc(schema.gameRunOwners.createdAt)).limit(1);
   const resumeOwnerEpoch = game?.status === "suspended" && owner?.reason === "required_audio_failed" && stored?.mode === "live" && stored.status === "ready" ? owner.epoch : null;
-  const existing = existingRows.map(({id,status,active,error,reservedCharacters,mode}) => ({id,status,active,error,reservedCharacters,retryable:status === "failed" && (mode === "backfill" || active)}));
+  const existing = existingRows.map(({ id, status, active, error, reservedCharacters, mode, geminiDeliveryMode, geminiBatchState }) => ({
+    id,
+    status,
+    active,
+    error,
+    reservedCharacters,
+    geminiDeliveryMode,
+    batchState: geminiBatchState
+      ? {
+          jobName: geminiBatchState.jobName,
+          state: geminiBatchState.state,
+          submittedAt: geminiBatchState.submittedAt,
+          lastPolledAt: geminiBatchState.lastPolledAt,
+          pollCount: geminiBatchState.pollCount,
+        }
+      : null,
+    retryable: status === "failed" && (mode === "backfill" || active),
+  }));
   const existingBackfillId = existingRows.length === 1 && game?.status === "completed" && stored?.mode === "backfill" && stored.manifest ? stored.id : null;
-  return { gameId, source, voices, existingBackfillId, resumeOwnerEpoch, characters, estimateUsd: audioEstimateUsd(characters), retryBudgetUsd: audioEstimateUsd(characters * 3),
-    previewHash: sha256StableJson({ source, voices }), existing };
+  return {
+    gameId,
+    source,
+    voices,
+    existingBackfillId,
+    resumeOwnerEpoch,
+    characters: defaultEstimate.characters,
+    hasGeminiClips: defaultEstimate.hasGeminiClips,
+    estimateUsd: defaultEstimate.estimateUsd,
+    retryBudgetUsd: defaultEstimate.retryBudgetUsd,
+    estimatesByMode,
+    previewHash: sha256StableJson({ source, voices }),
+    existing,
+  };
 }
 
 /** Exact preview comparison prevents changing the cast/source between approval and dispatch. */
-export async function queueAudioBackfill(db: DrizzleDB, gameId: string, userId: string, previewHash: string) {
+export async function queueAudioBackfill(
+  db: DrizzleDB,
+  gameId: string,
+  userId: string,
+  previewHash: string,
+  options?: { geminiDeliveryMode?: GeminiAudioDeliveryMode },
+) {
+  const deliveryMode: GeminiAudioDeliveryMode = options?.geminiDeliveryMode ?? "flex";
+  if (!isGeminiAudioDeliveryMode(deliveryMode)) {
+    throw new AudioTrackConflict("Choose a valid Gemini delivery mode (flex, batch, flex_fallback, or standard)");
+  }
   const preview = await previewAudioTrack(db, gameId);
   if (preview.previewHash !== previewHash) throw new AudioTrackConflict("Source or voices changed. Review a fresh audio preview.");
   if (!preview.source.lines.length) throw new AudioTrackConflict("This source has no eligible spoken or thinking moments");
@@ -39,15 +121,24 @@ export async function queueAudioBackfill(db: DrizzleDB, gameId: string, userId: 
     const recipe = audioRecipe(line, preview.voices[line.speakerId ?? "house"]!);
     return { momentId: line.momentId, sourceHash: audioSourceHash(line), recipeHash: sha256StableJson(recipe), recipe: await storeJson(recipe) };
   });
+  const modeEstimate = estimateAudioLinesUsd(preview.source.lines, preview.voices, deliveryMode);
   return db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     if (!game || game.status !== "completed") throw new AudioTrackConflict("Historical audio requires a completed game");
     const [prior] = await tx.select().from(tracks).where(eq(tracks.gameId, gameId));
     if (prior?.mode === "backfill" && prior.manifest?.sha256 === manifest.sha256 && prior.voices.sha256 === voices.sha256) return prior.id;
     if (prior) throw new AudioTrackConflict("A track already exists. Retry its missing clips; replacement is a separate producer action.");
-    await persistGameVoiceDefaults(tx,gameId,preview.voices);
-    const [track] = await tx.insert(tracks).values({ gameId, mode: "backfill", voices, manifest,
-      budgetUsd: preview.retryBudgetUsd, throughEventSequence: preview.source.throughEventSequence, createdById: userId }).returning();
+    await persistGameVoiceDefaults(tx, gameId, preview.voices);
+    const [track] = await tx.insert(tracks).values({
+      gameId,
+      mode: "backfill",
+      geminiDeliveryMode: deliveryMode,
+      voices,
+      manifest,
+      budgetUsd: modeEstimate.retryBudgetUsd,
+      throughEventSequence: preview.source.throughEventSequence,
+      createdById: userId,
+    }).returning();
     await tx.insert(clips).values(recipes.map(recipe => ({ ...recipe, trackId: track!.id })));
     return track!.id;
   }).then((trackId) => {
@@ -55,17 +146,47 @@ export async function queueAudioBackfill(db: DrizzleDB, gameId: string, userId: 
     return trackId;
   });
 }
-export async function retryAudioTrack(db: DrizzleDB, gameId: string, trackId: string) {
+
+export async function retryAudioTrack(
+  db: DrizzleDB,
+  gameId: string,
+  trackId: string,
+  options?: { geminiDeliveryMode?: GeminiAudioDeliveryMode },
+) {
+  if (options?.geminiDeliveryMode !== undefined && !isGeminiAudioDeliveryMode(options.geminiDeliveryMode)) {
+    throw new AudioTrackConflict("Choose a valid Gemini delivery mode (flex, batch, flex_fallback, or standard)");
+  }
   await db.transaction(async tx => {
     const [track] = await tx.select().from(tracks).where(and(eq(tracks.id, trackId), eq(tracks.gameId, gameId))).for("update");
     if (!track || track.status !== "failed") throw new AudioTrackConflict("Only a failed audio track can be retried");
     if (track.mode === "live" && !track.active) throw new AudioTrackConflict("A superseded live track cannot be retried");
+    const nextDeliveryMode: GeminiAudioDeliveryMode =
+      track.mode === "backfill" && options?.geminiDeliveryMode
+        ? options.geminiDeliveryMode
+        : track.geminiDeliveryMode;
     const missing = await tx.select().from(clips).where(and(eq(clips.trackId, trackId), sql`${clips.activeVersionId} IS NULL`));
-    let characters = 0;
-    for (const clip of missing) characters += audioCharacters((await readJson(clip.recipe)).synthesisText) * 3;
+    let missingBudgetUsd = 0;
+    for (const clip of missing) {
+      const recipe = await readJson(clip.recipe);
+      const chars = audioCharacters(recipe.synthesisText);
+      missingBudgetUsd += estimateAudioClipRetryBudgetUsd(chars, recipe.voice.provider, nextDeliveryMode);
+    }
+    const existingReservedFloorUsd = estimateAudioClipUsd(
+      track.reservedCharacters,
+      track.geminiDeliveryMode === "standard" ? "google" : "xai",
+      track.geminiDeliveryMode,
+    );
     await tx.update(clips).set({ status: "pending", attempts: 0, error: null }).where(and(eq(clips.trackId, trackId), sql`${clips.activeVersionId} IS NULL`));
-    await tx.update(tracks).set({ status: "queued", error: null, leaseId: null, leaseExpiresAt: null,
-      budgetUsd: audioEstimateUsd(track.reservedCharacters + characters), updatedAt: new Date() }).where(eq(tracks.id, trackId));
+    await tx.update(tracks).set({
+      status: "queued",
+      geminiDeliveryMode: nextDeliveryMode,
+      geminiBatchState: null,
+      error: null,
+      leaseId: null,
+      leaseExpiresAt: null,
+      budgetUsd: Math.max(track.budgetUsd, existingReservedFloorUsd) + missingBudgetUsd,
+      updatedAt: new Date(),
+    }).where(eq(tracks.id, trackId));
   });
   fireAndForgetAsyncJob("audio_track", trackId);
 }
@@ -76,15 +197,53 @@ class RequeueAbortedAudioTrack extends Error {
   }
 }
 
+class RequeueBatchPollAudioTrack extends Error {
+  constructor(
+    readonly delaySeconds: number,
+    readonly jobName: string,
+    readonly pollCount: number,
+  ) {
+    super(`Gemini audio batch pending; polling again in ${delaySeconds}s`);
+  }
+}
+
+function defaultBackoffMs(attempt: number, provider: "xai" | "google", retryAfterMs?: number): number {
+  const base = provider === "google" ? 5_000 * 3 ** attempt : 1_000 * 2 ** attempt;
+  return Math.max(base, retryAfterMs ?? 0);
+}
+
+const MAX_RATE_LIMIT_RETRIES_PER_CLIP = 6;
+
 /** One fenced track, durable dispatch intent, three bounded attempts per clip.
  * SIGTERM preemptions re-queue automatically while bounded attempts (3) and
- * pre-allocated 3x budgetUsd remain. Failed/ambiguous storage never triggers
+ * pre-allocated budgetUsd remain. Failed/ambiguous storage never triggers
  * more paid work. Ready clips are reused. */
-export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = generateXaiAudio, signal?: AbortSignal, onlyTrackId?: string): Promise<boolean> {
+export async function runAudioTrack(
+  db: DrizzleDB,
+  provider: AudioProvider = generateClipAudio,
+  signal?: AbortSignal,
+  onlyTrackId?: string,
+  options?: AudioTrackRunOptions,
+): Promise<boolean> {
   if (signal?.aborted) return false;
   const track = await db.transaction(async tx => {
-    const [next] = await tx.select().from(tracks).where(and(onlyTrackId ? eq(tracks.id, onlyTrackId) : undefined, sql`(${tracks.active} OR ${tracks.mode} = 'backfill') AND (${tracks.status} = 'queued' OR (${tracks.status} = 'running' AND ${tracks.leaseExpiresAt} < now()))`))
-      .orderBy(asc(tracks.createdAt)).for("update", { skipLocked: true }).limit(1);
+    const [next] = await tx.select().from(tracks).where(and(
+      onlyTrackId ? eq(tracks.id, onlyTrackId) : undefined,
+      options?.expectedBatchJobName
+        ? sql`${tracks.geminiBatchState}->>'jobName' = ${options.expectedBatchJobName}`
+        : undefined,
+      options?.ignoreBatchPollSchedule
+        ? sql`(${tracks.active} OR ${tracks.mode} = 'backfill')
+          AND (${tracks.status} = 'queued' OR (${tracks.status} = 'running' AND ${tracks.leaseExpiresAt} < now()))`
+        : sql`(${tracks.active} OR ${tracks.mode} = 'backfill')
+          AND (
+            (${tracks.status} = 'queued'
+              AND (${tracks.geminiBatchState} IS NULL
+                OR ${tracks.geminiBatchState}->>'nextPollAt' IS NULL
+                OR (${tracks.geminiBatchState}->>'nextPollAt')::timestamptz <= now()))
+            OR (${tracks.status} = 'running' AND ${tracks.leaseExpiresAt} < now())
+          )`,
+    )).orderBy(asc(tracks.createdAt)).for("update", { skipLocked: true }).limit(1);
     if (!next) return null;
     const [claimed] = await tx.update(tracks).set({ status: "running", leaseId: crypto.randomUUID(), leaseExpiresAt: new Date(Date.now() + 300_000), updatedAt: new Date() }).where(eq(tracks.id, next.id)).returning();
     return claimed!;
@@ -92,27 +251,62 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
   if (!track) return false;
   const guard = and(eq(tracks.id, track.id), eq(tracks.leaseId, track.leaseId!), eq(tracks.status, "running"));
   const fence = async (tx: Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0], allowCancelled = false) => {
-    const [owned] = await tx.select({ id: tracks.id }).from(tracks).where(and(guard,sql`${tracks.leaseExpiresAt} > now()`)).for("update");
+    const [owned] = await tx.select({ id: tracks.id }).from(tracks).where(and(guard, sql`${tracks.leaseExpiresAt} > now()`)).for("update");
     if (!owned) throw new Error("Audio worker lease lost");
-    const [game] = await tx.select({status:schema.games.status}).from(schema.games).where(eq(schema.games.id,track.gameId));
+    const [game] = await tx.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, track.gameId));
     if (!game || !allowCancelled && game.status === "cancelled") throw new Error("Audio generation stopped because the game was cancelled");
   };
+  const startLeaseHeartbeat = () => {
+    const timer = setInterval(() => {
+      if (signal?.aborted) return;
+      void db.update(tracks).set({ leaseExpiresAt: new Date(Date.now() + 300_000), updatedAt: new Date() }).where(guard).catch(() => {});
+    }, 60_000);
+    timer.unref();
+    return () => clearInterval(timer);
+  };
+  const backoffFor = options?.backoffMs ?? defaultBackoffMs;
+  const batchPollDelayFor = options?.batchPollDelaySeconds ?? nextBatchPollDelaySeconds;
+
   try {
     const pending = await db.select().from(clips).where(and(eq(clips.trackId, track.id), sql`${clips.activeVersionId} IS NULL`)).orderBy(asc(clips.id));
+    const loadedPending: { clip: typeof pending[number]; recipe: AudioClipRecipe }[] = [];
     for (const clip of pending) {
-      if (clip.status === "generating") throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
       const recipe = await readJson(clip.recipe);
       if (sha256StableJson(recipe) !== clip.recipeHash) throw new Error("Audio recipe integrity mismatch");
+      loadedPending.push({ clip, recipe });
+    }
+
+    const useGeminiBatch = track.mode === "backfill" && track.geminiDeliveryMode === "batch";
+    const syncQueue = useGeminiBatch
+      ? loadedPending.filter(({ recipe }) => recipe.voice.provider !== "google")
+      : loadedPending;
+    const batchQueue = useGeminiBatch
+      ? loadedPending.filter(({ recipe }) => recipe.voice.provider === "google")
+      : [];
+
+    for (const { clip, recipe } of syncQueue) {
+      if (clip.status === "generating") throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
       const characters = audioCharacters(recipe.synthesisText);
       let succeeded = false;
-      for (let attempt = clip.attempts; attempt < 3; attempt++) {
+      let attempt = clip.attempts;
+      let rateLimitRetries = 0;
+      while (attempt < 3) {
         if (signal?.aborted) throw new RequeueAbortedAudioTrack(signal.reason);
-        const requestEvidence = await storeJson({ recipeHash: clip.recipeHash, request: recipe });
+        const geminiTier = recipe.voice.provider === "google"
+          ? resolveGeminiAttemptTier(track.geminiDeliveryMode, attempt)
+          : undefined;
+        const requestEvidence = await storeJson({
+          recipeHash: clip.recipeHash,
+          request: recipe,
+          ...(geminiTier ? { requestedServiceTier: geminiTier } : {}),
+        });
         if (signal?.aborted) throw new RequeueAbortedAudioTrack(signal.reason);
         const attemptId = await db.transaction(async tx => {
           await fence(tx);
           const [budget] = await tx.select().from(tracks).where(eq(tracks.id, track.id));
-          if (audioEstimateUsd(budget!.reservedCharacters + characters) > budget!.budgetUsd + 1e-8) throw new Error("Audio spending allowance exhausted");
+          const minSpendAfter = estimateAudioClipUsd(budget!.reservedCharacters, "xai")
+            + estimateAudioClipUsd(characters, recipe.voice.provider, geminiTier === "standard" ? "standard" : "flex");
+          if (minSpendAfter > budget!.budgetUsd + 1e-8) throw new Error("Audio spending allowance exhausted");
           await tx.update(tracks).set({ reservedCharacters: sql`${tracks.reservedCharacters} + ${characters}`, leaseExpiresAt: new Date(Date.now() + 300_000), updatedAt: new Date() }).where(guard);
           await tx.update(clips).set({ status: "generating", attempts: attempt + 1 }).where(eq(clips.id, clip.id));
           const [row] = await tx.insert(schema.gameAudioAttempts).values({ clipId: clip.id, leaseId: track.leaseId!, status: "dispatched", billableCharacters: characters, evidence: requestEvidence }).returning({ id: schema.gameAudioAttempts.id });
@@ -120,13 +314,18 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
         });
         let result;
         let providerDispatched = false;
+        const stopHeartbeat = startLeaseHeartbeat();
         try {
           signal?.throwIfAborted();
-          await reserveLocalTaskAudio(attemptId, recipe.synthesisText, track.gameId);
+          await reserveLocalTaskAudio(attemptId, recipe.synthesisText, track.gameId, {
+            provider: recipe.voice.provider,
+            serviceTier: geminiTier,
+          });
           signal?.throwIfAborted();
           providerDispatched = true;
-          result = await provider(recipe, signal);
+          result = await provider(recipe, signal, geminiTier ? { geminiServiceTier: geminiTier } : undefined);
         } catch (error) {
+          stopHeartbeat();
           if (signal?.aborted) {
             const exhausted = providerDispatched && attempt + 1 >= 3;
             const evidence = await storeJson({
@@ -159,30 +358,62 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
             throw new RequeueAbortedAudioTrack(error);
           }
           const evidence = await storeJson(error instanceof AudioProviderFailure ? error.evidence : { failure: error instanceof Error ? error.message : "Audio generation failed" });
-          const canRetry = error instanceof AudioProviderFailure && error.retryable && attempt < 2;
+          const isUnbilledRateLimit =
+            error instanceof AudioProviderFailure
+            && error.retryable
+            && error.status === 429
+            && rateLimitRetries < MAX_RATE_LIMIT_RETRIES_PER_CLIP;
+          const canRetry = isUnbilledRateLimit || (error instanceof AudioProviderFailure && error.retryable && attempt < 2);
           await db.transaction(async tx => {
-            await fence(tx,true);
-            await tx.update(schema.gameAudioAttempts).set({ status: "failed", evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
-            await tx.update(clips).set({ status: canRetry ? "pending" : "failed", error: error instanceof Error ? error.message : "Audio generation failed" }).where(eq(clips.id, clip.id));
+            await fence(tx, true);
+            await tx.update(schema.gameAudioAttempts).set({
+              status: "failed",
+              ...(isUnbilledRateLimit ? { billableCharacters: 0 } : {}),
+              evidence,
+            }).where(eq(schema.gameAudioAttempts.id, attemptId));
+            if (isUnbilledRateLimit) {
+              await tx.update(tracks).set({
+                reservedCharacters: sql`GREATEST(0, ${tracks.reservedCharacters} - ${characters})`,
+                updatedAt: new Date(),
+              }).where(guard);
+            }
+            await tx.update(clips).set({
+              status: canRetry ? "pending" : "failed",
+              ...(isUnbilledRateLimit ? { attempts: attempt } : {}),
+              error: error instanceof Error ? error.message : "Audio generation failed",
+            }).where(eq(clips.id, clip.id));
           });
           if (!canRetry) throw error;
-          // Backoff is abortable; the durable attempt count survives process restarts.
-          await new Promise<void>((resolve, reject) => {
-            const abort = () => { clearTimeout(timer); reject(new RequeueAbortedAudioTrack(signal?.reason)); };
-            const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, 1000 * 2 ** attempt);
-            if (signal?.aborted) { abort(); return; }
-            signal?.addEventListener("abort", abort, { once: true });
-          });
+          const retryAfterMs = error instanceof AudioProviderFailure ? error.retryAfterMs : undefined;
+          const delayMs = backoffFor(isUnbilledRateLimit ? rateLimitRetries : attempt, recipe.voice.provider, retryAfterMs);
+          if (isUnbilledRateLimit) {
+            rateLimitRetries++;
+          } else {
+            attempt++;
+          }
+          // Backoff is abortable and keeps the track lease alive during 429 Retry-After waits.
+          const stopWaitHeartbeat = startLeaseHeartbeat();
+          try {
+            await new Promise<void>((resolve, reject) => {
+              const abort = () => { clearTimeout(timer); reject(new RequeueAbortedAudioTrack(signal?.reason)); };
+              const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, delayMs);
+              if (signal?.aborted) { abort(); return; }
+              signal?.addEventListener("abort", abort, { once: true });
+            });
+          } finally {
+            stopWaitHeartbeat();
+          }
           continue;
         }
+        stopHeartbeat();
         if (!result.bytes.byteLength) throw new Error("Empty audio provider artifact");
         const audio = await storeBinary(result.bytes);
         await readPayload(audio);
         const evidence = await storeJson(result.evidence);
         // Preserve every delivered provider body before probing or accepting playback.
         await db.transaction(async tx => {
-          await fence(tx,true);
-          await tx.update(schema.gameAudioAttempts).set({responseAudio:audio,evidence}).where(eq(schema.gameAudioAttempts.id,attemptId));
+          await fence(tx, true);
+          await tx.update(schema.gameAudioAttempts).set({ responseAudio: audio, evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
         });
         const durationMs = result.durationMs ?? await measureAudio(result.bytes);
         if (!Number.isFinite(durationMs) || durationMs <= 0) throw new Error("Invalid audio provider duration");
@@ -197,22 +428,252 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
       }
       if (!succeeded) throw new Error("Audio clip exhausted its attempts");
     }
+
+    if (batchQueue.length > 0 || track.geminiBatchState) {
+      const batchClient = options?.batchClient ?? createGeminiBatchClient();
+      const batchState = track.geminiBatchState;
+      if (!batchState) {
+        for (const { clip } of batchQueue) {
+          if (clip.status === "generating") {
+            throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+          }
+        }
+        const totalChars = batchQueue.reduce((sum, { recipe }) => sum + audioCharacters(recipe.synthesisText), 0);
+        const jsonlLines = batchQueue.map(({ clip, recipe }) => JSON.stringify(buildGeminiBatchJsonlLine(clip.id, recipe)));
+        const jsonl = `${jsonlLines.join("\n")}\n`;
+        const requestEvidence = await storeJson({
+          mode: "batch",
+          model: GOOGLE_TTS_MODEL,
+          clipCount: batchQueue.length,
+          clipIds: batchQueue.map(({ clip }) => clip.id),
+        });
+        const attemptIdsByClipId: Record<string, string> = {};
+        await db.transaction(async tx => {
+          await fence(tx);
+          const [budget] = await tx.select().from(tracks).where(eq(tracks.id, track.id));
+          const minSpendAfter = estimateAudioClipUsd(budget!.reservedCharacters, "xai")
+            + estimateAudioClipUsd(totalChars, "google", "batch");
+          if (minSpendAfter > budget!.budgetUsd + 1e-8) throw new Error("Audio spending allowance exhausted");
+          await tx.update(tracks).set({
+            reservedCharacters: sql`${tracks.reservedCharacters} + ${totalChars}`,
+            leaseExpiresAt: new Date(Date.now() + 300_000),
+            updatedAt: new Date(),
+          }).where(guard);
+          for (const { clip, recipe } of batchQueue) {
+            const chars = audioCharacters(recipe.synthesisText);
+            await tx.update(clips).set({ status: "generating", attempts: clip.attempts + 1 }).where(eq(clips.id, clip.id));
+            const [row] = await tx.insert(schema.gameAudioAttempts).values({
+              clipId: clip.id,
+              leaseId: track.leaseId!,
+              status: "dispatched",
+              billableCharacters: chars,
+              evidence: requestEvidence,
+            }).returning({ id: schema.gameAudioAttempts.id });
+            attemptIdsByClipId[clip.id] = row!.id;
+          }
+        });
+        for (const { clip, recipe } of batchQueue) {
+          await reserveLocalTaskAudio(attemptIdsByClipId[clip.id]!, recipe.synthesisText, track.gameId, {
+            provider: "google",
+            serviceTier: "batch",
+          });
+        }
+        const displayName = `house-audio-${track.gameId}-${track.id.slice(0, 8)}`;
+        const uploaded = await batchClient.uploadJsonl(displayName, jsonl, signal);
+        const created = await batchClient.createBatch({
+          model: GOOGLE_TTS_MODEL,
+          inputFileName: uploaded.name,
+          displayName,
+        }, signal);
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const delaySeconds = batchPollDelayFor(1);
+        const nextBatchState: GeminiAudioBatchState = {
+          jobName: created.name,
+          inputFileName: uploaded.name,
+          state: created.state,
+          clipIds: batchQueue.map(({ clip }) => clip.id),
+          attemptIdsByClipId,
+          submittedAt: nowIso,
+          lastPolledAt: nowIso,
+          nextPollAt: new Date(nowMs + delaySeconds * 1000).toISOString(),
+          pollCount: 0,
+        };
+        await db.transaction(async tx => {
+          await fence(tx);
+          await tx.update(tracks).set({ geminiBatchState: nextBatchState, updatedAt: new Date() }).where(guard);
+        });
+        throw new RequeueBatchPollAudioTrack(delaySeconds, created.name, 1);
+      } else {
+        const status = options?.prefetchedBatchStatus && options.prefetchedBatchStatus.name === batchState.jobName
+          ? options.prefetchedBatchStatus
+          : await batchClient.getBatch(batchState.jobName, signal);
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        if (status.state === "JOB_STATE_PENDING" || status.state === "JOB_STATE_RUNNING") {
+          const nextPollCount = batchState.pollCount + 1;
+          const delaySeconds = batchPollDelayFor(nextPollCount);
+          await db.transaction(async tx => {
+            await fence(tx);
+            await tx.update(tracks).set({
+              geminiBatchState: {
+                ...batchState,
+                state: status.state,
+                lastPolledAt: nowIso,
+                nextPollAt: new Date(nowMs + delaySeconds * 1000).toISOString(),
+                pollCount: nextPollCount,
+              },
+              updatedAt: new Date(),
+            }).where(guard);
+          });
+          throw new RequeueBatchPollAudioTrack(delaySeconds, batchState.jobName, nextPollCount);
+        }
+        if (status.state !== "JOB_STATE_SUCCEEDED") {
+          const failureEvidence = await storeJson({
+            provider: "google",
+            mode: "batch",
+            jobName: batchState.jobName,
+            state: status.state,
+            error: status.error ?? null,
+          });
+          const attemptIds = Object.values(batchState.attemptIdsByClipId);
+          await db.transaction(async tx => {
+            await fence(tx, true);
+            if (attemptIds.length > 0) {
+              await tx.update(schema.gameAudioAttempts).set({ status: "failed", evidence: failureEvidence }).where(inArray(schema.gameAudioAttempts.id, attemptIds));
+            }
+            if (batchState.clipIds.length > 0) {
+              await tx.update(clips).set({ status: "failed", error: `Gemini batch ${status.state}` }).where(and(eq(clips.trackId, track.id), inArray(clips.id, batchState.clipIds), sql`${clips.activeVersionId} IS NULL`));
+            }
+            await tx.update(tracks).set({ geminiBatchState: null, updatedAt: new Date() }).where(guard);
+          });
+          throw new Error(`Gemini audio batch ended with ${status.state}`);
+        }
+
+        const rawEntries: unknown[] = status.outputFileName
+          ? (await batchClient.downloadFile(status.outputFileName, signal))
+              .split(/\r?\n/u)
+              .map(line => line.trim())
+              .filter(Boolean)
+              .map(line => JSON.parse(line) as unknown)
+          : (status.inlinedResponses ?? []);
+
+        const pendingByClipId = new Map(batchQueue.map(item => [item.clip.id, item]));
+        const handledClipIds = new Set<string>();
+        let failedCount = 0;
+
+        for (let index = 0; index < rawEntries.length; index++) {
+          const parsed = extractGeminiBatchResponseAudio(rawEntries[index]);
+          const clipId = parsed.key ?? batchState.clipIds[index] ?? null;
+          if (!clipId) continue;
+          const target = pendingByClipId.get(clipId);
+          if (!target) continue;
+          handledClipIds.add(clipId);
+          const attemptId = batchState.attemptIdsByClipId[clipId];
+          if (!parsed.ok) {
+            failedCount++;
+            const errEvidence = await storeJson({
+              provider: "google",
+              mode: "batch",
+              jobName: batchState.jobName,
+              error: parsed.error,
+              rawError: parsed.rawError,
+            });
+            await db.transaction(async tx => {
+              await fence(tx, true);
+              if (attemptId) {
+                await tx.update(schema.gameAudioAttempts).set({ status: "failed", evidence: errEvidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+              }
+              await tx.update(clips).set({ status: "failed", error: parsed.error }).where(eq(clips.id, clipId));
+            });
+            continue;
+          }
+          const mp3Bytes = await transcodeAudioToMp3(parsed.bytes, parsed.mimeType, 24000);
+          const audio = await storeBinary(mp3Bytes);
+          await readPayload(audio);
+          const evidence = await storeJson({
+            provider: "google",
+            mode: "batch",
+            jobName: batchState.jobName,
+            sourceMimeType: parsed.mimeType,
+            usage: parsed.usage ?? null,
+          });
+          if (attemptId) {
+            await db.transaction(async tx => {
+              await fence(tx, true);
+              await tx.update(schema.gameAudioAttempts).set({ responseAudio: audio, evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+            });
+          }
+          const durationMs = await measureAudio(mp3Bytes);
+          if (!Number.isFinite(durationMs) || durationMs <= 0) throw new Error("Invalid audio provider duration");
+          await db.transaction(async tx => {
+            await fence(tx);
+            const [version] = await tx.insert(versions).values({ clipId: target.clip.id, recipeHash: target.clip.recipeHash, audio, durationMs }).returning({ id: versions.id });
+            await tx.update(clips).set({ status: "ready", activeVersionId: version!.id, error: null }).where(eq(clips.id, target.clip.id));
+            if (attemptId) {
+              await tx.update(schema.gameAudioAttempts).set({ status: "succeeded", evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+            }
+          });
+        }
+
+        for (const clipId of batchState.clipIds) {
+          if (handledClipIds.has(clipId)) continue;
+          failedCount++;
+          const attemptId = batchState.attemptIdsByClipId[clipId];
+          const missingEvidence = await storeJson({
+            provider: "google",
+            mode: "batch",
+            jobName: batchState.jobName,
+            error: "Clip missing from Gemini batch output",
+          });
+          await db.transaction(async tx => {
+            await fence(tx, true);
+            if (attemptId) {
+              await tx.update(schema.gameAudioAttempts).set({ status: "failed", evidence: missingEvidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+            }
+            await tx.update(clips).set({ status: "failed", error: "Clip missing from Gemini batch output" }).where(eq(clips.id, clipId));
+          });
+        }
+
+        await db.transaction(async tx => {
+          await fence(tx, true);
+          await tx.update(tracks).set({ geminiBatchState: null, updatedAt: new Date() }).where(guard);
+        });
+        if (failedCount > 0) {
+          throw new Error(`Gemini audio batch completed with ${failedCount} failed clip(s); retry missing clips`);
+        }
+      }
+    }
+
     await db.transaction(async tx => {
       await fence(tx);
       const [missing] = await tx.select({ id: clips.id }).from(clips).where(and(eq(clips.trackId, track.id), sql`${clips.activeVersionId} IS NULL`)).limit(1);
       if (missing) throw new Error("Audio track still has missing clips");
       if (track.mode === "backfill" && track.predecessorId) {
-        const [game] = await tx.select({status: schema.games.status}).from(schema.games).where(eq(schema.games.id, track.gameId)).for("update");
+        const [game] = await tx.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, track.gameId)).for("update");
         const [prior] = await tx.select().from(tracks).where(and(eq(tracks.gameId, track.gameId), eq(tracks.active, true))).for("update");
         if (game?.status !== "completed" || prior?.id !== track.predecessorId) throw new AudioTrackConflict("Audio refresh predecessor changed");
-        await tx.update(tracks).set({active: false, updatedAt: new Date()}).where(eq(tracks.id, prior.id));
+        await tx.update(tracks).set({ active: false, updatedAt: new Date() }).where(eq(tracks.id, prior.id));
       }
-      await tx.update(tracks).set({ status: "ready", active: true, readyEventSequence: track.throughEventSequence, leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: null }).where(guard);
-      await tx.update(schema.productionRetrospectiveRetakes).set({publishedAt: new Date()})
+      await tx.update(tracks).set({ status: "ready", active: true, readyEventSequence: track.throughEventSequence, geminiBatchState: null, leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: null }).where(guard);
+      await tx.update(schema.productionRetrospectiveRetakes).set({ publishedAt: new Date() })
         .where(and(eq(schema.productionRetrospectiveRetakes.trackId, track.id), sql`${schema.productionRetrospectiveRetakes.publishedAt} IS NULL`));
     });
     await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: track.gameId });
   } catch (error) {
+    if (error instanceof RequeueBatchPollAudioTrack) {
+      const requeued = await db.update(tracks).set({ status: "queued", leaseId: null, leaseExpiresAt: null, error: null, updatedAt: new Date() }).where(guard).returning({ id: tracks.id });
+      if (requeued.length > 0) {
+        fireAndForgetAsyncJob("audio_track", track.id, {
+          delaySeconds: error.delaySeconds,
+          payload: {
+            geminiBatchJobName: error.jobName,
+            pollCount: error.pollCount,
+          },
+        });
+      }
+      return true;
+    }
     if (error instanceof RequeueAbortedAudioTrack) {
       const requeued = await db.update(tracks).set({ status: "queued", leaseId: null, leaseExpiresAt: null, error: null, updatedAt: new Date() }).where(guard).returning({ id: tracks.id });
       if (requeued.length > 0) fireAndForgetAsyncJob("audio_track", track.id, { delaySeconds: 5 });
@@ -222,12 +683,13 @@ export async function runAudioTrack(db: DrizzleDB, provider: AudioProvider = gen
   }
   return true;
 }
+
 export function startAudioWorker(db: DrizzleDB, canClaim: () => boolean) {
   const controller = new AbortController();
   let pending: Promise<unknown> | null = null;
   const tick = () => {
     if (controller.signal.aborted || pending || !canClaim()) return;
-    pending = runAudioTrack(db, generateXaiAudio, controller.signal).catch(error => console.error("[audio] Worker unavailable", error instanceof Error ? error.name : "unknown")).finally(() => { pending = null; });
+    pending = runAudioTrack(db, generateClipAudio, controller.signal).catch(error => console.error("[audio] Worker unavailable", error instanceof Error ? error.name : "unknown")).finally(() => { pending = null; });
   };
   const timer = setInterval(tick, 2000); timer.unref(); tick();
   return { async stop() { clearInterval(timer); controller.abort(); await pending; } };
