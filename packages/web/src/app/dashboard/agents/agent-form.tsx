@@ -3266,7 +3266,7 @@ export function AgentForm({
                       }
                     >
                       {showStrategyComparison && strategyComparison && (
-                        <div className="order-2 min-w-0 xl:order-1" data-analytics-mask>
+                        <div className="order-2 min-w-0 xl:order-1 ph-no-capture" data-analytics-mask>
                           <StrategyDiff
                             baseline={strategyComparison.baseline}
                             working={strategyStyle}
@@ -3843,8 +3843,8 @@ export function AgentForm({
                         Undo
                       </button>
                     </header>
-                    <del data-analytics-mask={field !== "name" && field !== "gender" && field !== "personaKey" ? "" : undefined}>{reviewFieldValue(field, initialSnapshot[field], "Not set")}</del>
-                    <ins data-analytics-mask={field !== "name" && field !== "gender" && field !== "personaKey" ? "" : undefined}>{reviewFieldValue(field, currentSnapshot[field], "Cleared")}</ins>
+                    <del className={field !== "name" && field !== "gender" && field !== "personaKey" ? "ph-no-capture" : undefined} data-analytics-mask={field !== "name" && field !== "gender" && field !== "personaKey" ? "" : undefined}>{reviewFieldValue(field, initialSnapshot[field], "Not set")}</del>
+                    <ins className={field !== "name" && field !== "gender" && field !== "personaKey" ? "ph-no-capture" : undefined} data-analytics-mask={field !== "name" && field !== "gender" && field !== "personaKey" ? "" : undefined}>{reviewFieldValue(field, currentSnapshot[field], "Cleared")}</ins>
                   </div>
                 ))}
               {JSON.stringify(modelPreference) !==

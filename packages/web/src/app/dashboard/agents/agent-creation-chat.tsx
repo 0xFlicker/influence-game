@@ -432,7 +432,7 @@ export function AgentCreationChat({
           className="agent-creation-chat-log mx-auto w-full max-w-3xl"
           hidden={!messages.length && !working && !editing}
         >
-          <div className="agent-creation-message-stack space-y-2 px-1 pb-3 pt-4" data-analytics-mask>
+          <div className="agent-creation-message-stack ph-no-capture space-y-2 px-1 pb-3 pt-4" data-analytics-mask>
             {visibleMessages.map((message, index) =>
               !editing && index === 0 && message.text === replies.character && (submitted !== null || messages.length > 0) ? null : (
               <p
@@ -515,7 +515,7 @@ export function AgentCreationChat({
             >
               {sections.map((section) => (
                 <div key={`${section}-${selectionVersion}`}>
-                  <details open={profile[section].length < 260}>
+                  <details open={profile[section].length < 260} className={section !== "name" && section !== "personaKey" && section !== "gender" ? "ph-no-capture" : undefined}>
                     <summary>{labels[section]}</summary>
                     <p data-analytics-mask={section !== "name" && section !== "personaKey" && section !== "gender" ? "" : undefined}>
                       {section === "personaKey"

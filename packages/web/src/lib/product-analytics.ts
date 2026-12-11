@@ -95,10 +95,10 @@ export function subscribeAnalyticsActivity(listener: () => void) {
 function notifyActivity() {
   activityListeners.forEach(listener => sdkOperation("activity_listener_failed", listener));
 }
-export function suspendAnalytics() {
+export function suspendAnalytics(options?: { keepBufferedExceptions?: boolean }) {
   excluded = true;
   identity = null;
-  pendingExceptions.length = 0;
+  if (!options?.keepBufferedExceptions) pendingExceptions.length = 0;
   if (initialized) {
     const consent = getAnalyticsConsent();
     // Route/staff exclusions are tab-local. Only an explicit privacy opt-out writes
@@ -136,7 +136,9 @@ export async function initializeAnalytics(key: string, host: string): Promise<bo
       api_host: host,
       ui_host: "https://us.posthog.com",
       defaults: "2026-05-30",
-      autocapture: true,
+      autocapture: {
+        css_selector_ignorelist: ["[data-analytics-private]", "[data-analytics-mask]"],
+      },
       capture_dead_clicks: true,
       enable_heatmaps: true,
       on_request_error: () => warnOnce("sdk_delivery_failed"),
@@ -179,6 +181,15 @@ export async function initializeAnalytics(key: string, host: string): Promise<bo
         const mode = analyticsCaptureMode();
         if (!event || mode === "off") return null;
         if (mode === "cookieless" && event.event === "$snapshot") return null;
+        if (["$autocapture", "$dead_click", "$rageclick"].includes(event.event)) {
+          const chain = typeof event.properties.$elements_chain === "string" ? event.properties.$elements_chain : "";
+          const elements = Array.isArray(event.properties.$elements) ? event.properties.$elements : [];
+          const touchesPrivate = chain.includes("data-analytics-private") || chain.includes("data-analytics-mask")
+            || elements.some(el => el && typeof el === "object" && (
+              "attr__data-analytics-private" in el || "attr__data-analytics-mask" in el
+            ));
+          if (touchesPrivate) return null;
+        }
         if (event.event === "$exception") {
           const diagnostic = sendingException;
           if (!diagnostic) return null;

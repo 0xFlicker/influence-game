@@ -384,10 +384,14 @@ test("session replay masks creation conversation and private prompt/strategy pre
     />,
   );
   const chatLog = view.getByRole("log", { name: "Character creation conversation" });
-  expect(chatLog.querySelector("[data-analytics-mask]")?.textContent).toContain("Private user character prompt");
+  const maskedStack = chatLog.querySelector("[data-analytics-mask]");
+  expect(maskedStack?.textContent).toContain("Private user character prompt");
+  expect(maskedStack?.classList.contains("ph-no-capture")).toBe(true);
   const backstoryButton = view.getByRole("button", { name: "Revise Backstory" });
+  expect(backstoryButton.classList.contains("ph-no-capture")).toBe(true);
   expect(backstoryButton.querySelector("[data-analytics-mask]")?.textContent).toContain(profile.backstory);
   const nameButton = view.getByRole("button", { name: "Revise Name" });
+  expect(nameButton.classList.contains("ph-no-capture")).toBe(false);
   expect(nameButton.querySelector("[data-analytics-mask]")).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "View full Backstory" }));
   const dialog = await view.findByRole("dialog", { name: "Backstory" });

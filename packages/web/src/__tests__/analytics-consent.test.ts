@@ -71,7 +71,15 @@ test("consent gates SDK across opt-out (US/AU) and opt-in cookieless (DE), scope
       analytics.setAnalyticsIdentity(null, false);
       analytics.captureProductEvent("allowed");
       assert.deepEqual(events, ["allowed"]);
-      assert.equal(sdkConfig.autocapture, true);
+      assert.deepEqual(sdkConfig.autocapture, {
+        css_selector_ignorelist: ["[data-analytics-private]", "[data-analytics-mask]"],
+      });
+      assert.equal(sdkConfig.before_send({ event: "$autocapture", properties: {
+        $elements_chain: 'button.agent-creation-fixture:attr__data-analytics-mask=""',
+      } }), null);
+      assert.equal(sdkConfig.before_send({ event: "$dead_click", properties: {
+        $elements: [{ tag_name: "span", "attr__data-analytics-private": "" }],
+      } }), null);
       assert.equal(sdkConfig.capture_dead_clicks, true);
       assert.equal(sdkConfig.enable_heatmaps, true);
       assert.equal(sdkConfig.respect_dnt, false);

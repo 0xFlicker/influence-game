@@ -37,7 +37,8 @@ export function ProductAnalytics() {
   const accountPreferenceVersion = useRef<string | undefined>(undefined);
   const lastPageCapture = useRef<string | null>(null);
   useEffect(() => {
-    suspendAnalytics();
+    const keepBufferedExceptions = !internal && !privateRoute && (!consent.ready || consent.analytics || consent.cookieless);
+    suspendAnalytics({ keepBufferedExceptions });
     if (!consent.ready) return;
     const publicId = ready ? (account?.publicId ?? null) : null;
     if (ready && lastAccount.current !== publicId) {

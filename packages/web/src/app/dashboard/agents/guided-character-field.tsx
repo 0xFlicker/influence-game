@@ -106,7 +106,7 @@ export function GuidedCharacterField({
           aria-pressed={selected}
           data-updating={updating || undefined}
           aria-busy={updating}
-          className={`agent-creation-fixture min-w-0 rounded-lg border p-2 text-left ${selected ? "border-amber-200/70 bg-amber-200/15" : "border-amber-200/20"}`}
+          className={`agent-creation-fixture min-w-0 rounded-lg border p-2 text-left ${sensitive ? "ph-no-capture " : ""}${selected ? "border-amber-200/70 bg-amber-200/15" : "border-amber-200/20"}`}
         >
           <span className="block pr-9 text-[10px] uppercase tracking-wide text-white/45">{label}</span>
           <span className="agent-creation-fixture-copy mt-2 line-clamp-2 text-sm leading-5" data-analytics-mask={sensitive ? "" : undefined}>{text}</span>
@@ -124,7 +124,7 @@ export function GuidedCharacterField({
       </div>
       {hovered && !open && !editable && (
         <FloatingPortal>
-          <div ref={setFloating} style={floatingStyles} className={styles.guidedFieldPreview} {...getFloatingProps()}>
+          <div ref={setFloating} style={floatingStyles} className={`${styles.guidedFieldPreview}${sensitive ? " ph-no-capture" : ""}`} {...getFloatingProps()}>
             <strong>{label}</strong>
             <p data-analytics-mask={sensitive ? "" : undefined}>{text}</p>
           </div>
@@ -156,7 +156,7 @@ export function GuidedCharacterField({
             </div>
         ) : (
           <>
-            <p className={styles.guidedFullText} data-analytics-mask={sensitive ? "" : undefined}>{text}</p>
+            <p className={`${styles.guidedFullText}${sensitive ? " ph-no-capture" : ""}`} data-analytics-mask={sensitive ? "" : undefined}>{text}</p>
             <div className={styles.guidedReadActions}>
               <button type="button" disabled={aiDisabled} onClick={refine}><Sparkle /> Refine</button>
             </div>
