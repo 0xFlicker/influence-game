@@ -163,4 +163,48 @@ describe("updates loader", () => {
     expect(slugs).not.toContain("AGENTS");
     expect(getPostBySlug("AGENTS")).toBeNull();
   });
+
+  it("parses optional image and imageAlt frontmatter and rejects invalid image paths", () => {
+    const dir = makeTempDir();
+    writePost(
+      dir,
+      "2026-12-10-with-image.md",
+      [
+        'title: "With Image"',
+        "date: 2026-12-10",
+        'summary: "Has explicit OG image."',
+        "tags: [watch]",
+        'image: "/updates/sample/hero.webp"',
+        'imageAlt: "Custom share card alt text"',
+      ].join("\n"),
+    );
+
+    const post = getPostBySlug("2026-12-10-with-image", dir);
+    expect(post?.image).toBe("/updates/sample/hero.webp");
+    expect(post?.imageAlt).toBe("Custom share card alt text");
+
+    const badSvgDir = makeTempDir();
+    writePost(
+      badSvgDir,
+      "2026-12-10-svg.md",
+      'title: "Bad SVG"\ndate: 2026-12-10\nsummary: s\ntags: [watch]\nimage: "/updates/a/diagram.svg"',
+    );
+    expect(() => loadPostsFromDir(badSvgDir)).toThrow(/invalid image path/i);
+
+    const badExternalDir = makeTempDir();
+    writePost(
+      badExternalDir,
+      "2026-12-10-ext.md",
+      'title: "Bad External"\ndate: 2026-12-10\nsummary: s\ntags: [watch]\nimage: "https://example.com/hero.png"',
+    );
+    expect(() => loadPostsFromDir(badExternalDir)).toThrow(/invalid image path/i);
+
+    const badTraversalDir = makeTempDir();
+    writePost(
+      badTraversalDir,
+      "2026-12-10-trav.md",
+      'title: "Bad Path"\ndate: 2026-12-10\nsummary: s\ntags: [watch]\nimage: "/updates/../secret.png"',
+    );
+    expect(() => loadPostsFromDir(badTraversalDir)).toThrow(/invalid image path/i);
+  });
 });

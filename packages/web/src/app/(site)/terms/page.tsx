@@ -6,12 +6,14 @@ import {
   LegalSection as Section,
 } from "@/components/legal-document";
 import { FALSE_FLOOR, HOUSE_DISCORD_URL } from "@/lib/product-identity";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildSitePageMetadata({
   title: "Terms of Use — The House",
   description:
     "Terms of Use for The House, including account, content, gameplay, and promotional-use terms.",
-};
+  path: "/terms",
+});
 
 export default function TermsPage() {
   return (

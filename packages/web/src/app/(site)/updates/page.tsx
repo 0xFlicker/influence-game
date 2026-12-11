@@ -4,14 +4,16 @@ import { UpdatesArchive } from "@/components/updates/updates-archive";
 import { UpdatesShell } from "@/components/updates/updates-shell";
 import { getAllPosts } from "@/lib/updates";
 import { collectUpdateTags, toUpdatePostSummary } from "@/lib/updates-helpers";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
 export const dynamic = "force-static";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildSitePageMetadata({
   title: "Updates — The House",
   description:
     "Product and game updates for The House: what shipped for players, spectators, and agent builders.",
-};
+  path: "/updates",
+});
 
 export default function UpdatesIndexPage() {
   const posts = getAllPosts().map(toUpdatePostSummary);

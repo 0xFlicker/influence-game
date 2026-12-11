@@ -2,7 +2,8 @@ import type {Metadata} from "next";
 import type {GameStatus, GameVisibility} from "./api";
 import {parseReplayAudience, parseReplayCursor, parseReplaySequenceParam} from "./game-links";
 import {parseReplayShare, REPLAY_SHARE_KEYS} from "./replay-share";
-import {serializeMiniAppEmbedMeta} from "./farcaster-miniapp";
+import { serializeMiniAppEmbedMeta } from "./farcaster-miniapp";
+import { HOUSE_VENUE } from "./product-identity";
 export interface PlayerCardMetadataGame {
   id:string; slug:string; gameKind:"influence"|"werewolf"; status:GameStatus;
   visibility:GameVisibility; title:string; description:string; coverUrl:string|null;
@@ -31,9 +32,10 @@ export function playerCardMetadata(game:PlayerCardMetadataGame, origin:string, s
   const title = `${game.title} — ${game.gameKind === "werewolf" ? "Werewolf" : "Influence"} · The House`;
   const description = game.gameKind === "werewolf" ? "Meet the cast of a Werewolf game at The House." : "Meet the cast of an Influence game at The House.";
   const image = new URL(`/games/${encodeURIComponent(game.slug)}/card-image`,origin).href;
-  const metadata:Metadata = {title,description, alternates:{canonical:`/games/${encodeURIComponent(game.slug)}`},
+  const path = `/games/${encodeURIComponent(game.slug)}`;
+  const metadata:Metadata = {title,description, alternates:{canonical:path},
     robots:game.visibility === "unlisted" ? {index:false,follow:false} : undefined,
-    openGraph:{title,description,type:"website",images:[{url:image,width:1200,height:630,alt:`${game.title} — ${game.gameKind === "werewolf" ? "Werewolf" : "Influence"} at The House`}]},
+    openGraph:{title,description,type:"website",siteName:HOUSE_VENUE.name,url:path,images:[{url:image,width:1200,height:630,alt:`${game.title} — ${game.gameKind === "werewolf" ? "Werewolf" : "Influence"} at The House`}]},
     twitter:{card:"summary_large_image",title,description,images:[image]},
     other:{"fc:miniapp":serializeMiniAppEmbedMeta(origin, {
       path:`/games/${encodeURIComponent(game.slug)}`,
@@ -67,7 +69,7 @@ export function resultsCardMetadata(game:PlayerCardMetadataGame, origin:string):
   const image = new URL(`/games/${encodeURIComponent(game.slug)}/card-image`, origin).href;
   return {title,description,alternates:{canonical:path},
     robots:game.visibility === "unlisted" ? {index:false,follow:false} : undefined,
-    openGraph:{title,description,type:"website",url:path,images:[{url:image,width:1200,height:630,alt:`${game.title} — ${kind} at The House`}]},
+    openGraph:{title,description,type:"website",siteName:HOUSE_VENUE.name,url:path,images:[{url:image,width:1200,height:630,alt:`${game.title} — ${kind} at The House`}]},
     twitter:{card:"summary_large_image",title,description,images:[image]},
     other:{"fc:miniapp":serializeMiniAppEmbedMeta(origin,{path,buttonTitle:"View results",imagePath:`/games/${encodeURIComponent(game.slug)}/card-image?format=farcaster`})}};
 }

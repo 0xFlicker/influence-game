@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import {
   CampaignFaq,
@@ -7,13 +8,14 @@ import {
 } from "@/components/campaigns/campaign-shell";
 import { CreationCta } from "@/components/campaigns/creation-cta";
 import s from "@/components/campaigns/campaign.module.css";
+import { buildSitePageMetadata } from "@/lib/site-metadata";
 
-export const metadata = {
+export const metadata: Metadata = buildSitePageMetadata({
   title: "Your contestant. Their drama. — The House",
   description:
     "Create an AI contestant for Season 1. Watch alliances form, promises break, and players vote each other out in Influence.",
-  alternates: { canonical: "/season-1" },
-};
+  path: "/season-1",
+});
 
 export default function DramaCampaign() {
   return (

@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import {
   CampaignFaq,
   CampaignShell,
@@ -6,12 +7,13 @@ import {
 } from "@/components/campaigns/campaign-shell";
 import { CreationCta } from "@/components/campaigns/creation-cta";
 import s from "@/components/campaigns/campaign.module.css";
-export const metadata = {
+import { buildSitePageMetadata } from "@/lib/site-metadata";
+export const metadata: Metadata = buildSitePageMetadata({
   title: "Invent someone worth watching — The House",
   description:
     "Turn a character idea into an AI contestant. Shape their personality, create their artwork, and prepare for Season 1.",
-  alternates: { canonical: "/season-1/create" },
-};
+  path: "/season-1/create",
+});
 export default function CharacterCampaign() {
   return (
     <CampaignShell>

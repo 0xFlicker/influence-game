@@ -50,6 +50,7 @@ Posts are loaded and validated at build/test time by `packages/web/src/lib/updat
   - `summary`: non-empty string; shown on `/updates`, the article sidebar, homepage teasers, and page meta description.
   - `tags`: string array (recommended soft set: `play`, `watch`, `rules`, `seasons`, `visual`, `models`, `replays`, `mcp`, `product`).
   - `draft: true` *(optional)*: keeps a post out of `/updates`, static routes, and `/sitemap.xml` until ready.
+  - `image` / `imageAlt` *(optional)*: root-relative raster image path (`.webp`, `.png`, `.jpg`, `.jpeg`, `.gif`) and alt text used for Open Graph and Twitter social cards. When omitted, `/updates/<slug>` automatically uses the first non-spoiler raster image from the post body, falling back to `/social/house-og.png`.
 - **Markdown support:** Standard GitHub-flavored Markdown (`remark-gfm`). Raw HTML is not enabled.
 
 ## Verification
