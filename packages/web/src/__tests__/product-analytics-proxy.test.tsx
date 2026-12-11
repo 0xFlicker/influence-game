@@ -22,6 +22,8 @@ test("production analytics initializes the SDK through the proxy only when allow
   let allowed = false;
   let pathname = "/";
   let internal = false;
+  let authReady = true;
+  let refreshHint = false;
   const calls: Array<{ key: string; host: string; uiHost: string }> = [];
   const events: Array<{ name: string; properties: unknown; timestamp?: Date }> = [];
   const shareOpen = {
@@ -30,11 +32,11 @@ test("production analytics initializes the SDK through the proxy only when allow
   };
   let pendingShareOpen: typeof shareOpen | undefined;
   mock.module("next/navigation", () => ({ usePathname: () => pathname }));
-  mock.module("@/hooks/use-auth", () => ({ useAuth: () => ({ ready: true, account: internal ? { isAdmin: true, roles: [] } : null }) }));
+  mock.module("@/hooks/use-auth", () => ({ useAuth: () => ({ ready: authReady, account: internal ? { isAdmin: true, roles: [] } : null }) }));
   mock.module("@/lib/runtime-config", () => ({ useRuntimeConfig: () => ({ ready: true, POSTHOG_PROJECT_TOKEN: "project-token" }) }));
   mock.module("@/lib/analytics-consent", () => ({
-    useAnalyticsConsent: () => ({ ready: true, analytics: allowed, recordings: false, choiceRevision: 0, notice: { path: null } }),
-    getAnalyticsConsent: () => ({ analytics: allowed, recordings: false, choice: { analytics: true } }),
+    useAnalyticsConsent: () => ({ ready: true, analytics: allowed, recordings: false, cookieless: false, choiceRevision: 0, notice: { path: null } }),
+    getAnalyticsConsent: () => ({ analytics: allowed, recordings: false, cookieless: false, choice: { analytics: true } }),
     subscribeAnalyticsConsent: () => () => {},
     loadAnalyticsConsent: async () => {},
     dismissAnalyticsNotice: () => {},
@@ -42,6 +44,7 @@ test("production analytics initializes the SDK through the proxy only when allow
   }));
   mock.module("@/lib/api", () => ({
     getAuthToken: () => null,
+    hasAuthRefreshHint: () => refreshHint,
     recordCurrentShareLinkOpen: () => undefined,
     takeShareLinkOpenEvent: () => {
       const event = pendingShareOpen;
@@ -75,7 +78,16 @@ test("production analytics initializes the SDK through the proxy only when allow
     view.rerender(<ProductAnalytics />);
     expect(calls).toEqual([]);
     dom.location.href = "https://thehouse.game/";
-    // Trigger the effect again after changing the location.
+    // Refresh-backed returning accounts wait for auth hydration before initializing.
+    authReady = false;
+    refreshHint = true;
+    pathname = "/rules";
+    view.rerender(<ProductAnalytics />);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(calls).toEqual([]);
+    // Once auth finishes hydrating as non-staff, PostHog initializes normally.
+    authReady = true;
+    refreshHint = false;
     pendingShareOpen = shareOpen;
     pathname = "/games";
     view.rerender(<ProductAnalytics />);

@@ -62,9 +62,10 @@ export function ProductAnalytics() {
       const api = await import("@/lib/api");
       if (!active) return;
       const token = api.getAuthToken();
-      // If a browser session token exists, wait for auth hydration so staff accounts
-      // are classified before any event fires. Anonymous visitors start immediately.
-      if (!ready && token) return;
+      const refreshBacked = api.hasAuthRefreshHint?.() === true;
+      // Wait for auth hydration whenever a session token or refresh-backed cookie
+      // exists so staff accounts and saved account preferences resolve first.
+      if (!ready && (token || refreshBacked)) return;
       if (ready && publicId && token) {
         const result = await api.retainCampaignAttribution(explicitChoice, accountPreferenceVersion.current);
         if (!active || api.getAuthToken() !== token) return;

@@ -24,7 +24,10 @@ test("purpose controls, disclosure, footer access, and advertising-only retentio
   const { SiteFooter } = await import("../components/site-footer");
   const { render, fireEvent, act, cleanup, waitFor } = await import("@testing-library/react/pure");
   try {
+    // Observe landing touch before opt-in region resolves; undecided consent must not wipe it.
+    attribution.observeLandingCampaignTouch(location.search);
     await consent.loadAnalyticsConsent();
+    expect(attribution.getStoredCampaignAttribution().firstTouch).toBeNull();
     const view = render(<><AnalyticsPreference banner /><SiteFooter /></>);
     expect(view.getByText(/essential cookies to run The House/i)).toBeTruthy();
     // Customize panel reveals the two independent checkboxes on opt-in banners.
@@ -44,7 +47,8 @@ test("purpose controls, disclosure, footer access, and advertising-only retentio
     fireEvent.click(view.getByRole("checkbox", { name: "Advertising measurement" }));
     fireEvent.click(view.getByRole("button", { name: "Save choices" }));
     expect(consent.getAnalyticsConsent()).toMatchObject({ analytics: false, advertising: true, cookieless: false });
-    attribution.retainCampaignTouch(location.search);
+    // Even after navigating away to a clean URL, accepting promotes the buffered landing touch.
+    attribution.retainCampaignTouch("");
     await act(async () => consent.setAccountAnalyticsAllowed(false, true));
     expect(attribution.getStoredCampaignAttribution().firstTouch?.campaign).toBe("tagged");
     expect(view.queryByRole("button", { name: "Tracking preferences" })).toBeNull();

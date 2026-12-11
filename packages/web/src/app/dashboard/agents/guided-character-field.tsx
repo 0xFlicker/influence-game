@@ -38,6 +38,7 @@ export function GuidedCharacterField({
   const refineFrame = useRef<number | null>(null);
   const inputId = useId();
   const editable = Boolean(onApply) && (section === "name" || section === "personaKey");
+  const sensitive = section !== "name" && section !== "personaKey" && section !== "gender";
   const text = section === "personaKey"
     ? PERSONAS.find(persona => persona.key === value)?.name ?? "No archetype selected."
     : value || "No details yet.";
@@ -108,7 +109,7 @@ export function GuidedCharacterField({
           className={`agent-creation-fixture min-w-0 rounded-lg border p-2 text-left ${selected ? "border-amber-200/70 bg-amber-200/15" : "border-amber-200/20"}`}
         >
           <span className="block pr-9 text-[10px] uppercase tracking-wide text-white/45">{label}</span>
-          <span className="agent-creation-fixture-copy mt-2 line-clamp-2 text-sm leading-5">{text}</span>
+          <span className="agent-creation-fixture-copy mt-2 line-clamp-2 text-sm leading-5" data-analytics-mask={sensitive ? "" : undefined}>{text}</span>
         </button>
         <button
           className={styles.guidedFieldArrow}
@@ -125,7 +126,7 @@ export function GuidedCharacterField({
         <FloatingPortal>
           <div ref={setFloating} style={floatingStyles} className={styles.guidedFieldPreview} {...getFloatingProps()}>
             <strong>{label}</strong>
-            <p>{text}</p>
+            <p data-analytics-mask={sensitive ? "" : undefined}>{text}</p>
           </div>
         </FloatingPortal>
       )}
@@ -155,7 +156,7 @@ export function GuidedCharacterField({
             </div>
         ) : (
           <>
-            <p className={styles.guidedFullText}>{text}</p>
+            <p className={styles.guidedFullText} data-analytics-mask={sensitive ? "" : undefined}>{text}</p>
             <div className={styles.guidedReadActions}>
               <button type="button" disabled={aiDisabled} onClick={refine}><Sparkle /> Refine</button>
             </div>

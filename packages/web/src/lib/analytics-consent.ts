@@ -69,7 +69,8 @@ function refresh(fromStorage = false) {
     notice: { ...state.notice, seen },
     ...permissions(choice, gpc, accountAllowed, accountAdvertisingAllowed),
   };
-  if (!state.analytics && !state.advertising) clearCampaignAttribution();
+  const undecided = choice === null && accountAllowed !== false && accountAdvertisingAllowed !== false;
+  if (!state.analytics && !state.advertising) clearCampaignAttribution({ keepPending: undecided });
   notifyListeners();
 }
 
@@ -147,7 +148,8 @@ export function setAccountAnalyticsAllowed(allowed: boolean | null, advertising:
     accountAdvertisingAllowed: advertising,
     ...permissions(state.choice, state.gpc, allowed, advertising),
   };
-  if (!state.analytics && !state.advertising) clearCampaignAttribution();
+  const undecided = state.choice === null && allowed !== false && advertising !== false;
+  if (!state.analytics && !state.advertising) clearCampaignAttribution({ keepPending: undecided });
   notifyListeners();
 }
 

@@ -160,8 +160,8 @@ export function getStoredCampaignAttribution(): StoredCampaignAttribution {
   return readStored();
 }
 
-export function clearCampaignAttribution(): void {
-  pendingLandingTouch = null;
+export function clearCampaignAttribution(options?: { keepPending?: boolean }): void {
+  if (!options?.keepPending) pendingLandingTouch = null;
   clearShareAttribution();
   try {
     globalThis.localStorage?.removeItem(STORAGE_KEY);
