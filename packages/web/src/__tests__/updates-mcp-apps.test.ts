@@ -38,7 +38,9 @@ describe("MCP Apps visual experience update post", () => {
     const html = renderToStaticMarkup(createElement(UpdateMarkdown, { body: post!.body }));
     expect(html).toContain("/updates/mcp-apps/games-catalog.png");
     expect(html).toContain("/updates/mcp-apps/game-overview.png");
+    expect(html).toContain("/updates/mcp-apps/round-facts.png");
+    expect(html).toContain("/updates/mcp-apps/jury-breakdown.png");
     expect(html).toContain("/updates/mcp-apps/season-standings.png");
-    expect(html).toContain("_meta.houseVisuals");
+    expect(html).toContain("/updates/mcp-apps/player-profile.png");
   });
 });
