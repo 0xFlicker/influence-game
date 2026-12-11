@@ -1,4 +1,4 @@
-import { closeDB, createDB, resolveDatabaseUrl, waitForDatabaseReady } from "../db/index.js";
+import { closeDB, createDB, waitForDatabaseReady } from "../db/index.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { prepareVoiceSamples } from "../services/voice-samples.js";
 import type { VoiceProvider } from "@influence/engine/voice-catalog";
@@ -16,7 +16,7 @@ if (providerValue !== undefined && providerValue !== "google" && providerValue !
 }
 
 await loadSsmEnvironmentIfConfigured();
-const db = createDB(resolveDatabaseUrl());
+const db = createDB();
 try {
   await waitForDatabaseReady(db);
   await prepareVoiceSamples(db, {

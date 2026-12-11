@@ -3,7 +3,6 @@ import { and, asc, eq, gt, isNotNull, ne, sql } from "drizzle-orm";
 import {
   closeDB,
   createDB,
-  resolveDatabaseUrl,
   schema,
   waitForDatabaseReady,
   type DrizzleDB,
@@ -489,8 +488,7 @@ export async function runSingleGameWorker(
   }
 
   const ownsDb = !options.db;
-  const databaseUrl = ownsDb ? resolveDatabaseUrl() : "";
-  const db = options.db ?? createDB(databaseUrl);
+  const db = options.db ?? createDB();
 
   const startupController = new AbortController();
   let stopping = false;
@@ -829,7 +827,7 @@ export async function runSingleGameWorker(
       });
     });
     if (ownsDb) {
-      await closeDB(databaseUrl);
+      await closeDB();
     }
   }
 }
