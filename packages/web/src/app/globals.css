@@ -14,6 +14,7 @@
    1. Foundation tokens — permanent neutrals
    --------------------------------------------------------------------------- */
 :root {
+  color-scheme: dark;
   /* Base neutrals */
   --void: 5 5 8;
   --surface: 13 13 18;
@@ -974,4 +975,50 @@ a {
 [data-influence-stage]:has([data-active-format-overlay]) [data-portrait-room] [data-room-context-label] {
   left: 0.75rem;
   right: auto;
+}
+
+/* Subtle dark scrollbar for editorial sidebars and non-player lists */
+.house-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.22) transparent;
+}
+.house-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.house-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.house-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.22);
+  border-radius: 999px;
+}
+.house-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(165, 180, 252, 0.42);
+}
+
+/* Editorial markdown polish for /updates articles */
+.updates-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.5rem 0;
+  font-size: 0.92rem;
+}
+.updates-markdown th,
+.updates-markdown td {
+  text-align: left;
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.updates-markdown th {
+  font-size: 0.75rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgb(var(--text-secondary));
+  border-bottom-color: rgba(255, 255, 255, 0.14);
+}
+.updates-markdown hr {
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  margin: 2.5rem 0;
 }

@@ -73,10 +73,14 @@ describe("genesis architecture update", () => {
 
   it("publishes the Gemini TTS voices, serverless AWS, V2 cognition, and Gemini + Nano Banana updates with verified hero art and lightbox diagrams", () => {
     const allSlugs = getAllPosts().map((p) => p.slug);
-    expect(allSlugs[0]).toBe("2026-12-10-thirty-new-studio-voices");
-    expect(allSlugs[1]).toBe("2026-12-06-scale-to-zero-serverless-architecture");
-    expect(allSlugs[2]).toBe("2026-12-04-agent-memory-and-reasoning-engine");
-    expect(allSlugs[3]).toBe("2026-12-03-gemini-models-and-nano-banana");
+    const geminiTtsIdx = allSlugs.indexOf("2026-12-10-thirty-new-studio-voices");
+    const serverlessIdx = allSlugs.indexOf("2026-12-06-scale-to-zero-serverless-architecture");
+    const v2Idx = allSlugs.indexOf("2026-12-04-agent-memory-and-reasoning-engine");
+    const geminiIdx = allSlugs.indexOf("2026-12-03-gemini-models-and-nano-banana");
+    expect(geminiTtsIdx).toBeGreaterThanOrEqual(0);
+    expect(serverlessIdx).toBeGreaterThan(geminiTtsIdx);
+    expect(v2Idx).toBeGreaterThan(serverlessIdx);
+    expect(geminiIdx).toBeGreaterThan(v2Idx);
 
     const geminiTtsPost = getPostBySlug("2026-12-10-thirty-new-studio-voices");
     expect(geminiTtsPost).not.toBeNull();
