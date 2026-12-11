@@ -12,7 +12,6 @@ import {
   AccountBanError,
   banAccountInTransaction,
   banProviderIdentity,
-  bestEffortRestoreClerkUsers,
   bestEffortRevokeClerkSessions,
   unbanAccountInTransaction,
 } from "../services/account-bans.js";
@@ -124,7 +123,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       kind: "player_visibility_changed",
       ...result.projectionTarget,
     });
-    await bestEffortRevokeClerkSessions(db, result.clerkBanTargets);
+    await bestEffortRevokeClerkSessions(result.clerkSubjects);
     return c.json({
       bannedAt: result.bannedAt,
       banReason: result.banReason,
@@ -144,9 +143,6 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       kind: "player_visibility_changed",
       ...result.projectionTarget,
     });
-    if (result.unbanned) {
-      await bestEffortRestoreClerkUsers(result.clerkSubjects);
-    }
     return c.json({ unbanned: result.unbanned });
   });
 
@@ -213,14 +209,8 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       ))
       .returning({
         id: schema.bannedIdentities.id,
-        kind: schema.bannedIdentities.kind,
-        value: schema.bannedIdentities.value,
-        providerBanAppliedAt: schema.bannedIdentities.providerBanAppliedAt,
       });
     if (!revoked) return c.json({ error: "Ban record not found." }, 404);
-    if (revoked.kind === "clerk" && revoked.providerBanAppliedAt !== null) {
-      await bestEffortRestoreClerkUsers([revoked.value]);
-    }
     return c.json({ revoked: true, id: revoked.id });
   });
 

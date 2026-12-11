@@ -288,22 +288,12 @@ describe("account and Clerk ID bans", () => {
     expect(signupAllowed.status).toBe("authenticated");
   });
 
-  test("Clerk restoration only unbans transitions owned by House and preserves pre-existing Clerk bans, failed /ban calls, and Clerk locks", async () => {
+  test("Clerk integration revokes active sessions on ban without mutating independent Clerk ban or lock states", async () => {
     const admin = await seedUser({ role: "admin", displayName: "Admin" });
-    const ownedTarget = await seedUser({
-      handle: "restore-owned",
-      clerkId: "user_3OwnedClerkBan",
-      email: "restore.owned@example.test",
-    });
-    const failedBanTarget = await seedUser({
-      handle: "restore-failed",
-      clerkId: "user_3FailedClerkBan",
-      email: "restore.failed@example.test",
-    });
-    const preexistingTarget = await seedUser({
-      handle: "restore-preexisting",
-      clerkId: "user_3PreexistingClerkBan",
-      email: "restore.preexisting@example.test",
+    const target = await seedUser({
+      handle: "clerk-sessions",
+      clerkId: "user_3ClerkSessionRevoke",
+      email: "clerk.sessions@example.test",
     });
     const app = new Hono().route("/", createAdminRoutes(db));
     const adminAuth = await authHeaders(admin.id);
@@ -316,102 +306,53 @@ describe("account and Clerk ID bans", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = init?.method ?? "GET";
       calls.push(`${method} ${url}`);
-      if (url.includes("/v1/sessions")) {
-        return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/v1/sessions?user_id=")) {
+        return new Response(JSON.stringify([
+          { id: "sess_active_1", status: "active" },
+          { id: "sess_pending_2", status: "pending" },
+          { id: "sess_ended_3", status: "ended" },
+        ]), { status: 200 });
       }
-      if (method === "GET" && url.includes("/v1/users/")) {
-        const alreadyBanned = url.endsWith("/user_3PreexistingClerkBan") || url.endsWith("/user_3StandalonePreexisting");
-        return new Response(JSON.stringify({ id: "u", banned: alreadyBanned }), { status: 200 });
-      }
-      if (method === "POST" && url.endsWith("/ban")) {
-        if (url.includes("user_3FailedClerkBan") || url.includes("user_3StandaloneFailed")) {
-          return new Response(JSON.stringify({ errors: [] }), { status: 402 });
-        }
-        return new Response(JSON.stringify({ id: "u", banned: true }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ id: "u", banned: false }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }, { preconnect: originalFetch.preconnect }) as typeof fetch;
 
     try {
-      // 1. Owned transition (unbanned -> 200 banned): unban reverses Clerk ban without touching /lock or /unlock
-      expect((await app.request(`/api/admin/accounts/${ownedTarget.publicId}/ban`, {
+      expect((await app.request(`/api/admin/accounts/${target.publicId}/ban`, {
         method: "POST",
         headers: adminAuth,
-        body: JSON.stringify({ reason: "Owned ban" }),
+        body: JSON.stringify({ reason: "Abusive account" }),
       })).status).toBe(200);
-      expect(calls).toContain("GET https://api.clerk.com/v1/users/user_3OwnedClerkBan");
-      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3OwnedClerkBan/ban");
-      expect(calls).not.toContain("POST https://api.clerk.com/v1/users/user_3OwnedClerkBan/lock");
+      expect(calls).toContain("GET https://api.clerk.com/v1/sessions?user_id=user_3ClerkSessionRevoke");
+      expect(calls).toContain("POST https://api.clerk.com/v1/sessions/sess_active_1/revoke");
+      expect(calls).toContain("POST https://api.clerk.com/v1/sessions/sess_pending_2/revoke");
+      expect(calls).not.toContain("POST https://api.clerk.com/v1/sessions/sess_ended_3/revoke");
+      expect(calls.some(call => call.includes("/v1/users/"))).toBe(false);
 
       calls.length = 0;
-      expect((await app.request(`/api/admin/accounts/${ownedTarget.publicId}/unban`, {
+      expect((await app.request(`/api/admin/accounts/${target.publicId}/unban`, {
         method: "POST",
         headers: adminAuth,
         body: JSON.stringify({}),
       })).status).toBe(200);
-      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3OwnedClerkBan/unban");
-      expect(calls).not.toContain("POST https://api.clerk.com/v1/users/user_3OwnedClerkBan/unlock");
-
-      // 2. Failed Clerk /ban (402): unban does NOT post /unban
-      calls.length = 0;
-      expect((await app.request(`/api/admin/accounts/${failedBanTarget.publicId}/ban`, {
-        method: "POST",
-        headers: adminAuth,
-        body: JSON.stringify({ reason: "Plan without Clerk ban" }),
-      })).status).toBe(200);
-      expect(calls).toContain("POST https://api.clerk.com/v1/users/user_3FailedClerkBan/ban");
+      expect(calls).toEqual([]);
 
       calls.length = 0;
-      expect((await app.request(`/api/admin/accounts/${failedBanTarget.publicId}/unban`, {
+      const standaloneRes = await app.request("/api/admin/bans/identities", {
         method: "POST",
         headers: adminAuth,
-        body: JSON.stringify({}),
-      })).status).toBe(200);
-      expect(calls).not.toContain("POST https://api.clerk.com/v1/users/user_3FailedClerkBan/unban");
+        body: JSON.stringify({ provider: "clerk", subject: "user_3StandaloneSessionOnly", reason: "Standalone test" }),
+      });
+      expect(standaloneRes.status).toBe(201);
+      expect(calls).toContain("POST https://api.clerk.com/v1/sessions/sess_active_1/revoke");
+      expect(calls.some(call => call.includes("/v1/users/"))).toBe(false);
 
-      // 3. Pre-existing Clerk ban (GET returns banned: true): House skips /ban and unban does NOT clear it
+      const standalone = await standaloneRes.json() as { id: string };
       calls.length = 0;
-      expect((await app.request(`/api/admin/accounts/${preexistingTarget.publicId}/ban`, {
-        method: "POST",
+      expect((await app.request(`/api/admin/bans/identities/${standalone.id}`, {
+        method: "DELETE",
         headers: adminAuth,
-        body: JSON.stringify({ reason: "Already Clerk-banned" }),
       })).status).toBe(200);
-      expect(calls).toContain("GET https://api.clerk.com/v1/users/user_3PreexistingClerkBan");
-      expect(calls).not.toContain("POST https://api.clerk.com/v1/users/user_3PreexistingClerkBan/ban");
-
-      calls.length = 0;
-      expect((await app.request(`/api/admin/accounts/${preexistingTarget.publicId}/unban`, {
-        method: "POST",
-        headers: adminAuth,
-        body: JSON.stringify({}),
-      })).status).toBe(200);
-      expect(calls).not.toContain("POST https://api.clerk.com/v1/users/user_3PreexistingClerkBan/unban");
-
-      // 4. Standalone Clerk ID bans: owned reverses via /unban; failed and pre-existing do not
-      for (const [subject, expectUnban] of [
-        ["user_3StandaloneOwned", true],
-        ["user_3StandaloneFailed", false],
-        ["user_3StandalonePreexisting", false],
-      ] as const) {
-        calls.length = 0;
-        const standaloneRes = await app.request("/api/admin/bans/identities", {
-          method: "POST",
-          headers: adminAuth,
-          body: JSON.stringify({ provider: "clerk", subject, reason: "Standalone test" }),
-        });
-        const standalone = await standaloneRes.json() as { id: string };
-        calls.length = 0;
-        expect((await app.request(`/api/admin/bans/identities/${standalone.id}`, {
-          method: "DELETE",
-          headers: adminAuth,
-        })).status).toBe(200);
-        if (expectUnban) {
-          expect(calls).toContain(`POST https://api.clerk.com/v1/users/${subject}/unban`);
-        } else {
-          expect(calls).not.toContain(`POST https://api.clerk.com/v1/users/${subject}/unban`);
-        }
-        expect(calls).not.toContain(`POST https://api.clerk.com/v1/users/${subject}/unlock`);
-      }
+      expect(calls).toEqual([]);
     } finally {
       globalThis.fetch = originalFetch;
       if (originalClerkKey === undefined) delete process.env.CLERK_SECRET_KEY;

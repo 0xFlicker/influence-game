@@ -9,7 +9,6 @@ CREATE TABLE "banned_identities" (
 	"reason" text NOT NULL,
 	"banned_by_user_id" text NOT NULL REFERENCES "users"("id"),
 	"created_at" text DEFAULT now()::text NOT NULL,
-	"provider_ban_applied_at" text,
 	"revoked_at" text,
 	"revoked_by_user_id" text REFERENCES "users"("id"),
 	CONSTRAINT "banned_identities_kind_check" CHECK ("kind" IN ('clerk', 'privy', 'farcaster', 'email_hash')),
