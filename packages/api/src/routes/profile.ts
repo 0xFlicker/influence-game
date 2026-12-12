@@ -40,9 +40,11 @@ import {
 } from "../lib/public-projection-http.js";
 import {
   ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE,
+  DEFAULT_IDENTITY_MODERATION_RATE_LIMIT,
   moderatePublicIdentity,
   PROFILE_UPDATE_MODERATION_UNAVAILABLE_MESSAGE,
   PUBLIC_IDENTITY_MODERATION_REJECTED_MESSAGE,
+  PublicIdentityModerationRateLimiter,
   recordPublicIdentityModerationEvent,
   type PublicIdentityModerator,
 } from "../services/public-identity-moderation.js";
@@ -52,6 +54,7 @@ export interface ProfileRoutesOptions {
   onDatabaseWakeFailure?: () => void;
   store?: PublicProjectionStore;
   moderatePublicIdentity?: PublicIdentityModerator;
+  moderationRateLimit?: { limit: number; windowMs: number };
 }
 
 // ---------------------------------------------------------------------------
@@ -61,6 +64,9 @@ export interface ProfileRoutesOptions {
 export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
   const moderateIdentity = options.moderatePublicIdentity ?? moderatePublicIdentity;
+  const moderationRateLimiter = new PublicIdentityModerationRateLimiter(
+    options.moderationRateLimit ?? DEFAULT_IDENTITY_MODERATION_RATE_LIMIT,
+  );
 
   app.get("/api/profile/handle-suggestion", requireAuth(db), async (c) => {
     const displayName = c.req.query("displayName")?.trim() ?? "";
@@ -164,6 +170,14 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       const identityChanged =
         trimmed !== current.displayName || handleValidation.handle !== current.handle;
       if (identityChanged) {
+        const retryAfterSeconds = await moderationRateLimiter.take(user.id);
+        if (retryAfterSeconds !== null) {
+          c.header("Retry-After", String(retryAfterSeconds));
+          return c.json({
+            error: "Too many name changes. Wait a moment and try again.",
+            code: "PROFILE_UPDATE_RATE_LIMITED",
+          }, 429);
+        }
         const moderationStartedAt = Date.now();
         const surface = current.handle === null ? "onboarding" : "profile_edit";
         const verdict = await moderateIdentity({

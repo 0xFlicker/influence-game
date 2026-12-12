@@ -21,6 +21,7 @@ import {
   moderatePublicIdentity,
   PROFILE_UPDATE_MODERATION_UNAVAILABLE_MESSAGE,
   PUBLIC_IDENTITY_MODERATION_REJECTED_MESSAGE,
+  recordPublicIdentityModerationEvent,
 } from "../services/public-identity-moderation.js";
 import {
   mintSignedSignupProof,
@@ -618,5 +619,109 @@ describe("admin visibility (name moderation audit log) & admin handle editing", 
     expect(updated!.displayName).toBe("Player One");
     expect(updated!.handle).toBe("player-one");
     expect(updated!.bannedAt).toBeNull();
+  });
+
+  test("bounds repeated identity-moderation checks and audit writes via per-account rate limiting, coalescing, and retention caps", async () => {
+    const db = await setupTestDB();
+    const userId = randomUUID();
+    await db.insert(schema.users).values({
+      id: userId,
+      displayName: "Anonymous",
+      handle: null,
+    });
+    const token = await createSessionToken(userId);
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+    let providerCalls = 0;
+    const app = new Hono().route("/", createProfileRoutes(db, {
+      moderationRateLimit: { limit: 2, windowMs: 60_000 },
+      moderatePublicIdentity: async () => {
+        providerCalls += 1;
+        return {
+          status: "rejected",
+          flaggedCategories: ["hate"],
+          maxCategoryScore: 0.95,
+          failureReason: null,
+        };
+      },
+    }));
+
+    // Two concurrent identical rejected attempts coalesce into a single audit row
+    const [first, second] = await Promise.all([
+      app.request("/api/profile", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ displayName: "Blocked Name", handle: "blocked-handle" }),
+      }),
+      app.request("/api/profile", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ displayName: "Blocked Name", handle: "blocked-handle" }),
+      }),
+    ]);
+    expect(first.status).toBe(422);
+    expect(second.status).toBe(422);
+    expect(providerCalls).toBe(2);
+
+    const afterBurst = await db.select().from(schema.publicIdentityModerationEvents);
+    expect(afterBurst).toHaveLength(1);
+    expect(afterBurst[0]).toMatchObject({
+      userId,
+      outcome: "rejected",
+      attemptedDisplayName: "Blocked Name",
+      attemptedHandle: "blocked-handle",
+    });
+
+    // Third attempt within window is rejected with 429 before calling moderation or writing audit rows
+    const third = await app.request("/api/profile", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ displayName: "Another Blocked", handle: "another-blocked" }),
+    });
+    expect(third.status).toBe(429);
+    expect(Number(third.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+    expect(await third.json()).toMatchObject({ code: "PROFILE_UPDATE_RATE_LIMITED" });
+    expect(providerCalls).toBe(2);
+    expect(await db.select().from(schema.publicIdentityModerationEvents)).toHaveLength(1);
+
+    // Repeated concurrent outage events for the same surface/reason coalesce into 1 row
+    const baseMs = Date.now() + 120_000;
+    const outageResults = await Promise.all([
+      recordPublicIdentityModerationEvent(db, {
+        userId: null,
+        surface: "signup_gate",
+        outcome: "unavailable",
+        failureReason: "http_503",
+        httpStatus: 503,
+      }, { nowMs: baseMs }),
+      recordPublicIdentityModerationEvent(db, {
+        userId: null,
+        surface: "signup_gate",
+        outcome: "unavailable",
+        failureReason: "http_503",
+        httpStatus: 503,
+      }, { nowMs: baseMs + 1_000 }),
+    ]);
+    expect(outageResults.filter((r) => r.recorded)).toHaveLength(1);
+
+    // Retention cap trims overflow so table size stays bounded
+    await recordPublicIdentityModerationEvent(db, {
+      userId,
+      surface: "profile_edit",
+      outcome: "rejected",
+      attemptedDisplayName: "Third Name",
+      attemptedHandle: "third-handle",
+    }, { nowMs: baseMs + 2_000, maxRetainedRows: 2 });
+    await recordPublicIdentityModerationEvent(db, {
+      userId,
+      surface: "profile_edit",
+      outcome: "rejected",
+      attemptedDisplayName: "Fourth Name",
+      attemptedHandle: "fourth-handle",
+    }, { nowMs: baseMs + 3_000, maxRetainedRows: 2 });
+
+    const retained = await db.select().from(schema.publicIdentityModerationEvents);
+    expect(retained).toHaveLength(2);
+    expect(retained.map((r) => r.attemptedHandle).sort()).toEqual(["fourth-handle", "third-handle"]);
   });
 });
