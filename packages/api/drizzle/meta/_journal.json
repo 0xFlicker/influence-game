@@ -1366,6 +1366,20 @@
       "when": 1797070000000,
       "tag": "0194_browser_notifications",
       "breakpoints": true
+    },
+    {
+      "idx": 195,
+      "version": "7",
+      "when": 1797080000000,
+      "tag": "0195_drop_address_roles",
+      "breakpoints": true
+    },
+    {
+      "idx": 196,
+      "version": "7",
+      "when": 1797090000000,
+      "tag": "0196_game_decision_repairs",
+      "breakpoints": true
     }
   ]
 }

@@ -38,6 +38,7 @@ import {
   getGameCostSummaryMap,
 } from "../services/provider-cost-accounting.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
+import { readProducerDecisionRepairLedger } from "../services/decision-repair-ledger.js";
 import {
   getPostgameHighlightsDiagnostics,
   type PostgameHighlightsReadStatus,
@@ -871,6 +872,13 @@ export function createAdminRoutes(
       return c.json({ error: result.error }, result.statusCode);
     }
     return c.json(result.detail);
+  });
+
+  app.get("/api/admin/games/:idOrSlug/decision-repairs", requireAdminRead, async (c) => {
+    const gameId = await findAdminGameId(c.req.param("idOrSlug"));
+    if (!gameId) return c.json({ error: "Game not found" }, 404);
+    const ledger = await readProducerDecisionRepairLedger(db, gameId);
+    return c.json(ledger);
   });
 
   app.get(

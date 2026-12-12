@@ -116,8 +116,8 @@ beforeAll(async () => {
   app.route("/", createVisualReplayProductionRoutes(database.db)); app.route("/", createVisualRoutes(database.db));
   app.route("/", createAdminRoutes(database.db));
   app.route("/", createEpisodeRoutes(database.db));
-  app.route("/", createProductionStudioRoutes(database.db,{execution:{environment:"staging",mode:"remote",network:"tailnet",configDigest:`sha256:${"a".repeat(64)}`,targets:{trailer:"existing","studio-export":"aws-batch"}}}));
-  app.route("/",createRenderJobRoutes(database.db,{execution:{environment:"staging",mode:"remote",network:"tailnet",configDigest:`sha256:${"a".repeat(64)}`,targets:{trailer:"existing","studio-export":"aws-batch"}}}));
+  app.route("/", createProductionStudioRoutes(database.db,{execution:{environment:"staging",mode:"remote",network:"direct",configDigest:`sha256:${"a".repeat(64)}`,targets:{trailer:"aws-batch","studio-export":"aws-batch"}}}));
+  app.route("/",createRenderJobRoutes(database.db,{execution:{environment:"staging",mode:"remote",network:"direct",configDigest:`sha256:${"a".repeat(64)}`,targets:{trailer:"aws-batch","studio-export":"aws-batch"}}}));
   app.route("/",createAudioRoutes(database.db));
   app.route("/",createMcpRoutes(database.db,{auditLogger:()=>undefined,ownerLearningConnectionRecorder:async()=>undefined}));
   // No game or media worker is started; the test completes one job with deterministic pixels below.

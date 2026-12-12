@@ -152,14 +152,13 @@ test("the shared media route accepts Werewolf slugs anonymously without the Infl
 });
 
 
-test("remote admission retains Werewolf schema, music and frozen spoiler boundary without paid generation", async () => {
-  const { mutateRenderRelease, claimRemotePostgameMedia, claimLocalPostgameMedia } = await import("../services/postgame-media-execution.js");
+test("local admission retains Werewolf schema, music and frozen spoiler boundary without paid generation", async () => {
+  const { claimLocalPostgameMedia } = await import("../services/postgame-media-execution.js");
   const { id } = await fixture();
   await reconcilePostgameMediaForGame(db, id);
-  const digest = `sha256:${"a".repeat(64)}`;
-  await mutateRenderRelease(db, { operation: "accept", generation: "werewolf-remote", workerDigest: digest, previousGeneration: null });
-  expect((await claimLocalPostgameMedia(db, "stale-local")).admitted).toBe(false);
-  const claim = (await claimRemotePostgameMedia(db, "remote-renderer", { generation: "werewolf-remote", workerDigest: digest, workerInstanceId: "task-werewolf" })).claim!;
+  const claimed = await claimLocalPostgameMedia(db, "local-renderer");
+  expect(claimed.admitted).toBe(true);
+  const claim = claimed.claim!;
   expect(claim.manifest.schemaVersion).toBe(2);
   expect(claim.manifest.kind).toBe("werewolf");
   expect(claim.provenance.musicAssetId).toBe("werewolf-suno-trailer-v1");

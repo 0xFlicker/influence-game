@@ -6,9 +6,11 @@ test("render inputs reject unknown variants and path traversal",()=> {
     expect(()=>decodeRenderInput({version:1,workload:"studio-export",selectionHash:`sha256:${"a".repeat(64)}`,files:[{path,sha256:"b".repeat(64),byteLength:1}]})).toThrow();
   expect(()=>decodeRenderInput({version:1,workload:"trailer",gameId:"game",renderVersion:1,command:"override"})).toThrow();
 });
-test("Batch targets are explicit workload policy and cannot introduce a fallback target",()=> {
-  const environments={staging:{mode:"remote",network:"tailnet",apiOrigin:"https://influence-staging.tail8a79ed.ts.net",targets:{trailer:"existing","studio-export":"aws-batch"}}};
-  expect(resolveRenderExecution(JSON.stringify({schemaVersion:1,environments}),"staging").targets?.trailer).toBe("existing");
+test("Batch targets are explicit workload policy and reject retired or fallback targets",()=> {
+  const environments={staging:{mode:"remote",network:"direct",targets:{trailer:"aws-batch","studio-export":"aws-batch"}}};
+  expect(resolveRenderExecution(JSON.stringify({schemaVersion:1,environments}),"staging").targets?.trailer).toBe("aws-batch");
+  environments.staging.targets.trailer="existing";
+  expect(()=>resolveRenderExecution(JSON.stringify({schemaVersion:1,environments}),"staging")).toThrow("Invalid render targets");
   environments.staging.targets.trailer="fallback";
   expect(()=>resolveRenderExecution(JSON.stringify({schemaVersion:1,environments}),"staging")).toThrow("Invalid render targets");
 });

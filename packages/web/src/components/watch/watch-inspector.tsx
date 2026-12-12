@@ -1,23 +1,38 @@
 "use client";
-import {useState} from "react";
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 const COMPACT_THINKING_TEXT_LIMIT = 260;
 export interface WatchInspectorSection { reason?: string | null; cards: Array<{id: string; title: string; meta: string; body: string}> }
 export function InspectorLabel({
+  id,
+  panelId,
   active,
+  tabIndex,
+  buttonRef,
   onClick,
+  onKeyDown,
   children,
 }: {
+  id?: string;
+  panelId?: string;
   active?: boolean;
+  tabIndex?: number;
+  buttonRef?: Ref<HTMLButtonElement>;
   onClick: () => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLButtonElement>) => void;
   children: string;
 }) {
   return (
     <button
+      ref={buttonRef}
+      id={id}
       type="button"
       role="tab"
       aria-selected={active ? "true" : "false"}
+      aria-controls={panelId}
+      tabIndex={tabIndex ?? (active ? 0 : -1)}
       onClick={onClick}
-      className={`grid place-items-center rounded-md text-[8px] uppercase tracking-[0.12em] ${
+      onKeyDown={onKeyDown}
+      className={`grid place-items-center rounded-md text-[8px] uppercase tracking-[0.12em] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-phase/60 ${
         active
           ? "border border-phase/20 bg-phase/[0.12] text-white/75"
           : "text-white/30 hover:bg-white/[0.03] hover:text-white/55"
@@ -115,13 +130,69 @@ export function EmptyInspectorState({ reason }: { reason: string }) {
 }
 
 
-export function WatchInspector({hero, sections}: {hero: import("react").ReactNode; sections: Array<{id: string; label: string; content: import("react").ReactNode}>}) {
+export function WatchInspector({hero, sections}: {hero: ReactNode; sections: Array<{id: string; label: string; content: ReactNode}>}) {
+  const baseId = useId();
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [selected, setSelected] = useState("overview");
-  const current = sections.find(section => section.id === selected) ?? sections[0];
+  const matchedIndex = sections.findIndex((section) => section.id === selected);
+  const activeIndex = matchedIndex >= 0 ? matchedIndex : 0;
+  const current = sections[activeIndex];
+  const tabId = (sectionId: string) => `${baseId}-tab-${sectionId}`;
+  const panelId = (sectionId: string) => `${baseId}-panel-${sectionId}`;
+
+  const selectAndFocus = (nextIndex: number) => {
+    const target = sections[nextIndex];
+    if (!target) return;
+    setSelected(target.id);
+    tabRefs.current[nextIndex]?.focus();
+  };
+
+  const handleTabKeyDown = (index: number, event: KeyboardEvent<HTMLButtonElement>) => {
+    if (sections.length <= 1 || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      selectAndFocus((index + 1) % sections.length);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      selectAndFocus((index - 1 + sections.length) % sections.length);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      selectAndFocus(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      selectAndFocus(sections.length - 1);
+    }
+  };
+
   return <aside className="flex min-h-0 h-full flex-col overflow-hidden rounded-lg border border-white/10 bg-black/45 shadow-panel backdrop-blur-glass">
     {hero}
     <div className="grid h-11 shrink-0 gap-1 border-b border-white/10 px-2 py-1.5" style={{gridTemplateColumns: `repeat(${sections.length},minmax(0,1fr))`}} role="tablist" aria-label="Inspector sections">
-      {sections.map(section => <InspectorLabel key={section.id} active={current?.id === section.id} onClick={() => setSelected(section.id)}>{section.label}</InspectorLabel>)}
-    </div><div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">{current?.content}</div>
+      {sections.map((section, index) => {
+        const isActive = current?.id === section.id;
+        return (
+          <InspectorLabel
+            key={section.id}
+            id={tabId(section.id)}
+            panelId={panelId(section.id)}
+            active={isActive}
+            tabIndex={isActive ? 0 : -1}
+            buttonRef={(element) => { tabRefs.current[index] = element; }}
+            onClick={() => setSelected(section.id)}
+            onKeyDown={(event) => handleTabKeyDown(index, event)}
+          >
+            {section.label}
+          </InspectorLabel>
+        );
+      })}
+    </div>
+    <div
+      id={current ? panelId(current.id) : undefined}
+      role="tabpanel"
+      aria-labelledby={current ? tabId(current.id) : undefined}
+      tabIndex={0}
+      className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-phase/50"
+    >
+      {current?.content}
+    </div>
   </aside>;
 }

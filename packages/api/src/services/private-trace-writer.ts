@@ -19,6 +19,29 @@ import {
 
 export const PRIVATE_TRACE_EVIDENCE_TYPE = "private_decision_trace";
 export const PROVIDER_ATTEMPT_EVIDENCE_TYPE = "provider_attempt_failure";
+export const DEFAULT_PRIVATE_TRACE_RETENTION_DAYS = 30;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+export function resolvePrivateTraceRetentionDays(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.PRIVATE_TRACE_RETENTION_DAYS?.trim();
+  if (!raw) return DEFAULT_PRIVATE_TRACE_RETENTION_DAYS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return DEFAULT_PRIVATE_TRACE_RETENTION_DAYS;
+  }
+  return parsed;
+}
+
+export function computePrivateTraceExpiresAt(
+  base: Date,
+  retentionDays = resolvePrivateTraceRetentionDays(),
+): string {
+  const baseMs = Number.isFinite(base.getTime()) ? base.getTime() : Date.now();
+  const safeDays = Math.max(1, Math.floor(retentionDays));
+  return new Date(baseMs + safeDays * MS_PER_DAY).toISOString();
+}
 
 export interface WritePrivateTraceInput {
   gameId: string;
@@ -299,7 +322,7 @@ export async function writePrivateDecisionTrace(
     evidenceType: PRIVATE_TRACE_EVIDENCE_TYPE,
     retentionClass: "debug",
     accessScope: "producer_admin",
-    expiresAt: input.expiresAt,
+    expiresAt: input.expiresAt ?? computePrivateTraceExpiresAt(new Date()),
     storage,
     sourcePointers: sourcePointersForTrace(input.trace),
     metadata: metadata as unknown as Record<string, unknown>,
@@ -396,6 +419,7 @@ export async function writePreparedProviderAttemptEvidence(
     evidenceType: PROVIDER_ATTEMPT_EVIDENCE_TYPE,
     retentionClass: "debug",
     accessScope: "producer_admin",
+    expiresAt: computePrivateTraceExpiresAt(new Date()),
     storage: written.storage,
     sourcePointers: [{
       kind: "provider_attempt_failure",

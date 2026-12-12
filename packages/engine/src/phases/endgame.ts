@@ -11,6 +11,7 @@ import type { EngineFallbackReason } from "../game-runner.types";
 import {
   deterministicEngineFallback,
   engineFallbackMetadata,
+  recordDecisionRepair,
 } from "../engine-fallback";
 import { ProviderUnavailableError } from "../provider-execution";
 import {
@@ -219,7 +220,9 @@ export async function runTribunalAccusation(
       phase: Phase.ACCUSATION,
     };
     let acceptedAccusation = timed.value;
+    let invalidAccusationTarget: unknown = null;
     if (!legalTargets.includes(acceptedAccusation.targetId)) {
+      invalidAccusationTarget = acceptedAccusation.targetId;
       acceptedAccusation = {
         targetId: deterministicEngineFallback(
           legalTargets,
@@ -235,6 +238,19 @@ export async function runTribunalAccusation(
           "invalid_model_output",
         ),
       };
+    }
+    if (acceptedAccusation.engineFallback) {
+      await recordDecisionRepair(ctx, {
+        actorId: player.id,
+        action: "accusation-target",
+        round: phaseCtx.round,
+        phase: Phase.ACCUSATION,
+        reason: acceptedAccusation.engineFallback.reason,
+        repairedFields: ["targetId"],
+        originalInvalidValue: invalidAccusationTarget,
+        chosenRepair: acceptedAccusation.targetId,
+        seed: acceptedAccusation.engineFallback.seed,
+      });
     }
     const { targetId, text: rawText, thinking, reasoningContext } = acceptedAccusation;
     const speechText = finalizePublicSpeech(rawText, timed.provenance, houseAccusation);
@@ -724,7 +740,9 @@ export async function runJudgmentJuryVote(
       }),
     );
     let vote = timedVote.value;
+    let invalidJuryTarget: unknown = null;
     if (!finalistIds.includes(vote.target)) {
+      invalidJuryTarget = vote.target;
       vote = {
         target: deterministicEngineFallback(
           finalistIds,
@@ -739,6 +757,19 @@ export async function runJudgmentJuryVote(
           "invalid_model_output",
         ),
       };
+    }
+    if (vote.engineFallback) {
+      await recordDecisionRepair(ctx, {
+        actorId: juror.playerId,
+        action: "jury-vote",
+        round: phaseCtx.round,
+        phase: Phase.JURY_VOTE,
+        reason: vote.engineFallback.reason,
+        repairedFields: ["target"],
+        originalInvalidValue: invalidJuryTarget,
+        chosenRepair: vote.target,
+        seed: vote.engineFallback.seed,
+      });
     }
     return async () => {
       await assertCanAcceptCommit(ctx);

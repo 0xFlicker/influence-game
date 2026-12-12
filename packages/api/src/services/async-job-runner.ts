@@ -55,8 +55,6 @@ import {
   claimOwnerLearningReview,
   runClaimedOwnerLearningReview,
 } from "./owner-learning-worker.js";
-import { renderExecutionConfig } from "@influence/engine/render-execution-config";
-import { dispatchRenderWakes } from "./postgame-media-execution.js";
 import {
   reconcileProviderAttemptEvidence,
   reconcileProviderAttemptSpend,
@@ -1030,7 +1028,6 @@ export async function executeAsyncJob(
       const prevRetryAttempt =
         typeof envelope.payload?.retryAttempt === "number" ? envelope.payload.retryAttempt : 0;
       await dispatchRenderJobs(db);
-      await dispatchRenderWakes(db);
       const nowMs = Date.now();
       const candidateDelays: number[] = [];
       let needsRetryIncrement = false;
@@ -1103,25 +1100,6 @@ export async function executeAsyncJob(
           candidateDelays.push(
             Math.min(900, Math.max(15, Math.ceil((leaseMs - nowMs) / 1000) + 2)),
           );
-        }
-      }
-
-      const renderExecution = renderExecutionConfig();
-      if (
-        candidateDelays.length === 0
-        && renderExecution.mode === "remote"
-        && renderExecution.targets?.trailer !== "aws-batch"
-        && process.env.POSTGAME_MEDIA_WAKE_URL
-        && process.env.POSTGAME_MEDIA_WAKE_SECRET
-      ) {
-        const [undeliveredWake] = await db
-          .select({ id: schema.postgameMediaWakeOutbox.id })
-          .from(schema.postgameMediaWakeOutbox)
-          .where(isNull(schema.postgameMediaWakeOutbox.deliveredAt))
-          .limit(1);
-        if (undeliveredWake) {
-          candidateDelays.push(clampDelaySeconds(30 * 2 ** Math.min(prevRetryAttempt, 5), 15, 900));
-          needsRetryIncrement = true;
         }
       }
 

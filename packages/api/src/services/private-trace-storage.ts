@@ -1,4 +1,5 @@
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   PutObjectCommand,
@@ -43,6 +44,19 @@ export interface PrivateTraceStorageAdapter {
     key: string;
     abortSignal?: AbortSignal;
   }): Promise<{ contentLength?: number; contentType?: string }>;
+  deleteObject?(input: {
+    bucket: string;
+    key: string;
+    abortSignal?: AbortSignal;
+  }): Promise<void>;
+}
+
+export interface PrivateTraceDeleteStorageAdapter {
+  deleteObject(input: {
+    bucket: string;
+    key: string;
+    abortSignal?: AbortSignal;
+  }): Promise<void>;
 }
 
 export interface PrivateTraceStorageConfig {
@@ -146,9 +160,20 @@ export class S3PrivateTraceStorageAdapter implements PrivateTraceStorageAdapter 
       ...(response.ContentType && { contentType: response.ContentType }),
     };
   }
+
+  async deleteObject(input: {
+    bucket: string;
+    key: string;
+    abortSignal?: AbortSignal;
+  }): Promise<void> {
+    await this.client.send(new DeleteObjectCommand({
+      Bucket: privateEvidenceReadBucket(input.bucket, input.key),
+      Key: input.key,
+    }), input.abortSignal ? { abortSignal: input.abortSignal } : undefined);
+  }
 }
 
-export function createPrivateTraceStorageAdapter(): PrivateTraceStorageAdapter {
+export function createPrivateTraceStorageAdapter(): PrivateTraceStorageAdapter & PrivateTraceDeleteStorageAdapter {
   return new S3PrivateTraceStorageAdapter();
 }
 

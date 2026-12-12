@@ -38,7 +38,11 @@ import type {
   FormatDecisionProvenance,
   StrategicDecisionMetadata,
 } from "../game-runner.types";
-import { deterministicEngineFallback, engineFallbackMetadata } from "../engine-fallback";
+import {
+  deterministicEngineFallback,
+  engineFallbackMetadata,
+  recordDecisionRepair,
+} from "../engine-fallback";
 import { ProviderUnavailableError } from "../provider-execution";
 import { Phase, type UUID } from "../types";
 import { handleElimination } from "./elimination";
@@ -254,6 +258,7 @@ export async function runFormatPickPhase(
   );
   let decisionId: UUID | undefined;
   let provenance = fallbackFormatProvenance("agent_method_unavailable");
+  let invalidFormatChoice: unknown = null;
 
   if (empoweredAgent.pickRoundFormat) {
     const pickFn = empoweredAgent.pickRoundFormat.bind(empoweredAgent);
@@ -283,6 +288,7 @@ export async function runFormatPickPhase(
         provenance = normalizedFormatProvenance(result);
         if (provenance.decisionSource === "llm") decisionId = result.decisionId;
       } else {
+        invalidFormatChoice = result.formatId;
         chosen = deterministicEngineFallback(
           offeredFormats,
           phaseCtx,
@@ -305,6 +311,20 @@ export async function runFormatPickPhase(
         strategyMetadata = result;
       }
     }
+  }
+
+  if (strategyMetadata.engineFallback) {
+    await recordDecisionRepair(ctx, {
+      actorId: empoweredId,
+      action: "format-pick",
+      round: gameState.round,
+      phase: Phase.FORMAT_PICK,
+      reason: provenance.fallbackReason ?? strategyMetadata.engineFallback.reason,
+      repairedFields: ["formatId"],
+      originalInvalidValue: invalidFormatChoice,
+      chosenRepair: chosen,
+      seed: strategyMetadata.engineFallback.seed,
+    });
   }
 
   await assertCanAcceptCommit(ctx);
@@ -797,6 +817,20 @@ async function resolveSealedElimFormatRound(
             "invalid_model_output",
           )
         : decision.strategyMetadata;
+
+      if (fallbackMetadata.engineFallback) {
+        await recordDecisionRepair(ctx, {
+          actorId: ballot.voterId,
+          action: traceAction,
+          round: gameState.round,
+          phase: Phase.FORMAT_RESOLVE,
+          reason: provenance.fallbackReason ?? fallbackMetadata.engineFallback.reason,
+          repairedFields: ["targetId"],
+          originalInvalidValue: null,
+          chosenRepair: ballot.targetId,
+          seed: fallbackMetadata.engineFallback.seed,
+        });
+      }
 
       await assertCanAcceptCommit(ctx);
       gameState.recordFormatBallot({
