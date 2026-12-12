@@ -154,6 +154,8 @@ export type OwnerLearningApplyDisposition =
   | "superseded"
   | "unavailable";
 
+export type OwnerLearningApplySubmissionState = "reviewing" | "held";
+
 export interface OwnerLearningEvidenceRef {
   kind: "canonical_event" | "decision" | "dialogue" | "cognition" | "game_summary";
   gameId: string;
@@ -322,6 +324,7 @@ export interface OwnerLearningReviewDTO {
   diveCount: number;
   liveThemes: string[];
   applyDisposition: OwnerLearningApplyDisposition;
+  applySubmissionState: OwnerLearningApplySubmissionState | null;
   evidence: {
     games: Array<{
       gameId: string;
@@ -363,6 +366,7 @@ export type OwnerLearningReviewStatusDTO = Pick<
   | "logicalCallCount"
   | "diveCount"
   | "applyDisposition"
+  | "applySubmissionState"
   | "updatedAt"
   | "resolvedAt"
 > & {

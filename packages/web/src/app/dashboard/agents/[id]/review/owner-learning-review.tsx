@@ -74,6 +74,8 @@ export function OwnerLearningReviewView({
   const isHealthCheck = review.analysisTrack === "strategy_health_check";
   const isWerewolf = review.gameKind === "werewolf";
   const submittedForModeration = review.resolution == null && review.applyDisposition === "submitted";
+  const submittedReviewing = submittedForModeration && review.applySubmissionState === "reviewing";
+  const submittedHeld = submittedForModeration && !submittedReviewing;
   const proposalDock = proposalDockPresentation(review);
 
   const proposedFields: OwnerLearningFieldProposal[] = review.result?.proposal
@@ -94,9 +96,11 @@ export function OwnerLearningReviewView({
     ? (Object.entries(appliedFieldChanges) as Array<[OwnerLearningEditableField, { before: string; after: string }]>)
         .filter(([, change]) => Boolean(change))
     : [];
-  const hasPersistedApplication = review.application != null
+  const hasResolvedApplication = review.application != null
     && (review.resolution === "applied" || review.resolution === "manual_update");
-  const appliedFieldSet = hasPersistedApplication
+  const hasSubmittedApplication = review.application != null && submittedForModeration;
+  const hasRecordedApplication = hasResolvedApplication || hasSubmittedApplication;
+  const appliedFieldSet = hasRecordedApplication
     ? new Set<OwnerLearningEditableField>(
         appliedFieldEntries.length > 0
           ? appliedFieldEntries.map(([field]) => field)
@@ -550,8 +554,8 @@ export function OwnerLearningReviewView({
                       {editingInline ? "Preview diff" : "Customize text"}
                     </button>
                   )}
-                  <span className={submittedForModeration ? "olm-dock-badge olm-dock-badge-live" : "olm-dock-badge"}>
-                    {submittedForModeration && (
+                  <span className={submittedReviewing ? "olm-dock-badge olm-dock-badge-live" : "olm-dock-badge"}>
+                    {submittedReviewing && (
                       <span
                         className="olm-button-icon olm-button-spinner animate-spin motion-reduce:animate-none"
                         aria-hidden="true"
@@ -566,17 +570,29 @@ export function OwnerLearningReviewView({
                 {proposedFields.map((entry) => {
                   const wasApplied = appliedFieldSet ? appliedFieldSet.has(entry.field) : null;
                   const appliedChange = appliedFieldSet && wasApplied
-                    ? appliedFieldChanges?.[entry.field] ?? null
+                    ? appliedFieldChanges?.[entry.field]
+                      ?? (review.application && entry.field === review.result?.proposal?.field
+                        ? {
+                            before: review.application.priorStrategyStyle,
+                            after: review.application.resultingStrategyStyle,
+                          }
+                        : null)
                     : null;
                   const checked = wasApplied ?? selectedFields.includes(entry.field);
                   const effectiveBefore = appliedChange?.before ?? entry.before;
-                  const effectiveAfter = appliedChange?.after ?? (review.resolution || submittedForModeration ? entry.after : (draftOverrides[entry.field] ?? entry.after));
+                  const effectiveAfter = appliedChange?.after
+                    ?? (review.resolution ? entry.after : (draftOverrides[entry.field] ?? entry.after));
                   const diffSegments = computeWordDiff(effectiveBefore, effectiveAfter);
+                  const isCustomized = appliedChange != null && appliedChange.after !== entry.after;
                   const appliedStatusLabel = wasApplied === null
                     ? null
-                    : wasApplied
-                      ? (appliedChange && appliedChange.after !== entry.after ? "Applied (customized)" : "Applied")
-                      : "Not applied";
+                    : hasResolvedApplication
+                      ? (wasApplied
+                        ? (isCustomized ? "Applied (customized)" : "Applied")
+                        : "Not applied")
+                      : (wasApplied
+                        ? (isCustomized ? "Submitted (customized)" : "Submitted")
+                        : "Not selected");
                   return (
                     <div
                       className="olm-diff-field"
@@ -660,12 +676,22 @@ export function OwnerLearningReviewView({
                     </Link>
                   </>
                 ) : submittedForModeration ? (
-                  <Link
-                    href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}?reviewSubmitted=1&reviewId=${encodeURIComponent(review.id)}&game=${review.gameKind}`}
-                    className="olm-button olm-button-secondary"
-                  >
-                    Go to {agent?.name ?? "agent"} →
-                  </Link>
+                  <>
+                    {submittedHeld && (
+                      <Link
+                        href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}/edit`}
+                        className="olm-button olm-button-quiet"
+                      >
+                        Check moderation status
+                      </Link>
+                    )}
+                    <Link
+                      href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}?reviewSubmitted=1&reviewId=${encodeURIComponent(review.id)}&game=${review.gameKind}${submittedHeld ? "&submission=held" : ""}`}
+                      className="olm-button olm-button-secondary"
+                    >
+                      Go to {agent?.name ?? "agent"} →
+                    </Link>
+                  </>
                 ) : (
                   <>
                     {hasStrategyProposal && (
@@ -1180,7 +1206,10 @@ function McpReviewCallout({ review, connectionState }: {
 function ReviewStatus({ review }: { review: OwnerLearningReview }) {
   if (review.resolution) return <div className="olm-ready-marker">✓ {resolutionTitle(review.resolution)}</div>;
   if (review.applyDisposition === "submitted") {
-    return <div className="olm-live-status"><i /> Checking &amp; applying update</div>;
+    if (review.applySubmissionState === "reviewing") {
+      return <div className="olm-live-status"><i /> Checking &amp; applying update</div>;
+    }
+    return <div className="olm-ready-marker">Update awaiting moderation review</div>;
   }
   if (review.analysisStatus === "ready" || review.analysisStatus === "no_change") {
     return <div className="olm-ready-marker">✓ Analysis complete</div>;
@@ -1214,11 +1243,19 @@ function proposalDockPresentation(review: OwnerLearningReview): {
 } {
   const isFullProfile = review.reviewScope === "full_profile" && (review.result?.proposal?.fieldChanges?.length ?? 0) > 1;
   if (review.applyDisposition === "submitted") {
+    if (review.applySubmissionState === "reviewing") {
+      return {
+        title: "Update submitted",
+        description: "Running automated safety check before activating your update. Your previous profile stays live until this finishes.",
+        badge: "Checking update…",
+        footer: "Usually takes a few seconds — you’ll be taken to your agent as soon as it’s live.",
+      };
+    }
     return {
-      title: "Update submitted",
-      description: "Running automated safety check before activating your update. Your previous profile stays live until this finishes.",
-      badge: "Checking update…",
-      footer: "Usually takes a few seconds — you’ll be taken to your agent as soon as it’s live.",
+      title: "Update awaiting moderation",
+      description: "Automated checks could not publish this update automatically. It is queued for moderation review while your previous profile stays live.",
+      badge: "Needs moderation review",
+      footer: "No further automatic check is running. You can leave this page or inspect your agent’s moderation status anytime.",
     };
   }
   if (review.resolution === "applied") {

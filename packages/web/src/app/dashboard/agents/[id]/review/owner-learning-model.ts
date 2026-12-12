@@ -206,7 +206,7 @@ export function isReviewPolling(review: OwnerLearningReviewStatus): boolean {
       review.analysisStatus === "queued"
       || review.analysisStatus === "retry_queued"
       || review.analysisStatus === "running"
-      || review.applyDisposition === "submitted"
+      || (review.applyDisposition === "submitted" && review.applySubmissionState === "reviewing")
     );
 }
 

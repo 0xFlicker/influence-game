@@ -3059,6 +3059,7 @@ export interface OwnerLearningReview {
   diveCount: number;
   liveThemes?: string[];
   applyDisposition: OwnerLearningApplyDisposition;
+  applySubmissionState?: "reviewing" | "held" | null;
   evidence: {
     games: Array<{
       gameId: string;
@@ -3100,6 +3101,7 @@ export type OwnerLearningReviewStatus = Pick<
   | "logicalCallCount"
   | "diveCount"
   | "applyDisposition"
+  | "applySubmissionState"
   | "updatedAt"
   | "resolvedAt"
 > & {

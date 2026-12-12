@@ -252,6 +252,7 @@ describe("owner learning workspace lifecycle", () => {
             stage: "complete",
             resolution: null,
             applyDisposition: "submitted",
+            applySubmissionState: "reviewing",
             safeFailureCode: null,
           });
         }
@@ -262,6 +263,7 @@ describe("owner learning workspace lifecycle", () => {
           stage: "complete",
           resolution: "applied",
           applyDisposition: "applied",
+          applySubmissionState: null,
           safeFailureCode: null,
         });
       }
@@ -269,9 +271,19 @@ describe("owner learning workspace lifecycle", () => {
         fullReviewCalls += 1;
         if (applyStep === "ready") return jsonResponse(baseReview);
         if (applyStep === "submitted") {
-          return jsonResponse({ ...baseReview, applyDisposition: "submitted", resolution: null });
+          return jsonResponse({
+            ...baseReview,
+            applyDisposition: "submitted",
+            applySubmissionState: "reviewing",
+            resolution: null,
+          });
         }
-        return jsonResponse({ ...baseReview, applyDisposition: "applied", resolution: "applied" });
+        return jsonResponse({
+          ...baseReview,
+          applyDisposition: "applied",
+          applySubmissionState: null,
+          resolution: "applied",
+        });
       }
       return fetchBefore(request, init);
     }) as typeof fetch;
@@ -318,6 +330,81 @@ describe("owner learning workspace lifecycle", () => {
     ]);
 
     await act(async () => mounted.unmount());
+  });
+
+  test("stops automatic polling and shows held state when screening transitions from reviewing to held", async () => {
+    let submissionState: "reviewing" | "held" = "reviewing";
+    const navigated: string[] = [];
+    const submittedReview: OwnerLearningReview = {
+      ...runningReview(),
+      analysisStatus: "ready",
+      stage: "complete",
+      proposalFingerprint: "fp-1",
+      applyDisposition: "submitted",
+      applySubmissionState: "reviewing",
+      resolution: null,
+      result: {
+        diagnosis: "Commit only after reciprocal support.",
+        analysisTrack: "evidence_rich",
+        recommendations: [],
+        proposal: {
+          field: "strategyStyle",
+          before: "Commit early.",
+          after: "Wait for reciprocal support before committing.",
+        },
+      },
+    };
+    const fetchBefore = globalThis.fetch;
+    globalThis.fetch = (async (request, init) => {
+      const url = String(request);
+      if (url.includes("/status?")) {
+        submissionState = "held";
+        return jsonResponse({
+          ...terminalStatus(),
+          analysisStatus: "ready",
+          stage: "complete",
+          resolution: null,
+          applyDisposition: "submitted",
+          applySubmissionState: "held",
+          safeFailureCode: null,
+        });
+      }
+      if (url.includes("/api/agent-learning/reviews/review-1?")) {
+        return jsonResponse({
+          ...submittedReview,
+          applySubmissionState: submissionState,
+        });
+      }
+      return fetchBefore(request, init);
+    }) as typeof fetch;
+
+    let mounted!: RenderResult;
+    await act(async () => {
+      mounted = render(
+        <OwnerLearningReviewWorkspace
+          agentId="agent-1"
+          reviewId="review-1"
+          onNavigate={(href) => navigated.push(href)}
+        />,
+      );
+      await settlePromises();
+    });
+
+    try {
+      expect(mounted.getByText("Checking update…")).not.toBeNull();
+      expect(timers.pendingTimerCount).toBe(1);
+
+      await act(async () => {
+        await timers.runNextTimer();
+        await settlePromises();
+      });
+
+      expect(timers.pendingTimerCount).toBe(0);
+      expect(navigated).toEqual([]);
+      expect(mounted.getByText("Needs moderation review")).not.toBeNull();
+    } finally {
+      await act(async () => mounted.unmount());
+    }
   });
 
   test("shows a one-shot success banner on the agent profile page after redirect and strips query params", async () => {

@@ -324,7 +324,10 @@ export function OwnerLearningReviewWorkspace({
   const [retryingCheck, setRetryingCheck] = useState(false);
   const statusRequest = useRef<Promise<boolean> | null>(null);
   const polling = review ? isReviewPolling(review) : false;
-  const pollingModeration = review != null && review.resolution == null && review.applyDisposition === "submitted";
+  const pollingModeration = review != null
+    && review.resolution == null
+    && review.applyDisposition === "submitted"
+    && review.applySubmissionState === "reviewing";
 
   const navigateTo = useCallback((href: string) => {
     if (onNavigate) {
@@ -386,7 +389,7 @@ export function OwnerLearningReviewWorkspace({
               navigateTo(agentAppliedHref(next));
               return false;
             }
-            if (next.applyDisposition !== "submitted") {
+            if (!(next.applyDisposition === "submitted" && next.applySubmissionState === "reviewing")) {
               redirectOnApplyRef.current = false;
             }
           }
@@ -404,6 +407,7 @@ export function OwnerLearningReviewWorkspace({
             logicalCallCount: status.logicalCallCount,
             diveCount: status.diveCount,
             applyDisposition: status.applyDisposition,
+            applySubmissionState: status.applySubmissionState ?? null,
             updatedAt: status.updatedAt,
             resolvedAt: status.resolvedAt,
           };
@@ -507,7 +511,7 @@ export function OwnerLearningReviewWorkspace({
           navigateTo(agentAppliedHref(next));
           return;
         }
-        if (next.applyDisposition !== "submitted") {
+        if (!(next.applyDisposition === "submitted" && next.applySubmissionState === "reviewing")) {
           redirectOnApplyRef.current = false;
         }
       }
@@ -519,7 +523,7 @@ export function OwnerLearningReviewWorkspace({
           navigateTo(agentAppliedHref(reconciled));
           return;
         }
-        if (reconciled?.applyDisposition !== "submitted") {
+        if (!(reconciled?.applyDisposition === "submitted" && reconciled.applySubmissionState === "reviewing")) {
           redirectOnApplyRef.current = false;
         }
       }
@@ -591,6 +595,7 @@ function reviewStatusSignature(review: Omit<OwnerLearningReviewStatus, "hasCheck
     review.logicalCallCount,
     review.diveCount,
     review.applyDisposition,
+    review.applySubmissionState ?? "",
     review.resolvedAt ?? "",
   ].join(":");
 }
@@ -641,7 +646,11 @@ function isRetryableOwnerLearningPollError(error: unknown): boolean {
 
 function reviewStatusAnnouncement(review: OwnerLearningReview): string {
   if (review.resolution) return `Review resolved: ${review.resolution.replaceAll("_", " ")}.`;
-  if (review.applyDisposition === "submitted") return "Update submitted for automated safety review.";
+  if (review.applyDisposition === "submitted") {
+    return review.applySubmissionState === "reviewing"
+      ? "Update submitted for automated safety review."
+      : "Update submitted and awaiting moderation review.";
+  }
   if (review.analysisStatus === "ready") return "Review analysis is ready.";
   if (review.analysisStatus === "no_change") return "Review complete. No strategy change is recommended.";
   if (review.analysisStatus === "failed") return "Review analysis was interrupted.";

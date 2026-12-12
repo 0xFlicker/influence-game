@@ -20,7 +20,7 @@ import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 
 interface ReviewOutcomeBanner {
   agentId: string;
-  kind: "applied" | "manual_update" | "submitted";
+  kind: "applied" | "manual_update" | "submitted" | "held";
   reviewId: string | null;
   gameKind: "influence" | "werewolf" | null;
   scope: "strategy" | "profile";
@@ -42,12 +42,19 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
     const reviewId = url.searchParams.get("reviewId");
     const game = url.searchParams.get("game");
     const scopeParam = url.searchParams.get("scope");
+    const submissionParam = url.searchParams.get("submission");
     const gameKind = game === "werewolf" ? "werewolf" : game === "influence" ? "influence" : null;
     const scope = scopeParam === "profile" ? "profile" : "strategy";
     if (applied === "applied" || applied === "manual_update") {
       setReviewBanner({ agentId, kind: applied, reviewId, gameKind, scope });
     } else if (submitted === "1") {
-      setReviewBanner({ agentId, kind: "submitted", reviewId, gameKind, scope });
+      setReviewBanner({
+        agentId,
+        kind: submissionParam === "held" ? "held" : "submitted",
+        reviewId,
+        gameKind,
+        scope,
+      });
     } else {
       return;
     }
@@ -56,6 +63,7 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
     url.searchParams.delete("reviewId");
     url.searchParams.delete("game");
     url.searchParams.delete("scope");
+    url.searchParams.delete("submission");
     window.history.replaceState({}, "", url);
   }, [agentId]);
 
@@ -163,36 +171,42 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
           aria-live="polite"
           data-testid="agent-review-outcome-toast"
           className={
-            reviewBanner.kind === "submitted"
+            reviewBanner.kind === "submitted" || reviewBanner.kind === "held"
               ? "mt-6 flex flex-col gap-4 rounded-xl border border-amber-400/35 bg-amber-400/10 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
               : "mt-6 flex flex-col gap-4 rounded-xl border border-emerald-400/35 bg-emerald-400/10 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
           }
         >
           <div className="min-w-0">
-            <p className={reviewBanner.kind === "submitted" ? "text-xs font-semibold uppercase tracking-[0.14em] text-amber-200" : "text-xs font-semibold uppercase tracking-[0.14em] text-emerald-300"}>
-              {reviewBanner.kind === "submitted"
-                ? "Safety check in progress"
-                : reviewBanner.kind === "manual_update"
-                  ? "Customized update live"
-                  : reviewBanner.scope === "profile"
-                    ? "Profile update live"
-                    : "Strategy update live"}
+            <p className={reviewBanner.kind === "submitted" || reviewBanner.kind === "held" ? "text-xs font-semibold uppercase tracking-[0.14em] text-amber-200" : "text-xs font-semibold uppercase tracking-[0.14em] text-emerald-300"}>
+              {reviewBanner.kind === "held"
+                ? "Moderation review required"
+                : reviewBanner.kind === "submitted"
+                  ? "Safety check in progress"
+                  : reviewBanner.kind === "manual_update"
+                    ? "Customized update live"
+                    : reviewBanner.scope === "profile"
+                      ? "Profile update live"
+                      : "Strategy update live"}
             </p>
             <h2 className="mt-1 text-base font-semibold text-text-primary">
-              {reviewBanner.kind === "submitted"
-                ? `${agent?.name ?? "Your agent"}’s update was submitted for review.`
-                : reviewBanner.scope === "profile"
-                  ? `${agent?.name ?? "Your agent"}’s updated profile is active.`
-                  : `${agent?.name ?? "Your agent"}’s updated ${reviewBanner.gameKind === "werewolf" ? "Werewolf" : reviewBanner.gameKind === "influence" ? "Influence" : ""} strategy is active.`.replace(/\s+/g, " ")}
+              {reviewBanner.kind === "held"
+                ? `${agent?.name ?? "Your agent"}’s update is queued for moderation review.`
+                : reviewBanner.kind === "submitted"
+                  ? `${agent?.name ?? "Your agent"}’s update was submitted for review.`
+                  : reviewBanner.scope === "profile"
+                    ? `${agent?.name ?? "Your agent"}’s updated profile is active.`
+                    : `${agent?.name ?? "Your agent"}’s updated ${reviewBanner.gameKind === "werewolf" ? "Werewolf" : reviewBanner.gameKind === "influence" ? "Influence" : ""} strategy is active.`.replace(/\s+/g, " ")}
             </h2>
             <p className="mt-1 text-xs text-text-secondary">
-              {reviewBanner.kind === "submitted"
-                ? "Your previous profile stays live until automated safety screening completes, usually in a few seconds."
-                : "Future games will use this revision immediately. Past review history stays saved below."}
+              {reviewBanner.kind === "held"
+                ? "Automated checks could not publish this update automatically. Your previous profile stays live while moderation reviews it."
+                : reviewBanner.kind === "submitted"
+                  ? "Your previous profile stays live until automated safety screening completes, usually in a few seconds."
+                  : "Future games will use this revision immediately. Past review history stays saved below."}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3 shrink-0">
-            {reviewBanner.kind !== "submitted" && (
+            {reviewBanner.kind !== "submitted" && reviewBanner.kind !== "held" && (
               <Link
                 href={reviewBanner.gameKind === "werewolf" ? "/games" : "/seasons"}
                 className="rounded-lg bg-emerald-300/90 px-3.5 py-2 text-xs font-semibold text-black transition-colors hover:bg-emerald-200"
