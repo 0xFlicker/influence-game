@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import { schema } from "../db/index.js";
+import { loadPayloads } from "./payload-storage.js";
 import type { AgentMutationReceipt } from "./agent-mutation-receipt.js";
 import type { OwnerLearningResolutionTransaction } from "./owner-learning-resolution.js";
 import {
@@ -38,11 +39,11 @@ export async function finalizePublishedLearning(
     ownerUserId: after.userId,
     reviewId: candidate.id,
   });
-  const [application] = await tx
+  const [application] = await loadPayloads(tx
     .select()
     .from(schema.agentLearningReviewApplications)
     .where(eq(schema.agentLearningReviewApplications.reviewId, review.id))
-    .for("update");
+    .for("update"));
   const nowIso = new Date().toISOString();
   if (
     application?.submissionContentRevisionId === revisionId &&

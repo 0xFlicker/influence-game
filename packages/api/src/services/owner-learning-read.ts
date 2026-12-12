@@ -64,8 +64,8 @@ export async function getOwnedOwnerLearningReview(
       )
       .where(eq(schema.agentLearningReviewGames.reviewId, row.review.id))
       .orderBy(asc(schema.agentLearningReviewGames.position)),
-    db.select().from(schema.agentLearningReviewApplications)
-      .where(eq(schema.agentLearningReviewApplications.reviewId, row.review.id)).limit(1),
+    loadPayloads(db.select().from(schema.agentLearningReviewApplications)
+      .where(eq(schema.agentLearningReviewApplications.reviewId, row.review.id)).limit(1)),
   ]));
   const application = applicationRows[0] ?? null;
   return {
@@ -135,7 +135,7 @@ export async function getOwnedOwnerLearningReviewStatus(
     agentProfileId?: string;
   },
 ): Promise<OwnerLearningReviewStatusDTO> {
-  // Zero S3 reads on status polling unless a checkpoint has been saved while running.
+  // Zero S3 reads on status polling; `hasCheckpoint` signals the client when to refetch liveThemes.
   const row = (await db.select({
     analysisStatus: schema.agentLearningReviews.analysisStatus,
     stage: schema.agentLearningReviews.stage,
@@ -148,6 +148,7 @@ export async function getOwnedOwnerLearningReviewStatus(
     ownerRetryCount: schema.agentLearningReviews.ownerRetryCount,
     logicalCallCount: schema.agentLearningReviews.logicalCallCount,
     diveCount: schema.agentLearningReviews.diveCount,
+    hasCheckpoint: sql<boolean>`${schema.agentLearningReviews.checkpoint} IS NOT NULL`,
     reviewedRevisionId: schema.agentLearningReviews.reviewedRevisionId,
     gameKind: schema.agentLearningReviews.gameKind,
     reviewedStrategyStyle: schema.agentLearningReviews.reviewedStrategyStyle,
@@ -185,7 +186,7 @@ export async function getOwnedOwnerLearningReviewStatus(
     ownerRetriesRemaining: row.ownerRetryCount === 0 ? 1 : 0,
     logicalCallCount: row.logicalCallCount,
     diveCount: row.diveCount,
-    liveThemes: [],
+    hasCheckpoint: Boolean(row.hasCheckpoint),
     applyDisposition: deriveOwnerLearningApplyDisposition({
       analysisStatus: row.analysisStatus,
       resolution: row.resolution,

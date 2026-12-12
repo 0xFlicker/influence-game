@@ -182,10 +182,13 @@ describe("owner learning REST routes", () => {
     expect(statusBody).toMatchObject({
       analysisStatus: "queued",
       stage: "evidence_ready",
+      hasCheckpoint: false,
       applyDisposition: "not_ready",
     });
     expect(statusBody).not.toHaveProperty("evidence");
     expect(statusBody).not.toHaveProperty("result");
+    expect(statusBody).not.toHaveProperty("liveThemes");
+    expect(statusBody).not.toHaveProperty("checkpointHash");
 
     const firstMcpOffer = await app.request(
       `/api/agent-learning/reviews/${startedBody.reviewId}/mcp-offer-viewed`,

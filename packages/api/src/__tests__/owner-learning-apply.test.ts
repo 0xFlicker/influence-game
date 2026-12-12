@@ -524,4 +524,20 @@ test("supports full_profile multi-field selection and inline overrides", async (
   const review = (await loadPayloads(db.select().from(schema.agentLearningReviews)
     .where(eq(schema.agentLearningReviews.id, reviewId))))[0]!;
   expect(review.resolution).toBe("manual_update");
+
+  // Verify applied prompt bodies are stored as private payload references, not inline SQL JSONB.
+  const [rawApplication] = await db.select().from(schema.agentLearningReviewApplications)
+    .where(eq(schema.agentLearningReviewApplications.reviewId, reviewId));
+  expect(rawApplication?.appliedFieldChanges).toMatchObject({
+    storage: "private-payload-v1",
+    codec: "json-gzip",
+  });
+  expect(JSON.stringify(rawApplication?.appliedFieldChanges)).not.toContain(
+    "Measured, calm, and quietly skeptical under pressure.",
+  );
+  const [hydratedApplication] = await loadPayloads(db.select().from(schema.agentLearningReviewApplications)
+    .where(eq(schema.agentLearningReviewApplications.reviewId, reviewId)));
+  expect(hydratedApplication?.appliedFieldChanges?.personality?.after).toBe(
+    "Measured, calm, and quietly skeptical under pressure.",
+  );
 });

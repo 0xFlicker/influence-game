@@ -360,11 +360,12 @@ export type OwnerLearningReviewStatusDTO = Pick<
   | "ownerRetriesRemaining"
   | "logicalCallCount"
   | "diveCount"
-  | "liveThemes"
   | "applyDisposition"
   | "updatedAt"
   | "resolvedAt"
->;
+> & {
+  hasCheckpoint: boolean;
+};
 
 export interface OwnerLearningReviewHistoryItemDTO {
   id: string;

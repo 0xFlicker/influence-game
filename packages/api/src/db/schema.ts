@@ -3991,10 +3991,13 @@ export const agentLearningReviewApplications = pgTable("agent_learning_review_ap
   submissionContentRevisionId: text("submission_content_revision_id"),
   priorStrategyStyle: text("prior_strategy_style").notNull(),
   resultingStrategyStyle: text("resulting_strategy_style").notNull(),
-  appliedFieldChanges: jsonb("applied_field_changes").$type<OwnerLearningAppliedFieldChanges>(),
+  appliedFieldChanges: payloadColumn("applied_field_changes_object", "json-gzip").$type<StoredPayload<OwnerLearningAppliedFieldChanges>>(),
   mutationReceipt: jsonb("mutation_receipt").notNull().$type<Record<string, unknown>>(),
   appliedAt: text("applied_at").default(sql`now()::text`),
 }, (table) => [
+  ...payloadChecks("agent_learning_review_applications", {
+    appliedFieldChanges: [table.appliedFieldChanges, "json-gzip"],
+  }),
   foreignKey({
     columns: [table.reviewId, table.proposalFingerprint],
     foreignColumns: [agentLearningReviews.id, agentLearningReviews.proposalFingerprint],
@@ -4005,11 +4008,7 @@ export const agentLearningReviewApplications = pgTable("agent_learning_review_ap
     AND length(${table.resultingStrategyStyle}) <= 2000
     AND (
       ${table.priorStrategyStyle} <> ${table.resultingStrategyStyle}
-      OR (
-        ${table.appliedFieldChanges} IS NOT NULL
-        AND jsonb_typeof(${table.appliedFieldChanges}) = 'object'
-        AND ${table.appliedFieldChanges} <> '{}'::jsonb
-      )
+      OR ${table.appliedFieldChanges} IS NOT NULL
     )
   `),
 ]);

@@ -1,4 +1,4 @@
-import { Hydrated } from "./payload-storage.js";
+import { Hydrated, loadPayloads, storeFields } from "./payload-storage.js";
 import { readSavedContentAssets } from "./agent-content-submissions.js";
 import { currentReviewIdentity, reviewStrategyField } from "./owner-learning-game.js";
 import { randomUUID } from "node:crypto";
@@ -108,9 +108,9 @@ export async function applyOwnedOwnerLearningReview(
           WHERE review_id = ${reviewId}
           FOR UPDATE
         `);
-        const existingApplication = (await tx.select()
+        const existingApplication = (await loadPayloads(tx.select()
           .from(schema.agentLearningReviewApplications)
-          .where(eq(schema.agentLearningReviewApplications.reviewId, reviewId)).limit(1))[0];
+          .where(eq(schema.agentLearningReviewApplications.reviewId, reviewId)).limit(1)))[0];
         if (existingApplication) {
           assertApplyIdentity(existingApplication, proposalFingerprint);
           return applicationRead(existingApplication, true);
@@ -197,7 +197,9 @@ export async function applyOwnedOwnerLearningReview(
           mutationReceipt: mutation.receipt as unknown as Record<string, unknown>,
           appliedAt: mutation.receipt.publication === "published" ? nowIso : null,
         };
-        await tx.insert(schema.agentLearningReviewApplications).values(application);
+        await tx.insert(schema.agentLearningReviewApplications).values(
+          await storeFields(application, { appliedFieldChanges: "json-gzip" }),
+        );
         if (mutation.receipt.publication === "published") {
         await persistOwnerLearningResolution(tx, {
           review,
@@ -252,7 +254,7 @@ export async function applyOwnedOwnerLearningReview(
 }
 
 function assertApplyIdentity(
-  application: typeof schema.agentLearningReviewApplications.$inferSelect,
+  application: Hydrated<typeof schema.agentLearningReviewApplications.$inferSelect>,
   proposalFingerprint: string,
 ): void {
   if (application.proposalFingerprint !== proposalFingerprint) {
@@ -273,7 +275,7 @@ function changeRecommendationIds(
 }
 
 function applicationRead(
-  application: typeof schema.agentLearningReviewApplications.$inferSelect,
+  application: Hydrated<typeof schema.agentLearningReviewApplications.$inferSelect>,
   replayed: boolean,
 ): OwnerLearningApplyRead {
   return {

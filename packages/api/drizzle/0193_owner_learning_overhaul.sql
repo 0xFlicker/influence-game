@@ -54,7 +54,24 @@ ALTER TABLE "agent_learning_review_calls"
   CHECK ("attempt_ordinal" BETWEEN 1 AND 4);--> statement-breakpoint
 
 ALTER TABLE "agent_learning_review_applications"
-  ADD COLUMN IF NOT EXISTS "applied_field_changes" jsonb;--> statement-breakpoint
+  ADD COLUMN IF NOT EXISTS "applied_field_changes_object" jsonb;--> statement-breakpoint
+
+ALTER TABLE "agent_learning_review_applications"
+  DROP CONSTRAINT IF EXISTS "payload_5760e0a5da76_check";--> statement-breakpoint
+ALTER TABLE "agent_learning_review_applications"
+  ADD CONSTRAINT "payload_5760e0a5da76_check"
+  CHECK (
+    "applied_field_changes_object" IS NULL OR ((
+      jsonb_typeof("applied_field_changes_object") = 'object'
+      AND "applied_field_changes_object" ?& ARRAY['storage','key','codec','sha256','byteLength','storedSha256','storedByteLength']
+      AND ("applied_field_changes_object" - ARRAY['storage','key','codec','sha256','byteLength','storedSha256','storedByteLength']) = '{}'::jsonb
+      AND "applied_field_changes_object"->>'storage' = 'private-payload-v1' AND "applied_field_changes_object"->>'codec' = 'json-gzip'
+      AND "applied_field_changes_object"->>'sha256' ~ '^[a-f0-9]{64}$' AND "applied_field_changes_object"->>'storedSha256' ~ '^[a-f0-9]{64}$'
+      AND "applied_field_changes_object"->>'key' = 'payloads/v1/json-gzip/' || ("applied_field_changes_object"->>'sha256')
+      AND jsonb_typeof("applied_field_changes_object"->'byteLength') = 'number' AND ("applied_field_changes_object"->>'byteLength')::bigint >= 0
+      AND jsonb_typeof("applied_field_changes_object"->'storedByteLength') = 'number' AND ("applied_field_changes_object"->>'storedByteLength')::bigint >= 0
+    ) IS TRUE)
+  );--> statement-breakpoint
 
 ALTER TABLE "agent_learning_review_applications"
   DROP CONSTRAINT IF EXISTS "agent_learning_review_applications_strategy_check";--> statement-breakpoint
@@ -65,11 +82,7 @@ ALTER TABLE "agent_learning_review_applications"
     AND length("resulting_strategy_style") <= 2000
     AND (
       "prior_strategy_style" <> "resulting_strategy_style"
-      OR (
-        "applied_field_changes" IS NOT NULL
-        AND jsonb_typeof("applied_field_changes") = 'object'
-        AND "applied_field_changes" <> '{}'::jsonb
-      )
+      OR "applied_field_changes_object" IS NOT NULL
     )
   );--> statement-breakpoint
 

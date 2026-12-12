@@ -3072,11 +3072,12 @@ export type OwnerLearningReviewStatus = Pick<
   | "ownerRetriesRemaining"
   | "logicalCallCount"
   | "diveCount"
-  | "liveThemes"
   | "applyDisposition"
   | "updatedAt"
   | "resolvedAt"
->;
+> & {
+  hasCheckpoint?: boolean;
+};
 
 export interface OwnerLearningPreflight {
   status: "awaiting_evidence" | "ready" | "generation_unavailable";

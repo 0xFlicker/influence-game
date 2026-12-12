@@ -285,6 +285,8 @@ export function OwnerLearningReviewWorkspace({
   const offeredReviewId = useRef<string | null>(null);
   const previousState = useRef<string | null>(null);
   const previousStage = useRef<string | null>(null);
+  const previousLogicalCallCount = useRef<number>(0);
+  const previousHasCheckpoint = useRef<boolean>(false);
   const terminalFocus = useRef<HTMLDivElement | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
   const [checkFailed, setCheckFailed] = useState(false);
@@ -300,6 +302,8 @@ export function OwnerLearningReviewWorkspace({
       setCheckFailed(false);
       setReview(next);
       previousStage.current = next.stage;
+      previousLogicalCallCount.current = next.logicalCallCount;
+      previousHasCheckpoint.current = Boolean(next.liveThemes?.length);
       setActiveGameId((current) => current || next.selectedGameIds[0] || "");
       setError(null);
       return next;
@@ -323,15 +327,40 @@ export function OwnerLearningReviewWorkspace({
         const status = await getOwnerLearningReviewStatus(reviewId, agentId);
         const leftPreparing = previousStage.current === "preparing_evidence"
           && status.stage !== "preparing_evidence";
+        const stageChanged = previousStage.current !== null && status.stage !== previousStage.current;
+        const checkpointAdvanced = Boolean(status.hasCheckpoint)
+          && (
+            !previousHasCheckpoint.current
+            || status.logicalCallCount !== previousLogicalCallCount.current
+            || stageChanged
+          );
         previousStage.current = status.stage;
-        if (isReviewStatusTerminal(status) || leftPreparing) {
+        previousLogicalCallCount.current = status.logicalCallCount;
+        previousHasCheckpoint.current = Boolean(status.hasCheckpoint);
+        if (isReviewStatusTerminal(status) || leftPreparing || checkpointAdvanced) {
           const next = await getOwnerLearningReview(reviewId, agentId);
           setReview(next);
           setActiveGameId((current) => current || next.selectedGameIds[0] || "");
         } else {
+          const statusFields: Omit<OwnerLearningReviewStatus, "hasCheckpoint"> = {
+            analysisStatus: status.analysisStatus,
+            stage: status.stage,
+            executionPhase: status.executionPhase,
+            capacitySubstatus: status.capacitySubstatus,
+            resolution: status.resolution,
+            proposalFingerprint: status.proposalFingerprint,
+            safeFailureCode: status.safeFailureCode,
+            retryable: status.retryable,
+            ownerRetriesRemaining: status.ownerRetriesRemaining,
+            logicalCallCount: status.logicalCallCount,
+            diveCount: status.diveCount,
+            applyDisposition: status.applyDisposition,
+            updatedAt: status.updatedAt,
+            resolvedAt: status.resolvedAt,
+          };
           setReview((current) => {
-            if (!current || reviewStatusSignature(current) === reviewStatusSignature(status)) return current;
-            return { ...current, ...status };
+            if (!current || reviewStatusSignature(current) === reviewStatusSignature(statusFields)) return current;
+            return { ...current, ...statusFields };
           });
         }
         setLastCheckedAt(Date.now());
@@ -499,7 +528,7 @@ function ReviewStatusCheck({ lastCheckedAt, failed, checking, onCheck }: {
   );
 }
 
-function reviewStatusSignature(review: OwnerLearningReviewStatus): string {
+function reviewStatusSignature(review: Omit<OwnerLearningReviewStatus, "hasCheckpoint">): string {
   return [
     review.analysisStatus,
     review.stage,
