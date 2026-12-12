@@ -6,9 +6,9 @@ import type { WerewolfEvent, WerewolfObservation, WerewolfOutcome } from "@influ
 import { werewolfMomentHref } from "@/lib/game-links";
 
 type Action = Extract<WerewolfEvent, { type: "werewolf.action_accepted" }>["payload"];
-interface WerewolfFacts {
+export interface WerewolfFacts {
   gameKind: "werewolf";
-  game: { id: string; slug: string };
+  game: { id: string; slug: string; roundCount?: number; playerCount?: number };
   reviewedPlayer: { role: string; faction: string; won: boolean; survived: boolean; readableSummary: string };
   werewolf: {
     laterOutcome: WerewolfOutcome;

@@ -763,6 +763,7 @@ const ownerLearningEligibilitySchema = closedObject(
               {
                 gameId: { type: "string" },
                 slug: { type: "string" },
+                title: { type: "string" },
                 playerId: { type: "string" },
                 completionAt: { type: "string" },
                 analyticalRevisionId: { type: "string" },
@@ -770,6 +771,35 @@ const ownerLearningEligibilitySchema = closedObject(
                 cognitiveArtifactCaptureVersion: { type: "number" },
                 previouslyAnalyzed: { type: "boolean" },
                 olderThanLastReview: { type: "boolean" },
+                summary: {
+                  anyOf: [
+                    closedObject(
+                      ["gameKind", "outcome", "placement", "playerCount", "roundsPlayed", "eliminatedRound"],
+                      {
+                        gameKind: { type: "string", const: "influence" },
+                        outcome: { type: "string", enum: ["won", "finalist", "eliminated", "completed"] },
+                        placement: nullableSchema({ type: "number" }),
+                        playerCount: nullableSchema({ type: "number" }),
+                        roundsPlayed: nullableSchema({ type: "number" }),
+                        eliminatedRound: nullableSchema({ type: "number" }),
+                      },
+                    ),
+                    closedObject(
+                      ["gameKind", "outcome", "role", "faction", "survived", "playerCount", "daysPlayed", "eliminationDay"],
+                      {
+                        gameKind: { type: "string", const: "werewolf" },
+                        outcome: { type: "string", enum: ["won", "lost", "draw"] },
+                        role: nullableSchema({ type: "string", enum: ["werewolf", "villager", "seer", "doctor", "hunter"] }),
+                        faction: nullableSchema({ type: "string", enum: ["wolves", "village"] }),
+                        survived: nullableSchema({ type: "boolean" }),
+                        playerCount: nullableSchema({ type: "number" }),
+                        daysPlayed: nullableSchema({ type: "number" }),
+                        eliminationDay: nullableSchema({ type: "number" }),
+                      },
+                    ),
+                    { type: "null" },
+                  ],
+                },
               },
             ),
           },

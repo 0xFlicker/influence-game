@@ -67,19 +67,39 @@ export async function projectWerewolfReviewEvidence(db: DrizzleDB, selection: Ow
         const knownAtDecision = observeWerewolf(state, selected.playerId);
         const turn = planned.get(event.sequence);
         const { decision, fallback, ...request } = event.payload;
-        if (!turn || turn.observationHash !== sha256StableJson(knownAtDecision) || sha256StableJson(turn.request) !== sha256StableJson(request)) {
+        const expectedObservationHashes = state.config.rulesVersion <= 8
+          ? [
+              sha256StableJson(knownAtDecision),
+              // Historical v7/v8 matches completed before the Oct 2026 privacy refactor hashed
+              // `projectWerewolfView(state, "mystery")` directly (including avatarUrl/personaKey
+              // and omitting `board.conversation`). Accept both canonical v7/v8 shapes while
+              // preserving strict hash integrity validation.
+              sha256StableJson({ ...knownAtDecision, board: projectWerewolfView(state, "mystery") }),
+            ]
+          : [sha256StableJson(knownAtDecision)];
+        if (
+          !turn
+          || !expectedObservationHashes.includes(turn.observationHash)
+          || sha256StableJson(turn.request) !== sha256StableJson(request)
+        ) {
           throw new Error("Werewolf review decision observation failed integrity validation");
         }
         let thinking: string | null = fallback ? null : decision.kind === "target" ? decision.thinking : null;
-        const call = calls.find(call => {
-          const coordinate = call.semanticCoordinate;
-          return coordinate && typeof coordinate === "object" && "kind" in coordinate && coordinate.kind === "werewolf_action" && "eventSequence" in coordinate && coordinate.eventSequence === event.sequence;
-        });
-        if (!fallback && call) {
-          if (call.action !== `werewolf.${request.action}` || call.acceptedValueSha256 !== sha256StableJson(call.acceptedValue)) throw new Error("Werewolf review thinking failed integrity validation");
-          const decoded = exactStructuredOutputRegistry.decodeAcceptedValue(werewolfDecisionArtifact(request), call.acceptedValue);
-          if (decoded.status !== "valid" || sha256StableJson(werewolfGameplayDecision(decoded.value)) !== sha256StableJson(decision)) throw new Error("Werewolf review thinking does not match its decision");
-          thinking = "thinking" in decoded.value ? decoded.value.thinking : null;
+        if (!fallback && decision.kind !== "target") {
+          const call = calls.find(call => {
+            const coordinate = call.semanticCoordinate;
+            return coordinate && typeof coordinate === "object" && "kind" in coordinate && coordinate.kind === "werewolf_action" && "eventSequence" in coordinate && coordinate.eventSequence === event.sequence;
+          });
+          if (call && call.acceptedValue && typeof call.acceptedValue === "object" && "thinking" in call.acceptedValue) {
+            if (call.action !== `werewolf.${request.action}` || call.acceptedValueSha256 !== sha256StableJson(call.acceptedValue)) {
+              throw new Error("Werewolf review thinking failed integrity validation");
+            }
+            const decoded = exactStructuredOutputRegistry.decodeAcceptedValue(werewolfDecisionArtifact(request), call.acceptedValue);
+            if (decoded.status !== "valid" || sha256StableJson(werewolfGameplayDecision(decoded.value)) !== sha256StableJson(decision)) {
+              throw new Error("Werewolf review thinking does not match its decision");
+            }
+            thinking = "thinking" in decoded.value ? decoded.value.thinking : null;
+          }
         }
         decisions.push({ sequence: event.sequence, day: state.day, phase: state.phase,
           cursor: projectWerewolfView(state, "omniscient").cursor, action: structuredClone(event.payload), knownAtDecision, thinking });
