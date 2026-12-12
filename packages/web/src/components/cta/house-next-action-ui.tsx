@@ -4,11 +4,17 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { reviewEntryPath, reviewPath } from "@/app/dashboard/agents/[id]/review/owner-learning-model";
 import { captureProductEvent } from "@/lib/product-analytics";
+import {
+  detectPushEnvironment,
+  watchNotificationPermissionGrant,
+  type PushPermissionState,
+} from "@/lib/browser-notifications";
 import type { HouseNextAction } from "./house-next-action-model";
 import { useHouseNextAction } from "./house-next-action-provider";
+import { NotificationPermissionOverlay } from "./notification-permission-overlay";
 import styles from "./house-next-action.module.css";
 
-type OptInPhase = "idle" | "priming" | "subscribed" | "denied" | "ios_steps" | "error";
+type OptInPhase = "idle" | "priming" | "quiet_blocked" | "subscribed" | "denied" | "ios_steps" | "error";
 
 function HouseNextActionCard({
   action,
@@ -21,7 +27,11 @@ function HouseNextActionCard({
 }) {
   const ctx = useHouseNextAction();
   const [optInPhase, setOptInPhase] = useState<OptInPhase>("idle");
+  const [overlayDismissed, setOverlayDismissed] = useState(false);
   const [optInError, setOptInError] = useState<string | null>(null);
+  const autoCompletingRef = useRef(false);
+  const autoCompletedThisAttemptRef = useRef(false);
+  const permissionBeforeAttemptRef = useRef<PushPermissionState>("default");
   const shownRef = useRef<string | null>(null);
 
   const actionKey = action.kind === "coaching_review"
@@ -33,6 +43,39 @@ function HouseNextActionCard({
     shownRef.current = actionKey;
     captureProductEvent("house_cta_shown", { cta_id: action.kind, placement });
   }, [action.kind, actionKey, placement]);
+
+  // Auto-complete push subscription if the user grants permission via Chrome's quiet
+  // address-bar bell chip ("Allow for this site") without needing a second click.
+  useEffect(() => {
+    if (action.kind !== "enable_notifications") return;
+    if (optInPhase !== "quiet_blocked" && optInPhase !== "denied") return;
+    if (!ctx) return;
+
+    return watchNotificationPermissionGrant(
+      () => {
+        if (autoCompletingRef.current || autoCompletedThisAttemptRef.current) return;
+        autoCompletingRef.current = true;
+        autoCompletedThisAttemptRef.current = true;
+        setOptInError(null);
+        setOverlayDismissed(true);
+        setOptInPhase("priming");
+        void ctx.enablePush().then((result) => {
+          autoCompletingRef.current = false;
+          if (result.status === "subscribed") {
+            setOptInPhase("subscribed");
+          } else if (result.status === "denied") {
+            setOptInPhase("denied");
+          } else if (result.status === "dismissed") {
+            setOptInPhase(result.quietPromptLikely ? "quiet_blocked" : "idle");
+          } else {
+            setOptInError(result.error);
+            setOptInPhase("error");
+          }
+        });
+      },
+      { fireIfAlreadyGranted: permissionBeforeAttemptRef.current !== "granted" },
+    );
+  }, [action.kind, ctx, optInPhase]);
 
   const containerClass = placement === "dock" ? styles.dock : styles.inline;
 
@@ -83,26 +126,45 @@ function HouseNextActionCard({
 
   if (action.kind === "enable_notifications") {
     const isPriming = optInPhase === "priming";
+    const isQuietBlocked = optInPhase === "quiet_blocked";
     return (
-      <section
-        className={containerClass}
-        data-testid={`house-cta-${placement}`}
-        data-cta-kind={action.kind}
-        data-variant={isPriming ? "priming" : "prominent"}
-        aria-live="polite"
-      >
+      <>
+        {(isPriming || isQuietBlocked) && !overlayDismissed && (
+          <NotificationPermissionOverlay
+            mode={isQuietBlocked ? "quiet_blocked" : "priming"}
+            onDismiss={() => {
+              setOverlayDismissed(true);
+              if (ctx?.pushEnv.permission === "denied") {
+                setOptInPhase("denied");
+                ctx.endPushRecovery();
+              }
+            }}
+          />
+        )}
+        <section
+          className={containerClass}
+          data-testid={`house-cta-${placement}`}
+          data-cta-kind={action.kind}
+          data-variant={isPriming || isQuietBlocked ? "priming" : "prominent"}
+          aria-live="polite"
+        >
         <div className={styles.copy}>
           <p className={styles.eyebrow}>{action.eyebrow}</p>
           <h2 className={styles.title}>{action.title}</h2>
           <p className={styles.body}>{action.body}</p>
           {isPriming && (
             <p className={styles.primingHint} role="status">
-              Click <strong>Allow</strong> in your browser&rsquo;s popup to finish turning on notifications.
+              Click <strong>Allow</strong> in your browser&rsquo;s popup (or the bell icon in your address bar) to finish turning on notifications.
+            </p>
+          )}
+          {isQuietBlocked && (
+            <p className={styles.primingHint} role="status">
+              Your browser hid the prompt in the address bar. Click the crossed-out bell icon next to the URL above and choose <strong>Allow for this site</strong> — we&rsquo;ll finish enabling alerts automatically.
             </p>
           )}
           {optInPhase === "denied" && (
             <p className={styles.body} role="status">
-              Notifications are blocked in your browser settings. You can re-enable them for The House anytime.
+              Notifications are blocked in your browser settings. Click the bell or lock icon in your address bar to allow them and we&rsquo;ll connect automatically.
             </p>
           )}
           {optInPhase === "ios_steps" && (
@@ -137,14 +199,20 @@ function HouseNextActionCard({
                 if (!ctx) return;
                 captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, mode: "push" });
                 setOptInError(null);
+                permissionBeforeAttemptRef.current = detectPushEnvironment().permission;
+                autoCompletedThisAttemptRef.current = false;
+                setOverlayDismissed(false);
                 setOptInPhase("priming");
                 void ctx.enablePush().then((result) => {
                   if (result.status === "subscribed") {
                     setOptInPhase("subscribed");
                   } else if (result.status === "denied") {
-                    setOptInPhase("denied");
+                    // Chrome's quiet notification chip frequently auto-resolves as "denied"
+                    // after ~1.5s while leaving the bell icon in the address bar; keep the
+                    // arrow overlay visible so the user can still click "Allow for this site".
+                    setOptInPhase("quiet_blocked");
                   } else if (result.status === "dismissed") {
-                    setOptInPhase("idle");
+                    setOptInPhase(result.quietPromptLikely ? "quiet_blocked" : "idle");
                   } else {
                     setOptInError(result.error);
                     setOptInPhase("error");
@@ -167,6 +235,7 @@ function HouseNextActionCard({
           </button>
         </div>
       </section>
+      </>
     );
   }
 

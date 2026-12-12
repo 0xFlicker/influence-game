@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   deletePushSubscription,
   getNotificationSettings,
@@ -15,9 +15,12 @@ import {
   getCurrentBrowserPushEndpoint,
   subscribeCurrentBrowserForPush,
   unsubscribeCurrentBrowserPush,
+  watchNotificationPermissionGrant,
   type PushEnvironment,
+  type PushPermissionState,
 } from "@/lib/browser-notifications";
 import { captureProductEvent } from "@/lib/product-analytics";
+import { NotificationPermissionOverlay } from "@/components/cta/notification-permission-overlay";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 
 const RESULTS_MODE_OPTIONS: ReadonlyArray<{
@@ -40,9 +43,14 @@ export function NotificationsSettingsSection() {
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [priming, setPriming] = useState(false);
+  const [quietBlocked, setQuietBlocked] = useState(false);
+  const [overlayDismissed, setOverlayDismissed] = useState(false);
   const [testing, setTesting] = useState(false);
   const [currentEndpoint, setCurrentEndpoint] = useState<string | null>(null);
   const [pushEnv, setPushEnv] = useState<PushEnvironment>(() => detectPushEnvironment());
+  const autoCompletingRef = useRef(false);
+  const autoCompletedThisAttemptRef = useRef(false);
+  const permissionBeforeAttemptRef = useRef<PushPermissionState>("default");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -69,9 +77,15 @@ export function NotificationsSettingsSection() {
   const vapidPublicKey = (runtimeConfig.VAPID_PUBLIC_KEY || settings?.vapidPublicKey || "").trim();
   const pushReady = Boolean(vapidPublicKey) && (settings?.pushConfigured ?? true);
 
-  async function handleEnableThisDevice() {
+  const handleEnableThisDevice = useCallback(async (options?: { hideOverlay?: boolean }) => {
     setError(null);
     setStatusMessage(null);
+    setQuietBlocked(false);
+    if (!options?.hideOverlay) {
+      permissionBeforeAttemptRef.current = detectPushEnvironment().permission;
+      autoCompletedThisAttemptRef.current = false;
+    }
+    setOverlayDismissed(Boolean(options?.hideOverlay));
     setPriming(true);
     const result = await subscribeCurrentBrowserForPush(vapidPublicKey);
     setPriming(false);
@@ -80,13 +94,38 @@ export function NotificationsSettingsSection() {
       setStatusMessage("Notifications are enabled on this device.");
       await load();
     } else if (result.status === "denied") {
-      setError("Browser blocked notifications. You can re-enable them in your browser's site settings.");
+      // Chrome's quiet notification prompt frequently auto-resolves as "denied" after ~1.5s
+      // while the crossed-out bell icon stays in the address bar; keep the arrow overlay open
+      // so the user can click the bell icon and choose "Allow for this site".
+      setQuietBlocked(true);
     } else if (result.status === "dismissed") {
-      setStatusMessage("Browser permission prompt was dismissed.");
+      if (result.quietPromptLikely) {
+        setQuietBlocked(true);
+      } else {
+        setStatusMessage("Browser permission prompt was dismissed.");
+      }
     } else {
       setError(result.error);
     }
-  }
+  }, [load, vapidPublicKey]);
+
+  // If the user switches site permission to Allow in Chrome's quiet address-bar chip
+  // while Settings is open, automatically finish subscribing without a second click.
+  useEffect(() => {
+    if (currentDeviceSub || !pushReady || !pushEnv.supported) return;
+    if (!quietBlocked && pushEnv.permission !== "denied") return;
+    return watchNotificationPermissionGrant(
+      () => {
+        if (autoCompletingRef.current || autoCompletedThisAttemptRef.current) return;
+        autoCompletingRef.current = true;
+        autoCompletedThisAttemptRef.current = true;
+        void handleEnableThisDevice({ hideOverlay: true }).finally(() => {
+          autoCompletingRef.current = false;
+        });
+      },
+      { fireIfAlreadyGranted: permissionBeforeAttemptRef.current !== "granted" },
+    );
+  }, [currentDeviceSub, handleEnableThisDevice, pushEnv.permission, pushEnv.supported, pushReady, quietBlocked]);
 
   async function handleDisableThisDevice() {
     setError(null);
@@ -148,7 +187,7 @@ export function NotificationsSettingsSection() {
     try {
       const result = await sendTestPushNotification(currentEndpoint);
       if (result.deliveredCount > 0) {
-        setStatusMessage("Test notification sent to this device.");
+        setStatusMessage("Test notification sent to this device. Didn't see a banner? Check your OS notification settings for this browser or Do Not Disturb.");
       } else {
         setError("Push service rejected the subscription. Try re-enabling this device.");
         await load();
@@ -178,6 +217,12 @@ export function NotificationsSettingsSection() {
       data-testid="notifications-settings-section"
       className="influence-panel rounded-xl p-6 space-y-5"
     >
+      {(priming || quietBlocked) && !overlayDismissed && (
+        <NotificationPermissionOverlay
+          mode={quietBlocked && !priming ? "quiet_blocked" : "priming"}
+          onDismiss={() => setOverlayDismissed(true)}
+        />
+      )}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="influence-section-title">Browser Notifications</h2>
@@ -195,7 +240,16 @@ export function NotificationsSettingsSection() {
           role="status"
           className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs text-amber-100"
         >
-          Click <strong>Allow</strong> in your browser&rsquo;s popup to finish turning on notifications.
+          Click <strong>Allow</strong> in your browser&rsquo;s popup (or the bell icon in your address bar) to finish turning on notifications.
+        </p>
+      )}
+
+      {quietBlocked && !priming && (
+        <p
+          role="status"
+          className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs text-amber-100"
+        >
+          Your browser hid the prompt in the address bar. Click the crossed-out bell icon next to the URL above and choose <strong>Allow for this site</strong> — we&rsquo;ll finish enabling alerts automatically.
         </p>
       )}
 
@@ -230,9 +284,23 @@ export function NotificationsSettingsSection() {
               </button>
             </>
           ) : pushEnv.permission === "denied" ? (
-            <p className="influence-copy-muted text-xs">
-              Notifications are blocked by your browser for this site. Update site permissions in your browser bar to re-enable.
-            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="influence-copy-muted text-xs">
+                Notifications are blocked by your browser for this site. Click the bell or site-info icon in your address bar to allow them and we&rsquo;ll connect automatically.
+              </p>
+              <button
+                type="button"
+                className="influence-button-secondary min-h-11 rounded-lg px-4 py-2 text-xs"
+                onClick={() => {
+                  permissionBeforeAttemptRef.current = detectPushEnvironment().permission;
+                  autoCompletedThisAttemptRef.current = false;
+                  setOverlayDismissed(false);
+                  setQuietBlocked(true);
+                }}
+              >
+                Show me where to allow
+              </button>
+            </div>
           ) : (
             <button
               type="button"

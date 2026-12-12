@@ -3,7 +3,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import manifest from "../app/manifest";
 import nextConfig from "../../next.config";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { getPublicRuntimeConfig } from "../lib/server-runtime-config";
+import {
+  subscribeCurrentBrowserForPush,
+  watchNotificationPermissionGrant,
+} from "../lib/browser-notifications";
+import {
+  NOTIFICATION_PERMISSION_OVERLAY_TEST_ID,
+  NotificationPermissionOverlayView,
+  hasActiveNotificationPermissionOverlay,
+} from "../components/cta/notification-permission-overlay";
 
 const WEB_ROOT = join(import.meta.dir, "../..");
 
@@ -66,5 +77,142 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
     const privacySource = readFileSync(join(WEB_ROOT, "src/app/(site)/privacy/page.tsx"), "utf8");
     expect(privacySource).toContain("Browser Push Notifications");
     expect(privacySource).toContain("push subscription endpoint");
+  });
+
+  test("flags immediate default permission resolution as a likely Chrome quiet prompt", async () => {
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    const fakeWindow = {
+      PushManager: function PushManager() {},
+      Notification: {
+        permission: "default" as NotificationPermission,
+        requestPermission: async () => "default" as NotificationPermission,
+      },
+      matchMedia: () => ({ matches: false }),
+    };
+    const fakeNavigator = {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/131.0",
+      platform: "MacIntel",
+      maxTouchPoints: 0,
+      serviceWorker: {},
+    };
+    Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true });
+    Object.defineProperty(globalThis, "navigator", { value: fakeNavigator, configurable: true });
+    try {
+      const result = await subscribeCurrentBrowserForPush("test-vapid-public-key");
+      expect(result).toEqual({ status: "dismissed", quietPromptLikely: true });
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
+      Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+    }
+  });
+
+  test("watchNotificationPermissionGrant fires once when browser permission changes to granted and cleans up", async () => {
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    let listener: (() => void) | null = null;
+    let removed = false;
+    const fakeStatus = {
+      state: "prompt" as PermissionState,
+      addEventListener: (_type: string, cb: () => void) => {
+        listener = cb;
+      },
+      removeEventListener: (_type: string, cb: () => void) => {
+        if (listener === cb) removed = true;
+      },
+    };
+    Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+    Object.defineProperty(globalThis, "navigator", {
+      value: { permissions: { query: async () => fakeStatus } },
+      configurable: true,
+    });
+    try {
+      let grantedCount = 0;
+      const stop = watchNotificationPermissionGrant(() => {
+        grantedCount += 1;
+      });
+      await Promise.resolve();
+      expect(listener).not.toBeNull();
+      fakeStatus.state = "granted";
+      listener!();
+      listener!();
+      expect(grantedCount).toBe(1);
+      stop();
+      expect(removed).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
+      Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+    }
+  });
+
+  test("watchNotificationPermissionGrant fires for pre-existing grants by default and skips them when fireIfAlreadyGranted is false", async () => {
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    let listenerAttached = false;
+    const fakeStatus = {
+      state: "granted" as PermissionState,
+      addEventListener: () => {
+        listenerAttached = true;
+      },
+      removeEventListener: () => {},
+    };
+    Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+    Object.defineProperty(globalThis, "navigator", {
+      value: { permissions: { query: async () => fakeStatus } },
+      configurable: true,
+    });
+    try {
+      let defaultCount = 0;
+      const stopDefault = watchNotificationPermissionGrant(() => {
+        defaultCount += 1;
+      });
+      await Promise.resolve();
+      expect(defaultCount).toBe(1);
+      stopDefault();
+
+      let skippedCount = 0;
+      const stopSkipped = watchNotificationPermissionGrant(
+        () => {
+          skippedCount += 1;
+        },
+        { fireIfAlreadyGranted: false },
+      );
+      await Promise.resolve();
+      expect(skippedCount).toBe(0);
+      expect(listenerAttached).toBe(false);
+      stopSkipped();
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
+      Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+    }
+  });
+
+  test("NotificationPermissionOverlayView renders animated arrow guidance for both priming and quiet-blocked states", () => {
+    const primingHtml = renderToStaticMarkup(
+      createElement(NotificationPermissionOverlayView, { mode: "priming", onDismiss: () => {} }),
+    );
+    expect(primingHtml).toContain(`data-testid="${NOTIFICATION_PERMISSION_OVERLAY_TEST_ID}"`);
+    expect(primingHtml).toContain("Choose “Allow” in the browser prompt");
+    expect(primingHtml).toContain("<svg");
+
+    const quietHtml = renderToStaticMarkup(
+      createElement(NotificationPermissionOverlayView, { mode: "quiet_blocked", onDismiss: () => {} }),
+    );
+    expect(quietHtml).toContain("Click the bell icon in your address bar");
+    expect(quietHtml).toContain("Allow for this site");
+
+    expect(
+      hasActiveNotificationPermissionOverlay({
+        querySelector: (selector: string) =>
+          selector === `[data-testid="${NOTIFICATION_PERMISSION_OVERLAY_TEST_ID}"]`
+            ? ({} as Element)
+            : null,
+      } as unknown as ParentNode),
+    ).toBe(true);
+    expect(
+      hasActiveNotificationPermissionOverlay({
+        querySelector: () => null,
+      } as unknown as ParentNode),
+    ).toBe(false);
   });
 });
