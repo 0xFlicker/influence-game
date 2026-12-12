@@ -1,7 +1,7 @@
 import { storeFields } from "./payload-storage.js";
 import { projectWerewolfReviewEvidence, type WerewolfReviewFacts } from "./owner-learning-werewolf.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import type { PostgameAnalysisProjection, PostgamePlayerGameSummary } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
@@ -270,7 +270,7 @@ export async function projectOwnerLearningEvidence(
   const projectedGames = await Promise.all(selection.games.map(async (
     selectedGame,
   ): Promise<OwnerLearningProjectedGameEvidence> => {
-    const [postgame, narrativeGroups, retrospectiveStatements] = await Promise.all([
+    const [postgame, narrativeGroups, rawRetrospectiveStatements] = await Promise.all([
       getPostgameAnalysis(db, selectedGame.gameId, {
         includeEvidence: true,
         detailLevel: "full",
@@ -288,6 +288,14 @@ export async function projectOwnerLearningEvidence(
       entry.player.id === selectedGame.playerId
     );
     if (!playerSummary) throw new Error("Reviewed player is absent from canonical postgame evidence");
+
+    const playerNameById = new Map(
+      postgame.analysis.playerSummaries.map((entry) => [entry.player.id, entry.player.name]),
+    );
+    const retrospectiveStatements = resolveOwnerLearningRetrospectiveStatements(
+      rawRetrospectiveStatements,
+      playerNameById,
+    );
 
     const voterIdentities = deriveVoterIdentitiesAgainstPlayer(
       postgame.analysis,
@@ -541,10 +549,43 @@ function deriveVoterIdentitiesAgainstPlayer(
   };
 }
 
+export function resolveOwnerLearningRetrospectiveStatements(
+  envelopes: ReadonlyArray<unknown>,
+  playerNameById: ReadonlyMap<string, string>,
+): Array<{ speaker: string; statement: string }> {
+  const statements: Array<{ speaker: string; statement: string }> = [];
+  for (const raw of envelopes) {
+    const envelope = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
+    const payload = (envelope?.payload && typeof envelope.payload === "object"
+      ? envelope.payload
+      : envelope) as Record<string, unknown> | null;
+    const actorId = typeof payload?.actorId === "string" && payload.actorId.trim().length > 0
+      ? payload.actorId.trim()
+      : null;
+    const fallbackSpeaker = typeof payload?.speakerName === "string"
+      ? payload.speakerName
+      : typeof payload?.playerName === "string"
+        ? payload.playerName
+        : null;
+    const speaker = (actorId ? playerNameById.get(actorId) : null) ?? fallbackSpeaker ?? null;
+    const text = typeof payload?.speech === "string"
+      ? payload.speech
+      : typeof payload?.statement === "string"
+        ? payload.statement
+        : typeof payload?.text === "string"
+          ? payload.text
+          : null;
+    if (speaker && text && text.trim().length > 0) {
+      statements.push({ speaker, statement: text.trim().slice(0, 600) });
+    }
+  }
+  return statements;
+}
+
 async function loadGameRetrospectiveStatements(
   db: DrizzleDB,
   gameId: string,
-): Promise<Array<{ speaker: string; statement: string }>> {
+): Promise<unknown[]> {
   try {
     const rows = await db.select({
       envelope: schema.gameEvents.envelope,
@@ -554,28 +595,9 @@ async function loadGameRetrospectiveStatements(
         eq(schema.gameEvents.gameId, gameId),
         eq(schema.gameEvents.eventType, "retrospective.statement_recorded"),
       ))
+      .orderBy(asc(schema.gameEvents.sequence))
       .limit(12);
-    const statements: Array<{ speaker: string; statement: string }> = [];
-    for (const row of rows) {
-      const envelope = row.envelope as Record<string, unknown> | null;
-      const payload = (envelope?.payload && typeof envelope.payload === "object"
-        ? envelope.payload
-        : envelope) as Record<string, unknown> | null;
-      const speaker = typeof payload?.speakerName === "string"
-        ? payload.speakerName
-        : typeof payload?.playerName === "string"
-          ? payload.playerName
-          : null;
-      const text = typeof payload?.statement === "string"
-        ? payload.statement
-        : typeof payload?.text === "string"
-          ? payload.text
-          : null;
-      if (speaker && text && text.trim().length > 0) {
-        statements.push({ speaker, statement: text.trim().slice(0, 600) });
-      }
-    }
-    return statements;
+    return rows.map((row) => row.envelope);
   } catch {
     return [];
   }

@@ -21,6 +21,7 @@ import {
   ownerLearningIssuedEvidenceRefs,
   projectOwnerLearningEvidence,
   resolveOwnerLearningMoment,
+  resolveOwnerLearningRetrospectiveStatements,
   type OwnerLearningEvidenceProjection,
 } from "../services/owner-learning-evidence.js";
 import type { OwnerLearningValidatedSelection } from "../services/owner-learning-eligibility.js";
@@ -237,6 +238,79 @@ describe("owner learning evidence", () => {
       ...Object.values(compactDiveCanonical.actionsAgainstAgent),
     ].flat().map((entry) => entry.round);
     expect(new Set(compactDiveRounds)).toEqual(new Set([selectedMoment.round!]));
+  });
+
+  test("preserves complete 8,000-char editable personality in full-profile provider turns", () => {
+    const input = buildBudgetedOwnerLearningInput({
+      instructions: "Analyze only the supplied evidence.",
+      currentStrategyStyle: "Build trust before committing.",
+      games: [{
+        gameId: "game-1",
+        canonicalFacts: { placement: 4, eliminatedRound: 2 },
+        candidateMomentIds: ["olm_game-1_0"],
+        narrativeGroups: [{
+          corr: "exact" as const,
+          decisionId: "game-1:decision:0",
+          round: 1,
+          text: "Opening room exchange.",
+          thinking: "Observing alliances.",
+          strategy: "Wait for a signal.",
+        }],
+      }],
+    });
+    const evidence = stressEvidenceProjection(input);
+    const longPersonality = `${"A".repeat(4_500)}__END_OF_PERSONALITY_SENTINEL__${"B".repeat(3_400)}`;
+    expect(longPersonality.length).toBeLessThanOrEqual(8_000);
+    const packed = buildBudgetedOwnerLearningProviderInput({
+      stage: "scanning_narratives",
+      turn: {
+        analysisTrack: "evidence_rich",
+        reviewScope: "full_profile",
+        currentStrategyStyle: input.currentStrategyStyle,
+        agentProfileContext: {
+          name: "Long Persona",
+          personality: longPersonality,
+          performanceInstructions: "Stay concise in public.",
+        },
+        evidence: input,
+        callBudget: { ordinal: 1, remainingAfterThisCall: 3, finalResultRequired: false },
+      },
+      evidence,
+      responseSchema: OWNER_LEARNING_HARNESS_RESPONSE_SCHEMA,
+    });
+    const packedTurn = packed.input.turn as {
+      agentProfileContext: { personality: string };
+    };
+    expect(packedTurn.agentProfileContext.personality).toBe(longPersonality);
+    expect(packedTurn.agentProfileContext.personality).toContain("__END_OF_PERSONALITY_SENTINEL__");
+  });
+
+  test("extracts canonical retrospective statements using actorId and speech", () => {
+    const statements = resolveOwnerLearningRetrospectiveStatements([
+      {
+        type: "retrospective.statement_recorded",
+        payload: {
+          version: 1,
+          actorId: "player-ember",
+          ordinal: 0,
+          speech: "I misread Lilith's round-three pivot until the tally hit.",
+        },
+      },
+      {
+        type: "retrospective.statement_recorded",
+        payload: {
+          version: 1,
+          actorId: "unknown-actor",
+          ordinal: 1,
+          speech: "Should be skipped when actorId is absent from the roster.",
+        },
+      },
+    ], new Map([["player-ember", "Ember"]]));
+
+    expect(statements).toEqual([{
+      speaker: "Ember",
+      statement: "I misread Lilith's round-three pivot until the tally hit.",
+    }]);
   });
 
   test("projects canonical facts, paginated dialogue, and only the reviewed Profile's cognition", async () => {

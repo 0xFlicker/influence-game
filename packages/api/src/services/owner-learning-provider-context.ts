@@ -1,7 +1,8 @@
 import type { CompactV2Group } from "./match-narrative-compact-v2.js";
-import type {
-  OwnerLearningEvidenceRef,
-  OwnerLearningStage,
+import {
+  OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS,
+  type OwnerLearningEvidenceRef,
+  type OwnerLearningStage,
 } from "./owner-learning-contracts.js";
 import {
   OWNER_LEARNING_ENVELOPE_ALLOWANCE_TOKENS,
@@ -295,7 +296,7 @@ function compactNonEvidenceTurn(
     turn[key] = compactBoundedValue(value, key === "currentStrategyStyle" ? MAX_STRATEGY_CHARS : MAX_LABEL_CHARS);
   }
   if (source.agentProfileContext !== undefined) {
-    turn.agentProfileContext = compactBoundedValue(source.agentProfileContext, 4_000);
+    turn.agentProfileContext = compactAgentProfileContext(source.agentProfileContext);
   }
   if (source.priorReviews !== undefined) {
     turn.priorReviews = compactBoundedValue(source.priorReviews, 600);
@@ -307,6 +308,31 @@ function compactNonEvidenceTurn(
     turn.validatedFindings = compactValidatedFindings(source.validatedFindings, catalog, visibleHandles);
   }
   return turn;
+}
+
+function compactAgentProfileContext(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return compactBoundedValue(value, 4_000);
+  }
+  const record = value as Record<string, unknown>;
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (entry === undefined) continue;
+    if (key === "personality") {
+      output[key] = compactBoundedValue(entry, OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS.personality);
+    } else if (key === "strategyStyle") {
+      output[key] = compactBoundedValue(entry, OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS.strategyStyle);
+    } else if (key === "werewolfStrategyStyle") {
+      output[key] = compactBoundedValue(entry, OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS.werewolfStrategyStyle);
+    } else if (key === "performanceInstructions") {
+      output[key] = compactBoundedValue(entry, OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS.performanceInstructions);
+    } else if (key === "backstory") {
+      output[key] = compactBoundedValue(entry, 4_000);
+    } else {
+      output[key] = compactBoundedValue(entry, MAX_LABEL_CHARS);
+    }
+  }
+  return output;
 }
 
 function compactEvidence(
