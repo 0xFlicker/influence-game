@@ -128,14 +128,18 @@ describe("Werewolf House owner learning", () => {
   test("accepts pre-Oct-2026 v8 observation hashes, enriches titles/summaries, and excludes incomplete retrospectives", async () => {
     const db = await setupTestDB();
     const f = await playedWerewolfReview(db);
-    await db.insert(schema.gameEpisodePresentations).values({
-      gameId: f.game.id,
+    // Creating the Werewolf game already queued its episode.
+    await db.update(schema.gameEpisodePresentations).set({
       title: "The Midnight Lantern",
       description: "Shadows gather in the square.",
       status: "ready",
-    });
+    }).where(eq(schema.gameEpisodePresentations.gameId, f.game.id));
 
     const influence = await insertPlayedOwnerLearningAgent(db, { ownerUserId: f.ownerUserId });
+    // The learning fixture adds only the reviewed seat. Summaries count actual players.
+    await db.insert(schema.gamePlayers).values(["Ash", "Ember", "Reed"].map(name => ({
+      id: crypto.randomUUID(), gameId: influence.gameId, persona: JSON.stringify({ name }), agentConfig: "{}",
+    })));
     await db.insert(schema.gameEpisodePresentations).values({
       gameId: influence.gameId,
       title: "Glass Crown",
