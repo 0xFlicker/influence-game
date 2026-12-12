@@ -13,11 +13,10 @@ import { isHouseModelCutoffActive, isModelRetired, modelRouteMetadata } from "@i
 import { readModelLifecycle } from "../model-lifecycle-settings";
 import { readJson } from "../payload-storage";
 import { currentRulesCheck, requireRulesCheck } from "../competitions/qualification/version-checks";
-import { restoreCompetitionPackage } from "../competitions/package-storage";
 import { assertModelMatch, PuzzlerError, type PuzzlerSeat } from "./journal";
 import { withCloudGameLaunch } from "../cloud-job-dispatcher";
 import { checkGameStartAdmissionInTransaction } from "../deployment-admission";
-import { createPackageMatch, loadPackageMatch, sceneManifest } from "./package-runtime";
+import { createPackageMatch, loadPackageAdmission, sceneManifest } from "./package-runtime";
 import { readPuzzlerSceneView } from "./scene-source";
 import { executionDeadline, PUZZLER_EXECUTION_WINDOW_MS } from "./execution-window";
 
@@ -41,9 +40,11 @@ export async function resolvePuzzlerGame(db: DrizzleDB, key: string) {
   return game;
 }
 /** Operational coordinates belong to the explicit operator read, not the movie picture. */
-export async function readPuzzlerAudienceView(db: DrizzleDB, gameId: string, audience: PuzzlerReadAudience, sequence?: number): Promise<Omit<Awaited<ReturnType<typeof readPuzzlerSceneView>>, "source" | "head"> & { source?: number; head?: number }> {
+export async function readPuzzlerAudienceView(db: DrizzleDB, gameId: string, audience: PuzzlerReadAudience, sequence?: number) {
   if (sequence !== undefined && (audience !== "operator" || !Number.isSafeInteger(sequence) || sequence < 1)) throw new PuzzlerError("Use the audience-scoped replay source for historical moments", 400);
-  const { source, head, ...view } = await readPuzzlerSceneView(db, gameId, { kind: audience }, sequence);
+  const projection = await readPuzzlerSceneView(db, gameId, { kind: audience }, sequence);
+  if (!projection) return;
+  const { source, head, ...view } = projection;
   return audience === "operator" ? { ...view, source, head } : view;
 }
 export async function listCompetitionLibrary(db: DrizzleDB, digestPrefix?: string) {
@@ -70,7 +71,7 @@ async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, inpu
   const [previous] = await db.select({ gameId: schema.puzzlerMatches.gameId }).from(schema.puzzlerMatches)
     .where(and(eq(schema.puzzlerMatches.ownerId, ownerId), eq(schema.puzzlerMatches.requestId, input.requestId)));
   if (!previous) return null;
-  const { row, input: frozen } = await loadPackageMatch(db, previous.gameId);
+  const { row, input: frozen } = await loadPackageAdmission(db, previous.gameId);
   const choices = frozen.seats.map(({ model, agentProfileId }) => ({ model, agentProfileId }));
   if (input.maxProviderCostUsd !== frozen.maxProviderCostUsd ||
       canonicalDigest(input.seats) !== canonicalDigest(choices)) throw new PuzzlerError("Request ID has different frozen inputs");
@@ -120,13 +121,19 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
       character: { name, personality, backstory: backstory ?? "", performanceInstructions, gender } };
   });
   const purpose = input.qualification ? "qualification" : "play";
-  const artifact = await restoreCompetitionPackage(db, input.versionDigest, purpose);
+  const versions = schema.competitionVersions;
+  const [version] = await db.select({ manifest: versions.manifest, status: versions.status })
+    .from(versions).where(eq(versions.digest, input.versionDigest));
+  if (!version || (purpose === "play" && version.status !== "qualified")) throw new PuzzlerError("Select a released version to play");
+  const manifest = sceneManifest(await readJson(version.manifest) as CompetitionManifest);
+  const digest = packageDigest(manifest);
+  if (digest !== input.versionDigest) throw new Error("Stored competition manifest identity mismatch");
   try {
-    const { game } = sceneManifest(artifact.manifest);
+    const { game } = manifest;
     const expectedSeats = game.seatCount;
     if (roster.length !== expectedSeats) throw new PuzzlerError(`This package requires ${expectedSeats} seats`, 400);
     const initialize = { roster, seed: input.seed, config: game.config, commission: input.commission };
-    const gameId = await createPackageMatch(db, ownerId, input.requestId, artifact, { sdk: 3, purpose, initialize, seats,
+    const gameId = await createPackageMatch(db, ownerId, input.requestId, { packageDigest: digest, manifest }, { sdk: 3, purpose, initialize, seats,
       ...(input.maxProviderCostUsd !== undefined && { maxProviderCostUsd: input.maxProviderCostUsd }),
       ...(check && { checkDigest: check.reference.sha256 }) });
     return { gameId };
@@ -138,12 +145,12 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
       if (accepted) return accepted;
     }
     throw error;
-  } finally { await artifact.dispose(); }
+  }
 }
 export async function startOperatorPuzzlerMatch(db: DrizzleDB, gameId: string, policy: "models", actor: string) {
   await assertCompetitionOperator(db, actor);
   if (policy !== "models") throw new PuzzlerError("Puzzler requires a model execution policy", 400);
-  const { row, input } = await loadPackageMatch(db, gameId);
+  const { row, input } = await loadPackageAdmission(db, gameId);
   assertModelMatch(input);
   // A queued playtest may outlive its rules check. An admitted game keeps its frozen inputs on resume.
   if (row.status === "ready" && input.purpose === "qualification") {

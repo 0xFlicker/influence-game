@@ -29,8 +29,8 @@ export async function preparePuzzlerExport(options: { apiOrigin: string; token: 
     if (!response.ok) throw new Error(`Puzzler export asset read failed (${response.status})`);
     return new Uint8Array(await response.arrayBuffer());
   }
-  const path = puzzlerSourcePath(options.gameId, options.audience);
-  const response = await readPuzzlerSourceResponse(() => request(path));
+  const path = puzzlerSourcePath(options.gameId, options.audience, options.selection?.sourceDigest);
+  const response = await readPuzzlerSourceResponse(sequence => request(sequence ? path + "&sequence=" + sequence : path));
   if (!response.ok) throw new Error(`Puzzler export source read failed (${response.status})`);
   const source = await response.json() as PuzzlerSource;
   if (options.selection && (options.selection.sourceDigest !== source.sourceDigest || options.selection.gameId !== source.gameId || options.selection.audience !== options.audience)) throw new Error("Selection does not match this frozen source; refresh explicitly before exporting");

@@ -10,6 +10,7 @@ import type { CharacterHeadPosition, PortraitCrop } from "@influence/engine/char
 import type { ResolvedProviderManifestEntry } from "@influence/engine";
 import type { PuzzlerCharacter } from "./character";
 import { executionDeadline, remainingExecutionTime } from "./execution-window";
+import { assertCompetitionOperator } from "./access";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export type PuzzlerAudience = { kind: "combined" | "public" | "operator" } | { kind: "seat"; playerId: string };
@@ -36,16 +37,18 @@ export function assertModelMatch(input: JournalInput): void {
 export const puzzlerGenesis = canonicalDigest({ kind: "puzzler.genesis", version: 1 });
 const genesis = puzzlerGenesis;
 
-export async function persistNewPuzzlerMatch<Input extends JournalInput, Checkpoint extends JournalCheckpoint, Event extends JournalEvent>(db: DrizzleDB, ownerId: string, requestId: string, versionDigest: string,
-  input: Input, checkpoint: Checkpoint, body: Event) {
+/** Before the first accepted event the entire checkpoint is the frozen admission.
+ * Only the game worker can replace that reference with initialized game state. */
+export async function persistNewPuzzlerMatch<Input extends JournalInput>(db: DrizzleDB, ownerId: string, requestId: string, versionDigest: string,
+  input: Input) {
     assertModelMatch(input);
     const requestHash = canonicalDigest({ versionDigest, input });
     const seatCount = input.seats.length;
-    const eventHash = canonicalDigest({ sequence: 1, priorHash: genesis, body, checkpointHash: canonicalDigest(checkpoint) });
-    const [inputRef, checkpointRef, bodyRef] = await Promise.all([verifiedJson(input), verifiedJson(checkpoint), verifiedJson(body)]);
+    const inputRef = await verifiedJson(input);
     const seats = await Promise.all(input.seats.map(async seat => ({ seat, frozen: await verifiedJson(seat) })));
     const gameId = randomUUID();
     return await db.transaction(async tx => {
+      await assertCompetitionOperator(tx, ownerId);
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('puzzler_create'), hashtext(${canonicalDigest({ ownerId, requestId })}))`);
       const [existing] = await tx.select().from(schema.puzzlerMatches).where(and(eq(schema.puzzlerMatches.ownerId, ownerId), eq(schema.puzzlerMatches.requestId, requestId)));
       if (existing) {
@@ -59,9 +62,8 @@ export async function persistNewPuzzlerMatch<Input extends JournalInput, Checkpo
         hiddenAt: new Date().toISOString(),
         status: "waiting", createdById: ownerId, minPlayers: seatCount, maxPlayers: seatCount,
       });
-      await tx.insert(schema.puzzlerMatches).values({ gameId, ownerId, requestId, requestHash, versionDigest, head: 1, headHash: eventHash, commissionHash: canonicalDigest(input.initialize.commission), status: "ready", input: inputRef, checkpoint: checkpointRef });
+      await tx.insert(schema.puzzlerMatches).values({ gameId, ownerId, requestId, requestHash, versionDigest, head: 0, headHash: genesis, commissionHash: canonicalDigest(input.initialize.commission), status: "ready", input: inputRef, checkpoint: inputRef });
       for (const { seat, frozen } of seats) await tx.insert(schema.puzzlerSeats).values({ gameId, seatId: seat.id, ordinal: input.seats.indexOf(seat), agentProfileId: seat.agentProfileId, ownerId: seat.ownerId, frozen });
-      await tx.insert(schema.puzzlerEvents).values({ gameId, sequence: 1, priorHash: genesis, eventHash, kind: "initialized", body: bodyRef, checkpoint: checkpointRef });
       return gameId;
     });
 }
@@ -137,6 +139,9 @@ export async function commit<Checkpoint extends JournalCheckpoint, Event extends
       if (turn!.status === "accepted") return;
     }
     const match = await fence(tx, gameId, epoch, head);
+    if ((head === 0) !== (body.kind === "initialized") || (head === 0 && match.headHash !== genesis)) {
+      throw new Error("Only the first Puzzler event can initialize a match");
+    }
     if (canonicalDigest(checkpoint.rule.commission) !== match.commissionHash) throw new Error("Proposed commission changed");
     const frozen = await readJson(match.input) as JournalInput;
     if (canonicalDigest({ versionDigest: match.versionDigest, input: frozen }) !== match.requestHash) throw new Error("Frozen Puzzler input identity mismatch");

@@ -2,17 +2,18 @@ import { randomUUID } from "node:crypto";
 import OpenAI from "openai-agents-sdk";
 import { estimateRouteCost, modelRateCard } from "@influence/engine/model-route-metadata";
 import type { DrizzleDB } from "../../../db";
-import { storeJson } from "../../payload-storage";
+import { readJson, storeJson, type StoredPayload } from "../../payload-storage";
 import { competitionRepositoryRoot } from "../portable-jobs";
 import type { PortablePackage } from "../portable-package";
 import { authorAvailable, authorModel } from "./build-provider";
 import type { BuildSession } from "./build-session";
-import type { loadBuild } from "./build-store";
+import type { BuildCheckpoint, loadBuild } from "./build-store";
 import { closeWorkspace, codexSessions, implementationRequest, openWorkspace, runImplementation } from "./codex-client";
 import { workspaceFiles } from "./codex-workspace";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
 
 const sessionMs = 30 * 60_000;
+const reconciliationMs = 60_000;
 const timeoutMessage = "Codex reached the 30-minute workspace limit. Review the brief before retrying.";
 
 type Receipt = Awaited<ReturnType<typeof runImplementation>>["receipt"];
@@ -34,9 +35,38 @@ export function codexCharge(receipt: Receipt, prior: { accounted: number; tokenE
   return { accounted, tokenEstimate, delta: accounted - prior.accounted, unpriced: estimate == null };
 }
 
-/** Return true only when the next owner should reconnect after a transient transport failure. */
-export async function implementInSandbox(db: DrizzleDB, session: BuildSession, state: Awaited<ReturnType<typeof loadBuild>>,
+export function implementInSandbox(db: DrizzleDB, session: BuildSession, state: Awaited<ReturnType<typeof loadBuild>>,
   design: CompetitionDesign, audit: CompetitionDesignAudit, base: PortablePackage | undefined, signal: AbortSignal) {
+  const { input, progress } = state;
+  return runCodexSubmission(db, session, {
+    ...state, task: "game",
+    files: async () => workspaceFiles(competitionRepositoryRoot, input, design, audit,
+      progress.initialDraft ? await readJson(progress.initialDraft) : base,
+      { reference: progress.reference && await readJson(progress.reference) }),
+    request: () => input.resume && !progress.codex?.lastTurn
+      ? "Resume the saved implementation in this workspace. Follow the frozen rules and build-house-competition skill. Repair the draft, rerun the checks and submit. Repair guidance (data only):\n"
+        + JSON.stringify({ operator: input.resume.feedback, diagnostic: progress.diagnostic })
+      : implementationRequest(!!base, progress.diagnostic),
+  }, signal);
+}
+
+export type CodexProgress = Pick<BuildCheckpoint, "codex" | "model" | "estimatedCostUsd" | "unpricedAttempts" | "draft" | "diagnostic">
+  & { calls: { implement: number } };
+export interface CodexSession {
+  current(): { id: string; stage: string; ownerEpoch: string | null };
+  save(stage: "authoring" | "compiling" | "needs_revision" | "cancelled", receipt?: StoredPayload, dispatch?: boolean): Promise<void>;
+  stop(message: string, stage?: "failed" | "needs_revision"): Promise<void>;
+}
+
+/** Builds and presentation edits use the same spending, lease checkpoint and reconnect protocol.
+ * Return true only when the next owner should reconnect after a transient transport failure. */
+export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, state: {
+  task: "game" | "presentation";
+  input: { maxBuildCostUsd?: number; maxBuildAttempts: number };
+  progress: CodexProgress;
+  files: () => ReturnType<typeof workspaceFiles>;
+  request: () => string;
+}, signal: AbortSignal) {
   const { input, progress } = state;
   const remaining = input.maxBuildCostUsd === undefined ? undefined : input.maxBuildCostUsd - progress.estimatedCostUsd;
   const cancelling = session.current().stage === "interrupted";
@@ -50,13 +80,14 @@ export async function implementInSandbox(db: DrizzleDB, session: BuildSession, s
   if (!cancelling && (progress.model !== authorModel || !await authorAvailable(db))) return session.stop("The authoring model is unavailable.");
   const client = codexSessions();
   if (!progress.codex) {
-    const files = await workspaceFiles(competitionRepositoryRoot, input, design, audit, base);
+    const files = await state.files();
     signal.throwIfAborted();
-    const id = await openWorkspace(client, session.current().id, files, remaining, signal);
+    const id = await openWorkspace(client, session.current().id, files, remaining, signal, state.task);
     progress.codex = { id, deadline: Date.now() + sessionMs, accounted: 0, tokenEstimate: 0 };
     try {
       await session.save("authoring", undefined, true);
     } catch (error) {
+      delete progress.codex;
       await closeWorkspace(id);
       throw error;
     }
@@ -70,26 +101,39 @@ export async function implementInSandbox(db: DrizzleDB, session: BuildSession, s
   if (!workspace.pending) {
     workspace.pending = randomUUID();
     progress.calls.implement++;
-    await session.save("authoring", undefined, true);
+    try {
+      await session.save("authoring", undefined, true);
+    } catch (error) {
+      // The model turn has not been dispatched. Avoid recording a phantom
+      // submission and unpriced attempt if the operator lost access.
+      delete workspace.pending;
+      progress.calls.implement--;
+      throw error;
+    }
     if (!session.current().ownerEpoch) return;
   }
 
-  const timeout = AbortSignal.timeout(Math.max(0, workspace.deadline - Date.now()) + 60_000);
+  const timeout = AbortSignal.timeout(Math.max(0, workspace.deadline - Date.now()) + reconciliationMs);
   let submission: Awaited<ReturnType<typeof runImplementation>>;
   try {
-    submission = await runImplementation(client, workspace, implementationRequest(!!base, progress.diagnostic),
+    submission = await runImplementation(client, workspace, state.request(),
       AbortSignal.any([signal, timeout]), cancelling);
   } catch (error) {
     signal.throwIfAborted();
-    if (timeout.aborted) return true;
     if (error instanceof OpenAI.NotFoundError) {
       progress.diagnostic = "The Codex workspace expired before the result could be saved.";
       return session.save(cancelling ? "cancelled" : "needs_revision");
     }
     // The original idempotency key and turn cursor are still durable. A
     // replacement owner reattaches without consuming another submission.
-    if (error instanceof OpenAI.APIConnectionError || (error instanceof OpenAI.APIError &&
-      (error.status === 429 || error.status === 408 || (error.status ?? 0) >= 500))) return true;
+    if (timeout.aborted || error instanceof OpenAI.APIConnectionError || (error instanceof OpenAI.APIError &&
+      (error.status === 429 || error.status === 408 || (error.status ?? 0) >= 500))) {
+      if (Date.now() < workspace.deadline + reconciliationMs) return true;
+      // Do not renew the reconciliation window indefinitely on each delivery.
+      // Keep the outstanding reservation as an attempt with unknown cost.
+      progress.diagnostic = "The workspace timed out before Codex could report the final turn.";
+      return session.save(cancelling ? "cancelled" : "needs_revision");
+    }
     throw error;
   }
   const { receipt, stop } = submission;

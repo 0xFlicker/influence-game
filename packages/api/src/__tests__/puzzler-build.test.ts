@@ -1,7 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { unzipSync, strFromU8 } from "fflate";
+import { hostedTransport } from "./puzzler-codex-fixture";
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
+import { strFromU8, unzipSync } from "fflate";
+import { counterDraft, sampleCounter } from "../competition-authoring/workbench/test-counter";
 import { loadBuild } from "../services/competitions/authoring/build-store";
 import { buildCharge } from "../services/competitions/authoring/build-provider";
 import { storeJson } from "../services/payload-storage";
@@ -13,7 +15,6 @@ import { createPuzzlerLibraryRoutes } from "../routes/puzzler-library";
 import { executeAsyncJob } from "../services/async-job-runner";
 import { flushPendingCloudDispatches, setCloudJobTransportForTests } from "../services/cloud-job-dispatcher";
 import { fixtureAudit, fixtureDesign } from "../services/competitions/authoring/test-fixtures";
-import type { CompetitionDesignAudit } from "../services/competitions/authoring/types";
 import { parsePortablePackage } from "../services/competitions/portable-package";
 import { grantTestAuthority } from "./rbac-fixtures";
 import { setupTestDB } from "./test-utils";
@@ -41,58 +42,6 @@ interface ModelRequest {
   model: string;
   text: { format: { type: string; strict: boolean; schema: { properties: object } } };
   input: unknown;
-}
-
-// Exercise hosted session URLs, idempotency keys, the actual bundled workspace,
-// and per-turn artifacts. No model or candidate code runs in the API process.
-function hostedTransport(drafts: unknown[]) {
-  const workspaces: { id: string; brief: Record<string, unknown>; files: string[] }[] = [];
-  const messages: { session: string; key: string | null; body: string }[] = [];
-  const closed: string[] = [];
-  const turns = new Map<string, {id: string; session_id: string; status: string; usage: object}>();
-  const results = new Map<string, unknown>();
-  const page = (...data: object[]) => Response.json({ object: "list", data, has_more: false });
-  const respond = async (req: Request) => {
-    const url = new URL(req.url);
-    const [, id, kind, artifact] = url.pathname.split("/agents/sessions")[1]!.split("/");
-    if (req.method === "POST" && !id) {
-      const { environment, agent, input } = await req.json() as {
-        environment: { files: { data: string }[] }; agent: { instructions: string }; input?: unknown;
-      };
-      expect(input).toBeUndefined();
-      expect(agent.instructions).toContain("./house submit");
-      expect(environment).toMatchObject({ network: { access: "disabled" }, type: "openai_hosted" });
-      const files = environment.files.map((f: { data: string }) => unzipSync(Buffer.from(f.data, "base64")));
-      expect(Object.keys(files[0]!)).toContain("bin/house.js");
-      expect(Object.keys(files[0]!)).toContain("bin/preview.js");
-      const brief = JSON.parse(strFromU8(files[1]!["brief.json"]!));
-      const session = { id: "session_" + workspaces.length, brief, files: Object.keys(files[1]!) };
-      workspaces.push(session);
-      return Response.json({ id: session.id });
-    }
-    if (!id) throw new Error("Expected a session ID");
-    if (req.method === "DELETE") {
-      closed.push(id);
-      return Response.json({ deleted: true });
-    }
-    if (!kind) return Response.json({ status: "idle", agent: { model: "gpt-6.1-terra" }, spend_control: { consumed: null } });
-    if (kind === "events") {
-      messages.push({ session: id, key: req.headers.get("Idempotency-Key"), body: await req.text() });
-      const turn = { id: "turn_" + messages.length, session_id: id, status: "completed",
-        usage: { input_tokens: 160, input_tokens_details: {cached_tokens: 12}, output_tokens: 80, output_tokens_details: {reasoning_tokens: 20} } };
-      turns.set(id, turn);
-      results.set(turn.id, drafts.shift());
-      return new Response(null, {status: 202});
-    }
-    const turn = turns.get(id);
-    if (kind === "turns") return turn && url.searchParams.get("after") !== turn.id ? page(turn) : page();
-    if (turn && kind === "artifacts") {
-      if (artifact) return Response.json(results.get(artifact));
-      return page({ id: turn.id, turn_id: turn.id, path: "/workspace/outputs/draft.json", size_bytes: 4000 });
-    }
-    throw new Error("Unexpected managed Codex endpoint");
-  };
-  return { workspaces, messages, closed, respond };
 }
 
 async function setup(answers: object[] = [], drafts: object[] = []) {
@@ -291,16 +240,11 @@ test("a worker can finish cancelling a pending Codex job after its first owner d
   expect(hosted.closed).toHaveLength(1);
 });
 
-// Keep playable source out of the repository. Exercise the real compiler and
-// independent rules checks using an operator-supplied, already locked package.
-const archivePath = process.env.PUZZLER_TEST_ZIP;
-test.skipIf(!archivePath)("a Puzzler build repairs a broken draft against its original audit and exports a checked candidate", async () => {
-  const { design, fixtures, catalog, brief, sourceFiles, entries } = parsePortablePackage(await Bun.file(archivePath!).bytes());
-  const audit: CompetitionDesignAudit = {
-    verdict: "supported", findings: [], ruleIds: design.rules.map(rule => rule.id),
-    examples: [catalog.example, ...(catalog.additionalExamples ?? [])].map((example, i) => ({ ...example, id: "case-" + i })),
-    fixtures: fixtures.fixtures,
-  };
+test("a Puzzler build repairs a broken draft against its original audit and exports a checked candidate", async () => {
+  const { brief } = idea;
+  const design = fixtureDesign;
+  const audit = fixtureAudit;
+  const { entries, sourceFiles } = counterDraft();
   const broken = sourceFiles.map(file => file.path === entries.rules ? { ...file, content: "export const broken = ;" } : file);
   const revised = structuredClone(design);
   revised.rules[0]!.text += " Review this rule before play.";
@@ -308,11 +252,13 @@ test.skipIf(!archivePath)("a Puzzler build repairs a broken draft against its or
   revisionAudit.fixtures[0]!.id = "opening-revised";
   const { db, guest, create, request, run, read, calls, hosted } = await setup([design, audit, revised, revisionAudit],
     [{ entries, sourceFiles: broken }, { entries, sourceFiles }, { entries, sourceFiles }]);
-  const input = { ...idea, brief, outcome: catalog.outcome, seatCount: catalog.seatCount, backgroundId: catalog.backgroundId ?? defaultCompetitionBackgroundId };
+  const input = idea;
   const { id } = await create(input);
   await run(id);
   const result = await read(id);
   expect(result).toMatchObject({ stage: "review_ready", title: design.title, attempt: 2, unpricedAttempts: 0 });
+  expect(result.checks?.[0]).toEqual({ id: "opening", rules: ["Take turns in roster order."], steps: ["initialize", "next"] });
+  expect(JSON.stringify(result.checks)).not.toContain("test-seed");
   expect(result.estimatedCostUsd).toBeGreaterThan(0);
   expect(result.versionDigest).toBeString();
   expect((await run(id)).status).toBe("review_ready");
@@ -335,7 +281,7 @@ test.skipIf(!archivePath)("a Puzzler build repairs a broken draft against its or
   });
   const archive = parsePortablePackage(new Uint8Array(await (await request(version + "/export")).arrayBuffer()));
   expect(archive.design).toEqual(design);
-  expect(archive.fixtures).toEqual(fixtures);
+  expect(archive.fixtures.fixtures).toEqual(audit.fixtures);
   expect(archive.sourceFiles).toEqual(sourceFiles);
   expect(await (await request("/library")).json()).toMatchObject({ versions: [{ digest: result.versionDigest, checked: true, status: "candidate" }] });
   const fork = await create({ ...input, requestId: "revision", brief: "Clarify the first rule", baseVersionDigest: result.versionDigest });
@@ -357,3 +303,84 @@ test.skipIf(!archivePath)("a Puzzler build repairs a broken draft against its or
   expect(original.sourceDigest).toBe(archive.sourceDigest);
   expect(await db.select().from(schema.games)).toHaveLength(0);
 }, 90_000);
+
+test("saved submissions are owner scoped, inspectable and repairable with the original sealed checks", async () => {
+  const first = counterDraft("export const broken = ;");
+  first.sourceFiles.push({ path: "old.ts", content: "export const old = 1;" });
+  const second = counterDraft(sampleCounter(false)); // compiles but fails the independent scoring check
+  second.sourceFiles.push({ path: "new.ts", content: "export const fresh = 1;" });
+  const { db, owner, create, request, run, calls, sent, hosted, other, guest, read } =
+    await setup([fixtureDesign, fixtureAudit], [first, second, counterDraft()]);
+  const { id } = await create(idea);
+  const path = "/builds/" + id + "/checkpoints";
+  expect(await (await request(path)).json()).toEqual({ checkpoints: [] });
+  expect((await run(id)).status).toBe("needs_revision");
+  expect((await request(path, undefined, other)).status).toBe(404);
+  expect((await request(path, undefined, guest)).status).toBe(403);
+  expect((await request(path + "/1/download", undefined, null)).status).toBe(401);
+  expect((await request(path + "/1/download", undefined, other)).status).toBe(404);
+  expect((await request(path + "/3")).status).toBe(404);
+  expect(await (await request(path)).json()).toMatchObject({ checkpoints: [
+    { attempt: 1, changes: { changed: [], removed: [] } },
+    { attempt: 2, changes: { added: ["source/new.ts"], changed: ["source/counter.ts"], removed: ["source/old.ts"] } },
+  ] });
+  const { files } = await (await request(path + "/1")).json() as {files: {path: string; content: string}[]};
+  expect(files.map(file => file.path)).toEqual(["package.json", ...first.sourceFiles.map(file => "source/" + file.path)]);
+  const download = await request(path + "/1/download");
+  expect(download.headers.get("Content-Type")).toBe("application/zip");
+  const zipped = unzipSync(new Uint8Array(await download.arrayBuffer()));
+  expect(Object.keys(zipped)).toEqual(files.map(file => file.path));
+  for (const { path, content } of files) expect(strFromU8(zipped[path]!)).toBe(content);
+  const resume = path + "/1/resume";
+  const settings = { requestId: "recover", maxBuildAttempts: 1, feedback: "Fix the syntax error." };
+  expect((await request(resume, settings, other)).status).toBe(404);
+  expect((await request(resume, { ...settings, fixtures: [] })).status).toBe(400);
+  expect((await request(resume, { ...settings, maxBuildAttempts: 0 })).status).toBe(400);
+  const response = await request(resume, settings);
+  expect(response.status).toBe(202);
+  const next = await response.json() as Build;
+  expect(next.id).not.toBe(id);
+  expect(next).toMatchObject({ stage: "authoring", attempt: 0, estimatedCostUsd: 0, resume: { buildId: id, attempt: 1 } });
+  expect(await (await request(resume, settings)).json()).toEqual(next);
+  expect((await request(path + "/2/resume", settings)).status).toBe(409);
+  expect(sent).toHaveLength(2);
+  expect((await run(next.id)).status).toBe("review_ready");
+  expect((await read(id)).stage).toBe("needs_revision");
+  expect((await request("/builds/" + next.id + "/checkpoints/1/resume", settings)).status).toBe(409);
+  expect(calls).toHaveLength(2);
+  expect(hosted.workspaces).toHaveLength(2);
+  expect(hosted.workspaces[1]!.files).toContain("source/old.ts");
+  expect(hosted.workspaces[1]!.files).not.toContain("source/new.ts");
+  expect(hosted.messages.at(-1)!.body).toContain(settings.feedback);
+  expect(JSON.stringify(hosted.workspaces[1])).not.toContain(owner);
+  const [before, after] = await Promise.all([id, next.id].map(async key => {
+    const [row] = await db.select().from(schema.competitionBuilds).where(eq(schema.competitionBuilds.id, key));
+    return (await loadBuild(row!)).progress;
+  }));
+  expect(after?.audit).toEqual(before?.audit);
+  expect(after?.design).toEqual(before?.design);
+  expect(await db.select().from(schema.games)).toHaveLength(0);
+}, 60_000);
+
+test("a new game can use only a released example and gets its source without sealed checks", async () => {
+  const { create, run, request, db, hosted, read, calls } =
+    await setup([fixtureDesign, fixtureAudit, fixtureDesign, fixtureAudit], [counterDraft(), counterDraft()]);
+  const build = await create(idea);
+  expect((await run(build.id)).status).toBe("review_ready");
+  const digest = (await read(build.id)).versionDigest!;
+  const next = { ...idea, requestId: "another", referenceVersionDigest: digest };
+  expect((await request("/builds", next)).status).toBe(400);
+  await db.update(schema.competitionVersions).set({ status: "qualified", qualification: await storeJson({fixture: true}) })
+    .where(eq(schema.competitionVersions.digest, digest));
+  expect((await request("/builds", { ...next, baseVersionDigest: digest })).status).toBe(400);
+  const example = await create(next);
+  expect(example.referenceVersionDigest).toBe(digest);
+  expect((await run(example.id)).status).toBe("review_ready");
+  expect(hosted.workspaces[1]!.files.filter(file => file.startsWith("reference/")).sort()).toEqual([
+    "reference/package.json", ...counterDraft().sourceFiles.map(file => "reference/source/" + file.path),
+  ]);
+  expect(hosted.workspaces[1]!.files).not.toContain("package.json");
+  expect(hosted.workspaces[1]!.instructions).toContain("reference/");
+  expect(JSON.stringify(calls.slice(2))).not.toContain(digest);
+  expect((await read(example.id)).versionDigest).not.toBe(digest);
+}, 60_000);

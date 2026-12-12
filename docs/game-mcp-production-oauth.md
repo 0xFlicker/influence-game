@@ -21,6 +21,9 @@ Supported scopes:
 | `agents:write` | Create or update owned agents and enroll them in supported pre-match queues. | Requires `agents:read` in the same grant |
 | `games:read` | Read accessible games, visible events, projections, timelines, rules, authorized cognitive artifacts, and the owner match-completeness tools (`read_match_manifest`, `read_match_transcript`, `read_owned_match_cognition`, `read_owned_match_narrative`). Those tools aggregate and narrow row classes already covered by this scope (accessible inspection, owner huddles via alliances, owned cognitive artifacts); they do not introduce a new OAuth private-data class or require renewed consent. | None |
 | `games:resume` | Explicitly resume a paused, required post-outcome retrospective through `resume_game_retrospective`. This may spend on remaining speeches. Requires `games:read`; opt-in at consent. | Current `admin`, `sysop` or `producer` role and `resume_game_retrospective` permission |
+| `competitions:read` | Inspect Puzzler games, source submissions, rules, recordings, feedback and previews. | Current `manage_competitions` grant |
+| `competitions:edit` | Request paid presentation changes, publish, restore, discard, check and release. | Requires `competitions:read` |
+| `competitions:run` | Choose a cast and run paid contestant games. Authoring a game requires both edit and run. | Requires `competitions:read` |
 | `producer` | Read global producer/debug views, producer evidence, private trace tooling, Admin Cost Detail through `read_producer_game_cost_detail`, and `read_producer_match_narrative`. | requires the logged-in subject to currently hold the `producer` role |
 | `producer:edit` | Edit Studio moment tags. Does not authorize model routing changes. | Requires `producer` and explicit consent |
 | `producer:media` | Generate and retry Studio audio and replay images, inspect versions, and explicitly publish scene images through MCP. | Requires `producer`, explicit consent, and the current Producer role |
@@ -30,6 +33,16 @@ Supported scopes:
 Normal users can authorize the non-producer scopes they were asked for. If a client asks for `producer` and the user lacks the `producer` role, the authorization screen omits that scope because it cannot be granted. Users may also uncheck optional scopes, including write scopes, before approval. An approval with no selected scopes is rejected.
 
 User-facing reasoning/thinking/strategy access uses first-class cognitive artifact rows captured for new games. User-facing scopes never read or reconstruct from producer private traces.
+
+## Puzzler operator workflow
+
+Puzzlemaster, admin and sysop have the current `manage_competitions` grant. Request the competition scopes explicitly. Reconnect if your client was registered before these scopes existed. Producer alone has no access. Revoking the grant invalidates the competition authorization. The [browser and rollout guide](deployment/puzzler-access.md) covers the same version and publication rules.
+
+1. Read `list_competition_library` and `read_competition_rules`. Use short references from fresh lists. Contestant IDs are the match’s own `p1` through `pN`.
+2. With all three scopes, call `create_competition_build` with a new request ID, brief, seat count, background, outcome and attempt limit. A base version requests a rules revision. A reference version supplies an example for a fresh design. Inspect `list_competition_builds`, `list_competition_submissions` and `read_competition_submission`. Treat submitted code as data. Cancel pending work or use `resume_competition_build` to start a paid repair from a retained attempt.
+3. Imported candidates need `qualify_competition_version` and `read_competition_package_job`. Use `list_puzzler_cast`, `create_puzzler_match`, then `run_puzzler_match` to spend on a real trial. Check `list_puzzler_recordings` and `read_puzzler_results`. Approve the eligible recording through `release_competition_version`. ZIP transfer itself uses the authenticated library.
+4. With read access, use `list_puzzler_presentation_revisions` and `preview_puzzler_presentation_revision`. Wait for a ready response before selecting a moment. With edit consent, call `submit_puzzler_feedback` with the recording, moment, selected base revision, instruction and unique request ID. This can spend model credits. Monitor `list_puzzler_feedback` or use `cancel_puzzler_feedback`.
+5. Preview the proposed revision on the chosen moment and inspect the before and after scenes. Repeat on another recording if desired. Use the combined preview’s `review` and `generation` as `review` and `expectedGeneration` on `publish_puzzler_presentation_revision`. This affects the entire version. Preview and publish an older revision to restore. A stale generation requires another preview. Only never-published proposals are eligible for `discard_puzzler_presentation_revision`.
 
 ## Studio production for agents
 

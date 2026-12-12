@@ -27,7 +27,9 @@ test("a saved cut verifies the accepted source and pinned renderer before freezi
     expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${token}`);
     if (url.pathname.endsWith("/source")) {
       expect(url.searchParams.get("audience")).toBe("combined");
-      if (preparing) { preparing = false; return Response.json({ status: "preparing", retryAfterMs: 1 }, { status: 202 }); }
+      if (preparing) expect(url.searchParams.get("revision")).toBe(selection.sourceDigest);
+      if (preparing) { preparing = false; return Response.json({ status: "preparing", retryAfterMs: 1, sequence: 9 }, { status: 202 }); }
+      if (requests.length === 2) expect(url.searchParams.get("sequence")).toBe("9");
       return Response.json(source);
     }
     expect(url.search).toBe("");

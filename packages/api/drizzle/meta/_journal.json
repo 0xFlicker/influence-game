@@ -1450,6 +1450,13 @@
       "when": 1797040000014,
       "tag": "0206_puzzler_qualification_version",
       "breakpoints": true
+    },
+    {
+      "idx": 207,
+      "version": "7",
+      "when": 1797062400000,
+      "tag": "0207_puzzler_replay_jobs",
+      "breakpoints": true
     }
   ]
 }

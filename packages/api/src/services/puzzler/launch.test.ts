@@ -16,7 +16,7 @@ import { claimPuzzler, commit, persistNewPuzzlerMatch } from "./journal";
 import { createPuzzlerInputSchema, decodePuzzlerRequest, startOperatorPuzzlerMatch } from "./operations";
 import { PUZZLER_EXECUTION_WINDOW_MS, PuzzlerTimeoutError } from "./execution-window";
 import { interruptPuzzlerMatch } from "./failure";
-import { loadPackageMatch } from "./package-runtime";
+import { loadPackageAdmission, loadPackageMatch } from "./package-runtime";
 
 afterEach(() => setCloudJobTransportForTests(null));
 
@@ -36,8 +36,8 @@ async function createPlaytestFixture(db: Awaited<ReturnType<typeof setupTestDB>>
     avatarUrl: null, fullBodyReferenceUrl: null, portraitCrop: null, headPosition: null }));
   const gameId = await persistNewPuzzlerMatch(db, owner, randomUUID(), version, {
     sdk: 3, purpose: "play", initialize: { commission, roster }, seats, ...budget,
-  }, { rule: { commission, roster }, director: createDirector(roster) }, { kind: "initialized" });
-  return { owner, gameId };
+  });
+  return { owner, gameId, checkpoint: { rule: { commission, roster }, director: createDirector(roster) } };
 }
 
 const input = { requestId: "new", versionDigest: "digest", seed: "seed",
@@ -63,7 +63,7 @@ test("a model budget can be omitted, but any supplied amount must be positive", 
 test("operators can resume a timed-out match and workers cannot renew the deadline", async () => {
   const db = await setupTestDB();
   setCloudJobTransportForTests({ async send() { return { messageId: "test" }; } });
-  const { gameId, owner } = await createPlaytestFixture(db, { maxProviderCostUsd: 2 });
+  const { gameId, owner, checkpoint } = await createPlaytestFixture(db, { maxProviderCostUsd: 2 });
   const launch = () => startOperatorPuzzlerMatch(db, gameId, "models", owner);
   const game = async () => (await db.select().from(schema.games).where(eq(schema.games.id, gameId)))[0]!;
   const before = Date.now();
@@ -72,8 +72,9 @@ test("operators can resume a timed-out match and workers cannot renew the deadli
   const config = JSON.parse(started.config);
   expect(config.executionDeadlineMs).toBeGreaterThanOrEqual(before + PUZZLER_EXECUTION_WINDOW_MS);
   expect(config.executionDeadlineMs).toBeLessThanOrEqual(Date.now() + PUZZLER_EXECUTION_WINDOW_MS);
-  const initial = await loadPackageMatch(db, gameId);
   const epoch = await claimPuzzler(db, gameId, {});
+  await commit(db, gameId, epoch, 0, checkpoint, { kind: "initialized" });
+  const initial = await loadPackageMatch(db, gameId);
   await interruptPuzzlerMatch(db, gameId, epoch, new Error("Temporary interruption"));
   await launch();
   expect((await game()).config).toBe(started.config);
@@ -105,12 +106,17 @@ test("operators can resume a timed-out match and workers cannot renew the deadli
 test("Puzzler admits the same durable match for the local scanner and the exact cloud launcher", async () => {
   const db = await setupTestDB();
   const { gameId, owner: operator } = await createPlaytestFixture(db);
-  expect((await loadPackageMatch(db, gameId)).input).not.toHaveProperty("maxProviderCostUsd");
+  const admission = await loadPackageAdmission(db, gameId);
+  expect(admission.input).not.toHaveProperty("maxProviderCostUsd");
+  expect(admission.row.head).toBe(0);
+  expect(await db.select().from(schema.puzzlerEvents)).toHaveLength(0);
+  await expect(loadPackageMatch(db, gameId)).rejects.toThrow("has not initialized");
   const scan = (processId: string) => adoptInProgressDurableGamesOnStartup(db, { gameId, processId, start: async () => {} });
   expect((await scan("worker-a")).adopted).toEqual([]);
   await expect(claimPuzzler(db, gameId, {})).rejects.toThrow("no accepted execution request");
   const oldUrl = process.env.HOUSE_GAME_LAUNCH_QUEUE_URL;
   const phases: string[] = [];
+  let revokeBeforeCommit = true;
   try {
     process.env.HOUSE_GAME_LAUNCH_QUEUE_URL = "https://sqs.example.test/game-launch";
     setCloudJobTransportForTests({ async send({ body }) {
@@ -119,6 +125,7 @@ test("Puzzler admits the same durable match for the local scanner and the exact 
       expect(message.trigger).toBe("exact_launch");
       const [game] = await db.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, gameId));
       phases.push(message.phase + "/" + game!.status);
+      if (revokeBeforeCommit) await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, operator));
       return { messageId: String(phases.length) };
     } });
     await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, operator));
@@ -126,8 +133,15 @@ test("Puzzler admits the same durable match for the local scanner and the exact 
     await grantTestAuthority(db, operator, ["manage_competitions"]);
     await expect(startOperatorPuzzlerMatch(db, gameId, "models", "ungranted")).rejects.toMatchObject({ status: 403 });
     expect(phases).toEqual([]);
+    // A delayed pre-commit hint cannot start a match after authority was revoked.
+    await expect(startOperatorPuzzlerMatch(db, gameId, "models", operator)).rejects.toMatchObject({ status: 403 });
+    expect(phases).toEqual(["pre_commit/waiting"]);
+    expect((await scan("worker-a")).adopted).toEqual([]);
+    await expect(claimPuzzler(db, gameId, {})).rejects.toThrow("no accepted execution request");
+    revokeBeforeCommit = false;
+    await grantTestAuthority(db, operator, ["manage_competitions"]);
     await expect(startOperatorPuzzlerMatch(db, gameId, "models", operator)).resolves.toEqual({ gameId, status: "running" });
-    expect(phases).toEqual(["pre_commit/waiting", "committed/in_progress"]);
+    expect(phases).toEqual(["pre_commit/waiting", "pre_commit/waiting", "committed/in_progress"]);
     // Revoking the operator prevents new requests, but the admitted match still recovers.
     await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, operator));
     expect(isPuzzlerRunning(gameId)).toBe(false);
@@ -151,6 +165,25 @@ test("Puzzler admits the same durable match for the local scanner and the exact 
   }
 });
 
+test("Puzzler initializes once after an owner is lost before the first accepted event", async () => {
+  const db = await setupTestDB();
+  setCloudJobTransportForTests({ async send() { return { messageId: "test" }; } });
+  const { gameId, owner, checkpoint } = await createPlaytestFixture(db);
+  await startOperatorPuzzlerMatch(db, gameId, "models", owner);
+  const stale = await claimPuzzler(db, gameId, {});
+  await db.update(schema.gameRunOwners).set({ expiresAt: new Date(0).toISOString() }).where(eq(schema.gameRunOwners.ownerEpoch, stale));
+  const current = await claimPuzzler(db, gameId, {});
+  const initialize = (epoch: string) => commit(db, gameId, epoch, 0, checkpoint, { kind: "initialized" });
+  await expect(initialize(stale)).rejects.toThrow("owner lease lost");
+  await expect(commit(db, gameId, current, 0, checkpoint, { kind: "domain" })).rejects.toThrow("first Puzzler event");
+  await initialize(current);
+  await expect(initialize(current)).rejects.toThrow("accepted head changed");
+  await expect(commit(db, gameId, current, 1, checkpoint, { kind: "initialized" })).rejects.toThrow("first Puzzler event");
+  expect((await loadPackageMatch(db, gameId)).row.head).toBe(1);
+  expect(await db.select().from(schema.puzzlerEvents)).toHaveLength(1);
+  expect(await db.select().from(schema.providerCallAttempts)).toHaveLength(0);
+});
+
 test("old scripted runs cannot resume through an operator request or worker adoption", async () => {
   const db = await setupTestDB();
   const { gameId, owner: operator } = await createPlaytestFixture(db);
@@ -163,6 +196,6 @@ test("old scripted runs cannot resume through an operator request or worker adop
   await expect(claimPuzzler(db, gameId, { processId: "legacy-adoption" })).rejects.toThrow("model execution policy");
   expect(await db.select().from(schema.gameRunOwners)).toHaveLength(0);
   expect(await db.select().from(schema.providerCallAttempts)).toHaveLength(0);
-  expect(await db.select().from(schema.puzzlerEvents)).toHaveLength(1);
+  expect(await db.select().from(schema.puzzlerEvents)).toHaveLength(0);
   expect((await db.select().from(schema.games).where(eq(schema.games.id, gameId)))[0]?.config).toBe(config);
 });

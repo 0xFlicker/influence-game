@@ -85,16 +85,26 @@ export async function callPackage<T>(artifact: BuiltCompetitionPackage, operatio
   return output as T;
 }
 
-export async function loadPackageMatch(db: DB, gameId: string, frozen?: PackageMatchInput) {
+export async function loadPackageAdmission(db: DB, gameId: string, frozen?: PackageMatchInput) {
   const [row] = await db.select().from(schema.puzzlerMatches).where(eq(schema.puzzlerMatches.gameId, gameId));
   if (!row) throw new PuzzlerError("Puzzler match not found", 404);
   const input = frozen ?? await readJson(row.input) as PackageMatchInput;
   if (input.sdk !== 3) throw new PuzzlerError("Puzzler version retired", 404);
+  if (canonicalDigest({ versionDigest: row.versionDigest, input }) !== row.requestHash
+    || canonicalDigest(input.initialize.commission) !== row.commissionHash) throw new Error("Frozen Puzzler input identity mismatch");
+  if (row.head === 0 && (row.status === "completed" || row.headHash !== puzzlerGenesis || canonicalDigest(row.checkpoint) !== canonicalDigest(row.input))) {
+    throw new Error("Invalid Puzzler admission checkpoint");
+  }
+  return { row, input };
+}
+
+export async function loadPackageMatch(db: DB, gameId: string, frozen?: PackageMatchInput) {
+  const { row, input } = await loadPackageAdmission(db, gameId, frozen);
+  if (row.head === 0) throw new PuzzlerError("The worker has not initialized this match yet");
   const [head] = await db.select().from(schema.puzzlerEvents).where(and(eq(schema.puzzlerEvents.gameId, gameId), eq(schema.puzzlerEvents.sequence, row.head)));
   if (!head || head.eventHash !== row.headHash || canonicalDigest(head.checkpoint) !== canonicalDigest(row.checkpoint)) throw new Error("Puzzler checkpoint is not bound to the accepted head");
   const { checkpoint } = await readPackageEvent(head);
-  if (canonicalDigest({ versionDigest: row.versionDigest, input }) !== row.requestHash
-    || canonicalDigest(input.initialize.commission) !== row.commissionHash || canonicalDigest(checkpoint.rule.commission) !== row.commissionHash
+  if (canonicalDigest(checkpoint.rule.commission) !== row.commissionHash
     || canonicalDigest(checkpoint.rule.roster) !== canonicalDigest(input.initialize.roster)) throw new Error("Frozen Puzzler input identity mismatch");
   assertDirectorState(checkpoint.director);
   return { row, input, checkpoint };
@@ -106,25 +116,43 @@ export async function readPackageEvent(event: typeof schema.puzzlerEvents.$infer
   return { body, checkpoint };
 }
 
-export async function createPackageMatch(db: DrizzleDB, ownerId: string, requestId: string, artifact: BuiltCompetitionPackage, input: PackageMatchInput) {
-  const versionDigest = artifact.packageDigest;
-  const [prior] = await db.select().from(schema.puzzlerMatches).where(and(eq(schema.puzzlerMatches.ownerId, ownerId), eq(schema.puzzlerMatches.requestId, requestId)));
-  if (prior) {
-    if (prior.requestHash !== canonicalDigest({ versionDigest, input })) throw new PuzzlerError("Request ID has different frozen inputs");
-    return prior.gameId;
-  }
-  const { game } = sceneManifest(artifact.manifest);
+function validatePackageSetup(manifest: CompetitionManifest, input: PackageMatchInput) {
+  const { game } = sceneManifest(manifest);
   const { roster, commission, config } = input.initialize;
   validateCommission(commission, roster);
   if (roster.length !== game.seatCount || canonicalDigest(input.seats.map(seat => seat.id)) !== canonicalDigest(roster)
     || commission.criteriaId !== game.criteriaId || commission.tiePolicyId !== game.tiePolicyId
     || canonicalDigest(config) !== canonicalDigest(game.config)) throw new PuzzlerError("Match inputs differ from the frozen competition", 400);
+}
+
+/** Gateway admission needs only the pinned manifest. No executable files or VM. */
+export async function createPackageMatch(db: DrizzleDB, ownerId: string, requestId: string,
+  artifact: Pick<BuiltCompetitionPackage, "packageDigest" | "manifest">, input: PackageMatchInput) {
+  if (packageDigest(artifact.manifest) !== artifact.packageDigest) throw new Error("Stored competition manifest identity mismatch");
+  validatePackageSetup(artifact.manifest, input);
+  return persistNewPuzzlerMatch(db, ownerId, requestId, artifact.packageDigest, input);
+}
+
+/** No contestant can act before the first worker has replay-checked setup and
+ * committed it under the same ownership fence as every later transition. */
+export async function initializePackageMatch(run: PackageRun) {
+  const { db, gameId, input, epoch, artifact, signal } = run;
+  signal.throwIfAborted();
+  const match = await db.transaction(tx => fence(tx, gameId, epoch, 0));
+  if (match.versionDigest !== artifact.packageDigest || canonicalDigest({ versionDigest: match.versionDigest, input }) !== match.requestHash) {
+    throw new Error("Game initialization input changed");
+  }
+  validatePackageSetup(artifact.manifest, input);
+  const { roster, commission } = input.initialize;
   const proposed = await callPackage<PackageTransition>(artifact, "initialize", input.initialize);
   const replay = await callPackage<{ state: unknown }>(artifact, "replay", { events: proposed.events });
   if (canonicalDigest(replay.state) !== canonicalDigest(proposed.state)) throw new Error("Package initialization does not replay");
-  return await persistNewPuzzlerMatch(db, ownerId, requestId, versionDigest, input, {
+  signal.throwIfAborted();
+  await commit(db, gameId, epoch, 0, {
     rule: { packageState: proposed.state, commission, roster, revision: 1 }, director: createDirector(roster), phase: null, startedPhases: [],
-  }, { kind: "initialized", events: proposed.events });
+  }, { kind: "initialized", events: proposed.events }, undefined, frozen => {
+    if (canonicalDigest(frozen) !== canonicalDigest(input)) throw new Error("Game initialization input changed");
+  });
 }
 
 type WireNext = Exclude<PackageNext, { kind: "decision" }> | { kind: "decision"; actorId: string; opportunityId: string; actionSchema: string; instructions: string; tools?: { id: string; label: string; inputSchema: string }[] };
@@ -335,6 +363,7 @@ export async function verifyPackageHistory(run: PackageRun) {
     run.signal.throwIfAborted();
     const { body, checkpoint: saved } = await readPackageEvent(record);
     if (record.sequence !== ++sequence || record.priorHash !== hash) throw new Error("Package history is not contiguous");
+    if ((sequence === 1) !== (body.kind === "initialized")) throw new Error("Package history does not start with a single initialization");
     hash = record.eventHash;
     if (body.kind === "initialized" || body.kind === "domain") {
       domain.push(...body.events);

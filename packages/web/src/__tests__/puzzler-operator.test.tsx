@@ -6,7 +6,7 @@ import { AdminSessionProvider } from "../app/admin/admin-session";
 import { PuzzlerAdmin } from "../components/games/puzzler/puzzler-admin";
 import { setApiBase } from "../lib/api";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
-import type { PuzzlerVersion } from "../lib/puzzler-api";
+import { importPuzzlerPackage, type PuzzlerVersion } from "../lib/puzzler-api";
 
 const originalFetch = globalThis.fetch;
 const globals = ["window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node", "Event", "CustomEvent"] as const;
@@ -119,7 +119,8 @@ test("rules checks create no matches, a paid playtest uses checked stakes, and r
   const release = await view.findByRole("button", { name: "Release game version" });
   expect(view.getAllByRole("link", { name: "Watch" }).map(link => link.getAttribute("href"))).toContain("/games/real");
   expect(view.getAllByRole("link", { name: "Results" }).map(link => link.getAttribute("href"))).toContain("/games/real/results");
-  expect(view.queryByRole("link", { name: /Open Source and Selected cut/ })).toBeNull();
+  expect(view.getAllByRole("link", { name: "Edit presentation" }).map(link => link.getAttribute("href"))).toContain("/admin/puzzler/editor/real");
+  expect(view.queryByRole("link", { name: /Open (Source and Selected cut|Studio)/ })).toBeNull();
   expect(posts).toHaveLength(3);
   expect(posts[1]).toMatchObject({ path: api + "/matches", body: { qualification: true, maxProviderCostUsd: 1.5,
     versionDigest: "night", commission: { outcome: version.checkedOutcome },
@@ -205,6 +206,55 @@ test("an operator imports and exports a binary ZIP without starting a game", asy
   expect(view.queryByRole("alert")).toBeNull();
 });
 
+test("large plugin ZIPs upload directly with matching metadata and no House credentials", async () => {
+  const file = new File([new Uint8Array(4 * 1024 * 1024 + 1)], "large.zip", {type: "application/zip"});
+  const signed = "https://storage.example/fixture?temporary=private";
+  const paths: string[] = [], metadata: unknown[] = [];
+  const headers = {"Content-Type": "application/zip", "x-amz-checksum-sha256": "fixture"};
+  const job = {id: "import", stage: "queued", kind: "install", sourceDigest: "source", gameId: null, versionDigest: null, error: null} as const;
+  let put: RequestInit | undefined;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, options?: RequestInit) => {
+    const path = String(input);
+    paths.push(path);
+    if (path === signed) {
+      put = options;
+      return new Response(null);
+    }
+    metadata.push(JSON.parse(String(options?.body)));
+    return path === api + "/packages/upload" ? Response.json({uploadUrl: signed, headers}) : Response.json(job);
+  }, {preconnect: originalFetch.preconnect}) as typeof fetch;
+  expect(await importPuzzlerPackage(file)).toEqual(job);
+  expect(paths).toEqual([api + "/packages/upload", signed, api + "/packages/import-staged"]);
+  expect(metadata).toEqual(Array(2).fill({byteLength: file.size, sha256: new Bun.CryptoHasher("sha256").update(await file.bytes()).digest("hex")}));
+  expect(put?.headers).toEqual(headers);
+  expect(put?.body).toBe(file);
+  expect(put).toMatchObject({method: "PUT", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer"});
+});
+
+test("an oversized, interrupted or failed upload never installs a partial file or exposes a signed URL", async () => {
+  const large = new File([new Uint8Array(8 * 1024 * 1024)], "large.zip");
+  const oversized = new File([large, "!"], "oversized.zip");
+  const signed = "https://storage.example/fixture?temporary=private";
+  const controller = new AbortController();
+  let attempted = 0;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL) => {
+    const path = String(input);
+    attempted++;
+    if (path === api + "/packages/upload") return Response.json({uploadUrl: signed, headers: {}});
+    if (path !== signed) throw new Error("Unexpected installation attempt");
+    if (attempted === 2) throw new Error(signed);
+    if (attempted === 4) return new Response(signed, {status: 403});
+    controller.abort();
+    return new Response(null);
+  }, {preconnect: originalFetch.preconnect}) as typeof fetch;
+  await expect(importPuzzlerPackage(oversized)).rejects.toThrow("Choose a plugin ZIP up to 8 MiB.");
+  expect(attempted).toBe(0);
+  await expect(importPuzzlerPackage(large)).rejects.toThrow(/^Plugin upload interrupted\. Select the ZIP again to retry\.$/);
+  await expect(importPuzzlerPackage(large)).rejects.toThrow(/^Plugin upload failed\. Select the ZIP again to retry\.$/);
+  await expect(importPuzzlerPackage(large, controller.signal)).rejects.toThrow();
+  expect(attempted).toBe(6);
+});
+
 test("after reloading, interrupted matches resume with their original ID", async () => {
   const requests: string[] = [];
   const view = mount((path, method) => {
@@ -275,6 +325,68 @@ const build = {
   attempt: 0, maxBuildAttempts: 2, estimatedCostUsd: 0, unpricedAttempts: 0,
 };
 const builds = { available: true, model: "builder-model" };
+
+test("new games can use released examples while the rules remain independent", async () => {
+  const requests: unknown[] = [];
+  version.status = "qualified";
+  const view = mount((path, method, body) => {
+    if (path === api + "/library") return { versions: [version, {...version, digest: "draft", title: "Draft", status: "candidate"}] };
+    if (path === buildPath && method === "POST") { requests.push(body); return build; }
+    if (path === buildPath + "/new") return build;
+  });
+  fireEvent.click(await view.findByText("Create game"));
+  change(await view.findByLabelText("Game prompt"), build.brief);
+  const example = await view.findByLabelText("Reference game (optional)");
+  expect(within(example).getAllByRole("option").map(o => o.textContent)).toEqual(["No reference", "Night Ferry v1 · 3 players"]);
+  change(example, "night");
+  fireEvent.click(view.getByText("Build game"));
+  await view.findByText("Designing rules");
+  expect(requests[0]).toMatchObject({ brief: build.brief, referenceVersionDigest: "night" });
+  expect(requests[0]).not.toHaveProperty("baseVersionDigest");
+});
+
+test("inspect changes and resume a failed build from an earlier submission exactly once", async () => {
+  const requests: unknown[] = [];
+  const failed = {...build, stage: "needs_revision", attempt: 2};
+  const path = buildPath + "/new/checkpoints";
+  const edited = {...build, id: "repair", stage: "authoring", resume: {buildId: failed.id, attempt: 1, feedback: "Check tied scores."}};
+  const view = mount((url, method, body) => {
+    if (url === buildPath) return {...builds, builds: requests.length > 1 ? [edited, failed] : [failed]};
+    if (url === buildPath + "/repair") return edited;
+    if (url === path) return {checkpoints: [
+      {attempt: 1, createdAt: build.createdAt, files: ["main.ts", "removed.ts"], changes: {added: ["main.ts", "removed.ts"], changed: [], removed: []}},
+      {attempt: 2, createdAt: build.createdAt, files: ["main.ts"], changes: {added: [], changed: ["main.ts"], removed: ["removed.ts"]}},
+    ]};
+    if (url === path + "/1") return {files: [{path: "main.ts", content: "before\n"}, {path: "removed.ts", content: "removed\n"}]};
+    if (url === path + "/2") return {files: [{path: "main.ts", content: "after\n"}]};
+    if (method === "POST") {
+      requests.push({url, body});
+      if (requests.length === 1) throw new Error("Interrupted");
+      return edited;
+    }
+  });
+  change(await view.findByLabelText("My builds"), failed.id);
+  fireEvent.click(await view.findByText("Inspect saved submissions"));
+  expect((await view.findByLabelText("Submission source")).textContent).toBe("− before\n+ after\n");
+  change(view.getByLabelText("Source file"), "removed.ts");
+  expect(view.getByLabelText("Submission source").textContent).toBe("− removed\n");
+  change(view.getByLabelText("Saved submission"), "1");
+  await waitFor(() => expect(view.getByLabelText("Submission source").textContent).toBe("before\n"));
+  expect(requests).toHaveLength(0);
+  change(view.getByLabelText("Repair instructions (optional)"), "Check tied scores.");
+  change(view.getByLabelText("Build budget · USD"), "1.50");
+  change(view.getByLabelText("Max submissions"), "3");
+  fireEvent.click(view.getByText("Resume from submission 1"));
+  fireEvent.click(await view.findByText("Retry same request"));
+  await view.findByText("Codex is building the game");
+  fireEvent.click(view.getByText("Resumed from submission 1"));
+  expect(view.getByText("Check tied scores.")).toBeTruthy();
+  expect(requests).toHaveLength(2);
+  expect(requests[0]).toEqual({url: path + "/1/resume", body: {
+    requestId: expect.any(String), maxBuildAttempts: 3, maxBuildCostUsd: 1.5, feedback: "Check tied scores.",
+  }});
+  expect(requests[1]).toEqual(requests[0]);
+});
 
 test("prompt to reviewed candidate keeps building separate from paid play", async () => {
   const requests: unknown[] = [];
@@ -443,6 +555,7 @@ test("reload finds active work, allows cancellation and leaves imports available
 test("a reviewed revision compares previous rules and test coverage without submitting work", async () => {
   const ready = { ...build, title: "Night Ferry", stage: "review_ready", versionDigest: "night2", baseVersionDigest: version.digest,
     rules: ["Passengers vote.", "Cargo breaks ties."],
+    checks: [{id: "ballot", rules: ["Each passenger has one vote."], steps: ["initialize", "propose", "result"]}],
     changes: { rules: [
       {before: "The captain votes.", after: "Passengers vote."}, {before: "Draw a captain."}, {after: "Cargo breaks ties."},
     ], checks: { added: ["tie-by-cargo"], changed: ["ballot"], removed: ["captain-draw"] } } };
@@ -463,6 +576,9 @@ test("a reviewed revision compares previous rules and test coverage without subm
   expect(view.getByText("Tests added").parentElement?.textContent).toContain("tie-by-cargo");
   expect(view.getByText("Tests changed").parentElement?.textContent).toContain("ballot");
   expect(view.getByText("Tests removed").parentElement?.textContent).toContain("captain-draw");
+  fireEvent.click(view.getByText("Independent checks · 1"));
+  expect(view.getByText("Each passenger has one vote.")).toBeTruthy();
+  expect(view.getByText("initialize → propose → result")).toBeTruthy();
   expect(posts).toEqual([]);
 });
 

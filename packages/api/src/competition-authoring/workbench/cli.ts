@@ -1,8 +1,10 @@
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { SceneRecipe } from "@influence/engine/competitions/scene";
+import type { PresenterExample } from "../../services/competitions/authoring/codex-workspace";
 import { sdkReferences } from "./sdk-macro" with { type: "macro" };
 import { openWorkspace, operationName, scaffoldWorkspace } from "./workspace";
-import { runScenario } from "./scenario";
+import { previewScene, runScenario } from "./scenario";
 
 const sdk = sdkReferences();
 const help = `Run from the directory containing brief.json.
@@ -14,6 +16,7 @@ const help = `Run from the directory containing brief.json.
   house test [scenario.json ...]                Run scenarios, default tests/*.json
   house inspect <scenario.json|->               Print a scenario's state, next step, prompt and scenes
   house scenes [scenario.json|-]                Print the ordered preview scenes
+  house example                                 Present the selected recording input in a presentation edit
   house preview scenes.json picture.png [width] [height] [page]
   house submit                                  Check and write outputs/draft.json
 See .agents/skills/build-house-competition/SKILL.md for examples.`;
@@ -40,6 +43,11 @@ async function command([name, ...args]: string[]) {
     return;
   }
   const workspace = await openWorkspace(root);
+  if (name === "example") {
+    const { request, speech, result } = await readJson("example.json") as PresenterExample;
+    const scenes = await workspace.invoke<SceneRecipe[]>("present", request);
+    return scenes.map(scene => previewScene(workspace, scene, speech, result));
+  }
   if (name === "submit") {
     await runScenario(workspace, { steps: [] });
     await mkdir("outputs", { recursive: true });

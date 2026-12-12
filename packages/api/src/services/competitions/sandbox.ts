@@ -48,9 +48,24 @@ export async function runCompetitionOperation(input: RuntimeInvocation): Promise
   const bundle = await readFile(join(directory, file.path));
   if (byteDigest(bundle) !== file.sha256) throw new SandboxPackageError("Competition operation bundle integrity failure");
 
+  return invokeGuest(input, request, bundle.toString("utf8"));
+}
+
+/** Only the presentation entry can be replaced. The installed package owns the
+ * schema, request validation and every other operation, including observe. */
+export async function runPresenter(artifact: BuiltCompetitionPackage, source: string, body: unknown) {
+  const input: RuntimeInvocation = { package: artifact, operation: "present", body };
+  const request = makeRequest(artifact.packageDigest, "present", body, randomUUID());
+  validateRequest(request, "present", artifact.manifest.contracts.present);
+  return (await invokeGuest(input, request, source)).output;
+}
+async function invokeGuest(input: RuntimeInvocation, request: RequestEnvelope, bundle: string): Promise<RuntimeInvocationResult> {
+  const { manifest, packageDigest: digest } = input.package;
+  const role = roleForOperation(input.operation);
+  const contract = manifest.contracts[input.operation];
   // Guest exceptions may mention hidden information. The host supplies all
   // correlation fields and error text, then validates the full response.
-  const text = await evaluatePlugin(bundle.toString("utf8"), `
+  const text = await evaluatePlugin(bundle, `
     const op = plugin.operations[input.operation];
     if (plugin.role !== input.role || sdk.default["competitions/schemas"].canonicalDigest({
       inputSchema: op.inputSchema, outputSchema: op.outputSchema

@@ -6,7 +6,7 @@ import type { PuzzlerSource } from "../../../lib/puzzler-api";
 import { resolveApiUrl } from "../../../lib/api";
 import { puzzlerRendererPath } from "../../../lib/puzzler-replay-paths";
 import { loadPuzzlerRenderer, type PuzzlerRenderer } from "./load-renderer";
-import { PuzzlerMovie } from "./puzzler-movie";
+import { PuzzlerMovie, type PuzzlerMovieProps } from "./puzzler-movie";
 import {WatchTransport} from "../../watch/watch-transport";
 import {usePlayerFullscreen} from "../../watch/use-player-fullscreen";
 import {useWatchKeyboard} from "../../watch/use-watch-keyboard";
@@ -16,7 +16,9 @@ import type { SceneTimeline } from "./scene-timing";
 // Preserve exact movie-frame boundaries after the millisecond round trip.
 const startFrame = (milliseconds: number) => Math.ceil(milliseconds * .03 - 1e-7);
 
-function ControlledPuzzler({timeline, inputProps, playerRef, controls}: {timeline: SceneTimeline; inputProps: {source: PuzzlerSource; rendererUrl: string; rendererDigest: string}; playerRef?: Ref<PlayerRef>; controls: boolean}) {
+function ControlledPuzzler({timeline, inputProps, playerRef, controls, initialFrame}: {
+  timeline: SceneTimeline; inputProps: PuzzlerMovieProps; playerRef?: Ref<PlayerRef>; controls: boolean; initialFrame: number;
+}) {
   const frame = useRef<HTMLDivElement>(null), fullscreen = usePlayerFullscreen(frame);
   const player = useRef<PlayerRef | null>(null), ref = useMergeRefs([player, playerRef]);
   const [playing, setPlaying] = useState(false), [muted, setMuted] = useState(false), [speed, setSpeed] = useState(1), [cursor, setCursor] = useState(0), [ended, setEnded] = useState(false);
@@ -54,7 +56,7 @@ function ControlledPuzzler({timeline, inputProps, playerRef, controls}: {timelin
   useWatchKeyboard({toggle, advance, back, previousChapter: () => adjacent(-1), nextChapter: () => adjacent(1), speed: setSpeed}, controls);
   return <div ref={frame} data-puzzler-player data-player-fullscreen={fullscreen.fullscreen || undefined} data-player-theater={fullscreen.theater || undefined} className="min-w-0 bg-black text-white" style={{display: "flex", flexDirection: "column", ...(fullscreen.expanded ? {position: "fixed", inset: 0, width: "100vw", height: "100dvh", maxWidth: "none", maxHeight: "none", margin: 0, padding: 0, border: 0, zIndex: 1000} : {})}}>
     <div data-puzzler-picture onClick={controls ? advance : undefined} style={{minHeight: 0, ...(fullscreen.expanded ? {flex: "1 1 auto"} : {})}}>
-      <Player ref={ref} component={PuzzlerMovie} inputProps={inputProps} compositionWidth={timeline.width} compositionHeight={timeline.height} fps={30} durationInFrames={frameCount} controls={false} clickToPlay={false} moveToBeginningWhenEnded={false} playbackRate={speed} style={{width: "100%", ...(fullscreen.expanded ? {height: "100%"} : {aspectRatio: `${timeline.width}/${timeline.height}`})}} acknowledgeRemotionLicense />
+      <Player ref={ref} component={PuzzlerMovie} inputProps={inputProps} compositionWidth={timeline.width} compositionHeight={timeline.height} fps={30} durationInFrames={frameCount} initialFrame={Math.min(initialFrame, frameCount - 1)} controls={false} clickToPlay={false} moveToBeginningWhenEnded={false} playbackRate={speed} style={{width: "100%", ...(fullscreen.expanded ? {height: "100%"} : {aspectRatio: `${timeline.width}/${timeline.height}`})}} acknowledgeRemotionLicense />
     </div>
     {controls && <div data-replay-controls style={{flexShrink: 0}} className="border-t border-white/10 bg-black/90 px-1 py-2 sm:px-3">
       <WatchTransport theater={fullscreen.theater} theaterButton={fullscreen.theaterButton} toggleTheater={fullscreen.toggleTheater} fullscreen={fullscreen.fullscreen} fullscreenButton={fullscreen.button} toggleFullscreen={fullscreen.toggle} fullscreenError={fullscreen.error}
@@ -64,7 +66,11 @@ function ControlledPuzzler({timeline, inputProps, playerRef, controls}: {timelin
   </div>;
 }
 
-export function PuzzlerPlayer({ source, selectedIds, width: requestedWidth, height: requestedHeight, playerRef, controls = true, onGeometry }: { source: PuzzlerSource; selectedIds?: string[]; width?: number; height?: number; playerRef?: Ref<PlayerRef>; controls?: boolean; onGeometry?: (geometry: { width: number; height: number }) => void }) {
+export function PuzzlerPlayer({ source, selectedIds, width: requestedWidth, height: requestedHeight, playerRef, controls = true, onGeometry, onMoment, initialFrame = 0 }: {
+  source: PuzzlerSource; selectedIds?: string[]; width?: number; height?: number; playerRef?: Ref<PlayerRef>; controls?: boolean;
+  onGeometry?: (geometry: { width: number; height: number }) => void;
+  onMoment?: PuzzlerMovieProps["onMoment"]; initialFrame?: number;
+}) {
   const container = useRef<HTMLDivElement>(null);
   const [geometry, setGeometry] = useState({ width: 1280, height: 720 });
   useEffect(() => {
@@ -92,7 +98,7 @@ export function PuzzlerPlayer({ source, selectedIds, width: requestedWidth, heig
   }, [rendererUrl, source.rendererDigest, identity]);
   const cutSource = useMemo(() => selectedIds ? { ...source, moments: source.moments.filter(moment => selectedIds.includes(moment.id)) } : source, [source, selectedIds]);
   const timeline = useMemo(() => renderer && renderer.preparePuzzlerTimeline(cutSource, width, height), [renderer, cutSource, width, height]);
-  const inputProps = useMemo(() => ({ source: cutSource, rendererUrl, rendererDigest: source.rendererDigest }), [cutSource, source.rendererDigest, rendererUrl]);
-  const content = error ? <p role="alert" className="p-6 text-red-200">{error}</p> : !timeline ? <p role="status" className="p-6 text-white/60">Preparing the saved game picture…</p> : !timeline.pages.length ? <p className="p-6 text-white/60">Choose at least one accepted moment to preview.</p> : <ControlledPuzzler key={`${source.sourceDigest}:${selectedIds?.join(",") ?? "all"}`} timeline={timeline} inputProps={inputProps} playerRef={playerRef} controls={controls} />;
+  const inputProps = useMemo(() => ({ source: cutSource, rendererUrl, rendererDigest: source.rendererDigest, onMoment }), [cutSource, source.rendererDigest, rendererUrl, onMoment]);
+  const content = error ? <p role="alert" className="p-6 text-red-200">{error}</p> : !timeline ? <p role="status" className="p-6 text-white/60">Preparing the saved game picture…</p> : !timeline.pages.length ? <p className="p-6 text-white/60">Choose at least one accepted moment to preview.</p> : <ControlledPuzzler key={`${source.sourceDigest}:${selectedIds?.join(",") ?? "all"}`} timeline={timeline} inputProps={inputProps} playerRef={playerRef} controls={controls} initialFrame={initialFrame} />;
   return <div ref={container} className="w-full">{content}</div>;
 }

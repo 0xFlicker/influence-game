@@ -62,7 +62,7 @@ test("championship navigation uses its explicit permission", () => {
 test("Puzzler requires current access and production additionally requires a Producer role", () => {
   const producer = { roles: ["producer"], permissions: [], puzzlerAllowed: true };
   const puzzlemaster = { roles: ["puzzlemaster"], permissions: ["manage_competitions"], puzzlerAllowed: true };
-  for (const path of ["/admin/puzzler", "/admin/puzzler/"]) {
+  for (const path of ["/admin/puzzler", "/admin/puzzler/", "/admin/puzzler/editor/game"]) {
     expect(permitsAdminEntry(adminRoute(path)!, producer)).toBe(false);
     expect(permitsAdminEntry(adminRoute(path)!, puzzlemaster)).toBe(true);
     expect(permitsAdminEntry(adminRoute(path)!, { ...puzzlemaster, puzzlerAllowed: false })).toBe(false);

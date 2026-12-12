@@ -1,10 +1,58 @@
 import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { puzzlerSceneFixture } from "../../../scripts/puzzler-scene-fixture";
+import { SceneStage } from "./scene-stage";
 import { prepareSceneTimeline, sampleScene, sceneConversationCaption } from "./scene-timing";
 
 const source = puzzlerSceneFixture();
 
 describe("shared Puzzler scenes", () => {
+  test("a title edit changes the visible play while retaining actor, assignment, action and board", () => {
+    const actor = source.seats[1]!;
+    const scene = {
+      kind: "play" as const, actorId: actor.id, playerLabels: [{playerId: actor.id, label: "Seeker"}],
+      action: "Choose", text: "The key was behind Moon.",
+      main: {kind: "zones" as const, zones: ["Sun", "Moon", "Star"].map(label => ({label, entries: []}))},
+    };
+    const id = "event-8-1";
+    for (const [width, height] of [[240,200],[316,674],[420,360],[1280,720]] as const) {
+      for (const title of ["The doors open", "The Seeker chooses"]) {
+        const moment = {id, ordinal: 2, scene: {...scene, title}};
+        const match = {...source, moments: [source.moments[0]!, moment]};
+        const timeline = prepareSceneTimeline(match, width, height, [id]);
+        const full = prepareSceneTimeline(match, width, height);
+        if (width >= 316) expect(timeline.pages).toHaveLength(1);
+        for (const page of timeline.pages.toReversed()) {
+          expect(page).toMatchObject({playTitle: title, focusId: actor.id, title: "Briar · Seeker", kicker: "Choose"});
+          const elapsedMs = page.startMs + 1;
+          const picture = renderToStaticMarkup(createElement(SceneStage, {timeline, elapsedMs}));
+          for (const text of [title, "Briar · Seeker", "Choose"]) expect(picture).toContain(">" + text + "<");
+          expect(page.board?.kind).toBe("zones");
+          const start = full.pages.find(item => item.momentId === id)!.startMs;
+          expect(sampleScene(full, start + elapsedMs).page?.playTitle).toBe(title);
+        }
+      }
+    }
+    for (const title of [actor.name, "Seeker", "Briar · Seeker", "choose", scene.text]) {
+      const match = {...source, moments: [{id, ordinal: 1, scene: {...scene, title}}]};
+      expect(prepareSceneTimeline(match, 640, 360).pages[0]!.playTitle).toBeUndefined();
+    }
+  });
+
+  test("long play titles paginate on the sampled clock without displacing board or actor", () => {
+    const move = source.moments.find(m => m.id === "wall-move")!;
+    const title = "The final route through the long corridor to the far side of the board";
+    const timeline = prepareSceneTimeline({...source, moments: [{...move, scene: {...move.scene, title}}]}, 316, 674);
+    expect(timeline.pages.length).toBeGreaterThan(1);
+    expect(timeline.pages.map(page => page.playTitle).join("")).toBe(title);
+    for (const page of timeline.pages.toReversed()) {
+      expect(page.title).toBe("Dara");
+      expect(page.board?.kind).toBe("grid");
+      expect(sampleScene(timeline, page.startMs + 1).page?.playTitle).toBe(page.playTitle);
+    }
+  });
+
   test("joins assignments by seat on the first rules page and keeps them scoped to each selected moment", () => {
     const rules = source.moments[0]!;
     const play = source.moments.find(moment => moment.id === "wall-move")!;

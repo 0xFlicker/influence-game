@@ -6,9 +6,11 @@ import { outcomeRequirementSchema } from "@influence/engine/competitions/result"
 import { canonicalDigest, digestSchema, objectSchema } from "@influence/engine/competitions/schemas";
 import { schema, type DrizzleDB } from "../../../db";
 import { assertCompetitionOperator } from "../../puzzler/access";
+import { latestPublication } from "../../puzzler/presentation-index";
+import { presenterDraft, presenterFile, versionSource } from "../../puzzler/presenters";
 import { decodePuzzlerRequest } from "../../puzzler/operations";
 import { PuzzlerError } from "../../puzzler/journal";
-import { fireAndForgetAsyncJob } from "../../cloud-job-dispatcher";
+import { schedulePuzzlerJob } from "../../cloud-job-dispatcher";
 import { mapPayloadBatch, readJson, storeJson, type StoredPayload } from "../../payload-storage";
 import type { PortablePackage } from "../portable-package";
 import { installedPortablePackage } from "../portable-jobs";
@@ -25,19 +27,25 @@ export const activeBuild = inArray(builds.stage, [...active]);
 export const claimable = and(activeBuild, or(isNull(builds.ownerEpoch), lte(builds.leaseExpiresAt, sql`now()`)));
 export const lease = sql`now() + interval '120 seconds'`;
 
-interface BuildRequest extends AuthorBrief {
+export interface BuildRequest extends AuthorBrief {
   requestId: string;
   maxBuildAttempts: number;
   maxBuildCostUsd?: number;
   baseVersionDigest?: string;
+  referenceVersionDigest?: string;
+  resume?: { buildId: string; attempt: number; feedback?: string };
 }
-const requestSchema = objectSchema({
+export const buildControls = {
   requestId: { type: "string", minLength: 1, maxLength: 120 },
+  maxBuildAttempts: { type: "integer", minimum: 1, maximum: 3 },
+  maxBuildCostUsd: { type: "number", exclusiveMinimum: 0 },
+};
+const requestSchema = objectSchema({
+  ...buildControls,
   brief: { type: "string", minLength: 1, maxLength: 8000 }, seatCount: competitionSeatCount,
   outcome: outcomeRequirementSchema, backgroundId: { enum: competitionBackgrounds.map(room => room.id) },
-  maxBuildAttempts: { type: "integer", minimum: 1, maximum: 3 },
-  maxBuildCostUsd: { type: "number", exclusiveMinimum: 0 }, baseVersionDigest: digestSchema,
-}, ["maxBuildCostUsd", "baseVersionDigest"]);
+  baseVersionDigest: digestSchema, referenceVersionDigest: digestSchema,
+}, ["maxBuildCostUsd", "baseVersionDigest", "referenceVersionDigest"]);
 
 export function revisionChanges(base: PortablePackage, design: CompetitionDesign, audit: CompetitionDesignAudit) {
   const previous = new Map(base.design.rules.map(rule => [rule.id, rule.text]));
@@ -65,6 +73,8 @@ export interface BuildCheckpoint {
   design?: StoredPayload<CompetitionDesign>;
   audit?: StoredPayload<CompetitionDesignAudit>;
   draft?: StoredPayload<SourceDraft>;
+  initialDraft?: StoredPayload<SourceDraft>;
+  reference?: StoredPayload<SourceDraft>;
   codex?: CodexWorkspace;
 }
 
@@ -76,11 +86,19 @@ export async function loadBuild(row: BuildRow) {
 
 async function summary(row: BuildRow) {
   const { input, progress } = await loadBuild(row);
-  const design = progress.design && await readJson(progress.design);
+  const [design, audit] = await Promise.all([
+    progress.design && readJson(progress.design),
+    !active.some(stage => stage === row.stage) && progress.audit ? readJson(progress.audit) : undefined,
+  ]);
+  const rules = new Map(design?.rules.map(rule => [rule.id, rule.text]));
+  const checks = audit?.fixtures.map(fixture => ({
+    id: fixture.id, rules: fixture.ruleIds.map(id => rules.get(id) ?? id), steps: fixture.steps.map(step => step.operation),
+  }));
   return { id: row.id, stage: row.stage, createdAt: row.createdAt.toISOString(), versionDigest: row.versionDigest ?? undefined,
     brief: input.brief, seatCount: input.seatCount, outcome: input.outcome, backgroundId: input.backgroundId,
     maxBuildAttempts: input.maxBuildAttempts, maxBuildCostUsd: input.maxBuildCostUsd, baseVersionDigest: input.baseVersionDigest,
-    title: design?.title, rules: design?.rules.map(rule => rule.text), attempt: progress.calls.implement,
+    referenceVersionDigest: input.referenceVersionDigest, resume: input.resume,
+    title: design?.title, rules: design?.rules.map(rule => rule.text), checks, attempt: progress.calls.implement,
     estimatedCostUsd: progress.estimatedCostUsd, unpricedAttempts: progress.unpricedAttempts + Number(!!(progress.pending || progress.codex?.pending) && !active.some(stage => stage === row.stage)),
     diagnostic: progress.diagnostic, changes: progress.changes };
 }
@@ -116,25 +134,45 @@ export async function createBuild(db: DrizzleDB, ownerId: string, body: unknown)
   const input = decodePuzzlerRequest<BuildRequest>(requestSchema, body, "game idea");
   if (!input.brief.trim()) throw new PuzzlerError("Describe the game or change you want.", 400);
   if (input.outcome.kind === "selection" && input.outcome.count > input.seatCount) throw new PuzzlerError("Selection exceeds the number of players.", 400);
+  if (input.baseVersionDigest && input.referenceVersionDigest) throw new PuzzlerError("Choose an example for a new game only.", 400);
+  return admitBuild(db, ownerId, input);
+}
+
+// Freeze the implementation and published presenter at admission. A later
+// publication cannot silently change the example or the starting point of a fork.
+async function currentSource(db: DrizzleDB, digest: string, purpose: "example" | "fork") {
+  const { version, pkg } = await versionSource(db, digest);
+  if (purpose === "example" && version.status !== "qualified") throw new PuzzlerError("Choose a released game as the example.", 400);
+  const { revision } = await latestPublication(db, digest);
+  return storeJson(presenterDraft(pkg, revision === null ? undefined : await presenterFile(db, digest, revision)));
+}
+
+type Recovery = Pick<BuildCheckpoint, "initialDraft" | "design" | "audit" | "changes" | "diagnostic" | "reference">;
+export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildRequest, recovery?: Recovery) {
+  await assertCompetitionOperator(db, ownerId);
   if (input.maxBuildCostUsd !== undefined && !Number.isFinite(input.maxBuildCostUsd)) throw new PuzzlerError("Invalid build budget.", 400);
   const requestHash = canonicalDigest(input);
   const identity = and(eq(builds.ownerId, ownerId), eq(builds.requestId, input.requestId));
   let [row] = await db.select().from(builds).where(identity);
   if (!row) {
     if (!await authorAvailable(db)) throw new PuzzlerError("The authoring model is unavailable in this environment.", 503);
-    if (input.baseVersionDigest) await readBuildBrief(db, input.baseVersionDigest);
-    const checkpoint = await storeJson<BuildCheckpoint>({ model: authorModel, calls: { design: 0, audit: 0, implement: 0 },
+    const sources = recovery ?? {
+      reference: input.referenceVersionDigest ? await currentSource(db, input.referenceVersionDigest, "example") : undefined,
+      initialDraft: input.baseVersionDigest ? await currentSource(db, input.baseVersionDigest, "fork") : undefined,
+    };
+    const checkpoint = await storeJson<BuildCheckpoint>({ ...sources,
+      model: authorModel, calls: { design: 0, audit: 0, implement: 0 },
       estimatedCostUsd: 0, unpricedAttempts: 0 });
     const reference = await storeJson(input);
     row = await db.transaction(async tx => {
       await assertCompetitionOperator(tx, ownerId);
-      await tx.insert(builds).values({ id: randomBytes(10).toString("hex"), ownerId, requestId: input.requestId,
-        requestHash, stage: "designing", input: reference, checkpoint }).onConflictDoNothing();
-      return (await tx.select().from(builds).where(identity))[0];
+      const [created] = await tx.insert(builds).values({ id: randomBytes(10).toString("hex"), ownerId, requestId: input.requestId,
+        requestHash, stage: recovery ? "authoring" : "designing", input: reference, checkpoint }).onConflictDoNothing().returning();
+      if (created) await schedulePuzzlerJob(tx, "puzzler_build", created.id);
+      return created ?? (await tx.select().from(builds).where(identity))[0];
     });
   }
   if (!row || row.requestHash !== requestHash) throw new PuzzlerError("That build request was already used for another idea.");
-  if (active.some(stage => stage === row.stage)) fireAndForgetAsyncJob("puzzler_build", row.id);
   return summary(row);
 }
 
@@ -151,9 +189,9 @@ export async function cancelBuild(db: DrizzleDB, ownerId: string, id: string) {
       stage: cleanup ? "interrupted" : "cancelled", updatedAt: new Date(),
       ...(cleanup && { ownerEpoch: null, leaseExpiresAt: null }),
     }).where(eq(builds.id, id)).returning();
+    if (cleanup) await schedulePuzzlerJob(tx, "puzzler_build", id, true);
     return saved!;
   });
-  if (row.stage === "interrupted") fireAndForgetAsyncJob("puzzler_build", id);
   return summary(row);
 }
 

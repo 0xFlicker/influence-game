@@ -7,7 +7,7 @@ import { assertModelMatch } from "./journal";
 import { readPuzzlerSceneSource } from "./scene-source";
 import { interruptPuzzlerMatch } from "./failure";
 import { executionDeadline, PuzzlerTimeoutError, remainingExecutionTime } from "./execution-window";
-import { loadPackageMatch, preparePackageDecision, submitPackageDecision, verifyPackageHistory } from "./package-runtime";
+import { initializePackageMatch, loadPackageAdmission, preparePackageDecision, submitPackageDecision, verifyPackageHistory } from "./package-runtime";
 
 const running = new Map<string, { promise: Promise<void>; controller: AbortController }>();
 class PuzzlerShutdownError extends Error {}
@@ -41,11 +41,12 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
     if (config?.puzzlerSdk !== 3 || config.executionPolicy !== "models") throw new Error("Puzzler requires a model execution policy");
     const deadline = executionDeadline(config.executionDeadlineMs);
     timeout = setTimeout(() => controller.abort(new PuzzlerTimeoutError()), remainingExecutionTime(deadline));
-    const { row, input } = await loadPackageMatch(db, gameId);
+    const { row, input } = await loadPackageAdmission(db, gameId);
     assertModelMatch(input);
     installed = await restoreCompetitionPackage(db, row.versionDigest, input.purpose);
     const run = { db, gameId, epoch, input, artifact: installed, signal, deadline };
-    await verifyPackageHistory(run);
+    if (row.head === 0) await initializePackageMatch(run);
+    else await verifyPackageHistory(run);
     for (;;) {
       signal.throwIfAborted(); if (leaseError) throw leaseError;
       const plan = await preparePackageDecision(run);

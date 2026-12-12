@@ -46,6 +46,7 @@ export type SceneDisplayBlock =
 export interface ScenePage {
   momentId: string;
   title: string;
+  playTitle?: string;
   text: string;
   focusId: string | null;
   startMs: number;
@@ -110,6 +111,17 @@ export function sceneName(source: PuzzlerSource, id: string, scene?: SceneRecipe
   return assignment ? `${name} · ${assignment.label}` : name;
 }
 
+/** Actor, role and action already have their own places in the picture. */
+function playTitle(source: PuzzlerSource, scene: SceneRecipe) {
+  if (scene.kind !== "play" || !scene.actorId) return;
+  const actor = sceneName(source, scene.actorId, scene);
+  const label = scene.playerLabels?.find(entry => entry.playerId === scene.actorId)?.label;
+  const title = scene.title.trim();
+  const repeated = [actor, sceneName(source, scene.actorId), label, scene.action, scene.text]
+    .some(value => value?.trim().toLowerCase() === title.toLowerCase());
+  return !title || repeated ? undefined : title;
+}
+
 export function sceneMomentLabel(moment: SceneMoment, source: PuzzlerSource): string {
   if (moment.speech) return `${sceneName(source, moment.speech.speakerId, moment.scene)} · ${sceneConversationCaption(moment, source)}`;
   if (moment.scene.kind === "play") return moment.scene.actorId ? `${sceneName(source, moment.scene.actorId, moment.scene)} · ${moment.scene.action}` : moment.scene.action;
@@ -157,6 +169,10 @@ function boardAspect(board: Board) {
   return board.kind === "grid" ? board.width / board.height : 1.15;
 }
 
+function fullWidthZones(slots: ReturnType<typeof sceneSlots>) {
+  return slots.board?.kind === "zones" && !slots.context && !slots.main;
+}
+
 function boardSidebar(width: number, height: number, moment: SceneMoment) {
   const board = sceneSlots(moment).board;
   if (board?.kind !== "grid" || width < 560 || width <= height * 1.15) return;
@@ -172,7 +188,7 @@ function boardPlayGeometry(area: HouseConversationBox, moment: SceneMoment, sour
   if (scene.kind !== "play" || !slots.board) return;
   // A market or route comparison without a second visual gets the width of the table.
   // Hands sit below it, so fitting five inventories never extends a move just to rotate owners.
-  if (slots.board.kind === "zones" && !slots.context && !slots.main) {
+  if (fullWidthZones(slots)) {
     const line = Math.ceil(fontSize * lineHeight);
     const actionTextWidth = Math.ceil(Array.from(scene.action).reduce((w, c) => w + characterAdvance(c), 0) * fontSize);
     const actionWidth = Math.min(area.width * .68, actionTextWidth + 28);
@@ -233,8 +249,13 @@ export function sceneGeometry(width: number, height: number, moment: SceneMoment
   const gap = sceneGap(width);
   const fontSize = Math.max(16, Math.min(28, Math.floor(height / 25), sceneSlots(moment).board ? Math.floor(width / 18) : 28));
   const inset = width < 600 ? 6 : 14;
-  const header = { left: padding, top: padding, width: width - padding * 2, height: height < 360 ? 24 : 40 };
   const slots = sceneSlots(moment);
+  const headline = playTitle(source, scene);
+  const titleHeight = headline ? Math.ceil(fontSize * lineHeight) : 0;
+  // A board with a separate action panel can hold the heading above its
+  // own column, leaving the actor, move, legend and inventory undisturbed.
+  const aboveBoard = slots.board && !fullWidthZones(slots);
+  const header = { left: padding, top: padding + (aboveBoard ? 0 : titleHeight), width: width - padding * 2, height: height < 360 ? 24 : 40 };
   const footer = { left: padding, top: height - padding - inventoryHeight, width: header.width, height: inventoryHeight };
   const sidebar = boardSidebar(width, height, moment);
   const top = header.top + header.height + gap;
@@ -279,8 +300,14 @@ export function sceneGeometry(width: number, height: number, moment: SceneMoment
       conversation.caption.width -= extra;
     }
   }
-  const board = boardPlayGeometry({ left: padding, top: padding, width: body.width, height: body.height + header.height + gap }, moment, source, gap, fontSize, sidebar, inventoryHeight);
-  return { padding, gap, fontSize, inset, header: board?.header ?? header, board, footer: board?.shelf ?? footer, primary, context, art, conversation, body };
+  const board = boardPlayGeometry({ left: padding, top: header.top, width: body.width, height: body.height + header.height + gap }, moment, source, gap, fontSize, sidebar, inventoryHeight);
+  const playHeader = headline ? { left: padding, top: padding, width: header.width, height: titleHeight } : undefined;
+  if (playHeader && aboveBoard && board) {
+    playHeader.width = board.grid.width;
+    board.grid.top += titleHeight;
+    board.grid.height -= titleHeight;
+  }
+  return { padding, gap, fontSize, inset, playHeader, headline, header: board?.header ?? header, board, footer: board?.shelf ?? footer, primary, context, art, conversation, body };
 }
 
 function participantInventoryRows(items: Item[], width: number, fontSize = conversationInventoryFontSize, inlineCount = false): Item[][] {
@@ -648,6 +675,7 @@ export function prepareSceneTimeline(source: PuzzlerSource, width: number, heigh
     const g = sceneGeometry(width, height, moment, source, participantInventories.height, inventories[0]?.height);
     const scene = moment.scene;
     const heading = scene.kind === "play" && scene.actorId ? sceneName(source, scene.actorId, scene) : scene.title;
+    const headlines = g.headline && g.playHeader ? sceneTextPages(g.headline, g.playHeader.width, g.playHeader.height, g.fontSize) : [];
     const titlePages = sceneTextPages(heading, g.header.width, g.header.height, g.fontSize);
     const kicker = scene.kind === "rules" ? "Rules" : scene.kind === "results" ? moment.result?.outcome.kind === "ranking" ? "Ranking" : "Selection" : scene.kind === "play" ? scene.action : "";
     const kickerPages = kicker ? sceneTextPages(kicker, g.board ? g.board.action.width - 16 : g.primary.width - g.inset * 2 - 24, g.fontSize * lineHeight, g.fontSize) : [];
@@ -658,7 +686,7 @@ export function prepareSceneTimeline(source: PuzzlerSource, width: number, heigh
         badges: label ? sceneTextPages(label, box.width - 4, 17, 12) : [] };
     }) : [];
     const content = composePages(moment, source, g, participantInventories.pages);
-    const count = Math.max(content.length, inventories.length, titlePages.length, kickerPages.length, ...namePages.map(name => Math.max(name.pages.length, name.badges.length)));
+    const count = Math.max(content.length, inventories.length, titlePages.length, headlines.length, kickerPages.length, ...namePages.map(name => Math.max(name.pages.length, name.badges.length)));
     const momentStartMs = frame / framesPerSecond * 1000;
     for (let index = 0; index < count; index++) {
       const page = content[Math.floor(index * content.length / count)]!;
@@ -667,6 +695,7 @@ export function prepareSceneTimeline(source: PuzzlerSource, width: number, heigh
       const playerBadges = Object.fromEntries(namePages.filter(name => name.badges.length).map(name => [name.id, name.badges[Math.floor(index * name.badges.length / count)]]));
       const kicker = kickerPages[Math.floor(index * kickerPages.length / count)];
       const title = titlePages[Math.floor(index * titlePages.length / count)]!;
+      const headline = headlines[Math.floor(index * headlines.length / count)];
       // A persistent board key and hands stay available throughout a play.
       // Only read an auxiliary block on the clock when it is the content or needs paging.
       const sameContext = content[0]?.context === content.at(-1)?.context;
@@ -678,11 +707,11 @@ export function prepareSceneTimeline(source: PuzzlerSource, width: number, heigh
         : block?.kind === "zones" ? block.cards.flatMap(card => card.lines.map(line => [line.text, line.amount].filter(Boolean).join(" "))).join(" ")
         : block?.kind === "ranking" ? block.rows.map(row => row.label).join(" ") : null;
       const boardText = page.board?.kind === "zones" ? page.board.cards.flatMap(card => card.lines.map(line => [line.text, line.amount].filter(Boolean).join(" "))).join(" ") : undefined;
-      const read = [title, kicker, page.text, page.caption, detail, boardText, ...Object.values(names)].filter(Boolean).join(" ");
+      const read = [headline, title, kicker, page.text, page.caption, detail, boardText, ...Object.values(names)].filter(Boolean).join(" ");
       const startMs = frame / framesPerSecond * 1000;
       frame += Math.ceil(Math.max(3500, visualSpeechReadingMs(read) + 650) * .03);
       pages.push({ ...page, playInventories, momentId: moment.id, startMs, endMs: frame / framesPerSecond * 1000, momentStartMs, names, ...(Object.keys(playerBadges).length && { playerBadges }), kicker, participantInventoryHeight: participantInventories.height,
-        title, text: page.text ?? "", focusId: moment.speech?.speakerId ?? (scene.kind === "play" ? scene.actorId ?? null : null) });
+        title, ...(headline && {playTitle: headline}), text: page.text ?? "", focusId: moment.speech?.speakerId ?? (scene.kind === "play" ? scene.actorId ?? null : null) });
     }
   }
   return { width, height, pages, source: { ...source, moments }, durationMs: frame / framesPerSecond * 1000 };

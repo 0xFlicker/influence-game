@@ -184,6 +184,7 @@ export const puzzlerVersionPresenters = pgTable("puzzler_version_presenters", {
   label: text("label").notNull(),
   actorId: text("actor_id").notNull().references(() => users.id),
   feedbackJobId: text("feedback_job_id"),
+  discardedAt: timestamp("discarded_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   rendererDigest: text("renderer_digest").notNull().references(() => competitionRuntimeArtifacts.digest),
   presenterDigest: text("presenter_digest").notNull(),
@@ -217,6 +218,32 @@ export const puzzlerPresenterSources = pgTable("puzzler_presenter_sources", {
   primaryKey({ columns: [t.gameId, t.versionDigest, t.revision, t.audienceKey, t.sourceHead] }),
   foreignKey({ columns: [t.versionDigest, t.revision], foreignColumns: [puzzlerVersionPresenters.versionDigest, puzzlerVersionPresenters.revision], name: "puzzler_presenter_source_fk" }),
   index("puzzler_presenter_source_pin_idx").on(t.gameId, t.audienceKey, t.sourceDigest)]);
+
+/** One wakeup per frozen source. Projection bodies live in the two source stores above. */
+export const puzzlerReplayJobs = pgTable("puzzler_replay_jobs", {
+  id: text("id").primaryKey(),
+  gameId: text("game_id").notNull(),
+  versionDigest: text("version_digest").notNull().references(() => competitionVersions.digest),
+  revision: integer("revision"),
+  head: integer("source_head").notNull(),
+  headHash: text("source_head_hash").notNull(),
+  audience: text("audience").notNull().$type<"combined" | "public" | "operator" | "seat">(),
+  playerId: text("player_id"),
+  stage: text("stage").notNull().$type<"queued" | "running" | "ready" | "failed">(),
+  failures: integer("failures").notNull().default(0),
+  ownerEpoch: text("owner_epoch"),
+  leaseUntil: timestamp("lease_until", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  foreignKey({ columns: [t.gameId, t.head], foreignColumns: [puzzlerEvents.gameId, puzzlerEvents.sequence], name: "puzzler_replay_event_fk" }),
+  foreignKey({ columns: [t.versionDigest, t.revision], foreignColumns: [puzzlerVersionPresenters.versionDigest, puzzlerVersionPresenters.revision], name: "puzzler_replay_revision_fk" }),
+  index("puzzler_replay_claim").on(t.stage, t.leaseUntil, t.createdAt),
+  index("puzzler_replay_recording").on(t.gameId, t.head),
+  check("puzzler_replay_stage", sql`${t.stage} in ('queued','running','ready','failed')`),
+  check("puzzler_replay_lease", sql`(${t.stage} = 'running') = (${t.ownerEpoch} is not null) and (${t.ownerEpoch} is null) = (${t.leaseUntil} is null)`),
+  check("puzzler_replay_audience", sql`${t.audience} in ('combined','public','operator','seat') and (${t.audience} = 'seat') = (${t.playerId} is not null)`),
+]);
 
 export type CompetitionBuildStage = "designing" | "specifying_tests" | "authoring" | "compiling" | "checking" | "trialing" | "review_ready" | "needs_revision" | "interrupted" | "failed" | "cancelled";
 /** The operator request and every generated document live in verified object storage. */

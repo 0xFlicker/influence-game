@@ -139,13 +139,22 @@ test.skipIf(!archivePath)("Puzzler portable ZIP through Fargate checks, download
   await flushPendingCloudDispatches();
   expect(sent.at(-1)?.gameId).toBe(match.gameId);
   expect((await post(version + "/release", match)).ok).toBe(false);
-  const source = await (await app.request("/api/puzzler/" + match.gameId + "/source", {headers})).json() as import("../services/puzzler/scene-source").PuzzlerSceneSource;
-  expect(source).toMatchObject({ gameId: match.gameId, versionDigest: entry.digest });
-  expect(source.seats.map(({ id, name }) => ({ id, name }))).toEqual(seats.map((_, i) => ({ id: "p" + (i + 1), name: "Player " + (i + 1) })));
+  const read = () => app.request("/api/puzzler/" + match.gameId + "/source", { headers });
+  expect((await read()).status).toBe(202);
+  expect(await db.select().from(schema.puzzlerEvents)).toHaveLength(0);
+  expect(await db.select().from(schema.puzzlerReplayJobs)).toHaveLength(0);
   expect((await app.request("/api/puzzler/" + match.gameId + "/renderer", {headers})).ok).toBe(true);
   expect((await post("/matches/" + cappedMatch.gameId + "/run", { policy: "models" })).status).toBe(202);
   await flushPendingCloudDispatches();
   await verifyWorkerLimits(db, match.gameId, cappedMatch.gameId);
+  expect((await read()).status).toBe(202);
+  const replay = sent.at(-1)!;
+  expect(replay.jobKind).toBe("puzzler_replay");
+  expect((await executeAsyncJob(db, { schema: "house.async-job.v1", kind: "puzzler_replay", targetId: replay.targetId },
+    { runtime: "fargate" })).status).toBe("ready");
+  const source = await (await read()).json() as import("../services/puzzler/scene-source").PuzzlerSceneSource;
+  expect(source).toMatchObject({ gameId: match.gameId, versionDigest: entry.digest });
+  expect(source.seats.map(({ id, name }) => ({ id, name }))).toEqual(seats.map((_, i) => ({ id: "p" + (i + 1), name: "Player " + (i + 1) })));
 }, 60_000);
 
 /** An invalid output always needs a correction, independent of this plugin's rules. */

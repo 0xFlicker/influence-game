@@ -49,6 +49,16 @@ function assertExpected(output: unknown, expected: NonNullable<Scenario["expect"
   }
 }
 
+/** Both a rehearsal and a recorded example use the host's participant filtering. */
+export function previewScene(workspace: Workspace, recipe: SceneRecipe, speech?: SceneSpeech, result?: SceneResult) {
+  const scene = validateSceneRecipe(recipe, workspace.initialize.roster, ["spatial_background", workspace.backgroundId]);
+  if (scene.kind === "conversation" && speech) {
+    if (scene.inventory) scene.inventory.owners = scene.inventory.owners.filter(owner => speech.participants.includes(owner.playerId));
+    if (scene.playerLabels) scene.playerLabels = scene.playerLabels.filter(label => speech.participants.includes(label.playerId));
+  }
+  return { scene, ...(speech && { speech }), ...(result && { result }) };
+}
+
 // Run an author's finite sequence in memory. No player calls, stored matches,
 // qualification receipts or access to the reviewer's independent fixtures.
 export async function runScenario(workspace: Workspace, input: unknown) {
@@ -72,12 +82,7 @@ export async function runScenario(workspace: Workspace, input: unknown) {
     if (kind !== "play" && recipes.length !== 1) throw new Error(`Expected exactly one ${kind} scene`);
     for (const recipe of recipes) {
       if (recipe.kind !== kind) throw new Error(`Expected a ${kind} scene, received ${recipe.kind}`);
-      const scene = validateSceneRecipe(recipe, roster, ["spatial_background", workspace.backgroundId]);
-      if (scene.kind === "conversation" && speech) {
-        if (scene.inventory) scene.inventory.owners = scene.inventory.owners.filter(owner => speech.participants.includes(owner.playerId));
-        if (scene.playerLabels) scene.playerLabels = scene.playerLabels.filter(label => speech.participants.includes(label.playerId));
-      }
-      scenes.push({ scene, ...(speech && { speech }), ...(result && { result }) });
+      scenes.push(previewScene(workspace, recipe, speech, result));
     }
   }
 

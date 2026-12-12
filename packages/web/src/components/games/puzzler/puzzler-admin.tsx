@@ -10,6 +10,8 @@ import { useAdminSession } from "../../../app/admin/admin-session";
 import { listAgents, type ProviderModelInventoryEntry, type SavedAgent } from "../../../lib/api";
 import { canPlayPuzzlerVersion, createPuzzler, getPuzzlerModels, getPuzzlerLibrary, getPuzzlerSource, runPuzzler, type PuzzlerVersion } from "../../../lib/puzzler-api";
 import { PuzzlerPlayer } from "./puzzler-player";
+import type { ViewedMoment } from "./puzzler-movie";
+import { presentationEditorPath } from "../../../lib/puzzler-replay-paths";
 import { sceneMomentLabel } from "./scene-timing";
 import { PackageLibrary } from "./package-library";
 import { ModelSpendNotice, resolveTrialCast, TrialCast } from "./trial-cast";
@@ -180,6 +182,7 @@ export function PuzzlerStudio({ gameId }: { gameId: string }) {
   const [geometry, setGeometry] = useState({ width: 1280, height: 720 });
   const [selected, setSelected] = useState<string[]>([]);
   const [mode, setMode] = useState<"source" | "selected">("source");
+  const [playing, setPlaying] = useState<ViewedMoment | null>(null);
   const button = "influence-button-secondary rounded-md px-4 py-2 text-sm";
   function saveSelection() {
     if (!viewed || viewed.status !== "completed") return;
@@ -193,9 +196,13 @@ export function PuzzlerStudio({ gameId }: { gameId: string }) {
     {source.error && <p role="alert" className="text-red-200">{source.error.message} <button className="underline" onClick={() => void source.refetch()}>Try again</button></p>}
     {!source.data && !source.error && <p role="status">Preparing the authorized source…</p>}
     {viewed && <>
-      <div className="flex gap-3"><button aria-pressed={mode === "source"} className={button} onClick={() => setMode("source")}>Source</button>
-        <button aria-pressed={mode === "selected"} className={button} onClick={() => setMode("selected")}>Selected cut · {selected.length}</button></div>
-      <div className="rounded-xl border border-white/10 bg-black"><PuzzlerPlayer source={viewed} selectedIds={mode === "selected" ? selected : undefined} onGeometry={setGeometry} /></div>
+      <div className="flex flex-wrap items-center gap-3"><button aria-pressed={mode === "source"} className={button} onClick={() => setMode("source")}>Source</button>
+        <button aria-pressed={mode === "selected"} className={button} onClick={() => setMode("selected")}>Selected cut · {selected.length}</button>
+        {viewed.status === "completed" && playing && playing.sourceDigest === viewed.sourceDigest &&
+          <Link className="text-sm font-medium text-cyan-100 underline" href={presentationEditorPath(gameId,
+            {moment: playing.momentId, revision: playing.sourceDigest, audience: "combined"})}>Edit this moment</Link>}
+      </div>
+      <div className="rounded-xl border border-white/10 bg-black"><PuzzlerPlayer source={viewed} selectedIds={mode === "selected" ? selected : undefined} onGeometry={setGeometry} onMoment={setPlaying} /></div>
       <section aria-label="Editorial moments" className="space-y-2"><h2 className="text-xl">Accepted moments</h2>{viewed.moments.map(moment => <label key={moment.id} className="flex items-center gap-4 border-b border-white/10 py-3"><input type="checkbox" checked={selected.includes(moment.id)} onChange={event => setSelected(previous => event.target.checked ? [...previous, moment.id] : previous.filter(id => id !== moment.id))} /><span className="text-sm text-white/35">{moment.ordinal}</span><span>{sceneMomentLabel(moment, viewed)}</span></label>)}</section>
       {viewed.status === "completed" ? <button className={button} disabled={!selected.length} onClick={saveSelection}>Save selection</button>
         : <p className="text-sm text-white/60">You can save a selection after this match finishes.

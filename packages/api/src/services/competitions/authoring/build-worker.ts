@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import type { DrizzleDB } from "../../../db";
 import { CandidateCompilationError } from "../../../competition-sandbox/compiler";
-import { fireAndForgetAsyncJob } from "../../cloud-job-dispatcher";
 import { readJson, storeJson, storePayload } from "../../payload-storage";
 import { sanitizedPuzzlerDiagnostic } from "../../puzzler/failure";
 import { assertCompetitionOperator } from "../../puzzler/access";
@@ -151,15 +150,4 @@ export async function runAuthorBuild(db: DrizzleDB, id?: string, signal?: AbortS
     await db.update(builds).set({ownerEpoch: null, leaseExpiresAt: null}).where(owned(row));
   }
   return true;
-}
-
-export async function runNamedAuthorBuild(db: DrizzleDB, id: string, signal?: AbortSignal) {
-  await runAuthorBuild(db, id, signal);
-  const [row] = await db.select({stage: builds.stage, lease: builds.leaseExpiresAt, active: activeBuild})
-    .from(builds).where(eq(builds.id, id));
-  if (row?.active) {
-    const delaySeconds = Math.max(15, Math.ceil(((row.lease?.getTime() ?? Date.now()) - Date.now()) / 1000) + 2);
-    fireAndForgetAsyncJob("puzzler_build", id, {delaySeconds});
-  }
-  return row?.stage ?? "missing";
 }

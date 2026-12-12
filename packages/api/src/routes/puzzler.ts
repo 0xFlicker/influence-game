@@ -9,7 +9,7 @@ import { readMatchSceneManifest } from "../services/puzzler/package-runtime";
 import { readPuzzlerMedia } from "../services/puzzler/presentation-assets";
 import { readPayload } from "../services/payload-storage";
 import { listPresentationRecordings } from "../services/puzzler/recordings";
-import { readSceneAcceptedResult, readPuzzlerScenePage } from "../services/puzzler/scene-source";
+import { readSceneAcceptedResult, requestScenePage } from "../services/puzzler/scene-source";
 import { providerModelInventory } from "./provider-models";
 
 async function requestBody(c: Context<AuthEnv>): Promise<unknown> {
@@ -53,13 +53,16 @@ export function createPuzzlerRoutes(db: DrizzleDB) {
     const key = c.req.param("id");
     const audience = requestedAudience(c);
     const game = await resolvePuzzlerGame(db, key);
+    const rawSequence = c.req.query("sequence");
+    const sequence = rawSequence === undefined ? undefined : Number(rawSequence);
+    if (sequence !== undefined && (!Number.isSafeInteger(sequence) || sequence < 1)) throw new PuzzlerError("Invalid replay sequence", 400);
     const resource = c.req.param("resource");
     if (resource === "source" || resource === "renderer") {
       if (resource === "source") {
-        const source = await readPuzzlerScenePage(db, game.id, { kind: audience });
+        const { source, sequence: accepted } = await requestScenePage(db, game.id, { kind: audience }, c.req.query("revision"), sequence);
         if (!source) {
           c.header("Retry-After", "2");
-          return c.json({ status: "preparing", retryAfterMs: 2_000 }, 202);
+          return c.json({ status: "preparing", retryAfterMs: 2_000, sequence: accepted }, 202);
         }
         return c.json(source);
       }
@@ -71,9 +74,11 @@ export function createPuzzlerRoutes(db: DrizzleDB) {
     }
     if (resource !== "view" && resource !== "results") throw new PuzzlerError("Unknown Puzzler resource", 404);
     if (resource === "results") { const result = await readSceneAcceptedResult(db, game.id); return c.json(result); }
-    const rawSequence = c.req.query("sequence");
-    const sequence = rawSequence === undefined ? undefined : Number(rawSequence);
     const view = await readPuzzlerAudienceView(db, game.id, audience, sequence);
+    if (!view) {
+      c.header("Retry-After", "2");
+      return c.json({ status: "preparing", retryAfterMs: 2_000 }, 202);
+    }
     return c.json(view);
   });
   return app;

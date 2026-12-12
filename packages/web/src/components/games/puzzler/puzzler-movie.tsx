@@ -4,8 +4,12 @@ import type { PuzzlerSource } from "../../../lib/puzzler-api";
 import { resolveApiUrl } from "../../../lib/api";
 import { loadPuzzlerRenderer, readPuzzlerBytes, type PuzzlerRenderer } from "./load-renderer";
 
-export type PuzzlerMovieProps = { source: PuzzlerSource; selectedIds?: string[]; rendererUrl: string; rendererDigest: string };
-export function PuzzlerMovie({ source, selectedIds, rendererUrl, rendererDigest }: PuzzlerMovieProps) {
+export type ViewedMoment = { momentId: string; sourceDigest: string };
+export type PuzzlerMovieProps = {
+  source: PuzzlerSource; selectedIds?: string[]; rendererUrl: string; rendererDigest: string;
+  onMoment?: (moment: ViewedMoment | null) => void;
+};
+export function PuzzlerMovie({ source, selectedIds, rendererUrl, rendererDigest, onMoment }: PuzzlerMovieProps) {
   const frame = useCurrentFrame(); const { width, height, fps } = useVideoConfig();
   const identity = `${rendererUrl}:${rendererDigest}:${source.sourceDigest}`;
   const [loaded, setLoaded] = useState<{identity: string; renderer: PuzzlerRenderer; assets: Record<string, string>; handle: number} | null>(null);
@@ -43,6 +47,15 @@ export function PuzzlerMovie({ source, selectedIds, rendererUrl, rendererDigest 
     return { ...seat, avatarUrl: image(seat.avatarUrl), fullBodyReferenceUrl: image(seat.fullBodyReferenceUrl), headPosition: seat.headPosition ? { ...seat.headPosition, sourceUrl: image(seat.headPosition.sourceUrl)! } : null, portraitCrop: seat.portraitCrop ? { ...seat.portraitCrop, sourceUrl: image(seat.portraitCrop.sourceUrl)! } : null };
   }) }), [source, frozenAssetUrls]);
   const timeline = useMemo(() => renderer && renderer.preparePuzzlerTimeline(localized, width, height, selectedIds), [renderer, localized, width, height, selectedIds]);
+  // The editor handoff follows the committed picture, including isolated cuts
+  // and seeks. A requested frame may still be waiting on the pinned media.
+  const elapsedMs = frame / fps * 1000;
+  const momentId = onMoment && renderer && timeline && renderer.samplePuzzler(timeline, elapsedMs).page?.momentId;
+  useLayoutEffect(() => {
+    if (!onMoment || !momentId) return;
+    onMoment({momentId, sourceDigest: source.sourceDigest});
+    return () => onMoment(null);
+  }, [onMoment, momentId, source.sourceDigest]);
   if (!renderer || !timeline) return null;
-  return createElement(renderer.PuzzlerStage, { timeline, elapsedMs: frame / fps * 1000 });
+  return createElement(renderer.PuzzlerStage, { timeline, elapsedMs });
 }

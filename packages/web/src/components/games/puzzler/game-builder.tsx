@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAdminSession, useAdminValue, type Operation } from "@/app/admin/admin-session";
 import { buildPath, buildsPath, canPlayPuzzlerVersion, versionBriefPath, type PuzzlerBuild, type PuzzlerBuildList, type PuzzlerVersion, type PuzzlerVersionBrief } from "@/lib/puzzler-api";
 import { buildDraft, BuildForm, buildRequest, Rules, type BuildDraft } from "./build-form";
+import { BuildCheckpoints } from "./build-checkpoints";
 
 const stageLabels = {
   designing: "Designing rules", specifying_tests: "Writing independent checks", authoring: "Codex is building the game",
@@ -114,7 +115,8 @@ export function GameBuilder({ version, versions, onSetup }: {
       {list.unreadable === 1 ? "One failed build could not load its saved inputs." : `${list.unreadable} failed builds could not load their saved inputs.`}
     </p>}
     {!list.available && <p className="text-sm text-white/70">The game builder is unavailable here. You can still import a plugin ZIP.</p>}
-    {list.available && draft && <BuildForm draft={draft} model={list.model} onChange={setDraft} onSubmit={submit}
+    {list.available && draft && <BuildForm draft={draft} examples={versions.filter(v => v.status === "qualified")}
+      model={list.model} onChange={setDraft} onSubmit={submit}
       submitting={busy} unknown={unknown} onDiscard={() => { work.reset(); setDraft(null); }} />}
     {!draft && <div className="flex flex-wrap items-center gap-3">
       {list.available && <>
@@ -138,13 +140,14 @@ export function GameBuilder({ version, versions, onSetup }: {
     {work.error && <p role="alert" className="break-words text-red-200">{work.error.message}</p>}
     {current && !draft && <BuildReview key={current.id} build={current} version={versions.find(item => item.digest === current.versionDigest)}
       available={list.available} busy={busy}
-      onEdit={() => edit(current.baseVersionDigest, current)} onCancel={() => cancel(current)}
+      onEdit={() => edit(current.baseVersionDigest, current)} onCancel={() => cancel(current)} onAccepted={track}
       onSetup={digest => work.mutate(() => onSetup(digest))} />}
   </section>;
 }
 
-function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetup }: {
+function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetup, onAccepted }: {
   build: PuzzlerBuild; version?: PuzzlerVersion; available: boolean; busy: boolean; onEdit: () => void; onCancel: () => void; onSetup: (digest: string) => void;
+  onAccepted: (build: PuzzlerBuild) => Promise<void>;
 }) {
   const ready = build.stage === "review_ready" && build.versionDigest;
   const playable = canPlayPuzzlerVersion(version);
@@ -170,9 +173,26 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
     <details className="text-sm text-white/75"><summary className="cursor-pointer">{build.baseVersionDigest ? "Revision feedback" : "Submitted prompt"}</summary>
       <p className="mt-2 whitespace-pre-wrap">{build.brief}</p>
     </details>
+    {build.resume && <details className="text-sm text-white/75">
+      <summary className="cursor-pointer">Resumed from submission {build.resume.attempt}</summary>
+      <p className="mt-2">The rules and independent checks are unchanged.</p>
+      {build.resume.feedback && <p className="mt-2 whitespace-pre-wrap">{build.resume.feedback}</p>}
+    </details>}
     {build.diagnostic && <p className="whitespace-pre-wrap text-sm text-amber-100">{build.diagnostic}</p>}
     {build.changes && <BuildChanges changes={build.changes} />}
     {build.rules?.length ? <div><h3 className="font-medium">Rules</h3><Rules rules={build.rules} /></div> : null}
+    {!!build.checks?.length && <details className="text-sm text-white/80">
+      <summary className="cursor-pointer text-cyan-100">Independent checks · {build.checks.length}</summary>
+      <ul className="mt-2 divide-y divide-white/10">
+        {build.checks.map(check => <li key={check.id} className="space-y-1.5 py-3">
+          <h4 className="font-medium text-white">{check.id}</h4>
+          {check.rules.map((rule, i) => <p key={i}>{rule}</p>)}
+          <p className="text-white/65">{check.steps.join(" → ")}</p>
+        </li>)}
+      </ul>
+    </details>}
+    {!active(build) && build.attempt > 0 &&
+      <BuildCheckpoints build={build} canResume={available && ["needs_revision", "failed", "cancelled"].includes(build.stage)} onAccepted={onAccepted} />}
     {build.stage === "interrupted" ? null : active(build) ? <button className={secondary} disabled={busy} onClick={onCancel}>Cancel build</button>
       : ready ? <div className="flex flex-wrap items-center gap-3">
         <button className={primary} disabled={busy} onClick={() => onSetup(ready)}>

@@ -1,3 +1,5 @@
+import { MCP_OAUTH_SCOPE_VALUES } from "../services/mcp-scope-policy";
+import { puzzlerToolNames } from "../game-mcp/puzzler-contracts";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { assertMcpOutputSchema } from "../game-mcp/output-validation.js";
 import Ajv from "ajv";
@@ -126,9 +128,9 @@ async function listToolDescriptors(
 
 describe("ProductionGameMcpJsonRpcServer", () => {
   test("every advertised tool has a readable title and any output schema compiles", async () => {
-    const scopes: GameMcpAuthContext["scopes"] = ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media"];
+    const scopes: GameMcpAuthContext["scopes"] = [...MCP_OAUTH_SCOPE_VALUES];
     const server = new ProductionGameMcpJsonRpcServerBase(fakeReadModel(), undefined, async () => ({
-      clientScopes: scopes, hasProducerRole: true, hasModerationRole: true, hasRetrospectiveRecoveryAccess: true,
+      clientScopes: scopes, hasProducerRole: true, hasModerationRole: true, hasRetrospectiveRecoveryAccess: true, hasCompetitionAccess: true,
     }));
     const tools = await listToolDescriptors(server, { ...PRODUCER_AUTH, scope: scopes.join(" "), scopes });
     for (const { title } of tools) {
@@ -141,7 +143,8 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(titles.get("order_production_render")).toBe("Queue a Studio cut for MP4 export");
     const validator = new Ajv({ strict: false });
     const typedTools = tools.filter(tool => tool.outputSchema);
-    expect(typedTools).toHaveLength(49);
+    expect(typedTools).toHaveLength(49 + puzzlerToolNames.length);
+    for (const name of puzzlerToolNames) expect(titles.has(name)).toBe(true);
     for (const tool of typedTools) {
       expect(() => validator.compile(tool.outputSchema!)).not.toThrow();
     }
@@ -846,8 +849,8 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       resource: GAMES_AUTH.resource,
       needsProducerRole: true,
     })).resolves.toEqual({
-      clientScopes: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media"],
-      hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false,
+      clientScopes: MCP_OAUTH_SCOPE_VALUES,
+      hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false, hasCompetitionAccess: false,
     });
     await expect(resolveEligibility({
       userId: "producer-eligibility-user",
@@ -856,7 +859,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       needsProducerRole: true,
     })).resolves.toEqual({
       clientScopes: ["agents:read", "games:read"],
-      hasProducerRole: true, hasModerationRole: false, hasRetrospectiveRecoveryAccess: true,
+      hasProducerRole: true, hasModerationRole: false, hasRetrospectiveRecoveryAccess: true, hasCompetitionAccess: false,
     });
     await expect(resolveEligibility({
       userId: "missing-eligibility-user",
@@ -864,8 +867,8 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       resource: GAMES_AUTH.resource,
       needsProducerRole: false,
     })).resolves.toEqual({
-      clientScopes: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media"],
-      hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false,
+      clientScopes: MCP_OAUTH_SCOPE_VALUES,
+      hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false, hasCompetitionAccess: false,
     });
     await expect(resolveEligibility({
       userId: "missing-eligibility-user",
@@ -1664,7 +1667,8 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(instructions).toContain("resolve the user's owned Agent Profile");
     expect(instructions).toContain("Use update_agent for any existing owned competitor regardless of enrollment");
     expect(instructions).toContain("Use create_agent only for a distinctly named separate career");
-    expect(instructions).toContain("must not be used for active-match actions");
+    expect(instructions).toContain("Contestants must not use this server for active-match actions");
+    expect(instructions).not.toContain("list_competition_library");
     expect(instructions).not.toContain("/admin/production");
     expect(instructions).not.toContain("producer:media");
   });

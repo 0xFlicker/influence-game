@@ -1,12 +1,13 @@
 "use client";
 
 import { competitionBackgrounds, defaultCompetitionBackgroundId, type CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
-import type { PuzzlerBuild, PuzzlerBuildRequest, PuzzlerVersionBrief } from "@/lib/puzzler-api";
+import type { PuzzlerBuild, PuzzlerBuildRequest, PuzzlerVersion, PuzzlerVersionBrief } from "@/lib/puzzler-api";
 import { OptionalBudget, optionalBudgetUsd } from "./optional-budget";
 
 export interface BuildDraft {
   brief: string;
   base?: { digest: string; name: string; source: PuzzlerVersionBrief };
+  referenceVersionDigest?: string;
   backgroundId: CompetitionBackgroundId;
   seatCount: number;
   direction: "ranking" | "top" | "bottom";
@@ -22,6 +23,7 @@ export function buildDraft(base?: BuildDraft["base"], retry?: PuzzlerBuild): Bui
     base, brief: retry?.brief ?? "", backgroundId: settings?.backgroundId ?? defaultCompetitionBackgroundId,
     seatCount: settings?.seatCount ?? 4, direction: selection?.direction ?? "ranking", count: selection?.count ?? 1,
     attempts: retry?.maxBuildAttempts ?? 2, budget: retry?.maxBuildCostUsd?.toString() ?? "",
+    referenceVersionDigest: retry?.referenceVersionDigest,
   };
 }
 
@@ -34,12 +36,14 @@ export function buildRequest(draft: BuildDraft): PuzzlerBuildRequest {
     requestId: crypto.randomUUID(), brief, backgroundId: draft.backgroundId, seatCount: draft.seatCount,
     outcome: draft.direction === "ranking" ? { kind: "ranking" } : { kind: "selection", direction: draft.direction, count: draft.count },
     maxBuildAttempts: draft.attempts, maxBuildCostUsd, baseVersionDigest: draft.base?.digest,
+    referenceVersionDigest: draft.base ? undefined : draft.referenceVersionDigest,
   };
 }
 
 const field = "mt-2 w-full rounded-md border border-white/20 bg-surface-raised px-3 py-2 text-sm text-white focus:outline-cyan-300";
-export function BuildForm({ draft, onChange, model, submitting, unknown, onSubmit, onDiscard }: {
+export function BuildForm({ draft, examples, onChange, model, submitting, unknown, onSubmit, onDiscard }: {
   draft: BuildDraft; onChange: (draft: BuildDraft) => void; model: string; submitting: boolean; unknown: boolean;
+  examples: PuzzlerVersion[];
   onSubmit: () => void; onDiscard: () => void;
 }) {
   const room = competitionBackgrounds.find(item => item.id === draft.backgroundId);
@@ -77,6 +81,17 @@ export function BuildForm({ draft, onChange, model, submitting, unknown, onSubmi
             style={{ backgroundImage: `url("/visual/${room.id}.${room.extension}")` }} />}
         </label>
       </div>
+      {!draft.base && (examples.length > 0 || draft.referenceVersionDigest) && <div>
+        <label className="block max-w-xl">Reference game (optional)
+          <select className={field} value={draft.referenceVersionDigest ?? ""} onChange={e => update({referenceVersionDigest: e.target.value || undefined})}>
+            <option value="">No reference</option>
+            {draft.referenceVersionDigest && !examples.some(v => v.digest === draft.referenceVersionDigest) &&
+              <option value={draft.referenceVersionDigest} disabled>Previous reference unavailable</option>}
+            {examples.map(v => <option key={v.digest} value={v.digest}>{v.title} v{v.version} · {v.playerCount} players</option>)}
+          </select>
+        </label>
+        <p className="mt-2">Give Codex the source of a released game as an example. The new game gets its own rules and checks.</p>
+      </div>}
       <div className="grid items-end gap-4 sm:grid-cols-2 lg:grid-cols-[0.65fr_1.45fr_1fr_1.25fr]">
         <label>Players
           <select className={field} aria-label="Players" value={draft.seatCount} onChange={event => {

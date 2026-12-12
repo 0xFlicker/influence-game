@@ -42,7 +42,7 @@ import {
   enqueueAsyncJobIfConfigured,
   enqueueFargateJobIfConfigured,
   flushPendingCloudDispatches,
-  fireAndForgetAsyncJob,
+  dispatchPuzzlerJob,
   puzzlerLibraryJobKinds,
   type AsyncJobKind,
 } from "./cloud-job-dispatcher.js";
@@ -1275,10 +1275,11 @@ export async function executeAsyncJob(
     }
 
     case "puzzler_build":
+    case "puzzler_presentation_feedback":
+    case "puzzler_replay":
     case "puzzler_portable_package": {
       if (runtime === "lambda") {
-        fireAndForgetAsyncJob(envelope.kind, envelope.targetId);
-        await flushPendingCloudDispatches();
+        await dispatchPuzzlerJob(envelope.kind, envelope.targetId);
         return { kind: envelope.kind, targetId: envelope.targetId, status: "dispatched_to_fargate" };
       }
       const { runNamedPuzzlerLibraryJob } = await import("./puzzler/library-worker");

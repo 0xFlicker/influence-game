@@ -2543,7 +2543,7 @@ export interface McpOAuthScopePreview {
   scope: McpOAuthScope;
   label: string;
   description: string;
-  group: "agents" | "games" | "developer" | "moderation" | "assets";
+  group: "agents" | "games" | "competitions" | "developer" | "moderation" | "assets";
   requiredScopes: McpOAuthScope[];
 }
 

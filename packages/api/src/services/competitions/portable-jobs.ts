@@ -7,7 +7,7 @@ import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import { schema, type DrizzleDB } from "../../db";
 import { readJson, readPayload, storeJson, storePayload, type StoredPayload } from "../payload-storage";
 import { currentRulesCheck, prepareRulesCheck, saveRulesCheck } from "./qualification/version-checks";
-import { fireAndForgetAsyncJob } from "../cloud-job-dispatcher";
+import { schedulePuzzlerJob } from "../cloud-job-dispatcher";
 export { releasePortablePackage } from "./qualification/release";
 import { assertCompetitionOperator } from "../puzzler/access";
 import { PuzzlerError } from "../puzzler/journal";
@@ -17,7 +17,9 @@ import { ensureCompetitionRuntimeImage, restoreCompetitionPackage } from "./pack
 import type { BuiltCompetitionPackage } from "@influence/engine/competitions/manifest";
 import { type CommitCheck, authoredCommission, buildDesignedPackage, competitionHandoff, saveDesignedPackage } from "./authoring/package";
 import { competitionFixtureBindings, runCompetitionFixtures, type CompetitionFixtureReport, type FixtureCaseReceipt } from "./qualification/fixture-runner";
-import { parsePortablePackage, verifyPortableDependencies, type PortablePackage } from "./portable-package";
+import { latestPublication } from "../puzzler/presentation-index";
+import { presenterFile, compilePresenter, insertPresenter, storePresenter, preparePresenter, presenterDraft, versionSource } from "../puzzler/presenters";
+import { archiveWithPresenter, parsePortablePackage, verifyPortableDependencies, type PortablePackage } from "./portable-package";
 
 const jobs = schema.puzzlerPackageJobs;
 type Job = typeof jobs.$inferSelect;
@@ -51,15 +53,15 @@ export async function listPortablePackageJobs(db: DrizzleDB, versionDigest?: str
   return { jobs: rows.map(publicJob) };
 }
 async function installedSource(db: DrizzleDB, versionDigest: string, installJobId?: string) {
-  const [row] = await db.select().from(jobs).where(and(eq(jobs.kind,"install"),eq(jobs.stage,"ready"),eq(jobs.versionDigest,versionDigest),
-    installJobId ? eq(jobs.id,installJobId) : undefined)).orderBy(desc(jobs.createdAt),asc(jobs.id)).limit(1);
-  if (row) return row;
-  if (!installJobId) {
-    const [version] = await db.select({ archive: schema.competitionVersions.portableArchive, digest: schema.competitionVersions.portableSourceDigest })
-      .from(schema.competitionVersions).where(eq(schema.competitionVersions.digest, versionDigest));
-    if (version?.archive && version.digest) return { archive: version.archive, sourceDigest: version.digest, baseDigest: version.digest };
+  const [row] = await db.select({ archive: schema.competitionVersions.portableArchive, digest: schema.competitionVersions.portableSourceDigest })
+    .from(schema.competitionVersions).where(eq(schema.competitionVersions.digest, versionDigest));
+  if (!row?.archive || !row.digest) throw new PuzzlerError("This game version has no installed portable source", 404);
+  if (installJobId) {
+    const job = await jobById(db, installJobId);
+    if (job.kind !== "install" || job.stage !== "ready" || job.versionDigest !== versionDigest || job.baseDigest !== row.digest)
+      throw new PuzzlerError("The selected installation belongs to a different game version");
   }
-  throw new PuzzlerError("This game version has no installed portable source", 404);
+  return { archive: row.archive, sourceDigest: row.digest, baseDigest: row.digest };
 }
 async function loadVerifiedArchive(job: Pick<Job, "sourceDigest" | "baseDigest" | "archive">) {
   const pkg = parsePortablePackage(await readPayload(job.archive));
@@ -70,25 +72,27 @@ export async function installedPortablePackage(db: DrizzleDB, digest: string): P
   return loadVerifiedArchive(await installedSource(db, digest));
 }
 export async function downloadPortablePackage(db: DrizzleDB, versionDigest: string) {
-  const job = await installedSource(db, versionDigest);
-  const bytes = await readPayload(job.archive);
-  const pkg = parsePortablePackage(bytes);
-  if (pkg.sourceDigest !== job.sourceDigest) throw new Error("Stored package lock differs from its accepted identity");
-  return { slug: pkg.lock.slug, bytes };
+  const { pkg, bytes } = await versionSource(db, versionDigest);
+  const { revision } = await latestPublication(db, versionDigest);
+  const archive = revision === null ? bytes : archiveWithPresenter(pkg, await presenterFile(db, versionDigest, revision));
+  return { slug: pkg.lock.slug, bytes: archive };
 }
 async function admit(db: DrizzleDB, actorId: string, kind: Job["kind"], pkg: PortablePackage, archive: StoredPayload, versionDigest: string | null, stale = false) {
-  const admitted = await db.transaction(async tx => {
+  return db.transaction(async tx => {
     await assertCompetitionOperator(tx, actorId);
     const values = { id: randomBytes(6).toString("hex"), actorId, kind, stage: "queued" as const, sourceDigest: pkg.sourceDigest, baseDigest: pkg.baseDigest, archive, versionDigest };
-    await tx.insert(jobs).values(values).onConflictDoNothing();
+    const [created] = await tx.insert(jobs).values(values).onConflictDoNothing().returning();
+    if (created) {
+      await schedulePuzzlerJob(tx, "puzzler_portable_package", created.id);
+      return publicJob(created);
+    }
     const [job] = await tx.select().from(jobs).where(and(eq(jobs.kind,kind),eq(jobs.sourceDigest,pkg.sourceDigest), versionDigest ? eq(jobs.versionDigest,versionDigest) : undefined)).for("update");
     if (!job) throw new Error("Package admission lost its durable record");
     if (job.stage !== "failed" && !(job.stage === "ready" && stale)) return publicJob(job);
     const [retry] = await tx.update(jobs).set({stage:"queued",error:null,lease:null,leaseUntil:null, ...(kind === "qualify" && { gameId: null, evidence: null })}).where(eq(jobs.id,job.id)).returning();
+    await schedulePuzzlerJob(tx, "puzzler_portable_package", job.id, true);
     return publicJob(retry!);
   });
-  if (admitted.stage === "queued" || admitted.stage === "running") fireAndForgetAsyncJob("puzzler_portable_package", admitted.id);
-  return admitted;
 }
 export async function importPortablePackage(db: DrizzleDB, actorId: string, archiveBytes: Uint8Array) {
   let pkg: PortablePackage;
@@ -103,15 +107,33 @@ export async function qualifyPortablePackage(db: DrizzleDB, actorId: string, ver
   if (!version || version.status !== "candidate") throw new PuzzlerError("Select a candidate to check its rules");
   return admit(db,actorId,"qualify",await loadVerifiedArchive(installed),installed.archive,versionDigest, !await currentRulesCheck(version));
 }
-async function compilePortable(db: DrizzleDB, job: Job, pkg: PortablePackage) {
+async function installPortable(db: DrizzleDB, job: Job, pkg: PortablePackage, accept: (digest: string) => CommitCheck) {
   const root = competitionRepositoryRoot;
   await verifyPortableDependencies(root,pkg);
   const [existing] = await db.select({ digest: jobs.versionDigest }).from(jobs).where(and(eq(jobs.baseDigest,job.baseDigest),eq(jobs.kind,"install"),eq(jobs.stage,"ready"))).limit(1);
-  if (existing?.digest) return existing.digest;
+
   const [native] = await db.select({ digest: schema.competitionVersions.digest }).from(schema.competitionVersions)
     .where(eq(schema.competitionVersions.portableSourceDigest, pkg.baseDigest)).orderBy(asc(schema.competitionVersions.createdAt)).limit(1);
-  if (native) return native.digest;
-  return compileAndInstall(db, job.actorId, pkg, job.archive);
+  const installed = existing?.digest ?? native?.digest;
+  async function finish(digest: string, artifact?: BuiltCompetitionPackage): Promise<CommitCheck> {
+    const draft = pkg.presenter && presenterDraft(pkg);
+    const compiled = draft && (artifact ? await compilePresenter(artifact.manifest, pkg, draft) : await preparePresenter(db, digest, draft));
+    const presenter = compiled && await storePresenter(compiled, "original");
+    return async tx => {
+      await accept(digest)(tx);
+      if (presenter) await insertPresenter(tx, { ...presenter, versionDigest: digest, actorId: job.actorId, label: "Imported presentation" });
+    };
+  }
+  if (installed) {
+    await db.transaction(await finish(installed));
+    return;
+  }
+  // Validate an imported presenter before making even a new base visible.
+  // Installation, proposal and job receipt are one transaction.
+  const base = pkg.presenter ? archiveWithPresenter(pkg) : undefined;
+  const source = base ? parsePortablePackage(base) : pkg;
+  const archive = base ? await storePayload<Buffer>(base, "binary") : job.archive;
+  await compileAndInstall(db, job.actorId, source, archive, artifact => finish(artifact.packageDigest, artifact));
 }
 
 type VerifyBuild = (artifact: BuiltCompetitionPackage) => Promise<CommitCheck>;
@@ -192,8 +214,12 @@ export async function runNextPortablePackageJob(db: DrizzleDB, jobId?: string, s
     signal?.throwIfAborted();
     const pkg = await loadVerifiedArchive(job);
     if (job.kind === "install") {
-      const versionDigest = await compilePortable(db, job, pkg);
-      await db.update(jobs).set({ versionDigest, stage: "ready", lease: null, leaseUntil: null }).where(owns);
+      await installPortable(db, job, pkg, versionDigest => async tx => {
+        signal?.throwIfAborted();
+        await assertCompetitionOperator(tx, job.actorId);
+        const [accepted] = await tx.update(jobs).set({ versionDigest, stage: "ready", lease: null, leaseUntil: null }).where(owns).returning({ id: jobs.id });
+        if (!accepted) throw new Error("Package worker lost its lease");
+      });
     } else {
       if (!job.versionDigest || job.gameId) throw new PuzzlerError("Request fresh rules checks for this version");
       const { report, evidence } = await qualificationFixtures(db, job, pkg, signal);

@@ -1,5 +1,7 @@
 import { expect, mock, test } from "bun:test";
 import { fileURLToPath } from "node:url";
+import { useLayoutEffect } from "react";
+import type { ViewedMoment } from "../components/games/puzzler/puzzler-movie";
 import { act, cleanup, render } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Window } from "happy-dom";
@@ -27,7 +29,14 @@ test("Puzzler operator access follows the current session across administration,
   mock.module("next/navigation", () => ({ useSearchParams: () => new URLSearchParams(), usePathname: () => path }));
   mock.module("@/components/farcaster-miniapp-provider", () => ({ useMiniApp: () => ({ isMiniApp: false }) }));
   mock.module("@/components/games/puzzler/puzzler-player", () => ({
-    PuzzlerPlayer: ({ selectedIds }: { selectedIds?: string[] }) => <div>{selectedIds?.join(",") ?? "Whole recording"}</div>,
+    PuzzlerPlayer: function Player({ selectedIds, onMoment }: { selectedIds?: string[]; onMoment: (moment: ViewedMoment | null) => void }) {
+      const momentId = selectedIds?.[0] ?? "first";
+      useLayoutEffect(() => {
+        onMoment({momentId, sourceDigest: "sha256:fixture"});
+        return () => onMoment(null);
+      }, [onMoment, momentId]);
+      return <div>{selectedIds?.join(",") ?? "Whole recording"}</div>;
+    },
   }));
   const { readPuzzlerBytes } = await import("../components/games/puzzler/load-renderer");
   const { AdminShell } = await import("../app/admin/admin-shell");
@@ -55,7 +64,7 @@ test("Puzzler operator access follows the current session across administration,
       return Response.json({ id: "recording", slug: "ferry", gameKind: "puzzler", visibility: "unlisted" });
     }
     if (url === "/api/puzzler/recording/source?audience=combined") return Response.json({
-      status: "completed", seats: [], moments: [
+      sourceDigest: "sha256:fixture", status: "completed", seats: [], moments: [
         { id: "first", scene: { kind: "play", title: "Night Ferry" } },
         { id: "last", scene: { kind: "results" } },
       ],
@@ -107,10 +116,14 @@ test("Puzzler operator access follows the current session across administration,
     const offline = await readPuzzlerBytes("https://static.example/assets/renderer.mjs");
     expect(new TextDecoder().decode(offline)).toBe("offline");
     expect(view.getByRole("link", { name: "Results" }).getAttribute("href")).toBe("/games/ferry/results");
+    expect(view.getByRole("link", {name: "Edit this moment"}).getAttribute("href")).toBe(
+      "/admin/puzzler/editor/recording?moment=first&revision=sha256%3Afixture&audience=combined");
     path = "/games/recording/results";
     view.rerender(ui("operator"));
     await view.findByText("last");
     expect(view.getByRole("link", { name: "Watch" }).getAttribute("href")).toBe("/games/ferry");
+    expect(view.getByRole("link", {name: "Edit this moment"}).getAttribute("href")).toBe(
+      "/admin/puzzler/editor/recording?moment=last&revision=sha256%3Afixture&audience=combined");
     allowed = false;
     await act(() => client.refetchQueries({ queryKey: ["house-entry"] }));
     await view.findByText("Game not found");

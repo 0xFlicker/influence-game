@@ -14,7 +14,7 @@ import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from "../services/lega
 import { grantTestAuthority } from "./rbac-fixtures.js";
 import { setupTestDB } from "./test-utils.js";
 
-test("media scope migration preserves canonical grants and validates the complete scope set", async () => {
+test("competition scope migration preserves canonical grants and validates the complete scope set", async () => {
   const db = await setupTestDB();
   const candidates = Array.from({ length: 1 << MCP_OAUTH_SCOPE_VALUES.length }, (_, mask) =>
     MCP_OAUTH_SCOPE_VALUES.filter((_, index) => mask & (1 << index)).join(" "));
@@ -28,7 +28,7 @@ test("media scope migration preserves canonical grants and validates the complet
   expect(constraints).toHaveLength(4);
   for (const constraint of constraints) {
     const values = [...constraint[1]!.matchAll(/'([^']+)'/g)].map(match => match[1]!);
-    expect(values).toEqual(candidates.filter(scope => canonical(scope) && !scope.includes("producer:media")));
+    expect(values).toEqual(candidates.filter(scope => canonical(scope) && !scope.includes("producer:media") && !scope.includes("competitions:")));
     for (const [, oldScope] of previous.matchAll(/'([^']+)'/g)) expect(values).toContain(oldScope!);
   }
   expect(parseAndValidateMcpOAuthScopes("producer:routing").ok).toBe(false);
@@ -37,7 +37,7 @@ test("media scope migration preserves canonical grants and validates the complet
   expect(parseAndValidateMcpOAuthScopes("producer producer:render").ok).toBe(true);
   candidates.push("producer producer", "producer:media producer", "producer\n", " producer", "producer ", "producer\tproducer:media");
   const check = canonicalMcpOAuthScopeCheck("scope");
-  const current = await readFile(new URL("../../drizzle/0174_producer_media_scope.sql", import.meta.url), "utf8");
+  const current = await readFile(new URL("../../drizzle/0202_puzzlemaster_scopes.sql", import.meta.url), "utf8");
   expect(current.split(`CHECK (${check})`)).toHaveLength(5);
   const checked = await db.execute<{scope: string; valid: boolean}>(sql`
     SELECT scope, ${sql.raw(check)} AS valid

@@ -181,7 +181,9 @@ export function SceneStage({ timeline, elapsedMs }: { timeline: SceneTimeline; e
     style={{ position: "relative", width, height, color: "#f7f4ee", background: "#090911", fontFamily: "HousePuzzlerInterV2, sans-serif" }}>
     {background && <img src={background.url} alt="" data-scene-background style={{ position: "absolute", inset: 0, width, height, objectFit: "cover" }} />}
     {background && <div aria-hidden="true" style={{ position: "absolute", inset: 0, background: "linear-gradient(125deg,rgba(8,8,16,.90),rgba(10,9,20,.75))" }} />}
-    <header data-scene-title style={{ ...boxStyle(g.header), ...frameText, fontSize: g.fontSize, fontWeight: 650 }}>{page.title}</header>
+    {g.playHeader && page.playTitle && <header data-scene-title data-play-title style={{...boxStyle(g.playHeader), ...frameText, fontSize: g.fontSize, fontWeight: 650}}>{page.playTitle}</header>}
+    <header data-scene-title style={{ ...boxStyle(g.header), ...frameText, fontSize: g.fontSize, fontWeight: 650,
+      ...(actor && page.playTitle && {color: seatColor(source, actor.id)}) }}>{page.title}</header>
     {scene.kind === "conversation" && speech && g.conversation ? <HouseConversation layout={g.conversation}
       participants={speech.participants.map(id => {
         const seat = source.seats.find(seat => seat.id === id);

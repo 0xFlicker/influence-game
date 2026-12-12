@@ -1,3 +1,4 @@
+import { counter } from "./test-counter";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,36 +27,6 @@ function cli(...args: string[]) {
   return proc.stdout.toString();
 }
 
-// A test-only counter exercises the host contract without loading a real game or a database.
-const counter = `
-import { packageOperations } from "./competitions/package-contract";
-import { CompetitionRuntimeError } from "./competitions/protocol";
-import { objectSchema } from "./competitions/schemas";
-const number = {type:"integer"};
-const state = objectSchema({tokens:number});
-const action = objectSchema({kind:{const:"take"}});
-const empty = objectSchema({});
-export const modules = packageOperations({
-  configSchema:objectSchema({tokenValue:number}), stateSchema:state, observationSchema:state,
-  eventSchema:state, actionSchema:action, automaticSchema:{type:"null"},
-  lookupInputSchema:empty, lookupResultSchema:state,
-  implement: {
-    initialize: ({config}) => ({state:{tokens:config.tokenValue},events:[{tokens:config.tokenValue}]}),
-    next: ({state}) => state.tokens ? {kind:"decision",actorId:"p1",opportunityId:"turn",instructions:"Take",actionSchema:action,
-      tools:[{id:"peek",label:"Peek",inputSchema:empty}]} : {kind:"terminal"},
-    propose: ({command}) => {
-      if (command.actorId !== "p1") throw new CompetitionRuntimeError("invalid_action", "Wrong actor");
-      return {state:{tokens:0},events:[{tokens:0}]};
-    },
-    replay: ({events}) => ({state:events.at(-1)}),
-    observe: ({state,audience}) => ({observation: audience.playerId === "p2" ? {tokens:-1} : state}),
-    context: ({actorId}) => ({system:"Take",user:actorId,compactableHistory:[]}),
-    lookup: ({observation}) => ({data:observation}),
-    present: ({kind}) => [{kind,title:"Count",...(kind==="play"?{action:"Take"}:kind==="rules"?{rules:["Take"]}:{})}],
-    result: () => ({orderedPlayerIds:["p1","p2"]})
-  }
-});
-`;
 const action = { kind: "take" };
 const scenario = {
   audience: { kind: "seat", playerId: "p2" },
@@ -87,6 +58,11 @@ test("standalone offline CLI scaffolds, checks, probes, previews and submits sou
     { scene: { kind: "rules" } }, { scene: { kind: "play" } },
     { scene: { kind: "results" }, result: { orderedPlayerIds: ["p1", "p2"] } },
   ]);
+  const example = { request: { kind: "play", observation: { tokens: 0 }, events: [] } };
+  await writeFile(join(root, "example.json"), JSON.stringify(example));
+  expect(JSON.parse(cli("example"))).toEqual([{ scene: { kind: "play", title: "Count", action: "Take" } }]);
+  await writeFile(join(root, "example.json"), JSON.stringify({ request: { ...example.request, observation: {} } }));
+  expect(() => cli("example")).toThrow("Invalid present input");
   await writeFile(join(root, "bin/preview.js"), "console.log(process.argv.slice(2).join(' '))");
   expect(cli("preview", "scene.json", "frame.png").trim()).toBe("scene.json frame.png");
   cli("submit");

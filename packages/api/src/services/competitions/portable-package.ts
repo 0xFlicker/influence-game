@@ -31,7 +31,7 @@ export interface PortableCatalog {
   additionalExamples?: { description: string; expected: string }[];
 }
 type Files = Record<string, Uint8Array>;
-interface PortableLock {
+export interface PortableLock {
   format: 1; slug: string; sdk: 3; protocol: 1; compiler: Digest; components: Digest; background: Digest;
   files: { path: string; sha256: Digest; byteLength: number }[];
 }
@@ -49,6 +49,7 @@ function inventory(files: Files) {
 export function validatePortablePath(path: string) {
   assertArtifactPath(path);
   if (path.length > 120 || path.split("/").some(part => part.startsWith(".") || part.startsWith("auth.json.") || part === "node_modules")) throw new Error("Unsupported package path: " + path);
+  if (/^presenter\/[a-zA-Z0-9_-]{1,90}\.(ts|js)$/.test(path)) return;
   if (path !== lockPath && !(required as readonly string[]).includes(path)
     && !(path.startsWith("source/") && /\.(?:ts|js)$/.test(path))) throw new Error("Undeclared package file type");
 }
@@ -60,7 +61,7 @@ function readFiles(bytes: Uint8Array) {
     if (file.name.endsWith("/")) {
       const dir = file.name.slice(0, -1);
       assertArtifactPath(dir);
-      if (file.originalSize || !(dir === "source" || dir.startsWith("source/"))) throw new Error("Invalid package directory");
+      if (file.originalSize || !(dir === "presenter" || dir === "source" || dir.startsWith("source/"))) throw new Error("Invalid package directory");
       return false;
     }
     validatePortablePath(file.name);
@@ -84,7 +85,15 @@ function validateContents(files: Files, lock: PortableLock) {
   validateCompetitionCandidateSources({ sourceFiles, entries });
   const fixtures = freezeCompetitionFixtures(json(files, "fixtures.json"), design.rules.map(rule => rule.id), canonicalDigest(design));
   const sourceDigest = canonicalDigest(lock);
-  return { lock, files, brief, entries, sourceFiles, catalog, design, fixtures, sourceDigest, baseDigest: sourceDigest };
+  const overlay = orderedPaths(files).filter(path => path.startsWith("presenter/"));
+  if (overlay.length > 1) throw new Error("A portable presenter requires a single entry module");
+  const path = overlay[0];
+  const presenter = path ? { path: path.slice("presenter/".length), content: decoder.decode(files[path]) } : undefined;
+  if (presenter && (!presenter.content.trim() || sourceFiles.some(file => file.path === presenter.path))) {
+    throw new Error("The separate presentation entry must not replace a game file");
+  }
+  const baseDigest = presenter ? canonicalDigest({ ...lock, files: lock.files.filter(file => file.path !== path) }) : sourceDigest;
+  return { lock, files, brief, entries, sourceFiles, catalog, design, fixtures, sourceDigest, baseDigest, presenter };
 }
 export type PortablePackage = ReturnType<typeof validateContents>;
 
@@ -123,7 +132,7 @@ export async function packPortableDirectory(root: string, directory: string) {
   if (!(await lstat(directory)).isDirectory()) throw new Error("Expected a portable game source directory");
   for (const item of items) {
     if (item.name === ".git" || item.name === ".gitignore") continue;
-    if (item.name === "source") {
+    if (item.name === "source" || item.name === "presenter") {
       if (!item.isDirectory()) throw new Error("Package source must be an ordinary directory");
     } else if (![...required, lockPath].includes(item.name) || !item.isFile()) throw new Error("Unexpected package member: " + item.name);
   }
@@ -135,5 +144,23 @@ export async function packPortableDirectory(root: string, directory: string) {
     validatePortablePath(name);
     files[name] = encode(file.content);
   }
+  if (items.some(i => i.name === "presenter")) {
+    for (const file of await readCandidateSources(join(directory, "presenter"))) {
+      const name = "presenter/" + file.path;
+      validatePortablePath(name);
+      files[name] = encode(file.content);
+    }
+  }
   return packSourceFiles(root, previous?.slug ?? basename(directory), files);
+}
+
+/** Keep the original frozen lock and inventory independent from an optional
+ * presenter. An imported overlay is always a proposal in this installation. */
+export function archiveWithPresenter(pkg: PortablePackage, presenter?: { path: string; content: string }) {
+  const files = Object.fromEntries(Object.entries(pkg.files).filter(([p]) => p !== lockPath && !p.startsWith("presenter/")));
+  if (presenter) files["presenter/" + presenter.path] = encode(presenter.content);
+  const { files: _inventory, ...metadata } = pkg.lock;
+  const bytes = archive(files, metadata);
+  if (parsePortablePackage(bytes).baseDigest !== pkg.baseDigest) throw new Error("Presentation changed the base game identity");
+  return bytes;
 }

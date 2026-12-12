@@ -1,5 +1,6 @@
 "use client";
 import Link from "next/link";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AUTH_GENERATION_KEY, useAuth } from "../../../hooks/use-auth";
 import { ApiError } from "../../../lib/api";
@@ -7,10 +8,13 @@ import { gameHref, gameResultsHref } from "../../../lib/game-links";
 import { GameEntryError } from "../game-entry-loading";
 import { GameSiteEntry } from "../game-site-entry";
 import { getPuzzlerSource } from "../../../lib/puzzler-api";
+import { presentationEditorPath } from "../../../lib/puzzler-replay-paths";
+import type { ViewedMoment } from "./puzzler-movie";
 import { PuzzlerPlayer } from "./puzzler-player";
 
 export function PuzzlerEntry({ gameId, slug, results = false }: { gameId: string; slug: string; results?: boolean }) {
   const auth = useAuth();
+  const [playing, setPlaying] = useState<ViewedMoment | null>(null);
   const operator = auth.authenticated && !!auth.account?.permissions.includes("manage_competitions");
   const generation = operator && typeof window !== "undefined" ? localStorage.getItem(AUTH_GENERATION_KEY) : null;
   const query = useQuery({
@@ -28,6 +32,18 @@ export function PuzzlerEntry({ gameId, slug, results = false }: { gameId: string
     <header><p className="text-xs uppercase tracking-[.2em] text-cyan-100/60">The House · Puzzler</p><h1 className="mt-3 text-3xl font-semibold">{source?.moments[0]?.scene.title ?? "House competition"}</h1><p className="mt-2 text-white/55">Follow the players, their conversations, and each accepted play.</p></header>
     {query.error && <p role="alert" className="text-red-200">{query.error.message} <button className="underline" onClick={() => void query.refetch()}>Try again</button></p>}
     {!source && !query.error && <p role="status">Preparing the replay…</p>}
-    {source && <><div className="rounded-xl border border-white/10 bg-black shadow-xl">{results && !selectedIds?.length ? <p className="p-8">This match has no completed result yet.</p> : <PuzzlerPlayer source={source} selectedIds={selectedIds} />}</div><footer className="flex items-center justify-between text-sm text-white/50"><span>{source.status} · {source.moments.length} accepted moments</span><button className="underline" onClick={() => void query.refetch()}>Refresh accepted play</button></footer></>}
+    {source && <>
+      <div className="rounded-xl border border-white/10 bg-black shadow-xl">
+        {results && !selectedIds?.length ? <p className="p-8">This match has no completed result yet.</p> :
+          <PuzzlerPlayer source={source} selectedIds={selectedIds} onMoment={setPlaying} />}
+      </div>
+      <footer className="flex flex-wrap items-center justify-between gap-3 text-sm text-white/65">
+        <span>{source.status} · {source.moments.length} accepted moments</span>
+        {source.status === "completed" && playing && playing.sourceDigest === source.sourceDigest &&
+          <Link className="font-medium text-cyan-100 underline" href={presentationEditorPath(gameId,
+            {moment: playing.momentId, revision: playing.sourceDigest, audience: "combined"})}>Edit this moment</Link>}
+        <button className="underline" onClick={() => void query.refetch()}>Refresh accepted play</button>
+      </footer>
+    </>}
   </main></GameSiteEntry>;
 }

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAdminSession } from "@/app/admin/admin-session";
 import { gameHref, gameResultsHref } from "@/lib/game-links";
+import { presentationEditorPath } from "@/lib/puzzler-replay-paths";
 import { downloadPuzzlerPackage, getPuzzlerPackageJobs, getPuzzlerRecordings, importPuzzlerPackage, runPuzzler,
   qualifyPuzzlerPackage, releasePuzzlerPackage, type PuzzlerVersion, type PuzzlerPackageJob } from "@/lib/puzzler-api";
 
@@ -15,6 +16,9 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
   const jobs = useQuery({ queryKey: [...key, "jobs", tracked], queryFn: ({signal}) => getPuzzlerPackageJobs(signal, tracked),
     refetchInterval: query => query.state.data?.jobs.some(job => ["queued", "running"].includes(job.stage)) ? 2000 : false });
   const upload = useRef<HTMLInputElement>(null);
+  const pendingUpload = useRef<AbortController | null>(null);
+  const [uploading, setUploading] = useState(false);
+  useEffect(() => () => pendingUpload.current?.abort(), []);
   const recent = jobs.isError ? [] : jobs.data?.jobs ?? [];
   const recordingsKey = [...key, version?.digest, "recordings"];
   const recordings = useQuery({ queryKey: recordingsKey, enabled: Boolean(version), queryFn: ({signal}) => getPuzzlerRecordings(version!.digest, signal),
@@ -60,16 +64,33 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
           link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
         })}>Export plugin ZIP</button>
       </>}
-      <input tabIndex={-1} ref={upload} type="file" accept=".zip,application/zip" aria-label="Plugin ZIP file" className="sr-only" onChange={event => {
+      <input tabIndex={-1} disabled={busy} ref={upload} type="file" accept=".zip,application/zip" aria-label="Plugin ZIP file" className="sr-only" onChange={event => {
         const file = event.target.files?.[0]; event.target.value = "";
-        if (file) perform.mutate(async () => track(await importPuzzlerPackage(file)));
+        if (file) perform.mutate(async () => {
+          const controller = new AbortController();
+          pendingUpload.current = controller;
+          setTracked(undefined);
+          setUploading(true);
+          try {
+            const job = await importPuzzlerPackage(file, controller.signal);
+            if (!controller.signal.aborted) track(job);
+          } finally {
+            pendingUpload.current = null;
+            setUploading(false);
+          }
+        });
       }} />
       <button className={version ? button : "influence-button-primary rounded-md px-4 py-2 text-sm"}
         disabled={busy} onClick={() => upload.current?.click()}>Import plugin ZIP</button>
-      {active?.kind === "install" && <span role="status" className="text-sm text-white/75">
+      {uploading ? <span role="status" className="text-sm text-white/75">Uploading ZIP…</span> : active?.kind === "install" && <span role="status" className="text-sm text-white/75">
         {active.stage === "ready" ? "Import complete" : active.stage === "failed" ? "Import failed" : "Importing plugin…"}
       </span>}
     </div>
+    <p className="max-w-3xl text-sm leading-relaxed text-white/65">
+      Plugin ZIPs (up to 8 MiB) include editable source, the brief, hidden rules, checks and the published presentation.
+      Review the contents before sharing. Imported presentation changes arrive as drafts.
+      Open Edit presentation on a completed match to review them.
+    </p>
     {version && <div className="space-y-3">
       {version.status === "candidate" && <p className="text-sm text-white/70" role="status">
         {version.checked && version.checkedOutcome
@@ -95,6 +116,7 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
         {(match.status === "ready" || match.status === "interrupted") && <span className="text-white/65">Paid models. Any budget applies to the whole match.</span>}
         {match.status !== "ready" && <Link className="underline" href={gameHref(match.gameId)}>Watch</Link>}
         {match.status === "completed" && <Link className="underline" href={gameResultsHref(match.gameId)}>Results</Link>}
+        {match.status === "completed" && <Link className="font-medium text-cyan-100 underline" href={presentationEditorPath(match.gameId)}>Edit presentation</Link>}
         {match.status === "completed" && canProduce && <Link className="underline" href={`/admin/puzzler/${encodeURIComponent(match.gameId)}`}>Open Studio</Link>}
         {version.status === "candidate" && version.checked && match.status === "completed" && match.canRelease &&
           <button className={button} disabled={busy} onClick={() => perform.mutate(async () => {

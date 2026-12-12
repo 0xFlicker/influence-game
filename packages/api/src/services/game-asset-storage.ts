@@ -109,7 +109,7 @@ export class S3GameAssetStorage implements GameAssetStorage {
   }
   async presignStageUpload(
     key: string,
-    contentType: "image/png" | "image/jpeg" | "image/webp",
+    contentType: "image/png" | "image/jpeg" | "image/webp" | "application/zip",
     byteLength: number,
     sha256Hex: string,
   ): Promise<PresignedStageUpload> {
