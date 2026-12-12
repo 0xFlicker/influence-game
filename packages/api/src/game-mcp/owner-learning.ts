@@ -16,7 +16,7 @@ import {
 } from "../services/owner-learning-eligibility.js";
 import {
   publicOwnerLearningPreflight,
-  stripUntrustedCanonicalRetrospective,
+  sanitizePublicCanonicalFacts,
 } from "../services/owner-learning-public.js";
 import {
   getOwnedOwnerLearningReview,
@@ -200,7 +200,7 @@ export function toOwnerLearningMcpReview(review: OwnerLearningReviewDTO) {
       ...review.evidence,
       games: review.evidence.games.map((game) => ({
         ...game,
-        canonicalFacts: stripUntrustedCanonicalRetrospective(game.canonicalFacts),
+        canonicalFacts: sanitizePublicCanonicalFacts(game.canonicalFacts),
       })),
     },
     result: review.result ? toUntrustedResult(review.result) : null,
