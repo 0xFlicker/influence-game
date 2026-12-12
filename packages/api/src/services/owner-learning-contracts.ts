@@ -703,7 +703,7 @@ function parseProposal(
   }
   const maxChars = OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS[field];
   const before = boundedString(input.before, "proposal.before", maxChars, true);
-  const after = boundedString(input.after.trim(), "proposal.after", maxChars, true);
+  const after = boundedString(input.after.trim(), "proposal.after", maxChars, field !== "personality");
   const rawFieldChanges = input.fieldChanges;
   let fieldChanges: OwnerLearningFieldProposal[] | undefined;
   if (rawFieldChanges !== undefined) {
@@ -727,7 +727,12 @@ function parseProposal(
       }
       const limit = OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS[itemField];
       const itemBefore = boundedString(item.before, `proposal.fieldChanges[${index}].before`, limit, true);
-      const itemAfter = boundedString(item.after.trim(), `proposal.fieldChanges[${index}].after`, limit, true);
+      const itemAfter = boundedString(
+        item.after.trim(),
+        `proposal.fieldChanges[${index}].after`,
+        limit,
+        itemField !== "personality",
+      );
       if (itemBefore.trim() === itemAfter) {
         throw new OwnerLearningReviewResultValidationError(
           `proposal.fieldChanges[${index}] must change ${itemField}`,

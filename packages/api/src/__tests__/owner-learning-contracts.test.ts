@@ -176,6 +176,67 @@ describe("owner learning contracts", () => {
     })).toThrow("strategyStyle");
   });
 
+  test("rejects empty personality replacements in full_profile proposals while allowing empty optional fields", () => {
+    const validBase = {
+      diagnosis: "Balanced adjustment.",
+      analysisTrack: "evidence_rich",
+      recommendations: [{
+        id: "rec-1",
+        title: "Refine tone",
+        disposition: "change",
+        confidence: "high",
+        rationale: "Reduces early targeting.",
+        evidenceRefs: [{
+          kind: "canonical_event",
+          gameId: "game-1",
+          coordinate: "event:1",
+          sourceHash: "sha256:a",
+          sourceVersion: "v1",
+        }],
+      }],
+    };
+
+    expect(() => parseOwnerLearningReviewResult({
+      ...validBase,
+      proposal: {
+        field: "personality",
+        before: "Loud and fearless.",
+        after: "   ",
+        fieldChanges: [
+          { field: "personality", before: "Loud and fearless.", after: "   " },
+        ],
+      },
+    }, { reviewScope: "full_profile" })).toThrow("proposal.after");
+
+    expect(() => parseOwnerLearningReviewResult({
+      ...validBase,
+      proposal: {
+        field: "strategyStyle",
+        before: "Commit early.",
+        after: "Wait for a reciprocal signal.",
+        fieldChanges: [
+          { field: "strategyStyle", before: "Commit early.", after: "Wait for a reciprocal signal." },
+          { field: "personality", before: "Loud and fearless.", after: "   " },
+        ],
+      },
+    }, { reviewScope: "full_profile" })).toThrow("proposal.fieldChanges[1].after");
+
+    const parsedOptionalEmpty = parseOwnerLearningReviewResult({
+      ...validBase,
+      proposal: {
+        field: "strategyStyle",
+        before: "Commit early.",
+        after: "",
+        fieldChanges: [
+          { field: "strategyStyle", before: "Commit early.", after: "" },
+          { field: "performanceInstructions", before: "Talk often.", after: "" },
+        ],
+      },
+    }, { reviewScope: "full_profile" });
+    expect(parsedOptionalEmpty.proposal?.after).toBe("");
+    expect(parsedOptionalEmpty.proposal?.fieldChanges?.map((entry) => entry.after)).toEqual(["", ""]);
+  });
+
   test("fingerprints canonical values and excludes only transport policy fields", () => {
     expect(fingerprintOwnerLearningValue({ b: 2, a: 1 })).toBe(
       fingerprintOwnerLearningValue({ a: 1, b: 2 }),

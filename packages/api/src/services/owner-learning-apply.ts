@@ -163,7 +163,10 @@ export async function applyOwnedOwnerLearningReview(
           }
           const overrideText = overrides?.[entry.field];
           const finalAfter = overrideText !== undefined ? overrideText.trim() : entry.after;
-          if (finalAfter.length > OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS[entry.field]) {
+          if (
+            finalAfter.length > OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS[entry.field]
+            || (entry.field === "personality" && finalAfter.length === 0)
+          ) {
             throw new OwnerLearningApplyError("proposal_mismatch", 409);
           }
           if (finalAfter === liveBefore.trim()) {
