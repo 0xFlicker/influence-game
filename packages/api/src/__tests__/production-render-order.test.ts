@@ -17,7 +17,7 @@ import {CURRENT_PRIVACY_VERSION,CURRENT_TERMS_VERSION} from "../services/legal-a
 import {freezeProductionSelection} from "../services/production-export-selection";
 import {localRendererDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import type {ProductionExportDescriptor} from "@influence/engine/production-moments/export";
-const execution:RenderExecution={environment:"staging",mode:"remote",network:"tailnet",configDigest:`sha256:${"a".repeat(64)}`,targets:{trailer:"existing","studio-export":"aws-batch"}};
+const execution:RenderExecution={environment:"staging",mode:"remote",network:"direct",configDigest:`sha256:${"a".repeat(64)}`,targets:{trailer:"aws-batch","studio-export":"aws-batch"}};
 const settings={width:640,height:360,fps:24,reducedMotion:false,music:false,volume:1,profile:{ending:"finish-score",overrides:{}}};
 const saved={JWT_SECRET:process.env.JWT_SECRET,RENDER_JOB_SECRET:process.env.RENDER_JOB_SECRET,RENDER_JOB_WORKER_DIGEST:process.env.RENDER_JOB_WORKER_DIGEST,MCP_OAUTH_RESOURCE_URI:process.env.MCP_OAUTH_RESOURCE_URI,POSTGAME_MEDIA_WORKER_TOKEN:process.env.POSTGAME_MEDIA_WORKER_TOKEN};
 let db:DrizzleDB,f:Awaited<ReturnType<typeof seedProductionStudioFixture>>,app:Hono<AuthEnv>,token:string;

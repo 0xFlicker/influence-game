@@ -27,7 +27,8 @@
     "storage:verify": "bun run src/scripts/migrate-storage-payloads.ts verify",
     "storage:cutover": "bun run src/scripts/migrate-storage-payloads.ts cutover",
     "voices:prepare-samples": "bun run src/scripts/prepare-voice-samples.ts",
-    "cutouts:backfill": "bun run src/scripts/backfill-character-cutouts.ts"
+    "cutouts:backfill": "bun run src/scripts/backfill-character-cutouts.ts",
+    "traces:purge": "bun run src/scripts/purge-private-traces.ts"
   },
   "dependencies": {
     "@aws-sdk/client-batch": "3.1078.0",

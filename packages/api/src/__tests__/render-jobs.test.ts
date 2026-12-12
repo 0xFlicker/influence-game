@@ -104,8 +104,8 @@ test("late integrity failure cannot overwrite a retry already verifying new outp
     verify:async key=>{
       if(interrupted||!key.endsWith("video.mp4"))return;
       interrupted=true;await cancelRenderJob(db,job.id);
-      const retried=await retryRenderJob(db,job.id,job.executionId,{environment:"staging",mode:"remote",network:"tailnet",configDigest:digest,
-        targets:{trailer:"existing","studio-export":"aws-batch"}});
+      const retried=await retryRenderJob(db,job.id,job.executionId,{environment:"staging",mode:"remote",network:"direct",configDigest:digest,
+        targets:{trailer:"aws-batch","studio-export":"aws-batch"}});
       const next=await claimRenderJob(db,job.id,"new-worker",digest,retried.executionId);
       await outputTarget(db,job.id,next.leaseToken,"f".repeat(64),100);
       await requestRenderFinalization(db,job.id,next.leaseToken,{...receipt,outputHash:"f".repeat(64)});
@@ -121,7 +121,7 @@ test("late integrity failure cannot overwrite a retry already verifying new outp
 });
 test("retry verifies frozen objects before compute and an old retry never starts another attempt",async()=> {
   const prior=process.env.RENDER_JOB_WORKER_DIGEST;process.env.RENDER_JOB_WORKER_DIGEST=digest;
-  const execution={environment:"staging" as const,mode:"remote" as const,network:"tailnet" as const,configDigest:digest,targets:{trailer:"existing" as const,"studio-export":"aws-batch" as const}};
+  const execution={environment:"staging" as const,mode:"remote" as const,network:"direct" as const,configDigest:digest,targets:{trailer:"aws-batch" as const,"studio-export":"aws-batch" as const}};
   try {
     const job=await create();await cancelRenderJob(db,job.id);corrupt=true;
     await expect(retryRenderJob(db,job.id,job.executionId,execution)).rejects.toThrow("input files");
@@ -158,7 +158,7 @@ test("trailer assignment waits for old leases but continues while Batch trailers
       {gameId:"render-game",mediaType:"house_highlights_trailer",status:"claimed",renderVersion:1,leaseExpiresAt:new Date(Date.now()+60_000).toISOString()},
       {gameId:"next-trailer",mediaType:"house_highlights_trailer",status:"queued",renderVersion:1},
     ]);
-    const execution={environment:"staging" as const,mode:"remote" as const,network:"tailnet" as const,configDigest:digest,
+    const execution={environment:"staging" as const,mode:"remote" as const,network:"direct" as const,configDigest:digest,
       targets:{trailer:"aws-batch" as const,"studio-export":"aws-batch" as const}};
     await reconcileBatchTrailers(db,execution);
     expect(await db.select().from(schema.renderJobs)).toHaveLength(0);

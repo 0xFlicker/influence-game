@@ -8,6 +8,7 @@ import { ProviderUnavailableError } from "../provider-execution";
 import {
   deterministicEngineFallback,
   engineFallbackMetadata,
+  recordDecisionRepair,
 } from "../engine-fallback";
 import {
   assertCanAcceptCommit,
@@ -147,15 +148,42 @@ export async function collectEmpowerVoteBatch(
       decision = await agent.getVotes(phaseCtx);
     } catch (error) {
       if (!(error instanceof ProviderUnavailableError)) throw error;
+      const repairedTarget = deterministicEngineFallback(legalTargets, phaseCtx, player.id, "vote");
+      const fallback = engineFallbackMetadata(phaseCtx, player.id, "vote", "provider_exhausted");
+      await recordDecisionRepair(ctx, {
+        actorId: player.id,
+        action: "vote",
+        round: phaseCtx.round,
+        phase: Phase.VOTE,
+        reason: "provider_exhausted",
+        repairedFields: ["empowerTarget"],
+        originalInvalidValue: null,
+        chosenRepair: repairedTarget,
+        seed: fallback.engineFallback.seed,
+      });
       decision = {
-        empowerTarget: deterministicEngineFallback(legalTargets, phaseCtx, player.id, "vote"),
-        ...engineFallbackMetadata(phaseCtx, player.id, "vote", "provider_exhausted"),
+        empowerTarget: repairedTarget,
+        ...fallback,
       };
     }
     if (!legalTargets.includes(decision.empowerTarget)) {
+      const invalidTarget = decision.empowerTarget;
+      const repairedTarget = deterministicEngineFallback(legalTargets, phaseCtx, player.id, "vote");
+      const fallback = engineFallbackMetadata(phaseCtx, player.id, "vote", "invalid_model_output");
+      await recordDecisionRepair(ctx, {
+        actorId: player.id,
+        action: "vote",
+        round: phaseCtx.round,
+        phase: Phase.VOTE,
+        reason: "invalid_model_output",
+        repairedFields: ["empowerTarget"],
+        originalInvalidValue: invalidTarget,
+        chosenRepair: repairedTarget,
+        seed: fallback.engineFallback.seed,
+      });
       decision = {
-        empowerTarget: deterministicEngineFallback(legalTargets, phaseCtx, player.id, "vote"),
-        ...engineFallbackMetadata(phaseCtx, player.id, "vote", "invalid_model_output"),
+        empowerTarget: repairedTarget,
+        ...fallback,
       };
     }
     return { voterId: player.id, decision };
@@ -259,15 +287,42 @@ export async function collectEmpowerRevoteBatch(
       decision = await agent.getEmpowerRevote(phaseCtx, [...tied], originalVote);
     } catch (error) {
       if (!(error instanceof ProviderUnavailableError)) throw error;
+      const repairedTarget = deterministicEngineFallback([...tied], phaseCtx, player.id, "empower-revote");
+      const fallback = engineFallbackMetadata(phaseCtx, player.id, "empower-revote", "provider_exhausted");
+      await recordDecisionRepair(ctx, {
+        actorId: player.id,
+        action: "empower-revote",
+        round: phaseCtx.round,
+        phase: Phase.VOTE,
+        reason: "provider_exhausted",
+        repairedFields: ["empowerTarget"],
+        originalInvalidValue: null,
+        chosenRepair: repairedTarget,
+        seed: fallback.engineFallback.seed,
+      });
       decision = {
-        empowerTarget: deterministicEngineFallback([...tied], phaseCtx, player.id, "empower-revote"),
-        ...engineFallbackMetadata(phaseCtx, player.id, "empower-revote", "provider_exhausted"),
+        empowerTarget: repairedTarget,
+        ...fallback,
       };
     }
     if (!tied.includes(decision.empowerTarget)) {
+      const invalidTarget = decision.empowerTarget;
+      const repairedTarget = deterministicEngineFallback([...tied], phaseCtx, player.id, "empower-revote");
+      const fallback = engineFallbackMetadata(phaseCtx, player.id, "empower-revote", "invalid_model_output");
+      await recordDecisionRepair(ctx, {
+        actorId: player.id,
+        action: "empower-revote",
+        round: phaseCtx.round,
+        phase: Phase.VOTE,
+        reason: "invalid_model_output",
+        repairedFields: ["empowerTarget"],
+        originalInvalidValue: invalidTarget,
+        chosenRepair: repairedTarget,
+        seed: fallback.engineFallback.seed,
+      });
       decision = {
-        empowerTarget: deterministicEngineFallback([...tied], phaseCtx, player.id, "empower-revote"),
-        ...engineFallbackMetadata(phaseCtx, player.id, "empower-revote", "invalid_model_output"),
+        empowerTarget: repairedTarget,
+        ...fallback,
       };
     }
     return { voterId: player.id, originalVote, decision };
@@ -425,35 +480,62 @@ export async function runVotePhase(
         votes = await agent.getVotes(phaseCtx);
       } catch (error) {
         if (!(error instanceof ProviderUnavailableError)) throw error;
+        const repairedTarget = deterministicEngineFallback(
+          legalTargets,
+          phaseCtx,
+          player.id,
+          "vote",
+        );
+        const fallback = engineFallbackMetadata(
+          phaseCtx,
+          player.id,
+          "vote",
+          "provider_exhausted",
+        );
+        await recordDecisionRepair(ctx, {
+          actorId: player.id,
+          action: "vote",
+          round: phaseCtx.round,
+          phase: Phase.VOTE,
+          reason: "provider_exhausted",
+          repairedFields: ["empowerTarget"],
+          originalInvalidValue: null,
+          chosenRepair: repairedTarget,
+          seed: fallback.engineFallback.seed,
+        });
         votes = {
-          empowerTarget: deterministicEngineFallback(
-            legalTargets,
-            phaseCtx,
-            player.id,
-            "vote",
-          ),
-          ...engineFallbackMetadata(
-            phaseCtx,
-            player.id,
-            "vote",
-            "provider_exhausted",
-          ),
+          empowerTarget: repairedTarget,
+          ...fallback,
         };
       }
       if (!legalTargets.includes(votes.empowerTarget)) {
+        const invalidTarget = votes.empowerTarget;
+        const repairedTarget = deterministicEngineFallback(
+          legalTargets,
+          phaseCtx,
+          player.id,
+          "vote",
+        );
+        const fallback = engineFallbackMetadata(
+          phaseCtx,
+          player.id,
+          "vote",
+          "invalid_model_output",
+        );
+        await recordDecisionRepair(ctx, {
+          actorId: player.id,
+          action: "vote",
+          round: phaseCtx.round,
+          phase: Phase.VOTE,
+          reason: "invalid_model_output",
+          repairedFields: ["empowerTarget"],
+          originalInvalidValue: invalidTarget,
+          chosenRepair: repairedTarget,
+          seed: fallback.engineFallback.seed,
+        });
         votes = {
-          empowerTarget: deterministicEngineFallback(
-            legalTargets,
-            phaseCtx,
-            player.id,
-            "vote",
-          ),
-          ...engineFallbackMetadata(
-            phaseCtx,
-            player.id,
-            "vote",
-            "invalid_model_output",
-          ),
+          empowerTarget: repairedTarget,
+          ...fallback,
         };
       }
 
@@ -539,36 +621,63 @@ export async function runVotePhase(
             revote = await agent.getEmpowerRevote(phaseCtx, tied, originalVote);
           } catch (error) {
             if (!(error instanceof ProviderUnavailableError)) throw error;
+            const repairedTarget = deterministicEngineFallback(
+              tied,
+              phaseCtx,
+              player.id,
+              "empower-revote",
+            );
+            const fallback = engineFallbackMetadata(
+              phaseCtx,
+              player.id,
+              "empower-revote",
+              "provider_exhausted",
+            );
+            await recordDecisionRepair(ctx, {
+              actorId: player.id,
+              action: "empower-revote",
+              round: phaseCtx.round,
+              phase: Phase.VOTE,
+              reason: "provider_exhausted",
+              repairedFields: ["empowerTarget"],
+              originalInvalidValue: null,
+              chosenRepair: repairedTarget,
+              seed: fallback.engineFallback.seed,
+            });
             revote = {
-              empowerTarget: deterministicEngineFallback(
-                tied,
-                phaseCtx,
-                player.id,
-                "empower-revote",
-              ),
-              ...engineFallbackMetadata(
-                phaseCtx,
-                player.id,
-                "empower-revote",
-                "provider_exhausted",
-              ),
+              empowerTarget: repairedTarget,
+              ...fallback,
             };
           }
           const acceptedDirectly = tied.includes(revote.empowerTarget);
           if (!acceptedDirectly) {
+            const invalidTarget = revote.empowerTarget;
+            const repairedTarget = deterministicEngineFallback(
+              tied,
+              phaseCtx,
+              player.id,
+              "empower-revote",
+            );
+            const fallback = engineFallbackMetadata(
+              phaseCtx,
+              player.id,
+              "empower-revote",
+              "invalid_model_output",
+            );
+            await recordDecisionRepair(ctx, {
+              actorId: player.id,
+              action: "empower-revote",
+              round: phaseCtx.round,
+              phase: Phase.VOTE,
+              reason: "invalid_model_output",
+              repairedFields: ["empowerTarget"],
+              originalInvalidValue: invalidTarget,
+              chosenRepair: repairedTarget,
+              seed: fallback.engineFallback.seed,
+            });
             revote = {
-              empowerTarget: deterministicEngineFallback(
-                tied,
-                phaseCtx,
-                player.id,
-                "empower-revote",
-              ),
-              ...engineFallbackMetadata(
-                phaseCtx,
-                player.id,
-                "empower-revote",
-                "invalid_model_output",
-              ),
+              empowerTarget: repairedTarget,
+              ...fallback,
             };
           }
           const empowerTarget = revote.empowerTarget;
@@ -678,9 +787,23 @@ export async function runReckoningVote(
         (reason) => fallbackEliminationDecision(ctx, player.id, undefined, reason),
       );
       const legalTargets = alivePlayers.filter((candidate) => candidate.id !== player.id).map((candidate) => candidate.id);
+      const invalidReckoningTarget = !legalTargets.includes(vote.target) ? vote.target : undefined;
       const acceptedVote = legalTargets.includes(vote.target)
         ? vote
         : fallbackEliminationDecision(ctx, player.id, legalTargets, "invalid_model_output");
+      if (acceptedVote.engineFallback) {
+        await recordDecisionRepair(ctx, {
+          actorId: player.id,
+          action: "elimination-vote",
+          round: gameState.round,
+          phase: Phase.VOTE,
+          reason: acceptedVote.engineFallback.reason,
+          repairedFields: ["target"],
+          originalInvalidValue: invalidReckoningTarget ?? null,
+          chosenRepair: acceptedVote.target,
+          seed: acceptedVote.engineFallback.seed,
+        });
+      }
       await assertCanAcceptCommit(ctx);
       gameState.recordEndgameEliminationVote(player.id, acceptedVote.target, [
         agentTurnSourcePointer(
@@ -763,9 +886,23 @@ export async function runTribunalVote(
         (reason) => fallbackEliminationDecision(ctx, player.id, undefined, reason),
       );
       const legalTargets = alivePlayers.filter((candidate) => candidate.id !== player.id).map((candidate) => candidate.id);
+      const invalidReckoningTarget = !legalTargets.includes(vote.target) ? vote.target : undefined;
       const acceptedVote = legalTargets.includes(vote.target)
         ? vote
         : fallbackEliminationDecision(ctx, player.id, legalTargets, "invalid_model_output");
+      if (acceptedVote.engineFallback) {
+        await recordDecisionRepair(ctx, {
+          actorId: player.id,
+          action: "elimination-vote",
+          round: gameState.round,
+          phase: Phase.VOTE,
+          reason: acceptedVote.engineFallback.reason,
+          repairedFields: ["target"],
+          originalInvalidValue: invalidReckoningTarget ?? null,
+          chosenRepair: acceptedVote.target,
+          seed: acceptedVote.engineFallback.seed,
+        });
+      }
       await assertCanAcceptCommit(ctx);
       gameState.recordEndgameEliminationVote(player.id, acceptedVote.target, [
         agentTurnSourcePointer(

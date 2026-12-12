@@ -38,7 +38,7 @@ process.env.DRIZZLE_MIGRATIONS_DIR=resolve("packages/api/drizzle");process.env.J
 process.env.RENDER_JOB_SECRET=crypto.randomUUID()+crypto.randomUUID();process.env.RENDER_JOB_WORKER_DIGEST=`sha256:${"a".repeat(64)}`;
 const directory=resolve(".renders",`order-proof-${Date.now()}`);await mkdir(directory,{recursive:true});
 const execution:RenderExecution=native?{environment:"development",mode:"local",network:"direct",configDigest:process.env.RENDER_JOB_WORKER_DIGEST}
-  :{environment:"staging",mode:"remote",network:"tailnet",configDigest:process.env.RENDER_JOB_WORKER_DIGEST,targets:{trailer:"existing","studio-export":"aws-batch"}};
+  :{environment:"staging",mode:"remote",network:"direct",configDigest:process.env.RENDER_JOB_WORKER_DIGEST,targets:{trailer:"aws-batch","studio-export":"aws-batch"}};
 process.env.POSTGAME_MEDIA_WORKER_TOKEN=crypto.randomUUID();
 let api:ReturnType<typeof Bun.serve>|undefined,proxy:ReturnType<typeof Bun.serve>|undefined,verifier:ReturnType<typeof startRenderWakeDispatcher>|undefined,workerEnv:string|undefined;
 let monitor:Awaited<ReturnType<typeof openLocalRenderMonitor>>|undefined;

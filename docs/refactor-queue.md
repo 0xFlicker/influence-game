@@ -114,22 +114,13 @@ The [current list](../TODO.md) distinguishes implementation from remaining verif
 
 ### R5. Producer-visible decision fallback and repair ledger
 
-- Status: `ready`
-- Consolidates: local API-backed model evaluation finding from q-naifu-a3b testing.
-- Sources: local runtime logs showing `[tool-fallback]` / `[vote-fallback]` repairs during API-backed Katana games; current canonical vote/revote events preserve repaired legal targets but do not expose whether fallback or target repair occurred.
-- Signal: fallback-heavy model failures can currently be hidden behind valid-looking canonical game events. Producers may only notice the failure in local server warnings; provider accounting records spend, not repair provenance.
-- Concrete seam: agent fallback paths, vote/revote target validation, cognitive artifact diagnostics, and producer-safe postgame analysis.
-- Validation path: run a model that emits invalid/empty vote targets; verify the canonical game still advances, while the admin/producer surface clearly shows fallback count, repaired fields, original invalid value, fallback reason, and affected agent/action/round.
-- Suggested slice: persist a bounded producer-only ledger containing action, actor, round, original invalid value, chosen repair, reason, and model. Summarize it through existing producer analysis instead of polluting player-facing canonical events or coupling it to cost accounting.
+- Status: `closed` (2026-12-11).
+- Implemented: added bounded `DecisionRepairRecord` / `recordDecisionRepair` in `packages/engine/src/engine-fallback.ts`, wired across `vote`, `council`, `power`, `endgame`, and `format-kernel` fallback paths via `GameRunnerOptions.onDecisionRepair`; persisted in `game_decision_repairs` (`0196_game_decision_repairs.sql`) with `(game_id, seed)` deduplication and 200-entry cap; surfaced through `readProducerDecisionRepairLedger`, `read_producer_game_analysis` (`developerEvidence.decisionRepairs`), and `GET /api/admin/games/:idOrSlug/decision-repairs` (merging historical canonical fallbacks as `canonical_fallback_only` without polluting player-facing canonical events). Verified in `packages/engine/src/__tests__/decision-repair-ledger.test.ts` and `packages/api/src/__tests__/decision-repair-ledger.test.ts`.
 
 ### R17. Watch-shell accessibility baseline
 
-- Status: `ready`
-- Priority: **medium**
-- Sources: `packages/web/src/app/games/[slug]/components/match-watch-shell.tsx`, `packages/web/src/app/games/[slug]/components/dramatic-replay-viewer.tsx`, `packages/web/src/app/games/[slug]/components/replay-controls.tsx`, and the format-aware game-viewer planning review on 2026-07-26.
-- Confirmed gap (2026-10-18): `packages/web/src/components/watch/watch-inspector.tsx` declares tabs but lacks arrow-key navigation, roving focus and tab/panel associations. Shared playback controls already have accessible names; the frame scrubber has a named range, frame keyboard steps and elapsed-time value text.
-- Concrete slice: implement the inspector tab keyboard pattern and linked tab/panel roles, with focused keyboard and role/state tests.
-- Separate audit questions: canonical live-event announcements and focus retention through responsive reflow. Verify these before treating them as defects or expanding the implementation scope.
+- Status: `closed` (2026-12-11).
+- Implemented: added `ArrowLeft`/`ArrowRight`/`Home`/`End` navigation, roving `tabIndex`, unique per-instance IDs, and `aria-controls`/`aria-labelledby`/`role="tabpanel"` linkage in `packages/web/src/components/watch/watch-inspector.tsx`, verified in `packages/web/src/__tests__/watch-inspector-a11y.test.tsx`.
 
 ### R30. Remove stale simulator variant aliases
 
@@ -143,25 +134,8 @@ The [current list](../TODO.md) distinguishes implementation from remaining verif
 
 ### R4. Private trace purge execution
 
-- Status: `ready`
-- Consolidates: plans C8, brainstorms B7.
-- Sources: `docs/plans/2026-06-13-002-feat-durable-game-run-kernel-plan.md:474-482`, `docs/plans/2026-06-15-001-feat-private-trace-writer-mcp-plan.md:278-288`, `docs/brainstorms/2026-06-15-private-trace-writer-mcp-requirements.md:10-20`, `docs/brainstorms/2026-06-15-private-trace-writer-mcp-requirements.md:57-70`, `docs/brainstorms/2026-06-15-private-trace-writer-mcp-requirements.md:162-193`
-- Signal: manifests already carry retention, expiry, and redaction state, and reads fail closed for expired or redacted evidence. No executor marks content purged and deletes or otherwise makes the stored object non-dereferenceable.
-- Concrete seam: private trace manifests, storage object deletion, evidence read audit, and local producer operations.
-- Validation path: purge/redaction tests for manifest state, object deletion, expired-object behavior, bounded reads after purge, and non-dereferenceable private content.
-- Suggested slice: implement one audited purge operation over the existing manifest and storage contracts. Avoid broad storage redesign, legal-hold machinery, or a general records system.
-
-### R8. Durable draft-avatar recovery ownership
-
-The [current workspace](agent-content-submissions.md) uses durable artwork jobs. Limit this investigation to callers of the separate draft-avatar completion route and its restart behavior.
-
-- Status: `ready`
-- Consolidates: Standing Daily Agent implementation review finding #7.
-- Sources: `packages/api/src/services/avatar-generation.ts`, `packages/api/src/routes/agent-profiles.ts`, `packages/web/src/app/dashboard/agents/agent-form.tsx`, `docs/solutions/runtime-errors/api-startup-recovery-resumes-interrupted-games.md`, `docs/solutions/architecture-patterns/house-highlights-postgame-media-pipeline.md`
-- Signal: pre-profile avatar requests are persisted, but accepted work is initially executed by an in-process fire-and-forget promise. Browser polling can resume a known request, but a server restart followed by a form reload loses the draft request ID and can leave queued or stale-processing work without an owner.
-- Concrete seam: avatar generation request claiming, API startup recovery, stale-processing detection, draft request discovery, and provider request idempotency.
-- Validation path: interrupt the API after a draft is queued and after provider submission; restart without the originating form; verify the same request is reclaimed, completes once, stores one image, and does not create duplicate provider jobs.
-- Suggested slice: add a server-owned startup or periodic reconciler that claims queued and stale avatar requests. Keep browser polling as progress UI, not execution ownership.
+- Status: `closed` (2026-12-11).
+- Implemented: added 30-day default retention (`DEFAULT_PRIVATE_TRACE_RETENTION_DAYS = 30`, overridable via `PRIVATE_TRACE_RETENTION_DAYS`) for `debug` private traces and provider attempt evidence in `private-trace-writer.ts` and `provider-call-journal.ts`; added `deleteObject` to `private-trace-storage.ts`, fixed `expired` status reporting in `evidence-access.ts`, implemented audited fail-closed purge and explicit redaction (`purgeEligiblePrivateTraces`, `redactPrivateTraceManifest`) in `packages/api/src/services/private-trace-purge.ts` plus CLI `packages/api/src/scripts/purge-private-traces.ts` (`traces:purge`). Verified in `packages/api/src/__tests__/private-trace-purge.test.ts`.
 ## Future / Watchlist
 
 ### R19. Extract a lightweight simulation package above the engine
@@ -278,7 +252,7 @@ The [current workspace](agent-content-submissions.md) uses durable artwork jobs.
 
 ### W13. Postgame media scale-out and runtime portability
 
-- Status: `ready to retire the single-job production renderer` (2026-11-25). The operator confirmed Batch has worked in production for weeks and the old controller is still present. Retirement is on the [ready list](../TODO.md#ready-to-work-on). Both staging workloads use Batch. Real Influence and Werewolf trailers and a Studio export completed with verified storage/playback, overlapping lane execution and worker/network cleanup after application #283. Production bootstrap completed and target selection for both workloads merged in [PR #286](https://github.com/0xFlicker/influence-game/pull/286), included in the [verified deployed revision](https://github.com/0xFlicker/influence-game/pull/374). Use the [production release runbook](deployment/batch-render-production.md) to reconcile actual workload receipts and the retirement window. Earlier [local Docker](solutions/infrastructure/2026-11-02-batch-render-local-proof.md) and [browser/MCP](solutions/infrastructure/2026-11-02-studio-browser-mcp-orders.md) evidence remains useful; older rollout notes below are historical.
+- Status: `application retired; infra AWS stack teardown pending` (2026-12-11). Application-side retirement landed in `influence-game`: removed `"existing"` targets, `"tailnet"` networking, `POSTGAME_MEDIA_WAKE_URL` wake loops, remote direct-ECS claim/control admission, and the legacy staging ECS proof harness while preserving local development rendering, AWS Batch dispatch, and read-only historical receipts. Remaining step: operator-authorized teardown of `HouseRender-{prod,staging}`, `HouseRenderIam-{prod,staging}`, and `HouseRenderWakeBinding-{prod,staging}` in `falsefloor/infra` (retaining `HouseRenderPrerequisites-*` for Batch VPC/subnet/SG exports). Earlier [local Docker](solutions/infrastructure/2026-11-02-batch-render-local-proof.md) and [browser/MCP](solutions/infrastructure/2026-11-02-studio-browser-mcp-orders.md) evidence remains useful; older rollout notes below are historical.
 - The [Batch rendering plan](plans/2026-11-01-001-feat-studio-cloud-exports.md) uses separate trailer and export queues with reserved trailer capacity. The single-concurrency renderer stays available through the rollback window.
 - Migration is included in that plan: persist target ownership, drain old claims and reconcile uncertain tasks, transfer queued work without regenerating inputs or changing artifact versions, and prevent old wakes from reclaiming migrated jobs. Preserve trailer public publication and Studio private outputs. No automatic target fallback or duplicate submission authority.
 - **Explicit follow-up PR: Remove the single-concurrency Fargate production renderer after Batch migration.** Open after both workloads pass Batch acceptance in staging and production and the agreed rollback window closes. Remove the old direct-ECS singleton controller, obsolete wake/release/handoff paths, dedicated credentials/IAM/cloud resources, configuration and associated production-only code/tests/docs. Coordinate infrastructure and host companion PRs as needed; do not leave cleanup indefinitely deferred.
@@ -328,6 +302,11 @@ The [current workspace](agent-content-submissions.md) uses durable artwork jobs.
 - Suggested slice if promoted: bump or version-gate observation serialization so existing durable `werewolf_turns.observationHash` rows stay unchanged; render candidate role pool rules instead of exact rolled counts in Block A and `Current Board Contract` when `closed`; and prove zero leakage of rolled/disabled village role counts across prompts, seat tools, and Mystery watch projections before `werewolf.completed`.
 
 ## Closed / Removed
+
+### R8. Durable draft-avatar recovery ownership
+
+- Status: `closed` (retired; verified 2026-12-11).
+- Resolution: legacy Katana square avatar generation and `packages/api/src/services/avatar-generation.ts` were removed; `/api/agent-profiles/avatar-generations` returns `404` ([agent-profiles.test.ts](../packages/api/src/__tests__/agent-profiles.test.ts)), and [async-job-runner.ts](../packages/api/src/services/async-job-runner.ts) drains residual `avatar_generation` SQS envelopes as `avatar_generation_retired`. Current character creation uses durable artwork jobs ([agent-content-submissions.md](agent-content-submissions.md)).
 
 ### R36. Open a shared Influence House Cut at the quoted exchange
 
@@ -537,7 +516,7 @@ The [current workspace](agent-content-submissions.md) uses durable artwork jobs.
 
 ## Account RBAC rollout follow-up (2026-09-30)
 
-- **Ready to remove the inactive wallet-role table.** On November 25 the operator confirmed that account grants were settled. Remove `address_roles` and its obsolete references, preserving account-based grants and the registered scheduler principal. [Ready list](../TODO.md#ready-to-work-on)
+- **Closed (2026-12-11): removed `address_roles` and `reject_legacy_role_mutation()`.** Added migration `0195_drop_address_roles.sql`, removed `addressRoles` from `packages/api/src/db/schema.ts`, and verified account-based RBAC and scheduler tests in `packages/api/src/__tests__/account-rbac.test.ts`.
 - `ready`: replace legacy scheduler app JWT issuance with a dedicated scoped
   service credential issuer/rotation flow if needed. Current repository has no
   issuer utility for the deployed cron token; deployed credential inspection and
@@ -549,9 +528,7 @@ The [current workspace](agent-content-submissions.md) uses durable artwork jobs.
 
 ### Align the visual repair mode schema with deployed SQL
 
-- Status: `ready`; small standalone source/schema correction, reconfirmed 2026-10-18.
-
-`packages/api/src/db/schema.ts` still omits `harmonize` from `visual_repair_jobs_mode_check`, although main migration `0104_visual_panel_harmonization` and Werewolf migration `0112_werewolf_visual_recovery` permit it. Align the Drizzle source and verify a generated schema diff does not remove saved-panel harmonization. The current SQL migration chain is authoritative; do not rewrite applied migrations. Deferred explicitly by the operator during PR 163 cleanup.
+- Status: `closed` (2026-12-11); updated `visual_repair_jobs_mode_check` in `packages/api/src/db/schema.ts` to include `'harmonize'`, matching deployed SQL migration `0112_werewolf_visual_recovery.sql`.
 
 ### Audit shared replay transport and cache consistency
 

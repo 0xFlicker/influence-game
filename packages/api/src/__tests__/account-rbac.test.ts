@@ -185,6 +185,18 @@ test("migration discovers account grants, preserves unmatched/ambiguous rows and
   });
 });
 
+test("retired address_roles archive table and trigger function are dropped", async () => {
+  const [row] = await db.execute(sql`
+    SELECT
+      to_regclass('public.address_roles') AS address_roles_table,
+      to_regprocedure('reject_legacy_role_mutation()') AS legacy_trigger_fn
+  `);
+  expect(row).toEqual({
+    address_roles_table: null,
+    legacy_trigger_fn: null,
+  });
+});
+
 test("bootstrap waits for a unique existing account and never restores a removed grant", async () => {
   const previous = process.env.ADMIN_ADDRESS;
   try {

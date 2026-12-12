@@ -5,6 +5,7 @@ import type { CandidateChoiceRequest, PowerActionDecision, PowerLobbyExposure } 
 import {
   deterministicEngineFallback,
   engineFallbackMetadata,
+  recordDecisionRepair,
 } from "../engine-fallback";
 import type { ShieldReplacementResolution } from "../exposure-bench";
 import { ProviderUnavailableError } from "../provider-execution";
@@ -205,25 +206,51 @@ export async function runPowerPhase(
     powerActionResult = await empoweredAgent.getPowerAction(phaseCtx, prelim, { shieldReplacementRequests });
   } catch (error) {
     if (!(error instanceof ProviderUnavailableError)) throw error;
+    const fallback = engineFallbackMetadata(
+      phaseCtx,
+      empoweredId,
+      "power",
+      "provider_exhausted",
+    );
+    await recordDecisionRepair(ctx, {
+      actorId: empoweredId,
+      action: "power",
+      round: phaseCtx.round,
+      phase: Phase.POWER,
+      reason: "provider_exhausted",
+      repairedFields: ["action", "target"],
+      originalInvalidValue: null,
+      chosenRepair: { action: "pass", target: prelim[0] },
+      seed: fallback.engineFallback.seed,
+    });
     powerActionResult = {
       action: "pass" as const,
       target: prelim[0],
-      ...engineFallbackMetadata(
-        phaseCtx,
-        empoweredId,
-        "power",
-        "provider_exhausted",
-      ),
+      ...fallback,
     };
   }
   const legalPowerAction = (powerActionResult.action === "pass" && prelim.includes(powerActionResult.target))
     || (powerActionResult.action === "eliminate" && prelim.includes(powerActionResult.target))
     || (powerActionResult.action === "protect" && gameState.getAlivePlayerIds().includes(powerActionResult.target));
   if (!legalPowerAction) {
+    const invalidPower = { action: powerActionResult.action, target: powerActionResult.target };
+    const repairedTarget = deterministicEngineFallback(prelim, phaseCtx, empoweredId, "power");
+    const fallback = engineFallbackMetadata(phaseCtx, empoweredId, "power", "invalid_model_output");
+    await recordDecisionRepair(ctx, {
+      actorId: empoweredId,
+      action: "power",
+      round: phaseCtx.round,
+      phase: Phase.POWER,
+      reason: "invalid_model_output",
+      repairedFields: ["action", "target"],
+      originalInvalidValue: invalidPower,
+      chosenRepair: { action: "pass", target: repairedTarget },
+      seed: fallback.engineFallback.seed,
+    });
     powerActionResult = {
       action: "pass" as const,
-      target: deterministicEngineFallback(prelim, phaseCtx, empoweredId, "power"),
-      ...engineFallbackMetadata(phaseCtx, empoweredId, "power", "invalid_model_output"),
+      target: repairedTarget,
+      ...fallback,
     };
   }
   let replacementCandidateIds: UUID[] = [];
@@ -233,6 +260,7 @@ export async function runPowerPhase(
       (candidateRequest) => candidateRequest.protectedCandidateId === powerActionResult.target,
     );
     if (request) {
+      const invalidPullUp = powerActionResult.shieldPullUpCandidateIds;
       const selection = resolveBundledShieldPullUp(
         request,
         phaseCtx,
@@ -242,16 +270,28 @@ export async function runPowerPhase(
       replacementCandidateIds = selection.selectedCandidateIds;
       replacementSelectionFallback = selection.fallbackApplied;
       if (selection.fallbackApplied) {
+        const fallback = engineFallbackMetadata(
+          phaseCtx,
+          empoweredId,
+          "power",
+          "invalid_model_output",
+        );
+        await recordDecisionRepair(ctx, {
+          actorId: empoweredId,
+          action: "power",
+          round: phaseCtx.round,
+          phase: Phase.POWER,
+          reason: "invalid_model_output",
+          repairedFields: ["shieldPullUpCandidateIds"],
+          originalInvalidValue: invalidPullUp ?? null,
+          chosenRepair: replacementCandidateIds,
+          seed: fallback.engineFallback.seed,
+        });
         powerActionResult = {
           action: powerActionResult.action,
           target: powerActionResult.target,
           shieldPullUpCandidateIds: replacementCandidateIds,
-          ...engineFallbackMetadata(
-            phaseCtx,
-            empoweredId,
-            "power",
-            "invalid_model_output",
-          ),
+          ...fallback,
         };
       }
     }

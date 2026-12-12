@@ -6,10 +6,9 @@ import { execFileSync } from "node:child_process";
 export type RenderExecution = {
   environment: "development" | "prod" | "staging";
   mode: "local" | "remote";
-  network: "direct" | "tailnet";
-  apiOrigin?: string;
+  network: "direct";
   configDigest: string;
-  targets?: {trailer:"existing"|"aws-batch";"studio-export":"existing"|"aws-batch"};
+  targets?: { trailer: "aws-batch"; "studio-export": "aws-batch" };
 };
 
 export function isLocalRenderExecution(execution: RenderExecution): boolean {
@@ -62,21 +61,18 @@ export function resolveRenderExecution(raw: string, environment: string | undefi
   if (environment !== "prod" && environment !== "staging") throw new Error("INFLUENCE_DEPLOYMENT_ENVIRONMENT must bind this release to prod or staging");
   const selected: unknown = (value.environments as Record<string, unknown>)[environment];
   if (!selected || typeof selected !== "object" || !("mode" in selected) || !("network" in selected)
-    || (selected.mode !== "local" && selected.mode !== "remote") || (selected.network !== "direct" && selected.network !== "tailnet")) throw new Error("Invalid environment render policy");
-  const apiOrigin = "apiOrigin" in selected ? selected.apiOrigin : undefined;
-  let targets:RenderExecution["targets"];
-  if("targets" in selected) {
-    const t=selected.targets;
-    if(!t||typeof t!=="object"||Array.isArray(t)||Object.keys(t).sort().join()!=="studio-export,trailer"
-      || !["existing","aws-batch"].includes(String((t as Record<string,unknown>).trailer))
-      || !["existing","aws-batch"].includes(String((t as Record<string,unknown>)["studio-export"])))throw new Error("Invalid render targets");
-    targets=t as NonNullable<RenderExecution["targets"]>;
+    || (selected.mode !== "local" && selected.mode !== "remote")) throw new Error("Invalid environment render policy");
+  if (selected.network !== "direct") throw new Error("Legacy tailnet render network has been retired; use direct AWS Batch");
+  if ("apiOrigin" in selected && selected.apiOrigin !== undefined) throw new Error("Direct rendering does not configure a tailnet origin");
+  let targets: RenderExecution["targets"];
+  if ("targets" in selected) {
+    const t = selected.targets;
+    if (!t || typeof t !== "object" || Array.isArray(t) || Object.keys(t).sort().join() !== "studio-export,trailer"
+      || String((t as Record<string, unknown>).trailer) !== "aws-batch"
+      || String((t as Record<string, unknown>)["studio-export"]) !== "aws-batch") {
+      throw new Error("Invalid render targets: legacy direct-ECS targets have been retired; use aws-batch");
+    }
+    targets = { trailer: "aws-batch", "studio-export": "aws-batch" };
   }
-  if (selected.network === "tailnet") {
-    if (typeof apiOrigin !== "string") throw new Error("Tailnet rendering requires an HTTPS API origin");
-    const url = new URL(apiOrigin);
-    if (url.protocol !== "https:" || url.username || url.password || url.port || url.pathname !== "/" || url.search || url.hash
-      || !url.hostname.endsWith(".ts.net") || url.origin !== apiOrigin) throw new Error("Tailnet API origin must preserve its canonical HTTPS ts.net hostname");
-  } else if (apiOrigin !== undefined) throw new Error("Direct rendering does not configure a tailnet origin");
-  return { environment, mode: selected.mode, network: selected.network, ...(typeof apiOrigin === "string" ? { apiOrigin } : {}),...(targets ? {targets}:{}), configDigest };
+  return { environment, mode: selected.mode, network: "direct", ...(targets ? { targets } : {}), configDigest };
 }

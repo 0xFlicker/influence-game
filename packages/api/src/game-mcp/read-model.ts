@@ -95,6 +95,10 @@ import {
   getAdminGameCostDetail,
   type AdminGameCostDetailPayload,
 } from "../services/admin-game-cost-detail.js";
+import {
+  readProducerDecisionRepairLedger,
+  type ProducerDecisionRepairLedger,
+} from "../services/decision-repair-ledger.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 import {
   PRIVATE_TRACE_EVIDENCE_TYPE,
@@ -898,6 +902,7 @@ export class ProductionGameMcpReadModel {
     developerEvidence: {
       cognitiveArtifacts: unknown;
       traceManifests: unknown;
+      decisionRepairs: ProducerDecisionRepairLedger;
     };
   } | PostgameAnalysisError> {
     requireProducerAccess(access);
@@ -907,7 +912,7 @@ export class ProductionGameMcpReadModel {
       includeEvidence: options.includeEvidence ?? true,
     });
     if (!result.ok) return result;
-    const [cognitiveArtifacts, traceManifests] = await Promise.all([
+    const [cognitiveArtifacts, traceManifests, decisionRepairs] = await Promise.all([
       this.cognitiveArtifacts.listArtifacts({
         gameIdOrSlug: row.id,
         limit: 50,
@@ -916,6 +921,7 @@ export class ProductionGameMcpReadModel {
         limit: 50,
         cursorBinding: producerTraceCursorBinding(access),
       }),
+      readProducerDecisionRepairLedger(this.db, row.id),
     ]);
     return {
       schemaVersion: 3,
@@ -925,6 +931,7 @@ export class ProductionGameMcpReadModel {
       developerEvidence: {
         cognitiveArtifacts,
         traceManifests,
+        decisionRepairs,
       },
     };
   }

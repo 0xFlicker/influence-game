@@ -191,15 +191,11 @@ export function houseHighlightsMediaWorkerConfig(env: Record<string, string | un
     maxJobs: boundedInt(env.POSTGAME_MEDIA_MAX_JOBS, 4, 1, 100, "POSTGAME_MEDIA_MAX_JOBS"),
     quietIntervalMs: boundedInt(env.POSTGAME_MEDIA_QUIET_INTERVAL_MS, 30_000, 1_000, 120_000, "POSTGAME_MEDIA_QUIET_INTERVAL_MS"),
   } : undefined;
-  let httpProxy: string | undefined;
-  if (executionMode === "remote" && execution.network === "tailnet") {
-    if (apiUrl.origin !== execution.apiOrigin || apiUrl.pathname !== "/" || apiUrl.search || apiUrl.hash) throw new Error("Worker API must match the release canonical tailnet HTTPS origin");
-    httpProxy = env.POSTGAME_MEDIA_HTTP_PROXY;
-    if (httpProxy !== "http://127.0.0.1:1055") throw new Error("Tailnet worker requires POSTGAME_MEDIA_HTTP_PROXY=http://127.0.0.1:1055");
-  } else if (env.POSTGAME_MEDIA_HTTP_PROXY) throw new Error("HTTP proxy is only permitted for release-configured remote tailnet rendering");
-  const renderOptions = remotionMediaOptions(httpProxy ? { ...env, REMOTION_BROWSER_EXECUTABLE: "/usr/local/bin/chromium-tailnet" } : env);
+  if (env.POSTGAME_MEDIA_HTTP_PROXY) {
+    throw new Error("Legacy tailnet HTTP proxy rendering has been retired");
+  }
+  const renderOptions = remotionMediaOptions(env);
   return {
-    ...(httpProxy ? { httpProxy } : {}),
     apiBaseUrl: apiUrl.toString().replace(/\/$/, ""),
     workerToken,
     pollIntervalMs: positiveInt(env.POSTGAME_MEDIA_POLL_INTERVAL_MS, POLL_INTERVAL_MS),

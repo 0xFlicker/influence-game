@@ -51,7 +51,7 @@ export type EvidenceManifestReadResult =
   | { ok: false; status: "not_found" | "denied"; error: string }
   | { ok: false; status: "expired" | "redacted"; manifest: RedactedEvidenceManifest };
 
-function hasPrivateEvidenceAccess(accessor: EvidenceAccessor): boolean {
+export function hasPrivateEvidenceAccess(accessor: EvidenceAccessor): boolean {
   const permissions = new Set(accessor.permissions ?? []);
   const roles = new Set(accessor.roles ?? []);
   return permissions.has("view_admin") ||
@@ -64,19 +64,20 @@ function unavailableStatus(row: {
   redactionStatus: string;
   expiresAt: string | null;
 }): "expired" | "redacted" | null {
+  if (row.redactionStatus === "expired") return "expired";
   if (row.redactionStatus !== "active") return "redacted";
   if (row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()) return "expired";
   return null;
 }
 
-async function auditEvidenceManifestRead(
-  db: DrizzleDB,
+export async function recordEvidenceManifestAudit(
+  db: Pick<DrizzleDB, "insert">,
   params: {
     manifestId: string;
     gameId: string;
     accessor: EvidenceAccessor;
     purpose: string;
-    outcome: string;
+    outcome: "allowed" | "denied" | "expired" | "redacted";
   },
 ): Promise<void> {
   await db.insert(schema.gameEvidenceManifestReads)
@@ -88,6 +89,19 @@ async function auditEvidenceManifestRead(
       purpose: params.purpose,
       outcome: params.outcome,
     });
+}
+
+async function auditEvidenceManifestRead(
+  db: DrizzleDB,
+  params: {
+    manifestId: string;
+    gameId: string;
+    accessor: EvidenceAccessor;
+    purpose: string;
+    outcome: "allowed" | "denied" | "expired" | "redacted";
+  },
+): Promise<void> {
+  await recordEvidenceManifestAudit(db, params);
 }
 
 async function readEvidenceManifestInternal(

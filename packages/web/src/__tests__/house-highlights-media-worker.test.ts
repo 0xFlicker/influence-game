@@ -70,25 +70,9 @@ describe("House Highlights media worker bundle", () => {
     expect(() => remoteConfig({ ...remoteEnv, POSTGAME_MEDIA_QUIET_INTERVAL_MS: "120001" })).toThrow("POSTGAME_MEDIA_QUIET_INTERVAL_MS");
   });
 
-  it("requires canonical tailnet TLS and routes API, health and Chromium through the sidecar", async () => {
-    const tailnet = { ...execution, network: "tailnet" as const, apiOrigin: "https://influence-staging.tail8a79ed.ts.net" };
-    const env = { ...remoteEnv, POSTGAME_MEDIA_API_URL: tailnet.apiOrigin, POSTGAME_MEDIA_HTTP_PROXY: "http://127.0.0.1:1055" };
-    expect(() => houseHighlightsMediaWorkerConfig({ ...env, POSTGAME_MEDIA_HTTP_PROXY: undefined }, tailnet)).toThrow("requires POSTGAME_MEDIA_HTTP_PROXY");
-    expect(() => houseHighlightsMediaWorkerConfig({ ...env, POSTGAME_MEDIA_API_URL: "https://100.1.2.3" }, tailnet)).toThrow("canonical tailnet HTTPS");
-    const config = houseHighlightsMediaWorkerConfig(env, tailnet);
-    expect(config.remotionOptions.browserExecutable).toBe("/usr/local/bin/chromium-tailnet");
-    let calls = 0;
-    const fetchImpl = (async (input, init) => {
-      expect((init as RequestInit & { proxy?: string }).proxy).toBe(env.POSTGAME_MEDIA_HTTP_PROXY);
-      expect(init?.redirect).toBe("error");
-      calls += 1;
-      return Response.json(String(input).endsWith("/control") ? { admitted: true, generation: "release-42", draining: false } : { claim: null });
-    }) as typeof fetch;
-    expect(await runHouseHighlightsMediaWorkerOnce(config, fetchImpl)).toBe("idle");
-    expect(calls).toBe(2);
-    const wrapper = await Bun.file(join(import.meta.dir, "../../../../deployment/chromium-tailnet")).text();
-    expect(wrapper).toContain('--proxy-server="$POSTGAME_MEDIA_HTTP_PROXY"');
-    expect(wrapper).not.toContain("ignore-certificate-errors");
+  it("rejects retired tailnet HTTP proxy configuration", () => {
+    const env = { ...remoteEnv, POSTGAME_MEDIA_HTTP_PROXY: "http://127.0.0.1:1055" };
+    expect(() => houseHighlightsMediaWorkerConfig(env, execution)).toThrow("retired");
   });
 
   it("tunnels real HTTPS API requests through a userspace HTTP proxy with hostname verification", async () => {

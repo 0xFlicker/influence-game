@@ -90,6 +90,7 @@ import {
   type OwnerStartupFailureResult,
 } from "./game-ownership.js";
 import { writePrivateDecisionTrace } from "./private-trace-writer.js";
+import { recordGameDecisionRepair } from "./decision-repair-ledger.js";
 import { writeCognitiveArtifactsForTrace } from "./cognitive-artifact-writer.js";
 import { recordPromptReuseForTrace } from "./prompt-reuse-accounting.js";
 import { isUserSelectableAgentArchetype } from "./agent-archetypes.js";
@@ -1096,6 +1097,9 @@ async function startGameWithOwner(
       },
     }),
     beforeAcceptedCommit: () => assertOwnerActive(db, gameId, ownerEpoch),
+    onDecisionRepair: async (repair) => {
+      await recordGameDecisionRepair(db, { gameId, ownerEpoch, repair });
+    },
   });
   runnerRef = runner;
 

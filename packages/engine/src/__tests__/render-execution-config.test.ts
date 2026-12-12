@@ -10,7 +10,6 @@ describe("release-owned rendering policy", () => {
     const stage = renderExecutionConfig({ INFLUENCE_DEPLOYMENT_ENVIRONMENT: "staging" });
     expect(stage.mode).toBe(resolveRenderExecution(policy, "staging").mode);
     expect(stage.network).toBe("direct");
-    expect(stage.apiOrigin).toBeUndefined();
     expect(stage.configDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
   test("local releases permit inherited host bindings; remote releases require explicit bindings", () => {
@@ -24,13 +23,42 @@ describe("release-owned rendering policy", () => {
     }
     expect(() => renderExecutionConfig({ NODE_ENV: "staging", INFLUENCE_DEPLOYMENT_ENVIRONMENT: "prod" })).toThrow("conflicts");
   });
-  test("packaged releases require a binding and reject malformed policy or TLS aliases", () => {
-    const raw = JSON.stringify({ schemaVersion: 1, environments: { staging: { mode: "remote", network: "tailnet", apiOrigin: "https://influence-staging.tail8a79ed.ts.net" } } });
-    expect(() => resolveRenderExecution(raw, undefined, true)).toThrow("must bind");
-    expect(() => resolveRenderExecution(raw, "unknown")).toThrow("must bind");
-    expect(() => resolveRenderExecution(raw.replace("https:", "http:"), "staging")).toThrow("canonical HTTPS");
-    expect(() => resolveRenderExecution(raw.replace("influence-staging.tail8a79ed.ts.net", "100.1.2.3"), "staging")).toThrow("canonical HTTPS");
-    expect(resolveRenderExecution(raw, "staging").mode).toBe("remote");
-    expect(resolveRenderExecution(raw + "\n", "staging").configDigest).not.toBe(resolveRenderExecution(raw, "staging").configDigest);
+  test("packaged releases require a binding and reject retired tailnet or direct-ECS targets", () => {
+    const valid = JSON.stringify({
+      schemaVersion: 1,
+      environments: {
+        staging: {
+          mode: "remote",
+          network: "direct",
+          targets: { trailer: "aws-batch", "studio-export": "aws-batch" },
+        },
+      },
+    });
+    const retiredTailnet = JSON.stringify({
+      schemaVersion: 1,
+      environments: {
+        staging: {
+          mode: "remote",
+          network: "tailnet",
+          apiOrigin: "https://influence-staging.tail8a79ed.ts.net",
+        },
+      },
+    });
+    const retiredExisting = JSON.stringify({
+      schemaVersion: 1,
+      environments: {
+        staging: {
+          mode: "remote",
+          network: "direct",
+          targets: { trailer: "existing", "studio-export": "aws-batch" },
+        },
+      },
+    });
+    expect(() => resolveRenderExecution(valid, undefined, true)).toThrow("must bind");
+    expect(() => resolveRenderExecution(valid, "unknown")).toThrow("must bind");
+    expect(() => resolveRenderExecution(retiredTailnet, "staging")).toThrow("retired");
+    expect(() => resolveRenderExecution(retiredExisting, "staging")).toThrow("retired");
+    expect(resolveRenderExecution(valid, "staging").mode).toBe("remote");
+    expect(resolveRenderExecution(valid + "\n", "staging").configDigest).not.toBe(resolveRenderExecution(valid, "staging").configDigest);
   });
 });

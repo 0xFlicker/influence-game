@@ -4,7 +4,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { failPostgameMediaAttempt, finalizePostgameMedia, heartbeatPostgameMedia, reportPostgameMediaProgress } from "../services/postgame-media-worker.js";
 import { isAuthorizedPostgameMediaWorker, workerTokenFromAuthorization } from "../services/postgame-media-worker-auth.js";
 import { secureTokenEquals } from "../services/postgame-media-worker-auth.js";
-import { claimLocalPostgameMedia, claimRemotePostgameMedia, getRenderRelease, mutateRenderRelease, parseRendererIdentity, parseRenderReleaseCommand, rendererControl } from "../services/postgame-media-execution.js";
+import { claimLocalPostgameMedia, getRenderRelease } from "../services/postgame-media-execution.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import {
   issuePostgameMediaUploadTargets,
@@ -37,21 +37,26 @@ export function createPostgameMediaWorkerRoutes(
 
   app.get("/api/internal/postgame-media/release", async c => c.json({ ...await getRenderRelease(db), execution }));
   app.post("/api/internal/postgame-media/release", async c => {
-    const body = await parseJsonBody(c, "POST /api/internal/postgame-media/release");
-    const command = parseRenderReleaseCommand(body);
-    if (body?.configDigest !== execution.configDigest) return c.json({ error: "Release configuration mismatch", code: "renderer_config_conflict" }, 409);
-    if (command && ((command.operation === "accept" && execution.mode !== "remote") || (command.operation === "accept-local" && execution.mode !== "local"))) return c.json({ error: "Release execution mode mismatch", code: "renderer_config_conflict" }, 409);
-    if (!command) return c.json({ error: "Valid release operation, generation, workerDigest and previousGeneration required" }, 400);
-    if (!await mutateRenderRelease(db, command)) return c.json({ error: "Release generation changed", code: "renderer_release_conflict" }, 409);
-    return c.json({ ...await getRenderRelease(db), execution });
+    return c.json({
+      error: "Legacy single-job renderer release control has been retired; production rendering uses AWS Batch",
+      code: "legacy_renderer_retired",
+    }, 410);
   });
   app.post("/api/internal/postgame-media/control", async c => {
-    if(execution.targets?.trailer==="aws-batch")return c.json({admitted:false,generation:(await getRenderRelease(db)).generation,draining:true});
-    if (execution.mode === "local") {
-      const release = await getRenderRelease(db);
-      return c.json({ admitted: release.mode === "local" && !release.draining && !parseRendererIdentity(c.req.raw.headers), generation: release.generation, draining: release.draining });
+    const release = await getRenderRelease(db);
+    if (execution.mode !== "local" || execution.targets?.trailer === "aws-batch") {
+      return c.json({ admitted: false, generation: release.generation, draining: true });
     }
-    return c.json(await rendererControl(db, parseRendererIdentity(c.req.raw.headers)));
+    const hasLegacyIdentity = Boolean(
+      c.req.header("x-render-generation")
+      || c.req.header("x-render-worker-digest")
+      || c.req.header("x-render-worker-instance"),
+    );
+    return c.json({
+      admitted: release.mode === "local" && !release.draining && !hasLegacyIdentity,
+      generation: release.generation,
+      draining: release.draining,
+    });
   });
 
   app.post("/api/internal/postgame-media/claim", async (c) => {
@@ -71,12 +76,17 @@ export function createPostgameMediaWorkerRoutes(
       return c.json({ error: "Public media storage is not configured" }, 503);
     }
     const publicBaseUrl = postgameMediaPublicBaseUrl(c.req.url);
-    if (execution.mode === "local" && parseRendererIdentity(c.req.raw.headers)) return c.json({ error: "Renderer generation is not admitted", code: "renderer_not_admitted" }, 409);
-    const remote = execution.mode === "remote"
-      ? await claimRemotePostgameMedia(db, workerToken, parseRendererIdentity(c.req.raw.headers))
-      : await claimLocalPostgameMedia(db, workerToken);
-    if (!remote.admitted) return c.json({ error: "Renderer generation is not admitted", code: "renderer_not_admitted" }, 409);
-    const claim = remote.claim;
+    const hasLegacyIdentity = Boolean(
+      c.req.header("x-render-generation")
+      || c.req.header("x-render-worker-digest")
+      || c.req.header("x-render-worker-instance"),
+    );
+    if (execution.mode !== "local" || hasLegacyIdentity) {
+      return c.json({ error: "Renderer generation is not admitted", code: "renderer_not_admitted" }, 409);
+    }
+    const local = await claimLocalPostgameMedia(db, workerToken);
+    if (!local.admitted) return c.json({ error: "Renderer generation is not admitted", code: "renderer_not_admitted" }, 409);
+    const claim = local.claim;
     if (!claim) return c.json({ claim: null });
     return c.json({
       claim: {

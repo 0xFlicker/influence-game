@@ -2084,6 +2084,35 @@ export const gameEvidenceManifestReads = pgTable("game_evidence_manifest_reads",
 ]);
 
 // ---------------------------------------------------------------------------
+// Producer-only decision fallback and repair ledger (R5)
+// ---------------------------------------------------------------------------
+
+export const gameDecisionRepairs = pgTable("game_decision_repairs", {
+  id: text("id").primaryKey(),
+  gameId: text("game_id")
+    .notNull()
+    .references(() => games.id, { onDelete: "cascade" }),
+  ownerEpoch: text("owner_epoch"),
+  round: integer("round").notNull(),
+  phase: text("phase").notNull(),
+  actorId: text("actor_id").notNull(),
+  actorName: text("actor_name"),
+  action: text("action").notNull(),
+  reason: text("reason").notNull(),
+  repairedFields: jsonb("repaired_fields").notNull().$type<string[]>(),
+  originalInvalidValue: jsonb("original_invalid_value"),
+  chosenRepair: jsonb("chosen_repair").notNull(),
+  model: text("model"),
+  seed: text("seed").notNull(),
+  recordedAt: text("recorded_at")
+    .notNull()
+    .default(sql`now()::text`),
+}, (table) => [
+  uniqueIndex("game_decision_repairs_game_seed_unique").on(table.gameId, table.seed),
+  index("game_decision_repairs_game_round_idx").on(table.gameId, table.round, table.recordedAt),
+]);
+
+// ---------------------------------------------------------------------------
 // Provider call journal (authoritative dispatch and attempt reconciliation)
 // ---------------------------------------------------------------------------
 
@@ -3142,23 +3171,6 @@ export const rolePermissions = pgTable("role_permissions", {
     .references(() => permissions.id, { onDelete: "cascade" }),
 }, (table) => [
   primaryKey({ columns: [table.roleId, table.permissionId] }),
-]);
-
-// ---------------------------------------------------------------------------
-// RBAC — Legacy wallet grants (migration archive; never authorization)
-// ---------------------------------------------------------------------------
-
-export const addressRoles = pgTable("address_roles", {
-  walletAddress: text("wallet_address").notNull(), // lowercase
-  roleId: text("role_id")
-    .notNull()
-    .references(() => roles.id, { onDelete: "cascade" }),
-  grantedBy: text("granted_by"), // wallet address of granter
-  grantedAt: text("granted_at")
-    .notNull()
-    .default(sql`now()::text`),
-}, (table) => [
-  primaryKey({ columns: [table.walletAddress, table.roleId] }),
 ]);
 
 // ---------------------------------------------------------------------------
@@ -4325,7 +4337,7 @@ export const visualRepairJobs = pgTable("visual_repair_jobs", {
   owner: text("owner"), leaseUntil: text("lease_until"), fallbackUsed: boolean("fallback_used").notNull().default(false),
   createdAt: text("created_at").notNull(), startedAt: text("started_at"), finishedAt: text("finished_at"),
 }, (t) => [
-  ...payloadChecks("visual_repair_jobs", { renderContext: [t.renderContext, "json-gzip"] }),check("visual_repair_jobs_mode_check",sql`${t.mode} IN ('regenerate','verify','continue','review','forms')`), check("visual_repair_job_target", sql`(${t.mode} = 'forms' AND ${t.sceneId} IS NULL) OR (${t.mode} <> 'forms' AND ${t.sceneId} IS NOT NULL)`), unique("visual_repair_version_unique").on(t.sceneId, t.version),
+  ...payloadChecks("visual_repair_jobs", { renderContext: [t.renderContext, "json-gzip"] }),check("visual_repair_jobs_mode_check",sql`${t.mode} IN ('regenerate','harmonize','verify','continue','review','forms')`), check("visual_repair_job_target", sql`(${t.mode} = 'forms' AND ${t.sceneId} IS NULL) OR (${t.mode} <> 'forms' AND ${t.sceneId} IS NOT NULL)`), unique("visual_repair_version_unique").on(t.sceneId, t.version),
   uniqueIndex("visual_repair_active_unique").on(t.sceneId).where(sql`${t.status} IN ('queued','rendering','verifying')`)]);
 
 export const visualMediaVersions = pgTable("visual_media_versions", {

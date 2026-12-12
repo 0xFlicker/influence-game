@@ -234,6 +234,7 @@ export class GameRunner {
   private readonly durableEventSink?: GameRunnerOptions["durableEventSink"];
   private readonly durableCheckpointSink?: GameRunnerOptions["durableCheckpointSink"];
   private readonly beforeAcceptedCommit?: GameRunnerOptions["beforeAcceptedCommit"];
+  private readonly onDecisionRepair?: GameRunnerOptions["onDecisionRepair"];
   private readonly tokenTracker?: TokenTracker;
   private readonly resumeFrom?: GameRunnerOptions["resumeFrom"];
   private readonly random?: () => number;
@@ -335,6 +336,7 @@ export class GameRunner {
     this.durableEventSink = options.durableEventSink;
     this.durableCheckpointSink = options.durableCheckpointSink;
     this.beforeAcceptedCommit = options.beforeAcceptedCommit;
+    this.onDecisionRepair = options.onDecisionRepair;
     this.tokenTracker = options.tokenTracker;
     if (this.resumeFrom) {
       this.flushedCanonicalSequence = this.resumeFrom.lastEventSequence;
@@ -865,6 +867,7 @@ export class GameRunner {
       eliminationOrder: this.eliminationOrder,
       eliminationOrderPlayerIds: this.eliminationOrderPlayerIds,
       beforeAcceptedCommit: this.beforeAcceptedCommit,
+      onDecisionRepair: this.onDecisionRepair,
       random: this.random,
     };
   }
@@ -1544,6 +1547,7 @@ export class GameRunner {
       eliminationOrder: [...this.eliminationOrder],
       eliminationOrderPlayerIds: [...this.eliminationOrderPlayerIds],
       beforeAcceptedCommit: this.beforeAcceptedCommit,
+      onDecisionRepair: this.onDecisionRepair,
       random: seededRandom(intent.seed),
     };
     return {

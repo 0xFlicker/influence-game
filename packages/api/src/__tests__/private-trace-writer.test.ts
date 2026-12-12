@@ -1,12 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "crypto";
 import { eq } from "drizzle-orm";
-import { Phase, type PrivateDecisionTrace } from "@influence/engine";
+import { Phase, type PrivateDecisionTrace, type ProviderAttemptRecord } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { PrivateTracePutObjectInput, PrivateTraceStorageAdapter } from "../services/private-trace-storage.js";
 import { PRIVATE_TRACE_CONTENT_TYPE, PRIVATE_TRACE_STORAGE_PROVIDER } from "../services/private-trace-storage.js";
-import { PRIVATE_TRACE_EVIDENCE_TYPE, writePrivateDecisionTrace } from "../services/private-trace-writer.js";
+import {
+  computePrivateTraceExpiresAt,
+  prepareProviderAttemptEvidence,
+  PRIVATE_TRACE_EVIDENCE_TYPE,
+  writePreparedProviderAttemptEvidence,
+  writePrivateDecisionTrace,
+} from "../services/private-trace-writer.js";
 import { PrivateTraceReadModel } from "../services/private-trace-read-model.js";
 import { createEvidenceManifest } from "../services/game-evidence.js";
 import { insertGame, insertOwner } from "./durable-run-test-utils.js";
@@ -629,5 +635,124 @@ describe("private trace writer", () => {
     expect(conflict.ok).toBeFalse();
     if (conflict.ok) throw new Error("expected deterministic manifest conflict");
     expect(conflict.error).toContain("conflicting immutable identity");
+  });
+
+  test("keeps provider-attempt expiry stable across repeated and concurrent writes", async () => {
+    const gameId = await insertGame(db);
+    const ownerEpoch = await insertOwner(db, gameId);
+    const storage = new FakePrivateTraceStorage();
+    const completedAt = new Date().toISOString();
+    const record: ProviderAttemptRecord = {
+      coordinate: {
+        gameId,
+        ownerEpoch,
+        actor: { id: "atlas-id", name: "Atlas", role: "player" },
+        action: "vote",
+        phase: Phase.VOTE,
+        round: 2,
+        semantic: {
+          version: 1,
+          kind: "phase_call",
+          phase: Phase.VOTE,
+          round: 2,
+          canonicalEventSequence: 3,
+          callSlot: 1,
+        },
+      },
+      attemptOrdinal: 1,
+      attemptId: `transport-${gameId}-1`,
+      preparedRequest: {
+        transport: "katana.chat_completions",
+        providerProfileId: "katana",
+        catalogId: "katana:glm-5-2",
+        model: "glm-5-2",
+        body: {
+          model: "glm-5-2",
+          messages: [{ role: "user", content: "Vote for Maya." }],
+        },
+      },
+      startedAt: completedAt,
+      completedAt,
+      latencyMs: 1_000,
+      outcome: {
+        kind: "refusal",
+        message: "invalid prompt",
+        retryable: false,
+      },
+      disposition: "exhausted",
+      requestId: "req-replay-expiry",
+      rawResponse: {
+        status: 400,
+        headers: { "content-type": "application/json" },
+        body: { error: { code: "invalid_prompt" } },
+      },
+    };
+    const prepared = prepareProviderAttemptEvidence({
+      gameId,
+      ownerEpoch,
+      logicalCallId: "logical-call-replay-1",
+      attemptJournalId: "attempt-journal-replay-1",
+      record,
+    });
+
+    const first = await writePreparedProviderAttemptEvidence(db, prepared, {
+      storage,
+      now: () => new Date(Date.now() + 1_000),
+    });
+    expect(first.ok).toBeTrue();
+    if (!first.ok) throw new Error(first.error);
+
+    const [manifestAfterFirst] = await db
+      .select()
+      .from(schema.gameEvidenceManifests)
+      .where(eq(schema.gameEvidenceManifests.id, prepared.manifestId));
+    expect(manifestAfterFirst?.expiresAt).toBe(
+      computePrivateTraceExpiresAt(new Date(completedAt)),
+    );
+
+    const previousRetention = process.env.PRIVATE_TRACE_RETENTION_DAYS;
+    process.env.PRIVATE_TRACE_RETENTION_DAYS = "90";
+    try {
+      const replay = await writePreparedProviderAttemptEvidence(db, prepared, {
+        storage,
+        now: () => new Date(Date.now() + 60_000),
+      });
+      expect(replay.ok).toBeTrue();
+      if (!replay.ok) throw new Error(replay.error);
+      expect(replay.manifestId).toBe(first.manifestId);
+    } finally {
+      if (previousRetention === undefined) delete process.env.PRIVATE_TRACE_RETENTION_DAYS;
+      else process.env.PRIVATE_TRACE_RETENTION_DAYS = previousRetention;
+    }
+
+    const manifests = await db
+      .select()
+      .from(schema.gameEvidenceManifests)
+      .where(eq(schema.gameEvidenceManifests.id, prepared.manifestId));
+    expect(manifests).toHaveLength(1);
+    expect(manifests[0]!.expiresAt).toBe(manifestAfterFirst!.expiresAt);
+
+    const [owner] = await db
+      .select({
+        kernelHealth: schema.gameRunOwners.kernelHealth,
+        failureReason: schema.gameRunOwners.failureReason,
+      })
+      .from(schema.gameRunOwners)
+      .where(eq(schema.gameRunOwners.ownerEpoch, ownerEpoch));
+    expect(owner).toEqual({ kernelHealth: "healthy", failureReason: null });
+
+    const concurrentPrepared = prepareProviderAttemptEvidence({
+      gameId,
+      ownerEpoch,
+      logicalCallId: "logical-call-replay-2",
+      attemptJournalId: "attempt-journal-replay-2",
+      record: { ...record, attemptId: `transport-${gameId}-2` },
+    });
+    const [a, b] = await Promise.all([
+      writePreparedProviderAttemptEvidence(db, concurrentPrepared, { storage }),
+      writePreparedProviderAttemptEvidence(db, concurrentPrepared, { storage }),
+    ]);
+    expect(a.ok).toBeTrue();
+    expect(b.ok).toBeTrue();
   });
 });
