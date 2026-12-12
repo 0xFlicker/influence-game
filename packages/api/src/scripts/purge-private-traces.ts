@@ -1,4 +1,4 @@
-import { createDB } from "../db/index.js";
+import { closeDB, createDB } from "../db/index.js";
 import { purgeEligiblePrivateTraces } from "../services/private-trace-purge.js";
 
 function parseArgs(argv: readonly string[]): {
@@ -49,17 +49,21 @@ function parseArgs(argv: readonly string[]): {
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const db = createDB();
-  const result = await purgeEligiblePrivateTraces(db, {
-    accessor: { roles: ["producer"] },
-    dryRun: args.dryRun,
-    retentionDays: args.retentionDays,
-    limit: args.limit,
-    gameId: args.gameId,
-    purpose: args.purpose ?? "cli_private_trace_retention_purge",
-  });
-  console.log(JSON.stringify(result, null, 2));
-  if (!result.ok || result.failedCount > 0) {
-    process.exitCode = 1;
+  try {
+    const result = await purgeEligiblePrivateTraces(db, {
+      accessor: { roles: ["producer"] },
+      dryRun: args.dryRun,
+      retentionDays: args.retentionDays,
+      limit: args.limit,
+      gameId: args.gameId,
+      purpose: args.purpose ?? "cli_private_trace_retention_purge",
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ok || result.failedCount > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    await closeDB();
   }
 }
 

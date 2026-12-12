@@ -93,6 +93,14 @@ const REVIEWED_CONSTRAINT_REMOVAL_MIGRATIONS = new Map([
   ["0129_provider_journal_house_authority.sql", "69b99577dbdf92ab76d694a7ed859524a7091b09034fb3eded50de850ff9bcb7"],
 ]);
 
+// Pin each reviewed archived-table drop's entire SQL file so any edit or
+// additional DROP TABLE requires a fresh policy review. 0195 drops only
+// address_roles (fenced read-only since 0103_account_roles.sql with no active
+// readers or writers) and its legacy write-fence trigger/function.
+const REVIEWED_ARCHIVED_TABLE_DROP_MIGRATIONS = new Map([
+  ["0195_drop_address_roles.sql", "10d810330ff8c619d5ef16d0c0f2630efef36f222074cfecd1083188853e9b87"],
+]);
+
 export function resolveMigrationsFolder(
   env: Record<string, string | undefined> = process.env,
 ): string {
@@ -177,6 +185,8 @@ export function inspectReleaseMigrationSql(
     if (reviewedAccountEmailCutover && ["drop-column", "drop-constraint", "narrow-type"].includes(rule.rule)) continue;
     if (reviewedChampionshipCorrections && ["drop-constraint", "set-not-null"].includes(rule.rule)) continue;
     if (rule.rule === "delete" && REVIEWED_CLAIM_CLEANUP_MIGRATIONS.get(path.basename(file))
+      === createHash("sha256").update(sql).digest("hex")) continue;
+    if (rule.rule === "drop-table" && REVIEWED_ARCHIVED_TABLE_DROP_MIGRATIONS.get(path.basename(file))
       === createHash("sha256").update(sql).digest("hex")) continue;
     if (reviewedCutover && ["rename-column", "narrow-type", "drop-constraint"].includes(rule.rule)) continue;
     // This exact int32-to-float8 widening preserves every old value and admits exact halves.

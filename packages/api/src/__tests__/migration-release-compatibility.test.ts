@@ -157,6 +157,21 @@ describe("expand-contract release migration policy", () => {
     );
   });
 
+  test("allows only the exact reviewed archived address_roles table drop", () => {
+    const migration = path.resolve(import.meta.dir, "../../drizzle/0195_drop_address_roles.sql");
+    const sql = readFileSync(migration, "utf8");
+    expect(inspectReleaseMigrationFiles([migration])).toEqual([]);
+    for (const [file, content] of [
+      ["unreviewed.sql", sql],
+      [migration, `${sql}\nDROP TABLE games;`],
+      [migration, sql.replace("address_roles", "account_roles")],
+    ] as const) {
+      expect(inspectReleaseMigrationSql(file, content)).toContainEqual(
+        expect.objectContaining({ rule: "drop-table" }),
+      );
+    }
+  });
+
   test("allows additive tables, columns, indexes, and nullable widening", () => {
     expect(
       inspectReleaseMigrationSql(

@@ -405,6 +405,17 @@ export function prepareProviderAttemptEvidence(
   };
 }
 
+function computePreparedProviderAttemptExpiresAt(
+  prepared: PreparedProviderAttemptEvidence,
+  options: PrivateTraceWriteOptions = {},
+): string {
+  const createdAt = new Date(prepared.metadata.createdAt);
+  const base = Number.isFinite(createdAt.getTime())
+    ? createdAt
+    : (options.now?.() ?? new Date());
+  return computePrivateTraceExpiresAt(base);
+}
+
 export async function writePreparedProviderAttemptEvidence(
   db: DrizzleDB,
   prepared: PreparedProviderAttemptEvidence,
@@ -412,6 +423,16 @@ export async function writePreparedProviderAttemptEvidence(
 ): Promise<WriteProviderAttemptEvidenceResult> {
   const written = await writePreparedProviderAttemptObject(db, prepared, options);
   if (!written.ok) return written;
+  const existing = (await db
+    .select({
+      id: schema.gameEvidenceManifests.id,
+      expiresAt: schema.gameEvidenceManifests.expiresAt,
+    })
+    .from(schema.gameEvidenceManifests)
+    .where(eq(schema.gameEvidenceManifests.id, prepared.manifestId)))[0];
+  const expiresAt = existing
+    ? (existing.expiresAt ?? undefined)
+    : computePreparedProviderAttemptExpiresAt(prepared, options);
   const manifest = await createEvidenceManifest(db, {
     manifestId: prepared.manifestId,
     gameId: prepared.gameId,
@@ -419,7 +440,7 @@ export async function writePreparedProviderAttemptEvidence(
     evidenceType: PROVIDER_ATTEMPT_EVIDENCE_TYPE,
     retentionClass: "debug",
     accessScope: "producer_admin",
-    expiresAt: computePrivateTraceExpiresAt(new Date()),
+    expiresAt,
     storage: written.storage,
     sourcePointers: [{
       kind: "provider_attempt_failure",
