@@ -4,6 +4,7 @@ import { ProviderUnavailableError } from "../provider-execution";
 import {
   deterministicEngineFallback,
   engineFallbackMetadata,
+  recordDecisionRepair,
 } from "../engine-fallback";
 import {
   assertCanAcceptCommit,
@@ -91,35 +92,62 @@ export async function runCouncilPhase(
       voteResult = await agent.getCouncilVote(phaseCtx, candidates);
     } catch (error) {
       if (!(error instanceof ProviderUnavailableError)) throw error;
+      const repairedTarget = deterministicEngineFallback(
+        candidates,
+        phaseCtx,
+        player.id,
+        "council-vote",
+      );
+      const fallback = engineFallbackMetadata(
+        phaseCtx,
+        player.id,
+        "council-vote",
+        "provider_exhausted",
+      );
+      await recordDecisionRepair(ctx, {
+        actorId: player.id,
+        action: "council-vote",
+        round: phaseCtx.round,
+        phase: Phase.COUNCIL,
+        reason: "provider_exhausted",
+        repairedFields: ["target"],
+        originalInvalidValue: null,
+        chosenRepair: repairedTarget,
+        seed: fallback.engineFallback.seed,
+      });
       voteResult = {
-        target: deterministicEngineFallback(
-          candidates,
-          phaseCtx,
-          player.id,
-          "council-vote",
-        ),
-        ...engineFallbackMetadata(
-          phaseCtx,
-          player.id,
-          "council-vote",
-          "provider_exhausted",
-        ),
+        target: repairedTarget,
+        ...fallback,
       };
     }
     if (!candidates.includes(voteResult.target)) {
+      const invalidTarget = voteResult.target;
+      const repairedTarget = deterministicEngineFallback(
+        candidates,
+        phaseCtx,
+        player.id,
+        "council-vote",
+      );
+      const fallback = engineFallbackMetadata(
+        phaseCtx,
+        player.id,
+        "council-vote",
+        "invalid_model_output",
+      );
+      await recordDecisionRepair(ctx, {
+        actorId: player.id,
+        action: "council-vote",
+        round: phaseCtx.round,
+        phase: Phase.COUNCIL,
+        reason: "invalid_model_output",
+        repairedFields: ["target"],
+        originalInvalidValue: invalidTarget,
+        chosenRepair: repairedTarget,
+        seed: fallback.engineFallback.seed,
+      });
       voteResult = {
-        target: deterministicEngineFallback(
-          candidates,
-          phaseCtx,
-          player.id,
-          "council-vote",
-        ),
-        ...engineFallbackMetadata(
-          phaseCtx,
-          player.id,
-          "council-vote",
-          "invalid_model_output",
-        ),
+        target: repairedTarget,
+        ...fallback,
       };
     }
     const vote = voteResult.target;

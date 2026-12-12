@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render, type RenderResult } from "@testing-library/react";
 import { Window as HappyDOMWindow } from "happy-dom";
+import { AgentSeasonAnalysisView } from "../app/dashboard/agents/[id]/agent-season-analysis";
 import { OwnerLearningReviewWorkspace } from "../app/dashboard/agents/[id]/review/owner-learning-workspace";
 import {
   AUTH_TOKEN_KEY,
@@ -131,52 +132,36 @@ describe("owner learning workspace lifecycle", () => {
     await act(async () => mounted.unmount());
   });
 
-  test("shows failed checks and recovers with a manual read without restarting analysis", async () => {
+  test("polls quietly without check-again noise, shows failed checks, and recovers on retry", async () => {
     let mounted!: RenderResult;
     await act(async () => {
       mounted = render(<OwnerLearningReviewWorkspace agentId="agent-1" reviewId="review-1" />);
       await settlePromises();
     });
-    expect(mounted.getByText("Checked just now")).not.toBeNull();
+    expect(mounted.queryByText("Checked just now")).toBeNull();
+    expect(mounted.queryByRole("button", { name: "Check again" })).toBeNull();
     await act(async () => { await timers.runNextTimer(); await settlePromises(); });
     expect(mounted.getByText("Unable to check status")).not.toBeNull();
-    expect(mounted.container.querySelector(".olm-status-check time")).toBeNull();
     statusMode = "running";
     await act(async () => { fireEvent.click(mounted.getByRole("button", { name: "Try again" })); await settlePromises(); });
     expect(mounted.queryByText("Unable to check status")).toBeNull();
-    expect(mounted.getByText("Checked just now")).not.toBeNull();
+    expect(mounted.queryByRole("button", { name: "Check again" })).toBeNull();
     expect(statusCalls).toBe(2);
     expect(fullReviewCalls).toBe(1);
     expect(mounted.container.querySelector('[data-review-status="running"]')).not.toBeNull();
     expect(timers.pendingTimerCount).toBe(1);
   });
 
-  test("refreshes the checked time even when review progress is unchanged", async () => {
-    const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
-    try {
-      statusMode = "running";
-      let mounted!: RenderResult;
-      await act(async () => {
-        mounted = render(<OwnerLearningReviewWorkspace agentId="agent-1" reviewId="review-1" />);
-        await settlePromises();
-      });
-      const originalTime = mounted.container.querySelector(".olm-status-check time")!.getAttribute("datetime");
-      clock.mockReturnValue(1_800_000_060_000);
-      await act(async () => { fireEvent.click(mounted.getByRole("button", { name: "Check again" })); await settlePromises(); });
-      expect(mounted.container.querySelector(".olm-status-check time")!.getAttribute("datetime")).not.toBe(originalTime);
-      expect(mounted.container.querySelector('[data-review-status="running"]')).not.toBeNull();
-      expect(fullReviewCalls).toBe(1);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  test("shares a pending manual check with scheduled polling and hides it on completion", async () => {
+  test("shares a pending manual retry with scheduled polling and hides it on completion", async () => {
     let mounted!: RenderResult;
     await act(async () => {
       mounted = render(<OwnerLearningReviewWorkspace agentId="agent-1" reviewId="review-1" />);
       await settlePromises();
     });
+    // Trigger one failed status poll so the recovery retry button surfaces.
+    await act(async () => { await timers.runNextTimer(); await settlePromises(); });
+    expect(mounted.getByText("Unable to check status")).not.toBeNull();
+
     const fetchBeforeCheck = globalThis.fetch;
     let checks = 0;
     let resolveStatus: ((value: Response) => void) | undefined;
@@ -187,15 +172,15 @@ describe("owner learning workspace lifecycle", () => {
       }
       return fetchBeforeCheck(request, init);
     }) as typeof fetch;
-    await act(async () => { fireEvent.click(mounted.getByRole("button", { name: "Check again" })); await settlePromises(); });
-    expect(mounted.getByRole("button", { name: "Checking…" }).hasAttribute("disabled")).toBe(true);
+    await act(async () => { fireEvent.click(mounted.getByRole("button", { name: "Try again" })); await settlePromises(); });
+    expect(mounted.getByRole("button", { name: "Retrying…" }).hasAttribute("disabled")).toBe(true);
     // Start the scheduled callback without waiting for its still-pending request.
     let scheduled: Promise<void> | undefined;
     await act(async () => { scheduled = timers.runNextTimer(); await settlePromises(); });
     expect(checks).toBe(1);
     await act(async () => { resolveStatus!(jsonResponse(terminalStatus())); await scheduled; await settlePromises(); });
     expect(mounted.container.querySelector('[data-review-status="failed"]')).not.toBeNull();
-    expect(mounted.queryByRole("button", { name: "Check again" })).toBeNull();
+    expect(mounted.queryByText("Unable to check status")).toBeNull();
     expect(timers.pendingTimerCount).toBe(0);
   });
 
@@ -229,6 +214,252 @@ describe("owner learning workspace lifecycle", () => {
     expect(mounted.getByText("Review unavailable.")).not.toBeNull();
 
     await act(async () => mounted.unmount());
+  });
+
+  test("continues polling after submitting an update for moderation and redirects to agent profile once applied", async () => {
+    let applyStep: "ready" | "submitted" | "applied" = "ready";
+    const navigated: string[] = [];
+    const baseReview: OwnerLearningReview = {
+      ...runningReview(),
+      analysisStatus: "ready",
+      stage: "complete",
+      proposalFingerprint: "fp-1",
+      applyDisposition: "available",
+      result: {
+        diagnosis: "Commit only after reciprocal support.",
+        analysisTrack: "evidence_rich",
+        recommendations: [],
+        proposal: {
+          field: "strategyStyle",
+          before: "Commit early.",
+          after: "Wait for reciprocal support before committing.",
+        },
+      },
+    };
+    const fetchBefore = globalThis.fetch;
+    globalThis.fetch = (async (request, init) => {
+      const url = String(request);
+      if (url.includes("/apply")) {
+        applyStep = "submitted";
+        return jsonResponse({ applied: false });
+      }
+      if (url.includes("/status?")) {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return jsonResponse({
+            ...terminalStatus(),
+            analysisStatus: "ready",
+            stage: "complete",
+            resolution: null,
+            applyDisposition: "submitted",
+            applySubmissionState: "reviewing",
+            safeFailureCode: null,
+          });
+        }
+        applyStep = "applied";
+        return jsonResponse({
+          ...terminalStatus(),
+          analysisStatus: "ready",
+          stage: "complete",
+          resolution: "applied",
+          applyDisposition: "applied",
+          applySubmissionState: null,
+          safeFailureCode: null,
+        });
+      }
+      if (url.includes("/api/agent-learning/reviews/review-1?")) {
+        fullReviewCalls += 1;
+        if (applyStep === "ready") return jsonResponse(baseReview);
+        if (applyStep === "submitted") {
+          return jsonResponse({
+            ...baseReview,
+            applyDisposition: "submitted",
+            applySubmissionState: "reviewing",
+            resolution: null,
+          });
+        }
+        return jsonResponse({
+          ...baseReview,
+          applyDisposition: "applied",
+          applySubmissionState: null,
+          resolution: "applied",
+        });
+      }
+      return fetchBefore(request, init);
+    }) as typeof fetch;
+
+    let mounted!: RenderResult;
+    await act(async () => {
+      mounted = render(
+        <OwnerLearningReviewWorkspace
+          agentId="agent-1"
+          reviewId="review-1"
+          onNavigate={(href) => navigated.push(href)}
+        />,
+      );
+      await settlePromises();
+    });
+    expect(timers.pendingTimerCount).toBe(0);
+
+    await act(async () => {
+      fireEvent.click(mounted.getByRole("button", { name: "Apply strategy update" }));
+      await settlePromises();
+    });
+
+    // Polling starts while moderation is screening the submitted update.
+    expect(mounted.getByText("Checking update…")).not.toBeNull();
+    expect(timers.pendingTimerCount).toBe(1);
+    expect(navigated).toEqual([]);
+
+    // First status poll still submitted -> keeps polling.
+    await act(async () => {
+      await timers.runNextTimer();
+      await settlePromises();
+    });
+    expect(timers.pendingTimerCount).toBe(1);
+    expect(navigated).toEqual([]);
+
+    // Second status poll accepted -> stops polling and redirects to agent profile with success banner params.
+    await act(async () => {
+      await timers.runNextTimer();
+      await settlePromises();
+    });
+    expect(timers.pendingTimerCount).toBe(0);
+    expect(navigated).toEqual([
+      "/dashboard/agents/agent-1?reviewApplied=applied&reviewId=review-1&game=influence",
+    ]);
+
+    await act(async () => mounted.unmount());
+  });
+
+  test("stops automatic polling and shows held state when screening transitions from reviewing to held", async () => {
+    let submissionState: "reviewing" | "held" = "reviewing";
+    const navigated: string[] = [];
+    const submittedReview: OwnerLearningReview = {
+      ...runningReview(),
+      analysisStatus: "ready",
+      stage: "complete",
+      proposalFingerprint: "fp-1",
+      applyDisposition: "submitted",
+      applySubmissionState: "reviewing",
+      resolution: null,
+      result: {
+        diagnosis: "Commit only after reciprocal support.",
+        analysisTrack: "evidence_rich",
+        recommendations: [],
+        proposal: {
+          field: "strategyStyle",
+          before: "Commit early.",
+          after: "Wait for reciprocal support before committing.",
+        },
+      },
+    };
+    const fetchBefore = globalThis.fetch;
+    globalThis.fetch = (async (request, init) => {
+      const url = String(request);
+      if (url.includes("/status?")) {
+        submissionState = "held";
+        return jsonResponse({
+          ...terminalStatus(),
+          analysisStatus: "ready",
+          stage: "complete",
+          resolution: null,
+          applyDisposition: "submitted",
+          applySubmissionState: "held",
+          safeFailureCode: null,
+        });
+      }
+      if (url.includes("/api/agent-learning/reviews/review-1?")) {
+        return jsonResponse({
+          ...submittedReview,
+          applySubmissionState: submissionState,
+        });
+      }
+      return fetchBefore(request, init);
+    }) as typeof fetch;
+
+    let mounted!: RenderResult;
+    await act(async () => {
+      mounted = render(
+        <OwnerLearningReviewWorkspace
+          agentId="agent-1"
+          reviewId="review-1"
+          onNavigate={(href) => navigated.push(href)}
+        />,
+      );
+      await settlePromises();
+    });
+
+    try {
+      expect(mounted.getByText("Checking update…")).not.toBeNull();
+      expect(timers.pendingTimerCount).toBe(1);
+
+      await act(async () => {
+        await timers.runNextTimer();
+        await settlePromises();
+      });
+
+      expect(timers.pendingTimerCount).toBe(0);
+      expect(navigated).toEqual([]);
+      expect(mounted.getByText("Needs moderation review")).not.toBeNull();
+    } finally {
+      await act(async () => mounted.unmount());
+    }
+  });
+
+  test("shows a one-shot success banner on the agent profile page after redirect and strips query params", async () => {
+    domWindow.happyDOM.setURL(
+      "http://localhost/dashboard/agents/agent-1?reviewApplied=applied&reviewId=review-1&game=werewolf",
+    );
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/agent-profiles/agent-1")) {
+        return jsonResponse({ id: "agent-1", name: "Milo Hartwell", profileHref: "/agents/milo" });
+      }
+      if (url.includes("/api/seasons")) {
+        return jsonResponse({ seasons: [] });
+      }
+      if (url.includes("/api/agent-learning/eligible-inputs")) {
+        return jsonResponse({
+          activeReview: null,
+          profiles: [],
+          credit: {
+            mode: "metered",
+            available: false,
+            latestEligibleCompletion: null,
+          },
+          prompt: { threshold: null, prominent: false },
+          mcp: { connectionState: "disconnected" },
+        });
+      }
+      if (url.includes("/api/agent-learning/history")) {
+        return jsonResponse({ items: [] });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    let mounted!: RenderResult;
+    await act(async () => {
+      mounted = render(<AgentSeasonAnalysisView agentId="agent-1" />);
+      await settlePromises();
+      await settlePromises();
+    });
+
+    try {
+      const toast = mounted.getByTestId("agent-review-outcome-toast");
+      expect(toast.textContent).toContain("Strategy update live");
+      expect(toast.textContent).toContain("Milo Hartwell’s updated Werewolf strategy is active.");
+      expect(toast.textContent).toContain("Find a game →");
+      expect(toast.textContent).toContain("View review");
+      expect(domWindow.location.search).toBe("");
+
+      await act(async () => {
+        fireEvent.click(mounted.getByRole("button", { name: "Dismiss update notification" }));
+      });
+      expect(mounted.queryByTestId("agent-review-outcome-toast")).toBeNull();
+    } finally {
+      await act(async () => mounted.unmount());
+    }
   });
 });
 

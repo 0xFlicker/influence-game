@@ -21,6 +21,7 @@ export type ManagedAuthMode = "disabled" | "existing-only" | "full";
 
 export interface RuntimeConfig {
   PUBLIC_MEDIA_DELIVERY?: PublicMediaDelivery | null;
+  VAPID_PUBLIC_KEY?: string;
   POSTHOG_PROJECT_TOKEN?: string;
   TURNSTILE_SITE_KEY?: string;
   PRIVY_APP_ID: string;
@@ -45,6 +46,7 @@ const hasLocalDefaults = !!process.env.NEXT_PUBLIC_PRIVY_APP_ID;
 
 const defaults: RuntimeConfig = {
   PUBLIC_MEDIA_DELIVERY: null,
+  VAPID_PUBLIC_KEY: process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ?? "",
   PRIVY_APP_ID: process.env.NEXT_PUBLIC_PRIVY_APP_ID ?? "",
   CLERK_PUBLISHABLE_KEY: "",
   MANAGED_AUTH_MODE: "disabled",

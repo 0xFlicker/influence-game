@@ -149,6 +149,8 @@ export interface GameRunnerOptions {
   durableUpgradeFrom?: GameRunnerResumeOptions;
   /** Optional producer/debug sink for private model-call traces. */
   privateTraceSink?: PrivateTraceSink;
+  /** Optional producer-only sink for repaired or fallback gameplay decisions. */
+  onDecisionRepair?: import("./engine-fallback").DecisionRepairSink;
   /** Awaited durability boundary for API-backed canonical event persistence. */
   durableEventSink?: (events: readonly CanonicalGameEvent[]) => Promise<void> | void;
   /** Optional forensic checkpoint writer called after durable event flushes. */

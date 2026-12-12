@@ -1,6 +1,8 @@
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectVersionsCommand,
   PutObjectCommand,
   S3Client,
   type GetObjectCommandInput,
@@ -43,6 +45,19 @@ export interface PrivateTraceStorageAdapter {
     key: string;
     abortSignal?: AbortSignal;
   }): Promise<{ contentLength?: number; contentType?: string }>;
+  deleteObject?(input: {
+    bucket: string;
+    key: string;
+    abortSignal?: AbortSignal;
+  }): Promise<void>;
+}
+
+export interface PrivateTraceDeleteStorageAdapter {
+  deleteObject(input: {
+    bucket: string;
+    key: string;
+    abortSignal?: AbortSignal;
+  }): Promise<void>;
 }
 
 export interface PrivateTraceStorageConfig {
@@ -146,9 +161,85 @@ export class S3PrivateTraceStorageAdapter implements PrivateTraceStorageAdapter 
       ...(response.ContentType && { contentType: response.ContentType }),
     };
   }
+
+  async deleteObject(input: {
+    bucket: string;
+    key: string;
+    abortSignal?: AbortSignal;
+  }): Promise<void> {
+    const resolvedBucket = privateEvidenceReadBucket(input.bucket, input.key);
+    const requestOptions = input.abortSignal
+      ? { abortSignal: input.abortSignal }
+      : undefined;
+
+    const versionIds: Array<string | undefined> = [];
+    const deleteMarkerIds: Array<string | undefined> = [];
+    const seenVersionIds = new Set<string | undefined>();
+    const seenMarkerIds = new Set<string | undefined>();
+
+    let keyMarker: string | undefined;
+    let versionIdMarker: string | undefined;
+
+    while (true) {
+      const listed = await this.client.send(
+        new ListObjectVersionsCommand({
+          Bucket: resolvedBucket,
+          Prefix: input.key,
+          ...(keyMarker ? { KeyMarker: keyMarker } : {}),
+          ...(versionIdMarker ? { VersionIdMarker: versionIdMarker } : {}),
+        }),
+        requestOptions,
+      );
+
+      for (const version of listed.Versions ?? []) {
+        if (version.Key !== input.key) continue;
+        if (!seenVersionIds.has(version.VersionId)) {
+          seenVersionIds.add(version.VersionId);
+          versionIds.push(version.VersionId);
+        }
+      }
+      for (const marker of listed.DeleteMarkers ?? []) {
+        if (marker.Key !== input.key) continue;
+        if (!seenMarkerIds.has(marker.VersionId)) {
+          seenMarkerIds.add(marker.VersionId);
+          deleteMarkerIds.push(marker.VersionId);
+        }
+      }
+
+      if (!listed.IsTruncated || !listed.NextKeyMarker || listed.NextKeyMarker !== input.key) {
+        break;
+      }
+      if (
+        listed.NextKeyMarker === keyMarker &&
+        listed.NextVersionIdMarker === versionIdMarker
+      ) {
+        throw new Error(`ListObjectVersions pagination stalled for ${input.key}`);
+      }
+      keyMarker = listed.NextKeyMarker;
+      versionIdMarker = listed.NextVersionIdMarker;
+    }
+
+    // Delete object versions first, then delete markers, so partial failures
+    // remove retained trace bodies first while preserving retryable pointers.
+    for (const versionId of [...versionIds, ...deleteMarkerIds]) {
+      const deleted = await this.client.send(
+        new DeleteObjectCommand({
+          Bucket: resolvedBucket,
+          Key: input.key,
+          ...(versionId !== undefined ? { VersionId: versionId } : {}),
+        }),
+        requestOptions,
+      );
+      if (versionId === undefined && deleted.DeleteMarker) {
+        throw new Error(
+          `DeleteObject created a delete marker instead of removing versions for ${input.key}`,
+        );
+      }
+    }
+  }
 }
 
-export function createPrivateTraceStorageAdapter(): PrivateTraceStorageAdapter {
+export function createPrivateTraceStorageAdapter(): PrivateTraceStorageAdapter & PrivateTraceDeleteStorageAdapter {
   return new S3PrivateTraceStorageAdapter();
 }
 

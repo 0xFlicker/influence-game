@@ -537,6 +537,20 @@ export async function decideSpoilerTurn(
 export type AnnouncementCheckOutcome = "empty" | "handled" | "deferred" | "failed";
 
 /**
+ * When `HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL` is configured, every announcement
+ * enqueue, retry, 429 backoff, and SQS outage fallback already guarantees a durable
+ * SQS wakeup (drained by the long-polling loop once `readySocket` is ready). Checking
+ * `announcement-claim` on Discord WebSocket `READY`/`RESUMED` reconnects would wake
+ * Aurora PostgreSQL every 1–3 hours even when zero announcements exist.
+ */
+export function shouldCheckAnnouncementsOnGatewayReconnect(options: {
+  announcementChannel: string | undefined;
+  announcementQueueUrl: string | undefined;
+}): boolean {
+  return Boolean(options.announcementChannel?.trim() && !options.announcementQueueUrl?.trim());
+}
+
+/**
  * Drains ready announcements for one SQS wakeup and only permits deleting the
  * SQS message once the announcement queue reports empty (`{ job: null }`).
  * Transient claim failures or in-flight Discord turns retain the SQS wakeup for

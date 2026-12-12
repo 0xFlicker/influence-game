@@ -2,7 +2,7 @@
 
 import { startTransition, useEffect, useState } from "react";
 import Link from "next/link";
-import { OwnerLearningActivation } from "@/app/dashboard/agents/[id]/review/owner-learning-activation";
+import { HouseNextActionSlot } from "@/components/cta/house-next-action-ui";
 import { ResultsHeader } from "@/components/games/results-header";
 import { GameEntrySkeleton } from "@/components/games/game-entry-loading";
 import { RetrospectiveResumeControl } from "@/components/games/retrospective-resume-control";
@@ -158,7 +158,7 @@ export function CompletedResultsReview({
           </Link>
       </>} />
 
-      <OwnerLearningActivation enabled={payload.game.status === "completed"} contextGameId={gameId} />
+      {payload.game.status === "completed" ? <HouseNextActionSlot contextGameId={gameId} /> : null}
       {kernelDiagnostic ? (
         <div
           role="status"

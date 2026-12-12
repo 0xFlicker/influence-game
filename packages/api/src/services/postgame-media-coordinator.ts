@@ -72,7 +72,11 @@ export async function reconcilePostgameMediaForGame(
     fireAndForgetAsyncJob("render_dispatch", gameId);
   }
   if (result.outcome === "queued" || result.outcome === "waiting_inputs") {
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId,
+      views: ["media", "episode"],
+    });
   }
   return result;
 }
@@ -147,7 +151,11 @@ export async function requestPostgameMedia(
     fireAndForgetAsyncJob("render_dispatch", params.gameId);
   }
   if (result.outcome === "queued" || result.outcome === "waiting_inputs") {
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: params.gameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: params.gameId,
+      views: ["media", "episode"],
+    });
   }
   return result;
 }

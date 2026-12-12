@@ -54,7 +54,11 @@ import {
   enqueueDiscordAnnouncement,
 } from "../services/discord-announcement-jobs.js";
 import { claimDiscordAnnouncement } from "../services/discord-announcement-context.js";
-import { consumeAnnouncementWakeup, type AnnouncementCheckOutcome } from "../discord/conversation/policy.js";
+import {
+  consumeAnnouncementWakeup,
+  shouldCheckAnnouncementsOnGatewayReconnect,
+  type AnnouncementCheckOutcome,
+} from "../discord/conversation/policy.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
 import {
   pushToGameWsConnections,
@@ -864,6 +868,33 @@ describe("Serverless runtime foundations", () => {
       deleteMessage: false,
       outcome: "deferred",
     });
+  });
+
+  test("shouldCheckAnnouncementsOnGatewayReconnect skips DB polling on READY/RESUMED when SQS wakeup queue is configured", () => {
+    expect(
+      shouldCheckAnnouncementsOnGatewayReconnect({
+        announcementChannel: "",
+        announcementQueueUrl: "",
+      }),
+    ).toBe(false);
+    expect(
+      shouldCheckAnnouncementsOnGatewayReconnect({
+        announcementChannel: "1234567890",
+        announcementQueueUrl: "",
+      }),
+    ).toBe(true);
+    expect(
+      shouldCheckAnnouncementsOnGatewayReconnect({
+        announcementChannel: "1234567890",
+        announcementQueueUrl: "https://sqs.us-west-1.amazonaws.com/978355607658/house-discord-announcements-prod",
+      }),
+    ).toBe(false);
+    expect(
+      shouldCheckAnnouncementsOnGatewayReconnect({
+        announcementChannel: "1234567890",
+        announcementQueueUrl: "   ",
+      }),
+    ).toBe(true);
   });
 
   test("signAwsV4Request double-encodes percent-escaped base64 connectionIds for execute-api while single-encoding s3", () => {

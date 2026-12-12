@@ -1,5 +1,5 @@
 import { GenerationContactModal } from "@/components/generation-contact-modal";
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { headers } from "next/headers";
 
 import { Providers } from "../providers";
@@ -35,6 +35,10 @@ async function resolveWebBaseUrl(): Promise<string> {
     : "http://localhost:3001";
 }
 
+export const viewport: Viewport = {
+  themeColor: "#0a0a0c",
+};
+
 export async function generateMetadata(): Promise<Metadata> {
   const metadataBase = new URL(await resolveWebBaseUrl());
   // Embed launch URLs use production origin so feed cards always open the live Mini App.
@@ -47,8 +51,13 @@ export async function generateMetadata(): Promise<Metadata> {
     title: HOUSE_SITE_TITLE,
     description: HOUSE_SITE_DESCRIPTION,
     icons: {
-      icon: "/logo.png",
-      apple: "/logo.png",
+      icon: "/icons/icon-192.png",
+      apple: "/icons/icon-192.png",
+    },
+    appleWebApp: {
+      capable: true,
+      title: HOUSE_VENUE.name,
+      statusBarStyle: "black-translucent",
     },
     openGraph: {
       title: HOUSE_SITE_TITLE,

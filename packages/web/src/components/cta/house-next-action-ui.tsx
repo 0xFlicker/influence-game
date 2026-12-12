@@ -1,0 +1,374 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { reviewEntryPath, reviewPath } from "@/app/dashboard/agents/[id]/review/owner-learning-model";
+import { captureProductEvent } from "@/lib/product-analytics";
+import type { HouseNextAction } from "./house-next-action-model";
+import { useHouseNextAction } from "./house-next-action-provider";
+import styles from "./house-next-action.module.css";
+
+type OptInPhase = "idle" | "priming" | "subscribed" | "denied" | "ios_steps" | "error";
+
+function HouseNextActionCard({
+  action,
+  placement,
+  onOpenSettings,
+}: {
+  action: HouseNextAction;
+  placement: "inline" | "dock";
+  onOpenSettings?: (section?: "notifications") => void;
+}) {
+  const ctx = useHouseNextAction();
+  const [optInPhase, setOptInPhase] = useState<OptInPhase>("idle");
+  const [optInError, setOptInError] = useState<string | null>(null);
+  const shownRef = useRef<string | null>(null);
+
+  const actionKey = action.kind === "coaching_review"
+    ? `${action.kind}:${action.agentProfileId}:${action.gameKind}`
+    : action.kind;
+
+  useEffect(() => {
+    if (shownRef.current === actionKey) return;
+    shownRef.current = actionKey;
+    captureProductEvent("house_cta_shown", { cta_id: action.kind, placement });
+  }, [action.kind, actionKey, placement]);
+
+  const containerClass = placement === "dock" ? styles.dock : styles.inline;
+
+  if (optInPhase === "subscribed") {
+    return (
+      <section
+        className={containerClass}
+        data-testid={`house-cta-${placement}`}
+        data-cta-kind="enable_notifications_confirmed"
+        role="status"
+        aria-live="polite"
+      >
+        <div className={styles.copy}>
+          <p className={styles.eyebrow}>Notifications active</p>
+          <h2 className={styles.title}>Alerts are on for this device.</h2>
+          <p className={styles.body}>
+            You can customize seasonal draw alerts or switch to Top 3 / Wins-only filters anytime.
+          </p>
+        </div>
+        <div className={styles.actions}>
+          {onOpenSettings ? (
+            <button
+              type="button"
+              className={styles.primary}
+              onClick={() => {
+                setOptInPhase("idle");
+                onOpenSettings("notifications");
+              }}
+            >
+              Adjust settings
+            </button>
+          ) : (
+            <Link href="/dashboard?settings=notifications" className={styles.primary}>
+              Adjust settings
+            </Link>
+          )}
+          <button
+            type="button"
+            className={styles.secondary}
+            onClick={() => setOptInPhase("idle")}
+          >
+            Done
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (action.kind === "enable_notifications") {
+    const isPriming = optInPhase === "priming";
+    return (
+      <section
+        className={containerClass}
+        data-testid={`house-cta-${placement}`}
+        data-cta-kind={action.kind}
+        data-variant={isPriming ? "priming" : "prominent"}
+        aria-live="polite"
+      >
+        <div className={styles.copy}>
+          <p className={styles.eyebrow}>{action.eyebrow}</p>
+          <h2 className={styles.title}>{action.title}</h2>
+          <p className={styles.body}>{action.body}</p>
+          {isPriming && (
+            <p className={styles.primingHint} role="status">
+              Click <strong>Allow</strong> in your browser&rsquo;s popup to finish turning on notifications.
+            </p>
+          )}
+          {optInPhase === "denied" && (
+            <p className={styles.body} role="status">
+              Notifications are blocked in your browser settings. You can re-enable them for The House anytime.
+            </p>
+          )}
+          {optInPhase === "ios_steps" && (
+            <ol className={styles.iosSteps}>
+              <li>Tap the <strong>Share</strong> button in Safari.</li>
+              <li>Choose <strong>Add to Home Screen</strong>.</li>
+              <li>Open <strong>The House</strong> from your Home Screen and tap Enable notifications.</li>
+            </ol>
+          )}
+          {optInPhase === "error" && optInError && (
+            <p className={styles.error} role="alert">{optInError}</p>
+          )}
+        </div>
+        <div className={styles.actions}>
+          {action.mode === "ios_home_screen" ? (
+            <button
+              type="button"
+              className={styles.primary}
+              onClick={() => {
+                captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, mode: "ios_home_screen" });
+                setOptInPhase((prev) => (prev === "ios_steps" ? "idle" : "ios_steps"));
+              }}
+            >
+              {optInPhase === "ios_steps" ? "Hide steps" : action.ctaLabel}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={styles.primary}
+              disabled={isPriming}
+              onClick={() => {
+                if (!ctx) return;
+                captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, mode: "push" });
+                setOptInError(null);
+                setOptInPhase("priming");
+                void ctx.enablePush().then((result) => {
+                  if (result.status === "subscribed") {
+                    setOptInPhase("subscribed");
+                  } else if (result.status === "denied") {
+                    setOptInPhase("denied");
+                  } else if (result.status === "dismissed") {
+                    setOptInPhase("idle");
+                  } else {
+                    setOptInError(result.error);
+                    setOptInPhase("error");
+                  }
+                });
+              }}
+            >
+              {isPriming ? "Waiting for browser…" : action.ctaLabel}
+            </button>
+          )}
+          <button
+            type="button"
+            className={styles.secondary}
+            onClick={() => {
+              setOptInPhase("idle");
+              ctx?.dismissAction(action);
+            }}
+          >
+            Not now
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (action.kind === "resume_review") {
+    return (
+      <section
+        className={containerClass}
+        data-testid={`house-cta-${placement}`}
+        data-cta-kind={action.kind}
+      >
+        <div className={styles.copy}>
+          <p className={styles.eyebrow}>Coaching review in progress</p>
+          <h2 className={styles.title}>Return to {action.agentName}&rsquo;s review</h2>
+          <p className={styles.body}>Your saved stage and match evidence are waiting.</p>
+        </div>
+        <div className={styles.actions}>
+          <Link
+            href={reviewPath(action.agentProfileId, action.reviewId)}
+            className={styles.primary}
+            onClick={() => captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement })}
+          >
+            Resume review →
+          </Link>
+          {placement === "dock" && (
+            <button type="button" className={styles.secondary} onClick={() => ctx?.dismissAction(action)}>
+              Not now
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  if (action.kind === "create_first_agent") {
+    return (
+      <section
+        className={containerClass}
+        data-testid={`house-cta-${placement}`}
+        data-cta-kind={action.kind}
+      >
+        <div className={styles.copy}>
+          <p className={styles.eyebrow}>Get started</p>
+          <h2 className={styles.title}>Create your first agent</h2>
+          <p className={styles.body}>Build a character to enter Influence and Werewolf games in The House.</p>
+        </div>
+        <div className={styles.actions}>
+          <Link
+            href="/agents/create"
+            className={styles.primary}
+            onClick={() => captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement })}
+          >
+            Create agent →
+          </Link>
+          <button type="button" className={styles.secondary} onClick={() => ctx?.dismissAction(action)}>
+            Not now
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (action.kind === "enter_season") {
+    const seasonTitle = action.seasonName ?? "the active season";
+    return (
+      <section
+        className={containerClass}
+        data-testid={`house-cta-${placement}`}
+        data-cta-kind={action.kind}
+      >
+        <div className={styles.copy}>
+          <p className={styles.eyebrow}>Seasonal play</p>
+          <h2 className={styles.title}>Enter your agent in {seasonTitle}</h2>
+          <p className={styles.body}>Join the standing daily draw to compete for seasonal standings.</p>
+        </div>
+        <div className={styles.actions}>
+          <Link
+            href="/seasons"
+            className={styles.primary}
+            onClick={() => captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement })}
+          >
+            Enter season →
+          </Link>
+          <button type="button" className={styles.secondary} onClick={() => ctx?.dismissAction(action)}>
+            Not now
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (action.kind === "coaching_review") {
+    const isWerewolf = action.gameKind === "werewolf";
+    const heading = action.prominent
+      ? isWerewolf
+        ? `${action.agentName} has ${action.freshGameCount} new Werewolf games ready for coaching.`
+        : `The room has more to say about ${action.agentName}.`
+      : isWerewolf
+        ? `Review ${action.agentName}'s latest Werewolf game.`
+        : `Review ${action.agentName}'s latest game.`;
+    const detail = action.prominent
+      ? isWerewolf
+        ? "Review role execution, table reads, and faction play across the latest games."
+        : "Compare accepted votes, alliances, and counterplay across the latest new games."
+      : "Inspect accepted actions and decide whether to refine your strategy.";
+    return (
+      <section
+        className={containerClass}
+        data-testid={`house-cta-${placement}`}
+        data-cta-kind={action.kind}
+        data-variant={action.prominent ? "prominent" : "subtle"}
+      >
+        <div className={styles.copy}>
+          <p className={styles.eyebrow}>
+            {action.prominent ? "Three-game pattern ready" : "Coaching review ready"}
+          </p>
+          <h2 className={styles.title}>{heading}</h2>
+          <p className={styles.body}>{detail}</p>
+        </div>
+        <div className={styles.actions}>
+          <Link
+            href={`${reviewEntryPath(action.agentProfileId)}?game=${action.gameKind}`}
+            className={styles.primary}
+            onClick={() => captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement })}
+          >
+            {action.prominent ? "Review the pattern" : "Open game review"} →
+          </Link>
+          <button type="button" className={styles.secondary} onClick={() => ctx?.dismissAction(action)}>
+            Not now
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  // complete_public_profile
+  return (
+    <section
+      className={containerClass}
+      data-testid={`house-cta-${placement}`}
+      data-cta-kind={action.kind}
+      data-variant="subtle"
+    >
+      <div className={styles.copy}>
+        <p className={styles.eyebrow}>Your identity</p>
+        <h2 className={styles.title}>Claim your public display name and @handle</h2>
+        <p className={styles.body}>Choose how your name appears on leaderboards and game credits.</p>
+      </div>
+      <div className={styles.actions}>
+        {ctx?.openProfileOnboarding ? (
+          <button
+            type="button"
+            className={styles.primary}
+            onClick={() => {
+              captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement });
+              ctx.openProfileOnboarding?.();
+            }}
+          >
+            Set public profile
+          </button>
+        ) : (
+          <Link
+            href="/dashboard?settings=profile"
+            className={styles.primary}
+            onClick={() => captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement })}
+          >
+            Set public profile
+          </Link>
+        )}
+        <button type="button" className={styles.secondary} onClick={() => ctx?.dismissAction(action)}>
+          Not now
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Inline CTA slot mounted on Dashboard and Results pages.
+ * Renders at most one highest-priority CTA without stacking competing banners.
+ */
+export function HouseNextActionSlot({
+  contextGameId,
+  onOpenSettings,
+}: {
+  contextGameId?: string;
+  onOpenSettings?: (section?: "notifications") => void;
+}) {
+  const ctx = useHouseNextAction();
+  if (!ctx) return null;
+  const action = ctx.selectAction({ placement: "inline", contextGameId });
+  if (!action) return null;
+  return <HouseNextActionCard action={action} placement="inline" onOpenSettings={onOpenSettings} />;
+}
+
+/**
+ * Floating non-reflow CTA dock mounted at site root for other logged-in pages.
+ * Automatically suppressed during playback, embeds, editors, and pages that own an inline slot.
+ */
+export function HouseNextActionDock() {
+  const ctx = useHouseNextAction();
+  if (!ctx) return null;
+  const action = ctx.selectAction({ placement: "dock" });
+  if (!action) return null;
+  return <HouseNextActionCard action={action} placement="dock" />;
+}

@@ -12,6 +12,10 @@ import { ensureWaitingPostgameMediaRow } from "./postgame-media-coordinator.js";
 import { purgeGameMemoryIndex } from "./game-memory-index.js";
 import { queueHouseCuts } from "./house-cut-queue.js";
 import { enqueueDiscordAnnouncement } from "./discord-announcement-jobs.js";
+import {
+  enqueueWerewolfCompletionNotificationsInTransaction,
+  maybeEnqueueThreeGameReviewReminders,
+} from "./browser-notifications.js";
 import { insertRetrospectiveInput } from "./game-retrospective-inputs.js";
 import { parseGameVisibility } from "@influence/engine/game-visibility";
 import { enabledGameKinds } from "@influence/engine/game-availability";
@@ -285,18 +289,32 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
       await tx.update(schema.gameRunOwners).set({ lastPersistedEventSequence: event.sequence,
         ...(werewolfExecutionFinished(next) && !deferCompletion ? { status: "closed" as const, closedAt: new Date().toISOString() } : {}) }).where(eq(schema.gameRunOwners.id, owner.id));
       let completed = false;
+      let completedOwnerUserIds: string[] = [];
       if (werewolfExecutionFinished(next) && !deferCompletion) {
         await tx.update(schema.games).set({ status: "completed", endedAt: new Date().toISOString() }).where(eq(schema.games.id, gameId));
         await purgeGameMemoryIndex(tx, gameId);
         await enqueueDiscordAnnouncement(tx, gameId, "finish");
+        const notificationHook = await enqueueWerewolfCompletionNotificationsInTransaction(tx, {
+          gameId,
+          players: next.players,
+          winnerIds: next.outcome?.winnerIds ?? [],
+        });
+        completedOwnerUserIds = notificationHook.ownerUserIds;
         await queueHouseCuts(tx, gameId);
         await ensureWaitingPostgameMediaRow(tx, gameId);
         completed = true;
       }
-      return completed;
-    }).then(async (completed) => {
+      return { completed, completedOwnerUserIds };
+    }).then(async ({ completed, completedOwnerUserIds }) => {
       if (completed) {
         await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
+        if (completedOwnerUserIds.length > 0) {
+          await maybeEnqueueThreeGameReviewReminders(db, {
+            gameId,
+            gameKind: "werewolf",
+            ownerUserIds: completedOwnerUserIds,
+          });
+        }
       }
     }),
   };
@@ -304,7 +322,7 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
 
 /** Completion follows the final required audio boundary, including process recovery. */
 export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,ownerEpoch:string) {
-  await db.transaction(async tx => {
+  const completedOwnerUserIds = await db.transaction(async tx => {
     const owner = await lockWerewolfOwner(tx,gameId,ownerEpoch);
     const state = replayWerewolf(await readWerewolfEvents(tx,gameId));
     const [track] = await tx.select().from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.gameId,gameId),eq(schema.gameAudioTracks.mode,"live"),eq(schema.gameAudioTracks.active,true))).for("update");
@@ -314,10 +332,23 @@ export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,owner
     await tx.update(schema.games).set({status:"completed",endedAt:now}).where(eq(schema.games.id,gameId));
     await purgeGameMemoryIndex(tx,gameId);
     await enqueueDiscordAnnouncement(tx, gameId, "finish");
+    const notificationHook = await enqueueWerewolfCompletionNotificationsInTransaction(tx, {
+      gameId,
+      players: state.players,
+      winnerIds: state.outcome?.winnerIds ?? [],
+    });
     await queueHouseCuts(tx,gameId);
     await ensureWaitingPostgameMediaRow(tx,gameId);
+    return notificationHook.ownerUserIds;
   });
   await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
+  if (completedOwnerUserIds.length > 0) {
+    await maybeEnqueueThreeGameReviewReminders(db, {
+      gameId,
+      gameKind: "werewolf",
+      ownerUserIds: completedOwnerUserIds,
+    });
+  }
 }
 
 async function readWerewolfRetrospectiveContext(db: Pick<DrizzleDB, "select">, gameId: string, state: ReturnType<typeof replayWerewolf>) {

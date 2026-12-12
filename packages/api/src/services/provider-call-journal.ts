@@ -32,6 +32,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { recordProviderSpendForAttempt } from "./provider-cost-accounting.js";
 import {
+  computePrivateTraceExpiresAt,
   prepareProviderAttemptEvidence,
   PROVIDER_ATTEMPT_EVIDENCE_TYPE,
   writePreparedProviderAttemptObject,
@@ -1320,6 +1321,7 @@ function providerAttemptManifestValues(
     evidenceType: PROVIDER_ATTEMPT_EVIDENCE_TYPE,
     retentionClass: "debug",
     accessScope: "producer_admin" as const,
+    expiresAt: computePrivateTraceExpiresAt(new Date()),
     storageProvider: written.storage.provider,
     storageBucket: written.storage.bucket,
     storageKey: written.storage.key,

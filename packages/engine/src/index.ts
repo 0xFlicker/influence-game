@@ -6,6 +6,15 @@
 
 // Core types
 export * from "./types";
+export {
+  recordDecisionRepair,
+  sanitizeRepairValue,
+} from "./engine-fallback";
+export type {
+  DecisionRepairContext,
+  DecisionRepairRecord,
+  DecisionRepairSink,
+} from "./engine-fallback";
 export * from "./alliance-introductions";
 export * from "./alliance-introduction-presentation";
 export * from "./empower-revote-rules";

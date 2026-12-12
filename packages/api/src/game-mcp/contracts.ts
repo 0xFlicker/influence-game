@@ -545,6 +545,7 @@ const ownerLearningReviewSchema = closedObject(
     "diveCount",
     "liveThemes",
     "applyDisposition",
+    "applySubmissionState",
     "evidence",
     "application",
     "createdAt",
@@ -613,6 +614,10 @@ const ownerLearningReviewSchema = closedObject(
       type: "string",
       enum: ["not_ready", "awaiting_owner", "submitted", "available", "applied", "manual_update", "declined", "no_change", "failed", "superseded", "unavailable"],
     },
+    applySubmissionState: nullableSchema({
+      type: "string",
+      enum: ["reviewing", "held"],
+    }),
     evidence: closedObject(["games"], {
       games: {
         type: "array",
@@ -621,6 +626,8 @@ const ownerLearningReviewSchema = closedObject(
           ["gameId", "position", "canonicalFacts", "candidateMoments", "sourceCaptureVersion", "sourceHash"],
           {
             gameId: { type: "string" },
+            slug: { type: "string" },
+            title: { type: "string" },
             position: { type: "number" },
             canonicalFacts: {},
             candidateMoments: { type: "array", items: { type: "object", additionalProperties: true } },

@@ -157,6 +157,21 @@ describe("expand-contract release migration policy", () => {
     );
   });
 
+  test("allows only the exact reviewed archived address_roles table drop", () => {
+    const migration = path.resolve(import.meta.dir, "../../drizzle/0195_drop_address_roles.sql");
+    const sql = readFileSync(migration, "utf8");
+    expect(inspectReleaseMigrationFiles([migration])).toEqual([]);
+    for (const [file, content] of [
+      ["unreviewed.sql", sql],
+      [migration, `${sql}\nDROP TABLE games;`],
+      [migration, sql.replace("address_roles", "account_roles")],
+    ] as const) {
+      expect(inspectReleaseMigrationSql(file, content)).toContainEqual(
+        expect.objectContaining({ rule: "drop-table" }),
+      );
+    }
+  });
+
   test("allows additive tables, columns, indexes, and nullable widening", () => {
     expect(
       inspectReleaseMigrationSql(
@@ -321,7 +336,7 @@ test("championship correction upgrade permits only the exact reviewed SQL", () =
     .toEqual(expect.arrayContaining(["drop-constraint", "set-not-null"]));
 });
 
-test.each(["0199_competition_authoring.sql", "0206_puzzler_game_source.sql"])("only the reviewed Puzzler constraint replacement passes for %s", file => {
+test.each(["0202_competition_authoring.sql", "0209_puzzler_game_source.sql"])("only the reviewed Puzzler constraint replacement passes for %s", file => {
   const sql = readFileSync(path.resolve(import.meta.dir, "../../drizzle", file), "utf8");
   expect(inspectReleaseMigrationSql(file, sql)).toEqual([]);
   expect(inspectReleaseMigrationSql(file, sql + "\n-- another revision")).toContainEqual(

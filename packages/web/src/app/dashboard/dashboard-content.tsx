@@ -14,7 +14,8 @@ import { DashboardHistory } from "./dashboard-history";
 import { useDashboardHistory } from "./use-dashboard-history";
 import { ProfileContent } from "./profile/profile-content";
 import { JoinGameModal } from "./join-game-modal";
-import { OwnerLearningActivation } from "./agents/[id]/review/owner-learning-activation";
+import { HouseNextActionSlot } from "@/components/cta/house-next-action-ui";
+import { dispatchHouseEnrolledEvent } from "@/lib/browser-notifications";
 import { HouseWakeEmblem, useColdStartStage } from "@/components/cold-start/house-cold-start";
 import styles from "./dashboard.module.css";
 
@@ -22,9 +23,24 @@ export function McpSetupCard({ hasHistory }: { hasHistory: boolean }) {
   return <section className={styles.mcp} data-testid="dashboard-mcp-setup-card"><div><h2>Connect {HOUSE_VENUE.name} to your Chatbot or AI Agent</h2><p>{hasHistory ? "Use your House game history from an AI coding client without granting maintainer access or internal inspection." : "Join or complete an Influence game, then let an AI coding client read the games tied to your account."}</p></div><Link href="/get-mcp" className={styles.link}>Connect MCP →</Link></section>;
 }
 
-function SettingsDialog({ onClose }: { onClose: () => void }) {
+function SettingsDialog({
+  onClose,
+  initialSection,
+}: {
+  onClose: () => void;
+  initialSection?: "notifications" | "profile" | null;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => { const element = dialog.current; element?.showModal(); return () => element?.close(); }, []);
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    if (initialSection === "notifications") {
+      requestAnimationFrame(() => {
+        element?.querySelector("#notifications-settings")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+    return () => element?.close();
+  }, [initialSection]);
   return <dialog ref={dialog} className={`${styles.dialog} ph-no-capture`} data-analytics-private aria-labelledby="dashboard-settings-title" onCancel={event => { event.preventDefault(); onClose(); }}>
     <div className={styles.dialogHeader}><div><p className={styles.eyebrow}>Your account</p><h2 id="dashboard-settings-title">Settings</h2></div><button type="button" className={styles.close} onClick={onClose}>Close</button></div>
     <div className={styles.settingsContent}><ProfileContent onAuthAction={onClose} /></div>
@@ -39,7 +55,28 @@ export function DashboardContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const requestedJoinGameId = searchParams.get("joinGameId");
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const requestedSettingsSection = searchParams.get("settings");
+  const [settingsOpen, setSettingsOpen] = useState(
+    requestedSettingsSection === "notifications" || requestedSettingsSection === "profile",
+  );
+  const [settingsSection, setSettingsSection] = useState<"notifications" | "profile" | null>(
+    requestedSettingsSection === "notifications"
+      ? "notifications"
+      : requestedSettingsSection === "profile"
+        ? "profile"
+        : null,
+  );
+  const openSettings = useCallback((section?: "notifications" | "profile") => {
+    setSettingsSection(section ?? null);
+    setSettingsOpen(true);
+  }, []);
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    setSettingsSection(null);
+    if (requestedSettingsSection) {
+      router.replace("/dashboard");
+    }
+  }, [requestedSettingsSection, router]);
   const [agents, setAgents] = useState<SavedAgent[]>([]);
   const history = useDashboardHistory(accountId, authenticated);
   const [agentsLoading, setAgentsLoading] = useState(true);
@@ -77,7 +114,7 @@ export function DashboardContent() {
   const wakeStage = useColdStartStage(dashboardLoading);
   const closeJoin = () => { setJoinTarget(null); setJoinError(null); router.replace("/dashboard"); };
   return <div className={styles.dashboard}>
-    {joinTarget && <JoinGameModal game={joinTarget} onClose={closeJoin} onSuccess={() => { closeJoin(); fetchData(); history.reload(); }} />}
+    {joinTarget && <JoinGameModal game={joinTarget} onClose={closeJoin} onSuccess={() => { closeJoin(); fetchData(); history.reload(); dispatchHouseEnrolledEvent({ source: "join_game" }); }} />}
     {joinError && <p role="alert" className={styles.message}>{joinError} <button type="button" onClick={closeJoin}>Dismiss</button></p>}
     <header className={styles.masthead}>
       <div>
@@ -112,7 +149,7 @@ export function DashboardContent() {
       </div>
       <div className="flex flex-wrap gap-3">{hasPermission("create_game") && <Link href="/games/new" className={styles.settingsButton}>＋ Create game</Link>}<button type="button" className={styles.settingsButton} onClick={() => setSettingsOpen(true)}>⚙ &nbsp; Settings</button></div>
     </header>
-    <div className={styles.review}><OwnerLearningActivation enabled={authenticated} agents={visibleAgents} /></div>
+    <div className={styles.review}><HouseNextActionSlot onOpenSettings={openSettings} /></div>
     <div className={styles.columns}>
       <DashboardAgentBench agents={visibleAgents.slice(0, 3)} loading={dataOwner !== accountId || agentsLoading} error={agentsError} />
       <div><DashboardHistory entries={history.entries} loading={history.loading} error={history.error} kind={history.kind} page={history.page} hasNext={history.nextCursor !== null} onKindChange={history.setKind} onPrevious={history.previous} onNext={history.next} onRetry={history.retry} />
@@ -120,6 +157,6 @@ export function DashboardContent() {
       </div>
     </div>
     <McpSetupCard hasHistory={history.hasAnyHistory} />
-    {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+    {settingsOpen && <SettingsDialog onClose={closeSettings} initialSection={settingsSection} />}
   </div>;
 }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { processAccountDeletionTask } from "./account-deletion-worker.js";
+import { processBrowserNotificationDelivery } from "./browser-notifications.js";
 import {
   expiredCharacterReferenceQueue,
   recoverAgentGenerationSlots,
@@ -56,8 +57,6 @@ import {
   claimOwnerLearningReview,
   runClaimedOwnerLearningReview,
 } from "./owner-learning-worker.js";
-import { renderExecutionConfig } from "@influence/engine/render-execution-config";
-import { dispatchRenderWakes } from "./postgame-media-execution.js";
 import {
   reconcileProviderAttemptEvidence,
   reconcileProviderAttemptSpend,
@@ -66,10 +65,13 @@ import {
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
 import { ordinaryRenderFilter } from "./render-jobs.js";
 import {
+  COMPLETED_GAME_VIEW_NAMES,
+  EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
   flushPendingPublicProjectionRefreshes,
   invalidateStalePublicProjectionsAfterFailure,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
+  type CompletedGameViewName,
   type PublicProjectionTransition,
 } from "./public-read-projections.js";
 import { pruneSignupCredentials } from "./signup-admission.js";
@@ -98,6 +100,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "discord_announcement",
   "wakeup_outbox_recovery",
   "public_projection_refresh",
+  "web_push_delivery",
 ]);
 
 export interface AsyncJobEnvelope {
@@ -337,8 +340,9 @@ export async function executeAsyncJob(
     case "episode_name": {
       await runEpisodeJob(db, undefined, AbortSignal.any([signal, AbortSignal.timeout(50_000)]));
       await refreshPublicProjectionsBestEffort(db, {
-        kind: "game_completed",
+        kind: "game_changed",
         gameId: envelope.targetId !== "sweep" ? envelope.targetId : undefined,
+        views: EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
       });
       const [activeLease] = await db
         .select({
@@ -1027,7 +1031,6 @@ export async function executeAsyncJob(
       const prevRetryAttempt =
         typeof envelope.payload?.retryAttempt === "number" ? envelope.payload.retryAttempt : 0;
       await dispatchRenderJobs(db);
-      await dispatchRenderWakes(db);
       const nowMs = Date.now();
       const candidateDelays: number[] = [];
       let needsRetryIncrement = false;
@@ -1100,25 +1103,6 @@ export async function executeAsyncJob(
           candidateDelays.push(
             Math.min(900, Math.max(15, Math.ceil((leaseMs - nowMs) / 1000) + 2)),
           );
-        }
-      }
-
-      const renderExecution = renderExecutionConfig();
-      if (
-        candidateDelays.length === 0
-        && renderExecution.mode === "remote"
-        && renderExecution.targets?.trailer !== "aws-batch"
-        && process.env.POSTGAME_MEDIA_WAKE_URL
-        && process.env.POSTGAME_MEDIA_WAKE_SECRET
-      ) {
-        const [undeliveredWake] = await db
-          .select({ id: schema.postgameMediaWakeOutbox.id })
-          .from(schema.postgameMediaWakeOutbox)
-          .where(isNull(schema.postgameMediaWakeOutbox.deliveredAt))
-          .limit(1);
-        if (undeliveredWake) {
-          candidateDelays.push(clampDelaySeconds(30 * 2 ** Math.min(prevRetryAttempt, 5), 15, 900));
-          needsRetryIncrement = true;
         }
       }
 
@@ -1348,6 +1332,10 @@ export async function executeAsyncJob(
     case "discord_role_sync":
     case "discord_announcement":
       return { kind: envelope.kind, targetId: envelope.targetId, status: "handled_by_discord_queue" };
+    case "web_push_delivery": {
+      const outcome = await processBrowserNotificationDelivery(db, envelope.targetId);
+      return { kind: envelope.kind, targetId: envelope.targetId, status: outcome.status };
+    }
   }
   } finally {
     await flushPendingPublicProjectionRefreshes();
@@ -1374,6 +1362,12 @@ function parsePublicProjectionTransition(
   const agentIds = Array.isArray(payload?.agentIds)
     ? payload.agentIds.filter((value): value is string => typeof value === "string" && value.length > 0)
     : undefined;
+  const validViews = new Set<string>(COMPLETED_GAME_VIEW_NAMES);
+  const rawViews = Array.isArray(payload?.views) ? payload.views : null;
+  const views =
+    rawViews && rawViews.length > 0 && rawViews.every((v): v is CompletedGameViewName => typeof v === "string" && validViews.has(v))
+      ? rawViews
+      : undefined;
   switch (kind) {
     case "queue_changed":
       return { kind: "queue_changed" };
@@ -1390,7 +1384,7 @@ function parsePublicProjectionTransition(
         ? { kind: "game_live_summary_changed", gameId, gameSlug, seasonId }
         : { kind: "all" };
     case "game_changed":
-      return { kind: "game_changed", gameId, gameSlug, seasonId };
+      return { kind: "game_changed", gameId, gameSlug, seasonId, ...(views ? { views } : {}) };
     case "game_completed":
       return { kind: "game_completed", gameId, gameSlug, seasonId };
     case "game_hidden":

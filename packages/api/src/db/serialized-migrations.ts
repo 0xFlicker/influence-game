@@ -7,12 +7,13 @@ export const MIGRATION_LOCK_NAMESPACE = 0x494e464c; // INFL
 export const MIGRATION_LOCK_ID = 0x4d494752; // MIGR
 const EMAIL_BACKFILL = "-- account-email-hash-backfill-v1";
 
-// Earlier checkouts used split batches, then one contiguous range after 0192.
-// Main owns 0193. Match the original Puzzler receipts by stamp and SQL hash.
+// Previous Puzzler checkouts used split batches, then consecutive timestamps
+// after 0192 or 0193. Both used a separate timestamp for the replay job.
 const PUZZLER_PREVIOUS_STARTS = [1795219200007, 1795910400001, 1796256000001, 1796342400001] as const;
-const PUZZLER_AFTER_0192 = 1797040000001;
-const PUZZLER_NEW_FIRST = 1797050000001;
-const PUZZLER_MIGRATION_COUNT = 14;
+const PUZZLER_CONSECUTIVE_STARTS = [1797040000001, 1797050000001] as const;
+const PUZZLER_PREVIOUS_REPLAY = 1797062400000;
+const PUZZLER_NEW_FIRST = 1797090000001;
+const PUZZLER_MIGRATION_COUNT = 15;
 const MAIN_VISUAL_GOOGLE = 1796083200000;
 const LAST_FORK_STAMP = PUZZLER_NEW_FIRST + PUZZLER_MIGRATION_COUNT - 1;
 
@@ -52,8 +53,10 @@ export async function applyMigrationsSerialized(connectionString: string, migrat
         if (stamp >= MAIN_VISUAL_GOOGLE && stamp <= LAST_FORK_STAMP) {
           const stamps = [stamp];
           const offset = stamp - PUZZLER_NEW_FIRST;
-          if (offset >= 0) {
-            stamps.push(PUZZLER_AFTER_0192 + offset);
+          if (offset === 14) {
+            stamps.push(PUZZLER_PREVIOUS_REPLAY);
+          } else if (offset >= 0) {
+            stamps.push(...PUZZLER_CONSECUTIVE_STARTS.map(start => start + offset));
             if (offset < 6) stamps.push(...PUZZLER_PREVIOUS_STARTS.map(start => start + offset));
             else if (offset < 8) stamps.push(1796356800000 + offset - 6);
             else if (offset < 13) stamps.push(1796558400000 + offset - 8);

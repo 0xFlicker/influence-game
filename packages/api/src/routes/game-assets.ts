@@ -413,7 +413,7 @@ export function createGameAssetRoutes(
       normalizeGameImage,
       kind === "replace" ? c.req.param("assetId") : undefined,
     );
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug }, storeOptions);
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug, views: ["assets"] }, storeOptions);
     return c.json(result, kind === "upload" ? 201 : 200);
   };
   app.post("/api/games/:idOrSlug/assets/upload-url", (c) => handleStageUrl(c));
@@ -424,14 +424,14 @@ export function createGameAssetRoutes(
     const actor = requireAssetManager(c.get("assetActor"));
     const game = await service.game(c.req.param("idOrSlug"), actor, true);
     const result = await service.mutate(game.id, actor, "upload", await multipart(c.req.raw, "upload"));
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug }, storeOptions);
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug, views: ["assets"] }, storeOptions);
     return c.json(result, 201);
   });
   app.put("/api/games/:idOrSlug/assets/:assetId/content", async (c) => {
     const actor = requireAssetManager(c.get("assetActor"));
     const game = await service.game(c.req.param("idOrSlug"), actor, true);
     const result = await service.mutate(game.id, actor, "replace", await multipart(c.req.raw, "replace"), c.req.param("assetId"));
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug }, storeOptions);
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug, views: ["assets"] }, storeOptions);
     return c.json(result);
   });
   for (const kind of ["update", "delete"] as const) {
@@ -440,7 +440,7 @@ export function createGameAssetRoutes(
       const game = await service.game(c.req.param("idOrSlug"), actor, true);
       const bytes = await readBoundedBytes(c.req.raw.body, 8192);
       const result = await service.mutate(game.id, actor, kind, parseMetadata(new TextDecoder().decode(bytes), kind), c.req.param("assetId"));
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug }, storeOptions);
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: game.id, gameSlug: game.slug, views: ["assets"] }, storeOptions);
       return c.json(result);
     });
   }

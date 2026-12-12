@@ -1081,6 +1081,17 @@ describe("ProductionGameMcpJsonRpcServer", () => {
           totalCount: 0,
           nextCursor: null,
         },
+        decisionRepairs: {
+          gameId: "game-1",
+          fallbackCount: 0,
+          ledgerEntryCount: 0,
+          canonicalOnlyCount: 0,
+          byReason: {},
+          byAction: {},
+          byActor: [],
+          entries: [],
+          truncated: false,
+        },
       },
     };
     expectMatchesJsonSchema(producerAnalysisResponse, paginatedProducerAnalysisTool.outputSchema);

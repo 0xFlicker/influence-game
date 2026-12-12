@@ -56,6 +56,7 @@ import { getRedactedKernelHealth } from "../services/game-kernel-health.js";
 import { tryRefreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import { bindFreeGameToActiveSeason, getActiveSeason } from "../services/seasons.js";
+import { enqueueSeasonalDrawNotificationsInTransaction } from "../services/browser-notifications.js";
 import {
   deferDailyFreePrompt,
   acquireDailyFreeLocks,
@@ -448,6 +449,14 @@ export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOpt
           .set({ consecutiveMisses: sql`${schema.freeGameQueue.consecutiveMisses} + 1` })
           .where(inArray(schema.freeGameQueue.id, missedIds));
       }
+      await enqueueSeasonalDrawNotificationsInTransaction(tx, {
+        gameId,
+        gameSlug: slug,
+        picked: picked.map((entry) => ({
+          userId: entry.userId,
+          agentProfileId: entry.agentProfileId,
+        })),
+      });
       return {
         drawn: true as const,
         ...(await bindFreeGameToActiveSeason(tx, gameId, admittedAt)),

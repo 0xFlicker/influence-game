@@ -1,9 +1,12 @@
 import { loadPayloads } from "./payload-storage.js";
 import { currentReviewIdentity } from "./owner-learning-game.js";
+import { SCREENING_POLICY_VERSION } from "./agent-screening-policy.js";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type {
+  OwnerLearningApplyDisposition,
+  OwnerLearningApplySubmissionState,
   OwnerLearningEditableField,
   OwnerLearningReviewDTO,
   OwnerLearningReviewHistoryItemDTO,
@@ -48,12 +51,17 @@ export async function getOwnedOwnerLearningReview(
       gameId: schema.agentLearningReviewGames.gameId,
       position: schema.agentLearningReviewGames.position,
       gameSlug: schema.games.slug,
+      gameTitle: schema.gameEpisodePresentations.title,
       canonicalFacts: schema.agentLearningGameEvidence.canonicalSnapshot,
       candidateMoments: schema.agentLearningGameEvidence.candidateMoments,
       sourceCaptureVersion: schema.agentLearningGameEvidence.sourceCaptureVersion,
       sourceHash: schema.agentLearningGameEvidence.sourceHash,
     }).from(schema.agentLearningReviewGames)
       .innerJoin(schema.games, eq(schema.agentLearningReviewGames.gameId, schema.games.id))
+      .leftJoin(
+        schema.gameEpisodePresentations,
+        eq(schema.gameEpisodePresentations.gameId, schema.agentLearningReviewGames.gameId),
+      )
       .leftJoin(
         schema.agentLearningGameEvidence,
         and(
@@ -68,6 +76,20 @@ export async function getOwnedOwnerLearningReview(
       .where(eq(schema.agentLearningReviewApplications.reviewId, row.review.id)).limit(1)),
   ]));
   const application = applicationRows[0] ?? null;
+  const applyDisposition = deriveOwnerLearningApplyDisposition({
+    analysisStatus: row.review.analysisStatus,
+    resolution: row.review.resolution,
+    hasProposal: Boolean(row.review.result?.proposal && row.review.proposalFingerprint),
+    hasApplication: application != null,
+    reviewedRevisionIsCurrent: currentReviewIdentity(row.review.gameKind, row.profile) === row.review.reviewedRevisionId
+      && (row.review.gameKind !== "werewolf" || (row.profile.werewolfStrategyStyle ?? "") === (row.review.reviewedStrategyStyle ?? ""))
+      && (row.review.gameKind !== "werewolf" || (!row.profile.moderationRequired && row.profile.latestContentRevisionId === row.profile.contentRevisionId)),
+  });
+  const applySubmissionState = await loadApplySubmissionState(db, {
+    applyDisposition,
+    submissionContentRevisionId: application?.submissionContentRevisionId ?? null,
+    profile: row.profile,
+  });
   return {
     id: row.review.id,
     gameKind: row.review.gameKind,
@@ -90,18 +112,13 @@ export async function getOwnedOwnerLearningReview(
     logicalCallCount: row.review.logicalCallCount,
     diveCount: row.review.diveCount,
     liveThemes: row.review.checkpoint?.provisionalThemes ?? [],
-    applyDisposition: deriveOwnerLearningApplyDisposition({
-      analysisStatus: row.review.analysisStatus,
-      resolution: row.review.resolution,
-      hasProposal: Boolean(row.review.result?.proposal && row.review.proposalFingerprint),
-      hasApplication: application != null,
-      reviewedRevisionIsCurrent: currentReviewIdentity(row.review.gameKind, row.profile) === row.review.reviewedRevisionId
-        && (row.review.gameKind !== "werewolf" || (row.profile.werewolfStrategyStyle ?? "") === (row.review.reviewedStrategyStyle ?? ""))
-        && (row.review.gameKind !== "werewolf" || (!row.profile.moderationRequired && row.profile.latestContentRevisionId === row.profile.contentRevisionId)),
-    }),
+    applyDisposition,
+    applySubmissionState,
     evidence: {
       games: evidenceRows.map((entry) => ({
         gameId: entry.gameId,
+        slug: entry.gameSlug,
+        title: entry.gameTitle?.trim() || humanizeGameSlug(entry.gameSlug),
         position: entry.position,
         canonicalFacts: entry.canonicalFacts ?? { game: { id: entry.gameId, slug: entry.gameSlug } },
         candidateMoments: entry.candidateMoments ?? [],
@@ -154,6 +171,7 @@ export async function getOwnedOwnerLearningReviewStatus(
     reviewedStrategyStyle: schema.agentLearningReviews.reviewedStrategyStyle,
     profile: schema.agentProfiles,
     applicationId: schema.agentLearningReviewApplications.reviewId,
+    submissionContentRevisionId: schema.agentLearningReviewApplications.submissionContentRevisionId,
     updatedAt: schema.agentLearningReviews.updatedAt,
     resolvedAt: schema.agentLearningReviews.resolvedAt,
   }).from(schema.agentLearningReviews)
@@ -174,6 +192,21 @@ export async function getOwnedOwnerLearningReviewStatus(
     )).limit(1))[0];
   if (!row) throw new OwnerLearningReadError();
 
+  const applyDisposition = deriveOwnerLearningApplyDisposition({
+    analysisStatus: row.analysisStatus,
+    resolution: row.resolution,
+    hasProposal: Boolean(row.proposalFingerprint),
+    hasApplication: row.applicationId != null,
+    reviewedRevisionIsCurrent: currentReviewIdentity(row.gameKind, row.profile) === row.reviewedRevisionId
+      && (row.gameKind !== "werewolf" || (row.profile.werewolfStrategyStyle ?? "") === (row.reviewedStrategyStyle ?? ""))
+      && (row.gameKind !== "werewolf" || (!row.profile.moderationRequired && row.profile.latestContentRevisionId === row.profile.contentRevisionId)),
+  });
+  const applySubmissionState = await loadApplySubmissionState(db, {
+    applyDisposition,
+    submissionContentRevisionId: row.submissionContentRevisionId ?? null,
+    profile: row.profile,
+  });
+
   return {
     analysisStatus: row.analysisStatus,
     stage: row.stage,
@@ -187,18 +220,68 @@ export async function getOwnedOwnerLearningReviewStatus(
     logicalCallCount: row.logicalCallCount,
     diveCount: row.diveCount,
     hasCheckpoint: Boolean(row.hasCheckpoint),
-    applyDisposition: deriveOwnerLearningApplyDisposition({
-      analysisStatus: row.analysisStatus,
-      resolution: row.resolution,
-      hasProposal: Boolean(row.proposalFingerprint),
-      hasApplication: row.applicationId != null,
-      reviewedRevisionIsCurrent: currentReviewIdentity(row.gameKind, row.profile) === row.reviewedRevisionId
-        && (row.gameKind !== "werewolf" || (row.profile.werewolfStrategyStyle ?? "") === (row.reviewedStrategyStyle ?? ""))
-        && (row.gameKind !== "werewolf" || (!row.profile.moderationRequired && row.profile.latestContentRevisionId === row.profile.contentRevisionId)),
-    }),
+    applyDisposition,
+    applySubmissionState,
     updatedAt: row.updatedAt,
     resolvedAt: row.resolvedAt,
   };
+}
+
+async function loadApplySubmissionState(
+  db: Pick<DrizzleDB, "select">,
+  input: {
+    applyDisposition: OwnerLearningApplyDisposition;
+    submissionContentRevisionId: string | null;
+    profile: Pick<
+      typeof schema.agentProfiles.$inferSelect,
+      "archivedAt" | "latestContentRevisionId" | "moderationRequired"
+    >;
+  },
+): Promise<OwnerLearningApplySubmissionState | null> {
+  if (input.applyDisposition !== "submitted") return null;
+  const revisionId = input.submissionContentRevisionId;
+  if (
+    !revisionId
+    || input.profile.archivedAt != null
+    || input.profile.moderationRequired
+    || input.profile.latestContentRevisionId !== revisionId
+  ) {
+    return "held";
+  }
+  const [[moderationReview], [screening]] = await Promise.all([
+    db.select({
+      status: schema.agentModerationReviews.status,
+      version: schema.agentModerationReviews.version,
+      route: schema.agentModerationReviews.route,
+      flagged: schema.agentModerationReviews.flagged,
+    }).from(schema.agentModerationReviews)
+      .where(eq(schema.agentModerationReviews.contentRevisionId, revisionId))
+      .limit(1),
+    db.select({
+      status: schema.agentScreenings.status,
+      recommendation: schema.agentScreenings.recommendation,
+      failureCode: schema.agentScreenings.failureCode,
+    }).from(schema.agentScreenings)
+      .where(and(
+        eq(schema.agentScreenings.contentRevisionId, revisionId),
+        eq(schema.agentScreenings.policyVersion, SCREENING_POLICY_VERSION),
+      ))
+      .limit(1),
+  ]);
+  const activeScreening = moderationReview?.status === "pending"
+    && moderationReview.version === 0
+    && moderationReview.route === "ordinary"
+    && !moderationReview.flagged
+    && (
+      screening?.status === "pending"
+      || screening?.status === "running"
+      || (
+        screening?.status === "completed"
+        && screening.recommendation === "no_concern"
+        && !screening.failureCode
+      )
+    );
+  return activeScreening ? "reviewing" : "held";
 }
 
 export async function listOwnedAgentLearningHistory(
@@ -288,4 +371,13 @@ export async function listOpenOwnedOwnerLearningReviews(
     ownerUserId: input.ownerUserId,
     reviewId: rows[0]!.id,
   })];
+}
+
+function humanizeGameSlug(slug: string): string {
+  const formatted = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+  return formatted || slug;
 }

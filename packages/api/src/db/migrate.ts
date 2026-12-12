@@ -87,14 +87,22 @@ const REVIEWED_CLAIM_CLEANUP_MIGRATIONS = new Map([
 // input size gate. 0129 replaces game-owner FKs with equivalent generated-column
 // FKs for game calls, allowing separately lease-fenced episode calls. All retain rows.
 const REVIEWED_CONSTRAINT_REMOVAL_MIGRATIONS = new Map([
-  // 0199 widens the artifact kinds. 0206 splits install and version-scoped check
-  // uniqueness. 0207 requires every check to identify a version.
-  ["0199_competition_authoring.sql", "346a6735be8cbefc6372377cad837a92e9f7011c512350212235942ef00cb348"],
-  ["0206_puzzler_game_source.sql", "441039a2253856eeeccf96df810bb7a36b960d11aceb47c892e7c05691daf9f3"],
+  // 0202 widens the artifact kinds. 0209 splits install and version-scoped check
+  // uniqueness. 0210 requires every check to identify a version.
+  ["0202_competition_authoring.sql", "346a6735be8cbefc6372377cad837a92e9f7011c512350212235942ef00cb348"],
+  ["0209_puzzler_game_source.sql", "441039a2253856eeeccf96df810bb7a36b960d11aceb47c892e7c05691daf9f3"],
   ["0144_producer_render_scope.sql", "d6f9bb2160ea55b4b190ec63629550cde7021ea1c29839836caa3e7ee8d43e21"],
   ["0108_house_owner_learning.sql", "518ef175bb2cd547d7a5ca5c5b282025d578cd8e404439f54cbcd5f95b543ae6"],
   ["0118_retrospective_input_size.sql", "442eadf1385878d9526e7b3d7dcc059da36f4a4fdea232ec04a0cc9efd9fe13a"],
   ["0129_provider_journal_house_authority.sql", "69b99577dbdf92ab76d694a7ed859524a7091b09034fb3eded50de850ff9bcb7"],
+]);
+
+// Pin each reviewed archived-table drop's entire SQL file so any edit or
+// additional DROP TABLE requires a fresh policy review. 0195 drops only
+// address_roles (fenced read-only since 0103_account_roles.sql with no active
+// readers or writers) and its legacy write-fence trigger/function.
+const REVIEWED_ARCHIVED_TABLE_DROP_MIGRATIONS = new Map([
+  ["0195_drop_address_roles.sql", "10d810330ff8c619d5ef16d0c0f2630efef36f222074cfecd1083188853e9b87"],
 ]);
 
 export function resolveMigrationsFolder(
@@ -181,6 +189,8 @@ export function inspectReleaseMigrationSql(
     if (reviewedAccountEmailCutover && ["drop-column", "drop-constraint", "narrow-type"].includes(rule.rule)) continue;
     if (reviewedChampionshipCorrections && ["drop-constraint", "set-not-null"].includes(rule.rule)) continue;
     if (rule.rule === "delete" && REVIEWED_CLAIM_CLEANUP_MIGRATIONS.get(path.basename(file))
+      === createHash("sha256").update(sql).digest("hex")) continue;
+    if (rule.rule === "drop-table" && REVIEWED_ARCHIVED_TABLE_DROP_MIGRATIONS.get(path.basename(file))
       === createHash("sha256").update(sql).digest("hex")) continue;
     if (reviewedCutover && ["rename-column", "narrow-type", "drop-constraint"].includes(rule.rule)) continue;
     // This exact int32-to-float8 widening preserves every old value and admits exact halves.

@@ -49,6 +49,7 @@ export interface PhaseRunnerContext {
   eliminationOrder: string[];
   eliminationOrderPlayerIds?: UUID[];
   beforeAcceptedCommit?: () => Promise<void> | void;
+  onDecisionRepair?: import("../engine-fallback").DecisionRepairSink;
   random?: () => number;
 }
 

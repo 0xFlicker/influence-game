@@ -15,6 +15,7 @@ import {
 } from "./services/campaign-conversions.js";
 import { createDiscordAgentRoutes } from "./routes/discord-agent.js";
 import { createDiscordRoutes } from "./routes/discord.js";
+import { createNotificationRoutes } from "./routes/notifications.js";
 import {
   createEdgeOriginGuardMiddleware,
   createLambdaSqsEventRoutes,
@@ -895,6 +896,7 @@ const profileRoutes = createProfileRoutes(db, wakeRouteOptions);
 app.route("/", profileRoutes);
 app.route("/", createDiscordRoutes(db));
 app.route("/", createDiscordAgentRoutes(db));
+app.route("/", createNotificationRoutes(db));
 if (shouldEnableLambdaSqsEventsRoute({ isLambdaPlatform, apiRuntimeRole })) {
   app.route("/", createLambdaSqsEventRoutes(db, { apiRuntimeRole }));
 }

@@ -18,6 +18,14 @@ import { OwnerLearningActivation } from "./review/owner-learning-activation";
 import { OwnerLearningHistory } from "./review/owner-learning-history";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 
+interface ReviewOutcomeBanner {
+  agentId: string;
+  kind: "applied" | "manual_update" | "submitted" | "held";
+  reviewId: string | null;
+  gameKind: "influence" | "werewolf" | null;
+  scope: "strategy" | "profile";
+}
+
 export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; awards?: ReactNode }) {
   const [agent, setAgent] = useState<SavedAgent | null>(null);
   const [seasons, setSeasons] = useState<SeasonIdentity[]>([]);
@@ -25,6 +33,39 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
   const [analysis, setAnalysis] = useState<AgentSeasonAnalysis | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [reviewBanner, setReviewBanner] = useState<ReviewOutcomeBanner | null>(null);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const applied = url.searchParams.get("reviewApplied");
+    const submitted = url.searchParams.get("reviewSubmitted");
+    const reviewId = url.searchParams.get("reviewId");
+    const game = url.searchParams.get("game");
+    const scopeParam = url.searchParams.get("scope");
+    const submissionParam = url.searchParams.get("submission");
+    const gameKind = game === "werewolf" ? "werewolf" : game === "influence" ? "influence" : null;
+    const scope = scopeParam === "profile" ? "profile" : "strategy";
+    if (applied === "applied" || applied === "manual_update") {
+      setReviewBanner({ agentId, kind: applied, reviewId, gameKind, scope });
+    } else if (submitted === "1") {
+      setReviewBanner({
+        agentId,
+        kind: submissionParam === "held" ? "held" : "submitted",
+        reviewId,
+        gameKind,
+        scope,
+      });
+    } else {
+      return;
+    }
+    url.searchParams.delete("reviewApplied");
+    url.searchParams.delete("reviewSubmitted");
+    url.searchParams.delete("reviewId");
+    url.searchParams.delete("game");
+    url.searchParams.delete("scope");
+    url.searchParams.delete("submission");
+    window.history.replaceState({}, "", url);
+  }, [agentId]);
 
   const loadAnalysis = useCallback(async (seasonSlug: string) => {
     setLoading(true);
@@ -123,6 +164,75 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
           )}
         </div>
       </header>
+
+      {reviewBanner && reviewBanner.agentId === agentId && (
+        <section
+          role="status"
+          aria-live="polite"
+          data-testid="agent-review-outcome-toast"
+          className={
+            reviewBanner.kind === "submitted" || reviewBanner.kind === "held"
+              ? "mt-6 flex flex-col gap-4 rounded-xl border border-amber-400/35 bg-amber-400/10 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
+              : "mt-6 flex flex-col gap-4 rounded-xl border border-emerald-400/35 bg-emerald-400/10 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
+          }
+        >
+          <div className="min-w-0">
+            <p className={reviewBanner.kind === "submitted" || reviewBanner.kind === "held" ? "text-xs font-semibold uppercase tracking-[0.14em] text-amber-200" : "text-xs font-semibold uppercase tracking-[0.14em] text-emerald-300"}>
+              {reviewBanner.kind === "held"
+                ? "Moderation review required"
+                : reviewBanner.kind === "submitted"
+                  ? "Safety check in progress"
+                  : reviewBanner.kind === "manual_update"
+                    ? "Customized update live"
+                    : reviewBanner.scope === "profile"
+                      ? "Profile update live"
+                      : "Strategy update live"}
+            </p>
+            <h2 className="mt-1 text-base font-semibold text-text-primary">
+              {reviewBanner.kind === "held"
+                ? `${agent?.name ?? "Your agent"}’s update is queued for moderation review.`
+                : reviewBanner.kind === "submitted"
+                  ? `${agent?.name ?? "Your agent"}’s update was submitted for review.`
+                  : reviewBanner.scope === "profile"
+                    ? `${agent?.name ?? "Your agent"}’s updated profile is active.`
+                    : `${agent?.name ?? "Your agent"}’s updated ${reviewBanner.gameKind === "werewolf" ? "Werewolf" : reviewBanner.gameKind === "influence" ? "Influence" : ""} strategy is active.`.replace(/\s+/g, " ")}
+            </h2>
+            <p className="mt-1 text-xs text-text-secondary">
+              {reviewBanner.kind === "held"
+                ? "Automated checks could not publish this update automatically. Your previous profile stays live while moderation reviews it."
+                : reviewBanner.kind === "submitted"
+                  ? "Your previous profile stays live until automated safety screening completes, usually in a few seconds."
+                  : "Future games will use this revision immediately. Past review history stays saved below."}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            {reviewBanner.kind !== "submitted" && reviewBanner.kind !== "held" && (
+              <Link
+                href={reviewBanner.gameKind === "werewolf" ? "/games" : "/seasons"}
+                className="rounded-lg bg-emerald-300/90 px-3.5 py-2 text-xs font-semibold text-black transition-colors hover:bg-emerald-200"
+              >
+                {reviewBanner.gameKind === "werewolf" ? "Find a game →" : "Go to Seasons →"}
+              </Link>
+            )}
+            {reviewBanner.reviewId && (
+              <Link
+                href={`/dashboard/agents/${encodeURIComponent(agentId)}/review/${encodeURIComponent(reviewBanner.reviewId)}`}
+                className="text-xs font-medium text-text-secondary underline underline-offset-4 hover:text-text-primary"
+              >
+                View review
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={() => setReviewBanner(null)}
+              className="text-xs font-medium text-text-muted hover:text-text-primary"
+              aria-label="Dismiss update notification"
+            >
+              Dismiss
+            </button>
+          </div>
+        </section>
+      )}
 
       {awards && <div className="mt-6">{awards}</div>}
 

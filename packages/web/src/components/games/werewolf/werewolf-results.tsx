@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { GameEntrySkeleton } from "../game-entry-loading";
-import { OwnerLearningActivation } from "@/app/dashboard/agents/[id]/review/owner-learning-activation";
+import { HouseNextActionSlot } from "@/components/cta/house-next-action-ui";
 import Image from "next/image";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -41,7 +41,7 @@ export function WerewolfResultsPage({slug}: {slug: string}) {
       actions={<div className="w-full max-w-sm"><WerewolfWatchChoices slug={slug}/></div>} />
     {game.status !== "completed" ? <p role="status" className="text-sm text-white/65">{game.status === "suspended" ? "Retrospective paused" : "Retrospective in progress"} · {retrospective.statementCount} of {retrospective.requiredStatements} statements. The result is fixed. <Link className="underline" href={werewolfMomentHref(slug, "omniscient", results.source.cursor)}>Continue watching</Link></p> : null}
     {game.status === "suspended" ? <RetrospectiveResumeControl gameId={slug} onResumed={() => { void query.refetch(); }} /> : null}
-    <OwnerLearningActivation enabled={game.status === "completed"} contextGameId={game.id} />
+    {game.status === "completed" ? <HouseNextActionSlot contextGameId={game.id} /> : null}
     <div className={styles.layout}>
       <nav className={styles.index} aria-label="Results sections"><a href="#cast">Cast</a><a href="#recap">Recap</a>{days.map(day => <a className={styles.dayLink} key={day} href={`#day-${day}`}>Night & day {day}</a>)}</nav>
       <div className="min-w-0 space-y-10">

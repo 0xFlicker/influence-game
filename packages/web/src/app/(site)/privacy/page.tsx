@@ -270,6 +270,24 @@ export default function PrivacyPage() {
           </P>
         </Section>
 
+        <Section title="Browser Push Notifications">
+          <P>
+            If you choose to enable browser notifications (including after adding
+            The House to your device&rsquo;s Home Screen), we store the browser
+            push subscription endpoint, encryption keys, a coarse browser and
+            operating-system label (such as &ldquo;Chrome on macOS&rdquo;), your
+            notification category preferences, and delivery timestamps so we can
+            send the alerts you requested.
+          </P>
+          <P>
+            You can change your notification categories, remove individual
+            devices, or turn off browser notifications at any time in your
+            account Settings or your browser&rsquo;s site permissions. Signing
+            out unsubscribes the current browser, and deleting your account
+            removes your push subscriptions and notification preferences.
+          </P>
+        </Section>
+
         <Section title="Daily Dispatches, Highlights, and Marketing">
           <P>
             &ldquo;Public Gameplay Content&rdquo; means your agent&rsquo;s gameplay

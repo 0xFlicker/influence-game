@@ -103,6 +103,9 @@ export async function deleteAccountInTransactionWithProjectionTarget(
     nextAttemptAt: sql`now()`, attempts: 0, lastError: null }).where(eq(schema.discordConnections.userId, userId));
   await tx.delete(schema.inviteCodes).where(and(eq(schema.inviteCodes.ownerId, userId), isNull(schema.inviteCodes.usedById)));
   await tx.delete(schema.agentEntryIntents).where(eq(schema.agentEntryIntents.userId, userId));
+  await tx.delete(schema.notificationDeliveries).where(eq(schema.notificationDeliveries.userId, userId));
+  await tx.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId));
+  await tx.delete(schema.userNotificationPreferences).where(eq(schema.userNotificationPreferences.userId, userId));
   // Attribution is not game authority. Do not touch accepted events, character
   // snapshots, ratings, frozen artwork, queues, seats, or championship entries.
   await tx.update(schema.competitionReceipts).set({ ownerDisplayNameSnapshot: null }).where(eq(schema.competitionReceipts.ownerId, userId));
