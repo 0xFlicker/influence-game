@@ -11,15 +11,27 @@ export function ownerLearningDeploymentEnabled(): boolean {
   return process.env.INFLUENCE_OWNER_LEARNING_GENERATION_DISABLED?.trim().toLowerCase() !== "true";
 }
 
+const INTERNAL_COACHING_CANONICAL_KEYS = [
+  "voterIdentities",
+  "allianceArc",
+  "jury",
+  "endgame",
+  "strategicSignals",
+  "roomContext",
+] as const;
+
 export function sanitizePublicCanonicalFacts(canonicalFacts: unknown): unknown {
   if (!canonicalFacts || typeof canonicalFacts !== "object" || Array.isArray(canonicalFacts)) {
     return canonicalFacts;
   }
   const facts = canonicalFacts as Record<string, unknown>;
-  if (!Object.hasOwn(facts, "allianceArc") && !Object.hasOwn(facts, "roomContext")) {
+  if (!INTERNAL_COACHING_CANONICAL_KEYS.some((key) => Object.hasOwn(facts, key))) {
     return canonicalFacts;
   }
-  const { allianceArc: _omittedAlliance, roomContext: _omittedRoom, ...safeFacts } = facts;
+  const safeFacts: Record<string, unknown> = { ...facts };
+  for (const key of INTERNAL_COACHING_CANONICAL_KEYS) {
+    delete safeFacts[key];
+  }
   return safeFacts;
 }
 
