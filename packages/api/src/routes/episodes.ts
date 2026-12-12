@@ -7,6 +7,7 @@ import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/dat
 import { decodeEpisodeCopy, queueEpisodeCopy, readEpisodePreview } from "../services/episode-presentation.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  isCacheableCompletedEpisodePreview,
   readCompletedGameViewProjection,
   refreshPublicProjectionsBestEffort,
   type PublicProjectionStore,
@@ -42,22 +43,15 @@ export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions
       const games = await db.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)));
       const game = games.find(isViewerGame);
       if (!game) return c.json({ error: "Game not found" }, 404);
-      // Cache only settled public episode previews (avoid pinning transient generating/queued copy or mutable trailer states).
+      // Cache settled public episode previews (including idle waiting_inputs, which
+      // postgame-media transitions invalidate via targeted game_changed refreshes).
       const preview = await buildAndWriteCompletedGameViewProjection(
         db,
         game,
         "episode",
         async (readDb) => {
           const built = await readEpisodePreview(readDb, game);
-          const shouldCache =
-            built.episode.status !== "queued"
-            && built.episode.status !== "generating"
-            && (
-              built.media.status === "ready"
-              || built.media.status === "failed"
-              || built.media.status === "waiting_music"
-              || built.media.status === "not_requested"
-            );
+          const shouldCache = isCacheableCompletedEpisodePreview(built);
           return { payload: built, shouldCache };
         },
         storeOptions,
@@ -97,10 +91,11 @@ export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions
     const updated = await db.update(t).set({ ...copy, locked: body.locked, frameOrder: body.frameOrder as string[], coverUrl: body.coverUrl as string | null, revision: sql`${t.revision} + 1`, status: "ready", failure: null, leaseToken: null, leaseUntil: null, updatedAt: new Date().toISOString() }).where(and(eq(t.gameId, game.id), eq(t.revision, Number(body.revision)))).returning({ id: t.gameId });
     if (!updated.length) return c.json({ error: "Episode changed while editing. Reload before saving." }, 409);
     await refreshPublicProjectionsBestEffort(db, {
-      kind: game.status === "completed" ? "game_completed" : "game_changed",
+      kind: "game_changed",
       gameId: game.id,
       gameSlug: game.slug,
       seasonId: game.seasonId,
+      ...(game.status === "completed" ? { views: ["episode"] as const } : {}),
     });
     return c.json({ saved: true });
   });

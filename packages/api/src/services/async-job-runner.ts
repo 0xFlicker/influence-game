@@ -64,10 +64,12 @@ import {
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
 import { ordinaryRenderFilter } from "./render-jobs.js";
 import {
+  COMPLETED_GAME_VIEW_NAMES,
   flushPendingPublicProjectionRefreshes,
   invalidateStalePublicProjectionsAfterFailure,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
+  type CompletedGameViewName,
   type PublicProjectionTransition,
 } from "./public-read-projections.js";
 import { pruneSignupCredentials } from "./signup-admission.js";
@@ -334,8 +336,9 @@ export async function executeAsyncJob(
     case "episode_name": {
       await runEpisodeJob(db, undefined, AbortSignal.any([signal, AbortSignal.timeout(50_000)]));
       await refreshPublicProjectionsBestEffort(db, {
-        kind: "game_completed",
+        kind: "game_changed",
         gameId: envelope.targetId !== "sweep" ? envelope.targetId : undefined,
+        views: ["episode"],
       });
       const [activeLease] = await db
         .select({
@@ -1359,6 +1362,12 @@ function parsePublicProjectionTransition(
   const agentIds = Array.isArray(payload?.agentIds)
     ? payload.agentIds.filter((value): value is string => typeof value === "string" && value.length > 0)
     : undefined;
+  const validViews = new Set<string>(COMPLETED_GAME_VIEW_NAMES);
+  const rawViews = Array.isArray(payload?.views) ? payload.views : null;
+  const views =
+    rawViews && rawViews.length > 0 && rawViews.every((v): v is CompletedGameViewName => typeof v === "string" && validViews.has(v))
+      ? rawViews
+      : undefined;
   switch (kind) {
     case "queue_changed":
       return { kind: "queue_changed" };
@@ -1375,7 +1384,7 @@ function parsePublicProjectionTransition(
         ? { kind: "game_live_summary_changed", gameId, gameSlug, seasonId }
         : { kind: "all" };
     case "game_changed":
-      return { kind: "game_changed", gameId, gameSlug, seasonId };
+      return { kind: "game_changed", gameId, gameSlug, seasonId, ...(views ? { views } : {}) };
     case "game_completed":
       return { kind: "game_completed", gameId, gameSlug, seasonId };
     case "game_hidden":

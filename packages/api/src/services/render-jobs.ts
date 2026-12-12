@@ -170,7 +170,11 @@ export async function cancelRenderJob(db:DrizzleDB,id:string) {
     await tx.update(schema.renderJobs).set({state:"cancelled",leaseExpiresAt:null,updatedAt:time()}).where(eq(schema.renderJobs.id,id));
   });
   if (invalidatedGameId) {
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: invalidatedGameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: invalidatedGameId,
+      views: ["media", "episode"],
+    });
   }
   return renderJobView(await renderJob(db,id));
 }
@@ -186,7 +190,11 @@ export async function failAssignedTrailer(db:DrizzleDB,row:typeof schema.renderJ
       sql`${schema.gamePostgameMedia.status} IN ('queued','claimed','rendering','composing','uploading')`))
     .returning({ gameId: schema.gamePostgameMedia.gameId });
   if (updated.length > 0) {
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: row.gameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: row.gameId,
+      views: ["media", "episode"],
+    });
   }
 }
 export async function retryRenderJob(db:DrizzleDB,id:string,executionId:string,execution:RenderExecution=renderExecutionConfig()) {

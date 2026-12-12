@@ -223,7 +223,11 @@ export async function runEpisodeJob(db: DrizzleDB, generate = generateEpisodeCop
       .returning({ gameId: table.gameId });
     if (updated.length > 0) {
       const { refreshPublicProjectionsBestEffort } = await import("./public-read-projections.js");
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: job.gameId });
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId: job.gameId,
+        views: ["episode"],
+      });
     }
   } catch (error) {
     await db.update(table).set({ status: "failed", failure: error instanceof Error ? error.message : "House naming failed", leaseToken: null, leaseUntil: null, updatedAt: now() }).where(guard);

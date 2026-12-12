@@ -46,7 +46,11 @@ export async function runHouseCutJob(db: DrizzleDB, generate: Generate = runAuto
       const rows = await tx.update(table).set(await storeFields({ publication, status: "ready", failure: null, leaseToken: null, leaseUntil: null, updatedAt: new Date() }, {"source":"json-gzip","journal":"json-gzip","publication":"json-gzip"})).where(guard).returning({ id: table.id });
       if (!rows.length) throw new Error("House Cuts lease lost before publication");
     });
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: job.gameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: job.gameId,
+      views: ["cuts-default", "cuts-public", "cuts-mystery", "cuts-omniscient"],
+    });
   } catch (error) {
     // Only persisted terminal attempts are safe to replay. Never redispatch an unknown paid call.
     if (signal?.aborted) {
@@ -59,7 +63,11 @@ export async function runHouseCutJob(db: DrizzleDB, generate: Generate = runAuto
       if (requeued) return true;
     }
     await db.update(table).set({ status: "failed", failure: error instanceof Error ? error.message : "House Cuts failed", leaseToken: null, leaseUntil: null, updatedAt: new Date() }).where(guard);
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: job.gameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: job.gameId,
+      views: ["cuts-default", "cuts-public", "cuts-mystery", "cuts-omniscient"],
+    });
     console.error("[worker-error]", operationalError("house-cut-worker", "cut_job_failed", "The House Cut could not be published.", error, { game_id: job.gameId, audience: job.audience }));
   }
   if (job.audience === "mystery") {

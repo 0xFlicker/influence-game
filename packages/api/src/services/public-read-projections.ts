@@ -99,11 +99,17 @@ import {
   defaultCanonicalCollectionSpecs,
   deletePublicAgentImagePointerFromStore,
   GAME_PROJECTION_KEYS,
+  isCacheableCompletedEpisodePreview,
+  isCacheableCompletedGameResults,
+  isCacheableCompletedPostgameMediaStatus,
+  isCacheableIdlePublicNonCompletedGame,
   isGamesOverviewSnapshot,
   isPublicGamesOverviewStaleForActiveInfluence,
   mergeCompletedGameViewMapToStore,
+  mergePublicNonCompletedCardPortraitsToStore,
   purgeCompletedGameIdentityViewsForAgents,
   purgeCompletedGameViewProjections,
+  purgePublicNonCompletedGameProjections,
   readCompletedGameEntryMetadataFromStore,
   readCompletedGameViewFromStore,
   readPublicAgentImagePointerFromStore,
@@ -113,6 +119,8 @@ import {
   readPublicGamesPageSnapshot as readGamesPageFromStore,
   readPublicInviteRequiredSnapshot as readInviteRequiredFromStore,
   readPublicLeaderboardSnapshot as readLeaderboardFromStore,
+  readPublicNonCompletedCardPortraitsFromStore,
+  readPublicNonCompletedGameEntryFromStore,
   readPublicShareLinkSnapshot as readShareLinkFromStore,
   readPublicSignupBucketSnapshot as readSignupBucketFromStore,
   readVoiceSamplePointerFromStore,
@@ -126,6 +134,7 @@ import {
   writeCompletedGameIdIndexToStore,
   writeCompletedGameViewToStore,
   writePublicAgentImagePointerToStore,
+  writePublicNonCompletedGameEntryToStore,
   writeVoiceSamplePointerToStore,
   type CompletedGameViewEnvelope,
   type CompletedGameViewName,
@@ -135,6 +144,7 @@ import {
   type PublicGamesCollectionSnapshot,
   type PublicLeaderboardEntry,
   type PublicLeaderboardSnapshot,
+  type PublicNonCompletedCardPortraitsEnvelope,
   type StoredPayloadPointerDoc,
 } from "./public-game-projections.js";
 
@@ -151,7 +161,12 @@ export {
   canonicalPublicGamesCollectionKey,
   COMPLETED_GAME_VIEW_NAMES,
   defaultCanonicalCollectionSpecs,
+  isCacheableCompletedEpisodePreview,
+  isCacheableCompletedGameResults,
+  isCacheableCompletedPostgameMediaStatus,
+  isCacheableIdlePublicNonCompletedGame,
   purgeCompletedGameViewProjections,
+  purgePublicNonCompletedGameProjections,
   slicePublicGamesCatalogForInfluenceList,
   slicePublicGamesCatalogForWerewolfList,
   type CompletedGameViewEnvelope,
@@ -165,6 +180,7 @@ export {
   type PublicGamesCollectionSnapshot,
   type PublicLeaderboardEntry,
   type PublicLeaderboardSnapshot,
+  type PublicNonCompletedCardPortraitsEnvelope,
   type PublicPlayerHandlePointerSnapshot,
   type PublicPlayerProfileSnapshot,
 };
@@ -1055,6 +1071,7 @@ export async function buildPublicGameEntryMetadata(
 ): Promise<{
   snapshot: PublicGameEntryMetadataSnapshot;
   isCompletedPublic: boolean;
+  isIdlePublicNonCompleted: boolean;
   gameRow: {
     id: string;
     slug: string;
@@ -1105,7 +1122,8 @@ export async function buildPublicGameEntryMetadata(
   };
   const isCompletedPublic =
     game.status === "completed" && !game.hiddenAt && visibility === "public";
-  return { snapshot, isCompletedPublic, gameRow: game };
+  const isIdlePublicNonCompleted = isCacheableIdlePublicNonCompletedGame(game);
+  return { snapshot, isCompletedPublic, isIdlePublicNonCompleted, gameRow: game };
 }
 
 // ---------------------------------------------------------------------------
@@ -1652,26 +1670,51 @@ export async function readPublicGameEntrySnapshot(
       cacheablePublic: true,
     };
   }
+  const idleCached = await readPublicNonCompletedGameEntryFromStore(store, trimmed);
+  if (idleCached && (!options.requireCast || Array.isArray(idleCached.cast))) {
+    const body = JSON.stringify(idleCached);
+    return {
+      data: idleCached,
+      body,
+      etag: computeProjectionEtag(body),
+      source: "hit",
+      dbState: "bypassed",
+      cacheablePublic: false,
+    };
+  }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const now = options.now?.() ?? new Date();
   let built = await buildPublicGameEntryMetadata(db, trimmed, now);
   if (!built) return null;
 
-  if (store.backend !== "disabled" && built.isCompletedPublic && isValidProjectionSlug(built.snapshot.slug)) {
+  if (
+    store.backend !== "disabled"
+    && (built.isCompletedPublic || built.isIdlePublicNonCompleted)
+    && isValidProjectionSlug(built.snapshot.slug)
+  ) {
     const refreshed = await withGameProjectionLock(db, built.gameRow.id, async (tx) => {
       const freshBuilt = await buildPublicGameEntryMetadata(tx, built!.gameRow.id, now);
-      if (!freshBuilt?.isCompletedPublic || !isValidProjectionSlug(freshBuilt.snapshot.slug)) {
+      if (!freshBuilt || !isValidProjectionSlug(freshBuilt.snapshot.slug)) {
         return freshBuilt;
       }
-      await Promise.all([
-        tryStorePutJson(
-          store,
-          PROJECTION_KEYS.completedGameEntry(freshBuilt.snapshot.slug),
-          freshBuilt.snapshot,
-        ),
-        writeCompletedGameIdIndexToStore(store, freshBuilt.gameRow),
-      ]);
+      if (freshBuilt.isCompletedPublic) {
+        await Promise.all([
+          tryStorePutJson(
+            store,
+            PROJECTION_KEYS.completedGameEntry(freshBuilt.snapshot.slug),
+            freshBuilt.snapshot,
+          ),
+          writeCompletedGameIdIndexToStore(store, freshBuilt.gameRow),
+          purgePublicNonCompletedGameProjections(store, {
+            gameId: freshBuilt.gameRow.id,
+            gameSlug: freshBuilt.snapshot.slug,
+            bestEffort: true,
+          }),
+        ]);
+      } else if (freshBuilt.isIdlePublicNonCompleted) {
+        await writePublicNonCompletedGameEntryToStore(store, freshBuilt.snapshot, freshBuilt.gameRow);
+      }
       return freshBuilt;
     });
     if (!refreshed) return null;
@@ -1795,6 +1838,33 @@ export async function mergeCompletedGameViewMapProjection<V>(
 ): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();
   return mergeCompletedGameViewMapToStore(db, store, game, view, mergeEntries, options.now?.() ?? new Date());
+}
+
+export async function readPublicNonCompletedCardPortraitsProjection<T>(
+  idOrSlug: string,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<PublicNonCompletedCardPortraitsEnvelope<T> | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  return readPublicNonCompletedCardPortraitsFromStore<T>(store, idOrSlug);
+}
+
+export async function mergePublicNonCompletedCardPortraitsProjection<V>(
+  db: DrizzleDB,
+  game: { id: string; slug: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+  mergeEntries: (
+    existing: Record<string, V>,
+    tx: DrizzleDB,
+  ) => Record<string, V> | null | Promise<Record<string, V> | null>,
+  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+): Promise<boolean> {
+  const store = options.store ?? activePublicProjectionStore();
+  return mergePublicNonCompletedCardPortraitsToStore(
+    db,
+    store,
+    game,
+    mergeEntries,
+    options.now?.() ?? new Date(),
+  );
 }
 
 export async function buildAndWriteCompletedGameViewProjection<T>(
@@ -2036,7 +2106,14 @@ export type PublicProjectionTransition =
   | { kind: "award_definitions_changed" }
   | { kind: "auth_settings_changed" }
   | { kind: "game_live_summary_changed"; gameId: string; gameSlug?: string | null; seasonId?: string | null }
-  | { kind: "game_changed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
+  | {
+      kind: "game_changed";
+      gameId?: string | null;
+      gameSlug?: string | null;
+      seasonId?: string | null;
+      /** Optional completed-game views to invalidate and re-warm in place without purging immutable replay views. */
+      views?: readonly CompletedGameViewName[];
+    }
   | { kind: "game_completed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_hidden"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "agent_profile_updated"; agentId: string; ownerUserId?: string | null }
@@ -2089,10 +2166,6 @@ export async function refreshPublicProjectionsForTransition(
   const put = async (key: string, payload: unknown) => {
     await store.put(key, JSON.stringify(payload));
     updatedKeys.push(key);
-  };
-  const del = async (key: string) => {
-    await store.delete(key);
-    deletedKeys.push(key);
   };
   const recordCounts = (counts: { updatedKeys: string[]; deletedKeys: string[] }) => {
     updatedKeys.push(...counts.updatedKeys);
@@ -2323,18 +2396,32 @@ export async function refreshPublicProjectionsForTransition(
         transition.seasonId,
       );
       const lockGameId = gameCtx.id ?? transition.gameId ?? null;
+      const requestedViews =
+        transition.kind === "game_changed" && transition.views && transition.views.length > 0
+          ? [...new Set(transition.views)]
+          : null;
+      const warmPlan: {
+        mode: "none" | "full" | "targeted";
+        views: CompletedGameViewName[];
+        gameId: string | null;
+      } = { mode: "none", views: [], gameId: null };
 
       if (transition.kind === "game_hidden") {
         // For hides, acquire the per-game projection lock and purge any cached
-        // completed-game entry and all completed-game views FIRST so neither a
-        // concurrent cache-miss backfill nor a partial downstream failure can
-        // leave a hidden game readable from S3.
+        // completed-game entry, all completed-game views, and any cached idle
+        // non-completed entry/portraits FIRST so neither a concurrent cache-miss
+        // backfill nor a partial downstream failure can leave a hidden game
+        // readable from S3.
         const purgeHidden = async () => {
           deletedKeys.push(
             ...(await purgeCompletedGameViewProjections(store, {
               gameId: transition.gameId,
               gameSlug: transition.gameSlug,
               includeEntry: true,
+            })),
+            ...(await purgePublicNonCompletedGameProjections(store, {
+              gameId: transition.gameId,
+              gameSlug: transition.gameSlug,
             })),
           );
           if (
@@ -2347,6 +2434,10 @@ export async function refreshPublicProjectionsForTransition(
                 gameSlug: gameCtx.slug,
                 includeEntry: true,
               })),
+              ...(await purgePublicNonCompletedGameProjections(store, {
+                gameId: gameCtx.id,
+                gameSlug: gameCtx.slug,
+              })),
             );
           }
         };
@@ -2356,33 +2447,110 @@ export async function refreshPublicProjectionsForTransition(
           await purgeHidden();
         }
       } else if (lockGameId || gameCtx.slug) {
-        // Serialize view invalidation and completed-entry rebuild with
-        // concurrent cache-miss backfills and hides.
+        // Serialize view invalidation and entry rebuild with concurrent
+        // cache-miss backfills and hides.
         const syncGameEntryAndPurgeViews = async (tx: Pick<DrizzleDB, "select">) => {
-          deletedKeys.push(
-            ...(await purgeCompletedGameViewProjections(store, {
-              gameId: gameCtx.id,
-              gameSlug: gameCtx.slug,
-              includeEntry: false,
-            })),
-          );
-          if (gameCtx.slug && isValidProjectionSlug(gameCtx.slug)) {
-            const entryKey = PROJECTION_KEYS.completedGameEntry(gameCtx.slug);
-            const builtEntry = await buildPublicGameEntryMetadata(tx, gameCtx.slug, now);
-            if (builtEntry?.isCompletedPublic) {
+          const lookupId = gameCtx.id ?? gameCtx.slug ?? transition.gameId ?? transition.gameSlug;
+          const builtEntry = lookupId
+            ? await buildPublicGameEntryMetadata(tx, lookupId, now)
+            : null;
+          if (builtEntry?.isCompletedPublic && isValidProjectionSlug(builtEntry.snapshot.slug)) {
+            const entryKey = PROJECTION_KEYS.completedGameEntry(builtEntry.snapshot.slug);
+            if (requestedViews) {
+              deletedKeys.push(
+                ...(await purgeCompletedGameViewProjections(store, {
+                  gameId: builtEntry.gameRow.id,
+                  gameSlug: builtEntry.snapshot.slug,
+                  includeEntry: false,
+                  views: requestedViews,
+                })),
+              );
               await put(entryKey, builtEntry.snapshot);
               await writeCompletedGameIdIndexToStore(store, builtEntry.gameRow);
+              deletedKeys.push(
+                ...(await purgePublicNonCompletedGameProjections(store, {
+                  gameId: builtEntry.gameRow.id,
+                  gameSlug: builtEntry.snapshot.slug,
+                  bestEffort: true,
+                })),
+              );
+              warmPlan.mode = "targeted";
+              warmPlan.views = requestedViews;
+              warmPlan.gameId = builtEntry.gameRow.id;
             } else {
-              await del(entryKey);
-              if (gameCtx.id) {
-                deletedKeys.push(
-                  ...(await purgeCompletedGameViewProjections(store, {
-                    gameId: gameCtx.id,
-                    gameSlug: gameCtx.slug,
-                    includeEntry: true,
-                  })),
-                );
+              deletedKeys.push(
+                ...(await purgeCompletedGameViewProjections(store, {
+                  gameId: builtEntry.gameRow.id,
+                  gameSlug: builtEntry.snapshot.slug,
+                  includeEntry: false,
+                })),
+              );
+              await put(entryKey, builtEntry.snapshot);
+              await writeCompletedGameIdIndexToStore(store, builtEntry.gameRow);
+              deletedKeys.push(
+                ...(await purgePublicNonCompletedGameProjections(store, {
+                  gameId: builtEntry.gameRow.id,
+                  gameSlug: builtEntry.snapshot.slug,
+                })),
+              );
+              if (transition.kind === "game_completed") {
+                warmPlan.mode = "full";
+                warmPlan.gameId = builtEntry.gameRow.id;
               }
+            }
+          } else if (
+            builtEntry?.isIdlePublicNonCompleted
+            && isValidProjectionSlug(builtEntry.snapshot.slug)
+          ) {
+            deletedKeys.push(
+              ...(await purgeCompletedGameViewProjections(store, {
+                gameId: builtEntry.gameRow.id,
+                gameSlug: builtEntry.snapshot.slug,
+                includeEntry: true,
+              })),
+            );
+            const wroteIdle = await writePublicNonCompletedGameEntryToStore(
+              store,
+              builtEntry.snapshot,
+              builtEntry.gameRow,
+            );
+            if (wroteIdle) {
+              updatedKeys.push(PROJECTION_KEYS.publicNonCompletedGameEntry(builtEntry.snapshot.slug));
+            }
+            deletedKeys.push(
+              ...(await purgePublicNonCompletedGameProjections(store, {
+                gameId: builtEntry.gameRow.id,
+                gameSlug: builtEntry.snapshot.slug,
+                portraitsOnly: true,
+              })),
+            );
+          } else {
+            deletedKeys.push(
+              ...(await purgeCompletedGameViewProjections(store, {
+                gameId: gameCtx.id ?? transition.gameId,
+                gameSlug: gameCtx.slug ?? transition.gameSlug,
+                includeEntry: true,
+              })),
+              ...(await purgePublicNonCompletedGameProjections(store, {
+                gameId: gameCtx.id ?? transition.gameId,
+                gameSlug: gameCtx.slug ?? transition.gameSlug,
+              })),
+            );
+            if (
+              (transition.gameId && transition.gameId !== gameCtx.id)
+              || (transition.gameSlug && transition.gameSlug !== gameCtx.slug)
+            ) {
+              deletedKeys.push(
+                ...(await purgeCompletedGameViewProjections(store, {
+                  gameId: transition.gameId,
+                  gameSlug: transition.gameSlug,
+                  includeEntry: true,
+                })),
+                ...(await purgePublicNonCompletedGameProjections(store, {
+                  gameId: transition.gameId,
+                  gameSlug: transition.gameSlug,
+                })),
+              );
             }
           }
         };
@@ -2420,14 +2588,50 @@ export async function refreshPublicProjectionsForTransition(
         && (
           transition.kind === "game_completed"
           || transition.kind === "game_hidden"
-          || gameCtx.status === "completed"
+          || (gameCtx.status === "completed" && (!requestedViews || requestedViews.includes("episode")))
         )
       ) {
+        const shouldRefreshLeaderboard = !requestedViews;
         const [participants] = await Promise.all([
           resolveGameProfileParticipants(db, gameCtx.id),
-          refreshLeaderboard(),
+          shouldRefreshLeaderboard ? refreshLeaderboard() : Promise.resolve(),
         ]);
         await refreshProfileSet(participants.agentIds, participants.userIds);
+      }
+
+      if (warmPlan.mode !== "none" && warmPlan.gameId) {
+        const [fullGame] = await db
+          .select()
+          .from(schema.games)
+          .where(eq(schema.games.id, warmPlan.gameId))
+          .limit(1);
+        if (
+          fullGame
+          && isViewerGame(fullGame)
+          && fullGame.status === "completed"
+          && !fullGame.hiddenAt
+          && storedGameVisibility(fullGame.config) === "public"
+        ) {
+          const {
+            warmCompletedGameProjections,
+            warmTargetedCompletedGameViews,
+          } = await import("./completed-game-projection-warmer.js");
+          if (warmPlan.mode === "full") {
+            await warmCompletedGameProjections(db, fullGame, {
+              store,
+              skipEntryWrite: true,
+              bestEffort: true,
+            });
+          } else if (warmPlan.mode === "targeted" && warmPlan.views.length > 0) {
+            const warmedKeys = await warmTargetedCompletedGameViews(
+              db,
+              fullGame,
+              warmPlan.views,
+              { store, bestEffort: true },
+            );
+            updatedKeys.push(...warmedKeys);
+          }
+        }
       }
       break;
     }
@@ -2592,6 +2796,9 @@ function serializeTransitionPayload(
     ...("agentIds" in transition && Array.isArray(transition.agentIds) && transition.agentIds.length > 0
       ? { agentIds: transition.agentIds }
       : {}),
+    ...("views" in transition && Array.isArray(transition.views) && transition.views.length > 0
+      ? { views: [...transition.views] }
+      : {}),
   };
 }
 
@@ -2628,11 +2835,77 @@ async function invalidateStaleKeysAfterFailure(
     if (transition.seasonId && isValidProjectionSlug(transition.seasonId)) {
       keys.add(PROJECTION_KEYS.gamesCollection(`season-influence-${transition.seasonId}`));
     }
+  } else if (transition.kind === "game_changed") {
+    const targetedViews = transition.views && transition.views.length > 0 ? transition.views : null;
+    const includeEpisodeMetadata = Boolean(targetedViews?.includes("episode"));
+    if (targetedViews) {
+      await purgeCompletedGameViewProjections(store, {
+        gameId: transition.gameId,
+        gameSlug: transition.gameSlug,
+        includeEntry: includeEpisodeMetadata,
+        views: targetedViews,
+        bestEffort: true,
+      });
+      if (targetedViews.includes("media") || includeEpisodeMetadata) {
+        keys.add(PROJECTION_KEYS.postgameTrailersIndex);
+      }
+      if (includeEpisodeMetadata) {
+        keys.add(PROJECTION_KEYS.gamesOverviewDefault);
+        keys.add(PROJECTION_KEYS.gamesCatalog);
+        keys.add(PROJECTION_KEYS.gamesRecentlyFinished);
+      }
+    } else {
+      await purgePublicNonCompletedGameProjections(store, {
+        gameId: transition.gameId,
+        gameSlug: transition.gameSlug,
+        bestEffort: true,
+      });
+      keys.add(PROJECTION_KEYS.gamesOverviewDefault);
+      keys.add(PROJECTION_KEYS.gamesCatalog);
+      for (const spec of defaultCanonicalCollectionSpecs([])) {
+        keys.add(PROJECTION_KEYS.gamesCollection(spec.key));
+      }
+      if (transition.seasonId && isValidProjectionSlug(transition.seasonId)) {
+        keys.add(PROJECTION_KEYS.gamesCollection(`season-influence-${transition.seasonId}`));
+      }
+    }
+    try {
+      const gameCtx = await resolveGameContext(
+        db,
+        transition.gameId,
+        transition.gameSlug,
+        transition.seasonId,
+      );
+      if (gameCtx.id || gameCtx.slug) {
+        if (targetedViews) {
+          await purgeCompletedGameViewProjections(store, {
+            gameId: gameCtx.id,
+            gameSlug: gameCtx.slug,
+            includeEntry: includeEpisodeMetadata,
+            views: targetedViews,
+            bestEffort: true,
+          });
+        } else {
+          await purgePublicNonCompletedGameProjections(store, {
+            gameId: gameCtx.id,
+            gameSlug: gameCtx.slug,
+            bestEffort: true,
+          });
+        }
+      }
+    } catch {
+      // Best-effort lookup; still delete all statically known keys below.
+    }
   } else if (transition.kind === "game_hidden" || transition.kind === "game_completed") {
     await purgeCompletedGameViewProjections(store, {
       gameId: transition.gameId,
       gameSlug: transition.gameSlug,
       includeEntry: true,
+      bestEffort: true,
+    });
+    await purgePublicNonCompletedGameProjections(store, {
+      gameId: transition.gameId,
+      gameSlug: transition.gameSlug,
       bestEffort: true,
     });
     keys.add(PROJECTION_KEYS.gamesOverviewDefault);
@@ -2658,6 +2931,11 @@ async function invalidateStaleKeysAfterFailure(
           gameId: gameCtx.id,
           gameSlug: gameCtx.slug,
           includeEntry: true,
+          bestEffort: true,
+        });
+        await purgePublicNonCompletedGameProjections(store, {
+          gameId: gameCtx.id,
+          gameSlug: gameCtx.slug,
           bestEffort: true,
         });
       }

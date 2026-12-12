@@ -14,6 +14,8 @@ import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/dat
 import { assertCutRecoveryInput, backfillHouseCuts, readCutDiagnostics, recoverHouseCuts } from "../services/house-cut-recovery.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  isCacheableCompletedGameResults,
+  isCacheableCompletedPostgameMediaStatus,
   readCompletedGameEntryMetadataProjection,
   readCompletedGameViewProjection,
   readPublicPostgameTrailersSnapshot,
@@ -68,7 +70,11 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       let input: unknown;
       try { input = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON backfill body is required"); }
       const result = await backfillHouseCuts(db, c.req.param("id"), input, c.get("user").id);
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId: c.req.param("id"),
+        views: ["cuts-default", "cuts-public", "cuts-mystery", "cuts-omniscient"],
+      });
       return c.json(result);
     } catch (error) {
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
@@ -90,7 +96,11 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       try { input = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON recovery body is required"); }
       assertCutRecoveryInput(input);
       const result = await recoverHouseCuts(db, c.req.param("id"), input, c.get("user").id);
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId: c.req.param("id"),
+        views: ["cuts-default", "cuts-public", "cuts-mystery", "cuts-omniscient"],
+      });
       return c.json(result);
     } catch (error) {
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
@@ -145,7 +155,11 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       assertRetrospectiveResumeInput(body);
       if (body.gameIdOrSlug !== c.req.param("id")) throw new HouseInspectionError("invalid_input", "Recovery game identity must match the route");
       const result = await resumeHouseGameRetrospective(db, body, c.get("user").id);
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId: c.req.param("id"),
+        views: ["results", "retrospective"],
+      });
       return c.json(result);
     } catch (error) {
       if (error instanceof HouseInspectionError) return c.json({ schemaVersion: 1, status: error.code, message: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
@@ -164,19 +178,23 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       if (cached) {
         c.header(PROJECTION_HEADER, "hit");
         c.header(DATABASE_STATE_HEADER, "bypassed");
-        return c.json(cached.payload, 200);
+        return c.json(
+          cached.payload,
+          cached.payload.ok ? 200 : cached.payload.status === "not_found" ? 404 : 409,
+        );
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
       const result = await readHouseGameResults(db, idOrSlug);
-      if (result.ok) {
-        const retroStatus = (result as { retrospective?: { status?: string } }).retrospective?.status;
-        if (!retroStatus || retroStatus === "completed" || retroStatus === "unavailable" || retroStatus === "not_applicable") {
-          const gameRow = await loadGameRow(idOrSlug);
-          if (gameRow) {
-            await writeCompletedGameViewProjection(db, gameRow, "results", result, storeOptions);
-          }
+      if (
+        isCacheableCompletedGameResults(
+          result as { ok: boolean; status?: string; retrospective?: { status?: string } },
+        )
+      ) {
+        const gameRow = await loadGameRow(idOrSlug);
+        if (gameRow) {
+          await writeCompletedGameViewProjection(db, gameRow, "results", result, storeOptions);
         }
       }
       return c.json(result,result.ok ? 200 : result.status === "not_found" ? 404 : 409);
@@ -301,18 +319,15 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
         .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
         .limit(1))[0];
       if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
-      // Cache only settled media states (never pin transient waiting_inputs, queued, or rendering states).
+      // Cache settled media states (including idle waiting_inputs, which
+      // postgame-media transitions invalidate via targeted game_changed refreshes).
       const media = await buildAndWriteCompletedGameViewProjection(
         db,
         game,
         "media",
         async (readDb) => {
           const built = await getPublicPostgameMedia(readDb, game.id);
-          const shouldCache =
-            built.status === "ready"
-            || built.status === "failed"
-            || built.status === "waiting_music"
-            || built.status === "not_requested";
+          const shouldCache = isCacheableCompletedPostgameMediaStatus(built.status);
           return { payload: built, shouldCache };
         },
         storeOptions,
