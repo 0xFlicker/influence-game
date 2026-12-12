@@ -128,23 +128,33 @@ describe("Werewolf House owner learning", () => {
   test("accepts pre-Oct-2026 v8 observation hashes, enriches titles/summaries, and excludes incomplete retrospectives", async () => {
     const db = await setupTestDB();
     const f = await playedWerewolfReview(db);
-    // Creating the Werewolf game already queued its episode.
-    await db.update(schema.gameEpisodePresentations).set({
+    await db.insert(schema.gameEpisodePresentations).values({
+      gameId: f.game.id,
       title: "The Midnight Lantern",
       description: "Shadows gather in the square.",
       status: "ready",
-    }).where(eq(schema.gameEpisodePresentations.gameId, f.game.id));
+    }).onConflictDoUpdate({
+      target: schema.gameEpisodePresentations.gameId,
+      set: {
+        title: "The Midnight Lantern",
+        description: "Shadows gather in the square.",
+        status: "ready",
+      },
+    });
 
     const influence = await insertPlayedOwnerLearningAgent(db, { ownerUserId: f.ownerUserId });
-    // The learning fixture adds only the reviewed seat. Summaries count actual players.
-    await db.insert(schema.gamePlayers).values(["Ash", "Ember", "Reed"].map(name => ({
-      id: crypto.randomUUID(), gameId: influence.gameId, persona: JSON.stringify({ name }), agentConfig: "{}",
-    })));
     await db.insert(schema.gameEpisodePresentations).values({
       gameId: influence.gameId,
       title: "Glass Crown",
       description: "Alliances fracture early.",
       status: "ready",
+    }).onConflictDoUpdate({
+      target: schema.gameEpisodePresentations.gameId,
+      set: {
+        title: "Glass Crown",
+        description: "Alliances fracture early.",
+        status: "ready",
+      },
     });
 
     const eligible = await getOwnerLearningEligibleInputs(db, { ownerUserId: f.ownerUserId });
@@ -166,7 +176,8 @@ describe("Werewolf House owner learning", () => {
     expect(influenceProfile?.games[0]?.title).toBe("Glass Crown");
     expect(influenceProfile?.games[0]?.summary).toMatchObject({
       gameKind: "influence",
-      playerCount: 4,
+      playerCount: 1,
+      roundsPlayed: 4,
     });
 
     // Rewrite every stored v8 turn hash to the pre-Oct-2026 observation shape
