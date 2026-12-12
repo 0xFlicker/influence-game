@@ -10,7 +10,11 @@ import {
   subscribeCurrentBrowserForPush,
   watchNotificationPermissionGrant,
 } from "../lib/browser-notifications";
-import { NotificationPermissionOverlayView } from "../components/cta/notification-permission-overlay";
+import {
+  NOTIFICATION_PERMISSION_OVERLAY_TEST_ID,
+  NotificationPermissionOverlayView,
+  hasActiveNotificationPermissionOverlay,
+} from "../components/cta/notification-permission-overlay";
 
 const WEB_ROOT = join(import.meta.dir, "../..");
 
@@ -145,6 +149,7 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
     const primingHtml = renderToStaticMarkup(
       createElement(NotificationPermissionOverlayView, { mode: "priming", onDismiss: () => {} }),
     );
+    expect(primingHtml).toContain(`data-testid="${NOTIFICATION_PERMISSION_OVERLAY_TEST_ID}"`);
     expect(primingHtml).toContain("Click “Allow” in the popup above");
     expect(primingHtml).toContain("<svg");
 
@@ -153,5 +158,19 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
     );
     expect(quietHtml).toContain("Click the bell icon in your address bar");
     expect(quietHtml).toContain("Allow for this site");
+
+    expect(
+      hasActiveNotificationPermissionOverlay({
+        querySelector: (selector: string) =>
+          selector === `[data-testid="${NOTIFICATION_PERMISSION_OVERLAY_TEST_ID}"]`
+            ? ({} as Element)
+            : null,
+      } as unknown as ParentNode),
+    ).toBe(true);
+    expect(
+      hasActiveNotificationPermissionOverlay({
+        querySelector: () => null,
+      } as unknown as ParentNode),
+    ).toBe(false);
   });
 });

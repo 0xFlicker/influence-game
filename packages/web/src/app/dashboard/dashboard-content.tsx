@@ -15,6 +15,7 @@ import { useDashboardHistory } from "./use-dashboard-history";
 import { ProfileContent } from "./profile/profile-content";
 import { JoinGameModal } from "./join-game-modal";
 import { HouseNextActionSlot } from "@/components/cta/house-next-action-ui";
+import { hasActiveNotificationPermissionOverlay } from "@/components/cta/notification-permission-overlay";
 import { dispatchHouseEnrolledEvent } from "@/lib/browser-notifications";
 import { HouseWakeEmblem, useColdStartStage } from "@/components/cold-start/house-cold-start";
 import styles from "./dashboard.module.css";
@@ -41,7 +42,7 @@ function SettingsDialog({
     }
     return () => element?.close();
   }, [initialSection]);
-  return <dialog ref={dialog} className={`${styles.dialog} ph-no-capture`} data-analytics-private aria-labelledby="dashboard-settings-title" onCancel={event => { event.preventDefault(); onClose(); }}>
+  return <dialog ref={dialog} className={`${styles.dialog} ph-no-capture`} data-analytics-private aria-labelledby="dashboard-settings-title" onCancel={event => { event.preventDefault(); if (hasActiveNotificationPermissionOverlay(event.currentTarget)) return; onClose(); }}>
     <div className={styles.dialogHeader}><div><p className={styles.eyebrow}>Your account</p><h2 id="dashboard-settings-title">Settings</h2></div><button type="button" className={styles.close} onClick={onClose}>Close</button></div>
     <div className={styles.settingsContent}><ProfileContent onAuthAction={onClose} /></div>
   </dialog>;

@@ -6,6 +6,12 @@ import styles from "./notification-permission-overlay.module.css";
 
 export type NotificationPermissionOverlayMode = "priming" | "quiet_blocked";
 
+export const NOTIFICATION_PERMISSION_OVERLAY_TEST_ID = "notification-permission-overlay";
+
+export function hasActiveNotificationPermissionOverlay(container: ParentNode | null): boolean {
+  return Boolean(container?.querySelector(`[data-testid="${NOTIFICATION_PERMISSION_OVERLAY_TEST_ID}"]`));
+}
+
 export function NotificationPermissionOverlayView({
   mode,
   onDismiss,
@@ -18,7 +24,7 @@ export function NotificationPermissionOverlayView({
   return (
     <div
       className={isQuiet ? styles.backdrop : `${styles.backdrop} ${styles.backdropPriming}`}
-      data-testid="notification-permission-overlay"
+      data-testid={NOTIFICATION_PERMISSION_OVERLAY_TEST_ID}
       data-overlay-mode={mode}
       role="dialog"
       aria-modal="false"
@@ -112,6 +118,7 @@ export function NotificationPermissionOverlay({
     };
     const onDialogCancel = (event: Event) => {
       event.preventDefault();
+      event.stopImmediatePropagation();
       onDismiss();
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -119,10 +126,10 @@ export function NotificationPermissionOverlay({
       typeof HTMLDialogElement !== "undefined" && portalTarget instanceof HTMLDialogElement
         ? portalTarget
         : null;
-    dialogTarget?.addEventListener("cancel", onDialogCancel);
+    dialogTarget?.addEventListener("cancel", onDialogCancel, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
-      dialogTarget?.removeEventListener("cancel", onDialogCancel);
+      dialogTarget?.removeEventListener("cancel", onDialogCancel, true);
     };
   }, [onDismiss, portalTarget]);
 
