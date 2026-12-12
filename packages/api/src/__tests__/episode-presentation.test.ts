@@ -3,7 +3,7 @@ import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
 import { werewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { testUserIdForWallet } from "./rbac-fixtures.js";
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
@@ -15,7 +15,16 @@ import { createEpisodeRoutes } from "../routes/episodes.js";
 
 describe("episode presentation", () => {
   let db: DrizzleDB;
-  beforeEach(async () => { db = await setupTestDB(); });
+  let previousJwtSecret: string | undefined;
+  beforeEach(async () => {
+    previousJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = "episode-presentation-test-secret";
+    db = await setupTestDB();
+  });
+  afterEach(() => {
+    if (previousJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousJwtSecret;
+  });
   async function fixture() {
     const id = await insertGame(db, { status: "in_progress", config: { visibility: "public" } });
     await db.insert(schema.gamePlayers).values({ id: crypto.randomUUID(), gameId: id, persona: JSON.stringify({ name: "Mira", personality: "Patient", avatarUrl: "/original.png" }), agentConfig: "{}" });

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { Phase, type DecisionRepairRecord } from "@influence/engine";
@@ -19,13 +19,20 @@ describe("producer-visible decision fallback and repair ledger (R5)", () => {
   let db: DrizzleDB;
   let gameId: string;
   let ownerEpoch: string;
+  let previousJwtSecret: string | undefined;
 
   beforeEach(async () => {
+    previousJwtSecret = process.env.JWT_SECRET;
     process.env.JWT_SECRET = "decision-repair-ledger-test-secret";
     db = await setupTestDB();
     await seedRBAC(db);
     gameId = await insertGame(db);
     ownerEpoch = await insertOwner(db, gameId);
+  });
+
+  afterEach(() => {
+    if (previousJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousJwtSecret;
   });
 
   test("persists bounded deduplicated repair entries, links event sequences, and merges historical canonical fallbacks", async () => {
