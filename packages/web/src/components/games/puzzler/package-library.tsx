@@ -48,7 +48,7 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
     <div className="flex flex-wrap items-center gap-3">
       {version && <>
         {version.status === "candidate" && !(version.checked && version.checkedOutcome) &&
-          <button className="influence-button-primary rounded-md px-4 py-2 text-sm" disabled={busy || checking}
+          <button id={`rules-${version.digest}`} className="influence-button-primary scroll-mt-24 rounded-md px-4 py-2 text-sm" disabled={busy || checking}
             onClick={() => perform.mutate(async () => track(await qualifyPuzzlerPackage(version.digest)))}>
             {checking ? "Checking rules…" : "Check rules"}
           </button>}
@@ -92,7 +92,7 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
             await runPuzzler(match.gameId);
             await client.invalidateQueries({ queryKey: recordingsKey });
           })}>{match.status === "ready" ? "Start saved match" : "Resume match"}</button>}
-        {(match.status === "ready" || match.status === "interrupted") && <span className="text-white/65">Uses the saved model budget.</span>}
+        {(match.status === "ready" || match.status === "interrupted") && <span className="text-white/65">Paid models. Any budget applies to the whole match.</span>}
         {match.status !== "ready" && <Link className="underline" href={gameHref(match.gameId)}>Watch</Link>}
         {match.status === "completed" && <Link className="underline" href={gameResultsHref(match.gameId)}>Results</Link>}
         {match.status === "completed" && canProduce && <Link className="underline" href={`/admin/puzzler/${encodeURIComponent(match.gameId)}`}>Open Studio</Link>}

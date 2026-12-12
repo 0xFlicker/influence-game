@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../../db";
 import { fireAndForgetAsyncJob, type PuzzlerLibraryJobKind } from "../cloud-job-dispatcher";
+import { runAuthorBuild, runNamedAuthorBuild } from "../competitions/authoring/build-worker";
 import { runNextPortablePackageJob } from "../competitions/portable-jobs";
 
 /** Local dispatch only. Each operation owns its own database lease and can also be invoked by job ID. */
@@ -16,7 +17,7 @@ export function startPuzzlerLibraryWorker(db: DrizzleDB, canClaim: () => boolean
       let worked = false;
       if (!workSignal.aborted && canClaim()) {
         try {
-          worked = await runNextPortablePackageJob(db, undefined, workSignal);
+          worked = await runNextPortablePackageJob(db, undefined, workSignal) || await runAuthorBuild(db, undefined, workSignal);
         } catch (error) {
           console.error("[puzzler] Library work could not be claimed or completed", error);
         }
@@ -34,6 +35,7 @@ export function startPuzzlerLibraryWorker(db: DrizzleDB, canClaim: () => boolean
 
 /** The task consumes one durable identity; unrelated jobs are never claimed on redelivery. */
 export async function runNamedPuzzlerLibraryJob(db: DrizzleDB, kind: PuzzlerLibraryJobKind, id: string, signal?: AbortSignal) {
+  if (kind === "puzzler_build") return runNamedAuthorBuild(db, id, signal);
   const read = async () => {
     const jobs = schema.puzzlerPackageJobs;
     return (await db.select({ status: jobs.stage, lease: jobs.leaseUntil }).from(jobs).where(eq(jobs.id, id)))[0];

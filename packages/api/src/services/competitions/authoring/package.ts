@@ -51,8 +51,10 @@ export async function buildDesignedPackage(input: Pick<BuildCompetitionInput, "s
     game: authoredGame(design, build.handoff.inputManifest.seatCount), presentation: { manifest: presentation, files: [{ path: asset.path, bytes }] } });
 }
 
+export type CommitCheck = (tx: Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0]) => Promise<void>;
 export async function saveDesignedPackage(db: DrizzleDB, ownerId: string, competitionId: string, artifact: BuiltCompetitionPackage,
-  renderer: Awaited<ReturnType<typeof buildTrustedPuzzlerRenderer>>, specificationText: string, source: { archive: StoredPayload; digest: string }) {
+  renderer: Awaited<ReturnType<typeof buildTrustedPuzzlerRenderer>>, specificationText: string, source: { archive: StoredPayload; digest: string },
+  commitCheck?: CommitCheck) {
   const rendererBody = await storePayload<Buffer>(renderer.bytes, "binary");
   await db.insert(schema.competitionRuntimeArtifacts).values({ digest: renderer.digest, kind: "renderer", platform: "browser", body: rendererBody }).onConflictDoNothing();
   const specification = await storeText(specificationText);
@@ -70,5 +72,6 @@ export async function saveDesignedPackage(db: DrizzleDB, ownerId: string, compet
     if (!existing?.portableSourceDigest) await tx.update(schema.competitionVersions).set({
       portableSourceDigest: source.digest, portableArchive: source.archive,
     }).where(eq(schema.competitionVersions.digest, artifact.packageDigest));
+    await commitCheck?.(tx);
   });
 }

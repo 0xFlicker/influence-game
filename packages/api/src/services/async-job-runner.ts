@@ -1274,6 +1274,7 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
+    case "puzzler_build":
     case "puzzler_portable_package": {
       if (runtime === "lambda") {
         fireAndForgetAsyncJob(envelope.kind, envelope.targetId);

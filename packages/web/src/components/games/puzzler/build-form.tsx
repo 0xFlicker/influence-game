@@ -1,0 +1,122 @@
+"use client";
+
+import { competitionBackgrounds, defaultCompetitionBackgroundId, type CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
+import type { PuzzlerBuild, PuzzlerBuildRequest, PuzzlerVersionBrief } from "@/lib/puzzler-api";
+import { OptionalBudget, optionalBudgetUsd } from "./optional-budget";
+
+export interface BuildDraft {
+  brief: string;
+  base?: { digest: string; name: string; source: PuzzlerVersionBrief };
+  backgroundId: CompetitionBackgroundId;
+  seatCount: number;
+  direction: "ranking" | "top" | "bottom";
+  count: number;
+  attempts: number;
+  budget: string;
+}
+
+export function buildDraft(base?: BuildDraft["base"], retry?: PuzzlerBuild): BuildDraft {
+  const settings = retry ?? base?.source;
+  const selection = settings?.outcome.kind === "selection" ? settings.outcome : undefined;
+  return {
+    base, brief: retry?.brief ?? "", backgroundId: settings?.backgroundId ?? defaultCompetitionBackgroundId,
+    seatCount: settings?.seatCount ?? 4, direction: selection?.direction ?? "ranking", count: selection?.count ?? 1,
+    attempts: retry?.maxBuildAttempts ?? 2, budget: retry?.maxBuildCostUsd?.toString() ?? "",
+  };
+}
+
+export function buildRequest(draft: BuildDraft): PuzzlerBuildRequest {
+  const brief = draft.brief.trim();
+  if (!brief) throw new Error(draft.base ? "Describe the rule changes you want." : "Describe the game you want to build.");
+  if (brief.length > 8000) throw new Error("Use at most 8,000 characters for the prompt.");
+  const maxBuildCostUsd = optionalBudgetUsd(draft.budget, "build");
+  return {
+    requestId: crypto.randomUUID(), brief, backgroundId: draft.backgroundId, seatCount: draft.seatCount,
+    outcome: draft.direction === "ranking" ? { kind: "ranking" } : { kind: "selection", direction: draft.direction, count: draft.count },
+    maxBuildAttempts: draft.attempts, maxBuildCostUsd, baseVersionDigest: draft.base?.digest,
+  };
+}
+
+const field = "mt-2 w-full rounded-md border border-white/20 bg-surface-raised px-3 py-2 text-sm text-white focus:outline-cyan-300";
+export function BuildForm({ draft, onChange, model, submitting, unknown, onSubmit, onDiscard }: {
+  draft: BuildDraft; onChange: (draft: BuildDraft) => void; model: string; submitting: boolean; unknown: boolean;
+  onSubmit: () => void; onDiscard: () => void;
+}) {
+  const room = competitionBackgrounds.find(item => item.id === draft.backgroundId);
+  const update = (patch: Partial<BuildDraft>) => onChange({ ...draft, ...patch });
+  return <form aria-label="Game builder" className="influence-panel space-y-5 rounded-xl p-4 sm:p-6"
+    onSubmit={event => { event.preventDefault(); onSubmit(); }}>
+    <header>
+      <h2 className="break-words text-xl font-medium">{draft.base ? `Revise ${draft.base.name}` : "Create a game"}</h2>
+      {draft.base && <>
+        <p className="mt-1 text-sm text-white/70">A rules change creates a new version with its own playtest. Existing matches stay as played.</p>
+        <details className="mt-3 text-sm text-white/80">
+          <summary className="cursor-pointer text-cyan-100">Original brief and rules</summary>
+          <p className="mt-2 whitespace-pre-wrap break-words">{draft.base.source.brief}</p>
+          <Rules rules={draft.base.source.rules} />
+        </details>
+      </>}
+    </header>
+    <fieldset className="min-w-0 space-y-4 text-sm text-white/75" disabled={submitting || unknown}>
+      <div className="grid items-stretch gap-4 md:grid-cols-[minmax(0,2fr)_minmax(240px,1fr)]">
+        <label className="flex flex-col">{draft.base ? "What should change?" : "Game prompt"}
+          <textarea className={`${field} min-h-32 flex-1 resize-y leading-relaxed`} rows={5} maxLength={8000} value={draft.brief}
+            placeholder={draft.base ? "Describe what to change and what to keep." : "Describe the objective, what players can see and how they can help or block each other."}
+            onInput={event => update({ brief: event.currentTarget.value })} />
+        </label>
+        <label className="flex min-w-0 flex-col">House room
+          <select className={field} value={draft.backgroundId}
+            onChange={event => update({ backgroundId: event.target.value as CompetitionBackgroundId })}>
+            {competitionBackgrounds.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+          </select>
+          {room && <span aria-hidden className="mt-2 min-h-24 flex-1 rounded-md bg-cover bg-center"
+            style={{ backgroundImage: `url("/visual/${room.id}.${room.extension}")` }} />}
+        </label>
+      </div>
+      <div className="grid items-end gap-4 sm:grid-cols-2 lg:grid-cols-[0.65fr_1.45fr_1fr_1.25fr]">
+        <label>Players
+          <select className={field} aria-label="Players" value={draft.seatCount} onChange={event => {
+            const seatCount = Number(event.target.value);
+            update({ seatCount, count: Math.min(draft.count, seatCount) });
+          }}>
+            {Array.from({ length: 11 }, (_, i) => <option key={i}>{i + 2}</option>)}
+          </select>
+        </label>
+        <div className="flex gap-2">
+          <label className="min-w-0 flex-1">Outcome
+            <select className={field} aria-label="Build outcome" value={draft.direction}
+              onChange={event => update({ direction: event.target.value as BuildDraft["direction"] })}>
+              <option value="ranking">Full ranking</option><option value="top">Top players</option><option value="bottom">Bottom players</option>
+            </select>
+          </label>
+          {draft.direction !== "ranking" && <label className="w-20">Count
+            <select className={field} aria-label="Build selection count" value={draft.count} onChange={event => update({ count: Number(event.target.value) })}>
+              {Array.from({ length: draft.seatCount }, (_, i) => <option key={i}>{i + 1}</option>)}
+            </select>
+          </label>}
+        </div>
+        <label>Automatic repairs
+          <select className={field} aria-label="Automatic repairs" value={draft.attempts} onChange={event => update({ attempts: Number(event.target.value) })}>
+            <option value="1">None</option><option value="2">Up to 1</option><option value="3">Up to 2</option>
+          </select>
+        </label>
+        <OptionalBudget label="Build budget · USD" value={draft.budget} onChange={budget => update({ budget })} />
+      </div>
+    </fieldset>
+    <div className="flex flex-wrap items-center gap-4 border-t border-white/10 pt-4">
+      <p className="min-w-0 basis-full break-words text-sm text-white/75 md:flex-1">
+        Building uses paid calls to <strong>{model}</strong>. {draft.budget.trim() ? "The last call can take spending over the build budget." : "No build spending limit is set."} You start the paid playtest separately.
+      </p>
+      {!unknown && <button type="button" disabled={submitting} className="influence-button-quiet rounded-md px-3 py-2 text-sm" onClick={onDiscard}>Discard draft</button>}
+      <button type="submit" disabled={submitting} className="influence-button-primary rounded-md px-5 py-3 text-sm font-medium">
+        {submitting ? "Submitting…" : unknown ? "Retry same request" : draft.base ? "Build new version" : "Build game"}
+      </button>
+    </div>
+  </form>;
+}
+
+export function Rules({ rules }: { rules: string[] }) {
+  return <ol className="mt-2 list-decimal space-y-1 break-words pl-5 text-sm leading-relaxed text-white/80">
+    {rules.map((rule, index) => <li key={index}>{rule}</li>)}
+  </ol>;
+}

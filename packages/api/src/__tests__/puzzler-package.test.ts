@@ -8,6 +8,7 @@ import { createGameEntryRoutes } from "../routes/game-entries";
 import { createMemoryPublicProjectionStore } from "../services/public-read-projections";
 import { createPuzzlerRoutes } from "../routes/puzzler";
 import { createPuzzlerLibraryRoutes } from "../routes/puzzler-library";
+import { runSingleGameWorker } from "../scripts/run-single-game";
 import { executeAsyncJob } from "../services/async-job-runner";
 import { flushPendingCloudDispatches, setCloudJobTransportForTests } from "../services/cloud-job-dispatcher";
 import { storePayload } from "../services/payload-storage";
@@ -119,13 +120,19 @@ test.skipIf(!archivePath)("Puzzler portable ZIP through Fargate checks, download
   }));
   await db.insert(schema.agentProfiles).values(seats.map(seat => ({ id:seat.agentProfileId, userId:operator, name:seat.name, personality:"Friendly" })));
   process.env.OPENAI_API_KEY = "test-configuration-only";
-  const input = { requestId: "test", versionDigest: entry.digest, qualification: true, seed: "test", maxProviderCostUsd: 1, seats,
+  const input = { requestId: "test", versionDigest: entry.digest, qualification: true, seed: "test", seats,
     commission: { criteriaId:entry.criteriaId, tiePolicyId:entry.tiePolicyId, outcome:entry.checkedOutcome, consequence:{ kind:"record_result" } } };
   expect((await post("/matches", { ...input, seats: seats.map(() => seats[0]) })).status).toBe(400);
   const created = await post("/matches", input);
   const match = await created.json() as { gameId:string };
   expect(match.gameId).toBeString();
   expect(await (await post("/matches", input)).json()).toEqual(match);
+  expect((await post("/matches", { ...input, maxProviderCostUsd: 1 })).status).toBe(409);
+  const capped = { ...input, requestId: "budgeted", maxProviderCostUsd: 0.000001 };
+  const cappedMatch = await (await post("/matches", capped)).json() as { gameId: string };
+  expect(cappedMatch.gameId).toBeString();
+  expect(await (await post("/matches", capped)).json()).toEqual(cappedMatch);
+  expect((await post("/matches", { ...input, requestId: "budgeted" })).status).toBe(409);
   expect((await post("/matches/" + match.gameId + "/run", { policy: "models" })).status).toBe(202);
   await flushPendingCloudDispatches();
   expect(sent.at(-1)?.gameId).toBe(match.gameId);
@@ -134,4 +141,49 @@ test.skipIf(!archivePath)("Puzzler portable ZIP through Fargate checks, download
   expect(source).toMatchObject({ gameId: match.gameId, versionDigest: entry.digest });
   expect(source.seats.map((s: {name:string}) => s.name)).toEqual(seats.map(s => s.name));
   expect((await app.request("/api/puzzler/" + match.gameId + "/renderer", {headers})).ok).toBe(true);
+  expect((await post("/matches/" + cappedMatch.gameId + "/run", { policy: "models" })).status).toBe(202);
+  await flushPendingCloudDispatches();
+  await verifyWorkerLimits(db, match.gameId, cappedMatch.gameId);
 }, 60_000);
+
+/** An invalid output always needs a correction, independent of this plugin's rules. */
+async function verifyWorkerLimits(db: Awaited<ReturnType<typeof setupTestDB>>, uncapped: string, capped: string) {
+  const oldFetch = globalThis.fetch;
+  let calls = 0;
+  let cancelled = false;
+  globalThis.fetch = Object.assign(async (input: Request | URL | string, options?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(String(input), options);
+    if (!req.url.endsWith("/responses")) throw new Error("Unexpected outbound request in match test");
+    const { model } = await req.json() as { model: string };
+    if (++calls === 2) {
+      const wait = AbortSignal.any([req.signal, AbortSignal.timeout(10_000)]);
+      if (!wait.aborted) await new Promise<void>(resolve => wait.addEventListener("abort", () => resolve(), { once: true }));
+      cancelled = req.signal.aborted;
+      throw wait.reason;
+    }
+    return Response.json({ id: "resp_" + calls, object: "response", model, status: "completed",
+      output: [{ type: "message", id: "msg_" + calls, role: "assistant", status: "completed",
+        content: [{ type: "output_text", text: "{}", annotations: [] }] }],
+      usage: { input_tokens: 1000, output_tokens: 100, total_tokens: 1100 },
+    });
+  }, { preconnect: oldFetch.preconnect });
+  try {
+    const [game] = await db.select().from(schema.games).where(eq(schema.games.id, uncapped));
+    const config = JSON.stringify({ ...JSON.parse(game!.config), executionDeadlineMs: Date.now() + 5_000 });
+    await db.update(schema.games).set({ config }).where(eq(schema.games.id, uncapped));
+    expect((await runSingleGameWorker(uncapped, { db })).finalStatus).toBe("suspended");
+    expect(cancelled).toBe(true);
+    expect(calls).toBe(2);
+    const matches = schema.puzzlerMatches;
+    const [paused] = await db.select().from(matches).where(eq(matches.gameId, uncapped));
+    expect(paused?.failure).toContain("60 minutes");
+    const costs = await db.select().from(schema.gameCostRollups).where(eq(schema.gameCostRollups.gameId, uncapped));
+    expect(costs.find(row => row.rollupScope === "game")?.estimatedCostMicrousd).toBeGreaterThan(0);
+    await expect(runSingleGameWorker(capped, { db })).rejects.toThrow("budget is exhausted");
+    expect(calls).toBe(3);
+    const [stopped] = await db.select().from(matches).where(eq(matches.gameId, capped));
+    expect(stopped?.failure).toContain("spending limit");
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+}

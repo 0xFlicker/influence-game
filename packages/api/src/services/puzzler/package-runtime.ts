@@ -16,7 +16,7 @@ import { puzzlerCharacterContext, type PuzzlerCharacter } from "./character";
 
 type DB = Pick<DrizzleDB, "select">;
 export type SceneManifest = CompetitionManifest & { game: CompetitionGameConfiguration; presentation: ScenePresentationManifest };
-export interface PackageMatchInput { sdk: 3; purpose: "play" | "qualification"; initialize: PackageInput; seats: PuzzlerSeat[]; maxProviderCostUsd: number; checkDigest?: string }
+export interface PackageMatchInput { sdk: 3; purpose: "play" | "qualification"; initialize: PackageInput; seats: PuzzlerSeat[]; maxProviderCostUsd?: number; checkDigest?: string }
 /** One installed artifact per owner lease. Every call still runs in a new sandbox. */
 export interface PackageRun {
   db: DrizzleDB;
@@ -25,6 +25,7 @@ export interface PackageRun {
   input: PackageMatchInput;
   artifact: BuiltCompetitionPackage;
   signal: AbortSignal;
+  deadline: number;
 }
 export interface PackageCheckpoint {
   rule: { packageState: unknown; commission: HouseCommission; roster: string[]; revision: number };

@@ -42,7 +42,7 @@ async function verifyReport(version: Version, report: CompetitionFixtureReport):
   return { kind: "rules_checked", status: "rules_checked", environment: environment(), sourceDigest: pkg.baseDigest, commission, report };
 }
 
-export async function prepareRulesCheck(db: DrizzleDB, digest: string, report: CompetitionFixtureReport) {
+export async function prepareRulesCheck(db: Pick<DrizzleDB, "select">, digest: string, report: CompetitionFixtureReport) {
   const [version] = await db.select().from(versions).where(eq(versions.digest, digest));
   if (!version || version.status === "rejected") throw new PuzzlerError("Game version unavailable for checks");
   return verifiedJson(await verifyReport(version, report));

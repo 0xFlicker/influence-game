@@ -19,14 +19,15 @@ import { withCloudGameLaunch } from "../cloud-job-dispatcher";
 import { checkGameStartAdmissionInTransaction } from "../deployment-admission";
 import { createPackageMatch, loadPackageMatch, sceneManifest } from "./package-runtime";
 import { readPuzzlerSceneView } from "./scene-source";
+import { executionDeadline, PUZZLER_EXECUTION_WINDOW_MS } from "./execution-window";
 
 const id = { type: "string", minLength: 1, maxLength: 200 };
 export const createPuzzlerInputSchema = objectSchema({ requestId: id, versionDigest: id, seed: id, commission: houseCommissionSchema,
   seats: { type: "array", ...competitionRosterBounds, items: objectSchema({ id, name: id, model: id, agentProfileId: id }) },
   maxProviderCostUsd: { type: "number", exclusiveMinimum: 0 }, qualification: { type: "boolean" },
-}, ["qualification"]);
+}, ["maxProviderCostUsd", "qualification"]);
 export const runPuzzlerInputSchema = objectSchema({ policy: { const: "models" } });
-export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ id: string; name: string; model: string; agentProfileId: string }>; maxProviderCostUsd: number; qualification?: boolean }
+export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ id: string; name: string; model: string; agentProfileId: string }>; maxProviderCostUsd?: number; qualification?: boolean }
 export function decodePuzzlerRequest<T>(schema: object, value: unknown, label: string): T {
   try { return validateValue<T>(schema, value, label); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : `Invalid ${label}`, 400); }
@@ -71,10 +72,11 @@ async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, inpu
   if (!previous) return null;
   const { row, input: frozen } = await loadPackageMatch(db, previous.gameId);
   const choices = (seats: Pick<PuzzlerSeat, "id" | "model" | "agentProfileId">[]) => seats.map(({ id, model, agentProfileId }) => ({ id, model, agentProfileId }));
-  if (canonicalDigest(choices(input.seats)) !== canonicalDigest(choices(frozen.seats))) throw new PuzzlerError("Request ID has different frozen inputs");
+  if (input.maxProviderCostUsd !== frozen.maxProviderCostUsd ||
+      canonicalDigest(choices(input.seats)) !== canonicalDigest(choices(frozen.seats))) throw new PuzzlerError("Request ID has different frozen inputs");
   const roster = input.seats.map(seat => seat.id);
   const initialize = { ...frozen.initialize, roster, seed: input.seed, commission: input.commission };
-  const retryInput = { ...frozen, initialize, purpose: input.qualification ? "qualification" : "play", maxProviderCostUsd: input.maxProviderCostUsd };
+  const retryInput = { ...frozen, initialize, purpose: input.qualification ? "qualification" : "play" };
   if (canonicalDigest({ versionDigest: input.versionDigest, input: retryInput }) !== row.requestHash) throw new PuzzlerError("Request ID has different frozen inputs");
   return { gameId: previous.gameId };
 }
@@ -83,7 +85,7 @@ async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, inpu
 export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, value: unknown) {
   await assertCompetitionOperator(db, ownerId);
   const input = decodePuzzlerRequest<CreatePuzzlerInput>(createPuzzlerInputSchema, value, "Puzzler creation input");
-  if (!Number.isFinite(input.maxProviderCostUsd)) throw new PuzzlerError("Puzzler needs a finite provider allowance", 400);
+  if (input.maxProviderCostUsd !== undefined && !Number.isFinite(input.maxProviderCostUsd)) throw new PuzzlerError("A model budget must be finite", 400);
   const existing = await existingOperatorPuzzlerMatch(db, ownerId, input);
   if (existing) return existing;
   const profileIds = input.seats.map(seat => seat.agentProfileId);
@@ -124,7 +126,9 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
     const expectedSeats = game.seatCount;
     if (roster.length !== expectedSeats) throw new PuzzlerError(`This package requires ${expectedSeats} seats`, 400);
     const initialize = { roster, seed: input.seed, config: game.config, commission: input.commission };
-    const gameId = await createPackageMatch(db, ownerId, input.requestId, artifact, { sdk: 3, purpose, initialize, seats, maxProviderCostUsd: input.maxProviderCostUsd, ...(check && { checkDigest: check.reference.sha256 }) });
+    const gameId = await createPackageMatch(db, ownerId, input.requestId, artifact, { sdk: 3, purpose, initialize, seats,
+      ...(input.maxProviderCostUsd !== undefined && { maxProviderCostUsd: input.maxProviderCostUsd }),
+      ...(check && { checkDigest: check.reference.sha256 }) });
     return { gameId };
   } catch (error) {
     // Another identical create may have frozen a profile before it changed while
@@ -159,8 +163,14 @@ export async function startOperatorPuzzlerMatch(db: DrizzleDB, gameId: string, p
     if (config.executionPolicy !== policy) throw new PuzzlerError("Resume must retain the original execution policy");
     if (match.status === "completed") return { gameId, status: "completed" as const };
     if (game.status !== "in_progress" || match.status !== "running") {
+      // Only an operator may grant more time. Duplicate starts, worker handoffs and
+      // resuming an interruption before expiry keep the original deadline.
+      const now = Date.now();
+      if (match.status === "ready" || (match.status === "interrupted" && executionDeadline(config.executionDeadlineMs) <= now)) {
+        config.executionDeadlineMs = now + PUZZLER_EXECUTION_WINDOW_MS;
+      }
       await tx.update(schema.games).set({ status: "in_progress",
-        startedAt: game.startedAt ?? new Date().toISOString() }).where(eq(schema.games.id, gameId));
+        config: JSON.stringify(config), startedAt: game.startedAt ?? new Date(now).toISOString() }).where(eq(schema.games.id, gameId));
       await tx.update(schema.puzzlerMatches).set({ status: "running", failure: null }).where(eq(schema.puzzlerMatches.gameId, gameId));
     }
     return { gameId, status: "running" as const };

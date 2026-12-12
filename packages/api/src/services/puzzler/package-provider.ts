@@ -13,6 +13,7 @@ import { providerRequestTimeoutMs } from "../provider-request-timeout";
 import { sha256StableJson } from "../stable-hash";
 import { formatPuzzlerCorrection, makePuzzlerCorrection } from "./correction";
 import { PuzzlerBudgetError } from "./failure";
+import { remainingExecutionTime } from "./execution-window";
 import { frozenTurnContext, retainedLookup, retainedTurnAssistant, turnMessages, type HistoryEntry } from "./turn-continuation";
 import { readPackageBoardImage } from "./board-image";
 import { consumesPuzzlerCorrection, PUZZLER_OUTPUT_ATTEMPTS } from "./provider-policy";
@@ -84,8 +85,12 @@ export async function executePackageProviderDecision(run: PackageRun, plan: Pack
   const call = new ProviderExecutionCoordinator({ hooks: { ...base,
     onReserve: async intent => {
       if (intent.preparedRequest.catalogId !== seat.model) throw new Error("Puzzler model route changed");
-      const [cost] = await db.select().from(schema.gameCostRollups).where(and(eq(schema.gameCostRollups.gameId, gameId), eq(schema.gameCostRollups.rollupScope, "game")));
-      if (((cost?.actualCostMicrousd ?? 0) + (cost?.estimatedCostMicrousd ?? 0)) / 1_000_000 >= input.maxProviderCostUsd) throw new PuzzlerBudgetError();
+      if (input.maxProviderCostUsd !== undefined) {
+        // The final admitted call may cross the threshold. Accounting runs for every match.
+        const [cost] = await db.select().from(schema.gameCostRollups).where(and(eq(schema.gameCostRollups.gameId, gameId), eq(schema.gameCostRollups.rollupScope, "game")));
+        if (((cost?.actualCostMicrousd ?? 0) + (cost?.estimatedCostMicrousd ?? 0)) / 1_000_000 >= input.maxProviderCostUsd) throw new PuzzlerBudgetError();
+      }
+      remainingExecutionTime(run.deadline);
       await base.onReserve?.(intent);
     },
   } }).startCall({ gameId, ownerEpoch: epoch, actor: { id: seat.id, name: seat.name, role: "player" }, action: `puzzler.${plan.kind}`,

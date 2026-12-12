@@ -8,11 +8,13 @@ import { useAuth } from "../../../hooks/use-auth";
 import { permitsAdminEntry } from "@/app/admin/admin-sections";
 import { useAdminSession } from "../../../app/admin/admin-session";
 import { listAgents, type ProviderModelInventoryEntry, type SavedAgent } from "../../../lib/api";
-import { createPuzzler, getPuzzlerModels, getPuzzlerLibrary, getPuzzlerSource, runPuzzler, type PuzzlerVersion } from "../../../lib/puzzler-api";
+import { canPlayPuzzlerVersion, createPuzzler, getPuzzlerModels, getPuzzlerLibrary, getPuzzlerSource, runPuzzler, type PuzzlerVersion } from "../../../lib/puzzler-api";
 import { PuzzlerPlayer } from "./puzzler-player";
 import { sceneMomentLabel } from "./scene-timing";
 import { PackageLibrary } from "./package-library";
 import { ModelSpendNotice, resolveTrialCast, TrialCast } from "./trial-cast";
+import { OptionalBudget, optionalBudgetUsd } from "./optional-budget";
+import { GameBuilder } from "./game-builder";
 
 const field = "w-full rounded-md border border-white/20 bg-[#111720] px-3 py-2 text-sm text-white focus:outline-cyan-300";
 export function PuzzlerAdmin() {
@@ -24,7 +26,7 @@ export function PuzzlerAdmin() {
   const versions = library.isError ? [] : library.data?.versions ?? [];
   const selectedVersion = versions.find(version => version.digest === versionDigest && version.status !== "rejected")
     ?? versions.find(version => version.status === "qualified") ?? versions.find(version => version.status === "candidate");
-  const playable = selectedVersion?.status === "qualified" || !!(selectedVersion?.checked && selectedVersion.checkedOutcome);
+  const playable = canPlayPuzzlerVersion(selectedVersion);
   const agents = useQuery({ queryKey: ["admin", session.scope, "puzzler-cast-options"], enabled: playable, queryFn: ({ signal }) => listAgents(signal), retry: false });
   const models = useQuery({ queryKey: ["admin", session.scope, "puzzler-models"], enabled: playable, queryFn: ({ signal }) => getPuzzlerModels(signal), retry: false });
   // The agent collection includes submitted revisions which may still be awaiting review.
@@ -33,16 +35,27 @@ export function PuzzlerAdmin() {
   const routes = models.data?.models.filter(model => model.configured && model.available !== false && model.metadata?.rateCard &&
     !isModelRetired(model.metadata.documented) && !isHouseModelCutoffActive(models.data.cutoffs?.[model.catalogId]) &&
     model.providerProfileId !== "lm-studio" && model.providerProfileId !== "custom-openai-compatible") ?? [];
+  async function setup(digest: string) {
+    const refreshed = await library.refetch({ throwOnError: true });
+    if (!session.active) return;
+    const target = refreshed.data?.versions.find(item => item.digest === digest);
+    if (!target || target.status === "rejected") throw new Error("This version is unavailable in Saved versions.");
+    setVersionDigest(digest);
+    window.requestAnimationFrame(() => {
+      if (session.active) document.getElementById(`${canPlayPuzzlerVersion(target) ? "cast" : "rules"}-${digest}`)?.focus();
+    });
+  }
   return <div className="mx-auto max-w-6xl space-y-6 py-3 text-white">
     <header><p className="text-xs uppercase tracking-[.2em] text-cyan-100/60">The House · Competition library</p>
       <h1 className="mt-3 text-3xl font-semibold">Puzzler</h1>
-      <p className="mt-2 max-w-xl text-white/65">Import a game, check its rules and choose who plays.</p>
+      <p className="mt-2 max-w-xl text-white/65">Build or import a game, review its rules and choose who plays.</p>
     </header>
     {(library.error || agents.error || models.error) && <p role="alert" className="rounded-md border border-red-400/30 bg-red-500/10 p-4 text-red-100">{library.error?.message ?? agents.error?.message ?? models.error?.message}</p>}
+    <GameBuilder version={selectedVersion} versions={versions} onSetup={setup} />
     <section aria-label="Saved games" className="space-y-1">
       <h2 className="text-xl font-medium">Saved versions</h2>
       {library.isPending && <p role="status">Loading saved games…</p>}
-      {library.isSuccess && !versions.length && <p className="text-white/60">No games yet. Import a plugin ZIP to get started.</p>}
+      {library.isSuccess && !versions.length && <p className="text-white/60">No games yet. Completed builds and imported plugins will appear here.</p>}
       {versions.map(version => <label key={version.digest} className="flex cursor-pointer items-center gap-4 border-b border-white/10 py-3">
         <input type="radio" name="version" checked={selectedVersion?.digest === version.digest} onChange={() => setVersionDigest(version.digest)} disabled={version.status === "rejected"} />
         <span className="min-w-0 flex-1 break-words"><strong>{version.title}</strong><span className="ml-3 text-sm text-white/60" title={version.digest}>{version.playerCount} players · v{version.version} · build {version.digest.slice(7, 15)}</span></span>
@@ -85,14 +98,15 @@ function MatchForm({ version, agents, models, loadingChoices, canProduce }: {
         if (outcome.kind === "selection" && (!Number.isInteger(outcome.count) || outcome.count < 1 || outcome.count > version.playerCount)) {
           throw new Error(`Choose a selection of one to ${version.playerCount} agents.`);
         }
-        const seats = resolveTrialCast({ agents, models, roster }, Number(budget));
+        const maxProviderCostUsd = optionalBudgetUsd(budget, "model");
+        const seats = resolveTrialCast({ agents, models, roster });
         if (!createRequest.current) {
           createRequest.current = crypto.randomUUID();
         }
         const created = await createPuzzler({
           requestId: createRequest.current, versionDigest: version.digest, seed: `puzzler:${createRequest.current}`,
           commission: { outcome, criteriaId: version.criteriaId, tiePolicyId: version.tiePolicyId, consequence: { kind: "record_result" } },
-          seats, maxProviderCostUsd: Number(budget), qualification: candidate,
+          seats, maxProviderCostUsd, qualification: candidate,
         });
         if (!session.active) return;
         id = created.gameId;
@@ -111,7 +125,7 @@ function MatchForm({ version, agents, models, loadingChoices, canProduce }: {
   }
 
   return <section className="space-y-4 border-t border-white/15 pt-6" aria-label="Cast and models">
-    <h2 className="text-xl font-medium">{candidate ? "Playtest" : "Play"} {version.title} v{version.version}</h2>
+    <h2 id={`cast-${version.digest}`} tabIndex={-1} className="scroll-mt-24 text-xl font-medium">{candidate ? "Playtest" : "Play"} {version.title} v{version.version}</h2>
     {busy && <p role="status">Starting the match…</p>}
     {loadingChoices ? <p role="status">Loading agents and models…</p>
       : agents.length < version.playerCount ? <p role="status">This game needs {version.playerCount} different agents.
@@ -135,15 +149,13 @@ function MatchForm({ version, agents, models, loadingChoices, canProduce }: {
             <input aria-label="Match selection count" className={`${field} mt-2`} type="number" min={1} max={version.playerCount} value={count || ""} onInput={event => { createRequest.current = null; setCount(event.currentTarget.valueAsNumber); }} />
           </label>}
         </>}
-        <label className="text-sm text-white/70">Model budget · USD
-          <input className={`${field} mt-2`} type="number" min={0.01} step="0.01" value={budget} onInput={event => { createRequest.current = null; setBudget(event.currentTarget.value); }} />
-        </label>
+        <OptionalBudget label="Model budget · USD" value={budget} onChange={value => { createRequest.current = null; setBudget(value); }} />
       </div>
       <div className="flex flex-wrap items-center gap-5">
         {!gameId && <button className="influence-button-primary rounded-md px-5 py-3 text-sm font-medium" onClick={() => void launch()}>
           {busy ? "Starting…" : candidate ? "Start playtest" : "Start match"}
         </button>}
-        <ModelSpendNotice />
+        <ModelSpendNotice hasBudget={Boolean(budget.trim())} />
       </div>
     </fieldset>}
     {error && <p role="alert" className="text-red-200">{error}</p>}

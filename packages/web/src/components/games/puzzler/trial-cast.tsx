@@ -7,11 +7,10 @@ export interface SeatChoice { agentId: string; model: string }
 interface CastOptions { agents: SavedAgent[]; models: ProviderModelInventoryEntry[]; roster: SeatChoice[] }
 const field = "mt-1 w-full rounded-md border border-white/20 bg-[#111720] px-3 py-2 text-sm text-white focus:outline-cyan-300";
 
-export function resolveTrialCast({ agents, models, roster }: CastOptions, budget: number): PuzzlerCreateInput["seats"] {
+export function resolveTrialCast({ agents, models, roster }: CastOptions): PuzzlerCreateInput["seats"] {
   if (roster.some(seat => !seat.agentId) || new Set(roster.map(seat => seat.agentId)).size !== roster.length) {
     throw new Error(`Choose ${roster.length} distinct agents.`);
   }
-  if (!Number.isFinite(budget) || budget <= 0) throw new Error("Enter a positive model budget in USD.");
   return roster.map((seat, index) => {
     const agent = agents.find(item => item.id === seat.agentId);
     if (!agent) throw new Error("A selected agent is no longer available.");
@@ -54,10 +53,11 @@ export function TrialCast({ agents, models, roster, onChange }: CastOptions & {
   </div>;
 }
 
-export function ModelSpendNotice() {
+export function ModelSpendNotice({ hasBudget }: { hasBudget: boolean }) {
   const host = typeof window === "undefined" ? null : new URL(resolveApiUrl("/api"), window.location.origin).host;
   return <p className="max-w-xl break-words text-sm text-white/70">
     This match uses paid models{host && <> on <strong>{host}</strong></>}.
-    {" "}The last call can take spending over the budget.
+    {" "}{hasBudget ? "The last call can take spending over the budget." : "No spending limit is set."}
+    {" "}After 60 minutes, play pauses until you resume it.
   </p>;
 }

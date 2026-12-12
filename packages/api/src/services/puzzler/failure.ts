@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { ProviderAttemptError, ProviderJournalEntryExhaustedError, sanitizeProviderEvidence } from "@influence/engine";
 import { schema, type DrizzleDB } from "../../db";
 import { storeJson } from "../payload-storage";
+import { PuzzlerTimeoutError } from "./execution-window";
 
 function diagnostic(error: unknown): unknown {
   if (!(error instanceof Error)) return { message: String(error) };
@@ -17,6 +18,9 @@ export class PuzzlerBudgetError extends Error {
 }
 
 function interruptionMessage(error: unknown): string {
+  if (error instanceof PuzzlerTimeoutError) {
+    return "Paused after 60 minutes. Accepted play and spending are saved. Resume to allow another hour.";
+  }
   if (error instanceof PuzzlerBudgetError) {
     return "This match reached its spending limit. Start a new match with a larger allowance to continue testing.";
   }

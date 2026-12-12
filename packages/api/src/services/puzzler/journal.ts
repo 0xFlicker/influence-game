@@ -9,12 +9,13 @@ import { openWindow, registerAllocation, type CommunicationWindowPolicy, type Co
 import type { CharacterHeadPosition, PortraitCrop } from "@influence/engine/character-portrait";
 import type { ResolvedProviderManifestEntry } from "@influence/engine";
 import type { PuzzlerCharacter } from "./character";
+import { executionDeadline, remainingExecutionTime } from "./execution-window";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export type PuzzlerAudience = { kind: "combined" | "public" | "operator" } | { kind: "seat"; playerId: string };
 export interface PuzzlerSeat { id: string; name: string; agentProfileId: string | null; ownerId: string | null; model: string; providerRoute?: ResolvedProviderManifestEntry; avatarUrl: string | null; fullBodyReferenceUrl: string | null; portraitCrop: PortraitCrop | null; headPosition: CharacterHeadPosition | null; character?: PuzzlerCharacter }
 interface JournalInput {
-  sdk: 3; purpose: "play" | "qualification"; initialize: { commission: HouseCommission; roster: string[] }; seats: PuzzlerSeat[]; maxProviderCostUsd: number; checkDigest?: string;
+  sdk: 3; purpose: "play" | "qualification"; initialize: { commission: HouseCommission; roster: string[] }; seats: PuzzlerSeat[]; maxProviderCostUsd?: number; checkDigest?: string;
 }
 interface JournalCheckpoint { rule: { commission: HouseCommission; roster: string[] }; director: CommunicationDirectorState }
 type JournalEvent = { kind: "initialized" | "domain" | "communication" } | { kind: "result"; result: { outcome: CompetitionResult } };
@@ -25,7 +26,9 @@ export class PuzzlerError extends Error {
 
 /** Check admission and recovery without changing the reader for completed recordings. */
 export function assertModelMatch(input: JournalInput): void {
-  if (!Number.isFinite(input.maxProviderCostUsd) || input.maxProviderCostUsd <= 0) throw new PuzzlerError("Puzzler needs a positive provider allowance", 400);
+  if (input.maxProviderCostUsd !== undefined && (!Number.isFinite(input.maxProviderCostUsd) || input.maxProviderCostUsd <= 0)) {
+    throw new PuzzlerError("A model budget must be a positive USD amount", 400);
+  }
   if (!input.seats.length || input.seats.some(seat => !seat.providerRoute || seat.providerRoute.catalogId !== seat.model)) {
     throw new PuzzlerError("Every Puzzler seat needs a frozen model route", 400);
   }
@@ -87,7 +90,8 @@ export async function claimPuzzler(db: DrizzleDB, gameId: string, worker: { proc
   });
 }
 export async function fence(tx: Tx, gameId: string, epoch: string, expectedHead: number) {
-  await lockPuzzlerGame(tx, gameId);
+  const game = await lockPuzzlerGame(tx, gameId);
+  remainingExecutionTime(executionDeadline(JSON.parse(game.config).executionDeadlineMs));
   const [owner] = await tx.select().from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.ownerEpoch, epoch))).for("update");
   if (!owner || owner.status !== "active" || !owner.expiresAt || Date.parse(owner.expiresAt) <= Date.now()) throw new PuzzlerError("Puzzler owner lease lost");
   const [match] = await tx.select().from(schema.puzzlerMatches).where(eq(schema.puzzlerMatches.gameId, gameId)).for("update");

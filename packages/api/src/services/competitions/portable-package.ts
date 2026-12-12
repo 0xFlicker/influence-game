@@ -46,9 +46,9 @@ function orderedPaths(files: Files) { return Object.keys(files).sort(); }
 function inventory(files: Files) {
   return orderedPaths(files).filter(path => path !== lockPath).map(path => ({ path, byteLength: files[path]!.byteLength, sha256: byteDigest(files[path]!) }));
 }
-function validatePath(path: string) {
+export function validatePortablePath(path: string) {
   assertArtifactPath(path);
-  if (path.length > 120 || path.split("/").some(part => part.startsWith(".") || part.startsWith("auth.json.") || part === "node_modules")) throw new Error("Unsupported package path");
+  if (path.length > 120 || path.split("/").some(part => part.startsWith(".") || part.startsWith("auth.json.") || part === "node_modules")) throw new Error("Unsupported package path: " + path);
   if (path !== lockPath && !(required as readonly string[]).includes(path)
     && !(path.startsWith("source/") && /\.(?:ts|js)$/.test(path))) throw new Error("Undeclared package file type");
 }
@@ -63,7 +63,7 @@ function readFiles(bytes: Uint8Array) {
       if (file.originalSize || !(dir === "source" || dir.startsWith("source/"))) throw new Error("Invalid package directory");
       return false;
     }
-    validatePath(file.name);
+    validatePortablePath(file.name);
     expanded += Math.max(file.size, file.originalSize);
     if (seen.has(file.name) || seen.size >= maxFiles || expanded > maxPackageBytes || file.size > bytes.byteLength || !Number.isSafeInteger(expanded)) throw new Error("Invalid Puzzler ZIP inventory");
     seen.add(file.name);
@@ -109,7 +109,7 @@ function archive(files: Files, metadata: Omit<PortableLock,"files">) {
   const lock = { ...metadata, files: inventory(files) };
   return zipSync({ ...files, [lockPath]: encode(JSON.stringify(lock, null, 2) + "\n") }, { level: 1, mtime: new Date(2000, 0, 1) });
 }
-async function packSourceFiles(root: string, slug: string, files: Files) {
+export async function packSourceFiles(root: string, slug: string, files: Files) {
   const catalog = validateValue<PortableCatalog>(catalogSchema, json(files, "catalog.json"));
   const [compiler, room] = await Promise.all([compilerDigest(root), readCompetitionBackground(root, catalog.backgroundId)]);
   const bytes = archive(files, { format: 1, slug, sdk: 3, protocol: 1,
@@ -132,7 +132,7 @@ export async function packPortableDirectory(root: string, directory: string) {
   const files: Files = Object.fromEntries(await Promise.all(required.map(async name => [name, await readFile(join(directory, name))])));
   for (const file of await readCandidateSources(join(directory, "source"))) {
     const name = "source/" + file.path;
-    validatePath(name);
+    validatePortablePath(name);
     files[name] = encode(file.content);
   }
   return packSourceFiles(root, previous?.slug ?? basename(directory), files);

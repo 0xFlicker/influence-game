@@ -6,7 +6,7 @@ const json = { type: "string", minLength: 1 };
 const path = { type: "array", maxItems: 16, items: id };
 const source = objectSchema({ step: id, path });
 const binding = objectSchema({ targetPath: { ...path, minItems: 1 }, sources: { type: "array", minItems: 1, maxItems: 16, items: source }, combine: { enum: ["value", "concat"] } });
-const assertion = { oneOf: [objectSchema({ path, kind: { const: "equals" }, valueJson: json }), objectSchema({ path, kind: { const: "absent" } })] };
+const assertion = { oneOf: [objectSchema({ kind: { const: "equals" }, path, valueJson: json }), objectSchema({ kind: { const: "absent" }, path })] };
 const expectation = { oneOf: [
   objectSchema({ kind: { const: "output" }, assertions: { type: "array", minItems: 1, maxItems: 16, items: assertion } }),
   objectSchema({ kind: { const: "error" }, code: { enum: ["invalid_action", "invalid_query"] } }),

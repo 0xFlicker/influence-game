@@ -11,12 +11,30 @@ A sysop can assign **Puzzlemaster** through the existing account role editor. It
 3. Before deploying any writer for a new game kind, verify that the serving and rollback builds both filter unsupported kinds. Keep the compatible readers deployed once a third kind exists. A mixed catalog is exercised in disposable PostgreSQL tests.
 4. If an environment already contains projections from an earlier writer, retire that writer and inspect the target with `bun run packages/api/src/scripts/backfill-public-projections.ts --only=core,games,media,profiles,shares --dry-run`. Review the restricted count. For an authorized refresh, rerun without `--dry-run` or a limit. Check for failures and invalidate affected web and CDN caches, including old share and card responses. Verify warm reads by ID and slug.
 
+## Build a game from a prompt
+
+Use **Create game** in the [operator library](http://localhost:3001/admin/puzzler) or its [staging counterpart](https://staging.thehouse.game/admin/puzzler). Describe the strategy, information differences and win condition. Choose 2–12 seats, a room, a ranking or exact top/bottom selection and up to two automatic code repairs. The first draft is included. **Build game** starts paid authoring. It creates no match and sends no contestant profiles. Choose the cast and start play separately after review.
+
+The worker uses the House OpenAI Responses adapter with `openai:gpt-6.1-terra` at medium reasoning effort, subject to model availability and the House cutoff. It provides [the authoring skill](../../packages/api/src/competition-authoring/skills/build-house-competition/SKILL.md), SDK references and the component catalog as prompt context. It does not launch the Codex CLI or use a developer account. If the builder is unavailable, ZIP import remains available.
+
+1. The designer proposes readable rules and a specific package interface. A separate review call sees the proposed design and commission and writes independent acceptance cases before implementation. A review objection stops the build. Design and review each allow at most two calls including malformed responses and interruptions.
+2. The implementer sees the design and worked examples. The worker owns the locked archive, expected test answers and verification. On a failed compile or check, a repair receives the latest draft and a diagnostic. The worker reuses the frozen checks. Only a passing candidate is installed.
+3. Follow **My builds** or cancel outstanding work. Cancelling stops further steps. A request already sent can still incur a charge. **Edit and retry** starts a separate build. For an ambiguous submission, **Retry same request** reuses the original build ID.
+4. Inspect the rules, export source if desired and choose **Set up playtest**. The first successful provider-backed playtest is still required for release.
+5. To change a saved game, select its version and choose **Revise rules**. The designer works from its stored design, the reviewer gets its earlier cases and the implementer starts from its stored source. Compare rule text and added, changed or removed checks before spending on the new version. Existing matches stay on the previous version. Presentation-only publishing is separate future work.
+
+### Spending and time
+
+Both **Build budget · USD** and **Model budget · USD** are optional. Blank leaves spending uncapped for that operation. Enter a positive amount for a soft threshold. The worker counts reported charges or estimates from returned usage, including reasoning, before admitting the next request. The last admitted call can cross the threshold. Unpriced attempts remain separate. A build and a playtest have independent totals. Use a model budget when trying an unfamiliar plugin on staging.
+
+A live match also has a 60-minute execution window starting at launch, including queue time and worker handoffs. Expiry pauses play and cancels an outstanding request. Only an operator can grant another hour with **Resume match**. Resuming retains the match, accepted turns, retry history and cumulative spend. A spent budget cannot be reset by resuming. Choose a new allowance on a new playtest if needed. These operational limits never set a clock for contestant speech or mingling.
+
 ## First staging playtest
 
 1. Sign in to [Puzzler on staging](https://staging.thehouse.game/admin/puzzler) with a permitted House account. Check the active environment before spending. Night Ferry needs three distinct eligible agents from that account. Publish them on staging first if needed.
 2. Choose **Import plugin ZIP** and open the locked archive. The library tracks the named installation job and selects the candidate when it is ready. Uploading the same source again reuses that installation. Keep the archive outside this repository.
 3. Choose **Check rules**. The worker runs the package's frozen examples against its operations and checks replay, scoring and observations. This creates no game and calls no model. The first playtest uses the checked outcome.
-4. Pick one agent and one configured model per seat. Models can repeat. Set **Model budget · USD** and choose **Start playtest**. The budget is a soft threshold for the entire game. Reported or estimated charges count toward it, including reasoning. The last request can take spending over it.
+4. Pick one agent and one configured model per seat. Models can repeat. Optionally enter a model budget and choose **Start playtest**.
 5. Open **Watch accepted play**. Use **Refresh accepted play** during the match to load new moments. You can return through **Recorded matches** to watch, inspect results or resume an interrupted run with its original allowance. Record the staging game ID, completion status, cost and Watch URL. Check the opening conversation, cargo commitments, landing reveal and final ranking. Confirm that the same URL gives a signed-out browser no access.
 6. Review the first successful playtest under the current rules check. **Release game version** appears on that recording only. The library uses completion time to choose the first game with accepted model decisions and a complete result for the checked outcome. Release makes the version available for additional operator games in the current environment. Releasing grants no public access. Removing a permission blocks subsequent operator requests and leaves accepted work recoverable.
 
@@ -32,7 +50,7 @@ The lock binds the file inventory, SDK, compiler, component library and approved
 
 ### Execution and recovery
 
-The API records a package job and stores the archive in the private payload bucket. The existing House game-launch SQS queue carries `house.fargate-job.v1` with kind `puzzler_portable_package`. The named Fargate task claims only that job. Checkpoints allow redelivery, and normal local development uses the existing game execution worker. Match launches use the standard exact-game queue. No Docker daemon, new user session, Git checkout or per-service rollout switch is required in AWS.
+The API records the operator request and stores its input in the private payload bucket. The existing House game-launch SQS queue carries `house.fargate-job.v1` with kind `puzzler_build` for creation or revision, or `puzzler_portable_package` for import and checks. The named Fargate task claims only that job. Each paid build call reserves an attempt. Its receipt and the next step commit together. A missing receipt on takeover consumes an attempt and remains unpriced. Checkpoints allow redelivery, and normal local development uses the existing game execution worker. Match launches use the standard exact-game queue. No Docker daemon, new user session, Git checkout or per-service rollout switch is required in AWS.
 
 When a worker stops before dispatch, it releases the unused reservation. Once dispatch starts, cancellation or loss of the worker consumes a retry even if the provider returns no usage. A replacement worker resumes within the remaining allowance. Recorded charges remain separate from attempts with unavailable costs. Completed tool lookups are part of the same decision's context and can be compacted on overflow. The original receipts remain intact.
 
@@ -44,4 +62,4 @@ Migrations 0193–0205 retain the existing development migration hashes. The ser
 
 ### Verification
 
-Run `bun run check`, `bun run test` and `bun run test:postgres`. To include an external ZIP in the disposable PostgreSQL suite, supply its absolute path as `PUZZLER_TEST_ZIP` to the test runner. That test captures queue sends and stops at match admission. Scripted matches and simulated providers belong exclusively to isolated tests. Use real providers for the staging playtest.
+Run `bun run check`, `bun run test` and `bun run test:postgres`. To include an external ZIP in the disposable PostgreSQL suite, supply its absolute path as `PUZZLER_TEST_ZIP` to the test runner. The suite captures queue sends, exercises authoring, repair and revision with isolated provider responses, and checks interruption and spend on the match path. Scripted matches and simulated providers belong exclusively to isolated tests. Use real providers for the staging playtest.

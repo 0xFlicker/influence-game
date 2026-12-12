@@ -14,7 +14,8 @@ import { PuzzlerError } from "../puzzler/journal";
 import { buildTrustedPuzzlerRenderer } from "../puzzler/renderer-build";
 import { prepareCompetitionImages } from "./package-build";
 import { ensureCompetitionRuntimeImage, restoreCompetitionPackage } from "./package-storage";
-import { authoredCommission, buildDesignedPackage, competitionHandoff, saveDesignedPackage } from "./authoring/package";
+import type { BuiltCompetitionPackage } from "@influence/engine/competitions/manifest";
+import { type CommitCheck, authoredCommission, buildDesignedPackage, competitionHandoff, saveDesignedPackage } from "./authoring/package";
 import { competitionFixtureBindings, runCompetitionFixtures, type CompetitionFixtureReport, type FixtureCaseReceipt } from "./qualification/fixture-runner";
 import { parsePortablePackage, verifyPortableDependencies, type PortablePackage } from "./portable-package";
 
@@ -22,7 +23,7 @@ const jobs = schema.puzzlerPackageJobs;
 type Job = typeof jobs.$inferSelect;
 // The AWS bundle ships the exact renderer and approved room plates beside the worker.
 const bundled = import.meta.path.endsWith(".js");
-const competitionRepositoryRoot = bundled ? resolve(import.meta.dir, "puzzler") : resolve(import.meta.dir, "../../../../..");
+export const competitionRepositoryRoot = bundled ? resolve(import.meta.dir, "puzzler") : resolve(import.meta.dir, "../../../../..");
 const expiry = sql`now() + interval '2 minutes'`;
 const publicJob = (j: Job) => ({ id: j.id, kind: j.kind, stage: j.stage, sourceDigest: j.sourceDigest, versionDigest: j.versionDigest, gameId: j.gameId, error: j.error });
 const runnable = or(eq(jobs.stage, "queued"), and(eq(jobs.stage, "running"), lte(jobs.leaseUntil, sql`now()`)));
@@ -64,6 +65,9 @@ async function loadVerifiedArchive(job: Pick<Job, "sourceDigest" | "baseDigest" 
   const pkg = parsePortablePackage(await readPayload(job.archive));
   if (pkg.sourceDigest !== job.sourceDigest || pkg.baseDigest !== job.baseDigest) throw new Error("Stored package lock differs from its accepted identity");
   return pkg;
+}
+export async function installedPortablePackage(db: DrizzleDB, digest: string): Promise<PortablePackage> {
+  return loadVerifiedArchive(await installedSource(db, digest));
 }
 export async function downloadPortablePackage(db: DrizzleDB, versionDigest: string) {
   const job = await installedSource(db, versionDigest);
@@ -107,6 +111,15 @@ async function compilePortable(db: DrizzleDB, job: Job, pkg: PortablePackage) {
   const [native] = await db.select({ digest: schema.competitionVersions.digest }).from(schema.competitionVersions)
     .where(eq(schema.competitionVersions.portableSourceDigest, pkg.baseDigest)).orderBy(asc(schema.competitionVersions.createdAt)).limit(1);
   if (native) return native.digest;
+  return compileAndInstall(db, job.actorId, pkg, job.archive);
+}
+
+type VerifyBuild = (artifact: BuiltCompetitionPackage) => Promise<CommitCheck>;
+
+/** Imports and generated source produce identical version, archive, and renderer bindings.
+ * For generated candidates, run the independent checks before exposing a library version. */
+export async function compileAndInstall(db: DrizzleDB, actorId: string, pkg: PortablePackage, archive: StoredPayload, verify?: VerifyBuild) {
+  const root = competitionRepositoryRoot;
   const examples = [pkg.catalog.example, ...pkg.catalog.additionalExamples ?? []].map((example, i) => ({id: "worked-" + (i + 1), ...example}));
   const handoff = competitionHandoff({
     brief: pkg.brief, backgroundId: pkg.catalog.backgroundId, seatCount: pkg.catalog.seatCount,
@@ -118,8 +131,9 @@ async function compilePortable(db: DrizzleDB, job: Job, pkg: PortablePackage) {
   try {
     const artifact = await buildDesignedPackage({repositoryRoot:root, backgroundId:pkg.catalog.backgroundId, design:pkg.design, handoff, images, rendererDigest:renderer.digest,
       sourceFiles:pkg.sourceFiles, entries:pkg.entries, packageId:"library-"+pkg.lock.slug, version:pkg.baseDigest, outputDirectory:directory});
-    await saveDesignedPackage(db,job.actorId,canonicalDigest({library:pkg.lock.slug}),artifact,renderer,handoff.specification,
-      { archive: job.archive, digest: pkg.baseDigest });
+    const commitCheck = await verify?.(artifact);
+    await saveDesignedPackage(db,actorId,canonicalDigest({library:pkg.lock.slug}),artifact,renderer,handoff.specification,
+      { archive, digest: pkg.baseDigest }, commitCheck);
     return artifact.packageDigest;
   } finally { await rm(directory,{recursive:true,force:true}); }
 }

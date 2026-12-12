@@ -50,6 +50,7 @@ export type ProviderActionCoordinateV1 =
   | { version: 1; kind: "episode_copy"; revision: number; }
   | { version: 1; kind: "house_cut_discovery"; sourceHash: string; windowId: string; editorialVersion: string; }
   | { version: 1; kind: "werewolf_action"; eventSequence: number; }
+  | { version: 1; kind: "puzzler_build"; buildId: string; attempt: number; }
   | { version: 1; kind: "puzzler_action"; packageDigest: string; inputHash: string; slot: string; subcallOrdinal: number; }
   | {
       version: 1;
@@ -139,6 +140,8 @@ export function canonicalProviderSemanticCoordinate(
       return JSON.stringify({ version: 1, kind: coordinate.kind, sourceHash: coordinate.sourceHash, windowId: coordinate.windowId, editorialVersion: coordinate.editorialVersion });
     case "werewolf_action":
       return JSON.stringify({ version: 1, kind: coordinate.kind, eventSequence: coordinate.eventSequence });
+    case "puzzler_build":
+      return JSON.stringify({ version: 1, kind: coordinate.kind, buildId: coordinate.buildId, attempt: coordinate.attempt });
     case "puzzler_action":
       return JSON.stringify({ version: 1, kind: coordinate.kind, packageDigest: coordinate.packageDigest, inputHash: coordinate.inputHash, slot: coordinate.slot, subcallOrdinal: coordinate.subcallOrdinal });
     case "phase_call":
@@ -277,6 +280,11 @@ export function assertProviderSemanticCoordinate(
     case "werewolf_action":
       exactFields(["version", "kind", "eventSequence"]);
       positiveInteger(coordinate.eventSequence, "eventSequence");
+      return;
+    case "puzzler_build":
+      exactFields(["version", "kind", "buildId", "attempt"]);
+      nonBlank(coordinate.buildId, "buildId");
+      positiveInteger(coordinate.attempt, "attempt");
       return;
     case "puzzler_action":
       exactFields(["version", "kind", "packageDigest", "inputHash", "slot", "subcallOrdinal"]);
