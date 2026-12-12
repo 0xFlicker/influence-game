@@ -409,8 +409,71 @@ const ownerLearningRecommendationSchema = closedObject(
     proof: nullableSchema(ownerLearningProofSchema),
   },
 );
+const ownerLearningEditableFieldSchema = {
+  type: "string",
+  enum: ["strategyStyle", "werewolfStrategyStyle", "personality", "performanceInstructions"],
+};
+const ownerLearningScorecardEntrySchema = closedObject(
+  ["dimension", "rating", "summary"],
+  {
+    dimension: ownerLearningGeneratedTextSchema,
+    rating: { type: "string", enum: ["strong", "solid", "mixed", "needs_work"] },
+    summary: ownerLearningGeneratedTextSchema,
+  },
+);
+const ownerLearningStrengthSchema = closedObject(
+  ["title", "summary", "evidenceRefs"],
+  {
+    title: ownerLearningGeneratedTextSchema,
+    summary: ownerLearningGeneratedTextSchema,
+    evidenceRefs: { type: "array", items: ownerLearningEvidenceRefSchema },
+  },
+);
+const ownerLearningProfileConflictSchema = closedObject(
+  ["field", "summary"],
+  {
+    field: { type: "string", enum: ["personality", "backstory", "performanceInstructions"] },
+    summary: ownerLearningGeneratedTextSchema,
+  },
+);
+const ownerLearningFieldProposalSchema = closedObject(
+  ["field", "before", "after", "rationale"],
+  {
+    field: ownerLearningEditableFieldSchema,
+    before: { type: "string" },
+    after: ownerLearningGeneratedTextSchema,
+    rationale: nullableSchema(ownerLearningGeneratedTextSchema),
+  },
+);
+const ownerLearningAppliedFieldChangeSchema = closedObject(
+  ["before", "after"],
+  {
+    before: { type: "string" },
+    after: { type: "string" },
+  },
+);
+const ownerLearningAppliedFieldChangesSchema = nullableSchema({
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    strategyStyle: ownerLearningAppliedFieldChangeSchema,
+    werewolfStrategyStyle: ownerLearningAppliedFieldChangeSchema,
+    personality: ownerLearningAppliedFieldChangeSchema,
+    performanceInstructions: ownerLearningAppliedFieldChangeSchema,
+  },
+});
 const ownerLearningResultSchema = closedObject(
-  ["diagnosis", "analysisTrack", "strategyHealthClassification", "recommendations", "proposal", "noChange"],
+  [
+    "diagnosis",
+    "analysisTrack",
+    "strategyHealthClassification",
+    "scorecard",
+    "strengths",
+    "profileConflicts",
+    "recommendations",
+    "proposal",
+    "noChange",
+  ],
   {
     diagnosis: ownerLearningGeneratedTextSchema,
     analysisTrack: { type: "string", enum: ["evidence_rich", "strategy_health_check"] },
@@ -418,13 +481,17 @@ const ownerLearningResultSchema = closedObject(
       type: "string",
       enum: ["guidance_gap", "execution_gap", "no_clear_strategy_defect"],
     }),
+    scorecard: { type: "array", items: ownerLearningScorecardEntrySchema },
+    strengths: { type: "array", items: ownerLearningStrengthSchema },
+    profileConflicts: { type: "array", items: ownerLearningProfileConflictSchema },
     recommendations: { type: "array", maxItems: 3, items: ownerLearningRecommendationSchema },
     proposal: nullableSchema(closedObject(
-      ["field", "before", "after"],
+      ["field", "before", "after", "fieldChanges"],
       {
-        field: { type: "string", enum: ["strategyStyle", "werewolfStrategyStyle"] },
+        field: ownerLearningEditableFieldSchema,
         before: { type: "string" },
         after: ownerLearningGeneratedTextSchema,
+        fieldChanges: nullableSchema({ type: "array", items: ownerLearningFieldProposalSchema }),
       },
     )),
     noChange: nullableSchema(closedObject(
@@ -449,6 +516,7 @@ const ownerLearningReviewApplicationSchema = closedObject(
     resultingRevisionId: { type: ["string", "null"] },
     priorStrategyStyle: { type: "string" },
     resultingStrategyStyle: { type: "string" },
+    appliedFieldChanges: ownerLearningAppliedFieldChangesSchema,
     mutationReceipt: agentMutationReceiptOutputSchema(),
     appliedAt: { type: ["string", "null"] },
   },
@@ -460,9 +528,12 @@ const ownerLearningReviewSchema = closedObject(
     "agentProfileId",
     "reviewedRevisionId",
     "selectedGameIds",
+    "reviewScope",
+    "modelTier",
     "analysisTrack",
     "analysisStatus",
     "stage",
+    "executionPhase",
     "capacitySubstatus",
     "resolution",
     "result",
@@ -472,6 +543,7 @@ const ownerLearningReviewSchema = closedObject(
     "ownerRetriesRemaining",
     "logicalCallCount",
     "diveCount",
+    "liveThemes",
     "applyDisposition",
     "evidence",
     "application",
@@ -486,12 +558,27 @@ const ownerLearningReviewSchema = closedObject(
     agentProfileId: { type: "string" },
     reviewedRevisionId: { type: "string" },
     selectedGameIds: { type: "array", minItems: 1, maxItems: 3, items: { type: "string" } },
+    reviewScope: { type: "string", enum: ["strategy_only", "full_profile"] },
+    modelTier: { type: "string", enum: ["balanced", "high_craft", "flagship"] },
     analysisTrack: { type: "string", enum: ["awaiting_evidence", "evidence_rich", "strategy_health_check"] },
     analysisStatus: { type: "string", enum: ["queued", "retry_queued", "running", "ready", "no_change", "failed"] },
     stage: {
       type: "string",
-      enum: ["evidence_ready", "scanning_narratives", "investigating_moments", "drafting_recommendations", "complete"],
+      enum: ["preparing_evidence", "evidence_ready", "scanning_narratives", "investigating_moments", "drafting_recommendations", "complete"],
     },
+    executionPhase: nullableSchema({
+      type: "string",
+      enum: [
+        "selection",
+        "evidence_projection",
+        "materialization",
+        "call_reservation",
+        "provider_invocation",
+        "output_validation",
+        "checkpoint_persistence",
+        "finalization",
+      ],
+    }),
     capacitySubstatus: nullableSchema({
       type: "string",
       enum: ["waiting_for_capacity", "using_standard_capacity"],
@@ -521,6 +608,7 @@ const ownerLearningReviewSchema = closedObject(
     ownerRetriesRemaining: { type: "number", enum: [0, 1] },
     logicalCallCount: { type: "number" },
     diveCount: { type: "number" },
+    liveThemes: { type: "array", items: { type: "string" } },
     applyDisposition: {
       type: "string",
       enum: ["not_ready", "awaiting_owner", "submitted", "available", "applied", "manual_update", "declined", "no_change", "failed", "superseded", "unavailable"],
@@ -562,7 +650,7 @@ const ownerLearningOpenSummarySchema = closedObject(
     analysisStatus: { type: "string", enum: ["queued", "retry_queued", "running", "ready", "no_change", "failed"] },
     stage: {
       type: "string",
-      enum: ["evidence_ready", "scanning_narratives", "investigating_moments", "drafting_recommendations", "complete"],
+      enum: ["preparing_evidence", "evidence_ready", "scanning_narratives", "investigating_moments", "drafting_recommendations", "complete"],
     },
     analysisTrack: { type: "string", enum: ["evidence_rich", "strategy_health_check"] },
   },
@@ -602,15 +690,64 @@ const ownerLearningCreditSchema = {
     }),
   ],
 };
+const ownerLearningPublicModelTierSchema = closedObject(
+  ["tier", "label", "tagline", "description"],
+  {
+    tier: { type: "string", enum: ["balanced", "high_craft", "flagship"] },
+    label: { type: "string" },
+    tagline: { type: "string" },
+    description: { type: "string" },
+  },
+);
+const ownerLearningProfilePromptSchema = closedObject(
+  [
+    "threshold",
+    "prominent",
+    "suppressedByDismissal",
+    "shouldSurfaceBanner",
+    "hasCompletedReviewOnRevision",
+    "freshGamesUntilNextNudge",
+  ],
+  {
+    threshold: nullableSchema({ type: "number", enum: [1, 3] }),
+    prominent: { type: "boolean" },
+    suppressedByDismissal: { type: "boolean" },
+    shouldSurfaceBanner: { type: "boolean" },
+    hasCompletedReviewOnRevision: { type: "boolean" },
+    freshGamesUntilNextNudge: { type: "number" },
+  },
+);
 const ownerLearningEligibilitySchema = closedObject(
-  ["eligibilityPolicyVersion", "credit", "profiles", "recommendedAgentProfileId", "prompt", "openReview"],
+  [
+    "eligibilityPolicyVersion",
+    "credit",
+    "canSelectModelTier",
+    "modelTiers",
+    "profiles",
+    "recommendedAgentProfileId",
+    "prompt",
+    "openReview",
+  ],
   {
     eligibilityPolicyVersion: { type: "string" },
     credit: ownerLearningCreditSchema,
+    canSelectModelTier: { type: "boolean" },
+    modelTiers: { type: "array", items: ownerLearningPublicModelTierSchema },
     profiles: {
       type: "array",
       items: closedObject(
-        ["gameKind", "agentProfileId", "name", "currentRevisionId", "strategyStyle", "qualifyingGameCount", "games", "recommendedGameIds"],
+        [
+          "gameKind",
+          "agentProfileId",
+          "name",
+          "currentRevisionId",
+          "strategyStyle",
+          "qualifyingGameCount",
+          "freshGameCount",
+          "games",
+          "recommendedGameIds",
+          "prompt",
+        ],
         {
           agentProfileId: { type: "string" },
           gameKind: { type: "string", enum: ["influence", "werewolf"] },
@@ -618,6 +755,7 @@ const ownerLearningEligibilitySchema = closedObject(
           currentRevisionId: { type: "string" },
           strategyStyle: nullableSchema({ type: "string" }),
           qualifyingGameCount: { type: "number" },
+          freshGameCount: { type: "number" },
           games: {
             type: "array",
             items: closedObject(
@@ -631,10 +769,12 @@ const ownerLearningEligibilitySchema = closedObject(
                 transcriptCaptureVersion: { type: "number" },
                 cognitiveArtifactCaptureVersion: { type: "number" },
                 previouslyAnalyzed: { type: "boolean" },
+                olderThanLastReview: { type: "boolean" },
               },
             ),
           },
           recommendedGameIds: { type: "array", maxItems: 3, items: { type: "string" } },
+          prompt: ownerLearningProfilePromptSchema,
         },
       ),
     },
@@ -704,6 +844,8 @@ export const START_OR_RESUME_LEARNING_REVIEW_INPUT_SCHEMA = closedObject(
     agentProfileId: ownerLearningIdSchema,
     gameIds: { type: "array", minItems: 1, maxItems: 3, uniqueItems: true, items: ownerLearningIdSchema },
     idempotencyKey: ownerLearningIdSchema,
+    reviewScope: { type: "string", enum: ["strategy_only", "full_profile"] },
+    modelTier: { type: "string", enum: ["balanced", "high_craft", "flagship"] },
   },
 );
 export const READ_LEARNING_REVIEW_INPUT_SCHEMA = closedObject(
@@ -713,7 +855,17 @@ export const READ_LEARNING_REVIEW_INPUT_SCHEMA = closedObject(
 export const RETRY_LEARNING_REVIEW_INPUT_SCHEMA = READ_LEARNING_REVIEW_INPUT_SCHEMA;
 export const APPLY_LEARNING_REVIEW_INPUT_SCHEMA = closedObject(
   ["reviewId", "proposalFingerprint"],
-  { reviewId: ownerLearningIdSchema, proposalFingerprint: ownerLearningIdSchema },
+  {
+    reviewId: ownerLearningIdSchema,
+    proposalFingerprint: ownerLearningIdSchema,
+    selectedFields: {
+      type: "array",
+      minItems: 1,
+      maxItems: 4,
+      uniqueItems: true,
+      items: ownerLearningEditableFieldSchema,
+    },
+  },
 );
 export const RESOLVE_LEARNING_REVIEW_INPUT_SCHEMA = closedObject(
   ["reviewId", "resolution"],
@@ -775,6 +927,7 @@ export const APPLY_LEARNING_REVIEW_OUTPUT_SCHEMA = closedObject(
         resultingRevisionId: { type: ["string", "null"] },
         priorStrategyStyle: { type: "string" },
         resultingStrategyStyle: { type: "string" },
+        appliedFieldChanges: ownerLearningAppliedFieldChangesSchema,
         receipt: agentMutationReceiptOutputSchema(),
         appliedAt: { type: ["string", "null"] },
         replayed: { type: "boolean" },

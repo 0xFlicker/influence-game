@@ -1,18 +1,32 @@
 "use client";
 
+import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
-import type { ReactNode } from "react";
 import { WerewolfLearningFacts, werewolfLearningFacts } from "./werewolf-learning-facts";
 import { AgentAvatar } from "@/components/agent-avatar";
-import type { OwnerLearningReview, SavedAgent } from "@/lib/api";
+import type {
+  OwnerLearningEditableField,
+  OwnerLearningFieldProposal,
+  OwnerLearningReview,
+  SavedAgent,
+} from "@/lib/api";
 import { recordOwnerLearningManualEditorOpened } from "@/lib/api";
 import {
   OWNER_LEARNING_STAGES,
   activityRows,
   canonicalFacts,
+  computeWordDiff,
+  editableFieldLabel,
+  executionPhaseLabel,
   recommendationSupportLabel,
+  scorecardRatingMeta,
   stageIndex,
 } from "./owner-learning-model";
+
+export interface OwnerLearningApplySelection {
+  selectedFields?: OwnerLearningEditableField[];
+  overrides?: Partial<Record<OwnerLearningEditableField, string>>;
+}
 
 interface OwnerLearningReviewViewProps {
   review: OwnerLearningReview;
@@ -24,7 +38,7 @@ interface OwnerLearningReviewViewProps {
   mcpConnectionState: "connected" | "not_connected";
   onSelectGame: (gameId: string) => void;
   onRetry: () => void;
-  onApply: () => void;
+  onApply: (selection?: OwnerLearningApplySelection) => void;
   onResolve: (resolution: "declined" | "failed") => void;
 }
 
@@ -57,7 +71,71 @@ export function OwnerLearningReviewView({
   const noChange = review.analysisStatus === "no_change" && review.result != null;
   const failed = review.analysisStatus === "failed" && review.resolution == null;
   const isHealthCheck = review.analysisTrack === "strategy_health_check";
+  const isWerewolf = review.gameKind === "werewolf";
   const proposalDock = proposalDockPresentation(review);
+
+  const proposedFields: OwnerLearningFieldProposal[] = review.result?.proposal
+    ? (review.result.proposal.fieldChanges?.length
+      ? review.result.proposal.fieldChanges
+      : [{
+          field: review.result.proposal.field,
+          before: review.result.proposal.before,
+          after: review.result.proposal.after,
+        }])
+    : [];
+
+  const [selectedFields, setSelectedFields] = useState<OwnerLearningEditableField[]>(() =>
+    proposedFields.map((entry) => entry.field)
+  );
+  const [editingInline, setEditingInline] = useState(false);
+  const [draftOverrides, setDraftOverrides] = useState<Partial<Record<OwnerLearningEditableField, string>>>({});
+
+  const proposalFieldSignature = proposedFields.map((entry) => entry.field).join(",");
+  useEffect(() => {
+    setSelectedFields(proposedFields.map((entry) => entry.field));
+    setDraftOverrides({});
+    setEditingInline(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [review.id, review.proposalFingerprint, proposalFieldSignature]);
+
+  function toggleProposedField(field: OwnerLearningEditableField) {
+    setSelectedFields((current) =>
+      current.includes(field)
+        ? current.filter((entry) => entry !== field)
+        : [...current, field]
+    );
+  }
+
+  function handleApplyClick() {
+    if (proposedFields.length === 0) {
+      onApply();
+      return;
+    }
+    const isMultiField = proposedFields.length > 1;
+    const overridesToSend: Partial<Record<OwnerLearningEditableField, string>> = {};
+    for (const field of selectedFields) {
+      const custom = draftOverrides[field];
+      const proposed = proposedFields.find((entry) => entry.field === field);
+      if (custom !== undefined && proposed && custom.trim() !== proposed.after) {
+        overridesToSend[field] = custom;
+      }
+    }
+    const hasOverrides = Object.keys(overridesToSend).length > 0;
+    if (!isMultiField && !hasOverrides) {
+      onApply();
+      return;
+    }
+    onApply({
+      selectedFields,
+      ...(hasOverrides ? { overrides: overridesToSend } : {}),
+    });
+  }
+
+  const tierLabel = review.modelTier === "flagship"
+    ? "Flagship"
+    : review.modelTier === "high_craft"
+      ? "High-Craft"
+      : "Balanced";
 
   return (
     <div className="olm-enter" data-testid="owner-learning-review" data-review-status={review.analysisStatus}>
@@ -80,7 +158,11 @@ export function OwnerLearningReviewView({
             />
           </div>
           <div>
-            <p className="olm-kicker">Owner review · {review.gameKind === "werewolf" ? "Werewolf" : shortRevision(review.reviewedRevisionId)}</p>
+            <p className="olm-kicker">
+              Coaching review · {isWerewolf ? "Werewolf" : shortRevision(review.reviewedRevisionId)}
+              {review.modelTier && review.modelTier !== "balanced" ? ` · ${tierLabel}` : ""}
+              {review.reviewScope === "full_profile" ? " · Full profile" : ""}
+            </p>
             <h1>{reviewHeading(review, agent?.name ?? "Agent")}</h1>
             <p>{review.selectedGameIds.length} selected game{review.selectedGameIds.length === 1 ? "" : "s"} · {trackLabel(review.analysisTrack)}</p>
           </div>
@@ -114,7 +196,18 @@ export function OwnerLearningReviewView({
             })}
           </div>
 
-          {wolfFacts ? <WerewolfLearningFacts facts={wolfFacts} /> : activeEvidence ? (
+          {review.stage === "preparing_evidence" && running ? (
+            <section className="olm-fact-callout olm-fact-preparing" role="status">
+              <div className="olm-fact-number">
+                <span className="olm-button-spinner animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                <span>Preparing</span>
+              </div>
+              <p>
+                Loading accepted votes, alliances, and private thoughts for your selected games.
+                <small>Game ledgers will appear here in a moment while coaching runs in parallel.</small>
+              </p>
+            </section>
+          ) : wolfFacts ? <WerewolfLearningFacts facts={wolfFacts} /> : activeEvidence ? (
             <section className="olm-fact-callout">
               <div className="olm-fact-number">
                 {placement(activeFacts.reviewedPlayer.placement)}
@@ -122,48 +215,127 @@ export function OwnerLearningReviewView({
               </div>
               <p>
                 {activeFacts.reviewedPlayer.readableSummary ?? "The accepted result and action ledger are available for this game."}
-                <small>Accepted actions, votes, powers, and results—not generated analysis.</small>
+                <small>
+                  Accepted actions, votes, powers, and results—not generated analysis.
+                  {activeFacts.game.slug && (
+                    <>
+                      {" · "}
+                      <Link href={`/games/${encodeURIComponent(activeFacts.game.slug)}?view=replay`} className="olm-inline-link">
+                        Watch replay →
+                      </Link>
+                    </>
+                  )}
+                </small>
               </p>
             </section>
           ) : null}
 
-          {!wolfFacts && <div className="olm-activity" aria-label="Accepted action timeline">
-            {rows.length === 0 ? (
-              <p className="olm-timeline-empty">No action rows were recorded for this game. The accepted result remains available above.</p>
-            ) : rows.map((row) => (
-              <div className="olm-activity-row" key={row.id}>
-                <div className="olm-round">{row.round == null ? "Game" : `Round ${row.round}`}</div>
-                <div><strong>{row.action}</strong>{row.actionDetail && <span>{row.actionDetail}</span>}</div>
-                <div className="olm-arrow" aria-hidden="true">→</div>
-                <div className="olm-response"><strong>{row.counterplay}</strong><span>{row.counterplayDetail}</span></div>
-                <span className="olm-result-tag">{row.result}</span>
-              </div>
-            ))}
-          </div>}
-
+          {!wolfFacts && review.stage !== "preparing_evidence" && (
+            <div className="olm-activity" aria-label="Accepted action timeline">
+              {rows.length === 0 ? (
+                <p className="olm-timeline-empty">No action rows were recorded for this game. The accepted result remains available above.</p>
+              ) : rows.map((row) => (
+                <div
+                  className="olm-activity-row"
+                  key={row.id}
+                  id={activeEvidence && row.round != null ? `influence-round-${activeEvidence.gameId}-${row.round}` : undefined}
+                >
+                  <div className="olm-round">{row.round == null ? "Game" : `Round ${row.round}`}</div>
+                  <div><strong>{row.action}</strong>{row.actionDetail && <span>{row.actionDetail}</span>}</div>
+                  <div className="olm-arrow" aria-hidden="true">→</div>
+                  <div className="olm-response"><strong>{row.counterplay}</strong><span>{row.counterplayDetail}</span></div>
+                  <span className="olm-result-tag">{row.result}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
-        {running && (
-          <AnalysisRail review={review} mcpConnectionState={mcpConnectionState} />
-        )}
+        {running && <AnalysisRail review={review} />}
       </div>
 
       {(ready || noChange) && review.result && (
         <>
           <section className="olm-verdict" aria-labelledby="olm-verdict-title">
-            <h2 id="olm-verdict-title">{isHealthCheck ? "Strategy health check" : "What changed in the room"}</h2>
+            <h2 id="olm-verdict-title">
+              {isHealthCheck
+                ? "Strategy health check"
+                : isWerewolf
+                  ? "What stood out at the table"
+                  : "What changed in the room"}
+            </h2>
             <div className="olm-verdict-body">
               <p className="olm-verdict-copy">{review.result.diagnosis}</p>
               <p className="olm-verdict-support">{diagnosisSupport(review)}</p>
               <div className="olm-confidence">
-                <span><i aria-hidden="true" />{isHealthCheck ? "Three-game remedial review" : `${review.selectedGameIds.length}-game evidence set`}</span>
+                <span>
+                  <i aria-hidden="true" />
+                  {isHealthCheck ? "Three-game remedial review" : `${review.selectedGameIds.length}-game evidence set`}
+                </span>
               </div>
             </div>
           </section>
 
+          {review.result.scorecard && review.result.scorecard.length > 0 && (
+            <section className="olm-scorecard-section" aria-labelledby="olm-scorecard-title">
+              <div className="olm-section-head">
+                <h2 id="olm-scorecard-title">Playstyle scorecard</h2>
+                <span>Graded from recorded play across the selected games</span>
+              </div>
+              <div className="olm-scorecard-grid">
+                {review.result.scorecard.map((entry) => {
+                  const meta = scorecardRatingMeta(entry.rating);
+                  return (
+                    <article className="olm-scorecard-card" key={entry.dimension} data-rating={meta.tone}>
+                      <div className="olm-scorecard-head">
+                        <h3>{entry.dimension}</h3>
+                        <span className="olm-rating-pill" data-rating={meta.tone}>{meta.label}</span>
+                      </div>
+                      <p>{entry.summary}</p>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {review.result.strengths && review.result.strengths.length > 0 && (
+            <section className="olm-strengths-section" aria-labelledby="olm-strengths-title">
+              <div className="olm-section-head">
+                <h2 id="olm-strengths-title">What worked — keep doing</h2>
+                <span>Strengths worth protecting in future revisions</span>
+              </div>
+              <div className="olm-strengths-grid">
+                {review.result.strengths.map((item) => (
+                  <article className="olm-strength-card" key={item.title}>
+                    <h3>{item.title}</h3>
+                    <p>{item.summary}</p>
+                  </article>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {review.result.profileConflicts && review.result.profileConflicts.length > 0 && (
+            <section className="olm-conflicts-section" aria-labelledby="olm-conflicts-title">
+              <div className="olm-section-head">
+                <h2 id="olm-conflicts-title">Profile alignment notes</h2>
+                <span>Areas where persona or delivery instructions may pull against strategy</span>
+              </div>
+              <ul className="olm-conflicts-list">
+                {review.result.profileConflicts.map((conflict, index) => (
+                  <li key={`${conflict.field}-${index}`}>
+                    <strong>{conflictFieldLabel(conflict.field)}</strong>
+                    <span>{conflict.summary}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
           {review.result.recommendations.length > 0 && (
             <section className="olm-recommendations" aria-labelledby="olm-recommendations-title">
-              <h2 id="olm-recommendations-title">Recommended changes</h2>
+              <h2 id="olm-recommendations-title">Recommended adjustments</h2>
               {review.result.recommendations.map((recommendation, index) => (
                 <article
                   className="olm-recommendation"
@@ -175,7 +347,9 @@ export function OwnerLearningReviewView({
                   <div>
                     <h3>{recommendation.title}</h3>
                     <p>{recommendation.rationale}</p>
-                    {recommendation.keepGuidance && <p className="olm-keep-guidance"><strong>Keep:</strong> {recommendation.keepGuidance}</p>}
+                    {recommendation.keepGuidance && (
+                      <p className="olm-keep-guidance"><strong>Keep:</strong> {recommendation.keepGuidance}</p>
+                    )}
                     {recommendation.proof && (
                       <div className="olm-proof">
                         <div><span>Observed evidence</span><p>{recommendation.proof.observedEvidence}</p></div>
@@ -186,13 +360,7 @@ export function OwnerLearningReviewView({
                   </div>
                   <aside className="olm-rec-evidence">
                     <span>{recommendationSupportLabel(recommendation)}</span>
-                    {review.gameKind === "werewolf" && [...new Set(recommendation.evidenceRefs.map(ref => `${ref.gameId}:${ref.coordinate}`))].map(key => {
-                      const ref = recommendation.evidenceRefs.find(ref => `${ref.gameId}:${ref.coordinate}` === key)!;
-                      const facts = werewolfLearningFacts(review.evidence.games.find(game => game.gameId === ref.gameId)?.canonicalFacts);
-                      const coordinate = review.evidence.games.find(game => game.gameId === ref.gameId)?.candidateMoments.find(moment => moment.id === ref.coordinate)?.sourceCoordinate;
-                      const decision = facts?.werewolf.decisions.find(decision => coordinate === `werewolf:${decision.sequence}`);
-                      return facts ? <Link key={key} className="block mt-2 underline" href={decision ? `#decision-${facts.game.id}-${decision.sequence}` : `#facts-${facts.game.id}`} onClick={() => onSelectGame(ref.gameId)}>Open supporting evidence</Link> : null;
-                    })}
+                    {renderEvidenceLinks(review, recommendation, onSelectGame)}
                   </aside>
                 </article>
               ))}
@@ -200,9 +368,25 @@ export function OwnerLearningReviewView({
           )}
 
           {noChange && (
-            <section className="olm-state-message" data-tone="success">
-              <strong>No strategy update recommended.</strong>
-              <p>{review.result.noChange?.rationale ?? "The selected evidence does not support a focused strategy change."}</p>
+            <section className="olm-state-message olm-no-change-card" data-tone="success">
+              <div>
+                <strong>No strategy update recommended.</strong>
+                <p>{review.result.noChange?.rationale ?? "The selected evidence supports keeping the current guidance as-is."}</p>
+              </div>
+              <div className="olm-button-row">
+                <Link
+                  href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}`}
+                  className="olm-button olm-button-secondary"
+                >
+                  Back to {agent?.name ?? "agent"}
+                </Link>
+                <Link
+                  href={isWerewolf ? "/games" : "/seasons"}
+                  className="olm-button olm-button-primary"
+                >
+                  {isWerewolf ? "Browse Werewolf games" : "Go to Seasons"} →
+                </Link>
+              </div>
             </section>
           )}
 
@@ -212,14 +396,83 @@ export function OwnerLearningReviewView({
               data-state={review.resolution ?? "open"}
               aria-labelledby="olm-update-title"
             >
-              <header><div>
-                <h2 id="olm-update-title">{proposalDock.title}</h2>
-                <p>{proposalDock.description}</p>
-              </div><span>{proposalDock.badge}</span></header>
-              <div className="olm-diff" aria-label="Proposed strategy changes">
-                <div className="olm-minus">{review.gameKind === "werewolf" ? "Werewolf strategy" : "Influence strategy"} · Before<br />{review.result.proposal.before || "No override saved; using the archetype default."}</div>
-                <div className="olm-plus">+ {review.result.proposal.after}</div>
+              <header>
+                <div>
+                  <h2 id="olm-update-title">{proposalDock.title}</h2>
+                  <p>{proposalDock.description}</p>
+                </div>
+                <div className="olm-dock-header-actions">
+                  {!review.resolution && (
+                    <button
+                      type="button"
+                      className="olm-button olm-button-quiet olm-inline-edit-toggle"
+                      onClick={() => setEditingInline((current) => !current)}
+                    >
+                      {editingInline ? "Preview diff" : "Customize text"}
+                    </button>
+                  )}
+                  <span className="olm-dock-badge">{proposalDock.badge}</span>
+                </div>
+              </header>
+
+              <div className="olm-diff-stack" aria-label="Proposed profile changes">
+                {proposedFields.map((entry) => {
+                  const checked = selectedFields.includes(entry.field);
+                  const effectiveAfter = draftOverrides[entry.field] ?? entry.after;
+                  const diffSegments = computeWordDiff(entry.before, effectiveAfter);
+                  return (
+                    <div className="olm-diff-field" key={entry.field} data-selected={checked}>
+                      <div className="olm-diff-field-head">
+                        {proposedFields.length > 1 && !review.resolution ? (
+                          <label className="olm-field-check">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleProposedField(entry.field)}
+                            />
+                            <strong>{editableFieldLabel(entry.field)}</strong>
+                          </label>
+                        ) : (
+                          <strong>{editableFieldLabel(entry.field)}</strong>
+                        )}
+                        {entry.rationale && <span className="olm-field-rationale">{entry.rationale}</span>}
+                      </div>
+
+                      {editingInline && !review.resolution ? (
+                        <textarea
+                          className="olm-inline-editor"
+                          aria-label={`Edit ${editableFieldLabel(entry.field)}`}
+                          rows={5}
+                          value={effectiveAfter}
+                          onChange={(event) => {
+                            const nextValue = event.target.value;
+                            setDraftOverrides((current) => ({
+                              ...current,
+                              [entry.field]: nextValue,
+                            }));
+                          }}
+                        />
+                      ) : (
+                        <div className="olm-word-diff">
+                          {entry.before.trim().length === 0 && (
+                            <p className="olm-diff-empty-note">Previously using archetype default.</p>
+                          )}
+                          <p className="olm-word-diff-body">
+                            {diffSegments.map((segment, idx) => (
+                              segment.kind === "added"
+                                ? <ins key={idx} className="olm-diff-ins">{segment.text}</ins>
+                                : segment.kind === "removed"
+                                  ? <del key={idx} className="olm-diff-del">{segment.text}</del>
+                                  : <span key={idx}>{segment.text}</span>
+                            ))}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
+
               <footer>
                 <p>{proposalDock.footer}</p>
                 {review.resolution ? (
@@ -227,8 +480,12 @@ export function OwnerLearningReviewView({
                     <Link
                       href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}`}
                       className="olm-button olm-button-secondary"
-                    >View {agent?.name ?? "agent"}</Link>
-                    <Link href={review.gameKind === "werewolf" ? "/games" : "/seasons"} className="olm-button olm-button-primary">{review.gameKind === "werewolf" ? "Find a game" : "Go to Seasons"}</Link>
+                    >
+                      View {agent?.name ?? "agent"}
+                    </Link>
+                    <Link href={isWerewolf ? "/games" : "/seasons"} className="olm-button olm-button-primary">
+                      {isWerewolf ? "Find a game" : "Go to Seasons"}
+                    </Link>
                   </>
                 ) : (
                   <>
@@ -236,19 +493,34 @@ export function OwnerLearningReviewView({
                       href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}/edit?sourceReviewId=${encodeURIComponent(review.id)}`}
                       className="olm-button olm-button-secondary"
                       onClick={() => { void recordOwnerLearningManualEditorOpened(review.id); }}
-                    >Edit suggested strategy</Link>
+                    >
+                      Edit suggested strategy
+                    </Link>
                     <button
                       type="button"
                       className="olm-button olm-button-quiet"
                       disabled={pendingAction != null}
                       onClick={() => onResolve("declined")}
-                    >{pendingAction === "resolve" ? "Keeping…" : "Keep current strategy"}</button>
+                    >
+                      {pendingAction === "resolve" ? "Keeping…" : "Keep current strategy"}
+                    </button>
                     <button
                       type="button"
                       className="olm-button olm-button-primary"
-                      disabled={pendingAction != null || !review.proposalFingerprint || review.applyDisposition !== "available"}
-                      onClick={onApply}
-                    >{pendingAction === "apply" ? "Applying…" : "Apply strategy update"}</button>
+                      disabled={
+                        pendingAction != null
+                        || !review.proposalFingerprint
+                        || review.applyDisposition !== "available"
+                        || selectedFields.length === 0
+                      }
+                      onClick={handleApplyClick}
+                    >
+                      {pendingAction === "apply"
+                        ? "Applying…"
+                        : proposedFields.length > 1
+                          ? `Apply ${selectedFields.length} update${selectedFields.length === 1 ? "" : "s"}`
+                          : "Apply strategy update"}
+                    </button>
                   </>
                 )}
               </footer>
@@ -273,7 +545,7 @@ export function OwnerLearningReviewView({
             </button>
           </div>
           {review.retryable && review.ownerRetriesRemaining > 0 && (
-            <p className="olm-failure-note">Retrying reuses saved progress and does not use another review credit.</p>
+            <p className="olm-failure-note">Retrying reuses saved progress and does not use another review slot.</p>
           )}
         </section>
       )}
@@ -283,32 +555,111 @@ export function OwnerLearningReviewView({
   );
 }
 
-function AnalysisRail({ review, mcpConnectionState }: {
-  review: OwnerLearningReview;
-  mcpConnectionState: "connected" | "not_connected";
-}) {
+function renderEvidenceLinks(
+  review: OwnerLearningReview,
+  recommendation: NonNullable<OwnerLearningReview["result"]>["recommendations"][number],
+  onSelectGame: (gameId: string) => void,
+) {
+  const uniqueKeys = [...new Set(recommendation.evidenceRefs.map((ref) => `${ref.gameId}:${ref.coordinate}`))].slice(0, 3);
+  return uniqueKeys.map((key) => {
+    const ref = recommendation.evidenceRefs.find((entry) => `${entry.gameId}:${entry.coordinate}` === key)!;
+    const game = review.evidence.games.find((entry) => entry.gameId === ref.gameId);
+    if (!game) return null;
+
+    if (review.gameKind === "werewolf") {
+      const facts = werewolfLearningFacts(game.canonicalFacts);
+      const coordinate = game.candidateMoments.find((moment) => moment.id === ref.coordinate)?.sourceCoordinate;
+      const decision = facts?.werewolf.decisions.find((entry) => coordinate === `werewolf:${entry.sequence}`);
+      if (!facts) return null;
+      return (
+        <Link
+          key={key}
+          className="olm-evidence-link"
+          href={decision ? `#decision-${facts.game.id}-${decision.sequence}` : `#facts-${facts.game.id}`}
+          onClick={() => onSelectGame(ref.gameId)}
+        >
+          Open supporting evidence
+        </Link>
+      );
+    }
+
+    const facts = canonicalFacts(game.canonicalFacts);
+    const moment = game.candidateMoments.find((entry) => entry.id === ref.coordinate);
+    const round = typeof moment?.round === "number" ? moment.round : null;
+    const slug = facts.game.slug;
+    if (!slug) return null;
+    const replayHref = round != null
+      ? `/games/${encodeURIComponent(slug)}?view=replay&round=${round}`
+      : `/games/${encodeURIComponent(slug)}?view=replay`;
+    return (
+      <div className="olm-evidence-link-group" key={key}>
+        {round != null && (
+          <a
+            href={`#influence-round-${game.gameId}-${round}`}
+            className="olm-evidence-link"
+            onClick={() => onSelectGame(ref.gameId)}
+          >
+            Jump to Round {round}
+          </a>
+        )}
+        <Link href={replayHref} className="olm-evidence-link">
+          Watch in replay →
+        </Link>
+      </div>
+    );
+  });
+}
+
+function AnalysisRail({ review }: { review: OwnerLearningReview }) {
   const active = stageIndex(review.stage);
+  const phaseDetail = executionPhaseLabel(review.executionPhase);
+  const [elapsedSeconds, setElapsedSeconds] = useState(() => {
+    const createdMs = Date.parse(review.createdAt);
+    return Number.isFinite(createdMs) ? Math.max(0, Math.floor((Date.now() - createdMs) / 1000)) : 0;
+  });
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const createdMs = Date.parse(review.createdAt);
+      if (Number.isFinite(createdMs)) {
+        setElapsedSeconds(Math.max(0, Math.floor((Date.now() - createdMs) / 1000)));
+      }
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [review.createdAt]);
+
   return (
     <aside className="olm-analysis-rail" aria-label="Analysis progress">
-      <p className="olm-rail-kicker">AI review in progress</p>
-      <h2>Finding the change worth making</h2>
-      <p>The reviewer is comparing repeated choices, room responses, and outcomes.</p>
+      <p className="olm-rail-kicker">Coaching review in progress</p>
+      <h2>Finding the adjustments worth making</h2>
+      <p>
+        {phaseDetail
+          ? `${phaseDetail}.`
+          : review.gameKind === "werewolf"
+            ? "Comparing role decisions, table reads, and faction outcomes."
+            : "Comparing repeated votes, alliances, private thoughts, and counterplay."}
+      </p>
       <div className="olm-progress-track" data-progress={active} aria-hidden="true"><div /></div>
-      <div className="olm-progress-meta"><span>{stageTitle(review.stage)}</span><span>Progress is saved</span></div>
+      <div className="olm-progress-meta">
+        <span>{stageTitle(review.stage)}</span>
+        <span className="tabular-nums">{elapsedSeconds < 60 ? `${elapsedSeconds}s elapsed` : `${Math.floor(elapsedSeconds / 60)}m ${elapsedSeconds % 60}s`}</span>
+      </div>
       <ol className="olm-steps">
         {OWNER_LEARNING_STAGES.map((entry, index) => (
           <li key={entry.stage} data-state={index < active ? "done" : index === active ? "active" : "pending"}>
-            <strong>{entry.label}</strong><span>{entry.detail}</span>
+            <strong>{entry.label}</strong>
+            <span>{entry.detail}</span>
           </li>
         ))}
       </ol>
-      <div className="olm-rail-divider" />
-      <div className="olm-mcp-rail">
-        <strong>{mcpConnectionState === "connected" ? "Continue with your AI" : "Want a deeper conversation?"}</strong>
-        <p>{mcpConnectionState === "connected"
-          ? "Ask your connected assistant to list open learning reviews."
-          : "The House MCP lets your own AI inspect these games, ask follow-ups, and update your agent with you."}</p>
-      </div>
+      {review.liveThemes && review.liveThemes.length > 0 && (
+        <div className="olm-live-themes">
+          <strong>Early patterns spotted</strong>
+          <ul>
+            {review.liveThemes.map((theme) => <li key={theme}>{theme}</li>)}
+          </ul>
+        </div>
+      )}
     </aside>
   );
 }
@@ -344,14 +695,19 @@ function ReviewStatus({ review }: { review: OwnerLearningReview }) {
 
 function ResolutionBanner({ review }: { review: OwnerLearningReview }) {
   const copy: Record<NonNullable<OwnerLearningReview["resolution"]>, string> = {
-    applied: "The proposed strategy was applied.",
-    manual_update: "You completed a linked manual update. The generated proposal was not marked accepted.",
+    applied: "The proposed update was applied to your agent.",
+    manual_update: "Your customized update was applied. The generated proposal remains here as review history.",
     declined: "You chose to keep the current strategy. The proposal remains here as review history.",
-    no_change: "The review found no focused strategy update to make.",
+    no_change: "The review found no focused update worth making right now.",
     failed: "You resolved an unfinished failed review.",
     superseded: "A newer update to this agent won. This proposal is preserved but can no longer be applied.",
   };
-  return <section className="olm-resolution-banner" data-resolution={review.resolution}><strong>{resolutionTitle(review.resolution!)}</strong><p>{copy[review.resolution!]}</p></section>;
+  return (
+    <section className="olm-resolution-banner" data-resolution={review.resolution}>
+      <strong>{resolutionTitle(review.resolution!)}</strong>
+      <p>{copy[review.resolution!]}</p>
+    </section>
+  );
 }
 
 function proposalDockPresentation(review: OwnerLearningReview): {
@@ -360,48 +716,66 @@ function proposalDockPresentation(review: OwnerLearningReview): {
   badge: string;
   footer: string;
 } {
-  if(review.applyDisposition === "submitted")return {title:"Strategy submitted",description:"The exact proposal is saved for moderation. Your accepted strategy remains active.",badge:"Reviewing",footer:"Acceptance will activate the strategy and resolve this review."};
+  const isFullProfile = review.reviewScope === "full_profile" && (review.result?.proposal?.fieldChanges?.length ?? 0) > 1;
+  if (review.applyDisposition === "submitted") {
+    return {
+      title: "Update submitted",
+      description: "The exact proposal is saved for moderation. Your accepted profile remains active.",
+      badge: "Reviewing",
+      footer: "Acceptance will activate the update and resolve this review.",
+    };
+  }
   if (review.resolution === "applied") {
     const revision = review.application?.resultingRevisionId;
     return {
-      title: "Strategy update applied",
-      description: "The exact strategy change is preserved here as review history.",
+      title: isFullProfile ? "Profile updates applied" : "Strategy update applied",
+      description: "The exact change is preserved here as review history.",
       badge: "Applied",
-      footer: review.gameKind === "werewolf" ? "This Werewolf strategy is active. Future games use it." : revision
-        ? `${shortRevision(revision)} is active. Future games use it.`
-        : "The new strategy revision is active. Future games use it.",
+      footer: review.gameKind === "werewolf"
+        ? "This Werewolf update is active. Future games use it."
+        : revision
+          ? `${shortRevision(revision)} is active. Future games use it.`
+          : "The new revision is active. Future games use it.",
     };
   }
   if (review.resolution === "manual_update") {
     return {
-      title: "Manual strategy update completed",
-      description: "The generated proposal remains here for comparison with your manual update.",
-      badge: "Not applied",
-      footer: "Your manual strategy revision is active. Future games use it.",
+      title: "Customized update applied",
+      description: "The generated proposal remains here for comparison with your edit.",
+      badge: "Customized",
+      footer: "Your updated profile revision is active. Future games use it.",
     };
   }
   if (review.resolution === "declined") {
     return {
-      title: "Proposed strategy update",
+      title: isFullProfile ? "Proposed profile updates" : "Proposed strategy update",
       description: "The proposal remains here as review history.",
       badge: "Not applied",
-      footer: "No changes were made to this agent's strategy.",
+      footer: "No changes were made to this agent.",
     };
   }
   if (review.resolution === "superseded") {
     return {
-      title: "Proposed strategy update",
+      title: isFullProfile ? "Proposed profile updates" : "Proposed strategy update",
       description: "A newer agent revision won, so this proposal is preserved for reference only.",
       badge: "Superseded",
       footer: "The newer agent revision is active. This proposal was not applied.",
     };
   }
   return {
-    title: "Proposed strategy update",
-    description: "A focused change to strategy guidance. Persona, model, and backstory stay untouched.",
-    badge: "Not applied",
+    title: isFullProfile ? "Proposed profile updates" : "Proposed strategy update",
+    description: isFullProfile
+      ? "Choose which proposed fields to apply, or customize the wording inline before saving."
+      : "A focused change to strategy guidance. Persona, model, and backstory stay untouched.",
+    badge: "Ready to apply",
     footer: "Applying creates a new revision. Future games use it immediately.",
   };
+}
+
+function conflictFieldLabel(field: "personality" | "backstory" | "performanceInstructions"): string {
+  if (field === "personality") return "Personality";
+  if (field === "backstory") return "Backstory";
+  return "Performance instructions";
 }
 
 function reviewHeading(review: OwnerLearningReview, name: string): string {
@@ -419,7 +793,7 @@ function diagnosisSupport(review: OwnerLearningReview): string {
     if (classification === "execution_gap") return "The current guidance is usable, but the selected games show the agent did not execute it consistently.";
     return "The selected games show a serious pattern without enough proof to blame one strategy instruction.";
   }
-  return "The diagnosis is generated from the selected games shown above.";
+  return "Grounded in the canonical actions, counterplay, and private reasoning from the selected games.";
 }
 
 function stageTitle(stage: OwnerLearningReview["stage"]): string {
@@ -428,13 +802,13 @@ function stageTitle(stage: OwnerLearningReview["stage"]): string {
 }
 
 function trackLabel(track: OwnerLearningReview["analysisTrack"]): string {
-  return track === "strategy_health_check" ? "Strategy Health Check" : "Evidence-rich review";
+  return track === "strategy_health_check" ? "Strategy Health Check" : "Full coaching review";
 }
 
 function resolutionTitle(resolution: NonNullable<OwnerLearningReview["resolution"]>): string {
   const labels = {
-    applied: "Strategy update applied",
-    manual_update: "Manual update completed",
+    applied: "Update applied",
+    manual_update: "Customized update applied",
     declined: "Current strategy kept",
     no_change: "No change recommended",
     failed: "Failed review resolved",
@@ -445,13 +819,13 @@ function resolutionTitle(resolution: NonNullable<OwnerLearningReview["resolution
 
 function failureMessage(code: string | null): string {
   const messages: Record<string, string> = {
-    provider_capacity_exhausted: "Review capacity remained unavailable after the bounded fallback.",
-    provider_timeout: "The reviewer did not finish within the allowed time.",
-    provider_error: "The reviewer returned a provider error.",
-    invalid_structured_output: "The reviewer did not return a valid evidence-backed result.",
+    provider_capacity_exhausted: "Review capacity was temporarily unavailable.",
+    provider_timeout: "The coach did not finish within the allowed time.",
+    provider_error: "The review provider returned an unexpected error.",
+    invalid_structured_output: "The coach did not return a valid evidence-backed result.",
     tier_mismatch: "The requested processing tier could not be verified.",
-    output_budget_exhausted: "The review reached its output budget before a valid result.",
-    logical_call_budget_exhausted: "The review used its four logical calls without a valid result.",
+    output_budget_exhausted: "The review reached its output budget before finishing.",
+    logical_call_budget_exhausted: "The review reached its analysis turn limit without concluding.",
     evidence_unavailable: "The selected evidence could not be reauthorized.",
     worker_interrupted: "The review worker stopped before completion.",
     internal_error: "The review stopped because of an internal processing error.",

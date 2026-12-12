@@ -51,6 +51,22 @@ export async function finalizePublishedLearning(
     const resultingRevisionId = currentReviewIdentity(review.gameKind, after);
     if (!resultingRevisionId)
       throw new Error("Accepted strategy revision is unavailable");
+    const proposal = review.result?.proposal;
+    const proposedByField = new Map<string, string>();
+    if (proposal) {
+      if (proposal.fieldChanges?.length) {
+        for (const change of proposal.fieldChanges) {
+          proposedByField.set(change.field, change.after);
+        }
+      } else {
+        proposedByField.set(proposal.field, proposal.after);
+      }
+    }
+    const appliedFieldChanges = application.appliedFieldChanges ?? null;
+    const usedCustomOverride = appliedFieldChanges != null
+      && Object.entries(appliedFieldChanges).some(
+        ([field, change]) => change != null && proposedByField.has(field) && proposedByField.get(field) !== change.after,
+      );
     await tx
       .update(schema.agentLearningReviewApplications)
       .set({
@@ -61,7 +77,7 @@ export async function finalizePublishedLearning(
       .where(eq(schema.agentLearningReviewApplications.reviewId, review.id));
     await persistOwnerLearningResolution(tx, {
       review,
-      resolution: "applied",
+      resolution: usedCustomOverride ? "manual_update" : "applied",
       nowIso,
     });
     const event = createOwnerLearningEvent(

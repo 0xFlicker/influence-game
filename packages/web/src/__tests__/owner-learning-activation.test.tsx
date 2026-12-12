@@ -28,16 +28,16 @@ describe("owner learning activation", () => {
     );
 
     expect(subtle).toContain('data-variant="subtle"');
-    expect(subtle).toContain("1 review credit available");
-    expect(subtle).toContain("Open the recorded facts first");
+    expect(subtle).toContain("1 review ready");
+    expect(subtle).toContain("Inspect the recorded match facts first");
     expect(prominent).toContain('data-variant="prominent"');
     expect(prominent).toContain("Three-game pattern ready");
     expect(prominent).toContain("Review the pattern");
     expect(prominent).not.toContain("2 review credits");
   });
 
-  test("keeps the subtle dashboard entry after a prominent prompt is dismissed", () => {
-    const html = renderToStaticMarkup(
+  test("hides the banner completely once dismissed or after a completed review without 3 fresh games", () => {
+    const dismissed = renderToStaticMarkup(
       <OwnerLearningActivationView
         eligible={eligibleFixture({
           prompt: { threshold: 3, prominent: true, suppressedByDismissal: true },
@@ -45,11 +45,40 @@ describe("owner learning activation", () => {
         onDismiss={undefined}
       />,
     );
+    const postReviewQuiet = renderToStaticMarkup(
+      <OwnerLearningActivationView
+        eligible={eligibleFixture({
+          profiles: eligibleFixture().profiles.map((profile) => ({
+            ...profile,
+            freshGameCount: 0,
+            recommendedGameIds: [],
+            prompt: {
+              threshold: null,
+              prominent: false,
+              suppressedByDismissal: false,
+              shouldSurfaceBanner: false,
+              hasCompletedReviewOnRevision: true,
+              freshGamesUntilNextNudge: 3,
+            },
+          })),
+        })}
+      />,
+    );
 
-    expect(html).toContain('data-variant="subtle"');
-    expect(html).toContain("1 review credit available");
-    expect(html).toContain("Open game review");
-    expect(html).not.toContain("Not now");
+    expect(dismissed).toBe("");
+    expect(postReviewQuiet).toBe("");
+  });
+
+  test("matches contextGameId by either game UUID or slug for Influence game results", () => {
+    const html = renderToStaticMarkup(
+      <OwnerLearningActivationView
+        eligible={eligibleFixture()}
+        contextGameId="game-01"
+        onDismiss={() => undefined}
+      />,
+    );
+    expect(html).toContain("Review Atlas");
+    expect(html).toContain("Not now");
   });
 
   test("resumes the owner-wide singleton even from another agent context", () => {
@@ -70,18 +99,20 @@ describe("owner learning activation", () => {
 
     expect(html).toContain('data-variant="resume"');
     expect(html).toContain("Return to Atlas");
-    expect(html).toContain("One owner review stays open at a time");
+    expect(html).toContain("One review stays open at a time");
     expect(html).toContain("/dashboard/agents/agent-1/review/review-1");
     expect(html).not.toContain("Start");
   });
 
-  test("shows a purchase decision over one to three eligible current-revision games", () => {
-    const html = renderToStaticMarkup(
+  test("shows review scope selector and keeps model tier selector admin-only", () => {
+    const standardHtml = renderToStaticMarkup(
       <OwnerLearningEntryView
-        eligible={eligibleFixture()}
+        eligible={eligibleFixture({ canSelectModelTier: false })}
         agent={null}
         selectedProfileId="agent-1"
         selectedGameIds={["game-1", "game-3"]}
+        reviewScope="strategy_only"
+        modelTier="balanced"
         preflight={preflightFixture("evidence_rich")}
         preflightPending={false}
         preflightFailed={false}
@@ -89,19 +120,51 @@ describe("owner learning activation", () => {
         notice={null}
         onChangeProfile={() => undefined}
         onToggleGame={() => undefined}
+        onChangeReviewScope={() => undefined}
+        onChangeModelTier={() => undefined}
+        onStart={() => undefined}
+      />,
+    );
+    const adminHtml = renderToStaticMarkup(
+      <OwnerLearningEntryView
+        eligible={eligibleFixture({
+          canSelectModelTier: true,
+          modelTiers: [
+            { tier: "balanced", label: "Balanced", tagline: "Standard coaching", description: "Fast" },
+            { tier: "high_craft", label: "High-Craft", tagline: "Sharper synthesis", description: "Deeper" },
+            { tier: "flagship", label: "Flagship", tagline: "Maximum depth", description: "Deepest" },
+          ],
+        })}
+        agent={null}
+        selectedProfileId="agent-1"
+        selectedGameIds={["game-1", "game-3"]}
+        reviewScope="full_profile"
+        modelTier="high_craft"
+        preflight={preflightFixture("evidence_rich")}
+        preflightPending={false}
+        preflightFailed={false}
+        startPending={false}
+        notice={null}
+        onChangeProfile={() => undefined}
+        onToggleGame={() => undefined}
+        onChangeReviewScope={() => undefined}
+        onChangeModelTier={() => undefined}
         onStart={() => undefined}
       />,
     );
 
-    expect(html).toContain("Change agent");
-    expect(html).toContain("Choose 1–3 games");
-    expect(html).toContain("Start 2-game review");
-    expect(html).toContain("Previously analyzed");
-    expect(html).toContain("Starting uses your one review credit");
-    expect(html).not.toContain("review allowance");
-    expect(html).toContain("cannot be cancelled");
-    expect(html).toContain("Nothing changes until you approve an update");
-    expect(html).not.toContain("custom-game");
+    expect(standardHtml).toContain("Change agent");
+    expect(standardHtml).toContain("New games to review (choose 1–3)");
+    expect(standardHtml).toContain("Start 2-game review");
+    expect(standardHtml).toContain("Previously reviewed");
+    expect(standardHtml).toContain("Full profile");
+    expect(standardHtml).toContain("Nothing changes on your agent until you approve an update");
+    expect(standardHtml).not.toContain("Coach depth");
+    expect(standardHtml).not.toContain("custom-game");
+    expect(adminHtml).toContain("Coach depth");
+    expect(adminHtml).toContain("Balanced");
+    expect(adminHtml).toContain("High-Craft");
+    expect(adminHtml).toContain("Flagship");
   });
 
   test("shows evidence-loading activity with stable geometry reservations", () => {
@@ -178,7 +241,7 @@ describe("owner learning activation", () => {
     expect(ready).toContain('class="olm-decision-status"');
     expect(loading).toContain('aria-busy="true"');
     expect(loading).toContain("olm-button-icon olm-button-spinner animate-spin motion-reduce:animate-none");
-    expect(loading).toContain("Loading the accepted actions and counterplay first");
+    expect(loading).toContain("Loading accepted actions and counterplay first");
     expect(refreshing).toContain('aria-busy="true"');
     expect(refreshing).toContain("olm-button-spinner");
     expect(refreshing).toContain('class="olm-button olm-button-primary" disabled=""');
@@ -231,8 +294,8 @@ describe("owner learning activation", () => {
       />,
     );
 
-    expect(awaiting).toContain("More evidence is needed before strategic analysis");
-    expect(awaiting).toContain("cannot support a responsible strategy diagnosis");
+    expect(awaiting).toContain("More evidence is needed before coaching analysis");
+    expect(awaiting).toContain("cannot support a reliable strategy diagnosis");
     expect(awaiting).toContain("disabled");
     expect(health).toContain("Strategy Health Check");
     expect(health).toContain("observation, interpretation, and guidance distinct");
@@ -257,17 +320,17 @@ describe("owner learning activation", () => {
       preflightFixture("evidence_rich"),
     );
 
-    expect(generationUnavailable).toContain("Strategic review is temporarily unavailable");
-    expect(generationUnavailable).toContain("Your credit has not been used");
+    expect(generationUnavailable).toContain("Coaching review is temporarily unavailable");
+    expect(generationUnavailable).toContain("Your review slot was not used");
     expect(generationUnavailable).toContain("game-01");
     expect(rollingLimited).toContain("Your next review can start");
-    expect(rollingLimited).toContain("0 review credits");
+    expect(rollingLimited).toContain("Next review");
     expect(rollingLimited).not.toContain("review credit ready");
-    expect(rollingLimited).toContain("Your selected facts stay here");
+    expect(rollingLimited).toContain("Your recorded facts stay visible here");
     expect(rollingLimited).toContain("game-01");
   });
 
-  test("presents sysop access as unlimited instead of inventing a ready credit", () => {
+  test("presents unlimited access cleanly without exposing internal sysop jargon", () => {
     const eligible = eligibleFixture({
       credit: {
         mode: "unlimited",
@@ -283,11 +346,10 @@ describe("owner learning activation", () => {
     );
     const entry = renderEntry(eligible, preflightFixture("evidence_rich"));
 
-    expect(activation).toContain("Unlimited sysop reviews");
-    expect(activation).not.toContain("credit ready");
-    expect(entry).toContain("Unlimited sysop reviews");
-    expect(entry).toContain("Sysop testing is unlimited");
-    expect(entry).not.toContain("rolling allowance");
+    expect(activation).toContain("Coaching review ready");
+    expect(activation.toLowerCase()).not.toContain("sysop");
+    expect(entry).toContain("Unlimited reviews");
+    expect(entry.toLowerCase()).not.toContain("sysop");
     expect(entry).not.toContain("disabled");
   });
 });

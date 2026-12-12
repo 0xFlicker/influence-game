@@ -90,7 +90,13 @@ export class OwnerLearningMcpAdapter {
   }
 
   async start(ownerUserId: string, rawArgs: unknown) {
-    const args = strictArgs(rawArgs, ["agentProfileId", "gameIds", "idempotencyKey"]);
+    const args = strictArgs(rawArgs, [
+      "agentProfileId",
+      "gameIds",
+      "idempotencyKey",
+      "reviewScope",
+      "modelTier",
+    ]);
     const agentProfileId = requiredIdentifier(args.agentProfileId, "agentProfileId");
     const gameIds = parseOwnerLearningGameIds(args.gameIds);
     const idempotencyKey = parseOwnerLearningStartIdempotencyKey(args.idempotencyKey);
@@ -99,6 +105,8 @@ export class OwnerLearningMcpAdapter {
       agentProfileId,
       gameIds,
       idempotencyKey,
+      ...(args.reviewScope !== undefined ? { reviewScope: args.reviewScope } : {}),
+      ...(args.modelTier !== undefined ? { modelTier: args.modelTier } : {}),
     }, {
       generationEnabled: this.dependencies.generationEnabled,
       projector: this.dependencies.projector,
@@ -149,7 +157,7 @@ export class OwnerLearningMcpAdapter {
   }
 
   async apply(ownerUserId: string, rawArgs: unknown) {
-    const args = strictArgs(rawArgs, ["reviewId", "proposalFingerprint"]);
+    const args = strictArgs(rawArgs, ["reviewId", "proposalFingerprint", "selectedFields"]);
     const reviewId = requiredIdentifier(args.reviewId, "reviewId");
     const proposalFingerprint = requiredIdentifier(
       args.proposalFingerprint,
@@ -161,6 +169,7 @@ export class OwnerLearningMcpAdapter {
         ownerUserId,
         reviewId,
         proposalFingerprint,
+        ...(args.selectedFields !== undefined ? { selectedFields: args.selectedFields } : {}),
         now: this.now(),
       }),
     };
@@ -196,6 +205,20 @@ function toUntrustedResult(result: OwnerLearningReviewResult) {
     diagnosis: generatedText(result.diagnosis),
     analysisTrack: result.analysisTrack,
     strategyHealthClassification: result.strategyHealthClassification ?? null,
+    scorecard: (result.scorecard ?? []).map((entry) => ({
+      dimension: generatedText(entry.dimension),
+      rating: entry.rating,
+      summary: generatedText(entry.summary),
+    })),
+    strengths: (result.strengths ?? []).map((strength) => ({
+      title: generatedText(strength.title),
+      summary: generatedText(strength.summary),
+      evidenceRefs: strength.evidenceRefs,
+    })),
+    profileConflicts: (result.profileConflicts ?? []).map((conflict) => ({
+      field: conflict.field,
+      summary: generatedText(conflict.summary),
+    })),
     recommendations: result.recommendations.map((recommendation) => ({
       id: recommendation.id ?? null,
       title: generatedText(recommendation.title),
@@ -222,6 +245,14 @@ function toUntrustedResult(result: OwnerLearningReviewResult) {
           field: result.proposal.field,
           before: result.proposal.before,
           after: generatedText(result.proposal.after),
+          fieldChanges: result.proposal.fieldChanges
+            ? result.proposal.fieldChanges.map((change) => ({
+                field: change.field,
+                before: change.before,
+                after: generatedText(change.after),
+                rationale: change.rationale ? generatedText(change.rationale) : null,
+              }))
+            : null,
         }
       : null,
     noChange: result.noChange

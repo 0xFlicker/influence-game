@@ -218,6 +218,7 @@ export function estimateProviderUsageForSnapshot(input: {
 export function priceOwnerLearningTokenReceipt(input: {
   effectiveTier: string;
   tokenReceipt: OwnerLearningTokenReceipt;
+  modelId?: string;
   now?: Date;
 }): OwnerLearningCallCostReceipt {
   if (
@@ -252,10 +253,11 @@ export function priceOwnerLearningTokenReceipt(input: {
     callCount: 1,
     emptyResponses: 0,
   };
+  const modelId = input.modelId?.trim() || "gpt-6.1-terra";
   const flex = input.effectiveTier === "flex";
   const estimatedCostUsd = flex
-    ? estimateTierAwareOpenAICost({ flex: usage }, "gpt-5.6-luna")?.totalCost
-    : estimateCostForKnownModel(usage, "gpt-5.6-luna")?.totalCost;
+    ? estimateTierAwareOpenAICost({ flex: usage }, modelId)?.totalCost
+    : estimateCostForKnownModel(usage, modelId)?.totalCost;
   if (estimatedCostUsd == null) return { costSource: "unavailable" };
   return {
     costSource: "estimated",

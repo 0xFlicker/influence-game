@@ -137,7 +137,7 @@ describe("owner learning evidence", () => {
     // Locks the optimized incremental packer to the exact retained output of
     // the original full-request estimator for this three-game stress case.
     expect(sha256StableJson(first.input)).toBe(
-      "sha256:f803b0c0ac3b9fd9407b8bf014517f257930ef857ecde0525d1ee05bab06b844",
+      "sha256:e993dfd6e1794b1fc36475a4baad325d3b65e9a971d3278f901233475327aaa6",
     );
     const serialized = JSON.stringify(first.input);
     expect(serialized).not.toContain("olm_");

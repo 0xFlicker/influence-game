@@ -380,6 +380,98 @@ describe("owner learning REST routes", () => {
       .from(schema.agentLearningReviews).where(eq(schema.agentLearningReviews.id, reviewId)))[0]!.resolution)
       .toBeNull();
   });
+
+  test("supports per-profile prompt dismissal, model tier gating, and agent review history", async () => {
+    const db = await setupTestDB();
+    const fixture = await insertPlayedOwnerLearningAgent(db);
+    const otherFixture = await insertPlayedOwnerLearningAgent(db, {
+      ownerUserId: fixture.ownerUserId,
+    });
+    const token = await createSessionToken(fixture.ownerUserId);
+    const app = new Hono().route("/", createOwnerLearningRoutes(db, {
+      generationEnabled: true,
+      projector: projectorFor(fixture),
+      now: () => new Date("2026-08-04T03:00:00.000Z"),
+    }));
+
+    // Per-profile dismissal hides only the dismissed agent profile.
+    const dismissRes = await app.request(
+      "/api/agent-learning/prompts/dismiss",
+      jsonPost(token, { agentProfileId: fixture.agentProfileId, gameKind: "influence" }),
+    );
+    expect(dismissRes.status).toBe(200);
+    const eligibleRes = await app.request("/api/agent-learning/eligible-inputs", authGet(token));
+    const eligible = await eligibleRes.json() as {
+      canSelectModelTier: boolean;
+      profiles: Array<{
+        agentProfileId: string;
+        prompt: { suppressedByDismissal: boolean; shouldSurfaceBanner: boolean };
+      }>;
+    };
+    expect(eligible.canSelectModelTier).toBe(false);
+    expect(eligible.profiles.find((p) => p.agentProfileId === fixture.agentProfileId)?.prompt)
+      .toMatchObject({ suppressedByDismissal: true, shouldSurfaceBanner: false });
+    expect(eligible.profiles.find((p) => p.agentProfileId === otherFixture.agentProfileId)?.prompt)
+      .toMatchObject({ suppressedByDismissal: false, shouldSurfaceBanner: true });
+
+    // Non-admin requesting high_craft tier gets 403.
+    const forbiddenTier = await app.request(
+      "/api/agent-learning/reviews",
+      jsonPost(token, {
+        agentProfileId: fixture.agentProfileId,
+        gameIds: [fixture.gameId],
+        idempotencyKey: "route-forbidden-tier",
+        modelTier: "high_craft",
+      }),
+    );
+    expect(forbiddenTier.status).toBe(403);
+    expect(await forbiddenTier.json()).toMatchObject({ code: "model_tier_forbidden" });
+
+    // Start a full_profile balanced review and verify history endpoint.
+    const started = await app.request(
+      "/api/agent-learning/reviews",
+      jsonPost(token, {
+        agentProfileId: fixture.agentProfileId,
+        gameIds: [fixture.gameId],
+        idempotencyKey: "route-history-test",
+        reviewScope: "full_profile",
+      }),
+    );
+    expect(started.status).toBe(200);
+    const { reviewId } = await started.json() as { reviewId: string };
+    await db.update(schema.agentLearningReviews).set(await storeFields({
+      analysisStatus: "no_change",
+      stage: "complete",
+      resolution: "no_change",
+      completedAt: "2026-08-04T03:05:00.000Z",
+      resolvedAt: "2026-08-04T03:05:00.000Z",
+      result: {
+        diagnosis: "Clean execution with strong late-game reads.",
+        analysisTrack: "evidence_rich",
+        scorecard: [{ dimension: "Coalition read", rating: "strong", summary: "Read votes well." }],
+        strengths: [],
+        profileConflicts: [],
+        recommendations: [],
+        noChange: { rationale: "Keep current strategy." },
+      },
+    }, { checkpoint: "json-gzip", result: "json-gzip" })).where(eq(schema.agentLearningReviews.id, reviewId));
+
+    const historyRes = await app.request(
+      `/api/agent-learning/agents/${fixture.agentProfileId}/history`,
+      authGet(token),
+    );
+    expect(historyRes.status).toBe(200);
+    const historyBody = await historyRes.json() as {
+      reviews: Array<{ id: string; reviewScope: string; modelTier: string; resolution: string }>;
+    };
+    expect(historyBody.reviews).toHaveLength(1);
+    expect(historyBody.reviews[0]).toMatchObject({
+      id: reviewId,
+      reviewScope: "full_profile",
+      modelTier: "balanced",
+      resolution: "no_change",
+    });
+  });
 });
 
 function projectorFor(

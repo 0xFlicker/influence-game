@@ -109,21 +109,29 @@ export function AgentEditContent({
   }
 
   const proposal = review?.result?.proposal;
+  const strategyProposal = proposal
+    ? (proposal.field === "strategyStyle" || proposal.field === "werewolfStrategyStyle"
+      ? { field: proposal.field, before: proposal.before, after: proposal.after }
+      : proposal.fieldChanges?.find(
+          (entry): entry is { field: "strategyStyle" | "werewolfStrategyStyle"; before: string; after: string } =>
+            entry.field === "strategyStyle" || entry.field === "werewolfStrategyStyle",
+        ) ?? null)
+    : null;
   const reviewInvalid = Boolean(
     sourceReviewId &&
       (!review ||
         review.agentProfileId !== agentId ||
         review.resolution ||
-        !proposal ||
+        !strategyProposal ||
         review.applyDisposition !== "available" ||
-        normalized(agent?.[proposal.field]) !== normalized(proposal.before)),
+        normalized(agent?.[strategyProposal.field]) !== normalized(strategyProposal.before)),
   );
   const strategyComparison: StrategyComparison | undefined = agent
-    ? proposal && !reviewInvalid
+    ? strategyProposal && !reviewInvalid
       ? {
-          field: proposal.field,
-          baseline: proposal.before,
-          initialWorking: proposal.after,
+          field: strategyProposal.field,
+          baseline: strategyProposal.before,
+          initialWorking: strategyProposal.after,
           baselineLabel: "Review baseline",
           requireChange: true,
         }

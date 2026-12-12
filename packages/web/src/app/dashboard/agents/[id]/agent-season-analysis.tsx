@@ -15,6 +15,7 @@ import {
   type SeasonIdentity,
 } from "@/lib/api";
 import { OwnerLearningActivation } from "./review/owner-learning-activation";
+import { OwnerLearningHistory } from "./review/owner-learning-history";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 
 export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; awards?: ReactNode }) {
@@ -128,6 +129,8 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
       <div className="mt-6">
         <OwnerLearningActivation enabled contextAgentId={agentId} />
       </div>
+
+      <OwnerLearningHistory agentId={agentId} agentName={agent?.name} />
 
       {error && <p className="mt-5 rounded-lg border border-red-400/30 bg-red-400/10 px-4 py-3 text-sm text-red-300">{error}</p>}
       {loading ? (

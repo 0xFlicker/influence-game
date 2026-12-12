@@ -97,8 +97,8 @@ describe("owner learning provider", () => {
     expect(diagnostics).toEqual([{
       reviewId: "review-1",
       callOrdinal: 2,
-      model: "gpt-6-luna",
-      requestedTier: "flex",
+      model: "gpt-6.1-terra",
+      requestedTier: "auto",
       status: 400,
     }]);
     const serializedDiagnostics = JSON.stringify(diagnostics);
@@ -157,8 +157,8 @@ describe("owner learning provider", () => {
       JSON.stringify({
         reviewId: "review-default-log",
         callOrdinal: 3,
-        model: "gpt-6-luna",
-        requestedTier: "flex",
+        model: "gpt-6.1-terra",
+        requestedTier: "auto",
         status: 400,
       }),
     ]]);
@@ -209,8 +209,8 @@ describe("owner learning provider", () => {
     expect(diagnostics).toEqual([{
       reviewId: "review-safe",
       callOrdinal: 4,
-      model: "gpt-6-luna",
-      requestedTier: "flex",
+      model: "gpt-6.1-terra",
+      requestedTier: "auto",
       status: 400,
     }]);
     expect(JSON.stringify(diagnostics)).not.toContain("PRIVATE_SAFE_SHAPED_");
@@ -402,6 +402,7 @@ describe("owner learning provider", () => {
       await provider.invoke({
         input: { evidence: "FLEX_CAPTURE_SENTINEL" },
         responseSchema: { type: "object" },
+        serviceTier: "flex",
         observer: {
           async onDispatchIntent() {},
           async onTerminalOutcome(event) {
@@ -436,7 +437,7 @@ describe("owner learning provider", () => {
     });
   });
 
-  test("pins Luna, low reasoning, no storage, strict output, and the inclusive output ceiling", async () => {
+  test("pins Balanced gpt-6.1-terra, medium reasoning, standard tier, no storage, strict output, and the inclusive output ceiling", async () => {
     let requestBody: Record<string, unknown> | null = null;
     const provider = createOwnerLearningOpenAIProvider({
       apiKey: "sk-test",
@@ -446,9 +447,9 @@ describe("owner learning provider", () => {
           id: "resp-test",
           object: "response",
           created_at: 1,
-          model: "gpt-6-luna",
+          model: "gpt-6.1-terra",
           status: "completed",
-          service_tier: "flex",
+          service_tier: "auto",
           output: [{
             id: "msg-test",
             type: "message",
@@ -482,24 +483,24 @@ describe("owner learning provider", () => {
       resumeTransport: {
         flex429Count: 0,
         nextTransportOrdinal: 1,
-        nextTier: "flex",
+        nextTier: "auto",
         initialBackoffMs: 0,
       },
     });
 
     expect(requestBody).toMatchObject({
-      model: "gpt-6-luna",
+      model: "gpt-6.1-terra",
       store: false,
-      service_tier: "flex",
-      max_output_tokens: 8_000,
-      reasoning: { effort: "low" },
+      service_tier: "auto",
+      max_output_tokens: 12_000,
+      reasoning: { effort: "medium" },
       text: { format: { type: "json_schema", strict: true } },
     });
     expect(decodeOwnerLearningProviderOutput(response)).toEqual({
       provisionalThemes: [],
       selectedMomentHandles: [],
     });
-    expect(response.effectiveTier).toBe("flex");
+    expect(response.effectiveTier).toBe("auto");
     expect(response.tokenReceipt).toEqual({
       inputTokens: 1_000,
       cachedInputTokens: 200,

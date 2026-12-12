@@ -35,6 +35,7 @@ export type AsyncJobKind =
   | "agent_visual_update"
   | "avatar_generation"
   | "owner_learning_review"
+  | "owner_learning_evidence_prewarm"
   | "provider_evidence_outbox"
   | "owner_learning_failure_outbox"
   | "discord_role_sync"
@@ -636,30 +637,21 @@ export function fireAndForgetAsyncJob(
   } = {},
 ): void {
   const env = options.env ?? process.env;
-  const fargateQueueUrl = kind === "owner_learning_review" ? configuredGameLaunchQueueUrl(env) : null;
   const asyncQueueUrl = configuredAsyncJobsQueueUrl(env);
-  const queueUrl = fargateQueueUrl ?? asyncQueueUrl;
-  if (!queueUrl) return;
+  if (!asyncQueueUrl) return;
 
   const clampedDelay = Math.max(0, Math.min(900, Math.ceil(options.delaySeconds ?? 0)));
-  const body = fargateQueueUrl
-    ? JSON.stringify({
-        schema: "house.fargate-job.v1",
-        jobKind: kind,
-        targetId,
-        requestedAt: new Date().toISOString(),
-      })
-    : JSON.stringify({
-        schema: "house.async-job.v1",
-        kind,
-        targetId,
-        ...(options.payload ? { payload: options.payload } : {}),
-        requestedAt: new Date().toISOString(),
-      });
+  const body = JSON.stringify({
+    schema: "house.async-job.v1",
+    kind,
+    targetId,
+    ...(options.payload ? { payload: options.payload } : {}),
+    requestedAt: new Date().toISOString(),
+  });
 
   const execute = () =>
     sendWithRetryOrPersist(
-      { queueUrl, delaySeconds: clampedDelay, body },
+      { queueUrl: asyncQueueUrl, delaySeconds: clampedDelay, body },
       "Async job SQS wakeup",
       { kind, targetId },
       env,

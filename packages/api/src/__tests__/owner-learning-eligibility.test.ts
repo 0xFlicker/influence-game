@@ -294,6 +294,168 @@ async function insertEligibilityFixture(db: DrizzleDB): Promise<{
   };
 }
 
+describe("owner learning post-review watermark and per-profile nudges", () => {
+  test("does not re-nudge or backfill older unreviewed games after a no_change review until 3 new games finish", async () => {
+    const db = await setupTestDB();
+    const ownerUserId = randomUUID();
+    const agentProfileId = randomUUID();
+    const revisionId = randomUUID();
+    await db.insert(schema.users).values({ id: ownerUserId });
+    await db.insert(schema.agentProfiles).values({
+      id: agentProfileId,
+      userId: ownerUserId,
+      name: "Watermark Agent",
+      personality: "Steady",
+      strategyStyle: "Play patient coalitions.",
+    });
+    await db.insert(schema.agentRevisions).values(await storeFields({
+      id: revisionId,
+      agentProfileId,
+      ordinal: 1,
+      trigger: "profile_create",
+      magnitude: "initial",
+      fingerprint: `sha256:${revisionId}`,
+      behaviorSnapshot: {},
+      effectiveRuntimeSnapshot: {},
+      revisionPolicyVersion: "agent-revision-v2",
+    }, { behaviorSnapshot: "json-gzip", effectiveRuntimeSnapshot: "json-gzip" }));
+    await db.update(schema.agentProfiles).set({ currentRevisionId: revisionId })
+      .where(eq(schema.agentProfiles.id, agentProfileId));
+
+    // 5 games on the same revision: 2 older unreviewed, 3 newer reviewed in a no_change review.
+    const older1 = await insertCompletedSeat(db, {
+      ownerUserId,
+      agentProfileId,
+      revisionId,
+      trackType: "free",
+      completedAt: "2026-08-01T01:00:00.000Z",
+    });
+    const older2 = await insertCompletedSeat(db, {
+      ownerUserId,
+      agentProfileId,
+      revisionId,
+      trackType: "free",
+      completedAt: "2026-08-02T01:00:00.000Z",
+    });
+    const newer1 = await insertCompletedSeat(db, {
+      ownerUserId,
+      agentProfileId,
+      revisionId,
+      trackType: "free",
+      completedAt: "2026-08-03T01:00:00.000Z",
+    });
+    const newer2 = await insertCompletedSeat(db, {
+      ownerUserId,
+      agentProfileId,
+      revisionId,
+      trackType: "free",
+      completedAt: "2026-08-04T01:00:00.000Z",
+    });
+    const newer3 = await insertCompletedSeat(db, {
+      ownerUserId,
+      agentProfileId,
+      revisionId,
+      trackType: "free",
+      completedAt: "2026-08-05T01:00:00.000Z",
+    });
+
+    const reviewId = randomUUID();
+    await db.insert(schema.agentLearningReviews).values(await storeFields({
+      id: reviewId,
+      ownerUserId,
+      agentProfileId,
+      reviewedRevisionId: revisionId,
+      selectedGameFingerprint: "sha256:three-newer",
+      startIdempotencyKey: "watermark-no-change",
+      eligibilityPolicyVersion: "owner-learning-eligibility-v4",
+      evidenceVersion: "owner-learning-evidence-v3",
+      reviewerVersion: "owner-learning-reviewer-v2",
+      promptVersion: "owner-learning-prompt-v4",
+      schemaVersion: "owner-learning-result-v4",
+      providerPolicyVersion: "owner-learning-standard-v5",
+      selectedModel: "openai:gpt-6.1-terra",
+      analysisTrack: "evidence_rich",
+      analysisStatus: "no_change",
+      stage: "complete",
+      result: {
+        diagnosis: "Solid play across the latest three games.",
+        analysisTrack: "evidence_rich",
+        recommendations: [],
+        noChange: { rationale: "Keep the current strategy." },
+      },
+      resolution: "no_change",
+      completedAt: "2026-08-05T02:00:00.000Z",
+      resolvedAt: "2026-08-05T02:00:00.000Z",
+    }, { checkpoint: "json-gzip", result: "json-gzip" }));
+    await db.insert(schema.agentLearningReviewGames).values([
+      { reviewId, gameId: newer1.gameId, position: 1 },
+      { reviewId, gameId: newer2.gameId, position: 2 },
+      { reviewId, gameId: newer3.gameId, position: 3 },
+    ]);
+
+    const afterReview = await getOwnerLearningEligibleInputs(db, {
+      ownerUserId,
+      now: new Date("2026-08-05T03:00:00.000Z"),
+    });
+    const profileAfter = afterReview.profiles[0]!;
+    expect(profileAfter.qualifyingGameCount).toBe(5);
+    expect(profileAfter.freshGameCount).toBe(0);
+    expect(profileAfter.recommendedGameIds).toEqual([]);
+    expect(profileAfter.prompt.shouldSurfaceBanner).toBe(false);
+    expect(profileAfter.prompt.hasCompletedReviewOnRevision).toBe(true);
+    expect(profileAfter.prompt.freshGamesUntilNextNudge).toBe(3);
+    expect(afterReview.prompt.prominent).toBe(false);
+    expect(profileAfter.games.find((g) => g.gameId === older1.gameId)?.olderThanLastReview).toBe(true);
+    expect(profileAfter.games.find((g) => g.gameId === older2.gameId)?.olderThanLastReview).toBe(true);
+
+    // 1 and 2 new games stay quiet on banners, while freshGameCount increments.
+    const fresh1 = await insertCompletedSeat(db, {
+      ownerUserId,
+      agentProfileId,
+      revisionId,
+      trackType: "free",
+      completedAt: "2026-08-06T01:00:00.000Z",
+    });
+    const fresh2 = await insertCompletedSeat(db, {
+      ownerUserId,
+      agentProfileId,
+      revisionId,
+      trackType: "free",
+      completedAt: "2026-08-07T01:00:00.000Z",
+    });
+    const afterTwoNew = await getOwnerLearningEligibleInputs(db, {
+      ownerUserId,
+      now: new Date("2026-08-07T02:00:00.000Z"),
+    });
+    expect(afterTwoNew.profiles[0]!.freshGameCount).toBe(2);
+    expect(afterTwoNew.profiles[0]!.recommendedGameIds).toEqual([fresh2.gameId, fresh1.gameId]);
+    expect(afterTwoNew.profiles[0]!.prompt.shouldSurfaceBanner).toBe(false);
+    expect(afterTwoNew.profiles[0]!.prompt.freshGamesUntilNextNudge).toBe(1);
+
+    // 3rd brand-new game re-enables the 3-game pattern nudge.
+    const fresh3 = await insertCompletedSeat(db, {
+      ownerUserId,
+      agentProfileId,
+      revisionId,
+      trackType: "free",
+      completedAt: "2026-08-08T01:00:00.000Z",
+    });
+    const afterThreeNew = await getOwnerLearningEligibleInputs(db, {
+      ownerUserId,
+      now: new Date("2026-08-08T02:00:00.000Z"),
+    });
+    expect(afterThreeNew.profiles[0]!.freshGameCount).toBe(3);
+    expect(afterThreeNew.profiles[0]!.recommendedGameIds).toEqual([
+      fresh3.gameId,
+      fresh2.gameId,
+      fresh1.gameId,
+    ]);
+    expect(afterThreeNew.profiles[0]!.prompt.shouldSurfaceBanner).toBe(true);
+    expect(afterThreeNew.profiles[0]!.prompt.prominent).toBe(true);
+    expect(afterThreeNew.profiles[0]!.prompt.threshold).toBe(3);
+  });
+});
+
 async function insertCompletedSeat(
   db: DrizzleDB,
   input: {

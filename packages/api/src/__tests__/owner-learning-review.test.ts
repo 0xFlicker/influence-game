@@ -283,41 +283,69 @@ describe("owner learning review start", () => {
     expect(await db.select().from(schema.agentLearningReviewGames)).toHaveLength(1);
   });
 
-  test("rolls back admission when evidence changes after the read-only preflight", async () => {
+  test("fast-starts without running synchronous projection and lets the worker prepare evidence", async () => {
     const db = await setupTestDB();
     const fixture = await insertPlayedOwnerLearningAgent(db);
     await db.delete(schema.agentLearningGameEvidence);
-    let projectionCount = 0;
-    const projector: OwnerLearningEvidenceProjector = async (_db, selection) => {
-      projectionCount += 1;
-      const projection = fakeOwnerLearningProjection(
-        selection,
-        new Map([[fixture.gameId, fixture.gameEvidenceId]]),
-      );
-      return {
-        ...projection,
-        games: projection.games.map((game) => ({
-          ...game,
-          sourceHash: `sha256:source-${projectionCount}:${game.gameId}`,
-        })),
-      };
-    };
+
+    const started = await startOwnerLearningReview(db, {
+      ownerUserId: fixture.ownerUserId,
+      agentProfileId: fixture.agentProfileId,
+      gameIds: [fixture.gameId],
+      idempotencyKey: "fast-start-no-sync-projection",
+    }, {
+      now: new Date("2026-08-04T03:00:00.000Z"),
+    });
+
+    expect(started.status).toBe("started");
+    expect(started.reviewId).not.toBeNull();
+    const [review] = await loadPayloads(db.select().from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, started.reviewId!)));
+    expect(review?.stage).toBe("preparing_evidence");
+    expect(review?.reviewScope).toBe("strategy_only");
+    expect(review?.modelTier).toBe("balanced");
+    expect(review?.selectedModel).toBe("openai:gpt-6.1-terra");
+    const [link] = await db.select().from(schema.agentLearningReviewGames)
+      .where(eq(schema.agentLearningReviewGames.reviewId, started.reviewId!));
+    expect(link?.gameEvidenceId).toBeNull();
+    expect(await loadPayloads(db.select().from(schema.agentLearningGameEvidence))).toEqual([]);
+  });
+
+  test("restricts non-balanced model tiers to admins/sysops and supports full_profile scope", async () => {
+    const db = await setupTestDB();
+    const fixture = await insertPlayedOwnerLearningAgent(db);
+    const projector: OwnerLearningEvidenceProjector = async (_db, selection) =>
+      fakeOwnerLearningProjection(selection, new Map([[fixture.gameId, fixture.gameEvidenceId]]));
 
     await expect(startOwnerLearningReview(db, {
       ownerUserId: fixture.ownerUserId,
       agentProfileId: fixture.agentProfileId,
       gameIds: [fixture.gameId],
-      idempotencyKey: "source-race",
+      idempotencyKey: "non-admin-tier",
+      modelTier: "high_craft",
     }, {
       projector,
       now: new Date("2026-08-04T03:00:00.000Z"),
-    })).rejects.toThrow("Owner learning evidence changed after preflight");
+    })).rejects.toMatchObject({ code: "model_tier_forbidden", statusCode: 403 });
 
-    expect(projectionCount).toBe(2);
-    expect(await loadPayloads(db.select().from(schema.agentLearningGameEvidence))).toEqual([]);
-    expect(await db.select().from(schema.agentLearningReviewEntitlements)).toEqual([]);
-    expect(await loadPayloads(db.select().from(schema.agentLearningReviews))).toEqual([]);
-    expect(await db.select().from(schema.agentLearningReviewGames)).toEqual([]);
+    await grantSysop(db, fixture.ownerUserId);
+    const adminStarted = await startOwnerLearningReview(db, {
+      ownerUserId: fixture.ownerUserId,
+      agentProfileId: fixture.agentProfileId,
+      gameIds: [fixture.gameId],
+      idempotencyKey: "admin-flagship-full-profile",
+      reviewScope: "full_profile",
+      modelTier: "flagship",
+    }, {
+      projector,
+      now: new Date("2026-08-04T03:00:00.000Z"),
+    });
+    expect(adminStarted.status).toBe("started");
+    const [review] = await loadPayloads(db.select().from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, adminStarted.reviewId!)));
+    expect(review?.reviewScope).toBe("full_profile");
+    expect(review?.modelTier).toBe("flagship");
+    expect(review?.selectedModel).toBe("openai:gpt-6.2-astra");
   });
 
   test("starts a review from a game-effective runtime variant while reviewing the active strategy", async () => {

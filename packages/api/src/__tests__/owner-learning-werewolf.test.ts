@@ -18,6 +18,7 @@ import { fingerprintOwnerLearningValue } from "../services/owner-learning-contra
 
 const noChange = { provisionalThemes: [], selectedMomentHandles: [], findings: [], finalResult: {
   diagnosis: "Available evidence does not establish a strategic defect. Faction outcome alone cannot grade a decision.", analysisTrack: "evidence_rich", strategyHealthClassification: null,
+  scorecard: [], strengths: [], profileConflicts: [],
   recommendations: [], proposal: null, noChange: { rationale: "Gather more evidence before changing this strategy." },
 } };
 
@@ -65,17 +66,17 @@ describe("Werewolf House owner learning", () => {
     await db.update(schema.werewolfTurns).set({ observationHash: "tampered" }).where(eq(schema.werewolfTurns.gameId, f.game.id));
     await expect(projectOwnerLearningEvidence(db, selection, { instructions: "Test" })).rejects.toThrow("integrity");
   });
-  test("runs the shared durable worker on gpt-6-luna without forcing a strategy defect", async () => {
+  test("runs the shared durable worker on gpt-6.1-terra without forcing a strategy defect", async () => {
     const db = await setupTestDB(); const f = await playedWerewolfReview(db);
     const started = await startOwnerLearningReview(db, { ownerUserId: f.ownerUserId, agentProfileId: f.villager.agentProfileId!, gameIds: [f.game.id], idempotencyKey: "wolf-worker" });
     expect(started.status).toBe("started");
     const claim = await claimOwnerLearningReview(db);
-    expect(claim).not.toBeNull(); expect(OWNER_LEARNING_MODEL).toBe("openai:gpt-6-luna");
+    expect(claim).not.toBeNull(); expect(OWNER_LEARNING_MODEL).toBe("openai:gpt-6.1-terra");
     await runClaimedOwnerLearningReview(db, claim!, { provider: { async invoke(request) {
       expect(request.input.gameKind).toBe("werewolf");
-      await request.observer.onDispatchIntent({ transportOrdinal: 1, attemptedTier: "flex", dispatchedAtMs: Date.now() });
-      await request.observer.onTerminalOutcome({ transportOrdinal: 1, attemptedTier: "flex", httpStatus: 200, latencyMs: 1, completedAtMs: Date.now() });
-      return { output: noChange, effectiveTier: "flex", providerResponseId: "test-wolf", tokenReceipt: { inputTokens: 1000, cachedInputTokens: 0, totalOutputTokens: 100, reasoningTokens: 0 }, costReceipt: { costSource: "estimated", estimatedCostMicrousd: 0, pricingSourceId: "test", rateCardVersion: "test", pricedAt: new Date().toISOString() } };
+      await request.observer.onDispatchIntent({ transportOrdinal: 1, attemptedTier: "auto", dispatchedAtMs: Date.now() });
+      await request.observer.onTerminalOutcome({ transportOrdinal: 1, attemptedTier: "auto", httpStatus: 200, latencyMs: 1, completedAtMs: Date.now() });
+      return { output: noChange, effectiveTier: "auto", providerResponseId: "test-wolf", tokenReceipt: { inputTokens: 1000, cachedInputTokens: 0, totalOutputTokens: 100, reasoningTokens: 0 }, costReceipt: { costSource: "estimated", estimatedCostMicrousd: 0, pricingSourceId: "test", rateCardVersion: "test", pricedAt: new Date().toISOString() } };
     } } });
     const review = await getOwnedOwnerLearningReview(db, { ownerUserId: f.ownerUserId, reviewId: started.reviewId! });
     expect(review.gameKind).toBe("werewolf"); expect(review.analysisStatus).toBe("no_change");

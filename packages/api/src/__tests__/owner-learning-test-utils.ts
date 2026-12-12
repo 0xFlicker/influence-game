@@ -2,9 +2,11 @@ import { storeFields, Hydrated, loadPayloads } from "../services/payload-storage
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
-import type {
-  OwnerLearningExecutionPhase,
-  OwnerLearningSafeFailureCode,
+import {
+  OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION,
+  OWNER_LEARNING_EVIDENCE_VERSION,
+  type OwnerLearningExecutionPhase,
+  type OwnerLearningSafeFailureCode,
 } from "../services/owner-learning-contracts.js";
 import type {
   OwnerLearningEvidenceProjection,
@@ -112,8 +114,8 @@ export async function insertPlayedOwnerLearningAgent(
     agentProfileId,
     analyticalRevisionId: revisionId,
     gameId,
-    evidenceVersion: "owner-learning-evidence-v2",
-    eligibilityPolicyVersion: "owner-learning-eligibility-v1",
+    evidenceVersion: OWNER_LEARNING_EVIDENCE_VERSION,
+    eligibilityPolicyVersion: OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION,
     completionAt: completedAt,
     canonicalSnapshot: { reviewedPlayer: { eliminatedRound: 4 } },
     candidateMoments: [],

@@ -37,10 +37,8 @@ import {
 } from "./character-cutout-dispatcher.js";
 import { processCharacterReference } from "./character-reference-jobs.js";
 import {
-  configuredGameLaunchQueueUrl,
   drainCloudWakeupOutbox,
   enqueueAsyncJobIfConfigured,
-  enqueueFargateJobIfConfigured,
   flushPendingCloudDispatches,
   type AsyncJobKind,
 } from "./cloud-job-dispatcher.js";
@@ -89,6 +87,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "agent_visual_update",
   "avatar_generation",
   "owner_learning_review",
+  "owner_learning_evidence_prewarm",
   "provider_evidence_outbox",
   "owner_learning_failure_outbox",
   "discord_role_sync",
@@ -328,9 +327,6 @@ export async function executeAsyncJob(
   } = {},
 ): Promise<{ kind: AsyncJobKind; targetId: string; status: string }> {
   const signal = options.signal ?? new AbortController().signal;
-  const runtime =
-    options.runtime
-    ?? (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" ? "lambda" : "fargate");
 
   try {
   switch (envelope.kind) {
@@ -1271,23 +1267,14 @@ export async function executeAsyncJob(
     }
 
     case "owner_learning_review": {
-      if (runtime === "lambda" && configuredGameLaunchQueueUrl()) {
-        await enqueueFargateJobIfConfigured("owner_learning_review", envelope.targetId);
-        return {
-          kind: envelope.kind,
-          targetId: envelope.targetId,
-          status: "delegated_to_fargate",
-        };
-      }
       const apiKey = process.env.OPENAI_API_KEY?.trim();
       if (!apiKey || !ownerLearningDeploymentEnabled() || !ownerLearningGenerationEnabled()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "disabled_or_unconfigured" };
       }
       const provider = createOwnerLearningOpenAIProvider({ apiKey });
       let processed = 0;
-      while (!signal.aborted) {
-        const claim = await claimOwnerLearningReview(db);
-        if (!claim) break;
+      const claim = await claimOwnerLearningReview(db, { targetReviewId: envelope.targetId });
+      if (claim) {
         await runClaimedOwnerLearningReview(db, claim, {
           provider,
           cursorSecret: process.env.JWT_SECRET,
@@ -1301,6 +1288,15 @@ export async function executeAsyncJob(
         kind: envelope.kind,
         targetId: envelope.targetId,
         status: processed > 0 ? "processed" : "idle",
+      };
+    }
+
+    case "owner_learning_evidence_prewarm": {
+      // Reserved lightweight pre-warm hook for post-game evidence materialization.
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: "processed",
       };
     }
 
