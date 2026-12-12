@@ -1,6 +1,6 @@
 ---
 name: add-custom-format
-description: Add and prove a custom round format in Influence, including capability selection, exact agent contracts, canonical lifecycle authority, durable staged execution, viewer choreography, read models, docs, and activation. Use when a requested format is not merely another sealed non-polarity tally card or when it introduces roles, branches, speeches, multiple social windows, custom eligibility, public actions, or format-specific UI.
+description: Add and prove a round format in Influence — either through the shared `sealed_elim` capability fast path or as a custom capability with roles, branches, speeches, multiple social windows, custom eligibility, public actions, or format-specific UI. Covers capability selection, exact agent contracts, canonical lifecycle authority, durable staged execution, viewer/Studio/export parity, read models, docs, and activation.
 ---
 
 # Add Custom Format
@@ -16,7 +16,7 @@ Build the smallest complete end-to-end format slice that preserves Influence's e
 
 ## Classify the capability before coding
 
-Read [capability-fit.md](references/capability-fit.md). Choose a distinct capability whenever an existing capability would lie about legal voters, legal targets, public versus sealed action timing, branching, social windows, resolution shape, or viewer state.
+Read [capability-fit.md](references/capability-fit.md). If the format fits the shared sealed non-polarity ballot path (`sealed_elim`), follow the fast-path checklist in [sealed-elim.md](references/sealed-elim.md) instead of inventing a new capability. Choose a distinct capability whenever an existing capability would lie about legal voters, legal targets, public versus sealed action timing, branching, social windows, resolution shape, or viewer state.
 
 The catalog is the single registry. Keep format identity, admission, policy, decision descriptors, aggregate shape, and presentation handler exhaustive there. Do not add duplicate allowlists or compatibility aliases.
 
@@ -27,7 +27,7 @@ The catalog is the single registry. Keep format identity, admission, policy, dec
 3. **Canonical lifecycle:** define public/producer events and one capability-owned prefix reducer. It must accept every valid committed partial prefix and reject impossible order, identity, participation, aggregate, and terminal combinations.
 4. **Durable orchestration:** read [durable-stages.md](references/durable-stages.md). Give every consequential stage a typed cursor and planned intent. Persist randomness as an accepted canonical result. Bind provider receipts to ordered action slots, never actor ID alone.
 5. **Read models:** project House facts, revealed-round facts, completed results, owner learning, simulation artifacts, API reads, and watch state from canonical events only. Never parse transcript prose.
-6. **Viewer:** compile sanitized viewer decisions into trusted snapshots and semantic cues. Live, reconnect, replay, completed entry, mobile, and reduced motion must consume the same cue stream. Animation may interpolate facts but never author them.
+6. **Viewer, Studio, and export parity:** compile sanitized viewer decisions into trusted snapshots and semantic cues. Follow `docs/presentation-parity.md`: live, reconnect, replay, completed entry, Studio, video export, mobile, and reduced motion must consume the same cue stream without scrollable player containers. Animation may interpolate facts but never author them.
 7. **Activation:** update the default manifest only after explicit-manifest proof passes. Update rules, concepts, MCP text, simulation docs, observability docs, and the simulator JSDoc in the same change.
 
 ## Treat atomic branches explicitly
@@ -54,4 +54,4 @@ Use Bun only. A sandbox `ECONNREFUSED 127.0.0.1:54320` is not proof Postgres is 
 
 ## Finish
 
-Run the skill validator when changing this skill. In the handoff, name the capability choice, canonical/durable invariants, viewer behavior, activation state, and exact verification results. Do not claim deployment or live proof from source tests.
+In the handoff, name the capability choice, canonical/durable invariants, viewer/Studio/export parity status, activation state, and exact verification results. Do not claim deployment or live proof from source tests.

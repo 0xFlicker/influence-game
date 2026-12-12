@@ -16,6 +16,8 @@ test-results/
 .renders/
 packages/web/.renders/
 .DS_Store
-.agents/
+.agents/*
+!.agents/skills/
+.grok/
 
 scripts/__pycache__/

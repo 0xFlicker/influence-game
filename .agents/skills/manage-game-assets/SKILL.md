@@ -28,4 +28,4 @@ A deletion hides the image immediately even when object cleanup is pending. Use 
 
 Use `download --out /absolute/file.png`; existing files require explicit `--overwrite`. `logout` revokes remotely before removing the credential. If the server is unreachable, `--local-only` removes the file and reports unconfirmed revocation.
 
-Use `<command> --help` for exact options. Local MinIO is bootstrapped with `bun run s3:bootstrap`; source `.env.private-trace.local` into the API environment. Deployed smoke testing belongs on an ephemeral environment or staging and is described in the [operator review](../../../docs/deployment/game-assets-operator-review.md).
+Use `<command> --help` for exact options. Local storage is bootstrapped with `bun run s3:bootstrap` (reusing shared local storage when configured; see [the operating guide](../../../docs/game-assets.md) for local environment details). Deployed smoke testing belongs on an ephemeral environment or staging and is described in the [operator review](../../../docs/deployment/game-assets-operator-review.md).
