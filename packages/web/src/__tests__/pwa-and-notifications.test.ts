@@ -4,6 +4,10 @@ import { join } from "node:path";
 import manifest from "../app/manifest";
 import nextConfig from "../../next.config";
 import { getPublicRuntimeConfig } from "../lib/server-runtime-config";
+import {
+  subscribeCurrentBrowserForPush,
+  watchNotificationPermissionGrant,
+} from "../lib/browser-notifications";
 
 const WEB_ROOT = join(import.meta.dir, "../..");
 
@@ -66,5 +70,71 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
     const privacySource = readFileSync(join(WEB_ROOT, "src/app/(site)/privacy/page.tsx"), "utf8");
     expect(privacySource).toContain("Browser Push Notifications");
     expect(privacySource).toContain("push subscription endpoint");
+  });
+
+  test("flags immediate default permission resolution as a likely Chrome quiet prompt", async () => {
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    const fakeWindow = {
+      PushManager: function PushManager() {},
+      Notification: {
+        permission: "default" as NotificationPermission,
+        requestPermission: async () => "default" as NotificationPermission,
+      },
+      matchMedia: () => ({ matches: false }),
+    };
+    const fakeNavigator = {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/131.0",
+      platform: "MacIntel",
+      maxTouchPoints: 0,
+      serviceWorker: {},
+    };
+    Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true });
+    Object.defineProperty(globalThis, "navigator", { value: fakeNavigator, configurable: true });
+    try {
+      const result = await subscribeCurrentBrowserForPush("test-vapid-public-key");
+      expect(result).toEqual({ status: "dismissed", quietPromptLikely: true });
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
+      Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+    }
+  });
+
+  test("watchNotificationPermissionGrant fires once when browser permission changes to granted and cleans up", async () => {
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    let listener: (() => void) | null = null;
+    let removed = false;
+    const fakeStatus = {
+      state: "prompt" as PermissionState,
+      addEventListener: (_type: string, cb: () => void) => {
+        listener = cb;
+      },
+      removeEventListener: (_type: string, cb: () => void) => {
+        if (listener === cb) removed = true;
+      },
+    };
+    Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+    Object.defineProperty(globalThis, "navigator", {
+      value: { permissions: { query: async () => fakeStatus } },
+      configurable: true,
+    });
+    try {
+      let grantedCount = 0;
+      const stop = watchNotificationPermissionGrant(() => {
+        grantedCount += 1;
+      });
+      await Promise.resolve();
+      expect(listener).not.toBeNull();
+      fakeStatus.state = "granted";
+      listener!();
+      listener!();
+      expect(grantedCount).toBe(1);
+      stop();
+      expect(removed).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
+      Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+    }
   });
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   deletePushSubscription,
   getNotificationSettings,
@@ -15,6 +15,7 @@ import {
   getCurrentBrowserPushEndpoint,
   subscribeCurrentBrowserForPush,
   unsubscribeCurrentBrowserPush,
+  watchNotificationPermissionGrant,
   type PushEnvironment,
 } from "@/lib/browser-notifications";
 import { captureProductEvent } from "@/lib/product-analytics";
@@ -40,9 +41,11 @@ export function NotificationsSettingsSection() {
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [priming, setPriming] = useState(false);
+  const [quietBlocked, setQuietBlocked] = useState(false);
   const [testing, setTesting] = useState(false);
   const [currentEndpoint, setCurrentEndpoint] = useState<string | null>(null);
   const [pushEnv, setPushEnv] = useState<PushEnvironment>(() => detectPushEnvironment());
+  const autoCompletingRef = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -69,9 +72,10 @@ export function NotificationsSettingsSection() {
   const vapidPublicKey = (runtimeConfig.VAPID_PUBLIC_KEY || settings?.vapidPublicKey || "").trim();
   const pushReady = Boolean(vapidPublicKey) && (settings?.pushConfigured ?? true);
 
-  async function handleEnableThisDevice() {
+  const handleEnableThisDevice = useCallback(async () => {
     setError(null);
     setStatusMessage(null);
+    setQuietBlocked(false);
     setPriming(true);
     const result = await subscribeCurrentBrowserForPush(vapidPublicKey);
     setPriming(false);
@@ -80,13 +84,31 @@ export function NotificationsSettingsSection() {
       setStatusMessage("Notifications are enabled on this device.");
       await load();
     } else if (result.status === "denied") {
-      setError("Browser blocked notifications. You can re-enable them in your browser's site settings.");
+      setError("Browser blocked notifications. Click the bell or lock icon in your address bar to allow them and we'll connect automatically.");
     } else if (result.status === "dismissed") {
-      setStatusMessage("Browser permission prompt was dismissed.");
+      if (result.quietPromptLikely) {
+        setQuietBlocked(true);
+      } else {
+        setStatusMessage("Browser permission prompt was dismissed.");
+      }
     } else {
       setError(result.error);
     }
-  }
+  }, [load, vapidPublicKey]);
+
+  // If the user switches site permission to Allow in Chrome's quiet address-bar chip
+  // while Settings is open, automatically finish subscribing without a second click.
+  useEffect(() => {
+    if (currentDeviceSub || !pushReady || !pushEnv.supported) return;
+    if (!quietBlocked && pushEnv.permission !== "denied") return;
+    return watchNotificationPermissionGrant(() => {
+      if (autoCompletingRef.current) return;
+      autoCompletingRef.current = true;
+      void handleEnableThisDevice().finally(() => {
+        autoCompletingRef.current = false;
+      });
+    });
+  }, [currentDeviceSub, handleEnableThisDevice, pushEnv.permission, pushEnv.supported, pushReady, quietBlocked]);
 
   async function handleDisableThisDevice() {
     setError(null);
@@ -195,7 +217,16 @@ export function NotificationsSettingsSection() {
           role="status"
           className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs text-amber-100"
         >
-          Click <strong>Allow</strong> in your browser&rsquo;s popup to finish turning on notifications.
+          Click <strong>Allow</strong> in your browser&rsquo;s popup (or the bell icon in your address bar) to finish turning on notifications.
+        </p>
+      )}
+
+      {quietBlocked && !priming && (
+        <p
+          role="status"
+          className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs text-amber-100"
+        >
+          Your browser hid the prompt in the address bar. Click the crossed-out bell icon next to the URL above and choose <strong>Allow for this site</strong> — we&rsquo;ll finish enabling alerts automatically.
         </p>
       )}
 

@@ -154,9 +154,59 @@ export async function getCurrentBrowserPushEndpoint(): Promise<string | null> {
 export type SubscribeBrowserPushResult =
   | { status: "subscribed"; subscription: PushSubscriptionSummary; endpoint: string }
   | { status: "denied" }
-  | { status: "dismissed" }
+  | { status: "dismissed"; quietPromptLikely: boolean }
   | { status: "unsupported"; error: string }
   | { status: "error"; error: string };
+
+const QUIET_PROMPT_THRESHOLD_MS = 750;
+
+/**
+ * Watches the Permissions API for a browser-level transition to "granted"
+ * (e.g. when the user clicks "Allow for this site" inside Chrome's quiet
+ * address-bar notification chip). Returns an unsubscribe cleanup function.
+ */
+export function watchNotificationPermissionGrant(onGranted: () => void): () => void {
+  if (
+    typeof window === "undefined"
+    || typeof navigator === "undefined"
+    || !("permissions" in navigator)
+    || typeof navigator.permissions?.query !== "function"
+  ) {
+    return () => {};
+  }
+
+  let active = true;
+  let fired = false;
+  let permissionStatus: PermissionStatus | null = null;
+
+  const notifyIfGranted = () => {
+    if (!active || fired) return;
+    if (permissionStatus?.state === "granted") {
+      fired = true;
+      onGranted();
+    }
+  };
+
+  void navigator.permissions
+    .query({ name: "notifications" as PermissionName })
+    .then((status) => {
+      if (!active) return;
+      permissionStatus = status;
+      if (status.state === "granted") {
+        notifyIfGranted();
+        return;
+      }
+      status.addEventListener("change", notifyIfGranted);
+    })
+    .catch(() => {
+      // Safari / browsers without Permissions API support for notifications
+    });
+
+  return () => {
+    active = false;
+    permissionStatus?.removeEventListener("change", notifyIfGranted);
+  };
+}
 
 /**
  * Invokes Notification.requestPermission() synchronously inside the caller's click gesture
@@ -188,6 +238,7 @@ export async function subscribeCurrentBrowserForPush(
   });
 
   // Must remain synchronous with the click gesture for Safari and Firefox.
+  const startedAt = Date.now();
   const permissionPromise = window.Notification.requestPermission();
   let permission: NotificationPermission;
   try {
@@ -195,18 +246,20 @@ export async function subscribeCurrentBrowserForPush(
   } catch {
     return { status: "error", error: "Could not request browser notification permission." };
   }
+  const elapsedMs = Date.now() - startedAt;
 
   captureProductEvent("notification_permission_result", {
     result: permission,
     is_pwa_standalone: env.isStandalone,
     is_ios: env.isIos,
+    quiet_prompt_likely: permission === "default" && elapsedMs < QUIET_PROMPT_THRESHOLD_MS,
   });
 
   if (permission === "denied") {
     return { status: "denied" };
   }
   if (permission !== "granted") {
-    return { status: "dismissed" };
+    return { status: "dismissed", quietPromptLikely: elapsedMs < QUIET_PROMPT_THRESHOLD_MS };
   }
 
   try {
