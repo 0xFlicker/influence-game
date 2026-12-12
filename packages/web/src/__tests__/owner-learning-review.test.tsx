@@ -257,6 +257,19 @@ describe("owner learning review", () => {
     expect(html).toContain("Not applied");
   });
 
+  test("keeps linked-editor manual_update proposals as unapplied comparison when no application record exists", () => {
+    const html = renderReview({
+      ...readyReview(),
+      resolution: "manual_update",
+      application: null,
+    });
+
+    expect(html).toContain("Customized update applied");
+    expect(html).toContain("The generated proposal remains here for comparison with your edit.");
+    expect(html).not.toContain('data-applied="true"');
+    expect(html).not.toContain(">Applied<");
+  });
+
   test("keeps internal evidence coordinates out of owner-facing recommendations", () => {
     const html = renderReview(readyReview());
 

@@ -89,7 +89,8 @@ export function OwnerLearningReviewView({
     ? (Object.entries(appliedFieldChanges) as Array<[OwnerLearningEditableField, { before: string; after: string }]>)
         .filter(([, change]) => Boolean(change))
     : [];
-  const hasPersistedApplication = review.resolution === "applied" || review.resolution === "manual_update";
+  const hasPersistedApplication = review.application != null
+    && (review.resolution === "applied" || review.resolution === "manual_update");
   const appliedFieldSet = hasPersistedApplication
     ? new Set<OwnerLearningEditableField>(
         appliedFieldEntries.length > 0
