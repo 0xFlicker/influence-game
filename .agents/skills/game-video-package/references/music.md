@@ -8,21 +8,21 @@
 
 Do not let choosing music expand into an unrelated music search task. Match emotional arc, energy and transitions while leaving room for speech.
 
-## Known local MiniMax runtime
+## Local MiniMax runtime
 
-A verified local checkout was `/Users/user/Development/minimax-music3-mlx`. Treat this as a discovery hint; check that it still exists and read its README and CLI help before running. The module is `minimax_music3_mlx.generate`; the console entrypoint is `minimax-music3`. Use that project's environment, not an unrelated MLX venv.
+Locate the local `minimax-music3-mlx` checkout via `MINIMAX_MUSIC3_MLX_DIR`, `command -v minimax-music3`, or the user's configured workspace (do not assume a fixed filesystem path). Read its README and CLI help before running. The module is `minimax_music3_mlx.generate`; the console entrypoint is `minimax-music3`. Use that project's environment, not an unrelated MLX venv.
 
 Observed CLI shape:
 
 ```sh
-/path/to/project/.venv/bin/python -m minimax_music3_mlx.generate \
-  --weights /path/to/converted/weights \
+"$MINIMAX_MUSIC3_MLX_DIR/.venv/bin/python" -m minimax_music3_mlx.generate \
+  --weights "$MINIMAX_MUSIC3_MLX_WEIGHTS" \
   --lyrics '[instrumental]' \
   --prompt 'Instrumental suspense underscore, restrained pulse, rising tension, no vocals, no spoken words, space for narration.' \
   --duration 60 \
   --steps 30 \
   --seed 42 \
-  --output /path/to/package/music/candidate.wav
+  --output music/candidate.wav
 ```
 
 The observed CLI requires `--lyrics`. `[instrumental]` is a candidate prompt convention, not a verified switch guaranteeing no vocals; inspect local examples/support and listen to the result. Do not invent an `--instrumental` flag. `--duration` is an upper bound, not a promised output length. Measure actual duration before composing. `--tiny` uses random test weights and is not a production music mode. Check memory/disk and reuse installed weights; do not start a large download or conversion merely to inspect capabilities.

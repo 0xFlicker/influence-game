@@ -4,7 +4,7 @@ Reuse a capability only when its contract remains truthful without exceptions.
 
 ## Reuse `sealed_elim`
 
-Use the shared sealed non-polarity path when every eligible player submits one target ballot, legal targets follow an existing catalog policy, resolution differs only by tally math, and the ordinary aggregate/viewer roll call is sufficient. Prefer `$add-sealed-format` for this case.
+Use the shared sealed non-polarity path when every eligible player submits one target ballot, legal targets follow an existing catalog policy (such as `alive_non_self` or `restricted_history`), resolution differs only by tally math, and the ordinary aggregate/viewer roll call is sufficient. Follow [sealed-elim.md](sealed-elim.md) for this case.
 
 ## Create or extend a distinct capability
 
