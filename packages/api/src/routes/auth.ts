@@ -11,7 +11,8 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import {
   admitSignup, CAMPAIGN_COOKIE, computeSignupAvailabilityFromBucketState,
   createLocalDevSignupProofDigest, isLocalDevTurnstileDisabled, issueCampaignSession,
-  SignupAdmissionError, signupAvailability, verifySignupHuman,
+  mintSignedSignupProof, SignupAdmissionError, signupAvailability,
+  verifySignedSignupProof, verifySignupHuman,
 } from "../services/signup-admission.js";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { eq } from "drizzle-orm";
@@ -26,7 +27,18 @@ import {
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { consumeCloudFixedWindowRateLimit } from "../lib/aws-dynamodb-rate-limits.js";
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
-import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
+import {
+  DATABASE_STATE_HEADER,
+  databaseWakingResponse,
+  type DatabaseWakeStatus,
+} from "../middleware/database-wake.js";
+import { markApiFailure } from "../middleware/request-diagnostics.js";
+import {
+  ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE,
+  checkPublicIdentityModerationAvailable,
+  recordPublicIdentityModerationEvent,
+  type ModerationAvailabilityCheck,
+} from "../services/public-identity-moderation.js";
 import {
   readPublicInviteRequiredProjection,
   readPublicSignupBucketProjection,
@@ -103,9 +115,11 @@ interface AuthRouteDependencies {
   };
   privyTimeoutMs?: number;
   verifySignupHuman?: typeof verifySignupHuman;
+  checkModerationAvailable?: ModerationAvailabilityCheck;
   now?: () => number;
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   onDatabaseWakeFailure?: () => void;
+  getDatabaseWakeStatus?: () => DatabaseWakeStatus;
   store?: PublicProjectionStore;
 }
 
@@ -133,15 +147,60 @@ export function createAuthRoutes(
       }
       return c.json({ code: error.code, error: error.message, nextAvailableAt: error.nextAvailableAt }, error.status);
     }
+    if (isTransientDatabaseWakeError(error)) {
+      dependencies.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
     console.error("[auth] Auth request failed");
     return c.json({ error: "Authentication is temporarily unavailable" }, 500);
   });
 
   const nowMs = dependencies.now ?? Date.now;
+  const checkModerationAvailable = dependencies.checkModerationAvailable ?? checkPublicIdentityModerationAvailable;
   const projectionReadOptions = {
     ...(dependencies.ensureDatabaseReady ? { ensureDatabaseReady: dependencies.ensureDatabaseReady } : {}),
     ...(dependencies.store ? { store: dependencies.store } : {}),
   };
+
+  async function ensureAuthDbReady(c: Context): Promise<"warm" | "woken"> {
+    const dbState = dependencies.ensureDatabaseReady ? await dependencies.ensureDatabaseReady() : "warm";
+    c.header(DATABASE_STATE_HEADER, dbState);
+    return dbState;
+  }
+
+  /**
+   * Short-circuits unverified new-account probes using S3 projections before
+   * touching PostgreSQL so bots/scanners without Turnstile proof never wake a
+   * 0-ACU Aurora cluster. Preserves exact precedence: 429 full -> 403 invite ->
+   * 403 SIGNUP_VERIFICATION_REQUIRED.
+   */
+  async function preflightUnverifiedSignup(
+    c: Context,
+    inviteCode: unknown,
+  ): Promise<Response | null> {
+    if (!dependencies.store) {
+      return null;
+    }
+    const bucketResult = await readPublicSignupBucketProjection(db, projectionReadOptions);
+    const availability = computeSignupAvailabilityFromBucketState(bucketResult.data.bucket, nowMs());
+    if (!availability.available) {
+      throw new SignupAdmissionError("SIGNUP_LIMIT_REACHED", "Signups are full.", 429, availability.nextAvailableAt!);
+    }
+    const required = dependencies.isInviteRequired
+      ? await dependencies.isInviteRequired(db)
+      : (await readPublicInviteRequiredProjection(db, projectionReadOptions)).data.required;
+    if (required && typeof inviteCode !== "string") {
+      return c.json({
+        error: "Invite code required",
+        code: "INVITE_REQUIRED",
+      }, 403);
+    }
+    throw new SignupAdmissionError(
+      "SIGNUP_VERIFICATION_REQUIRED",
+      "Complete human verification to create an account.",
+      403,
+    );
+  }
 
   async function issueBrowserSessionResponse(
     c: Context,
@@ -203,13 +262,54 @@ export function createAuthRoutes(
     return c.json({ available: true });
   });
 
+  app.post("/api/auth/signup-warm", async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const limited = await enforcePreVerificationLimit(c, managedRateLimiter);
+    if (limited) return limited;
+    const rawBody = await parseJsonBody(c, "POST /api/auth/signup-warm");
+    if (!rawBody || Array.isArray(rawBody)) {
+      return c.json({ error: "Invalid request" }, 400);
+    }
+    const keys = Object.keys(rawBody);
+    if (keys.length !== 1 || keys[0] !== "turnstileToken") {
+      return c.json({ error: "Invalid request" }, 400);
+    }
+    const rawToken = rawBody.turnstileToken;
+    if (typeof rawToken !== "string" || rawToken.length === 0 || rawToken.length > 2048) {
+      throw new SignupAdmissionError(
+        "SIGNUP_VERIFICATION_REQUIRED",
+        "Complete human verification to create an account.",
+        403,
+      );
+    }
+    const existingSigned = verifySignedSignupProof(rawToken, nowMs());
+    const proofDigest = existingSigned ?? await (dependencies.verifySignupHuman ?? verifySignupHuman)(rawToken);
+    const signupProof = existingSigned ? rawToken : mintSignedSignupProof(proofDigest, nowMs());
+
+    // Human verification just cleared: wake PostgreSQL in the background ASAP so
+    // Aurora is already warming before the user clicks Create account.
+    const currentDbStatus = dependencies.getDatabaseWakeStatus?.().db ?? "warm";
+    if (dependencies.ensureDatabaseReady && currentDbStatus !== "warm") {
+      void dependencies.ensureDatabaseReady().catch(() => {
+        dependencies.onDatabaseWakeFailure?.();
+      });
+    }
+    return c.json({
+      verified: true,
+      signupProof,
+      db: currentDbStatus === "warm" ? "warm" : "waking",
+    });
+  });
+
   async function prepareSignup(c: Context, token: unknown) {
     const campaign = getCookie(c, CAMPAIGN_COOKIE);
+    const hasSubmittedToken = typeof token === "string" && token.length > 0 && token.length <= 2048;
     let result: string | SignupAdmissionError = new SignupAdmissionError(
       "SIGNUP_VERIFICATION_REQUIRED", "Complete human verification to create an account.", 403);
-    if (typeof token === "string" && token.length > 0 && token.length <= 2048) {
+    if (hasSubmittedToken) {
       try {
-        result = await (dependencies.verifySignupHuman ?? verifySignupHuman)(token);
+        const signedDigest = verifySignedSignupProof(token, nowMs());
+        result = signedDigest ?? await (dependencies.verifySignupHuman ?? verifySignupHuman)(token);
       } catch (error) {
         if (!(error instanceof SignupAdmissionError)) throw error;
         result = error;
@@ -217,8 +317,35 @@ export function createAuthRoutes(
     } else if (!dependencies.verifySignupHuman && isLocalDevTurnstileDisabled()) {
       result = createLocalDevSignupProofDigest();
     }
+    let moderationChecked = false;
+    let moderationAvailable = true;
     type SignupTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
     return {
+      hasSubmittedToken,
+      hasCampaignCookie: Boolean(campaign),
+      verifiedHumanProof: typeof result === "string",
+      verificationError: typeof result === "string" ? null : result,
+      ensureModerationAvailable: async () => {
+        if (typeof result !== "string" || moderationChecked) return;
+        moderationChecked = true;
+        const startedAt = Date.now();
+        moderationAvailable = await checkModerationAvailable();
+        if (!moderationAvailable) {
+          markApiFailure(c, "app_unavailable");
+          await recordPublicIdentityModerationEvent(db, {
+            userId: null,
+            surface: "signup_gate",
+            outcome: "unavailable",
+            failureReason: "moderation_endpoint_unavailable",
+            durationMs: Date.now() - startedAt,
+          });
+          result = new SignupAdmissionError(
+            "MODERATION_UNAVAILABLE",
+            ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE,
+            503,
+          );
+        }
+      },
       checkInviteRequired: async (tx: SignupTransaction) => {
         const status = await signupAvailability(tx, campaign);
         if (!status.available) throw new SignupAdmissionError(
@@ -227,6 +354,17 @@ export function createAuthRoutes(
       },
       commit: async (tx: SignupTransaction) => {
         if (typeof result !== "string") throw result;
+        if (!moderationChecked) {
+          moderationChecked = true;
+          moderationAvailable = await checkModerationAvailable();
+        }
+        if (!moderationAvailable) {
+          throw new SignupAdmissionError(
+            "MODERATION_UNAVAILABLE",
+            ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE,
+            503,
+          );
+        }
         await admitSignup(tx, result, campaign);
       },
     };
@@ -331,6 +469,21 @@ export function createAuthRoutes(
       ? verification.evidence.provider
       : verification.provider;
     const signup = await prepareSignup(c, body.intent === "create_account" ? body.turnstileToken : undefined);
+    if (body.intent === "create_account") {
+      if (!signup.verifiedHumanProof && !signup.hasSubmittedToken && !signup.hasCampaignCookie) {
+        const preflight = await preflightUnverifiedSignup(c, body.inviteCode);
+        if (preflight) return preflight;
+      }
+      if (!signup.verifiedHumanProof && signup.hasSubmittedToken && signup.verificationError) {
+        throw signup.verificationError;
+      }
+      await Promise.all([
+        ensureAuthDbReady(c),
+        signup.ensureModerationAvailable(),
+      ]);
+    } else {
+      await ensureAuthDbReady(c);
+    }
     const preferredProviderSafetyId = body.intent === "create_account"
       ? await readAnonymousProviderSafetyIdCookie(c)
       : undefined;
@@ -450,6 +603,10 @@ export function createAuthRoutes(
     }
 
     const signup = await prepareSignup(c, body.turnstileToken);
+    await Promise.all([
+      ensureAuthDbReady(c),
+      signup.ensureModerationAvailable(),
+    ]);
     const preferredProviderSafetyId = await readAnonymousProviderSafetyIdCookie(c);
     const authentication = await resolveAccountAuthentication(db, {
       provider: verification.evidence.provider,
@@ -574,6 +731,17 @@ export function createAuthRoutes(
     if (!verification.ok) return verification.response;
 
     const signup = await prepareSignup(c, request.body.turnstileToken);
+    if (!signup.verifiedHumanProof && !signup.hasSubmittedToken && !signup.hasCampaignCookie) {
+      const preflight = await preflightUnverifiedSignup(c, request.body.inviteCode);
+      if (preflight) return preflight;
+    }
+    if (!signup.verifiedHumanProof && signup.hasSubmittedToken && signup.verificationError) {
+      throw signup.verificationError;
+    }
+    await Promise.all([
+      ensureAuthDbReady(c),
+      signup.ensureModerationAvailable(),
+    ]);
     const preferredProviderSafetyId = await readAnonymousProviderSafetyIdCookie(c);
     const outcome = await createManagedAccountAuthentication(
       db,

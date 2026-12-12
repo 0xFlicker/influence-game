@@ -141,6 +141,7 @@ test("Farcaster requires proof for a new account, preserves existing sign-in and
       } };
     } },
     verifySignupHuman: async token => createHash("sha256").update(token).digest("hex"),
+    checkModerationAvailable: async () => true,
   }));
   const signup = (token: string, turnstileToken?: string, cookie?: string) => app.request("/api/auth/farcaster/login", {
     method: "POST", headers: { "Content-Type": "application/json", ...(cookie ? { Cookie: cookie } : {}) },
@@ -191,6 +192,7 @@ test("Clerk, Privy and Farcaster compete for the same one-use verification", asy
       },
     }) },
     verifySignupHuman: async token => createHash("sha256").update(token).digest("hex"),
+    checkModerationAvailable: async () => true,
   }));
   const legal = {
     acceptTerms: true, termsVersion: CURRENT_TERMS_VERSION,
@@ -324,6 +326,7 @@ test("local dev Turnstile opt-out admits loopback signups and fails closed outsi
     const app = new Hono().route("/", createAuthRoutes(db, {
       managedAuthMode: "disabled",
       farcasterAuthDomain: "localhost",
+      checkModerationAvailable: async () => true,
       farcasterVerifier: {
         provider: "farcaster",
         verify: async (token) => ({

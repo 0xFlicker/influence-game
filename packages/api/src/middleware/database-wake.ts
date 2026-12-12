@@ -77,6 +77,20 @@ export function isDeferredDatabaseWakePath(
   if (path === "/api/agent-profiles/anonymous" && method === "POST") {
     return true;
   }
+  // Auth signup/login entry points validate provider JWTs, Turnstile human
+  // verification, and S3 signup projections before touching PostgreSQL so
+  // unverified probes/bots never wake a 0-ACU Aurora cluster.
+  if (
+    method === "POST"
+    && (
+      path === "/api/auth/signup-warm"
+      || path === "/api/auth/managed/create"
+      || path === "/api/auth/login"
+      || path === "/api/auth/farcaster/login"
+    )
+  ) {
+    return true;
+  }
   if (method !== "GET" && method !== "HEAD") return false;
   // Social-card metadata, full card reads, and card portraits check S3
   // completed-game projections first and wake PostgreSQL only on cache miss.

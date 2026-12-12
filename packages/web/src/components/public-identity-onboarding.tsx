@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { HouseActionWakeStatus } from "@/components/cold-start/house-cold-start";
 import {
   ApiError,
   suggestProfileHandle,
@@ -217,6 +218,19 @@ export function PublicIdentityOnboarding({
               <p className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
                 Changing your handle breaks links that use @{identity.handle}. Your public UUID link stays stable.
               </p>
+            )}
+
+            {form.status === "saving" && (
+              <HouseActionWakeStatus
+                active
+                steps={["Checking your name", "Waking The House", "Reserving handle"]}
+                initialTitle="Checking your name…"
+                initialDetail="Verifying your display name and @handle."
+                wakingTitle="Waking The House…"
+                wakingDetail="The House rests between visits. Waking the ledger to reserve your handle (~15s)."
+                extendedTitle="Almost ready…"
+                extendedDetail="Still opening the doors after quiet hours. Your profile will save automatically."
+              />
             )}
 
             {form.error && (

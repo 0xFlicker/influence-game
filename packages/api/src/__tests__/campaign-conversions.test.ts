@@ -339,6 +339,7 @@ test("signup issues a session despite conversion write failure, then recovers an
   process.env.JWT_SECRET = "campaign-auth-regression";
   const app = new Hono().route("/", createAuthRoutes(db, {
     verifySignupHuman: async token => token,
+    checkModerationAvailable: async () => true,
     verifyPrivyToken: async () => "did:privy:tracking-failure",
     getPrivyUser: async () => ({ id: "did:privy:tracking-failure", createdAt: new Date(), isGuest: false, customMetadata: {},
       linkedAccounts: [{ type: "email", address: "tracking-failure@example.com", verifiedAt: new Date(), firstVerifiedAt: new Date(), latestVerifiedAt: new Date() }] }),

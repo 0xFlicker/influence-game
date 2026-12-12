@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
-import { apiFetch, listAdminUsers, type AdminUser } from "@/lib/api";
+import { ApiError, apiFetch, listAdminUsers, type AdminUser } from "@/lib/api";
 import { formatRoleName } from "@/lib/role-display";
 import { usePermissions } from "@/hooks/use-permissions";
 import { TypedConfirmationDialog } from "@/components/confirm-action-dialog";
@@ -15,6 +15,12 @@ const inputStyle = "min-h-11 w-full rounded-lg border border-white/25 bg-black/3
 const panelStyle = "rounded-xl border border-white/10 bg-white/[0.025] p-5";
 const buttonStyle = "influence-button-secondary min-h-11 rounded-lg px-4";
 const dateLabel = (value: string) => new Date(value).toLocaleDateString(undefined, { dateStyle: "medium" });
+const dateTimeLabel = (value: string) => new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+const surfaceLabel = (surface: string) => ({
+  signup_gate: "Signup gate",
+  onboarding: "Onboarding",
+  profile_edit: "Profile edit",
+}[surface] ?? surface);
 const accountPath = (publicId: string) => `/api/admin/accounts/${encodeURIComponent(publicId)}`;
 const message = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed.";
 const providerLabel = (provider: string) => ({ clerk: "Clerk", privy: "Privy", farcaster: "Farcaster" }[provider] ?? provider);
@@ -44,6 +50,22 @@ type IdentityBanRow = {
   linkedUserPublicId: string | null;
 };
 
+type IdentityModerationEventRow = {
+  id: string;
+  surface: "signup_gate" | "onboarding" | "profile_edit";
+  outcome: "rejected" | "unavailable";
+  attemptedDisplayName: string | null;
+  attemptedHandle: string | null;
+  flaggedCategories: string[];
+  maxCategoryScore: number | null;
+  failureReason: string | null;
+  createdAt: string;
+  userPublicId?: string | null;
+  currentDisplayName?: string | null;
+  currentHandle?: string | null;
+  userBannedAt?: string | null;
+};
+
 export function UserDirectory() {
   const router = useRouter();
   const { roles } = usePermissions();
@@ -64,6 +86,14 @@ export function UserDirectory() {
   const identityBansFilterRef = useRef({ offset: 0, query: "" });
   const identityBansRequest = useRef(0);
   const identityBansAbort = useRef<AbortController | null>(null);
+  const [modEvents, setModEvents] = useState<IdentityModerationEventRow[] | null>(null);
+  const [modEventsNextOffset, setModEventsNextOffset] = useState<number | null>(null);
+  const [modEventsOffset, setModEventsOffset] = useState(0);
+  const [modEventsOutcome, setModEventsOutcome] = useState<"" | "rejected" | "unavailable">("");
+  const [modEventsError, setModEventsError] = useState("");
+  const modEventsFilterRef = useRef<{ offset: number; outcome: "" | "rejected" | "unavailable" }>({ offset: 0, outcome: "" });
+  const modEventsRequest = useRef(0);
+  const modEventsAbort = useRef<AbortController | null>(null);
   const [banProvider, setBanProvider] = useState<"clerk" | "privy" | "farcaster">("clerk");
   const [banSubject, setBanSubject] = useState("");
   const [banReason, setBanReason] = useState("");
@@ -114,11 +144,54 @@ export function UserDirectory() {
     return () => { current = false; };
   }, []);
 
+  function changeModEventsOutcome(nextOutcome: "" | "rejected" | "unavailable") {
+    modEventsFilterRef.current = { offset: 0, outcome: nextOutcome };
+    setModEventsOutcome(nextOutcome);
+    setModEventsOffset(0);
+  }
+
+  function changeModEventsOffset(nextOffset: number) {
+    modEventsFilterRef.current = { ...modEventsFilterRef.current, offset: nextOffset };
+    setModEventsOffset(nextOffset);
+  }
+
+  const loadModEvents = useCallback(async (
+    nextOffset = modEventsFilterRef.current.offset,
+    nextOutcome = modEventsFilterRef.current.outcome,
+  ) => {
+    if (!operator) return;
+    modEventsAbort.current?.abort();
+    const controller = new AbortController();
+    modEventsAbort.current = controller;
+    const sequence = ++modEventsRequest.current;
+    setModEventsError("");
+    try {
+      const params = new URLSearchParams({ offset: String(nextOffset) });
+      if (nextOutcome) params.set("outcome", nextOutcome);
+      const response = await apiFetch<{ items: IdentityModerationEventRow[]; nextOffset: number | null }>(
+        `/api/admin/identity-moderation-events?${params.toString()}`,
+        { signal: controller.signal },
+      );
+      if (sequence !== modEventsRequest.current || controller.signal.aborted) return;
+      setModEvents(response.items);
+      setModEventsNextOffset(response.nextOffset);
+    } catch (error) {
+      if (sequence !== modEventsRequest.current || controller.signal.aborted) return;
+      setModEventsError(message(error));
+    }
+  }, [operator]);
+
   useEffect(() => {
     if (!operator) return;
     void loadIdentityBans(identityBansOffset, identityBansQuery);
     return () => { identityBansAbort.current?.abort(); };
   }, [operator, identityBansOffset, identityBansQuery, loadIdentityBans]);
+
+  useEffect(() => {
+    if (!operator) return;
+    void loadModEvents(modEventsOffset, modEventsOutcome);
+    return () => { modEventsAbort.current?.abort(); };
+  }, [operator, modEventsOffset, modEventsOutcome, loadModEvents]);
 
   async function lookup(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -370,6 +443,121 @@ export function UserDirectory() {
         )}
       </section>
     )}
+    {operator && (
+      <section aria-label="Name moderation log" className={panelStyle}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-lg font-medium">
+              Name moderation log{modEvents ? ` (${modEvents.length}${modEventsNextOffset != null ? "+" : ""})` : ""}
+            </h2>
+            <p className="mt-0.5 text-xs text-white/60">
+              Read-only audit of blocked display names, handles, and moderation endpoint outages.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter moderation log by outcome"
+              value={modEventsOutcome}
+              onChange={event => {
+                const value = event.target.value;
+                changeModEventsOutcome(value === "rejected" || value === "unavailable" ? value : "");
+              }}
+              className="min-h-9 rounded-lg border border-white/25 bg-neutral-950 px-3 text-xs text-white"
+            >
+              <option value="">All events</option>
+              <option value="rejected">Blocked names</option>
+              <option value="unavailable">Outages</option>
+            </select>
+            {modEventsError && (
+              <button type="button" onClick={() => void loadModEvents()} className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
+                Try again
+              </button>
+            )}
+          </div>
+        </div>
+        {modEventsError && (
+          <p role="alert" className="mt-3 rounded-lg border border-red-400/35 bg-red-950/25 px-3 py-2 text-sm text-red-200">
+            Could not refresh name moderation log: {modEventsError}
+          </p>
+        )}
+        {modEvents === null && !modEventsError && (
+          <div className="mt-3 space-y-2" aria-busy="true" aria-label="Loading name moderation log">
+            <HouseWakeNotice active variant="bar" subject="name moderation log" />
+            {Array.from({ length: 2 }, (_, index) => (
+              <div key={index} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="h-4 w-64 max-w-full animate-pulse rounded bg-white/10" />
+                  <div className="h-3 w-44 animate-pulse rounded bg-white/10" />
+                </div>
+                <div className="h-6 w-24 animate-pulse rounded bg-white/10" />
+              </div>
+            ))}
+          </div>
+        )}
+        {modEvents && modEvents.length === 0 && !modEventsError && (
+          <p className="mt-3 text-sm text-white/60">
+            {modEventsOutcome ? "No moderation events match this filter." : "No blocked name attempts or outages recorded yet."}
+          </p>
+        )}
+        {modEvents && modEvents.length > 0 && (
+          <ul className="mt-3 divide-y divide-white/10">
+            {modEvents.map(event => (
+              <li key={event.id} className="flex flex-wrap items-start justify-between gap-3 py-3 text-sm">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={event.outcome === "rejected"
+                      ? "rounded bg-red-500/20 px-1.5 py-0.5 text-xs font-medium text-red-200"
+                      : "rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-medium text-amber-200"}>
+                      {event.outcome === "rejected" ? "Blocked" : "Unavailable"}
+                    </span>
+                    <span className="rounded bg-white/10 px-1.5 py-0.5 text-xs text-white/80">
+                      {surfaceLabel(event.surface)}
+                    </span>
+                    {event.attemptedDisplayName && (
+                      <span className="break-words font-medium text-white">{event.attemptedDisplayName}</span>
+                    )}
+                    {event.attemptedHandle && (
+                      <code className="break-all font-mono text-xs text-red-200">@{event.attemptedHandle}</code>
+                    )}
+                    {event.userBannedAt && (
+                      <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-xs text-red-200">Banned</span>
+                    )}
+                  </div>
+                  <p className="text-xs text-white/65">
+                    {dateTimeLabel(event.createdAt)}
+                    {event.flaggedCategories.length > 0 && <> · Categories: {event.flaggedCategories.join(", ")}</>}
+                    {event.maxCategoryScore !== null && <> ({Math.round(event.maxCategoryScore * 100)}%)</>}
+                    {event.failureReason && <> · Reason: {event.failureReason}</>}
+                    {event.userPublicId && (
+                      <>
+                        {" · "}
+                        <Link className="influence-link" href={`/admin/users/${event.userPublicId}`}>
+                          View account{event.currentHandle ? ` (@${event.currentHandle})` : ""}
+                        </Link>
+                      </>
+                    )}
+                  </p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+        {(modEventsOffset > 0 || modEventsNextOffset != null) && (
+          <div className="mt-3 flex gap-2">
+            <button type="button" disabled={modEventsOffset === 0}
+              onClick={() => changeModEventsOffset(Math.max(0, modEventsOffset - 50))}
+              className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40">
+              Previous
+            </button>
+            <button type="button" disabled={modEventsNextOffset == null}
+              onClick={() => { if (modEventsNextOffset != null) changeModEventsOffset(modEventsNextOffset); }}
+              className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40">
+              Next
+            </button>
+          </div>
+        )}
+      </section>
+    )}
   </div>;
 }
 
@@ -379,7 +567,8 @@ type Account = {
   roles: string[]; providers: string[];
   identities?: { provider: string; subject: string; retiredAt: string | null }[];
   agents: { id: string; name: string; archivedAt: string | null }[];
-  canDelete: boolean; canManageRoles: boolean; canBan?: boolean; canUnban?: boolean; confirmationName: string;
+  identityModerationEvents?: IdentityModerationEventRow[];
+  canDelete: boolean; canManageRoles: boolean; canEditPublicIdentity?: boolean; canBan?: boolean; canUnban?: boolean; confirmationName: string;
 };
 type Games = { items: HouseParticipation[]; nextCursor: string | null };
 
@@ -395,23 +584,41 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
   const [banBusy, setBanBusy] = useState(false);
   const [banError, setBanError] = useState("");
   const [banNotice, setBanNotice] = useState("");
+  const [editDisplayName, setEditDisplayName] = useState("");
+  const [editHandle, setEditHandle] = useState("");
+  const [identityDirty, setIdentityDirty] = useState(false);
+  const [identityBusy, setIdentityBusy] = useState(false);
+  const [identityError, setIdentityError] = useState("");
+  const [identitySuggestion, setIdentitySuggestion] = useState<string | null>(null);
+  const [identityNotice, setIdentityNotice] = useState("");
   const path = accountPath(publicId);
 
-  const reloadAccount = useCallback(async () => {
-    const fresh = await apiFetch<Account>(path);
+  const syncAccountFields = useCallback((fresh: Account, resetInputs: boolean) => {
     setAccount(fresh);
-  }, [path]);
+    if (resetInputs) {
+      setEditDisplayName(fresh.name ?? "");
+      setEditHandle(fresh.handle ?? "");
+      setIdentityDirty(false);
+    }
+  }, []);
+
+  const reloadAccount = useCallback(async (resetInputs = true) => {
+    const fresh = await apiFetch<Account>(path);
+    syncAccountFields(fresh, resetInputs);
+  }, [path, syncAccountFields]);
 
   useEffect(() => {
     const controller = new AbortController();
-    void apiFetch<Account>(path, { signal: controller.signal }).then(setAccount, failure => {
+    void apiFetch<Account>(path, { signal: controller.signal }).then(fresh => {
+      if (!controller.signal.aborted) syncAccountFields(fresh, true);
+    }, failure => {
       if (!controller.signal.aborted) setError(message(failure));
     });
     void apiFetch<Games>(`${path}/games`, { signal: controller.signal }).then(setGames, failure => {
       if (!controller.signal.aborted) setGamesError(message(failure));
     });
     return () => controller.abort();
-  }, [path]);
+  }, [path, syncAccountFields]);
 
   async function loadMore() {
     if (!games?.nextCursor || gamesBusy) return;
@@ -427,6 +634,30 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
   if (error) return <p role="alert">{error} <Link className="influence-link" href="/admin/users">Back to users</Link></p>;
   if (!account) return <p role="status">Loading account…</p>;
   const title = account.name ?? account.handle ?? "Unnamed account";
+
+  async function savePublicIdentity(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editDisplayName.trim() || !editHandle.trim() || identityBusy) return;
+    setIdentityBusy(true);
+    setIdentityError("");
+    setIdentitySuggestion(null);
+    setIdentityNotice("");
+    try {
+      const updated = await apiFetch<{ displayName: string; handle: string }>(`${path}/public-identity`, {
+        method: "PATCH",
+        body: JSON.stringify({ displayName: editDisplayName.trim(), handle: editHandle.trim() }),
+      });
+      setIdentityNotice(`Updated public identity to ${updated.displayName} (@${updated.handle}).`);
+      await reloadAccount(true);
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.code === "HANDLE_TAKEN" && typeof failure.payload?.suggestion === "string") {
+        setIdentitySuggestion(failure.payload.suggestion);
+      }
+      setIdentityError(message(failure));
+    } finally {
+      setIdentityBusy(false);
+    }
+  }
 
   async function remove(confirmation: string) {
     const result = await apiFetch<{ deletedAt: string }>(`${path}/deletion`, {
@@ -530,6 +761,136 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
         {account.agents.map(agent => <li key={agent.id} className="flex flex-wrap justify-between gap-2 py-3"><span className="break-words">{agent.name}</span>{agent.archivedAt && <span className="text-sm text-white/60">Archived</span>}</li>)}
       </ul> : <p className="mt-2 text-white/70">No agents.</p>}
     </section>
+    {account.canEditPublicIdentity && (
+      <section aria-labelledby="account-public-identity" className={panelStyle}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 id="account-public-identity" className="text-lg font-medium">Change display name & handle</h2>
+            <p className="mt-0.5 text-xs text-white/65">
+              Replace an offensive or unwanted public name/handle without banning the account. Changing a handle updates public URLs immediately.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={identityBusy}
+            onClick={() => {
+              const shortId = account.publicId.replace(/-/g, "").slice(0, 8).toLowerCase();
+              setEditDisplayName("House Guest");
+              setEditHandle(`guest-${shortId}`);
+              setIdentityDirty(true);
+              setIdentityError("");
+              setIdentitySuggestion(null);
+            }}
+            className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs"
+          >
+            Suggest neutral name
+          </button>
+        </div>
+        <form onSubmit={savePublicIdentity} className="mt-4 grid gap-3 sm:grid-cols-2">
+          <label className="block">
+            <span className="block text-xs text-white/70">Display name</span>
+            <input
+              type="text"
+              disabled={identityBusy}
+              value={editDisplayName}
+              maxLength={50}
+              onChange={event => {
+                setEditDisplayName(event.target.value);
+                setIdentityDirty(true);
+                setIdentityError("");
+              }}
+              className={`${inputStyle} mt-1 text-sm`}
+              placeholder="Player"
+            />
+          </label>
+          <label className="block">
+            <span className="block text-xs text-white/70">Handle</span>
+            <div className="mt-1 flex min-h-11 items-center rounded-lg border border-white/25 bg-black/30 px-3">
+              <span className="text-sm text-white/55" aria-hidden="true">@</span>
+              <input
+                type="text"
+                disabled={identityBusy}
+                value={editHandle}
+                maxLength={30}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                onChange={event => {
+                  setEditHandle(event.target.value);
+                  setIdentityDirty(true);
+                  setIdentityError("");
+                  setIdentitySuggestion(null);
+                }}
+                className="min-w-0 flex-1 bg-transparent px-1 py-2 text-sm text-white outline-none"
+                placeholder="player-handle"
+              />
+            </div>
+          </label>
+          <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
+            <button
+              type="submit"
+              disabled={identityBusy || !identityDirty || !editDisplayName.trim() || !editHandle.trim()}
+              className="influence-button-primary min-h-10 rounded-lg px-4 text-sm disabled:opacity-40"
+            >
+              {identityBusy ? "Saving…" : "Save name & handle"}
+            </button>
+            {identityNotice && <span role="status" className="text-sm text-emerald-300">{identityNotice}</span>}
+          </div>
+          {identityError && (
+            <p role="alert" className="text-sm text-red-300 sm:col-span-2">
+              {identityError}
+              {identitySuggestion && (
+                <>
+                  {" "}
+                  <button
+                    type="button"
+                    className="influence-link"
+                    onClick={() => {
+                      setEditHandle(identitySuggestion);
+                      setIdentityDirty(true);
+                      setIdentitySuggestion(null);
+                    }}
+                  >
+                    Use @{identitySuggestion}
+                  </button>
+                </>
+              )}
+            </p>
+          )}
+        </form>
+      </section>
+    )}
+    {account.identityModerationEvents && account.identityModerationEvents.length > 0 && (
+      <section aria-labelledby="account-blocked-names" className={panelStyle}>
+        <h2 id="account-blocked-names" className="text-lg font-medium">
+          Blocked name attempts ({account.identityModerationEvents.length})
+        </h2>
+        <ul className="mt-3 divide-y divide-white/10">
+          {account.identityModerationEvents.map(event => (
+            <li key={event.id} className="space-y-1 py-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={event.outcome === "rejected"
+                  ? "rounded bg-red-500/20 px-1.5 py-0.5 text-xs font-medium text-red-200"
+                  : "rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-medium text-amber-200"}>
+                  {event.outcome === "rejected" ? "Blocked" : "Unavailable"}
+                </span>
+                <span className="rounded bg-white/10 px-1.5 py-0.5 text-xs text-white/80">
+                  {surfaceLabel(event.surface)}
+                </span>
+                {event.attemptedDisplayName && <span className="font-medium text-white">{event.attemptedDisplayName}</span>}
+                {event.attemptedHandle && <code className="font-mono text-xs text-red-200">@{event.attemptedHandle}</code>}
+              </div>
+              <p className="text-xs text-white/65">
+                {dateTimeLabel(event.createdAt)}
+                {event.flaggedCategories.length > 0 && <> · Categories: {event.flaggedCategories.join(", ")}</>}
+                {event.maxCategoryScore !== null && <> ({Math.round(event.maxCategoryScore * 100)}%)</>}
+                {event.failureReason && <> · Reason: {event.failureReason}</>}
+              </p>
+            </li>
+          ))}
+        </ul>
+      </section>
+    )}
     <section className={panelStyle}><h2 className="text-lg font-medium">Games</h2>
       {gamesError && <p role="alert" className="mt-2 text-red-300">{gamesError}</p>}
       {!games && !gamesError && <p role="status" className="mt-2">Loading games…</p>}

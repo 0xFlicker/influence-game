@@ -58,6 +58,7 @@ beforeAll(async () => {
     "/",
     createAuthRoutes(database.db, {
       verifySignupHuman: async token => token,
+      checkModerationAvailable: async () => true,
       managedAuthMode: "full",
       compatibilityBridgeEnabled: false,
       isInviteRequired: async () => false,
@@ -81,7 +82,7 @@ beforeAll(async () => {
       },
     }),
   );
-  app.route("/", createProfileRoutes(database.db));
+  app.route("/", createProfileRoutes(database.db, { moderatePublicIdentity: async () => ({ status: "allowed" }) }));
   app.route(
     "/",
     createAnonymousAgentCreationRoutes(

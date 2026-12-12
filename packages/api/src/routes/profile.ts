@@ -15,6 +15,7 @@ import {
   type AuthEnv,
 } from "../middleware/auth.js";
 import { databaseWakingResponse } from "../middleware/database-wake.js";
+import { markApiFailure } from "../middleware/request-diagnostics.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isInviteRequired } from "../lib/invite-codes.js";
 import {
@@ -37,11 +38,20 @@ import {
   MUTABLE_PUBLIC_CACHE_CONTROL,
   respondWithPublicProjection,
 } from "../lib/public-projection-http.js";
+import {
+  ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE,
+  moderatePublicIdentity,
+  PROFILE_UPDATE_MODERATION_UNAVAILABLE_MESSAGE,
+  PUBLIC_IDENTITY_MODERATION_REJECTED_MESSAGE,
+  recordPublicIdentityModerationEvent,
+  type PublicIdentityModerator,
+} from "../services/public-identity-moderation.js";
 
 export interface ProfileRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   onDatabaseWakeFailure?: () => void;
   store?: PublicProjectionStore;
+  moderatePublicIdentity?: PublicIdentityModerator;
 }
 
 // ---------------------------------------------------------------------------
@@ -50,6 +60,7 @@ export interface ProfileRoutesOptions {
 
 export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions = {}) {
   const app = new Hono<AuthEnv>();
+  const moderateIdentity = options.moderatePublicIdentity ?? moderatePublicIdentity;
 
   app.get("/api/profile/handle-suggestion", requireAuth(db), async (c) => {
     const displayName = c.req.query("displayName")?.trim() ?? "";
@@ -57,11 +68,19 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       return c.json({ error: "A valid displayName is required" }, 400);
     }
 
-    const suggestion = await suggestAvailableHandle(db, displayName, c.get("user").id);
-    if (!suggestion) {
-      return c.json({ error: "Could not find an available handle" }, 409);
+    try {
+      const suggestion = await suggestAvailableHandle(db, displayName, c.get("user").id);
+      if (!suggestion) {
+        return c.json({ error: "Could not find an available handle" }, 409);
+      }
+      return c.json({ suggestion });
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
     }
-    return c.json({ suggestion });
   });
 
   // -------------------------------------------------------------------------
@@ -71,16 +90,24 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
   app.get("/api/profile", requireAuth(db), async (c) => {
     const user = c.get("user");
 
-    const [profile, awards] = await Promise.all([
-      loadPrivateProfile(db, user.id),
-      publicAccountAwards(db, user.id),
-    ]);
+    try {
+      const [profile, awards] = await Promise.all([
+        loadPrivateProfile(db, user.id),
+        publicAccountAwards(db, user.id),
+      ]);
 
-    if (!profile) {
-      return c.json({ error: "User not found" }, 404);
+      if (!profile) {
+        return c.json({ error: "User not found" }, 404);
+      }
+
+      return c.json({ ...toPrivateProfileResponse(profile), awards });
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
     }
-
-    return c.json({ ...toPrivateProfileResponse(profile), awards });
   });
 
   // -------------------------------------------------------------------------
@@ -108,32 +135,84 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       return c.json({ error: "displayName cannot be an email address" }, 400);
     }
 
-    const current = await loadPrivateProfile(db, user.id);
-    if (!current) {
-      return c.json({ error: "User not found" }, 404);
-    }
-    if (!hasSafePublicDisplayName({
-      displayName: trimmed,
-      walletAddress: current.walletAddress,
-    })) {
-      return c.json({ error: "displayName must not be an account placeholder" }, 400);
-    }
-
-    if (handle === undefined && current.handle === null) {
-      return c.json({ error: "handle is required" }, 400);
-    }
-    const normalizedHandle = handle === undefined
-      ? current.handle!
-      : normalizePublicPlayerHandle(String(handle));
-    const handleValidation = validatePublicPlayerHandle(normalizedHandle);
-    if (!handleValidation.ok) {
-      return c.json({
-        error: `handle is invalid: ${handleValidation.reason}`,
-        code: "INVALID_HANDLE",
-      }, 400);
-    }
-
     try {
+      const current = await loadPrivateProfile(db, user.id);
+      if (!current) {
+        return c.json({ error: "User not found" }, 404);
+      }
+      if (!hasSafePublicDisplayName({
+        displayName: trimmed,
+        walletAddress: current.walletAddress,
+      })) {
+        return c.json({ error: "displayName must not be an account placeholder" }, 400);
+      }
+
+      if (handle === undefined && current.handle === null) {
+        return c.json({ error: "handle is required" }, 400);
+      }
+      const normalizedHandle = handle === undefined
+        ? current.handle!
+        : normalizePublicPlayerHandle(String(handle));
+      const handleValidation = validatePublicPlayerHandle(normalizedHandle);
+      if (!handleValidation.ok) {
+        return c.json({
+          error: `handle is invalid: ${handleValidation.reason}`,
+          code: "INVALID_HANDLE",
+        }, 400);
+      }
+
+      const identityChanged =
+        trimmed !== current.displayName || handleValidation.handle !== current.handle;
+      if (identityChanged) {
+        const moderationStartedAt = Date.now();
+        const surface = current.handle === null ? "onboarding" : "profile_edit";
+        const verdict = await moderateIdentity({
+          displayName: trimmed,
+          handle: handleValidation.handle,
+          safetyIdentifier: current.providerSafetyId,
+        });
+        const durationMs = Date.now() - moderationStartedAt;
+        if (verdict.status === "rejected") {
+          await recordPublicIdentityModerationEvent(db, {
+            userId: user.id,
+            userPublicId: current.publicId,
+            surface,
+            outcome: "rejected",
+            attemptedDisplayName: trimmed,
+            attemptedHandle: handleValidation.handle,
+            flaggedCategories: verdict.flaggedCategories,
+            maxCategoryScore: verdict.maxCategoryScore,
+            failureReason: verdict.failureReason,
+            durationMs,
+          });
+          return c.json({
+            error: PUBLIC_IDENTITY_MODERATION_REJECTED_MESSAGE,
+            code: "IDENTITY_MODERATION_REJECTED",
+          }, 422);
+        }
+        if (verdict.status === "unavailable") {
+          markApiFailure(c, "app_unavailable");
+          await recordPublicIdentityModerationEvent(db, {
+            userId: user.id,
+            userPublicId: current.publicId,
+            surface,
+            outcome: "unavailable",
+            attemptedDisplayName: trimmed,
+            attemptedHandle: handleValidation.handle,
+            failureReason: verdict.failureReason ?? "moderation_unavailable",
+            httpStatus: verdict.httpStatus,
+            durationMs,
+          });
+          return c.json({
+            error: current.handle === null
+              ? ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE
+              : PROFILE_UPDATE_MODERATION_UNAVAILABLE_MESSAGE,
+            code: "MODERATION_UNAVAILABLE",
+            retryable: true,
+          }, 503);
+        }
+      }
+
       const updated = (await db.update(schema.users)
         .set({
           displayName: trimmed,
@@ -152,6 +231,10 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       });
       return c.json({ ...toPrivateProfileResponse(updated), awards: await publicAccountAwards(db, user.id) });
     } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
       if (!isPublicPlayerHandleConflict(error)) {
         throw error;
       }
@@ -225,6 +308,7 @@ async function loadPrivateProfile(db: DrizzleDB, userId: string) {
       handle: schema.users.handle,
       displayName: schema.users.displayName,
       walletAddress: schema.users.walletAddress,
+      providerSafetyId: schema.users.providerSafetyId,
       rating: schema.users.rating,
       gamesPlayed: schema.users.gamesPlayed,
       gamesWon: schema.users.gamesWon,
@@ -237,8 +321,10 @@ async function loadPrivateProfile(db: DrizzleDB, userId: string) {
 }
 
 function toPrivateProfileResponse(profile: NonNullable<Awaited<ReturnType<typeof loadPrivateProfile>>>) {
+  const { providerSafetyId: _providerSafetyId, ...publicFields } = profile;
+  void _providerSafetyId;
   return {
-    ...profile,
+    ...publicFields,
     ...projectAuthenticatedPublicIdentity(profile),
   };
 }

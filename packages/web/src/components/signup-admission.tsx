@@ -3,7 +3,8 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { isSignupCampaignLinkCode } from "@influence/engine/house-share-target";
-import { providerAuthFetch } from "@/lib/api";
+import { HouseWakeEmblem } from "@/components/cold-start/house-cold-start";
+import { providerAuthFetch, warmSignupHumanVerification } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { installSignupPrompt, registerCampaignRedemption, type SignupStep } from "@/lib/signup-verification";
 import { SignupAvailabilityNotice, useSignupAvailability } from "./signup-availability";
@@ -99,6 +100,11 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
   const [notice, setNotice] = useState(step.kind === "verification" ? step.notice ?? "" : "");
   const [challenge, setChallenge] = useState(0);
   const [token, setToken] = useState("");
+  const [warmState, setWarmState] = useState<"idle" | "warming" | "ready">("idle");
+  const [warmedDbState, setWarmedDbState] = useState<"warm" | "waking" | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const warmPromiseRef = useRef<Promise<string> | null>(null);
+  const warmAbortRef = useRef<AbortController | null>(null);
   const element = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const headingId = useId();
@@ -143,13 +149,57 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
       }
       const reset = (message: string) => {
         if (disposed) return;
+        warmAbortRef.current?.abort();
+        warmAbortRef.current = null;
+        warmPromiseRef.current = null;
         setToken("");
+        setWarmState("idle");
+        setWarmedDbState(null);
+        setSubmitting(false);
         setNotice(message);
       };
       try {
         const id = widget.render(container, {
           sitekey: siteKey, action: "house_signup", size: "flexible", theme: "dark",
-          callback: (value: string) => { if (!disposed) setToken(value); },
+          callback: (value: string) => {
+            if (disposed) return;
+            setToken(value);
+            setNotice("");
+            setWarmState("warming");
+            setWarmedDbState(null);
+            warmAbortRef.current?.abort();
+            const controller = new AbortController();
+            warmAbortRef.current = controller;
+            const request = warmSignupHumanVerification(
+              value,
+              AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+            )
+              .then((result) => {
+                if (!disposed && !controller.signal.aborted) {
+                  setToken(result.signupProof);
+                  setWarmState("ready");
+                  setWarmedDbState(result.db);
+                }
+                return result.signupProof;
+              })
+              .catch((error: unknown) => {
+                if (!disposed && !controller.signal.aborted) {
+                  setToken("");
+                  setWarmState("idle");
+                  setWarmedDbState(null);
+                  setSubmitting(false);
+                  setNotice(
+                    error instanceof Error && error.message
+                      ? error.message
+                      : "Human verification could not finish. Try again.",
+                  );
+                }
+                throw error;
+              });
+            // Prevent unhandled rejections if the user cancels before clicking Create account.
+            void request.catch(() => {});
+            warmPromiseRef.current = request;
+          },
           "expired-callback": () => reset("Verification expired. Try again."),
           "timeout-callback": () => reset("Verification timed out. Try again."),
           "error-callback": () => reset("Verification failed. Try again."),
@@ -172,6 +222,9 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
     }
     return () => {
       disposed = true;
+      warmAbortRef.current?.abort();
+      warmAbortRef.current = null;
+      warmPromiseRef.current = null;
       removeWidget?.();
       if (script) {
         script.onload = script.onerror = null;
@@ -179,6 +232,17 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
       }
     };
   }, [verify, siteKey, challenge, target]);
+
+  async function submitVerification() {
+    if (!token || submitting) return;
+    setSubmitting(true);
+    try {
+      const proof = warmPromiseRef.current ? await warmPromiseRef.current : token;
+      finish(proof);
+    } catch {
+      setSubmitting(false);
+    }
+  }
 
   const content = (
     <section aria-labelledby={headingId} className="influence-copy space-y-4 text-sm">
@@ -188,14 +252,30 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
       {verify && !siteKey && <p role="alert">Human verification is temporarily unavailable.</p>}
       {notice && <p role="alert">{notice}</p>}
       <div className="flex flex-wrap items-center gap-4">
-        {verify && <button type="button" disabled={!token} onClick={() => finish(token)}
-          className="influence-button-primary min-h-11 rounded-lg px-4 py-2 text-sm">Create account</button>}
+        {verify && <button type="button" disabled={!token || submitting} onClick={() => void submitVerification()}
+          className="influence-button-primary min-h-11 rounded-lg px-4 py-2 text-sm">
+          {submitting ? "Creating account…" : warmState === "warming" ? "Verifying…" : "Create account"}
+        </button>}
         {verify && notice && <button type="button" className="influence-link min-h-11 py-2" onClick={() => {
-          setToken(""); setNotice(""); setChallenge(value => value + 1);
+          warmAbortRef.current?.abort();
+          warmAbortRef.current = null;
+          warmPromiseRef.current = null;
+          setToken("");
+          setWarmState("idle");
+          setWarmedDbState(null);
+          setSubmitting(false);
+          setNotice("");
+          setChallenge(value => value + 1);
         }}>Try again</button>}
         <button type="button" className="influence-link min-h-11 py-2" onClick={cancel}>Cancel</button>
         {showSignIn && <a href="/sign-in" className="influence-link inline-flex min-h-11 items-center" onClick={cancel}>Sign in</a>}
       </div>
+      {verify && warmedDbState === "waking" && (
+        <div role="status" aria-live="polite" className="flex items-center gap-2.5 rounded-lg border border-amber-300/25 bg-amber-950/20 px-3 py-2 text-xs text-amber-100">
+          <HouseWakeEmblem size="sm" stage="waking" />
+          <span>Verified — waking The House in the background so your account is ready.</span>
+        </div>
+      )}
     </section>
   );
   if (target) return createPortal(content, target);

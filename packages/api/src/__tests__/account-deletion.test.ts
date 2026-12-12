@@ -38,7 +38,8 @@ describe("account deletion", () => {
     }
     await db.insert(schema.transcripts).values({ gameId: "completed", round: 1, phase: "MINGLE", fromPlayerId: "completed-seat", text: "What is done cannot be undone.", timestamp: 1 });
     app = new Hono().route("/", createAuthRoutes(db, { managedAuthMode: "disabled" }))
-      .route("/", createProfileRoutes(db)).route("/", createPublicPlayerRoutes(db));
+      .route("/", createProfileRoutes(db, { moderatePublicIdentity: async () => ({ status: "allowed" }) }))
+      .route("/", createPublicPlayerRoutes(db));
     token = await createSessionToken("owner");
   });
 

@@ -316,7 +316,10 @@ function stagingGateHeaders(targetUrl: string): Record<string, string> {
 export async function anonymousApiFetch<T>(path: string, options?: RequestInit): Promise<T> {
   const url = resolveApiUrl(path);
   const method = (options?.method ?? "GET").toUpperCase();
-  const canRetryDatabaseWake = method === "GET" || method === "HEAD";
+  const canRetryDatabaseWake =
+    method === "GET"
+    || method === "HEAD"
+    || (method === "PATCH" && path === "/api/profile");
   const endWake = beginHouseRequest(path);
   try {
     for (let attempt = 0; ; attempt += 1) {
@@ -470,7 +473,10 @@ async function unmeasuredApiFetch<T>(
   const url = resolveApiUrl(path);
   Object.assign(headers, stagingGateHeaders(url));
   const method = (options?.method ?? "GET").toUpperCase();
-  const canRetryDatabaseWake = method === "GET" || method === "HEAD";
+  const canRetryDatabaseWake =
+    method === "GET"
+    || method === "HEAD"
+    || (method === "PATCH" && path === "/api/profile");
 
   let res!: Response;
   let retriedAfterRefresh = false;
@@ -555,19 +561,33 @@ export async function providerAuthFetch<T>(
     };
     const url = resolveApiUrl(path);
     Object.assign(headers, stagingGateHeaders(url));
-    observation.stage = "transport";
-    const res = await fetch(url, {
-      ...options,
-      headers,
-    });
-    observation.response = res;
-    if (!res.ok) {
-      observation.stage = "http";
-      const text = await readApiErrorBody(res, true);
-      throw apiErrorFromResponse(res, text);
+    const endWake = beginHouseRequest(path);
+    try {
+      for (let attempt = 0; ; attempt += 1) {
+        observation.stage = "transport";
+        const res = await fetch(url, {
+          ...options,
+          headers,
+        });
+        observation.response = res;
+        if (res.ok) {
+          observation.stage = "decode";
+          return res.json() as Promise<T>;
+        }
+        observation.stage = "http";
+        const text = await readApiErrorBody(res, true);
+        if (isDatabaseWakingResponse(res.status, text)) {
+          markHouseWaking();
+          if (attempt < MAX_DATABASE_WAKE_RETRIES) {
+            await waitForRetryDelay(databaseWakeRetryDelayMs(res), options?.signal);
+            continue;
+          }
+        }
+        throw apiErrorFromResponse(res, text);
+      }
+    } finally {
+      endWake();
     }
-    observation.stage = "decode";
-    return res.json() as Promise<T>;
   });
 }
 
@@ -2212,6 +2232,29 @@ export type SignupAvailability = { available: boolean; nextAvailableAt: string |
 export async function getSignupAvailability(signal?: AbortSignal): Promise<SignupAvailability> {
   await waitForCampaignRedemption();
   return providerAuthFetch("/api/auth/signup-availability", { credentials: "include", cache: "no-store", signal });
+}
+
+export async function warmSignupHumanVerification(
+  turnstileToken: string,
+  signal?: AbortSignal,
+): Promise<{ verified: true; signupProof: string; db: "warm" | "waking" }> {
+  const url = resolveApiUrl("/api/auth/signup-warm");
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      ...stagingGateHeaders(url),
+    },
+    body: JSON.stringify({ turnstileToken }),
+  });
+  if (!response.ok) {
+    const text = await readApiErrorBody(response, true);
+    throw apiErrorFromResponse(response, text);
+  }
+  return response.json() as Promise<{ verified: true; signupProof: string; db: "warm" | "waking" }>;
 }
 
 async function signupFetch<T>(

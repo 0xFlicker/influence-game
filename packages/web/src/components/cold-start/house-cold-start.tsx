@@ -506,6 +506,127 @@ function ActiveHouseWakeNotice({
   );
 }
 
+export interface HouseActionWakeStatusProps {
+  active: boolean;
+  steps: readonly [string, string, string];
+  initialTitle: string;
+  initialDetail: string;
+  wakingTitle?: string;
+  wakingDetail?: string;
+  extendedTitle?: string;
+  extendedDetail?: string;
+  thresholds?: ColdStartThresholds;
+}
+
+/**
+ * Classy compact multi-step activity panel for in-flight account creation,
+ * public-profile setup, and handle/display-name edits. Keeps a stable footprint
+ * across `initial -> waking -> extended` and promotes immediately when Aurora
+ * reports `database_waking`.
+ */
+export function HouseActionWakeStatus({
+  active,
+  steps,
+  initialTitle,
+  initialDetail,
+  wakingTitle = "Waking The House…",
+  wakingDetail = "The House rests between visits. Waking the ledger — usually ready in about 15 seconds.",
+  extendedTitle = "Almost ready…",
+  extendedDetail = "Still opening the doors after quiet hours. This will finish automatically once online.",
+  thresholds = DEFAULT_COLD_START_THRESHOLDS,
+}: HouseActionWakeStatusProps) {
+  if (!active) return null;
+  return (
+    <ActiveHouseActionWakeStatus
+      steps={steps}
+      initialTitle={initialTitle}
+      initialDetail={initialDetail}
+      wakingTitle={wakingTitle}
+      wakingDetail={wakingDetail}
+      extendedTitle={extendedTitle}
+      extendedDetail={extendedDetail}
+      thresholds={thresholds}
+    />
+  );
+}
+
+function ActiveHouseActionWakeStatus({
+  steps,
+  initialTitle,
+  initialDetail,
+  wakingTitle,
+  wakingDetail,
+  extendedTitle,
+  extendedDetail,
+  thresholds,
+}: Omit<HouseActionWakeStatusProps, "active"> & {
+  wakingTitle: string;
+  wakingDetail: string;
+  extendedTitle: string;
+  extendedDetail: string;
+  thresholds: ColdStartThresholds;
+}) {
+  const stage = useColdStartStage(true, thresholds);
+  const isWaking = stage !== "initial";
+  const isExtended = stage === "extended";
+  const title = isExtended ? extendedTitle : isWaking ? wakingTitle : initialTitle;
+  const detail = isExtended ? extendedDetail : isWaking ? wakingDetail : initialDetail;
+  const reserveTitles = isExtended
+    ? [initialTitle, wakingTitle]
+    : isWaking
+      ? [initialTitle, extendedTitle]
+      : [wakingTitle, extendedTitle];
+  const reserveDetails = isExtended
+    ? [initialDetail, wakingDetail]
+    : isWaking
+      ? [initialDetail, extendedDetail]
+      : [wakingDetail, extendedDetail];
+
+  return (
+    <div
+      className={isWaking ? `${styles.actionWakeCard} ${styles.actionWakeCardWaking}` : styles.actionWakeCard}
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      data-testid="house-action-wake-status"
+      data-wait-stage={stage}
+    >
+      <div className={styles.actionWakeLayout}>
+        <HouseWakeEmblem size="sm" stage={stage} />
+        <div className={styles.actionWakeBody}>
+          <div className={styles.actionWakeTop}>
+            <span
+              className={styles.actionWakeTitleSlot}
+              data-reserve-a={reserveTitles[0]}
+              data-reserve-b={reserveTitles[1]}
+            >
+              <span className={styles.actionWakeTitle}>{title}</span>
+            </span>
+            {isWaking ? (
+              <span className={styles.wakeBadge}>
+                <span className={styles.wakeDot} aria-hidden="true" />
+                Cold start
+              </span>
+            ) : (
+              <span className={styles.wakeBadgeReserve} aria-hidden="true" data-reserve="Cold start" />
+            )}
+          </div>
+          <div
+            className={styles.actionWakeDetailSlot}
+            data-reserve-a={reserveDetails[0]}
+            data-reserve-b={reserveDetails[1]}
+          >
+            <p className={styles.actionWakeDetail}>{detail}</p>
+          </div>
+          <div className={styles.actionWakeCadence}>
+            <HouseWakeCadence stage={stage} labels={steps} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export interface HouseColdStartErrorProps {
   eyebrow?: string;
   title?: string;

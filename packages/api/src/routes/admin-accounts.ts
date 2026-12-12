@@ -3,9 +3,15 @@ import { Hono } from "hono";
 import { isSignupCampaignLanding } from "@influence/engine/house-share-target";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
-import { containsEmailLike } from "../lib/display-name.js";
+import { containsEmailLike, hasSafePublicDisplayName, isEmailLike } from "../lib/display-name.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
-import { isUuidShapedPublicIdentity } from "../lib/public-player-identity.js";
+import {
+  isPublicPlayerHandleConflict,
+  isUuidShapedPublicIdentity,
+  normalizePublicPlayerHandle,
+  suggestPublicPlayerHandle,
+  validatePublicPlayerHandle,
+} from "../lib/public-player-identity.js";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
 import {
@@ -47,6 +53,10 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     c.header("Cache-Control", "private, no-store");
     await next();
   });
+  app.use("/api/admin/identity-moderation-events*", async (c, next) => {
+    c.header("Cache-Control", "private, no-store");
+    await next();
+  });
 
   app.post("/api/admin/accounts/lookup", operator, async c => {
     const body = await parseJsonBody(c, "account lookup");
@@ -75,7 +85,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     if (!isUuidShapedPublicIdentity(publicId)) return c.json({ error: "Account not found." }, 404);
     const [user] = await db.select().from(schema.users).where(eq(schema.users.publicId, publicId));
     if (!user) return c.json({ error: "Account not found." }, 404);
-    const [{ roles }, credentials, agents, services] = await Promise.all([
+    const [{ roles }, credentials, agents, services, identityModerationEvents] = await Promise.all([
       getPermissionsForUser(db, user.id),
       db.select({
         provider: schema.authenticationCredentials.provider,
@@ -86,6 +96,21 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       db.select({ id: schema.agentProfiles.id, name: schema.agentProfiles.name, archivedAt: schema.agentProfiles.archivedAt })
         .from(schema.agentProfiles).where(eq(schema.agentProfiles.userId, user.id)).orderBy(schema.agentProfiles.name),
       db.select({ id: schema.servicePrincipals.userId }).from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, user.id)),
+      db.select({
+        id: schema.publicIdentityModerationEvents.id,
+        surface: schema.publicIdentityModerationEvents.surface,
+        outcome: schema.publicIdentityModerationEvents.outcome,
+        attemptedDisplayName: schema.publicIdentityModerationEvents.attemptedDisplayName,
+        attemptedHandle: schema.publicIdentityModerationEvents.attemptedHandle,
+        flaggedCategories: schema.publicIdentityModerationEvents.flaggedCategories,
+        maxCategoryScore: schema.publicIdentityModerationEvents.maxCategoryScore,
+        failureReason: schema.publicIdentityModerationEvents.failureReason,
+        createdAt: schema.publicIdentityModerationEvents.createdAt,
+      })
+        .from(schema.publicIdentityModerationEvents)
+        .where(eq(schema.publicIdentityModerationEvents.userId, user.id))
+        .orderBy(desc(schema.publicIdentityModerationEvents.createdAt), desc(schema.publicIdentityModerationEvents.id))
+        .limit(25),
     ]);
     const providers = [...new Set(credentials.filter(item => !item.retiredAt).map(item => item.provider))];
     const name = accountName(user.displayName);
@@ -99,11 +124,142 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       publicId, name, handle: user.handle, createdAt: user.createdAt, deletedAt: user.deletedAt,
       bannedAt: user.bannedAt, banReason: user.banReason,
       roles, providers, identities: credentials, agents,
+      identityModerationEvents,
       confirmationName: name ?? user.handle ?? publicId,
       canManageRoles: activeHuman && c.get("userPermissions").includes("manage_roles"),
+      canEditPublicIdentity: activeHuman && (!privileged || sysop || user.id === actorId),
       canDelete: !user.deletedAt && isHuman && !lastSysop && (!privileged || sysop),
       canBan: activeHuman && user.id !== actorId && !lastSysop && (!privileged || sysop),
       canUnban: Boolean(user.bannedAt) && !user.deletedAt && isHuman,
+    });
+  });
+
+  app.patch("/api/admin/accounts/:publicId/public-identity", operator, async c => {
+    const publicId = c.req.param("publicId");
+    if (!isUuidShapedPublicIdentity(publicId)) return c.json({ error: "Account not found." }, 404);
+    const body = await parseJsonBody(c, "admin public identity update");
+    if (!body || Array.isArray(body)) return c.json({ error: "Invalid JSON body." }, 400);
+    const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
+    if (!displayName || displayName.length > 50) {
+      return c.json({ error: "Display name must be 1–50 characters." }, 400);
+    }
+    if (isEmailLike(displayName)) {
+      return c.json({ error: "Display name cannot be an email address." }, 400);
+    }
+    if (typeof body.handle !== "string") {
+      return c.json({ error: "Handle is required." }, 400);
+    }
+    const handleValidation = validatePublicPlayerHandle(normalizePublicPlayerHandle(body.handle));
+    if (!handleValidation.ok) {
+      return c.json({ error: `Handle is invalid: ${handleValidation.reason}`, code: "INVALID_HANDLE" }, 400);
+    }
+    const actorId = c.get("user").id;
+    try {
+      const outcome = await db.transaction(async tx => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
+        const [user] = await tx.select().from(schema.users).where(eq(schema.users.publicId, publicId)).for("no key update");
+        if (!user) return { ok: false as const, response: c.json({ error: "Account not found." }, 404) };
+        const actor = await getPermissionsForUser(tx, actorId);
+        const actorIsSysop = actor.roles.includes("sysop");
+        if (!actorIsSysop && !actor.roles.includes("admin")) {
+          return { ok: false as const, response: c.json({ error: "Insufficient role." }, 403) };
+        }
+        if (user.deletedAt) return { ok: false as const, response: c.json({ error: "Closed accounts cannot be edited." }, 409) };
+        if (user.bannedAt) return { ok: false as const, response: c.json({ error: "Banned accounts cannot be edited while banned." }, 409) };
+        const { roles } = await getPermissionsForUser(tx, user.id);
+        if (!actorIsSysop && user.id !== actorId && (roles.includes("sysop") || roles.includes("admin"))) {
+          return { ok: false as const, response: c.json({ error: "This operator account is protected." }, 403) };
+        }
+        const [service] = await tx.select({ id: schema.servicePrincipals.userId }).from(schema.servicePrincipals)
+          .where(eq(schema.servicePrincipals.userId, user.id));
+        if (service || user.walletAddress?.toLowerCase() === ZERO_WALLET) {
+          return { ok: false as const, response: c.json({ error: "Service accounts are protected." }, 403) };
+        }
+        if (!hasSafePublicDisplayName({ displayName, walletAddress: user.walletAddress })) {
+          return { ok: false as const, response: c.json({ error: "Display name must not be an account placeholder." }, 400) };
+        }
+        const [updated] = await tx
+          .update(schema.users)
+          .set({ displayName, handle: handleValidation.handle })
+          .where(eq(schema.users.id, user.id))
+          .returning({
+            id: schema.users.id,
+            publicId: schema.users.publicId,
+            displayName: schema.users.displayName,
+            handle: schema.users.handle,
+          });
+        return {
+          ok: true as const,
+          updated: updated!,
+          previousHandle: user.handle,
+        };
+      });
+      if (!outcome.ok) return outcome.response;
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "player_profile_updated",
+        userId: outcome.updated.id,
+        userPublicId: outcome.updated.publicId,
+        previousHandle: outcome.previousHandle,
+      });
+      return c.json({
+        displayName: outcome.updated.displayName,
+        handle: outcome.updated.handle,
+      });
+    } catch (error) {
+      if (!isPublicPlayerHandleConflict(error)) throw error;
+      const [existingUser] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.publicId, publicId)).limit(1);
+      const suggestion = await suggestPublicPlayerHandle(displayName, async candidate => {
+        const [owner] = await db.select({ id: schema.users.id }).from(schema.users).where(sql`lower(${schema.users.handle}) = ${candidate}`).limit(1);
+        return !owner || owner.id === existingUser?.id;
+      });
+      return c.json({
+        error: "That handle is already taken.",
+        code: "HANDLE_TAKEN",
+        suggestion,
+      }, 409);
+    }
+  });
+
+  app.get("/api/admin/identity-moderation-events", operator, async c => {
+    const rawOffset = c.req.query("offset");
+    const offset = rawOffset === undefined ? 0 : Number(rawOffset);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000) {
+      return c.json({ error: "Invalid offset." }, 400);
+    }
+    const rawOutcome = c.req.query("outcome");
+    if (rawOutcome !== undefined && rawOutcome !== "" && rawOutcome !== "rejected" && rawOutcome !== "unavailable") {
+      return c.json({ error: "Invalid outcome filter." }, 400);
+    }
+    const outcomeFilter = rawOutcome === "rejected" || rawOutcome === "unavailable" ? rawOutcome : undefined;
+    const pageSize = 50;
+    const rows = await db
+      .select({
+        id: schema.publicIdentityModerationEvents.id,
+        surface: schema.publicIdentityModerationEvents.surface,
+        outcome: schema.publicIdentityModerationEvents.outcome,
+        attemptedDisplayName: schema.publicIdentityModerationEvents.attemptedDisplayName,
+        attemptedHandle: schema.publicIdentityModerationEvents.attemptedHandle,
+        flaggedCategories: schema.publicIdentityModerationEvents.flaggedCategories,
+        maxCategoryScore: schema.publicIdentityModerationEvents.maxCategoryScore,
+        failureReason: schema.publicIdentityModerationEvents.failureReason,
+        createdAt: schema.publicIdentityModerationEvents.createdAt,
+        userPublicId: schema.users.publicId,
+        currentDisplayName: schema.users.displayName,
+        currentHandle: schema.users.handle,
+        userBannedAt: schema.users.bannedAt,
+      })
+      .from(schema.publicIdentityModerationEvents)
+      .leftJoin(schema.users, eq(schema.users.id, schema.publicIdentityModerationEvents.userId))
+      .where(outcomeFilter ? eq(schema.publicIdentityModerationEvents.outcome, outcomeFilter) : undefined)
+      .orderBy(desc(schema.publicIdentityModerationEvents.createdAt), desc(schema.publicIdentityModerationEvents.id))
+      .limit(pageSize + 1)
+      .offset(offset);
+    return c.json({
+      items: rows.slice(0, pageSize).map(row => ({
+        ...row,
+        currentDisplayName: accountName(row.currentDisplayName),
+      })),
+      nextOffset: rows.length > pageSize ? offset + pageSize : null,
     });
   });
 

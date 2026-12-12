@@ -704,7 +704,7 @@ describe("authenticated public identity session projection", () => {
     let inviteChecks = 0;
     await changeSignupRate(db, 1);
     const app = new Hono();
-    app.route("/", createProfileRoutes(db));
+    app.route("/", createProfileRoutes(db, { moderatePublicIdentity: async () => ({ status: "allowed" }) }));
     app.route("/", createAgentProfileRoutes(db));
     app.route("/", createAuthRoutes(db, {
       verifyPrivyToken: async () => "did:privy:new-consented-user",
@@ -1852,7 +1852,11 @@ function verifiedClerk(
 }
 
 function createAuthRoutes(db: DrizzleDB, options: Parameters<typeof createProductionAuthRoutes>[1] = {}) {
-  return createProductionAuthRoutes(db, { verifySignupHuman: async token => token, ...options });
+  return createProductionAuthRoutes(db, {
+    verifySignupHuman: async token => token,
+    checkModerationAvailable: async () => true,
+    ...options,
+  });
 }
 
 async function managedRequest(

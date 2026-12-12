@@ -4,6 +4,10 @@ import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { AwardIcons } from "@/components/award-icons";
 import {
+  HouseActionWakeStatus,
+  HouseColdStartState,
+} from "@/components/cold-start/house-cold-start";
+import {
   getAuthToken,
   getProfile,
   updateProfile,
@@ -260,9 +264,12 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
 
   if (loading) {
     return (
-      <div className="influence-empty-state rounded-xl p-12 text-center text-sm">
-        Loading...
-      </div>
+      <HouseColdStartState
+        compact
+        title="Loading your profile"
+        detail="Fetching your public identity, standings, and House awards."
+        wakingDetail="The House rests between visits. Waking your account — usually ready in about 15 seconds."
+      />
     );
   }
 
@@ -352,6 +359,18 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
               <p className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
                 Changing your handle breaks links that use @{profile.handle}. Your public UUID link stays stable.
               </p>
+            )}
+            {saving && (
+              <HouseActionWakeStatus
+                active
+                steps={["Checking your name", "Waking The House", "Updating profile"]}
+                initialTitle="Checking your name…"
+                initialDetail="Verifying your display name and @handle."
+                wakingTitle="Waking The House…"
+                wakingDetail="The House rests between visits. Waking the ledger to update your handle (~15s)."
+                extendedTitle="Almost ready…"
+                extendedDetail="Still opening the doors after quiet hours. Your changes will save automatically."
+              />
             )}
             <div className="flex items-center gap-3">
               <button

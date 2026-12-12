@@ -98,6 +98,7 @@ async function main(): Promise<void> {
     managedAuthMode: "full" as const,
     clerkVerifier,
     verifySignupHuman: async (token: string) => token,
+    checkModerationAvailable: async () => true,
     compatibilityBridgeEnabled: false,
     verifyPrivyToken: verifyInjectedPrivyToken,
     getPrivyUser: loadInjectedPrivyUser,
@@ -113,7 +114,7 @@ async function main(): Promise<void> {
   app.route("/", createAuthRoutes(db, authDependencies));
   app.route("/", createCampaignAttributionRoutes(db));
   app.route("/", createMcpOAuthRoutes(db));
-  app.route("/", createProfileRoutes(db));
+  app.route("/", createProfileRoutes(db, { moderatePublicIdentity: async () => ({ status: "allowed" }) }));
   app.route("/", createAdminRoutes(db));
 
   const existingOnly = new Hono();

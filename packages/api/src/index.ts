@@ -794,6 +794,7 @@ app.get("/", (c) => {
 const wakeRouteOptions = {
   ensureDatabaseReady: databaseWake.ensureReady,
   onDatabaseWakeFailure: databaseWake.invalidate,
+  getDatabaseWakeStatus: databaseWake.status,
 };
 
 // Auth routes
