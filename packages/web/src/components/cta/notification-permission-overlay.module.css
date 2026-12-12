@@ -13,12 +13,6 @@
   animation: fadeIn 160ms ease-out;
 }
 
-/* When the browser opens a native permission popup at top-left, sit just below it
-   so the animated arrow points directly up at the popup instead of hiding behind it. */
-.backdropPriming {
-  padding-top: clamp(150px, 20vh, 205px);
-}
-
 .coachmark {
   display: flex;
   flex-direction: column;
@@ -122,8 +116,7 @@
 }
 
 @media (max-width: 639px) {
-  .backdrop,
-  .backdropPriming {
+  .backdrop {
     align-items: flex-end;
     justify-content: center;
     padding: 16px 16px max(20px, env(safe-area-inset-bottom));
