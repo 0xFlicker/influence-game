@@ -23,7 +23,7 @@ export function NotificationPermissionOverlayView({
 
   return (
     <div
-      className={styles.backdrop}
+      className={isQuiet ? styles.backdrop : `${styles.backdrop} ${styles.backdropPriming}`}
       data-testid={NOTIFICATION_PERMISSION_OVERLAY_TEST_ID}
       data-overlay-mode={mode}
       role="dialog"

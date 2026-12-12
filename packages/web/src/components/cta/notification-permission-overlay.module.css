@@ -10,7 +10,14 @@
   /* Desktop browser nav buttons (back/forward/reload) are a fixed ~108px width;
      anchoring in px keeps the arrow aimed at the site-info / bell chip at any window width. */
   padding: 14px 16px 16px 104px;
+  transition: padding-top 240ms ease;
   animation: fadeIn 160ms ease-out;
+}
+
+/* While the browser's native permission popup is open at top-left, sit cleanly below
+   it so nothing is covered, then smoothly glide up if Chrome switches to quiet mode. */
+.backdropPriming {
+  padding-top: 192px;
 }
 
 .coachmark {
@@ -27,7 +34,12 @@
   padding-left: 22px;
   color: rgb(232, 196, 107);
   filter: drop-shadow(0 4px 14px rgba(217, 179, 86, 0.45));
+  transition: padding-left 240ms ease;
   animation: arrowNudge 1.3s ease-in-out infinite;
+}
+
+.backdropPriming .arrowWrap {
+  padding-left: 148px;
 }
 
 .card {
@@ -116,7 +128,8 @@
 }
 
 @media (max-width: 639px) {
-  .backdrop {
+  .backdrop,
+  .backdropPriming {
     align-items: flex-end;
     justify-content: center;
     padding: 16px 16px max(20px, env(safe-area-inset-bottom));
@@ -135,6 +148,7 @@
   .backdrop,
   .arrowWrap {
     animation: none;
+    transition: none;
   }
 
   .dismiss {
