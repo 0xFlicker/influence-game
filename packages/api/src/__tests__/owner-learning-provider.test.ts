@@ -46,6 +46,45 @@ describe("owner learning provider", () => {
     expect(JSON.stringify(recovered)).toContain("BODY_READ_FAILURE_SENTINEL");
   });
 
+  test("preserves retryability for standard-tier 429s while keeping exhausted Flex fallback 429s terminal", () => {
+    const observation = {
+      responseObservedAt: "2026-08-04T03:01:00.000Z",
+      responseSha256: `sha256:${"d".repeat(64)}`,
+      responseEvidence: {
+        status: 429,
+        headers: { "retry-after": "2" },
+        body: JSON.stringify({ error: { message: "rate limited" } }),
+      },
+      providerResponseId: null,
+    };
+
+    const standard429 = recoverOwnerLearningProviderResponse(
+      observation,
+      { model: "gpt-6.1-terra", service_tier: "auto" },
+      { attemptedTier: "auto", requestedTier: "auto" },
+    );
+    expect(standard429).toMatchObject({
+      kind: "error",
+      error: {
+        code: "provider_capacity_exhausted",
+        retryable: true,
+      },
+    });
+
+    const exhaustedFlexFallback429 = recoverOwnerLearningProviderResponse(
+      observation,
+      { model: "gpt-6-luna", service_tier: "flex" },
+      { attemptedTier: "auto", requestedTier: "flex" },
+    );
+    expect(exhaustedFlexFallback429).toMatchObject({
+      kind: "error",
+      error: {
+        code: "provider_capacity_exhausted",
+        retryable: false,
+      },
+    });
+  });
+
   test("preserves the selected model from requestEvidence when pricing recovered responses", () => {
     const usage = {
       input_tokens: 100_000,

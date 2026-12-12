@@ -379,7 +379,7 @@ export function decodeOwnerLearningProviderOutput(response: OwnerLearningProvide
 export function recoverOwnerLearningProviderResponse(
   observation: OwnerLearningProviderResponseObservation,
   requestEvidence: unknown,
-  transport?: { attemptedTier?: "flex" | "auto"; modelId?: string },
+  transport?: { attemptedTier?: "flex" | "auto"; requestedTier?: string; modelId?: string },
 ): OwnerLearningRecoveredProviderOutcome | null {
   const envelope = asRecord(observation.responseEvidence);
   const status = integerValue(envelope?.status);
@@ -414,9 +414,12 @@ export function recoverOwnerLearningProviderResponse(
     const code: OwnerLearningSafeFailureCode = status === 408
       ? "provider_timeout"
       : status === 429 ? "provider_capacity_exhausted" : "provider_error";
+    const requestedTier = stringValue(asRecord(requestEvidence)?.service_tier)
+      ?? transport?.requestedTier
+      ?? "flex";
     const retryable = status === 408
       || status >= 500
-      || (status === 429 && transport?.attemptedTier !== "auto");
+      || (status === 429 && (requestedTier === "flex" ? transport?.attemptedTier !== "auto" : true));
     return {
       kind: "error",
       error: new OwnerLearningProviderError(
