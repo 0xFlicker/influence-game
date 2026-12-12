@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  DeleteObjectCommand,
+  ListObjectVersionsCommand,
+  type S3Client,
+} from "@aws-sdk/client-s3";
 import { eq } from "drizzle-orm";
 import { Phase, type PrivateDecisionTrace } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
@@ -12,6 +17,7 @@ import {
 import { PrivateTraceReadModel } from "../services/private-trace-read-model.js";
 import {
   PRIVATE_TRACE_CONTENT_TYPE,
+  S3PrivateTraceStorageAdapter,
   type PrivateTraceDeleteStorageAdapter,
   type PrivateTracePutObjectInput,
   type PrivateTraceStorageAdapter,
@@ -519,5 +525,126 @@ describe("private trace retention and audited purge execution (R4)", () => {
       alreadyPurged: true,
       storageDeleted: false,
     });
+  });
+
+  test("S3PrivateTraceStorageAdapter deletes every retained version and delete marker for the exact key and fails closed on permission errors", async () => {
+    const targetKey = "content/game-1/private-traces/round-1/trace.json";
+    const siblingKey = `${targetKey}.extra`;
+    const listCalls: Array<{ Bucket?: string; Prefix?: string; KeyMarker?: string; VersionIdMarker?: string }> = [];
+    const deleteCalls: Array<{ Bucket?: string; Key?: string; VersionId?: string }> = [];
+
+    const versionedClient = {
+      send: async (command: unknown) => {
+        if (command instanceof ListObjectVersionsCommand) {
+          listCalls.push({
+            Bucket: command.input.Bucket,
+            Prefix: command.input.Prefix,
+            KeyMarker: command.input.KeyMarker,
+            VersionIdMarker: command.input.VersionIdMarker,
+          });
+          if (!command.input.VersionIdMarker) {
+            return {
+              Versions: [
+                { Key: targetKey, VersionId: "v1" },
+                { Key: siblingKey, VersionId: "sibling-v1" },
+              ],
+              DeleteMarkers: [
+                { Key: targetKey, VersionId: "dm1" },
+              ],
+              IsTruncated: true,
+              NextKeyMarker: targetKey,
+              NextVersionIdMarker: "v1",
+            };
+          }
+          return {
+            Versions: [
+              { Key: targetKey, VersionId: "v2" },
+            ],
+            DeleteMarkers: [
+              { Key: siblingKey, VersionId: "sibling-dm1" },
+            ],
+            IsTruncated: false,
+          };
+        }
+        if (command instanceof DeleteObjectCommand) {
+          deleteCalls.push({
+            Bucket: command.input.Bucket,
+            Key: command.input.Key,
+            VersionId: command.input.VersionId,
+          });
+          return {};
+        }
+        throw new Error(`Unexpected command: ${String(command)}`);
+      },
+    } as unknown as S3Client;
+
+    const adapter = new S3PrivateTraceStorageAdapter(versionedClient);
+    await adapter.deleteObject({ bucket: "private-evidence-bucket", key: targetKey });
+
+    expect(listCalls).toHaveLength(2);
+    expect(deleteCalls).toEqual([
+      { Bucket: "private-evidence-bucket", Key: targetKey, VersionId: "v1" },
+      { Bucket: "private-evidence-bucket", Key: targetKey, VersionId: "v2" },
+      { Bucket: "private-evidence-bucket", Key: targetKey, VersionId: "dm1" },
+    ]);
+
+    // Already-absent key sends zero DeleteObject calls (no stray delete marker)
+    const emptyDeleteCalls: unknown[] = [];
+    const absentClient = {
+      send: async (command: unknown) => {
+        if (command instanceof ListObjectVersionsCommand) {
+          return { Versions: [], DeleteMarkers: [], IsTruncated: false };
+        }
+        emptyDeleteCalls.push(command);
+        return {};
+      },
+    } as unknown as S3Client;
+    await new S3PrivateTraceStorageAdapter(absentClient).deleteObject({
+      bucket: "private-evidence-bucket",
+      key: targetKey,
+    });
+    expect(emptyDeleteCalls).toHaveLength(0);
+
+    // Missing ListBucketVersions / DeleteObjectVersion permissions fail closed so pointers stay retryable
+    const deniedClient = {
+      send: async () => {
+        const err = new Error("Access Denied") as Error & { name: string; $metadata: { httpStatusCode: number } };
+        err.name = "AccessDenied";
+        err.$metadata = { httpStatusCode: 403 };
+        throw err;
+      },
+    } as unknown as S3Client;
+    const deniedAdapter = new S3PrivateTraceStorageAdapter(deniedClient);
+    const evalNow = new Date();
+    const activeWrite = await writePrivateDecisionTrace(
+      db,
+      {
+        gameId,
+        ownerEpoch,
+        trace: makeTrace(gameId, ownerEpoch, "dec-version-denied", evalNow.toISOString()),
+      },
+      { storage },
+    );
+    expect(activeWrite.ok).toBe(true);
+    if (!activeWrite.ok) return;
+
+    const deniedRedact = await redactPrivateTraceManifest(db, {
+      manifestId: activeWrite.manifestId,
+      accessor: { roles: ["producer"] },
+      now: evalNow,
+      storage: deniedAdapter,
+    });
+    expect(deniedRedact).toEqual({
+      ok: false,
+      status: "storage_error",
+      error: "Access Denied",
+    });
+
+    const [stillRetryable] = await db
+      .select()
+      .from(schema.gameEvidenceManifests)
+      .where(eq(schema.gameEvidenceManifests.id, activeWrite.manifestId));
+    expect(stillRetryable?.redactionStatus).toBe("redacted");
+    expect(stillRetryable?.storageKey).toBe(activeWrite.storage.key);
   });
 });
