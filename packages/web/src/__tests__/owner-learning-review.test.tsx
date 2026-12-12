@@ -221,6 +221,42 @@ describe("owner learning review", () => {
     expect(html).not.toContain("Keep current strategy");
   });
 
+  test("distinguishes applied fields from unselected proposals when reopening a partially applied multi-field review", () => {
+    const html = renderReview({
+      ...readyReview({
+        proposal: {
+          field: "strategyStyle",
+          before: "Commit early.",
+          after: "Wait for reciprocal support.",
+          fieldChanges: [
+            { field: "strategyStyle", before: "Commit early.", after: "Wait for reciprocal support.", rationale: "Reduces round-2 targeting" },
+            { field: "personality", before: "Loud and fearless.", after: "Measured and observant.", rationale: "Lowers threat profile" },
+          ],
+        },
+      }),
+      reviewScope: "full_profile",
+      resolution: "applied",
+      application: {
+        sourceRecommendationIds: ["rec-1"],
+        priorRevisionId: "prior-rev-1",
+        resultingRevisionId: "next-rev-2",
+        priorStrategyStyle: "Commit early.",
+        resultingStrategyStyle: "Wait for reciprocal support.",
+        appliedFieldChanges: {
+          strategyStyle: { before: "Commit early.", after: "Wait for reciprocal support." },
+        },
+        mutationReceipt: {},
+        appliedAt: "2026-08-04T12:02:00.000Z",
+      },
+    });
+
+    expect(html).toContain("1 of 2 proposed updates were applied. Unselected proposals remain below for reference.");
+    expect(html).toContain("1 of 2 applied");
+    expect(html).toContain('data-applied="true"');
+    expect(html).toContain('data-applied="false"');
+    expect(html).toContain("Not applied");
+  });
+
   test("keeps internal evidence coordinates out of owner-facing recommendations", () => {
     const html = renderReview(readyReview());
 

@@ -84,6 +84,21 @@ export function OwnerLearningReviewView({
         }])
     : [];
 
+  const appliedFieldChanges = review.application?.appliedFieldChanges ?? null;
+  const appliedFieldEntries = appliedFieldChanges
+    ? (Object.entries(appliedFieldChanges) as Array<[OwnerLearningEditableField, { before: string; after: string }]>)
+        .filter(([, change]) => Boolean(change))
+    : [];
+  const hasPersistedApplication = review.resolution === "applied" || review.resolution === "manual_update";
+  const appliedFieldSet = hasPersistedApplication
+    ? new Set<OwnerLearningEditableField>(
+        appliedFieldEntries.length > 0
+          ? appliedFieldEntries.map(([field]) => field)
+          : review.result?.proposal
+            ? [review.result.proposal.field]
+            : [],
+      )
+    : null;
   const [selectedFields, setSelectedFields] = useState<OwnerLearningEditableField[]>(() =>
     proposedFields.map((entry) => entry.field)
   );
@@ -417,24 +432,49 @@ export function OwnerLearningReviewView({
 
               <div className="olm-diff-stack" aria-label="Proposed profile changes">
                 {proposedFields.map((entry) => {
-                  const checked = selectedFields.includes(entry.field);
-                  const effectiveAfter = draftOverrides[entry.field] ?? entry.after;
-                  const diffSegments = computeWordDiff(entry.before, effectiveAfter);
+                  const wasApplied = appliedFieldSet ? appliedFieldSet.has(entry.field) : null;
+                  const appliedChange = appliedFieldSet && wasApplied
+                    ? appliedFieldChanges?.[entry.field] ?? null
+                    : null;
+                  const checked = wasApplied ?? selectedFields.includes(entry.field);
+                  const effectiveBefore = appliedChange?.before ?? entry.before;
+                  const effectiveAfter = appliedChange?.after ?? (review.resolution ? entry.after : (draftOverrides[entry.field] ?? entry.after));
+                  const diffSegments = computeWordDiff(effectiveBefore, effectiveAfter);
+                  const appliedStatusLabel = wasApplied === null
+                    ? null
+                    : wasApplied
+                      ? (appliedChange && appliedChange.after !== entry.after ? "Applied (customized)" : "Applied")
+                      : "Not applied";
                   return (
-                    <div className="olm-diff-field" key={entry.field} data-selected={checked}>
+                    <div
+                      className="olm-diff-field"
+                      key={entry.field}
+                      data-selected={checked}
+                      {...(wasApplied !== null ? { "data-applied": wasApplied } : {})}
+                    >
                       <div className="olm-diff-field-head">
-                        {proposedFields.length > 1 && !review.resolution ? (
-                          <label className="olm-field-check">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleProposedField(entry.field)}
-                            />
+                        <div className="olm-diff-field-title">
+                          {proposedFields.length > 1 && !review.resolution ? (
+                            <label className="olm-field-check">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleProposedField(entry.field)}
+                              />
+                              <strong>{editableFieldLabel(entry.field)}</strong>
+                            </label>
+                          ) : (
                             <strong>{editableFieldLabel(entry.field)}</strong>
-                          </label>
-                        ) : (
-                          <strong>{editableFieldLabel(entry.field)}</strong>
-                        )}
+                          )}
+                          {appliedStatusLabel && (
+                            <span
+                              className="olm-field-status"
+                              data-applied={wasApplied}
+                            >
+                              {appliedStatusLabel}
+                            </span>
+                          )}
+                        </div>
                         {entry.rationale && <span className="olm-field-rationale">{entry.rationale}</span>}
                       </div>
 
@@ -454,7 +494,7 @@ export function OwnerLearningReviewView({
                         />
                       ) : (
                         <div className="olm-word-diff">
-                          {entry.before.trim().length === 0 && (
+                          {effectiveBefore.trim().length === 0 && (
                             <p className="olm-diff-empty-note">Previously using archetype default.</p>
                           )}
                           <p className="olm-word-diff-body">
@@ -727,10 +767,20 @@ function proposalDockPresentation(review: OwnerLearningReview): {
   }
   if (review.resolution === "applied") {
     const revision = review.application?.resultingRevisionId;
+    const proposedCount = review.result?.proposal?.fieldChanges?.length ?? (review.result?.proposal ? 1 : 0);
+    const appliedKeys = review.application?.appliedFieldChanges
+      ? Object.entries(review.application.appliedFieldChanges)
+          .filter(([, change]) => Boolean(change))
+          .map(([field]) => field)
+      : [];
+    const appliedCount = appliedKeys.length > 0 ? appliedKeys.length : proposedCount;
+    const isPartialApply = proposedCount > 1 && appliedCount > 0 && appliedCount < proposedCount;
     return {
       title: isFullProfile ? "Profile updates applied" : "Strategy update applied",
-      description: "The exact change is preserved here as review history.",
-      badge: "Applied",
+      description: isPartialApply
+        ? `${appliedCount} of ${proposedCount} proposed updates were applied. Unselected proposals remain below for reference.`
+        : "The exact change is preserved here as review history.",
+      badge: isPartialApply ? `${appliedCount} of ${proposedCount} applied` : "Applied",
       footer: review.gameKind === "werewolf"
         ? "This Werewolf update is active. Future games use it."
         : revision

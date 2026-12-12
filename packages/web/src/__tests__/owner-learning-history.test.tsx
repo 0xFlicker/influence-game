@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { Window } from "happy-dom";
 import { OwnerLearningHistory } from "../app/dashboard/agents/[id]/review/owner-learning-history";
 import { clearAuthToken, setAuthToken } from "../lib/api";
+import { resetHouseWakeForTests } from "../lib/house-wake";
 
 const domKeys = [
   "window",
@@ -24,6 +25,7 @@ const originalFetch = globalThis.fetch;
 let dom: Window;
 
 beforeEach(() => {
+  resetHouseWakeForTests();
   dom = new Window({ url: "http://localhost:3000/dashboard/agents/agent-1" });
   Object.defineProperty(globalThis, "window", { value: dom, configurable: true, writable: true });
   Object.defineProperty(globalThis, "document", { value: dom.document, configurable: true, writable: true });
@@ -44,6 +46,7 @@ afterEach(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   clearAuthToken();
+  resetHouseWakeForTests();
   globalThis.fetch = originalFetch;
   for (const key of domKeys) {
     const saved = savedDescriptors.get(key);

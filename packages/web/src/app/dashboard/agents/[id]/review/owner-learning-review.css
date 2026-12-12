@@ -1699,6 +1699,37 @@
   margin-bottom: 10px;
 }
 
+.olm-diff-field-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.olm-field-status {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  border: 1px solid rgb(var(--border-active) / 0.6);
+  color: rgb(var(--text-muted));
+}
+
+.olm-field-status[data-applied="true"] {
+  border-color: rgb(226 189 126 / 0.55);
+  background: rgb(226 189 126 / 0.14);
+  color: #f5e2ba;
+}
+
+.olm-field-status[data-applied="false"] {
+  border-color: rgb(var(--border-subtle) / 0.7);
+  background: rgb(255 255 255 / 0.03);
+  color: rgb(var(--text-muted));
+}
+
 .olm-field-check {
   display: inline-flex;
   align-items: center;
