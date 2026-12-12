@@ -11,6 +11,7 @@ import {
   generateAnonymousCharacter,
   getAnonymousCharacterUsage,
 } from "../lib/api";
+import { resetHouseWakeForTests } from "../lib/house-wake";
 
 const domKeys = [
   "window",
@@ -62,6 +63,7 @@ function wakingResponse(retryAfterSeconds = 0) {
 }
 
 beforeEach(() => {
+  resetHouseWakeForTests();
   dom = new Window({ url: "http://localhost/seasons" });
   for (const key of domKeys) {
     Object.defineProperty(globalThis, key, {
@@ -77,6 +79,7 @@ afterEach(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   globalThis.fetch = originalFetch;
+  resetHouseWakeForTests();
   for (const key of domKeys) {
     const desc = savedDescriptors.get(key);
     if (desc) Object.defineProperty(globalThis, key, desc);

@@ -106,7 +106,7 @@ describe("provider cost accounting", () => {
     expect(rows.find(row => row.actualCostMicrousd === 480)).toMatchObject({ callStatus: "failed", costSource: "provider_actual", completionTokens: 70, reasoningTokens: 50, providerNativeUnit: "xai_usd_ticks", providerNativeAmount: "4800000" });
     expect(rows.find(row => row.sourceKey.endsWith("xai-unknown-tier"))).toMatchObject({ costSource: "unavailable", estimatedCostMicrousd: null });
   });
-  test("prices owner-learning Luna receipts by the proven effective tier", () => {
+  test("prices owner-learning receipts by the proven model and effective tier", () => {
     const tokenReceipt = {
       inputTokens: 10_000,
       cachedInputTokens: 2_000,
@@ -114,6 +114,7 @@ describe("provider cost accounting", () => {
       reasoningTokens: 250,
     };
     expect(priceOwnerLearningTokenReceipt({
+      modelId: "gpt-5.6-luna",
       effectiveTier: "flex",
       tokenReceipt,
       now: new Date("2026-08-04T00:00:00.000Z"),
@@ -123,12 +124,22 @@ describe("provider cost accounting", () => {
       pricingSourceId: "engine.OPENAI_FLEX_MODEL_PRICING",
     });
     expect(priceOwnerLearningTokenReceipt({
+      modelId: "gpt-5.6-luna",
       effectiveTier: "default",
       tokenReceipt,
       now: new Date("2026-08-04T00:00:00.000Z"),
     })).toMatchObject({
       costSource: "estimated",
       estimatedCostMicrousd: 2_840,
+      pricingSourceId: "engine.MODEL_PRICING",
+    });
+    expect(priceOwnerLearningTokenReceipt({
+      effectiveTier: "default",
+      tokenReceipt,
+      now: new Date("2026-08-04T00:00:00.000Z"),
+    })).toMatchObject({
+      costSource: "estimated",
+      estimatedCostMicrousd: 13_100,
       pricingSourceId: "engine.MODEL_PRICING",
     });
     expect(priceOwnerLearningTokenReceipt({

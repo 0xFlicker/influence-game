@@ -1,10 +1,16 @@
-import { Hydrated } from "./payload-storage.js";
+import { Hydrated, loadPayloads, storeFields } from "./payload-storage.js";
 import { readSavedContentAssets } from "./agent-content-submissions.js";
 import { currentReviewIdentity, reviewStrategyField } from "./owner-learning-game.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
+import {
+  OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS,
+  type OwnerLearningAppliedFieldChanges,
+  type OwnerLearningEditableField,
+  type OwnerLearningFieldProposal,
+} from "./owner-learning-contracts.js";
 import {
   AgentProfileManagementError,
   ExpandedWaitingGameSetError,
@@ -49,6 +55,7 @@ export interface OwnerLearningApplyRead {
   resultingRevisionId: string | null;
   priorStrategyStyle: string;
   resultingStrategyStyle: string;
+  appliedFieldChanges?: OwnerLearningAppliedFieldChanges | null;
   receipt: AgentMutationReceipt;
   appliedAt: string | null;
   replayed: boolean;
@@ -60,6 +67,8 @@ export async function applyOwnedOwnerLearningReview(
     ownerUserId: string;
     reviewId: unknown;
     proposalFingerprint: unknown;
+    selectedFields?: unknown;
+    overrides?: unknown;
     now?: Date;
   },
 ): Promise<OwnerLearningApplyRead> {
@@ -70,6 +79,8 @@ export async function applyOwnedOwnerLearningReview(
     200,
     "proposal_mismatch",
   );
+  const selectedFields = parseSelectedFields(input.selectedFields);
+  const overrides = parseFieldOverrides(input.overrides);
   const preview = (await db.select({ agentProfileId: schema.agentLearningReviews.agentProfileId })
     .from(schema.agentLearningReviews).where(and(
       eq(schema.agentLearningReviews.id, reviewId),
@@ -97,9 +108,9 @@ export async function applyOwnedOwnerLearningReview(
           WHERE review_id = ${reviewId}
           FOR UPDATE
         `);
-        const existingApplication = (await tx.select()
+        const existingApplication = (await loadPayloads(tx.select()
           .from(schema.agentLearningReviewApplications)
-          .where(eq(schema.agentLearningReviewApplications.reviewId, reviewId)).limit(1))[0];
+          .where(eq(schema.agentLearningReviewApplications.reviewId, reviewId)).limit(1)))[0];
         if (existingApplication) {
           assertApplyIdentity(existingApplication, proposalFingerprint);
           return applicationRead(existingApplication, true);
@@ -116,21 +127,65 @@ export async function applyOwnedOwnerLearningReview(
           throw new OwnerLearningApplyError("proposal_mismatch", 409);
         }
         const expectedRecommendationIds = changeRecommendationIds(review.result.recommendations);
-        const field = reviewStrategyField(review.gameKind);
-        const currentStrategyStyle = lockedProfile.existing[field] ?? "";
+        const strategyField = reviewStrategyField(review.gameKind);
+        const currentStrategyStyle = lockedProfile.existing[strategyField] ?? "";
+        const proposal = review.result.proposal;
+        const proposedEntries: OwnerLearningFieldProposal[] = proposal.fieldChanges?.length
+          ? proposal.fieldChanges
+          : [{ field: proposal.field, before: proposal.before, after: proposal.after }];
         if (
           currentReviewIdentity(review.gameKind, lockedProfile.existing) !== review.reviewedRevisionId
-          || review.result.proposal.field !== field
           || (lockedProfile.existing.moderationRequired || lockedProfile.existing.latestContentRevisionId !== lockedProfile.existing.contentRevisionId)
-          || review.result.proposal.before !== currentStrategyStyle
         ) {
           throw new OwnerLearningApplyError("review_revision_conflict", 409);
+        }
+        const hasNonStrategyProposal = proposedEntries.some((entry) => entry.field !== strategyField);
+        if (review.reviewScope !== "full_profile" && hasNonStrategyProposal) {
+          throw new OwnerLearningApplyError("review_revision_conflict", 409);
+        }
+        if (hasNonStrategyProposal && (!selectedFields || selectedFields.length === 0)) {
+          throw new OwnerLearningApplyError("proposal_mismatch", 409);
+        }
+        const activeEntries = selectedFields
+          ? proposedEntries.filter((entry) => selectedFields.includes(entry.field))
+          : proposedEntries;
+        if (activeEntries.length === 0) {
+          throw new OwnerLearningApplyError("proposal_mismatch", 409);
+        }
+
+        const profileUpdateInput: Record<string, string> = {};
+        const appliedFieldChanges: OwnerLearningAppliedFieldChanges = {};
+        let usedCustomOverride = false;
+        let resultingStrategyStyle = currentStrategyStyle;
+
+        for (const entry of activeEntries) {
+          const liveBefore = readProfileField(lockedProfile.existing, entry.field);
+          if (entry.before !== liveBefore) {
+            throw new OwnerLearningApplyError("review_revision_conflict", 409);
+          }
+          const overrideText = overrides?.[entry.field];
+          const finalAfter = overrideText !== undefined ? overrideText.trim() : entry.after;
+          if (
+            finalAfter.length > OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS[entry.field]
+            || (entry.field === "personality" && finalAfter.length === 0)
+          ) {
+            throw new OwnerLearningApplyError("proposal_mismatch", 409);
+          }
+          if (finalAfter === liveBefore.trim()) {
+            throw new OwnerLearningApplyError("proposal_mismatch", 409);
+          }
+          if (finalAfter !== entry.after) usedCustomOverride = true;
+          profileUpdateInput[entry.field] = finalAfter;
+          appliedFieldChanges[entry.field] = { before: liveBefore, after: finalAfter };
+          if (entry.field === strategyField) {
+            resultingStrategyStyle = finalAfter;
+          }
         }
 
         const mutation = await updateOwnedAgentProfileInLockedTransaction(tx, {
           context: { userId: input.ownerUserId, contentAssets: await readSavedContentAssets(tx, lockedProfile.existing) },
           agentId: review.agentProfileId,
-          input: { [field]: review.result.proposal.after },
+          input: profileUpdateInput,
           locked: lockedProfile,
         });
         const nowIso = (input.now ?? new Date()).toISOString();
@@ -142,15 +197,18 @@ export async function applyOwnedOwnerLearningReview(
           resultingRevisionId: mutation.receipt.publication === "published" ? currentReviewIdentity(review.gameKind, mutation.profile) : null,
           submissionContentRevisionId: mutation.receipt.contentRevisionId ?? null,
           priorStrategyStyle: currentStrategyStyle,
-          resultingStrategyStyle: review.result.proposal.after,
+          resultingStrategyStyle,
+          appliedFieldChanges,
           mutationReceipt: mutation.receipt as unknown as Record<string, unknown>,
           appliedAt: mutation.receipt.publication === "published" ? nowIso : null,
         };
-        await tx.insert(schema.agentLearningReviewApplications).values(application);
+        await tx.insert(schema.agentLearningReviewApplications).values(
+          await storeFields(application, { appliedFieldChanges: "json-gzip" }),
+        );
         if (mutation.receipt.publication === "published") {
         await persistOwnerLearningResolution(tx, {
           review,
-          resolution: "applied",
+          resolution: usedCustomOverride ? "manual_update" : "applied",
           nowIso,
         });
         await insertProposalAppliedEvent(tx, {
@@ -201,7 +259,7 @@ export async function applyOwnedOwnerLearningReview(
 }
 
 function assertApplyIdentity(
-  application: typeof schema.agentLearningReviewApplications.$inferSelect,
+  application: Hydrated<typeof schema.agentLearningReviewApplications.$inferSelect>,
   proposalFingerprint: string,
 ): void {
   if (application.proposalFingerprint !== proposalFingerprint) {
@@ -222,7 +280,7 @@ function changeRecommendationIds(
 }
 
 function applicationRead(
-  application: typeof schema.agentLearningReviewApplications.$inferSelect,
+  application: Hydrated<typeof schema.agentLearningReviewApplications.$inferSelect>,
   replayed: boolean,
 ): OwnerLearningApplyRead {
   return {
@@ -233,10 +291,60 @@ function applicationRead(
     resultingRevisionId: application.resultingRevisionId,
     priorStrategyStyle: application.priorStrategyStyle,
     resultingStrategyStyle: application.resultingStrategyStyle,
+    appliedFieldChanges: application.appliedFieldChanges ?? null,
     receipt: application.mutationReceipt as unknown as AgentMutationReceipt,
     appliedAt: application.appliedAt,
     replayed,
   };
+}
+
+const ALL_EDITABLE_FIELDS = new Set<OwnerLearningEditableField>([
+  "strategyStyle",
+  "werewolfStrategyStyle",
+  "personality",
+  "performanceInstructions",
+]);
+
+function readProfileField(
+  profile: typeof schema.agentProfiles.$inferSelect,
+  field: OwnerLearningEditableField,
+): string {
+  if (field === "strategyStyle") return profile.strategyStyle ?? "";
+  if (field === "werewolfStrategyStyle") return profile.werewolfStrategyStyle ?? "";
+  if (field === "personality") return profile.personality ?? "";
+  return profile.performanceInstructions ?? "";
+}
+
+function parseSelectedFields(value: unknown): OwnerLearningEditableField[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length === 0 || value.length > 4) {
+    throw new OwnerLearningApplyError("proposal_mismatch", 409);
+  }
+  const fields: OwnerLearningEditableField[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !ALL_EDITABLE_FIELDS.has(item as OwnerLearningEditableField)) {
+      throw new OwnerLearningApplyError("proposal_mismatch", 409);
+    }
+    fields.push(item as OwnerLearningEditableField);
+  }
+  return [...new Set(fields)];
+}
+
+function parseFieldOverrides(
+  value: unknown,
+): Partial<Record<OwnerLearningEditableField, string>> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new OwnerLearningApplyError("proposal_mismatch", 409);
+  }
+  const out: Partial<Record<OwnerLearningEditableField, string>> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!ALL_EDITABLE_FIELDS.has(key as OwnerLearningEditableField) || typeof entry !== "string") {
+      throw new OwnerLearningApplyError("proposal_mismatch", 409);
+    }
+    out[key as OwnerLearningEditableField] = entry;
+  }
+  return out;
 }
 
 function requiredString(

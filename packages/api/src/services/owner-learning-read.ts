@@ -1,10 +1,12 @@
 import { loadPayloads } from "./payload-storage.js";
 import { currentReviewIdentity } from "./owner-learning-game.js";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type {
+  OwnerLearningEditableField,
   OwnerLearningReviewDTO,
+  OwnerLearningReviewHistoryItemDTO,
   OwnerLearningReviewStatusDTO,
 } from "./owner-learning-contracts.js";
 import { deriveOwnerLearningApplyDisposition } from "./owner-learning-contracts.js";
@@ -45,23 +47,25 @@ export async function getOwnedOwnerLearningReview(
     db.select({
       gameId: schema.agentLearningReviewGames.gameId,
       position: schema.agentLearningReviewGames.position,
+      gameSlug: schema.games.slug,
       canonicalFacts: schema.agentLearningGameEvidence.canonicalSnapshot,
       candidateMoments: schema.agentLearningGameEvidence.candidateMoments,
       sourceCaptureVersion: schema.agentLearningGameEvidence.sourceCaptureVersion,
       sourceHash: schema.agentLearningGameEvidence.sourceHash,
     }).from(schema.agentLearningReviewGames)
-      .innerJoin(
+      .innerJoin(schema.games, eq(schema.agentLearningReviewGames.gameId, schema.games.id))
+      .leftJoin(
         schema.agentLearningGameEvidence,
-        eq(schema.agentLearningReviewGames.gameEvidenceId, schema.agentLearningGameEvidence.id),
+        and(
+          eq(schema.agentLearningReviewGames.gameEvidenceId, schema.agentLearningGameEvidence.id),
+          eq(schema.agentLearningGameEvidence.ownerUserId, input.ownerUserId),
+          eq(schema.agentLearningGameEvidence.agentProfileId, row.review.agentProfileId),
+        ),
       )
-      .where(and(
-        eq(schema.agentLearningReviewGames.reviewId, row.review.id),
-        eq(schema.agentLearningGameEvidence.ownerUserId, input.ownerUserId),
-        eq(schema.agentLearningGameEvidence.agentProfileId, row.review.agentProfileId),
-      ))
+      .where(eq(schema.agentLearningReviewGames.reviewId, row.review.id))
       .orderBy(asc(schema.agentLearningReviewGames.position)),
-    db.select().from(schema.agentLearningReviewApplications)
-      .where(eq(schema.agentLearningReviewApplications.reviewId, row.review.id)).limit(1),
+    loadPayloads(db.select().from(schema.agentLearningReviewApplications)
+      .where(eq(schema.agentLearningReviewApplications.reviewId, row.review.id)).limit(1)),
   ]));
   const application = applicationRows[0] ?? null;
   return {
@@ -70,9 +74,12 @@ export async function getOwnedOwnerLearningReview(
     agentProfileId: row.review.agentProfileId,
     reviewedRevisionId: row.review.reviewedRevisionId,
     selectedGameIds: evidenceRows.map((entry) => entry.gameId),
+    reviewScope: row.review.reviewScope,
+    modelTier: row.review.modelTier,
     analysisTrack: row.review.analysisTrack,
     analysisStatus: row.review.analysisStatus,
     stage: row.review.stage,
+    executionPhase: row.review.executionPhase ?? null,
     capacitySubstatus: row.review.capacitySubstatus,
     resolution: row.review.resolution,
     result: row.review.result ?? null,
@@ -82,6 +89,7 @@ export async function getOwnedOwnerLearningReview(
     ownerRetriesRemaining: row.review.ownerRetryCount === 0 ? 1 : 0,
     logicalCallCount: row.review.logicalCallCount,
     diveCount: row.review.diveCount,
+    liveThemes: row.review.checkpoint?.provisionalThemes ?? [],
     applyDisposition: deriveOwnerLearningApplyDisposition({
       analysisStatus: row.review.analysisStatus,
       resolution: row.review.resolution,
@@ -95,10 +103,10 @@ export async function getOwnedOwnerLearningReview(
       games: evidenceRows.map((entry) => ({
         gameId: entry.gameId,
         position: entry.position,
-        canonicalFacts: entry.canonicalFacts,
-        candidateMoments: entry.candidateMoments,
-        sourceCaptureVersion: entry.sourceCaptureVersion,
-        sourceHash: entry.sourceHash,
+        canonicalFacts: entry.canonicalFacts ?? { game: { id: entry.gameId, slug: entry.gameSlug } },
+        candidateMoments: entry.candidateMoments ?? [],
+        sourceCaptureVersion: entry.sourceCaptureVersion ?? "preparing",
+        sourceHash: entry.sourceHash ?? "",
       })),
     },
     application: application
@@ -108,6 +116,7 @@ export async function getOwnedOwnerLearningReview(
           resultingRevisionId: application.resultingRevisionId,
           priorStrategyStyle: application.priorStrategyStyle,
           resultingStrategyStyle: application.resultingStrategyStyle,
+          appliedFieldChanges: application.appliedFieldChanges ?? null,
           mutationReceipt: application.mutationReceipt,
           appliedAt: application.appliedAt,
         }
@@ -126,18 +135,20 @@ export async function getOwnedOwnerLearningReviewStatus(
     agentProfileId?: string;
   },
 ): Promise<OwnerLearningReviewStatusDTO> {
-  const row = (await loadPayloads(db.select({
+  // Zero S3 reads on status polling; `hasCheckpoint` signals the client when to refetch liveThemes.
+  const row = (await db.select({
     analysisStatus: schema.agentLearningReviews.analysisStatus,
     stage: schema.agentLearningReviews.stage,
+    executionPhase: schema.agentLearningReviews.executionPhase,
     capacitySubstatus: schema.agentLearningReviews.capacitySubstatus,
     resolution: schema.agentLearningReviews.resolution,
-    result: schema.agentLearningReviews.result,
     proposalFingerprint: schema.agentLearningReviews.proposalFingerprint,
     safeFailureCode: schema.agentLearningReviews.safeFailureCode,
     retryable: schema.agentLearningReviews.retryable,
     ownerRetryCount: schema.agentLearningReviews.ownerRetryCount,
     logicalCallCount: schema.agentLearningReviews.logicalCallCount,
     diveCount: schema.agentLearningReviews.diveCount,
+    hasCheckpoint: sql<boolean>`${schema.agentLearningReviews.checkpoint} IS NOT NULL`,
     reviewedRevisionId: schema.agentLearningReviews.reviewedRevisionId,
     gameKind: schema.agentLearningReviews.gameKind,
     reviewedStrategyStyle: schema.agentLearningReviews.reviewedStrategyStyle,
@@ -160,12 +171,13 @@ export async function getOwnedOwnerLearningReviewStatus(
       ...(input.agentProfileId
         ? [eq(schema.agentLearningReviews.agentProfileId, input.agentProfileId)]
         : []),
-    )).limit(1)))[0];
+    )).limit(1))[0];
   if (!row) throw new OwnerLearningReadError();
 
   return {
     analysisStatus: row.analysisStatus,
     stage: row.stage,
+    executionPhase: row.executionPhase ?? null,
     capacitySubstatus: row.capacitySubstatus,
     resolution: row.resolution,
     proposalFingerprint: row.proposalFingerprint,
@@ -174,10 +186,11 @@ export async function getOwnedOwnerLearningReviewStatus(
     ownerRetriesRemaining: row.ownerRetryCount === 0 ? 1 : 0,
     logicalCallCount: row.logicalCallCount,
     diveCount: row.diveCount,
+    hasCheckpoint: Boolean(row.hasCheckpoint),
     applyDisposition: deriveOwnerLearningApplyDisposition({
       analysisStatus: row.analysisStatus,
       resolution: row.resolution,
-      hasProposal: Boolean(row.result?.proposal && row.proposalFingerprint),
+      hasProposal: Boolean(row.proposalFingerprint),
       hasApplication: row.applicationId != null,
       reviewedRevisionIsCurrent: currentReviewIdentity(row.gameKind, row.profile) === row.reviewedRevisionId
         && (row.gameKind !== "werewolf" || (row.profile.werewolfStrategyStyle ?? "") === (row.reviewedStrategyStyle ?? ""))
@@ -186,6 +199,78 @@ export async function getOwnedOwnerLearningReviewStatus(
     updatedAt: row.updatedAt,
     resolvedAt: row.resolvedAt,
   };
+}
+
+export async function listOwnedAgentLearningHistory(
+  db: DrizzleDB,
+  input: {
+    ownerUserId: string;
+    agentProfileId: string;
+    limit?: number;
+  },
+): Promise<OwnerLearningReviewHistoryItemDTO[]> {
+  const limit = Math.max(1, Math.min(30, input.limit ?? 12));
+  const rows = await loadPayloads(db.select({
+    review: schema.agentLearningReviews,
+    application: schema.agentLearningReviewApplications,
+  })
+    .from(schema.agentLearningReviews)
+    .innerJoin(schema.agentProfiles, and(
+      eq(schema.agentLearningReviews.agentProfileId, schema.agentProfiles.id),
+      eq(schema.agentProfiles.userId, input.ownerUserId),
+    ))
+    .leftJoin(
+      schema.agentLearningReviewApplications,
+      eq(schema.agentLearningReviewApplications.reviewId, schema.agentLearningReviews.id),
+    )
+    .where(and(
+      eq(schema.agentLearningReviews.ownerUserId, input.ownerUserId),
+      eq(schema.agentLearningReviews.agentProfileId, input.agentProfileId),
+    ))
+    .orderBy(desc(schema.agentLearningReviews.createdAt))
+    .limit(limit));
+
+  if (rows.length === 0) return [];
+  const reviewIds = rows.map((r) => r.review.id);
+  const gameCounts = await db.select({
+    reviewId: schema.agentLearningReviewGames.reviewId,
+    count: sql<number>`count(*)::int`,
+  })
+    .from(schema.agentLearningReviewGames)
+    .where(inArray(schema.agentLearningReviewGames.reviewId, reviewIds))
+    .groupBy(schema.agentLearningReviewGames.reviewId);
+  const countByReviewId = new Map(gameCounts.map((entry) => [entry.reviewId, entry.count]));
+
+  return rows.map(({ review, application }) => {
+    const appliedFields: OwnerLearningEditableField[] = [];
+    if (application?.appliedFieldChanges) {
+      for (const key of Object.keys(application.appliedFieldChanges)) {
+        appliedFields.push(key as OwnerLearningEditableField);
+      }
+    } else if (application?.appliedAt) {
+      appliedFields.push(review.gameKind === "werewolf" ? "werewolfStrategyStyle" : "strategyStyle");
+    }
+    return {
+      id: review.id,
+      agentProfileId: review.agentProfileId,
+      gameKind: review.gameKind,
+      reviewScope: review.reviewScope,
+      modelTier: review.modelTier,
+      analysisTrack: review.analysisTrack,
+      analysisStatus: review.analysisStatus,
+      resolution: review.resolution,
+      selectedGameCount: countByReviewId.get(review.id) ?? 0,
+      diagnosisPreview: review.result?.diagnosis
+        ? review.result.diagnosis.slice(0, 240)
+        : null,
+      recommendationCount: review.result?.recommendations.length ?? 0,
+      scorecard: review.result?.scorecard ?? null,
+      appliedFields,
+      createdAt: review.createdAt,
+      completedAt: review.completedAt,
+      resolvedAt: review.resolvedAt,
+    };
+  });
 }
 
 export async function listOpenOwnedOwnerLearningReviews(

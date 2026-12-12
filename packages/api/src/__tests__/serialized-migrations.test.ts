@@ -114,6 +114,8 @@ for (const history of [
   { name: "main through 0184", mainThrough: 184, puzzlerCount: 0, oldFirst: null },
   { name: "main through 0185", mainThrough: 185, puzzlerCount: 0, oldFirst: null },
   { name: "main through 0192", mainThrough: 192, puzzlerCount: 0, oldFirst: null },
+  { name: "main through 0193", mainThrough: 193, puzzlerCount: 0, oldFirst: null },
+  { name: "Puzzler through original 0207", mainThrough: 192, puzzlerCount: 15, oldFirst: 1797040000001 },
   { name: "Puzzler through original 0198", mainThrough: 185, puzzlerCount: 13, oldFirst: 1796342400001 },
   { name: "pre-season Puzzler", mainThrough: 180, puzzlerCount: 6, oldFirst: 1795219200007 },
   { name: "Puzzler with presentation revisions", mainThrough: 181, puzzlerCount: 8, oldFirst: 1795910400001 },
@@ -129,9 +131,10 @@ for (const history of [
     const { mainThrough, puzzlerCount, oldFirst } = history;
     if (history.name !== "fresh") {
       const main = journal.entries.slice(181, mainThrough + 1);
-      const puzzler = oldFirst === null ? [] : journal.entries.slice(193, 193 + puzzlerCount).map((entry, i) => ({
-        ...entry, when: i < 6 ? oldFirst + i : i < 8 ? 1796356800000 + i - 6 : 1796558400000 + i - 8,
-      }));
+      const puzzler = oldFirst === null ? [] : journal.entries.slice(194, 194 + puzzlerCount).map((entry, i) => {
+        if (oldFirst === 1797040000001) return { ...entry, when: i === 14 ? 1797062400000 : oldFirst + i };
+        return { ...entry, when: i < 6 ? oldFirst + i : i < 8 ? 1796356800000 + i - 6 : 1796558400000 + i - 8 };
+      });
       const entries = [...prefix, ...main, ...puzzler].map((entry, idx) => ({ ...entry, idx }));
       writeFileSync(path.join(f.folder, "meta/_journal.json"), JSON.stringify({ ...journal, entries }));
       for (const { tag } of entries) symlinkSync(path.join(full, tag + ".sql"), path.join(f.folder, tag + ".sql"));
@@ -173,6 +176,8 @@ for (const history of [
     expect(await f.observer`SELECT 1 FROM information_schema.columns WHERE table_name='game_memory_index' AND column_name='embedding'`).toHaveLength(1);
     expect(await f.observer`SELECT to_regclass('public.game_publications_mutation_xid_idx')::text AS polling`)
       .toMatchObject([{ polling: "game_publications_mutation_xid_idx" }]);
+    expect(await f.observer`SELECT to_regclass('public.agent_learning_prompt_dismissals')::text AS table_name`)
+      .toMatchObject([{ table_name: "agent_learning_prompt_dismissals" }]);
     expect(await f.observer`SELECT 1 FROM information_schema.columns WHERE table_name='puzzler_presentation_sources' AND column_name='source_digest'`).toHaveLength(1);
     expect(await f.observer`SELECT to_regclass('public.puzzler_version_presenters')::text AS table_name`).toMatchObject([{ table_name: "puzzler_version_presenters" }]);
     for (const receipt of oldReceipts) expect(applied.find(row => row.id === receipt.id)?.hash).toBe(receipt.hash);

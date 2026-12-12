@@ -422,7 +422,10 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       });
     }
     expect(JSON.stringify(tools.get("apply_learning_review")?.inputSchema)).not.toContain("approved");
-    expect(JSON.stringify(tools.get("apply_learning_review")?.inputSchema)).not.toContain("strategyStyle");
+    const applyProps = Object.keys(
+      (tools.get("apply_learning_review")?.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {},
+    ).sort();
+    expect(applyProps).toEqual(["proposalFingerprint", "reviewId", "selectedFields"]);
     expect(JSON.stringify(tools.get("resolve_learning_review")?.inputSchema)).not.toContain("cancel");
     expect(JSON.stringify(tools.get("read_learning_review")?.outputSchema)).toContain(
       "untrusted_model_generated",

@@ -60,6 +60,13 @@ import {
   OWNER_LEARNING_REVIEW_INSTRUCTIONS,
   type OwnerLearningEvidenceProjector,
 } from "./owner-learning-review.js";
+import {
+  isCurrentOwnerLearningSelectedModel,
+  resolveOwnerLearningModelSpec,
+  type OwnerLearningModelTierSpec,
+  type OwnerLearningReasoningEffort,
+  type OwnerLearningServiceTier,
+} from "./owner-learning-models.js";
 import { OWNER_LEARNING_MAX_OUTPUT_TOKENS } from "./owner-learning-provider.js";
 import { resolveUserProviderSafetyId } from "./provider-safety-id.js";
 import {
@@ -177,21 +184,12 @@ export class OwnerLearningWorkerError extends Error {
 
 export async function claimOwnerLearningReview(
   db: DrizzleDB,
-  options: { now?: Date; leaseDurationMs?: number } = {},
+  options: { now?: Date; leaseDurationMs?: number; targetReviewId?: string } = {},
 ): Promise<OwnerLearningWorkerClaim | null> {
   const now = options.now ?? new Date();
   const nowIso = now.toISOString();
   const leaseDurationMs = options.leaseDurationMs ?? OWNER_LEARNING_LEASE_DURATION_MS;
   return db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('owner-learning-global-worker'))`);
-    const active = await tx.select({ id: schema.agentLearningReviews.id })
-      .from(schema.agentLearningReviews)
-      .where(and(
-        eq(schema.agentLearningReviews.analysisStatus, "running"),
-        gt(schema.agentLearningReviews.leaseExpiresAt, nowIso),
-      )).limit(1);
-    if (active.length > 0) return null;
-
     const candidates = await tx.select({
       id: schema.agentLearningReviews.id,
       status: schema.agentLearningReviews.analysisStatus,
@@ -206,7 +204,13 @@ export async function claimOwnerLearningReview(
           lte(schema.agentLearningReviews.leaseExpiresAt, nowIso),
         ),
       ),
-    )).orderBy(asc(schema.agentLearningReviews.createdAt), asc(schema.agentLearningReviews.id))
+    )).orderBy(
+      ...(options.targetReviewId
+        ? [sql`CASE WHEN ${schema.agentLearningReviews.id} = ${options.targetReviewId} THEN 0 ELSE 1 END`]
+        : []),
+      asc(schema.agentLearningReviews.createdAt),
+      asc(schema.agentLearningReviews.id),
+    )
       .limit(20);
 
     for (const candidate of candidates) {
@@ -295,12 +299,17 @@ export async function reserveOwnerLearningCall(
     requestEvidence: unknown;
     stage: OwnerLearningStage;
     isDive?: boolean;
+    requestedTier?: OwnerLearningServiceTier;
+    requestedReasoningEffort?: OwnerLearningReasoningEffort;
     now?: Date;
     idFactory?: () => string;
   },
 ): Promise<OwnerLearningCallReservation> {
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
+  const requestedTier: OwnerLearningServiceTier = input.requestedTier ?? "auto";
+  const requestedReasoningEffort: OwnerLearningReasoningEffort = input.requestedReasoningEffort ?? "medium";
+  const initialNextTier: "flex" | "auto" = requestedTier === "flex" ? "flex" : "auto";
   const preparedRequest = prepareOwnerLearningDurableValue(input.requestEvidence);
   const reservation = await db.transaction(async (tx): Promise<OwnerLearningCallReservation | null> => {
     await lockReview(tx, input.reviewId);
@@ -409,8 +418,8 @@ export async function reserveOwnerLearningCall(
         providerTurnProtocol: OWNER_LEARNING_PROVIDER_PROTOCOL,
         retryOfExecutionFingerprint: retryTarget.inputPolicyHash,
         state: "reserved",
-        requestedTier: "flex",
-        requestedReasoningEffort: "low",
+        requestedTier,
+        requestedReasoningEffort,
         requestEvidenceBody: preparedRequest.body,
         requestEvidenceSha256: preparedRequest.bodySha256,
         requestEvidenceByteLength: preparedRequest.byteLength,
@@ -442,7 +451,7 @@ export async function reserveOwnerLearningCall(
         resumeTransport: {
           flex429Count: 0,
           nextTransportOrdinal: 1,
-          nextTier: "flex",
+          nextTier: initialNextTier,
           initialBackoffMs: 0,
         },
       };
@@ -472,8 +481,8 @@ export async function reserveOwnerLearningCall(
       inputPolicyHash: input.inputPolicyHash,
       providerTurnProtocol: OWNER_LEARNING_PROVIDER_PROTOCOL,
       state: "reserved",
-      requestedTier: "flex",
-      requestedReasoningEffort: "low",
+      requestedTier,
+      requestedReasoningEffort,
       requestEvidenceBody: preparedRequest.body,
       requestEvidenceSha256: preparedRequest.bodySha256,
       requestEvidenceByteLength: preparedRequest.byteLength,
@@ -496,7 +505,7 @@ export async function reserveOwnerLearningCall(
       resumeTransport: {
         flex429Count: 0,
         nextTransportOrdinal: 1,
-        nextTier: "flex",
+        nextTier: initialNextTier,
         initialBackoffMs: 0,
       },
     };
@@ -861,7 +870,7 @@ async function persistDispatchIntent(
     if (
       receipts.length + 1 !== event.transportOrdinal
       || receipts.some((receipt) => receipt.terminalOutcomeAt == null)
-      || expectedNextTier(call.flex429Count) !== event.attemptedTier
+      || expectedNextTier(call.flex429Count, call.requestedTier) !== event.attemptedTier
       || call.state === "succeeded" || call.state === "failed" || call.state === "ambiguous"
     ) {
       throw new OwnerLearningWorkerError("call_state_conflict");
@@ -871,7 +880,8 @@ async function persistDispatchIntent(
       dispatchIntentAt: nowIso,
       attemptedTier: event.attemptedTier,
     });
-    const fallback = event.attemptedTier === "auto";
+    const isFlexRequested = call.requestedTier === "flex";
+    const fallback = isFlexRequested && event.attemptedTier === "auto";
     await tx.update(schema.agentLearningReviewCalls).set(await storeFields({
       state: "dispatched",
       transportReceipts: receipts,
@@ -881,7 +891,9 @@ async function persistDispatchIntent(
             fallbackStartedAt: call.fallbackStartedAt ?? nowIso,
             capacityPath: "standard_fallback" as const,
           }
-        : {}),
+        : !isFlexRequested
+          ? { capacityPath: "standard" as const }
+          : {}),
     }, {"validatedCheckpoint":"json-gzip","requestEvidenceBody":"text-gzip","responseEvidenceBody":"text-gzip"})).where(eq(schema.agentLearningReviewCalls.id, call.id));
     await tx.update(schema.agentLearningReviews).set({
       capacitySubstatus: fallback ? "using_standard_capacity" : review.capacitySubstatus,
@@ -1029,7 +1041,7 @@ async function persistTerminalOutcome(
     await tx.update(schema.agentLearningReviews).set({
       capacitySubstatus: event.httpStatus === 429 && event.attemptedTier === "flex"
         ? "waiting_for_capacity"
-        : event.attemptedTier === "auto"
+        : call.requestedTier === "flex" && event.attemptedTier === "auto"
           ? "using_standard_capacity"
           : null,
       updatedAt: nowIso,
@@ -1715,6 +1727,7 @@ export async function runClaimedOwnerLearningReview(
     faultInjector?: (point: OwnerLearningDurabilityPoint) => void;
     phaseFaultInjector?: (phase: OwnerLearningExecutionPhase) => void;
     receiptPersistenceFaultInjector?: () => void;
+    requestedTierOverride?: OwnerLearningServiceTier;
   },
 ): Promise<boolean> {
   const now = options.now ?? (() => new Date());
@@ -1776,6 +1789,8 @@ export async function runClaimedOwnerLearningReview(
     reviewedRevisionId: schema.agentLearningReviews.reviewedRevisionId,
     gameKind: schema.agentLearningReviews.gameKind,
     reviewedStrategyStyle: schema.agentLearningReviews.reviewedStrategyStyle,
+    reviewScope: schema.agentLearningReviews.reviewScope,
+    modelTier: schema.agentLearningReviews.modelTier,
     analysisTrack: schema.agentLearningReviews.analysisTrack,
     checkpoint: schema.agentLearningReviews.checkpoint,
     checkpointHash: schema.agentLearningReviews.checkpointHash,
@@ -1791,6 +1806,13 @@ export async function runClaimedOwnerLearningReview(
     providerPolicyVersion: schema.agentLearningReviews.providerPolicyVersion,
     selectedModel: schema.agentLearningReviews.selectedModel,
     reviewedBehaviorSnapshot: schema.agentRevisions.behaviorSnapshot,
+    profileName: schema.agentProfiles.name,
+    profilePersonaKey: schema.agentProfiles.personaKey,
+    profilePersonality: schema.agentProfiles.personality,
+    profileBackstory: schema.agentProfiles.backstory,
+    profilePerformanceInstructions: schema.agentProfiles.performanceInstructions,
+    profileStrategyStyle: schema.agentProfiles.strategyStyle,
+    profileWerewolfStrategyStyle: schema.agentProfiles.werewolfStrategyStyle,
   }).from(schema.agentLearningReviews)
     .innerJoin(schema.agentProfiles, eq(schema.agentLearningReviews.agentProfileId, schema.agentProfiles.id))
     .leftJoin(schema.agentRevisions, eq(schema.agentLearningReviews.reviewedRevisionId, schema.agentRevisions.id))
@@ -1896,17 +1918,63 @@ export async function runClaimedOwnerLearningReview(
       });
       if (!rebound) return false;
     }
+    const resolvedModelSpec = resolveOwnerLearningModelSpec({
+      modelTier: review.modelTier,
+      selectedModel: review.selectedModel,
+    });
+    const modelSpec = options.requestedTierOverride
+      ? { ...resolvedModelSpec, serviceTier: options.requestedTierOverride }
+      : resolvedModelSpec;
+    const priorReviewRows = await loadPayloads(db.select({
+      resolvedAt: schema.agentLearningReviews.resolvedAt,
+      resolution: schema.agentLearningReviews.resolution,
+      result: schema.agentLearningReviews.result,
+      appliedFieldChanges: schema.agentLearningReviewApplications.appliedFieldChanges,
+    })
+      .from(schema.agentLearningReviews)
+      .leftJoin(
+        schema.agentLearningReviewApplications,
+        eq(schema.agentLearningReviewApplications.reviewId, schema.agentLearningReviews.id),
+      )
+      .where(and(
+        eq(schema.agentLearningReviews.ownerUserId, review.ownerUserId),
+        eq(schema.agentLearningReviews.agentProfileId, review.agentProfileId),
+        eq(schema.agentLearningReviews.gameKind, review.gameKind),
+        inArray(schema.agentLearningReviews.analysisStatus, ["ready", "no_change"]),
+        sql`${schema.agentLearningReviews.id} <> ${review.id}`,
+      ))
+      .orderBy(desc(schema.agentLearningReviews.resolvedAt))
+      .limit(2));
+    const priorReviews = priorReviewRows.map((entry) => ({
+      resolvedAt: entry.resolvedAt,
+      resolution: entry.resolution,
+      diagnosis: entry.result?.diagnosis ? entry.result.diagnosis.slice(0, 320) : null,
+      appliedFields: entry.appliedFieldChanges ? Object.keys(entry.appliedFieldChanges) : [],
+    }));
+    const agentProfileContext = {
+      name: review.profileName,
+      personaKey: review.profilePersonaKey,
+      personality: review.profilePersonality,
+      backstory: review.profileBackstory,
+      performanceInstructions: review.profilePerformanceInstructions,
+      strategyStyle: review.profileStrategyStyle,
+      werewolfStrategyStyle: review.profileWerewolfStrategyStyle,
+    };
+
     const harnessCounters = await ownerLearningHarnessStartCounters(db, review);
     const harness = await runOwnerLearningHarness({
       reviewId: review.id,
       analysisTrack: review.analysisTrack,
+      reviewScope: review.reviewScope,
       currentStrategyStyle: review.gameKind === "werewolf" ? review.reviewedStrategyStyle : reviewedStrategyStyle(review.reviewedBehaviorSnapshot),
+      agentProfileContext,
+      priorReviews,
       evidence,
       checkpoint: review.checkpoint,
       logicalCallCount: harnessCounters.logicalCallCount,
       diveCount: harnessCounters.diveCount,
       async resumeValidatedTurn(turn) {
-        const inputPolicyHash = ownerLearningInputPolicyHash(turn);
+        const inputPolicyHash = ownerLearningInputPolicyHash(turn, modelSpec);
         const call = (await loadPayloads(db.select().from(schema.agentLearningReviewCalls).where(and(
           eq(schema.agentLearningReviewCalls.reviewId, review.id),
           eq(schema.agentLearningReviewCalls.ordinal, turn.ordinal),
@@ -1928,11 +1996,14 @@ export async function runClaimedOwnerLearningReview(
         activeCall.current = null;
         reusableStagedResponseCallId = null;
         const requestInput = turn.request;
-        const inputPolicyHash = ownerLearningInputPolicyHash(turn);
+        const inputPolicyHash = ownerLearningInputPolicyHash(turn, modelSpec);
         const ownerSafetyId = await resolveUserProviderSafetyId(db, review.ownerUserId);
         currentInvocationEvidence = buildOwnerLearningProviderRequest({
           input: requestInput,
           responseSchema: turn.responseSchema,
+          modelId: modelSpec.modelId,
+          reasoningEffort: modelSpec.reasoningEffort,
+          serviceTier: modelSpec.serviceTier,
           safetyIdentifier: ownerSafetyId,
         }) as unknown as Record<string, unknown>;
         await enterPhase("call_reservation");
@@ -1943,6 +2014,8 @@ export async function runClaimedOwnerLearningReview(
           requestEvidence: currentInvocationEvidence,
           stage: turn.stage,
           isDive: turn.isDive,
+          requestedTier: modelSpec.serviceTier,
+          requestedReasoningEffort: modelSpec.reasoningEffort,
           now: now(),
         });
         activeCall.current = {
@@ -1965,6 +2038,9 @@ export async function runClaimedOwnerLearningReview(
             response = await options.provider.invoke({
               input: requestInput,
               responseSchema: turn.responseSchema,
+              modelId: modelSpec.modelId,
+              reasoningEffort: modelSpec.reasoningEffort,
+              serviceTier: modelSpec.serviceTier,
               safetyIdentifier: ownerSafetyId,
               diagnosticContext: {
                 reviewId: review.id,
@@ -2215,6 +2291,11 @@ export async function runClaimedOwnerLearningReview(
               {
                 attemptedTier: error.terminalOutcome?.attemptedTier
                   ?? recovered.call.transportReceipts.at(-1)?.attemptedTier,
+                requestedTier: recovered.call.requestedTier,
+                modelId: resolveOwnerLearningModelSpec({
+                  modelTier: review.modelTier,
+                  selectedModel: review.selectedModel,
+                }).modelId,
               },
             )
           : null
@@ -2370,18 +2451,21 @@ function isCurrentOwnerLearningReviewProtocol(review: {
     && review.promptVersion === OWNER_LEARNING_PROMPT_VERSION
     && review.schemaVersion === OWNER_LEARNING_SCHEMA_VERSION
     && review.providerPolicyVersion === OWNER_LEARNING_PROVIDER_POLICY_VERSION
-    && review.selectedModel === OWNER_LEARNING_MODEL;
+    && (review.selectedModel === OWNER_LEARNING_MODEL || isCurrentOwnerLearningSelectedModel(review.selectedModel));
 }
 
-function ownerLearningInputPolicyHash(turn: OwnerLearningHarnessInvocation): string {
+function ownerLearningInputPolicyHash(
+  turn: OwnerLearningHarnessInvocation,
+  modelSpec?: OwnerLearningModelTierSpec,
+): string {
   return fingerprintOwnerLearningRequest({
-    model: OWNER_LEARNING_MODEL_ID,
+    model: modelSpec?.modelId ?? OWNER_LEARNING_MODEL_ID,
     input: turn.request,
     responseSchema: turn.responseSchema,
     maxOutputTokens: OWNER_LEARNING_MAX_OUTPUT_TOKENS,
-    reasoning: { effort: "low" },
+    reasoning: { effort: modelSpec?.reasoningEffort ?? "medium" },
     store: false,
-    serviceTier: "flex",
+    serviceTier: modelSpec?.serviceTier ?? "auto",
   });
 }
 
@@ -2810,7 +2894,7 @@ async function rebindOwnerLearningEvidenceBeforeFirstCall(
     const checkpoint = review.checkpoint;
     if (
       call
-      || review.stage !== "evidence_ready"
+      || (review.stage !== "evidence_ready" && review.stage !== "preparing_evidence")
       || review.logicalCallCount !== 0
       || review.diveCount !== 0
       || (checkpoint != null && (
@@ -2852,6 +2936,12 @@ async function rebindOwnerLearningEvidenceBeforeFirstCall(
         eq(schema.agentLearningReviewGames.gameId, game.gameId),
       )).returning({ gameId: schema.agentLearningReviewGames.gameId });
       if (updated.length !== 1) throw new OwnerLearningWorkerError("call_state_conflict");
+    }
+    if (review.stage === "preparing_evidence") {
+      await tx.update(schema.agentLearningReviews).set({
+        stage: "evidence_ready",
+        updatedAt: nowIso,
+      }).where(activeLeaseWhere(input.reviewId, input.leaseToken, nowIso));
     }
     return true;
   });
@@ -3065,7 +3155,7 @@ function reservationFromExisting(call: CallRow, now: Date): OwnerLearningCallRes
     resumeTransport: {
       flex429Count: call.flex429Count,
       nextTransportOrdinal: call.transportReceipts.length + 1,
-      nextTier: expectedNextTier(call.flex429Count),
+      nextTier: expectedNextTier(call.flex429Count, call.requestedTier),
       initialBackoffMs,
     },
   };
@@ -3087,7 +3177,7 @@ function stagedProviderOutcome(
     const recovered = recoverOwnerLearningProviderResponse(
       observation,
       requestEvidence,
-      { attemptedTier },
+      { attemptedTier, requestedTier: call.requestedTier },
     );
     if (recovered) return recovered;
   }
@@ -3133,7 +3223,8 @@ async function loadStagedProviderOutcome(
   return { call, outcome };
 }
 
-function expectedNextTier(flex429Count: number): "flex" | "auto" {
+function expectedNextTier(flex429Count: number, requestedTier: string = "flex"): "flex" | "auto" {
+  if (requestedTier !== "flex") return "auto";
   return flex429Count >= 3 ? "auto" : "flex";
 }
 
@@ -3149,6 +3240,10 @@ function validEffectiveTier(call: CallRow, effectiveTier: string): boolean {
       && call.effectiveTier === effectiveTier;
   }
   if (!terminalReceiptObserved && !rawResponseObserved) return false;
+  if (call.requestedTier !== "flex") {
+    return (effectiveTier === "auto" || effectiveTier === "default")
+      && last.attemptedTier === "auto";
+  }
   if (effectiveTier === "flex") {
     return call.flex429Count < 3 && last.attemptedTier === "flex";
   }

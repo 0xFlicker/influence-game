@@ -1,11 +1,40 @@
 import { sha256StableJson } from "./stable-hash.js";
+import type { OwnerLearningModelTier } from "./owner-learning-models.js";
 
-export const OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION = "owner-learning-eligibility-v3";
-export const OWNER_LEARNING_EVIDENCE_VERSION = "owner-learning-evidence-v2";
-export const OWNER_LEARNING_REVIEWER_VERSION = "owner-learning-reviewer-v1";
-export const OWNER_LEARNING_PROMPT_VERSION = "owner-learning-prompt-v3";
-export const OWNER_LEARNING_SCHEMA_VERSION = "owner-learning-result-v3";
-export const OWNER_LEARNING_PROVIDER_POLICY_VERSION = "owner-learning-luna-flex-v4";
+export const OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION = "owner-learning-eligibility-v4";
+export const OWNER_LEARNING_EVIDENCE_VERSION = "owner-learning-evidence-v3";
+export const OWNER_LEARNING_REVIEWER_VERSION = "owner-learning-reviewer-v2";
+export const OWNER_LEARNING_PROMPT_VERSION = "owner-learning-prompt-v4";
+export const OWNER_LEARNING_SCHEMA_VERSION = "owner-learning-result-v4";
+export const OWNER_LEARNING_PROVIDER_POLICY_VERSION = "owner-learning-standard-v5";
+
+export type OwnerLearningReviewScope = "strategy_only" | "full_profile";
+
+export type OwnerLearningEditableField =
+  | "strategyStyle"
+  | "werewolfStrategyStyle"
+  | "personality"
+  | "performanceInstructions";
+
+export const OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS: Readonly<Record<OwnerLearningEditableField, number>> = {
+  strategyStyle: 2_000,
+  werewolfStrategyStyle: 2_000,
+  personality: 8_000,
+  performanceInstructions: 2_000,
+};
+
+export function isOwnerLearningReviewScope(value: unknown): value is OwnerLearningReviewScope {
+  return value === "strategy_only" || value === "full_profile";
+}
+
+export function parseOwnerLearningReviewScope(
+  value: unknown,
+  fallback: OwnerLearningReviewScope = "strategy_only",
+): OwnerLearningReviewScope {
+  if (value === undefined || value === null) return fallback;
+  if (isOwnerLearningReviewScope(value)) return value;
+  throw new Error("reviewScope must be strategy_only or full_profile");
+}
 
 export const OWNER_LEARNING_MAX_GAMES = 3;
 export const OWNER_LEARNING_MAX_RECOMMENDATIONS = 3;
@@ -27,6 +56,7 @@ export type OwnerLearningAnalysisStatus =
   | "failed";
 
 export type OwnerLearningStage =
+  | "preparing_evidence"
   | "evidence_ready"
   | "scanning_narratives"
   | "investigating_moments"
@@ -109,7 +139,7 @@ export type OwnerLearningCallState =
   | "ambiguous";
 
 export type OwnerLearningCostSource = "actual" | "estimated" | "unavailable";
-export type OwnerLearningCapacityPath = "flex" | "standard_fallback";
+export type OwnerLearningCapacityPath = "flex" | "standard_fallback" | "standard";
 
 export type OwnerLearningApplyDisposition =
   | "not_ready"
@@ -172,16 +202,50 @@ export interface OwnerLearningRecommendation {
   proof?: OwnerLearningRecommendationProof;
 }
 
-export interface OwnerLearningStrategyProposal {
-  field: "strategyStyle" | "werewolfStrategyStyle";
+export interface OwnerLearningFieldProposal {
+  field: OwnerLearningEditableField;
   before: string;
   after: string;
+  rationale?: string;
+}
+
+export type OwnerLearningAppliedFieldChanges = Partial<
+  Record<OwnerLearningEditableField, { before: string; after: string }>
+>;
+
+export interface OwnerLearningStrategyProposal {
+  field: OwnerLearningEditableField;
+  before: string;
+  after: string;
+  fieldChanges?: OwnerLearningFieldProposal[];
+}
+
+export type OwnerLearningScorecardRating = "strong" | "solid" | "mixed" | "needs_work";
+
+export interface OwnerLearningScorecardEntry {
+  dimension: string;
+  rating: OwnerLearningScorecardRating;
+  summary: string;
+}
+
+export interface OwnerLearningStrength {
+  title: string;
+  summary: string;
+  evidenceRefs: OwnerLearningEvidenceRef[];
+}
+
+export interface OwnerLearningProfileConflict {
+  field: "personality" | "backstory" | "performanceInstructions";
+  summary: string;
 }
 
 export interface OwnerLearningReviewResult {
   diagnosis: string;
   analysisTrack: Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence">;
   strategyHealthClassification?: "guidance_gap" | "execution_gap" | "no_clear_strategy_defect";
+  scorecard?: OwnerLearningScorecardEntry[];
+  strengths?: OwnerLearningStrength[];
+  profileConflicts?: OwnerLearningProfileConflict[];
   recommendations: OwnerLearningRecommendation[];
   proposal?: OwnerLearningStrategyProposal;
   noChange?: { rationale: string };
@@ -241,9 +305,12 @@ export interface OwnerLearningReviewDTO {
   agentProfileId: string;
   reviewedRevisionId: string;
   selectedGameIds: string[];
+  reviewScope: OwnerLearningReviewScope;
+  modelTier: OwnerLearningModelTier;
   analysisTrack: OwnerLearningAnalysisTrack;
   analysisStatus: OwnerLearningAnalysisStatus;
   stage: OwnerLearningStage;
+  executionPhase: OwnerLearningExecutionPhase | null;
   capacitySubstatus: OwnerLearningCapacitySubstatus | null;
   resolution: OwnerLearningResolution | null;
   result: OwnerLearningReviewResult | null;
@@ -253,6 +320,7 @@ export interface OwnerLearningReviewDTO {
   ownerRetriesRemaining: 0 | 1;
   logicalCallCount: number;
   diveCount: number;
+  liveThemes: string[];
   applyDisposition: OwnerLearningApplyDisposition;
   evidence: {
     games: Array<{
@@ -270,6 +338,7 @@ export interface OwnerLearningReviewDTO {
     resultingRevisionId: string | null;
     priorStrategyStyle: string;
     resultingStrategyStyle: string;
+    appliedFieldChanges?: OwnerLearningAppliedFieldChanges | null;
     mutationReceipt: Record<string, unknown>;
     appliedAt: string | null;
   } | null;
@@ -282,6 +351,7 @@ export type OwnerLearningReviewStatusDTO = Pick<
   OwnerLearningReviewDTO,
   | "analysisStatus"
   | "stage"
+  | "executionPhase"
   | "capacitySubstatus"
   | "resolution"
   | "proposalFingerprint"
@@ -293,7 +363,28 @@ export type OwnerLearningReviewStatusDTO = Pick<
   | "applyDisposition"
   | "updatedAt"
   | "resolvedAt"
->;
+> & {
+  hasCheckpoint: boolean;
+};
+
+export interface OwnerLearningReviewHistoryItemDTO {
+  id: string;
+  agentProfileId: string;
+  gameKind: "influence" | "werewolf";
+  reviewScope: OwnerLearningReviewScope;
+  modelTier: OwnerLearningModelTier;
+  analysisTrack: OwnerLearningAnalysisTrack;
+  analysisStatus: OwnerLearningAnalysisStatus;
+  resolution: OwnerLearningResolution | null;
+  selectedGameCount: number;
+  diagnosisPreview: string | null;
+  recommendationCount: number;
+  scorecard: OwnerLearningScorecardEntry[] | null;
+  appliedFields: OwnerLearningEditableField[];
+  createdAt: string;
+  completedAt: string | null;
+  resolvedAt: string | null;
+}
 
 export function parseOwnerLearningStartIdempotencyKey(value: unknown): string {
   if (typeof value !== "string") {
@@ -327,7 +418,11 @@ export class OwnerLearningReviewResultValidationError extends Error {
   }
 }
 
-export function parseOwnerLearningReviewResult(value: unknown): OwnerLearningReviewResult {
+export function parseOwnerLearningReviewResult(
+  value: unknown,
+  options: { reviewScope?: OwnerLearningReviewScope } = {},
+): OwnerLearningReviewResult {
+  const reviewScope = options.reviewScope ?? "strategy_only";
   const input = objectValue(value, "review result");
   const analysisTrack = enumValue(
     input.analysisTrack,
@@ -343,7 +438,7 @@ export function parseOwnerLearningReviewResult(value: unknown): OwnerLearningRev
   );
   const proposal = input.proposal === undefined
     ? undefined
-    : parseProposal(input.proposal);
+    : parseProposal(input.proposal, reviewScope);
   const noChange = input.noChange === undefined
     ? undefined
     : { rationale: boundedString(objectValue(input.noChange, "noChange").rationale, "noChange.rationale", 1_200) };
@@ -370,10 +465,23 @@ export function parseOwnerLearningReviewResult(value: unknown): OwnerLearningRev
     }
   }
 
+  const scorecard = input.scorecard === undefined
+    ? undefined
+    : parseScorecard(input.scorecard);
+  const strengths = input.strengths === undefined
+    ? undefined
+    : parseStrengths(input.strengths);
+  const profileConflicts = input.profileConflicts === undefined
+    ? undefined
+    : parseProfileConflicts(input.profileConflicts);
+
   return {
     diagnosis: boundedString(input.diagnosis, "diagnosis", 1_200),
     analysisTrack,
     strategyHealthClassification,
+    ...(scorecard ? { scorecard } : {}),
+    ...(strengths ? { strengths } : {}),
+    ...(profileConflicts ? { profileConflicts } : {}),
     recommendations,
     proposal,
     noChange,
@@ -518,22 +626,137 @@ function parseEvidenceRefs(value: unknown, label: string): OwnerLearningEvidence
   });
 }
 
-function parseProposal(value: unknown): OwnerLearningStrategyProposal {
-  const input = objectValue(value, "proposal");
-  if (input.field !== "strategyStyle" && input.field !== "werewolfStrategyStyle") {
+function parseScorecard(value: unknown): OwnerLearningScorecardEntry[] {
+  if (!Array.isArray(value) || value.length > 5) {
+    throw new OwnerLearningReviewResultValidationError("scorecard must contain at most five entries");
+  }
+  return value.map((entry, index) => {
+    const input = objectValue(entry, `scorecard[${index}]`);
+    return {
+      dimension: boundedString(input.dimension, `scorecard[${index}].dimension`, 80),
+      rating: enumValue(
+        input.rating,
+        `scorecard[${index}].rating`,
+        ["strong", "solid", "mixed", "needs_work"] as const,
+      ),
+      summary: boundedString(input.summary, `scorecard[${index}].summary`, 320),
+    };
+  });
+}
+
+function parseStrengths(value: unknown): OwnerLearningStrength[] {
+  if (!Array.isArray(value) || value.length > 3) {
+    throw new OwnerLearningReviewResultValidationError("strengths must contain at most three entries");
+  }
+  return value.map((entry, index) => {
+    const input = objectValue(entry, `strengths[${index}]`);
+    return {
+      title: boundedString(input.title, `strengths[${index}].title`, 140),
+      summary: boundedString(input.summary, `strengths[${index}].summary`, 500),
+      evidenceRefs: parseEvidenceRefs(input.evidenceRefs, `strengths[${index}].evidenceRefs`),
+    };
+  });
+}
+
+function parseProfileConflicts(value: unknown): OwnerLearningProfileConflict[] {
+  if (!Array.isArray(value) || value.length > 3) {
+    throw new OwnerLearningReviewResultValidationError("profileConflicts must contain at most three entries");
+  }
+  return value.map((entry, index) => {
+    const input = objectValue(entry, `profileConflicts[${index}]`);
+    return {
+      field: enumValue(
+        input.field,
+        `profileConflicts[${index}].field`,
+        ["personality", "backstory", "performanceInstructions"] as const,
+      ),
+      summary: boundedString(input.summary, `profileConflicts[${index}].summary`, 400),
+    };
+  });
+}
+
+function parseProposalField(
+  value: unknown,
+  reviewScope: OwnerLearningReviewScope,
+): OwnerLearningEditableField {
+  const allowed: readonly OwnerLearningEditableField[] = reviewScope === "full_profile"
+    ? ["strategyStyle", "werewolfStrategyStyle", "personality", "performanceInstructions"]
+    : ["strategyStyle", "werewolfStrategyStyle"];
+  if (typeof value !== "string" || !allowed.includes(value as OwnerLearningEditableField)) {
     throw new OwnerLearningReviewResultValidationError(
-      "owner learning proposal may target only strategyStyle",
+      reviewScope === "full_profile"
+        ? "owner learning proposal field is not editable"
+        : "owner learning proposal may target only strategyStyle",
     );
   }
+  return value as OwnerLearningEditableField;
+}
+
+function parseProposal(
+  value: unknown,
+  reviewScope: OwnerLearningReviewScope,
+): OwnerLearningStrategyProposal {
+  const input = objectValue(value, "proposal");
+  const field = parseProposalField(input.field, reviewScope);
   if (typeof input.before !== "string" || typeof input.after !== "string") {
     throw new OwnerLearningReviewResultValidationError("owner learning proposal values must be strings");
   }
-  const before = boundedString(input.before, "proposal.before", 2_000, true);
-  const after = boundedString(input.after.trim(), "proposal.after", 2_000, true);
-  if (before.trim() === after) {
+  const maxChars = OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS[field];
+  const before = boundedString(input.before, "proposal.before", maxChars, true);
+  const after = boundedString(input.after.trim(), "proposal.after", maxChars, field !== "personality");
+  const rawFieldChanges = input.fieldChanges;
+  let fieldChanges: OwnerLearningFieldProposal[] | undefined;
+  if (rawFieldChanges !== undefined) {
+    if (!Array.isArray(rawFieldChanges) || rawFieldChanges.length === 0 || rawFieldChanges.length > 3) {
+      throw new OwnerLearningReviewResultValidationError("proposal.fieldChanges must contain 1-3 entries");
+    }
+    const seen = new Set<OwnerLearningEditableField>();
+    fieldChanges = rawFieldChanges.map((entry, index) => {
+      const item = objectValue(entry, `proposal.fieldChanges[${index}]`);
+      const itemField = parseProposalField(item.field, reviewScope);
+      if (seen.has(itemField)) {
+        throw new OwnerLearningReviewResultValidationError(
+          `proposal.fieldChanges contains duplicate field ${itemField}`,
+        );
+      }
+      seen.add(itemField);
+      if (typeof item.before !== "string" || typeof item.after !== "string") {
+        throw new OwnerLearningReviewResultValidationError(
+          `proposal.fieldChanges[${index}] values must be strings`,
+        );
+      }
+      const limit = OWNER_LEARNING_EDITABLE_FIELD_MAX_CHARS[itemField];
+      const itemBefore = boundedString(item.before, `proposal.fieldChanges[${index}].before`, limit, true);
+      const itemAfter = boundedString(
+        item.after.trim(),
+        `proposal.fieldChanges[${index}].after`,
+        limit,
+        itemField !== "personality",
+      );
+      if (itemBefore.trim() === itemAfter) {
+        throw new OwnerLearningReviewResultValidationError(
+          `proposal.fieldChanges[${index}] must change ${itemField}`,
+        );
+      }
+      return {
+        field: itemField,
+        before: itemBefore,
+        after: itemAfter,
+        ...(item.rationale !== undefined
+          ? { rationale: boundedString(item.rationale, `proposal.fieldChanges[${index}].rationale`, 400) }
+          : {}),
+      };
+    });
+  }
+  if (before.trim() === after && (!fieldChanges || fieldChanges.length === 0)) {
     throw new OwnerLearningReviewResultValidationError("owner learning proposal must change strategyStyle");
   }
-  return { field: input.field, before, after };
+  return {
+    field,
+    before,
+    after,
+    ...(fieldChanges ? { fieldChanges } : {}),
+  };
 }
 
 function boundedString(

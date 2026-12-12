@@ -14,11 +14,11 @@ describe("owner learning review", () => {
     expect(html).toContain("Accepted actions, votes, powers, and results—not generated analysis.");
     expect(html).toContain("Backed Mira");
     expect(html).toContain("The council eliminated the agent");
+    expect(html).toContain("Preparing match film");
     expect(html).toContain("Game records loaded");
-    expect(html).toContain("Decisions mapped");
-    expect(html).toContain("Repeated patterns compared");
-    expect(html).toContain("Focused update drafted");
-    expect(html).toContain("Progress is saved");
+    expect(html).toContain("Reading play &amp; reasoning");
+    expect(html).toContain("Auditing turning points");
+    expect(html).toContain("Drafting coaching &amp; diff");
     expect(html).not.toContain("Review moments");
     expect(html).not.toContain("dialogue:line-7");
     expect(html).not.toContain("moment-1");
@@ -137,11 +137,59 @@ describe("owner learning review", () => {
     expect(html).toContain("Seen across 1 game");
     expect(html).not.toContain("dialogue · moment-1");
     expect(html).not.toContain("moment-1");
-    expect(html).toContain("Commit early.");
-    expect(html).toContain("+ Wait for reciprocal support before committing.");
+    expect(html).toContain("olm-diff-del");
+    expect(html).toContain("olm-diff-ins");
+    expect(html).toContain("for reciprocal support before committing.");
+    expect(html).toContain("Customize text");
     expect(html).toContain("Edit suggested strategy");
     expect(html).toContain("Keep current strategy");
     expect(html).toContain("Apply strategy update");
+  });
+
+  test("renders playstyle scorecard, strengths, replay links, and full-profile multi-field checkboxes", () => {
+    const html = renderReview({
+      ...readyReview({
+        scorecard: [
+          { dimension: "Alliance building", rating: "strong", summary: "Locked in two loyal partners by round 2." },
+          { dimension: "Threat management", rating: "needs_work", summary: "Drew early exposure votes by leading public tallies." },
+        ],
+        strengths: [{
+          title: "Consistent follow-through",
+          summary: "Kept voting promises with Mira across rounds 1 and 2.",
+          evidenceRefs: [{
+            kind: "dialogue",
+            gameId: "game-1",
+            coordinate: "moment-1",
+            sourceHash: "hash-1",
+            sourceVersion: "capture-v1",
+          }],
+        }],
+        profileConflicts: [{
+          field: "personality",
+          summary: "Boastful public tone conflicts with laying low.",
+        }],
+        proposal: {
+          field: "strategyStyle",
+          before: "Commit early.",
+          after: "Wait for reciprocal support.",
+          fieldChanges: [
+            { field: "strategyStyle", before: "Commit early.", after: "Wait for reciprocal support.", rationale: "Reduces round-2 targeting" },
+            { field: "personality", before: "Loud and fearless.", after: "Measured and observant.", rationale: "Lowers threat profile" },
+          ],
+        },
+      }),
+      reviewScope: "full_profile",
+      modelTier: "high_craft",
+    });
+
+    expect(html).toContain("Playstyle scorecard");
+    expect(html).toContain("Alliance building");
+    expect(html).toContain("Needs work");
+    expect(html).toContain("What worked — keep doing");
+    expect(html).toContain("Profile alignment notes");
+    expect(html).toContain("Watch in replay →");
+    expect(html).toContain("Personality prompt");
+    expect(html).toContain("Apply 2 updates");
   });
 
   test("keeps the exact diff anchored after apply and replaces mutation controls with next actions", () => {
@@ -161,8 +209,8 @@ describe("owner learning review", () => {
 
     expect(html).toContain('data-state="applied"');
     expect(html).toContain("Strategy update applied");
-    expect(html).toContain("Commit early.");
-    expect(html).toContain("+ Wait for reciprocal support.");
+    expect(html).toContain("olm-diff-del");
+    expect(html).toContain("olm-diff-ins");
     expect(html).toContain("Revision next-rev-2 is active. Future games use it.");
     expect(html).toContain('href="/seasons"');
     expect(html).toContain("Go to Seasons");
@@ -171,6 +219,77 @@ describe("owner learning review", () => {
     expect(html).not.toContain("Apply strategy update");
     expect(html).not.toContain("Edit suggested strategy");
     expect(html).not.toContain("Keep current strategy");
+  });
+
+  test("distinguishes applied fields from unselected proposals when reopening a partially applied multi-field review", () => {
+    const html = renderReview({
+      ...readyReview({
+        proposal: {
+          field: "strategyStyle",
+          before: "Commit early.",
+          after: "Wait for reciprocal support.",
+          fieldChanges: [
+            { field: "strategyStyle", before: "Commit early.", after: "Wait for reciprocal support.", rationale: "Reduces round-2 targeting" },
+            { field: "personality", before: "Loud and fearless.", after: "Measured and observant.", rationale: "Lowers threat profile" },
+          ],
+        },
+      }),
+      reviewScope: "full_profile",
+      resolution: "applied",
+      application: {
+        sourceRecommendationIds: ["rec-1"],
+        priorRevisionId: "prior-rev-1",
+        resultingRevisionId: "next-rev-2",
+        priorStrategyStyle: "Commit early.",
+        resultingStrategyStyle: "Wait for reciprocal support.",
+        appliedFieldChanges: {
+          strategyStyle: { before: "Commit early.", after: "Wait for reciprocal support." },
+        },
+        mutationReceipt: {},
+        appliedAt: "2026-08-04T12:02:00.000Z",
+      },
+    });
+
+    expect(html).toContain("1 of 2 proposed updates were applied. Unselected proposals remain below for reference.");
+    expect(html).toContain("1 of 2 applied");
+    expect(html).toContain('data-applied="true"');
+    expect(html).toContain('data-applied="false"');
+    expect(html).toContain("Not applied");
+  });
+
+  test("keeps linked-editor manual_update proposals as unapplied comparison when no application record exists", () => {
+    const html = renderReview({
+      ...readyReview(),
+      resolution: "manual_update",
+      application: null,
+    });
+
+    expect(html).toContain("Customized update applied");
+    expect(html).toContain("The generated proposal remains here for comparison with your edit.");
+    expect(html).not.toContain('data-applied="true"');
+    expect(html).not.toContain(">Applied<");
+  });
+
+  test("hides the strategy-only editor link when a full-profile proposal only edits non-strategy fields", () => {
+    const html = renderReview({
+      ...readyReview({
+        proposal: {
+          field: "personality",
+          before: "Loud and fearless.",
+          after: "Measured and observant.",
+          fieldChanges: [
+            { field: "personality", before: "Loud and fearless.", after: "Measured and observant.", rationale: "Lowers threat profile" },
+            { field: "performanceInstructions", before: "Talk often.", after: "Pause before replying.", rationale: "Improves listening" },
+          ],
+        },
+      }),
+      reviewScope: "full_profile",
+    });
+
+    expect(html).toContain("Customize text");
+    expect(html).toContain("Keep current profile");
+    expect(html).toContain("Apply 2 updates");
+    expect(html).not.toContain("Edit suggested strategy");
   });
 
   test("keeps internal evidence coordinates out of owner-facing recommendations", () => {
@@ -246,11 +365,13 @@ describe("owner learning review", () => {
 
     expect(noChange).toContain("No strategy update recommended");
     expect(noChange).toContain("early exits do not prove a strategy defect");
+    expect(noChange).toContain("Back to agent");
+    expect(noChange).toContain("Go to Seasons");
     expect(noChange).not.toContain("Apply strategy update");
     expect(retryable).toContain("The game facts are safe");
     expect(retryable).toContain("Retry analysis");
     expect(retryable).toContain("Close review");
-    expect(retryable).toContain("reuses saved progress and does not use another review credit");
+    expect(retryable).toContain("reuses saved progress and does not use another review slot");
     expect(retryable).not.toContain("rolling allowance");
     expect(retryable).not.toContain("Cancel");
     expect(turnFourRetryable).toContain("Retry analysis");
@@ -260,8 +381,8 @@ describe("owner learning review", () => {
 
   test("keeps every terminal resolution legible", () => {
     const expectations: Array<[Exclude<OwnerLearningResolution, null>, string]> = [
-      ["applied", "Strategy update applied"],
-      ["manual_update", "Manual update completed"],
+      ["applied", "Update applied"],
+      ["manual_update", "Customized update applied"],
       ["declined", "Current strategy kept"],
       ["no_change", "No change recommended"],
       ["failed", "Failed review resolved"],

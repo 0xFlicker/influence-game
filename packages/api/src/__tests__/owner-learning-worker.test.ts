@@ -120,12 +120,12 @@ describe("owner learning worker durability", () => {
         async invoke(request) {
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             providerRequestId: `req-${phase}`,
@@ -139,6 +139,9 @@ describe("owner learning worker durability", () => {
               diagnosis: "The current strategy remains coherent.",
               analysisTrack: "evidence_rich",
               strategyHealthClassification: null,
+              scorecard: [],
+              strengths: [],
+              profileConflicts: [],
               recommendations: [],
               proposal: null,
               noChange: { rationale: "No repeated strategy defect appears." },
@@ -309,6 +312,9 @@ describe("owner learning worker durability", () => {
         diagnosis: "The guidance explicitly discusses null and undefined.",
         analysisTrack: "evidence_rich",
         strategyHealthClassification: "null",
+        scorecard: [],
+        strengths: [],
+        profileConflicts: [],
         recommendations: [],
         proposal: "null",
         noChange: { rationale: "No repeated strategic defect appears." },
@@ -321,11 +327,11 @@ describe("owner learning worker durability", () => {
         const output = outputs[invocations++];
         if (!output) throw new Error("Unexpected extra provider call");
         await request.observer.onDispatchIntent({
-          transportOrdinal: 1, attemptedTier: "flex",
+          transportOrdinal: 1, attemptedTier: "auto",
           dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
         });
         await request.observer.onTerminalOutcome({
-          transportOrdinal: 1, attemptedTier: "flex", httpStatus: 200, latencyMs: 100,
+          transportOrdinal: 1, attemptedTier: "auto", httpStatus: 200, latencyMs: 100,
           completedAtMs: Date.parse("2026-08-04T03:01:01.100Z"),
         });
         return {
@@ -379,12 +385,12 @@ describe("owner learning worker durability", () => {
         providerInvocations += 1;
         await request.observer.onDispatchIntent({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
         });
         await request.observer.onTerminalOutcome({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           httpStatus: 200,
           latencyMs: 100,
           providerRequestId: "req-finalization-recovery",
@@ -398,6 +404,9 @@ describe("owner learning worker durability", () => {
             diagnosis: "The standing guidance remains coherent.",
             analysisTrack: "evidence_rich",
             strategyHealthClassification: null,
+            scorecard: [],
+            strengths: [],
+            profileConflicts: [],
             recommendations: [],
             proposal: null,
             noChange: { rationale: "No repeatable strategy defect appears." },
@@ -484,6 +493,9 @@ describe("owner learning worker durability", () => {
               diagnosis: "The standing guidance remains coherent.",
               analysisTrack: "evidence_rich",
               strategyHealthClassification: null,
+              scorecard: [],
+              strengths: [],
+              profileConflicts: [],
               recommendations: [],
               proposal: null,
               noChange: { rationale: "No repeated strategy defect appears." },
@@ -491,7 +503,7 @@ describe("owner learning worker durability", () => {
           };
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
           });
           await request.onResponseObserved?.({
@@ -503,7 +515,7 @@ describe("owner learning worker durability", () => {
               body: JSON.stringify({
                 id: "resp-response-staged",
                 status: "completed",
-                service_tier: "flex",
+                service_tier: "auto",
                 output: [{
                   type: "message",
                   content: [{ type: "output_text", text: JSON.stringify(output) }],
@@ -520,7 +532,7 @@ describe("owner learning worker durability", () => {
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             providerRequestId: "req-response-staged",
@@ -543,17 +555,17 @@ describe("owner learning worker durability", () => {
       responseEvidenceBodySha256: expect.stringMatching(/^sha256:/),
       requestEvidenceSha256: expect.stringMatching(/^sha256:/),
     });
-    expect(stagedCall.requestEvidenceBody).toContain("owner-learning-harness-v3");
+    expect(stagedCall.requestEvidenceBody).toContain("owner-learning-harness-v4");
     expect(stagedCall.responseEvidenceBody).toContain("No repeated strategy defect appears.");
     const stagedRequest = (JSON.parse(stagedCall.requestEvidenceBody!) as {
       evidence: Record<string, unknown>;
     }).evidence;
     expect(stagedRequest).toMatchObject({
-      model: "gpt-6-luna",
-      service_tier: "flex",
+      model: "gpt-6.1-terra",
+      service_tier: "auto",
       store: false,
-      max_output_tokens: 8_000,
-      reasoning: { effort: "low" },
+      max_output_tokens: 12_000,
+      reasoning: { effort: "medium" },
       text: { format: { type: "json_schema", strict: true } },
     });
     expect(stagedRequest.input).toContain("<owner_learning_data>");
@@ -603,6 +615,9 @@ describe("owner learning worker durability", () => {
         diagnosis: "The standing guidance remains coherent.",
         analysisTrack: "evidence_rich" as const,
         strategyHealthClassification: null,
+        scorecard: [],
+        strengths: [],
+        profileConflicts: [],
         recommendations: [],
         proposal: null,
         noChange: { rationale: "No repeated strategy defect appears." },
@@ -618,7 +633,7 @@ describe("owner learning worker durability", () => {
           providerInvocations += 1;
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
           });
           await request.onResponseObserved?.({
@@ -630,7 +645,7 @@ describe("owner learning worker durability", () => {
               body: JSON.stringify({
                 id: "resp-receipt-persistence",
                 status: "completed",
-                service_tier: "flex",
+                service_tier: "auto",
                 output: [{
                   type: "message",
                   content: [{ type: "output_text", text: JSON.stringify(output) }],
@@ -642,7 +657,7 @@ describe("owner learning worker durability", () => {
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             providerRequestId: "req-receipt-persistence",
@@ -685,12 +700,12 @@ describe("owner learning worker durability", () => {
           providerInvocations += 1;
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:02:02.000Z"),
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             completedAtMs: Date.parse("2026-08-04T03:02:02.100Z"),
@@ -741,6 +756,9 @@ describe("owner learning worker durability", () => {
         diagnosis: "The standing guidance remains coherent.",
         analysisTrack: "evidence_rich" as const,
         strategyHealthClassification: null,
+        scorecard: [],
+        strengths: [],
+        profileConflicts: [],
         recommendations: [],
         proposal: null,
         noChange: { rationale: "No repeated strategy defect appears." },
@@ -749,7 +767,7 @@ describe("owner learning worker durability", () => {
     const rawBody = JSON.stringify({
       id: "resp-terminal-observer-recovery",
       status: "completed",
-      service_tier: "flex",
+      service_tier: "auto",
       output: [{
         type: "message",
         content: [{ type: "output_text", text: JSON.stringify(output) }],
@@ -766,7 +784,7 @@ describe("owner learning worker durability", () => {
           providerInvocations += 1;
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
           });
           await request.onResponseObserved?.({
@@ -823,12 +841,12 @@ describe("owner learning worker durability", () => {
           providerInvocations += 1;
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:02:02.000Z"),
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             completedAtMs: Date.parse("2026-08-04T03:02:02.100Z"),
@@ -871,6 +889,9 @@ describe("owner learning worker durability", () => {
         diagnosis: "The standing guidance remains coherent.",
         analysisTrack: "evidence_rich" as const,
         strategyHealthClassification: null,
+        scorecard: [],
+        strengths: [],
+        profileConflicts: [],
         recommendations: [],
         proposal: null,
         noChange: { rationale: "No repeated strategy defect appears." },
@@ -879,7 +900,7 @@ describe("owner learning worker durability", () => {
     const rawBody = JSON.stringify({
       id: "resp-observation-write-recovery",
       status: "completed",
-      service_tier: "flex",
+      service_tier: "auto",
       output: [{
         type: "message",
         content: [{ type: "output_text", text: JSON.stringify(output) }],
@@ -896,7 +917,7 @@ describe("owner learning worker durability", () => {
           providerInvocations += 1;
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
           });
           throw new OwnerLearningAttemptPersistenceError({
@@ -941,12 +962,12 @@ describe("owner learning worker durability", () => {
           providerInvocations += 1;
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:02:02.000Z"),
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             completedAtMs: Date.parse("2026-08-04T03:02:02.100Z"),
@@ -979,7 +1000,7 @@ describe("owner learning worker durability", () => {
     const rawBody = JSON.stringify({ error: { message: "RAW_500_TERMINAL_SENTINEL" } });
     const terminalOutcome = {
       transportOrdinal: 1,
-      attemptedTier: "flex" as const,
+      attemptedTier: "auto" as const,
       httpStatus: 500,
       latencyMs: 417,
       providerRequestId: "req-terminal-db-failure",
@@ -990,7 +1011,7 @@ describe("owner learning worker durability", () => {
         async invoke(request) {
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
           });
           await request.onResponseObserved?.({
@@ -1106,6 +1127,7 @@ describe("owner learning worker durability", () => {
         new Map([[fixture.gameId, fixture.gameEvidenceId]]),
       ),
       now: () => new Date("2026-08-04T03:01:02.000Z"),
+      requestedTierOverride: "flex",
     })).toBe(false);
 
     expect((await loadPayloads(db.select().from(schema.agentLearningReviews)))[0]).toMatchObject({
@@ -1141,12 +1163,12 @@ describe("owner learning worker durability", () => {
         providerInvocations += 1;
         await request.observer.onDispatchIntent({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           dispatchedAtMs: Date.parse("2026-08-04T03:01:01.000Z"),
         });
         await request.observer.onTerminalOutcome({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           httpStatus: 200,
           latencyMs: 100,
           providerRequestId: "req-checkpoint-persistence-recovery",
@@ -1160,6 +1182,9 @@ describe("owner learning worker durability", () => {
             diagnosis: "The current strategy remains coherent.",
             analysisTrack: "evidence_rich",
             strategyHealthClassification: null,
+            scorecard: [],
+            strengths: [],
+            profileConflicts: [],
             recommendations: [],
             proposal: null,
             noChange: { rationale: "No repeated strategy defect appears." },
@@ -1258,6 +1283,9 @@ describe("owner learning worker durability", () => {
         diagnosis: "The standing guidance remains coherent.",
         analysisTrack: "evidence_rich" as const,
         strategyHealthClassification: null,
+        scorecard: [],
+        strengths: [],
+        profileConflicts: [],
         recommendations: [],
         proposal: null,
         noChange: { rationale: "No repeated strategy defect appears." },
@@ -1266,7 +1294,7 @@ describe("owner learning worker durability", () => {
     const rawBody = JSON.stringify({
       id: "resp-late",
       status: "completed",
-      service_tier: "flex",
+      service_tier: "auto",
       output: [{
         type: "message",
         content: [{ type: "output_text", text: JSON.stringify(output) }],
@@ -1284,7 +1312,7 @@ describe("owner learning worker durability", () => {
           providerInvocations += 1;
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:01:00.100Z"),
           });
           dispatched();
@@ -1301,7 +1329,7 @@ describe("owner learning worker durability", () => {
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             completedAtMs: Date.parse("2026-08-04T03:02:01.100Z"),
@@ -1359,12 +1387,12 @@ describe("owner learning worker durability", () => {
           providerInvocations += 1;
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:03:02.000Z"),
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             completedAtMs: Date.parse("2026-08-04T03:03:02.100Z"),
@@ -1411,6 +1439,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:late-nonretryable",
       requestEvidence: { input: "LATE_401_REQUEST_SENTINEL" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:00.100Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -1486,6 +1515,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:queued-late-terminal",
       requestEvidence: { input: "QUEUED_LATE_401_REQUEST" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:00.100Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -1659,6 +1689,7 @@ describe("owner learning worker durability", () => {
         inputPolicyHash: `sha256:crash-window-${index}`,
         requestEvidence: { input: `CRASH_WINDOW_REQUEST_${index}` },
         stage: "scanning_narratives",
+        requestedTier: "flex",
         now: new Date("2026-08-04T03:01:00.100Z"),
       });
       const observer = createOwnerLearningTransportObserver(db, {
@@ -1720,6 +1751,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:flex-429-resume",
       requestEvidence: { input: "FLEX_429_REQUEST" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:00.100Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -1915,6 +1947,9 @@ describe("owner learning worker durability", () => {
         diagnosis: "The standing guidance remains coherent.",
         analysisTrack: "evidence_rich" as const,
         strategyHealthClassification: null,
+        scorecard: [],
+        strengths: [],
+        profileConflicts: [],
         recommendations: [],
         proposal: null,
         noChange: { rationale: "No repeated strategy defect appears." },
@@ -1927,12 +1962,12 @@ describe("owner learning worker durability", () => {
         const baseMs = Date.parse("2026-08-04T03:01:01.000Z") + providerInvocations * 1_000;
         await request.observer.onDispatchIntent({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           dispatchedAtMs: baseMs,
         });
         await request.observer.onTerminalOutcome({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           httpStatus: 200,
           latencyMs: 100,
           providerRequestId: `req-structured-retry-${providerInvocations}`,
@@ -2076,12 +2111,12 @@ describe("owner learning worker durability", () => {
         providerInvocations += 1;
         await request.observer.onDispatchIntent({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           dispatchedAtMs: Date.parse("2026-08-04T03:01:02.000Z"),
         });
         await request.observer.onTerminalOutcome({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           httpStatus: 200,
           latencyMs: 100,
           providerRequestId: "req-fourth-attempt-two",
@@ -2096,6 +2131,9 @@ describe("owner learning worker durability", () => {
               diagnosis: "The current guidance remains suitable.",
               analysisTrack: "evidence_rich",
               strategyHealthClassification: null,
+              scorecard: [],
+              strengths: [],
+              profileConflicts: [],
               recommendations: [],
               proposal: null,
               noChange: { rationale: "The recovered analysis found no durable strategy defect." },
@@ -2130,7 +2168,7 @@ describe("owner learning worker durability", () => {
       attemptOrdinal: 2,
       retryOfAttemptId: failedAttemptId,
       retryOfExecutionFingerprint: "sha256:failed-attempt-one",
-      providerTurnProtocol: "owner-learning-harness-v3",
+      providerTurnProtocol: "owner-learning-harness-v4",
       state: "succeeded",
     });
     expect(providerInvocations).toBe(1);
@@ -2197,12 +2235,12 @@ describe("owner learning worker durability", () => {
         async invoke(request) {
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:02:02.000Z"),
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             providerRequestId: "req-first-attempt-two",
@@ -2216,6 +2254,9 @@ describe("owner learning worker durability", () => {
               diagnosis: "The recovered first turn found no durable strategy defect.",
               analysisTrack: "evidence_rich",
               strategyHealthClassification: null,
+              scorecard: [],
+              strengths: [],
+              profileConflicts: [],
               recommendations: [],
               proposal: null,
               noChange: { rationale: "The current strategy remains coherent." },
@@ -2339,18 +2380,21 @@ describe("owner learning worker durability", () => {
     }
   });
 
-  test("allows only one active lease globally and rejects a stale token", async () => {
+  test("allows concurrent leases on distinct reviews, prevents double-claim, and rejects a stale token", async () => {
     const db = await setupTestDB();
     const firstFixture = await insertPlayedOwnerLearningAgent(db);
     const secondFixture = await insertPlayedOwnerLearningAgent(db, {
       completedAt: "2026-08-04T02:00:00.000Z",
     });
-    await startFixtureOwnerLearningReview(db, firstFixture);
-    await startFixtureOwnerLearningReview(db, secondFixture);
+    const firstReviewId = await startFixtureOwnerLearningReview(db, firstFixture);
+    const secondReviewId = await startFixtureOwnerLearningReview(db, secondFixture);
     const now = new Date("2026-08-04T03:01:00.000Z");
 
+    const targetedSecond = await claimOwnerLearningReview(db, { now, targetReviewId: secondReviewId });
+    expect(targetedSecond?.reviewId).toBe(secondReviewId);
     const firstClaim = await claimOwnerLearningReview(db, { now });
-    expect(firstClaim).not.toBeNull();
+    expect(firstClaim?.reviewId).toBe(firstReviewId);
+    // Neither leased review can be claimed again while active.
     expect(await claimOwnerLearningReview(db, { now })).toBeNull();
     expect(await heartbeatOwnerLearningReview(db, {
       reviewId: firstClaim!.reviewId,
@@ -2362,13 +2406,13 @@ describe("owner learning worker durability", () => {
       leaseExpiresAt: "2026-08-04T03:00:59.000Z",
     }).where(eq(schema.agentLearningReviews.id, firstClaim!.reviewId));
     const reclaimed = await claimOwnerLearningReview(db, {
-      now: new Date("2026-08-04T03:02:00.000Z"),
+      now: new Date("2026-08-04T03:01:10.000Z"),
     });
-    expect(reclaimed).not.toBeNull();
+    expect(reclaimed?.reviewId).toBe(firstReviewId);
     expect(await heartbeatOwnerLearningReview(db, {
       reviewId: firstClaim!.reviewId,
       leaseToken: firstClaim!.leaseToken,
-      now: new Date("2026-08-04T03:02:01.000Z"),
+      now: new Date("2026-08-04T03:01:11.000Z"),
     })).toBe(false);
   });
 
@@ -2603,6 +2647,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:scan",
       requestEvidence: { test: "scan" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:01.000Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -2682,6 +2727,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:scan",
       requestEvidence: { test: "scan" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:01.000Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -2748,6 +2794,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:scan",
       requestEvidence: { test: "scan" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:01.000Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -2888,13 +2935,14 @@ describe("owner learning worker durability", () => {
               selectedMomentHandles: [],
               findings: [],
               finalResult: null,
-            });
+            }, "flex");
       },
     };
 
     expect(await runClaimedOwnerLearningReview(db, firstClaim, {
       provider: firstProvider,
       projector,
+      requestedTierOverride: "flex",
       now: () => new Date(firstClockMs += 10),
     })).toBe(false);
     const callsAfterInterruption = await loadPayloads(db.select().from(schema.agentLearningReviewCalls));
@@ -2942,6 +2990,9 @@ describe("owner learning worker durability", () => {
             diagnosis: "The reviewed guidance remains appropriate.",
             analysisTrack: "evidence_rich",
             strategyHealthClassification: null,
+            scorecard: [],
+            strengths: [],
+            profileConflicts: [],
             recommendations: [],
             proposal: null,
             noChange: { rationale: "No repeated strategic defect appears in the selected evidence." },
@@ -2954,6 +3005,7 @@ describe("owner learning worker durability", () => {
     expect(await runClaimedOwnerLearningReview(db, reclaimed, {
       provider: secondProvider,
       projector,
+      requestedTierOverride: "flex",
       now: () => new Date(secondClockMs += 10),
     })).toBe(true);
     expect(recoveredBudget).toEqual({
@@ -3024,12 +3076,12 @@ describe("owner learning worker durability", () => {
           const dispatchedAtMs = Date.parse(`2026-08-04T03:01:0${ordinal}.000Z`);
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs,
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             providerRequestId: `req-final-barrier-${ordinal}`,
@@ -3050,6 +3102,9 @@ describe("owner learning worker durability", () => {
                   ? {
                       ...finalResult,
                       strategyHealthClassification: null,
+                      scorecard: [],
+                      strengths: [],
+                      profileConflicts: [],
                       proposal: null,
                     }
                   : null,
@@ -3144,6 +3199,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:scan",
       requestEvidence: { test: "scan" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:01.000Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -3183,6 +3239,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:late-terminal-receipt",
       requestEvidence: { test: "late-terminal-receipt" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:00.100Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -3314,6 +3371,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:late-terminal-supplement",
       requestEvidence: { input: "LATE_TERMINAL_SUPPLEMENT_REQUEST" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:00.100Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -3421,12 +3479,15 @@ describe("owner learning worker durability", () => {
               diagnosis: "The current guidance remains appropriate.",
               analysisTrack: "evidence_rich",
               strategyHealthClassification: null,
+              scorecard: [],
+              strengths: [],
+              profileConflicts: [],
               recommendations: [],
               proposal: null,
               noChange: { rationale: "No repeated strategic defect appears in the selected evidence." },
             },
           },
-          effectiveTier: "flex",
+          effectiveTier: "auto",
           providerResponseId: "resp-fake",
           tokenReceipt: {
             inputTokens: 1_000,
@@ -3497,12 +3558,12 @@ describe("owner learning worker durability", () => {
         providerInvocations += 1;
         await request.observer.onDispatchIntent({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           dispatchedAtMs: Date.parse("2026-08-04T03:01:02.000Z"),
         });
         await request.observer.onTerminalOutcome({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           httpStatus: 200,
           latencyMs: 100,
           completedAtMs: Date.parse("2026-08-04T03:01:02.100Z"),
@@ -3515,6 +3576,9 @@ describe("owner learning worker durability", () => {
             diagnosis: "The current guidance remains appropriate.",
             analysisTrack: "evidence_rich",
             strategyHealthClassification: null,
+            scorecard: [],
+            strengths: [],
+            profileConflicts: [],
             recommendations: [],
             proposal: null,
             noChange: { rationale: "No repeated strategic defect appears in the selected evidence." },
@@ -3555,6 +3619,7 @@ describe("owner learning worker durability", () => {
       inputPolicyHash: "sha256:first-source",
       requestEvidence: { test: "first-source" },
       stage: "scanning_narratives",
+      requestedTier: "flex",
       now: new Date("2026-08-04T03:01:01.000Z"),
     });
     const observer = createOwnerLearningTransportObserver(db, {
@@ -3792,12 +3857,12 @@ describe("owner learning worker durability", () => {
       async invoke(request) {
         await request.observer.onDispatchIntent({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           dispatchedAtMs: Date.parse("2026-08-04T03:01:02.000Z"),
         });
         await request.observer.onTerminalOutcome({
           transportOrdinal: 1,
-          attemptedTier: "flex",
+          attemptedTier: "auto",
           httpStatus: 200,
           latencyMs: 100,
           completedAtMs: Date.parse("2026-08-04T03:01:02.100Z"),
@@ -3809,7 +3874,7 @@ describe("owner learning worker durability", () => {
             findings: [],
             finalResult: null,
           },
-          effectiveTier: "flex",
+          effectiveTier: "auto",
           providerResponseId: "resp-invalid",
           responseObservedAt: "2026-08-04T03:01:02.100Z",
           responseSha256: "sha256:invalid-response",
@@ -3901,19 +3966,19 @@ describe("owner learning worker durability", () => {
         async invoke(request) {
           await request.observer.onDispatchIntent({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             dispatchedAtMs: Date.parse("2026-08-04T03:01:02.000Z"),
           });
           await request.observer.onTerminalOutcome({
             transportOrdinal: 1,
-            attemptedTier: "flex",
+            attemptedTier: "auto",
             httpStatus: 200,
             latencyMs: 100,
             completedAtMs: Date.parse("2026-08-04T03:01:02.100Z"),
           });
           return {
             outputText: failure.outputText,
-            effectiveTier: "flex",
+            effectiveTier: "auto",
             providerResponseId: `resp-${failure.label}`,
             responseObservedAt: "2026-08-04T03:01:02.100Z",
             responseSha256: `sha256:${failure.label}-response`,
@@ -4072,6 +4137,7 @@ describe("owner learning worker durability", () => {
         },
       },
       projector,
+      requestedTierOverride: "flex",
       now: () => new Date("2026-08-04T03:01:05.000Z"),
     })).toBe(false);
 
@@ -4190,7 +4256,7 @@ describe("owner learning worker durability", () => {
     expect(calls[0]!.transportReceipts).toEqual([]);
   });
 
-  test("aborts provider work after a remote supersede and releases the global lane", async () => {
+  test("aborts provider work after a remote supersede and clears its lease fence", async () => {
     const db = await setupTestDB();
     const activeFixture = await insertPlayedOwnerLearningAgent(db);
     const queuedFixture = await insertPlayedOwnerLearningAgent(db, {
@@ -4255,9 +4321,11 @@ describe("owner learning worker durability", () => {
       .where(eq(schema.agentLearningReviews.id, activeReviewId))))[0]!;
     expect(fenced.resolution).toBe("superseded");
     expect(fenced.leaseTokenHash).not.toBeNull();
-    expect(await claimOwnerLearningReview(db, {
+    // Unrelated queued reviews can still claim concurrently without waiting on the unwinding worker.
+    const nextClaim = await claimOwnerLearningReview(db, {
       now: new Date("2026-08-04T03:01:02.001Z"),
-    })).toBeNull();
+    });
+    expect(nextClaim?.reviewId).toBe(queuedReviewId);
 
     expect(await run).toBe(false);
     expect(providerObservedAbort).toBe(true);
@@ -4270,10 +4338,6 @@ describe("owner learning worker durability", () => {
       leaseTokenHash: null,
       leaseExpiresAt: null,
     });
-    const nextClaim = await claimOwnerLearningReview(db, {
-      now: new Date("2026-08-04T03:01:03.000Z"),
-    });
-    expect(nextClaim?.reviewId).toBe(queuedReviewId);
   });
 
   test("aborts local provider work immediately when the reviewed Profile supersedes it", async () => {
@@ -4324,9 +4388,80 @@ describe("owner learning worker durability", () => {
     expect(review.resolution).toBe("superseded");
     expect(review.leaseTokenHash).toBeNull();
   });
+
+  test("materializes and binds evidence asynchronously for fast-started preparing_evidence reviews", async () => {
+    const db = await setupTestDB();
+    const fixture = await insertPlayedOwnerLearningAgent(db);
+    await db.delete(schema.agentLearningGameEvidence);
+    const { startOwnerLearningReview } = await import("../services/owner-learning-review.js");
+    const started = await startOwnerLearningReview(db, {
+      ownerUserId: fixture.ownerUserId,
+      agentProfileId: fixture.agentProfileId,
+      gameIds: [fixture.gameId],
+      idempotencyKey: "worker-prepares-evidence",
+    }, {
+      now: new Date("2026-08-04T03:00:00.000Z"),
+    });
+    expect(started.status).toBe("started");
+    const claim = (await claimOwnerLearningReview(db, {
+      now: new Date("2026-08-04T03:01:00.000Z"),
+      targetReviewId: started.reviewId!,
+    }))!;
+    expect(claim.reviewId).toBe(started.reviewId!);
+
+    let clockMs = Date.parse("2026-08-04T03:01:01.000Z");
+    const completed = await runClaimedOwnerLearningReview(db, claim, {
+      projector: async (_db, selection) => fakeOwnerLearningProjection(
+        selection,
+        new Map([[fixture.gameId, fixture.gameEvidenceId]]),
+      ),
+      provider: {
+        async invoke(request) {
+          await request.observer.onDispatchIntent({
+            transportOrdinal: 1,
+            attemptedTier: "auto",
+            dispatchedAtMs: Date.parse("2026-08-04T03:01:02.000Z"),
+          });
+          await request.observer.onTerminalOutcome({
+            transportOrdinal: 1,
+            attemptedTier: "auto",
+            httpStatus: 200,
+            latencyMs: 90,
+            completedAtMs: Date.parse("2026-08-04T03:01:02.090Z"),
+          });
+          return successfulProviderTurn({
+            provisionalThemes: ["vote timing"],
+            selectedMomentHandles: [],
+            findings: [],
+            finalResult: {
+              diagnosis: "Async worker evidence preparation completed cleanly.",
+              analysisTrack: "evidence_rich",
+              strategyHealthClassification: null,
+              scorecard: [{ dimension: "Social read", rating: "solid", summary: "Steady play." }],
+              strengths: [],
+              profileConflicts: [],
+              recommendations: [],
+              proposal: null,
+              noChange: { rationale: "Keep the standing strategy." },
+            },
+          });
+        },
+      },
+      now: () => new Date(clockMs += 100),
+    });
+
+    expect(completed).toBe(true);
+    const [review] = await loadPayloads(db.select().from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, started.reviewId!)));
+    expect(review?.analysisStatus).toBe("no_change");
+    expect(review?.stage).toBe("complete");
+    const [link] = await db.select().from(schema.agentLearningReviewGames)
+      .where(eq(schema.agentLearningReviewGames.reviewId, started.reviewId!));
+    expect(link?.gameEvidenceId).not.toBeNull();
+  });
 });
 
-function successfulProviderTurn(output: unknown, effectiveTier = "flex") {
+function successfulProviderTurn(output: unknown, effectiveTier = "auto") {
   return {
     output,
     effectiveTier,

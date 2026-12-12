@@ -64,6 +64,17 @@ test("Puzzler replay joins concurrent cold reads, pins audience and skips work o
   expect(await db.select().from(schema.providerCallAttempts)).toHaveLength(0);
 });
 
+test("Lambda forwards replay work to the Fargate launcher without consuming the recorded job", async () => {
+  const { db, request, sent } = await setup();
+  await queueReplay(db, request);
+  const targetId = canonicalDigest(request);
+  const envelope = { schema: "house.async-job.v1", kind: "puzzler_replay", targetId } as const;
+  expect((await executeAsyncJob(db, envelope, { runtime: "lambda" })).status).toBe("dispatched_to_fargate");
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toMatchObject({ schema: "house.fargate-job.v1", jobKind: "puzzler_replay", targetId });
+  expect(await db.select().from(jobs)).toMatchObject([{ stage: "queued", ownerEpoch: null }]);
+});
+
 test("Puzzler admission persists an exhausted send to S3 and rolls back if neither destination accepts", async () => {
   const { db, request, sent, transport } = await setup();
   const persisted = new Map<string, PersistedCloudWakeup>();

@@ -19,12 +19,16 @@ import {
 import {
   OWNER_LEARNING_MODEL_ID,
 } from "./owner-learning-review.js";
+import type {
+  OwnerLearningReasoningEffort,
+  OwnerLearningServiceTier,
+} from "./owner-learning-models.js";
 import { priceOwnerLearningTokenReceipt } from "./provider-cost-accounting.js";
 import { stableJson } from "./stable-hash.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { OwnerLearningOutputValidationError } from "./owner-learning-failures.js";
 
-export const OWNER_LEARNING_MAX_OUTPUT_TOKENS = 8_000;
+export const OWNER_LEARNING_MAX_OUTPUT_TOKENS = 12_000;
 
 type ProviderFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type ProviderWait = (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -32,6 +36,9 @@ type ProviderWait = (ms: number, signal?: AbortSignal) => Promise<void>;
 export interface OwnerLearningProviderRequest {
   input: Record<string, unknown>;
   responseSchema: Record<string, unknown>;
+  modelId?: string;
+  reasoningEffort?: OwnerLearningReasoningEffort;
+  serviceTier?: OwnerLearningServiceTier;
   safetyIdentifier?: string;
   diagnosticContext?: {
     reviewId: string;
@@ -84,7 +91,7 @@ export interface OwnerLearningProviderDiagnostic {
   reviewId?: string;
   callOrdinal?: number;
   model: string;
-  requestedTier: "flex";
+  requestedTier: OwnerLearningServiceTier;
   status?: number;
 }
 
@@ -139,12 +146,15 @@ export function createOwnerLearningOpenAIProvider(options: {
       ) {
         throw new Error("Owner learning provider request violated the internal input budget invariant");
       }
+      const resolvedModelId = request.modelId ?? OWNER_LEARNING_MODEL_ID;
+      const resolvedServiceTier = request.serviceTier ?? "auto";
       const providerRequest = buildOwnerLearningProviderRequest(request);
       const requestEvidence = providerRequest;
       let responseCapture: { observedAt: string; evidence: unknown; sha256: string } | null = null;
       let attemptPersistenceError: OwnerLearningAttemptPersistenceError | undefined;
       let providerTransportError: OwnerLearningProviderError | undefined;
-      let lastTerminalAttemptedTier: "flex" | "auto" | undefined;
+      let lastTerminalAttemptedTier: "flex" | "auto" | undefined =
+        resolvedServiceTier === "flex" ? undefined : "auto";
       const evidenceFetch: ProviderFetch = async (input, init) => {
         const response = await (options.fetch ?? fetch)(input, init);
         const observedAt = (options.now?.() ?? new Date()).toISOString();
@@ -240,18 +250,42 @@ export function createOwnerLearningOpenAIProvider(options: {
           }
         },
       };
-      const flexFetch = createFlexProcessingFetch(
-        evidenceFetch,
-        options.wait,
-        {
-          observer: durableObserver,
-          resume: request.resumeTransport,
-        },
-      );
+      const standardFetch: ProviderFetch = async (input, init) => {
+        const dispatchedAtMs = (options.now?.() ?? new Date()).getTime();
+        await durableObserver.onDispatchIntent({
+          transportOrdinal: request.resumeTransport.nextTransportOrdinal,
+          attemptedTier: "auto",
+          dispatchedAtMs,
+        });
+        const normalizedRequest = input instanceof Request
+          ? input
+          : new Request(input instanceof URL ? input.toString() : input, init);
+        const response = await evidenceFetch(normalizedRequest);
+        const completedAtMs = (options.now?.() ?? new Date()).getTime();
+        await durableObserver.onTerminalOutcome({
+          transportOrdinal: request.resumeTransport.nextTransportOrdinal,
+          attemptedTier: "auto",
+          httpStatus: response.status,
+          completedAtMs,
+          latencyMs: Math.max(0, completedAtMs - dispatchedAtMs),
+          providerRequestId: response.headers.get("x-request-id") ?? undefined,
+        });
+        return response;
+      };
+      const transportFetch = resolvedServiceTier === "flex"
+        ? createFlexProcessingFetch(
+            evidenceFetch,
+            options.wait,
+            {
+              observer: durableObserver,
+              resume: request.resumeTransport,
+            },
+          )
+        : standardFetch;
       const client = new OpenAI({
         apiKey: options.apiKey,
         maxRetries: 0,
-        fetch: flexFetch as typeof fetch,
+        fetch: transportFetch as typeof fetch,
       });
       let response: unknown;
       try {
@@ -262,13 +296,18 @@ export function createOwnerLearningOpenAIProvider(options: {
         if (attemptPersistenceError !== undefined) throw attemptPersistenceError;
         if (providerTransportError !== undefined) throw providerTransportError;
         if (isAbortError(error)) throw error;
-        const diagnostic = ownerLearningProviderDiagnostic(error, request.diagnosticContext);
+        const diagnostic = ownerLearningProviderDiagnostic(
+          error,
+          request.diagnosticContext,
+          resolvedModelId,
+          resolvedServiceTier,
+        );
         (options.onProviderError ?? logOwnerLearningProviderError)(diagnostic);
         const status = numberValue(asRecord(error)?.status);
         if (status === 429) {
           throw new OwnerLearningProviderError(
             "provider_capacity_exhausted",
-            lastTerminalAttemptedTier !== "auto",
+            resolvedServiceTier === "flex" ? lastTerminalAttemptedTier !== "auto" : true,
             undefined,
             undefined,
             undefined,
@@ -303,6 +342,7 @@ export function createOwnerLearningOpenAIProvider(options: {
         requestEvidence,
         responseCapture,
         [options.apiKey],
+        resolvedModelId,
       );
     },
   };
@@ -339,7 +379,7 @@ export function decodeOwnerLearningProviderOutput(response: OwnerLearningProvide
 export function recoverOwnerLearningProviderResponse(
   observation: OwnerLearningProviderResponseObservation,
   requestEvidence: unknown,
-  transport?: { attemptedTier?: "flex" | "auto" },
+  transport?: { attemptedTier?: "flex" | "auto"; requestedTier?: string; modelId?: string },
 ): OwnerLearningRecoveredProviderOutcome | null {
   const envelope = asRecord(observation.responseEvidence);
   const status = integerValue(envelope?.status);
@@ -374,9 +414,12 @@ export function recoverOwnerLearningProviderResponse(
     const code: OwnerLearningSafeFailureCode = status === 408
       ? "provider_timeout"
       : status === 429 ? "provider_capacity_exhausted" : "provider_error";
+    const requestedTier = stringValue(asRecord(requestEvidence)?.service_tier)
+      ?? transport?.requestedTier
+      ?? "flex";
     const retryable = status === 408
       || status >= 500
-      || (status === 429 && transport?.attemptedTier !== "auto");
+      || (status === 429 && (requestedTier === "flex" ? transport?.attemptedTier !== "auto" : true));
     return {
       kind: "error",
       error: new OwnerLearningProviderError(
@@ -428,6 +471,10 @@ export function recoverOwnerLearningProviderResponse(
   }
   try {
     const parsed = JSON.parse(body);
+    const recoveredModelId = stringValue(asRecord(requestEvidence)?.model)
+      ?? transport?.modelId
+      ?? stringValue(asRecord(parsed)?.model)
+      ?? OWNER_LEARNING_MODEL_ID;
     try {
       return {
         kind: "response",
@@ -441,6 +488,7 @@ export function recoverOwnerLearningProviderResponse(
             sha256: observation.responseSha256,
           },
           [],
+          recoveredModelId,
         ),
       };
     } catch (error) {
@@ -487,6 +535,8 @@ function providerErrorEvidence(error: unknown, seen = new Set<unknown>()): unkno
 function ownerLearningProviderDiagnostic(
   error: unknown,
   context: OwnerLearningProviderRequest["diagnosticContext"],
+  model = OWNER_LEARNING_MODEL_ID,
+  requestedTier: OwnerLearningServiceTier = "auto",
 ): OwnerLearningProviderDiagnostic {
   const record = asRecord(error) ?? {};
   const reviewId = stringValue(context?.reviewId);
@@ -495,8 +545,8 @@ function ownerLearningProviderDiagnostic(
   return {
     ...(reviewId !== undefined ? { reviewId } : {}),
     ...(callOrdinal !== undefined ? { callOrdinal } : {}),
-    model: OWNER_LEARNING_MODEL_ID,
-    requestedTier: "flex",
+    model,
+    requestedTier,
     ...(status !== undefined ? { status } : {}),
   };
 }
@@ -506,17 +556,23 @@ function logOwnerLearningProviderError(diagnostic: OwnerLearningProviderDiagnost
 }
 
 export function buildOwnerLearningProviderRequest(
-  request: Pick<OwnerLearningProviderRequest, "input" | "responseSchema" | "safetyIdentifier">,
+  request: Pick<
+    OwnerLearningProviderRequest,
+    "input" | "responseSchema" | "safetyIdentifier" | "modelId" | "reasoningEffort" | "serviceTier"
+  >,
 ): ResponseCreateParamsNonStreaming {
   const safetyId = normalizeProviderSafetyId(request.safetyIdentifier);
+  const model = request.modelId ?? OWNER_LEARNING_MODEL_ID;
+  const effort = request.reasoningEffort ?? "medium";
+  const serviceTier = request.serviceTier ?? "auto";
   return {
-    model: OWNER_LEARNING_MODEL_ID,
+    model,
     instructions: OWNER_LEARNING_PROVIDER_INSTRUCTIONS,
     input: `<owner_learning_data>\n${stableJson(request.input)}\n</owner_learning_data>`,
-    reasoning: { effort: "low" },
+    reasoning: { effort },
     max_output_tokens: OWNER_LEARNING_MAX_OUTPUT_TOKENS,
     store: false,
-    service_tier: "flex",
+    service_tier: serviceTier,
     ...(safetyId && { safety_identifier: safetyId }),
     text: {
       format: {
@@ -544,6 +600,7 @@ function parseProviderResponse(
   requestEvidence: unknown,
   responseCapture: { observedAt: string; evidence: unknown; sha256: string } | null,
   redactionCredentialValues: readonly string[],
+  modelId = OWNER_LEARNING_MODEL_ID,
 ): OwnerLearningProviderResponse {
   const response = asRecord(value);
   const observedAt = responseCapture?.observedAt ?? now.toISOString();
@@ -568,6 +625,7 @@ function parseProviderResponse(
   const costReceipt = priceOwnerLearningTokenReceipt({
     effectiveTier,
     tokenReceipt,
+    modelId,
     now,
   });
   const incomplete = asRecord(response.incomplete_details);

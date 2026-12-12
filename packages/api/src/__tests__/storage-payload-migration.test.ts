@@ -25,6 +25,7 @@ async function fixture(run: () => Promise<void>) {
       for (const key of entry.primaryKey) columns.set(key, key === "version" ? "integer" : "text");
       // These payloads were introduced after cutover and have never held inline bodies.
       const bucketOnly = ["agent_editor_drafts","character_reference_jobs","voice_samples"].includes(entry.table) || entry.table === "agent_visual_updates" || entry.table === "render_jobs" || (entry.table.startsWith("championship_") || entry.table === "season_finalizations") || entry.table === "award_grants" || entry.table === "character_cutouts" || entry.table === "production_retrospective_retakes" || entry.table.startsWith("game_audio_") || entry.table === "agent_screenings" || entry.table === "agent_screening_attempts" || (entry.table === "provider_logical_calls" && entry.column === "audio_delivery")
+        || (entry.table === "agent_learning_review_applications" && entry.column === "applied_field_changes")
         || entry.table === "competitions" || entry.table.startsWith("competition_") || entry.table.startsWith("puzzler_")
         || (entry.table === "provider_call_attempts" && ["response_capture", "decoded_candidate"].includes(entry.column));
       const column = bucketOnly ? `${entry.column}_object` : entry.column;

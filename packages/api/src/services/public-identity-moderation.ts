@@ -89,6 +89,15 @@ function classifyUnavailableFailure(error: unknown): string {
   return "network_error";
 }
 
+let testPublicIdentityModerator: PublicIdentityModerator | null = null;
+
+/** Test-only override used by isolated E2E harnesses; production never sets this. */
+export function setPublicIdentityModeratorForTests(
+  moderator: PublicIdentityModerator | null,
+): void {
+  testPublicIdentityModerator = moderator;
+}
+
 /**
  * Synchronously screens a player's public display name and @handle against
  * OpenAI's omni-moderation-latest endpoint. Strictly fail-closed with no local
@@ -98,6 +107,9 @@ export async function moderatePublicIdentity(
   input: PublicIdentityModerationInput,
   options: PublicIdentityModerationOptions = {},
 ): Promise<PublicIdentityModerationVerdict> {
+  if (!options.provider && testPublicIdentityModerator) {
+    return testPublicIdentityModerator(input);
+  }
   const apiKey = options.apiKey ?? process.env.OPENAI_API_KEY?.trim();
   const provider = options.provider ?? (apiKey ? createAgentScreeningProvider(apiKey) : null);
   if (!provider) {

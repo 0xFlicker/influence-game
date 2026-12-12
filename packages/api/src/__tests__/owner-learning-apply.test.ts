@@ -432,3 +432,119 @@ test("an exact learning proposal remains submitted until its content is accepted
   expect(replay.receipt.publication).toBe("published");
   expect((await db.select().from(schema.agentLearningReviewApplications))[0]!.appliedAt).not.toBeNull();
 });
+
+test("supports full_profile multi-field selection and inline overrides", async () => {
+  const db = await setupTestDB();
+  const fixture = await insertPlayedOwnerLearningAgent(db);
+  const reviewId = await startFixtureOwnerLearningReview(db, fixture);
+  const beforeProfile = (await db.select().from(schema.agentProfiles)
+    .where(eq(schema.agentProfiles.id, fixture.agentProfileId)))[0]!;
+  const fieldChanges = [
+    {
+      field: "strategyStyle" as const,
+      before: beforeProfile.strategyStyle ?? "",
+      after: "Verify reciprocal commitments before locking votes.",
+      rationale: "Avoid unverified promises.",
+    },
+    {
+      field: "personality" as const,
+      before: beforeProfile.personality ?? "",
+      after: "Measured, calm, and quietly skeptical under pressure.",
+      rationale: "Reduce theatrical reactions that draw early targets.",
+    },
+    {
+      field: "performanceInstructions" as const,
+      before: beforeProfile.performanceInstructions ?? "",
+      after: "Keep public remarks concise and concrete.",
+      rationale: "Stop over-explaining alliances in public.",
+    },
+  ];
+  const proposal = {
+    field: "strategyStyle" as const,
+    before: fieldChanges[0]!.before,
+    after: fieldChanges[0]!.after,
+    fieldChanges,
+  };
+  const proposalFingerprint = fingerprintOwnerLearningValue({ reviewId, proposal });
+  await db.update(schema.agentLearningReviews).set(await storeFields({
+    reviewScope: "full_profile",
+    analysisStatus: "ready",
+    stage: "complete",
+    proposalFingerprint,
+    result: {
+      diagnosis: "Strategy and voice pull in opposite directions.",
+      analysisTrack: "evidence_rich",
+      recommendations: [{
+        id: "rec-multi",
+        title: "Align strategy and voice",
+        disposition: "change",
+        confidence: "high",
+        rationale: "Calm delivery supports coalition verification.",
+        evidenceRefs: [],
+      }],
+      proposal,
+    },
+    completedAt: "2026-08-04T03:30:00.000Z",
+    updatedAt: "2026-08-04T03:30:00.000Z",
+  }, { checkpoint: "json-gzip", result: "json-gzip" })).where(eq(schema.agentLearningReviews.id, reviewId));
+
+  // Omitting selectedFields on a full_profile proposal touching non-strategy fields must be rejected.
+  await expect(applyOwnedOwnerLearningReview(db, {
+    ownerUserId: fixture.ownerUserId,
+    reviewId,
+    proposalFingerprint,
+  })).rejects.toMatchObject({ code: "proposal_mismatch", statusCode: 409 });
+
+  // Cherry-pick strategyStyle + personality, and customize strategyStyle inline -> manual_update.
+  const applied = await applyOwnedOwnerLearningReview(db, {
+    ownerUserId: fixture.ownerUserId,
+    reviewId,
+    proposalFingerprint,
+    selectedFields: ["strategyStyle", "personality"],
+    overrides: {
+      strategyStyle: "Verify reciprocal commitments with two allies before locking votes.",
+    },
+  });
+
+  expect(applied.resultingStrategyStyle).toBe(
+    "Verify reciprocal commitments with two allies before locking votes.",
+  );
+  expect(applied.appliedFieldChanges).toMatchObject({
+    strategyStyle: {
+      after: "Verify reciprocal commitments with two allies before locking votes.",
+    },
+    personality: {
+      after: "Measured, calm, and quietly skeptical under pressure.",
+    },
+  });
+  expect(applied.appliedFieldChanges?.performanceInstructions).toBeUndefined();
+
+  const updatedProfile = (await db.select().from(schema.agentProfiles)
+    .where(eq(schema.agentProfiles.id, fixture.agentProfileId)))[0]!;
+  expect(updatedProfile.strategyStyle).toBe(
+    "Verify reciprocal commitments with two allies before locking votes.",
+  );
+  expect(updatedProfile.personality).toBe(
+    "Measured, calm, and quietly skeptical under pressure.",
+  );
+  expect(updatedProfile.performanceInstructions).toBe(beforeProfile.performanceInstructions);
+  const review = (await loadPayloads(db.select().from(schema.agentLearningReviews)
+    .where(eq(schema.agentLearningReviews.id, reviewId))))[0]!;
+  expect(review.resolution).toBe("manual_update");
+
+  // Verify applied prompt bodies are stored as private payload references, not inline SQL JSONB.
+  const [rawApplication] = await db.select().from(schema.agentLearningReviewApplications)
+    .where(eq(schema.agentLearningReviewApplications.reviewId, reviewId));
+  expect(rawApplication?.appliedFieldChanges).toMatchObject({
+    storage: "private-payload-v1",
+    codec: "json-gzip",
+  });
+  expect(JSON.stringify(rawApplication?.appliedFieldChanges)).not.toContain(
+    "Measured, calm, and quietly skeptical under pressure.",
+  );
+  const [hydratedApplication] = await loadPayloads(db.select().from(schema.agentLearningReviewApplications)
+    .where(eq(schema.agentLearningReviewApplications.reviewId, reviewId)));
+  expect(hydratedApplication?.appliedFieldChanges?.personality?.after).toBe(
+    "Measured, calm, and quietly skeptical under pressure.",
+  );
+});

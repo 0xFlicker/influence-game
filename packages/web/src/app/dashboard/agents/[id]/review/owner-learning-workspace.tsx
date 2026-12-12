@@ -18,28 +18,41 @@ import {
   retryOwnerLearningReview,
   startOwnerLearningReview,
   type OwnerLearningEligibleInputs,
+  type OwnerLearningModelTier,
   type OwnerLearningPreflight,
   type OwnerLearningReview,
+  type OwnerLearningReviewScope,
   type OwnerLearningReviewStatus,
   type SavedAgent,
 } from "@/lib/api";
 import { OwnerLearningEntryView } from "./owner-learning-entry";
-import { OwnerLearningReviewView } from "./owner-learning-review";
+import { OwnerLearningReviewView, type OwnerLearningApplySelection } from "./owner-learning-review";
 import { formatAvailabilityTimestamp, isReviewPolling, reviewPath } from "./owner-learning-model";
+
+function defaultSelectedGameIds(profile: OwnerLearningEligibleInputs["profiles"][number]): string[] {
+  if (profile.recommendedGameIds.length > 0) return profile.recommendedGameIds;
+  // Manual review entry when all games are older than the last review: preselect newest 1-3 so user can inspect immediately.
+  return profile.games.slice(0, 3).map((game) => game.gameId);
+}
 
 export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const initialKind = searchParams.get("game") === "werewolf" ? "werewolf" : "influence";
-  const [gameKind, setGameKind] = useState<"influence" | "werewolf">(initialKind);
+  const initialKindParam = searchParams.get("game") === "werewolf" ? "werewolf" : "influence";
+  const initialKindRef = useRef<"influence" | "werewolf">(initialKindParam);
+  const userSelectionRef = useRef<{ routeAgentId: string; profileId: string; gameKind: "influence" | "werewolf" } | null>(null);
+  const [gameKind, setGameKind] = useState<"influence" | "werewolf">(initialKindParam);
   const [eligible, setEligible] = useState<OwnerLearningEligibleInputs | null>(null);
   const [agent, setAgent] = useState<SavedAgent | null>(null);
   const [selectedProfileId, setSelectedProfileId] = useState(agentId);
   const [selectedGameIds, setSelectedGameIds] = useState<string[]>([]);
+  const [reviewScope, setReviewScope] = useState<OwnerLearningReviewScope>("strategy_only");
+  const [modelTier, setModelTier] = useState<OwnerLearningModelTier>("balanced");
   const [preflight, setPreflight] = useState<OwnerLearningPreflight | null>(null);
   const [loading, setLoading] = useState(true);
   const [preflightPending, setPreflightPending] = useState(false);
   const [preflightFailed, setPreflightFailed] = useState(false);
+  const [preflightNonce, setPreflightNonce] = useState(0);
   const [startPending, setStartPending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const preflightRequest = useRef(0);
@@ -53,16 +66,30 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         router.replace(reviewPath(next.openReview.agentProfileId, next.openReview.id));
         return;
       }
-      const profile = next.profiles.find((entry) => entry.agentProfileId === agentId && entry.gameKind === initialKind)
-        ?? next.profiles.find((entry) => entry.agentProfileId === agentId)
-        ?? next.profiles.find((entry) => entry.agentProfileId === next.recommendedAgentProfileId)
-        ?? next.profiles[0]
-        ?? null;
+      const userSelection = userSelectionRef.current?.routeAgentId === agentId
+        ? userSelectionRef.current
+        : null;
+      const requestedProfileId = userSelection?.profileId ?? agentId;
+      const requestedKind = userSelection?.gameKind ?? initialKindRef.current;
+      const exactMatch = next.profiles.find(
+        (entry) => entry.agentProfileId === requestedProfileId && entry.gameKind === requestedKind,
+      );
+      const profile = exactMatch
+        ?? (userSelection
+          ? null
+          : next.profiles.find((entry) => entry.agentProfileId === agentId)
+            ?? next.profiles.find((entry) => entry.agentProfileId === next.recommendedAgentProfileId)
+            ?? next.profiles[0]
+            ?? null);
       setEligible(next);
       if (profile) {
         setGameKind(profile.gameKind);
         setSelectedProfileId(profile.agentProfileId);
-        setSelectedGameIds(profile.recommendedGameIds);
+        setSelectedGameIds(defaultSelectedGameIds(profile));
+      } else if (userSelection) {
+        setGameKind(userSelection.gameKind);
+        setSelectedProfileId(userSelection.profileId);
+        setSelectedGameIds([]);
       }
       setPreflightFailed(false);
       setNotice(null);
@@ -71,7 +98,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     } finally {
       setLoading(false);
     }
-  }, [agentId, initialKind, router]);
+  }, [agentId, router]);
 
   useEffect(() => {
     void loadEligible();
@@ -84,7 +111,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     if (!selectedProfileId) return;
     let current = true;
     setAgent(null);
-    getAgent(selectedProfileId).then(value => { if (current) setAgent(value); }).catch(() => { if (current) setAgent(null); });
+    getAgent(selectedProfileId).then((value) => { if (current) setAgent(value); }).catch(() => { if (current) setAgent(null); });
     return () => { current = false; };
   }, [selectedProfileId]);
 
@@ -114,20 +141,44 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       .finally(() => {
         if (requestId === preflightRequest.current) setPreflightPending(false);
       });
-  }, [eligible, selectedGameIds, selectedProfileId]);
+  }, [eligible, preflightNonce, selectedGameIds, selectedProfileId]);
 
-  function changeProfile(profileId: string, kind = gameKind) {
-    const profile = eligible?.profiles.find((entry) => entry.agentProfileId === profileId && entry.gameKind === kind)
-      ?? eligible?.profiles.find(entry => entry.gameKind === kind);
-    if (!profile) return;
-    setGameKind(profile.gameKind);
-    window.history.replaceState(null, "", `${window.location.pathname}?game=${profile.gameKind}`);
-    setSelectedProfileId(profile.agentProfileId);
-    setSelectedGameIds(profile.recommendedGameIds);
+  function changeGameKind(nextKind: "influence" | "werewolf") {
+    if (!eligible) return;
+    userSelectionRef.current = { routeAgentId: agentId, profileId: selectedProfileId, gameKind: nextKind };
+    setGameKind(nextKind);
+    window.history.replaceState(null, "", `${window.location.pathname}?game=${nextKind}`);
+    const matchingProfile = eligible.profiles.find(
+      (entry) => entry.agentProfileId === selectedProfileId && entry.gameKind === nextKind,
+    );
+    setSelectedGameIds(matchingProfile ? defaultSelectedGameIds(matchingProfile) : []);
     setPreflight(null);
     setPreflightFailed(false);
     setNotice(null);
     startIdentity.current = null;
+  }
+
+  function changeProfile(profileId: string, kind = gameKind) {
+    const profile = eligible?.profiles.find((entry) => entry.agentProfileId === profileId && entry.gameKind === kind)
+      ?? eligible?.profiles.find((entry) => entry.agentProfileId === profileId)
+      ?? eligible?.profiles.find((entry) => entry.gameKind === kind);
+    if (!profile) return;
+    userSelectionRef.current = { routeAgentId: agentId, profileId: profile.agentProfileId, gameKind: profile.gameKind };
+    setGameKind(profile.gameKind);
+    window.history.replaceState(null, "", `${window.location.pathname}?game=${profile.gameKind}`);
+    setSelectedProfileId(profile.agentProfileId);
+    setSelectedGameIds(defaultSelectedGameIds(profile));
+    setPreflight(null);
+    setPreflightFailed(false);
+    setNotice(null);
+    startIdentity.current = null;
+  }
+
+  function retryPreflight() {
+    if (selectedGameIds.length === 0) return;
+    setNotice(null);
+    setPreflightFailed(false);
+    setPreflightNonce((current) => current + 1);
   }
 
   function toggleGame(gameId: string) {
@@ -144,7 +195,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
 
   async function startReview() {
     if (!eligible || !preflight || startPending) return;
-    const selection = `${selectedProfileId}:${selectedGameIds.join(",")}`;
+    const selection = `${selectedProfileId}:${selectedGameIds.join(",")}:${reviewScope}:${modelTier}`;
     if (!startIdentity.current || startIdentity.current.selection !== selection) {
       startIdentity.current = {
         selection,
@@ -158,6 +209,8 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         agentProfileId: selectedProfileId,
         gameIds: selectedGameIds,
         idempotencyKey: startIdentity.current.key,
+        reviewScope,
+        ...(eligible.canSelectModelTier ? { modelTier } : {}),
       });
       if (result.reviewId) {
         let targetAgentId = selectedProfileId;
@@ -183,7 +236,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       } catch {
         // The original request error remains the useful recovery message.
       }
-      setNotice(apiMessage(error, "The review start could not be confirmed. Try again to reconcile the same purchase."));
+      setNotice(apiMessage(error, "The review start could not be confirmed. Try again to resume."));
     } finally {
       setStartPending(false);
     }
@@ -191,8 +244,8 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
 
   async function dismissPrompt() {
     try {
-      await dismissOwnerLearningPrompt();
-      await loadEligible();
+      await dismissOwnerLearningPrompt({ agentProfileId: selectedProfileId, gameKind });
+      router.push(`/dashboard/agents/${encodeURIComponent(selectedProfileId)}`);
     } catch (error) {
       setNotice(apiMessage(error, "The prompt could not be dismissed."));
     }
@@ -202,27 +255,43 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     return <div className="olm-loading" role="status">Loading recorded game facts…</div>;
   }
 
+  const activeProfile = eligible.profiles.find(
+    (profile) => profile.agentProfileId === selectedProfileId && profile.gameKind === gameKind,
+  );
+  const canDismiss = Boolean(
+    activeProfile?.prompt?.shouldSurfaceBanner
+      ?? (eligible.prompt.threshold && !eligible.prompt.suppressedByDismissal),
+  );
+
   return (
-    <>
-    {new Set(eligible.profiles.map(profile => profile.gameKind)).size > 1 && <label className="olm-agent-switcher mb-6"><span>Game</span><select aria-label="Review game" value={gameKind} onChange={event => changeProfile(selectedProfileId, event.target.value === "werewolf" ? "werewolf" : "influence")}><option value="influence">Influence</option><option value="werewolf">Werewolf</option></select></label>}
     <OwnerLearningEntryView
-      eligible={{ ...eligible, profiles: eligible.profiles.filter(profile => profile.gameKind === gameKind) }}
+      eligible={eligible}
+      gameKind={gameKind}
       agent={agent}
       selectedProfileId={selectedProfileId}
       selectedGameIds={selectedGameIds}
+      reviewScope={reviewScope}
+      modelTier={modelTier}
       preflight={preflight}
       preflightPending={preflightPending}
       preflightFailed={preflightFailed}
       startPending={startPending}
       notice={notice}
-      onChangeProfile={id => changeProfile(id)}
+      onChangeGameKind={changeGameKind}
+      onChangeProfile={(id) => changeProfile(id)}
       onToggleGame={toggleGame}
+      onRetryPreflight={retryPreflight}
+      onChangeReviewScope={(nextScope) => {
+        setReviewScope(nextScope);
+        startIdentity.current = null;
+      }}
+      onChangeModelTier={(nextTier) => {
+        setModelTier(nextTier);
+        startIdentity.current = null;
+      }}
       onStart={() => void startReview()}
-      onDismiss={eligible.prompt.threshold && !eligible.prompt.suppressedByDismissal
-        ? () => void dismissPrompt()
-        : undefined}
+      onDismiss={canDismiss ? () => void dismissPrompt() : undefined}
     />
-    </>
   );
 }
 
@@ -244,6 +313,9 @@ export function OwnerLearningReviewWorkspace({
   const viewedReviewId = useRef<string | null>(null);
   const offeredReviewId = useRef<string | null>(null);
   const previousState = useRef<string | null>(null);
+  const previousStage = useRef<string | null>(null);
+  const previousLogicalCallCount = useRef<number>(0);
+  const previousHasCheckpoint = useRef<boolean>(false);
   const terminalFocus = useRef<HTMLDivElement | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
   const [checkFailed, setCheckFailed] = useState(false);
@@ -258,6 +330,9 @@ export function OwnerLearningReviewWorkspace({
       setLastCheckedAt(Date.now());
       setCheckFailed(false);
       setReview(next);
+      previousStage.current = next.stage;
+      previousLogicalCallCount.current = next.logicalCallCount;
+      previousHasCheckpoint.current = Boolean(next.liveThemes?.length);
       setActiveGameId((current) => current || next.selectedGameIds[0] || "");
       setError(null);
       return next;
@@ -270,8 +345,6 @@ export function OwnerLearningReviewWorkspace({
   }, [agentId, reviewId]);
 
   const pollReview = useCallback((): Promise<boolean> => {
-    // Manual checks and scheduled polling share one request, so an older response
-    // cannot overwrite a newer status or multiply requests on repeated clicks.
     if (statusRequest.current) return statusRequest.current;
     setChecking(true);
     const request = (async () => {
@@ -281,14 +354,42 @@ export function OwnerLearningReviewWorkspace({
       }
       try {
         const status = await getOwnerLearningReviewStatus(reviewId, agentId);
-        if (isReviewStatusTerminal(status)) {
+        const leftPreparing = previousStage.current === "preparing_evidence"
+          && status.stage !== "preparing_evidence";
+        const stageChanged = previousStage.current !== null && status.stage !== previousStage.current;
+        const checkpointAdvanced = Boolean(status.hasCheckpoint)
+          && (
+            !previousHasCheckpoint.current
+            || status.logicalCallCount !== previousLogicalCallCount.current
+            || stageChanged
+          );
+        previousStage.current = status.stage;
+        previousLogicalCallCount.current = status.logicalCallCount;
+        previousHasCheckpoint.current = Boolean(status.hasCheckpoint);
+        if (isReviewStatusTerminal(status) || leftPreparing || checkpointAdvanced) {
           const next = await getOwnerLearningReview(reviewId, agentId);
           setReview(next);
           setActiveGameId((current) => current || next.selectedGameIds[0] || "");
         } else {
+          const statusFields: Omit<OwnerLearningReviewStatus, "hasCheckpoint"> = {
+            analysisStatus: status.analysisStatus,
+            stage: status.stage,
+            executionPhase: status.executionPhase,
+            capacitySubstatus: status.capacitySubstatus,
+            resolution: status.resolution,
+            proposalFingerprint: status.proposalFingerprint,
+            safeFailureCode: status.safeFailureCode,
+            retryable: status.retryable,
+            ownerRetriesRemaining: status.ownerRetriesRemaining,
+            logicalCallCount: status.logicalCallCount,
+            diveCount: status.diveCount,
+            applyDisposition: status.applyDisposition,
+            updatedAt: status.updatedAt,
+            resolvedAt: status.resolvedAt,
+          };
           setReview((current) => {
-            if (!current || reviewStatusSignature(current) === reviewStatusSignature(status)) return current;
-            return { ...current, ...status };
+            if (!current || reviewStatusSignature(current) === reviewStatusSignature(statusFields)) return current;
+            return { ...current, ...statusFields };
           });
         }
         setLastCheckedAt(Date.now());
@@ -323,7 +424,8 @@ export function OwnerLearningReviewWorkspace({
 
   useEffect(() => {
     if (!polling) return;
-    const delays = [2_000, 3_000, 5_000, 8_000, 10_000];
+    // Crisp polling cadence for fast Lambda execution (never drags out to 10s).
+    const delays = [1_500, 1_500, 2_000, 2_500, 3_000];
     let cancelled = false;
     let attempt = 0;
     let timer = 0;
@@ -385,11 +487,11 @@ export function OwnerLearningReviewWorkspace({
     }
   }
 
-  if (loading) return <div className="olm-loading" role="status">Opening the saved review…</div>;
+  if (loading) return <div className="olm-loading" role="status">Opening your coaching review…</div>;
   if (error || !review) {
     return (
       <section className="olm-empty">
-        <p className="olm-kicker">Owner review</p>
+        <p className="olm-kicker">Coaching review</p>
         <h1>Review unavailable.</h1>
         <p>{error ?? "This review could not be found for the selected agent."}</p>
         <a href={`/dashboard/agents/${encodeURIComponent(agentId)}`} className="olm-button olm-button-secondary">Back to agent</a>
@@ -402,8 +504,14 @@ export function OwnerLearningReviewWorkspace({
       <span className="sr-only" aria-live="polite">{reviewStatusAnnouncement(review)}</span>
       <OwnerLearningReviewView
         review={review}
-        statusCheck={polling ? <ReviewStatusCheck lastCheckedAt={lastCheckedAt} failed={checkFailed}
-          checking={checking} onCheck={() => { void pollReview(); }} /> : null}
+        statusCheck={polling ? (
+          <ReviewStatusCheck
+            lastCheckedAt={lastCheckedAt}
+            failed={checkFailed}
+            checking={checking}
+            onCheck={() => { void pollReview(); }}
+          />
+        ) : null}
         agent={agent}
         activeGameId={activeGameId}
         pendingAction={pendingAction}
@@ -411,10 +519,10 @@ export function OwnerLearningReviewWorkspace({
         mcpConnectionState={mcpConnectionState}
         onSelectGame={setActiveGameId}
         onRetry={() => void mutate("retry", () => retryOwnerLearningReview(review.id))}
-        onApply={() => {
+        onApply={(selection?: OwnerLearningApplySelection) => {
           const fingerprint = review.proposalFingerprint;
           if (!fingerprint) return;
-          void mutate("apply", () => applyOwnerLearningReview(review.id, fingerprint));
+          void mutate("apply", () => applyOwnerLearningReview(review.id, fingerprint, selection));
         }}
         onResolve={(resolution) => void mutate("resolve", () => resolveOwnerLearningReview(review.id, resolution))}
       />
@@ -449,10 +557,11 @@ function ReviewStatusCheck({ lastCheckedAt, failed, checking, onCheck }: {
   );
 }
 
-function reviewStatusSignature(review: OwnerLearningReviewStatus): string {
+function reviewStatusSignature(review: Omit<OwnerLearningReviewStatus, "hasCheckpoint">): string {
   return [
     review.analysisStatus,
     review.stage,
+    review.executionPhase ?? "",
     review.capacitySubstatus ?? "",
     review.resolution ?? "",
     review.proposalFingerprint ?? "",
@@ -470,13 +579,13 @@ function isReviewStatusTerminal(review: OwnerLearningReviewStatus): boolean {
 }
 
 function startResultMessage(status: string, nextEligibleAt: string | null): string {
-  if (status === "awaiting_evidence") return "The selected early exits need more game evidence. No review was purchased.";
-  if (status === "generation_unavailable") return "Strategic review is temporarily unavailable. No review was purchased.";
-  if (status === "no_credit") return "Another completed Daily Free game is required for the next credit.";
+  if (status === "awaiting_evidence") return "The selected early exits need more game evidence before coaching can run.";
+  if (status === "generation_unavailable") return "Coaching review is temporarily unavailable. Your review slot was not used.";
+  if (status === "no_credit") return "Complete another qualifying game to unlock the next review.";
   if (status === "rolling_limited") {
     return nextEligibleAt
       ? `The next review can start ${formatAvailabilityTimestamp(nextEligibleAt)}.`
-      : "No review credit is currently available.";
+      : "No review slot is currently available.";
   }
   return "The review state changed. The latest persisted state is shown.";
 }

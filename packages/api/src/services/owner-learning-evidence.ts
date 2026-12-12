@@ -1,8 +1,8 @@
 import { storeFields } from "./payload-storage.js";
 import { projectWerewolfReviewEvidence, type WerewolfReviewFacts } from "./owner-learning-werewolf.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
-import type { PostgamePlayerGameSummary } from "@influence/engine";
+import { and, asc, eq } from "drizzle-orm";
+import type { PostgameAnalysisProjection, PostgamePlayerGameSummary } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { CompactV2Group } from "./match-narrative-compact-v2.js";
@@ -24,8 +24,8 @@ import {
 import { getPostgameAnalysis } from "./postgame-analysis.js";
 import { sha256StableJson, stableJson } from "./stable-hash.js";
 
-export const OWNER_LEARNING_INPUT_TOKEN_LIMIT = 32_000;
-export const OWNER_LEARNING_ENVELOPE_ALLOWANCE_TOKENS = 2_048;
+export const OWNER_LEARNING_INPUT_TOKEN_LIMIT = 140_000;
+export const OWNER_LEARNING_ENVELOPE_ALLOWANCE_TOKENS = 4_096;
 export const OWNER_LEARNING_TOKEN_ESTIMATOR_CHARS_PER_TOKEN = 4;
 export const OWNER_LEARNING_MOMENT_WINDOW_VERSION = "owner-learning-window-v1";
 export const OWNER_LEARNING_MOMENT_NORMALIZATION_VERSION = "owner-learning-moment-v1";
@@ -112,12 +112,57 @@ export interface InfluenceReviewFacts {
     actionsAgainstAgent: "available" | "partial";
   };
   diagnostics: PostgamePlayerGameSummary["diagnostics"];
+  /** Rich owner-authorized canonical signals added in evidence v3 (optional for legacy evidence). */
+  voterIdentities?: {
+    empoweredByRound: Array<{ round: number; voters: string[] }>;
+    exposedByRound: Array<{ round: number; voters: string[] }>;
+    councilVotedByRound: Array<{ round: number; voters: string[] }>;
+  };
+  allianceArc?: {
+    joinedAlliances: Array<{ name: string; status: string; memberNames: string[]; createdRound: number }>;
+    huddlesAttended: number;
+    latestHuddleOutcomes: Array<{ round: number; allianceName: string; summary: string }>;
+  };
+  jury?: {
+    finalist: boolean;
+    juror: boolean;
+    voteCastFor: string | null;
+    votesReceived: number;
+    wonFinalVote: boolean;
+    perJurorVotes: Array<{ juror: string; finalist: string; relationshipFlags: string[] }>;
+    narrative: string[];
+  };
+  endgame?: {
+    finalist: boolean;
+    eliminatedByEndgame: boolean;
+    endgameVotesCast: Array<{ round: number; target: string }>;
+    endgameVotesReceived: Array<{ round: number; votes: number }>;
+  };
+  strategicSignals?: {
+    overallGameShape: string | null;
+    supportingSignals: string[];
+    majorityAlignmentByRound: Array<{ round: number; aligned: boolean | null; basis: string[] }>;
+    atRiskMoments: Array<{ round: number; type: string; note: string }>;
+  };
+  roomContext?: {
+    executiveSummary: string[];
+    bootOrder: Array<{ eliminationOrder: number; round: number | null; player: string; placement: number | null }>;
+    turningPoints: Array<{ round: number; type: string; players: string[]; description: string }>;
+    voteCohorts: Array<{ players: string[]; roundsControlled: number[]; note: string }>;
+  };
+}
+
+export interface OwnerLearningRetrospectiveStatement {
+  speaker: string;
+  statement: string;
+  contentTrust: "untrusted_game_authored";
 }
 
 export interface OwnerLearningProjectedGameEvidence {
   gameId: string;
   canonicalFacts: OwnerLearningCanonicalGameFacts;
   narrativeGroups: CompactV2Group[];
+  retrospectiveStatements?: OwnerLearningRetrospectiveStatement[];
   narrativeCoverage: OwnerLearningNarrativeCoverage;
   candidateMoments: OwnerLearningCandidateMoment[];
   sourceHash: string;
@@ -231,7 +276,7 @@ export async function projectOwnerLearningEvidence(
   const projectedGames = await Promise.all(selection.games.map(async (
     selectedGame,
   ): Promise<OwnerLearningProjectedGameEvidence> => {
-    const [postgame, narrativeGroups] = await Promise.all([
+    const [postgame, narrativeGroups, rawRetrospectiveStatements] = await Promise.all([
       getPostgameAnalysis(db, selectedGame.gameId, {
         includeEvidence: true,
         detailLevel: "full",
@@ -242,6 +287,7 @@ export async function projectOwnerLearningEvidence(
         gameId: selectedGame.gameId,
         cursorSecret: options.cursorSecret,
       }),
+      loadGameRetrospectiveStatements(db, selectedGame.gameId),
     ]);
     if (!postgame.ok) throw new Error(`Canonical evidence unavailable: ${postgame.status}`);
     const playerSummary = postgame.analysis.playerSummaries.find((entry) =>
@@ -249,6 +295,18 @@ export async function projectOwnerLearningEvidence(
     );
     if (!playerSummary) throw new Error("Reviewed player is absent from canonical postgame evidence");
 
+    const playerNameById = new Map(
+      postgame.analysis.playerSummaries.map((entry) => [entry.player.id, entry.player.name]),
+    );
+    const retrospectiveStatements = resolveOwnerLearningRetrospectiveStatements(
+      rawRetrospectiveStatements,
+      playerNameById,
+    );
+
+    const voterIdentities = deriveVoterIdentitiesAgainstPlayer(
+      postgame.analysis,
+      playerSummary.player.id,
+    );
     const canonicalFacts: OwnerLearningCanonicalGameFacts = {
       game: {
         id: selectedGame.gameId,
@@ -284,6 +342,73 @@ export async function projectOwnerLearningEvidence(
         actionsAgainstAgent: postgame.analysis.availability.status === "available" ? "available" : "partial",
       },
       diagnostics: playerSummary.diagnostics,
+      voterIdentities,
+      allianceArc: {
+        joinedAlliances: playerSummary.allianceArc.joinedAlliances.slice(0, 8).map((entry) => ({
+          name: entry.name,
+          status: entry.status,
+          memberNames: entry.memberNames.slice(0, 8),
+          createdRound: entry.createdRound,
+        })),
+        huddlesAttended: playerSummary.allianceArc.huddlesAttended,
+        latestHuddleOutcomes: playerSummary.allianceArc.latestHuddleOutcomes.slice(0, 6).map((entry) => ({
+          round: entry.round,
+          allianceName: entry.allianceId,
+          summary: entry.factSummaries.join("; ").slice(0, 300),
+        })),
+      },
+      jury: {
+        finalist: playerSummary.jury.finalist,
+        juror: playerSummary.jury.juror,
+        voteCastFor: playerSummary.jury.voteCastFor?.name ?? null,
+        votesReceived: playerSummary.jury.votesReceived,
+        wonFinalVote: playerSummary.jury.wonFinalVote,
+        perJurorVotes: postgame.analysis.jury.perJurorVotes.slice(0, 12).map((entry) => ({
+          juror: entry.juror.name,
+          finalist: entry.finalist.name,
+          relationshipFlags: entry.relationshipFlags.slice(0, 4),
+        })),
+        narrative: postgame.analysis.jury.juryNarrative.slice(0, 5).map((entry) => entry.text),
+      },
+      endgame: {
+        finalist: playerSummary.endgame.finalist,
+        eliminatedByEndgame: playerSummary.endgame.eliminatedByEndgame,
+        endgameVotesCast: playerSummary.endgame.endgameVotesCast.slice(0, 8).map((entry) => ({
+          round: entry.round,
+          target: entry.target.name,
+        })),
+        endgameVotesReceived: playerSummary.endgame.endgameVotesReceived.slice(0, 8),
+      },
+      strategicSignals: {
+        overallGameShape: playerSummary.overallGameShape.value,
+        supportingSignals: playerSummary.overallGameShape.supportingSignals.slice(0, 8),
+        majorityAlignmentByRound: playerSummary.majorityAlignmentByRound.slice(0, 20).map((entry) => ({
+          round: entry.round,
+          aligned: entry.aligned,
+          basis: entry.basis,
+        })),
+        atRiskMoments: playerSummary.atRiskMoments.slice(0, 12),
+      },
+      roomContext: {
+        executiveSummary: postgame.analysis.executiveSummary.slice(0, 5).map((entry) => entry.text),
+        bootOrder: postgame.analysis.summary.bootOrder.slice(0, 16).map((entry, idx) => ({
+          eliminationOrder: idx + 1,
+          round: entry.round,
+          player: entry.player.name,
+          placement: null,
+        })),
+        turningPoints: postgame.analysis.turningPoints.slice(0, 8).map((entry) => ({
+          round: entry.round,
+          type: entry.type,
+          players: entry.players.map((p) => p.name),
+          description: entry.description,
+        })),
+        voteCohorts: postgame.analysis.derivedVoteCohorts.slice(0, 6).map((entry) => ({
+          players: entry.players.map((p) => p.name),
+          roundsControlled: entry.roundsControlled.slice(0, 12),
+          note: entry.note,
+        })),
+      },
     };
     const canonicalMoments = candidateMomentsFromCanonicalEvidence(
       selection.agentProfileId,
@@ -305,12 +430,14 @@ export async function projectOwnerLearningEvidence(
       canonicalFacts,
       candidateMoments,
       narrativeSourceHash: sha256StableJson(narrativeGroups),
+      retrospectiveSourceHash: sha256StableJson(retrospectiveStatements),
       sourceCaptureVersion,
     });
     return {
       gameId: selectedGame.gameId,
       canonicalFacts,
       narrativeGroups,
+      ...(retrospectiveStatements.length > 0 ? { retrospectiveStatements } : {}),
       narrativeCoverage: narrativeGroups.length > 0 ? "rich" : "thin",
       candidateMoments,
       sourceHash,
@@ -370,31 +497,121 @@ async function loadReviewedProfileNarrative(
     cursorSecret?: string;
   },
 ): Promise<CompactV2Group[]> {
-  const groups: CompactV2Group[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await readMatchNarrativePage(db, {
-      gameIdOrSlug: input.gameId,
-      preset: "full_cognition",
-      detail: "full",
-      schemaVersion: 2,
-      includeUnpaired: true,
-      // Traverse the frozen read-through at the read model's largest bounded page
-      // size. Later pages remain part of evidence identity and moment selection.
-      limit: OWNER_LEARNING_NARRATIVE_PAGE_LIMIT,
-      ...(cursor ? { cursor } : {}),
-    }, {
-      subjectUserId: input.ownerUserId,
-      surface: "subject_owner",
-      reviewedAgentProfileId: input.agentProfileId,
-      cursorSecret: input.cursorSecret,
-    });
-    if (!page.ok) return [];
-    if (page.schemaVersion !== 2) throw new Error("Owner learning narrative requires compact-v2");
-    groups.push(...page.groups);
-    cursor = page.nextCursor ?? undefined;
-  } while (cursor != null);
-  return groups;
+  // Single-pass unbounded read avoids N× duplicate DB snapshot + S3 cognitive artifact downloads.
+  const page = await readMatchNarrativePage(db, {
+    gameIdOrSlug: input.gameId,
+    preset: "full_cognition",
+    detail: "full",
+    schemaVersion: 2,
+    includeUnpaired: true,
+    limit: OWNER_LEARNING_NARRATIVE_PAGE_LIMIT,
+  }, {
+    subjectUserId: input.ownerUserId,
+    surface: "subject_owner",
+    reviewedAgentProfileId: input.agentProfileId,
+    cursorSecret: input.cursorSecret,
+    unbounded: true,
+  });
+  if (!page.ok) return [];
+  if (page.schemaVersion !== 2) throw new Error("Owner learning narrative requires compact-v2");
+  return page.groups;
+}
+
+function deriveVoterIdentitiesAgainstPlayer(
+  analysis: PostgameAnalysisProjection,
+  reviewedPlayerId: string,
+): NonNullable<InfluenceReviewFacts["voterIdentities"]> {
+  const empowered = new Map<number, string[]>();
+  const exposed = new Map<number, string[]>();
+  const council = new Map<number, string[]>();
+  const push = (map: Map<number, string[]>, round: number, name: string) => {
+    const list = map.get(round) ?? [];
+    if (!list.includes(name)) list.push(name);
+    map.set(round, list);
+  };
+  for (const summary of analysis.playerSummaries) {
+    const voterName = summary.player.name;
+    for (const vote of summary.votesCastByRound) {
+      if (vote.empowerTarget?.id === reviewedPlayerId || vote.revoteEmpowerTarget?.id === reviewedPlayerId) {
+        push(empowered, vote.round, voterName);
+      }
+      if (vote.exposeTarget?.id === reviewedPlayerId) {
+        push(exposed, vote.round, voterName);
+      }
+    }
+    for (const vote of summary.councilVotesCast) {
+      if (vote.target.id === reviewedPlayerId) {
+        push(council, vote.round, voterName);
+      }
+    }
+  }
+  const toSorted = (map: Map<number, string[]>) =>
+    [...map.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([round, voters]) => ({ round, voters }));
+  return {
+    empoweredByRound: toSorted(empowered),
+    exposedByRound: toSorted(exposed),
+    councilVotedByRound: toSorted(council),
+  };
+}
+
+export function resolveOwnerLearningRetrospectiveStatements(
+  envelopes: ReadonlyArray<unknown>,
+  playerNameById: ReadonlyMap<string, string>,
+): OwnerLearningRetrospectiveStatement[] {
+  const statements: OwnerLearningRetrospectiveStatement[] = [];
+  for (const raw of envelopes) {
+    const envelope = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
+    const payload = (envelope?.payload && typeof envelope.payload === "object"
+      ? envelope.payload
+      : envelope) as Record<string, unknown> | null;
+    const actorId = typeof payload?.actorId === "string" && payload.actorId.trim().length > 0
+      ? payload.actorId.trim()
+      : null;
+    const fallbackSpeaker = typeof payload?.speakerName === "string"
+      ? payload.speakerName
+      : typeof payload?.playerName === "string"
+        ? payload.playerName
+        : null;
+    const speaker = (actorId ? playerNameById.get(actorId) : null) ?? fallbackSpeaker ?? null;
+    const text = typeof payload?.speech === "string"
+      ? payload.speech
+      : typeof payload?.statement === "string"
+        ? payload.statement
+        : typeof payload?.text === "string"
+          ? payload.text
+          : null;
+    if (speaker && text && text.trim().length > 0) {
+      statements.push({
+        speaker,
+        statement: text.trim().slice(0, 600),
+        contentTrust: "untrusted_game_authored",
+      });
+    }
+  }
+  return statements;
+}
+
+async function loadGameRetrospectiveStatements(
+  db: DrizzleDB,
+  gameId: string,
+): Promise<unknown[]> {
+  try {
+    const rows = await db.select({
+      envelope: schema.gameEvents.envelope,
+    })
+      .from(schema.gameEvents)
+      .where(and(
+        eq(schema.gameEvents.gameId, gameId),
+        eq(schema.gameEvents.eventType, "retrospective.statement_recorded"),
+      ))
+      .orderBy(asc(schema.gameEvents.sequence))
+      .limit(12);
+    return rows.map((row) => row.envelope);
+  } catch {
+    return [];
+  }
 }
 
 function candidateMomentsFromCanonicalEvidence(
@@ -495,6 +712,22 @@ async function materializeOwnerLearningGameEvidence(
   const analyticalRevisionId = input.selection.games.find((game) => game.gameId === input.game.gameId)
     ?.analyticalRevisionId;
   if (!analyticalRevisionId) throw new Error("Owner learning selection is missing the projected game");
+  // Check existing immutable row before uploading duplicate S3 payloads.
+  const existing = (await db.select({
+    id: schema.agentLearningGameEvidence.id,
+  })
+    .from(schema.agentLearningGameEvidence)
+    .where(and(
+      eq(schema.agentLearningGameEvidence.ownerUserId, input.selection.ownerUserId),
+      eq(schema.agentLearningGameEvidence.agentProfileId, input.selection.agentProfileId),
+      eq(schema.agentLearningGameEvidence.analyticalRevisionId, analyticalRevisionId),
+      eq(schema.agentLearningGameEvidence.gameId, input.game.gameId),
+      eq(schema.agentLearningGameEvidence.evidenceVersion, OWNER_LEARNING_EVIDENCE_VERSION),
+      eq(schema.agentLearningGameEvidence.sourceCaptureVersion, input.game.sourceCaptureVersion),
+      eq(schema.agentLearningGameEvidence.sourceHash, input.game.sourceHash),
+    )).limit(1))[0];
+  if (existing) return existing.id;
+
   await db.insert(schema.agentLearningGameEvidence).values(await storeFields({
     id: randomUUID(),
     gameKind: input.selection.gameKind,

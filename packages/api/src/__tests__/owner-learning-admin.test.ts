@@ -270,7 +270,7 @@ describe("owner learning admin ledger", () => {
 
       track: "evidence_rich",
       status: "ready",
-      model: "openai:gpt-6-luna",
+      model: "openai:gpt-6.1-terra",
       resolution: "applied",
       application: "accepted",
     });

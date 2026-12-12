@@ -2816,11 +2816,42 @@ export type OwnerLearningAnalysisTrack =
 
 export type OwnerLearningAnalysisStatus = "queued" | "retry_queued" | "running" | "ready" | "no_change" | "failed";
 export type OwnerLearningStage =
+  | "preparing_evidence"
   | "evidence_ready"
   | "scanning_narratives"
   | "investigating_moments"
   | "drafting_recommendations"
   | "complete";
+export type OwnerLearningExecutionPhase =
+  | "selection"
+  | "evidence_projection"
+  | "materialization"
+  | "call_reservation"
+  | "provider_invocation"
+  | "output_validation"
+  | "checkpoint_persistence"
+  | "finalization";
+export type OwnerLearningModelTier = "balanced" | "high_craft" | "flagship";
+export type OwnerLearningReviewScope = "strategy_only" | "full_profile";
+export type OwnerLearningEditableField =
+  | "strategyStyle"
+  | "werewolfStrategyStyle"
+  | "personality"
+  | "performanceInstructions";
+export interface OwnerLearningPublicModelTier {
+  tier: OwnerLearningModelTier;
+  label: string;
+  tagline: string;
+  description: string;
+}
+export interface OwnerLearningProfilePromptState {
+  threshold: 1 | 3 | null;
+  prominent: boolean;
+  suppressedByDismissal: boolean;
+  shouldSurfaceBanner: boolean;
+  hasCompletedReviewOnRevision: boolean;
+  freshGamesUntilNextNudge: number;
+}
 export type OwnerLearningResolution =
   | "applied"
   | "manual_update"
@@ -2853,9 +2884,31 @@ export type OwnerLearningCredit = OwnerLearningCreditDetails & (
   | { mode: "unlimited"; balance: null; nextAvailableAt: null }
 );
 
+export type OwnerLearningEligibleGameSummary =
+  | {
+      gameKind: "influence";
+      outcome: "won" | "finalist" | "eliminated" | "completed";
+      placement: number | null;
+      playerCount: number | null;
+      roundsPlayed: number | null;
+      eliminatedRound: number | null;
+    }
+  | {
+      gameKind: "werewolf";
+      outcome: "won" | "lost" | "draw";
+      role: "werewolf" | "villager" | "seer" | "doctor" | "hunter" | null;
+      faction: "wolves" | "village" | null;
+      survived: boolean | null;
+      playerCount: number | null;
+      daysPlayed: number | null;
+      eliminationDay: number | null;
+    };
+
 export interface OwnerLearningEligibleInputs {
   eligibilityPolicyVersion: string;
   credit: OwnerLearningCredit;
+  canSelectModelTier?: boolean;
+  modelTiers?: OwnerLearningPublicModelTier[];
   profiles: Array<{
     gameKind: "influence" | "werewolf";
     agentProfileId: string;
@@ -2863,17 +2916,22 @@ export interface OwnerLearningEligibleInputs {
     currentRevisionId: string;
     strategyStyle: string | null;
     qualifyingGameCount: number;
+    freshGameCount?: number;
     games: Array<{
       gameId: string;
       slug: string;
+      title?: string;
       playerId: string;
       completionAt: string;
       analyticalRevisionId: string;
       transcriptCaptureVersion: number;
       cognitiveArtifactCaptureVersion: number;
       previouslyAnalyzed: boolean;
+      olderThanLastReview?: boolean;
+      summary?: OwnerLearningEligibleGameSummary | null;
     }>;
     recommendedGameIds: string[];
+    prompt?: OwnerLearningProfilePromptState;
   }>;
   recommendedAgentProfileId: string | null;
   prompt: {
@@ -2920,23 +2978,77 @@ export interface OwnerLearningEvidenceRef {
   sourceVersion: string;
 }
 
+export interface OwnerLearningFieldProposal {
+  field: OwnerLearningEditableField;
+  before: string;
+  after: string;
+  rationale?: string;
+}
+
+export interface OwnerLearningScorecardEntry {
+  dimension: string;
+  rating: "strong" | "solid" | "mixed" | "needs_work";
+  summary: string;
+}
+
+export interface OwnerLearningStrength {
+  title: string;
+  summary: string;
+  evidenceRefs: OwnerLearningEvidenceRef[];
+}
+
+export interface OwnerLearningProfileConflict {
+  field: "personality" | "backstory" | "performanceInstructions";
+  summary: string;
+}
+
+export interface OwnerLearningReviewHistoryItem {
+  id: string;
+  agentProfileId: string;
+  gameKind: "influence" | "werewolf";
+  reviewScope: OwnerLearningReviewScope;
+  modelTier: OwnerLearningModelTier;
+  analysisTrack: OwnerLearningAnalysisTrack;
+  analysisStatus: OwnerLearningAnalysisStatus;
+  resolution: OwnerLearningResolution | null;
+  selectedGameCount: number;
+  diagnosisPreview: string | null;
+  recommendationCount: number;
+  scorecard: OwnerLearningScorecardEntry[] | null;
+  appliedFields: OwnerLearningEditableField[];
+  createdAt: string;
+  completedAt: string | null;
+  resolvedAt: string | null;
+}
+
 export interface OwnerLearningReview {
   gameKind: "influence" | "werewolf";
   id: string;
   agentProfileId: string;
   reviewedRevisionId: string;
   selectedGameIds: string[];
+  reviewScope?: OwnerLearningReviewScope;
+  modelTier?: OwnerLearningModelTier;
   analysisTrack: OwnerLearningAnalysisTrack;
   analysisStatus: OwnerLearningAnalysisStatus;
   stage: OwnerLearningStage;
+  executionPhase?: OwnerLearningExecutionPhase | null;
   capacitySubstatus: "waiting_for_capacity" | "using_standard_capacity" | null;
   resolution: OwnerLearningResolution | null;
   result: null | {
     diagnosis: string;
     analysisTrack: Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence">;
     strategyHealthClassification?: "guidance_gap" | "execution_gap" | "no_clear_strategy_defect";
+    scorecard?: OwnerLearningScorecardEntry[];
+    strengths?: OwnerLearningStrength[];
+    profileConflicts?: OwnerLearningProfileConflict[];
     recommendations: OwnerLearningRecommendation[];
-    proposal?: { field: "strategyStyle" | "werewolfStrategyStyle"; before: string; after: string };
+    proposal?: {
+      field: OwnerLearningEditableField;
+      before: string;
+      after: string;
+      fieldChanges?: OwnerLearningFieldProposal[];
+    };
     noChange?: { rationale: string };
   };
   proposalFingerprint: string | null;
@@ -2945,6 +3057,7 @@ export interface OwnerLearningReview {
   ownerRetriesRemaining: 0 | 1;
   logicalCallCount: number;
   diveCount: number;
+  liveThemes?: string[];
   applyDisposition: OwnerLearningApplyDisposition;
   evidence: {
     games: Array<{
@@ -2962,6 +3075,7 @@ export interface OwnerLearningReview {
     resultingRevisionId: string | null;
     priorStrategyStyle: string;
     resultingStrategyStyle: string;
+    appliedFieldChanges?: Partial<Record<OwnerLearningEditableField, { before: string; after: string }>> | null;
     mutationReceipt: Record<string, unknown>;
     appliedAt: string | null;
   };
@@ -2974,6 +3088,7 @@ export type OwnerLearningReviewStatus = Pick<
   OwnerLearningReview,
   | "analysisStatus"
   | "stage"
+  | "executionPhase"
   | "capacitySubstatus"
   | "resolution"
   | "proposalFingerprint"
@@ -2985,7 +3100,9 @@ export type OwnerLearningReviewStatus = Pick<
   | "applyDisposition"
   | "updatedAt"
   | "resolvedAt"
->;
+> & {
+  hasCheckpoint?: boolean;
+};
 
 export interface OwnerLearningPreflight {
   status: "awaiting_evidence" | "ready" | "generation_unavailable";
@@ -3144,8 +3261,25 @@ export async function recordOwnerLearningPromptImpression(
   });
 }
 
-export async function dismissOwnerLearningPrompt(): Promise<{ recorded: boolean }> {
-  return apiFetch("/api/agent-learning/prompts/dismiss", { method: "POST" });
+export async function dismissOwnerLearningPrompt(input?: {
+  agentProfileId?: string;
+  gameKind?: "influence" | "werewolf";
+}): Promise<{ recorded: boolean }> {
+  return apiFetch("/api/agent-learning/prompts/dismiss", {
+    method: "POST",
+    ...(input?.agentProfileId
+      ? { body: JSON.stringify(input) }
+      : {}),
+  });
+}
+
+export async function getAgentLearningHistory(
+  agentProfileId: string,
+  limit = 10,
+): Promise<{ reviews: OwnerLearningReviewHistoryItem[] }> {
+  return apiFetch(
+    `/api/agent-learning/agents/${encodeURIComponent(agentProfileId)}/history?limit=${encodeURIComponent(String(limit))}`,
+  );
 }
 
 export async function preflightOwnerLearningReview(input: {
@@ -3166,6 +3300,8 @@ export async function startOwnerLearningReview(input: {
   agentProfileId: string;
   gameIds: string[];
   idempotencyKey: string;
+  reviewScope?: OwnerLearningReviewScope;
+  modelTier?: OwnerLearningModelTier;
 }): Promise<OwnerLearningStartResult> {
   return apiFetch("/api/agent-learning/reviews", {
     method: "POST",
@@ -3227,10 +3363,20 @@ export async function recordOwnerLearningMcpOfferViewed(
 export async function applyOwnerLearningReview(
   reviewId: string,
   proposalFingerprint: string,
+  options?: {
+    selectedFields?: OwnerLearningEditableField[];
+    overrides?: Partial<Record<OwnerLearningEditableField, string>>;
+  },
 ): Promise<OwnerLearningApplyResult> {
   return apiFetch(`/api/agent-learning/reviews/${encodeURIComponent(reviewId)}/apply`, {
     method: "POST",
-    body: JSON.stringify({ proposalFingerprint }),
+    body: JSON.stringify({
+      proposalFingerprint,
+      ...(options?.selectedFields ? { selectedFields: options.selectedFields } : {}),
+      ...(options?.overrides && Object.keys(options.overrides).length > 0
+        ? { overrides: options.overrides }
+        : {}),
+    }),
   });
 }
 

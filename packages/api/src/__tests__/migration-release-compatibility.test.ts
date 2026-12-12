@@ -321,7 +321,7 @@ test("championship correction upgrade permits only the exact reviewed SQL", () =
     .toEqual(expect.arrayContaining(["drop-constraint", "set-not-null"]));
 });
 
-test.each(["0198_competition_authoring.sql", "0205_puzzler_game_source.sql"])("only the reviewed Puzzler constraint replacement passes for %s", file => {
+test.each(["0199_competition_authoring.sql", "0206_puzzler_game_source.sql"])("only the reviewed Puzzler constraint replacement passes for %s", file => {
   const sql = readFileSync(path.resolve(import.meta.dir, "../../drizzle", file), "utf8");
   expect(inspectReleaseMigrationSql(file, sql)).toEqual([]);
   expect(inspectReleaseMigrationSql(file, sql + "\n-- another revision")).toContainEqual(

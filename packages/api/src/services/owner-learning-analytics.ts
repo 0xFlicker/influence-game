@@ -58,7 +58,12 @@ export async function recordOwnerLearningPromptImpression(
 
 export async function dismissOwnerLearningPrompt(
   db: DrizzleDB,
-  input: { ownerUserId: string; now?: Date },
+  input: {
+    ownerUserId: string;
+    agentProfileId?: string;
+    gameKind?: "influence" | "werewolf";
+    now?: Date;
+  },
 ): Promise<{ recorded: boolean }> {
   return db.transaction(async (tx) => {
     const entitlement = await lockEntitlement(tx, input.ownerUserId);
@@ -66,6 +71,65 @@ export async function dismissOwnerLearningPrompt(
       ownerUserId: input.ownerUserId,
       now: input.now,
     });
+    const nowIso = (input.now ?? new Date()).toISOString();
+
+    // Per-profile dismissal when agentProfileId (and optionally gameKind) is specified.
+    if (input.agentProfileId) {
+      const targetProfile = eligible.profiles.find((profile) =>
+        profile.agentProfileId === input.agentProfileId
+        && (input.gameKind == null || profile.gameKind === input.gameKind)
+      );
+      const latestGame = targetProfile?.games[0] ?? null;
+      if (
+        !targetProfile
+        || !latestGame
+        || (eligible.credit.mode !== "unlimited" && eligible.credit.balance !== 1)
+      ) {
+        throw new OwnerLearningAnalyticsError("prompt_unavailable");
+      }
+      const existing = (await tx.select()
+        .from(schema.agentLearningPromptDismissals)
+        .where(and(
+          eq(schema.agentLearningPromptDismissals.ownerUserId, input.ownerUserId),
+          eq(schema.agentLearningPromptDismissals.agentProfileId, targetProfile.agentProfileId),
+          eq(schema.agentLearningPromptDismissals.gameKind, targetProfile.gameKind),
+        ))
+        .limit(1))[0];
+      if (
+        existing
+        && existing.dismissedCompletionAt === latestGame.completionAt
+        && existing.dismissedGameId === latestGame.gameId
+      ) {
+        return { recorded: false };
+      }
+      await tx.insert(schema.agentLearningPromptDismissals).values({
+        ownerUserId: input.ownerUserId,
+        agentProfileId: targetProfile.agentProfileId,
+        gameKind: targetProfile.gameKind,
+        dismissedCompletionAt: latestGame.completionAt,
+        dismissedGameId: latestGame.gameId,
+        updatedAt: nowIso,
+      }).onConflictDoUpdate({
+        target: [
+          schema.agentLearningPromptDismissals.ownerUserId,
+          schema.agentLearningPromptDismissals.agentProfileId,
+          schema.agentLearningPromptDismissals.gameKind,
+        ],
+        set: {
+          dismissedCompletionAt: latestGame.completionAt,
+          dismissedGameId: latestGame.gameId,
+          updatedAt: nowIso,
+        },
+      });
+      const event = createOwnerLearningEvent("prompt_dismissed", {
+        ownerUserId: input.ownerUserId,
+        agentProfileId: targetProfile.agentProfileId,
+        occurredAt: nowIso,
+      }, { completionWatermark: watermark(latestGame) });
+      await insertEvent(tx, event);
+      return { recorded: true };
+    }
+
     const completion = eligible.credit.latestEligibleCompletion;
     if (
       (eligible.credit.mode !== "unlimited" && eligible.credit.balance !== 1)
@@ -78,12 +142,35 @@ export async function dismissOwnerLearningPrompt(
       entitlement.dismissedCompletionAt === completion.completionAt
       && entitlement.dismissedGameId === completion.gameId
     ) return { recorded: false };
-    const nowIso = (input.now ?? new Date()).toISOString();
     await tx.update(schema.agentLearningReviewEntitlements).set({
       dismissedCompletionAt: completion.completionAt,
       dismissedGameId: completion.gameId,
       updatedAt: nowIso,
     }).where(eq(schema.agentLearningReviewEntitlements.ownerUserId, input.ownerUserId));
+    // Also persist per-profile dismissal for the active banner profile so subpages stay aligned.
+    const activeProfile = eligible.profiles.find((profile) => profile.prompt.shouldSurfaceBanner);
+    const activeGame = activeProfile?.games[0];
+    if (activeProfile && activeGame) {
+      await tx.insert(schema.agentLearningPromptDismissals).values({
+        ownerUserId: input.ownerUserId,
+        agentProfileId: activeProfile.agentProfileId,
+        gameKind: activeProfile.gameKind,
+        dismissedCompletionAt: activeGame.completionAt,
+        dismissedGameId: activeGame.gameId,
+        updatedAt: nowIso,
+      }).onConflictDoUpdate({
+        target: [
+          schema.agentLearningPromptDismissals.ownerUserId,
+          schema.agentLearningPromptDismissals.agentProfileId,
+          schema.agentLearningPromptDismissals.gameKind,
+        ],
+        set: {
+          dismissedCompletionAt: activeGame.completionAt,
+          dismissedGameId: activeGame.gameId,
+          updatedAt: nowIso,
+        },
+      });
+    }
     const event = createOwnerLearningEvent("prompt_dismissed", {
       ownerUserId: input.ownerUserId,
       occurredAt: nowIso,

@@ -46,6 +46,92 @@ describe("owner learning provider", () => {
     expect(JSON.stringify(recovered)).toContain("BODY_READ_FAILURE_SENTINEL");
   });
 
+  test("preserves retryability for standard-tier 429s while keeping exhausted Flex fallback 429s terminal", () => {
+    const observation = {
+      responseObservedAt: "2026-08-04T03:01:00.000Z",
+      responseSha256: `sha256:${"d".repeat(64)}`,
+      responseEvidence: {
+        status: 429,
+        headers: { "retry-after": "2" },
+        body: JSON.stringify({ error: { message: "rate limited" } }),
+      },
+      providerResponseId: null,
+    };
+
+    const standard429 = recoverOwnerLearningProviderResponse(
+      observation,
+      { model: "gpt-6.1-terra", service_tier: "auto" },
+      { attemptedTier: "auto", requestedTier: "auto" },
+    );
+    expect(standard429).toMatchObject({
+      kind: "error",
+      error: {
+        code: "provider_capacity_exhausted",
+        retryable: true,
+      },
+    });
+
+    const exhaustedFlexFallback429 = recoverOwnerLearningProviderResponse(
+      observation,
+      { model: "gpt-6-luna", service_tier: "flex" },
+      { attemptedTier: "auto", requestedTier: "flex" },
+    );
+    expect(exhaustedFlexFallback429).toMatchObject({
+      kind: "error",
+      error: {
+        code: "provider_capacity_exhausted",
+        retryable: false,
+      },
+    });
+  });
+
+  test("preserves the selected model from requestEvidence when pricing recovered responses", () => {
+    const usage = {
+      input_tokens: 100_000,
+      input_tokens_details: { cached_tokens: 0 },
+      output_tokens: 10_000,
+      output_tokens_details: { reasoning_tokens: 2_000 },
+    };
+    const responseBody = JSON.stringify({
+      id: "resp_high_craft_recovery",
+      status: "completed",
+      service_tier: "default",
+      output_text: "{\"ok\":true}",
+      usage,
+    });
+    const observation = {
+      responseObservedAt: "2026-08-04T03:01:00.000Z",
+      responseSha256: `sha256:${"c".repeat(64)}`,
+      responseEvidence: {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: responseBody,
+      },
+      providerResponseId: "resp_high_craft_recovery",
+    };
+
+    const balanced = recoverOwnerLearningProviderResponse(
+      observation,
+      { model: "gpt-6.1-terra" },
+      { attemptedTier: "auto" },
+    );
+    const highCraft = recoverOwnerLearningProviderResponse(
+      observation,
+      { model: "gpt-6.2-sol" },
+      { attemptedTier: "auto" },
+    );
+
+    expect(balanced?.kind).toBe("response");
+    expect(highCraft?.kind).toBe("response");
+    if (balanced?.kind === "response" && highCraft?.kind === "response") {
+      expect(balanced.response.costReceipt.costSource).toBe("estimated");
+      expect(highCraft.response.costReceipt.costSource).toBe("estimated");
+      expect(highCraft.response.costReceipt.estimatedCostMicrousd).toBeGreaterThan(
+        balanced.response.costReceipt.estimatedCostMicrousd ?? 0,
+      );
+    }
+  });
+
   test("logs only local OpenAI rejection diagnostics without provider-controlled strings", async () => {
     const diagnostics: unknown[] = [];
     const provider = createOwnerLearningOpenAIProvider({
@@ -97,8 +183,8 @@ describe("owner learning provider", () => {
     expect(diagnostics).toEqual([{
       reviewId: "review-1",
       callOrdinal: 2,
-      model: "gpt-6-luna",
-      requestedTier: "flex",
+      model: "gpt-6.1-terra",
+      requestedTier: "auto",
       status: 400,
     }]);
     const serializedDiagnostics = JSON.stringify(diagnostics);
@@ -157,8 +243,8 @@ describe("owner learning provider", () => {
       JSON.stringify({
         reviewId: "review-default-log",
         callOrdinal: 3,
-        model: "gpt-6-luna",
-        requestedTier: "flex",
+        model: "gpt-6.1-terra",
+        requestedTier: "auto",
         status: 400,
       }),
     ]]);
@@ -209,8 +295,8 @@ describe("owner learning provider", () => {
     expect(diagnostics).toEqual([{
       reviewId: "review-safe",
       callOrdinal: 4,
-      model: "gpt-6-luna",
-      requestedTier: "flex",
+      model: "gpt-6.1-terra",
+      requestedTier: "auto",
       status: 400,
     }]);
     expect(JSON.stringify(diagnostics)).not.toContain("PRIVATE_SAFE_SHAPED_");
@@ -402,6 +488,7 @@ describe("owner learning provider", () => {
       await provider.invoke({
         input: { evidence: "FLEX_CAPTURE_SENTINEL" },
         responseSchema: { type: "object" },
+        serviceTier: "flex",
         observer: {
           async onDispatchIntent() {},
           async onTerminalOutcome(event) {
@@ -436,7 +523,7 @@ describe("owner learning provider", () => {
     });
   });
 
-  test("pins Luna, low reasoning, no storage, strict output, and the inclusive output ceiling", async () => {
+  test("pins Balanced gpt-6.1-terra, medium reasoning, standard tier, no storage, strict output, and the inclusive output ceiling", async () => {
     let requestBody: Record<string, unknown> | null = null;
     const provider = createOwnerLearningOpenAIProvider({
       apiKey: "sk-test",
@@ -446,9 +533,9 @@ describe("owner learning provider", () => {
           id: "resp-test",
           object: "response",
           created_at: 1,
-          model: "gpt-6-luna",
+          model: "gpt-6.1-terra",
           status: "completed",
-          service_tier: "flex",
+          service_tier: "auto",
           output: [{
             id: "msg-test",
             type: "message",
@@ -482,24 +569,24 @@ describe("owner learning provider", () => {
       resumeTransport: {
         flex429Count: 0,
         nextTransportOrdinal: 1,
-        nextTier: "flex",
+        nextTier: "auto",
         initialBackoffMs: 0,
       },
     });
 
     expect(requestBody).toMatchObject({
-      model: "gpt-6-luna",
+      model: "gpt-6.1-terra",
       store: false,
-      service_tier: "flex",
-      max_output_tokens: 8_000,
-      reasoning: { effort: "low" },
+      service_tier: "auto",
+      max_output_tokens: 12_000,
+      reasoning: { effort: "medium" },
       text: { format: { type: "json_schema", strict: true } },
     });
     expect(decodeOwnerLearningProviderOutput(response)).toEqual({
       provisionalThemes: [],
       selectedMomentHandles: [],
     });
-    expect(response.effectiveTier).toBe("flex");
+    expect(response.effectiveTier).toBe("auto");
     expect(response.tokenReceipt).toEqual({
       inputTokens: 1_000,
       cachedInputTokens: 200,

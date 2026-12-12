@@ -8,8 +8,10 @@ import {
   parseOwnerLearningReviewResult,
   type OwnerLearningAnalysisTrack,
   type OwnerLearningCheckpoint,
+  type OwnerLearningEditableField,
   type OwnerLearningEvidenceRef,
   type OwnerLearningReviewResult,
+  type OwnerLearningReviewScope,
   type OwnerLearningStage,
 } from "./owner-learning-contracts.js";
 import {
@@ -27,10 +29,15 @@ import {
   OwnerLearningOutputValidationError,
 } from "./owner-learning-failures.js";
 
-export const OWNER_LEARNING_HARNESS_RESPONSE_SCHEMA = ownerLearningHarnessResponseSchema(false);
-export const OWNER_LEARNING_FINAL_HARNESS_RESPONSE_SCHEMA = ownerLearningHarnessResponseSchema(true);
+export const OWNER_LEARNING_HARNESS_RESPONSE_SCHEMA = ownerLearningHarnessResponseSchema(false, "strategy_only");
+export const OWNER_LEARNING_FINAL_HARNESS_RESPONSE_SCHEMA = ownerLearningHarnessResponseSchema(true, "strategy_only");
+export const OWNER_LEARNING_FULL_PROFILE_HARNESS_RESPONSE_SCHEMA = ownerLearningHarnessResponseSchema(false, "full_profile");
+export const OWNER_LEARNING_FULL_PROFILE_FINAL_HARNESS_RESPONSE_SCHEMA = ownerLearningHarnessResponseSchema(true, "full_profile");
 
-function ownerLearningHarnessResponseSchema(finalResultRequired: boolean) {
+function ownerLearningHarnessResponseSchema(
+  finalResultRequired: boolean,
+  reviewScope: OwnerLearningReviewScope,
+) {
   return {
     type: "object",
     additionalProperties: false,
@@ -53,8 +60,8 @@ function ownerLearningHarnessResponseSchema(finalResultRequired: boolean) {
         },
       },
       finalResult: finalResultRequired
-        ? ownerLearningFinalResultSchema()
-        : { anyOf: [ownerLearningFinalResultSchema(), { type: "null" }] },
+        ? ownerLearningFinalResultSchema(reviewScope)
+        : { anyOf: [ownerLearningFinalResultSchema(reviewScope), { type: "null" }] },
     },
   } as const;
 }
@@ -73,10 +80,30 @@ export interface OwnerLearningHarnessInvocation {
   responseSchema: Record<string, unknown>;
 }
 
+export interface OwnerLearningAgentProfileContext {
+  name: string;
+  personaKey: string | null;
+  personality: string;
+  backstory: string | null;
+  performanceInstructions: string | null;
+  strategyStyle: string | null;
+  werewolfStrategyStyle: string | null;
+}
+
+export interface OwnerLearningPriorReviewSummary {
+  resolvedAt: string | null;
+  resolution: string | null;
+  diagnosis: string | null;
+  appliedFields: string[];
+}
+
 export interface RunOwnerLearningHarnessInput {
   reviewId: string;
   analysisTrack: Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence">;
+  reviewScope?: OwnerLearningReviewScope;
   currentStrategyStyle: string | null;
+  agentProfileContext?: OwnerLearningAgentProfileContext | null;
+  priorReviews?: readonly OwnerLearningPriorReviewSummary[];
   evidence: OwnerLearningEvidenceProjection;
   checkpoint?: OwnerLearningCheckpoint | null;
   logicalCallCount?: number;
@@ -121,9 +148,17 @@ export async function runOwnerLearningHarness(
     return completed(checkpoint.completion);
   }
 
+  const reviewScope: OwnerLearningReviewScope = input.reviewScope ?? "strategy_only";
+  const sharedContextFields = {
+    reviewScope,
+    ...(input.agentProfileContext ? { agentProfileContext: input.agentProfileContext } : {}),
+    ...(input.priorReviews && input.priorReviews.length > 0 ? { priorReviews: input.priorReviews } : {}),
+  };
+
   if (checkpoint.lastCompletedStage === "evidence_ready") {
     const turn = await invokeTurn("scanning_narratives", false, {
       analysisTrack: input.analysisTrack,
+      ...sharedContextFields,
       currentStrategyStyle: input.currentStrategyStyle ?? "",
       evidence: input.evidence.reviewInput,
     });
@@ -143,6 +178,7 @@ export async function runOwnerLearningHarness(
     const bundle = buildMomentBundle(input.evidence, momentId);
     const turn = await invokeTurn("investigating_moments", true, {
       analysisTrack: input.analysisTrack,
+      ...sharedContextFields,
       currentStrategyStyle: input.currentStrategyStyle ?? "",
       provisionalThemes: checkpoint.provisionalThemes,
       validatedFindings: checkpoint.validatedFindings,
@@ -163,6 +199,7 @@ export async function runOwnerLearningHarness(
   if (logicalCallsUsed < OWNER_LEARNING_MAX_LOGICAL_CALLS) {
     const turn = await invokeTurn("drafting_recommendations", false, {
       analysisTrack: input.analysisTrack,
+      ...sharedContextFields,
       currentStrategyStyle: input.currentStrategyStyle ?? "",
       provisionalThemes: checkpoint.provisionalThemes,
       validatedFindings: checkpoint.validatedFindings,
@@ -238,9 +275,13 @@ export async function runOwnerLearningHarness(
     if (isDive) divesUsed += 1;
     const finalResultRequired = stage === "drafting_recommendations"
       || logicalCallsUsed === OWNER_LEARNING_MAX_LOGICAL_CALLS;
-    const responseSchema = finalResultRequired
-      ? OWNER_LEARNING_FINAL_HARNESS_RESPONSE_SCHEMA
-      : OWNER_LEARNING_HARNESS_RESPONSE_SCHEMA;
+    const responseSchema = reviewScope === "full_profile"
+      ? (finalResultRequired
+        ? OWNER_LEARNING_FULL_PROFILE_FINAL_HARNESS_RESPONSE_SCHEMA
+        : OWNER_LEARNING_FULL_PROFILE_HARNESS_RESPONSE_SCHEMA)
+      : (finalResultRequired
+        ? OWNER_LEARNING_FINAL_HARNESS_RESPONSE_SCHEMA
+        : OWNER_LEARNING_HARNESS_RESPONSE_SCHEMA);
     const context = buildBudgetedOwnerLearningProviderInput({
       stage,
       turn: {
@@ -313,11 +354,22 @@ export async function runOwnerLearningHarness(
     result: OwnerLearningReviewResult;
     proposalFingerprint: string | null;
   } {
+    const strategyField = input.evidence.games.some(game => "werewolf" in game.canonicalFacts)
+      ? "werewolfStrategyStyle" as const
+      : "strategyStyle" as const;
     const result = validateOwnerLearningHarnessResult(normalizeNullableFinalResult(value), {
       reviewId: input.reviewId,
       analysisTrack: input.analysisTrack,
+      reviewScope,
       currentStrategyStyle: input.currentStrategyStyle ?? "",
-      strategyField: input.evidence.games.some(game => "werewolf" in game.canonicalFacts) ? "werewolfStrategyStyle" : "strategyStyle",
+      strategyField,
+      currentProfileFields: {
+        [strategyField]: input.currentStrategyStyle ?? "",
+        ...(input.agentProfileContext ? {
+          personality: input.agentProfileContext.personality ?? "",
+          performanceInstructions: input.agentProfileContext.performanceInstructions ?? "",
+        } : {}),
+      },
       allowedEvidenceRefs,
     });
     return {
@@ -346,15 +398,26 @@ export function validateOwnerLearningHarnessResult(
   input: {
     reviewId: string;
     analysisTrack: Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence">;
+    reviewScope?: OwnerLearningReviewScope;
     currentStrategyStyle: string;
     strategyField?: "strategyStyle" | "werewolfStrategyStyle";
+    currentProfileFields?: Partial<Record<OwnerLearningEditableField, string>>;
     allowedEvidenceRefs: readonly OwnerLearningEvidenceRef[];
   },
 ): OwnerLearningReviewResult {
+  const reviewScope: OwnerLearningReviewScope = input.reviewScope ?? "strategy_only";
+  const strategyField = input.strategyField ?? "strategyStyle";
   let parsed: OwnerLearningReviewResult;
   try {
     parsed = parseOwnerLearningReviewResult(
-      hydrateServerAuthoredProposal(value, input.currentStrategyStyle, input.strategyField ?? "strategyStyle"),
+      hydrateServerAuthoredProposal(
+        value,
+        input.currentStrategyStyle,
+        strategyField,
+        reviewScope,
+        input.currentProfileFields,
+      ),
+      { reviewScope },
     );
   } catch (error) {
     if (!(error instanceof OwnerLearningReviewResultValidationError)) throw error;
@@ -381,6 +444,19 @@ export function validateOwnerLearningHarnessResult(
           "Generated result contains an unknown evidence ref",
           "recommendations[].evidenceRefs",
         );
+      }
+    }
+  }
+  if (parsed.strengths) {
+    for (const strength of parsed.strengths) {
+      for (const ref of strength.evidenceRefs) {
+        if (!allowed.has(evidenceRefKey(ref))) {
+          throw new OwnerLearningOutputValidationError(
+            "unknown_evidence_ref",
+            "Generated strength contains an unknown evidence ref",
+            "strengths[].evidenceRefs",
+          );
+        }
       }
     }
   }
@@ -431,7 +507,13 @@ export function validateOwnerLearningHarnessResult(
   };
 }
 
-function hydrateServerAuthoredProposal(value: unknown, currentStrategyStyle: string, field: "strategyStyle" | "werewolfStrategyStyle"): unknown {
+function hydrateServerAuthoredProposal(
+  value: unknown,
+  currentStrategyStyle: string,
+  strategyField: "strategyStyle" | "werewolfStrategyStyle",
+  reviewScope: OwnerLearningReviewScope = "strategy_only",
+  currentProfileFields?: Partial<Record<OwnerLearningEditableField, string>>,
+): unknown {
   const hydrated = structuredClone(value);
   const result = objectValue(hydrated, "review result");
   if (result.proposal == null) return hydrated;
@@ -443,8 +525,55 @@ function hydrateServerAuthoredProposal(value: unknown, currentStrategyStyle: str
       "proposal",
     );
   }
+  if (reviewScope === "full_profile" && Array.isArray(proposal.fieldChanges) && proposal.fieldChanges.length > 0) {
+    const allowedFullFields = new Set<OwnerLearningEditableField>([
+      strategyField,
+      "personality",
+      "performanceInstructions",
+    ]);
+    const currentLookup: Record<OwnerLearningEditableField, string> = {
+      strategyStyle: currentProfileFields?.strategyStyle ?? (strategyField === "strategyStyle" ? currentStrategyStyle : ""),
+      werewolfStrategyStyle: currentProfileFields?.werewolfStrategyStyle ?? (strategyField === "werewolfStrategyStyle" ? currentStrategyStyle : ""),
+      personality: currentProfileFields?.personality ?? "",
+      performanceInstructions: currentProfileFields?.performanceInstructions ?? "",
+    };
+    const hydratedChanges = proposal.fieldChanges.map((entry, index) => {
+      const item = objectValue(entry, `proposal.fieldChanges[${index}]`);
+      if ("before" in item) {
+        throw new OwnerLearningOutputValidationError(
+          "proposal_contract",
+          "Generated fieldChanges entries must not supply before text",
+          `proposal.fieldChanges[${index}]`,
+        );
+      }
+      const field = item.field as OwnerLearningEditableField;
+      if (typeof field !== "string" || !allowedFullFields.has(field)) {
+        throw new OwnerLearningOutputValidationError(
+          "proposal_contract",
+          `Field ${String(field)} is not editable for this review`,
+          `proposal.fieldChanges[${index}].field`,
+        );
+      }
+      return {
+        field,
+        before: currentLookup[field],
+        after: item.after,
+        ...(typeof item.rationale === "string" && item.rationale.trim().length > 0
+          ? { rationale: item.rationale }
+          : {}),
+      };
+    });
+    const strategyChange = hydratedChanges.find((c) => c.field === strategyField) ?? hydratedChanges[0]!;
+    result.proposal = {
+      field: strategyChange.field,
+      before: strategyChange.before,
+      after: strategyChange.after,
+      fieldChanges: hydratedChanges,
+    };
+    return hydrated;
+  }
   result.proposal = {
-    field,
+    field: strategyField,
     before: currentStrategyStyle,
     after: proposal.after,
   };
@@ -542,7 +671,7 @@ function buildMomentBundle(
   );
   const surroundingDialogue = narrativeIndex < 0
     ? []
-    : game.narrativeGroups.slice(Math.max(0, narrativeIndex - 1), narrativeIndex + 2);
+    : game.narrativeGroups.slice(Math.max(0, narrativeIndex - 4), narrativeIndex + 5);
   return {
     moment,
     canonicalFacts: canonicalFactsForMoment(game, moment),
@@ -640,7 +769,49 @@ function evidenceHandleSchema(): Record<string, unknown> {
   return { type: "string", maxLength: 24 };
 }
 
-function ownerLearningFinalResultSchema(): Record<string, unknown> {
+function ownerLearningFinalResultSchema(
+  reviewScope: OwnerLearningReviewScope = "strategy_only",
+): Record<string, unknown> {
+  const proposalSchema = reviewScope === "full_profile"
+    ? {
+        anyOf: [{
+          type: "object",
+          additionalProperties: false,
+          required: ["after", "fieldChanges"],
+          properties: {
+            after: { anyOf: [{ type: "string", maxLength: 2_000 }, { type: "null" }] },
+            fieldChanges: {
+              type: "array",
+              minItems: 1,
+              maxItems: 3,
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["field", "after", "rationale"],
+                properties: {
+                  field: {
+                    type: "string",
+                    enum: ["strategyStyle", "werewolfStrategyStyle", "personality", "performanceInstructions"],
+                  },
+                  after: { type: "string", maxLength: 8_000 },
+                  rationale: { type: "string", maxLength: 400 },
+                },
+              },
+            },
+          },
+        }, { type: "null" }],
+      }
+    : {
+        anyOf: [{
+          type: "object",
+          additionalProperties: false,
+          required: ["after"],
+          properties: {
+            after: { type: "string", maxLength: 2_000 },
+          },
+        }, { type: "null" }],
+      };
+
   return {
     type: "object",
     additionalProperties: false,
@@ -648,6 +819,9 @@ function ownerLearningFinalResultSchema(): Record<string, unknown> {
       "diagnosis",
       "analysisTrack",
       "strategyHealthClassification",
+      "scorecard",
+      "strengths",
+      "profileConflicts",
       "recommendations",
       "proposal",
       "noChange",
@@ -660,6 +834,47 @@ function ownerLearningFinalResultSchema(): Record<string, unknown> {
           type: "string",
           enum: ["guidance_gap", "execution_gap", "no_clear_strategy_defect"],
         }, { type: "null" }],
+      },
+      scorecard: {
+        type: "array",
+        maxItems: 5,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["dimension", "rating", "summary"],
+          properties: {
+            dimension: { type: "string", maxLength: 80 },
+            rating: { type: "string", enum: ["strong", "solid", "mixed", "needs_work"] },
+            summary: { type: "string", maxLength: 320 },
+          },
+        },
+      },
+      strengths: {
+        type: "array",
+        maxItems: 3,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["title", "summary", "evidenceHandles"],
+          properties: {
+            title: { type: "string", maxLength: 140 },
+            summary: { type: "string", maxLength: 500 },
+            evidenceHandles: { type: "array", maxItems: 6, items: evidenceHandleSchema() },
+          },
+        },
+      },
+      profileConflicts: {
+        type: "array",
+        maxItems: 3,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["field", "summary"],
+          properties: {
+            field: { type: "string", enum: ["personality", "backstory", "performanceInstructions"] },
+            summary: { type: "string", maxLength: 400 },
+          },
+        },
       },
       recommendations: {
         type: "array",
@@ -715,16 +930,7 @@ function ownerLearningFinalResultSchema(): Record<string, unknown> {
           },
         },
       },
-      proposal: {
-        anyOf: [{
-          type: "object",
-          additionalProperties: false,
-          required: ["after"],
-          properties: {
-            after: { type: "string", maxLength: 2_000 },
-          },
-        }, { type: "null" }],
-      },
+      proposal: proposalSchema,
       noChange: {
         anyOf: [{
           type: "object",
@@ -742,6 +948,11 @@ function normalizeNullableFinalResult(value: unknown): unknown {
   const record = objectValue(result, "final result");
   for (const key of ["strategyHealthClassification", "proposal", "noChange"] as const) {
     if (record[key] === null) delete record[key];
+  }
+  for (const key of ["scorecard", "strengths", "profileConflicts"] as const) {
+    if (record[key] === null || (Array.isArray(record[key]) && record[key].length === 0)) {
+      delete record[key];
+    }
   }
   if (Array.isArray(record.recommendations)) {
     for (const recommendationValue of record.recommendations) {
