@@ -292,11 +292,12 @@ describe("provider call journal", () => {
     db = await setupTestDB();
   });
 
-  test.each(["puzzler", "puzzler_exhausted"] as const)("%s recovery retains cancellation evidence without spending an output allowance", async lane => {
+  test.each(["usable", "exhausted", "context"] as const)("Puzzler %s recovery counts in-flight cancellation against the durable allowance", async lane => {
     const gameId = await insertGame(db), oldOwner = await insertOwner(db, gameId);
     let ownerEpoch = oldOwner;
     const base = makeIntent(gameId, ownerEpoch);
-    const limit = 3;
+    const limit = lane === "context" ? 2 : 3;
+    if (lane === "context") base.context = { sourceHash: "sha256:" + "a".repeat(64), revision: 1, maxAttempts: limit };
     await preparePuzzlerCall(db, base);
     const evidenceStorage = new FakeProviderEvidenceStorage();
     let hooks = createApiProviderExecutionHooks(db, { gameId, ownerEpoch, evidenceStorage });
@@ -306,16 +307,16 @@ describe("provider call journal", () => {
     await db.update(schema.gameRunOwners).set({ status: "closed" }).where(eq(schema.gameRunOwners.ownerEpoch, oldOwner));
     ownerEpoch = await insertOwner(db, gameId);
     hooks = createApiProviderExecutionHooks(db, { gameId, ownerEpoch, evidenceStorage });
-    for (let ordinal = 2; ordinal <= limit; ordinal++) {
+    for (let ordinal = 2; ordinal < limit; ordinal++) {
       const invalid = { ...base, coordinate: { ...base.coordinate, ownerEpoch }, attemptOrdinal: ordinal, attemptId: `after-restart-${ordinal}` };
       await allocateAndReserve(hooks, invalid);
       await hooks.onTerminal!(makeRecord(invalid, { outcome: { kind: "malformed_output", message: "Own offered assets unavailable", retryable: true }, disposition: "retry_scheduled" }));
     }
     // Reconstruct the authority once more, preserving the original slot and all attempts.
     hooks = createApiProviderExecutionHooks(db, { gameId, ownerEpoch, evidenceStorage });
-    const final = { ...base, coordinate: { ...base.coordinate, ownerEpoch }, attemptOrdinal: limit + 1, attemptId: "final-output" };
+    const final = { ...base, coordinate: { ...base.coordinate, ownerEpoch }, attemptOrdinal: limit, attemptId: "final-output" };
     await allocateAndReserve(hooks, final);
-    if (lane === "puzzler_exhausted") {
+    if (lane !== "usable") {
       await hooks.onTerminal!(makeRecord(final, { outcome: { kind: "malformed_output", message: "Unavailable game action", retryable: true }, disposition: "exhausted" }));
       expect(await hooks.onReadAccepted!(final.coordinate)).toBeUndefined();
       const [turn] = await db.select().from(schema.puzzlerTurns).where(eq(schema.puzzlerTurns.gameId, gameId));
@@ -324,15 +325,43 @@ describe("provider call journal", () => {
       expect(match).toMatchObject({ head: 29, status: "running" });
     } else {
       await hooks.onTerminal!(makeRecord(final, { outcome: { kind: "usable" }, disposition: "accepted", acceptedValue: { decision: { kind: "pass" } } }));
-      expect(await hooks.onReadAccepted!(final.coordinate)).toMatchObject({ value: { decision: { kind: "pass" } }, attemptOrdinal: limit + 1 });
+      expect(await hooks.onReadAccepted!(final.coordinate)).toMatchObject({ value: { decision: { kind: "pass" } }, attemptOrdinal: limit });
     }
     const attempts = await db.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.gameId, gameId)).orderBy(schema.providerCallAttempts.attemptOrdinal);
-    expect(attempts).toHaveLength(limit + 1);
+    expect(attempts).toHaveLength(limit);
     expect(attempts[0]).toEqual(cancelled!);
-    expect(attempts.map(row => row.outcomeKind)).toEqual(["cancellation", ...Array.from({ length: limit - 1 }, () => "malformed_output"), lane === "puzzler_exhausted" ? "malformed_output" : "usable"]);
-    const next = { ...final, attemptOrdinal: limit + 2, attemptId: "beyond-output-budget" };
+    expect(attempts.map(row => row.outcomeKind)).toEqual(["cancellation", ...Array.from({ length: limit - 2 }, () => "malformed_output"), lane !== "usable" ? "malformed_output" : "usable"]);
+    const next = { ...final, attemptOrdinal: limit + 1, attemptId: "beyond-output-budget" };
     await hooks.onAllocateAttemptOrdinal!(next.coordinate);
     await expect(hooks.onReserve!(next)).rejects.toThrow("exhausted");
+  });
+
+  test("shutdown during admission releases the unspent reservation and leaves all three dispatches available", async () => {
+    const gameId = await insertGame(db), ownerEpoch = await insertOwner(db, gameId);
+    const base = makeIntent(gameId, ownerEpoch);
+    await preparePuzzlerCall(db, base);
+    const hooks = createApiProviderExecutionHooks(db, { gameId, ownerEpoch, captureBeforeValidation: true, evidenceStorage: new FakeProviderEvidenceStorage() });
+    const stop = new AbortController();
+    const call = new ProviderExecutionCoordinator({ hooks: { ...hooks, onReserve: async intent => {
+      await hooks.onReserve!(intent);
+      stop.abort(new Error("Shutdown during reservation"));
+    } } }).startCall(base.coordinate);
+    let dispatches = 0;
+    await expect(call.executeManifest({ cancellationSignal: stop.signal, entries: [{
+      catalogId: base.preparedRequest.catalogId!, maxAttempts: 3, preparedRequest: base.preparedRequest,
+      dispatch: async () => { dispatches++; return "unexpected"; },
+      validate: (value: string) => ({ status: "usable", value }),
+    }] })).rejects.toThrow("Shutdown during reservation");
+    expect(dispatches).toBe(0);
+    expect(await db.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.gameId, gameId))).toHaveLength(0);
+    expect(await db.select().from(schema.gameProviderSpendEntries).where(eq(schema.gameProviderSpendEntries.gameId, gameId))).toHaveLength(0);
+    for (let attemptOrdinal = 2; attemptOrdinal <= 4; attemptOrdinal++) {
+      const intent = { ...base, attemptOrdinal, attemptId: "cancel-" + attemptOrdinal };
+      await allocateAndReserve(hooks, intent);
+      await hooks.onTerminal!(makeRecord(intent, { outcome: { kind: "cancellation", message: "Process shutdown", retryable: false },
+        accounting: undefined, disposition: "exhausted" }));
+    }
+    await expect(allocateAndReserve(hooks, { ...base, attemptOrdinal: 5, attemptId: "excess" })).rejects.toThrow("exhausted");
   });
 
   test("captures a response before decode and recovers validation under a new owner without another provider dispatch", async () => {

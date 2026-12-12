@@ -72,8 +72,8 @@ export interface ExecuteModelInvocationOptions<TValue, TStructuredValue = unknow
   cancellationSignal?: AbortSignal;
   requestSignalFactory?: () => AbortSignal | undefined;
   beforeDispatch?(): Promise<void>;
-  /** Durable same-decision history, appended after composing the immutable request prefix. */
-  attemptHistory?(contextRevision: number): readonly ModelInvocationMessage[];
+  /** Current-attempt repairs only. Completed tool turns belong in invocation.messages for hashing and compaction. */
+  attemptRepairs?(contextRevision: number): readonly ModelInvocationMessage[];
   validate(
     outcome: ProviderModelOutcome,
     structuredValue: TStructuredValue | undefined,
@@ -171,8 +171,8 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
         : base;
       let current: ModelInvocation<TStructuredValue> | undefined;
       let context: import("./provider-execution").ProviderContextIdentity | undefined;
-      const withHistory = (base: ModelInvocation<TStructuredValue>): ModelInvocation<TStructuredValue> => {
-        const messages = options.attemptHistory?.(context?.revision ?? 0);
+      const withAttemptRepairs = (base: ModelInvocation<TStructuredValue>): ModelInvocation<TStructuredValue> => {
+        const messages = options.attemptRepairs?.(context?.revision ?? 0);
         return messages?.length ? { ...base, messages: [...base.messages, ...messages] } : base;
       };
       const prepare = async () => {
@@ -234,7 +234,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
         // Thinking style and delivery policy guide this attempt, like length repair.
         // It must not change the frozen gameplay context hash during recovery.
         const semanticCall = withActiveTools(
-          withRepair(withHistory(withOutputGuidance(withModelImageContext(current ?? invocation(), adapterRuntime)))),
+          withRepair(withAttemptRepairs(withOutputGuidance(withModelImageContext(current ?? invocation(), adapterRuntime)))),
         );
         const prepared = adapterRuntime.adapter.compile(
           semanticCall,
@@ -273,7 +273,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           const initialSemanticCall =
             compiled?.invocation
             ?? withActiveTools(
-              withRepair(withHistory(withOutputGuidance(withModelImageContext(invocation(), adapterRuntime)))),
+              withRepair(withAttemptRepairs(withOutputGuidance(withModelImageContext(current ?? invocation(), adapterRuntime)))),
             );
           const initialPrepared = compiled?.request ?? adapterRuntime.adapter.compile(
             initialSemanticCall,

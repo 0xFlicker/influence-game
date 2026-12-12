@@ -13,14 +13,13 @@ import { providerRequestTimeoutMs } from "../provider-request-timeout";
 import { sha256StableJson } from "../stable-hash";
 import { formatPuzzlerCorrection, makePuzzlerCorrection } from "./correction";
 import { PuzzlerBudgetError } from "./failure";
-import { retainedTurnAssistant } from "./turn-continuation";
+import { frozenTurnContext, retainedLookup, retainedTurnAssistant, turnMessages, type HistoryEntry } from "./turn-continuation";
 import { readPackageBoardImage } from "./board-image";
 import { consumesPuzzlerCorrection, PUZZLER_OUTPUT_ATTEMPTS } from "./provider-policy";
 import { puzzlerCompactionCharacter } from "./character";
 import { isPackageLookup, type PackageRun, packagePlanAtReadCount, validatePackageDecision, type PackageDecisionPlan, type PackageReadReceipt } from "./package-runtime";
 
 interface Decision { decision: unknown; thinking: string }
-interface HistoryEntry { assistant?: ModelInvocationMessage; reply: ModelInvocationMessage; revision: number }
 const record = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" ? value as Record<string, unknown> : undefined;
 
 async function turnHistory(db: DrizzleDB, gameId: string, packageDigest: string, plan: PackageDecisionPlan, catalogId: string, images: boolean) {
@@ -34,7 +33,7 @@ async function turnHistory(db: DrizzleDB, gameId: string, packageDigest: string,
       eq(attempts.status, "terminal"), eq(attempts.catalogId, catalogId), sql`${calls.semanticCoordinate}->>'slot' = ${plan.slot}`)).orderBy(asc(attempts.attemptOrdinal)),
   ]);
   if (queries.length !== plan.queryCount) throw new Error("Puzzler lookup history differs from its decision plan");
-  const entries: HistoryEntry[] = [];
+  const completed: HistoryEntry[] = [], repairs: HistoryEntry[] = [];
   let priorRejections = 0, rejections = 0;
   for (let step = 0; step <= plan.queryCount; step++) {
     const inputHash = canonicalDigest(packagePlanAtReadCount(plan, step));
@@ -57,19 +56,19 @@ async function turnHistory(db: DrizzleDB, gameId: string, packageDigest: string,
         const accepted = row.value && await readJson(row.value) as Decision | null;
         if (sawLookup || !accepted || !assistant || sha256StableJson(accepted) !== row.valueHash || canonicalDigest(accepted.decision) !== canonicalDigest(receipt.candidate)) throw new Error("Puzzler lookup lacks matching accepted provider evidence");
         sawLookup = true;
-        const text = "Accepted tool result.\n" + JSON.stringify({ request: receipt.candidate, result: receipt.result, remainingReads: 1 - step });
         const preview = images && receipt.previewImage && await readPackageBoardImage(receipt.previewImage);
-        entries.push({ assistant, revision, reply: { role: "user", content: text, ...(preview && { images: [preview], imageTextContext: text }) } });
+        completed.push(retainedLookup(assistant, revision, receipt, 1 - step, preview || undefined));
       } else {
         rejections++;
         if (step < plan.queryCount) priorRejections++;
         const correction = makePuzzlerCorrection(typeof response?.text === "string" ? response.text : "", row.reason ?? "Choose a valid decision under the exact schema.");
+        const entries = step < plan.queryCount ? completed : repairs;
         entries.push({ assistant, revision, reply: { role: "user", content: formatPuzzlerCorrection(correction) } });
       }
     }
     if (receipt && !sawLookup) throw new Error("Puzzler lookup receipt is missing its accepted response");
   }
-  return { entries, priorRejections, rejections };
+  return { completed, repairs, priorRejections, rejections };
 }
 
 export async function executePackageProviderDecision(run: PackageRun, plan: PackageDecisionPlan) {
@@ -103,13 +102,10 @@ export async function executePackageProviderDecision(run: PackageRun, plan: Pack
   const initialUser: ModelInvocationMessage = { role: "user", content: plan.context.user };
   if (images && plan.boardImage) { initialUser.images = [await readPackageBoardImage(plan.boardImage)]; initialUser.imageTextContext = plan.context.user; }
   const result = await executeModelInvocation<Decision, Decision>({ call, runtimes, maxAttempts: Math.max(1, PUZZLER_OUTPUT_ATTEMPTS - history.priorRejections), cancellationSignal: signal,
-    attemptHistory: revision => history.entries.flatMap(item => {
-      if (!item.assistant) return [item.reply];
-      const { continuation: _continuation, ...text } = item.assistant;
-      return [revision === 0 && history.entries.every(entry => entry.revision === 0) ? item.assistant : text, item.reply];
-    }), onRetry: async () => { history = await readHistory(); },
-    invocation: { messages: [{ role: "system", content: plan.context.system }, initialUser], appendOnly: true,
-      contextSpans: plan.context.compactableHistory.map(text => ({ text, format: "json" })), ...(plan.character && { compactionCharacter: puzzlerCompactionCharacter(plan.character) }),
+    attemptRepairs: revision => turnMessages(history.repairs, revision > 0 || history.completed.some(entry => entry.revision > 0)),
+    onRetry: async () => { history = await readHistory(); },
+    invocation: { ...frozenTurnContext([{ role: "system", content: plan.context.system }, initialUser], plan.context.compactableHistory, history.completed),
+      appendOnly: true, ...(plan.character && { compactionCharacter: puzzlerCompactionCharacter(plan.character) }),
       result: { kind: "structured", artifact, ...(runtimes[0]?.providerProfileId === "anthropic" && { fieldBounds: "host-validated" }) }, outputTokenLimit: 4096,
       ...(runtimes.every(runtime => runtime.allowedReasoningEfforts?.includes("low")) && { reasoning: { effort: "low" } }) },
     validate: (_outcome, value) => value ? { status: "usable", value } : { status: "unusable", kind: "malformed_output", message: "Missing exact Puzzler decision" },

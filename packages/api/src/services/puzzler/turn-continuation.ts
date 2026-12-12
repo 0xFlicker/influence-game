@@ -1,4 +1,40 @@
-import { parseStructuredDocument, type ModelAssistantContinuation, type ModelInvocationMessage } from "@influence/engine";
+import { parseStructuredDocument, type ModelAssistantContinuation, type ModelInvocation, type ModelInvocationMessage } from "@influence/engine";
+import type { PackageReadReceipt } from "./package-runtime";
+
+export interface HistoryEntry {
+  assistant?: ModelInvocationMessage;
+  reply: ModelInvocationMessage;
+  revision: number;
+  lookupResult?: string;
+}
+
+export function retainedLookup(assistant: ModelInvocationMessage, revision: number, { candidate, result }: PackageReadReceipt,
+  remainingReads: number, preview?: NonNullable<ModelInvocationMessage["images"]>[number]): HistoryEntry {
+  const text = "Accepted tool result.\n" + JSON.stringify({ request: candidate, result, remainingReads });
+  return { assistant, revision, lookupResult: JSON.stringify(result),
+    reply: { role: "user", content: text, ...(preview && { images: [preview], imageTextContext: text }) } };
+}
+
+export function turnMessages(entries: readonly HistoryEntry[], adapted: boolean): ModelInvocationMessage[] {
+  const native = !adapted && entries.every(entry => !entry.revision);
+  return entries.flatMap(({ assistant, reply }) => {
+    if (!assistant) return [reply];
+    const { continuation: _continuation, ...text } = assistant;
+    return [native ? assistant : text, reply];
+  });
+}
+
+/** Previous subcalls are immutable for the lifetime of this decision, including on restart. */
+export function frozenTurnContext(initial: ModelInvocationMessage[], history: string[], completed: HistoryEntry[]) {
+  const messages = [...initial];
+  const contextSpans: Array<NonNullable<ModelInvocation["contextSpans"]>[number]> = history.map(text => ({ text, format: "json" }));
+  const adapted = completed.some(entry => entry.revision > 0);
+  for (const entry of completed) {
+    messages.push(...turnMessages([entry], adapted));
+    if (entry.lookupResult) contextSpans.push({ text: entry.lookupResult, format: "json", messageIndex: messages.length - 1 });
+  }
+  return { messages, contextSpans };
+}
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;

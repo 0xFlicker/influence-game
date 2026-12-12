@@ -320,7 +320,7 @@ describe("provider-native adapters", () => {
     } }).startCall({ actor: { role: "player", name: "Dax" }, action: voteArtifact.action,
       semantic: { version: 1, kind: "phase_call", phase: Phase.VOTE, round: 0, canonicalEventSequence: 0, callSlot: 1 } });
     const result = await executeModelInvocation({ call, runtimes: [runtime("katana:grok-4-5", client)], invocation: source, maxAttempts: 2,
-      attemptHistory: () => [{ role: "user", content: repair }],
+      attemptRepairs: () => [{ role: "user", content: repair }],
       validate: (_outcome, value) => value ? { status: "usable", value } : { status: "unusable", kind: "malformed_output", message: "Missing vote" },
       validateSemantic: async value => {
         if (value.target === "Blair") return { status: "usable", value };

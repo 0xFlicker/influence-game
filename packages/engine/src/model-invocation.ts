@@ -109,8 +109,8 @@ export type ModelReasoningSummaryMode = "auto" | "concise" | "detailed";
  */
 export interface ModelInvocation<TStructuredValue = unknown> {
   messages: readonly ModelInvocationMessage[];
-  /** Exact renderer-owned spans allowed to be replaced by derived memory. */
-  contextSpans?: readonly { text: string; format: "text" | "json" }[];
+  /** Exact renderer-owned spans. An index scopes repeated content to one message. */
+  contextSpans?: readonly { text: string; format: "text" | "json"; messageIndex?: number }[];
   /** The acting character only; House identity/instructions stay in its messages. */
   compactionCharacter?: { personality: string; backstory: string; strategy: string; currentStrategy?: string };
   result: ModelInvocationResult<TStructuredValue>;

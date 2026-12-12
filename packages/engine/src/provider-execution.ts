@@ -547,6 +547,8 @@ export interface ProviderExecutionHooks {
   ): Promise<number> | number;
   /** Future durable authority hook. Throwing prevents the network dispatch. */
   onReserve?(intent: ProviderAttemptIntent): Promise<void> | void;
+  /** Only called if cancellation arrived during admission, before invoking dispatch. */
+  onReleaseUndispatched?(intent: ProviderAttemptIntent): Promise<void> | void;
   /** Budget/authority admission before dispatching an intra-turn tool continuation. */
   onReserveContinuation?(
     continuation: ProviderAttemptContinuationIntent,
@@ -1116,6 +1118,7 @@ export class ProviderLogicalCallExecution {
       transportCapture.request = intent.preparedRequest;
 
       providerAdmissionGuard.getStore()?.();
+      if (this.hooks?.onReleaseUndispatched) options.cancellationSignal?.throwIfAborted();
       try {
         await this.hooks?.onReserve?.(intent);
       } catch (error) {
@@ -1125,6 +1128,10 @@ export class ProviderLogicalCallExecution {
           continue;
         }
         throw error;
+      }
+      if (options.cancellationSignal?.aborted && this.hooks?.onReleaseUndispatched) {
+        await this.hooks.onReleaseUndispatched(intent);
+        options.cancellationSignal.throwIfAborted();
       }
       activeTransportCaptures.set(attemptId, transportCapture);
 

@@ -490,9 +490,20 @@ async function contextRecoveryAt(tx: Parameters<Parameters<DrizzleDB["transactio
   return resume?.logicalCallId === logicalCallId(providerActionCoordinate(coordinate), options) ? resume.resumedAt : undefined;
 }
 
-/** A shutdown has no agent output to validate; retain its evidence/spend without spending an output allowance. */
-function consumesOutputAttempt(outcome: string | null): boolean {
-  return outcome !== null && outcome !== "cancellation" && !isProviderAvailabilityFailure(outcome);
+/** Dispatch hasn't been invoked. Keep the allocated ordinal, release only our untouched reservation. */
+async function releaseUndispatched(db: DrizzleDB, options: CreateApiProviderExecutionHooksOptions, intent: ProviderAttemptIntent) {
+  assertCoordinate(intent, options);
+  const attempts = schema.providerCallAttempts;
+  const id = attemptJournalId(logicalCallId(intent.coordinate, options), intent.attemptOrdinal);
+  const [released] = await db.delete(attempts).where(and(
+    eq(attempts.id, id), eq(attempts.ownerEpoch, options.ownerEpoch), eq(attempts.status, "reserved"),
+    eq(attempts.transportAttemptId, intent.attemptId), eq(attempts.reservationHash, reservationHash(intent)),
+  )).returning({ id: attempts.id });
+  if (!released) throw new Error("Undispatched provider reservation changed during cancellation");
+}
+
+function consumesAttempt(row: { status: string; outcome: string | null }, puzzler: boolean): boolean {
+  return (puzzler && row.status === "indeterminate") || (row.outcome !== null && !isProviderAvailabilityFailure(row.outcome));
 }
 
 async function reserveAttempt(
@@ -512,10 +523,12 @@ async function reserveAttempt(
     if (semantic.kind === "puzzler_action" && intent.coordinate.semantic.kind === "puzzler_action") {
       const calls = schema.providerLogicalCalls;
       const attempts = schema.providerCallAttempts;
-      const previous = await tx.select({ outcome: attempts.outcomeKind }).from(attempts).innerJoin(calls, eq(calls.id, attempts.logicalCallId))
-        .where(and(eq(attempts.gameId, options.gameId), eq(attempts.status, "terminal"), ne(attempts.outcomeKind, "usable"),
+      const previous = await tx.select({ status: attempts.status, outcome: attempts.outcomeKind }).from(attempts).innerJoin(calls, eq(calls.id, attempts.logicalCallId))
+        .where(and(eq(attempts.gameId, options.gameId), inArray(attempts.status, ["terminal", "indeterminate"]),
           sql`${calls.semanticCoordinate}->>'kind' = 'puzzler_action'`, sql`${calls.semanticCoordinate}->>'slot' = ${semantic.slot}`));
-      if (previous.filter(row => consumesPuzzlerCorrection(row.outcome)).length >= PUZZLER_OUTPUT_ATTEMPTS) {
+      // Lost or cancelled dispatches spend an attempt even when no provider usage was returned.
+      const spent = previous.filter(row => row.status === "indeterminate" || row.outcome === "cancellation" || consumesPuzzlerCorrection(row.outcome));
+      if (spent.length >= PUZZLER_OUTPUT_ATTEMPTS) {
         throw new ProviderJournalEntryExhaustedError(intent.preparedRequest.catalogId!);
       }
     }
@@ -527,20 +540,21 @@ async function reserveAttempt(
       ))) throw new Error("Invalid context attempt policy");
       const recoveredAt = await contextRecoveryAt(tx, options, intent.coordinate);
       const previous = await tx.select({ startedAt: schema.providerCallAttempts.startedAt, sourceHash: schema.providerCallAttempts.contextSourceHash,
-        revision: schema.providerCallAttempts.contextRevision, outcome: schema.providerCallAttempts.outcomeKind,
+        revision: schema.providerCallAttempts.contextRevision, outcome: schema.providerCallAttempts.outcomeKind, status: schema.providerCallAttempts.status,
         catalogId: schema.providerCallAttempts.catalogId }).from(schema.providerCallAttempts)
         .where(eq(schema.providerCallAttempts.logicalCallId, callId));
       if (identity && previous.some(row => row.sourceHash && row.sourceHash !== identity.sourceHash)) throw new Error("Context source identity conflict");
-      const matching = previous.filter(row => row.outcome !== null && !isProviderAvailabilityFailure(row.outcome) && (semantic.kind !== "puzzler_action" || row.outcome !== "cancellation") && (!recoveredAt || row.startedAt >= recoveredAt) && row.catalogId === intent.preparedRequest.catalogId && (row.revision ?? 0) === (identity?.revision ?? 0));
+      const matching = previous.filter(row => consumesAttempt(row, semantic.kind === "puzzler_action")
+        && (!recoveredAt || row.startedAt >= recoveredAt) && row.catalogId === intent.preparedRequest.catalogId && (row.revision ?? 0) === (identity?.revision ?? 0));
       if (matching.length >= limit || matching.some(row => row.outcome === "context_overflow")) {
         throw new ProviderJournalEntryExhaustedError(intent.preparedRequest.catalogId!);
       }
     } else if (semantic.kind === "puzzler_action") {
       // Even an opening context with no history has a durable output retry ceiling.
       const limit = PUZZLER_OUTPUT_ATTEMPTS;
-      const previous = await tx.select({ outcome: schema.providerCallAttempts.outcomeKind }).from(schema.providerCallAttempts)
+      const previous = await tx.select({ status: schema.providerCallAttempts.status, outcome: schema.providerCallAttempts.outcomeKind }).from(schema.providerCallAttempts)
         .where(and(eq(schema.providerCallAttempts.logicalCallId, callId), eq(schema.providerCallAttempts.catalogId, intent.preparedRequest.catalogId!)));
-      if (previous.filter(row => consumesOutputAttempt(row.outcome)).length >= limit) {
+      if (previous.filter(row => consumesAttempt(row, true)).length >= limit) {
         throw new ProviderJournalEntryExhaustedError(intent.preparedRequest.catalogId!);
       }
     } else if (intent.coordinate.action === "retrospective-statement") {
@@ -1657,6 +1671,7 @@ export function createApiProviderExecutionHooks(
 ): ProviderExecutionHooks {
   return withLocalTaskBudget({
     ...(options.captureBeforeValidation && {
+      onReleaseUndispatched: intent => releaseUndispatched(db, options, intent),
       onCaptureResponse: capture => captureResponse(db, options, capture),
       onReadPending: coordinate => readPendingValidation(db, options, coordinate),
       onCaptureCandidate: (pending, candidate) => captureCandidate(db, options, pending, candidate),
