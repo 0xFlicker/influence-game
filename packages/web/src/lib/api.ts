@@ -3062,6 +3062,8 @@ export interface OwnerLearningReview {
   evidence: {
     games: Array<{
       gameId: string;
+      slug?: string;
+      title?: string;
       position: number;
       canonicalFacts: unknown;
       candidateMoments: Array<Record<string, unknown>>;

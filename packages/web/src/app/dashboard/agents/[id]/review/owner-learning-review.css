@@ -16,7 +16,7 @@
 }
 
 .olm-enter {
-  animation: olm-enter 420ms ease both;
+  animation: olm-enter 420ms ease backwards;
 }
 
 .olm-focus-shell:focus {
@@ -154,7 +154,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1.6fr) minmax(290px, 0.72fr);
   gap: 32px;
-  margin-top: 42px;
+  margin-top: 28px;
 }
 
 .olm-hero-copy h2 {
@@ -180,7 +180,7 @@
 }
 
 .olm-entry-controls {
-  margin-top: 24px;
+  margin-top: 20px;
 }
 
 .olm-controls-row {
@@ -249,10 +249,6 @@
   color: rgb(var(--text-muted));
   font-size: 12px;
   line-height: 1.5;
-}
-
-.olm-mode-empty-wrap {
-  margin-top: 28px;
 }
 
 .olm-mode-empty {
@@ -1228,7 +1224,6 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1px;
   margin-top: 18px;
-  overflow: hidden;
   border: 1px solid rgb(var(--border-active) / 0.55);
   border-radius: 10px;
   background: rgb(var(--border-active) / 0.45);
@@ -1239,7 +1234,17 @@
   background: rgb(var(--surface) / 0.96);
 }
 
-.olm-proof span {
+.olm-proof > div:first-child {
+  border-top-left-radius: 9px;
+  border-bottom-left-radius: 9px;
+}
+
+.olm-proof > div:last-child {
+  border-top-right-radius: 9px;
+  border-bottom-right-radius: 9px;
+}
+
+.olm-proof > div > span {
   color: rgb(var(--olm-signal));
   font-size: 11px;
   font-weight: 680;
@@ -1365,7 +1370,7 @@
 
 @keyframes olm-enter {
   from { opacity: 0; transform: translateY(7px); }
-  to { opacity: 1; transform: translateY(0); }
+  to { opacity: 1; transform: none; }
 }
 
 @keyframes olm-stage-breathe {
@@ -1428,6 +1433,16 @@
 
   .olm-proof {
     grid-template-columns: 1fr;
+  }
+
+  .olm-proof > div:first-child {
+    border-top-right-radius: 9px;
+    border-bottom-left-radius: 0;
+  }
+
+  .olm-proof > div:last-child {
+    border-top-right-radius: 0;
+    border-bottom-left-radius: 9px;
   }
 }
 
@@ -1845,20 +1860,207 @@
   color: rgb(var(--olm-signal));
 }
 
+.olm-evidence-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
 .olm-evidence-link-group {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 4px;
-  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid rgb(var(--border-active) / 0.5);
+  border-radius: 9px;
+  background: rgb(255 255 255 / 0.025);
 }
 
 .olm-evidence-link {
   display: inline-block;
-  margin-top: 6px;
   color: rgb(var(--olm-signal));
   font-size: 12px;
+  font-weight: 560;
+  line-height: 1.4;
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+.olm-evidence-sublink {
+  display: inline-block;
+  color: rgb(var(--text-muted));
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.olm-evidence-sublink:hover {
+  color: rgb(var(--text-primary));
+  text-decoration: underline;
+}
+
+.olm-wolf-facts-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+[data-highlighted="true"] {
+  border-color: rgb(var(--olm-signal) / 0.9) !important;
+  box-shadow: 0 0 0 2px rgb(var(--olm-signal) / 0.35), 0 0 24px rgb(var(--olm-signal) / 0.18);
+  transition: box-shadow 220ms ease, border-color 220ms ease;
+}
+
+.olm-game-ref {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  vertical-align: baseline;
+}
+
+.olm-game-ref-link {
+  display: inline;
+  padding: 0 4px;
+  border: 0;
+  border-bottom: 1px dashed rgb(var(--olm-signal) / 0.68);
+  border-radius: 4px;
+  background: rgb(var(--olm-signal) / 0.11);
+  color: rgb(246 229 190);
+  font: inherit;
+  font-weight: 620;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.olm-game-ref-link:hover,
+.olm-game-ref:focus-within .olm-game-ref-link,
+.olm-game-ref[data-open="true"] .olm-game-ref-link {
+  background: rgb(var(--olm-signal) / 0.22);
+  border-bottom-color: rgb(var(--olm-signal));
+}
+
+.olm-game-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(290px, 82vw);
+  padding: 13px 14px;
+  border: 1px solid rgb(var(--olm-signal) / 0.45);
+  border-radius: 12px;
+  background: rgb(16 16 22 / 0.98);
+  color: rgb(var(--text-primary));
+  font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);
+  letter-spacing: 0;
+  text-align: left;
+  box-shadow: 0 18px 42px rgb(0 0 0 / 0.65);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(4px);
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+.olm-game-popover::after {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 0;
+  height: 12px;
+  content: "";
+}
+
+.olm-game-ref:hover .olm-game-popover,
+.olm-game-ref:focus-within .olm-game-popover,
+.olm-game-ref[data-open="true"] .olm-game-popover {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+@media (min-width: 901px) {
+  .olm-proof > div:last-child .olm-game-popover {
+    right: 0;
+    left: auto;
+  }
+}
+
+.olm-game-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: rgb(var(--text-muted));
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.olm-game-popover-date {
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.olm-game-popover-title {
+  display: block;
+  font-size: 15px;
+  font-weight: 680;
+  line-height: 1.25;
+  color: rgb(var(--text-primary));
+}
+
+.olm-game-popover-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.olm-game-popover-stats {
+  color: rgb(var(--text-secondary));
+  font-size: 12px;
+}
+
+.olm-game-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgb(var(--border-active) / 0.55);
+}
+
+.olm-game-popover-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: rgb(var(--text-secondary));
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.olm-game-popover-btn:hover {
+  color: rgb(var(--text-primary));
+  text-decoration: underline;
+}
+
+.olm-game-popover-link {
+  color: rgb(var(--olm-signal));
+  font-size: 12px;
+  font-weight: 620;
+  text-decoration: none;
+}
+
+.olm-game-popover-link:hover {
+  text-decoration: underline;
 }
 
 .olm-no-change-card {
@@ -2094,5 +2296,16 @@
   .olm-segmented,
   .olm-tier-grid {
     grid-template-columns: 1fr;
+  }
+
+  .olm-game-ref[data-open="true"] .olm-game-popover {
+    position: fixed;
+    right: 14px;
+    bottom: 16px;
+    left: 14px;
+    width: auto;
+    max-width: 420px;
+    margin: 0 auto;
+    z-index: 60;
   }
 }

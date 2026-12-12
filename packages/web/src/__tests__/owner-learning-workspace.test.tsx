@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render, type RenderResult } from "@testing-library/react";
 import { Window as HappyDOMWindow } from "happy-dom";
 import { OwnerLearningReviewWorkspace } from "../app/dashboard/agents/[id]/review/owner-learning-workspace";
@@ -131,52 +131,36 @@ describe("owner learning workspace lifecycle", () => {
     await act(async () => mounted.unmount());
   });
 
-  test("shows failed checks and recovers with a manual read without restarting analysis", async () => {
+  test("polls quietly without check-again noise, shows failed checks, and recovers on retry", async () => {
     let mounted!: RenderResult;
     await act(async () => {
       mounted = render(<OwnerLearningReviewWorkspace agentId="agent-1" reviewId="review-1" />);
       await settlePromises();
     });
-    expect(mounted.getByText("Checked just now")).not.toBeNull();
+    expect(mounted.queryByText("Checked just now")).toBeNull();
+    expect(mounted.queryByRole("button", { name: "Check again" })).toBeNull();
     await act(async () => { await timers.runNextTimer(); await settlePromises(); });
     expect(mounted.getByText("Unable to check status")).not.toBeNull();
-    expect(mounted.container.querySelector(".olm-status-check time")).toBeNull();
     statusMode = "running";
     await act(async () => { fireEvent.click(mounted.getByRole("button", { name: "Try again" })); await settlePromises(); });
     expect(mounted.queryByText("Unable to check status")).toBeNull();
-    expect(mounted.getByText("Checked just now")).not.toBeNull();
+    expect(mounted.queryByRole("button", { name: "Check again" })).toBeNull();
     expect(statusCalls).toBe(2);
     expect(fullReviewCalls).toBe(1);
     expect(mounted.container.querySelector('[data-review-status="running"]')).not.toBeNull();
     expect(timers.pendingTimerCount).toBe(1);
   });
 
-  test("refreshes the checked time even when review progress is unchanged", async () => {
-    const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
-    try {
-      statusMode = "running";
-      let mounted!: RenderResult;
-      await act(async () => {
-        mounted = render(<OwnerLearningReviewWorkspace agentId="agent-1" reviewId="review-1" />);
-        await settlePromises();
-      });
-      const originalTime = mounted.container.querySelector(".olm-status-check time")!.getAttribute("datetime");
-      clock.mockReturnValue(1_800_000_060_000);
-      await act(async () => { fireEvent.click(mounted.getByRole("button", { name: "Check again" })); await settlePromises(); });
-      expect(mounted.container.querySelector(".olm-status-check time")!.getAttribute("datetime")).not.toBe(originalTime);
-      expect(mounted.container.querySelector('[data-review-status="running"]')).not.toBeNull();
-      expect(fullReviewCalls).toBe(1);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  test("shares a pending manual check with scheduled polling and hides it on completion", async () => {
+  test("shares a pending manual retry with scheduled polling and hides it on completion", async () => {
     let mounted!: RenderResult;
     await act(async () => {
       mounted = render(<OwnerLearningReviewWorkspace agentId="agent-1" reviewId="review-1" />);
       await settlePromises();
     });
+    // Trigger one failed status poll so the recovery retry button surfaces.
+    await act(async () => { await timers.runNextTimer(); await settlePromises(); });
+    expect(mounted.getByText("Unable to check status")).not.toBeNull();
+
     const fetchBeforeCheck = globalThis.fetch;
     let checks = 0;
     let resolveStatus: ((value: Response) => void) | undefined;
@@ -187,15 +171,15 @@ describe("owner learning workspace lifecycle", () => {
       }
       return fetchBeforeCheck(request, init);
     }) as typeof fetch;
-    await act(async () => { fireEvent.click(mounted.getByRole("button", { name: "Check again" })); await settlePromises(); });
-    expect(mounted.getByRole("button", { name: "Checking…" }).hasAttribute("disabled")).toBe(true);
+    await act(async () => { fireEvent.click(mounted.getByRole("button", { name: "Try again" })); await settlePromises(); });
+    expect(mounted.getByRole("button", { name: "Retrying…" }).hasAttribute("disabled")).toBe(true);
     // Start the scheduled callback without waiting for its still-pending request.
     let scheduled: Promise<void> | undefined;
     await act(async () => { scheduled = timers.runNextTimer(); await settlePromises(); });
     expect(checks).toBe(1);
     await act(async () => { resolveStatus!(jsonResponse(terminalStatus())); await scheduled; await settlePromises(); });
     expect(mounted.container.querySelector('[data-review-status="failed"]')).not.toBeNull();
-    expect(mounted.queryByRole("button", { name: "Check again" })).toBeNull();
+    expect(mounted.queryByText("Unable to check status")).toBeNull();
     expect(timers.pendingTimerCount).toBe(0);
   });
 

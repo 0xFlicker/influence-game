@@ -24,7 +24,7 @@ export function werewolfLearningFacts(value: unknown): WerewolfFacts | null {
     ? value as WerewolfFacts : null;
 }
 
-export function WerewolfLearningFacts({ facts }: { facts: WerewolfFacts }) {
+export function WerewolfLearningFacts({ facts, title }: { facts: WerewolfFacts; title?: string }) {
   useEffect(() => {
     function openSource() {
       const target = document.getElementById(window.location.hash.slice(1));
@@ -41,8 +41,19 @@ export function WerewolfLearningFacts({ facts }: { facts: WerewolfFacts }) {
     return () => window.removeEventListener("hashchange", openSource);
   }, [facts.game.id]);
   const name = (id: string) => facts.werewolf.cast.find(player => player.id === id)?.name ?? id;
+  const heading = title?.trim() || humanizeSlug(facts.game.slug);
   return <section id={`facts-${facts.game.id}`} className="olm-section" aria-label="Werewolf game evidence">
-    <h2 className="text-xl font-semibold">{facts.game.slug}</h2>
+    <div className="olm-wolf-facts-head">
+      <h2 className="text-xl font-semibold">{heading}</h2>
+      <Link
+        href={`/games/${encodeURIComponent(facts.game.slug)}/results`}
+        className="olm-inline-link"
+        target="_blank"
+        rel="noreferrer"
+      >
+        Full results ↗
+      </Link>
+    </div>
     <p className="mt-2">{facts.reviewedPlayer.readableSummary}</p>
     <p className="mt-2 text-sm text-white/65">{facts.reviewedPlayer.survived ? "Survived" : "Eliminated"} · Survival and faction outcome are recorded separately from decision quality.</p>
     <p className="my-4 text-sm text-white/65">{facts.werewolf.decisions.length} recorded decisions · {facts.werewolf.missingThinkingCount} without recorded thinking</p>
@@ -84,7 +95,20 @@ export function WerewolfLearningFacts({ facts }: { facts: WerewolfFacts }) {
   </section>;
 }
 
-function actionLabel(action: Action["action"]): string {
+export function werewolfActionLabel(action: Action["action"]): string {
   const labels: Record<Action["action"], string> = { speaking_priority: "Speaking priority", introduce: "Introduction", pack_talk: "Pack discussion", attack: "Night target", protect: "Doctor protection", investigate: "Seer investigation", snipe: "Hunter snipe", open_thread: "Opened a thread", discuss: "Discussion", vote: "Day vote", conversation: "Open conversation", public_vote: "Public vote", pack_propose: "Pack proposal" };
   return labels[action];
+}
+
+function actionLabel(action: Action["action"]): string {
+  return werewolfActionLabel(action);
+}
+
+function humanizeSlug(slug: string): string {
+  const formatted = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+  return formatted || slug;
 }

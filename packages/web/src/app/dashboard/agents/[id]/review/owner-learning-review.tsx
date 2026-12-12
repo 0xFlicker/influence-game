@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { WerewolfLearningFacts, werewolfLearningFacts } from "./werewolf-learning-facts";
+import { WerewolfLearningFacts, werewolfActionLabel, werewolfLearningFacts } from "./werewolf-learning-facts";
+import { werewolfMomentHref } from "@/lib/game-links";
 import { AgentAvatar } from "@/components/agent-avatar";
 import type {
   OwnerLearningEditableField,
@@ -108,6 +109,59 @@ export function OwnerLearningReviewView({
   );
   const [editingInline, setEditingInline] = useState(false);
   const [draftOverrides, setDraftOverrides] = useState<Partial<Record<OwnerLearningEditableField, string>>>({});
+  const [pendingAnchor, setPendingAnchor] = useState<{ gameId: string; targetId: string; nonce: number } | null>(null);
+
+  const gameMetaList = useMemo(
+    () => buildReviewGameMetas(review),
+    [review],
+  );
+  const gameMetaById = useMemo(
+    () => new Map(gameMetaList.map((entry) => [entry.gameId, entry])),
+    [gameMetaList],
+  );
+  const gameMetaByAlias = useMemo(
+    () => new Map(gameMetaList.map((entry) => [entry.alias, entry])),
+    [gameMetaList],
+  );
+  const activeMeta = activeEvidence ? gameMetaById.get(activeEvidence.gameId) ?? null : null;
+
+  function jumpToEvidence(gameId: string, targetId: string) {
+    onSelectGame(gameId);
+    if (typeof window !== "undefined") {
+      window.history.replaceState(null, "", `#${targetId}`);
+    }
+    setPendingAnchor({ gameId, targetId, nonce: Date.now() });
+  }
+
+  // Resolve anchor jumps after React commits any game-tab switch, opening
+  // collapsed <details> panels and scrolling the exact decision/round into view.
+  useEffect(() => {
+    if (!pendingAnchor) return;
+    if (activeEvidence && activeEvidence.gameId !== pendingAnchor.gameId) return;
+    let highlightTimer = 0;
+    const frame = window.requestAnimationFrame(() => {
+      const target = document.getElementById(pendingAnchor.targetId);
+      if (!target) {
+        setPendingAnchor(null);
+        return;
+      }
+      let cursor: HTMLElement | null = target;
+      while (cursor) {
+        if (cursor instanceof HTMLDetailsElement) cursor.open = true;
+        cursor = cursor.parentElement;
+      }
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.dataset.highlighted = "true";
+      highlightTimer = window.setTimeout(() => {
+        delete target.dataset.highlighted;
+      }, 2_200);
+      setPendingAnchor(null);
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (highlightTimer) window.clearTimeout(highlightTimer);
+    };
+  }, [activeEvidence, pendingAnchor]);
 
   const proposalFieldSignature = proposedFields.map((entry) => entry.field).join(",");
   useEffect(() => {
@@ -202,7 +256,14 @@ export function OwnerLearningReviewView({
         <div className="olm-evidence-workspace">
           <div className="olm-game-tabs" role="tablist" aria-label="Selected games">
             {review.evidence.games.map((game, index) => {
-              const facts = canonicalFacts(game.canonicalFacts);
+              const meta = gameMetaById.get(game.gameId);
+              const subLabel = meta
+                ? [
+                    `Game ${index + 1}`,
+                    meta.outcomeLabel !== "Result recorded" ? meta.outcomeLabel : null,
+                    meta.roleLabel,
+                  ].filter(Boolean).join(" · ")
+                : `Game ${index + 1}`;
               return (
                 <button
                   type="button"
@@ -211,8 +272,8 @@ export function OwnerLearningReviewView({
                   key={game.gameId}
                   onClick={() => onSelectGame(game.gameId)}
                 >
-                  <span>Game {index + 1}</span>
-                  <strong>{facts.game.slug ?? shortGame(game.gameId)}</strong>
+                  <span>{subLabel}</span>
+                  <strong>{meta?.title ?? shortGame(game.gameId)}</strong>
                 </button>
               );
             })}
@@ -229,8 +290,8 @@ export function OwnerLearningReviewView({
                 <small>Game ledgers will appear here in a moment while coaching runs in parallel.</small>
               </p>
             </section>
-          ) : wolfFacts ? <WerewolfLearningFacts facts={wolfFacts} /> : activeEvidence ? (
-            <section className="olm-fact-callout">
+          ) : wolfFacts ? <WerewolfLearningFacts facts={wolfFacts} title={activeMeta?.title} /> : activeEvidence ? (
+            <section id={`facts-${activeEvidence.gameId}`} className="olm-fact-callout">
               <div className="olm-fact-number">
                 {placement(activeFacts.reviewedPlayer.placement)}
                 <span>{activeFacts.reviewedPlayer.status ?? "recorded result"}</span>
@@ -287,7 +348,9 @@ export function OwnerLearningReviewView({
                   : "What changed in the room"}
             </h2>
             <div className="olm-verdict-body">
-              <p className="olm-verdict-copy">{review.result.diagnosis}</p>
+              <p className="olm-verdict-copy">
+                <GameReferenceText text={review.result.diagnosis} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+              </p>
               <p className="olm-verdict-support">{diagnosisSupport(review)}</p>
               <div className="olm-confidence">
                 <span>
@@ -313,7 +376,9 @@ export function OwnerLearningReviewView({
                         <h3>{entry.dimension}</h3>
                         <span className="olm-rating-pill" data-rating={meta.tone}>{meta.label}</span>
                       </div>
-                      <p>{entry.summary}</p>
+                      <p>
+                        <GameReferenceText text={entry.summary} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                      </p>
                     </article>
                   );
                 })}
@@ -330,8 +395,12 @@ export function OwnerLearningReviewView({
               <div className="olm-strengths-grid">
                 {review.result.strengths.map((item) => (
                   <article className="olm-strength-card" key={item.title}>
-                    <h3>{item.title}</h3>
-                    <p>{item.summary}</p>
+                    <h3>
+                      <GameReferenceText text={item.title} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                    </h3>
+                    <p>
+                      <GameReferenceText text={item.summary} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                    </p>
                   </article>
                 ))}
               </div>
@@ -348,7 +417,9 @@ export function OwnerLearningReviewView({
                 {review.result.profileConflicts.map((conflict, index) => (
                   <li key={`${conflict.field}-${index}`}>
                     <strong>{conflictFieldLabel(conflict.field)}</strong>
-                    <span>{conflict.summary}</span>
+                    <span>
+                      <GameReferenceText text={conflict.summary} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -367,22 +438,46 @@ export function OwnerLearningReviewView({
                 >
                   <div className="olm-rec-index">{String(index + 1).padStart(2, "0")}</div>
                   <div>
-                    <h3>{recommendation.title}</h3>
-                    <p>{recommendation.rationale}</p>
+                    <h3>
+                      <GameReferenceText text={recommendation.title} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                    </h3>
+                    <p>
+                      <GameReferenceText text={recommendation.rationale} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                    </p>
                     {recommendation.keepGuidance && (
-                      <p className="olm-keep-guidance"><strong>Keep:</strong> {recommendation.keepGuidance}</p>
+                      <p className="olm-keep-guidance">
+                        <strong>Keep:</strong>{" "}
+                        <GameReferenceText text={recommendation.keepGuidance} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                      </p>
                     )}
                     {recommendation.proof && (
                       <div className="olm-proof">
-                        <div><span>Observed evidence</span><p>{recommendation.proof.observedEvidence}</p></div>
-                        <div><span>Strategic interpretation</span><p>{recommendation.proof.strategicInterpretation}</p></div>
-                        <div><span>Proposed guidance</span><p>{recommendation.proof.proposedGuidance}</p></div>
+                        <div>
+                          <span>Observed evidence</span>
+                          <p>
+                            <GameReferenceText text={recommendation.proof.observedEvidence} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                          </p>
+                        </div>
+                        <div>
+                          <span>Strategic interpretation</span>
+                          <p>
+                            <GameReferenceText text={recommendation.proof.strategicInterpretation} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                          </p>
+                        </div>
+                        <div>
+                          <span>Proposed guidance</span>
+                          <p>
+                            <GameReferenceText text={recommendation.proof.proposedGuidance} gameMetaByAlias={gameMetaByAlias} onInspectGame={jumpToEvidence} />
+                          </p>
+                        </div>
                       </div>
                     )}
                   </div>
                   <aside className="olm-rec-evidence">
                     <span>{recommendationSupportLabel(recommendation)}</span>
-                    {renderEvidenceLinks(review, recommendation, onSelectGame)}
+                    <div className="olm-evidence-list">
+                      {renderEvidenceLinks(review, recommendation, gameMetaById, jumpToEvidence)}
+                    </div>
                   </aside>
                 </article>
               ))}
@@ -393,7 +488,13 @@ export function OwnerLearningReviewView({
             <section className="olm-state-message olm-no-change-card" data-tone="success">
               <div>
                 <strong>No strategy update recommended.</strong>
-                <p>{review.result.noChange?.rationale ?? "The selected evidence supports keeping the current guidance as-is."}</p>
+                <p>
+                  <GameReferenceText
+                    text={review.result.noChange?.rationale ?? "The selected evidence supports keeping the current guidance as-is."}
+                    gameMetaByAlias={gameMetaByAlias}
+                    onInspectGame={jumpToEvidence}
+                  />
+                </p>
               </div>
               <div className="olm-button-row">
                 <Link
@@ -608,59 +709,367 @@ export function OwnerLearningReviewView({
   );
 }
 
+interface ReviewGameMeta {
+  alias: string;
+  gameId: string;
+  slug: string | null;
+  title: string;
+  gameKind: "influence" | "werewolf";
+  outcomeLabel: string;
+  outcomeTone: "win" | "loss" | "signal" | "neutral";
+  roleLabel: string | null;
+  survivalLabel: string | null;
+  statsLine: string | null;
+  dateLabel: string | null;
+  resultsHref: string | null;
+}
+
+const GAME_HANDLE_PATTERN = /\b(g[1-3])(?::(?:s|m\d+))?\b/gi;
+
+function buildReviewGameMetas(review: OwnerLearningReview): ReviewGameMeta[] {
+  return review.evidence.games.map((game, index) => {
+    const alias = `g${index + 1}`;
+    const wolf = werewolfLearningFacts(game.canonicalFacts);
+    if (wolf) {
+      const slug = game.slug ?? wolf.game.slug ?? null;
+      const title = game.title?.trim() || (slug ? humanizeGameSlug(slug) : `Game ${index + 1}`);
+      const outcome = wolf.werewolf.laterOutcome.faction === null
+        ? "draw"
+        : wolf.reviewedPlayer.won
+          ? "won"
+          : "lost";
+      const outcomeLabel = outcome === "won" ? "Won" : outcome === "lost" ? "Lost" : "Draw";
+      const outcomeTone = outcome === "won" ? "win" : outcome === "lost" ? "loss" : "neutral";
+      const roleLabel = capitalizeWord(wolf.reviewedPlayer.role);
+      const survivalLabel = wolf.reviewedPlayer.survived ? "Survived" : "Eliminated";
+      const statsParts: string[] = [];
+      if (wolf.game.playerCount != null) statsParts.push(`${wolf.game.playerCount} players`);
+      if (wolf.game.roundCount != null) statsParts.push(`${wolf.game.roundCount} day${wolf.game.roundCount === 1 ? "" : "s"}`);
+      statsParts.push(`${wolf.werewolf.decisions.length} decision${wolf.werewolf.decisions.length === 1 ? "" : "s"}`);
+      const canonicalDate = readOptionalCompletionAt(game.canonicalFacts);
+      return {
+        alias,
+        gameId: game.gameId,
+        slug,
+        title,
+        gameKind: "werewolf",
+        outcomeLabel,
+        outcomeTone,
+        roleLabel,
+        survivalLabel,
+        statsLine: statsParts.join(" · "),
+        dateLabel: canonicalDate ? formatShortDate(canonicalDate) : null,
+        resultsHref: slug ? `/games/${encodeURIComponent(slug)}/results` : null,
+      };
+    }
+
+    const facts = canonicalFacts(game.canonicalFacts);
+    const slug = game.slug ?? facts.game.slug ?? null;
+    const title = game.title?.trim() || (slug ? humanizeGameSlug(slug) : `Game ${index + 1}`);
+    const place = facts.reviewedPlayer.placement ?? null;
+    const playerCount = facts.game.playerCount ?? null;
+    const rounds = facts.game.roundCount ?? null;
+    const won = facts.reviewedPlayer.won === true || facts.reviewedPlayer.status === "winner" || place === 1;
+    const finalist = !won && (facts.reviewedPlayer.status === "finalist" || place === 2);
+    const outcomeLabel = won
+      ? "Won · #1"
+      : finalist
+        ? "Finalist · #2"
+        : place != null
+          ? `#${place}${playerCount != null ? ` of ${playerCount}` : ""}`
+          : "Result recorded";
+    const outcomeTone = won ? "win" : finalist ? "signal" : "neutral";
+    const survivalLabel = facts.reviewedPlayer.eliminatedRound != null
+      ? `Eliminated Rd ${facts.reviewedPlayer.eliminatedRound}`
+      : (won || finalist)
+        ? "Reached Finale"
+        : null;
+    const statsParts: string[] = [];
+    if (playerCount != null) statsParts.push(`${playerCount} players`);
+    if (rounds != null) statsParts.push(`${rounds} round${rounds === 1 ? "" : "s"}`);
+    const actionCount = activityRows(facts).length;
+    if (actionCount > 0) statsParts.push(`${actionCount} action${actionCount === 1 ? "" : "s"}`);
+    return {
+      alias,
+      gameId: game.gameId,
+      slug,
+      title,
+      gameKind: "influence",
+      outcomeLabel,
+      outcomeTone,
+      roleLabel: null,
+      survivalLabel,
+      statsLine: statsParts.length > 0 ? statsParts.join(" · ") : null,
+      dateLabel: facts.game.completionAt ? formatShortDate(facts.game.completionAt) : null,
+      resultsHref: slug ? `/games/${encodeURIComponent(slug)}/results` : null,
+    };
+  });
+}
+
+function GameReferenceText({
+  text,
+  gameMetaByAlias,
+  onInspectGame,
+}: {
+  text: string;
+  gameMetaByAlias: Map<string, ReviewGameMeta>;
+  onInspectGame: (gameId: string, targetId: string) => void;
+}) {
+  if (!text || gameMetaByAlias.size === 0 || !/\bg[1-3]\b/i.test(text)) {
+    return <>{text}</>;
+  }
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let matchIndex = 0;
+  for (const match of text.matchAll(GAME_HANDLE_PATTERN)) {
+    const start = match.index ?? 0;
+    const alias = match[1]!.toLowerCase();
+    const meta = gameMetaByAlias.get(alias);
+    if (!meta) continue;
+    if (start > lastIndex) {
+      nodes.push(text.slice(lastIndex, start));
+    }
+    nodes.push(
+      <GameRefChip
+        key={`${alias}-${matchIndex++}`}
+        meta={meta}
+        onInspectGame={onInspectGame}
+      />,
+    );
+    lastIndex = start + match[0].length;
+  }
+  if (lastIndex === 0) return <>{text}</>;
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return <>{nodes}</>;
+}
+
+function GameRefChip({
+  meta,
+  onInspectGame,
+}: {
+  meta: ReviewGameMeta;
+  onInspectGame: (gameId: string, targetId: string) => void;
+}) {
+  const [touchOpen, setTouchOpen] = useState(false);
+  const rootRef = useRef<HTMLSpanElement | null>(null);
+  const lastPointerType = useRef<string>("mouse");
+
+  useEffect(() => {
+    if (!touchOpen) return;
+    function handleOutside(event: PointerEvent) {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setTouchOpen(false);
+      }
+    }
+    function handleKey(event: KeyboardEvent) {
+      if (event.key === "Escape") setTouchOpen(false);
+    }
+    document.addEventListener("pointerdown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [touchOpen]);
+
+  return (
+    <span
+      ref={rootRef}
+      className="olm-game-ref"
+      data-open={touchOpen ? "true" : "false"}
+    >
+      {meta.resultsHref ? (
+        <Link
+          href={meta.resultsHref}
+          className="olm-game-ref-link"
+          target="_blank"
+          rel="noreferrer"
+          onPointerDown={(event) => {
+            lastPointerType.current = event.pointerType;
+          }}
+          onClick={(event) => {
+            if (lastPointerType.current === "touch" && !touchOpen) {
+              event.preventDefault();
+              setTouchOpen(true);
+            }
+          }}
+        >
+          {meta.title}
+        </Link>
+      ) : (
+        <button
+          type="button"
+          className="olm-game-ref-link"
+          onClick={() => {
+            if (lastPointerType.current === "touch") {
+              setTouchOpen((current) => !current);
+            } else {
+              onInspectGame(meta.gameId, `facts-${meta.gameId}`);
+            }
+          }}
+          onPointerDown={(event) => {
+            lastPointerType.current = event.pointerType;
+          }}
+        >
+          {meta.title}
+        </button>
+      )}
+      <span className="olm-game-popover" role="tooltip">
+        <span className="olm-game-popover-head">
+          <span className="olm-game-popover-kind">{meta.gameKind === "werewolf" ? "Werewolf" : "Influence"}</span>
+          {meta.dateLabel && <span className="olm-game-popover-date">{meta.dateLabel}</span>}
+        </span>
+        <strong className="olm-game-popover-title">{meta.title}</strong>
+        <span className="olm-game-popover-pills">
+          <span className="olm-game-pill" data-tone={meta.outcomeTone}>{meta.outcomeLabel}</span>
+          {meta.roleLabel && <span className="olm-game-pill" data-tone="muted">{meta.roleLabel}</span>}
+          {meta.survivalLabel && <span className="olm-game-pill" data-tone="muted">{meta.survivalLabel}</span>}
+        </span>
+        {meta.statsLine && <span className="olm-game-popover-stats">{meta.statsLine}</span>}
+        <span className="olm-game-popover-actions">
+          <button
+            type="button"
+            className="olm-game-popover-btn"
+            onClick={() => {
+              setTouchOpen(false);
+              onInspectGame(meta.gameId, `facts-${meta.gameId}`);
+            }}
+          >
+            Inspect in review
+          </button>
+          {meta.resultsHref && (
+            <Link
+              href={meta.resultsHref}
+              className="olm-game-popover-link"
+              target="_blank"
+              rel="noreferrer"
+              onClick={() => setTouchOpen(false)}
+            >
+              Results ↗
+            </Link>
+          )}
+        </span>
+      </span>
+    </span>
+  );
+}
+
 function renderEvidenceLinks(
   review: OwnerLearningReview,
   recommendation: NonNullable<OwnerLearningReview["result"]>["recommendations"][number],
-  onSelectGame: (gameId: string) => void,
+  gameMetaById: Map<string, ReviewGameMeta>,
+  onJumpToEvidence: (gameId: string, targetId: string) => void,
 ) {
-  const uniqueKeys = [...new Set(recommendation.evidenceRefs.map((ref) => `${ref.gameId}:${ref.coordinate}`))].slice(0, 3);
-  return uniqueKeys.map((key) => {
-    const ref = recommendation.evidenceRefs.find((entry) => `${entry.gameId}:${entry.coordinate}` === key)!;
+  const seenTargets = new Set<string>();
+  const items: ReactNode[] = [];
+  for (const ref of recommendation.evidenceRefs) {
+    if (items.length >= 3) break;
     const game = review.evidence.games.find((entry) => entry.gameId === ref.gameId);
-    if (!game) return null;
+    if (!game) continue;
+    const meta = gameMetaById.get(game.gameId);
+    const title = meta?.title ?? shortGame(game.gameId);
 
     if (review.gameKind === "werewolf") {
       const facts = werewolfLearningFacts(game.canonicalFacts);
+      if (!facts) continue;
       const coordinate = game.candidateMoments.find((moment) => moment.id === ref.coordinate)?.sourceCoordinate;
-      const decision = facts?.werewolf.decisions.find((entry) => coordinate === `werewolf:${entry.sequence}`);
-      if (!facts) return null;
-      return (
-        <Link
-          key={key}
-          className="olm-evidence-link"
-          href={decision ? `#decision-${facts.game.id}-${decision.sequence}` : `#facts-${facts.game.id}`}
-          onClick={() => onSelectGame(ref.gameId)}
-        >
-          Open supporting evidence
-        </Link>
+      const decision = facts.werewolf.decisions.find((entry) => coordinate === `werewolf:${entry.sequence}`);
+      const targetId = decision ? `decision-${facts.game.id}-${decision.sequence}` : `facts-${facts.game.id}`;
+      if (seenTargets.has(targetId)) continue;
+      seenTargets.add(targetId);
+      const label = decision
+        ? `${title} · Day ${decision.day} ${werewolfActionLabel(decision.action.action)}`
+        : `${title} · Match ledger`;
+      items.push(
+        <div className="olm-evidence-link-group" key={targetId}>
+          <a
+            href={`#${targetId}`}
+            className="olm-evidence-link"
+            onClick={(event) => {
+              event.preventDefault();
+              onJumpToEvidence(ref.gameId, targetId);
+            }}
+          >
+            {label}
+          </a>
+          {decision && meta?.slug && (
+            <Link
+              href={werewolfMomentHref(meta.slug, "omniscient", decision.cursor)}
+              className="olm-evidence-sublink"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Watch moment ↗
+            </Link>
+          )}
+        </div>,
       );
+      continue;
     }
 
     const facts = canonicalFacts(game.canonicalFacts);
     const moment = game.candidateMoments.find((entry) => entry.id === ref.coordinate);
     const round = typeof moment?.round === "number" ? moment.round : null;
-    const slug = facts.game.slug;
-    if (!slug) return null;
+    const slug = meta?.slug ?? facts.game.slug;
+    if (!slug) continue;
+    const targetId = round != null ? `influence-round-${game.gameId}-${round}` : `facts-${game.gameId}`;
+    const dedupeKey = `${game.gameId}:${round ?? "summary"}`;
+    if (seenTargets.has(dedupeKey)) continue;
+    seenTargets.add(dedupeKey);
     const replayHref = round != null
       ? `/games/${encodeURIComponent(slug)}?view=replay&round=${round}`
       : `/games/${encodeURIComponent(slug)}?view=replay`;
-    return (
-      <div className="olm-evidence-link-group" key={key}>
+    items.push(
+      <div className="olm-evidence-link-group" key={dedupeKey}>
         {round != null && (
           <a
-            href={`#influence-round-${game.gameId}-${round}`}
+            href={`#${targetId}`}
             className="olm-evidence-link"
-            onClick={() => onSelectGame(ref.gameId)}
+            onClick={(event) => {
+              event.preventDefault();
+              onJumpToEvidence(ref.gameId, targetId);
+            }}
           >
-            Jump to Round {round}
+            {review.evidence.games.length > 1 ? `${title} · Round ${round}` : `Jump to Round ${round}`}
           </a>
         )}
         <Link href={replayHref} className="olm-evidence-link">
           Watch in replay →
         </Link>
-      </div>
+      </div>,
     );
-  });
+  }
+  return items;
+}
+
+function readOptionalCompletionAt(canonical: unknown): string | null {
+  if (!canonical || typeof canonical !== "object" || !("game" in canonical)) return null;
+  const game = (canonical as { game?: unknown }).game;
+  if (!game || typeof game !== "object" || !("completionAt" in game)) return null;
+  return typeof (game as { completionAt?: unknown }).completionAt === "string"
+    ? (game as { completionAt: string }).completionAt
+    : null;
+}
+
+function capitalizeWord(value: string): string {
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
+function humanizeGameSlug(slug: string): string {
+  const formatted = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+  return formatted || slug;
+}
+
+function formatShortDate(value: string): string | null {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(parsed);
 }
 
 function AnalysisRail({ review }: { review: OwnerLearningReview }) {

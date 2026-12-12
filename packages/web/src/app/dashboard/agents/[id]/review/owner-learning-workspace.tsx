@@ -317,9 +317,8 @@ export function OwnerLearningReviewWorkspace({
   const previousLogicalCallCount = useRef<number>(0);
   const previousHasCheckpoint = useRef<boolean>(false);
   const terminalFocus = useRef<HTMLDivElement | null>(null);
-  const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
   const [checkFailed, setCheckFailed] = useState(false);
-  const [checking, setChecking] = useState(false);
+  const [retryingCheck, setRetryingCheck] = useState(false);
   const statusRequest = useRef<Promise<boolean> | null>(null);
   const polling = review ? isReviewPolling(review) : false;
 
@@ -327,7 +326,6 @@ export function OwnerLearningReviewWorkspace({
     if (!getAuthToken()) return null;
     try {
       const next = await getOwnerLearningReview(reviewId, agentId);
-      setLastCheckedAt(Date.now());
       setCheckFailed(false);
       setReview(next);
       previousStage.current = next.stage;
@@ -344,9 +342,9 @@ export function OwnerLearningReviewWorkspace({
     }
   }, [agentId, reviewId]);
 
-  const pollReview = useCallback((): Promise<boolean> => {
+  const pollReview = useCallback((manualRetry = false): Promise<boolean> => {
     if (statusRequest.current) return statusRequest.current;
-    setChecking(true);
+    if (manualRetry) setRetryingCheck(true);
     const request = (async () => {
       if (!getAuthToken()) {
         setError("Sign in again to check this review.");
@@ -392,7 +390,6 @@ export function OwnerLearningReviewWorkspace({
             return { ...current, ...statusFields };
           });
         }
-        setLastCheckedAt(Date.now());
         setCheckFailed(false);
         setError(null);
         return !isReviewStatusTerminal(status);
@@ -406,7 +403,7 @@ export function OwnerLearningReviewWorkspace({
     statusRequest.current = request;
     return request.finally(() => {
       statusRequest.current = null;
-      setChecking(false);
+      if (manualRetry) setRetryingCheck(false);
     });
   }, [agentId, reviewId]);
 
@@ -504,13 +501,18 @@ export function OwnerLearningReviewWorkspace({
       <span className="sr-only" aria-live="polite">{reviewStatusAnnouncement(review)}</span>
       <OwnerLearningReviewView
         review={review}
-        statusCheck={polling ? (
-          <ReviewStatusCheck
-            lastCheckedAt={lastCheckedAt}
-            failed={checkFailed}
-            checking={checking}
-            onCheck={() => { void pollReview(); }}
-          />
+        statusCheck={polling && checkFailed ? (
+          <div className="olm-status-check" role="status">
+            <span>Unable to check status</span>
+            <span aria-hidden="true"> · </span>
+            <button
+              type="button"
+              onClick={() => { void pollReview(true); }}
+              disabled={retryingCheck}
+            >
+              {retryingCheck ? "Retrying…" : "Try again"}
+            </button>
+          </div>
         ) : null}
         agent={agent}
         activeGameId={activeGameId}
@@ -526,33 +528,6 @@ export function OwnerLearningReviewWorkspace({
         }}
         onResolve={(resolution) => void mutate("resolve", () => resolveOwnerLearningReview(review.id, resolution))}
       />
-    </div>
-  );
-}
-
-function ReviewStatusCheck({ lastCheckedAt, failed, checking, onCheck }: {
-  lastCheckedAt: number | null;
-  failed: boolean;
-  checking: boolean;
-  onCheck: () => void;
-}) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 10_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const seconds = lastCheckedAt === null ? 0 : Math.max(0, Math.floor((now - lastCheckedAt) / 1_000));
-  const label = seconds < 15 ? "Checked just now"
-    : seconds < 60 ? `Checked ${seconds}s ago` : `Checked ${Math.floor(seconds / 60)}m ago`;
-  return (
-    <div className="olm-status-check">
-      <span>{failed ? "Unable to check status" : lastCheckedAt !== null
-        ? <time dateTime={new Date(lastCheckedAt).toISOString()} title={new Date(lastCheckedAt).toLocaleString()}>{label}</time>
-        : "Status not checked"}</span>
-      <span aria-hidden="true"> · </span>
-      <button type="button" onClick={onCheck} disabled={checking}>
-        {checking ? "Checking…" : failed ? "Try again" : "Check again"}
-      </button>
     </div>
   );
 }
