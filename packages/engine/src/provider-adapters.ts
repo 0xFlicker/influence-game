@@ -72,10 +72,13 @@ export interface ExecuteModelInvocationOptions<TValue, TStructuredValue = unknow
   cancellationSignal?: AbortSignal;
   requestSignalFactory?: () => AbortSignal | undefined;
   beforeDispatch?(): Promise<void>;
+  /** Current-attempt repairs only. Completed tool turns belong in invocation.messages for hashing and compaction. */
+  attemptRepairs?(contextRevision: number): readonly ModelInvocationMessage[];
   validate(
     outcome: ProviderModelOutcome,
     structuredValue: TStructuredValue | undefined,
   ): ProviderCandidateValidation<TValue>;
+  validateSemantic?(value: TValue): Promise<ProviderCandidateValidation<TValue>>;
   onRetry?(record: ProviderAttemptRecord): Promise<void> | void;
   onContextSummary?(outcome: ProviderModelOutcome, runtime: LlmProviderRuntime): void;
 }
@@ -137,6 +140,25 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
   let liveAcceptedOutcome: ProviderModelOutcome | undefined;
   let latestLengthFeedback: LengthFeedback | undefined = await options.call.readLengthFeedback();
   let replayInvocation: ModelInvocation<TStructuredValue> | undefined;
+  const validateOutcome = (outcome: ProviderModelOutcome, semanticCall: ModelInvocation<TStructuredValue>, live: boolean): ProviderCandidateValidation<TValue> => {
+    if (semanticCall.result.kind !== "structured") {
+      const validation = options.validate(outcome, undefined);
+      if (live && validation.status === "usable") liveAcceptedOutcome = outcome;
+      return validation;
+    }
+    const terminalFailure = structuredTerminalFailure(outcome);
+    if (terminalFailure) return terminalFailure;
+    const decoded = exactStructuredOutputRegistry.decodeJsonDocument(semanticCall.result.artifact, outcome.text!);
+    if (decoded.status === "invalid") {
+      const validation = structuredValidationFailure(decoded);
+      if ("feedback" in validation && validation.feedback) latestLengthFeedback = validation.feedback;
+      return validation;
+    }
+    const validation = options.validate(outcome, decoded.value);
+    if (validation.status === "unusable" && validation.feedback) latestLengthFeedback = validation.feedback;
+    if (live && validation.status === "usable") liveAcceptedOutcome = outcome;
+    return validation.status === "usable" && decoded.audioDelivery ? { ...validation, audioDelivery: decoded.audioDelivery } : validation;
+  };
   const result = await options.call.executeManifest<ProviderModelOutcome, TValue>({
     ...(options.beforeDispatch && { beforeDispatch: options.beforeDispatch }),
     entries: options.runtimes.map((runtime) => {
@@ -149,6 +171,10 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
         : base;
       let current: ModelInvocation<TStructuredValue> | undefined;
       let context: import("./provider-execution").ProviderContextIdentity | undefined;
+      const withAttemptRepairs = (base: ModelInvocation<TStructuredValue>): ModelInvocation<TStructuredValue> => {
+        const messages = options.attemptRepairs?.(context?.revision ?? 0);
+        return messages?.length ? { ...base, messages: [...base.messages, ...messages] } : base;
+      };
       const prepare = async () => {
         const original = invocation();
         current = original;
@@ -208,7 +234,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
         // Thinking style and delivery policy guide this attempt, like length repair.
         // It must not change the frozen gameplay context hash during recovery.
         const semanticCall = withActiveTools(
-          withRepair(withOutputGuidance(withModelImageContext(current ?? invocation(), adapterRuntime))),
+          withRepair(withAttemptRepairs(withOutputGuidance(withModelImageContext(current ?? invocation(), adapterRuntime)))),
         );
         const prepared = adapterRuntime.adapter.compile(
           semanticCall,
@@ -247,7 +273,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           const initialSemanticCall =
             compiled?.invocation
             ?? withActiveTools(
-              withRepair(withOutputGuidance(withModelImageContext(invocation(), adapterRuntime))),
+              withRepair(withAttemptRepairs(withOutputGuidance(withModelImageContext(current ?? invocation(), adapterRuntime)))),
             );
           const initialPrepared = compiled?.request ?? adapterRuntime.adapter.compile(
             initialSemanticCall,
@@ -439,33 +465,19 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           });
           return outcome;
         },
+        captureResponse: outcome => outcome,
+        validateCapturedResponse: response => {
+          const record = asRecord(response);
+          if (typeof record.transport !== "string" || !Array.isArray(record.toolCalls)
+            || (record.text !== undefined && typeof record.text !== "string")) throw new Error("Invalid retained normalized provider outcome");
+          // A recovered capture retains the original normalized outcome, including private reasoning.
+          return validateOutcome(record as unknown as ProviderModelOutcome, initialInvocation, true);
+        },
+        ...(options.validateSemantic && { validateSemantic: options.validateSemantic }),
         validate: (outcome) => {
           const compiledOutcome = invocationByOutcome.get(outcome);
-          if (!compiledOutcome) {
-            throw new Error("Provider outcome is missing its compiled semantic invocation");
-          }
-          const semanticCall = compiledOutcome.invocation;
-          if (semanticCall.result.kind !== "structured") {
-            const validation = options.validate(outcome, undefined);
-            if (validation.status === "usable") liveAcceptedOutcome = outcome;
-            return validation;
-          }
-          const terminalFailure = structuredTerminalFailure(outcome);
-          if (terminalFailure) return terminalFailure;
-          const decoded = exactStructuredOutputRegistry.decodeJsonDocument(
-            semanticCall.result.artifact,
-            outcome.text!,
-          );
-          if (decoded.status === "invalid") {
-            const validation = structuredValidationFailure(decoded);
-            if ("feedback" in validation && validation.feedback) latestLengthFeedback = validation.feedback;
-            return validation;
-          }
-          const validation = options.validate(outcome, decoded.value);
-          if (validation.status === "unusable" && validation.feedback) latestLengthFeedback = validation.feedback;
-          if (validation.status === "usable") liveAcceptedOutcome = outcome;
-          return validation.status === "usable" && decoded.audioDelivery
-            ? { ...validation, audioDelivery: decoded.audioDelivery } : validation;
+          if (!compiledOutcome) throw new Error("Provider outcome is missing its compiled semantic invocation");
+          return validateOutcome(outcome, compiledOutcome.invocation, true);
         },
         classifyError: (error, signal) =>
           adapterRuntime.adapter.classifyError(error, signal),
@@ -478,7 +490,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
     ...(options.cancellationSignal && {
       cancellationSignal: options.cancellationSignal,
     }),
-    validateAcceptedValue: (value) => {
+    validateAcceptedValue: async (value) => {
       replayInvocation ??= typeof options.invocation === "function"
         ? options.invocation()
         : options.invocation;
@@ -489,9 +501,13 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
         replayInvocation.result.artifact,
         value,
       );
-      return decoded.status === "valid"
-        ? { status: "valid", value: decoded.value as unknown as TValue }
-        : { status: "invalid", message: decoded.message };
+      if (decoded.status !== "valid") return { status: "invalid", message: decoded.message };
+      const candidate = decoded.value as unknown as TValue;
+      if (options.validateSemantic) {
+        const validated = await options.validateSemantic(candidate);
+        return validated.status === "usable" ? { status: "valid", value: validated.value } : { status: "invalid", message: validated.message };
+      }
+      return { status: "valid", value: candidate };
     },
   });
   return {
@@ -696,7 +712,7 @@ export class XaiProviderAdapter extends OpenAICompatibleAdapter {
     const safetyIdentifier = normalizeProviderSafetyId(invocation.safetyIdentifier ?? runtime.safetyIdentifier);
     return { transport: "xai.responses", body: {
       model: runtime.modelId,
-      input: invocation.messages.flatMap(responseInputItems),
+      input: invocation.messages.flatMap(message => continuationResponseItems(message, "xai.responses", runtime.modelId)),
       max_output_tokens: invocation.outputTokenLimit,
       store: false,
       include: ["reasoning.encrypted_content"],
@@ -964,20 +980,21 @@ export function compileOpenAIResponsesRequest(
     .join("\n\n");
   const inputMessages = invocation.messages
     .filter((message) => message.role !== "system");
-  const input = inputMessages.length === 1
+  const transport = runtime.providerProfileId === "meta-muse" ? "meta-muse.responses" : "openai.responses";
+  const input = !invocation.appendOnly && inputMessages.length === 1
       && inputMessages[0]?.role === "user"
       && !inputMessages[0].images?.length
       && typeof inputMessages[0].content === "string"
       && inputMessages[0].content.length > 0
     ? inputMessages[0].content
-    : inputMessages.flatMap(responseInputItems);
+    : inputMessages.flatMap(message => continuationResponseItems(message, transport, runtime.modelId));
   const reasoningEffort = requestedReasoningEffort(invocation, runtime);
   const summary = runtime.modelCapabilities.supportsReasoningEffort
     ? invocation.reasoning?.summary ?? runtime.openAIReasoningSummary : undefined;
   const maxOutputTokens = resolveProviderOutputTokenLimit(invocation, runtime, reasoningEffort, {
     reasoningActive: runtime.modelCapabilities.supportsReasoningEffort,
   });
-  const hasResponsesToolContinuity = Boolean(invocation.tools?.length)
+  const hasResponsesToolContinuity = invocation.appendOnly || Boolean(invocation.tools?.length)
     || inputMessages.some(
       (message) =>
         message.nativeAssistantTurn?.transport === "openai.responses"
@@ -1193,6 +1210,13 @@ function chatMessage(message: ModelInvocationMessage): ChatCompletionMessagePara
     content: message.content ?? "",
     ...(message.name && { name: message.name }),
   };
+}
+
+function continuationResponseItems(message: ModelInvocationMessage, transport: string, model: string): unknown[] {
+  const continuation = message.continuation;
+  if (message.role === "assistant" && continuation && continuation.transport !== "anthropic.messages"
+    && continuation.transport === transport && continuation.model === model) return continuation.items;
+  return responseInputItems(message);
 }
 
 function responseInputItems(message: ModelInvocationMessage): unknown[] {

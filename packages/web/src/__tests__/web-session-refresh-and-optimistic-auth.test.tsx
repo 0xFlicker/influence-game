@@ -614,6 +614,7 @@ test("Nav renders Dashboard and Sign out immediately during optimistic cold-star
   let authState = { ready: false, authenticated: true };
   mock.module("next/navigation", () => ({ usePathname: () => "/seasons" }));
   mock.module("@/hooks/use-auth", () => ({
+    AUTH_GENERATION_KEY: "influence_auth_generation",
     useAuth: () => ({
       ...authState,
       openSignIn() {},

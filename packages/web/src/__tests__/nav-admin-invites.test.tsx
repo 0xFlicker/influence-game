@@ -17,8 +17,10 @@ test("delegated invite managers can discover administration and lose the link on
   }
   let permissions = ["manage_invites"];
   let authenticated = true;
+  let puzzlerAllowed = false;
   mock.module("next/navigation", () => ({ usePathname: () => "/" }));
   mock.module("@/hooks/use-auth", () => ({ useAuth: () => ({ ready: true, authenticated, openSignIn() {}, logout() {} }) }));
+  mock.module("@/hooks/use-puzzler-access", () => ({ usePuzzlerAccess: () => ({ allowed: puzzlerAllowed }) }));
   mock.module("@/hooks/use-permissions", () => ({ usePermissions: () => ({
     isAdmin: false, roles: [], loading: false, hasPermission: (permission: string) => permissions.includes(permission),
   }) }));
@@ -29,7 +31,15 @@ test("delegated invite managers can discover administration and lose the link on
   permissions = [];
   expect(renderToStaticMarkup(<Nav />)).not.toContain('href="/admin"');
   expect(adminLanding({ roles: [], permissions })).toBeNull();
-  permissions = ["manage_invites"];
+  permissions = ["manage_competitions"];
+  expect(renderToStaticMarkup(<Nav />)).not.toContain('href="/admin/puzzler"');
+  expect(adminLanding({ roles: ["puzzlemaster"], permissions })).toBeNull();
+  puzzlerAllowed = true;
+  expect(renderToStaticMarkup(<Nav />)).toContain('href="/admin/puzzler"');
+  expect(renderToStaticMarkup(<Nav />)).not.toContain('href="/admin/production"');
+  expect(adminLanding({ roles: ["puzzlemaster"], permissions, puzzlerAllowed })).toBe("/admin/puzzler");
   authenticated = false;
+  expect(renderToStaticMarkup(<Nav />)).not.toContain('href="/admin/puzzler"');
+  permissions = ["manage_invites"];
   expect(renderToStaticMarkup(<Nav />)).not.toContain('href="/admin"');
 });

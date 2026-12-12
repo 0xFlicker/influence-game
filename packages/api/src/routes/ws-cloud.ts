@@ -254,9 +254,9 @@ export function createCloudWsRoutes(
       await closeCloudWsSocket(connectionId);
       return c.json({ error: "Game not found" }, 404);
     }
-    if (gameRow.gameKind === "werewolf") {
+    if (gameRow.gameKind !== "influence") {
       await closeCloudWsSocket(connectionId);
-      return c.json({ error: "Werewolf uses its audience-scoped HTTP viewer" }, 409);
+      return c.json({ error: "This game uses its audience-scoped HTTP viewer" }, 409);
     }
 
     const gameId = gameRow.id;

@@ -174,6 +174,8 @@ describe("queue enrollment service", () => {
 
   test("list_open_games returns only waiting custom games with slots", async () => {
     await insertGame(db, { id: "open-1", slug: "open-green", status: "waiting", maxPlayers: 4 });
+    await insertGame(db, { id: "restricted-1", slug: "operator-only", status: "waiting", maxPlayers: 4 });
+    await db.update(schema.games).set({gameKind:"puzzler"}).where(eq(schema.games.id,"restricted-1"));
     await insertGame(db, { id: "hidden-1", slug: "hidden-green", status: "waiting", hiddenAt: "2026-06-30T01:00:00.000Z" });
     await insertGame(db, { id: "full-1", slug: "full-green", status: "waiting", maxPlayers: 1 });
     await insertGame(db, { id: "active-1", slug: "active-green", status: "in_progress" });
@@ -191,6 +193,12 @@ describe("queue enrollment service", () => {
     expect(read.openGames[0]!.queueType).toBe("open-game");
     expect(read.openGames[0]!.ruleset).not.toHaveProperty("modelTier");
     expect(read.openGames[0]!.ruleset.modelLabel.length).toBeGreaterThan(0);
+    await insertAgent(db, { id: "agent-restricted", userId: USER_A_ID, name: "Diplomat" });
+    for (const gameIdOrSlug of ["restricted-1", "operator-only"]) {
+      await expect(joinQueue(db, { userId: USER_A_ID }, {
+        queueType: "open-game", agentId: "agent-restricted", gameIdOrSlug,
+      })).rejects.toMatchObject({ code: "game_not_joinable", statusCode: 404 });
+    }
   });
 
   test("joins an open game by slug and refreshes the agent enrollment summary", async () => {

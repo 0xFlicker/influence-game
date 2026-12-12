@@ -8,6 +8,13 @@ export const MCP_OAUTH_SCOPES = [
   "producer:render",
   "producer:routing",
   "producer:media",
+  "games:resume",
+  "moderation:read",
+  "moderation:write",
+  "assets:manage",
+  "competitions:read",
+  "competitions:edit",
+  "competitions:run",
 ] as const;
 export const MCP_OAUTH_DEFAULT_SCOPE = "agents:read games:read";
 export const MCP_OAUTH_SCOPE = MCP_OAUTH_DEFAULT_SCOPE;

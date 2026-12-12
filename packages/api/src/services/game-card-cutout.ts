@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray } from "drizzle-orm";
 import sharp from "sharp";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { validHeadRectangle, type HeadRectangle } from "@influence/engine/character-portrait";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readCharacterArtwork } from "./character-art.js";
@@ -80,9 +81,10 @@ async function readReadyPublicCutoutSignatures(
  */
 export async function readGameCardCutoutSourceSignatures(
   db: DrizzleDB,
-  game: { id: string; gameKind: "influence" | "werewolf"; status: string },
+  game: { id: string; gameKind: typeof schema.games.$inferSelect.gameKind; status: string },
   playerIds: readonly string[],
 ): Promise<Map<string, string>> {
+  if (!isOrdinaryGameKind(game.gameKind)) return new Map();
   const wanted = new Set(playerIds);
   if (wanted.size === 0) return new Map();
 

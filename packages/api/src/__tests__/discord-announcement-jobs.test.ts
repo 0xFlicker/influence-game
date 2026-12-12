@@ -72,10 +72,12 @@ test("only new configured Public transitions record a job in the caller's transa
   await db.insert(schema.games).values([
     { id: "hidden", slug: "hidden", status: "in_progress", config: "{}", hiddenAt: "2026-11-27" },
     { id: "unlisted", slug: "unlisted", status: "in_progress", config: '{"visibility":"unlisted"}' },
+    { id: "puzzler", slug: "puzzler", gameKind: "puzzler", status: "in_progress", config: '{"visibility":"public"}' },
   ]);
   await db.transaction(async tx => {
     await enqueueDiscordAnnouncement(tx, "hidden", "start");
     await enqueueDiscordAnnouncement(tx, "unlisted", "start");
+    await enqueueDiscordAnnouncement(tx, "puzzler", "start");
   });
   await expect(db.transaction(async tx => {
     await tx.insert(schema.games).values({ id: "rolled-back", slug: "rolled-back", status: "in_progress", config: "{}" });

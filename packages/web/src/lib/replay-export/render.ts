@@ -1,12 +1,8 @@
 import { rmSync } from "node:fs";
-import postcss from "postcss";
-import tailwind from "tailwindcss";
-import autoprefixer from "autoprefixer";
-import tailwindConfig from "../../../tailwind.config";
+import { writeHouseStylesheet } from "./house-styles";
 import { resolve, dirname, join } from "node:path";
 import {
   mkdir,
-  readFile,
   writeFile,
   cp,
   mkdtemp,
@@ -55,20 +51,11 @@ export async function withPreparedReplay<T>(
     await cp(join(bundleDir, "assets"), join(publicDir, "assets"), {
       recursive: true,
     });
-    const css = await postcss([
-      tailwind({
-        ...tailwindConfig,
-        content: [join(webRoot, "src/**/*.{ts,tsx}")],
-      }),
-      autoprefixer,
-    ]).process(await readFile(join(webRoot, "src/app/globals.css"), "utf8"), {
-      from: join(webRoot, "src/app/globals.css"),
-    });
-    await writeFile(join(scratch, "replay.css"), css.css);
+    const stylesheet = await writeHouseStylesheet(scratch);
     const entry = join(scratch, "entry.tsx");
     await writeFile(
       entry,
-      `import "./replay.css";\nimport ${JSON.stringify(join(webRoot, "src/remotion/house-replay/index.tsx"))};\n`,
+      `import ${JSON.stringify(stylesheet)};\nimport ${JSON.stringify(join(webRoot, "src/remotion/house-replay/index.tsx"))};\n`,
     );
     const serveUrl = await bundle({
       entryPoint: entry,

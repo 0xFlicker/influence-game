@@ -29,6 +29,19 @@ test("all eight cast models reserve into one ledger with separate currencies", (
   expect(ledger.entries).toHaveLength(8);
   expect(ledger.entries.filter(e=>e.currency === "katanaCredits")).toHaveLength(7);
 }));
+test("shutdown during admission releases only the local hold created for that reservation", () => fixture(async (path, env) => {
+  const hooks = withLocalTaskBudget({ onReleaseUndispatched: () => {} }, env);
+  const fresh = intent("fresh");
+  await hooks.onReserve!(fresh);
+  await hooks.onReleaseUndispatched!(fresh);
+  await hooks.onReserve!(intent("previous"));
+  const duplicate = intent("previous");
+  await hooks.onReserve!(duplicate);
+  await hooks.onReleaseUndispatched!(duplicate);
+  const ledger = JSON.parse(await readFile(path, "utf8")) as LocalTaskLedger;
+  expect(ledger.entries[0]).toMatchObject({ state: "not_dispatched", charged: 0 });
+  expect(ledger.entries[1]!.state).toBe("reserved");
+}));
 test("blocks unapproved games and unknown models before underlying journal", () => fixture(async (_path,env) => {
   let calls = 0; const hooks = withLocalTaskBudget({onReserve:()=>{calls++;}},env);
   const other = intent("other"); other.coordinate.gameId = "outside";

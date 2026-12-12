@@ -8,6 +8,7 @@
  */
 
 import { and, eq, inArray } from "drizzle-orm";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import type { ProductionAudience } from "@influence/engine/production-moments";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { isCompletedGameAudioSettled } from "./audio-frontier.js";
@@ -178,7 +179,7 @@ export async function warmCompletedGameProjections(
 ): Promise<CompletedGameWarmCounts> {
   const counts = createEmptyCompletedGameWarmCounts();
   const { store } = options;
-  if (store.backend === "disabled" || game.status !== "completed" || Boolean(game.hiddenAt)) {
+  if (store.backend === "disabled" || game.status !== "completed" || Boolean(game.hiddenAt) || !isOrdinaryGameKind(game.gameKind)) {
     return counts;
   }
   const storeOptions = { store };
@@ -916,7 +917,7 @@ export async function warmTargetedCompletedGameViews(
   options: { store: PublicProjectionStore; bestEffort?: boolean },
 ): Promise<string[]> {
   const { store } = options;
-  if (store.backend === "disabled" || game.status !== "completed" || Boolean(game.hiddenAt)) {
+  if (store.backend === "disabled" || game.status !== "completed" || Boolean(game.hiddenAt) || !isOrdinaryGameKind(game.gameKind)) {
     return [];
   }
   const viewSet = new Set(views);

@@ -51,7 +51,7 @@ export async function launchExactGameWithOutcome(
   options.signal?.throwIfAborted();
   const { startGame, isGameRunning } = await import("./game-lifecycle.js");
   const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
-  if (!game || (game.gameKind !== "influence" && game.gameKind !== "werewolf")) {
+  if (!game || (game.gameKind !== "influence" && game.gameKind !== "werewolf" && game.gameKind !== "puzzler")) {
     if (options.allowInactiveNoop) return { outcome: "not_found" };
     throw new ChampionshipError("Game not found", 404);
   }
@@ -62,13 +62,14 @@ export async function launchExactGameWithOutcome(
   }
 
   let hadPriorProgressBeforeClaim = false;
-  if (game.gameKind === "werewolf") {
+  if (game.gameKind === "werewolf" || game.gameKind === "puzzler") {
+    const events = game.gameKind === "werewolf" ? schema.werewolfEvents : schema.puzzlerEvents;
     const [[latestEvent], [priorOwner]] = await Promise.all([
       db
-        .select({ sequence: schema.werewolfEvents.sequence })
-        .from(schema.werewolfEvents)
-        .where(eq(schema.werewolfEvents.gameId, gameId))
-        .orderBy(desc(schema.werewolfEvents.sequence))
+        .select({ sequence: events.sequence })
+        .from(events)
+        .where(eq(events.gameId, gameId))
+        .orderBy(desc(events.sequence))
         .limit(1),
       db
         .select({ id: schema.gameRunOwners.id })

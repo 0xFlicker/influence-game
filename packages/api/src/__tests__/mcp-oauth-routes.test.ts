@@ -1,5 +1,7 @@
 import { testUserIdForWallet } from "./rbac-fixtures.js";
-import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import type { editorLibrary, editorRecordings, editorPreview } from "../game-mcp/puzzler-editor";
+import { createMcpRoutes } from "../routes/mcp";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { and, eq, sql } from "drizzle-orm";
@@ -29,7 +31,7 @@ const NON_MCP_ADDRESS = "0xnomcp000000000000000000000000000000001";
 const MCP_OAUTH_DEFAULT_READ_SCOPE = "agents:read games:read";
 const MCP_OAUTH_FULL_USER_SCOPE = "agents:read agents:write games:read";
 const MCP_OAUTH_ALL_SCOPE = "agents:read agents:write games:read producer";
-const MCP_OAUTH_SUPPORTED_SCOPE = "agents:read agents:write games:read games:resume producer producer:edit producer:render producer:routing moderation:read moderation:write assets:manage producer:media";
+const MCP_OAUTH_SUPPORTED_SCOPE = "agents:read agents:write games:read games:resume producer producer:edit producer:render producer:routing moderation:read moderation:write assets:manage producer:media competitions:read competitions:edit competitions:run";
 const MCP_OAUTH_SCOPE = "producer";
 const REDIRECT_URI = "http://127.0.0.1:34789/oauth/callback";
 const DYNAMIC_REDIRECT_URI = "http://127.0.0.1:49281/codex/callback";
@@ -58,6 +60,7 @@ const PRODUCER_RESOURCE_URI = RESOURCE_URI;
 const DEPLOYED_RESOURCE_URI = "https://influence.example/mcp";
 const INTROSPECTION_SECRET = "test-introspection-secret";
 
+const previousWebBase = process.env.WEB_BASE_URL;
 beforeAll(() => {
   process.env.JWT_SECRET = "test-jwt-secret-mcp-oauth";
   process.env.ADMIN_ADDRESS = "0xadmin000000000000000000000000000000000001";
@@ -65,6 +68,7 @@ beforeAll(() => {
   process.env.MCP_OAUTH_RESOURCE_URI = RESOURCE_URI;
   process.env.WEB_BASE_URL = "http://localhost:3001";
 });
+afterAll(() => restoreOptionalEnv("WEB_BASE_URL", previousWebBase));
 
 describe("MCP OAuth routes", () => {
   let db: DrizzleDB;
@@ -87,7 +91,7 @@ describe("MCP OAuth routes", () => {
     expect(await jsonObject(protectedResource)).toMatchObject({
       resource: RESOURCE_URI,
       authorization_servers: ["http://127.0.0.1:3000"],
-      scopes_supported: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media"],
+      scopes_supported: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media", "competitions:read", "competitions:edit", "competitions:run"],
       bearer_methods_supported: ["header"],
       resource_name: "The House",
     });
@@ -96,7 +100,7 @@ describe("MCP OAuth routes", () => {
     expect(protectedResourceForPath.status).toBe(200);
     expect(await jsonObject(protectedResourceForPath)).toMatchObject({
       resource: RESOURCE_URI,
-      scopes_supported: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media"],
+      scopes_supported: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media", "competitions:read", "competitions:edit", "competitions:run"],
     });
 
     const producerProtectedResource = await app.request(
@@ -113,7 +117,7 @@ describe("MCP OAuth routes", () => {
       token_endpoint: "http://127.0.0.1:3000/api/oauth/mcp/token",
       revocation_endpoint: "http://127.0.0.1:3000/api/oauth/mcp/revoke",
       registration_endpoint: "http://127.0.0.1:3000/api/oauth/mcp/register",
-      scopes_supported: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media"],
+      scopes_supported: ["agents:read", "agents:write", "games:read", "games:resume", "producer", "producer:edit", "producer:render", "producer:routing", "moderation:read", "moderation:write", "assets:manage", "producer:media", "competitions:read", "competitions:edit", "competitions:run"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
@@ -2063,6 +2067,134 @@ describe("MCP OAuth routes", () => {
     expect(inactive.status).toBe(200);
     expect(await inactive.json()).toEqual({ active: false });
   });
+
+  test("Puzzlemaster consents to competition grants independently of Producer and loses them on revocation", async () => {
+    const { token } = await createUserSession(db, MCP_ADDRESS, "puzzlemaster");
+    const scope = "competitions:read competitions:edit";
+    const preview = await app.request("/api/oauth/mcp/authorize", {
+      method: "POST", headers: jsonAuthHeaders(token),
+      body: JSON.stringify(authorizeBody({ scope: `producer ${scope} competitions:run` })),
+    });
+    expect(preview.status).toBe(200);
+    expect(await jsonObject(preview)).toMatchObject({
+      hasProducerRole: false, defaultSelectedScopes: [],
+      blockedScopes: [expect.objectContaining({ scope: "producer" })],
+      grantableScopes: [
+        expect.objectContaining({ scope: "competitions:read" }),
+        expect.objectContaining({ scope: "competitions:edit", requiredScopes: ["competitions:read"] }),
+        expect.objectContaining({ scope: "competitions:run", requiredScopes: ["competitions:read"] }),
+      ],
+    });
+    const code = await authorizeCode(token, "competition-code", "competition-consent", { scope });
+    const exchange = await exchangeCode(code, "competition-code");
+    expect(exchange.status).toBe(200);
+    const grant = await jsonObject(exchange);
+    expect(grant.scope).toBe(scope);
+    expect(await jsonObject(await introspect(String(grant.access_token)))).toMatchObject({ active: true, scope });
+    const pending = await authorizeCode(token, "competition-pending", "pending", { scope });
+    await revokeRole(db, MCP_ADDRESS, "puzzlemaster");
+    expect(await jsonObject(await introspect(String(grant.access_token)))).toEqual({ active: false });
+    expect(await jsonObject(await exchangeCode(pending, "competition-pending"))).toMatchObject({ error: "invalid_grant" });
+    expect(await jsonObject(await refreshAccess(String(grant.refresh_token)))).toMatchObject({ error: "invalid_grant" });
+  });
+
+  test("Puzzlemaster reconnects with edit consent and takes feedback through preview, version publication and restore over HTTP MCP", async () => {
+    const { token, userId } = await createUserSession(db, MCP_ADDRESS, "puzzlemaster");
+    app.route("/", createMcpRoutes(db, { auditLogger: () => undefined }));
+    const register = async (scope: string) => {
+      const res = await app.request("/api/oauth/mcp/register", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_name: "Puzzler editor", redirect_uris: [DYNAMIC_REDIRECT_URI], scope }),
+      });
+      expect(res.status).toBe(201);
+      return String((await jsonObject(res)).client_id);
+    };
+    const grant = "competitions:read competitions:edit";
+    const oldId = await register("games:read");
+    const rejected = await app.request("/api/oauth/mcp/authorize", {
+      method: "POST", headers: jsonAuthHeaders(token),
+      body: JSON.stringify(authorizeBody({ clientId: oldId, redirectUri: DYNAMIC_REDIRECT_URI, scope: grant })),
+    });
+    expect(rejected.status).toBe(400);
+    expect(await jsonObject(rejected)).toMatchObject({ error: "invalid_scope" });
+    const clientId = await register(grant);
+    const obtain = async (scope: string) => {
+      const overrides = { clientId, redirectUri: DYNAMIC_REDIRECT_URI, scope };
+      const code = await authorizeCode(token, "puzzler-verifier", "edit-moment", overrides);
+      const exchange = await exchangeCode(code, "puzzler-verifier", overrides);
+      expect(exchange.status).toBe(200);
+      return String((await jsonObject(exchange)).access_token);
+    };
+    const reader = await obtain("competitions:read"), editor = await obtain(grant);
+    const { createRecordedGame, updatedDraft } = await import("./puzzler-presenter-fixture");
+    const { hostedTransport } = await import("./puzzler-codex-fixture");
+    const { runFeedbackJob } = await import("../services/puzzler/feedback");
+    const { source, draft } = await createRecordedGame(db, userId);
+    const rpc = (bearer: string, method: string, params?: object) => app.request("/mcp", {
+      method: "POST", headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const call = async (bearer: string, name: string, args: object) => {
+      const result = await rpc(bearer, "tools/call", { name, arguments: args });
+      expect(result.status).toBe(200);
+      return await result.json() as { result?: { isError?: boolean; structuredContent?: unknown }; error?: unknown };
+    };
+    const listed = await rpc(editor, "tools/list");
+    const names = (await listed.json() as { result: { tools: { name: string }[] } }).result.tools.map(t => t.name);
+    expect(names).toContain("submit_puzzler_feedback");
+    expect(names).not.toContain("list_trace_manifests");
+    const library = (await call(reader, "list_competition_library", {})).result?.structuredContent as Awaited<ReturnType<typeof editorLibrary>>;
+    const versionRef = library.versions[0]!.versionRef;
+    expect(versionRef.length).toBeLessThan(12);
+    const recordings = (await call(reader, "list_puzzler_recordings", { versionRef })).result?.structuredContent as Awaited<ReturnType<typeof editorRecordings>>;
+    const recordingRef = recordings.matches[0]!.recordingRef;
+    expect(recordings.matches[0]!.watchUrl).toMatch(/^http:\/\/localhost:3001\/games\/[^/]+\/replay$/);
+    expect(recordings.matches[0]!.resultsUrl).toEqual(recordings.matches[0]!.watchUrl.replace("/replay","/results"));
+    expect(recordingRef.length).toBeLessThan(12);
+    const target = { versionRef, recordingRef };
+    const feedback = { ...target, requestId: "first", momentId: source.moments[0]!.id, baseRevision: "original", feedback: "Show the token count." };
+    expect((await call(reader, "submit_puzzler_feedback", feedback)).error).toMatchObject({ message: "Unknown or unauthorized MCP tool" });
+    expect(await db.select().from(schema.puzzlerPresentationFeedback)).toHaveLength(0);
+    const originalFetch = globalThis.fetch;
+    const previousKey = process.env.OPENAI_API_KEY;
+    try {
+      process.env.OPENAI_API_KEY = "fixture";
+      const hosted = hostedTransport([updatedDraft(draft, "Token count")]);
+      globalThis.fetch = Object.assign(async (url: Request | URL | string, options?: RequestInit) =>
+        hosted.respond(url instanceof Request ? url : new Request(String(url), options)),
+        { preconnect: originalFetch.preconnect });
+      const submitted = (await call(editor, "submit_puzzler_feedback", feedback)).result?.structuredContent;
+      expect(submitted).toMatchObject({ status: "queued", momentId: feedback.momentId });
+      expect((await call(editor, "submit_puzzler_feedback", feedback)).result?.structuredContent).toEqual(submitted);
+      expect(await runFeedbackJob(db)).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      restoreOptionalEnv("OPENAI_API_KEY", previousKey);
+    }
+    expect((await call(reader, "list_puzzler_feedback", { versionRef })).result?.structuredContent).toMatchObject({ jobs: [{revisionId: "r1"}] });
+    const preview = async (revisionId: string) => {
+      const result = await call(reader, "preview_puzzler_presentation_revision", { ...target, revisionId, momentId: feedback.momentId });
+      const review = result.result?.structuredContent as Awaited<ReturnType<typeof editorPreview>>;
+      expect(review.status).toBe("ready");
+      if (review.status !== "ready") throw new Error("Expected an immutable preview");
+      return review;
+    };
+    const review = await preview("r1");
+    expect(review).toMatchObject({ publishedRevision: "original", revision: "r1", before: source.moments[0] });
+    expect(review.proposed.scene.title).toBe("Token count");
+    expect(review.previewUrl).toContain("http://localhost:3001/admin/puzzler/editor/");
+    expect(review.moments.filter(m => m.changed).map(m => m.id)).toContain(feedback.momentId);
+    const publish = { ...target, revisionId: "r1", review: review.review, expectedGeneration: review.generation };
+    expect((await call(reader, "publish_puzzler_presentation_revision", publish)).error).toMatchObject({ message: "Unknown or unauthorized MCP tool" });
+    const issue = async (args: object) => (await call(editor, "publish_puzzler_presentation_revision", args)).result;
+    expect((await issue(publish))?.structuredContent).toMatchObject({ active: "r1", generation: 1 });
+    expect((await issue({ ...publish, revisionId: "original" }))?.isError).toBe(true);
+    const restore = await preview("original");
+    expect((await issue({ ...publish, revisionId: "original", review: restore.review, expectedGeneration: 1 }))?.structuredContent)
+      .toMatchObject({ active: "original", generation: 2 });
+    await revokeRole(db, MCP_ADDRESS, "puzzlemaster");
+    expect((await rpc(editor, "tools/list")).status).toBe(401);
+  }, 30_000);
 
   async function authorizeCode(
     sessionToken: string,

@@ -271,6 +271,7 @@ function ConsentDetails({
     agents: preview.grantableScopes.filter((scope) => scope.group === "agents"),
     games: preview.grantableScopes.filter((scope) => scope.group === "games"),
     moderation: preview.grantableScopes.filter((scope) => scope.group === "moderation"),
+    competitions: preview.grantableScopes.filter((scope) => scope.group === "competitions"),
     assets: preview.grantableScopes.filter((scope) => scope.group === "assets"),
     developer: preview.grantableScopes.filter((scope) => scope.group === "developer"),
   }), [preview.grantableScopes]);
@@ -334,6 +335,10 @@ function ConsentDetails({
             disabled={submitting !== null}
             onToggle={toggleScope}
           />
+        )}
+        {grantableGroups.competitions.length > 0 && (
+          <ScopeGroup title="Puzzler" scopes={grantableGroups.competitions}
+            selectedSet={selectedSet} onToggle={toggleScope} disabled={submitting !== null} />
         )}
         {grantableGroups.assets.length > 0 && (
           <ScopeGroup title="Game images" scopes={grantableGroups.assets}

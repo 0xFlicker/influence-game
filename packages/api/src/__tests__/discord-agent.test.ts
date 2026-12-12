@@ -140,6 +140,23 @@ test("the verified owner sees only their games and private agent details while t
   }
 });
 
+test("Discord lists and resolves only games with a supported Discord reader", async () => {
+  const id = "puzzler-discord-boundary", slug = "wall-game";
+  await db.insert(schema.seasons).values({ id: "side-games", slug: "side-games", name: "Side games", status: "active" });
+  await db.insert(schema.games).values({
+    id, slug, seasonId: "side-games", gameKind: "puzzler", status: "completed", config: '{"puzzlerSdk":3,"visibility":"public"}',
+  });
+  await db.insert(schema.gamePlayers).values({ id: "puzzler-seat", userId: "bob", gameId: id, persona: "{}", agentConfig: "{}" });
+  await role("producer");
+  for (const session of [await grant("room"), await grant("dm", bob), await grant("dm")]) {
+    expect((await content(await tool(session, "list_games", {}))).games).toEqual([]);
+    expect((await content(await tool(session, "read_season", { season: "side-games" }))).publicGames).toEqual([]);
+    expect((await tool(session, "read_results", { game: id })).status).toBe(403);
+    expect((await tool(session, "read_game", { game: slug })).status).toBe(403);
+    expect(await contentForLink(session, "https://thehouse.game/games/" + slug)).toEqual({ status: "not_found" });
+  }
+});
+
 test("fresh explicit roles, link revocation and credential separation fence every tool", async () => {
   expect((await request("turn", turnBody("room"), "unauthorized")).status).toBe(401);
   expect((await request("turn", { ...turnBody("room"), channelId: dm })).status).toBe(403);

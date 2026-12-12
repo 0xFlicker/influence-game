@@ -187,10 +187,14 @@ async function settleText(path: string, record: ProviderAttemptRecord) {
 export function withLocalTaskBudget(base: ProviderExecutionHooks, env: NodeJS.ProcessEnv = process.env): ProviderExecutionHooks {
   const path = localTaskBudgetPath(env);
   if (!path) return base;
+  const newHolds = new WeakSet<ProviderAttemptIntent>();
   return { ...base,
     onReserve: async intent => {
       const created = await reserve(path, textReservation(intent));
-      try { await base.onReserve?.(intent); }
+      try {
+        await base.onReserve?.(intent);
+        if (created) newHolds.add(intent);
+      }
       catch (error) {
         // A pre-existing hold may describe an uncertain dispatch. Only this
         // invocation's new reservation is proven safe to release.
@@ -198,6 +202,12 @@ export function withLocalTaskBudget(base: ProviderExecutionHooks, env: NodeJS.Pr
         throw error;
       }
     },
+    ...(base.onReleaseUndispatched && {
+      onReleaseUndispatched: async (intent: ProviderAttemptIntent) => {
+        await base.onReleaseUndispatched!(intent);
+        if (newHolds.delete(intent)) await rejectAdmission(path, intent.attemptId);
+      },
+    }),
     onReserveContinuation: async continuation => {
       const extra = textReservation(continuation);
       const added = await reserveContinuation(path, continuation.round, extra);

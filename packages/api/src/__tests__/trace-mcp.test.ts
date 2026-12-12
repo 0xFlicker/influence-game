@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { schema } from "../db/index.js";
 import { PRIVATE_TRACE_EVIDENCE_TYPE } from "../services/private-trace-writer.js";
 import { createTraceMcpServer, TraceMcpJsonRpcServer } from "../trace-mcp/server.js";
-import type { PrivateTraceReadModel } from "../trace-mcp/read-model.js";
+import { PrivateTraceReadModel } from "../trace-mcp/read-model.js";
+import { eq } from "drizzle-orm";
 import { setupTestDB } from "./test-utils.js";
 import { insertGame, insertOwner } from "./durable-run-test-utils.js";
 
@@ -169,6 +170,28 @@ describe("Trace MCP JSON-RPC server", () => {
     expect((response?.result as { structuredContent?: unknown }).structuredContent).toEqual(
       parseToolContent(response?.result),
     );
+  });
+
+  test("trace discovery, inspection and direct manifest IDs exclude restricted games", async () => {
+    const db = await setupTestDB();
+    const ordinary = await insertGame(db, { slug: "ordinary" });
+    const gameId = await insertGame(db, { slug: "operator-only" });
+    await db.update(schema.games).set({ gameKind: "puzzler", createdAt: "2099-01-01" }).where(eq(schema.games.id, gameId));
+    const manifestId = randomUUID();
+    await db.insert(schema.gameEvidenceManifests).values({
+      id: manifestId, gameId, ownerEpoch: await insertOwner(db, gameId),
+      evidenceType: PRIVATE_TRACE_EVIDENCE_TYPE, retentionClass: "debug",
+      accessScope: "producer_admin", redactionStatus: "active", metadata: {},
+      createdAt: "2026-08-19T12:00:00.000Z",
+    });
+    const model = new PrivateTraceReadModel(db);
+    expect((await model.listDurableRuns(1)).map(row => row.id)).toEqual([ordinary]);
+    for (const key of [gameId, "operator-only"]) {
+      expect(await model.resolveGameId(key)).toBeNull();
+      expect(await model.inspectDurableRun(key)).toBeNull();
+      expect(await model.listManifests(key)).toMatchObject({ totalCount: 0, manifests: [] });
+    }
+    expect(await model.readContent(manifestId)).toMatchObject({ ok: false, status: "not_found" });
   });
 
   test("local server paginates without a production JWT secret", async () => {

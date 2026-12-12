@@ -6,18 +6,21 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Nav } from "@/components/nav";
 import { useAuth, AUTH_GENERATION_KEY } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
+import { usePuzzlerAccess } from "@/hooks/use-puzzler-access";
 import { ADMIN_ENTRIES, adminRoute, permitsAdminEntry, type AdminArea } from "./admin-sections";
 import { AdminSessionProvider, useAdminSession } from "./admin-session";
 
 const areas: AdminArea[] = ["Games", "Production", "Operations", "People"];
 export function AdminShell({ children }: { children: React.ReactNode }) {
-  const auth = useAuth(), access = usePermissions(), path = usePathname();
+  const auth = useAuth(), path = usePathname(), puzzler = usePuzzlerAccess();
+  const access = { ...usePermissions(), puzzlerAllowed: puzzler.allowed };
   const links = ADMIN_ENTRIES.filter(entry => permitsAdminEntry(entry, access));
   const route = adminRoute(path), area = route?.area ?? "Games";
   const productionWorkspace = /^\/admin\/production\/games\/[^/]+\/?$/.test(path);
   const generation = typeof window === "undefined" ? "initial" : window.localStorage.getItem(AUTH_GENERATION_KEY) ?? "initial";
   const scope = `${auth.account?.id ?? "guest"}:${generation}`;
-  const ready = auth.ready && !access.loading;
+  const checkingPuzzler = puzzler.pending && (route?.access === "competitions" || route?.access === "puzzler_studio");
+  const ready = auth.ready && !access.loading && !checkingPuzzler;
   return <div className="min-h-screen bg-[#08090b] text-white" data-admin-shell data-production-shell={productionWorkspace || undefined}>
     {!productionWorkspace && <><Nav />
     <div className="border-b border-white/10 bg-black/20">

@@ -29,12 +29,13 @@ export function adminTabLabel(tab: AdminTab): string {
 }
 
 
-export type AdminAccess = { permissions: readonly string[]; roles: readonly string[] };
+export type AdminAccess = { permissions: readonly string[]; roles: readonly string[]; puzzlerAllowed?: boolean };
 export type AdminArea = "Games" | "Production" | "Operations" | "People";
-export type AdminEntry = { label: string; href: string; area: AdminArea; access: "championship" | "admin" | "werewolf" | "producer" | "production" | "roles" | "view_admin" | "operator" | "invites" | "users" };
+export type AdminEntry = { label: string; href: string; area: AdminArea; access: "championship" | "admin" | "werewolf" | "competitions" | "puzzler_studio" | "producer" | "production" | "roles" | "view_admin" | "operator" | "invites" | "users" };
 export const ADMIN_ENTRIES: readonly AdminEntry[] = [
   { label: "Influence", href: "/admin/games", area: "Games", access: "admin" },
   { label: "Werewolf", href: "/admin/werewolf", area: "Games", access: "werewolf" },
+  { label: "Puzzler", href: "/admin/puzzler", area: "Games", access: "competitions" },
   { label: "Championships", href: "/admin/championships", area: "Games", access: "championship" },
   { label: "Seasons", href: "/admin/seasons", area: "Games", access: "view_admin" },
   { label: "Production", href: "/admin/production", area: "Production", access: "production" },
@@ -52,8 +53,11 @@ export const ADMIN_ENTRIES: readonly AdminEntry[] = [
 export function permitsAdminEntry(entry: Pick<AdminEntry, "access">, user: AdminAccess): boolean {
   const permission = (name: string) => user.permissions.includes(name);
   const producer = user.roles.some(role => role === "producer" || role === "sysop");
+  const competitions = user.puzzlerAllowed === true && permission("manage_competitions");
   switch (entry.access) {
     case "championship": return permission("manage_championships");
+    case "puzzler_studio": return producer && competitions;
+    case "competitions": return competitions;
     case "users": return permission("manage_roles") || user.roles.some(role => role === "admin" || role === "sysop");
     case "invites": return permission("manage_invites");
     case "operator": return user.roles.some(role => role === "admin" || role === "sysop");
@@ -66,6 +70,10 @@ export function permitsAdminEntry(entry: Pick<AdminEntry, "access">, user: Admin
   }
 }
 export function adminRoute(path: string): AdminEntry | undefined {
+  const [root, section, recording, ...rest] = path.split("/").filter(Boolean);
+  if (root === "admin" && section === "puzzler" && recording && !rest.length) {
+    return { label: "Puzzler Studio", href: path, area: "Production", access: "puzzler_studio" };
+  }
   return ADMIN_ENTRIES.filter(entry => path === entry.href || path.startsWith(`${entry.href}/`)).sort((a,b)=>b.href.length-a.href.length)[0];
 }
 export function adminLanding(user: AdminAccess): string | null {

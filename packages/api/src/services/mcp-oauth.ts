@@ -1,3 +1,4 @@
+import { canAccessPuzzler } from "./puzzler/access.js";
 import { hasModerationAccess } from "./moderation-intake.js";
 import { hasRetrospectiveRecoveryAccess } from "./retrospective-recovery-policy.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -25,6 +26,7 @@ import {
   parseMcpOAuthScopeSet,
   scopeSetFromArray,
   type McpOAuthScope,
+  type McpOAuthScopeGroup,
 } from "./mcp-scope-policy.js";
 
 export type { McpOAuthScope } from "./mcp-scope-policy.js";
@@ -107,7 +109,7 @@ export interface McpOAuthScopePreview {
   scope: McpOAuthScope;
   label: string;
   description: string;
-  group: "agents" | "games" | "developer" | "moderation" | "assets";
+  group: McpOAuthScopeGroup;
   requiredScopes: McpOAuthScope[];
 }
 
@@ -228,14 +230,17 @@ export function isCanonicalMcpResourceUri(resourceUri: string): boolean {
   return mcpResourceUrisMatch(normalized, getMcpOAuthResourceUri());
 }
 
-export function getMcpOAuthAuthorizationEndpoint(): string {
+export function getMcpWebBaseUrl(): string {
   const webBase = requiredString(process.env.WEB_BASE_URL);
 
   if (!webBase) {
     throw new Error("WEB_BASE_URL is not configured");
   }
-  const normalizedWebBase = normalizeWebBaseUrl(webBase);
-  return new URL("/oauth/mcp/authorize", normalizedWebBase).toString();
+  return normalizeWebBaseUrl(webBase);
+}
+
+export function getMcpOAuthAuthorizationEndpoint(): string {
+  return new URL("/oauth/mcp/authorize", getMcpWebBaseUrl()).toString();
 }
 
 export function getMcpOAuthTokenEndpoint(): string {
@@ -368,6 +373,7 @@ export async function authorizeMcpOAuth(
 
   const hasProducerRole = await hasCurrentProducerRole(db, user);
   const preview = scopeGrantPreview(parsed.request.requestedScopes, hasProducerRole, await hasModerationAccess(db, user.id), {
+    manage_competitions: await canAccessPuzzler(db, user.id),
     manage_game_assets: await hasGameAssetPermission(db, user), resume_game_retrospective: await hasRetrospectiveRecoveryAccess(db, user.id),
   });
   const defaultSelectedScope = normalizeMcpOAuthScopeSet(preview.defaultSelectedScopes);
@@ -635,6 +641,7 @@ export async function exchangeMcpOAuthCode(
     return invalidGrant("Game asset permission is no longer active", codeAudit);
   }
   if (codeScopes.scopes.has("games:resume") && !(await hasRetrospectiveRecoveryAccess(db, user.id))) return invalidGrant("Retrospective recovery permission is no longer active", codeAudit);
+  if (codeScopes.scopes.has("competitions:read") && !(await canAccessPuzzler(db, user.id))) return invalidGrant("Competition permission is no longer active", codeAudit);
 
   const shouldIssueRefreshToken = await clientAllowsMcpRefreshTokens(db, codeRow.clientId);
   const rawToken = generateOpaqueSecret();
@@ -791,6 +798,7 @@ async function refreshMcpOAuthAccessToken(
     return invalidGrant("Game asset permission is no longer active", audit);
   }
   if (tokenScopes.scopes.has("games:resume") && !(await hasRetrospectiveRecoveryAccess(db, user.id))) return invalidGrant("Retrospective recovery permission is no longer active", audit);
+  if (tokenScopes.scopes.has("competitions:read") && !(await canAccessPuzzler(db, user.id))) return invalidGrant("Competition permission is no longer active", audit);
 
   const rawAccessToken = generateOpaqueSecret();
   const rawRefreshToken = generateOpaqueSecret();
@@ -1004,6 +1012,7 @@ export async function introspectMcpAccessToken(
     return { active: false };
   }
   if (tokenScopes.scopes.has("games:resume") && !(await hasRetrospectiveRecoveryAccess(db, user.id))) return { active: false };
+  if (tokenScopes.scopes.has("competitions:read") && !(await canAccessPuzzler(db, user.id))) return { active: false };
 
   await db
     .update(schema.mcpOauthAccessTokens)
@@ -1393,7 +1402,7 @@ function scopeGrantPreview(
   requestedScopes: ReadonlySet<McpOAuthScope>,
   hasProducerRole: boolean,
   hasModeratorRole: boolean,
-  permissions: { manage_game_assets: boolean; resume_game_retrospective: boolean },
+  permissions: Record<NonNullable<(typeof MCP_OAUTH_SCOPE_DEFINITIONS)[McpOAuthScope]["requiredPermission"]>, boolean>,
 ): ScopeGrantPreview {
   const requested = mcpOAuthScopesToArray(requestedScopes);
   const grantableScopes: McpOAuthScope[] = [];
@@ -1401,7 +1410,12 @@ function scopeGrantPreview(
   for (const scope of requested) {
     const definition = MCP_OAUTH_SCOPE_DEFINITIONS[scope];
     if (definition.requiredPermission && !permissions[definition.requiredPermission]) {
-      blockedScopes.push({ scope, reason: definition.requiredPermission === "manage_game_assets" ? "game asset management permission required" : "retrospective recovery permission required" });
+      const reasons = {
+        manage_game_assets: "game asset management permission required",
+        manage_competitions: "competition management permission required",
+        resume_game_retrospective: "retrospective recovery permission required",
+      };
+      blockedScopes.push({ scope, reason: reasons[definition.requiredPermission] });
       continue;
     }
     if (definition.requiredRole === "moderator" && !hasModeratorRole) { blockedScopes.push({ scope, reason: "moderator access required" }); continue; }

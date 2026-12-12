@@ -710,6 +710,7 @@ export {
   compileProviderNormalizer,
   exactStructuredOutputRegistry,
   validateExactStructuredValue,
+  parseStructuredDocument,
 } from "./structured-output";
 export type {
   ExactStructuredOutputArtifact,
@@ -720,6 +721,7 @@ export type {
 } from "./structured-output";
 export type {
   LlmProviderAdapter,
+  ModelAssistantContinuation,
   ModelInvocation,
   ModelInvocationMessage,
   ModelInvocationResult,
@@ -745,6 +747,8 @@ export type {
   ProviderAttemptIntent,
   ProviderAttemptOutcome,
   ProviderAttemptRecord,
+  ProviderCapturedResponse,
+  ProviderPendingValidation,
   LengthFeedback,
   ProviderAttemptUsageFacts,
   ProviderAttemptCheckpoint,

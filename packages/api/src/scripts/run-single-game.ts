@@ -552,6 +552,7 @@ export async function runSingleGameWorker(
     const [initialRow] = await db
       .select({
         status: schema.games.status,
+        gameKind: schema.games.gameKind,
       })
       .from(schema.games)
       .where(eq(schema.games.id, gameId));
@@ -568,7 +569,9 @@ export async function runSingleGameWorker(
       return { gameId, finalStatus: initialRow.status, providerRetryReadyAt: null };
     }
 
-    const initialPublicationCursor = await getDueGamePublicationHead(db, gameId);
+    // Puzzler uses its accepted event journal and operator-scoped scene source.
+    const usesPublications = initialRow.gameKind !== "puzzler";
+    const initialPublicationCursor = usesPublications ? await getDueGamePublicationHead(db, gameId) : 0;
 
     let launchResult: ExactLocalLaunchResult;
     try {
@@ -634,8 +637,11 @@ export async function runSingleGameWorker(
     }
 
     if (launchResult.outcome === "adopted" || launchResult.outcome === "already_running") {
+      // The Puzzler controller also serves the local worker. Its heartbeat
+      // stops before the post-result Watch warmup closes out this task.
       if (
-        launchResult.outcome === "adopted"
+        initialRow.gameKind !== "puzzler"
+        && launchResult.outcome === "adopted"
         && launchResult.ownerEpoch
         && process.env.HOUSE_EXECUTION_PLATFORM?.trim() === "aws-fargate"
       ) {
@@ -654,7 +660,7 @@ export async function runSingleGameWorker(
         fargateLeaseTimer.unref();
       }
 
-      if (isGameRunning(gameId)) {
+      if (usesPublications && isGameRunning(gameId)) {
         publicationPusher = await startSingleGamePublicationPusher(db, gameId, {
           initialCursor: initialPublicationCursor,
         });
@@ -662,7 +668,7 @@ export async function runSingleGameWorker(
       }
 
       if (
-        launchResult.outcome === "adopted"
+        usesPublications && launchResult.outcome === "adopted"
         && (launchResult.adoptedExistingProgress || initialPublicationCursor > 0)
       ) {
         await activeCloudWsHooks()
@@ -777,7 +783,7 @@ export async function runSingleGameWorker(
 
     if (
       (launchResult.outcome === "adopted" || launchResult.outcome === "already_running")
-      && finalRow?.status === "completed"
+      && finalRow?.status === "completed" && finalRow.gameKind !== "puzzler"
     ) {
       await enqueueAsyncJobIfConfigured("house_cut", gameId).catch(() => false);
       if (configuredDiscordAnnouncementChannel()) {

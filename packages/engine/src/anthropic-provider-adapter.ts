@@ -113,10 +113,12 @@ export class AnthropicProviderAdapter implements LlmProviderAdapter {
         });
         continue;
       }
-      messages.push({ role: "assistant", content: message.content ?? "" });
+      const continuation = message.continuation;
+      messages.push({ role: "assistant", content: continuation?.transport === "anthropic.messages" && continuation.model === runtime.modelId
+        ? continuation.blocks : message.content ?? "" });
     }
     if (!messages.length || messages.at(-1)?.role !== "user") throw new Error("Anthropic requires a final user turn; assistant prefilling is unsupported");
-    const codec = invocation.result.kind === "structured" ? compileAnthropicOutputSchema(invocation.result.artifact.providerSchema) : undefined;
+    const codec = invocation.result.kind === "structured" ? compileAnthropicOutputSchema(invocation.result.artifact.providerSchema, invocation.result.fieldBounds) : undefined;
     const effort = runtime.reasoningPolicy === "action-policy" ? invocation.reasoning?.effort ?? "low" : runtime.reasoningPolicy;
     const maxTokens = resolveProviderOutputTokenLimit(invocation, runtime, native.thinking === "adaptive" ? effort : undefined);
     const safetyIdentifier = normalizeProviderSafetyId(invocation.safetyIdentifier ?? runtime.safetyIdentifier);

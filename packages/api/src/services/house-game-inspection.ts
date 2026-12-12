@@ -70,7 +70,7 @@ function continuations(c: HouseCursor, active: boolean) {
 }
 function paging(
   input: HouseInspectionInput,
-  game: HouseGame,
+  game: { id: string; gameKind: HouseCursor["gameKind"] },
   audience: HouseCursor["audience"],
   head: number[],
 ) {

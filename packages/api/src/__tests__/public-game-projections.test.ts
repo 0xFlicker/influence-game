@@ -44,7 +44,8 @@ import { createVisualReplayProductionRoutes } from "../routes/visual-replay-prod
 import { createWatchIntelligenceRoutes } from "../routes/watch-intelligence.js";
 import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
-import { warmIdlePublicNonCompletedGameProjections } from "../services/completed-game-projection-warmer.js";
+import { warmCompletedGameProjections, warmIdlePublicNonCompletedGameProjections, warmTargetedCompletedGameViews } from "../services/completed-game-projection-warmer.js";
+import { readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import {
@@ -320,7 +321,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       for (const kind of ["puzzler", "future"]) {
         const id = crypto.randomUUID();
         const slug = `restricted-${kind}`;
-        const config = JSON.stringify({ visibility: "public" });
+        const config = JSON.stringify({ visibility: "public", puzzlerSdk: 3 });
         await tx.execute(sql`INSERT INTO games (id, slug, game_kind, config, status, ended_at)
           VALUES (${id}, ${slug}, ${kind}, ${config}, 'completed', '2030-01-01T00:00:00Z')`);
         const code = kind === "puzzler" ? "C2kM9pQ3rT" : "F2kM9pQ3rT";
@@ -350,6 +351,14 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       // Limit the games backfill to stale-key invalidation in this fixture.
       await tx.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(inArray(schema.games.id, [GAME_UUID, WAITING_UUID]));
       const restricted = await tx.select().from(schema.games).where(sql`game_kind IN ('puzzler', 'future')`);
+      for (const game of restricted) {
+        const noReads = throwingDbProxy();
+        expect(await readGameCardCutoutSourceSignatures(noReads, game, ["p1"])).toEqual(new Map());
+        await warmCompletedGameProjections(noReads, game, { store });
+        expect(await warmTargetedCompletedGameViews(noReads, game, ["card-portraits"], { store })).toEqual([]);
+        await warmIdlePublicNonCompletedGameProjections(noReads, { ...game, status: "waiting" }, { store });
+      }
+      expect(store.keys()).toEqual([]);
       for (const game of restricted) {
         await store.put(PROJECTION_KEYS.completedGameEntry(game.slug), "{}");
         await store.put(PROJECTION_KEYS.completedGameIdIndex(game.id), "{}");

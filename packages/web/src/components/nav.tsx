@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { usePermissions } from "@/hooks/use-permissions";
+import { usePuzzlerAccess } from "@/hooks/use-puzzler-access";
 import { useAuth } from "@/hooks/use-auth";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { HOUSE_VENUE } from "@/lib/product-identity";
@@ -25,6 +26,11 @@ function CloseIcon() {
       <line x1="6" y1="6" x2="18" y2="18" />
     </svg>
   );
+}
+
+function PuzzlerLink({ onClick }: { onClick: () => void }) {
+  const { allowed } = usePuzzlerAccess();
+  return allowed ? <Link href="/admin/puzzler" className="influence-copy hover:text-text-primary transition-colors" onClick={onClick}>Puzzler</Link> : null;
 }
 
 export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu?: boolean; createAgentHref?: string }) {
@@ -78,6 +84,9 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
         <Link href="/admin" className="influence-copy hover:text-text-primary transition-colors" onClick={() => setMobileOpen(false)}>
           Admin
         </Link>
+      )}
+      {authenticated && !canAccessAdmin && hasPermission("manage_competitions") && (
+        <PuzzlerLink onClick={() => setMobileOpen(false)} />
       )}
       {authenticated && !canAccessAdmin && roles.includes("producer") && <Link href="/admin/production" className="influence-copy hover:text-text-primary transition-colors" onClick={() => setMobileOpen(false)}>Production</Link>}
 
