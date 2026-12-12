@@ -3,7 +3,7 @@ import { normalizeAudioPayload } from "@influence/engine/audio-delivery";
 import { testPayloadStore } from "../__tests__/payload-test-store.js";
 import { getProviderFailureDetail } from "./provider-failure-read-model.js";
 import { randomUUID } from "node:crypto";
-import { loadPayloads, storeFields, storeJson, setPayloadObjectStoreForTests } from "./payload-storage.js";
+import { loadPayloads, storeFields, storeJson, storeText, setPayloadObjectStoreForTests } from "./payload-storage.js";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { and, eq, sql } from "drizzle-orm";
 import {
@@ -20,6 +20,8 @@ import {
   type GameTurnIntentV1,
   type ProviderAttemptIntent,
   type ProviderAttemptRecord,
+  type ProviderCapturedResponse,
+  type ProviderCandidateValidation,
 } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
@@ -257,12 +259,158 @@ async function allocateAndReserve(
   await hooks.onReserve?.(intent);
 }
 
+async function preparePuzzlerCall(
+  db: DrizzleDB,
+  intent: ProviderAttemptIntent,
+) {
+  const { gameId, actor } = intent.coordinate;
+  if (!gameId) throw new Error("Puzzler call fixture requires a game ID");
+  const ownerId = randomUUID();
+  const digest = sha256StableJson({ gameId });
+  const plan = { queryCount: 0, actorId: actor.id, kind: "action" };
+  const inputHash = sha256StableJson(plan);
+  const slot = "original-slot";
+  await db.insert(schema.users).values({ id: ownerId });
+  await db.update(schema.games).set({ gameKind: "puzzler" }).where(eq(schema.games.id, gameId));
+  await db.insert(schema.competitions).values({ id: digest, ownerId, slug: gameId, title: "Retry fixture", specification: await storeText("Retry fixture") });
+  const body = await storeJson({});
+  await db.insert(schema.competitionVersions).values({ digest, competitionId: digest, version: 1, status: "candidate", manifest: body, files: body });
+  await db.insert(schema.puzzlerMatches).values({ gameId, ownerId, requestId: gameId, requestHash: digest, versionDigest: digest,
+    head: 29, headHash: digest, commissionHash: digest, status: "running", input: body, checkpoint: body });
+  await db.insert(schema.puzzlerTurns).values({ gameId, slot, baseHead: 29, inputHash, status: "prepared", plan: await storeJson(plan) });
+  const semantic = { version: 1, kind: "puzzler_action", packageDigest: digest, inputHash, slot, subcallOrdinal: 0 } as const;
+  intent.coordinate.action = "puzzler.action";
+  intent.coordinate.semantic = semantic;
+  return semantic;
+}
+
 describe("provider call journal", () => {
   let db: DrizzleDB;
 
   beforeEach(async () => {
     process.env.LINODE_PRIVATE_CONTENT_BUCKET = "private-content-bucket";
     db = await setupTestDB();
+  });
+
+  test.each(["puzzler", "puzzler_exhausted"] as const)("%s recovery retains cancellation evidence without spending an output allowance", async lane => {
+    const gameId = await insertGame(db), oldOwner = await insertOwner(db, gameId);
+    let ownerEpoch = oldOwner;
+    const base = makeIntent(gameId, ownerEpoch);
+    const limit = 3;
+    await preparePuzzlerCall(db, base);
+    const evidenceStorage = new FakeProviderEvidenceStorage();
+    let hooks = createApiProviderExecutionHooks(db, { gameId, ownerEpoch, evidenceStorage });
+    await allocateAndReserve(hooks, base);
+    await hooks.onTerminal!(makeRecord(base, { outcome: { kind: "cancellation", message: "Process shutdown", retryable: false }, disposition: "exhausted" }));
+    const [cancelled] = await db.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.gameId, gameId));
+    await db.update(schema.gameRunOwners).set({ status: "closed" }).where(eq(schema.gameRunOwners.ownerEpoch, oldOwner));
+    ownerEpoch = await insertOwner(db, gameId);
+    hooks = createApiProviderExecutionHooks(db, { gameId, ownerEpoch, evidenceStorage });
+    for (let ordinal = 2; ordinal <= limit; ordinal++) {
+      const invalid = { ...base, coordinate: { ...base.coordinate, ownerEpoch }, attemptOrdinal: ordinal, attemptId: `after-restart-${ordinal}` };
+      await allocateAndReserve(hooks, invalid);
+      await hooks.onTerminal!(makeRecord(invalid, { outcome: { kind: "malformed_output", message: "Own offered assets unavailable", retryable: true }, disposition: "retry_scheduled" }));
+    }
+    // Reconstruct the authority once more, preserving the original slot and all attempts.
+    hooks = createApiProviderExecutionHooks(db, { gameId, ownerEpoch, evidenceStorage });
+    const final = { ...base, coordinate: { ...base.coordinate, ownerEpoch }, attemptOrdinal: limit + 1, attemptId: "final-output" };
+    await allocateAndReserve(hooks, final);
+    if (lane === "puzzler_exhausted") {
+      await hooks.onTerminal!(makeRecord(final, { outcome: { kind: "malformed_output", message: "Unavailable game action", retryable: true }, disposition: "exhausted" }));
+      expect(await hooks.onReadAccepted!(final.coordinate)).toBeUndefined();
+      const [turn] = await db.select().from(schema.puzzlerTurns).where(eq(schema.puzzlerTurns.gameId, gameId));
+      const [match] = await db.select().from(schema.puzzlerMatches).where(eq(schema.puzzlerMatches.gameId, gameId));
+      expect(turn).toMatchObject({ slot: "original-slot", status: "prepared", evidence: null });
+      expect(match).toMatchObject({ head: 29, status: "running" });
+    } else {
+      await hooks.onTerminal!(makeRecord(final, { outcome: { kind: "usable" }, disposition: "accepted", acceptedValue: { decision: { kind: "pass" } } }));
+      expect(await hooks.onReadAccepted!(final.coordinate)).toMatchObject({ value: { decision: { kind: "pass" } }, attemptOrdinal: limit + 1 });
+    }
+    const attempts = await db.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.gameId, gameId)).orderBy(schema.providerCallAttempts.attemptOrdinal);
+    expect(attempts).toHaveLength(limit + 1);
+    expect(attempts[0]).toEqual(cancelled!);
+    expect(attempts.map(row => row.outcomeKind)).toEqual(["cancellation", ...Array.from({ length: limit - 1 }, () => "malformed_output"), lane === "puzzler_exhausted" ? "malformed_output" : "usable"]);
+    const next = { ...final, attemptOrdinal: limit + 2, attemptId: "beyond-output-budget" };
+    await hooks.onAllocateAttemptOrdinal!(next.coordinate);
+    await expect(hooks.onReserve!(next)).rejects.toThrow("exhausted");
+  });
+
+  test("captures a response before decode and recovers validation under a new owner without another provider dispatch", async () => {
+    const gameId = await insertGame(db), originalOwner = await insertOwner(db, gameId);
+    let ownerEpoch = originalOwner, dispatches = 0, unavailable = true;
+    const evidenceStorage = new FakeProviderEvidenceStorage();
+    const entry = {
+      catalogId: "katana:glm-5-2", maxAttempts: 3, preparedRequest: makeIntent(gameId, ownerEpoch).preparedRequest,
+      dispatch: async () => { dispatches++; return { target: "Maya", thinking: "Keep this private" }; },
+      captureResponse: (value: unknown) => value,
+      validate: (value: unknown): ProviderCandidateValidation<unknown> => ({ status: "usable", value }),
+      validateCapturedResponse: (value: unknown): ProviderCandidateValidation<unknown> => ({ status: "usable", value }),
+      validateSemantic: async (value: unknown): Promise<ProviderCandidateValidation<unknown>> => {
+        const [attempt] = await db.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.gameId, gameId));
+        expect(attempt?.status).toBe("pending_validation");
+        if (unavailable) throw new Error("sandbox unavailable");
+        return { status: "usable", value };
+      },
+      accounting: () => ({ usage: { promptTokens: 100, completionTokens: 20, totalTokens: 120 } }),
+    };
+    const run = () => new ProviderExecutionCoordinator({ hooks: createApiProviderExecutionHooks(db, { gameId, captureBeforeValidation: true, ownerEpoch, evidenceStorage }) })
+      .startCall(makeIntent(gameId, ownerEpoch).coordinate).executeManifest({ entries: [entry] });
+    await expect(run()).rejects.toThrow("sandbox unavailable");
+    const [captured] = await db.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.gameId, gameId));
+    expect(captured?.responseCapture?.storage).toBe("private-payload-v1");
+    expect(captured?.decodedCandidate?.storage).toBe("private-payload-v1");
+    expect(captured?.terminalHash).toBeNull();
+    await db.update(schema.gameRunOwners).set({ status: "closed" }).where(eq(schema.gameRunOwners.ownerEpoch, originalOwner));
+    ownerEpoch = await insertOwner(db, gameId);
+    unavailable = false;
+    expect((await run()).value).toEqual({ target: "Maya", thinking: "Keep this private" });
+    expect(dispatches).toBe(1);
+    const attempts = await db.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.gameId, gameId));
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ status: "terminal", ownerEpoch: originalOwner, validationOwnerEpoch: ownerEpoch, outcomeKind: "usable" });
+    expect((await run()).value).toEqual({ target: "Maya", thinking: "Keep this private" });
+    expect(dispatches).toBe(1);
+    const spending = await db.select().from(schema.gameProviderSpendEntries).where(eq(schema.gameProviderSpendEntries.gameId, gameId));
+    expect(spending).toHaveLength(1);
+  });
+
+  test("raw response and decoded candidate are immutable and stale validation claims cannot terminalize", async () => {
+    const gameId = await insertGame(db), ownerEpoch = await insertOwner(db, gameId);
+    const hooks = createApiProviderExecutionHooks(db, { gameId, captureBeforeValidation: true, ownerEpoch, evidenceStorage: new FakeProviderEvidenceStorage() });
+    const intent = makeIntent(gameId, ownerEpoch);
+    await allocateAndReserve(hooks, intent);
+    const capture: ProviderCapturedResponse = { remainingAttempts: 2, record: { ...intent, completedAt: "2026-08-23T00:00:10.000Z", latencyMs: 1000,
+      accounting: { usage: { promptTokens: 100, completionTokens: 20, totalTokens: 120 } }, rawResponse: { body: { target: "Maya" } } }, response: { target: "Maya" } };
+    await hooks.onCaptureResponse!(capture);
+    await hooks.onCaptureResponse!(capture);
+    await expect(hooks.onCaptureResponse!({ ...capture, response: { target: "other" } })).rejects.toThrow("immutable");
+    await expect(hooks.onAllocateAttemptOrdinal!(intent.coordinate)).rejects.toThrow("before another dispatch");
+    const first = (await hooks.onReadPending!(intent.coordinate))!;
+    const candidate: ProviderCandidateValidation<unknown> = { status: "usable", value: capture.response };
+    await hooks.onCaptureCandidate!(first, candidate);
+    const second = (await hooks.onReadPending!(intent.coordinate))!;
+    await expect(hooks.onCaptureCandidate!(first, candidate)).rejects.toThrow("claim lost");
+    await expect(hooks.onCaptureCandidate!(second, { status: "usable", value: { target: "other" } })).rejects.toThrow("immutable");
+    const terminal: ProviderAttemptRecord = { ...capture.record, outcome: { kind: "usable" }, disposition: "accepted", acceptedValue: capture.response,
+      validationClaim: { id: first.claimId, ownerEpoch, candidateHash: sha256StableJson(candidate) } };
+    await expect(hooks.onTerminal!(terminal)).rejects.toThrow("stale owner");
+    await hooks.onCaptureCandidate!(second, candidate);
+    await hooks.onTerminal!({ ...terminal, validationClaim: { ...terminal.validationClaim!, id: second.claimId } });
+    expect((await hooks.onReadAccepted!(intent.coordinate))?.value).toEqual({ target: "Maya" });
+  });
+
+  test("retains a late raw response after owner loss but only the current owner may validate it", async () => {
+    const gameId = await insertGame(db), oldOwner = await insertOwner(db, gameId);
+    const old = createApiProviderExecutionHooks(db, { gameId, captureBeforeValidation: true, ownerEpoch: oldOwner, evidenceStorage: new FakeProviderEvidenceStorage() });
+    const intent = makeIntent(gameId, oldOwner);
+    await allocateAndReserve(old, intent);
+    await db.update(schema.gameRunOwners).set({ status: "closed" }).where(eq(schema.gameRunOwners.ownerEpoch, oldOwner));
+    const current = await insertOwner(db, gameId);
+    const capture: ProviderCapturedResponse = { remainingAttempts: 2, record: { ...intent, completedAt: "2026-08-23T00:00:10.000Z", latencyMs: 1000, rawResponse: { body: "response" } }, response: { target: "Maya" } };
+    await old.onCaptureResponse!(capture);
+    await expect(old.onReadPending!(intent.coordinate)).rejects.toThrow();
+    const next = createApiProviderExecutionHooks(db, { gameId, captureBeforeValidation: true, ownerEpoch: current, evidenceStorage: new FakeProviderEvidenceStorage() });
+    expect((await next.onReadPending!({ ...intent.coordinate, ownerEpoch: current }))?.capture).toEqual(capture);
   });
 
 

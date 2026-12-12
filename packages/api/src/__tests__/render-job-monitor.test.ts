@@ -8,6 +8,7 @@ import {testPayloadStore} from "./payload-test-store";
 import {setPayloadObjectStoreForTests} from "../services/payload-storage";
 import {createRenderJob} from "../services/render-jobs";
 import {createRenderJobRoutes} from "../routes/render-jobs";
+import {readProductionRender} from "../game-mcp/render-contracts";
 import {createSessionToken,type AuthEnv} from "../middleware/auth";
 
 let db:DrizzleDB,app:Hono<AuthEnv>,token:string,ids:string[];
@@ -30,6 +31,26 @@ beforeEach(async()=> {
 afterEach(()=>{setPayloadObjectStoreForTests(testPayloadStore);if(oldSecret===undefined)delete process.env.JWT_SECRET;else process.env.JWT_SECRET=oldSecret;});
 type Page={jobs:Array<{id:string;state:string;requester:string;game:{id:string;slug:string;title:string}}>;summary:{total:number;matching:number;active:number;failed:number;succeeded:number};nextCursor:string|null};
 const request=(query="",bearer=token)=>app.request(`/api/admin/renders/jobs${query?`?${query}`:""}`,{headers:{Authorization:`Bearer ${bearer}`}});
+test("ordinary render inventory, downloads and actions skip jobs for unsupported game kinds",async()=> {
+  // Simulate a job retained from before the reader rollout.
+  const gameId="monitor-beta",jobId=ids[1]!;
+  await db.update(schema.games).set({gameKind:"puzzler"}).where(eq(schema.games.id,gameId));
+  const page=await (await request("limit=1")).json() as Page;
+  expect(page.jobs.map(j=>j.id)).toEqual([ids[0]!]);
+  expect(page.summary).toEqual({total:3,matching:3,active:1,failed:1,succeeded:0});
+  expect((await (await request(`gameId=${gameId}`)).json() as Page).summary.total).toBe(0);
+  for(const action of ["","/download","/cancel","/queue","/input-targets"]) {
+    const response=await app.request(`/api/admin/renders/${jobId}${action}`,{method:action?"POST":"GET",headers:{Authorization:`Bearer ${token}`}});
+    expect(response.status).toBe(404);
+  }
+  for(const name of ["get_production_render","get_production_render_download"] as const) {
+    expect(await readProductionRender(db,"monitor-producer",name,{jobId})).toMatchObject({structuredContent:{status:"unavailable"}});
+  }
+  const [row]=await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.id,jobId));
+  expect(row?.state).toBe("queued");
+  await expect(createRenderJob(db,{gameId,userId:null,requestKey:"unsupported",rendererDigest:`sha256:${"a".repeat(64)}`,
+    input:{version:1,workload:"trailer",gameId,renderVersion:2}})).rejects.toMatchObject({status:404});
+});
 test("monitor combines both workloads across games, sorts active first and never reads object bodies",async()=> {
   setPayloadObjectStoreForTests({putIfAbsent:async()=>{throw new Error("storage unavailable");},get:async()=>{throw new Error("storage unavailable");}});
   const response=await request();expect(response.status).toBe(200);expect(response.headers.get("Cache-Control")).toContain("no-store");

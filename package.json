@@ -8,6 +8,7 @@
     "packages/*"
   ],
   "scripts": {
+    "puzzler:pack": "bun packages/api/src/scripts/puzzler-pack.ts",
     "simulate:werewolf": "cd packages/engine && bun run simulate:werewolf",
     "simulate:werewolf:api": "cd packages/engine && bun run simulate:werewolf:api",
     "test": "bun run test:classification && bun run test:provider-free",

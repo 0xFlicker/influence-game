@@ -18,6 +18,7 @@ import { pauseRetrospectiveExecution } from "./game-retrospective-recovery.js";
 import { ContextSourceConflictError } from "@influence/engine";
 import { markDurableContextConflict } from "./durable-game-runner-store.js";
 import { abortAllWerewolf, abortWerewolf, activeWerewolfCount, isWerewolfRunning, startWerewolfRuntime, waitForWerewolfCompletion } from "./werewolf-runtime.js";
+import { isPuzzlerRunning, activePuzzlerCount, stopPuzzler, stopAllPuzzler, startPuzzlerRuntime, waitForPuzzlerCompletion } from "./puzzler/controller";
 import { VisualPreparationBlocked, pauseForVisualRepair } from "./visual-policy.js";
 import { createVisualGameRuntime } from "./visual-game-runtime.js";
 /**
@@ -235,14 +236,15 @@ const activeGames = new Map<string, ActiveGame>();
 const startingGames = new Set<string>();
 
 export function isGameRunning(gameId: string): boolean {
-  return startingGames.has(gameId) || activeGames.has(gameId) || isWerewolfRunning(gameId);
+  return startingGames.has(gameId) || activeGames.has(gameId) || isWerewolfRunning(gameId) || isPuzzlerRunning(gameId);
 }
 
 export function getActiveGameCount(): number {
-  return activeGames.size + startingGames.size + activeWerewolfCount();
+  return activeGames.size + startingGames.size + activeWerewolfCount() + activePuzzlerCount();
 }
 
 export function abortGame(gameId: string): boolean {
+  if (isPuzzlerRunning(gameId)) { stopPuzzler(gameId); return true; }
   if (abortWerewolf(gameId)) return true;
   const active = activeGames.get(gameId);
   if (!active) return false;
@@ -252,6 +254,7 @@ export function abortGame(gameId: string): boolean {
 
 /** Abort and await all active games — used by tests to prevent cross-file pollution. */
 export async function abortAllGames(): Promise<void> {
+  await stopAllPuzzler();
   await abortAllWerewolf();
   for (const game of activeGames.values()) {
     game.runner.abort();
@@ -262,8 +265,9 @@ export async function abortAllGames(): Promise<void> {
   await Promise.all(promises);
 }
 
-/** Await natural completion/deferral of a single running Influence or Werewolf game. */
+/** Await natural completion or deferral of a single running House game. */
 export async function waitForGameCompletion(gameId: string): Promise<void> {
+  if (isPuzzlerRunning(gameId)) return waitForPuzzlerCompletion(gameId);
   if (isWerewolfRunning(gameId)) {
     await waitForWerewolfCompletion(gameId);
     return;
@@ -736,11 +740,14 @@ async function startGameWithOwner(
     return { error: "Game must be in_progress to run" };
   }
 
+  if (game.gameKind === "puzzler") {
+    startPuzzlerRuntime(db, gameId, ownerEpoch);
+    return {};
+  }
   if (game.gameKind === "werewolf") {
     await startWerewolfRuntime(db, gameId, ownerEpoch);
     return {};
   }
-
   if (game.gameKind !== "influence") return { error: "Unsupported game kind" };
 
   // Load players

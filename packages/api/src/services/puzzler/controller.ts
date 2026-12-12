@@ -1,0 +1,71 @@
+import { and, eq } from "drizzle-orm";
+import { schema, type DrizzleDB } from "../../db";
+import { renewGameRunOwner } from "../game-ownership";
+import { readJson } from "../payload-storage";
+import { restoreCompetitionPackage } from "../competitions/package-storage";
+import { assertModelMatch } from "./journal";
+import { readPuzzlerSceneSource } from "./scene-source";
+import { interruptPuzzlerMatch } from "./failure";
+import { loadPackageMatch, preparePackageDecision, submitPackageDecision, verifyPackageHistory } from "./package-runtime";
+
+const running = new Map<string, { promise: Promise<void>; controller: AbortController }>();
+class PuzzlerShutdownError extends Error {}
+export function isPuzzlerRunning(gameId: string): boolean { return running.has(gameId); }
+export async function waitForPuzzlerCompletion(gameId: string): Promise<void> { await running.get(gameId)?.promise; }
+export function stopPuzzler(gameId: string): void { running.get(gameId)?.controller.abort(new Error("Puzzler execution stopped; current opportunity retained")); }
+export function activePuzzlerCount(): number { return running.size; }
+export async function stopAllPuzzler(): Promise<void> {
+  for (const entry of running.values()) entry.controller.abort(new PuzzlerShutdownError("Puzzler host shutdown; current opportunity retained"));
+  await Promise.allSettled([...running.values()].map(entry => entry.promise));
+}
+
+async function runPuzzlerMatch(db: DrizzleDB, gameId: string, ownerEpoch: string): Promise<void> {
+  const prior = running.get(gameId); if (prior) return prior.promise;
+  const controller = new AbortController();
+  const promise = execute(db, gameId, controller.signal, ownerEpoch);
+  running.set(gameId, { promise, controller });
+  try { await promise; } finally { running.delete(gameId); }
+}
+async function execute(db: DrizzleDB, gameId: string, signal: AbortSignal, epoch: string) {
+  let installed: Awaited<ReturnType<typeof restoreCompetitionPackage>> | undefined;
+  let leaseError: unknown;
+  const heartbeat = setInterval(() => { void renewGameRunOwner(db, gameId, epoch, { leaseMs: 120_000 }).catch(error => { leaseError = error; }); }, 20_000);
+  try {
+    const [game] = await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId));
+    const config = game && JSON.parse(game.config) as { puzzlerSdk?: number; executionPolicy?: string };
+    if (config?.puzzlerSdk !== 3 || config.executionPolicy !== "models") throw new Error("Puzzler requires a model execution policy");
+    const { row, input } = await loadPackageMatch(db, gameId);
+    assertModelMatch(input);
+    installed = await restoreCompetitionPackage(db, row.versionDigest, input.purpose);
+    const run = { db, gameId, epoch, input, artifact: installed, signal };
+    await verifyPackageHistory(run);
+    for (;;) {
+      signal.throwIfAborted(); if (leaseError) throw leaseError;
+      const plan = await preparePackageDecision(run);
+      if (!plan) break;
+      const [turn] = await db.select().from(schema.puzzlerTurns).where(and(eq(schema.puzzlerTurns.gameId, gameId), eq(schema.puzzlerTurns.slot, plan.slot)));
+      let candidate: unknown;
+      if (turn?.status === "captured" && turn.evidence) candidate = (await readJson(turn.evidence) as { candidate: unknown }).candidate;
+      else candidate = await (await import("./package-provider")).executePackageProviderDecision(run, plan);
+      signal.throwIfAborted(); if (leaseError) throw leaseError;
+      await submitPackageDecision(run, plan, candidate);
+    }
+    // The result closed the lease. A projection failure must not replay paid turns.
+    clearInterval(heartbeat);
+    if (signal.aborted) return;
+    try { await readPuzzlerSceneSource(db, gameId, { kind: "combined" }, installed); }
+    catch (error) { console.error("[puzzler] replay warmup failed, Watch will resume from the last stored page", { gameId, error }); }
+  } catch (error) {
+    const shutdown = signal.aborted && signal.reason instanceof PuzzlerShutdownError;
+    await interruptPuzzlerMatch(db, gameId, epoch, error, shutdown ? "shutdown" : "failure");
+    // Let the shared worker enqueue its continuation while the game remains in progress.
+    if (!shutdown) throw error;
+  } finally {
+    clearInterval(heartbeat);
+    await installed?.dispose();
+  }
+}
+
+export function startPuzzlerRuntime(db: DrizzleDB, gameId: string, ownerEpoch: string): void {
+  void runPuzzlerMatch(db, gameId, ownerEpoch).catch(error => console.error("[puzzler] adopted run interrupted", error));
+}

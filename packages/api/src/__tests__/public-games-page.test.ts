@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
 import { schema } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
+import { createGameRoutes } from "../routes/games";
 import { createPublicGamesPageRoutes } from "../routes/public-games-page.js";
 import { encodePublicGamesCursor, decodePublicGamesCursor, type PublicGamesFilter } from "../services/public-games-page.js";
 import { inspectReleaseMigrationFiles } from "../db/migrate.js";
@@ -145,5 +146,24 @@ test("both game types can page past the old hundred-game limit", async () => {
     } while (cursor && requests < 20);
     expect(cursor).toBeNull(); expect(ids).toHaveLength(125); expect(new Set(ids).size).toBe(125);
     expect(requests).toBe(7);
+  }
+});
+
+test("the signed-out shelf, search and recent games exclude even previously public Puzzler rows", async () => {
+  const db = await setupTestDB(), app = createPublicGamesPageRoutes(db);
+  const gameId = "test-puzzler";
+  await db.insert(schema.games).values({ id: gameId, slug: gameId, gameKind: "puzzler", config: "{}", createdAt: "2026-12-02T11:00:00Z" });
+  expect((await app.request("/api/public-games/page?kind=puzzler")).status).toBe(400);
+  expect((await app.request("/api/puzzler-search")).status).toBe(404);
+  for (const config of [JSON.stringify({ visibility: "public", puzzlerSdk: 3 }), "{}", "{broken"]) {
+    await db.update(schema.games).set({ config, hiddenAt: null, status: "completed", endedAt: "2026-12-02T12:00:00Z" })
+      .where(eq(schema.games.id, gameId));
+    for (const query of ["?category=custom", ""]) {
+      const response = await app.request(`/api/public-games/page${query}`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ items: [], nextCursor: null });
+    }
+    const home = await createGameRoutes(db).request("/api/games/recently-finished");
+    expect(await home.json()).toEqual([]);
   }
 });

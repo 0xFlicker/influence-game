@@ -52,11 +52,24 @@ export interface ModelInvocationMessage {
   name?: string;
   toolCallId?: string;
   toolCalls?: readonly ModelInvocationToolCall[];
+  /** Validated assistant items from this same model route's immutable response capture. */
+  continuation?: ModelAssistantContinuation;
   /** Preserved native assistant payload for lossless intra-turn tool continuation. */
   nativeAssistantTurn?: ProviderNativeAssistantTurn;
   /** Preserved reasoning text for OpenAI-compatible chat_completions tool continuation. */
   reasoningContent?: string;
 }
+
+type ResponsesAssistantItem =
+  | { type: "reasoning"; id?: string; summary: unknown[]; encrypted_content: string }
+  | { type: "message"; role: "assistant"; content: { type: "output_text"; text: string }[] };
+type MessagesAssistantBlock = { type: "thinking"; thinking: string; signature: string }
+  | { type: "redacted_thinking"; data: string }
+  | { type: "text"; text: string };
+
+export type ModelAssistantContinuation =
+  | { transport: "openai.responses" | "xai.responses" | "meta-muse.responses"; model: string; items: ResponsesAssistantItem[] }
+  | { transport: "anthropic.messages"; model: string; blocks: MessagesAssistantBlock[] };
 
 export interface ModelInvocationImage {
   /** Trusted asset URL or an inline image data URL; never model-authored. */
@@ -82,6 +95,8 @@ export type ModelInvocationResult<TStructuredValue = unknown> =
   | {
       kind: "structured";
       artifact: ExactStructuredOutputArtifact<TStructuredValue>;
+      /** Permit provider grammar adaptations that keep full host validation. */
+      fieldBounds?: "host-validated";
     };
 
 /** Provider-neutral request for exposing a bounded reasoning summary. */
@@ -100,6 +115,8 @@ export interface ModelInvocation<TStructuredValue = unknown> {
   compactionCharacter?: { personality: string; backstory: string; strategy: string; currentStrategy?: string };
   result: ModelInvocationResult<TStructuredValue>;
   outputTokenLimit: number;
+  /** Use itemized native input on the first call of an append-only decision. */
+  appendOnly?: boolean;
   reasoning?: {
     effort?: ModelReasoningEffort;
     summary?: ModelReasoningSummaryMode;

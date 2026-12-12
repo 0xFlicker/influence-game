@@ -1,0 +1,168 @@
+import { competitionRosterBounds } from "@influence/engine/competitions/manifest";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { schema, type DrizzleDB } from "../../db";
+import { assertCompetitionOperator } from "./access";
+import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
+import { houseCommissionSchema, type HouseCommission } from "@influence/engine/competitions/result";
+import { validateCommission } from "@influence/engine/competitions/result";
+import { createLlmClientFromEnv, resolveProviderManifest, type ResolvedProviderManifestEntry } from "@influence/engine";
+import { packageDigest } from "@influence/engine/competitions/package-integrity";
+import type { CompetitionManifest } from "@influence/engine/competitions/manifest";
+import { eligibleAgentContent } from "../agent-content-eligibility";
+import { isHouseModelCutoffActive, isModelRetired, modelRouteMetadata } from "@influence/engine/model-route-metadata";
+import { readModelLifecycle } from "../model-lifecycle-settings";
+import { readJson } from "../payload-storage";
+import { currentRulesCheck, requireRulesCheck } from "../competitions/qualification/version-checks";
+import { restoreCompetitionPackage } from "../competitions/package-storage";
+import { assertModelMatch, PuzzlerError, type PuzzlerSeat } from "./journal";
+import { withCloudGameLaunch } from "../cloud-job-dispatcher";
+import { checkGameStartAdmissionInTransaction } from "../deployment-admission";
+import { createPackageMatch, loadPackageMatch, sceneManifest } from "./package-runtime";
+import { readPuzzlerSceneView } from "./scene-source";
+
+const id = { type: "string", minLength: 1, maxLength: 200 };
+export const createPuzzlerInputSchema = objectSchema({ requestId: id, versionDigest: id, seed: id, commission: houseCommissionSchema,
+  seats: { type: "array", ...competitionRosterBounds, items: objectSchema({ id, name: id, model: id, agentProfileId: id }) },
+  maxProviderCostUsd: { type: "number", exclusiveMinimum: 0 }, qualification: { type: "boolean" },
+}, ["qualification"]);
+export const runPuzzlerInputSchema = objectSchema({ policy: { const: "models" } });
+export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ id: string; name: string; model: string; agentProfileId: string }>; maxProviderCostUsd: number; qualification?: boolean }
+export function decodePuzzlerRequest<T>(schema: object, value: unknown, label: string): T {
+  try { return validateValue<T>(schema, value, label); }
+  catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : `Invalid ${label}`, 400); }
+}
+/** Audience scopes the projection only. All scopes require the same current operator permission. */
+export type PuzzlerReadAudience = "combined" | "public" | "operator";
+/** For authenticated operator routes. */
+export async function resolvePuzzlerGame(db: DrizzleDB, key: string) {
+  const [game] = await db.select().from(schema.games).where(and(eq(schema.games.gameKind, "puzzler"), or(eq(schema.games.id, key), eq(schema.games.slug, key))));
+  if (!game) throw new PuzzlerError("Puzzler match not found", 404);
+  return game;
+}
+/** Operational coordinates belong to the explicit operator read, not the movie picture. */
+export async function readPuzzlerAudienceView(db: DrizzleDB, gameId: string, audience: PuzzlerReadAudience, sequence?: number): Promise<Omit<Awaited<ReturnType<typeof readPuzzlerSceneView>>, "source" | "head"> & { source?: number; head?: number }> {
+  if (sequence !== undefined && (audience !== "operator" || !Number.isSafeInteger(sequence) || sequence < 1)) throw new PuzzlerError("Use the audience-scoped replay source for historical moments", 400);
+  const { source, head, ...view } = await readPuzzlerSceneView(db, gameId, { kind: audience }, sequence);
+  return audience === "operator" ? { ...view, source, head } : view;
+}
+export async function listCompetitionLibrary(db: DrizzleDB, digestPrefix?: string) {
+  const rows = await db.select({ digest: schema.competitionVersions.digest, competitionId: schema.competitions.id, title: schema.competitions.title, version: schema.competitionVersions.version, status: schema.competitionVersions.status, manifest: schema.competitionVersions.manifest,
+    qualification: schema.competitionVersions.qualification, portableSourceDigest: schema.competitionVersions.portableSourceDigest }).from(schema.competitionVersions)
+    .innerJoin(schema.competitions, eq(schema.competitions.id, schema.competitionVersions.competitionId))
+    .where(digestPrefix ? sql`starts_with(${schema.competitionVersions.digest}, ${digestPrefix})` : undefined);
+  const versions = await Promise.all(rows.map(async ({ manifest: reference, qualification, portableSourceDigest, ...row }) => {
+    const saved = await readJson(reference) as CompetitionManifest;
+    if (saved.sdkVersion !== "3") return null;
+    const manifest = sceneManifest(saved);
+    if (packageDigest(manifest) !== row.digest) throw new Error("Competition library manifest identity mismatch");
+    const { criteriaId, tiePolicyId, seatCount } = manifest.game;
+    const check = await currentRulesCheck({ ...row, qualification, portableSourceDigest });
+    return { ...row, title: manifest.title, playerCount: seatCount, criteriaId, tiePolicyId,
+      checked: row.status === "qualified" || !!check, checkedOutcome: check?.commission.outcome ?? null };
+  }));
+  return { versions: versions.filter(row => row !== null) };
+}
+/** Recover an accepted create before rereading mutable profile/catalog state.
+ * Compare caller-owned choices, then bind the seed-derived setup and commission
+ * to the original input without replacing any frozen profile content. */
+async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, input: CreatePuzzlerInput): Promise<{ gameId: string } | null> {
+  const [previous] = await db.select({ gameId: schema.puzzlerMatches.gameId }).from(schema.puzzlerMatches)
+    .where(and(eq(schema.puzzlerMatches.ownerId, ownerId), eq(schema.puzzlerMatches.requestId, input.requestId)));
+  if (!previous) return null;
+  const { row, input: frozen } = await loadPackageMatch(db, previous.gameId);
+  const choices = (seats: Pick<PuzzlerSeat, "id" | "model" | "agentProfileId">[]) => seats.map(({ id, model, agentProfileId }) => ({ id, model, agentProfileId }));
+  if (canonicalDigest(choices(input.seats)) !== canonicalDigest(choices(frozen.seats))) throw new PuzzlerError("Request ID has different frozen inputs");
+  const roster = input.seats.map(seat => seat.id);
+  const initialize = { ...frozen.initialize, roster, seed: input.seed, commission: input.commission };
+  const retryInput = { ...frozen, initialize, purpose: input.qualification ? "qualification" : "play", maxProviderCostUsd: input.maxProviderCostUsd };
+  if (canonicalDigest({ versionDigest: input.versionDigest, input: retryInput }) !== row.requestHash) throw new PuzzlerError("Request ID has different frozen inputs");
+  return { gameId: previous.gameId };
+}
+
+/** Freeze the current published profile and the operator’s chosen model for each seat. */
+export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, value: unknown) {
+  await assertCompetitionOperator(db, ownerId);
+  const input = decodePuzzlerRequest<CreatePuzzlerInput>(createPuzzlerInputSchema, value, "Puzzler creation input");
+  if (!Number.isFinite(input.maxProviderCostUsd)) throw new PuzzlerError("Puzzler needs a finite provider allowance", 400);
+  const existing = await existingOperatorPuzzlerMatch(db, ownerId, input);
+  if (existing) return existing;
+  const profileIds = input.seats.map(seat => seat.agentProfileId);
+  if (new Set(profileIds).size !== profileIds.length) throw new PuzzlerError("Pick a different agent for each seat", 400);
+  try { validateCommission(input.commission, input.seats.map(seat => seat.id)); }
+  catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : "Invalid House commission", 400); }
+  const check = input.qualification ? await requireRulesCheck(db, input.versionDigest, input.commission) : null;
+  const [profiles, { cutoffs }] = await Promise.all([
+    db.select().from(schema.agentProfiles).where(and(eq(schema.agentProfiles.userId, ownerId),
+      inArray(schema.agentProfiles.id, profileIds), eligibleAgentContent())),
+    readModelLifecycle(db),
+  ]);
+  const routes = new Map<string, ResolvedProviderManifestEntry>();
+  const seats: PuzzlerSeat[] = input.seats.map(seat => {
+    const profile = profiles.find(item => item.id === seat.agentProfileId);
+    if (!profile) throw new PuzzlerError("Choose one of your published agents for each seat", 400);
+    let providerRoute = routes.get(seat.model);
+    if (!providerRoute) {
+      try { providerRoute = resolveProviderManifest([{ catalogId: seat.model }])[0]; }
+      catch { throw new PuzzlerError(`Seat ${seat.id} must select an available catalog model`, 400); }
+      const metadata = modelRouteMetadata(seat.model);
+      if (!providerRoute || seat.model !== providerRoute.catalogId || !providerRoute.model.capabilities.supportsStructuredOutput
+        || !metadata.rateCard || isModelRetired(metadata.documented)
+        || isHouseModelCutoffActive(cutoffs[seat.model]) || !createLlmClientFromEnv(process.env, { providerProfileId: providerRoute.providerProfile.id, coordinated: true })) {
+        throw new PuzzlerError(`Seat ${seat.id} needs a configured model with structured output and known pricing`, 400);
+      }
+      routes.set(seat.model, providerRoute);
+    }
+    const { name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, personality, backstory, performanceInstructions, gender } = profile;
+    return { ...seat, ownerId: profile.userId, name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, providerRoute,
+      character: { name, personality, backstory: backstory ?? "", performanceInstructions, gender } };
+  });
+  const roster = seats.map(seat => seat.id);
+  const purpose = input.qualification ? "qualification" : "play";
+  const artifact = await restoreCompetitionPackage(db, input.versionDigest, purpose);
+  try {
+    const { game } = sceneManifest(artifact.manifest);
+    const expectedSeats = game.seatCount;
+    if (roster.length !== expectedSeats) throw new PuzzlerError(`This package requires ${expectedSeats} seats`, 400);
+    const initialize = { roster, seed: input.seed, config: game.config, commission: input.commission };
+    const gameId = await createPackageMatch(db, ownerId, input.requestId, artifact, { sdk: 3, purpose, initialize, seats, maxProviderCostUsd: input.maxProviderCostUsd, ...(check && { checkDigest: check.reference.sha256 }) });
+    return { gameId };
+  } catch (error) {
+    // Another identical create may have frozen a profile before it changed while
+    // this request was hydrating. Adopt that winner under the same input checks.
+    if (error instanceof PuzzlerError && error.status === 409) {
+      const accepted = await existingOperatorPuzzlerMatch(db, ownerId, input);
+      if (accepted) return accepted;
+    }
+    throw error;
+  } finally { await artifact.dispose(); }
+}
+export async function startOperatorPuzzlerMatch(db: DrizzleDB, gameId: string, policy: "models", actor: string) {
+  await assertCompetitionOperator(db, actor);
+  if (policy !== "models") throw new PuzzlerError("Puzzler requires a model execution policy", 400);
+  const { row, input } = await loadPackageMatch(db, gameId);
+  assertModelMatch(input);
+  // A queued playtest may outlive its rules check. An admitted game keeps its frozen inputs on resume.
+  if (row.status === "ready" && input.purpose === "qualification") {
+    const { reference } = await requireRulesCheck(db, row.versionDigest, input.initialize.commission);
+    if (reference.sha256 !== input.checkDigest) throw new PuzzlerError("The rules check changed. Create a new playtest.");
+  }
+  return withCloudGameLaunch(gameId, "exact_launch", () => db.transaction(async tx => {
+    const admission = await checkGameStartAdmissionInTransaction(tx);
+    if (!admission.ok) throw new PuzzlerError(admission.error, 503);
+    await assertCompetitionOperator(tx, actor);
+    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
+    if (!game || game.gameKind !== "puzzler") throw new PuzzlerError("Puzzler match not found", 404);
+    const [match] = await tx.select({ status: schema.puzzlerMatches.status }).from(schema.puzzlerMatches)
+      .where(eq(schema.puzzlerMatches.gameId, gameId)).for("update");
+    if (!match) throw new PuzzlerError("Puzzler match not found", 404);
+    const config = JSON.parse(game.config) as Record<string, unknown>;
+    if (config.executionPolicy !== policy) throw new PuzzlerError("Resume must retain the original execution policy");
+    if (match.status === "completed") return { gameId, status: "completed" as const };
+    if (game.status !== "in_progress" || match.status !== "running") {
+      await tx.update(schema.games).set({ status: "in_progress",
+        startedAt: game.startedAt ?? new Date().toISOString() }).where(eq(schema.games.id, gameId));
+      await tx.update(schema.puzzlerMatches).set({ status: "running", failure: null }).where(eq(schema.puzzlerMatches.gameId, gameId));
+    }
+    return { gameId, status: "running" as const };
+  }), result => result.status === "running");
+}

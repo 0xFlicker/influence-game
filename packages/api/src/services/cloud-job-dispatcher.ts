@@ -20,7 +20,14 @@ export type GameLaunchTrigger =
   | "retrospective_resume"
   | "exact_launch";
 
+export const puzzlerLibraryJobKinds = ["puzzler_portable_package"] as const;
+export type PuzzlerLibraryJobKind = (typeof puzzlerLibraryJobKinds)[number];
+export function isPuzzlerLibraryJob(kind: string): kind is PuzzlerLibraryJobKind {
+  return puzzlerLibraryJobKinds.some(value => value === kind);
+}
+
 export type AsyncJobKind =
+  | PuzzlerLibraryJobKind
   | "episode_name"
   | "house_cut"
   | "character_reference"
@@ -636,9 +643,11 @@ export function fireAndForgetAsyncJob(
   } = {},
 ): void {
   const env = options.env ?? process.env;
-  const fargateQueueUrl = kind === "owner_learning_review" ? configuredGameLaunchQueueUrl(env) : null;
+  const fargateOnly = isPuzzlerLibraryJob(kind);
+  const fargateQueueUrl = fargateOnly || kind === "owner_learning_review" ? configuredGameLaunchQueueUrl(env) : null;
   const asyncQueueUrl = configuredAsyncJobsQueueUrl(env);
-  const queueUrl = fargateQueueUrl ?? asyncQueueUrl;
+  const queueUrl = fargateOnly ? fargateQueueUrl : fargateQueueUrl ?? asyncQueueUrl;
+  if (fargateOnly && !queueUrl && (asyncQueueUrl || env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" || env.HOUSE_EXECUTION_PLATFORM === "aws-fargate")) throw new Error("Puzzler jobs require the House game-launch queue");
   if (!queueUrl) return;
 
   const clampedDelay = Math.max(0, Math.min(900, Math.ceil(options.delaySeconds ?? 0)));

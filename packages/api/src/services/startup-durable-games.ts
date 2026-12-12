@@ -1,4 +1,5 @@
 import { claimWerewolfGame } from "./werewolf-games.js";
+import { claimPuzzler } from "./puzzler/journal";
 import { and, asc, eq } from "drizzle-orm";
 import type { GameExecutionStateV1 } from "@influence/engine";
 import type { SupportedRecoveryResumeInput } from "./game-recovery-support.js";
@@ -65,6 +66,7 @@ export async function adoptInProgressDurableGamesOnStartup(
   const rows = await db.select({
     gameId: schema.games.id,
     gameKind: schema.games.gameKind,
+    config: schema.games.config,
     executionGameId: schema.gameExecutionStates.gameId,
     executionStatus: schema.gameExecutionStates.status,
   }).from(schema.games)
@@ -118,6 +120,15 @@ export async function adoptInProgressDurableGamesOnStartup(
     }
     if (options.canAttemptStart && !options.canAttemptStart(row.gameId)) {
       skipped.push({ gameId: row.gameId, reason: "start_backoff" });
+      continue;
+    }
+    if (row.gameKind === "puzzler") {
+      try {
+        if (JSON.parse(row.config)?.puzzlerSdk !== 3) continue;
+        const ownerEpoch = await claimPuzzler(db, row.gameId, { processId: options.processId });
+        await startClaimedGame(row.gameId, { ownerEpoch, executionState: null });
+      }
+      catch (error) { skipped.push({ gameId: row.gameId, reason: "adoption_conflict", detail: error instanceof Error ? error.message : "Puzzler adoption failed" }); }
       continue;
     }
     if (row.gameKind === "werewolf") {

@@ -42,6 +42,8 @@ import {
   enqueueAsyncJobIfConfigured,
   enqueueFargateJobIfConfigured,
   flushPendingCloudDispatches,
+  fireAndForgetAsyncJob,
+  puzzlerLibraryJobKinds,
   type AsyncJobKind,
 } from "./cloud-job-dispatcher.js";
 import { runEpisodeJob } from "./episode-presentation.js";
@@ -76,6 +78,7 @@ import { pruneSignupCredentials } from "./signup-admission.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
 
 const VALID_JOB_KINDS = new Set<AsyncJobKind>([
+  ...puzzlerLibraryJobKinds,
   "episode_name",
   "house_cut",
   "character_reference",
@@ -1271,6 +1274,15 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
+    case "puzzler_portable_package": {
+      if (runtime === "lambda") {
+        fireAndForgetAsyncJob(envelope.kind, envelope.targetId);
+        await flushPendingCloudDispatches();
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "dispatched_to_fargate" };
+      }
+      const { runNamedPuzzlerLibraryJob } = await import("./puzzler/library-worker");
+      return { kind: envelope.kind, targetId: envelope.targetId, status: await runNamedPuzzlerLibraryJob(db, envelope.kind, envelope.targetId, options.signal) };
+    }
     case "owner_learning_review": {
       if (runtime === "lambda" && configuredGameLaunchQueueUrl()) {
         await enqueueFargateJobIfConfigured("owner_learning_review", envelope.targetId);

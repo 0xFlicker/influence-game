@@ -35,6 +35,9 @@ describe("Games MCP claims + MatchAccessContext", () => {
     const joinedGameId = await insertGame(db, { slug: "claims-joined" });
     const agentGameId = await insertGame(db, { slug: "claims-agent" });
     const unrelatedGameId = await insertGame(db, { slug: "claims-unrelated" });
+    const restrictedGameId = await insertGame(db, { slug: "operator-only" });
+    await db.update(schema.games).set({ createdById: userId, gameKind: "puzzler" }).where(eq(schema.games.id, restrictedGameId));
+    const restrictedSeat = await insertPlayer(db, { gameId: restrictedGameId, userId, name: "Restricted" });
 
     await insertPlayer(db, { gameId: joinedGameId, userId, name: "Direct" });
     const profileId = randomUUID();
@@ -58,6 +61,10 @@ describe("Games MCP claims + MatchAccessContext", () => {
       [createdGameId, joinedGameId, agentGameId].sort(),
     );
     expect(viaAdapter.gameIds.has(unrelatedGameId)).toBe(false);
+    expect(viaAdapter.gameIds.has(restrictedGameId)).toBe(false);
+    expect(viaAdapter.playerIds.has(restrictedSeat)).toBe(false);
+    expect(await resolveMatchAccessContext(db, { subjectUserId: userId, gameIdOrSlug: "operator-only" }))
+      .toEqual({ status: "not_accessible" });
     expect(viaAdapter.playerIds.size).toBe(2);
     expect(viaAdapter.agentProfileIds.has(profileId)).toBe(true);
     expect([...viaAdapter.gameIds].sort()).toEqual([...viaService.gameIds].sort());

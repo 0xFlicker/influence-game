@@ -6,6 +6,12 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {
+    "./competitions/package-contract": "./src/competitions/package-contract.ts",
+    "./competitions/scene": "./src/competitions/scene.ts",
+    "./competitions/backgrounds": "./src/competitions/backgrounds.ts",
+    "./competitions/components": "./src/competitions/components/index.ts",
+    "./competitions/context": "./src/competitions/context.ts",
+    "./competitions/provider-schema": "./src/competitions/provider-schema.ts",
     "./operational-errors": "./src/operational-errors.ts",
     "./alliance-introductions": "./src/alliance-introduction-presentation.ts",
     "./provider-images": "./src/provider-images.ts",
@@ -92,7 +98,15 @@
     "./audio-watch": "./src/audio-watch.ts",
     "./werewolf/house-narration": "./src/werewolf/house-narration.ts",
     "./werewolf/house-speech": "./src/werewolf/house-speech.ts",
-    "./championship": "./src/championship.ts"
+    "./championship": "./src/championship.ts",
+    "./competitions/schemas": "./src/competitions/schemas.ts",
+    "./competitions/result": "./src/competitions/result.ts",
+    "./competitions/protocol": "./src/competitions/protocol.ts",
+    "./competitions/manifest": "./src/competitions/manifest.ts",
+    "./competitions/package-integrity": "./src/competitions/package-integrity.ts",
+    "./competitions/handoff": "./src/competitions/handoff.ts",
+    "./competitions/communication": "./src/competitions/communication/index.ts",
+    "./puzzler/source-read": "./src/puzzler/source-read.ts"
   },
   "scripts": {
     "simulate:werewolf": "bun run src/werewolf/simulate.ts",
