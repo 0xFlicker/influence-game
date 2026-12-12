@@ -21,7 +21,11 @@ import type {
 } from "../services/authentication-providers.js";
 import { observeHarnessSignals } from "./harness-signals.js";
 import { cleanupE2eResources } from "./cleanup.js";
-import { recordCurrentLegalAcceptance } from "../services/legal-acceptance.js";
+import {
+  CURRENT_PRIVACY_VERSION,
+  CURRENT_TERMS_VERSION,
+  recordCurrentLegalAcceptance,
+} from "../services/legal-acceptance.js";
 
 const WORKSPACE_ROOT = path.resolve(import.meta.dir, "../../../..");
 const JWT_SECRET = "layered-authentication-e2e-jwt-secret";
@@ -32,6 +36,10 @@ const UI_EMBEDDED_WALLET = "0x4444444444444444444444444444444444444444";
 interface LayeredAuthHarness {
   apiUrl: string;
   webUrl: string;
+  legalVersions: {
+    termsVersion: string;
+    privacyVersion: string;
+  };
   tokens: {
     newManaged: string;
     existingEmailManaged: string;
@@ -167,6 +175,10 @@ async function main(): Promise<void> {
   const harness: LayeredAuthHarness = {
     apiUrl,
     webUrl,
+    legalVersions: {
+      termsVersion: CURRENT_TERMS_VERSION,
+      privacyVersion: CURRENT_PRIVACY_VERSION,
+    },
     tokens: {
       newManaged: "clerk:new",
       existingEmailManaged: "clerk:existing-email",

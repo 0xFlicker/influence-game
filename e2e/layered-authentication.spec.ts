@@ -19,6 +19,10 @@ const REDIRECT_URI = "http://127.0.0.1:34567/oauth/callback";
 interface LayeredAuthHarness {
   apiUrl: string;
   webUrl: string;
+  legalVersions: {
+    termsVersion: string;
+    privacyVersion: string;
+  };
   tokens: {
     newManaged: string;
     existingEmailManaged: string;
@@ -707,8 +711,7 @@ test.describe("deterministic layered authentication", () => {
       {
         token: harness.tokens.newManaged,
         acceptTerms: true,
-        termsVersion: "2026-11-12",
-        privacyVersion: "2026-11-12",
+        ...harness.legalVersions,
         deploymentSha: "unknown",
       },
     );
@@ -823,8 +826,7 @@ test.describe("deterministic layered authentication", () => {
       "/api/auth/legal-acceptance",
       {
         acceptTerms: true,
-        termsVersion: "2026-11-12",
-        privacyVersion: "2026-11-12",
+        ...harness.legalVersions,
         deploymentSha: "unknown",
       },
       passwordSession.token,
@@ -880,8 +882,7 @@ test.describe("deterministic layered authentication", () => {
       {
         token: "clerk:unused",
         acceptTerms: true,
-        termsVersion: "2026-11-12",
-        privacyVersion: "2026-11-12",
+        ...harness.legalVersions,
         deploymentSha: "unknown",
       },
     );
