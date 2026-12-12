@@ -4,9 +4,12 @@ import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/inde
 import type { AuthEnv } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import {
+  isCacheableIdlePublicNonCompletedGame,
   mergeCompletedGameViewMapProjection,
+  mergePublicNonCompletedCardPortraitsProjection,
   readCompletedGameViewProjection,
   readPublicGameEntrySnapshot,
+  readPublicNonCompletedCardPortraitsProjection,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { readPayload, storeImage, type StoredPayload } from "../services/payload-storage.js";
@@ -15,7 +18,7 @@ import { isViewerGame } from "../services/game-visibility.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
 import { readWerewolfCharacter } from "../services/werewolf-presentation.js";
-import { readGameCardCutout } from "../services/game-card-cutout.js";
+import { readGameCardCutout, readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
 import sharp from "sharp";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 
@@ -118,11 +121,17 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
     const portraitKey = `${kind}:${playerId}`;
     const storeOptions = options.store ? { store: options.store } : {};
     try {
-      const cached = await readCompletedGameViewProjection<Record<string, StoredPayload<Buffer> | null>>(
+      const completedCached = await readCompletedGameViewProjection<Record<string, StoredPayload<Buffer> | null>>(
         key,
         "card-portraits",
         storeOptions,
       );
+      const cached =
+        completedCached
+        ?? (await readPublicNonCompletedCardPortraitsProjection<Record<string, StoredPayload<Buffer> | null>>(
+          key,
+          storeOptions,
+        ));
       if (cached && Object.hasOwn(cached.payload, portraitKey)) {
         const pointer = cached.payload[portraitKey];
         if (pointer === null) {
@@ -151,42 +160,57 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       const player = cast.find(p => p.id === playerId);
       if (!player) return c.json({error:"Portrait not found"},404);
       const cacheMissingCardPortrait = async () => {
-        if (game!.status !== "completed") return;
+        const isCompleted = game!.status === "completed";
+        const isIdlePublic = isCacheableIdlePublicNonCompletedGame(game!);
+        if (!isCompleted && !isIdlePublic) return;
+        const mergeMissing = async (
+          existing: Record<string, StoredPayload<Buffer> | null>,
+          tx: DrizzleDB,
+        ): Promise<Record<string, StoredPayload<Buffer> | null> | null> => {
+          // Never overwrite an already-populated entry (such as a positive
+          // pointer written concurrently) or repeat a negative write.
+          if (Object.hasOwn(existing, portraitKey)) {
+            return null;
+          }
+          // Revalidate artwork absence under the per-game projection lock so an
+          // in-flight miss cannot persist a stale 404 after saveReadyCharacterArt
+          // or a cast update commits and purges the view.
+          const freshPlayer = ((await readEpisodeCast(tx, [game!])).get(game!.id) ?? [])
+            .slice(0, 4)
+            .find((p) => p.id === playerId);
+          if (!freshPlayer) {
+            return null;
+          }
+          if (kind === "portrait") {
+            if (game!.gameKind === "werewolf" && game!.status !== "waiting") {
+              if (await readWerewolfCharacter(tx, game!.id, freshPlayer.id)) {
+                return null;
+              }
+            } else if (freshPlayer.avatarUrl) {
+              return null;
+            }
+          } else if (await readGameCardCutout(tx, game!, freshPlayer.id)) {
+            return null;
+          }
+          return { ...existing, [portraitKey]: null };
+        };
         try {
-          await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
-            db,
-            game!,
-            "card-portraits",
-            async (existing, tx) => {
-              // Never overwrite an already-populated entry (such as a positive
-              // pointer written concurrently) or repeat a negative write.
-              if (Object.hasOwn(existing, portraitKey)) {
-                return null;
-              }
-              // Revalidate artwork absence under the per-game projection lock so an
-              // in-flight miss cannot persist a stale 404 after saveReadyCharacterArt
-              // commits and purges the view.
-              const freshPlayer = ((await readEpisodeCast(tx, [game!])).get(game!.id) ?? [])
-                .slice(0, 4)
-                .find((p) => p.id === playerId);
-              if (!freshPlayer) {
-                return null;
-              }
-              if (kind === "portrait") {
-                if (game!.gameKind === "werewolf" && game!.status !== "waiting") {
-                  if (await readWerewolfCharacter(tx, game!.id, freshPlayer.id)) {
-                    return null;
-                  }
-                } else if (freshPlayer.avatarUrl) {
-                  return null;
-                }
-              } else if (await readGameCardCutout(tx, game!, freshPlayer.id)) {
-                return null;
-              }
-              return { ...existing, [portraitKey]: null };
-            },
-            storeOptions,
-          );
+          if (isCompleted) {
+            await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
+              db,
+              game!,
+              "card-portraits",
+              mergeMissing,
+              storeOptions,
+            );
+          } else {
+            await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+              db,
+              game!,
+              mergeMissing,
+              storeOptions,
+            );
+          }
         } catch {
           // Best-effort negative cache; never block returning 404.
         }
@@ -195,9 +219,14 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
         await cacheMissingCardPortrait();
         return c.json({error:"Portrait not found"},404);
       }
-      const [originalSeat] = kind === "cutout" && game!.gameKind === "influence"
-        ? await db.select({persona:schema.gamePlayers.persona}).from(schema.gamePlayers).where(and(eq(schema.gamePlayers.id,player.id),eq(schema.gamePlayers.gameId,game!.id)))
-        : [];
+      const [[originalSeat], originalCutoutSig] = kind === "cutout"
+        ? await Promise.all([
+            game!.gameKind === "influence"
+              ? db.select({persona:schema.gamePlayers.persona}).from(schema.gamePlayers).where(and(eq(schema.gamePlayers.id,player.id),eq(schema.gamePlayers.gameId,game!.id)))
+              : Promise.resolve([]),
+            readGameCardCutoutSourceSignatures(db, game!, [player.id]).then((m) => m.get(player.id)),
+          ])
+        : [[], undefined];
       const png = await renderGameCardPortraitPng(db, game!, player, kind);
       if (!png) {
         await cacheMissingCardPortrait();
@@ -221,6 +250,55 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           return c.json({error:"Cast changed. Try again shortly."},503);
         }
       }
+      const revalidatePositivePortraitUnderLock = async (
+        tx: DrizzleDB,
+      ): Promise<boolean> => {
+        const [freshGame] = await tx
+          .select({
+            id: schema.games.id,
+            slug: schema.games.slug,
+            seasonId: schema.games.seasonId,
+            gameKind: schema.games.gameKind,
+            status: schema.games.status,
+          })
+          .from(schema.games)
+          .where(eq(schema.games.id, current!.id))
+          .limit(1);
+        if (!freshGame || freshGame.status !== current!.status) {
+          return false;
+        }
+        const freshPlayer = ((await readEpisodeCast(tx, [freshGame])).get(current!.id) ?? [])
+          .slice(0, 4)
+          .find((p) => p.id === player.id);
+        if (
+          !freshPlayer
+          || freshPlayer.name !== player.name
+          || freshPlayer.avatarUrl !== player.avatarUrl
+          || freshPlayer.personaKey !== player.personaKey
+        ) {
+          return false;
+        }
+        if (kind === "cutout") {
+          const [[freshSeat], freshCutoutSig] = await Promise.all([
+            current!.gameKind === "influence"
+              ? tx
+                  .select({ persona: schema.gamePlayers.persona })
+                  .from(schema.gamePlayers)
+                  .where(and(eq(schema.gamePlayers.id, player.id), eq(schema.gamePlayers.gameId, current!.id)))
+              : Promise.resolve([]),
+            readGameCardCutoutSourceSignatures(tx, freshGame, [player.id]).then((m) => m.get(player.id)),
+          ]);
+          if (
+            originalCutoutSig === undefined
+            || freshCutoutSig !== originalCutoutSig
+            || (current!.gameKind === "influence"
+              && (!originalSeat || !freshSeat || originalSeat.persona !== freshSeat.persona))
+          ) {
+            return false;
+          }
+        }
+        return true;
+      };
       if (current!.status === "completed") {
         try {
           const stored = await storeImage(png);
@@ -228,7 +306,29 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             db,
             current!,
             "card-portraits",
-            (existing) => ({ ...existing, [portraitKey]: stored }),
+            async (existing, tx) => {
+              if (!(await revalidatePositivePortraitUnderLock(tx))) {
+                return null;
+              }
+              return { ...existing, [portraitKey]: stored };
+            },
+            storeOptions,
+          );
+        } catch {
+          // Best-effort cache backfill; never block serving the portrait.
+        }
+      } else if (isCacheableIdlePublicNonCompletedGame(current!)) {
+        try {
+          const stored = await storeImage(png);
+          await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+            db,
+            current!,
+            async (existing, tx) => {
+              if (!(await revalidatePositivePortraitUnderLock(tx))) {
+                return null;
+              }
+              return { ...existing, [portraitKey]: stored };
+            },
             storeOptions,
           );
         } catch {

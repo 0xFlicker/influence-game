@@ -207,7 +207,11 @@ export async function reportPostgameMediaProgress(
     .where(activeLeaseWhere(request, authorization.leaseTokenHash, now.toISOString()))
     .returning({ gameId: schema.gamePostgameMedia.gameId });
   if (updated.length === 1 && waitingForMusic) {
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: request.gameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: request.gameId,
+      views: ["media", "episode"],
+    });
   }
   return updated.length === 1;
 }
@@ -234,7 +238,11 @@ export async function failPostgameMediaAttempt(
     .where(activeLeaseWhere(request, authorization.leaseTokenHash, now.toISOString()))
     .returning({ gameId: schema.gamePostgameMedia.gameId });
   if (updated.length === 1) {
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: request.gameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: request.gameId,
+      views: ["media", "episode"],
+    });
   }
   return updated.length === 1;
 }
@@ -292,7 +300,11 @@ export async function finalizePostgameMedia(
     return updated.length === 1 ? { ok: true as const } : { ok: false as const, error: "stale_or_invalid_lease" };
   });
   if (result.ok) {
-    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: request.gameId });
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId: request.gameId,
+      views: ["media", "episode"],
+    });
   }
   return result;
 }

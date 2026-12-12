@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { and, eq, sql, TransactionRollbackError } from "drizzle-orm";
+import { and, eq, inArray, sql, TransactionRollbackError } from "drizzle-orm";
 import OpenAI from "openai";
 import sharp from "sharp";
 import {
@@ -24,6 +24,7 @@ import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import { createAudioRoutes } from "../routes/audio.js";
 import { createAuthRoutes } from "../routes/auth.js";
 import { createChampionshipRoutes } from "../routes/championships.js";
+import { createEpisodeRoutes } from "../routes/episodes.js";
 import { createFreeQueueRoutes } from "../routes/free-queue.js";
 import { createGameAssetRoutes } from "../routes/game-assets.js";
 import { createGameEntryRoutes } from "../routes/game-entries.js";
@@ -43,6 +44,7 @@ import { createVisualReplayProductionRoutes } from "../routes/visual-replay-prod
 import { createWatchIntelligenceRoutes } from "../routes/watch-intelligence.js";
 import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
+import { warmIdlePublicNonCompletedGameProjections } from "../services/completed-game-projection-warmer.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import {
@@ -70,6 +72,7 @@ import {
 } from "../services/public-game-projections.js";
 import {
   createMemoryPublicProjectionStore,
+  EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
   mergeCompletedGameViewMapProjection,
   PROJECTION_KEYS,
   readCompletedGameEntryMetadataProjection,
@@ -345,19 +348,22 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       const catalog = await buildPublicGamesCatalogSnapshot(mixed);
       expect(catalog.entries.map(entry => entry.id)).toEqual([WAITING_UUID, GAME_UUID]);
       // Limit the games backfill to stale-key invalidation in this fixture.
-      await tx.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, GAME_UUID));
+      await tx.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(inArray(schema.games.id, [GAME_UUID, WAITING_UUID]));
       const restricted = await tx.select().from(schema.games).where(sql`game_kind IN ('puzzler', 'future')`);
       for (const game of restricted) {
         await store.put(PROJECTION_KEYS.completedGameEntry(game.slug), "{}");
         await store.put(PROJECTION_KEYS.completedGameIdIndex(game.id), "{}");
         await store.put(PROJECTION_KEYS.completedGameView(game.slug, "media"), "{}");
+        await store.put(PROJECTION_KEYS.publicNonCompletedGameEntry(game.slug), "{}");
+        await store.put(PROJECTION_KEYS.publicNonCompletedGameIdIndex(game.id), "{}");
       }
       const options = { store, sections: new Set(["games"] as const) };
       const dryRun = await runBackfillPublicProjections(mixed, { ...options, dryRun: true });
       expect(dryRun.games.restricted).toBe(2);
-      expect(store.keys()).toHaveLength(6);
+      expect(store.keys()).toHaveLength(10);
       const backfill = await runBackfillPublicProjections(mixed, options);
       expect(backfill.games.examined).toBe(0);
+      expect(backfill.games.idlePublicExamined).toBe(0);
       expect(store.keys()).toEqual([]);
       tx.rollback();
     })).rejects.toBeInstanceOf(TransactionRollbackError);
@@ -677,10 +683,12 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       expect(summary.games.visualsWritten).toBe(1);
       expect(summary.games.retrospectivesWritten).toBe(1);
       expect(summary.games.audioViewsWritten).toBe(5);
-      expect(summary.games.resultsWritten).toBe(1);
-      expect(summary.games.mediaWritten).toBe(1);
+      expect(summary.games.resultsWritten).toBe(2);
+      expect(summary.games.mediaWritten).toBe(2);
       expect(summary.games.assetsWritten).toBe(2);
       expect(summary.games.episodesWritten).toBe(1);
+      expect(summary.games.idlePublicExamined).toBe(1);
+      expect(summary.games.idlePublicEntriesWritten).toBe(1);
       expect(summary.games.cutsWritten).toBeGreaterThanOrEqual(1);
       expect(summary.games.werewolfLobbiesWritten).toBe(1);
       expect(summary.games.werewolfViewsWritten).toBe(2);
@@ -716,7 +724,9 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         [createAuthRoutes(zeroDb, wakeOpts), "/api/auth/signup-availability", 200],
         [createChampionshipRoutes(zeroDb, wakeOpts), "/api/championships/winter-crown", 200],
         [createGameEntryRoutes(zeroDb, wakeOpts), `/api/game-entries/${GAME_UUID}/card`, 200],
+        [createGameEntryRoutes(zeroDb, wakeOpts), "/api/game-entries/open-parlor/card", 200],
         [createGameEntryRoutes(zeroDb, wakeOpts), "/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout", 404],
+        [createGameResultsRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/results", 409],
         [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi", 200],
         [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/alliances", 200],
         [createGameRoutes(zeroDb, wakeOpts), "/api/games/gilded-alibi/alliances?throughEventSequence=0&throughTranscriptSequence=0", 200],
@@ -1324,9 +1334,10 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(hitBody.items.some((item) => item.game.id === GAME_UUID)).toBe(false);
   });
 
-  test("invalidates cached postgame media on backfill request and failure, and never caches mutable waiting_inputs state", async () => {
+  test("refreshes cached postgame media in place on backfill request and failure without caching rendering states", async () => {
     await seedPublicHouseData();
     const gamesApp = createGameRoutes(db, { store });
+    const zeroGamesApp = createGameRoutes(throwingDbProxy(), { store });
     const mediaKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "media");
 
     // 1. Prime cached not_requested state.
@@ -1335,7 +1346,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect((await initialRes.json()) as { status: string }).toMatchObject({ status: "not_requested" });
     expect(await store.get(mediaKey)).not.toBeNull();
 
-    // 2. Request backfill -> transitions to waiting_inputs and invalidates cached not_requested snapshot.
+    // 2. Request backfill -> transitions to waiting_inputs and refreshes the cached snapshot in place.
     const reqResult = await requestPostgameMedia(db, {
       gameId: GAME_UUID,
       actorUserId: "admin-1",
@@ -1344,15 +1355,13 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       source: "test",
     });
     expect(reqResult.outcome).toBe("waiting_inputs");
-    expect(await store.get(mediaKey)).toBeNull();
-
-    // Reading waiting_inputs must NOT re-pin the mutable state in S3.
-    const waitingRes = await gamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    const waitingRes = await zeroGamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
     expect(waitingRes.status).toBe(200);
+    expect(waitingRes.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect((await waitingRes.json()) as { status: string }).toMatchObject({ status: "waiting_inputs" });
-    expect(await store.get(mediaKey)).toBeNull();
 
-    // 3. Simulate a leased rendering attempt failing -> invalidates any stale snapshot and serves failed.
+    // 3. Simulate a leased rendering attempt -> rendering must NOT be cached when read directly,
+    //    and failing the attempt immediately replaces any stale snapshot with failed.
     const leaseToken = "lease-token-for-failure-test";
     const now = new Date("2026-12-06T17:00:00.000Z");
     await db
@@ -1372,7 +1381,13 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         updatedAt: now.toISOString(),
       }, { renderInputSnapshot: "json-gzip" }))
       .where(eq(schema.gamePostgameMedia.gameId, GAME_UUID));
-    // Put a synthetic stale media doc to verify failPostgameMediaAttempt actively purges it.
+    await store.delete(mediaKey);
+    const renderingRes = await gamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    expect(renderingRes.status).toBe(200);
+    expect((await renderingRes.json()) as { status: string }).toMatchObject({ status: "rendering" });
+    expect(await store.get(mediaKey)).toBeNull();
+
+    // Put a synthetic stale media doc to verify failPostgameMediaAttempt actively replaces it with failed.
     await store.put(mediaKey, JSON.stringify({ schemaVersion: 1, status: "not_requested" }));
 
     const failed = await failPostgameMediaAttempt(
@@ -1387,10 +1402,10 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       now,
     );
     expect(failed).toBe(true);
-    expect(await store.get(mediaKey)).toBeNull();
 
-    const failedRes = await gamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    const failedRes = await zeroGamesApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
     expect(failedRes.status).toBe(200);
+    expect(failedRes.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect((await failedRes.json()) as { status: string }).toMatchObject({ status: "failed" });
     expect(await store.get(mediaKey)).not.toBeNull();
   });
@@ -2043,6 +2058,9 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
   test("serves completed public Werewolf /watch windows from S3 with pagination & cutoff parity, falls back on historical cutoffs, and purges on game_hidden", async () => {
     await seedPublicHouseData();
     const wolf = await createCompletedPublicWerewolfGame();
+    // Auto-warm on game_completed populates watch projections immediately; clear to also verify lazy miss -> hit.
+    expect(await store.get(PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-watch-mystery"))).not.toBeNull();
+    store.clear();
     const wakeOpts = { store };
     const liveApp = createWerewolfRoutes(db, wakeOpts);
 
@@ -2283,7 +2301,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       const badCursor = await zeroApp.request("http://localhost/api/games/gilded-alibi/assets?limit=2&cursor=invalid.sig");
       expect(badCursor.status).toBe(400);
 
-      // 3. Asset metadata mutation invalidates the cached assets view immediately.
+      // 3. Asset metadata mutation refreshes the cached assets view in place immediately (0-DB hit on next read).
       const patchRes = await liveApp.request(
         "http://localhost/api/games/gilded-alibi/assets/00000000-0000-4000-8000-000000000001",
         {
@@ -2300,11 +2318,12 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         },
       );
       expect(patchRes.status).toBe(200);
-      expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "assets"))).toBeNull();
+      expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "assets"))).not.toBeNull();
 
-      const refreshed = await liveApp.request("http://localhost/api/games/gilded-alibi/assets?label=banner");
+      const refreshed = await zeroApp.request("http://localhost/api/games/gilded-alibi/assets?label=banner");
       expect(refreshed.status).toBe(200);
-      expect(refreshed.headers.get(PROJECTION_HEADER)).toBe("miss");
+      expect(refreshed.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(refreshed.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
       expect(((await refreshed.json()) as { assets: Array<{ altText: string }> }).assets[0]?.altText).toBe("Updated hero banner");
     } finally {
       if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
@@ -2368,6 +2387,8 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       operatorId: "admin-1",
       createdAt: "2026-12-08T12:00:00.000Z",
     });
+    // Clear auto-warmed projections from game_completed so raw SQL fixtures above are primed via miss -> hit.
+    store.clear();
 
     const wakeOpts = { store };
     const liveApp = createWerewolfRoutes(db, wakeOpts);
@@ -3319,5 +3340,651 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       currentRound: 3,
       currentPhase: "COUNCIL",
     });
+  });
+
+  test("caches waiting_inputs media/episode and settled unavailable (409) results for completed games, and preserves immutable views on targeted postgame refreshes", async () => {
+    await seedPublicHouseData();
+
+    // Seed a completed public game with postgame media in `waiting_inputs` and no canonical results
+    // (matching legacy completed games whose results route returns 409 { ok: false, status: "unavailable" }).
+    await db.insert(schema.gamePostgameMedia).values({
+      gameId: GAME_UUID,
+      mediaType: "house_highlights_trailer",
+      status: "waiting_inputs",
+      renderVersion: 1,
+      attemptNumber: 1,
+    });
+
+    const gamesApp = createGameRoutes(db, { store });
+    const resultsApp = createGameResultsRoutes(db, { store });
+    const episodeApp = createEpisodeRoutes(db, { store });
+
+    // Warm immutable detail + settled waiting_inputs media/episode + settled unavailable results.
+    expect((await gamesApp.request("http://localhost/api/games/gilded-alibi")).status).toBe(200);
+    const firstMedia = await resultsApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    expect(firstMedia.status).toBe(200);
+    expect(await firstMedia.json()).toMatchObject({ status: "waiting_inputs" });
+
+    const firstEpisode = await episodeApp.request("http://localhost/api/games/gilded-alibi/episode");
+    expect(firstEpisode.status).toBe(200);
+    expect(await firstEpisode.json()).toMatchObject({ media: { status: "waiting_inputs" } });
+
+    const firstResults = await resultsApp.request("http://localhost/api/games/gilded-alibi/results");
+    expect(firstResults.status).toBe(409);
+    expect(await firstResults.json()).toMatchObject({ ok: false, status: "unavailable" });
+
+    // Repeat requests against throwingDbProxy() must hit S3 with zero PostgreSQL queries and exact status codes.
+    const zeroDb = throwingDbProxy();
+    const zeroResultsApp = createGameResultsRoutes(zeroDb, { store });
+    const zeroEpisodeApp = createEpisodeRoutes(zeroDb, { store });
+
+    const hitMedia = await zeroResultsApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    expect(hitMedia.status).toBe(200);
+    expect(hitMedia.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitMedia.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await hitMedia.json()).toMatchObject({ status: "waiting_inputs" });
+
+    const hitEpisode = await zeroEpisodeApp.request("http://localhost/api/games/gilded-alibi/episode");
+    expect(hitEpisode.status).toBe(200);
+    expect(hitEpisode.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitEpisode.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await hitEpisode.json()).toMatchObject({ media: { status: "waiting_inputs" } });
+
+    const hitResults = await zeroResultsApp.request("http://localhost/api/games/gilded-alibi/results");
+    expect(hitResults.status).toBe(409);
+    expect(hitResults.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitResults.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await hitResults.json()).toMatchObject({ ok: false, status: "unavailable" });
+
+    // Transition media from waiting_inputs -> queued via targeted game_changed:
+    // media + episode must be purged (queued is uncacheable), while immutable detail + results stay hot!
+    await db
+      .update(schema.gamePostgameMedia)
+      .set({ status: "queued" })
+      .where(eq(schema.gamePostgameMedia.gameId, GAME_UUID));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: GAME_UUID, views: ["media", "episode"] },
+      { store },
+    );
+
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "media"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "episode"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "detail"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "results"))).not.toBeNull();
+
+    // Transition media -> ready and run targeted refresh through executeAsyncJob (verifying SQS views deserialization):
+    // media + episode are automatically re-warmed in S3 while detail stays untouched.
+    const root = `postgame-media/house-highlights-trailers/${GAME_UUID}/rv_test_1`;
+    const url = `https://media.example.test/${root}`;
+    const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const readyArtifacts = {
+      preview: { title: "House Highlights", description: "The game, cut by The House." },
+      video: { publicUrl: `${url}/trailer.mp4`, objectKey: `${root}/trailer.mp4`, contentType: "video/mp4", byteLength: 1024, sha256: digest, width: 1920, height: 1080 },
+      poster: { publicUrl: `${url}/poster.png`, objectKey: `${root}/poster.png`, contentType: "image/png", byteLength: 512, sha256: digest, altText: "Trailer poster" },
+      captions: { publicUrl: `${url}/captions.vtt`, objectKey: `${root}/captions.vtt`, contentType: "text/vtt", byteLength: 128, sha256: digest, language: "en", label: "English" },
+      manifest: { publicUrl: `${url}/metadata.json`, objectKey: `${root}/metadata.json`, contentType: "application/json", byteLength: 256, sha256: digest },
+      storage: { provider: "s3", bucket: "public-media" },
+    };
+    await db
+      .update(schema.gamePostgameMedia)
+      .set({
+        status: "ready",
+        currentReadyRenderVersion: 1,
+        currentReadyDurationMs: 12_000,
+        currentReadyArtifactMetadata: readyArtifacts,
+        currentReadyPublishedAt: "2026-12-12T12:00:00.000Z",
+      })
+      .where(eq(schema.gamePostgameMedia.gameId, GAME_UUID));
+
+    await executeAsyncJob(db, {
+      schema: "house.async-job.v1",
+      kind: "public_projection_refresh",
+      targetId: GAME_UUID,
+      payload: {
+        transitionKind: "game_changed",
+        gameId: GAME_UUID,
+        views: ["media", "episode"],
+      },
+    });
+
+    const readyMedia = await zeroResultsApp.request("http://localhost/api/games/gilded-alibi/postgame/media");
+    expect(readyMedia.status).toBe(200);
+    expect(readyMedia.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await readyMedia.json()).toMatchObject({ status: "ready", publishedAt: "2026-12-12T12:00:00.000Z" });
+
+    const readyEpisode = await zeroEpisodeApp.request("http://localhost/api/games/gilded-alibi/episode");
+    expect(readyEpisode.status).toBe(200);
+    expect(readyEpisode.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await readyEpisode.json()).toMatchObject({ media: { status: "ready" } });
+
+    const detailStillHot = await createGameRoutes(zeroDb, { store }).request("http://localhost/api/games/gilded-alibi");
+    expect(detailStillHot.status).toBe(200);
+    expect(detailStillHot.headers.get(PROJECTION_HEADER)).toBe("hit");
+  });
+
+  test("automatically warms completed public game S3 views during game_completed transition", async () => {
+    await seedPublicHouseData();
+    expect(store.keys()).toEqual([]);
+
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_completed", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+      { store },
+    );
+
+    // Without any prior HTTP reads or backfill, completed entry + views must already be hot in S3.
+    const zeroDb = throwingDbProxy();
+    const zeroGamesApp = createGameRoutes(zeroDb, { store });
+    const zeroResultsApp = createGameResultsRoutes(zeroDb, { store });
+    const zeroEpisodeApp = createEpisodeRoutes(zeroDb, { store });
+    const zeroEntryApp = createGameEntryRoutes(zeroDb, { store });
+
+    for (const [app, path, expectedStatus] of [
+      [zeroEntryApp, "/api/game-entries/gilded-alibi", 200],
+      [zeroEntryApp, `/api/game-entries/${GAME_UUID}/card`, 200],
+      [zeroGamesApp, "/api/games/gilded-alibi", 200],
+      [zeroGamesApp, "/api/games/gilded-alibi/transcript", 200],
+      [zeroResultsApp, "/api/games/gilded-alibi/results", 409],
+      [zeroResultsApp, "/api/games/gilded-alibi/postgame/media", 200],
+      [zeroEpisodeApp, "/api/games/gilded-alibi/episode", 200],
+    ] as const) {
+      const res = await app.request(`http://localhost${path}`);
+      expect(res.status).toBe(expectedStatus);
+      expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    }
+  });
+
+  test("caches public waiting and cancelled entries and portraits in games/public-entries/* without touching games/completed/*, and purges on lifecycle/visibility/agent changes", async () => {
+    await seedPublicHouseData();
+    const waitingAgentId = "66666666-6666-4666-8666-666666666666";
+    await db.insert(schema.agentProfiles).values({
+      id: waitingAgentId,
+      userId: "admin-1",
+      name: "Lobby Envoy",
+      personality: "diplomatic",
+      personaKey: "diplomatic",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: "waiting-p1",
+      gameId: WAITING_UUID,
+      agentProfileId: waitingAgentId,
+      userId: "admin-1",
+      persona: JSON.stringify({ name: "Lobby Envoy", personality: "diplomatic" }),
+      agentConfig: "{}",
+      joinedAt: "2026-12-06T12:01:00.000Z",
+    });
+
+    const entryApp = createGameEntryRoutes(db, { store });
+    const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), { store });
+
+    // 1. Cache-miss reads for waiting game populate games/public-entries/* and NEVER games/completed/*.
+    const missCard = await entryApp.request("http://localhost/api/game-entries/open-parlor/card");
+    expect(missCard.status).toBe(200);
+    expect(missCard.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await missCard.json()).toMatchObject({
+      id: WAITING_UUID,
+      slug: "open-parlor",
+      status: "waiting",
+      cast: [{ id: "waiting-p1", name: "Lobby Envoy" }],
+    });
+
+    const missPortrait = await entryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/waiting-p1?kind=cutout",
+    );
+    expect(missPortrait.status).toBe(404);
+    expect(missPortrait.headers.get(PROJECTION_HEADER)).toBe("miss");
+
+    expect(store.keys().filter((k) => k.startsWith("games/completed"))).toEqual([]);
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameEntry("open-parlor"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameIdIndex(WAITING_UUID))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor"))).not.toBeNull();
+
+    // 2. Subsequent reads (by slug and UUID) hit S3 with 0 DB queries!
+    for (const [path, expectedStatus] of [
+      ["/api/game-entries/open-parlor", 200],
+      [`/api/game-entries/${WAITING_UUID}/card?view=metadata`, 200],
+      ["/api/game-entries/open-parlor/card", 200],
+      ["/api/game-entries/open-parlor/card/portrait/waiting-p1?kind=cutout", 404],
+      [`/api/game-entries/${WAITING_UUID}/card/portrait/waiting-p1?kind=cutout`, 404],
+    ] as const) {
+      const res = await zeroEntryApp.request(`http://localhost${path}`);
+      expect(res.status).toBe(expectedStatus);
+      expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    }
+
+    // 3. Seat join + game_changed refreshes the waiting entry with the new cast and purges stale portraits.
+    await db.insert(schema.gamePlayers).values({
+      id: "waiting-p2",
+      gameId: WAITING_UUID,
+      persona: JSON.stringify({ name: "Second Guest", personality: "bold" }),
+      agentConfig: "{}",
+      joinedAt: "2026-12-06T12:02:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: WAITING_UUID, gameSlug: "open-parlor" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor"))).toBeNull();
+    const updatedCard = await zeroEntryApp.request("http://localhost/api/game-entries/open-parlor/card");
+    expect(updatedCard.status).toBe(200);
+    expect(updatedCard.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await updatedCard.json()).toMatchObject({
+      cast: [
+        { id: "waiting-p1", name: "Lobby Envoy" },
+        { id: "waiting-p2", name: "Second Guest" },
+      ],
+    });
+
+    // 4. Agent profile update purges the seated waiting game's public-entries cache.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "agent_profile_updated", agentId: waitingAgentId },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameEntry("open-parlor"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameIdIndex(WAITING_UUID))).toBeNull();
+
+    // 5. Backfill warms public waiting/cancelled games under games/public-entries/*.
+    await db
+      .update(schema.games)
+      .set({ status: "cancelled", endedAt: "2026-12-06T12:10:00.000Z" })
+      .where(eq(schema.games.id, WAITING_UUID));
+    const backfillSummary = await runBackfillPublicProjections(db, {
+      sections: new Set(["games"]),
+      store,
+    });
+    expect(backfillSummary.games.idlePublicExamined).toBe(1);
+    expect(backfillSummary.games.idlePublicEntriesWritten).toBe(1);
+    expect(backfillSummary.games.idlePublicCardPortraitMaps).toBe(1);
+
+    const cancelledHit = await zeroEntryApp.request("http://localhost/api/game-entries/open-parlor/card");
+    expect(cancelledHit.status).toBe(200);
+    expect(cancelledHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await cancelledHit.json()).toMatchObject({ status: "cancelled" });
+
+    // 6. Transitioning to in_progress purges games/public-entries/* completely.
+    await db
+      .update(schema.games)
+      .set({ status: "in_progress", startedAt: "2026-12-06T12:15:00.000Z", endedAt: null })
+      .where(eq(schema.games.id, WAITING_UUID));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: WAITING_UUID, gameSlug: "open-parlor" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameEntry("open-parlor"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameIdIndex(WAITING_UUID))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor"))).toBeNull();
+
+    // 7. Re-warm as waiting, then hide -> game_hidden purges games/public-entries/* completely.
+    await db
+      .update(schema.games)
+      .set({ status: "waiting", startedAt: null })
+      .where(eq(schema.games.id, WAITING_UUID));
+    expect((await entryApp.request("http://localhost/api/game-entries/open-parlor/card")).status).toBe(200);
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameEntry("open-parlor"))).not.toBeNull();
+
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-06T12:20:00.000Z" })
+      .where(eq(schema.games.id, WAITING_UUID));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_hidden", gameId: WAITING_UUID, gameSlug: "open-parlor" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameEntry("open-parlor"))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameIdIndex(WAITING_UUID))).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor"))).toBeNull();
+  });
+
+  test("refreshes all episode-bearing completed views (detail, results, werewolf-lobby, episode) when episode copy changes while preserving immutable views", async () => {
+    await seedPublicHouseData();
+    const prevJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = "episode-refresh-test-secret";
+    try {
+      await seedRBAC(db);
+      const [sysopRole] = await db
+        .select({ id: schema.roles.id })
+        .from(schema.roles)
+        .where(eq(schema.roles.name, "sysop"));
+      await db.insert(schema.userRoles).values({ userId: "admin-1", roleId: sysopRole!.id });
+      await db.insert(schema.legalAcceptances).values({
+        id: "77777777-7777-4777-8777-777777777778",
+        userId: "admin-1",
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+        deploymentSha: "0123456789abcdef0123456789abcdef01234567",
+        source: "existing_account",
+        acceptedAt: "2026-12-06T12:00:00.000Z",
+      });
+      const adminToken = await createSessionToken("admin-1", {
+        roles: ["sysop"],
+        permissions: ["manage_postgame_media", "manage_roles"],
+      });
+
+      // 1. Influence completed game: auto-warm everything, then PATCH episode copy.
+      await db
+        .insert(schema.gameEpisodePresentations)
+        .values({
+          gameId: GAME_UUID,
+          title: "Old Influence Title",
+          description: "Old Influence summary.",
+          status: "ready",
+          revision: 1,
+        })
+        .onConflictDoUpdate({
+          target: schema.gameEpisodePresentations.gameId,
+          set: {
+            title: "Old Influence Title",
+            description: "Old Influence summary.",
+            status: "ready",
+            revision: 1,
+          },
+        });
+      await refreshPublicProjectionsForTransition(
+        db,
+        { kind: "game_completed", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+        { store },
+      );
+
+      const transcriptKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "transcript");
+      const beforeTranscript = await store.get(transcriptKey);
+      expect(beforeTranscript).not.toBeNull();
+
+      const episodeApp = createEpisodeRoutes(db, { store });
+      const patchRes = await episodeApp.request(`http://localhost/api/admin/games/${GAME_UUID}/episode`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          title: "Fresh Influence Title",
+          description: "Fresh Influence summary.",
+          locked: true,
+          coverUrl: null,
+          revision: 1,
+          frameOrder: [],
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+
+      // Zero-DB reads for episode, detail, and card entry immediately reflect the new title,
+      // while transcript remains untouched in S3.
+      const zeroDb = throwingDbProxy();
+      const zeroEpisodeRes = await createEpisodeRoutes(zeroDb, { store }).request(
+        "http://localhost/api/games/gilded-alibi/episode",
+      );
+      expect(zeroEpisodeRes.status).toBe(200);
+      expect(zeroEpisodeRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(await zeroEpisodeRes.json()).toMatchObject({
+        episode: { title: "Fresh Influence Title", description: "Fresh Influence summary." },
+      });
+
+      const zeroDetailRes = await createGameRoutes(zeroDb, { store }).request(
+        "http://localhost/api/games/gilded-alibi",
+      );
+      expect(zeroDetailRes.status).toBe(200);
+      expect(zeroDetailRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(await zeroDetailRes.json()).toMatchObject({
+        episode: { title: "Fresh Influence Title", description: "Fresh Influence summary." },
+      });
+
+      expect((await store.get(transcriptKey))?.etag).toBe(beforeTranscript!.etag);
+
+      // 2. Werewolf completed game: update episode copy and trigger episode-dependent targeted refresh ->
+      //    werewolf-lobby, results, and episode all serve the new title while werewolf-watch-mystery stays untouched.
+      const wolf = await createCompletedPublicWerewolfGame();
+      await db
+        .insert(schema.gameEpisodePresentations)
+        .values({
+          gameId: wolf.id,
+          title: "Old Wolf Title",
+          description: "Old Wolf summary.",
+          status: "ready",
+          revision: 1,
+        })
+        .onConflictDoUpdate({
+          target: schema.gameEpisodePresentations.gameId,
+          set: {
+            title: "Old Wolf Title",
+            description: "Old Wolf summary.",
+            status: "ready",
+            revision: 1,
+          },
+        });
+      await refreshPublicProjectionsForTransition(
+        db,
+        { kind: "game_completed", gameId: wolf.id, gameSlug: wolf.slug },
+        { store },
+      );
+
+      const watchKey = PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-watch-mystery");
+      const beforeWatch = await store.get(watchKey);
+      expect(beforeWatch).not.toBeNull();
+
+      await db
+        .update(schema.gameEpisodePresentations)
+        .set({ title: "Fresh Wolf Title", description: "Fresh Wolf summary.", status: "ready", revision: 2 })
+        .where(eq(schema.gameEpisodePresentations.gameId, wolf.id));
+      await refreshPublicProjectionsForTransition(
+        db,
+        { kind: "game_changed", gameId: wolf.id, views: EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS },
+        { store },
+      );
+
+      const zeroLobbyRes = await createWerewolfRoutes(zeroDb, { store }).request(
+        `http://localhost/api/werewolf/${wolf.slug}/lobby`,
+      );
+      expect(zeroLobbyRes.status).toBe(200);
+      expect(zeroLobbyRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(await zeroLobbyRes.json()).toMatchObject({
+        episode: { title: "Fresh Wolf Title", description: "Fresh Wolf summary." },
+      });
+
+      const zeroWolfResultsRes = await createGameResultsRoutes(zeroDb, { store }).request(
+        `http://localhost/api/games/${wolf.slug}/results`,
+      );
+      expect(zeroWolfResultsRes.status).toBe(200);
+      expect(zeroWolfResultsRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(await zeroWolfResultsRes.json()).toMatchObject({
+        ok: true,
+        game: { episode: { title: "Fresh Wolf Title", description: "Fresh Wolf summary." } },
+      });
+
+      expect((await store.get(watchKey))?.etag).toBe(beforeWatch!.etag);
+    } finally {
+      if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwtSecret;
+    }
+  });
+
+  test("revalidates positive idle lobby portraits under the projection lock so stale artwork cannot overwrite a concurrent update", async () => {
+    await seedPublicHouseData();
+    const agentId = "88888888-8888-4888-8888-888888888888";
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId: "admin-1",
+      name: "Portrait Envoy",
+      personality: "diplomatic",
+      personaKey: "diplomatic",
+      avatarUrl: "/avatars/personas/diplomatic.png",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: "idle-portrait-p1",
+      gameId: WAITING_UUID,
+      agentProfileId: agentId,
+      userId: "admin-1",
+      persona: JSON.stringify({
+        name: "Portrait Envoy",
+        personality: "diplomatic",
+        personaKey: "diplomatic",
+      }),
+      agentConfig: "{}",
+      joinedAt: "2026-12-06T12:01:00.000Z",
+    });
+
+    const [waitingGame] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, WAITING_UUID));
+
+    // Pass a preloadedCast snapshot representing the pre-update avatar while the DB
+    // already holds a newer avatarUrl (simulating a concurrent agent_profile_updated
+    // between pre-lock rendering and lock acquisition).
+    await db
+      .update(schema.agentProfiles)
+      .set({ avatarUrl: "/avatars/personas/strategic.png" })
+      .where(eq(schema.agentProfiles.id, agentId));
+
+    const warmed = await warmIdlePublicNonCompletedGameProjections(db, waitingGame!, {
+      store,
+      preloadedCast: [
+        {
+          id: "idle-portrait-p1",
+          name: "Portrait Envoy",
+          avatarUrl: "/avatars/personas/diplomatic.png",
+          personaKey: "diplomatic",
+        },
+      ],
+    });
+    expect(warmed.entryWritten).toBe(true);
+    // Stale positive portrait must NOT be written under the lock!
+    expect(warmed.cardPortraitMapWritten).toBe(false);
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor"))).toBeNull();
+  });
+
+  test("revalidates Influence cutout artwork sources under lock in game-entries route so racing renders cannot cache stale idle cutouts", async () => {
+    await seedPublicHouseData();
+    const makeCutoutPng = async (rgb: { r: number; g: number; b: number }) =>
+      sharp({
+        create: { width: 100, height: 150, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+      })
+        .composite([
+          {
+            input: await sharp({
+              create: { width: 40, height: 80, channels: 4, background: { ...rgb, alpha: 1 } },
+            })
+              .png()
+              .toBuffer(),
+            top: 20,
+            left: 30,
+          },
+        ])
+        .png()
+        .toBuffer();
+
+    const opaquePng = await sharp({
+      create: { width: 100, height: 150, channels: 4, background: { r: 210, g: 185, b: 150, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const cutoutV1Png = await makeCutoutPng({ r: 60, g: 120, b: 220 });
+    const cutoutV2Png = await makeCutoutPng({ r: 40, g: 200, b: 90 });
+
+    const [opaquePayload, v1Payload, v2Payload] = await Promise.all([
+      storeImage(opaquePng),
+      storeImage(cutoutV1Png),
+      storeImage(cutoutV2Png),
+    ]);
+
+    await db.insert(schema.gamePlayers).values({
+      id: "idle-cutout-p1",
+      gameId: WAITING_UUID,
+      userId: "admin-1",
+      persona: JSON.stringify({
+        name: "Cutout Duelist",
+        personality: "strategic",
+        personaKey: "strategic",
+      }),
+      agentConfig: "{}",
+      joinedAt: "2026-12-06T12:01:00.000Z",
+    });
+    await db.insert(schema.visualArtifacts).values([
+      { id: "idle-src-1", gameId: WAITING_UUID, contentHash: opaquePayload.sha256, image: opaquePayload, width: 100, height: 150 },
+      { id: "idle-cutout-v1", gameId: WAITING_UUID, contentHash: v1Payload.sha256, image: v1Payload, width: 100, height: 150 },
+      { id: "idle-cutout-v2", gameId: WAITING_UUID, contentHash: v2Payload.sha256, image: v2Payload, width: 100, height: 150 },
+    ]);
+    await db.insert(schema.visualGameAssets).values({
+      gameId: WAITING_UUID,
+      profiles: [],
+      cast: [
+        {
+          id: "idle-cutout-p1",
+          name: "Cutout Duelist",
+          referenceArtifactId: "idle-src-1",
+          performanceInstructions: "",
+          headRectangle: { x: 0.3, y: 0.1, width: 0.3, height: 0.2 },
+        },
+      ],
+    });
+    await db.insert(schema.visualCharacterCutouts).values({
+      sourceArtifactId: "idle-src-1",
+      artifactId: "idle-cutout-v1",
+    });
+
+    const entryApp = createGameEntryRoutes(db, { store });
+    const idlePortraitsKey = PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor");
+
+    // Hold the per-game projection lock while a cutout request renders v1 and blocks
+    // waiting to persist it; commit a newer cutout artifact (matching saveReadyCharacterArt
+    // + projection purge) inside the lock before releasing.
+    let racingRequest!: Response | Promise<Response>;
+    await withGameProjectionLock(db, WAITING_UUID, async (tx) => {
+      racingRequest = entryApp.request(
+        "http://localhost/api/game-entries/open-parlor/card/portrait/idle-cutout-p1?kind=cutout",
+      );
+      const deadline = Date.now() + 5_000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        const waiting = await tx.execute(
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+        );
+        if (waiting.length > 0) {
+          blocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+
+      await tx
+        .update(schema.visualCharacterCutouts)
+        .set({ artifactId: "idle-cutout-v2" })
+        .where(eq(schema.visualCharacterCutouts.sourceArtifactId, "idle-src-1"));
+      await store.delete(idlePortraitsKey);
+    });
+
+    const racedRes = await racingRequest;
+    expect(racedRes.status).toBe(200);
+    const v1RenderedBytes = Buffer.from(await racedRes.arrayBuffer());
+    // The stale v1 PNG must NOT have been cached after v2 committed under lock.
+    expect(await store.get(idlePortraitsKey)).toBeNull();
+
+    // Subsequent request renders and caches v2, then serves v2 from S3 with zero DB queries.
+    const freshRes = await entryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/idle-cutout-p1?kind=cutout",
+    );
+    expect(freshRes.status).toBe(200);
+    const v2RenderedBytes = Buffer.from(await freshRes.arrayBuffer());
+    expect(Buffer.compare(v2RenderedBytes, v1RenderedBytes)).not.toBe(0);
+
+    const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), { store });
+    const cachedHit = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/idle-cutout-p1?kind=cutout",
+    );
+    expect(cachedHit.status).toBe(200);
+    expect(cachedHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(cachedHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(Buffer.compare(Buffer.from(await cachedHit.arrayBuffer()), v2RenderedBytes)).toBe(0);
   });
 });

@@ -1574,7 +1574,8 @@ if (sub === "receive-message") {
 
     await writeFile(
       harnessFile,
-      `import { mock } from "bun:test";
+      `import { existsSync } from "node:fs";
+import { mock } from "bun:test";
 const scenario = process.argv[2]!;
 const guild = "1521921716224393436";
 const channelId = "1521921716224393437";
@@ -1638,7 +1639,6 @@ mock.module(${JSON.stringify(sandboxPath)}, () => ({
   },
 }));
 
-let sqsPhase = false;
 let sqsClaimed = false;
 const completedReceipts: unknown[] = [];
 const { promise: done, resolve: finish } = Promise.withResolvers<void>();
@@ -1649,10 +1649,8 @@ globalThis.fetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
   if (url.origin === origin) {
     const action = url.pathname.split("/").at(-1);
     if (action === "announcement-claim") {
-      if (!sqsPhase) {
-        // Initial READY check returns empty so the SQS loop drives the actual test
-        sqsPhase = true;
-        return Response.json({ job: null });
+      if (!existsSync(process.env.FAKE_SQS_RECEIVED_FLAG!)) {
+        throw new Error("READY must not call announcement-claim when HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL is configured");
       }
       if (!sqsClaimed) {
         sqsClaimed = true;

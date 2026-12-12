@@ -65,7 +65,11 @@ export async function backfillHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inp
   }).then(async ({ gameId, ...job }) => {
     if (job.status === "queued") {
       fireAndForgetAsyncJob("house_cut", job.id);
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId,
+        views: ["cuts-default", "cuts-public", "cuts-mystery", "cuts-omniscient"],
+      });
     }
     return job;
   });
@@ -108,7 +112,11 @@ export async function recoverHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inpu
   }).then(async ({ gameId, ...result }) => {
     if (result.status === "queued") {
       fireAndForgetAsyncJob("house_cut", result.id);
-      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId });
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId,
+        views: ["cuts-default", "cuts-public", "cuts-mystery", "cuts-omniscient"],
+      });
     }
     return result;
   });

@@ -4,7 +4,7 @@ import {
   activeOffer, availableDmHistory, consumeAnnouncementWakeup, decideSpoilerTurn, destination, directReplyId, discordAnnouncementContent, discordAnnouncementPayload,
   discordContentLimit, discordMessageTime,
   discordReplyAttachmentByteLimit, discordReplyAttachmentLimit, discordReplyContent, discordReplyForm, discordReplyMultipartByteLimit,
-  dmContext, prepareReply, readAnnouncementJob, readSpoilerTarget, ReplyValidationError, revalidateDmSubject, roomContext, snowflake, spoilerOfferContext,
+  dmContext, prepareReply, readAnnouncementJob, readSpoilerTarget, ReplyValidationError, revalidateDmSubject, roomContext, shouldCheckAnnouncementsOnGatewayReconnect, snowflake, spoilerOfferContext,
   subjectKey, subjectsFromRead, validatedConsent, validatedReply, withTurnFeedback,
   type AnnouncementCheckOutcome, type AnnouncementJob, type DiscordMessage, type DmHistory, type ReplyValidationReason, type SpoilerOffer, type Subject, type TurnAuthority,
 } from "./policy.js";
@@ -19,6 +19,7 @@ const guild = env("DISCORD_HOUSE_GUILD_ID");
 const room = env("DISCORD_AGENT_ROOM_ID");
 const memberRole = env("DISCORD_ROLE_USER_ID");
 const announcementChannel = process.env.DISCORD_ANNOUNCEMENT_CHANNEL_ID || undefined;
+const announcementQueueUrl = process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL?.trim() || undefined;
 if (![guild, room, memberRole].every(id => snowflake.test(id)) || (announcementChannel && !snowflake.test(announcementChannel))) {
   throw new Error("Invalid Discord configuration");
 }
@@ -689,10 +690,14 @@ function connect() {
         const url = new URL(packet.d.resume_gateway_url);
         if (url.protocol === "wss:" && url.hostname === "gateway.discord.gg") resumeOrigin = url.origin;
         console.log(JSON.stringify({ event: "discord_gateway_ready" }));
-        if (announcementChannel) void checkAnnouncements(announcementChannel);
+        if (announcementChannel && shouldCheckAnnouncementsOnGatewayReconnect({ announcementChannel, announcementQueueUrl })) {
+          void checkAnnouncements(announcementChannel);
+        }
       } else if (packet.op === 0 && packet.t === "RESUMED") {
         readySocket = botId ? socket : undefined;
-        if (announcementChannel) void checkAnnouncements(announcementChannel);
+        if (announcementChannel && shouldCheckAnnouncementsOnGatewayReconnect({ announcementChannel, announcementQueueUrl })) {
+          void checkAnnouncements(announcementChannel);
+        }
       } else if (packet.op === 0 && packet.t === "MESSAGE_CREATE") accept(packet.d);
     } catch {
       socket.close(4000, "Invalid Gateway payload");
@@ -717,7 +722,6 @@ setInterval(() => {
   for (const [key, value] of history) if (value.entries.every(entry => entry.expires <= now)) history.delete(key);
 }, 60_000).unref();
 
-const announcementQueueUrl = process.env.HOUSE_DISCORD_ANNOUNCEMENTS_QUEUE_URL?.trim() || undefined;
 if (announcementChannel) {
   if (announcementQueueUrl) {
     // Event-driven SQS long-polling (20s WaitTimeSeconds) so HouseDiscordAgent-prod
