@@ -227,6 +227,15 @@ jobs:
       - name: Verify packaged images and both API roles
         run: bash scripts/test-api-image.sh influence-api:pr-check
 
+  web-pr-build:
+    if: github.event_name == 'pull_request'
+    needs: check
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build web Lambda image
+        run: docker build --target lambda -f Dockerfile.web -t influence-web:pr-check .
+
   render-worker-pr-build:
     if: github.event_name == 'workflow_dispatch'
     needs: check

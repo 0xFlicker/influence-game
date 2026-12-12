@@ -25,11 +25,15 @@ COPY packages/web/ packages/web/
 COPY docs/rules-page-content.md docs/werewolf-rules-page-content.md docs/
 COPY packages/engine/ packages/engine/
 COPY packages/prompt-lab-protocol/ packages/prompt-lab-protocol/
+# Next type-checks the offline Puzzler preview entry alongside the site. Its
+# CLI helper is needed only in this build stage, outside the standalone app.
+COPY packages/api/src/competition-authoring/preview/cli.ts packages/api/src/competition-authoring/preview/
 # Workspace resolution
 COPY packages/api/package.json packages/api/
 COPY packages/mcp-apps/package.json packages/mcp-apps/
 
 # Restore workspace-specific node_modules (bun creates symlinks into root .bun cache)
+COPY --from=deps /app/packages/api/node_modules ./packages/api/node_modules
 COPY --from=deps /app/packages/web/node_modules ./packages/web/node_modules
 COPY --from=deps /app/packages/engine/node_modules ./packages/engine/node_modules
 
@@ -50,6 +54,7 @@ ARG POSTHOG_UPLOAD_SOURCEMAPS=0
 
 WORKDIR /app/packages/web
 RUN --mount=type=secret,id=posthog_api_key \
+    set -e; \
     if [ "$POSTHOG_UPLOAD_SOURCEMAPS" = "1" ]; then \
       export POSTHOG_PERSONAL_API_KEY="$(cat /run/secrets/posthog_api_key)"; \
     fi; \
