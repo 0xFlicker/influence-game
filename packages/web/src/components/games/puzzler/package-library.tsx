@@ -74,7 +74,7 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
       {version.status === "candidate" && <p className="text-sm text-white/70" role="status">
         {version.checked && version.checkedOutcome
           ? releasable
-            ? "Rules passed. Review a completed playtest below to release this version."
+            ? "Rules passed. Review the first successful playtest below to release this version."
             : "Rules passed. The first successful playtest can qualify this version for release."
           : "Check the rules before starting a playtest. Checks spend no model credits and create no match."}
       </p>}

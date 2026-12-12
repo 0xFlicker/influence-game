@@ -47,6 +47,7 @@ import {
 import { backfillGameCostAccounting } from "./provider-cost-accounting.js";
 import { appendGameEvents } from "./game-events.js";
 import { createEvidenceManifest } from "./game-evidence.js";
+import { firstSuccessfulPlaytest } from "./competitions/qualification/release.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { cloneBeliefLedger, createOpeningBeliefLedger, contextSourceHash, executeModelInvocation,
   modelCatalogEntryById, classifyProviderError, type LlmProviderRuntime, type ModelInvocation } from "@influence/engine";
@@ -262,19 +263,22 @@ async function allocateAndReserve(
 async function preparePuzzlerCall(
   db: DrizzleDB,
   intent: ProviderAttemptIntent,
+  versionDigest?: string,
 ) {
   const { gameId, actor } = intent.coordinate;
   if (!gameId) throw new Error("Puzzler call fixture requires a game ID");
   const ownerId = randomUUID();
-  const digest = sha256StableJson({ gameId });
+  const digest = versionDigest ?? sha256StableJson({ gameId });
   const plan = { queryCount: 0, actorId: actor.id, kind: "action" };
   const inputHash = sha256StableJson(plan);
   const slot = "original-slot";
   await db.insert(schema.users).values({ id: ownerId });
   await db.update(schema.games).set({ gameKind: "puzzler" }).where(eq(schema.games.id, gameId));
-  await db.insert(schema.competitions).values({ id: digest, ownerId, slug: gameId, title: "Retry fixture", specification: await storeText("Retry fixture") });
   const body = await storeJson({});
-  await db.insert(schema.competitionVersions).values({ digest, competitionId: digest, version: 1, status: "candidate", manifest: body, files: body });
+  if (!versionDigest) {
+    await db.insert(schema.competitions).values({ id: digest, ownerId, slug: gameId, title: "Retry fixture", specification: await storeText("Retry fixture") });
+    await db.insert(schema.competitionVersions).values({ digest, competitionId: digest, version: 1, status: "candidate", manifest: body, files: body });
+  }
   await db.insert(schema.puzzlerMatches).values({ gameId, ownerId, requestId: gameId, requestHash: digest, versionDigest: digest,
     head: 29, headHash: digest, commissionHash: digest, status: "running", input: body, checkpoint: body });
   await db.insert(schema.puzzlerTurns).values({ gameId, slot, baseHead: 29, inputHash, status: "prepared", plan: await storeJson(plan) });
@@ -290,6 +294,44 @@ describe("provider call journal", () => {
   beforeEach(async () => {
     process.env.LINODE_PRIVATE_CONTENT_BUCKET = "private-content-bucket";
     db = await setupTestDB();
+  });
+
+  test("Puzzler release follows the earliest eligible completion, breaking ties by game ID", async () => {
+    const check = sha256StableJson("current"), commission = sha256StableJson("commission");
+    const time = (minute: number) => new Date(Date.UTC(2026, 7, 23, 0, minute)).toISOString();
+    const body = await storeJson({});
+    const complete = async (gameId: string, start: number, end: number, version?: string, checkDigest = check) => {
+      await insertGame(db, { id: gameId, config: { executionPolicy: "models", checkDigest } });
+      const ownerEpoch = await insertOwner(db, gameId);
+      const intent = makeIntent(gameId, ownerEpoch);
+      const { packageDigest } = await preparePuzzlerCall(db, intent, version);
+      await db.insert(schema.puzzlerSeats).values({ gameId, seatId: intent.coordinate.actor.id!, ordinal: 0, frozen: body });
+      const hooks = createApiProviderExecutionHooks(db, { gameId, ownerEpoch, evidenceStorage: new FakeProviderEvidenceStorage() });
+      await allocateAndReserve(hooks, intent);
+      await hooks.onTerminal!(makeRecord(intent, { outcome: { kind: "usable" }, disposition: "accepted", acceptedValue: { decision: { kind: "pass" } } }));
+      await db.update(schema.puzzlerTurns).set({ status: "accepted" }).where(eq(schema.puzzlerTurns.gameId, gameId));
+      await db.update(schema.puzzlerMatches).set({ status: "completed", requestId: `request-${gameId}`, commissionHash: commission, head: 30 })
+        .where(eq(schema.puzzlerMatches.gameId, gameId));
+      await db.insert(schema.puzzlerResults).values({ gameId, sourceHead: 30, commissionHash: commission, body });
+      await db.update(schema.games).set({ status: "completed", startedAt: time(start), endedAt: time(end) }).where(eq(schema.games.id, gameId));
+      return packageDigest;
+    };
+    const version = await complete("stale", 1, 2, undefined, sha256StableJson("stale check"));
+    const first = () => firstSuccessfulPlaytest(db, version, check, commission);
+    await complete("other-version", 1, 3);
+    await complete("unaccepted", 1, 4, version);
+    await db.update(schema.puzzlerTurns).set({ status: "prepared" }).where(eq(schema.puzzlerTurns.gameId, "unaccepted"));
+    await complete("lookup-only", 1, 5, version);
+    // An accepted lookup for the previous input is not the final decision.
+    await db.update(schema.puzzlerTurns).set({ inputHash: sha256StableJson("after lookup") }).where(eq(schema.puzzlerTurns.gameId, "lookup-only"));
+    expect(await first()).toBeUndefined();
+
+    await complete("a", 1, 10, version);
+    await complete("c", 6, 9, version);
+    expect(await first()).toEqual({ gameId: "c", requestId: "request-c" });
+    await complete("b", 7, 9, version);
+    expect(await first()).toEqual({ gameId: "b", requestId: "request-b" });
+    expect(await firstSuccessfulPlaytest(db, version, check, sha256StableJson("other stakes"))).toBeUndefined();
   });
 
   test.each(["usable", "exhausted", "context"] as const)("Puzzler %s recovery counts in-flight cancellation against the durable allowance", async lane => {
