@@ -269,10 +269,7 @@ export function InfluenceAuthProvider({
           account: normalizeSessionAccount(result.user),
         };
       },
-      serverLogout: async () => {
-        await unsubscribeCurrentBrowserPush().catch(() => {});
-        await logoutInfluenceSession();
-      },
+      serverLogout: logoutInfluenceSession,
       providerLogouts: [
         async () => {
           if (isLayeredAuthE2EAdapterEnabled()) return;
@@ -751,6 +748,14 @@ export function InfluenceAuthProvider({
     setNeedsInvite(false);
     setInviteError(null);
     setSubmittingInvite(false);
+    // Disassociate browser push subscription while the bearer token is still present,
+    // bounded so sign-out is never delayed if the Service Worker or network stalls.
+    await Promise.race([
+      unsubscribeCurrentBrowserPush().catch(() => {}),
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, 2000);
+      }),
+    ]);
     await coordinator.logout();
   }, [coordinator, privyAuthenticationSettlement]);
 
