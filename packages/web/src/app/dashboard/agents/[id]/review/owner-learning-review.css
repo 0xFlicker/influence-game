@@ -16,7 +16,7 @@
 }
 
 .olm-enter {
-  animation: olm-enter 420ms ease both;
+  animation: olm-enter 420ms ease backwards;
 }
 
 .olm-focus-shell:focus {
@@ -1370,7 +1370,7 @@
 
 @keyframes olm-enter {
   from { opacity: 0; transform: translateY(7px); }
-  to { opacity: 1; transform: translateY(0); }
+  to { opacity: 1; transform: none; }
 }
 
 @keyframes olm-stage-breathe {
