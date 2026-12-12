@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { strToU8, zipSync } from "fflate";
 import type { SceneRecipe, SceneSpeech, SceneResult } from "@influence/engine/competitions/scene";
+import { sdk } from "../../../competition-sandbox/sdk";
 import { buildTrustedPuzzlerRenderer } from "../../puzzler/renderer-build";
 import { readCompetitionBackground, resolveCompetitionBackground } from "./background";
 import { decodeDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
@@ -32,6 +33,7 @@ export async function buildCodexKit(root: string, renderer: Uint8Array) {
     "bin/house.js": house,
     "bin/preview.js": preview,
     "bin/puzzler/renderer.js": renderer,
+    "bin/puzzler/sdk.js": strToU8(sdk),
     [skillPath + "SKILL.md"]: strToU8(skill),
     [skillPath + "references/package-contract.md"]: strToU8(contract),
     [skillPath + "references/presentation-components.md"]: strToU8(presentation),

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fixtureDesign } from "../../services/competitions/authoring/test-fixtures";
 import { openWorkspace, scaffoldWorkspace } from "./workspace";
 import { runScenario } from "./scenario";
+import { sdk } from "../../competition-sandbox/sdk";
 
 const root = await mkdtemp(join(tmpdir(), "puzzler-workbench-"));
 const script = join(root, "bin", "house.js");
@@ -15,7 +16,8 @@ const brief = { design: fixtureDesign, outcome: { kind: "selection", direction: 
 beforeAll(async () => {
   const build = await Bun.build({ entrypoints: [join(import.meta.dir, "cli.ts")], target: "bun" });
   if (!build.success) throw new AggregateError(build.logs, "Failed to bundle the author workbench");
-  await mkdir(join(root, "bin"));
+  await mkdir(join(root, "bin/puzzler"), { recursive: true });
+  await writeFile(join(root, "bin/puzzler/sdk.js"), sdk);
   await Bun.write(script, build.outputs[0]!);
   await writeFile(join(root, "brief.json"), JSON.stringify(brief));
 });

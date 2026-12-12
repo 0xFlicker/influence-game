@@ -2,8 +2,8 @@ import { buildSync } from "esbuild";
 import { join } from "node:path";
 import { competitionSdkImports } from "../competition-authoring/source-policy";
 
-// Only the trusted engine runs through the file-backed bundler. Bun expands this
-// macro at build time so the API image needs neither esbuild nor engine sources.
+// Only trusted engine modules go through this build. The packaged worker and
+// the offline authoring kit load the resulting identical bytes.
 export function bundleSdk(): string {
   const modules = [...competitionSdkImports.files, ...competitionSdkImports.directories];
   return buildSync({
