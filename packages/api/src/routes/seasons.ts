@@ -130,7 +130,7 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       c.header(DATABASE_STATE_HEADER, dbState);
       const dashboard = await getPublicSeasonDashboard(db, param);
       if (!dashboard) return c.json({ error: "Season not found" }, 404);
-      const enrollment = await readSeasonEnrollment(db, dashboard.season, false);
+      const enrollment = await readSeasonEnrollment(db, dashboard.season, false, options.now?.());
       return c.json({ ...dashboard, enrollment });
     } catch (error) {
       return handleWakeError(c, error);
@@ -295,7 +295,7 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
     async (c) => {
       const diagnostics = await getProducerSeasonDiagnostics(db, c.req.param("seasonIdOrSlug"));
       if (!diagnostics) return c.json({ error: "Season not found" }, 404);
-      const enrollment = await readSeasonEnrollment(db, { id: diagnostics.seasonId, status: diagnostics.season.status }, true);
+      const enrollment = await readSeasonEnrollment(db, { id: diagnostics.seasonId, status: diagnostics.season.status }, true, options.now?.());
       return c.json({ ...diagnostics, enrollment });
     },
   );
