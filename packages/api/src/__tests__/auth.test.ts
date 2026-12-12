@@ -1853,7 +1853,7 @@ function verifiedClerk(
 
 function createAuthRoutes(db: DrizzleDB, options: Parameters<typeof createProductionAuthRoutes>[1] = {}) {
   return createProductionAuthRoutes(db, {
-    verifySignupHuman: async token => token,
+    verifySignupHuman: async token => createHash("sha256").update(token).digest("hex"),
     checkModerationAvailable: async () => true,
     ...options,
   });

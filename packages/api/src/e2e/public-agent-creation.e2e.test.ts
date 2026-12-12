@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { rejectOptionalAnalytics } from "./test-browser.js";
 import { loadPayloads } from "../services/payload-storage.js";
@@ -57,7 +58,7 @@ beforeAll(async () => {
   app.route(
     "/",
     createAuthRoutes(database.db, {
-      verifySignupHuman: async token => token,
+      verifySignupHuman: async token => createHash("sha256").update(token).digest("hex"),
       checkModerationAvailable: async () => true,
       managedAuthMode: "full",
       compatibilityBridgeEnabled: false,

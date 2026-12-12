@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { eq, sql } from "drizzle-orm";
 import { schema } from "../db/index.js";
@@ -338,7 +338,7 @@ test("signup issues a session despite conversion write failure, then recovers an
   const { verifySessionToken } = await import("../middleware/auth.js");
   process.env.JWT_SECRET = "campaign-auth-regression";
   const app = new Hono().route("/", createAuthRoutes(db, {
-    verifySignupHuman: async token => token,
+    verifySignupHuman: async token => createHash("sha256").update(token).digest("hex"),
     checkModerationAvailable: async () => true,
     verifyPrivyToken: async () => "did:privy:tracking-failure",
     getPrivyUser: async () => ({ id: "did:privy:tracking-failure", createdAt: new Date(), isGuest: false, customMetadata: {},
