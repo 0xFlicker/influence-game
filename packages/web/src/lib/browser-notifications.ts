@@ -167,7 +167,10 @@ const QUIET_PROMPT_THRESHOLD_MS = 4000;
  * (e.g. when the user clicks "Allow for this site" inside Chrome's quiet
  * address-bar notification chip). Returns an unsubscribe cleanup function.
  */
-export function watchNotificationPermissionGrant(onGranted: () => void): () => void {
+export function watchNotificationPermissionGrant(
+  onGranted: () => void,
+  options?: { fireIfAlreadyGranted?: boolean },
+): () => void {
   if (
     typeof window === "undefined"
     || typeof navigator === "undefined"
@@ -177,6 +180,7 @@ export function watchNotificationPermissionGrant(onGranted: () => void): () => v
     return () => {};
   }
 
+  const fireIfAlreadyGranted = options?.fireIfAlreadyGranted ?? true;
   let active = true;
   let fired = false;
   let permissionStatus: PermissionStatus | null = null;
@@ -194,10 +198,13 @@ export function watchNotificationPermissionGrant(onGranted: () => void): () => v
     .then((status) => {
       if (!active) return;
       permissionStatus = status;
-      // Only react to genuine browser transitions into "granted" (e.g. clicking
-      // "Allow for this site" in the address bar). If permission was already
-      // "granted" when we started watching, do not immediately re-trigger and loop.
       if (status.state === "granted") {
+        // Handle grants that completed in the async window before permissions.query()
+        // resolved (e.g. while awaiting refreshBrowserPushState), unless the caller
+        // explicitly observed "granted" prior to the prompt attempt.
+        if (fireIfAlreadyGranted) {
+          notifyIfGranted();
+        }
         return;
       }
       status.addEventListener("change", notifyIfGranted);

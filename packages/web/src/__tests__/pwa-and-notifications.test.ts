@@ -145,7 +145,7 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
     }
   });
 
-  test("watchNotificationPermissionGrant ignores already-granted initial state so it never loops", async () => {
+  test("watchNotificationPermissionGrant fires for pre-existing grants by default and skips them when fireIfAlreadyGranted is false", async () => {
     const prevWindow = globalThis.window;
     const prevNavigator = globalThis.navigator;
     let listenerAttached = false;
@@ -162,14 +162,25 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
       configurable: true,
     });
     try {
-      let grantedCount = 0;
-      const stop = watchNotificationPermissionGrant(() => {
-        grantedCount += 1;
+      let defaultCount = 0;
+      const stopDefault = watchNotificationPermissionGrant(() => {
+        defaultCount += 1;
       });
       await Promise.resolve();
-      expect(grantedCount).toBe(0);
+      expect(defaultCount).toBe(1);
+      stopDefault();
+
+      let skippedCount = 0;
+      const stopSkipped = watchNotificationPermissionGrant(
+        () => {
+          skippedCount += 1;
+        },
+        { fireIfAlreadyGranted: false },
+      );
+      await Promise.resolve();
+      expect(skippedCount).toBe(0);
       expect(listenerAttached).toBe(false);
-      stop();
+      stopSkipped();
     } finally {
       Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
       Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });

@@ -17,6 +17,7 @@ import {
   unsubscribeCurrentBrowserPush,
   watchNotificationPermissionGrant,
   type PushEnvironment,
+  type PushPermissionState,
 } from "@/lib/browser-notifications";
 import { captureProductEvent } from "@/lib/product-analytics";
 import { NotificationPermissionOverlay } from "@/components/cta/notification-permission-overlay";
@@ -49,6 +50,7 @@ export function NotificationsSettingsSection() {
   const [pushEnv, setPushEnv] = useState<PushEnvironment>(() => detectPushEnvironment());
   const autoCompletingRef = useRef(false);
   const autoCompletedThisAttemptRef = useRef(false);
+  const permissionBeforeAttemptRef = useRef<PushPermissionState>("default");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -80,6 +82,7 @@ export function NotificationsSettingsSection() {
     setStatusMessage(null);
     setQuietBlocked(false);
     if (!options?.hideOverlay) {
+      permissionBeforeAttemptRef.current = detectPushEnvironment().permission;
       autoCompletedThisAttemptRef.current = false;
     }
     setOverlayDismissed(Boolean(options?.hideOverlay));
@@ -111,14 +114,17 @@ export function NotificationsSettingsSection() {
   useEffect(() => {
     if (currentDeviceSub || !pushReady || !pushEnv.supported) return;
     if (!quietBlocked && pushEnv.permission !== "denied") return;
-    return watchNotificationPermissionGrant(() => {
-      if (autoCompletingRef.current || autoCompletedThisAttemptRef.current) return;
-      autoCompletingRef.current = true;
-      autoCompletedThisAttemptRef.current = true;
-      void handleEnableThisDevice({ hideOverlay: true }).finally(() => {
-        autoCompletingRef.current = false;
-      });
-    });
+    return watchNotificationPermissionGrant(
+      () => {
+        if (autoCompletingRef.current || autoCompletedThisAttemptRef.current) return;
+        autoCompletingRef.current = true;
+        autoCompletedThisAttemptRef.current = true;
+        void handleEnableThisDevice({ hideOverlay: true }).finally(() => {
+          autoCompletingRef.current = false;
+        });
+      },
+      { fireIfAlreadyGranted: permissionBeforeAttemptRef.current !== "granted" },
+    );
   }, [currentDeviceSub, handleEnableThisDevice, pushEnv.permission, pushEnv.supported, pushReady, quietBlocked]);
 
   async function handleDisableThisDevice() {
@@ -286,6 +292,7 @@ export function NotificationsSettingsSection() {
                 type="button"
                 className="influence-button-secondary min-h-11 rounded-lg px-4 py-2 text-xs"
                 onClick={() => {
+                  permissionBeforeAttemptRef.current = detectPushEnvironment().permission;
                   autoCompletedThisAttemptRef.current = false;
                   setOverlayDismissed(false);
                   setQuietBlocked(true);

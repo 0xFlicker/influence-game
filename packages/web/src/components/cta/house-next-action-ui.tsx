@@ -4,7 +4,11 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { reviewEntryPath, reviewPath } from "@/app/dashboard/agents/[id]/review/owner-learning-model";
 import { captureProductEvent } from "@/lib/product-analytics";
-import { watchNotificationPermissionGrant } from "@/lib/browser-notifications";
+import {
+  detectPushEnvironment,
+  watchNotificationPermissionGrant,
+  type PushPermissionState,
+} from "@/lib/browser-notifications";
 import type { HouseNextAction } from "./house-next-action-model";
 import { useHouseNextAction } from "./house-next-action-provider";
 import { NotificationPermissionOverlay } from "./notification-permission-overlay";
@@ -27,6 +31,7 @@ function HouseNextActionCard({
   const [optInError, setOptInError] = useState<string | null>(null);
   const autoCompletingRef = useRef(false);
   const autoCompletedThisAttemptRef = useRef(false);
+  const permissionBeforeAttemptRef = useRef<PushPermissionState>("default");
   const shownRef = useRef<string | null>(null);
 
   const actionKey = action.kind === "coaching_review"
@@ -46,27 +51,30 @@ function HouseNextActionCard({
     if (optInPhase !== "quiet_blocked" && optInPhase !== "denied") return;
     if (!ctx) return;
 
-    return watchNotificationPermissionGrant(() => {
-      if (autoCompletingRef.current || autoCompletedThisAttemptRef.current) return;
-      autoCompletingRef.current = true;
-      autoCompletedThisAttemptRef.current = true;
-      setOptInError(null);
-      setOverlayDismissed(true);
-      setOptInPhase("priming");
-      void ctx.enablePush().then((result) => {
-        autoCompletingRef.current = false;
-        if (result.status === "subscribed") {
-          setOptInPhase("subscribed");
-        } else if (result.status === "denied") {
-          setOptInPhase("denied");
-        } else if (result.status === "dismissed") {
-          setOptInPhase(result.quietPromptLikely ? "quiet_blocked" : "idle");
-        } else {
-          setOptInError(result.error);
-          setOptInPhase("error");
-        }
-      });
-    });
+    return watchNotificationPermissionGrant(
+      () => {
+        if (autoCompletingRef.current || autoCompletedThisAttemptRef.current) return;
+        autoCompletingRef.current = true;
+        autoCompletedThisAttemptRef.current = true;
+        setOptInError(null);
+        setOverlayDismissed(true);
+        setOptInPhase("priming");
+        void ctx.enablePush().then((result) => {
+          autoCompletingRef.current = false;
+          if (result.status === "subscribed") {
+            setOptInPhase("subscribed");
+          } else if (result.status === "denied") {
+            setOptInPhase("denied");
+          } else if (result.status === "dismissed") {
+            setOptInPhase(result.quietPromptLikely ? "quiet_blocked" : "idle");
+          } else {
+            setOptInError(result.error);
+            setOptInPhase("error");
+          }
+        });
+      },
+      { fireIfAlreadyGranted: permissionBeforeAttemptRef.current !== "granted" },
+    );
   }, [action.kind, ctx, optInPhase]);
 
   const containerClass = placement === "dock" ? styles.dock : styles.inline;
@@ -191,6 +199,7 @@ function HouseNextActionCard({
                 if (!ctx) return;
                 captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, mode: "push" });
                 setOptInError(null);
+                permissionBeforeAttemptRef.current = detectPushEnvironment().permission;
                 autoCompletedThisAttemptRef.current = false;
                 setOverlayDismissed(false);
                 setOptInPhase("priming");
