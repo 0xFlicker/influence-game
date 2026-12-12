@@ -15,7 +15,7 @@ import {
   verifySignedSignupProof, verifySignupHuman,
 } from "../services/signup-admission.js";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { deleteAccount, ProtectedAccountError } from "../services/account-deletion.js";
 import {
   verifyPrivyToken,
@@ -275,16 +275,15 @@ export function createAuthRoutes(
       return c.json({ error: "Invalid request" }, 400);
     }
     const rawToken = rawBody.turnstileToken;
-    if (typeof rawToken !== "string" || rawToken.length === 0 || rawToken.length > 2048) {
+    if (typeof rawToken !== "string" || rawToken.length === 0 || rawToken.length > 2048 || rawToken.startsWith("hsp1.")) {
       throw new SignupAdmissionError(
         "SIGNUP_VERIFICATION_REQUIRED",
         "Complete human verification to create an account.",
         403,
       );
     }
-    const existingSigned = verifySignedSignupProof(rawToken, nowMs());
-    const proofDigest = existingSigned ?? await (dependencies.verifySignupHuman ?? verifySignupHuman)(rawToken);
-    const signupProof = existingSigned ? rawToken : mintSignedSignupProof(proofDigest, nowMs());
+    const proofDigest = await (dependencies.verifySignupHuman ?? verifySignupHuman)(rawToken);
+    const signupProof = mintSignedSignupProof(proofDigest, nowMs());
 
     // Human verification just cleared: wake PostgreSQL in the background ASAP so
     // Aurora is already warming before the user clicks Create account.
@@ -309,7 +308,19 @@ export function createAuthRoutes(
     if (hasSubmittedToken) {
       try {
         const signedDigest = verifySignedSignupProof(token, nowMs());
-        result = signedDigest ?? await (dependencies.verifySignupHuman ?? verifySignupHuman)(token);
+        if (signedDigest !== null) {
+          const allowed = await managedRateLimiter.takeSignupProof(signedDigest);
+          if (!allowed) {
+            throw new SignupAdmissionError(
+              "SIGNUP_VERIFICATION_REQUIRED",
+              "Complete a fresh human verification.",
+              403,
+            );
+          }
+          result = signedDigest;
+        } else {
+          result = await (dependencies.verifySignupHuman ?? verifySignupHuman)(token);
+        }
       } catch (error) {
         if (!(error instanceof SignupAdmissionError)) throw error;
         result = error;
@@ -320,25 +331,43 @@ export function createAuthRoutes(
     let moderationChecked = false;
     let moderationAvailable = true;
     type SignupTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+    async function runModerationAvailabilityCheck(): Promise<boolean> {
+      const startedAt = Date.now();
+      const available = await checkModerationAvailable();
+      if (!available) {
+        markApiFailure(c, "app_unavailable");
+        await recordPublicIdentityModerationEvent(db, {
+          userId: null,
+          surface: "signup_gate",
+          outcome: "unavailable",
+          failureReason: "moderation_endpoint_unavailable",
+          durationMs: Date.now() - startedAt,
+        });
+      }
+      return available;
+    }
     return {
       hasSubmittedToken,
       hasCampaignCookie: Boolean(campaign),
       verifiedHumanProof: typeof result === "string",
       verificationError: typeof result === "string" ? null : result,
-      ensureModerationAvailable: async () => {
+      ensureModerationAvailable: async (provider: "clerk" | "privy" | "farcaster", subject: string) => {
         if (typeof result !== "string" || moderationChecked) return;
+        const precheck = await precheckNewSignupForModeration(db, provider, subject, result);
+        if (precheck.proofConsumed) {
+          result = new SignupAdmissionError(
+            "SIGNUP_VERIFICATION_REQUIRED",
+            "Complete a fresh human verification.",
+            403,
+          );
+          return;
+        }
+        if (!precheck.shouldCheckModeration) {
+          return;
+        }
         moderationChecked = true;
-        const startedAt = Date.now();
-        moderationAvailable = await checkModerationAvailable();
+        moderationAvailable = await runModerationAvailabilityCheck();
         if (!moderationAvailable) {
-          markApiFailure(c, "app_unavailable");
-          await recordPublicIdentityModerationEvent(db, {
-            userId: null,
-            surface: "signup_gate",
-            outcome: "unavailable",
-            failureReason: "moderation_endpoint_unavailable",
-            durationMs: Date.now() - startedAt,
-          });
           result = new SignupAdmissionError(
             "MODERATION_UNAVAILABLE",
             ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE,
@@ -356,7 +385,7 @@ export function createAuthRoutes(
         if (typeof result !== "string") throw result;
         if (!moderationChecked) {
           moderationChecked = true;
-          moderationAvailable = await checkModerationAvailable();
+          moderationAvailable = await runModerationAvailabilityCheck();
         }
         if (!moderationAvailable) {
           throw new SignupAdmissionError(
@@ -451,6 +480,9 @@ export function createAuthRoutes(
       return staleLegalVersionResponse(c);
     }
 
+    const preLimited = await enforcePreVerificationLimit(c, managedRateLimiter);
+    if (preLimited) return preLimited;
+
     const verification = await privyVerifier.verify(body.token);
     if (verification.status === "invalid") {
       return c.json({ error: "Invalid Privy token" }, 401);
@@ -468,6 +500,9 @@ export function createAuthRoutes(
     const provider = verification.status === "verified"
       ? verification.evidence.provider
       : verification.provider;
+    const postLimited = await enforcePostVerificationLimit(c, managedRateLimiter, `${provider}:${subject}`);
+    if (postLimited) return postLimited;
+
     const signup = await prepareSignup(c, body.intent === "create_account" ? body.turnstileToken : undefined);
     if (body.intent === "create_account") {
       if (!signup.verifiedHumanProof && !signup.hasSubmittedToken && !signup.hasCampaignCookie) {
@@ -477,10 +512,8 @@ export function createAuthRoutes(
       if (!signup.verifiedHumanProof && signup.hasSubmittedToken && signup.verificationError) {
         throw signup.verificationError;
       }
-      await Promise.all([
-        ensureAuthDbReady(c),
-        signup.ensureModerationAvailable(),
-      ]);
+      await ensureAuthDbReady(c);
+      await signup.ensureModerationAvailable(provider, subject);
     } else {
       await ensureAuthDbReady(c);
     }
@@ -591,6 +624,9 @@ export function createAuthRoutes(
       }, 503);
     }
 
+    const preLimited = await enforcePreVerificationLimit(c, managedRateLimiter);
+    if (preLimited) return preLimited;
+
     const verification = await farcasterVerifier.verify(body.token, domain);
     if (verification.status === "invalid") {
       return c.json({ error: "Invalid Farcaster token" }, 401);
@@ -601,12 +637,22 @@ export function createAuthRoutes(
         code: "AUTH_PROVIDER_UNAVAILABLE",
       }, 503);
     }
+    const postLimited = await enforcePostVerificationLimit(
+      c,
+      managedRateLimiter,
+      `${verification.evidence.provider}:${verification.evidence.subject}`,
+    );
+    if (postLimited) return postLimited;
 
     const signup = await prepareSignup(c, body.turnstileToken);
-    await Promise.all([
-      ensureAuthDbReady(c),
-      signup.ensureModerationAvailable(),
-    ]);
+    if (!signup.verifiedHumanProof && signup.hasSubmittedToken && signup.verificationError) {
+      throw signup.verificationError;
+    }
+    await ensureAuthDbReady(c);
+    await signup.ensureModerationAvailable(
+      verification.evidence.provider,
+      verification.evidence.subject,
+    );
     const preferredProviderSafetyId = await readAnonymousProviderSafetyIdCookie(c);
     const authentication = await resolveAccountAuthentication(db, {
       provider: verification.evidence.provider,
@@ -738,10 +784,11 @@ export function createAuthRoutes(
     if (!signup.verifiedHumanProof && signup.hasSubmittedToken && signup.verificationError) {
       throw signup.verificationError;
     }
-    await Promise.all([
-      ensureAuthDbReady(c),
-      signup.ensureModerationAvailable(),
-    ]);
+    await ensureAuthDbReady(c);
+    await signup.ensureModerationAvailable(
+      verification.evidence.provider,
+      verification.evidence.subject,
+    );
     const preferredProviderSafetyId = await readAnonymousProviderSafetyIdCookie(c);
     const outcome = await createManagedAccountAuthentication(
       db,
@@ -1515,6 +1562,36 @@ class AuthRateLimiter {
     return null;
   }
 
+  private static readonly SIGNUP_PROOF_MAX_PRESENTATIONS = 6;
+  private static readonly SIGNUP_PROOF_WINDOW_MS = 5 * 60_000;
+
+  async takeSignupProof(proofDigest: string): Promise<boolean> {
+    const now = this.now();
+    const bucketKey = `hsp:${proofDigest.slice(0, 32)}`;
+    const cloudResult = await consumeCloudFixedWindowRateLimit(
+      {
+        key: `auth:${bucketKey}`,
+        limit: AuthRateLimiter.SIGNUP_PROOF_MAX_PRESENTATIONS,
+        windowMs: AuthRateLimiter.SIGNUP_PROOF_WINDOW_MS,
+      },
+      { nowMs: now },
+    );
+    if (cloudResult) {
+      return cloudResult.allowed;
+    }
+    let bucket = this.buckets.get(bucketKey);
+    if (!bucket || bucket.resetAt <= now) {
+      this.makeRoom(now);
+      bucket = { count: 0, resetAt: now + AuthRateLimiter.SIGNUP_PROOF_WINDOW_MS };
+      this.buckets.set(bucketKey, bucket);
+    }
+    if (bucket.count >= AuthRateLimiter.SIGNUP_PROOF_MAX_PRESENTATIONS) {
+      return false;
+    }
+    bucket.count += 1;
+    return true;
+  }
+
   private makeRoom(now: number): void {
     if (this.buckets.size < AuthRateLimiter.MAX_BUCKETS) return;
     for (const [key, bucket] of this.buckets) {
@@ -1554,6 +1631,34 @@ function privacyBucket(value: string): string {
     "sha256",
     process.env.JWT_SECRET ?? "managed-auth-rate-limit",
   ).update(value).digest("base64url").slice(0, 24);
+}
+
+async function precheckNewSignupForModeration(
+  db: DrizzleDB,
+  provider: "clerk" | "privy" | "farcaster",
+  subject: string,
+  proofDigest: string,
+): Promise<{ shouldCheckModeration: boolean; proofConsumed: boolean }> {
+  const [existingCred] = await db
+    .select({ id: schema.authenticationCredentials.id })
+    .from(schema.authenticationCredentials)
+    .where(and(
+      eq(schema.authenticationCredentials.provider, provider),
+      eq(schema.authenticationCredentials.providerSubject, subject),
+    ))
+    .limit(1);
+  if (existingCred) {
+    return { shouldCheckModeration: false, proofConsumed: false };
+  }
+  const existingProof = await db.execute<{ digest: string }>(sql`
+    SELECT digest FROM signup_human_proofs
+    WHERE digest = ${proofDigest} AND expires_at > clock_timestamp()
+    LIMIT 1
+  `);
+  if (existingProof.length > 0) {
+    return { shouldCheckModeration: false, proofConsumed: true };
+  }
+  return { shouldCheckModeration: true, proofConsumed: false };
 }
 
 function rateLimitResponse(

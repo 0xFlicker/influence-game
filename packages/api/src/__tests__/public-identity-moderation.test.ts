@@ -473,6 +473,147 @@ describe("signup moderation availability gate & ASAP DB warming after bot check"
     expect(() => verifySignedSignupProof(expiredProof)).toThrow();
     expect(DATABASE_WAKING_ERROR_CODE).toBe("database_waking");
   });
+
+  test("bounds hsp1 proof replays, skips moderation for already-bound Privy/Farcaster credentials, and rate-limits Privy and Farcaster routes", async () => {
+    const db = await setupTestDB();
+    let moderationChecks = 0;
+    let wakeCalls = 0;
+    const app = new Hono().route("/", createAuthRoutes(db, {
+      managedAuthMode: "full",
+      isInviteRequired: async () => false,
+      checkModerationAvailable: async () => {
+        moderationChecks += 1;
+        return true;
+      },
+      ensureDatabaseReady: async () => {
+        wakeCalls += 1;
+        return "warm";
+      },
+      verifySignupHuman: async (token) => createHash("sha256").update(token).digest("hex"),
+      verifyPrivyToken: async (token) => `did:privy:${token}`,
+      getPrivyUser: async (id) => ({
+        id,
+        createdAt: new Date(),
+        isGuest: false,
+        customMetadata: {},
+        linkedAccounts: [{
+          type: "email",
+          address: `${id.replace(/[^a-z0-9]/gi, "")}@example.test`,
+          verifiedAt: new Date(),
+          firstVerifiedAt: new Date(),
+          latestVerifiedAt: new Date(),
+        }],
+      }),
+      farcasterAuthDomain: "thehouse.test",
+      farcasterVerifier: {
+        provider: "farcaster",
+        verify: async (subject) => ({
+          status: "verified",
+          evidence: {
+            provider: "farcaster",
+            subject,
+            owner: { kind: "farcaster", fid: Number(subject) },
+            productWalletAddress: null,
+          },
+        }),
+      },
+      managedRateLimits: {
+        preVerification: 25,
+        postVerification: 6,
+        windowMs: 60_000,
+      },
+    }));
+
+    // Seed one existing Privy account and one existing Farcaster account
+    expect((await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.1" },
+      body: JSON.stringify({ token: "existing-privy", intent: "create_account", turnstileToken: "seed-privy", ...legal }),
+    })).status).toBe(200);
+    expect((await app.request("/api/auth/farcaster/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.2" },
+      body: JSON.stringify({ token: "777", turnstileToken: "seed-farcaster" }),
+    })).status).toBe(200);
+    expect(moderationChecks).toBe(2);
+
+    // Mint one hsp1 proof via signup-warm; replaying hsp1 directly to signup-warm fails closed without DB wake
+    const warmRes = await app.request("/api/auth/signup-warm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.3" },
+      body: JSON.stringify({ turnstileToken: "fresh-turnstile-token" }),
+    });
+    expect(warmRes.status).toBe(200);
+    const { signupProof } = await warmRes.json() as { signupProof: string };
+
+    const wakeBeforeWarmReplay = wakeCalls;
+    const warmReplay = await app.request("/api/auth/signup-warm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.3" },
+      body: JSON.stringify({ turnstileToken: signupProof }),
+    });
+    expect(warmReplay.status).toBe(403);
+    expect(wakeCalls).toBe(wakeBeforeWarmReplay);
+
+    // Replaying hsp1 with already-bound Privy/Farcaster credentials skips checkModerationAvailable() completely
+    const modChecksBeforeExisting = moderationChecks;
+    const privyExisting = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.4" },
+      body: JSON.stringify({ token: "existing-privy", intent: "create_account", turnstileToken: signupProof, ...legal }),
+    });
+    expect(privyExisting.status).toBe(409);
+
+    const farcasterExisting = await app.request("/api/auth/farcaster/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.5" },
+      body: JSON.stringify({ token: "777", turnstileToken: signupProof }),
+    });
+    expect(farcasterExisting.status).toBe(200);
+    expect(moderationChecks).toBe(modChecksBeforeExisting);
+
+    // Presenting the same hsp1 proof past the bounded presentation cap (6) fails closed BEFORE DB wake or moderation
+    for (let i = 0; i < 4; i += 1) {
+      const res = await app.request("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": `10.0.1.${i}` },
+        body: JSON.stringify({ token: "existing-privy", intent: "create_account", turnstileToken: signupProof, ...legal }),
+      });
+      expect(res.status).toBe(409);
+    }
+    const wakeBeforeExhausted = wakeCalls;
+    const modBeforeExhausted = moderationChecks;
+    const exhaustedProofRes = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.1.99" },
+      body: JSON.stringify({ token: "brand-new-privy", intent: "create_account", turnstileToken: signupProof, ...legal }),
+    });
+    expect(exhaustedProofRes.status).toBe(403);
+    expect(await exhaustedProofRes.json()).toMatchObject({ code: "SIGNUP_VERIFICATION_REQUIRED" });
+    expect(wakeCalls).toBe(wakeBeforeExhausted);
+    expect(moderationChecks).toBe(modBeforeExhausted);
+
+    // Subject rate limiting applies to Farcaster and Privy routes (postVerification = 6)
+    const farcasterStatuses: number[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const res = await app.request("/api/auth/farcaster/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": `10.0.2.${i}` },
+        body: JSON.stringify({ token: "777" }),
+      });
+      farcasterStatuses.push(res.status);
+    }
+    expect(farcasterStatuses).toContain(429);
+
+    const privyLimited = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.99" },
+      body: JSON.stringify({ token: "existing-privy", intent: "sign_in" }),
+    });
+    expect(privyLimited.status).toBe(429);
+    expect(Number(privyLimited.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+    expect(await privyLimited.json()).toMatchObject({ code: "AUTH_RATE_LIMITED" });
+  });
 });
 
 describe("admin visibility (name moderation audit log) & admin handle editing", () => {
