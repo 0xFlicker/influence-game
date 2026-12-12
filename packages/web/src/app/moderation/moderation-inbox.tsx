@@ -56,6 +56,7 @@ type Detail = {
   screening: Screening | null;
   isLatestSubmission: boolean;
   newerRevisionIsLive?: boolean;
+  newerLiveRevisionHumanApproved?: boolean;
   canUndo: boolean;
   archived: boolean;
   owner?: OwnerSummary | null;
@@ -122,6 +123,7 @@ export function decisionButtonLabel(
   review: Pick<Detail["review"], "disposition" | "held" | "status" | "cycle">,
   action: "accept" | "reject",
   newerRevisionIsLive = false,
+  newerLiveRevisionHumanApproved = false,
 ): string {
   const neverPublished = review.held && review.status === "pending" && (review.cycle ?? 1) === 1;
   if (review.disposition === "allowed") {
@@ -129,7 +131,9 @@ export function decisionButtonLabel(
       if (newerRevisionIsLive) return "Allow (keep newer live)";
       return review.held ? "Approve & publish" : "Keep live (Approve)";
     }
-    return newerRevisionIsLive && neverPublished ? "Block older revision" : "Remove revision";
+    return newerRevisionIsLive && newerLiveRevisionHumanApproved && neverPublished
+      ? "Block older revision"
+      : "Remove revision";
   }
   if (action === "accept") return "Keep removed";
   return newerRevisionIsLive ? "Allow (keep newer live)" : "Restore to live";
@@ -873,9 +877,11 @@ export function ModerationInbox() {
                 <div className="space-y-3 border-t border-white/10 pt-4">
                   {detail.newerRevisionIsLive && (
                     <p className="rounded-lg border border-emerald-400/25 bg-emerald-950/20 px-3 py-2 text-xs text-emerald-100/90">
-                      {detail.review.held && (detail.review.cycle ?? 1) === 1
-                        ? "A newer revision of this character is already live. Blocking this older never-published revision keeps the newer live revision active; allowing it clears this review without rolling back."
-                        : "A newer revision of this character is currently live. Allowing this older revision clears the review without rolling back; removing a previously live ancestor will hold dependent revisions for review."}
+                      {detail.review.held && (detail.review.cycle ?? 1) === 1 && detail.newerLiveRevisionHumanApproved
+                        ? "A newer revision of this character was already human-approved and is live. Blocking this older never-published revision keeps the newer live revision active; allowing it clears this review without rolling back."
+                        : detail.review.held && (detail.review.cycle ?? 1) === 1
+                          ? "A newer revision of this character is currently live from automated screening (not human approval). Allowing this older revision clears this review without rolling back; removing it will hold the newer revision for human review."
+                          : "A newer revision of this character is currently live. Allowing this older revision clears the review without rolling back; removing a previously live ancestor will hold dependent revisions for review."}
                     </p>
                   )}
                   {!mine && (
@@ -883,7 +889,12 @@ export function ModerationInbox() {
                   )}
                   <div className="flex flex-wrap items-center gap-2.5">
                     {(["accept", "reject"] as const).map(action => {
-                      const label = decisionButtonLabel(detail.review, action, detail.newerRevisionIsLive);
+                      const label = decisionButtonLabel(
+                        detail.review,
+                        action,
+                        detail.newerRevisionIsLive,
+                        detail.newerLiveRevisionHumanApproved,
+                      );
                       const targetDisposition = action === "accept" ? detail.review.disposition : detail.review.disposition === "allowed" ? "rejected" : "allowed";
                       const style = targetDisposition === "rejected" ? dangerRemoveButton : primaryApproveButton;
                       return (

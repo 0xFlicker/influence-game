@@ -124,6 +124,50 @@ async function resolveModerationEffect(tx: Reader, profile: Profile, states: Par
     return { recovery, effectiveId, content };
 }
 
+/**
+ * Returns revision IDs whose current resolved/allowed/unheld state is backed by an
+ * explicit individual human decision (`accept`, `reject`, or `undo`) in `moderation_actions`
+ * for the review's current `cycle` and `version`. Automated screening auto-publications
+ * and bulk legacy clearances have no such action and are excluded.
+ */
+async function loadHumanApprovedRevisionIds(
+  tx: Reader,
+  states: Array<{
+    revision: { id: string };
+    review: { id: string; status: string; disposition: string; held: boolean; cycle: number; version: number };
+  }>,
+): Promise<Set<string>> {
+  const candidates = states.filter(
+    s => s.review.status === "resolved" && s.review.disposition === "allowed" && !s.review.held,
+  );
+  if (candidates.length === 0) return new Set();
+  const reviewById = new Map(candidates.map(s => [s.review.id, s]));
+  const rows = await tx
+    .select({
+      reviewId: actions.reviewId,
+      cycle: actions.cycle,
+      result: actions.result,
+    })
+    .from(actions)
+    .where(and(
+      inArray(actions.reviewId, candidates.map(s => s.review.id)),
+      inArray(actions.kind, ["accept", "reject", "undo"]),
+    ));
+  const approved = new Set<string>();
+  for (const row of rows) {
+    const candidate = reviewById.get(row.reviewId);
+    if (!candidate) continue;
+    if (
+      row.cycle === candidate.review.cycle
+      && row.result.disposition === "allowed"
+      && row.result.version === candidate.review.version
+    ) {
+      approved.add(candidate.revision.id);
+    }
+  }
+  return approved;
+}
+
 async function readDecisionPreview(tx: Reader, userId: string, input: { reviewId: string; action: "accept" | "reject" }) {
     const authority = await moderationAuthority(tx, userId);
     const [target] = await loadPayloads(tx.select({ review: reviews, revision: revisions }).from(reviews)
@@ -134,11 +178,12 @@ async function readDecisionPreview(tx: Reader, userId: string, input: { reviewId
     if (!profile) throw new ModerationError("profile_unavailable", "The character is unavailable. Pass this review to an admin.");
     const states = await loadPayloads(tx.select({ revision: revisions, review: reviews }).from(revisions)
       .innerJoin(reviews, eq(reviews.contentRevisionId, revisions.id)).where(eq(revisions.agentProfileId, profile.id)));
+    const humanApprovedRevisionIds = await loadHumanApprovedRevisionIds(tx, states);
     // Siblings in escalation must never be disclosed through an ordinary item.
     const disposition = input.action === "accept" ? target.review.disposition
       : target.review.disposition === "allowed" ? "rejected" : "allowed";
     const selection = planModerationSelection({ states, targetId: target.revision.id, disposition,
-      latestId: profile.latestContentRevisionId, effectiveId: profile.contentRevisionId });
+      latestId: profile.latestContentRevisionId, effectiveId: profile.contentRevisionId, humanApprovedRevisionIds });
     const effect = await resolveModerationEffect(tx, profile, states, selection);
     const afterId = profile.archivedAt ? null : effect.effectiveId;
     return {
@@ -274,6 +319,7 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
     contentRevisionId: schema.agentProfiles.contentRevisionId,
   }).from(schema.agentProfiles).where(eq(schema.agentProfiles.id, revision!.agentProfileId));
   let newerRevisionIsLive = false;
+  let newerLiveRevisionHumanApproved = false;
   if (profile && !profile.archivedAt && profile.contentRevisionId && profile.contentRevisionId !== review.contentRevisionId) {
     const lineageRows = await db
       .select({ id: revisions.id, parentRevisionId: revisions.parentRevisionId })
@@ -290,6 +336,18 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
         break;
       }
       cursor = nextParent;
+    }
+    if (newerRevisionIsLive) {
+      const [liveReview] = await db
+        .select()
+        .from(reviews)
+        .where(eq(reviews.contentRevisionId, profile.contentRevisionId));
+      if (liveReview) {
+        const approvedIds = await loadHumanApprovedRevisionIds(db, [
+          { revision: { id: profile.contentRevisionId }, review: liveReview },
+        ]);
+        newerLiveRevisionHumanApproved = approvedIds.has(profile.contentRevisionId);
+      }
     }
   }
   const [ownerRow] = authority.canUndo && revision?.userId
@@ -314,6 +372,7 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
     screening,
     isLatestSubmission: profile?.latestContentRevisionId === review.contentRevisionId,
     newerRevisionIsLive,
+    newerLiveRevisionHumanApproved,
     claim: claim ? { reviewerId: claim.reviewerId, acquiredAt: claim.acquiredAt, expiresAt: claim.expiresAt,
       ...(claim.reviewerId === userId ? { token: claim.token } : {}) } : null, ...authority };
 }
@@ -469,8 +528,9 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
     await requireRetainedEvidence(tx, target.revision.snapshot);
     const states = await loadPayloads(tx.select({ revision: revisions, review: reviews }).from(revisions)
       .innerJoin(reviews, eq(reviews.contentRevisionId, revisions.id)).where(eq(revisions.agentProfileId, profile.id)));
+    const humanApprovedRevisionIds = await loadHumanApprovedRevisionIds(tx, states);
     const selection = planModerationSelection({ states, targetId: target.revision.id, disposition: input.disposition,
-      latestId: profile.latestContentRevisionId, effectiveId: profile.contentRevisionId });
+      latestId: profile.latestContentRevisionId, effectiveId: profile.contentRevisionId, humanApprovedRevisionIds });
     const { recovery, effectiveId, content } = await resolveModerationEffect(tx, profile, states, selection);
     for (const state of selection.states) {
       if (!selection.heldIds.includes(state.revision.id)) continue;

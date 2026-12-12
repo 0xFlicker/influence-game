@@ -3,12 +3,13 @@ import { decisionButtonLabel, outcomeSummary } from "../moderation-inbox";
 
 describe("moderation inbox older-revision decision labels and previews", () => {
   test("labels actions accurately when a newer revision is already live", () => {
-    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "accept", true)).toBe("Allow (keep newer live)");
-    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "reject", true)).toBe("Block older revision");
-    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 2 }, "reject", true)).toBe("Remove revision");
-    expect(decisionButtonLabel({ disposition: "allowed", held: false, status: "pending", cycle: 2 }, "accept", true)).toBe("Allow (keep newer live)");
-    expect(decisionButtonLabel({ disposition: "allowed", held: false, status: "pending", cycle: 2 }, "reject", true)).toBe("Remove revision");
-    expect(decisionButtonLabel({ disposition: "rejected", held: false, status: "pending", cycle: 2 }, "reject", true)).toBe("Allow (keep newer live)");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "accept", true, true)).toBe("Allow (keep newer live)");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "reject", true, true)).toBe("Block older revision");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "reject", true, false)).toBe("Remove revision");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 2 }, "reject", true, true)).toBe("Remove revision");
+    expect(decisionButtonLabel({ disposition: "allowed", held: false, status: "pending", cycle: 2 }, "accept", true, true)).toBe("Allow (keep newer live)");
+    expect(decisionButtonLabel({ disposition: "allowed", held: false, status: "pending", cycle: 2 }, "reject", true, true)).toBe("Remove revision");
+    expect(decisionButtonLabel({ disposition: "rejected", held: false, status: "pending", cycle: 2 }, "reject", true, true)).toBe("Allow (keep newer live)");
   });
 
   test("preserves latest-revision action labels when no newer revision is live", () => {

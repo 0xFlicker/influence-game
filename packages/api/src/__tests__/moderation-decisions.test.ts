@@ -11,6 +11,8 @@ import { claimModerationReview, decideModerationReview, previewModerationDecisio
 import { archiveOwnedAgentProfile, restoreArchivedAgentProfile } from "../services/agent-profile-lifecycle.js";
 import { contentSnapshot, decodeContentSnapshot, readOwnerContent } from "../services/agent-content-submissions.js";
 import { planModerationSelection } from "../services/moderation-selection.js";
+import { publishScreenedAgent } from "../services/agent-screening-publication.js";
+import { SCREENING_POLICY_VERSION } from "../services/agent-screening-policy.js";
 import { joinQueue, getQueueStatus } from "../services/queue-enrollment.js";
 import { createSeason } from "../services/seasons.js";
 import { getPublicAgentPreviewsByProfileIds } from "../services/public-agent-preview.js";
@@ -215,9 +217,9 @@ describe("whole-revision moderation decisions", () => {
     });
 
     const olderDetail = await readModerationReview(db, moderator, first.receipt.moderationRecordId!);
-    expect(olderDetail).toMatchObject({ isLatestSubmission: false, newerRevisionIsLive: true });
+    expect(olderDetail).toMatchObject({ isLatestSubmission: false, newerRevisionIsLive: true, newerLiveRevisionHumanApproved: true });
     const latestDetail = await readModerationReview(db, moderator, second.receipt.moderationRecordId!);
-    expect(latestDetail).toMatchObject({ isLatestSubmission: true, newerRevisionIsLive: false });
+    expect(latestDetail).toMatchObject({ isLatestSubmission: true, newerRevisionIsLive: false, newerLiveRevisionHumanApproved: false });
 
     const preview = await previewModerationDecision(db, moderator, { reviewId: first.receipt.moderationRecordId!, action: "reject" });
     expect(preview).toMatchObject({
@@ -294,6 +296,38 @@ describe("whole-revision moderation decisions", () => {
     const [r3After] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, r3.receipt.moderationRecordId!));
     expect(r3After).toMatchObject({ status: "pending", held: true, cycle: 3 });
     expect((await profile(r1.profile.id)).contentRevisionId).toBeNull();
+  });
+  test("rejecting an older held revision still re-holds an auto-published descendant that lacks human approval", async () => {
+    const first = await createOwnedAgentProfile(db, context(), { name: "AutoPublished Child", personality: "R1 held draft", gender: "non-binary" });
+    const second = await edit(first.profile.id, "R2 auto-published draft");
+    // Simulate automated screening returning no_concern on R2 and auto-publishing without human approval
+    await db.update(schema.agentScreenings)
+      .set({ status: "completed", recommendation: "no_concern", failureCode: null })
+      .where(eq(schema.agentScreenings.contentRevisionId, second.receipt.contentRevisionId!));
+    await db.update(schema.agentScreenings)
+      .set({ policyVersion: SCREENING_POLICY_VERSION })
+      .where(eq(schema.agentScreenings.contentRevisionId, second.receipt.contentRevisionId!));
+    await publishScreenedAgent(db, second.receipt.contentRevisionId!);
+    expect(await profile(first.profile.id)).toMatchObject({ contentRevisionId: second.receipt.contentRevisionId });
+
+    const olderDetail = await readModerationReview(db, moderator, first.receipt.moderationRecordId!);
+    expect(olderDetail).toMatchObject({
+      isLatestSubmission: false,
+      newerRevisionIsLive: true,
+      newerLiveRevisionHumanApproved: false,
+    });
+
+    const preview = await previewModerationDecision(db, moderator, { reviewId: first.receipt.moderationRecordId!, action: "reject" });
+    expect(preview).toMatchObject({
+      unavailable: true,
+      heldRevisionCount: 1,
+      afterRevisionId: null,
+    });
+
+    await decideModerationReview(db, moderator, await command(first.receipt.moderationRecordId!, "reject"));
+    const [r2After] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, second.receipt.moderationRecordId!));
+    expect(r2After).toMatchObject({ status: "pending", held: true, cycle: 2 });
+    expect((await profile(first.profile.id)).contentRevisionId).toBeNull();
   });
   test("admin can claim and decide their own submission while moderators remain blocked", async () => {
     const adminOwn = await createAcceptedTestProfile(db, { userId: admin, publicBaseUrl: "http://localhost" }, { name: "Admin Own Agent", personality: "Owned by admin", gender: "non-binary" });
