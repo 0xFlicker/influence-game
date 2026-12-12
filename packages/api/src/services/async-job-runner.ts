@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { processAccountDeletionTask } from "./account-deletion-worker.js";
+import { processBrowserNotificationDelivery } from "./browser-notifications.js";
 import {
   expiredCharacterReferenceQueue,
   recoverAgentGenerationSlots,
@@ -95,6 +96,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "discord_announcement",
   "wakeup_outbox_recovery",
   "public_projection_refresh",
+  "web_push_delivery",
 ]);
 
 export interface AsyncJobEnvelope {
@@ -1333,6 +1335,10 @@ export async function executeAsyncJob(
     case "discord_role_sync":
     case "discord_announcement":
       return { kind: envelope.kind, targetId: envelope.targetId, status: "handled_by_discord_queue" };
+    case "web_push_delivery": {
+      const outcome = await processBrowserNotificationDelivery(db, envelope.targetId);
+      return { kind: envelope.kind, targetId: envelope.targetId, status: outcome.status };
+    }
   }
   } finally {
     await flushPendingPublicProjectionRefreshes();

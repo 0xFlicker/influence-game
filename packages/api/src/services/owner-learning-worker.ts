@@ -22,6 +22,7 @@ import type {
   OwnerLearningStage,
   OwnerLearningTokenReceipt,
 } from "./owner-learning-contracts.js";
+import { enqueueReviewReadyNotificationInTransaction } from "./browser-notifications.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import {
   fingerprintOwnerLearningRequest,
@@ -1522,6 +1523,12 @@ export async function finalizeOwnerLearningReview(
         occurredAt: event.occurredAt,
       });
     }
+    await enqueueReviewReadyNotificationInTransaction(tx, {
+      reviewId: review.id,
+      ownerUserId: review.ownerUserId,
+      agentProfileId: review.agentProfileId,
+      noChange,
+    });
     return true;
   });
 }

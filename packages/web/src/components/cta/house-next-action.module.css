@@ -1,0 +1,175 @@
+.inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  border-radius: 0.9rem;
+  border: 1px solid rgba(212, 175, 55, 0.28);
+  background: linear-gradient(135deg, rgba(28, 24, 18, 0.92), rgba(16, 15, 18, 0.92));
+  padding: 1rem 1.25rem;
+}
+
+.inline[data-variant="subtle"] {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(22, 22, 26, 0.72);
+}
+
+.inline[data-variant="priming"] {
+  border-color: rgba(250, 204, 21, 0.55);
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.18);
+}
+
+.dock {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 40;
+  width: min(380px, calc(100vw - 40px));
+  border-radius: 0.95rem;
+  border: 1px solid rgba(212, 175, 55, 0.32);
+  background: rgba(14, 14, 17, 0.95);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  padding: 0.95rem 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.dock[data-variant="priming"] {
+  border-color: rgba(250, 204, 21, 0.65);
+}
+
+.copy {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.eyebrow {
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: rgba(245, 208, 122, 0.88);
+  margin: 0 0 0.2rem;
+}
+
+.title {
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: rgb(248, 246, 240);
+  margin: 0;
+}
+
+.body {
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: rgba(235, 232, 224, 0.72);
+  margin: 0.25rem 0 0;
+}
+
+.primingHint {
+  margin-top: 0.45rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 0.55rem;
+  border: 1px solid rgba(250, 204, 21, 0.35);
+  background: rgba(250, 204, 21, 0.08);
+  color: rgb(254, 243, 199);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.iosSteps {
+  margin: 0.5rem 0 0;
+  padding-left: 1.15rem;
+  color: rgba(245, 242, 235, 0.84);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.95rem;
+  border-radius: 0.6rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  background: rgb(217, 179, 86);
+  color: rgb(15, 13, 10);
+  text-decoration: none;
+  cursor: pointer;
+  border: none;
+  transition: background-color 140ms ease;
+}
+
+.primary:hover:not(:disabled) {
+  background: rgb(232, 196, 107);
+}
+
+.primary:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.6rem;
+  font-size: 0.82rem;
+  color: rgba(235, 232, 224, 0.72);
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease;
+}
+
+.secondary:hover {
+  color: rgb(248, 246, 240);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.error {
+  font-size: 0.8rem;
+  color: rgb(252, 165, 165);
+  margin: 0.35rem 0 0;
+}
+
+@media (max-width: 639px) {
+  .dock {
+    left: 12px;
+    right: 12px;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    width: auto;
+    padding: 0.85rem 0.95rem;
+  }
+
+  .actions {
+    width: 100%;
+  }
+
+  .primary {
+    flex: 1 1 auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .primary,
+  .secondary {
+    transition: none;
+  }
+}

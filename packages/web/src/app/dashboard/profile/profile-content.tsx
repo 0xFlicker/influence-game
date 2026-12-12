@@ -22,6 +22,7 @@ import { playerProfileHref } from "@/lib/player-profile-links";
 import { useAuth } from "@/hooks/use-auth";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { DeleteAccountSection } from "./delete-account-section";
+import { NotificationsSettingsSection } from "./notifications-settings-section";
 
 export function ProfileAwards({ profile }: { profile: Pick<PlayerProfile, "displayName" | "awards"> }) {
   if (!profile.awards?.length) return null;
@@ -494,6 +495,7 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
       {inviteError && <p role="alert" className="text-sm text-red-300">{inviteError}</p>}
 
       <ProfileAwards profile={profile} />
+      <NotificationsSettingsSection />
       <section className="influence-panel space-y-3 rounded-xl p-6">
         <h2 className="influence-section-title">Discord</h2>
         <p className="influence-copy">Connect your Discord account and manage your House server roles.</p>

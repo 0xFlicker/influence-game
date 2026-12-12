@@ -39,6 +39,7 @@ import {
   type ProviderAuthenticationAttempt,
 } from "@/lib/auth-session-coordinator";
 import { isLayeredAuthE2EAdapterEnabled } from "@/lib/e2e-layered-auth";
+import { unsubscribeCurrentBrowserPush } from "@/lib/browser-notifications";
 import { currentPrivyProof } from "@/lib/privy-proof";
 
 const AUTH_GENERATION_KEY = "influence_auth_generation";
@@ -268,7 +269,10 @@ export function InfluenceAuthProvider({
           account: normalizeSessionAccount(result.user),
         };
       },
-      serverLogout: logoutInfluenceSession,
+      serverLogout: async () => {
+        await unsubscribeCurrentBrowserPush().catch(() => {});
+        await logoutInfluenceSession();
+      },
       providerLogouts: [
         async () => {
           if (isLayeredAuthE2EAdapterEnabled()) return;
