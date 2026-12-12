@@ -3862,4 +3862,129 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(warmed.cardPortraitMapWritten).toBe(false);
     expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor"))).toBeNull();
   });
+
+  test("revalidates Influence cutout artwork sources under lock in game-entries route so racing renders cannot cache stale idle cutouts", async () => {
+    await seedPublicHouseData();
+    const makeCutoutPng = async (rgb: { r: number; g: number; b: number }) =>
+      sharp({
+        create: { width: 100, height: 150, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+      })
+        .composite([
+          {
+            input: await sharp({
+              create: { width: 40, height: 80, channels: 4, background: { ...rgb, alpha: 1 } },
+            })
+              .png()
+              .toBuffer(),
+            top: 20,
+            left: 30,
+          },
+        ])
+        .png()
+        .toBuffer();
+
+    const opaquePng = await sharp({
+      create: { width: 100, height: 150, channels: 4, background: { r: 210, g: 185, b: 150, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const cutoutV1Png = await makeCutoutPng({ r: 60, g: 120, b: 220 });
+    const cutoutV2Png = await makeCutoutPng({ r: 40, g: 200, b: 90 });
+
+    const [opaquePayload, v1Payload, v2Payload] = await Promise.all([
+      storeImage(opaquePng),
+      storeImage(cutoutV1Png),
+      storeImage(cutoutV2Png),
+    ]);
+
+    await db.insert(schema.gamePlayers).values({
+      id: "idle-cutout-p1",
+      gameId: WAITING_UUID,
+      userId: "admin-1",
+      persona: JSON.stringify({
+        name: "Cutout Duelist",
+        personality: "strategic",
+        personaKey: "strategic",
+      }),
+      agentConfig: "{}",
+      joinedAt: "2026-12-06T12:01:00.000Z",
+    });
+    await db.insert(schema.visualArtifacts).values([
+      { id: "idle-src-1", gameId: WAITING_UUID, contentHash: opaquePayload.sha256, image: opaquePayload, width: 100, height: 150 },
+      { id: "idle-cutout-v1", gameId: WAITING_UUID, contentHash: v1Payload.sha256, image: v1Payload, width: 100, height: 150 },
+      { id: "idle-cutout-v2", gameId: WAITING_UUID, contentHash: v2Payload.sha256, image: v2Payload, width: 100, height: 150 },
+    ]);
+    await db.insert(schema.visualGameAssets).values({
+      gameId: WAITING_UUID,
+      profiles: [],
+      cast: [
+        {
+          id: "idle-cutout-p1",
+          name: "Cutout Duelist",
+          referenceArtifactId: "idle-src-1",
+          performanceInstructions: "",
+          headRectangle: { x: 0.3, y: 0.1, width: 0.3, height: 0.2 },
+        },
+      ],
+    });
+    await db.insert(schema.visualCharacterCutouts).values({
+      sourceArtifactId: "idle-src-1",
+      artifactId: "idle-cutout-v1",
+    });
+
+    const entryApp = createGameEntryRoutes(db, { store });
+    const idlePortraitsKey = PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor");
+
+    // Hold the per-game projection lock while a cutout request renders v1 and blocks
+    // waiting to persist it; commit a newer cutout artifact (matching saveReadyCharacterArt
+    // + projection purge) inside the lock before releasing.
+    let racingRequest!: Response | Promise<Response>;
+    await withGameProjectionLock(db, WAITING_UUID, async (tx) => {
+      racingRequest = entryApp.request(
+        "http://localhost/api/game-entries/open-parlor/card/portrait/idle-cutout-p1?kind=cutout",
+      );
+      const deadline = Date.now() + 5_000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        const waiting = await tx.execute(
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+        );
+        if (waiting.length > 0) {
+          blocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+
+      await tx
+        .update(schema.visualCharacterCutouts)
+        .set({ artifactId: "idle-cutout-v2" })
+        .where(eq(schema.visualCharacterCutouts.sourceArtifactId, "idle-src-1"));
+      await store.delete(idlePortraitsKey);
+    });
+
+    const racedRes = await racingRequest;
+    expect(racedRes.status).toBe(200);
+    const v1RenderedBytes = Buffer.from(await racedRes.arrayBuffer());
+    // The stale v1 PNG must NOT have been cached after v2 committed under lock.
+    expect(await store.get(idlePortraitsKey)).toBeNull();
+
+    // Subsequent request renders and caches v2, then serves v2 from S3 with zero DB queries.
+    const freshRes = await entryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/idle-cutout-p1?kind=cutout",
+    );
+    expect(freshRes.status).toBe(200);
+    const v2RenderedBytes = Buffer.from(await freshRes.arrayBuffer());
+    expect(Buffer.compare(v2RenderedBytes, v1RenderedBytes)).not.toBe(0);
+
+    const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), { store });
+    const cachedHit = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/idle-cutout-p1?kind=cutout",
+    );
+    expect(cachedHit.status).toBe(200);
+    expect(cachedHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(cachedHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(Buffer.compare(Buffer.from(await cachedHit.arrayBuffer()), v2RenderedBytes)).toBe(0);
+  });
 });

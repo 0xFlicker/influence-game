@@ -18,7 +18,7 @@ import { isViewerGame } from "../services/game-visibility.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
 import { readWerewolfCharacter } from "../services/werewolf-presentation.js";
-import { readGameCardCutout } from "../services/game-card-cutout.js";
+import { readGameCardCutout, readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
 import sharp from "sharp";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 
@@ -219,9 +219,14 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
         await cacheMissingCardPortrait();
         return c.json({error:"Portrait not found"},404);
       }
-      const [originalSeat] = kind === "cutout" && game!.gameKind === "influence"
-        ? await db.select({persona:schema.gamePlayers.persona}).from(schema.gamePlayers).where(and(eq(schema.gamePlayers.id,player.id),eq(schema.gamePlayers.gameId,game!.id)))
-        : [];
+      const [[originalSeat], originalCutoutSig] = kind === "cutout"
+        ? await Promise.all([
+            game!.gameKind === "influence"
+              ? db.select({persona:schema.gamePlayers.persona}).from(schema.gamePlayers).where(and(eq(schema.gamePlayers.id,player.id),eq(schema.gamePlayers.gameId,game!.id)))
+              : Promise.resolve([]),
+            readGameCardCutoutSourceSignatures(db, game!, [player.id]).then((m) => m.get(player.id)),
+          ])
+        : [[], undefined];
       const png = await renderGameCardPortraitPng(db, game!, player, kind);
       if (!png) {
         await cacheMissingCardPortrait();
@@ -245,6 +250,55 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           return c.json({error:"Cast changed. Try again shortly."},503);
         }
       }
+      const revalidatePositivePortraitUnderLock = async (
+        tx: DrizzleDB,
+      ): Promise<boolean> => {
+        const [freshGame] = await tx
+          .select({
+            id: schema.games.id,
+            slug: schema.games.slug,
+            seasonId: schema.games.seasonId,
+            gameKind: schema.games.gameKind,
+            status: schema.games.status,
+          })
+          .from(schema.games)
+          .where(eq(schema.games.id, current!.id))
+          .limit(1);
+        if (!freshGame || freshGame.status !== current!.status) {
+          return false;
+        }
+        const freshPlayer = ((await readEpisodeCast(tx, [freshGame])).get(current!.id) ?? [])
+          .slice(0, 4)
+          .find((p) => p.id === player.id);
+        if (
+          !freshPlayer
+          || freshPlayer.name !== player.name
+          || freshPlayer.avatarUrl !== player.avatarUrl
+          || freshPlayer.personaKey !== player.personaKey
+        ) {
+          return false;
+        }
+        if (kind === "cutout") {
+          const [[freshSeat], freshCutoutSig] = await Promise.all([
+            current!.gameKind === "influence"
+              ? tx
+                  .select({ persona: schema.gamePlayers.persona })
+                  .from(schema.gamePlayers)
+                  .where(and(eq(schema.gamePlayers.id, player.id), eq(schema.gamePlayers.gameId, current!.id)))
+              : Promise.resolve([]),
+            readGameCardCutoutSourceSignatures(tx, freshGame, [player.id]).then((m) => m.get(player.id)),
+          ]);
+          if (
+            originalCutoutSig === undefined
+            || freshCutoutSig !== originalCutoutSig
+            || (current!.gameKind === "influence"
+              && (!originalSeat || !freshSeat || originalSeat.persona !== freshSeat.persona))
+          ) {
+            return false;
+          }
+        }
+        return true;
+      };
       if (current!.status === "completed") {
         try {
           const stored = await storeImage(png);
@@ -252,7 +306,12 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             db,
             current!,
             "card-portraits",
-            (existing) => ({ ...existing, [portraitKey]: stored }),
+            async (existing, tx) => {
+              if (!(await revalidatePositivePortraitUnderLock(tx))) {
+                return null;
+              }
+              return { ...existing, [portraitKey]: stored };
+            },
             storeOptions,
           );
         } catch {
@@ -265,25 +324,8 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             db,
             current!,
             async (existing, tx) => {
-              const freshPlayer = ((await readEpisodeCast(tx, [current!])).get(current!.id) ?? [])
-                .slice(0, 4)
-                .find((p) => p.id === player.id);
-              if (
-                !freshPlayer
-                || freshPlayer.name !== player.name
-                || freshPlayer.avatarUrl !== player.avatarUrl
-                || freshPlayer.personaKey !== player.personaKey
-              ) {
+              if (!(await revalidatePositivePortraitUnderLock(tx))) {
                 return null;
-              }
-              if (kind === "cutout" && current!.gameKind === "influence") {
-                const [freshSeat] = await tx
-                  .select({ persona: schema.gamePlayers.persona })
-                  .from(schema.gamePlayers)
-                  .where(and(eq(schema.gamePlayers.id, player.id), eq(schema.gamePlayers.gameId, current!.id)));
-                if (!originalSeat || !freshSeat || originalSeat.persona !== freshSeat.persona) {
-                  return null;
-                }
               }
               return { ...existing, [portraitKey]: stored };
             },

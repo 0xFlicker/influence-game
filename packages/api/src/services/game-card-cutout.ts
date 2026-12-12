@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import sharp from "sharp";
 import { validHeadRectangle, type HeadRectangle } from "@influence/engine/character-portrait";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -33,6 +33,144 @@ async function readyPublicCutout(db: DrizzleDB, sourceHash: string): Promise<Buf
     .where(and(eq(schema.characterCutouts.sourceHash, sourceHash), eq(schema.characterCutouts.privateSource, false), eq(schema.characterCutouts.status, "ready")))
     .orderBy(desc(schema.characterCutouts.createdAt)).limit(1);
   return cutout?.image && cutout.source.sha256 === sourceHash ? readPayload(cutout.image) : null;
+}
+
+async function readReadyPublicCutoutSignatures(
+  db: DrizzleDB,
+  sourceHashes: readonly string[],
+): Promise<Map<string, string>> {
+  const validHashes = [...new Set(sourceHashes.filter((v) => /^[a-f0-9]{64}$/.test(v)))];
+  if (validHashes.length === 0) return new Map();
+  const rows = await db
+    .select({
+      sourceHash: schema.characterCutouts.sourceHash,
+      id: schema.characterCutouts.id,
+      source: schema.characterCutouts.source,
+      image: schema.characterCutouts.image,
+    })
+    .from(schema.characterCutouts)
+    .where(
+      and(
+        inArray(schema.characterCutouts.sourceHash, validHashes),
+        eq(schema.characterCutouts.privateSource, false),
+        eq(schema.characterCutouts.status, "ready"),
+      ),
+    )
+    .orderBy(desc(schema.characterCutouts.createdAt));
+  const latestByHash = new Map<string, string>();
+  for (const row of rows) {
+    if (!latestByHash.has(row.sourceHash)) {
+      const validMatch = Boolean(row.image && row.source.sha256 === row.sourceHash);
+      latestByHash.set(
+        row.sourceHash,
+        validMatch ? `${row.id}:${row.image?.sha256 ?? ""}` : `invalid:${row.id}`,
+      );
+    }
+  }
+  return latestByHash;
+}
+
+/**
+ * Computes a deterministic source signature for each requested player's card
+ * cutout inputs (`readCharacterArtwork`, `visualCharacterCutouts`,
+ * `werewolfReferenceMetadata`, and ready public `characterCutouts`). Comparing
+ * before-render and under-lock signatures prevents a racing render from
+ * caching stale cutout bytes after `saveReadyCharacterArt` or profile updates
+ * publish newer artwork.
+ */
+export async function readGameCardCutoutSourceSignatures(
+  db: DrizzleDB,
+  game: { id: string; gameKind: "influence" | "werewolf"; status: string },
+  playerIds: readonly string[],
+): Promise<Map<string, string>> {
+  const wanted = new Set(playerIds);
+  if (wanted.size === 0) return new Map();
+
+  if (game.gameKind === "influence") {
+    const artRows = (await readCharacterArtwork(db, game.id)).filter((item) => wanted.has(item.id));
+    const sourceArtifactIds = [
+      ...new Set(artRows.map((a) => a.sourceArtifactId).filter((v): v is string => Boolean(v))),
+    ];
+    const sourceHashes = artRows
+      .map((a) => (a.headPosition?.confirmation ? a.headPosition.sourceHash : null))
+      .filter((v): v is string => Boolean(v));
+    const [visualCutouts, latestReadyCutoutByHash] = await Promise.all([
+      sourceArtifactIds.length > 0
+        ? db
+            .select({
+              sourceArtifactId: schema.visualCharacterCutouts.sourceArtifactId,
+              artifactId: schema.visualCharacterCutouts.artifactId,
+            })
+            .from(schema.visualCharacterCutouts)
+            .where(inArray(schema.visualCharacterCutouts.sourceArtifactId, sourceArtifactIds))
+        : Promise.resolve([]),
+      readReadyPublicCutoutSignatures(db, sourceHashes),
+    ]);
+    const visualCutoutBySource = new Map(
+      visualCutouts.map((row) => [row.sourceArtifactId, row.artifactId]),
+    );
+    const result = new Map<string, string>();
+    for (const item of artRows) {
+      const confirmedHash = item.headPosition?.confirmation ? item.headPosition.sourceHash : null;
+      result.set(
+        item.id,
+        JSON.stringify({
+          kind: "influence",
+          sourceArtifactId: item.sourceArtifactId ?? null,
+          visualCutoutArtifactId: item.sourceArtifactId
+            ? (visualCutoutBySource.get(item.sourceArtifactId) ?? null)
+            : null,
+          fullBodyReferenceUrl: item.fullBodyReferenceUrl ?? null,
+          headRectangle: item.headRectangle ?? null,
+          headSourceHash: confirmedHash,
+          readyCutout: confirmedHash ? (latestReadyCutoutByHash.get(confirmedHash) ?? null) : null,
+        }),
+      );
+    }
+    return result;
+  }
+
+  const result = new Map<string, string>();
+  if (game.status === "waiting") {
+    for (const id of wanted) {
+      result.set(id, "werewolf:waiting");
+    }
+    return result;
+  }
+  const [opening] = await db
+    .select({ event: schema.werewolfEvents.event })
+    .from(schema.werewolfEvents)
+    .where(and(eq(schema.werewolfEvents.gameId, game.id), eq(schema.werewolfEvents.sequence, 1)));
+  if (
+    !opening
+    || opening.event.type !== "werewolf.started"
+    || opening.event.gameId !== game.id
+    || opening.event.sequence !== 1
+  ) {
+    return result;
+  }
+  const openingPlayers = opening.event.payload.players.filter((player) => wanted.has(player.id));
+  if (openingPlayers.length === 0) return result;
+  const refs = await werewolfReferenceMetadata(db, game.id, openingPlayers);
+  const bodyHashes = refs
+    .map((ref) => ref.bodyHash)
+    .filter((v): v is string => Boolean(v));
+  const latestReadyCutoutByHash = await readReadyPublicCutoutSignatures(db, bodyHashes);
+  for (const ref of refs) {
+    result.set(
+      ref.profile.id,
+      JSON.stringify({
+        kind: "werewolf",
+        refKind: ref.kind,
+        bodyHash: ref.bodyHash ?? null,
+        transparentUrl: ref.transparentUrl ?? null,
+        bodyPayloadSha: ref.bodyPayload?.sha256 ?? null,
+        headRectangle: ref.profile.headPosition?.rect ?? null,
+        readyCutout: ref.bodyHash ? (latestReadyCutoutByHash.get(ref.bodyHash) ?? null) : null,
+      }),
+    );
+  }
+  return result;
 }
 
 /** Only frozen opening artwork may be composed into a game preview. */
