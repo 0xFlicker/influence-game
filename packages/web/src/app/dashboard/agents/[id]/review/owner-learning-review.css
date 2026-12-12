@@ -1967,6 +1967,15 @@
   transition: opacity 150ms ease, transform 150ms ease;
 }
 
+.olm-game-popover::after {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 0;
+  height: 12px;
+  content: "";
+}
+
 .olm-game-ref:hover .olm-game-popover,
 .olm-game-ref:focus-within .olm-game-popover,
 .olm-game-ref[data-open="true"] .olm-game-popover {
