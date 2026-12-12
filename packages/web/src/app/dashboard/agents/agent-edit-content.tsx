@@ -117,6 +117,15 @@ export function AgentEditContent({
             entry.field === "strategyStyle" || entry.field === "werewolfStrategyStyle",
         ) ?? null)
     : null;
+  const isProfileOnlyReview = Boolean(
+    sourceReviewId &&
+      review &&
+      review.agentProfileId === agentId &&
+      !review.resolution &&
+      review.applyDisposition === "available" &&
+      proposal &&
+      !strategyProposal,
+  );
   const reviewInvalid = Boolean(
     sourceReviewId &&
       (!review ||
@@ -219,13 +228,18 @@ export function AgentEditContent({
         </section>
       ) : agent && reviewInvalid ? (
         <section className="influence-panel rounded-2xl p-6 sm:p-8">
-          <p className="influence-section-title">Review changed</p>
+          <p className="influence-section-title">
+            {isProfileOnlyReview ? "Profile-only proposal" : "Review changed"}
+          </p>
           <h2 className="mt-3 text-xl font-semibold text-text-primary">
-            This suggestion no longer matches the saved Strategy.
+            {isProfileOnlyReview
+              ? "This review proposes profile updates outside the Strategy editor."
+              : "This suggestion no longer matches the saved Strategy."}
           </h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-white/50">
-            The review may have been resolved or the Agent changed after it was
-            created. Nothing has been overwritten.
+            {isProfileOnlyReview
+              ? "Return to the review page to customize or apply Personality and Performance instruction updates directly."
+              : "The review may have been resolved or the Agent changed after it was created. Nothing has been overwritten."}
           </p>
           <div className="mt-5 flex flex-wrap gap-3">
             <Link

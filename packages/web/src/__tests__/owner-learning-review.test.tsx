@@ -270,6 +270,28 @@ describe("owner learning review", () => {
     expect(html).not.toContain(">Applied<");
   });
 
+  test("hides the strategy-only editor link when a full-profile proposal only edits non-strategy fields", () => {
+    const html = renderReview({
+      ...readyReview({
+        proposal: {
+          field: "personality",
+          before: "Loud and fearless.",
+          after: "Measured and observant.",
+          fieldChanges: [
+            { field: "personality", before: "Loud and fearless.", after: "Measured and observant.", rationale: "Lowers threat profile" },
+            { field: "performanceInstructions", before: "Talk often.", after: "Pause before replying.", rationale: "Improves listening" },
+          ],
+        },
+      }),
+      reviewScope: "full_profile",
+    });
+
+    expect(html).toContain("Customize text");
+    expect(html).toContain("Keep current profile");
+    expect(html).toContain("Apply 2 updates");
+    expect(html).not.toContain("Edit suggested strategy");
+  });
+
   test("keeps internal evidence coordinates out of owner-facing recommendations", () => {
     const html = renderReview(readyReview());
 

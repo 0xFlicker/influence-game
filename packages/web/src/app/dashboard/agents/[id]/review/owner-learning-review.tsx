@@ -84,6 +84,9 @@ export function OwnerLearningReviewView({
         }])
     : [];
 
+  const hasStrategyProposal = proposedFields.some(
+    (entry) => entry.field === "strategyStyle" || entry.field === "werewolfStrategyStyle",
+  );
   const appliedFieldChanges = review.application?.appliedFieldChanges ?? null;
   const appliedFieldEntries = appliedFieldChanges
     ? (Object.entries(appliedFieldChanges) as Array<[OwnerLearningEditableField, { before: string; after: string }]>)
@@ -530,20 +533,26 @@ export function OwnerLearningReviewView({
                   </>
                 ) : (
                   <>
-                    <Link
-                      href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}/edit?sourceReviewId=${encodeURIComponent(review.id)}`}
-                      className="olm-button olm-button-secondary"
-                      onClick={() => { void recordOwnerLearningManualEditorOpened(review.id); }}
-                    >
-                      Edit suggested strategy
-                    </Link>
+                    {hasStrategyProposal && (
+                      <Link
+                        href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}/edit?sourceReviewId=${encodeURIComponent(review.id)}`}
+                        className="olm-button olm-button-secondary"
+                        onClick={() => { void recordOwnerLearningManualEditorOpened(review.id); }}
+                      >
+                        Edit suggested strategy
+                      </Link>
+                    )}
                     <button
                       type="button"
                       className="olm-button olm-button-quiet"
                       disabled={pendingAction != null}
                       onClick={() => onResolve("declined")}
                     >
-                      {pendingAction === "resolve" ? "Keeping…" : "Keep current strategy"}
+                      {pendingAction === "resolve"
+                        ? "Keeping…"
+                        : hasStrategyProposal
+                          ? "Keep current strategy"
+                          : "Keep current profile"}
                     </button>
                     <button
                       type="button"
