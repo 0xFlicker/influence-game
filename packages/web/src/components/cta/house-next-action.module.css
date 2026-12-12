@@ -3,11 +3,11 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
+  gap: 0.85rem 1rem;
   border-radius: 0.9rem;
   border: 1px solid rgba(212, 175, 55, 0.28);
   background: linear-gradient(135deg, rgba(28, 24, 18, 0.92), rgba(16, 15, 18, 0.92));
-  padding: 1rem 1.25rem;
+  padding: 0.9rem 1.15rem;
 }
 
 .inline[data-variant="subtle"] {
@@ -22,19 +22,19 @@
 
 .dock {
   position: fixed;
-  right: 20px;
-  bottom: 20px;
+  right: 16px;
+  bottom: 16px;
   z-index: 40;
-  width: min(380px, calc(100vw - 40px));
-  border-radius: 0.95rem;
+  width: min(340px, calc(100vw - 32px));
+  border-radius: 0.85rem;
   border: 1px solid rgba(212, 175, 55, 0.32);
   background: rgba(14, 14, 17, 0.95);
   backdrop-filter: blur(12px);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
-  padding: 0.95rem 1.1rem;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55);
+  padding: 0.8rem 0.95rem;
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
+  gap: 0.6rem;
 }
 
 .dock[data-variant="priming"] {
@@ -43,20 +43,27 @@
 
 .copy {
   min-width: 0;
+}
+
+.inline .copy {
   flex: 1 1 240px;
 }
 
+.dock .copy {
+  flex: 0 0 auto;
+}
+
 .eyebrow {
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 600;
   letter-spacing: 0.09em;
   text-transform: uppercase;
   color: rgba(245, 208, 122, 0.88);
-  margin: 0 0 0.2rem;
+  margin: 0 0 0.15rem;
 }
 
 .title {
-  font-size: 1rem;
+  font-size: 0.94rem;
   font-weight: 600;
   line-height: 1.3;
   color: rgb(248, 246, 240);
@@ -64,46 +71,46 @@
 }
 
 .body {
-  font-size: 0.85rem;
-  line-height: 1.45;
+  font-size: 0.8rem;
+  line-height: 1.4;
   color: rgba(235, 232, 224, 0.72);
-  margin: 0.25rem 0 0;
+  margin: 0.2rem 0 0;
 }
 
 .primingHint {
-  margin-top: 0.45rem;
-  padding: 0.45rem 0.65rem;
-  border-radius: 0.55rem;
+  margin-top: 0.4rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 0.5rem;
   border: 1px solid rgba(250, 204, 21, 0.35);
   background: rgba(250, 204, 21, 0.08);
   color: rgb(254, 243, 199);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   line-height: 1.4;
 }
 
 .iosSteps {
-  margin: 0.5rem 0 0;
+  margin: 0.45rem 0 0;
   padding-left: 1.15rem;
   color: rgba(245, 242, 235, 0.84);
-  font-size: 0.8rem;
-  line-height: 1.5;
+  font-size: 0.78rem;
+  line-height: 1.45;
 }
 
 .actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.45rem;
 }
 
 .primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 2.75rem;
-  padding: 0.5rem 0.95rem;
-  border-radius: 0.6rem;
-  font-size: 0.85rem;
+  min-height: 2.35rem;
+  padding: 0.42rem 0.85rem;
+  border-radius: 0.55rem;
+  font-size: 0.82rem;
   font-weight: 600;
   background: rgb(217, 179, 86);
   color: rgb(15, 13, 10);
@@ -126,10 +133,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 2.75rem;
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.6rem;
-  font-size: 0.82rem;
+  min-height: 2.35rem;
+  padding: 0.42rem 0.7rem;
+  border-radius: 0.55rem;
+  font-size: 0.8rem;
   color: rgba(235, 232, 224, 0.72);
   background: transparent;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -144,9 +151,9 @@
 }
 
 .error {
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: rgb(252, 165, 165);
-  margin: 0.35rem 0 0;
+  margin: 0.3rem 0 0;
 }
 
 @media (max-width: 639px) {
@@ -155,7 +162,8 @@
     right: 12px;
     bottom: max(12px, env(safe-area-inset-bottom));
     width: auto;
-    padding: 0.85rem 0.95rem;
+    padding: 0.7rem 0.85rem;
+    gap: 0.5rem;
   }
 
   .actions {
