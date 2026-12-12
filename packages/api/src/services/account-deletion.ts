@@ -19,7 +19,7 @@ export class ProtectedAccountError extends Error {}
 export async function countSysops(db: Pick<DrizzleDB, "execute">) {
   const [result] = await db.execute<{ count: number }>(sql`
     SELECT count(*)::int FROM user_roles r JOIN roles ON roles.id = r.role_id
-    JOIN users ON users.id = r.user_id WHERE roles.name = 'sysop' AND users.deleted_at IS NULL`);
+    JOIN users ON users.id = r.user_id WHERE roles.name = 'sysop' AND users.deleted_at IS NULL AND users.banned_at IS NULL`);
   return result?.count ?? 0;
 }
 

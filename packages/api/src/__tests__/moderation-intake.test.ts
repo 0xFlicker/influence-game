@@ -59,12 +59,27 @@ describe("moderation intake", () => {
     await expect(triageModerationReview(db, moderator, { actionId: randomUUID(), reviewId: id, action: "flag", token: held.claim!.token, version: held.version, reason: "Check this" })).rejects.toMatchObject({ code: "moderation_forbidden" });
   });
 
-  test("only one reviewer can claim an item and no one can claim their own work", async () => {
+  test("only one reviewer can claim an item; moderators cannot claim their own work, while admins can", async () => {
     const id = await submission();
     const results = await Promise.allSettled([claim(moderator, id), claim(other, id)]);
     expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
-    const ownId = await submission(admin);
-    await expect(claim(admin, ownId)).rejects.toMatchObject({ code: "claim_unavailable" });
+    const freshMod = await user("moderator");
+    const modOwnId = await submission(freshMod);
+    await expect(claim(freshMod, modOwnId)).rejects.toMatchObject({ code: "claim_unavailable" });
+    const adminOwnId = await submission(admin);
+    const adminClaim = await claim(admin, adminOwnId);
+    expect(adminClaim.reviewId).toBe(adminOwnId);
+  });
+
+  test("queue and recovery lists sort newest submissions first", async () => {
+    const older = await submission();
+    await db.update(schema.agentModerationReviews).set({ createdAt: "2026-01-01 00:00:00+00" }).where(eq(schema.agentModerationReviews.id, older));
+    const newer = await submission();
+    await db.update(schema.agentModerationReviews).set({ createdAt: "2026-12-01 00:00:00+00" }).where(eq(schema.agentModerationReviews.id, newer));
+    const queue = await listModerationQueue(db, admin);
+    expect(queue.items.map(item => item.id)).toEqual([newer, older]);
+    const taken = await claim(admin);
+    expect(taken.reviewId).toBe(newer);
   });
 
   test("one live claim per reviewer spans both queues and concurrent tabs", async () => {

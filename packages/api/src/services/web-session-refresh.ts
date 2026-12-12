@@ -170,6 +170,7 @@ export async function rotateWebSessionRefreshToken(
         handle: schema.users.handle,
         createdAt: schema.users.createdAt,
         deletedAt: schema.users.deletedAt,
+        bannedAt: schema.users.bannedAt,
       })
       .from(schema.users)
       .where(eq(schema.users.id, current.userId));
@@ -184,6 +185,7 @@ export async function rotateWebSessionRefreshToken(
     if (
       !user
       || user.deletedAt
+      || user.bannedAt
       || service
       || user.walletAddress?.toLowerCase() === ZERO_WALLET_ADDRESS
     ) {
@@ -296,11 +298,12 @@ export async function loadActiveHumanAccount(
       handle: schema.users.handle,
       createdAt: schema.users.createdAt,
       deletedAt: schema.users.deletedAt,
+      bannedAt: schema.users.bannedAt,
     })
     .from(schema.users)
     .where(eq(schema.users.id, userId));
 
-  if (!user || user.deletedAt) return null;
+  if (!user || user.deletedAt || user.bannedAt) return null;
   if (user.walletAddress?.toLowerCase() === ZERO_WALLET_ADDRESS) return null;
 
   const [service] = await db

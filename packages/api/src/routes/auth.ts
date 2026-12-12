@@ -1007,8 +1007,8 @@ async function readInfluenceSession(
   if (!token) return { status: "absent" };
   const session = await verifySessionToken(token);
   if (!session) return { status: "absent" };
-  const [user] = await db.select({ deletedAt: schema.users.deletedAt }).from(schema.users).where(eq(schema.users.id, session.userId));
-  if (!user || user.deletedAt) return { status: "absent" };
+  const [user] = await db.select({ deletedAt: schema.users.deletedAt, bannedAt: schema.users.bannedAt }).from(schema.users).where(eq(schema.users.id, session.userId));
+  if (!user || user.deletedAt || user.bannedAt) return { status: "absent" };
   if (hasCurrentLegalAcceptanceVersions(session.legalAcceptance)) {
     return { status: "authenticated", userId: session.userId };
   }

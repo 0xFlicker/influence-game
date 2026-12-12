@@ -447,6 +447,7 @@ export function createAdminRoutes(
       const [existing] = await tx.select().from(schema.userRoles).where(condition);
       if (c.req.method === "POST") {
         if (target.deletedAt) return c.json({ error: "This account is closed." }, 409);
+        if (target.bannedAt) return c.json({ error: "This account is banned." }, 409);
         if (existing) return c.json({ error: "Role already assigned to this account" }, 409);
         const [assignment] = await tx.insert(schema.userRoles).values({ userId: targetUserId, roleId, grantedBy: granterId }).returning();
         return c.json({ ...assignment, roleName: role.name }, 201);
@@ -476,6 +477,7 @@ export function createAdminRoutes(
       publicId: schema.users.publicId,
       handle: schema.users.handle,
       deletedAt: schema.users.deletedAt,
+      bannedAt: schema.users.bannedAt,
       walletAddress: schema.users.walletAddress,
       displayName: schema.users.displayName,
       createdAt: schema.users.createdAt,
@@ -496,7 +498,7 @@ export function createAdminRoutes(
         publicId,
         publicProfileId: isImportedSyntheticPlayer(user.walletAddress) ? null : publicId,
         displayName: containsEmailLike(user.displayName) ? "Anonymous" : user.displayName,
-        canManageRoles: canManageRoles && !user.deletedAt && !serviceId
+        canManageRoles: canManageRoles && !user.deletedAt && !user.bannedAt && !serviceId
           && user.walletAddress?.toLowerCase() !== "0x0000000000000000000000000000000000000000",
         roles: resolved.roles,
         permissions: resolved.permissions,

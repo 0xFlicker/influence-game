@@ -32,7 +32,8 @@ export function planModerationSelection(input: {
   const heldIds: string[] = [];
   if (rejected) {
     for (const [id, state] of states) {
-      if (id !== input.targetId && (unknownAncestry || chain(id).slice(1).includes(input.targetId))) {
+      const alreadyRejected = state.review.disposition === "rejected" && state.review.status === "resolved";
+      if (id !== input.targetId && !alreadyRejected && (unknownAncestry || chain(id).slice(1).includes(input.targetId))) {
         state.review.held = true;
         heldIds.push(id);
       }

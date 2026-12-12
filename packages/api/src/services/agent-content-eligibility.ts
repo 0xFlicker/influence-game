@@ -20,5 +20,5 @@ export function hasFullBodyAgentArt(profile: Pick<typeof schema.agentProfiles.$i
 
 /** Discovery/profile visibility is separate from eligibility of already accepted entries. */
 export function publiclyVisibleAgentContent() {
-  return and(eligibleAgentContent(), sql`EXISTS (SELECT 1 FROM users WHERE users.id = ${schema.agentProfiles.userId} AND users.deleted_at IS NULL)`);
+  return and(eligibleAgentContent(), sql`EXISTS (SELECT 1 FROM users WHERE users.id = ${schema.agentProfiles.userId} AND users.deleted_at IS NULL AND users.banned_at IS NULL)`);
 }

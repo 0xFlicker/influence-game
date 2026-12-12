@@ -35,7 +35,7 @@ export async function executeModerationRead(db: DrizzleDB, userId: string, value
   object(value, ["operation", ...fields[operation]]);
   if (operation === "screening_overview") return readScreeningOverview(db, userId);
   if (operation === "capabilities") return moderationAuthority(db, userId);
-  if (operation === "queue") return listModerationQueue(db, userId, { offset: b.offset === undefined ? undefined : integer(b, "offset"), route: b.route === undefined ? undefined : choice(b, "route", ["ordinary", "escalated"]), filter: b.filter === undefined ? undefined : choice(b, "filter", ["all", "available", "mine", "flagged", "ai_review", "screening_incomplete"]) });
+  if (operation === "queue") return listModerationQueue(db, userId, { offset: b.offset === undefined ? undefined : integer(b, "offset"), route: b.route === undefined ? undefined : choice(b, "route", ["ordinary", "escalated"]), filter: b.filter === undefined ? undefined : choice(b, "filter", ["all", "available", "mine", "flagged", "ai_review", "screening_incomplete", "legacy_unscreened"]) });
   if (operation === "recovery") return listModerationRecovery(db, userId, b.offset === undefined ? 0 : integer(b, "offset"));
   if (operation === "receipt") return readModerationReceipt(db, userId, text(b, "actionId"));
   const reviewId = text(b, "reviewId");

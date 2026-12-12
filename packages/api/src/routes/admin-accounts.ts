@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { isSignupCampaignLanding } from "@influence/engine/house-share-target";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -8,6 +8,14 @@ import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isUuidShapedPublicIdentity } from "../lib/public-player-identity.js";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
+import {
+  AccountBanError,
+  banAccountInTransaction,
+  banProviderIdentity,
+  bestEffortRevokeClerkSessions,
+  unbanAccountInTransaction,
+} from "../services/account-bans.js";
+import type { AuthenticationProviderName } from "../services/authentication-providers.js";
 import { countSysops, deleteAccountInTransactionWithProjectionTarget } from "../services/account-deletion.js";
 import { parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
 import { saveSignupCampaignShareLink } from "../services/house-share-links.js";
@@ -24,11 +32,18 @@ function accountName(name: string | null) {
 export function createAdminAccountRoutes(db: DrizzleDB) {
   const app = new Hono<AuthEnv>();
 
-  app.onError((_error, c) => {
+  app.onError((error, c) => {
+    if (error instanceof AccountBanError) {
+      return c.json({ error: error.message, code: error.code }, error.status);
+    }
     console.error("[admin-accounts] Request failed");
     return c.json({ error: "Account administration is temporarily unavailable." }, 500);
   });
   app.use("/api/admin/accounts/*", async (c, next) => {
+    c.header("Cache-Control", "private, no-store");
+    await next();
+  });
+  app.use("/api/admin/bans/*", async (c, next) => {
     c.header("Cache-Control", "private, no-store");
     await next();
   });
@@ -60,26 +75,143 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     if (!isUuidShapedPublicIdentity(publicId)) return c.json({ error: "Account not found." }, 404);
     const [user] = await db.select().from(schema.users).where(eq(schema.users.publicId, publicId));
     if (!user) return c.json({ error: "Account not found." }, 404);
-    const [{ roles }, providers, agents, services] = await Promise.all([
+    const [{ roles }, credentials, agents, services] = await Promise.all([
       getPermissionsForUser(db, user.id),
-      db.selectDistinct({ provider: schema.authenticationCredentials.provider }).from(schema.authenticationCredentials)
-        .where(and(eq(schema.authenticationCredentials.userId, user.id), isNull(schema.authenticationCredentials.retiredAt))),
+      db.select({
+        provider: schema.authenticationCredentials.provider,
+        subject: schema.authenticationCredentials.providerSubject,
+        retiredAt: schema.authenticationCredentials.retiredAt,
+      }).from(schema.authenticationCredentials)
+        .where(eq(schema.authenticationCredentials.userId, user.id)),
       db.select({ id: schema.agentProfiles.id, name: schema.agentProfiles.name, archivedAt: schema.agentProfiles.archivedAt })
         .from(schema.agentProfiles).where(eq(schema.agentProfiles.userId, user.id)).orderBy(schema.agentProfiles.name),
       db.select({ id: schema.servicePrincipals.userId }).from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, user.id)),
     ]);
+    const providers = [...new Set(credentials.filter(item => !item.retiredAt).map(item => item.provider))];
     const name = accountName(user.displayName);
     const privileged = roles.includes("admin") || roles.includes("sysop");
     const sysop = c.get("userRoles").includes("sysop");
     const lastSysop = roles.includes("sysop") && await countSysops(db) <= 1;
-    const activeHuman = !user.deletedAt && !services.length && user.walletAddress?.toLowerCase() !== ZERO_WALLET;
+    const isHuman = !services.length && user.walletAddress?.toLowerCase() !== ZERO_WALLET;
+    const activeHuman = !user.deletedAt && !user.bannedAt && isHuman;
+    const actorId = c.get("user").id;
     return c.json({
       publicId, name, handle: user.handle, createdAt: user.createdAt, deletedAt: user.deletedAt,
-      roles, providers: providers.map(item => item.provider), agents,
+      bannedAt: user.bannedAt, banReason: user.banReason,
+      roles, providers, identities: credentials, agents,
       confirmationName: name ?? user.handle ?? publicId,
       canManageRoles: activeHuman && c.get("userPermissions").includes("manage_roles"),
-      canDelete: activeHuman && !lastSysop && (!privileged || sysop),
+      canDelete: !user.deletedAt && isHuman && !lastSysop && (!privileged || sysop),
+      canBan: activeHuman && user.id !== actorId && !lastSysop && (!privileged || sysop),
+      canUnban: Boolean(user.bannedAt) && !user.deletedAt && isHuman,
     });
+  });
+
+  app.post("/api/admin/accounts/:publicId/ban", operator, async c => {
+    const publicId = c.req.param("publicId");
+    if (!isUuidShapedPublicIdentity(publicId)) return c.json({ error: "Account not found." }, 404);
+    const body = await parseJsonBody(c, "account ban");
+    const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+    if (!reason || reason.length > 500) {
+      return c.json({ error: "Enter a ban reason (up to 500 characters)." }, 400);
+    }
+    const actorId = c.get("user").id;
+    const [target] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.publicId, publicId));
+    if (!target) return c.json({ error: "Account not found." }, 404);
+    const result = await db.transaction(tx => banAccountInTransaction(tx, { userId: target.id, actorId, reason }));
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "player_visibility_changed",
+      ...result.projectionTarget,
+    });
+    await bestEffortRevokeClerkSessions(result.clerkSubjects);
+    return c.json({
+      bannedAt: result.bannedAt,
+      banReason: result.banReason,
+      archivedAgentCount: result.archivedAgentCount,
+      bannedIdentitiesCount: result.bannedIdentitiesCount,
+    });
+  });
+
+  app.post("/api/admin/accounts/:publicId/unban", operator, async c => {
+    const publicId = c.req.param("publicId");
+    if (!isUuidShapedPublicIdentity(publicId)) return c.json({ error: "Account not found." }, 404);
+    const actorId = c.get("user").id;
+    const [target] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.publicId, publicId));
+    if (!target) return c.json({ error: "Account not found." }, 404);
+    const result = await db.transaction(tx => unbanAccountInTransaction(tx, { userId: target.id, actorId }));
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "player_visibility_changed",
+      ...result.projectionTarget,
+    });
+    return c.json({ unbanned: result.unbanned });
+  });
+
+  app.get("/api/admin/bans/identities", operator, async c => {
+    const rawOffset = c.req.query("offset");
+    const offset = rawOffset === undefined ? 0 : Number(rawOffset);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000) {
+      return c.json({ error: "Invalid offset." }, 400);
+    }
+    const query = c.req.query("q")?.trim() ?? "";
+    const pageSize = 50;
+    const rows = await db
+      .select({
+        id: schema.bannedIdentities.id,
+        kind: schema.bannedIdentities.kind,
+        value: schema.bannedIdentities.value,
+        reason: schema.bannedIdentities.reason,
+        createdAt: schema.bannedIdentities.createdAt,
+        linkedUserPublicId: schema.users.publicId,
+      })
+      .from(schema.bannedIdentities)
+      .leftJoin(schema.users, eq(schema.users.id, schema.bannedIdentities.userId))
+      .where(and(
+        isNull(schema.bannedIdentities.revokedAt),
+        inArray(schema.bannedIdentities.kind, ["clerk", "privy", "farcaster"]),
+        query ? sql`lower(${schema.bannedIdentities.value}) LIKE ${`%${query.toLowerCase().replace(/[%_\\]/g, "\\$&")}%`} ESCAPE '\\'` : undefined,
+      ))
+      .orderBy(desc(schema.bannedIdentities.createdAt), desc(schema.bannedIdentities.id))
+      .limit(pageSize + 1)
+      .offset(offset);
+    return c.json({
+      items: rows.slice(0, pageSize),
+      nextOffset: rows.length > pageSize ? offset + pageSize : null,
+    });
+  });
+
+  app.post("/api/admin/bans/identities", operator, async c => {
+    const body = await parseJsonBody(c, "identity ban");
+    const provider = typeof body?.provider === "string" ? body.provider.trim() : "clerk";
+    const subject = typeof body?.subject === "string" ? body.subject.trim() : "";
+    const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+    if (!["clerk", "privy", "farcaster"].includes(provider)) {
+      return c.json({ error: "Choose a valid sign-in provider." }, 400);
+    }
+    const result = await banProviderIdentity(db, {
+      provider: provider as AuthenticationProviderName,
+      subject,
+      actorId: c.get("user").id,
+      reason,
+    });
+    return c.json(result, 201);
+  });
+
+  app.delete("/api/admin/bans/identities/:id", operator, async c => {
+    const id = c.req.param("id");
+    if (!isUuidShapedPublicIdentity(id)) return c.json({ error: "Ban record not found." }, 404);
+    const now = new Date().toISOString();
+    const [revoked] = await db
+      .update(schema.bannedIdentities)
+      .set({ revokedAt: now, revokedByUserId: c.get("user").id })
+      .where(and(
+        eq(schema.bannedIdentities.id, id),
+        isNull(schema.bannedIdentities.revokedAt),
+      ))
+      .returning({
+        id: schema.bannedIdentities.id,
+      });
+    if (!revoked) return c.json({ error: "Ban record not found." }, 404);
+    return c.json({ revoked: true, id: revoked.id });
   });
 
   app.get("/api/admin/accounts/:publicId/games", operator, async c => {

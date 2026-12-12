@@ -57,6 +57,7 @@ async function loadUserEligibilityRbac(db: DrizzleDB, userId: string) {
   const rows = await db
     .select({
       deletedAt: schema.users.deletedAt,
+      bannedAt: schema.users.bannedAt,
       role: schema.roles.name,
       permission: schema.permissions.name,
     })
@@ -70,7 +71,7 @@ async function loadUserEligibilityRbac(db: DrizzleDB, userId: string) {
   if (rows.length === 0) {
     return { activeUser: false, hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false };
   }
-  const activeUser = rows[0]!.deletedAt === null;
+  const activeUser = rows[0]!.deletedAt === null && rows[0]!.bannedAt === null;
   let hasProducerRole = false;
   let hasModerationRole = false;
   let hasRecoveryRole = false;

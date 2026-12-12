@@ -80,6 +80,7 @@ test("moderator claims, previews and rejects; owner recovers a held correction a
     await text(page, "Your claim:");
     await text(page, "A provider refused the safety assessment.");
     await text(page, "Text-only collusion result:");
+    await page.evaluate(`Array.from(document.querySelectorAll('details summary')).find(el => el.textContent?.startsWith('Screening operations'))?.click()`);
     await text(page, "content_policy_violation");
     await text(page, "luna_collusion");
     expect(await page.$eval('[aria-label="AI screening"]', el => el.textContent)).toContain("0.0000019500");
@@ -101,10 +102,10 @@ test("moderator claims, previews and rejects; owner recovers a held correction a
     await text(page, "Outside-game collusion");
     await text(page, "Clear assessments can accept untouched ordinary submissions.");
     expect(await page.$('a[href^="/admin/inference"]')).toBeNull();
+    await click(page, "Remove revision");
+    await text(page, "Character will be unavailable for future games.");
     await page.waitForSelector("textarea:not([disabled])");
     await page.type("textarea", "Remove this submitted revision");
-    await click(page, "Reject — remove revision");
-    await text(page, "Character will be unavailable for future games.");
     await page.screenshot({ path: "/tmp/moderation-desktop.png", fullPage: true });
     await click(page, "Confirm decision");
     await text(page, "Decision recorded.");
@@ -136,8 +137,9 @@ test("pass is admin-only, and a revoked moderator loses access without changing 
   const page = await createAuthenticatedPage(browser, moderator.jwt, `${servers.webUrl}/moderation`, { privateKey: moderator.wallet.privateKey });
   try {
     await text(page, "Review Character"); await click(page, "Take next"); await text(page, "Your claim:");
+    await click(page, "Pass to admin");
     await page.waitForSelector("textarea:not([disabled])");
-    await page.type("textarea", "Needs admin judgement"); await click(page, "Pass to admin"); await text(page, "Passed to admin review.");
+    await page.type("textarea", "Needs admin judgement"); await click(page, "Confirm pass to admin"); await text(page, "Passed to admin review.");
     const response = await fetch(`${servers.apiUrl}/api/moderation/queue?route=escalated`, { headers: { Authorization: `Bearer ${moderator.jwt}` } });
     expect(response.status).toBe(404);
     await database.db.delete(schema.userRoles).where(eq(schema.userRoles.userId, testUserIdForWallet(moderator.wallet.address.toLowerCase())));
@@ -152,13 +154,13 @@ test("pass is admin-only, and a revoked moderator loses access without changing 
     await adminPage.waitForSelector('a[href^="/admin/inference?userId="]');
     await adminPage.setViewport({ width: 390, height: 844 });
     await adminPage.screenshot({ path: "/tmp/moderation-admin-mobile.png", fullPage: true });
-    await click(adminPage, "Accept — keep allowed"); await text(adminPage, "Confirm whole-revision decision"); await click(adminPage, "Confirm decision"); await text(adminPage, "Decision recorded.");
+    await click(adminPage, "Approve & publish"); await text(adminPage, "Confirm whole-revision decision"); await click(adminPage, "Confirm decision"); await text(adminPage, "Decision recorded.");
     const [profile] = await database.db.select().from(schema.agentProfiles).where(eq(schema.agentProfiles.id, profileId));
     expect(profile!.personality).toBe("Recovered correction");
     await adminPage.goto(`${servers.webUrl}/moderation/recovery`, { waitUntil: "networkidle0" }); await text(adminPage, "Closed reviews");
     await adminPage.goto(`${servers.webUrl}/moderation?review=${reviewId}`, { waitUntil: "networkidle0" });
     await text(adminPage, "Review Character");
-    await adminPage.evaluate(`Array.from(document.querySelectorAll('details summary')).find(el => el.textContent === 'Review history')?.click()`); await click(adminPage, "Preview undo"); await text(adminPage, "Confirm whole-revision decision");
+    await adminPage.evaluate(`Array.from(document.querySelectorAll('details summary')).find(el => el.textContent?.startsWith('Review history'))?.click()`); await click(adminPage, "Preview undo"); await text(adminPage, "Confirm whole-revision decision");
     await adminPage.waitForSelector("textarea:not([disabled])");
     await adminPage.type("textarea", "Undo earlier rejection without replacing the accepted correction");
     await click(adminPage, "Confirm decision"); await text(adminPage, "Decision recorded.");

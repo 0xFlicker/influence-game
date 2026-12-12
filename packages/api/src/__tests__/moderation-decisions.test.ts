@@ -196,6 +196,25 @@ describe("whole-revision moderation decisions", () => {
     expect(review).toMatchObject({ held: true, status: "pending", cycle: 2 });
     expect((await db.select().from(schema.moderationActions)).some(a => a.kind === "dependent_reopen")).toBe(true);
   });
+  test("rejecting a parent revision does not reopen an already-rejected child revision", async () => {
+    const first = await create();
+    const child = await edit(first.profile.id, "Offensive child");
+    await decideModerationReview(db, moderator, await command(child.receipt.moderationRecordId!, "reject"));
+    await decideModerationReview(db, moderator, await command(first.receipt.moderationRecordId!, "reject"));
+    const [childReview] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, child.receipt.moderationRecordId!));
+    expect(childReview).toMatchObject({ status: "resolved", disposition: "rejected", held: false, cycle: 1 });
+    expect((await profile(first.profile.id)).contentRevisionId).toBeNull();
+  });
+  test("admin can claim and decide their own submission while moderators remain blocked", async () => {
+    const adminOwn = await createAcceptedTestProfile(db, { userId: admin, publicBaseUrl: "http://localhost" }, { name: "Admin Own Agent", personality: "Owned by admin", gender: "non-binary" });
+    const adminCmd = await command(adminOwn.receipt.moderationRecordId!, "accept", admin);
+    const resolved = await decideModerationReview(db, admin, adminCmd);
+    expect("disposition" in resolved && resolved.disposition).toBe("allowed");
+    const modOwn = await createAcceptedTestProfile(db, { userId: moderator, publicBaseUrl: "http://localhost" }, { name: "Moderator Own Agent", personality: "Owned by moderator", gender: "non-binary" });
+    const [modReview] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, modOwn.receipt.moderationRecordId!));
+    await reopenModerationReview(db, admin, { actionId: randomUUID(), reviewId: modReview!.id, version: modReview!.version, reason: "Reopen for self-review check" });
+    await expect(claimModerationReview(db, moderator, { reviewId: modReview!.id, actionId: randomUUID() })).rejects.toMatchObject({ code: "claim_unavailable" });
+  });
   test("unknown ancestry withholds rather than inferring a chronology", async () => {
     const first = await create();
     const [revision] = await loadPayloads(db.select().from(schema.agentContentRevisions));

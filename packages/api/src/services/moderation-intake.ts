@@ -9,8 +9,9 @@ import { Hydrated, loadPayloads } from "./payload-storage.js";
 import { readAgentScreening } from "./agent-screening-read.js";
 import { SCREENING_POLICY_VERSION } from "./agent-screening-policy.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, count, eq, exists, inArray, gt, lte, not, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, exists, inArray, gt, lte, not, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { containsEmailLike } from "../lib/display-name.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { contentSnapshot, decodeContentSnapshot, ContentSubmissionConflict } from "./agent-content-submissions.js";
 import { ensureActiveAgentRevisionInTransaction, resolveFreeTrackEffectiveRuntimeSnapshot } from "./agent-revisions.js";
@@ -197,20 +198,24 @@ export async function readScreeningOverview(db: DrizzleDB, userId: string) {
     failures: [...failures].sort(([a], [b]) => a.localeCompare(b)).map(([code, count]) => ({ code, count })), groups };
 }
 
+export type ModerationQueueFilter = "all" | "available" | "mine" | "flagged" | "ai_review" | "screening_incomplete" | "legacy_unscreened";
+
 export async function listModerationQueue(db: DrizzleDB, userId: string, options: {
-  route?: ModerationRoute; filter?: "all" | "available" | "mine" | "flagged" | "ai_review" | "screening_incomplete"; offset?: number;
+  route?: ModerationRoute; filter?: ModerationQueueFilter; offset?: number;
 } = {}) {
   const authority = await moderationAuthority(db, userId);
   const route = options.route ?? "ordinary";
   const filter = options.filter ?? "all";
   const offset = options.offset ?? 0;
-  if (!["ordinary", "escalated"].includes(route) || !["all", "available", "mine", "flagged", "ai_review", "screening_incomplete"].includes(filter)
+  if (!["ordinary", "escalated"].includes(route) || !["all", "available", "mine", "flagged", "ai_review", "screening_incomplete", "legacy_unscreened"].includes(filter)
     || !Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000) {
     throw new ModerationError("invalid_filter", "Invalid queue filter or offset.", 400);
   }
   checkRoute(route, authority);
   const now = await databaseTime(db);
   const live = db.select({ id: claims.reviewId }).from(claims).where(and(eq(claims.reviewId, reviews.id), gt(claims.expiresAt, now)));
+  const hasCurrentScreening = db.select({ id: schema.agentScreenings.id }).from(schema.agentScreenings)
+    .where(and(eq(schema.agentScreenings.contentRevisionId, reviews.contentRevisionId), eq(schema.agentScreenings.policyVersion, SCREENING_POLICY_VERSION)));
   // Backfilled findings must be discoverable even when the human review is resolved.
   // Listing them does not reopen the review or change its decision.
   const where = and(eq(reviews.route, route), filter === "ai_review" || filter === "screening_incomplete" ? undefined : eq(reviews.status, "pending"),
@@ -218,20 +223,33 @@ export async function listModerationQueue(db: DrizzleDB, userId: string, options
     filter === "screening_incomplete" ? eq(schema.agentScreenings.status, "incomplete") : undefined,
     filter === "flagged" ? eq(reviews.flagged, true) : undefined,
     filter === "available" ? not(exists(live)) : undefined,
-    filter === "mine" ? exists(db.select({ id: claims.reviewId }).from(claims).where(and(eq(claims.reviewId, reviews.id), eq(claims.reviewerId, userId), gt(claims.expiresAt, now)))) : undefined);
+    filter === "mine" ? exists(db.select({ id: claims.reviewId }).from(claims).where(and(eq(claims.reviewId, reviews.id), eq(claims.reviewerId, userId), gt(claims.expiresAt, now)))) : undefined,
+    filter === "legacy_unscreened" ? and(eq(reviews.disposition, "allowed"), eq(reviews.held, false), eq(reviews.flagged, false), not(exists(hasCurrentScreening))) : undefined);
   const rows = await loadPayloads(db.select({ id: reviews.id, version: reviews.version, cycle: reviews.cycle, flagged: reviews.flagged,
-    disposition: reviews.disposition, route: reviews.route, createdAt: reviews.createdAt,
+    disposition: reviews.disposition, held: reviews.held, route: reviews.route, createdAt: reviews.createdAt,
     agentProfileId: revisions.agentProfileId, snapshot: revisions.snapshot,
     ownSubmission: sql<boolean>`${revisions.userId} = ${userId}`,
+    isLatestSubmission: sql<boolean>`${schema.agentProfiles.latestContentRevisionId} = ${revisions.id}`,
     claimedBy: claims.reviewerId, expiresAt: claims.expiresAt,
     screeningStatus: schema.agentScreenings.status, aiRecommendation: schema.agentScreenings.recommendation, reviewStatus: reviews.status,
   }).from(reviews).innerJoin(revisions, eq(revisions.id, reviews.contentRevisionId))
+    .leftJoin(schema.agentProfiles, eq(schema.agentProfiles.id, revisions.agentProfileId))
     .leftJoin(claims, and(eq(claims.reviewId, reviews.id), gt(claims.expiresAt, now)))
     .leftJoin(schema.agentScreenings, and(eq(schema.agentScreenings.contentRevisionId, reviews.contentRevisionId), eq(schema.agentScreenings.policyVersion, SCREENING_POLICY_VERSION)))
-    .where(where).orderBy(asc(reviews.createdAt), asc(reviews.id)).limit(26).offset(offset));
+    .where(where).orderBy(desc(reviews.createdAt), desc(reviews.id)).limit(26).offset(offset));
   const [activeClaim] = await db.select({ reviewId: claims.reviewId, expiresAt: claims.expiresAt, route: reviews.route }).from(claims)
     .innerJoin(reviews, eq(reviews.id, claims.reviewId)).where(and(eq(claims.reviewerId, userId), gt(claims.expiresAt, now), authority.canEscalateReview ? undefined : eq(reviews.route, "ordinary")));
-  return { activeClaim: activeClaim ?? null, items: rows.slice(0, 25).map(({ snapshot, ...row }) => ({ ...row, name: typeof snapshot.name === "string" ? snapshot.name : "Agent" })), nextOffset: rows.length > 25 ? offset + 25 : null, serverTime: now, ...authority };
+  const [legacyCountRow] = authority.canUndo
+    ? await db.select({ count: count() }).from(reviews).where(and(
+      eq(reviews.route, "ordinary"),
+      eq(reviews.status, "pending"),
+      eq(reviews.disposition, "allowed"),
+      eq(reviews.held, false),
+      eq(reviews.flagged, false),
+      not(exists(hasCurrentScreening)),
+    ))
+    : [{ count: 0 }];
+  return { activeClaim: activeClaim ?? null, items: rows.slice(0, 25).map(({ snapshot, ...row }) => ({ ...row, name: typeof snapshot.name === "string" ? snapshot.name : "Agent" })), nextOffset: rows.length > 25 ? offset + 25 : null, legacyUnscreenedCount: legacyCountRow?.count ?? 0, serverTime: now, ...authority };
 }
 
 export async function readModerationReview(db: DrizzleDB, userId: string, reviewId: string) {
@@ -251,8 +269,25 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
     ...(["accept", "reject", "undo"].includes(event.kind) ? { decisionVersion: result.version, beforeDisposition: result.beforeDisposition, disposition: result.disposition, unavailable: result.afterRevisionId === null } : {}),
   }));
   const [profile] = await db.select({ archivedAt: schema.agentProfiles.archivedAt, latestContentRevisionId: schema.agentProfiles.latestContentRevisionId }).from(schema.agentProfiles).where(eq(schema.agentProfiles.id, revision!.agentProfileId));
+  const [ownerRow] = authority.canUndo && revision?.userId
+    ? await db.select({
+      publicId: schema.users.publicId,
+      handle: schema.users.handle,
+      displayName: schema.users.displayName,
+      bannedAt: schema.users.bannedAt,
+      deletedAt: schema.users.deletedAt,
+    }).from(schema.users).where(eq(schema.users.id, revision.userId))
+    : [];
+  const owner = ownerRow ? {
+    publicId: ownerRow.publicId,
+    handle: ownerRow.handle,
+    displayName: containsEmailLike(ownerRow.displayName) ? null : ownerRow.displayName?.trim() || null,
+    bannedAt: ownerRow.bannedAt,
+    deletedAt: ownerRow.deletedAt,
+  } : null;
   const screening = await readAgentScreening(db, review.contentRevisionId);
   return { review, revision, parent: parent ?? null, archived: Boolean(profile?.archivedAt), history, serverTime: now,
+    owner,
     screening, isLatestSubmission: profile?.latestContentRevisionId === review.contentRevisionId,
     claim: claim ? { reviewerId: claim.reviewerId, acquiredAt: claim.acquiredAt, expiresAt: claim.expiresAt,
       ...(claim.reviewerId === userId ? { token: claim.token } : {}) } : null, ...authority };
@@ -286,11 +321,11 @@ export async function claimModerationReview(db: DrizzleDB, userId: string, input
     const eligible = and(eq(reviews.status, "pending"), eq(reviews.route, route),
       input.reviewId ? eq(reviews.id, input.reviewId) : undefined,
       not(exists(tx.select({ id: claims.reviewId }).from(claims).where(eq(claims.reviewId, reviews.id)))),
-      sql`${revisions.userId} <> ${userId}`,
+      authority.canUndo ? undefined : sql`${revisions.userId} <> ${userId}`,
       input.reviewId ? undefined : not(exists(tx.select({ id: actions.id }).from(actions).where(and(
         eq(actions.reviewId, reviews.id), eq(actions.actorId, userId), eq(actions.kind, "flag"), eq(actions.cycle, reviews.cycle))))));
     const [selected] = await tx.select({ review: reviews }).from(reviews).innerJoin(revisions, eq(revisions.id, reviews.contentRevisionId))
-      .where(eligible).orderBy(asc(reviews.createdAt), asc(reviews.id)).limit(1).for("update", { of: reviews });
+      .where(eligible).orderBy(desc(reviews.createdAt), desc(reviews.id)).limit(1).for("update", { of: reviews });
     if (!selected) throw new ModerationError("claim_unavailable", "No eligible review is available to claim.");
     const claim = { token: randomUUID(), acquiredAt: now, expiresAt: new Date(new Date(now).getTime() + LEASE_MS).toISOString() };
     await tx.insert(claims).values({ reviewerId: userId, reviewId: selected.review.id, ...claim });
@@ -379,7 +414,7 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
       .innerJoin(revisions, eq(revisions.id, reviews.contentRevisionId)).where(eq(reviews.id, input.reviewId)));
     if (!target) throw new ModerationError("review_not_found", "Review not found.", 404);
     checkRoute(target.review.route, authority);
-    if (target.revision.userId === userId) throw new ModerationError("self_review", "You cannot review your own submission.", 403);
+    if (target.revision.userId === userId && !authority.canUndo) throw new ModerationError("self_review", "You cannot review your own submission.", 403);
     if (input.undoActionId) {
       if (!authority.canUndo) throw new ModerationError("moderation_forbidden", "Admin recovery access is required.", 403);
       const [original] = await tx.select().from(actions).where(eq(actions.id, input.undoActionId));
@@ -517,13 +552,63 @@ export async function listModerationRecovery(db: DrizzleDB, userId: string, offs
   if (!(await moderationAuthority(db, userId)).canUndo) throw new ModerationError("moderation_forbidden", "Admin recovery access is required.", 403);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000) throw new ModerationError("invalid_input", "Invalid offset.", 400);
   const resolved = await loadPayloads(db.select({ id: reviews.id, version: reviews.version, disposition: reviews.disposition, status: reviews.status,
-    snapshot: revisions.snapshot, profileId: revisions.agentProfileId })
+    createdAt: reviews.createdAt, snapshot: revisions.snapshot, profileId: revisions.agentProfileId })
     .from(reviews).innerJoin(revisions, eq(revisions.id, reviews.contentRevisionId)).where(inArray(reviews.status, ["resolved", "superseded"]))
-    .orderBy(asc(reviews.createdAt), asc(reviews.id)).limit(26).offset(offset));
+    .orderBy(desc(reviews.createdAt), desc(reviews.id)).limit(26).offset(offset));
   const archived = await db.select({ id: schema.agentProfiles.id, name: schema.agentProfiles.name, version: schema.agentProfiles.moderationVersion,
     archivedAt: schema.agentProfiles.archivedAt }).from(schema.agentProfiles).where(sql`${schema.agentProfiles.archivedAt} IS NOT NULL`)
-    .orderBy(asc(schema.agentProfiles.archivedAt), asc(schema.agentProfiles.id)).limit(26).offset(offset);
+    .orderBy(desc(schema.agentProfiles.archivedAt), desc(schema.agentProfiles.id)).limit(26).offset(offset);
   return { resolved: resolved.slice(0, 25).map(({ snapshot, ...row }) => ({ ...row, name: typeof snapshot.name === "string" ? snapshot.name : "Agent" })), archived: archived.slice(0, 25), nextOffset: resolved.length > 25 || archived.length > 25 ? offset + 25 : null };
+}
+
+/** Admin-only cleanup: resolve pre-AI legacy unscreened reviews that are already live/allowed, unflagged, and unheld. */
+export async function bulkApproveLegacyModerationQueue(db: DrizzleDB, userId: string, reason = "Bulk cleared pre-AI allowed legacy queue") {
+  const trimmedReason = reason.trim() || "Bulk cleared pre-AI allowed legacy queue";
+  if (trimmedReason.length > 2000) throw new ModerationError("invalid_reason", "Reason must be at most 2000 characters.", 400);
+  return write(db, userId, async (tx, _now, authority) => {
+    if (!authority.canUndo) throw new ModerationError("moderation_forbidden", "Admin access is required.", 403);
+    const hasCurrentScreening = tx.select({ id: schema.agentScreenings.id }).from(schema.agentScreenings)
+      .where(and(eq(schema.agentScreenings.contentRevisionId, reviews.contentRevisionId), eq(schema.agentScreenings.policyVersion, SCREENING_POLICY_VERSION)));
+    const targets = await tx.select().from(reviews).where(and(
+      eq(reviews.route, "ordinary"),
+      eq(reviews.status, "pending"),
+      eq(reviews.disposition, "allowed"),
+      eq(reviews.held, false),
+      eq(reviews.flagged, false),
+      not(exists(hasCurrentScreening)),
+    )).for("update");
+    if (targets.length === 0) return { clearedCount: 0 };
+    const targetIds = targets.map(item => item.id);
+    await tx.delete(claims).where(inArray(claims.reviewId, targetIds));
+    for (const target of targets) {
+      const [updated] = await tx.update(reviews)
+        .set({ status: "resolved", version: target.version + 1 })
+        .where(eq(reviews.id, target.id))
+        .returning();
+      const actionId = randomUUID();
+      const requestHash = sha256StableJson({ kind: "bulk_approve_legacy", reviewId: target.id, version: target.version, actionId });
+      await tx.insert(actions).values({
+        id: actionId,
+        actorId: userId,
+        reviewId: target.id,
+        kind: "accept",
+        cycle: updated!.cycle,
+        requestHash,
+        reason: trimmedReason,
+        result: {
+          reviewId: updated!.id,
+          version: updated!.version,
+          cycle: updated!.cycle,
+          route: updated!.route,
+          flagged: updated!.flagged,
+          claim: null,
+          beforeDisposition: "allowed",
+          disposition: "allowed",
+        },
+      });
+    }
+    return { clearedCount: targets.length };
+  });
 }
 
 export async function hasModerationAccess(db: Reader, userId: string): Promise<boolean> {

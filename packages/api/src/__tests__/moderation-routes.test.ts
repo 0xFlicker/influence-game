@@ -107,4 +107,40 @@ describe("protected moderation adapters", () => {
     await db.update(schema.agentModerationReviews).set({ route: "escalated" }).where(eq(schema.agentModerationReviews.id, reviewId));
     await expect(executeModerationRead(db, moderator, { operation: "review", reviewId })).rejects.toMatchObject({ status: 404 });
   });
+  test("admin bulk-approve-legacy clears only unscreened unflagged allowed ordinary items and exposes owner metadata only to admins", async () => {
+    const adminId = randomUUID();
+    await db.insert(schema.users).values({ id: adminId, walletAddress: "0xadminbulk", handle: "admin-bulk" });
+    const [adminRole] = await db.select().from(schema.roles).where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({ userId: testUserIdForWallet("0xadminbulk"), roleId: adminRole!.id, grantedBy: "test" });
+    const adminToken = await createSessionToken(adminId);
+
+    const legacy = await createOwnedAgentProfile(db, { userId: owner }, { name: "Legacy Allowed", personality: "Pre-AI" });
+    await db.delete(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId, legacy.receipt.contentRevisionId!));
+    await db.update(schema.agentModerationReviews).set({ held: false, disposition: "allowed", flagged: false }).where(eq(schema.agentModerationReviews.id, legacy.receipt.moderationRecordId!));
+
+    // AI-screened review stays pending
+    const aiScreened = await createOwnedAgentProfile(db, { userId: owner }, { name: "AI Flagged", personality: "Needs review" });
+    await db.update(schema.agentScreenings).set({ status: "completed", recommendation: "review" }).where(eq(schema.agentScreenings.contentRevisionId, aiScreened.receipt.contentRevisionId!));
+
+    const app = createModerationRoutes(db);
+    // Moderator cannot bulk-clear or see owner metadata
+    expect((await app.request("/api/moderation/bulk-approve-legacy", { method: "POST", headers: { Authorization: `Bearer ${token}` } })).status).toBe(403);
+    const modDetail = await (await app.request(`/api/moderation/reviews/${legacy.receipt.moderationRecordId}`, { headers: { Authorization: `Bearer ${token}` } })).json() as Awaited<ReturnType<typeof readModerationReview>>;
+    expect(modDetail.owner).toBeNull();
+
+    // Admin sees owner metadata and legacyUnscreenedCount
+    const adminDetail = await (await app.request(`/api/moderation/reviews/${legacy.receipt.moderationRecordId}`, { headers: { Authorization: `Bearer ${adminToken}` } })).json() as Awaited<ReturnType<typeof readModerationReview>>;
+    expect(adminDetail.owner?.publicId).toBeTruthy();
+    const adminQueue = await (await app.request("/api/moderation/queue", { headers: { Authorization: `Bearer ${adminToken}` } })).json() as Awaited<ReturnType<typeof listModerationQueue>>;
+    expect(adminQueue.legacyUnscreenedCount).toBe(1);
+
+    const cleared = await app.request("/api/moderation/bulk-approve-legacy", { method: "POST", headers: { Authorization: `Bearer ${adminToken}` } });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ clearedCount: 1 });
+
+    const [legacyAfter] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, legacy.receipt.moderationRecordId!));
+    const [aiAfter] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, aiScreened.receipt.moderationRecordId!));
+    expect(legacyAfter!.status).toBe("resolved");
+    expect(aiAfter!.status).toBe("pending");
+  });
 });

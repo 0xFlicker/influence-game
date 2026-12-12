@@ -993,7 +993,7 @@ export async function introspectMcpAccessToken(
     .select()
     .from(schema.users)
     .where(eq(schema.users.id, tokenRow.userId)))[0];
-  if (!user || user.deletedAt) {
+  if (!user || user.deletedAt || user.bannedAt) {
     return { active: false };
   }
   if (mcpOAuthScopeSetHasProducer(tokenScopes.scopes) && !(await hasCurrentProducerRole(db, user))) {

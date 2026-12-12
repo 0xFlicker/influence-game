@@ -1338,6 +1338,13 @@
       "when": 1796959200000,
       "tag": "0190_audio_rate_limit_deferral",
       "breakpoints": true
+    },
+    {
+      "idx": 191,
+      "version": "7",
+      "when": 1797020000000,
+      "tag": "0191_account_bans",
+      "breakpoints": true
     }
   ]
 }
