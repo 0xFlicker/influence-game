@@ -78,7 +78,7 @@ def deploy(env, request=admission.github, dispatch=None, sleep=time.sleep):
     def read_status(endpoint):
         return read_run_status(request, endpoint, run_id)
 
-    for _ in range(120):
+    for _ in range(480):
         run = read_evidence(read_status, f'{admission.REPO}/actions/runs/{run_id}/attempts/1', run_id, sleep)
         if run.get('status') == 'completed':
             admission.require(run.get('conclusion') == 'success', f'Batch run {run_id} completed without success')
@@ -86,7 +86,7 @@ def deploy(env, request=admission.github, dispatch=None, sleep=time.sleep):
             receipt, digest = admission.verify(env, read)
             return {'batch_admission_run_id': str(run_id), 'batch_admission_run_attempt': '1',
                     'batch_admission_receipt_digest': digest}, receipt
-        sleep(20)
+        sleep(5)
     raise admission.AdmissionError(f'Batch run {run_id} timed out waiting for completion')
 
 

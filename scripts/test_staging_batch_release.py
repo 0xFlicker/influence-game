@@ -32,7 +32,7 @@ class ReleaseTests(unittest.TestCase):
         waits = []
         outputs, receipt = m.deploy(self.fixture.env, request, dispatch, waits.append)
         self.assertEqual(outputs['batch_admission_run_id'], '56')
-        self.assertEqual(waits, [20])
+        self.assertEqual(waits, [5])
         self.assertEqual(receipt['workerDigest'], self.fixture.env['WORKER_DIGEST'])
 
     def test_failed_workflow_blocks_admission(self):
@@ -60,7 +60,7 @@ class ReleaseTests(unittest.TestCase):
         outputs, _ = m.deploy(self.fixture.env, request, dispatch, waits.append)
         self.assertEqual(len(dispatches), 1)
         self.assertEqual(requests[:4], [f'{m.admission.REPO}/actions/runs/56/attempts/1'] * 4)
-        self.assertEqual(waits, [5, 20])
+        self.assertEqual(waits, [5, 5])
         self.assertEqual(outputs['batch_admission_run_id'], '56')
 
     def test_transient_evidence_errors_have_bounded_retries(self):

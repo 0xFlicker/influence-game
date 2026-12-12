@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 type Step = { name?: string; if?: string; uses?: string; with?: Record<string, string>; run?: string; env?: Record<string, string> };
-type Workflow = { jobs: Record<string, { if: string; 'runs-on'?: string; permissions?: Record<string, string>; needs: string[]; steps: Step[]; strategy: { matrix: { include: { target: string; runner?: string }[] } } }> };
+type Workflow = { jobs: Record<string, { if: string; 'runs-on'?: string; permissions?: Record<string, string>; needs: string[]; steps: Step[]; strategy: { matrix: { command?: string[]; shard?: number[]; include: { target: string; runner?: string }[] } } }> };
 const ci = Bun.YAML.parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as Workflow;
 const mirror = Bun.YAML.parse(readFileSync('.github/workflows/staging-renderer-ecr.yml', 'utf8')) as Workflow;
 function allowed(job: string, event: string, ref: string, proof = false, actor = '97764360', repo = '1183905474') {
@@ -78,7 +78,7 @@ test('proof web packaging removes unuploaded maps and preserves chunks and the r
     }
     const build = ci.jobs['docker-build-push'].steps.find(step => step.name === 'Build and push ${{ matrix.target }}')!.run!;
     expect(build).toContain('if [ "$PROOF_PUBLICATION" = true ] && [ "${{ matrix.target }}" = web ]; then');
-    expect(build).toContain('docker build -f "$dockerfile"');
+    expect(build).toContain('docker buildx build --load -f "$dockerfile"');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 test('actual release-scope command excludes only the policy test, while policy edits still require release', () => {
@@ -202,4 +202,31 @@ test('reusable publication receipts are attempt bound and preserve main-only AWS
   const receipt = workflow.jobs.mirror.steps.find((step: Step) => step.name === 'Upload attempt-bound worker publication evidence');
   expect(receipt.with.name).toBe('staging-worker-publication-${{ github.run_id }}-${{ github.run_attempt }}');
   expect(receipt.with.path).toBe('mirror-receipt.json');
+});
+
+test('required CI checks reject failed, cancelled, or skipped parallel lanes', () => {
+  const { jobs } = ci;
+  expect(jobs['static-checks'].strategy.matrix.command).toEqual(['typecheck', 'mcp:schemas:check', 'lint']);
+  expect(jobs['static-checks'].steps.at(-1).run).toBe('bun run ${{ matrix.command }}');
+  const shards = jobs['provider-free-shards'];
+  expect(shards.strategy.matrix.shard).toEqual([1, 2, 3]);
+  expect(shards.steps.at(-1).run).toBe('bun run test:provider-free --shard=${{ matrix.shard }}/3');
+  expect(jobs['provider-free'].name).toBe('Provider-free tests');
+  for (const [name, dependencies] of Object.entries({
+    check: ['release-guards', 'static-checks'],
+    'provider-free': ['provider-free-shards'],
+  })) {
+    const gate = jobs[name];
+    expect([gate.needs].flat()).toEqual(dependencies);
+    expect(gate.if).toBe('always()');
+    for (const dependency of dependencies) {
+      for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
+        let script = gate.steps[0].run!;
+        for (const job of dependencies) {
+          script = script.replace('${{ needs.' + job + '.result }}', job === dependency ? result : 'success');
+        }
+        expect(spawnSync('bash', ['-e', '-c', script]).status).toBe(result === 'success' ? 0 : 1);
+      }
+    }
+  }
 });

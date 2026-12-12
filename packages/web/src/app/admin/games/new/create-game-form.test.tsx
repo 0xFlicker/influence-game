@@ -146,10 +146,19 @@ describe("new game form", () => {
 
   test("does not automatically add a fallback from a failed provider listing", async () => {
     installDom();
-    const inventory = { ...providerInventory(), status: "partial", providers: [
-      { providerProfileId: "openai", displayName: "OpenAI", status: "complete" },
-      { providerProfileId: "katana", displayName: "Katana (IMGNAI)", status: "unavailable" },
-    ], models: providerInventory().models.map(model => ({ ...model, available: model.providerProfileId === "katana" ? null : true })) };
+    const catalog = providerInventory();
+    const providers = [...new Set(catalog.models.map(model => model.providerProfileId))];
+    const inventory = {
+      ...catalog,
+      status: "partial",
+      providers: providers.map(providerProfileId => ({
+        providerProfileId, displayName: providerProfileId,
+        status: providerProfileId === "openai" ? "complete" : "unavailable",
+      })),
+      models: catalog.models.map(model => ({
+        ...model, available: model.providerProfileId === "openai" ? true : null,
+      })),
+    };
     globalThis.fetch = (async (request: RequestInfo | URL) => {
       expect(String(request)).toEndWith("/api/provider-models");
       return jsonResponse(inventory);
@@ -158,7 +167,7 @@ describe("new game form", () => {
     fireEvent.click(mounted.getByRole("combobox", { name: "Primary model" }));
     const primaryOptions = within(mounted.getByRole("listbox", { name: "Primary model" }));
     expect(primaryOptions.getAllByRole("option")).toHaveLength(inventory.models.length);
-    expect(mounted.queryByRole("combobox", { name: "Fallback 1 model" })).toBeNull();
+    expect(mounted.queryAllByRole("combobox", { name: "Fallback 1 model" }).length).toBe(0);
     expect(primaryOptions.getByRole("option", { name: /xAI Grok 4.6/ })).not.toBeNull();
   });
 

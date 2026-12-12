@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  release-guards:
     runs-on: ubuntu-latest
 
     steps:
@@ -81,17 +81,44 @@ jobs:
       - name: Enforce test lane classification
         run: bun run test:classification
 
-      - name: Typecheck
-        run: bun run typecheck
+  static-checks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        command: [typecheck, 'mcp:schemas:check', lint]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile
+      - run: bun run ${{ matrix.command }}
 
-      - name: Check generated MCP output schemas
-        run: bun run mcp:schemas:check
-
-      - name: Lint
-        run: bun run lint
+  check:
+    needs: [release-guards, static-checks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require release guards and all static checks
+        run: |
+          test "${{ needs.release-guards.result }}" = success
+          test "${{ needs.static-checks.result }}" = success
 
   provider-free:
     name: Provider-free tests
+    needs: provider-free-shards
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.provider-free-shards.result }}" = success
+
+  provider-free-shards:
+    name: Provider-free shard (${{ matrix.shard }}/3)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -127,16 +154,16 @@ jobs:
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
 
       - name: Run automatically discovered provider-free tests
-        run: bun run test:provider-free
+        run: bun run test:provider-free --shard=${{ matrix.shard }}/3
 
   api-postgres-shards:
-    name: API / PostgreSQL shard (${{ matrix.shard }}/4)
+    name: API / PostgreSQL shard (${{ matrix.shard }}/8)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     # Each matrix job owns its runner and PostgreSQL service. The runner creates
     # a disposable database for its shard; tests within that database stay serial.
     services:
@@ -171,7 +198,7 @@ jobs:
         run: bash scripts/setup-ci-ffmpeg.sh
 
       - name: Run automatically discovered API test shard
-        run: bun run test:postgres --shard=${{ matrix.shard }}/4
+        run: bun run test:postgres --shard=${{ matrix.shard }}/8
 
   api-postgres:
     # Preserve the required check name and the release-manifest dependency.
@@ -311,8 +338,8 @@ jobs:
         if: ${{ !inputs.proof_publication && github.ref == 'refs/heads/main' && (matrix.target == 'api' || matrix.target == 'web') }}
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Set up Docker Buildx (ARM64)
-        if: ${{ !inputs.proof_publication && github.ref == 'refs/heads/main' && (matrix.target == 'api' || matrix.target == 'web') }}
+      - name: Set up Docker Buildx
+        if: ${{ !inputs.proof_publication && github.ref == 'refs/heads/main' }}
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
@@ -333,6 +360,19 @@ jobs:
           else
             echo "short=$(echo "$GITHUB_SHA" | cut -c1-7)" >> "$GITHUB_OUTPUT"
           fi
+
+      # Inline buildx commands need the runner cache service credentials.
+      - name: Enable BuildKit Actions cache
+        if: ${{ !inputs.proof_publication && github.ref == 'refs/heads/main' }}
+        uses: actions/github-script@v8
+        with:
+          script: |
+            for (const key of ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL']) {
+              const value = process.env[key]
+              if (!value) throw new Error(`Missing runner variable ${key}`)
+              if (key === 'ACTIONS_RUNTIME_TOKEN') core.setSecret(value)
+              core.exportVariable(key, value)
+            }
 
       - name: Build and push ${{ matrix.target }}
         env:
@@ -364,8 +404,8 @@ jobs:
                 docker buildx build --platform linux/arm64 --provenance=false \
                   --target runtime -f Dockerfile.api \
                   --build-arg GIT_SHA="${{ github.sha }}" \
-                  --cache-from "type=gha,scope=house-api" \
-                  --cache-to "type=gha,scope=house-api,mode=max" \
+                  --cache-from "type=gha,version=2,scope=house-api" \
+                  --cache-to "type=gha,version=2,scope=house-api,mode=max" \
                   --load -t "$ECR_REGISTRY/house-api:$ecr_tag" .
                 bash scripts/test-api-image.sh "$ECR_REGISTRY/house-api:$ecr_tag"
                 push_output="$(docker push "$ECR_REGISTRY/house-api:$ecr_tag")"
@@ -385,8 +425,8 @@ jobs:
                 docker buildx build --platform linux/arm64 --provenance=false \
                   --target lambda -f Dockerfile.api \
                   --build-arg GIT_SHA="${{ github.sha }}" \
-                  --cache-from "type=gha,scope=house-api" \
-                  --cache-to "type=gha,scope=house-api,mode=max" \
+                  --cache-from "type=gha,version=2,scope=house-api" \
+                  --cache-to "type=gha,version=2,scope=house-api,mode=max" \
                   --tag "$ECR_REGISTRY/house-api-lambda:$ecr_tag" \
                   --metadata-file /tmp/api-lambda-meta.json --push .
                 api_lambda_digest="$(jq -r '."containerimage.digest"' /tmp/api-lambda-meta.json)"
@@ -407,8 +447,8 @@ jobs:
                   --build-arg PRIVY_APP_ID="$PRIVY_APP_ID" \
                   --build-arg POSTHOG_UPLOAD_SOURCEMAPS=1 \
                   --secret id=posthog_api_key,env=POSTHOG_PERSONAL_API_KEY \
-                  --cache-from "type=gha,scope=house-web-lambda" \
-                  --cache-to "type=gha,scope=house-web-lambda,mode=max" \
+                  --cache-from "type=gha,version=2,scope=house-web-lambda" \
+                  --cache-to "type=gha,version=2,scope=house-web-lambda,mode=max" \
                   --tag "$ECR_REGISTRY/house-web-lambda:$ecr_tag" \
                   --metadata-file /tmp/web-lambda-meta.json --push .
                 web_digest="$(jq -r '."containerimage.digest"' /tmp/web-lambda-meta.json)"
@@ -424,19 +464,26 @@ jobs:
 
           posthog_args=()
           mutable_tag_args=()
+          worker_cache=()
           dockerfile=${{ matrix.dockerfile }}
           if [ "$PROOF_PUBLICATION" = true ] && [ "${{ matrix.target }}" = web ]; then
             dockerfile="$RUNNER_TEMP/proof-web.Dockerfile"
             python3 scripts/staging-proof-web-dockerfile.py --source Dockerfile.web --output "$dockerfile"
           fi
           if [ "$PROOF_PUBLICATION" != true ]; then
+            worker_cache=(
+              --provenance=false
+              --cache-from type=gha,version=2,scope=house-render-worker
+              --cache-to type=gha,version=2,scope=house-render-worker,mode=min
+            )
             mutable_tag_args=(-t ${{ matrix.image }}:staging)
           fi
           if [ "${{ matrix.target }}" = "web" ] && [ "$PROOF_PUBLICATION" != true ]; then
             posthog_args=(--build-arg POSTHOG_UPLOAD_SOURCEMAPS=1 --secret id=posthog_api_key,env=POSTHOG_PERSONAL_API_KEY)
           fi
-          docker build -f "$dockerfile" \
+          docker buildx build --load -f "$dockerfile" \
             --build-arg GIT_SHA=${{ github.sha }} \
+            "${worker_cache[@]}" \
             "${posthog_args[@]}" \
             ${{ matrix.build_args }} \
             -t ${{ matrix.image }}:${{ steps.sha.outputs.short }} \
@@ -496,6 +543,8 @@ jobs:
       manifest_digest: ${{ steps.manifest.outputs.manifest_digest }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          sparse-checkout: packages/api/drizzle
 
       - name: Download immutable service digests
         uses: actions/download-artifact@v7

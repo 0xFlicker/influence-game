@@ -100,8 +100,8 @@ def poll_workflow_run_attempt(
     check_attempt: bool = True,
     api=gh_api,
     sleep=time.sleep,
-    poll_interval: int = 20,
-    max_polls: int = 135,
+    poll_interval: int = 5,
+    max_polls: int = 540,
     max_unmaterialized_polls: int = 6,
 ) -> dict:
     """Poll a workflow run attempt until completed, tolerating GitHub's brief
@@ -301,8 +301,8 @@ def run_staging_deploy(
     *,
     api=gh_api,
     sleep=time.sleep,
-    poll_interval: int = 20,
-    max_polls: int = 135,
+    poll_interval: int = 5,
+    max_polls: int = 540,
 ) -> dict[str, str]:
     sha = (env.get("CANDIDATE_SHA") or "").strip()
     api_digest = (env.get("API_DIGEST") or "").strip()
@@ -958,8 +958,8 @@ def run_prod_promote_dispatch(
     wait: bool = False,
     api=gh_api,
     sleep=time.sleep,
-    poll_interval: int = 20,
-    max_polls: int = 120,
+    poll_interval: int = 5,
+    max_polls: int = 480,
 ) -> dict[str, str]:
     if request_file:
         req = json.loads(pathlib.Path(request_file).read_text(encoding="utf-8"))

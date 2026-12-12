@@ -43,6 +43,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - name: Verify terminal source CI and select newest releasable main commit
         id: release
         env:
@@ -103,6 +106,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - name: Generate infra-only workflow token
         id: infra-token
         uses: actions/create-github-app-token@v3
@@ -195,6 +201,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - name: Generate AWS infra workflow token
         id: aws-infra-token
         uses: actions/create-github-app-token@v3
