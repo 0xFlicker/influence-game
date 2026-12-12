@@ -22,6 +22,7 @@ export interface AcceptedSealedElimDecision<TDecision> {
   ballot: SealedElimBallot;
   decision: TDecision;
   repairedInvalidTarget: boolean;
+  originalInvalidTargetId?: UUID;
   traceAction: string;
 }
 
@@ -182,6 +183,7 @@ export async function resolveSealedElimRound<TDecision, TTieEvidence>(
         ballot,
         decision: collected.decision,
         repairedInvalidTarget: !legal,
+        ...(legal ? {} : { originalInvalidTargetId: collected.targetId }),
         traceAction: options.traceAction,
       });
     };

@@ -59,9 +59,6 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/run-single-game.ts --target=bun --external sharp --outdir=dist --entry-naming=run-single-game.js --sourcemap=external \
   && bun build src/scripts/run-job.ts --target=bun --external sharp --outdir=dist --entry-naming=run-job.js --sourcemap=external
 
-# Explicit isolated proof commands; ordinary image startup remains dist/index.js.
-RUN bun build src/scripts/staging-render-proof.ts src/scripts/staging-render-proof-api.ts --target=bun --external sharp --outdir=dist --sourcemap=external
-
 # Slim runtime base — shared by ECS Fargate, Docker Compose, and AWS Lambda
 FROM oven/bun:1-slim AS runtime-base
 WORKDIR /app

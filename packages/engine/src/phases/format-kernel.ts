@@ -669,6 +669,7 @@ interface SealedElimDecisionRecord {
   decisionId?: UUID;
   strategyMetadata: StrategicDecisionMetadata;
   provenance: FormatDecisionProvenance;
+  originalInvalidTargetId?: UUID | null;
 }
 
 async function resolveSealedElimFormatRound(
@@ -787,6 +788,7 @@ async function resolveSealedElimFormatRound(
           decisionId: provenance.decisionSource === "llm" ? result.decisionId : undefined,
           strategyMetadata,
           provenance,
+          originalInvalidTargetId: !timedOut && !legalResult ? result.targetId : null,
         };
       }
 
@@ -796,6 +798,7 @@ async function resolveSealedElimFormatRound(
       ballot,
       decision,
       repairedInvalidTarget,
+      originalInvalidTargetId,
       traceAction,
     }) => {
       const player = alive.find((candidate) => candidate.id === ballot.voterId);
@@ -826,7 +829,9 @@ async function resolveSealedElimFormatRound(
           phase: Phase.FORMAT_RESOLVE,
           reason: provenance.fallbackReason ?? fallbackMetadata.engineFallback.reason,
           repairedFields: ["targetId"],
-          originalInvalidValue: null,
+          originalInvalidValue: repairedInvalidTarget
+            ? (originalInvalidTargetId ?? decision.originalInvalidTargetId ?? null)
+            : (decision.originalInvalidTargetId ?? null),
           chosenRepair: ballot.targetId,
           seed: fallbackMetadata.engineFallback.seed,
         });
