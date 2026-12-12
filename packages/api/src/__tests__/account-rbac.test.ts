@@ -54,6 +54,38 @@ test("walletless account can receive an existing least-privilege role and immedi
   expect(await (await app.request("/optional", { headers: headers(session.token) })).json()).toEqual({ permissions: [] });
 });
 
+test("Puzzler uses current account grants, including revocation during an existing session", async () => {
+  const path = "/api/admin/puzzler/access";
+  const session = await createSessionToken(target);
+  const check = async (bearer: string | undefined, status: number) => {
+    const response = await app.request(path, { headers: bearer ? headers(bearer) : {} });
+    expect(response.status).toBe(status);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    if (status === 200) expect(await response.json()).toEqual({ allowed: true });
+  };
+  await check(undefined, 401);
+  await check(session, 403);
+  await check(token, 200); // sysop
+  const [role] = await db.select().from(schema.roles).where(eq(schema.roles.name, "puzzlemaster"));
+  const body = { userId: target, roleId: role!.id };
+  expect((await request("POST", body)).status).toBe(201);
+  await check(session, 200);
+  expect(await getPermissionsForUser(db, target)).toEqual({
+    roles: ["puzzlemaster"], permissions: ["manage_competitions"],
+  });
+  expect(await hasCurrentProducerRoleForUserId(db, target)).toBe(false);
+  const issued = await createSessionToken(target, { roles: ["puzzlemaster"], permissions: ["manage_competitions"] });
+  expect((await request("DELETE", body)).status).toBe(200);
+  await check(issued, 403);
+  await grant(target, "player");
+  await grant(target, "producer");
+  await check(session, 403);
+  await grant(target, "admin");
+  await check(session, 200);
+  await db.update(schema.users).set({ bannedAt: new Date().toISOString() }).where(eq(schema.users.id, target));
+  await check(session, 401);
+});
+
 test("credential links and wallet changes do not transfer or lose account grants", async () => {
   await grant(target, "producer");
   await db.insert(schema.authenticationCredentials).values([{ userId: target, provider: "clerk", providerSubject: "clerk-linked" }, { userId: target, provider: "privy", providerSubject: "privy-linked" }]);

@@ -243,9 +243,16 @@ export function createAdminRoutes(
     return game?.id ?? null;
   }
 
+  app.use("/api/admin/puzzler/access", async (c, next) => {
+    c.header("Cache-Control", "private, no-store");
+    await next();
+  });
+
   // All admin routes require authentication. Permissions are applied per-route.
   app.use("/api/admin/*", requireAuth(db));
   app.route("/", createAdminAccountRoutes(db));
+
+  app.get("/api/admin/puzzler/access", requirePermission("manage_competitions"), c => c.json({ allowed: true }));
 
   app.get("/api/admin/model-lifecycle", async c => {
     c.header("Cache-Control", "private, no-store");
