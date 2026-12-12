@@ -61,12 +61,12 @@ export function NotificationPermissionOverlayView({
           <h3 id="notification-permission-overlay-title" className={styles.title}>
             {isQuiet
               ? "Click the bell icon in your address bar"
-              : "Click “Allow” in the popup above"}
+              : "Choose “Allow” in the browser prompt"}
           </h3>
           <p className={styles.body}>
             {isQuiet
-              ? "Choose “Allow for this site” at the top of your browser — we’ll finish turning on alerts automatically."
-              : "Approve notifications in your browser’s prompt above (or click the bell icon in the address bar)."}
+              ? "Choose “Allow for this site” in your browser’s address bar — we’ll finish turning on alerts automatically."
+              : "Approve notifications when your browser asks (or use the bell icon in your address bar)."}
           </p>
           <div className={styles.footer}>
             <p className={styles.statusNote} role="status">

@@ -181,7 +181,7 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
       createElement(NotificationPermissionOverlayView, { mode: "priming", onDismiss: () => {} }),
     );
     expect(primingHtml).toContain(`data-testid="${NOTIFICATION_PERMISSION_OVERLAY_TEST_ID}"`);
-    expect(primingHtml).toContain("Click “Allow” in the popup above");
+    expect(primingHtml).toContain("Choose “Allow” in the browser prompt");
     expect(primingHtml).toContain("<svg");
 
     const quietHtml = renderToStaticMarkup(

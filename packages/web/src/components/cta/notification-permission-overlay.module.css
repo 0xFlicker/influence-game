@@ -7,7 +7,9 @@
   display: flex;
   align-items: flex-start;
   justify-content: flex-start;
-  padding: 14px 16px 16px clamp(16px, 7.5vw, 140px);
+  /* Desktop browser nav buttons (back/forward/reload) are a fixed ~108px width;
+     anchoring in px keeps the arrow aimed at the site-info / bell chip at any window width. */
+  padding: 14px 16px 16px 104px;
   animation: fadeIn 160ms ease-out;
 }
 
@@ -28,7 +30,7 @@
 .arrowWrap {
   display: flex;
   align-items: center;
-  padding-left: 18px;
+  padding-left: 22px;
   color: rgb(232, 196, 107);
   filter: drop-shadow(0 4px 14px rgba(217, 179, 86, 0.45));
   animation: arrowNudge 1.3s ease-in-out infinite;
@@ -120,9 +122,11 @@
 }
 
 @media (max-width: 639px) {
-  .backdrop {
+  .backdrop,
+  .backdropPriming {
+    align-items: flex-end;
     justify-content: center;
-    padding: 14px 16px;
+    padding: 16px 16px max(20px, env(safe-area-inset-bottom));
   }
 
   .coachmark {
@@ -130,7 +134,7 @@
   }
 
   .arrowWrap {
-    padding-left: 0;
+    display: none;
   }
 }
 
