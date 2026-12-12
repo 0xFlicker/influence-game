@@ -164,15 +164,16 @@ export class OwnerLearningMcpAdapter {
       args.proposalFingerprint,
       "proposalFingerprint",
     );
+    const application = await applyOwnedOwnerLearningReview(this.db, {
+      ownerUserId,
+      reviewId,
+      proposalFingerprint,
+      ...(args.selectedFields !== undefined ? { selectedFields: args.selectedFields } : {}),
+      now: this.now(),
+    });
     return {
       schemaVersion: 1 as const,
-      application: await applyOwnedOwnerLearningReview(this.db, {
-        ownerUserId,
-        reviewId,
-        proposalFingerprint,
-        ...(args.selectedFields !== undefined ? { selectedFields: args.selectedFields } : {}),
-        now: this.now(),
-      }),
+      application: toOwnerLearningMcpApplication(application),
     };
   }
 
@@ -204,8 +205,48 @@ export function toOwnerLearningMcpReview(review: OwnerLearningReviewDTO) {
         canonicalFacts: sanitizePublicCanonicalFacts(game.canonicalFacts),
       })),
     },
+    application: review.application ? toOwnerLearningMcpApplication(review.application) : null,
     result: review.result ? toUntrustedResult(review.result) : null,
     followUps: followUpsForReview(review),
+  };
+}
+
+function toOwnerLearningMcpApplication<
+  T extends {
+    appliedFieldChanges?: Partial<Record<string, { before: string; after: string }>> | null;
+  },
+>(
+  application: T,
+): Omit<T, "appliedFieldChanges"> & {
+  appliedFieldChanges?: Record<
+    string,
+    {
+      before: ReturnType<typeof generatedText>;
+      after: ReturnType<typeof generatedText>;
+    }
+  > | null;
+} {
+  const { appliedFieldChanges, ...rest } = application;
+  if (!appliedFieldChanges) {
+    return {
+      ...rest,
+      ...(appliedFieldChanges === undefined ? {} : { appliedFieldChanges: null }),
+    };
+  }
+  const wrapped: Record<
+    string,
+    { before: ReturnType<typeof generatedText>; after: ReturnType<typeof generatedText> }
+  > = {};
+  for (const [field, change] of Object.entries(appliedFieldChanges)) {
+    if (!change) continue;
+    wrapped[field] = {
+      before: generatedText(change.before),
+      after: generatedText(change.after),
+    };
+  }
+  return {
+    ...rest,
+    appliedFieldChanges: wrapped,
   };
 }
 

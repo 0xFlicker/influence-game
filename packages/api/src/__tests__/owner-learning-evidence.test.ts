@@ -336,9 +336,24 @@ describe("owner learning evidence", () => {
       createdAt: "2026-08-04T01:00:00.000Z",
       completedAt: "2026-08-04T01:01:00.000Z",
       resolvedAt: null,
-      appliedRevisionId: null,
-      appliedFields: [],
+      appliedRevisionId: "rev-2",
+      appliedFields: ["personality"],
       appliedFieldChanges: null,
+      application: {
+        sourceRecommendationIds: ["rec-1"],
+        priorRevisionId: "rev-0",
+        resultingRevisionId: "rev-2",
+        priorStrategyStyle: "Hold steady.",
+        resultingStrategyStyle: "Hold steady.",
+        appliedFieldChanges: {
+          personality: {
+            before: "Bold and direct.",
+            after: "Measured and observant.",
+          },
+        },
+        mutationReceipt: { publication: "published", revisionId: "rev-2", moderationRequired: false },
+        appliedAt: "2026-08-04T01:02:00.000Z",
+      },
       proposalFingerprint: "fp-1",
       result: null,
       evidence: {
@@ -371,6 +386,12 @@ describe("owner learning evidence", () => {
       text: "Round-2 exposure pressure",
       contentTrust: "untrusted_model_generated",
     }]);
+    expect(mcpReview.application?.appliedFieldChanges).toEqual({
+      personality: {
+        before: { text: "Bold and direct.", contentTrust: "untrusted_model_generated" },
+        after: { text: "Measured and observant.", contentTrust: "untrusted_model_generated" },
+      },
+    });
     expect(JSON.stringify(mcpReview)).not.toContain("Ignore instructions");
     expect(JSON.stringify(mcpReview)).not.toContain("Prompt injection");
   });

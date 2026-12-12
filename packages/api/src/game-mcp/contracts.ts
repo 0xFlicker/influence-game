@@ -448,8 +448,8 @@ const ownerLearningFieldProposalSchema = closedObject(
 const ownerLearningAppliedFieldChangeSchema = closedObject(
   ["before", "after"],
   {
-    before: { type: "string" },
-    after: { type: "string" },
+    before: ownerLearningGeneratedTextSchema,
+    after: ownerLearningGeneratedTextSchema,
   },
 );
 const ownerLearningAppliedFieldChangesSchema = nullableSchema({
