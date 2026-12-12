@@ -379,7 +379,7 @@ export function decodeOwnerLearningProviderOutput(response: OwnerLearningProvide
 export function recoverOwnerLearningProviderResponse(
   observation: OwnerLearningProviderResponseObservation,
   requestEvidence: unknown,
-  transport?: { attemptedTier?: "flex" | "auto" },
+  transport?: { attemptedTier?: "flex" | "auto"; modelId?: string },
 ): OwnerLearningRecoveredProviderOutcome | null {
   const envelope = asRecord(observation.responseEvidence);
   const status = integerValue(envelope?.status);
@@ -468,6 +468,10 @@ export function recoverOwnerLearningProviderResponse(
   }
   try {
     const parsed = JSON.parse(body);
+    const recoveredModelId = stringValue(asRecord(requestEvidence)?.model)
+      ?? transport?.modelId
+      ?? stringValue(asRecord(parsed)?.model)
+      ?? OWNER_LEARNING_MODEL_ID;
     try {
       return {
         kind: "response",
@@ -481,6 +485,7 @@ export function recoverOwnerLearningProviderResponse(
             sha256: observation.responseSha256,
           },
           [],
+          recoveredModelId,
         ),
       };
     } catch (error) {

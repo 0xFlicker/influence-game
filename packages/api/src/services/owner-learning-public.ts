@@ -11,6 +11,26 @@ export function ownerLearningDeploymentEnabled(): boolean {
   return process.env.INFLUENCE_OWNER_LEARNING_GENERATION_DISABLED?.trim().toLowerCase() !== "true";
 }
 
+export function stripUntrustedCanonicalRetrospective(canonicalFacts: unknown): unknown {
+  if (!canonicalFacts || typeof canonicalFacts !== "object" || Array.isArray(canonicalFacts)) {
+    return canonicalFacts;
+  }
+  const facts = canonicalFacts as Record<string, unknown>;
+  const roomContext = facts.roomContext;
+  if (!roomContext || typeof roomContext !== "object" || Array.isArray(roomContext)) {
+    return canonicalFacts;
+  }
+  const roomRecord = roomContext as Record<string, unknown>;
+  if (!Object.hasOwn(roomRecord, "retrospective")) {
+    return canonicalFacts;
+  }
+  const { retrospective: _omitted, ...safeRoomContext } = roomRecord;
+  return {
+    ...facts,
+    roomContext: safeRoomContext,
+  };
+}
+
 export function publicOwnerLearningPreflight(
   preflight: OwnerLearningReviewPreflight,
   generationEnabled: boolean,
@@ -32,7 +52,7 @@ export function publicOwnerLearningPreflight(
       analysisTrack: preflight.evidence.analysisTrack,
       games: preflight.evidence.games.map((game) => ({
         gameId: game.gameId,
-        canonicalFacts: game.canonicalFacts,
+        canonicalFacts: stripUntrustedCanonicalRetrospective(game.canonicalFacts),
         candidateMoments: game.candidateMoments,
         narrativeCoverage: game.narrativeCoverage,
         sourceHash: game.sourceHash,

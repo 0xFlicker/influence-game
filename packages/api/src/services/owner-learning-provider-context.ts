@@ -403,6 +403,15 @@ function compactGameValue(state: CompactGameState): Record<string, unknown> {
     canonical: state.minimal
       ? compactCanonicalSummary(state.game.canonicalFacts)
       : compactCanonicalFacts(state.game.canonicalFacts),
+    ...(!state.minimal && state.game.retrospectiveStatements?.length
+      ? {
+          untrustedRetrospective: state.game.retrospectiveStatements.slice(0, 12).map((entry) => ({
+            speaker: truncateString(entry.speaker, MAX_LABEL_CHARS),
+            statement: truncateString(entry.statement, 600),
+            contentTrust: "untrusted_game_authored" as const,
+          })),
+        }
+      : {}),
     moments: momentValues,
     omittedMomentCount: state.candidates.length - includedCandidates.length,
     omittedNarrativeGroupCount: Math.max(0, state.game.narrativeGroups.length - includedNarrativeGroups),

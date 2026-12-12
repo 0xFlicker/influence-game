@@ -149,14 +149,20 @@ export interface InfluenceReviewFacts {
     bootOrder: Array<{ eliminationOrder: number; round: number | null; player: string; placement: number | null }>;
     turningPoints: Array<{ round: number; type: string; players: string[]; description: string }>;
     voteCohorts: Array<{ players: string[]; roundsControlled: number[]; note: string }>;
-    retrospective?: Array<{ speaker: string; statement: string }>;
   };
+}
+
+export interface OwnerLearningRetrospectiveStatement {
+  speaker: string;
+  statement: string;
+  contentTrust: "untrusted_game_authored";
 }
 
 export interface OwnerLearningProjectedGameEvidence {
   gameId: string;
   canonicalFacts: OwnerLearningCanonicalGameFacts;
   narrativeGroups: CompactV2Group[];
+  retrospectiveStatements?: OwnerLearningRetrospectiveStatement[];
   narrativeCoverage: OwnerLearningNarrativeCoverage;
   candidateMoments: OwnerLearningCandidateMoment[];
   sourceHash: string;
@@ -402,7 +408,6 @@ export async function projectOwnerLearningEvidence(
           roundsControlled: entry.roundsControlled.slice(0, 12),
           note: entry.note,
         })),
-        ...(retrospectiveStatements.length > 0 ? { retrospective: retrospectiveStatements } : {}),
       },
     };
     const canonicalMoments = candidateMomentsFromCanonicalEvidence(
@@ -425,12 +430,14 @@ export async function projectOwnerLearningEvidence(
       canonicalFacts,
       candidateMoments,
       narrativeSourceHash: sha256StableJson(narrativeGroups),
+      retrospectiveSourceHash: sha256StableJson(retrospectiveStatements),
       sourceCaptureVersion,
     });
     return {
       gameId: selectedGame.gameId,
       canonicalFacts,
       narrativeGroups,
+      ...(retrospectiveStatements.length > 0 ? { retrospectiveStatements } : {}),
       narrativeCoverage: narrativeGroups.length > 0 ? "rich" : "thin",
       candidateMoments,
       sourceHash,
@@ -552,8 +559,8 @@ function deriveVoterIdentitiesAgainstPlayer(
 export function resolveOwnerLearningRetrospectiveStatements(
   envelopes: ReadonlyArray<unknown>,
   playerNameById: ReadonlyMap<string, string>,
-): Array<{ speaker: string; statement: string }> {
-  const statements: Array<{ speaker: string; statement: string }> = [];
+): OwnerLearningRetrospectiveStatement[] {
+  const statements: OwnerLearningRetrospectiveStatement[] = [];
   for (const raw of envelopes) {
     const envelope = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
     const payload = (envelope?.payload && typeof envelope.payload === "object"
@@ -576,7 +583,11 @@ export function resolveOwnerLearningRetrospectiveStatements(
           ? payload.text
           : null;
     if (speaker && text && text.trim().length > 0) {
-      statements.push({ speaker, statement: text.trim().slice(0, 600) });
+      statements.push({
+        speaker,
+        statement: text.trim().slice(0, 600),
+        contentTrust: "untrusted_game_authored",
+      });
     }
   }
   return statements;

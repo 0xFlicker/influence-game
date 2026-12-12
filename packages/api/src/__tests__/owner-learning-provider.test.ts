@@ -46,6 +46,53 @@ describe("owner learning provider", () => {
     expect(JSON.stringify(recovered)).toContain("BODY_READ_FAILURE_SENTINEL");
   });
 
+  test("preserves the selected model from requestEvidence when pricing recovered responses", () => {
+    const usage = {
+      input_tokens: 100_000,
+      input_tokens_details: { cached_tokens: 0 },
+      output_tokens: 10_000,
+      output_tokens_details: { reasoning_tokens: 2_000 },
+    };
+    const responseBody = JSON.stringify({
+      id: "resp_high_craft_recovery",
+      status: "completed",
+      service_tier: "default",
+      output_text: "{\"ok\":true}",
+      usage,
+    });
+    const observation = {
+      responseObservedAt: "2026-08-04T03:01:00.000Z",
+      responseSha256: `sha256:${"c".repeat(64)}`,
+      responseEvidence: {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: responseBody,
+      },
+      providerResponseId: "resp_high_craft_recovery",
+    };
+
+    const balanced = recoverOwnerLearningProviderResponse(
+      observation,
+      { model: "gpt-6.1-terra" },
+      { attemptedTier: "auto" },
+    );
+    const highCraft = recoverOwnerLearningProviderResponse(
+      observation,
+      { model: "gpt-6.2-sol" },
+      { attemptedTier: "auto" },
+    );
+
+    expect(balanced?.kind).toBe("response");
+    expect(highCraft?.kind).toBe("response");
+    if (balanced?.kind === "response" && highCraft?.kind === "response") {
+      expect(balanced.response.costReceipt.costSource).toBe("estimated");
+      expect(highCraft.response.costReceipt.costSource).toBe("estimated");
+      expect(highCraft.response.costReceipt.estimatedCostMicrousd).toBeGreaterThan(
+        balanced.response.costReceipt.estimatedCostMicrousd ?? 0,
+      );
+    }
+  });
+
   test("logs only local OpenAI rejection diagnostics without provider-controlled strings", async () => {
     const diagnostics: unknown[] = [];
     const provider = createOwnerLearningOpenAIProvider({

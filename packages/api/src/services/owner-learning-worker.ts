@@ -2291,6 +2291,10 @@ export async function runClaimedOwnerLearningReview(
               {
                 attemptedTier: error.terminalOutcome?.attemptedTier
                   ?? recovered.call.transportReceipts.at(-1)?.attemptedTier,
+                modelId: resolveOwnerLearningModelSpec({
+                  modelTier: review.modelTier,
+                  selectedModel: review.selectedModel,
+                }).modelId,
               },
             )
           : null

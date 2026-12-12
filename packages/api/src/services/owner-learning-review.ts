@@ -36,6 +36,7 @@ import {
 } from "./owner-learning-eligibility.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { readMatchNarrativePage } from "./match-narrative-read-model.js";
 
 export const OWNER_LEARNING_MODEL = "openai:gpt-6.1-terra";
 export const OWNER_LEARNING_MODEL_ID = "gpt-6.1-terra";
@@ -151,8 +152,11 @@ export async function startOwnerLearningReview(
 
   // When a custom projector is injected (e.g., deterministic tests), run it once before the tx.
   // In production, defer heavy evidence projection and S3 uploads to the warm Lambda worker so
-  // POST /api/agent-learning/reviews returns in <300ms.
+  // POST /api/agent-learning/reviews returns in <300ms, while preserving exact analysisTrack
+  // classification (including authorized narrative coverage on 1-2 early-exit Influence games).
   let injectedPreflight: OwnerLearningReviewPreflight | null = null;
+  let fastSelection: OwnerLearningValidatedSelection | null = null;
+  let fastTrackResult: Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence"> | null = null;
   if (options.projector) {
     injectedPreflight = await buildOwnerLearningReviewPreflight(db, {
       ownerUserId: input.ownerUserId,
@@ -167,6 +171,26 @@ export async function startOwnerLearningReview(
         nextEligibleAt: null,
       };
     }
+  } else {
+    fastSelection = await validateOwnerLearningSelection(db, {
+      ownerUserId: input.ownerUserId,
+      agentProfileId: input.agentProfileId,
+      gameIds,
+    });
+    const classifiedTrack = await classifySelectionTrackFast(
+      db,
+      fastSelection,
+      options.cursorSecret,
+    );
+    if (classifiedTrack === "awaiting_evidence") {
+      return {
+        status: "awaiting_evidence",
+        reviewId: null,
+        preflight: null,
+        nextEligibleAt: null,
+      };
+    }
+    fastTrackResult = classifiedTrack;
   }
   if (options.generationEnabled === false) {
     return {
@@ -213,7 +237,8 @@ export async function startOwnerLearningReview(
       agentProfileId: input.agentProfileId,
       gameIds,
     });
-    if (injectedPreflight && !ownerLearningSelectionsMatch(liveSelection, injectedPreflight.selection)) {
+    const prevalidatedSelection = injectedPreflight?.selection ?? fastSelection;
+    if (prevalidatedSelection && !ownerLearningSelectionsMatch(liveSelection, prevalidatedSelection)) {
       throw new Error("Owner learning selection changed after preflight");
     }
 
@@ -256,16 +281,10 @@ export async function startOwnerLearningReview(
       );
       initialStage = "evidence_ready";
     } else {
-      const fastTrack = await classifySelectionTrackFast(tx, liveSelection);
-      if (fastTrack === "awaiting_evidence") {
-        return {
-          status: "awaiting_evidence" as const,
-          reviewId: null,
-          preflight: null,
-          nextEligibleAt: null,
-        };
+      if (!fastTrackResult) {
+        throw new Error("Owner learning fast track classification was missing");
       }
-      paidAnalysisTrack = fastTrack;
+      paidAnalysisTrack = fastTrackResult;
       gameEvidenceByGameId = await lookupPreMaterializedEvidenceIds(tx, liveSelection);
       const allReady = liveSelection.games.every((game) => gameEvidenceByGameId.get(game.gameId) != null);
       initialStage = allReady ? "evidence_ready" : "preparing_evidence";
@@ -390,35 +409,41 @@ function existingResult(
 }
 
 async function classifySelectionTrackFast(
-  db: ReviewLookupDB,
+  db: DrizzleDB,
   selection: OwnerLearningValidatedSelection,
+  cursorSecret?: string,
 ): Promise<OwnerLearningAnalysisTrack> {
-  if (selection.gameKind === "werewolf") return "evidence_rich";
-  const playerIds = selection.games.map((game) => game.playerId);
   const gameIds = selection.games.map((game) => game.gameId);
   const playerIdByGameId = new Map(selection.games.map((game) => [game.gameId, game.playerId]));
-  const [eliminationEvents, transcriptGameRows, cognitionGameRows] = await Promise.all([
-    db.select({
-      gameId: schema.gameEvents.gameId,
-      envelope: schema.gameEvents.envelope,
+
+  if (selection.gameKind === "werewolf") {
+    const werewolfRows = await db.select({
+      gameId: schema.werewolfEvents.gameId,
+      event: schema.werewolfEvents.event,
     })
-      .from(schema.gameEvents)
-      .where(and(
-        inArray(schema.gameEvents.gameId, gameIds),
-        eq(schema.gameEvents.eventType, "player.eliminated"),
-      )),
-    db.select({ gameId: schema.transcripts.gameId })
-      .from(schema.transcripts)
-      .where(inArray(schema.transcripts.gameId, gameIds))
-      .groupBy(schema.transcripts.gameId),
-    db.select({ gameId: schema.gameCognitiveArtifacts.gameId })
-      .from(schema.gameCognitiveArtifacts)
-      .where(and(
-        inArray(schema.gameCognitiveArtifacts.gameId, gameIds),
-        inArray(schema.gameCognitiveArtifacts.actorPlayerId, playerIds),
-      ))
-      .groupBy(schema.gameCognitiveArtifacts.gameId),
-  ]);
+      .from(schema.werewolfEvents)
+      .where(inArray(schema.werewolfEvents.gameId, gameIds));
+    const hasDecision = werewolfRows.some((row) => {
+      const targetPlayerId = playerIdByGameId.get(row.gameId);
+      return Boolean(
+        targetPlayerId
+        && row.event.type === "werewolf.action_accepted"
+        && row.event.payload.actorId === targetPlayerId
+        && row.event.payload.action !== "speaking_priority",
+      );
+    });
+    return hasDecision ? "evidence_rich" : "awaiting_evidence";
+  }
+
+  const eliminationEvents = await db.select({
+    gameId: schema.gameEvents.gameId,
+    envelope: schema.gameEvents.envelope,
+  })
+    .from(schema.gameEvents)
+    .where(and(
+      inArray(schema.gameEvents.gameId, gameIds),
+      eq(schema.gameEvents.eventType, "player.eliminated"),
+    ));
   const eliminatedByGameId = new Map<string, number>();
   for (const row of eliminationEvents) {
     const targetPlayerId = playerIdByGameId.get(row.gameId);
@@ -431,19 +456,52 @@ async function classifySelectionTrackFast(
       : typeof payload?.eliminatedPlayerId === "string"
         ? payload.eliminatedPlayerId
         : null;
-    const round = typeof payload?.round === "number"
-      ? payload.round
-      : typeof envelope?.round === "number"
-        ? envelope.round
-        : null;
+    const round = typeof payload?.eliminatedRound === "number"
+      ? payload.eliminatedRound
+      : typeof payload?.round === "number"
+        ? payload.round
+        : typeof envelope?.round === "number"
+          ? envelope.round
+          : null;
     if (targetPlayerId && eliminatedId === targetPlayerId && round != null) {
       eliminatedByGameId.set(row.gameId, round);
     }
   }
-  const richGames = new Set([
-    ...transcriptGameRows.map((row) => row.gameId),
-    ...cognitionGameRows.map((row) => row.gameId),
-  ]);
+
+  const allEarlyExits = selection.games.every((game) => {
+    const eliminatedRound = eliminatedByGameId.get(game.gameId) ?? null;
+    return eliminatedRound === 1 || eliminatedRound === 2;
+  });
+  if (selection.games.length === 3 && allEarlyExits) {
+    return "strategy_health_check";
+  }
+  if (!allEarlyExits) {
+    return "evidence_rich";
+  }
+
+  // Only 1-2 early-exit Influence games depend on narrative coverage. Query the
+  // exact owner-authorized narrative read model (limit: 1) so start-time track
+  // classification always matches projectOwnerLearningEvidence.
+  const richGames = new Set<string>();
+  await Promise.all(selection.games.map(async (game) => {
+    const page = await readMatchNarrativePage(db, {
+      gameIdOrSlug: game.gameId,
+      preset: "full_cognition",
+      detail: "full",
+      schemaVersion: 2,
+      includeUnpaired: true,
+      limit: 1,
+    }, {
+      subjectUserId: selection.ownerUserId,
+      surface: "subject_owner",
+      reviewedAgentProfileId: selection.agentProfileId,
+      cursorSecret,
+    });
+    if (page.ok && page.schemaVersion === 2 && page.groups.length > 0) {
+      richGames.add(game.gameId);
+    }
+  }));
+
   return classifyOwnerLearningEvidence(selection.games.map((game) => ({
     eliminatedRound: eliminatedByGameId.get(game.gameId) ?? null,
     narrativeCoverage: richGames.has(game.gameId) ? "rich" : "thin",

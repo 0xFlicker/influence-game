@@ -311,6 +311,84 @@ describe("owner learning review start", () => {
     expect(await loadPayloads(db.select().from(schema.agentLearningGameEvidence))).toEqual([]);
   });
 
+  test("fast-start returns awaiting_evidence for early-exit games with only diary or unauthorized private transcripts", async () => {
+    const db = await setupTestDB();
+    const fixture = await insertPlayedOwnerLearningAgent(db);
+    await db.delete(schema.agentLearningGameEvidence);
+    const otherPlayerId = randomUUID();
+    await db.insert(schema.gamePlayers).values({
+      id: otherPlayerId,
+      gameId: fixture.gameId,
+      persona: "strategic",
+      agentConfig: JSON.stringify({ name: "Other Player", persona: "strategic" }),
+    });
+    const ownerEpoch = randomUUID();
+    await db.insert(schema.gameRunOwners).values({
+      id: randomUUID(),
+      gameId: fixture.gameId,
+      ownerEpoch,
+      processId: "test-worker",
+      status: "closed",
+      expiresAt: "2026-08-04T02:00:00.000Z",
+    });
+    await db.insert(schema.gameEvents).values({
+      gameId: fixture.gameId,
+      sequence: 1,
+      eventType: "player.eliminated",
+      eventHash: `sha256:${"e".repeat(64)}`,
+      ownerEpoch,
+      visibility: "public",
+      envelope: {
+        gameId: fixture.gameId,
+        sequence: 1,
+        type: "player.eliminated",
+        payloadVersion: 1,
+        round: 1,
+        payload: {
+          playerId: fixture.playerId,
+          eliminatedRound: 1,
+        },
+      },
+    });
+    await db.insert(schema.transcripts).values([
+      {
+        gameId: fixture.gameId,
+        round: 1,
+        phase: "INIT",
+        fromPlayerId: fixture.playerId,
+        scope: "diary",
+        text: "Legacy diary note that narrative read model excludes.",
+        timestamp: Date.parse("2026-08-04T00:10:00.000Z"),
+      },
+      {
+        gameId: fixture.gameId,
+        round: 1,
+        phase: "LOBBY",
+        fromPlayerId: otherPlayerId,
+        speakerPlayerId: otherPlayerId,
+        scope: "whisper",
+        toPlayerIds: JSON.stringify([otherPlayerId]),
+        audiencePlayerIds: [otherPlayerId],
+        text: "Private whisper unavailable to the reviewed owner.",
+        timestamp: Date.parse("2026-08-04T00:11:00.000Z"),
+      },
+    ]);
+
+    const result = await startOwnerLearningReview(db, {
+      ownerUserId: fixture.ownerUserId,
+      agentProfileId: fixture.agentProfileId,
+      gameIds: [fixture.gameId],
+      idempotencyKey: "fast-start-early-exit-thin",
+    }, {
+      now: new Date("2026-08-04T03:00:00.000Z"),
+    });
+
+    expect(result.status).toBe("awaiting_evidence");
+    expect(result.reviewId).toBeNull();
+    expect(await loadPayloads(db.select().from(schema.agentLearningReviews))).toEqual([]);
+    expect(await db.select().from(schema.agentLearningReviewEntitlements)).toEqual([]);
+  });
+
   test("restricts non-balanced model tiers to admins/sysops and supports full_profile scope", async () => {
     const db = await setupTestDB();
     const fixture = await insertPlayedOwnerLearningAgent(db);
