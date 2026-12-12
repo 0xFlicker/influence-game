@@ -57,6 +57,8 @@ const choices = { oneOf: [buy, pass] };
 ## Operation signatures
 
 - `initialize({seed, roster, commission, config})` returns `{state,events}`.
+  Use the supplied roster throughout. The example names `seat-1` through
+  `seat-N` appear in independent checks only. Actual seat IDs can differ.
   Roster is an ordered array of strings. Use those exact IDs, never hard-code
   example seats or names. Config is the parsed configJson object. Commission
   has outcome, consequence, criteriaId and tiePolicyId.

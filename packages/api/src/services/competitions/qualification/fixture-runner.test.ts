@@ -14,8 +14,9 @@ import { fixtureHarnessDigest } from "./harness-sources";
 test("bundled qualification uses the same checker bytes as local play and loads lazily", async () => {
   const outdir = await mkdtemp(join(tmpdir(), "puzzler-checker-"));
   try {
-    const built = await Bun.build({ entrypoints: [join(import.meta.dir, "harness-sources.ts")], target: "bun", outdir });
-    if (!built.success) throw new AggregateError(built.logs, "Cannot bundle qualification identity");
+    // Match Dockerfile.api and isolate the bundler from earlier browser builds in this test process.
+    const entry = join(import.meta.dir, "harness-sources.ts");
+    await Bun.$`${process.execPath} build ${entry} --target=bun --outdir ${outdir}`.quiet();
     const load = (instance: string) => import(`${join(outdir, "harness-sources.js")}?${instance}`) as Promise<typeof import("./harness-sources")>;
     const checker = await load("gateway");
     expect(() => checker.fixtureHarnessDigest()).toThrow("fixtures.ts");

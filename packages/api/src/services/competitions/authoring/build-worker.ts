@@ -4,6 +4,7 @@ import type { DrizzleDB } from "../../../db";
 import { CandidateCompilationError } from "../../../competition-sandbox/compiler";
 import { fireAndForgetAsyncJob } from "../../cloud-job-dispatcher";
 import { readJson, storeJson, storePayload } from "../../payload-storage";
+import { sanitizedPuzzlerDiagnostic } from "../../puzzler/failure";
 import { assertCompetitionOperator } from "../../puzzler/access";
 import { compileAndInstall, competitionRepositoryRoot, installedPortablePackage } from "../portable-jobs";
 import { parsePortablePackage } from "../portable-package";
@@ -109,7 +110,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
     if (signal.aborted || !session.current().ownerEpoch) return;
     console.error("[puzzler] build step failed", claimed.id, session.current().stage, error instanceof Error ? error.name : "unknown");
     // Keep diagnostics with operator-restricted evidence. Never log a provider request or source.
-    const evidence = await storeJson(error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : { message: String(error) });
+    const evidence = await storeJson(sanitizedPuzzlerDiagnostic(error));
     progress.diagnostic = "The build could not complete this step. Check the worker diagnostics before trying again.";
     await session.save("failed", evidence);
   }

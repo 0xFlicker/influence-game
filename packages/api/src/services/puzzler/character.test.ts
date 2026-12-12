@@ -19,6 +19,17 @@ describe("Puzzler frozen common identity", () => {
     frozen[0]!.character.personality = "later edit";
     expect(result.character?.personality).toBe("skeptical");
   });
+  test("keeps package identities and scopes short message addresses to this audience", () => {
+    const cast = [{ ...seats[0]!, id: "s2" }, { ...seats[1]!, id: "West" }];
+    const action = puzzlerCharacterContext(context, "West", cast);
+    expect(action.character?.name).toBe("Briar");
+    expect(action.context.user).toContain('{"id":"West","name":"Briar"}');
+    expect(action.context.user).not.toContain("addressAs");
+    const speech = puzzlerCharacterContext(context, "West", cast, [{ id: "West", ref: "s2" }]);
+    expect(speech.character?.name).toBe("Briar");
+    expect(speech.context.user).toContain('{"id":"West","name":"Briar","addressAs":"s2"}');
+    expect(speech.context.user).toContain('{"id":"s2","name":"Aster"}');
+  });
   test("compaction carries the same personality and no Influence/Werewolf strategy", () => {
     const identity = puzzlerCompactionCharacter(seats[0]!.character);
     expect(identity.personality).toContain("Aster"); expect(identity.personality).toContain("speak calmly");

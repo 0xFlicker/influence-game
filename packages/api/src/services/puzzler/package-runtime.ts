@@ -230,8 +230,7 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
     const authored = await callPackage<{ kind: "context"; value: CompetitionContext }>(artifact, "compose_context", { kind: "context", ...contextInput });
     if (authored.kind !== "context") throw new Error("Package context operation returned a different variant");
     const boardImage = role === "action" && observed.board && await freezePackageBoardImage(observed.board, input.initialize.roster);
-    const cast = input.seats.map((seat, index) => ({ ...seat, id: `s${index + 1}` }));
-    const { context, character } = puzzlerCharacterContext(authored.value, `s${input.initialize.roster.indexOf(actorId) + 1}`, cast);
+    const { context, character } = puzzlerCharacterContext(authored.value, actorId, input.seats, communication?.seatRefs);
     const plan: PackageDecisionPlan = { sdk: 3, slot, actorId, opportunityId, kind: role, input: contextInput, context,
       tools, actionSchema, schema: lookupSchema(actionSchema, tools, 0), queryCount: 0, ...(communication && { communication }), ...(boardImage && { boardImage }), ...(character && { character }) };
     const inputHash = canonicalDigest(plan);

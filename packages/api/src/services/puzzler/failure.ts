@@ -34,11 +34,15 @@ function interruptionMessage(error: unknown): string {
   return "Execution interrupted. Accepted play and the unfinished opportunity are retained; review the saved diagnostics before resuming.";
 }
 
-/** Retain private operational evidence before closing this owner; never manufacture a gameplay pass. */
-export async function interruptPuzzlerMatch(db: DrizzleDB, gameId: string, ownerEpoch: string, error: unknown, reason: "failure" | "shutdown" = "failure"): Promise<void> {
+export function sanitizedPuzzlerDiagnostic(error: unknown) {
   const credentials = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "API_KAT_IMGNAI_KEY", "API_KAT_IMGNAI_SECRET", "XAI_API_KEY", "META_MUSE_API_KEY", "GEMINI_API_KEY", "JWT_SECRET", "DATABASE_URL"]
     .flatMap(key => process.env[key] ? [process.env[key]!] : []);
-  const evidence = await storeJson(sanitizeProviderEvidence({ version: 1, gameId, ownerEpoch, reason, error: diagnostic(error) }, credentials));
+  return sanitizeProviderEvidence(diagnostic(error), credentials);
+}
+
+/** Retain private operational evidence before closing this owner; never manufacture a gameplay pass. */
+export async function interruptPuzzlerMatch(db: DrizzleDB, gameId: string, ownerEpoch: string, error: unknown, reason: "failure" | "shutdown" = "failure"): Promise<void> {
+  const evidence = await storeJson({ version: 1, gameId, ownerEpoch, reason, error: sanitizedPuzzlerDiagnostic(error) });
   await db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     if (!game || game.gameKind !== "puzzler") throw new Error("Puzzler interruption has no game");

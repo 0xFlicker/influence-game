@@ -83,7 +83,7 @@ async function setup(answers: object[] = []) {
   };
   const run = (id: string) => executeAsyncJob(db, { schema: "house.async-job.v1", kind: "puzzler_build", targetId: id }, { runtime: "fargate" });
   const read = async (id: string) => (await request("/builds/" + id)).json() as Promise<Build>;
-  return { db, other, guest, request, create, run, read, calls, sent };
+  return { db, owner, other, guest, request, create, run, read, calls, sent };
 }
 
 test("Puzzler operators own their builds and can cancel them before a queued delivery", async () => {
@@ -180,6 +180,24 @@ test("an expired build lease continues the saved phase without resetting attempt
   expect(stopped).toMatchObject({ stage: "needs_revision", unpricedAttempts: 1, attempt: 0 });
   expect(stopped.estimatedCostUsd).toBeGreaterThan(0.5);
   expect((await run(id)).status).toBe(stopped.stage);
+  expect(calls).toHaveLength(1);
+});
+
+test("revoking access before the next build dispatch preserves spending without reserving another attempt", async () => {
+  const { db, owner, create, run, calls, request } = await setup([fixtureDesign]);
+  const { id } = await create(idea);
+  const respond = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+    await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, owner));
+    return respond(...args);
+  }, { preconnect: originalFetch.preconnect });
+  expect((await run(id)).status).toBe("failed");
+  expect((await request("/builds/" + id)).status).toBe(403);
+  const [record] = await db.select().from(schema.competitionBuilds).where(eq(schema.competitionBuilds.id, id));
+  const { progress } = await loadBuild(record!);
+  expect(progress.calls).toEqual({ design: 1, audit: 0, implement: 0 });
+  expect(progress.pending).toBeUndefined();
+  expect(progress.estimatedCostUsd).toBeGreaterThan(0);
   expect(calls).toHaveLength(1);
 });
 
