@@ -157,8 +157,13 @@ async function loadHumanApprovedRevisionIds(
   for (const row of rows) {
     const candidate = reviewById.get(row.reviewId);
     if (!candidate) continue;
+    const isIndividualDecisionReceipt =
+      row.result.bulkLegacyClear !== true
+      && row.result.historicalMediaUnchanged === true
+      && typeof row.result.profileVersion === "number";
     if (
-      row.cycle === candidate.review.cycle
+      isIndividualDecisionReceipt
+      && row.cycle === candidate.review.cycle
       && row.result.disposition === "allowed"
       && row.result.version === candidate.review.version
     ) {
@@ -689,6 +694,7 @@ export async function bulkApproveLegacyModerationQueue(db: DrizzleDB, userId: st
           claim: null,
           beforeDisposition: "allowed",
           disposition: "allowed",
+          bulkLegacyClear: true,
         },
       });
     }
