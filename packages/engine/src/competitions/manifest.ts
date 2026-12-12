@@ -3,6 +3,10 @@ import type { BundleRole, OperationContracts } from "./protocol";
 import type { CommunicationPhasePolicy } from "./communication";
 export const competitionSeatCount = { type: "integer", minimum: 2, maximum: 12 } as const;
 export const competitionRosterBounds = { minItems: competitionSeatCount.minimum, maxItems: competitionSeatCount.maximum };
+/** One match-local identity per entrant, in the operator's chosen seating order. */
+export function competitionRoster(seatCount: number): string[] {
+  return Array.from({ length: seatCount }, (_, index) => `p${index + 1}`);
+}
 
 export type ArtifactRole = BundleRole | "source" | "handoff" | "asset";
 export interface PackageFile { path: string; role: ArtifactRole; sha256: Digest; byteLength: number }

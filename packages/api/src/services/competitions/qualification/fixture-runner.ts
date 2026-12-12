@@ -1,5 +1,5 @@
 import { fixtureHarnessDigest } from "./harness-sources";
-import type { BuiltCompetitionPackage } from "@influence/engine/competitions/manifest";
+import { competitionRoster, type BuiltCompetitionPackage } from "@influence/engine/competitions/manifest";
 import { CompetitionRuntimeError } from "@influence/engine/competitions/protocol";
 import type { HouseCommission } from "@influence/engine/competitions/result";
 import { canonicalDigest, digestSchema, validateValue, type Digest } from "@influence/engine/competitions/schemas";
@@ -96,6 +96,20 @@ export function verifyCompetitionFixtureReport(report: CompetitionFixtureReport,
   for (const [index, fixture] of profile.fixtures.entries()) verifyCase(report.cases[index]!, fixture, bindings);
 }
 
+// The SDK serializes these two schema objects for transport. Comparing the
+// serialization made a valid action fail whenever the author changed key order.
+function matchesOutput(operation: FixtureStep["operation"], path: string[], value: unknown, expected: unknown) {
+  const schema = operation === "next" && ((path.length === 1 && path[0] === "actionSchema")
+    || (path.length === 3 && path[0] === "tools" && path[2] === "inputSchema"));
+  if (!schema) return canonicalDigest(value) === canonicalDigest(expected);
+  if (typeof value !== "string" || typeof expected !== "string") return false;
+  try {
+    return canonicalDigest(parseFixtureObject(value, "Decision schema")) === canonicalDigest(parseFixtureObject(expected, "Expected schema"));
+  } catch {
+    return false;
+  }
+}
+
 export async function runCompetitionFixtures(input: {
   artifact: BuiltCompetitionPackage;
   profile: CompetitionFixtureProfile;
@@ -109,7 +123,7 @@ export async function runCompetitionFixtures(input: {
   const { artifact, profile, bindings } = input;
   if (canonicalDigest(await competitionFixtureBindings(artifact, profile, input.commission)) !== canonicalDigest(bindings)) throw new Error("Competition fixture bindings changed before qualification");
   const game = artifact.manifest.game!;
-  const initialize = { roster: Array.from({ length: game.seatCount }, (_, index) => `seat-${index + 1}`), commission: input.commission, config: game.config };
+  const initialize = { roster: competitionRoster(game.seatCount), commission: input.commission, config: game.config };
   const invoke = input.invoke ?? runCompetitionOperation;
   const cases: FixtureCaseReceipt[] = [];
   for (const fixture of profile.fixtures) {
@@ -140,8 +154,9 @@ export async function runCompetitionFixtures(input: {
       if (step.expect.kind === "error") throw fail("Candidate accepted an operation the frozen fixture rejects");
       for (const assertion of step.expect.assertions) {
         const actual = at(result.output, assertion.path);
-        const passes = assertion.kind === "absent" ? !actual.found : actual.found && canonicalDigest(actual.value) === canonicalDigest(JSON.parse(assertion.valueJson));
-        if (!passes) throw fail("Candidate output contradicts the frozen fixture expectation");
+        const passes = assertion.kind === "absent" ? !actual.found : actual.found && matchesOutput(step.operation, assertion.path, actual.value, JSON.parse(assertion.valueJson));
+        if (!passes) throw fail("Candidate output contradicts the frozen fixture expectation at "
+          + JSON.stringify(assertion.path) + (assertion.kind === "absent" ? " (field should be absent)" : actual.found ? " (different value)" : " (field missing)"));
       }
       outputs.set(step.id, result.output);
       outcome.push({ outputDigest: canonicalDigest(result.output) });

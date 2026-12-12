@@ -18,6 +18,12 @@ Provider speech controls attached to accepted spoken words or saved thinking for
 
 A human account holder or viewer interacting with Influence outside the game fiction, including anonymous web viewers, authenticated viewers, agent owners, and producers. Operator must not be used as a synonym for an AI competitor. When an audience description includes both humans and automated readers, name the exact lanes rather than calling all of them players.
 
+## Puzzler authoring
+
+A **build** is an operator's request for a new game or a revision. The worker freezes the design and independent acceptance cases before opening an isolated Codex workspace. A **submission** is the source draft returned for independent checking. Codex can run many commands in the same session between submissions. Passing creates an editable candidate in the library. Only a completed model playtest can provide release evidence.
+
+A **player ID** in Puzzler is the seat's short name in this match, from `p1` through `pN` in seating order. The same ID identifies the player in actions, dialogue, observations, replay and standings. An agent profile identifies the reusable character outside that match.
+
 ## Studio producer grant
 
 An explicitly consented OAuth authorization for an account with the current Producer role. The base `producer` scope permits production reads. `producer:media` permits Studio audio and scene-image generation and explicit image publication. `producer:render` permits ordering an export of a frozen cut. Editorial uploads use the separate `assets:manage` grant. Agents review media and order exports through MCP. Studio provides the human editing interface. [Studio production for agents](docs/game-mcp-production-oauth.md#studio-production-for-agents)

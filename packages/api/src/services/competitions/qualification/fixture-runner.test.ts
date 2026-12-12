@@ -34,18 +34,18 @@ test("bundled qualification uses the same checker bytes as local play and loads 
 const id = canonicalDigest("fixture");
 const numeric = { type: "integer" };
 const state = objectSchema({ tokens: numeric });
-const roster = ["seat-1", "seat-2", "seat-3", "seat-4"];
+const roster = ["p1", "p2", "p3", "p4"];
 const commission = { outcome: { kind: "ranking" as const }, consequence: { kind: "record_result" as const }, criteriaId: "tokens", tiePolicyId: "roster-order" };
 
-async function game(options: { leak?: boolean; acceptForeignAction?: boolean } = {}) {
+async function game(options: { leak?: boolean; acceptForeignAction?: boolean; expectedKind?: string } = {}) {
   const runtime = packageOperations<{ tokenValue: number }, { tokens: number }, { tokens: number }, { kind: "take" }, never, { secret?: string }>({
     configSchema: objectSchema({ tokenValue: numeric }), stateSchema: state, eventSchema: state, actionSchema: objectSchema({ kind: { const: "take" } }),
     automaticSchema: { type: "null" }, observationSchema: objectSchema({ secret: { type: "string" } }, ["secret"]),
     implement: {
       initialize: input => { expect(input).toEqual({ seed: "test-seed", roster, commission, config: { tokenValue: 2 } }); return { state: { tokens: 0 }, events: [{ tokens: 0 }] }; },
-      next: () => ({ kind: "decision", actorId: "seat-1", opportunityId: "opening", actionSchema: objectSchema({ kind: { const: "take" } }), instructions: "Take" }),
+      next: () => ({ kind: "decision", actorId: "p1", opportunityId: "opening", actionSchema: objectSchema({ kind: { const: "take" } }), instructions: "Take" }),
       propose: ({ command, state }) => {
-        if (command.kind !== "action" || !options.acceptForeignAction && command.actorId !== "seat-1") throw new CompetitionRuntimeError("invalid_action", "Choose the active seat");
+        if (command.kind !== "action" || !options.acceptForeignAction && command.actorId !== "p1") throw new CompetitionRuntimeError("invalid_action", "Choose the active seat");
         const next = { tokens: state.tokens + 2 };
         return { state: next, events: [next] };
       },
@@ -62,7 +62,14 @@ async function game(options: { leak?: boolean; acceptForeignAction?: boolean } =
     buildImage: id, runtimeImage: id, rendererDigest: id, platform: "wasm32", presentation: { version: 3, viewContract: "scene.v1", backgroundAssetId: "fixture", assets: [] }, files: [], entries: { rules: "rules.js", context: "context.js", presentation: "presentation.js" }, contracts: contract,
     game: { seatCount: 4, criteriaId: "tokens", tiePolicyId: "roster-order", config: { tokenValue: 2 }, communication: [] },
   } };
-  const { profile } = validateAuthoredConformance(fixtureDesign, fixtureAudit);
+  const audit = structuredClone(fixtureAudit);
+  if (options.expectedKind) {
+    const opening = audit.fixtures[0]!.steps[1]!.expect;
+    if (opening.kind !== "output") throw new Error("Expected an opening decision");
+    const schema = { type: "object", properties: { kind: { const: options.expectedKind } }, required: ["kind"], additionalProperties: false };
+    opening.assertions.push({ kind: "equals", path: ["actionSchema"], valueJson: JSON.stringify(JSON.stringify(schema, null, 2)) });
+  }
+  const { profile } = validateAuthoredConformance(fixtureDesign, audit);
   const bindings = await competitionFixtureBindings(artifact, profile, commission);
   const attempts: string[] = [], receipts = new Map<string, FixtureCaseReceipt>();
   const run = () => runCompetitionFixtures({ artifact, profile, bindings, commission,
@@ -99,4 +106,10 @@ test("independent fixtures reject a schema-valid secret leak and a legal-looking
   const permissive = await game({ acceptForeignAction: true });
   await expect(permissive.run()).rejects.toThrow("cannot-steal-turn/foreign-turn");
   expect(permissive.receipts.has("cannot-steal-turn")).toBe(false);
+});
+
+test("serialized decision schemas compare keys and values independently of JSON formatting", async () => {
+  expect((await (await game({ expectedKind: "take" })).run()).cases).toHaveLength(4);
+  const wrong = await game({ expectedKind: "give" });
+  await expect(wrong.run()).rejects.toThrow('["actionSchema"] (different value)');
 });

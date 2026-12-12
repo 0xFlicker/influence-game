@@ -11,13 +11,13 @@ export function resolveTrialCast({ agents, models, roster }: CastOptions): Puzzl
   if (roster.some(seat => !seat.agentId) || new Set(roster.map(seat => seat.agentId)).size !== roster.length) {
     throw new Error(`Choose ${roster.length} distinct agents.`);
   }
-  return roster.map((seat, index) => {
+  return roster.map(seat => {
     const agent = agents.find(item => item.id === seat.agentId);
     if (!agent) throw new Error("A selected agent is no longer available.");
     if (!models.some(model => model.catalogId === seat.model)) {
       throw new Error(`Choose a configured model for ${agent.name}.`);
     }
-    return { id: `s${index + 1}`, name: agent.name, agentProfileId: agent.id, model: seat.model };
+    return { agentProfileId: agent.id, model: seat.model };
   });
 }
 

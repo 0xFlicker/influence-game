@@ -35,7 +35,7 @@ export async function freezePackageBoardImage(board: PackageBoard, roster: reado
       const owner = cell?.ownerId ? roster.indexOf(cell.ownerId) + 1 : 0;
       const x = MARGIN + column * TILE, y = MARGIN + row * TILE;
       markup.push(`<rect x="${x}" y="${y}" width="${TILE}" height="${TILE}" fill="${owner ? COLORS[(owner - 1) % COLORS.length] : "#34465c"}" stroke="${cell?.highlight ? "#ffd166" : "#132134"}" stroke-width="${cell?.highlight ? 3 : 1}"/>`);
-      const label = cell?.label ?? (owner ? String(owner) : "");
+      const label = cell?.label ?? cell?.ownerId;
       if (label) {
         const visible = Array.from(label).slice(0, 8).join("").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
         markup.push(`<text x="${x + TILE / 2}" y="${y + 30}" font-size="${label.length > 2 ? 10 : 18}" fill="${owner ? "#101829" : "#f4f7ff"}">${visible}</text>`);

@@ -46,7 +46,6 @@ export interface PackageDecisionPlan {
   schema: object; actionSchema: object; tools: PackageTool[]; queryCount: number; context: CompetitionContext;
   input: PackageContextInput; boardImage?: StoredPayload<Buffer>;
   character?: PuzzlerCharacter;
-  communication?: { maxBytes: number; seatRefs: { id: string; ref: string }[] };
 }
 interface LookupDecision { kind: "lookup"; toolId: string; input: unknown }
 export interface PackageReadReceipt { inputHash: string; candidate: LookupDecision; result: unknown; previewImage?: StoredPayload<Buffer> }
@@ -166,7 +165,6 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
     };
     let actorId: string, opportunityId: string, role: "speech" | "action", instructions: string, actionSchema: object;
     const tools: PackageTool[] = [];
-    let communication: PackageDecisionPlan["communication"];
     if (checkpoint.phase) {
       const phase = checkpoint.phase;
       const pending = pendingCommunicationWindow(checkpoint.director, phase);
@@ -179,13 +177,10 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
       const opportunity = nextOpportunity(checkpoint.director, pending.window.id);
       if (!opportunity) throw new Error("An open communication window has no next opportunity");
       const contract = communicationOpportunityContract(checkpoint.director, opportunity);
-      const seatRefs = opportunity.audience.map(id => ({ id, ref: `s${input.initialize.roster.indexOf(id) + 1}` }));
-      actionSchema = { oneOf: [objectSchema({ kind: { const: "speech" }, text: { type: "string", minLength: 1, maxLength: contract.maxBytes },
-        addressedPlayerId: { enum: [null, ...seatRefs.map(seat => seat.ref)] }, replyTo: { enum: [null, ...contract.replyIds] } }), objectSchema({ kind: { const: "pass" } })] };
-      communication = { maxBytes: contract.maxBytes, seatRefs };
+      actionSchema = contract.schema;
       ({ actorId, id: opportunityId } = opportunity);
       role = "speech";
-      instructions = `${pending.purpose ?? "Speak briefly or pass."} Participants: ${seatRefs.map(seat => `${seat.ref} (${input.seats.find(item => item.id === seat.id)!.name})`).join(", ")}. Reply choices: ${contract.replyIds.join(", ") || "none"}.`;
+      instructions = `${pending.purpose ?? "Speak briefly or pass."} Participants: ${contract.addressedPlayerIds.join(", ")}. Reply choices: ${contract.replyIds.join(", ") || "none"}.`;
     } else {
       const next = await callPackage<WireNext>(artifact, "next", { state });
       if (next.kind === "terminal") {
@@ -230,9 +225,9 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
     const authored = await callPackage<{ kind: "context"; value: CompetitionContext }>(artifact, "compose_context", { kind: "context", ...contextInput });
     if (authored.kind !== "context") throw new Error("Package context operation returned a different variant");
     const boardImage = role === "action" && observed.board && await freezePackageBoardImage(observed.board, input.initialize.roster);
-    const { context, character } = puzzlerCharacterContext(authored.value, actorId, input.seats, communication?.seatRefs);
+    const { context, character } = puzzlerCharacterContext(authored.value, actorId, input.seats);
     const plan: PackageDecisionPlan = { sdk: 3, slot, actorId, opportunityId, kind: role, input: contextInput, context,
-      tools, actionSchema, schema: lookupSchema(actionSchema, tools, 0), queryCount: 0, ...(communication && { communication }), ...(boardImage && { boardImage }), ...(character && { character }) };
+      tools, actionSchema, schema: lookupSchema(actionSchema, tools, 0), queryCount: 0, ...(boardImage && { boardImage }), ...(character && { character }) };
     const inputHash = canonicalDigest(plan);
     const stored = await verifiedJson(plan);
     const accepted = await db.transaction(async tx => {
@@ -263,11 +258,8 @@ async function evaluatePackageDecision(artifact: BuiltCompetitionPackage, checkp
     return { kind: "lookup" as const, answer: answer.value };
   }
   if (plan.kind === "speech") {
-    const decision = candidate as CommunicationDecision;
-    const addressed = decision.kind === "speech" && decision.addressedPlayerId !== null ? plan.communication?.seatRefs.find(seat => seat.ref === decision.addressedPlayerId)?.id : null;
-    if (addressed === undefined) throw new CompetitionRuntimeError("invalid_action", "Address a participant in this conversation");
     const submission: ContributionSubmission = { actorId: plan.actorId, opportunityId: plan.opportunityId, submissionId: plan.slot,
-      decision: decision.kind === "speech" ? { ...decision, addressedPlayerId: addressed } : decision };
+      decision: candidate as CommunicationDecision };
     try { return { kind: "speech" as const, submission, director: acceptContribution(checkpoint.director, submission) }; }
     catch (error) {
       if (error instanceof CommunicationError && error.code === "invalid_action") throw new CompetitionRuntimeError("invalid_action", error.message);

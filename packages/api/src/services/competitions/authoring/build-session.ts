@@ -8,17 +8,20 @@ import type { AuthorTask } from "./author-contract";
 import { builds, checkpointBuild, type BuildRow, type BuildStage, type loadBuild } from "./build-store";
 
 type State = Awaited<ReturnType<typeof loadBuild>>;
-type Phase = AuthorTask["phase"];
-const nextStage = { design: "specifying_tests", audit: "authoring", implement: "compiling" } as const;
+const nextStage = { design: "specifying_tests", audit: "authoring" } as const;
 
 // Reservations, receipts and the next step share one fencing token. No database lock spans inference.
 export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, signal: AbortSignal) {
   let row = claimed;
   const { input, progress } = state;
-  async function save(stage: BuildStage, evidence?: StoredPayload) {
+  async function save(stage: BuildStage, evidence?: StoredPayload, dispatch = false) {
     row = await db.transaction(async tx => {
       const [current] = await tx.select({ stage: builds.stage }).from(builds).where(eq(builds.id, row.id)).for("update");
       const cancelled = current?.stage === "cancelled";
+      if (dispatch && !cancelled) {
+        await assertCompetitionOperator(tx, row.ownerId);
+        signal.throwIfAborted();
+      }
       return checkpointBuild(tx, row, cancelled ? "cancelled" : stage, progress, evidence);
     });
   }
@@ -26,7 +29,7 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
     progress.diagnostic = message;
     await save(stage);
   }
-  const limit = (phase: Phase) => phase === "implement" ? input.maxBuildAttempts : 2;
+
   async function recover() {
     if (!progress.pending) return;
     // A killed process may have paid for this call. Never reuse its attempt or invent a price.
@@ -37,7 +40,7 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
   }
   async function generate<T>(task: AuthorTask, decode: (value: unknown) => T, accept: (ref: StoredPayload<T>, value: T) => void | string) {
     const { phase } = task;
-    if (progress.calls[phase] >= limit(phase)) {
+    if (progress.calls[phase] >= 2) {
       return stop(progress.diagnostic ?? "No build attempts left.", "needs_revision");
     }
     if (input.maxBuildCostUsd !== undefined && progress.estimatedCostUsd >= input.maxBuildCostUsd) {

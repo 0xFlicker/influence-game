@@ -7,11 +7,11 @@ import { buildPath, buildsPath, canPlayPuzzlerVersion, versionBriefPath, type Pu
 import { buildDraft, BuildForm, buildRequest, Rules, type BuildDraft } from "./build-form";
 
 const stageLabels = {
-  designing: "Designing rules", specifying_tests: "Writing acceptance tests", authoring: "Building the game",
-  compiling: "Compiling", checking: "Checking rules", review_ready: "Ready for review",
-  needs_revision: "Needs revision", failed: "Build failed", cancelled: "Cancelled",
+  designing: "Designing rules", specifying_tests: "Writing independent checks", authoring: "Codex is building the game",
+  compiling: "Compiling submission", checking: "Running independent checks", review_ready: "Ready for review",
+  needs_revision: "Needs revision", failed: "Build failed", interrupted: "Stopping Codex", cancelled: "Cancelled",
 } satisfies Record<PuzzlerBuild["stage"], string>;
-const active = (build: PuzzlerBuild) => ["designing", "specifying_tests", "authoring", "compiling", "checking"].includes(build.stage);
+const active = (build: PuzzlerBuild) => ["designing", "specifying_tests", "authoring", "compiling", "checking", "interrupted"].includes(build.stage);
 const primary = "influence-button-primary rounded-md px-4 py-2 text-sm font-medium";
 const secondary = "influence-button-secondary rounded-md px-4 py-2 text-sm";
 const submitKey = `operation:${buildsPath}`;
@@ -152,12 +152,20 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
   return <article className="influence-panel space-y-3 break-words rounded-xl p-4 sm:p-6">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="text-xl font-medium">{version ? versionLabel(version) : build.title || (build.baseVersionDigest ? "Rules revision" : "New game")}</h2>
-      <p className="text-sm text-cyan-100" role="status">{stageLabels[build.stage]}{active(build) && build.attempt > 0 && ` · Attempt ${build.attempt} of ${build.maxBuildAttempts}`}</p>
+      <p className="text-sm text-cyan-100" role="status">{stageLabels[build.stage]}</p>
     </div>
+    {build.stage === "authoring" && <p className="text-sm text-white/75">
+      {build.attempt > 0
+        ? "Codex can use the check results to repair the game in the same workspace."
+        : "Codex can edit the source, run scenarios and inspect previews in its sandbox."}
+      {" "}Allow up to 30 minutes for the full Codex session.
+    </p>}
     <p className="text-sm text-white/70">
       {build.seatCount} players · {outcome.kind === "ranking" ? "Full ranking" : `${outcome.direction === "top" ? "Top" : "Bottom"} ${outcome.count}`}
-      {" · "}{cost.format(build.estimatedCostUsd)} estimated{build.maxBuildCostUsd !== undefined && ` of ${cost.format(build.maxBuildCostUsd)} build budget`}
+      {(build.stage === "authoring" || build.attempt > 0) && ` · Submissions ${build.attempt}/${build.maxBuildAttempts}`}
+      {" · "}{cost.format(build.estimatedCostUsd)} estimated token cost{build.maxBuildCostUsd !== undefined && ` · ${cost.format(build.maxBuildCostUsd)} soft limit`}
       {build.unpricedAttempts > 0 && <span className="text-amber-100"> · {build.unpricedAttempts} unpriced {build.unpricedAttempts === 1 ? "call" : "calls"}</span>}
+      {" · "}Sandbox fee excluded
     </p>
     <details className="text-sm text-white/75"><summary className="cursor-pointer">{build.baseVersionDigest ? "Revision feedback" : "Submitted prompt"}</summary>
       <p className="mt-2 whitespace-pre-wrap">{build.brief}</p>
@@ -165,13 +173,13 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
     {build.diagnostic && <p className="whitespace-pre-wrap text-sm text-amber-100">{build.diagnostic}</p>}
     {build.changes && <BuildChanges changes={build.changes} />}
     {build.rules?.length ? <div><h3 className="font-medium">Rules</h3><Rules rules={build.rules} /></div> : null}
-    {active(build) ? <button className={secondary} disabled={busy} onClick={onCancel}>Cancel build</button>
+    {build.stage === "interrupted" ? null : active(build) ? <button className={secondary} disabled={busy} onClick={onCancel}>Cancel build</button>
       : ready ? <div className="flex flex-wrap items-center gap-3">
         <button className={primary} disabled={busy} onClick={() => onSetup(ready)}>
           {!playable ? "Review rule checks" : version?.status === "qualified" ? "Set up match" : "Set up playtest"}
         </button>
         <p className="text-sm text-white/70">{playable
-          ? "Rules passed. Choose the cast and models before starting play."
+          ? "Independent checks passed. Choose the cast and models before starting play."
           : "This version needs a current rules check before play."}</p>
       </div> : available && <button className={secondary} disabled={busy} onClick={onEdit}>Edit and retry</button>}
   </article>;

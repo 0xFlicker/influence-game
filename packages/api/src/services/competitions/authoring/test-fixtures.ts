@@ -13,8 +13,8 @@ const get = (kind: FixtureStep["operation"], id: string, path: string[], value: 
 });
 const state = [{ targetPath: ["state"], sources: [{ step: "setup", path: ["state"] }], combine: "value" as const }];
 const setup = get("initialize", "setup", ["state", "tokens"], 0, { seed: "test-seed" });
-const command = { kind: "action", actorId: "seat-1", opportunityId: "opening", action: { kind: "take" } };
-const active = get("next", "pending", ["actorId"], "seat-1", {}, state);
+const command = { kind: "action", actorId: "p1", opportunityId: "opening", action: { kind: "take" } };
+const active = get("next", "pending", ["actorId"], "p1", {}, state);
 const move = get("propose", "take", ["state", "tokens"], 2, { command: { kind: command.kind, actorId: command.actorId, action: command.action } }, [
   ...state, { targetPath: ["command", "opportunityId"], sources: [{ step: active.id, path: ["opportunityId"] }], combine: "value" },
 ]);
@@ -25,9 +25,9 @@ export const fixtureAudit: CompetitionDesignAudit = {
   fixtures: [
     { id: "opening", ruleIds: ["turn-order"], steps: [setup, active] },
     { id: "legal-move", ruleIds: ["token-value"], steps: [setup, active, move, compare] },
-    { id: "cannot-steal-turn", ruleIds: ["turn-order"], steps: [setup, { id: "foreign-turn", operation: "propose", inputJson: JSON.stringify({ command: { ...command, actorId: "seat-2" } }), bindings: state,
+    { id: "cannot-steal-turn", ruleIds: ["turn-order"], steps: [setup, { id: "foreign-turn", operation: "propose", inputJson: JSON.stringify({ command: { ...command, actorId: "p2" } }), bindings: state,
       expect: { kind: "error", code: "invalid_action" } }] },
     { id: "view-and-ranking", ruleIds: ["private-value", "ranking"], steps: [setup, { id: "observe", operation: "observe", inputJson: '{"audience":{"kind":"combined"},"events":[]}', bindings: state,
-      expect: { kind: "output", assertions: [{ kind: "absent", path: ["observation", "secret"] }] } }, get("result", "rank", ["orderedPlayerIds"], ["seat-1", "seat-2", "seat-3", "seat-4"], { state: { tokens: 2 } })] },
+      expect: { kind: "output", assertions: [{ kind: "absent", path: ["observation", "secret"] }] } }, get("result", "rank", ["orderedPlayerIds"], ["p1", "p2", "p3", "p4"], { state: { tokens: 2 } })] },
   ],
 };

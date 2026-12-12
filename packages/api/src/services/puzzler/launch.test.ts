@@ -29,7 +29,7 @@ async function createPlaytestFixture(db: Awaited<ReturnType<typeof setupTestDB>>
   const body = await storeJson({});
   await db.insert(schema.competitionVersions).values({ digest: version, competitionId: version, version: 1,
     status: "qualified", manifest: body, files: body, qualification: body });
-  const roster = ["s1", "s2", "s3"], model = DEFAULT_MODEL_CATALOG_ID;
+  const roster = ["p1", "p2", "p3"], model = DEFAULT_MODEL_CATALOG_ID;
   const commission = { outcome: { kind: "ranking" }, consequence: { kind: "record_result" }, criteriaId: "score", tiePolicyId: "order" } as const;
   const providerRoute = resolveProviderManifest([{ catalogId: model }])[0]!;
   const seats = roster.map(id => ({ id, name: id, ownerId: null, model, providerRoute, agentProfileId: null,
@@ -40,11 +40,19 @@ async function createPlaytestFixture(db: Awaited<ReturnType<typeof setupTestDB>>
   return { owner, gameId };
 }
 
+const input = { requestId: "new", versionDigest: "digest", seed: "seed",
+  commission: { outcome: { kind: "ranking" }, consequence: { kind: "record_result" }, criteriaId: "score", tiePolicyId: "order" },
+  seats: ["one", "two", "three"].map(agentProfileId => ({ model: "model", agentProfileId })) };
+const decode = (request: unknown) => decodePuzzlerRequest(createPuzzlerInputSchema, request, "test");
+
+test("match requests choose profiles and models without supplying player IDs or names", () => {
+  expect(decode(input)).toEqual(input);
+  for (const override of [{ id: "p3" }, { id: randomUUID() }, { name: "Not the published name" }]) {
+    expect(() => decode({ ...input, seats: [{ ...input.seats[0], ...override }, ...input.seats.slice(1)] })).toThrow("Invalid test");
+  }
+});
+
 test("a model budget can be omitted, but any supplied amount must be positive", () => {
-  const input = { requestId: "new", versionDigest: "digest", seed: "seed",
-    commission: { outcome: { kind: "ranking" }, consequence: { kind: "record_result" }, criteriaId: "score", tiePolicyId: "order" },
-    seats: ["s1", "s2", "s3"].map(id => ({ id, name: id, model: "model", agentProfileId: id })) };
-  const decode = (request: unknown) => decodePuzzlerRequest(createPuzzlerInputSchema, request, "test");
   expect(decode(input)).toEqual(input);
   expect(decode({ ...input, maxProviderCostUsd: 0.01 })).toMatchObject({ maxProviderCostUsd: 0.01 });
   for (const maxProviderCostUsd of [0, -1, null, false, "", "1"]) {

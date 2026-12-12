@@ -10,9 +10,11 @@ import { compileAndInstall, competitionRepositoryRoot, installedPortablePackage 
 import { parsePortablePackage } from "../portable-package";
 import { competitionFixtureBindings, CompetitionFixtureFailure, runCompetitionFixtures } from "../qualification/fixture-runner";
 import { prepareRulesCheck, saveRulesCheck } from "../qualification/version-checks";
-import { auditTask, decodeReview, decodeDesign, decodeDraft, designTask, implementTask, packAuthorDraft } from "./author-contract";
+import { auditTask, decodeReview, decodeDesign, designTask, packAuthorDraft } from "./author-contract";
 import { buildSession, type BuildSession } from "./build-session";
 import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow } from "./build-store";
+import { closeWorkspace } from "./codex-client";
+import { implementInSandbox } from "./codex-build";
 import { authoredCommission } from "./package";
 
 async function checkDraft(db: DrizzleDB, session: BuildSession, state: Awaited<ReturnType<typeof loadBuild>>,
@@ -62,6 +64,11 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
   const { input, progress } = state;
   const session = buildSession(db, claimed, state, signal);
   try {
+    if (claimed.stage === "interrupted") {
+      if (!progress.design || !progress.audit) throw new Error("Missing interrupted build inputs");
+      await implementInSandbox(db, session, state, await readJson(progress.design), await readJson(progress.audit), undefined, signal);
+      return;
+    }
     await assertCompetitionOperator(db, claimed.ownerId);
     await session.recover();
     const base = input.baseVersionDigest ? await installedPortablePackage(db, input.baseVersionDigest) : undefined;
@@ -80,13 +87,12 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
       } else if (stage === "authoring" && progress.design && progress.audit) {
         const [design, audit] = await Promise.all([readJson(progress.design), readJson(progress.audit)]);
         if (base && !progress.changes) progress.changes = revisionChanges(base, design, audit);
-        const task = implementTask(input, design, audit, {
-          base, diagnostic, draft: progress.draft && await readJson(progress.draft),
-        });
-        await session.generate(task, decodeDraft, ref => { progress.draft = ref; });
+        const resumeLater = await implementInSandbox(db, session, state, design, audit, base, signal);
+        if (resumeLater) return;
       } else if (stage === "compiling" || stage === "checking") {
         try {
           await checkDraft(db, session, state, base?.lock.slug ?? "idea-" + claimed.id, signal);
+          if (progress.codex) await closeWorkspace(progress.codex.id);
           return;
         } catch (error) {
           signal.throwIfAborted();
@@ -109,10 +115,15 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
   } catch (error) {
     if (signal.aborted || !session.current().ownerEpoch) return;
     console.error("[puzzler] build step failed", claimed.id, session.current().stage, error instanceof Error ? error.name : "unknown");
+    if (claimed.stage === "interrupted") return; // Keep retrying cleanup, including across worker loss.
     // Keep diagnostics with operator-restricted evidence. Never log a provider request or source.
     const evidence = await storeJson(sanitizedPuzzlerDiagnostic(error));
     progress.diagnostic = "The build could not complete this step. Check the worker diagnostics before trying again.";
     await session.save("failed", evidence);
+  } finally {
+    if (progress.codex && !session.current().ownerEpoch) {
+      await closeWorkspace(progress.codex.id);
+    }
   }
 }
 

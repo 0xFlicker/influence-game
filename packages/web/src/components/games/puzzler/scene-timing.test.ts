@@ -44,7 +44,7 @@ describe("shared Puzzler scenes", () => {
     expect(sceneConversationCaption(source.moments[2]!, source)).toBe("To Briar");
     const results = prepareSceneTimeline(source, 240, 200, ["moment-6"]);
     const winners = results.pages.flatMap(page => page.primary?.kind === "ranking" ? page.primary.rows.filter(row => row.selected).map(row => row.playerId) : []);
-    expect([...new Set(winners)]).toEqual(["seat-1", "seat-2"]);
+    expect([...new Set(winners)]).toEqual(["p1", "p2"]);
     expect(() => prepareSceneTimeline(source, 640, 360, ["moment-6", "moment-6"])).toThrow("unknown or duplicate");
   });
 
@@ -94,7 +94,7 @@ describe("shared Puzzler scenes", () => {
 
   test("a long inventory owner name fits alongside the other players at desktop width", () => {
     const name = "Briar at the northern crossing";
-    const seats = source.seats.map(seat => seat.id === "seat-2" ? { ...seat, name } : seat);
+    const seats = source.seats.map(seat => seat.id === "p2" ? { ...seat, name } : seat);
     const { pages } = prepareSceneTimeline({ ...source, seats }, 1280, 720, ["wall-move"]);
     expect(pages).toHaveLength(1);
     expect(pages[0]!.playInventories?.owners[0]?.ownerLabel).toBe(name);
@@ -105,7 +105,7 @@ describe("shared Puzzler scenes", () => {
     const cut = prepareSceneTimeline(source, 1280, 720, [trade.id]);
     expect(cut.pages.every(page => !page.board)).toBe(true);
     expect(cut.pages[0]?.primary).toMatchObject({ kind: "table", columns: ["Received", "Coins paid"], rows: [["Blue Three", "2"]] });
-    expect(cut.pages[0]?.playInventories?.owners.map(owner => owner.playerId)).toEqual(["seat-1", "seat-2"]);
+    expect(cut.pages[0]?.playInventories?.owners.map(owner => owner.playerId)).toEqual(["p1", "p2"]);
     expect(cut.pages).toHaveLength(1);
   });
 
@@ -178,18 +178,18 @@ describe("shared Puzzler scenes", () => {
     const { inventory, ...scene } = conversation.scene;
     const piece = inventory.owners[0]!.items[0]!;
     const items = [...Array.from({ length: 6 }, (_, index) => ({ ...piece, label: `Piece ${index + 1}`, count: undefined })), { label: "Coins", count: 6 }];
-    const speech = { ...conversation.speech, channelKind: "lobby" as const, participants, speakerId: "seat-4", previousSpeakerId: null,
+    const speech = { ...conversation.speech, channelKind: "lobby" as const, participants, speakerId: "p4", previousSpeakerId: null,
       addressedPlayerId: null, replyToPlayerId: null, text: "Let's share what we can and plan our next move." };
     const first = { ...conversation, scene: { ...scene, inventory: { ...inventory, owners: participants.map(playerId => ({ playerId, items })) } }, speech };
-    const next = { ...conversation, id: "next", scene, speech: { ...speech, speakerId: "seat-2", text: "I can go first." } };
+    const next = { ...conversation, id: "next", scene, speech: { ...speech, speakerId: "p2", text: "I can go first." } };
     for (const [width, height] of [[640, 360], [1152, 648], [1280, 720]] as const) {
       const timeline = prepareSceneTimeline({ ...source, seats, moments: [first, next] }, width, height);
       const withoutInventory = prepareSceneTimeline({ ...source, seats, moments: [{ ...first, scene }, next] }, width, height);
       expect(timeline.pages[0]?.participantInventories?.map(owner => ({ ...owner, rows: owner.rows.flat() }))).toEqual(participants.map(playerId => ({ playerId, rows: items })));
-      expect(timeline.pages[0]?.focusId).toBe("seat-4");
+      expect(timeline.pages[0]?.focusId).toBe("p4");
       const end = withoutInventory.pages[0]!.endMs;
       expect(timeline.pages[0]?.endMs).toBe(end);
-      expect(sampleScene(timeline, end).page?.focusId).toBe("seat-2");
+      expect(sampleScene(timeline, end).page?.focusId).toBe("p2");
     }
     const compact = prepareSceneTimeline({ ...source, seats, moments: [first] }, 240, 200);
     expect(compact.pages.every(page => page.participantInventories?.map(owner => owner.playerId).join() === participants.join())).toBe(true);
@@ -224,7 +224,7 @@ test("keeps the dock comparison on screen through the action and an isolated rev
 });
 
 test("keeps a five-player market, a two-word action and all hands on one play", () => {
-  const seats = ["Aster", "Briar", "Cinder", "Dara", "Ember"].map((name, i) => ({ id: "s" + i, name, avatarUrl: null, fullBodyReferenceUrl: null }));
+  const seats = ["Aster", "Briar", "Cinder", "Dara", "Ember"].map((name, i) => ({ ...source.seats[i]!, name }));
   const playerLabels = seats.map((s, i) => ({ playerId: s.id, label: "Gallery " + String.fromCharCode(65 + i) }));
   const scene = {
     kind: "play" as const, title: "Last round", action: "Buy painting", actorId: seats[2]!.id, playerLabels,

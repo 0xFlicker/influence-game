@@ -47,7 +47,7 @@ test("an oversized lookup alone triggers compaction and retains one repair acros
   const call = new ProviderExecutionCoordinator({ wait: async () => {}, hooks: {
     onReadContextAttempts: async c => c.semantic.kind === "context_compaction" ? [] : records.flatMap(r => r.context ? [{ ...r.context, catalogId: model.id, outcome: r.outcome.kind }] : []),
     onTerminal: r => { records.push(r); },
-  } }).startCall({ gameId: "game", actor: { id: "s1", name: "Ada", role: "player" }, action: "puzzler.action",
+  } }).startCall({ gameId: "game", actor: { id: "p1", name: "Ada", role: "player" }, action: "puzzler.action",
     semantic: { version: 1, kind: "puzzler_action", inputHash: "second", packageDigest: "package", slot: "turn", subcallOrdinal: 1 } });
   let repairs: HistoryEntry[] = [];
   const result = await executeModelInvocation({

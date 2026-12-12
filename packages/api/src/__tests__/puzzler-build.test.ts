@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { unzipSync, strFromU8 } from "fflate";
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { loadBuild } from "../services/competitions/authoring/build-store";
@@ -11,7 +12,7 @@ import { createPuzzlerRoutes } from "../routes/puzzler";
 import { createPuzzlerLibraryRoutes } from "../routes/puzzler-library";
 import { executeAsyncJob } from "../services/async-job-runner";
 import { flushPendingCloudDispatches, setCloudJobTransportForTests } from "../services/cloud-job-dispatcher";
-import { fixtureDesign } from "../services/competitions/authoring/test-fixtures";
+import { fixtureAudit, fixtureDesign } from "../services/competitions/authoring/test-fixtures";
 import type { CompetitionDesignAudit } from "../services/competitions/authoring/types";
 import { parsePortablePackage } from "../services/competitions/portable-package";
 import { grantTestAuthority } from "./rbac-fixtures";
@@ -42,7 +43,60 @@ interface ModelRequest {
   input: unknown;
 }
 
-async function setup(answers: object[] = []) {
+// Exercise hosted session URLs, idempotency keys, the actual bundled workspace,
+// and per-turn artifacts. No model or candidate code runs in the API process.
+function hostedTransport(drafts: unknown[]) {
+  const workspaces: { id: string; brief: Record<string, unknown>; files: string[] }[] = [];
+  const messages: { session: string; key: string | null; body: string }[] = [];
+  const closed: string[] = [];
+  const turns = new Map<string, {id: string; session_id: string; status: string; usage: object}>();
+  const results = new Map<string, unknown>();
+  const page = (...data: object[]) => Response.json({ object: "list", data, has_more: false });
+  const respond = async (req: Request) => {
+    const url = new URL(req.url);
+    const [, id, kind, artifact] = url.pathname.split("/agents/sessions")[1]!.split("/");
+    if (req.method === "POST" && !id) {
+      const { environment, agent, input } = await req.json() as {
+        environment: { files: { data: string }[] }; agent: { instructions: string }; input?: unknown;
+      };
+      expect(input).toBeUndefined();
+      expect(agent.instructions).toContain("./house submit");
+      expect(environment).toMatchObject({ network: { access: "disabled" }, type: "openai_hosted" });
+      const files = environment.files.map((f: { data: string }) => unzipSync(Buffer.from(f.data, "base64")));
+      expect(Object.keys(files[0]!)).toContain("bin/house.js");
+      expect(Object.keys(files[0]!)).toContain("bin/preview.js");
+      const brief = JSON.parse(strFromU8(files[1]!["brief.json"]!));
+      const session = { id: "session_" + workspaces.length, brief, files: Object.keys(files[1]!) };
+      workspaces.push(session);
+      return Response.json({ id: session.id });
+    }
+    if (!id) throw new Error("Expected a session ID");
+    if (req.method === "DELETE") {
+      closed.push(id);
+      return Response.json({ deleted: true });
+    }
+    if (!kind) return Response.json({ status: "idle", agent: { model: "gpt-6.1-terra" }, spend_control: { consumed: null } });
+    if (kind === "events") {
+      messages.push({ session: id, key: req.headers.get("Idempotency-Key"), body: await req.text() });
+      const turn = { id: "turn_" + messages.length, session_id: id, status: "completed",
+        usage: { input_tokens: 160, input_tokens_details: {cached_tokens: 12}, output_tokens: 80, output_tokens_details: {reasoning_tokens: 20} } };
+      turns.set(id, turn);
+      results.set(turn.id, drafts.shift());
+      return new Response(null, {status: 202});
+    }
+    const turn = turns.get(id);
+    if (kind === "turns") return turn && url.searchParams.get("after") !== turn.id ? page(turn) : page();
+    if (turn && kind === "artifacts") {
+      if (artifact) return Response.json(results.get(artifact));
+      return page({ id: turn.id, turn_id: turn.id, path: "/workspace/outputs/draft.json", size_bytes: 4000 });
+    }
+    throw new Error("Unexpected managed Codex endpoint");
+  };
+  return { workspaces, messages, closed, respond };
+}
+
+async function setup(answers: object[] = [], drafts: object[] = []) {
+  const hosted = hostedTransport(drafts);
   const db = await setupTestDB();
   Object.assign(process.env, testEnv);
   const owner = crypto.randomUUID(), other = crypto.randomUUID(), guest = crypto.randomUUID();
@@ -58,6 +112,7 @@ async function setup(answers: object[] = []) {
   const calls: ModelRequest[] = [];
   globalThis.fetch = Object.assign(async (input: Request | URL | string, options?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(String(input), options);
+    if (req.url.includes("/agents/sessions")) return hosted.respond(req);
     const request = await req.json() as ModelRequest;
     const answer = answers[calls.length];
     calls.push(request);
@@ -83,7 +138,7 @@ async function setup(answers: object[] = []) {
   };
   const run = (id: string) => executeAsyncJob(db, { schema: "house.async-job.v1", kind: "puzzler_build", targetId: id }, { runtime: "fargate" });
   const read = async (id: string) => (await request("/builds/" + id)).json() as Promise<Build>;
-  return { db, owner, other, guest, request, create, run, read, calls, sent };
+  return { db, owner, other, guest, request, create, run, read, calls, sent, hosted };
 }
 
 test("Puzzler operators own their builds and can cancel them before a queued delivery", async () => {
@@ -216,6 +271,26 @@ test("cancelling an in-flight build keeps its receipt and blocks later stages", 
   expect(calls).toHaveLength(1);
 });
 
+test("a worker can finish cancelling a pending Codex job after its first owner disappears", async () => {
+  const { db, create, request, run, read, hosted } = await setup();
+  const { id } = await create(idea);
+  const builds = schema.competitionBuilds;
+  const [row] = await db.select().from(builds).where(eq(builds.id, id));
+  const { progress } = await loadBuild(row!);
+  progress.design = await storeJson(fixtureDesign);
+  progress.audit = await storeJson(fixtureAudit);
+  progress.codex = { id: "idle_session", deadline: Date.now() + 60_000, pending: "request", accounted: 0, tokenEstimate: 0 };
+  await db.update(builds).set({ checkpoint: await storeJson(progress), stage: "authoring",
+    ownerEpoch: crypto.randomUUID(), leaseExpiresAt: new Date(Date.now() + 30_000) }).where(eq(builds.id, id));
+  expect(await (await request("/builds/" + id + "/cancel", {})).json()).toMatchObject({ stage: "interrupted" });
+  await run(id);
+  expect(await read(id)).toMatchObject({ stage: "cancelled" });
+  expect(hosted.messages).toHaveLength(0);
+  expect(hosted.closed).toEqual(["idle_session"]);
+  await run(id);
+  expect(hosted.closed).toHaveLength(1);
+});
+
 // Keep playable source out of the repository. Exercise the real compiler and
 // independent rules checks using an operator-supplied, already locked package.
 const archivePath = process.env.PUZZLER_TEST_ZIP;
@@ -231,8 +306,8 @@ test.skipIf(!archivePath)("a Puzzler build repairs a broken draft against its or
   revised.rules[0]!.text += " Review this rule before play.";
   const revisionAudit = structuredClone(audit);
   revisionAudit.fixtures[0]!.id = "opening-revised";
-  const { db, guest, create, request, run, read, calls } = await setup([design, audit, { entries, sourceFiles: broken },
-    { entries, sourceFiles }, revised, revisionAudit, { entries, sourceFiles }]);
+  const { db, guest, create, request, run, read, calls, hosted } = await setup([design, audit, revised, revisionAudit],
+    [{ entries, sourceFiles: broken }, { entries, sourceFiles }, { entries, sourceFiles }]);
   const input = { ...idea, brief, outcome: catalog.outcome, seatCount: catalog.seatCount, backgroundId: catalog.backgroundId ?? defaultCompetitionBackgroundId };
   const { id } = await create(input);
   await run(id);
@@ -241,13 +316,18 @@ test.skipIf(!archivePath)("a Puzzler build repairs a broken draft against its or
   expect(result.estimatedCostUsd).toBeGreaterThan(0);
   expect(result.versionDigest).toBeString();
   expect((await run(id)).status).toBe("review_ready");
-  expect(calls).toHaveLength(4);
+  expect(calls).toHaveLength(2);
   for (const call of calls) expect(call.text.format).toMatchObject({ type: "json_schema", strict: true });
   expect(calls[0]!.text.format.schema.properties).toHaveProperty("rules");
   expect(calls[1]!.text.format.schema.properties).toHaveProperty("fixtures");
-  expect(calls[2]!.text.format.schema.properties).toHaveProperty("sourceFiles");
-  expect(calls[3]!.text.format).toEqual(calls[2]!.text.format);
-  expect(JSON.stringify(calls[3]!.input)).toContain("export const broken");
+  expect(hosted.workspaces).toHaveLength(1);
+  expect(hosted.workspaces[0]?.brief).toEqual({ brief, seatCount: input.seatCount, backgroundId: input.backgroundId,
+    outcome: input.outcome, design, examples: audit.examples });
+  expect(hosted.workspaces[0]?.files).not.toContain("fixtures.json");
+  expect(hosted.messages.map(message => message.session)).toEqual(["session_0", "session_0"]);
+  expect(hosted.messages[1]?.body).toContain("Independent diagnostic");
+  expect(new Set(hosted.messages.map(message => message.key)).size).toBe(2);
+  expect(hosted.closed).toEqual(["session_0"]);
   const version = "/versions/" + result.versionDigest;
   expect((await request(version + "/brief", undefined, guest)).status).toBe(403);
   expect(await (await request(version + "/brief")).json()).toEqual({
@@ -262,6 +342,9 @@ test.skipIf(!archivePath)("a Puzzler build repairs a broken draft against its or
   await run(fork.id);
   const revision = await read(fork.id);
   expect(revision.stage).toBe("review_ready");
+  expect(hosted.workspaces[1]?.files).toContain("source/" + entries.rules);
+  expect(hosted.workspaces[1]?.brief).not.toHaveProperty("fixtures");
+  expect(hosted.closed).toEqual(["session_0", "session_1"]);
   expect(revision.versionDigest).not.toEqual(result.versionDigest);
   expect(revision.changes).toEqual({ rules: [{ before: design.rules[0]!.text, after: revised.rules[0]!.text }],
     checks: { added: ["opening-revised"], changed: [], removed: [audit.fixtures[0]!.id] } });

@@ -115,18 +115,20 @@ test.skipIf(!archivePath)("Puzzler portable ZIP through Fargate checks, download
   const { versions } = await (await get("/library")).json() as Awaited<ReturnType<typeof import("../services/puzzler/operations").listCompetitionLibrary>>;
   const entry = versions[0]!;
   expect(entry).toMatchObject({ checked: true, status: "candidate" });
-  const seats = Array.from({ length: entry.playerCount }, (_, i) => ({
-    id: "s" + (i + 1), name: "Player " + (i + 1), agentProfileId: crypto.randomUUID(), model: DEFAULT_MODEL_CATALOG_ID,
+  const seats = Array.from({ length: entry.playerCount }, () => ({
+    agentProfileId: crypto.randomUUID(), model: DEFAULT_MODEL_CATALOG_ID,
   }));
-  await db.insert(schema.agentProfiles).values(seats.map(seat => ({ id:seat.agentProfileId, userId:operator, name:seat.name, personality:"Friendly" })));
+  await db.insert(schema.agentProfiles).values(seats.map((seat, i) => ({ id:seat.agentProfileId, userId:operator, name:"Player " + (i + 1), personality:"Friendly" })));
   process.env.OPENAI_API_KEY = "test-configuration-only";
   const input = { requestId: "test", versionDigest: entry.digest, qualification: true, seed: "test", seats,
     commission: { criteriaId:entry.criteriaId, tiePolicyId:entry.tiePolicyId, outcome:entry.checkedOutcome, consequence:{ kind:"record_result" } } };
   expect((await post("/matches", { ...input, seats: seats.map(() => seats[0]) })).status).toBe(400);
+  expect((await post("/matches", { ...input, seats: seats.map(seat => ({ ...seat, id: seat.agentProfileId })) })).status).toBe(400);
   const created = await post("/matches", input);
   const match = await created.json() as { gameId:string };
   expect(match.gameId).toBeString();
   expect(await (await post("/matches", input)).json()).toEqual(match);
+  expect((await post("/matches", { ...input, seats: [...seats].reverse() })).status).toBe(409);
   expect((await post("/matches", { ...input, maxProviderCostUsd: 1 })).status).toBe(409);
   const capped = { ...input, requestId: "budgeted", maxProviderCostUsd: 0.000001 };
   const cappedMatch = await (await post("/matches", capped)).json() as { gameId: string };
@@ -139,7 +141,7 @@ test.skipIf(!archivePath)("Puzzler portable ZIP through Fargate checks, download
   expect((await post(version + "/release", match)).ok).toBe(false);
   const source = await (await app.request("/api/puzzler/" + match.gameId + "/source", {headers})).json() as import("../services/puzzler/scene-source").PuzzlerSceneSource;
   expect(source).toMatchObject({ gameId: match.gameId, versionDigest: entry.digest });
-  expect(source.seats.map((s: {name:string}) => s.name)).toEqual(seats.map(s => s.name));
+  expect(source.seats.map(({ id, name }) => ({ id, name }))).toEqual(seats.map((_, i) => ({ id: "p" + (i + 1), name: "Player " + (i + 1) })));
   expect((await app.request("/api/puzzler/" + match.gameId + "/renderer", {headers})).ok).toBe(true);
   expect((await post("/matches/" + cappedMatch.gameId + "/run", { policy: "models" })).status).toBe(202);
   await flushPendingCloudDispatches();

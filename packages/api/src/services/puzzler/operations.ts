@@ -1,4 +1,4 @@
-import { competitionRosterBounds } from "@influence/engine/competitions/manifest";
+import { competitionRoster, competitionRosterBounds } from "@influence/engine/competitions/manifest";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../../db";
 import { assertCompetitionOperator } from "./access";
@@ -23,11 +23,11 @@ import { executionDeadline, PUZZLER_EXECUTION_WINDOW_MS } from "./execution-wind
 
 const id = { type: "string", minLength: 1, maxLength: 200 };
 export const createPuzzlerInputSchema = objectSchema({ requestId: id, versionDigest: id, seed: id, commission: houseCommissionSchema,
-  seats: { type: "array", ...competitionRosterBounds, items: objectSchema({ id, name: id, model: id, agentProfileId: id }) },
+  seats: { type: "array", ...competitionRosterBounds, items: objectSchema({ model: id, agentProfileId: id }) },
   maxProviderCostUsd: { type: "number", exclusiveMinimum: 0 }, qualification: { type: "boolean" },
 }, ["maxProviderCostUsd", "qualification"]);
 export const runPuzzlerInputSchema = objectSchema({ policy: { const: "models" } });
-export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ id: string; name: string; model: string; agentProfileId: string }>; maxProviderCostUsd?: number; qualification?: boolean }
+export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ model: string; agentProfileId: string }>; maxProviderCostUsd?: number; qualification?: boolean }
 export function decodePuzzlerRequest<T>(schema: object, value: unknown, label: string): T {
   try { return validateValue<T>(schema, value, label); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : `Invalid ${label}`, 400); }
@@ -71,11 +71,10 @@ async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, inpu
     .where(and(eq(schema.puzzlerMatches.ownerId, ownerId), eq(schema.puzzlerMatches.requestId, input.requestId)));
   if (!previous) return null;
   const { row, input: frozen } = await loadPackageMatch(db, previous.gameId);
-  const choices = (seats: Pick<PuzzlerSeat, "id" | "model" | "agentProfileId">[]) => seats.map(({ id, model, agentProfileId }) => ({ id, model, agentProfileId }));
+  const choices = frozen.seats.map(({ model, agentProfileId }) => ({ model, agentProfileId }));
   if (input.maxProviderCostUsd !== frozen.maxProviderCostUsd ||
-      canonicalDigest(choices(input.seats)) !== canonicalDigest(choices(frozen.seats))) throw new PuzzlerError("Request ID has different frozen inputs");
-  const roster = input.seats.map(seat => seat.id);
-  const initialize = { ...frozen.initialize, roster, seed: input.seed, commission: input.commission };
+      canonicalDigest(input.seats) !== canonicalDigest(choices)) throw new PuzzlerError("Request ID has different frozen inputs");
+  const initialize = { ...frozen.initialize, seed: input.seed, commission: input.commission };
   const retryInput = { ...frozen, initialize, purpose: input.qualification ? "qualification" : "play" };
   if (canonicalDigest({ versionDigest: input.versionDigest, input: retryInput }) !== row.requestHash) throw new PuzzlerError("Request ID has different frozen inputs");
   return { gameId: previous.gameId };
@@ -90,7 +89,8 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
   if (existing) return existing;
   const profileIds = input.seats.map(seat => seat.agentProfileId);
   if (new Set(profileIds).size !== profileIds.length) throw new PuzzlerError("Pick a different agent for each seat", 400);
-  try { validateCommission(input.commission, input.seats.map(seat => seat.id)); }
+  const roster = competitionRoster(input.seats.length);
+  try { validateCommission(input.commission, roster); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : "Invalid House commission", 400); }
   const check = input.qualification ? await requireRulesCheck(db, input.versionDigest, input.commission) : null;
   const [profiles, { cutoffs }] = await Promise.all([
@@ -99,26 +99,26 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
     readModelLifecycle(db),
   ]);
   const routes = new Map<string, ResolvedProviderManifestEntry>();
-  const seats: PuzzlerSeat[] = input.seats.map(seat => {
+  const seats: PuzzlerSeat[] = input.seats.map((seat, index) => {
+    const playerId = roster[index]!;
     const profile = profiles.find(item => item.id === seat.agentProfileId);
     if (!profile) throw new PuzzlerError("Choose one of your published agents for each seat", 400);
     let providerRoute = routes.get(seat.model);
     if (!providerRoute) {
       try { providerRoute = resolveProviderManifest([{ catalogId: seat.model }])[0]; }
-      catch { throw new PuzzlerError(`Seat ${seat.id} must select an available catalog model`, 400); }
+      catch { throw new PuzzlerError(`Seat ${playerId} must select an available catalog model`, 400); }
       const metadata = modelRouteMetadata(seat.model);
       if (!providerRoute || seat.model !== providerRoute.catalogId || !providerRoute.model.capabilities.supportsStructuredOutput
         || !metadata.rateCard || isModelRetired(metadata.documented)
         || isHouseModelCutoffActive(cutoffs[seat.model]) || !createLlmClientFromEnv(process.env, { providerProfileId: providerRoute.providerProfile.id, coordinated: true })) {
-        throw new PuzzlerError(`Seat ${seat.id} needs a configured model with structured output and known pricing`, 400);
+        throw new PuzzlerError(`Seat ${playerId} needs a configured model with structured output and known pricing`, 400);
       }
       routes.set(seat.model, providerRoute);
     }
     const { name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, personality, backstory, performanceInstructions, gender } = profile;
-    return { ...seat, ownerId: profile.userId, name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, providerRoute,
+    return { ...seat, id: playerId, ownerId: profile.userId, name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, providerRoute,
       character: { name, personality, backstory: backstory ?? "", performanceInstructions, gender } };
   });
-  const roster = seats.map(seat => seat.id);
   const purpose = input.qualification ? "qualification" : "play";
   const artifact = await restoreCompetitionPackage(db, input.versionDigest, purpose);
   try {

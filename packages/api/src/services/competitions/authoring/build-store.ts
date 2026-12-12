@@ -14,12 +14,13 @@ import type { PortablePackage } from "../portable-package";
 import { installedPortablePackage } from "../portable-jobs";
 import type { AuthorBrief, SourceDraft } from "./author-contract";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
+import type { CodexWorkspace } from "./codex-client";
 import { authorModel, authorAvailable } from "./build-provider";
 
 export const builds = schema.competitionBuilds;
 export type BuildRow = typeof builds.$inferSelect;
 export type BuildStage = BuildRow["stage"];
-const active = ["designing", "specifying_tests", "authoring", "compiling", "checking"] as const;
+const active = ["designing", "specifying_tests", "authoring", "compiling", "checking", "interrupted"] as const;
 export const activeBuild = inArray(builds.stage, [...active]);
 export const claimable = and(activeBuild, or(isNull(builds.ownerEpoch), lte(builds.leaseExpiresAt, sql`now()`)));
 export const lease = sql`now() + interval '120 seconds'`;
@@ -64,6 +65,7 @@ export interface BuildCheckpoint {
   design?: StoredPayload<CompetitionDesign>;
   audit?: StoredPayload<CompetitionDesignAudit>;
   draft?: StoredPayload<SourceDraft>;
+  codex?: CodexWorkspace;
 }
 
 export async function loadBuild(row: BuildRow) {
@@ -79,7 +81,7 @@ async function summary(row: BuildRow) {
     brief: input.brief, seatCount: input.seatCount, outcome: input.outcome, backgroundId: input.backgroundId,
     maxBuildAttempts: input.maxBuildAttempts, maxBuildCostUsd: input.maxBuildCostUsd, baseVersionDigest: input.baseVersionDigest,
     title: design?.title, rules: design?.rules.map(rule => rule.text), attempt: progress.calls.implement,
-    estimatedCostUsd: progress.estimatedCostUsd, unpricedAttempts: progress.unpricedAttempts + Number(!!progress.pending && row.stage === "cancelled"),
+    estimatedCostUsd: progress.estimatedCostUsd, unpricedAttempts: progress.unpricedAttempts + Number(!!(progress.pending || progress.codex?.pending) && !active.some(stage => stage === row.stage)),
     diagnostic: progress.diagnostic, changes: progress.changes };
 }
 
@@ -137,12 +139,22 @@ export async function createBuild(db: DrizzleDB, ownerId: string, body: unknown)
 }
 
 export async function cancelBuild(db: DrizzleDB, ownerId: string, id: string) {
-  await db.transaction(async tx => {
+  const row = await db.transaction(async tx => {
     await assertCompetitionOperator(tx, ownerId);
-    await tx.update(builds).set({ stage: "cancelled", updatedAt: new Date() })
-      .where(and(eq(builds.id, id), eq(builds.ownerId, ownerId), activeBuild));
+    const [job] = await tx.select().from(builds).where(and(eq(builds.id, id), eq(builds.ownerId, ownerId))).for("update");
+    if (!job) throw new PuzzlerError("Build not found", 404);
+    if (job.stage === "interrupted" || !active.some(s => s === job.stage)) return job;
+    // Fence the current owner immediately. A durable cleanup claim reconciles
+    // the paid turn even when the original container has already gone away.
+    const cleanup = !!(await loadBuild(job)).progress.codex;
+    const [saved] = await tx.update(builds).set({
+      stage: cleanup ? "interrupted" : "cancelled", updatedAt: new Date(),
+      ...(cleanup && { ownerEpoch: null, leaseExpiresAt: null }),
+    }).where(eq(builds.id, id)).returning();
+    return saved!;
   });
-  return readBuild(db, ownerId, id);
+  if (row.stage === "interrupted") fireAndForgetAsyncJob("puzzler_build", id);
+  return summary(row);
 }
 
 export type BuildTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -160,7 +172,7 @@ export async function checkpointBuild(tx: BuildTx, row: BuildRow, stage: BuildSt
   const [saved] = await tx.update(builds).set({
     checkpoint, stage, head: sequence, versionDigest, updatedAt: new Date(),
     ...(terminal && { ownerEpoch: null, leaseExpiresAt: null }),
-  }).where(and(owned(row), eq(builds.head, row.head), stage === "cancelled" ? eq(builds.stage,"cancelled") : activeBuild)).returning();
+  }).where(and(owned(row), eq(builds.head, row.head), stage === "cancelled" ? eq(builds.stage, row.stage === "interrupted" ? "interrupted" : "cancelled") : activeBuild)).returning();
   if (!saved) throw new Error("Build changed while accepting this step");
   await tx.insert(schema.competitionBuildEvents).values({ buildId: row.id, ownerEpoch: row.ownerEpoch!, sequence, stage, body: ref });
   return saved;

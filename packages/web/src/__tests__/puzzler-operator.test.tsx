@@ -123,8 +123,8 @@ test("rules checks create no matches, a paid playtest uses checked stakes, and r
   expect(posts).toHaveLength(3);
   expect(posts[1]).toMatchObject({ path: api + "/matches", body: { qualification: true, maxProviderCostUsd: 1.5,
     versionDigest: "night", commission: { outcome: version.checkedOutcome },
-    seats: [1,2,3].map(i => ({ id: "s" + i, name: agents[i]!.name, agentProfileId: agents[i]!.id, model: model.catalogId })),
   } });
+  expect(posts[1]!.body).toHaveProperty("seats", [1,2,3].map(i => ({ agentProfileId: agents[i]!.id, model: model.catalogId })));
   expect(posts[2]).toEqual({path: api + "/matches/real/run", body: { policy: "models" }});
   fireEvent.click(release);
   await view.findByText("Start match");
@@ -279,7 +279,7 @@ const builds = { available: true, model: "builder-model" };
 test("prompt to reviewed candidate keeps building separate from paid play", async () => {
   const requests: unknown[] = [];
   const reads: string[] = [];
-  const ready = { ...build, title: "Secret Votes", stage: "review_ready", rules: ["Each voter has one ballot."],
+  const ready = { ...build, title: "Secret Votes", stage: "review_ready", rules: ["Each voter has one ballot."], attempt: 1,
     estimatedCostUsd: 0.034, unpricedAttempts: 1, versionDigest: "votes" };
   let candidate = false;
   const view = mount((path, method, body) => {
@@ -297,7 +297,14 @@ test("prompt to reviewed candidate keeps building separate from paid play", asyn
   fireEvent.click(await view.findByText("Create game"));
   const form = within(await view.findByRole("form", { name: "Game builder" }));
   expect(form.getByText("builder-model")).toBeTruthy();
-  expect(form.getByText(/No build spending limit/)).toBeTruthy();
+  expect(form.getByText(/No token budget is set/)).toBeTruthy();
+  expect(form.getByText(/The sandbox fee is separate/)).toBeTruthy();
+  expect(form.getByText(/30 minutes in an isolated sandbox/)).toBeTruthy();
+  expect(form.getByText(/run scenarios and inspect previews/)).toBeTruthy();
+  expect(form.getByText(/same workspace and resubmit/)).toBeTruthy();
+  change(form.getByLabelText("Max submissions"), "1");
+  expect(form.getByText(/the build stops for your review/)).toBeTruthy();
+  change(form.getByLabelText("Max submissions"), "2");
   change(form.getByLabelText("Game prompt"), build.brief);
   change(form.getByLabelText("Build budget · USD"), "-1");
   fireEvent.click(form.getByText("Build game"));
@@ -309,6 +316,8 @@ test("prompt to reviewed candidate keeps building separate from paid play", asyn
   expect(reads).toEqual([buildPath, buildPath + "/new"]);
   expect(view.getByText("Each voter has one ballot.")).toBeTruthy();
   expect(view.getByText(/1 unpriced call/)).toBeTruthy();
+  expect(view.getByText(/Submissions 1\/2/)).toBeTruthy();
+  await view.findByText(/Independent checks passed/);
   expect(requests).toEqual([{ path: buildPath, body: {
     requestId: expect.any(String), brief: build.brief, seatCount: 4, backgroundId: build.backgroundId,
     outcome: { kind: "ranking" }, maxBuildAttempts: 2,
@@ -353,14 +362,39 @@ test("revision loads the selected source on demand and submits only feedback, se
   change(form.getByLabelText("House room"), "werewolf/rooms-v1/village-hall");
   change(form.getByLabelText("Build outcome"), "top");
   change(form.getByLabelText("Build selection count"), "4");
-  change(form.getByLabelText("Automatic repairs"), "3");
+  change(form.getByLabelText("Max submissions"), "3");
   change(form.getByLabelText("Build budget · USD"), ".50");
+  expect(form.getByText(/The token budget is a soft limit/)).toBeTruthy();
   fireEvent.click(form.getByText("Build new version"));
   await view.findByText("Designing rules");
   expect(posts).toEqual([{path: buildPath, body: {
     requestId: expect.any(String), brief: feedback, seatCount: 12, outcome: {kind: "selection", direction: "top", count: 4},
     maxBuildAttempts: 3, maxBuildCostUsd: 0.5, backgroundId: "werewolf/rooms-v1/village-hall", baseVersionDigest: version.digest,
   }}]);
+});
+
+test("builder separates Codex edits and submissions from independent rules checks", async () => {
+  const jobs = [
+    { ...build, id: "tests", stage: "specifying_tests" },
+    { ...build, id: "writing", stage: "authoring" },
+    { ...build, id: "checking", stage: "checking", attempt: 1 },
+    { ...build, id: "repair", stage: "authoring", attempt: 1, estimatedCostUsd: 0.51, maxBuildCostUsd: 0.5 },
+  ];
+  const view = mount(path => path === buildPath ? { ...builds, builds: jobs } : undefined);
+  const history = await view.findByLabelText("My builds");
+  expect(await view.findByText("Writing independent checks")).toBeTruthy();
+  change(history, "writing");
+  expect(view.getByText("Codex is building the game")).toBeTruthy();
+  expect(view.getByText(/Submissions 0\/2/)).toBeTruthy();
+  change(history, "checking");
+  expect(view.getByText("Running independent checks")).toBeTruthy();
+  expect(view.getByText(/Submissions 1\/2/)).toBeTruthy();
+  change(history, "repair");
+  expect(view.getByText(/repair the game in the same workspace/)).toBeTruthy();
+  const costs = view.getByText(/Submissions 1\/2/).textContent;
+  expect(costs).toContain("$0.51 estimated token cost");
+  expect(costs).toContain("$0.50 soft limit");
+  expect(costs).toContain("Sandbox fee excluded");
 });
 
 test("a lost build response retries the original request while editing a failed build creates fresh paid work", async () => {

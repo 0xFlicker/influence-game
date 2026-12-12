@@ -13,7 +13,7 @@ export interface PuzzlerSource { gameId: string; versionDigest: string; renderer
 export interface PuzzlerVersion { digest: string; competitionId: string; title: string; version: number; status: "candidate" | "qualified" | "rejected"; checked: boolean; checkedOutcome: HouseCommission["outcome"] | null; playerCount: number; criteriaId: string; tiePolicyId: string }
 export const canPlayPuzzlerVersion = (version?: PuzzlerVersion) => version?.status === "qualified" ||
   Boolean(version?.status === "candidate" && version.checked && version.checkedOutcome);
-export interface PuzzlerCreateInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: { id: string; name: string; model: string; agentProfileId: string }[]; maxProviderCostUsd?: number; qualification?: boolean }
+export interface PuzzlerCreateInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: { model: string; agentProfileId: string }[]; maxProviderCostUsd?: number; qualification?: boolean }
 export const getPuzzlerLibrary = (signal?: AbortSignal) => apiFetch<{ versions: PuzzlerVersion[] }>("/api/admin/puzzler/library", { signal });
 export const getPuzzlerModels = (signal?: AbortSignal) => apiFetch<ProviderModelInventory>("/api/admin/puzzler/models", { signal });
 export const createPuzzler = (input: PuzzlerCreateInput) => apiFetch<{ gameId: string }>("/api/admin/puzzler/matches", { method: "POST", body: JSON.stringify(input) });
@@ -39,7 +39,7 @@ export interface PuzzlerBuildRequest extends PuzzlerBuildSettings {
 }
 export interface PuzzlerBuild extends Omit<PuzzlerBuildRequest, "requestId"> {
   id: string; createdAt: string;
-  stage: "designing" | "specifying_tests" | "authoring" | "compiling" | "checking" | "review_ready" | "needs_revision" | "failed" | "cancelled";
+  stage: "designing" | "specifying_tests" | "authoring" | "compiling" | "checking" | "review_ready" | "needs_revision" | "interrupted" | "failed" | "cancelled";
   versionDigest?: string; title?: string; rules?: string[]; diagnostic?: string;
   changes?: {
     rules: { before?: string; after?: string }[];

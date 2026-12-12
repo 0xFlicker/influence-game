@@ -116,7 +116,7 @@ async function audit(page: Page) {
         if (Math.min(box.width, box.height) < bounds.height * .45) problems.push("The board occupies less than 45% of picture height");
       }
       const owners = [...root.querySelectorAll("[data-scene-inventory]")];
-      if (owners.map(owner => owner.getAttribute("data-scene-inventory")).join() !== "seat-2,seat-3,seat-4,seat-5") problems.push("Wall inventories must appear together");
+      if (owners.map(owner => owner.getAttribute("data-scene-inventory")).join() !== "p2,p3,p4,p5") problems.push("Wall inventories must appear together");
       const regions = [grid, copy, legend, ...owners].flatMap(element => element ? [element.getBoundingClientRect()] : []);
       for (const [i, a] of regions.entries()) {
         if (regions.slice(i + 1).some(b => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1)) {

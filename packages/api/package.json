@@ -49,6 +49,7 @@
     "jose": "^6.2.1",
     "oauth-1.0a": "2.2.6",
     "openai": "^4.77.0",
+    "openai-agents-sdk": "npm:openai@7.69.0",
     "openskill": "5.0.1",
     "postgres": "^3.4.8",
     "quickjs-emscripten-core": "0.32.0",

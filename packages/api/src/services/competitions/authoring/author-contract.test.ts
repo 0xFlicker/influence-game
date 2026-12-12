@@ -5,7 +5,7 @@ import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/b
 import { validateValue } from "@influence/engine/competitions/schemas";
 import { parsePortablePackage, verifyPortableDependencies } from "../portable-package";
 import {
-  auditTask, decodeAudit, decodeDesign, decodeDraft, decodeReview, designTask, implementTask, packAuthorDraft,
+  auditTask, decodeAudit, decodeDesign, decodeDraft, decodeReview, designTask, packAuthorDraft,
   type AuthorBrief, type SourceDraft,
 } from "./author-contract";
 import { fixtureAudit as audit, fixtureDesign as design } from "./test-fixtures";
@@ -46,7 +46,6 @@ test("each scoped response compiles as a native exact model decision and rejects
   for (const [task, decode, candidate] of [
     [designTask(brief), decodeDesign, design],
     [auditTask(brief, design), (v: unknown) => decodeAudit(design, v), audit],
-    [implementTask(brief, design, audit), decodeDraft, draft],
   ] as const) {
     const check = (value: unknown) => ({ status: "valid" as const, value: decode(value) });
     const artifact = createExactStructuredOutputArtifact<unknown, unknown>({
@@ -108,17 +107,12 @@ test("the worker packs the independent checks, human examples and source into an
   expect(pkg.sourceFiles).toEqual(draft.sourceFiles);
 });
 
-test("revision scopes omit operator metadata and sealed tests, and repairs work from the latest draft", async () => {
+test("revision scopes omit operator metadata and sealed tests, when preparing a new design", async () => {
   const base = parsePortablePackage(await packAuthorDraft(root, "sample", brief, design, audit, draft));
   const request = { ...brief, brief: "Break ties by seat in reverse.", requestId: "operator-id", maxBuildCostUsd: 25 };
   const revision = designTask(request, base);
   const independent = auditTask(request, design);
-  const implementation = implementTask(request, design, audit, { base });
-  const repair = implementTask(request, design, audit, {
-    base, draft: { ...draft, sourceFiles: draft.sourceFiles.map(file => ({ ...file, content: "// Latest draft" })) },
-    diagnostic: "Incorrect tie order",
-  });
-  for (const task of [revision, independent, implementation, repair]) {
+  for (const task of [revision, independent]) {
     expect(task.user).toContain(request.brief);
     expect(task.user).not.toContain("operator-id");
     expect(task.user).not.toContain("maxBuildCostUsd");
@@ -137,9 +131,4 @@ test("revision scopes omit operator metadata and sealed tests, and repairs work 
   });
   expect(review.user).not.toContain("Placeholder module");
   expect(review.user).not.toContain(base.sourceDigest);
-  expect(implementation.system).toContain("sourceFiles");
-  expect(JSON.parse(implementation.user).previous).toEqual(draft);
-  expect(repair.user).toContain("Incorrect tie order");
-  expect(repair.user).toContain("// Latest draft");
-  expect(repair.user).not.toContain("Placeholder module");
 });

@@ -6,7 +6,7 @@ import { validateCandidateSourcePackage } from "../../../competition-authoring/c
 import { validateCompetitionCandidateSources } from "../package-build";
 import { packSourceFiles, validatePortablePath, type PortablePackage } from "../portable-package";
 import { decodeCompetitionDesign, validateAuthoredConformance } from "./conformance";
-import { auditPrompt, designPrompt, implementPrompt } from "./prompts";
+import { auditPrompt, designPrompt } from "./prompts";
 import { competitionDesignAuditSchema, competitionDesignSchema, type CompetitionDesign, type CompetitionDesignAudit } from "./types";
 
 export interface AuthorBrief {
@@ -17,7 +17,7 @@ export interface AuthorBrief {
 }
 export type SourceDraft = Pick<PortablePackage, "entries" | "sourceFiles">;
 export interface AuthorTask {
-  phase: "design" | "audit" | "implement";
+  phase: "design" | "audit";
   system: string;
   user: string;
   schema: Record<string, unknown>;
@@ -50,18 +50,6 @@ export function auditTask(brief: AuthorBrief, design: CompetitionDesign, diagnos
         design: prior.design, examples: [prior.catalog.example, ...prior.catalog.additionalExamples ?? []],
         fixtures: prior.fixtures.fixtures,
       },
-    }),
-  };
-}
-
-export function implementTask(brief: AuthorBrief, design: CompetitionDesign, audit: CompetitionDesignAudit,
-  options: { base?: PortablePackage; draft?: SourceDraft; diagnostic?: string } = {}): AuthorTask {
-  const previous = options.draft ?? options.base;
-  return {
-    phase: "implement", schema: nativeCompetitionSchema(draftSchema), system: implementPrompt,
-    user: JSON.stringify({
-      ...settings(brief), design, examples: audit.examples, diagnostic: options.diagnostic,
-      previous: previous && { entries: previous.entries, sourceFiles: previous.sourceFiles },
     }),
   };
 }

@@ -15,6 +15,13 @@ index strings. [] addresses the whole output. Each output expectation uses
 1–16 assertions. Encode equals values as JSON text, including strings.
 Use absent only for an omitted field. Assert null and empty arrays with equals.
 
+Check the gameplay consequence, including what choices are legal and who can
+see an event. Avoid equality on instructions, complete scene layouts and other
+copy. Prefer one assertion per important fact. Use a legal move and an illegal
+move to verify a decision. For exact decision or tool schema checks the SDK
+returns JSON text. Encode that string as the equals value. Object key order
+and spacing within the encoded schema do not affect equality.
+
 For example, these two steps bind the initial state to next in a design
 whose first pending step is communication.
 
@@ -22,7 +29,7 @@ whose first pending step is communication.
 [
   {
     "id": "setup", "operation": "initialize", "inputJson": "{\"seed\":\"sample\"}", "bindings": [],
-    "expect": {"kind":"output","assertions":[{"kind":"equals","path":["state","roster","0"],"valueJson":"\"seat-1\""}]}
+    "expect": {"kind":"output","assertions":[{"kind":"equals","path":["state","roster","0"],"valueJson":"\"p1\""}]}
   },
   {
     "id": "opening", "operation": "next", "inputJson": "{}",
@@ -41,7 +48,7 @@ field from inputJson. A nested target needs a literal parent object. Use
 ## Required coverage across the suite
 
 1. `initialize` with just a nonempty string seed and no bindings. The host
-   injects the config, commission and string roster seat-1 through seat-N for
+   injects the config, commission and string roster p1 through pN for
    the exact seatCount. Never predict an opaque random draw or internal digest.
 2. `next` on a known state. On the wire decision actionSchema and tool inputSchema
    are JSON strings. A channel kind is at windows[0].window.channels[0].kind.

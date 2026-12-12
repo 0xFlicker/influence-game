@@ -48,6 +48,10 @@ export function BuildForm({ draft, onChange, model, submitting, unknown, onSubmi
     onSubmit={event => { event.preventDefault(); onSubmit(); }}>
     <header>
       <h2 className="break-words text-xl font-medium">{draft.base ? `Revise ${draft.base.name}` : "Create a game"}</h2>
+      <p className="mt-1 max-w-3xl text-sm leading-relaxed text-white/75">
+        The builder designs the rules and writes independent checks first. Codex then has up to 30 minutes in an isolated
+        sandbox to edit the source, compile the game, run scenarios and inspect previews.
+      </p>
       {draft.base && <>
         <p className="mt-1 text-sm text-white/70">A rules change creates a new version with its own playtest. Existing matches stay as played.</p>
         <details className="mt-3 text-sm text-white/80">
@@ -95,17 +99,24 @@ export function BuildForm({ draft, onChange, model, submitting, unknown, onSubmi
             </select>
           </label>}
         </div>
-        <label>Automatic repairs
-          <select className={field} aria-label="Automatic repairs" value={draft.attempts} onChange={event => update({ attempts: Number(event.target.value) })}>
-            <option value="1">None</option><option value="2">Up to 1</option><option value="3">Up to 2</option>
+        <label>Max submissions
+          <select className={field} aria-label="Max submissions" aria-describedby="submission-limit" value={draft.attempts} onChange={event => update({ attempts: Number(event.target.value) })}>
+            <option value="1">1</option><option value="2">2</option><option value="3">3</option>
           </select>
         </label>
         <OptionalBudget label="Build budget · USD" value={draft.budget} onChange={budget => update({ budget })} />
       </div>
+      <p id="submission-limit" className="leading-relaxed">
+        Only submissions for independent checks count toward this limit. {draft.attempts === 1
+          ? "If a check fails, the build stops for your review."
+          : "If a check fails, Codex can fix the game in the same workspace and resubmit."}
+      </p>
     </fieldset>
     <div className="flex flex-wrap items-center gap-4 border-t border-white/10 pt-4">
       <p className="min-w-0 basis-full break-words text-sm text-white/75 md:flex-1">
-        Building uses paid calls to <strong>{model}</strong>. {draft.budget.trim() ? "The last call can take spending over the build budget." : "No build spending limit is set."} You start the paid playtest separately.
+        This build uses paid calls to <strong>{model}</strong>. {draft.budget.trim()
+          ? "The token budget is a soft limit. Work in progress can exceed it."
+          : "No token budget is set."} The sandbox fee is separate. You choose when to start a paid playtest.
       </p>
       {!unknown && <button type="button" disabled={submitting} className="influence-button-quiet rounded-md px-3 py-2 text-sm" onClick={onDiscard}>Discard draft</button>}
       <button type="submit" disabled={submitting} className="influence-button-primary rounded-md px-5 py-3 text-sm font-medium">
