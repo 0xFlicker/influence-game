@@ -35,6 +35,7 @@ import {
 } from "@/lib/browser-notifications";
 import { captureProductEvent } from "@/lib/product-analytics";
 import {
+  isCtaSuppressedRoute,
   selectHouseNextAction,
   type HouseNextAction,
 } from "./house-next-action-model";
@@ -139,9 +140,12 @@ export function HouseNextActionProvider({
     };
   }, []);
 
+  // Refresh account CTA signals on authenticated navigation to non-suppressed routes
+  // (e.g. returning from /agents/create or a completed coaching review) with zero idle polling.
   useEffect(() => {
+    if (isCtaSuppressedRoute(pathname)) return;
     refreshAccountSignals();
-  }, [refreshAccountSignals]);
+  }, [pathname, refreshAccountSignals]);
 
   useEffect(() => {
     const onEnrolled = () => {

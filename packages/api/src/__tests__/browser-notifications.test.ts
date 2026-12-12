@@ -118,8 +118,17 @@ describe("Web Push crypto & endpoint hardening", () => {
     expect(verified).toBe(true);
   });
 
-  test("rejects insecure or private SSRF push endpoints and malformed keys", () => {
+  test("accepts only official browser push service origins and rejects DNS-based SSRF, non-443 ports, and malformed keys", () => {
     expect(validatePushEndpointUrl("https://fcm.googleapis.com/fcm/send/abc").ok).toBe(true);
+    expect(validatePushEndpointUrl("https://web.push.apple.com/QE123456").ok).toBe(true);
+    expect(validatePushEndpointUrl("https://updates.push.services.mozilla.com/wpush/v2/abc").ok).toBe(true);
+    expect(validatePushEndpointUrl("https://wns2-bl2p.notify.windows.com/w/?token=abc").ok).toBe(true);
+
+    // Reject arbitrary DNS hostnames (prevents DNS-resolved / rebinding SSRF)
+    expect(validatePushEndpointUrl("https://internal.evil.example/push").ok).toBe(false);
+    expect(validatePushEndpointUrl("https://fcm.googleapis.com.evil.example/push").ok).toBe(false);
+    expect(validatePushEndpointUrl("https://fcm.googleapis.com:8443/fcm/send/abc").ok).toBe(false);
+    expect(validatePushEndpointUrl("https://fcm.googleapis.com./fcm/send/abc").ok).toBe(false);
     expect(validatePushEndpointUrl("http://fcm.googleapis.com/fcm/send/abc").ok).toBe(false);
     expect(validatePushEndpointUrl("https://localhost/push").ok).toBe(false);
     expect(validatePushEndpointUrl("https://127.0.0.1/push").ok).toBe(false);

@@ -92,31 +92,32 @@ export function validateVapidKeyPair(publicKey: string, privateKey: string): boo
   }
 }
 
-function isDisallowedIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((part) => Number.parseInt(part, 10));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10/8, 127/8
-  if (a === 169 && b === 254) return true; // link-local / AWS IMDS
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
-  if (a === 192 && b === 168) return true; // 192.168/16
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale 100.64/10
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
+const ALLOWED_PUSH_EXACT_HOSTS = new Set([
+  "fcm.googleapis.com",
+  "android.googleapis.com",
+  "updates.push.services.mozilla.com",
+  "web.push.apple.com",
+]);
 
-function isDisallowedIpv6(ip: string): boolean {
-  const normalized = ip.toLowerCase();
-  if (normalized === "::" || normalized === "::1") return true;
-  if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true; // ULA
-  if (normalized.startsWith("fe8") || normalized.startsWith("fe9") || normalized.startsWith("fea") || normalized.startsWith("feb")) {
-    return true; // link-local fe80::/10
+const ALLOWED_PUSH_HOST_SUFFIXES = [
+  ".push.apple.com",
+  ".push.services.mozilla.com",
+  ".notify.windows.com",
+] as const;
+
+const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function isAllowedPushServiceHostname(hostname: string): boolean {
+  if (ALLOWED_PUSH_EXACT_HOSTS.has(hostname)) return true;
+  for (const suffix of ALLOWED_PUSH_HOST_SUFFIXES) {
+    if (!hostname.endsWith(suffix)) continue;
+    const prefix = hostname.slice(0, -suffix.length);
+    if (!prefix) continue;
+    const labels = prefix.split(".");
+    if (labels.every((label) => DNS_LABEL_PATTERN.test(label))) {
+      return true;
+    }
   }
-  if (normalized.startsWith("ff")) return true; // multicast
-  const v4Mapped = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (v4Mapped?.[1]) return isDisallowedIpv4(v4Mapped[1]);
   return false;
 }
 
@@ -133,26 +134,18 @@ export function validatePushEndpointUrl(endpoint: string): { ok: true; url: URL 
   if (parsed.protocol !== "https:") {
     return { ok: false, error: "Push endpoint must use HTTPS." };
   }
+  if (parsed.port && parsed.port !== "443") {
+    return { ok: false, error: "Push endpoint must use the standard HTTPS port." };
+  }
   if (parsed.username || parsed.password) {
     return { ok: false, error: "Push endpoint must not include embedded credentials." };
   }
   const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (
-    !hostname
-    || hostname === "localhost"
-    || hostname.endsWith(".localhost")
-    || hostname.endsWith(".local")
-    || hostname.endsWith(".internal")
-    || !hostname.includes(".")
-  ) {
-    return { ok: false, error: "Push endpoint host is not allowed." };
+  if (isIP(hostname) !== 0) {
+    return { ok: false, error: "Push endpoint must use a supported push service hostname, not an IP literal." };
   }
-  const ipVersion = isIP(hostname);
-  if (ipVersion === 4 && isDisallowedIpv4(hostname)) {
-    return { ok: false, error: "Push endpoint IP address is not allowed." };
-  }
-  if (ipVersion === 6 && isDisallowedIpv6(hostname)) {
-    return { ok: false, error: "Push endpoint IP address is not allowed." };
+  if (!isAllowedPushServiceHostname(hostname)) {
+    return { ok: false, error: "Push endpoint host is not a supported browser push service." };
   }
   return { ok: true, url: parsed };
 }
