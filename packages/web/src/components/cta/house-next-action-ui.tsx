@@ -7,6 +7,7 @@ import { captureProductEvent } from "@/lib/product-analytics";
 import { watchNotificationPermissionGrant } from "@/lib/browser-notifications";
 import type { HouseNextAction } from "./house-next-action-model";
 import { useHouseNextAction } from "./house-next-action-provider";
+import { NotificationPermissionOverlay } from "./notification-permission-overlay";
 import styles from "./house-next-action.module.css";
 
 type OptInPhase = "idle" | "priming" | "quiet_blocked" | "subscribed" | "denied" | "ios_steps" | "error";
@@ -22,6 +23,7 @@ function HouseNextActionCard({
 }) {
   const ctx = useHouseNextAction();
   const [optInPhase, setOptInPhase] = useState<OptInPhase>("idle");
+  const [overlayDismissed, setOverlayDismissed] = useState(false);
   const [optInError, setOptInError] = useState<string | null>(null);
   const autoCompletingRef = useRef(false);
   const shownRef = useRef<string | null>(null);
@@ -47,6 +49,7 @@ function HouseNextActionCard({
       if (autoCompletingRef.current) return;
       autoCompletingRef.current = true;
       setOptInError(null);
+      setOverlayDismissed(true);
       setOptInPhase("priming");
       void ctx.enablePush().then((result) => {
         autoCompletingRef.current = false;
@@ -115,13 +118,20 @@ function HouseNextActionCard({
     const isPriming = optInPhase === "priming";
     const isQuietBlocked = optInPhase === "quiet_blocked";
     return (
-      <section
-        className={containerClass}
-        data-testid={`house-cta-${placement}`}
-        data-cta-kind={action.kind}
-        data-variant={isPriming || isQuietBlocked ? "priming" : "prominent"}
-        aria-live="polite"
-      >
+      <>
+        {(isPriming || isQuietBlocked) && !overlayDismissed && (
+          <NotificationPermissionOverlay
+            mode={isQuietBlocked ? "quiet_blocked" : "priming"}
+            onDismiss={() => setOverlayDismissed(true)}
+          />
+        )}
+        <section
+          className={containerClass}
+          data-testid={`house-cta-${placement}`}
+          data-cta-kind={action.kind}
+          data-variant={isPriming || isQuietBlocked ? "priming" : "prominent"}
+          aria-live="polite"
+        >
         <div className={styles.copy}>
           <p className={styles.eyebrow}>{action.eyebrow}</p>
           <h2 className={styles.title}>{action.title}</h2>
@@ -173,6 +183,7 @@ function HouseNextActionCard({
                 if (!ctx) return;
                 captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, mode: "push" });
                 setOptInError(null);
+                setOverlayDismissed(false);
                 setOptInPhase("priming");
                 void ctx.enablePush().then((result) => {
                   if (result.status === "subscribed") {
@@ -203,6 +214,7 @@ function HouseNextActionCard({
           </button>
         </div>
       </section>
+      </>
     );
   }
 

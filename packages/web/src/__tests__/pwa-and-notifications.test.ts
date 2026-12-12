@@ -3,11 +3,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import manifest from "../app/manifest";
 import nextConfig from "../../next.config";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { getPublicRuntimeConfig } from "../lib/server-runtime-config";
 import {
   subscribeCurrentBrowserForPush,
   watchNotificationPermissionGrant,
 } from "../lib/browser-notifications";
+import { NotificationPermissionOverlayView } from "../components/cta/notification-permission-overlay";
 
 const WEB_ROOT = join(import.meta.dir, "../..");
 
@@ -136,5 +139,19 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
       Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
       Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
     }
+  });
+
+  test("NotificationPermissionOverlayView renders animated arrow guidance for both priming and quiet-blocked states", () => {
+    const primingHtml = renderToStaticMarkup(
+      createElement(NotificationPermissionOverlayView, { mode: "priming", onDismiss: () => {} }),
+    );
+    expect(primingHtml).toContain("Click “Allow” in the popup above");
+    expect(primingHtml).toContain("<svg");
+
+    const quietHtml = renderToStaticMarkup(
+      createElement(NotificationPermissionOverlayView, { mode: "quiet_blocked", onDismiss: () => {} }),
+    );
+    expect(quietHtml).toContain("Click the bell icon in your address bar");
+    expect(quietHtml).toContain("Allow for this site");
   });
 });

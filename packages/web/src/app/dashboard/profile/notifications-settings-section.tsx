@@ -19,6 +19,7 @@ import {
   type PushEnvironment,
 } from "@/lib/browser-notifications";
 import { captureProductEvent } from "@/lib/product-analytics";
+import { NotificationPermissionOverlay } from "@/components/cta/notification-permission-overlay";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 
 const RESULTS_MODE_OPTIONS: ReadonlyArray<{
@@ -42,6 +43,7 @@ export function NotificationsSettingsSection() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [priming, setPriming] = useState(false);
   const [quietBlocked, setQuietBlocked] = useState(false);
+  const [overlayDismissed, setOverlayDismissed] = useState(false);
   const [testing, setTesting] = useState(false);
   const [currentEndpoint, setCurrentEndpoint] = useState<string | null>(null);
   const [pushEnv, setPushEnv] = useState<PushEnvironment>(() => detectPushEnvironment());
@@ -72,10 +74,11 @@ export function NotificationsSettingsSection() {
   const vapidPublicKey = (runtimeConfig.VAPID_PUBLIC_KEY || settings?.vapidPublicKey || "").trim();
   const pushReady = Boolean(vapidPublicKey) && (settings?.pushConfigured ?? true);
 
-  const handleEnableThisDevice = useCallback(async () => {
+  const handleEnableThisDevice = useCallback(async (options?: { hideOverlay?: boolean }) => {
     setError(null);
     setStatusMessage(null);
     setQuietBlocked(false);
+    setOverlayDismissed(Boolean(options?.hideOverlay));
     setPriming(true);
     const result = await subscribeCurrentBrowserForPush(vapidPublicKey);
     setPriming(false);
@@ -104,7 +107,7 @@ export function NotificationsSettingsSection() {
     return watchNotificationPermissionGrant(() => {
       if (autoCompletingRef.current) return;
       autoCompletingRef.current = true;
-      void handleEnableThisDevice().finally(() => {
+      void handleEnableThisDevice({ hideOverlay: true }).finally(() => {
         autoCompletingRef.current = false;
       });
     });
@@ -200,6 +203,12 @@ export function NotificationsSettingsSection() {
       data-testid="notifications-settings-section"
       className="influence-panel rounded-xl p-6 space-y-5"
     >
+      {(priming || quietBlocked) && !overlayDismissed && (
+        <NotificationPermissionOverlay
+          mode={quietBlocked && !priming ? "quiet_blocked" : "priming"}
+          onDismiss={() => setOverlayDismissed(true)}
+        />
+      )}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="influence-section-title">Browser Notifications</h2>
