@@ -48,6 +48,7 @@ export function NotificationsSettingsSection() {
   const [currentEndpoint, setCurrentEndpoint] = useState<string | null>(null);
   const [pushEnv, setPushEnv] = useState<PushEnvironment>(() => detectPushEnvironment());
   const autoCompletingRef = useRef(false);
+  const autoCompletedThisAttemptRef = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -78,6 +79,9 @@ export function NotificationsSettingsSection() {
     setError(null);
     setStatusMessage(null);
     setQuietBlocked(false);
+    if (!options?.hideOverlay) {
+      autoCompletedThisAttemptRef.current = false;
+    }
     setOverlayDismissed(Boolean(options?.hideOverlay));
     setPriming(true);
     const result = await subscribeCurrentBrowserForPush(vapidPublicKey);
@@ -105,8 +109,9 @@ export function NotificationsSettingsSection() {
     if (currentDeviceSub || !pushReady || !pushEnv.supported) return;
     if (!quietBlocked && pushEnv.permission !== "denied") return;
     return watchNotificationPermissionGrant(() => {
-      if (autoCompletingRef.current) return;
+      if (autoCompletingRef.current || autoCompletedThisAttemptRef.current) return;
       autoCompletingRef.current = true;
+      autoCompletedThisAttemptRef.current = true;
       void handleEnableThisDevice({ hideOverlay: true }).finally(() => {
         autoCompletingRef.current = false;
       });

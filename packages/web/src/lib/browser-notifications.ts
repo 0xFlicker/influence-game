@@ -192,8 +192,10 @@ export function watchNotificationPermissionGrant(onGranted: () => void): () => v
     .then((status) => {
       if (!active) return;
       permissionStatus = status;
+      // Only react to genuine browser transitions into "granted" (e.g. clicking
+      // "Allow for this site" in the address bar). If permission was already
+      // "granted" when we started watching, do not immediately re-trigger and loop.
       if (status.state === "granted") {
-        notifyIfGranted();
         return;
       }
       status.addEventListener("change", notifyIfGranted);

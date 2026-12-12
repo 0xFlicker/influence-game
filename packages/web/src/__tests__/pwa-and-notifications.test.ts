@@ -145,6 +145,37 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
     }
   });
 
+  test("watchNotificationPermissionGrant ignores already-granted initial state so it never loops", async () => {
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    let listenerAttached = false;
+    const fakeStatus = {
+      state: "granted" as PermissionState,
+      addEventListener: () => {
+        listenerAttached = true;
+      },
+      removeEventListener: () => {},
+    };
+    Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+    Object.defineProperty(globalThis, "navigator", {
+      value: { permissions: { query: async () => fakeStatus } },
+      configurable: true,
+    });
+    try {
+      let grantedCount = 0;
+      const stop = watchNotificationPermissionGrant(() => {
+        grantedCount += 1;
+      });
+      await Promise.resolve();
+      expect(grantedCount).toBe(0);
+      expect(listenerAttached).toBe(false);
+      stop();
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
+      Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+    }
+  });
+
   test("NotificationPermissionOverlayView renders animated arrow guidance for both priming and quiet-blocked states", () => {
     const primingHtml = renderToStaticMarkup(
       createElement(NotificationPermissionOverlayView, { mode: "priming", onDismiss: () => {} }),

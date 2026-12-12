@@ -26,6 +26,7 @@ function HouseNextActionCard({
   const [overlayDismissed, setOverlayDismissed] = useState(false);
   const [optInError, setOptInError] = useState<string | null>(null);
   const autoCompletingRef = useRef(false);
+  const autoCompletedThisAttemptRef = useRef(false);
   const shownRef = useRef<string | null>(null);
 
   const actionKey = action.kind === "coaching_review"
@@ -46,8 +47,9 @@ function HouseNextActionCard({
     if (!ctx) return;
 
     return watchNotificationPermissionGrant(() => {
-      if (autoCompletingRef.current) return;
+      if (autoCompletingRef.current || autoCompletedThisAttemptRef.current) return;
       autoCompletingRef.current = true;
+      autoCompletedThisAttemptRef.current = true;
       setOptInError(null);
       setOverlayDismissed(true);
       setOptInPhase("priming");
@@ -183,6 +185,7 @@ function HouseNextActionCard({
                 if (!ctx) return;
                 captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, mode: "push" });
                 setOptInError(null);
+                autoCompletedThisAttemptRef.current = false;
                 setOverlayDismissed(false);
                 setOptInPhase("priming");
                 void ctx.enablePush().then((result) => {
