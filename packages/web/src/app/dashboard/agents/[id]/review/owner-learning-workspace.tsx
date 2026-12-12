@@ -298,9 +298,11 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
 export function OwnerLearningReviewWorkspace({
   agentId,
   reviewId,
+  onNavigate,
 }: {
   agentId: string;
   reviewId: string;
+  onNavigate?: (href: string) => void;
 }) {
   const [review, setReview] = useState<OwnerLearningReview | null>(null);
   const [agent, setAgent] = useState<SavedAgent | null>(null);
@@ -316,11 +318,21 @@ export function OwnerLearningReviewWorkspace({
   const previousStage = useRef<string | null>(null);
   const previousLogicalCallCount = useRef<number>(0);
   const previousHasCheckpoint = useRef<boolean>(false);
+  const redirectOnApplyRef = useRef(false);
   const terminalFocus = useRef<HTMLDivElement | null>(null);
   const [checkFailed, setCheckFailed] = useState(false);
   const [retryingCheck, setRetryingCheck] = useState(false);
   const statusRequest = useRef<Promise<boolean> | null>(null);
   const polling = review ? isReviewPolling(review) : false;
+  const pollingModeration = review != null && review.resolution == null && review.applyDisposition === "submitted";
+
+  const navigateTo = useCallback((href: string) => {
+    if (onNavigate) {
+      onNavigate(href);
+    } else if (typeof window !== "undefined") {
+      window.location.assign(href);
+    }
+  }, [onNavigate]);
 
   const loadReview = useCallback(async (announceErrors = true) => {
     if (!getAuthToken()) return null;
@@ -368,6 +380,16 @@ export function OwnerLearningReviewWorkspace({
           const next = await getOwnerLearningReview(reviewId, agentId);
           setReview(next);
           setActiveGameId((current) => current || next.selectedGameIds[0] || "");
+          if (redirectOnApplyRef.current) {
+            if (next.resolution === "applied" || next.resolution === "manual_update") {
+              redirectOnApplyRef.current = false;
+              navigateTo(agentAppliedHref(next));
+              return false;
+            }
+            if (next.applyDisposition !== "submitted") {
+              redirectOnApplyRef.current = false;
+            }
+          }
         } else {
           const statusFields: Omit<OwnerLearningReviewStatus, "hasCheckpoint"> = {
             analysisStatus: status.analysisStatus,
@@ -405,7 +427,7 @@ export function OwnerLearningReviewWorkspace({
       statusRequest.current = null;
       if (manualRetry) setRetryingCheck(false);
     });
-  }, [agentId, reviewId]);
+  }, [agentId, navigateTo, reviewId]);
 
   useEffect(() => {
     if (!getAuthToken()) return;
@@ -421,8 +443,11 @@ export function OwnerLearningReviewWorkspace({
 
   useEffect(() => {
     if (!polling) return;
-    // Crisp polling cadence for fast Lambda execution (never drags out to 10s).
-    const delays = [1_500, 1_500, 2_000, 2_500, 3_000];
+    // Crisp polling cadence for fast Lambda execution; back off gently if a
+    // submitted moderation check waits longer than ordinary automated screening.
+    const delays = pollingModeration
+      ? [1_500, 1_500, 2_000, 2_500, 3_000, 3_000, 3_000, 3_000, 5_000, 10_000]
+      : [1_500, 1_500, 2_000, 2_500, 3_000];
     let cancelled = false;
     let attempt = 0;
     let timer = 0;
@@ -436,7 +461,7 @@ export function OwnerLearningReviewWorkspace({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [pollReview, polling]);
+  }, [pollReview, polling, pollingModeration]);
 
   useEffect(() => {
     if (!review) return;
@@ -472,11 +497,32 @@ export function OwnerLearningReviewWorkspace({
     if (pendingAction) return;
     setPendingAction(action);
     setNotice(null);
+    if (action === "apply") redirectOnApplyRef.current = true;
     try {
       await request();
-      await loadReview();
+      const next = await loadReview();
+      if (action === "apply" && next) {
+        if (next.resolution === "applied" || next.resolution === "manual_update") {
+          redirectOnApplyRef.current = false;
+          navigateTo(agentAppliedHref(next));
+          return;
+        }
+        if (next.applyDisposition !== "submitted") {
+          redirectOnApplyRef.current = false;
+        }
+      }
     } catch (mutationError) {
       const reconciled = await loadReview(false);
+      if (action === "apply") {
+        if (reconciled && (reconciled.resolution === "applied" || reconciled.resolution === "manual_update")) {
+          redirectOnApplyRef.current = false;
+          navigateTo(agentAppliedHref(reconciled));
+          return;
+        }
+        if (reconciled?.applyDisposition !== "submitted") {
+          redirectOnApplyRef.current = false;
+        }
+      }
       if (!reconciled) setNotice(apiMessage(mutationError, "The action could not be confirmed."));
       else setNotice("The review was refreshed from its persisted state.");
     } finally {
@@ -550,7 +596,21 @@ function reviewStatusSignature(review: Omit<OwnerLearningReviewStatus, "hasCheck
 }
 
 function isReviewStatusTerminal(review: OwnerLearningReviewStatus): boolean {
-  return review.resolution != null || ["ready", "no_change", "failed"].includes(review.analysisStatus);
+  return !isReviewPolling(review);
+}
+
+function agentAppliedHref(review: OwnerLearningReview): string {
+  const appliedFields = review.application?.appliedFieldChanges
+    ? Object.keys(review.application.appliedFieldChanges)
+    : [];
+  const touchesProfile = appliedFields.some((field) => field !== "strategyStyle" && field !== "werewolfStrategyStyle");
+  const params = new URLSearchParams({
+    reviewApplied: review.resolution === "manual_update" ? "manual_update" : "applied",
+    reviewId: review.id,
+    game: review.gameKind,
+    ...(touchesProfile ? { scope: "profile" } : {}),
+  });
+  return `/dashboard/agents/${encodeURIComponent(review.agentProfileId)}?${params.toString()}`;
 }
 
 function startResultMessage(status: string, nextEligibleAt: string | null): string {
@@ -581,6 +641,7 @@ function isRetryableOwnerLearningPollError(error: unknown): boolean {
 
 function reviewStatusAnnouncement(review: OwnerLearningReview): string {
   if (review.resolution) return `Review resolved: ${review.resolution.replaceAll("_", " ")}.`;
+  if (review.applyDisposition === "submitted") return "Update submitted for automated safety review.";
   if (review.analysisStatus === "ready") return "Review analysis is ready.";
   if (review.analysisStatus === "no_change") return "Review complete. No strategy change is recommended.";
   if (review.analysisStatus === "failed") return "Review analysis was interrupted.";

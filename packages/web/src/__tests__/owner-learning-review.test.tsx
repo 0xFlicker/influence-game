@@ -516,6 +516,24 @@ describe("owner learning review", () => {
     expect(html).toContain("Fast Sage Reef · Day 2 Day vote");
     expect(html).toContain("Watch moment ↗");
   });
+
+  test("replaces mutation buttons with live checking state while a submitted update awaits moderation", () => {
+    const html = renderReview({
+      ...readyReview(),
+      applyDisposition: "submitted",
+      resolution: null,
+    });
+
+    expect(html).toContain('data-state="submitted"');
+    expect(html).toContain("Checking &amp; applying update");
+    expect(html).toContain("Checking update…");
+    expect(html).toContain("Go to agent →");
+    expect(html).toContain("reviewSubmitted=1");
+    expect(html).not.toContain("Customize text");
+    expect(html).not.toContain("Edit suggested strategy");
+    expect(html).not.toContain("Keep current strategy");
+    expect(html).not.toContain("Apply strategy update");
+  });
 });
 
 function renderReview(

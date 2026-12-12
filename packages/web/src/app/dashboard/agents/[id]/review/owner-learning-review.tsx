@@ -73,6 +73,7 @@ export function OwnerLearningReviewView({
   const failed = review.analysisStatus === "failed" && review.resolution == null;
   const isHealthCheck = review.analysisTrack === "strategy_health_check";
   const isWerewolf = review.gameKind === "werewolf";
+  const submittedForModeration = review.resolution == null && review.applyDisposition === "submitted";
   const proposalDock = proposalDockPresentation(review);
 
   const proposedFields: OwnerLearningFieldProposal[] = review.result?.proposal
@@ -531,7 +532,7 @@ export function OwnerLearningReviewView({
           {ready && review.result.proposal && (
             <section
               className="olm-update-dock"
-              data-state={review.resolution ?? "open"}
+              data-state={review.resolution ?? (submittedForModeration ? "submitted" : "open")}
               aria-labelledby="olm-update-title"
             >
               <header>
@@ -540,7 +541,7 @@ export function OwnerLearningReviewView({
                   <p>{proposalDock.description}</p>
                 </div>
                 <div className="olm-dock-header-actions">
-                  {!review.resolution && (
+                  {!review.resolution && !submittedForModeration && (
                     <button
                       type="button"
                       className="olm-button olm-button-quiet olm-inline-edit-toggle"
@@ -549,7 +550,15 @@ export function OwnerLearningReviewView({
                       {editingInline ? "Preview diff" : "Customize text"}
                     </button>
                   )}
-                  <span className="olm-dock-badge">{proposalDock.badge}</span>
+                  <span className={submittedForModeration ? "olm-dock-badge olm-dock-badge-live" : "olm-dock-badge"}>
+                    {submittedForModeration && (
+                      <span
+                        className="olm-button-icon olm-button-spinner animate-spin motion-reduce:animate-none"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {proposalDock.badge}
+                  </span>
                 </div>
               </header>
 
@@ -561,7 +570,7 @@ export function OwnerLearningReviewView({
                     : null;
                   const checked = wasApplied ?? selectedFields.includes(entry.field);
                   const effectiveBefore = appliedChange?.before ?? entry.before;
-                  const effectiveAfter = appliedChange?.after ?? (review.resolution ? entry.after : (draftOverrides[entry.field] ?? entry.after));
+                  const effectiveAfter = appliedChange?.after ?? (review.resolution || submittedForModeration ? entry.after : (draftOverrides[entry.field] ?? entry.after));
                   const diffSegments = computeWordDiff(effectiveBefore, effectiveAfter);
                   const appliedStatusLabel = wasApplied === null
                     ? null
@@ -577,7 +586,7 @@ export function OwnerLearningReviewView({
                     >
                       <div className="olm-diff-field-head">
                         <div className="olm-diff-field-title">
-                          {proposedFields.length > 1 && !review.resolution ? (
+                          {proposedFields.length > 1 && !review.resolution && !submittedForModeration ? (
                             <label className="olm-field-check">
                               <input
                                 type="checkbox"
@@ -601,7 +610,7 @@ export function OwnerLearningReviewView({
                         {entry.rationale && <span className="olm-field-rationale">{entry.rationale}</span>}
                       </div>
 
-                      {editingInline && !review.resolution ? (
+                      {editingInline && !review.resolution && !submittedForModeration ? (
                         <textarea
                           className="olm-inline-editor"
                           aria-label={`Edit ${editableFieldLabel(entry.field)}`}
@@ -650,6 +659,13 @@ export function OwnerLearningReviewView({
                       {isWerewolf ? "Find a game" : "Go to Seasons"}
                     </Link>
                   </>
+                ) : submittedForModeration ? (
+                  <Link
+                    href={`/dashboard/agents/${encodeURIComponent(review.agentProfileId)}?reviewSubmitted=1&reviewId=${encodeURIComponent(review.id)}&game=${review.gameKind}`}
+                    className="olm-button olm-button-secondary"
+                  >
+                    Go to {agent?.name ?? "agent"} →
+                  </Link>
                 ) : (
                   <>
                     {hasStrategyProposal && (
@@ -1163,6 +1179,9 @@ function McpReviewCallout({ review, connectionState }: {
 
 function ReviewStatus({ review }: { review: OwnerLearningReview }) {
   if (review.resolution) return <div className="olm-ready-marker">✓ {resolutionTitle(review.resolution)}</div>;
+  if (review.applyDisposition === "submitted") {
+    return <div className="olm-live-status"><i /> Checking &amp; applying update</div>;
+  }
   if (review.analysisStatus === "ready" || review.analysisStatus === "no_change") {
     return <div className="olm-ready-marker">✓ Analysis complete</div>;
   }
@@ -1197,9 +1216,9 @@ function proposalDockPresentation(review: OwnerLearningReview): {
   if (review.applyDisposition === "submitted") {
     return {
       title: "Update submitted",
-      description: "The exact proposal is saved for moderation. Your accepted profile remains active.",
-      badge: "Reviewing",
-      footer: "Acceptance will activate the update and resolve this review.",
+      description: "Running automated safety check before activating your update. Your previous profile stays live until this finishes.",
+      badge: "Checking update…",
+      footer: "Usually takes a few seconds — you’ll be taken to your agent as soon as it’s live.",
     };
   }
   if (review.resolution === "applied") {
