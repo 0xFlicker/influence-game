@@ -589,9 +589,9 @@ export async function readSeasonEnrollment(
   db: DrizzleDB,
   season: Pick<SeasonRow, "id" | "status">,
   includeEligibility: boolean,
+  now = new Date(),
 ): Promise<(SeasonEnrollment & { eligibleAgents?: number; openingQueue?: SeasonOpeningQueue }) | null> {
   if (season.status !== "active") return null;
-  const now = new Date();
   // Closeout clears the singleton queue. Bind the counts and accepting season
   // to one snapshot so a concurrent close and reopen cannot mix seasons.
   return db.transaction(async (tx) => {

@@ -175,6 +175,7 @@ describe("S3 public read projections & unified canonical public routes", () => {
     expect(bundleBody.seasons.map((s) => s.slug)).toEqual(["season-one", "season-zero"]);
     expect(bundleBody.games.map((g) => g.slug)).toEqual(["crimson-crown"]);
     expect(bundleBody.publicQueue.acceptingSeasonId).toBe("season-1");
+    expect(bundleBody.dashboard?.enrollment?.nextDrawAt).toBe(bundleBody.publicQueue.nextDrawAt);
     expect(wakeCalls).toBe(1);
 
     const missOverview = await app.request("http://localhost/api/public-games/overview");
@@ -360,6 +361,7 @@ describe("S3 public read projections & unified canonical public routes", () => {
     const beforeOpen = await app.request("http://localhost/api/seasons/bundle");
     const beforeBody = (await beforeOpen.json()) as PublicSeasonBundleSnapshot;
     expect(beforeBody.publicQueue.acceptingSeasonId).toBeNull();
+    expect(beforeBody.dashboard?.enrollment).toBeNull();
     expect(beforeBody.admissionBoundaryAt).toBe("2026-12-06T15:00:00.000Z");
 
     // Advance past admissionStartsAt: snapshot expires automatically and rebuilds with acceptingSeasonId set.
@@ -368,6 +370,7 @@ describe("S3 public read projections & unified canonical public routes", () => {
     expect(afterOpen.headers.get(PROJECTION_HEADER)).toBe("miss");
     const afterBody = (await afterOpen.json()) as PublicSeasonBundleSnapshot;
     expect(afterBody.publicQueue.acceptingSeasonId).toBe("season-scheduled");
+    expect(afterBody.dashboard?.enrollment?.nextDrawAt).toBe(afterBody.publicQueue.nextDrawAt);
     expect(afterBody.admissionBoundaryAt).toBeNull();
   });
 

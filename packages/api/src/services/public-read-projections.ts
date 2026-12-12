@@ -917,7 +917,7 @@ export async function buildPublicSeasonBundleSnapshot(
   ]);
 
   const [enrollment, championships] = await Promise.all([
-    dashboard ? readSeasonEnrollment(db, dashboard.season, false) : Promise.resolve(null),
+    dashboard ? readSeasonEnrollment(db, dashboard.season, false, now) : Promise.resolve(null),
     dashboard
       ? Promise.all(
           (dashboard.championships ?? []).map((event) => readChampionship(db, event.slug)),
