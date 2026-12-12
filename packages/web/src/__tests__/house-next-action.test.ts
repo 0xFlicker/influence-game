@@ -111,6 +111,10 @@ describe("Consolidated in-app CTA rail", () => {
     expect(selectHouseNextAction(baseInput({
       pushEnv: { ...baseInput().pushEnv, permission: "denied" },
     }))).toBeNull();
+    expect(selectHouseNextAction(baseInput({
+      pushEnv: { ...baseInput().pushEnv, permission: "denied" },
+      allowDeniedForRecovery: true,
+    }))).toMatchObject({ kind: "enable_notifications", mode: "push" });
   });
 
   test("shows iOS Home Screen installation guidance on iOS Safari non-standalone", () => {

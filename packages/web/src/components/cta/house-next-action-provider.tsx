@@ -49,6 +49,7 @@ interface HouseNextActionContextValue {
   vapidPublicKey: string;
   selectAction: (options: { placement: "inline" | "dock"; contextGameId?: string }) => HouseNextAction | null;
   enablePush: () => Promise<SubscribeBrowserPushResult>;
+  endPushRecovery: () => void;
   dismissAction: (action: HouseNextAction) => void;
   refresh: () => void;
   openProfileOnboarding: (() => void) | null;
@@ -83,6 +84,7 @@ export function HouseNextActionProvider({
   const [currentBrowserSubscribed, setCurrentBrowserSubscribed] = useState(false);
   const [notificationInviteSnoozed, setNotificationInviteSnoozed] = useState(false);
   const [contextualEnrollmentOwnerId, setContextualEnrollmentOwnerId] = useState<string | null>(null);
+  const [pushRecoveryOwnerId, setPushRecoveryOwnerId] = useState<string | null>(null);
   const [sessionDismissed, setSessionDismissed] = useState<{ ownerId: string | null; kinds: Set<string> }>({
     ownerId: null,
     kinds: new Set(),
@@ -92,6 +94,7 @@ export function HouseNextActionProvider({
   const vapidPublicKey = (runtimeConfig.VAPID_PUBLIC_KEY || summary?.vapidPublicKey || "").trim();
   const eligibleReview = accountId && eligibleReviewState?.ownerId === accountId ? eligibleReviewState.data : null;
   const contextualEnrollmentMoment = Boolean(accountId && contextualEnrollmentOwnerId === accountId);
+  const allowDeniedForRecovery = Boolean(accountId && pushRecoveryOwnerId === accountId);
   const sessionDismissedKinds = useMemo(
     () => (sessionDismissed.ownerId === accountId ? sessionDismissed.kinds : new Set<string>()),
     [accountId, sessionDismissed],
@@ -174,10 +177,20 @@ export function HouseNextActionProvider({
     await refreshBrowserPushState();
     if (result.status === "subscribed") {
       setContextualEnrollmentOwnerId(null);
+      setPushRecoveryOwnerId(null);
       refreshAccountSignals();
+    } else if (
+      accountId
+      && (result.status === "denied" || (result.status === "dismissed" && result.quietPromptLikely))
+    ) {
+      setPushRecoveryOwnerId(accountId);
     }
     return result;
-  }, [refreshAccountSignals, refreshBrowserPushState, vapidPublicKey]);
+  }, [accountId, refreshAccountSignals, refreshBrowserPushState, vapidPublicKey]);
+
+  const endPushRecovery = useCallback(() => {
+    setPushRecoveryOwnerId(null);
+  }, []);
 
   const dismissAction = useCallback((action: HouseNextAction) => {
     captureProductEvent("house_cta_dismissed", { cta_id: action.kind });
@@ -192,6 +205,7 @@ export function HouseNextActionProvider({
       snoozeNotificationInvite();
       setNotificationInviteSnoozed(true);
       setContextualEnrollmentOwnerId(null);
+      setPushRecoveryOwnerId(null);
       recordDismissal("enable_notifications");
       return;
     }
@@ -220,10 +234,12 @@ export function HouseNextActionProvider({
         currentBrowserSubscribed,
         notificationInviteSnoozed,
         contextualEnrollmentMoment,
+        allowDeniedForRecovery,
         sessionDismissedKinds,
         contextGameId: options.contextGameId,
       }),
     [
+      allowDeniedForRecovery,
       authenticated,
       contextualEnrollmentMoment,
       currentBrowserSubscribed,
@@ -247,6 +263,7 @@ export function HouseNextActionProvider({
     vapidPublicKey,
     selectAction,
     enablePush,
+    endPushRecovery,
     dismissAction,
     refresh: () => {
       void refreshBrowserPushState();
@@ -259,6 +276,7 @@ export function HouseNextActionProvider({
     dismissAction,
     eligibleReview,
     enablePush,
+    endPushRecovery,
     onOpenProfileOnboarding,
     pushEnv,
     refreshAccountSignals,

@@ -124,7 +124,13 @@ function HouseNextActionCard({
         {(isPriming || isQuietBlocked) && !overlayDismissed && (
           <NotificationPermissionOverlay
             mode={isQuietBlocked ? "quiet_blocked" : "priming"}
-            onDismiss={() => setOverlayDismissed(true)}
+            onDismiss={() => {
+              setOverlayDismissed(true);
+              if (ctx?.pushEnv.permission === "denied") {
+                setOptInPhase("denied");
+                ctx.endPushRecovery();
+              }
+            }}
           />
         )}
         <section
@@ -192,7 +198,10 @@ function HouseNextActionCard({
                   if (result.status === "subscribed") {
                     setOptInPhase("subscribed");
                   } else if (result.status === "denied") {
-                    setOptInPhase("denied");
+                    // Chrome's quiet notification chip frequently auto-resolves as "denied"
+                    // after ~1.5s while leaving the bell icon in the address bar; keep the
+                    // arrow overlay visible so the user can still click "Allow for this site".
+                    setOptInPhase("quiet_blocked");
                   } else if (result.status === "dismissed") {
                     setOptInPhase(result.quietPromptLikely ? "quiet_blocked" : "idle");
                   } else {

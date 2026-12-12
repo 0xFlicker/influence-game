@@ -91,7 +91,10 @@ export function NotificationsSettingsSection() {
       setStatusMessage("Notifications are enabled on this device.");
       await load();
     } else if (result.status === "denied") {
-      setError("Browser blocked notifications. Click the bell or lock icon in your address bar to allow them and we'll connect automatically.");
+      // Chrome's quiet notification prompt frequently auto-resolves as "denied" after ~1.5s
+      // while the crossed-out bell icon stays in the address bar; keep the arrow overlay open
+      // so the user can click the bell icon and choose "Allow for this site".
+      setQuietBlocked(true);
     } else if (result.status === "dismissed") {
       if (result.quietPromptLikely) {
         setQuietBlocked(true);
@@ -275,9 +278,22 @@ export function NotificationsSettingsSection() {
               </button>
             </>
           ) : pushEnv.permission === "denied" ? (
-            <p className="influence-copy-muted text-xs">
-              Notifications are blocked by your browser for this site. Update site permissions in your browser bar to re-enable.
-            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="influence-copy-muted text-xs">
+                Notifications are blocked by your browser for this site. Click the bell or site-info icon in your address bar to allow them and we&rsquo;ll connect automatically.
+              </p>
+              <button
+                type="button"
+                className="influence-button-secondary min-h-11 rounded-lg px-4 py-2 text-xs"
+                onClick={() => {
+                  autoCompletedThisAttemptRef.current = false;
+                  setOverlayDismissed(false);
+                  setQuietBlocked(true);
+                }}
+              >
+                Show me where to allow
+              </button>
+            </div>
           ) : (
             <button
               type="button"

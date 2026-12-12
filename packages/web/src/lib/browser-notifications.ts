@@ -153,12 +153,14 @@ export async function getCurrentBrowserPushEndpoint(): Promise<string | null> {
 
 export type SubscribeBrowserPushResult =
   | { status: "subscribed"; subscription: PushSubscriptionSummary; endpoint: string }
-  | { status: "denied" }
+  | { status: "denied"; quietPromptLikely: boolean }
   | { status: "dismissed"; quietPromptLikely: boolean }
   | { status: "unsupported"; error: string }
   | { status: "error"; error: string };
 
-const QUIET_PROMPT_THRESHOLD_MS = 750;
+// Chrome's quiet notification chip animation can auto-resolve as "default" or
+// "denied" after ~1.5-3s without user interaction.
+const QUIET_PROMPT_THRESHOLD_MS = 4000;
 
 /**
  * Watches the Permissions API for a browser-level transition to "granted"
@@ -250,18 +252,20 @@ export async function subscribeCurrentBrowserForPush(
   }
   const elapsedMs = Date.now() - startedAt;
 
+  const quietPromptLikely = permission !== "granted" && elapsedMs < QUIET_PROMPT_THRESHOLD_MS;
+
   captureProductEvent("notification_permission_result", {
     result: permission,
     is_pwa_standalone: env.isStandalone,
     is_ios: env.isIos,
-    quiet_prompt_likely: permission === "default" && elapsedMs < QUIET_PROMPT_THRESHOLD_MS,
+    quiet_prompt_likely: quietPromptLikely,
   });
 
   if (permission === "denied") {
-    return { status: "denied" };
+    return { status: "denied", quietPromptLikely };
   }
   if (permission !== "granted") {
-    return { status: "dismissed", quietPromptLikely: elapsedMs < QUIET_PROMPT_THRESHOLD_MS };
+    return { status: "dismissed", quietPromptLikely };
   }
 
   try {

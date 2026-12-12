@@ -53,6 +53,7 @@ export interface SelectHouseNextActionInput {
   currentBrowserSubscribed: boolean;
   notificationInviteSnoozed: boolean;
   contextualEnrollmentMoment: boolean;
+  allowDeniedForRecovery?: boolean;
   sessionDismissedKinds: ReadonlySet<string>;
   contextGameId?: string;
 }
@@ -123,7 +124,7 @@ function canOfferNotificationInvite(input: SelectHouseNextActionInput): "push" |
   if (input.summary?.hasActivePushSubscription) return null;
   if (input.notificationInviteSnoozed) return null;
   if (input.sessionDismissedKinds.has("enable_notifications")) return null;
-  if (input.pushEnv.permission === "denied") return null;
+  if (input.pushEnv.permission === "denied" && !input.allowDeniedForRecovery) return null;
   if (input.pushEnv.requiresIosHomeScreen) return "ios_home_screen";
   if (input.pushEnv.supported && input.pushEnv.permission !== "granted") return "push";
   // Permission granted in browser but not subscribed on this origin yet: still allow re-subscribing
