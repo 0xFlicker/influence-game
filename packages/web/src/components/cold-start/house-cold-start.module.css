@@ -588,6 +588,21 @@
   text-decoration-color: #e2bd7e;
 }
 
+.actionWakeReservedSlot {
+  display: grid;
+  align-items: start;
+}
+
+.actionWakeReservedSlot > * {
+  grid-area: 1 / 1;
+}
+
+.actionWakeReserveGhost {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
 .actionWakeCard {
   position: relative;
   overflow: hidden;

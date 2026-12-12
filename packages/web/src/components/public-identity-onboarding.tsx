@@ -219,40 +219,6 @@ export function PublicIdentityOnboarding({
                 Changing your handle breaks links that use @{identity.handle}. Your public UUID link stays stable.
               </p>
             )}
-
-            {form.status === "saving" && (
-              <HouseActionWakeStatus
-                active
-                steps={["Checking your name", "Waking The House", "Reserving handle"]}
-                initialTitle="Checking your name…"
-                initialDetail="Verifying your display name and @handle."
-                wakingTitle="Waking The House…"
-                wakingDetail="The House rests between visits. Waking the ledger to reserve your handle (~15s)."
-                extendedTitle="Almost ready…"
-                extendedDetail="Still opening the doors after quiet hours. Your profile will save automatically."
-              />
-            )}
-
-            {form.error && (
-              <p role="alert" className="text-sm text-red-400">
-                {form.error}
-                {form.collisionSuggestion && (
-                  <>
-                    {" "}
-                    <button
-                      type="button"
-                      disabled={form.status === "saving"}
-                      className="influence-link"
-                      onClick={() => {
-                        setForm((current) => changeIdentityHandle(current, form.collisionSuggestion!));
-                      }}
-                    >
-                      Use @{form.collisionSuggestion}
-                    </button>
-                  </>
-                )}
-              </p>
-            )}
           </div>
 
           <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:justify-end">
@@ -273,6 +239,40 @@ export function PublicIdentityOnboarding({
             >
               {form.status === "saving" ? "Saving…" : "Create public profile"}
             </button>
+          </div>
+
+          <div className="mt-4">
+            <HouseActionWakeStatus
+              active={form.status === "saving"}
+              reserveSpace
+              steps={["Checking your name", "Waking The House", "Reserving handle"]}
+              initialTitle="Checking your name…"
+              initialDetail="Verifying your display name and @handle."
+              wakingTitle="Waking The House…"
+              wakingDetail="The House rests between visits. Waking the ledger to reserve your handle (~15s)."
+              extendedTitle="Almost ready…"
+              extendedDetail="Still opening the doors after quiet hours. Your profile will save automatically."
+              idleContent={form.error ? (
+                <p role="alert" className="text-sm text-red-400">
+                  {form.error}
+                  {form.collisionSuggestion && (
+                    <>
+                      {" "}
+                      <button
+                        type="button"
+                        disabled={form.status === "saving"}
+                        className="influence-link"
+                        onClick={() => {
+                          setForm((current) => changeIdentityHandle(current, form.collisionSuggestion!));
+                        }}
+                      >
+                        Use @{form.collisionSuggestion}
+                      </button>
+                    </>
+                  )}
+                </p>
+              ) : null}
+            />
           </div>
         </form>
       </div>

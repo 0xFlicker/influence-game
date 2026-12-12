@@ -270,10 +270,14 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
         <button type="button" className="influence-link min-h-11 py-2" onClick={cancel}>Cancel</button>
         {showSignIn && <a href="/sign-in" className="influence-link inline-flex min-h-11 items-center" onClick={cancel}>Sign in</a>}
       </div>
-      {verify && warmedDbState === "waking" && (
-        <div role="status" aria-live="polite" className="flex items-center gap-2.5 rounded-lg border border-amber-300/25 bg-amber-950/20 px-3 py-2 text-xs text-amber-100">
-          <HouseWakeEmblem size="sm" stage="waking" />
-          <span>Verified — waking The House in the background so your account is ready.</span>
+      {verify && (
+        <div className="min-h-10">
+          {warmedDbState === "waking" && (
+            <div role="status" aria-live="polite" className="flex items-center gap-2.5 rounded-lg border border-amber-300/25 bg-amber-950/20 px-3 py-2 text-xs text-amber-100">
+              <HouseWakeEmblem size="sm" stage="waking" />
+              <span>Verified — waking The House in the background so your account is ready.</span>
+            </div>
+          )}
         </div>
       )}
     </section>

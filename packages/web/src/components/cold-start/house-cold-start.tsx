@@ -516,6 +516,13 @@ export interface HouseActionWakeStatusProps {
   extendedTitle?: string;
   extendedDetail?: string;
   thresholds?: ColdStartThresholds;
+  /**
+   * Keeps a geometry-matched CSS Grid slot mounted while `active` is false so
+   * toggling between idle/error and in-flight saving produces 0px layout shift.
+   */
+  reserveSpace?: boolean;
+  /** Optional idle or error content rendered inside the reserved slot when inactive. */
+  idleContent?: ReactNode;
 }
 
 /**
@@ -534,9 +541,10 @@ export function HouseActionWakeStatus({
   extendedTitle = "Almost ready…",
   extendedDetail = "Still opening the doors after quiet hours. This will finish automatically once online.",
   thresholds = DEFAULT_COLD_START_THRESHOLDS,
+  reserveSpace = false,
+  idleContent,
 }: HouseActionWakeStatusProps) {
-  if (!active) return null;
-  return (
+  const activeCard = active ? (
     <ActiveHouseActionWakeStatus
       steps={steps}
       initialTitle={initialTitle}
@@ -547,6 +555,47 @@ export function HouseActionWakeStatus({
       extendedDetail={extendedDetail}
       thresholds={thresholds}
     />
+  ) : null;
+
+  if (!reserveSpace) {
+    return activeCard;
+  }
+
+  return (
+    <div
+      className={styles.actionWakeReservedSlot}
+      data-testid="house-action-wake-slot"
+      data-active={active ? "true" : "false"}
+    >
+      <div className={`${styles.actionWakeCard} ${styles.actionWakeReserveGhost}`} aria-hidden="true">
+        <div className={styles.actionWakeLayout}>
+          <HouseWakeEmblem size="sm" stage="initial" />
+          <div className={styles.actionWakeBody}>
+            <div className={styles.actionWakeTop}>
+              <span
+                className={styles.actionWakeTitleSlot}
+                data-reserve-a={wakingTitle}
+                data-reserve-b={extendedTitle}
+              >
+                <span className={styles.actionWakeTitle}>{initialTitle}</span>
+              </span>
+              <span className={styles.wakeBadgeReserve} data-reserve="Cold start" />
+            </div>
+            <div
+              className={styles.actionWakeDetailSlot}
+              data-reserve-a={wakingDetail}
+              data-reserve-b={extendedDetail}
+            >
+              <p className={styles.actionWakeDetail}>{initialDetail}</p>
+            </div>
+            <div className={styles.actionWakeCadence}>
+              <HouseWakeCadence stage="initial" labels={steps} />
+            </div>
+          </div>
+        </div>
+      </div>
+      {activeCard ?? (idleContent ? <div className="min-w-0">{idleContent}</div> : null)}
+    </div>
   );
 }
 
@@ -559,7 +608,7 @@ function ActiveHouseActionWakeStatus({
   extendedTitle,
   extendedDetail,
   thresholds,
-}: Omit<HouseActionWakeStatusProps, "active"> & {
+}: Omit<HouseActionWakeStatusProps, "active" | "reserveSpace" | "idleContent"> & {
   wakingTitle: string;
   wakingDetail: string;
   extendedTitle: string;

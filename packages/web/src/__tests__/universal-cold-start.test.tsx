@@ -512,6 +512,39 @@ describe("shared cold-start UI primitives and polling discipline", () => {
       expect(view.getByTestId("house-action-wake-status").getAttribute("data-wait-stage")).toBe("waking");
       expect(view.getByTestId("house-action-wake-status").textContent).toContain("Cold start");
     });
+
+    cleanup();
+    resetHouseWakeForTests();
+
+    const reserved = render(
+      <HouseActionWakeStatus
+        active={false}
+        reserveSpace
+        steps={["Checking your name", "Waking The House", "Updating profile"]}
+        initialTitle="Checking your name…"
+        initialDetail="Verifying your display name and @handle."
+        idleContent={<p role="alert">Please pick a different name.</p>}
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    expect(reserved.getByTestId("house-action-wake-slot").getAttribute("data-active")).toBe("false");
+    expect(reserved.queryByTestId("house-action-wake-status")).toBeNull();
+    expect(reserved.getByRole("alert").textContent).toBe("Please pick a different name.");
+
+    reserved.rerender(
+      <HouseActionWakeStatus
+        active
+        reserveSpace
+        steps={["Checking your name", "Waking The House", "Updating profile"]}
+        initialTitle="Checking your name…"
+        initialDetail="Verifying your display name and @handle."
+        idleContent={<p role="alert">Please pick a different name.</p>}
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    expect(reserved.getByTestId("house-action-wake-slot").getAttribute("data-active")).toBe("true");
+    expect(reserved.getByTestId("house-action-wake-status")).toBeTruthy();
+    expect(reserved.queryByRole("alert")).toBeNull();
   });
 
   test("providerAuthFetch and PATCH /api/profile promote HouseWake and retry on 503 database_waking", async () => {

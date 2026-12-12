@@ -360,18 +360,6 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
                 Changing your handle breaks links that use @{profile.handle}. Your public UUID link stays stable.
               </p>
             )}
-            {saving && (
-              <HouseActionWakeStatus
-                active
-                steps={["Checking your name", "Waking The House", "Updating profile"]}
-                initialTitle="Checking your name…"
-                initialDetail="Verifying your display name and @handle."
-                wakingTitle="Waking The House…"
-                wakingDetail="The House rests between visits. Waking the ledger to update your handle (~15s)."
-                extendedTitle="Almost ready…"
-                extendedDetail="Still opening the doors after quiet hours. Your changes will save automatically."
-              />
-            )}
             <div className="flex items-center gap-3">
               <button
                 type="button"
@@ -408,28 +396,39 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
                 Cancel
               </button>
             </div>
-            {saveError && (
-              <p role="alert" className="text-red-400 text-xs">
-                {saveError}
-                {handleSuggestion && (
-                  <>
-                    {" "}
-                    <button
-                      type="button"
-                      className="influence-link"
-                      onClick={() => {
-                        setHandleInput(handleSuggestion);
-                        setHandleDirty(true);
-                        handleDirtyRef.current = true;
-                        setHandleSuggestion(null);
-                      }}
-                    >
-                      Use @{handleSuggestion}
-                    </button>
-                  </>
-                )}
-              </p>
-            )}
+            <HouseActionWakeStatus
+              active={saving}
+              reserveSpace
+              steps={["Checking your name", "Waking The House", "Updating profile"]}
+              initialTitle="Checking your name…"
+              initialDetail="Verifying your display name and @handle."
+              wakingTitle="Waking The House…"
+              wakingDetail="The House rests between visits. Waking the ledger to update your handle (~15s)."
+              extendedTitle="Almost ready…"
+              extendedDetail="Still opening the doors after quiet hours. Your changes will save automatically."
+              idleContent={saveError ? (
+                <p role="alert" className="text-red-400 text-xs">
+                  {saveError}
+                  {handleSuggestion && (
+                    <>
+                      {" "}
+                      <button
+                        type="button"
+                        className="influence-link"
+                        onClick={() => {
+                          setHandleInput(handleSuggestion);
+                          setHandleDirty(true);
+                          handleDirtyRef.current = true;
+                          setHandleSuggestion(null);
+                        }}
+                      >
+                        Use @{handleSuggestion}
+                      </button>
+                    </>
+                  )}
+                </p>
+              ) : null}
+            />
           </div>
         ) : (
           <ProfileIdentitySummary profile={profile} onEdit={() => setEditing(true)} />

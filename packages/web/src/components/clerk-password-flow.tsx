@@ -1594,37 +1594,37 @@ function FlowMessages({
     ? ["Verifying credentials", "Waking The House", "Creating account"]
     : ["Verifying credentials", "Waking The House", "Opening account"];
   return (
-    <>
-      {error && (
-        <div ref={errorRef} tabIndex={-1} role="alert" className="rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-300 outline-none">
-          {error}
+    <HouseActionWakeStatus
+      active={busy}
+      reserveSpace
+      steps={steps}
+      initialTitle={status || (creating ? "Creating your account…" : "Signing in…")}
+      initialDetail={creating ? "Opening your seat at The House." : "Preparing your House session."}
+      wakingTitle="Waking The House…"
+      wakingDetail={
+        creating
+          ? "The House rests between visits. Waking the ledger to create your account (~15s)."
+          : "The House rests between visits. Waking the ledger for your account (~15s)."
+      }
+      extendedTitle="Almost ready…"
+      extendedDetail={
+        creating
+          ? "Still opening the doors after quiet hours. Your account will finish automatically."
+          : "Still opening the doors after quiet hours. Sign-in will finish automatically."
+      }
+      idleContent={(
+        <div className="space-y-2">
+          {error && (
+            <div ref={errorRef} tabIndex={-1} role="alert" className="rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-300 outline-none">
+              {error}
+            </div>
+          )}
+          <p aria-live="polite" role="status" className="influence-copy-muted min-h-5 text-xs">
+            {status}
+          </p>
         </div>
       )}
-      {busy ? (
-        <HouseActionWakeStatus
-          active
-          steps={steps}
-          initialTitle={status || (creating ? "Creating your account…" : "Signing in…")}
-          initialDetail={creating ? "Opening your seat at The House." : "Preparing your House session."}
-          wakingTitle="Waking The House…"
-          wakingDetail={
-            creating
-              ? "The House rests between visits. Waking the ledger to create your account (~15s)."
-              : "The House rests between visits. Waking the ledger for your account (~15s)."
-          }
-          extendedTitle="Almost ready…"
-          extendedDetail={
-            creating
-              ? "Still opening the doors after quiet hours. Your account will finish automatically."
-              : "Still opening the doors after quiet hours. Sign-in will finish automatically."
-          }
-        />
-      ) : (
-        <p aria-live="polite" role="status" className="influence-copy-muted min-h-5 text-xs">
-          {status}
-        </p>
-      )}
-    </>
+    />
   );
 }
 
