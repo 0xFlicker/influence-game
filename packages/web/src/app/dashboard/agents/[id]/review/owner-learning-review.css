@@ -1224,7 +1224,6 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1px;
   margin-top: 18px;
-  overflow: hidden;
   border: 1px solid rgb(var(--border-active) / 0.55);
   border-radius: 10px;
   background: rgb(var(--border-active) / 0.45);
@@ -1235,7 +1234,17 @@
   background: rgb(var(--surface) / 0.96);
 }
 
-.olm-proof span {
+.olm-proof > div:first-child {
+  border-top-left-radius: 9px;
+  border-bottom-left-radius: 9px;
+}
+
+.olm-proof > div:last-child {
+  border-top-right-radius: 9px;
+  border-bottom-right-radius: 9px;
+}
+
+.olm-proof > div > span {
   color: rgb(var(--olm-signal));
   font-size: 11px;
   font-weight: 680;
@@ -1424,6 +1433,16 @@
 
   .olm-proof {
     grid-template-columns: 1fr;
+  }
+
+  .olm-proof > div:first-child {
+    border-top-right-radius: 9px;
+    border-bottom-left-radius: 0;
+  }
+
+  .olm-proof > div:last-child {
+    border-top-right-radius: 0;
+    border-bottom-left-radius: 9px;
   }
 }
 
@@ -1954,6 +1973,13 @@
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
+}
+
+@media (min-width: 901px) {
+  .olm-proof > div:last-child .olm-game-popover {
+    right: 0;
+    left: auto;
+  }
 }
 
 .olm-game-popover-head {
