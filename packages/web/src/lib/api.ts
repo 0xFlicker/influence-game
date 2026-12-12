@@ -2884,6 +2884,26 @@ export type OwnerLearningCredit = OwnerLearningCreditDetails & (
   | { mode: "unlimited"; balance: null; nextAvailableAt: null }
 );
 
+export type OwnerLearningEligibleGameSummary =
+  | {
+      gameKind: "influence";
+      outcome: "won" | "finalist" | "eliminated" | "completed";
+      placement: number | null;
+      playerCount: number | null;
+      roundsPlayed: number | null;
+      eliminatedRound: number | null;
+    }
+  | {
+      gameKind: "werewolf";
+      outcome: "won" | "lost" | "draw";
+      role: "werewolf" | "villager" | "seer" | "doctor" | "hunter" | null;
+      faction: "wolves" | "village" | null;
+      survived: boolean | null;
+      playerCount: number | null;
+      daysPlayed: number | null;
+      eliminationDay: number | null;
+    };
+
 export interface OwnerLearningEligibleInputs {
   eligibilityPolicyVersion: string;
   credit: OwnerLearningCredit;
@@ -2900,6 +2920,7 @@ export interface OwnerLearningEligibleInputs {
     games: Array<{
       gameId: string;
       slug: string;
+      title?: string;
       playerId: string;
       completionAt: string;
       analyticalRevisionId: string;
@@ -2907,6 +2928,7 @@ export interface OwnerLearningEligibleInputs {
       cognitiveArtifactCaptureVersion: number;
       previouslyAnalyzed: boolean;
       olderThanLastReview?: boolean;
+      summary?: OwnerLearningEligibleGameSummary | null;
     }>;
     recommendedGameIds: string[];
     prompt?: OwnerLearningProfilePromptState;

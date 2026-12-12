@@ -2,9 +2,10 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { WerewolfLearningFacts, werewolfLearningFacts } from "./werewolf-learning-facts";
+import { WerewolfLearningFacts, werewolfLearningFacts, type WerewolfFacts } from "./werewolf-learning-facts";
 import { AgentAvatar } from "@/components/agent-avatar";
 import type {
+  OwnerLearningEligibleGameSummary,
   OwnerLearningEligibleInputs,
   OwnerLearningModelTier,
   OwnerLearningPreflight,
@@ -20,6 +21,7 @@ import {
 
 interface OwnerLearningEntryViewProps {
   eligible: OwnerLearningEligibleInputs;
+  gameKind?: "influence" | "werewolf";
   agent: SavedAgent | null;
   selectedProfileId: string;
   selectedGameIds: string[];
@@ -30,8 +32,10 @@ interface OwnerLearningEntryViewProps {
   preflightFailed: boolean;
   startPending: boolean;
   notice: string | null;
+  onChangeGameKind?: (gameKind: "influence" | "werewolf") => void;
   onChangeProfile: (profileId: string) => void;
   onToggleGame: (gameId: string) => void;
+  onRetryPreflight?: () => void;
   onChangeReviewScope?: (scope: OwnerLearningReviewScope) => void;
   onChangeModelTier?: (tier: OwnerLearningModelTier) => void;
   onStart: () => void;
@@ -40,6 +44,7 @@ interface OwnerLearningEntryViewProps {
 
 export function OwnerLearningEntryView({
   eligible,
+  gameKind,
   agent,
   selectedProfileId,
   selectedGameIds,
@@ -50,8 +55,10 @@ export function OwnerLearningEntryView({
   preflightFailed,
   startPending,
   notice,
+  onChangeGameKind,
   onChangeProfile,
   onToggleGame,
+  onRetryPreflight,
   onChangeReviewScope,
   onChangeModelTier,
   onStart,
@@ -59,10 +66,23 @@ export function OwnerLearningEntryView({
 }: OwnerLearningEntryViewProps) {
   const [showOlderGames, setShowOlderGames] = useState(false);
 
-  const profile = eligible.profiles.find((entry) => entry.agentProfileId === selectedProfileId)
-    ?? eligible.profiles[0]
-    ?? null;
-  if (!profile) {
+  const uniqueAgents = dedupeAgentOptions(eligible.profiles);
+  const resolvedAgentId = eligible.profiles.some((entry) => entry.agentProfileId === selectedProfileId)
+    ? selectedProfileId
+    : (eligible.profiles[0]?.agentProfileId ?? selectedProfileId);
+  const influenceProfile = eligible.profiles.find(
+    (entry) => entry.agentProfileId === resolvedAgentId && entry.gameKind === "influence",
+  ) ?? null;
+  const werewolfProfile = eligible.profiles.find(
+    (entry) => entry.agentProfileId === resolvedAgentId && entry.gameKind === "werewolf",
+  ) ?? null;
+  const activeGameKind: "influence" | "werewolf" = gameKind
+    ?? (influenceProfile ?? werewolfProfile ?? eligible.profiles[0])?.gameKind
+    ?? "influence";
+  const profile = activeGameKind === "werewolf" ? werewolfProfile : influenceProfile;
+  const agentIdentity = profile ?? influenceProfile ?? werewolfProfile ?? eligible.profiles[0] ?? null;
+
+  if (!agentIdentity) {
     return (
       <section className="olm-empty" data-testid="owner-learning-empty">
         <p className="olm-kicker">Coaching review</p>
@@ -76,7 +96,139 @@ export function OwnerLearningEntryView({
     );
   }
 
-  const isWerewolf = profile.gameKind === "werewolf";
+  const isWerewolf = activeGameKind === "werewolf";
+  const influenceCount = influenceProfile?.qualifyingGameCount ?? 0;
+  const werewolfCount = werewolfProfile?.qualifyingGameCount ?? 0;
+  const otherModeKind: "influence" | "werewolf" = isWerewolf ? "influence" : "werewolf";
+  const otherModeCount = isWerewolf ? influenceCount : werewolfCount;
+  const otherAgentsInActiveMode = eligible.profiles.filter(
+    (entry) => entry.gameKind === activeGameKind && entry.agentProfileId !== agentIdentity.agentProfileId,
+  );
+
+  const controlsBar = (
+    <div className="olm-entry-controls">
+      <div className="olm-controls-row">
+        <div className="olm-mode-switch" role="tablist" aria-label="Review game mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isWerewolf}
+            data-active={!isWerewolf}
+            onClick={() => onChangeGameKind?.("influence")}
+          >
+            <span>Influence</span>
+            <span className="olm-mode-count">{influenceCount}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isWerewolf}
+            data-active={isWerewolf}
+            onClick={() => onChangeGameKind?.("werewolf")}
+          >
+            <span>Werewolf</span>
+            <span className="olm-mode-count">{werewolfCount}</span>
+          </button>
+        </div>
+
+        {uniqueAgents.length > 1 && (
+          <label className="olm-agent-switcher">
+            <span>Change agent</span>
+            <select value={agentIdentity.agentProfileId} onChange={(event) => onChangeProfile(event.target.value)}>
+              {uniqueAgents.map((entry) => (
+                <option key={entry.agentProfileId} value={entry.agentProfileId}>{entry.name}</option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+
+      {profile && otherModeCount === 0 && (
+        <p className="olm-mode-hint">
+          {otherModeKind === "influence"
+            ? `${agentIdentity.name} has no completed Daily Free Influence games on the current strategy revision yet.`
+            : `${agentIdentity.name} has no completed Werewolf matches on the current strategy yet.`}
+        </p>
+      )}
+    </div>
+  );
+
+  const pageHeader = (
+    <>
+      <nav className="olm-crumbs" aria-label="Breadcrumb">
+        <Link href="/dashboard">Dashboard</Link><span>/</span>
+        <Link href="/dashboard/agents">Agents</Link><span>/</span>
+        <Link href={`/dashboard/agents/${encodeURIComponent(agentIdentity.agentProfileId)}`}>{agentIdentity.name}</Link><span>/</span>
+        <span>Review</span>
+      </nav>
+
+      <header className="olm-agent-head">
+        <div className="olm-agent-identity">
+          <div className="olm-avatar-frame">
+            <AgentAvatar
+              avatarUrl={agent?.avatarUrl}
+              personaKey={agent?.personaKey}
+              persona={agent?.personaKey ?? "strategic"}
+              name={agentIdentity.name}
+              size="16"
+            />
+          </div>
+          <div>
+            <p className="olm-kicker">Coaching review</p>
+            <h1>{agentIdentity.name}</h1>
+            <p>{isWerewolf ? "Werewolf profile" : `Influence profile · ${shortRevision(agentIdentity.currentRevisionId)}`}</p>
+          </div>
+        </div>
+        <span className="olm-credit"><i aria-hidden="true" />{reviewCreditLabel(eligible)}</span>
+      </header>
+    </>
+  );
+
+  if (!profile) {
+    return (
+      <div className="olm-enter" data-testid="owner-learning-entry">
+        {pageHeader}
+        <div className="olm-mode-empty-wrap">
+          {controlsBar}
+          <section className="olm-mode-empty" data-testid="owner-learning-mode-empty">
+            <p className="olm-kicker">{isWerewolf ? "Werewolf coaching" : "Influence coaching"}</p>
+            <h2>
+              No eligible {isWerewolf ? "Werewolf" : "Influence"} games for {agentIdentity.name} yet.
+            </h2>
+            <p>
+              {isWerewolf
+                ? `Werewolf coaching evaluates completed Werewolf matches played on ${agentIdentity.name}’s current Werewolf strategy.`
+                : `Influence coaching evaluates completed Daily Free Influence games played on ${agentIdentity.name}’s current strategy revision. Enter a Daily Free Influence game to unlock Influence coaching.`}
+            </p>
+            <div className="olm-button-row">
+              {otherModeCount > 0 && onChangeGameKind && (
+                <button
+                  type="button"
+                  className="olm-button olm-button-primary"
+                  onClick={() => onChangeGameKind(otherModeKind)}
+                >
+                  Review {otherModeKind === "werewolf" ? "Werewolf" : "Influence"} ({otherModeCount} game{otherModeCount === 1 ? "" : "s"}) →
+                </button>
+              )}
+              {otherAgentsInActiveMode.slice(0, 2).map((other) => (
+                <button
+                  key={other.agentProfileId}
+                  type="button"
+                  className="olm-button olm-button-secondary"
+                  onClick={() => onChangeProfile(other.agentProfileId)}
+                >
+                  Switch to {other.name} ({other.qualifyingGameCount})
+                </button>
+              ))}
+              <Link href="/games" className="olm-button olm-button-secondary">Browse Games</Link>
+            </div>
+          </section>
+        </div>
+        <McpEntryCallout />
+      </div>
+    );
+  }
+
   const freshGames = profile.games.filter((game) => !game.olderThanLastReview);
   const olderGames = profile.games.filter((game) => game.olderThanLastReview);
   const hasOnlyOlderGames = freshGames.length === 0 && olderGames.length > 0;
@@ -89,7 +241,8 @@ export function OwnerLearningEntryView({
   });
   const wolfFacts = visiblePreflight?.evidence.games
     .map((game) => werewolfLearningFacts(game.canonicalFacts))
-    .filter((entry) => entry !== null) ?? [];
+    .filter((entry): entry is WerewolfFacts => entry !== null) ?? [];
+  const wolfFactsByGameId = new Map(wolfFacts.map((entry) => [entry.game.id, entry]));
   const decisions = facts.reduce((total, game) => total + activityRows(game).length, 0);
   const finals = facts.filter((game) =>
     game.reviewedPlayer.won
@@ -112,32 +265,7 @@ export function OwnerLearningEntryView({
 
   return (
     <div className="olm-enter" data-testid="owner-learning-entry">
-      <nav className="olm-crumbs" aria-label="Breadcrumb">
-        <Link href="/dashboard">Dashboard</Link><span>/</span>
-        <Link href="/dashboard/agents">Agents</Link><span>/</span>
-        <Link href={`/dashboard/agents/${encodeURIComponent(profile.agentProfileId)}`}>{profile.name}</Link><span>/</span>
-        <span>Review</span>
-      </nav>
-
-      <header className="olm-agent-head">
-        <div className="olm-agent-identity">
-          <div className="olm-avatar-frame">
-            <AgentAvatar
-              avatarUrl={agent?.avatarUrl}
-              personaKey={agent?.personaKey}
-              persona={agent?.personaKey ?? "strategic"}
-              name={profile.name}
-              size="16"
-            />
-          </div>
-          <div>
-            <p className="olm-kicker">Coaching review</p>
-            <h1>{profile.name}</h1>
-            <p>{isWerewolf ? "Werewolf profile" : `Influence profile · ${shortRevision(profile.currentRevisionId)}`}</p>
-          </div>
-        </div>
-        <span className="olm-credit"><i aria-hidden="true" />{reviewCreditLabel(eligible)}</span>
-      </header>
+      {pageHeader}
 
       <div className="olm-entry-hero">
         <section className="olm-hero-copy" aria-labelledby="olm-entry-title">
@@ -148,19 +276,10 @@ export function OwnerLearningEntryView({
           </h2>
           <p>
             {freshGames.length > 0
-              ? `${profile.name} has ${freshGames.length} new game${freshGames.length === 1 ? "" : "s"} since the last review on this strategy. Select up to three to diagnose patterns, score play, and draft focused updates.`
-              : `${profile.name} has ${profile.qualifyingGameCount} recorded game${profile.qualifyingGameCount === 1 ? "" : "s"} on this strategy. You have already reviewed the latest games, or you can manually re-run coaching on earlier matches below.`}
+              ? `${profile.name} has ${freshGames.length} new ${isWerewolf ? "Werewolf" : "Influence"} game${freshGames.length === 1 ? "" : "s"} since the last review on this strategy. Select up to three to diagnose patterns, score play, and draft focused updates.`
+              : `${profile.name} has ${profile.qualifyingGameCount} recorded ${isWerewolf ? "Werewolf" : "Influence"} game${profile.qualifyingGameCount === 1 ? "" : "s"} on this strategy. You have already reviewed the latest games, or you can manually re-run coaching on earlier matches below.`}
           </p>
-          {eligible.profiles.length > 1 && (
-            <label className="olm-agent-switcher">
-              <span>Change agent</span>
-              <select value={profile.agentProfileId} onChange={(event) => onChangeProfile(event.target.value)}>
-                {eligible.profiles.map((entry) => (
-                  <option key={entry.agentProfileId} value={entry.agentProfileId}>{entry.name}</option>
-                ))}
-              </select>
-            </label>
-          )}
+          {controlsBar}
         </section>
 
         <aside className="olm-decision-panel" aria-label="Start coaching review">
@@ -247,6 +366,15 @@ export function OwnerLearningEntryView({
                 )
                 : <span className="olm-button-icon" aria-hidden="true">→</span>}
             </button>
+            {preflightFailed && onRetryPreflight && (
+              <button
+                type="button"
+                className="olm-button olm-button-secondary"
+                onClick={onRetryPreflight}
+              >
+                Retry
+              </button>
+            )}
             {onDismiss && (
               <button type="button" className="olm-button olm-button-quiet" onClick={onDismiss}>Not now</button>
             )}
@@ -265,15 +393,15 @@ export function OwnerLearningEntryView({
           label={freshGames.length > 0 ? "New games since last review" : "Eligible games on this strategy"}
         />
         <Fact
-          value={preflightPending ? "…" : String(isWerewolf ? wolfFacts.filter((entry) => entry.reviewedPlayer.won).length : finals)}
+          value={preflightPending ? "…" : preflightFailed ? "—" : String(isWerewolf ? wolfFacts.filter((entry) => entry.reviewedPlayer.won).length : finals)}
           label={isWerewolf ? "Faction wins selected" : "Final appearances selected"}
         />
         <Fact
-          value={preflightPending ? "…" : String(isWerewolf ? wolfFacts.reduce((n, entry) => n + entry.werewolf.missingThinkingCount, 0) : pressure)}
+          value={preflightPending ? "…" : preflightFailed ? "—" : String(isWerewolf ? wolfFacts.reduce((n, entry) => n + entry.werewolf.missingThinkingCount, 0) : pressure)}
           label={isWerewolf ? "Decisions without recorded thinking" : "Recorded votes received"}
         />
         <Fact
-          value={preflightPending ? "…" : String(isWerewolf ? wolfFacts.reduce((n, entry) => n + entry.werewolf.decisions.length, 0) : decisions)}
+          value={preflightPending ? "…" : preflightFailed ? "—" : String(isWerewolf ? wolfFacts.reduce((n, entry) => n + entry.werewolf.decisions.length, 0) : decisions)}
           label="Recorded decisions"
         />
       </section>
@@ -283,12 +411,23 @@ export function OwnerLearningEntryView({
           <h2 id="olm-games-title">
             {freshGames.length > 0 ? "New games to review (choose 1–3)" : "Choose 1–3 recorded games"}
           </h2>
-          <span>{selectedGameIds.length} selected · {preflightPending ? "refreshing recorded facts" : "recorded facts ready"}</span>
+          <span className={preflightFailed ? "olm-section-status-error" : undefined}>
+            {selectedGameIds.length} selected ·{" "}
+            {preflightPending
+              ? "refreshing recorded facts"
+              : preflightFailed
+                ? "could not load recorded facts"
+                : visiblePreflight
+                  ? "recorded facts ready"
+                  : "select 1–3 games"}
+          </span>
         </div>
 
         {freshGames.length > 0 && (
           <div className="olm-filmstrip">
-            {freshGames.map((game) => renderGameCard(game, selectedGameIds, visiblePreflight, onToggleGame))}
+            {freshGames.map((game) =>
+              renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame),
+            )}
           </div>
         )}
 
@@ -306,7 +445,9 @@ export function OwnerLearningEntryView({
             )}
             {visibleOlderGames && (
               <div className="olm-filmstrip">
-                {olderGames.map((game) => renderGameCard(game, selectedGameIds, visiblePreflight, onToggleGame))}
+                {olderGames.map((game) =>
+                  renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame),
+                )}
               </div>
             )}
           </div>
@@ -334,42 +475,221 @@ export function OwnerLearningEntryView({
 
 function renderGameCard(
   game: OwnerLearningEligibleInputs["profiles"][number]["games"][number],
+  gameKind: "influence" | "werewolf",
   selectedGameIds: string[],
   visiblePreflight: OwnerLearningPreflight | null,
+  wolfFactsByGameId: Map<string, WerewolfFacts>,
   onToggleGame: (gameId: string) => void,
 ) {
   const selected = selectedGameIds.includes(game.gameId);
   const projected = selectedPreflightGame(visiblePreflight, game.gameId);
-  const gameFacts = projected ? canonicalFacts(projected.canonicalFacts) : null;
+  const wolfFact = wolfFactsByGameId.get(game.gameId) ?? null;
+  const gameFacts = projected && !wolfFact ? canonicalFacts(projected.canonicalFacts) : null;
+  const summary = game.summary ?? null;
+  const displayTitle = game.title?.trim() || humanizeSlug(game.slug);
+  const presentation = describeGameCard(gameKind, summary, gameFacts, wolfFact);
+
   return (
-    <button
-      type="button"
+    <article
       key={game.gameId}
-      className="olm-game"
+      className="olm-game-card"
       data-selected={selected}
       data-older={game.olderThanLastReview ? "true" : "false"}
-      aria-pressed={selected}
-      onClick={() => onToggleGame(game.gameId)}
-      disabled={!selected && selectedGameIds.length >= 3}
     >
-      <span className="olm-game-top">
-        <span>{gameFacts?.game.slug ?? game.slug}</span>
-        <span className={selected ? "olm-selected" : "olm-analyzed"}>
-          {selected
-            ? "Selected"
-            : game.previouslyAnalyzed
-              ? "Previously reviewed"
-              : game.olderThanLastReview
-                ? "Earlier match"
-                : "Select"}
+      <button
+        type="button"
+        className="olm-game"
+        data-selected={selected}
+        data-older={game.olderThanLastReview ? "true" : "false"}
+        aria-pressed={selected}
+        onClick={() => onToggleGame(game.gameId)}
+        disabled={!selected && selectedGameIds.length >= 3}
+      >
+        <span className="olm-game-top">
+          <span className="olm-game-kind-tag">{gameKind === "werewolf" ? "Werewolf" : "Influence"}</span>
+          <span className={selected ? "olm-selected" : "olm-analyzed"}>
+            {selected
+              ? "Selected"
+              : game.previouslyAnalyzed
+                ? "Previously reviewed"
+                : game.olderThanLastReview
+                  ? "Earlier match"
+                  : "Select"}
+          </span>
         </span>
-      </span>
-      <strong>{placement(gameFacts?.reviewedPlayer.placement)}</strong>
-      <span className="olm-game-summary">
-        {gameFacts?.reviewedPlayer.readableSummary ?? formatGameDate(game.completionAt)}
-      </span>
-    </button>
+
+        <strong className="olm-game-title">{displayTitle}</strong>
+
+        <span className="olm-game-badges">
+          <span className="olm-game-pill" data-tone={presentation.outcomeTone}>
+            {presentation.outcomeLabel}
+          </span>
+          {presentation.secondaryBadge && (
+            <span className="olm-game-pill" data-tone={presentation.secondaryTone ?? "muted"}>
+              {presentation.secondaryBadge}
+            </span>
+          )}
+          {presentation.tertiaryBadge && (
+            <span className="olm-game-pill" data-tone="muted">
+              {presentation.tertiaryBadge}
+            </span>
+          )}
+        </span>
+
+        {presentation.statsLine && (
+          <span className="olm-game-stats">{presentation.statsLine}</span>
+        )}
+        {presentation.readableSummary && (
+          <span className="olm-game-summary">{presentation.readableSummary}</span>
+        )}
+      </button>
+
+      <footer className="olm-game-footer">
+        <span className="olm-game-date">
+          <span>{formatGameDate(game.completionAt)}</span>
+          <span className="olm-game-slug">{game.slug}</span>
+        </span>
+        <Link
+          href={`/games/${encodeURIComponent(game.slug)}/results`}
+          className="olm-game-results-link"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Results ↗
+        </Link>
+      </footer>
+    </article>
   );
+}
+
+function describeGameCard(
+  gameKind: "influence" | "werewolf",
+  summary: OwnerLearningEligibleGameSummary | null,
+  influenceFacts: ReturnType<typeof canonicalFacts> | null,
+  wolfFact: WerewolfFacts | null,
+): {
+  outcomeLabel: string;
+  outcomeTone: "win" | "loss" | "signal" | "neutral";
+  secondaryBadge: string | null;
+  secondaryTone?: "wolf" | "village" | "muted";
+  tertiaryBadge: string | null;
+  statsLine: string | null;
+  readableSummary: string | null;
+} {
+  if (gameKind === "werewolf") {
+    const wolfSummary = summary?.gameKind === "werewolf" ? summary : null;
+    const outcome = wolfSummary?.outcome
+      ?? (wolfFact
+        ? (wolfFact.werewolf.laterOutcome.faction === null ? "draw" : wolfFact.reviewedPlayer.won ? "won" : "lost")
+        : null);
+    const role = wolfSummary?.role ?? wolfFact?.reviewedPlayer.role ?? null;
+    const faction = wolfSummary?.faction ?? wolfFact?.reviewedPlayer.faction ?? null;
+    const survived = wolfSummary?.survived ?? wolfFact?.reviewedPlayer.survived ?? null;
+    const eliminationDay = wolfSummary?.eliminationDay ?? null;
+    const playerCount = wolfSummary?.playerCount ?? wolfFact?.game.playerCount ?? null;
+    const daysPlayed = wolfSummary?.daysPlayed ?? wolfFact?.game.roundCount ?? null;
+    const decisionCount = wolfFact?.werewolf.decisions.length ?? null;
+
+    const outcomeLabel = outcome === "won"
+      ? "Won"
+      : outcome === "lost"
+        ? "Lost"
+        : outcome === "draw"
+          ? "Draw"
+          : "Result recorded";
+    const outcomeTone = outcome === "won" ? "win" : outcome === "lost" ? "loss" : "neutral";
+    const secondaryBadge = role ? capitalizeWord(role) : null;
+    const secondaryTone = faction === "wolves" ? "wolf" : faction === "village" ? "village" : "muted";
+    const tertiaryBadge = survived === true
+      ? "Survived"
+      : eliminationDay != null
+        ? `Out Day ${eliminationDay}`
+        : survived === false
+          ? "Eliminated"
+          : null;
+    const statsParts: string[] = [];
+    if (playerCount != null) statsParts.push(`${playerCount} players`);
+    if (daysPlayed != null) statsParts.push(`${daysPlayed} day${daysPlayed === 1 ? "" : "s"}`);
+    if (decisionCount != null) statsParts.push(`${decisionCount} decision${decisionCount === 1 ? "" : "s"}`);
+    return {
+      outcomeLabel,
+      outcomeTone,
+      secondaryBadge,
+      secondaryTone,
+      tertiaryBadge,
+      statsLine: statsParts.length > 0 ? statsParts.join(" · ") : null,
+      readableSummary: null,
+    };
+  }
+
+  const influenceSummary = summary?.gameKind === "influence" ? summary : null;
+  const place = influenceSummary?.placement ?? influenceFacts?.reviewedPlayer.placement ?? null;
+  const playerCount = influenceSummary?.playerCount ?? influenceFacts?.game.playerCount ?? null;
+  const roundsPlayed = influenceSummary?.roundsPlayed ?? influenceFacts?.game.roundCount ?? null;
+  const eliminatedRound = influenceSummary?.eliminatedRound ?? influenceFacts?.reviewedPlayer.eliminatedRound ?? null;
+  const outcome = influenceSummary?.outcome
+    ?? (influenceFacts
+      ? (influenceFacts.reviewedPlayer.won
+        ? "won"
+        : influenceFacts.reviewedPlayer.status === "finalist"
+          ? "finalist"
+          : influenceFacts.reviewedPlayer.status === "eliminated"
+            ? "eliminated"
+            : "completed")
+      : null);
+  const actionCount = influenceFacts ? activityRows(influenceFacts).length : null;
+
+  const outcomeLabel = outcome === "won"
+    ? "Won · 1st"
+    : outcome === "finalist"
+      ? (place != null ? `Finalist · ${placement(place)}` : "Finalist")
+      : place != null
+        ? `${placement(place)}${playerCount != null ? ` of ${playerCount}` : ""}`
+        : "Result recorded";
+  const outcomeTone = outcome === "won" ? "win" : outcome === "finalist" ? "signal" : "neutral";
+  const secondaryBadge = eliminatedRound != null
+    ? `Eliminated Rd ${eliminatedRound}`
+    : outcome === "won" || outcome === "finalist"
+      ? "Reached Finale"
+      : null;
+  const statsParts: string[] = [];
+  if (playerCount != null) statsParts.push(`${playerCount} players`);
+  if (roundsPlayed != null) statsParts.push(`${roundsPlayed} round${roundsPlayed === 1 ? "" : "s"}`);
+  if (actionCount != null) statsParts.push(`${actionCount} action${actionCount === 1 ? "" : "s"}`);
+  return {
+    outcomeLabel,
+    outcomeTone,
+    secondaryBadge,
+    tertiaryBadge: null,
+    statsLine: statsParts.length > 0 ? statsParts.join(" · ") : null,
+    readableSummary: influenceFacts?.reviewedPlayer.readableSummary ?? null,
+  };
+}
+
+function dedupeAgentOptions(
+  profiles: OwnerLearningEligibleInputs["profiles"],
+): Array<{ agentProfileId: string; name: string }> {
+  const seen = new Set<string>();
+  const options: Array<{ agentProfileId: string; name: string }> = [];
+  for (const profile of profiles) {
+    if (seen.has(profile.agentProfileId)) continue;
+    seen.add(profile.agentProfileId);
+    options.push({ agentProfileId: profile.agentProfileId, name: profile.name });
+  }
+  return options;
+}
+
+function capitalizeWord(value: string): string {
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
+function humanizeSlug(slug: string): string {
+  const formatted = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+  return formatted || slug;
 }
 
 function Fact({ value, label }: { value: string; label: string }) {

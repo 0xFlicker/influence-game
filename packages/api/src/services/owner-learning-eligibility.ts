@@ -1,6 +1,6 @@
 import { currentReviewIdentity, werewolfReviewIdentity, type ReviewGameKind } from "./owner-learning-game.js";
 import { isViewerGame } from "./game-visibility.js";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { userHasAnyRole, userHasRole } from "../db/rbac.js";
@@ -18,6 +18,7 @@ import {
 } from "./owner-learning-models.js";
 
 const OWNER_LEARNING_ROLLING_START_MS = 24 * 60 * 60 * 1_000;
+const SUPPORTED_WEREWOLF_RULES_VERSIONS = new Set<number>([7, 8, 9, 10, 11, 12, 13, 14]);
 type OwnerLearningEligibilityDB = Pick<DrizzleDB, "select">;
 
 export interface OwnerLearningGameEligibilityCandidate {
@@ -103,9 +104,30 @@ export function classifyOwnerLearningEvidence(
   return "evidence_rich";
 }
 
+export type OwnerLearningEligibleGameSummary =
+  | {
+      gameKind: "influence";
+      outcome: "won" | "finalist" | "eliminated" | "completed";
+      placement: number | null;
+      playerCount: number | null;
+      roundsPlayed: number | null;
+      eliminatedRound: number | null;
+    }
+  | {
+      gameKind: "werewolf";
+      outcome: "won" | "lost" | "draw";
+      role: "werewolf" | "villager" | "seer" | "doctor" | "hunter" | null;
+      faction: "wolves" | "village" | null;
+      survived: boolean | null;
+      playerCount: number | null;
+      daysPlayed: number | null;
+      eliminationDay: number | null;
+    };
+
 export interface OwnerLearningEligibleGame {
   gameId: string;
   slug: string;
+  title?: string;
   playerId: string;
   completionAt: string;
   analyticalRevisionId: string;
@@ -113,6 +135,7 @@ export interface OwnerLearningEligibleGame {
   cognitiveArtifactCaptureVersion: number;
   previouslyAnalyzed: boolean;
   olderThanLastReview?: boolean;
+  summary?: OwnerLearningEligibleGameSummary | null;
 }
 
 export interface OwnerLearningProfilePromptState {
@@ -309,22 +332,104 @@ export async function getOwnerLearningEligibleInputs(
   const currentProfileRows = new Map(profileRows.flatMap((profile) =>
     profile.currentRevisionId == null ? [] : [[profile.id, profile] as const]
   ));
+  const eligibleRows = admittedRows.filter((row) => {
+    const profile = currentProfileRows.get(row.agentProfileId!);
+    return Boolean(profile && belongsToCurrentStrategyFamily(row, currentReviewIdentity(row.gameKind, profile)!));
+  });
+  const eligibleGameIds = [...new Set(eligibleRows.map((row) => row.gameId))];
+  const eligibleInfluenceGameIds = [...new Set(
+    eligibleRows.filter((row) => row.gameKind === "influence").map((row) => row.gameId),
+  )];
+
+  const [episodeTitleRows, influencePlayerCountRows, influenceOutcomeEventRows] = await Promise.all([
+    eligibleGameIds.length > 0
+      ? db.select({
+          gameId: schema.gameEpisodePresentations.gameId,
+          title: schema.gameEpisodePresentations.title,
+        })
+          .from(schema.gameEpisodePresentations)
+          .where(inArray(schema.gameEpisodePresentations.gameId, eligibleGameIds))
+      : Promise.resolve([]),
+    eligibleInfluenceGameIds.length > 0
+      ? db.select({
+          gameId: schema.gamePlayers.gameId,
+          playerCount: sql<number>`count(*)::int`,
+        })
+          .from(schema.gamePlayers)
+          .where(inArray(schema.gamePlayers.gameId, eligibleInfluenceGameIds))
+          .groupBy(schema.gamePlayers.gameId)
+      : Promise.resolve([]),
+    eligibleInfluenceGameIds.length > 0
+      ? db.select({
+          gameId: schema.gameEvents.gameId,
+          eventType: schema.gameEvents.eventType,
+          envelope: schema.gameEvents.envelope,
+        })
+          .from(schema.gameEvents)
+          .where(and(
+            inArray(schema.gameEvents.gameId, eligibleInfluenceGameIds),
+            inArray(schema.gameEvents.eventType, ["player.eliminated", "jury.winner_determined"]),
+          ))
+          .orderBy(asc(schema.gameEvents.gameId), asc(schema.gameEvents.sequence))
+      : Promise.resolve([]),
+  ]);
+
+  const titleByGameId = new Map<string, string>();
+  for (const row of episodeTitleRows) {
+    const trimmed = row.title?.trim();
+    if (trimmed) titleByGameId.set(row.gameId, trimmed);
+  }
+  const influencePlayerCountByGameId = new Map(
+    influencePlayerCountRows.map((row) => [row.gameId, Number(row.playerCount)]),
+  );
+  const influenceEliminationsByGameId = new Map<string, Array<{ playerId: string; round: number | null }>>();
+  const influenceJuryWinnerByGameId = new Map<string, string>();
+  for (const row of influenceOutcomeEventRows) {
+    const payload = row.envelope.payload && typeof row.envelope.payload === "object"
+      ? row.envelope.payload as Record<string, unknown>
+      : null;
+    if (!payload) continue;
+    if (row.eventType === "player.eliminated" && typeof payload.playerId === "string") {
+      const list = influenceEliminationsByGameId.get(row.gameId) ?? [];
+      if (!list.some((entry) => entry.playerId === payload.playerId)) {
+        const eliminatedRound = typeof payload.eliminatedRound === "number"
+          ? payload.eliminatedRound
+          : typeof row.envelope.round === "number"
+            ? row.envelope.round
+            : null;
+        list.push({ playerId: payload.playerId, round: eliminatedRound });
+        influenceEliminationsByGameId.set(row.gameId, list);
+      }
+    } else if (row.eventType === "jury.winner_determined" && typeof payload.winnerId === "string") {
+      influenceJuryWinnerByGameId.set(row.gameId, payload.winnerId);
+    }
+  }
+
   const gamesByProfile = new Map<string, OwnerLearningEligibleGame[]>();
 
-  for (const row of admittedRows) {
-    const profile = currentProfileRows.get(row.agentProfileId!);
-    if (!profile || !belongsToCurrentStrategyFamily(row, currentReviewIdentity(row.gameKind, profile)!)) continue;
+  for (const row of eligibleRows) {
     const games = gamesByProfile.get(`${row.agentProfileId}:${row.gameKind}`) ?? [];
     if (games.some((game) => game.gameId === row.gameId)) continue;
+    const summary: OwnerLearningEligibleGameSummary | null = row.gameKind === "werewolf"
+      ? row.werewolfSummary
+      : buildInfluenceEligibleSummary({
+          playerId: row.playerId,
+          winnerId: row.winnerId ?? influenceJuryWinnerByGameId.get(row.gameId) ?? null,
+          roundsPlayed: row.roundsPlayed ?? null,
+          playerCount: influencePlayerCountByGameId.get(row.gameId) ?? null,
+          eliminations: influenceEliminationsByGameId.get(row.gameId) ?? [],
+        });
     games.push({
       gameId: row.gameId,
       slug: row.slug,
+      title: titleByGameId.get(row.gameId) ?? humanizeGameSlug(row.slug),
       playerId: row.playerId,
       completionAt: row.completionAt!,
       analyticalRevisionId: row.analyticalRevisionId!,
       transcriptCaptureVersion: row.transcriptCaptureVersion,
       cognitiveArtifactCaptureVersion: row.cognitiveArtifactCaptureVersion,
       previouslyAnalyzed: analyzedGameIds.has(`${row.agentProfileId}:${row.gameId}`),
+      summary,
     });
     gamesByProfile.set(`${row.agentProfileId}:${row.gameKind}`, games);
   }
@@ -484,6 +589,9 @@ async function loadOwnedEligibleSeatRows(
     analyticalRevisionId: schema.gamePlayers.agentRevisionId,
     analyticalRevisionTrigger: schema.agentRevisions.trigger,
     analyticalRevisionPriorRevisionId: schema.agentRevisions.priorRevisionId,
+    winnerId: schema.gameResults.winnerId,
+    roundsPlayed: schema.gameResults.roundsPlayed,
+    werewolfSummary: sql<null>`null`,
   }).from(schema.gamePlayers)
     .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
     .innerJoin(schema.agentProfiles, eq(schema.gamePlayers.agentProfileId, schema.agentProfiles.id))
@@ -495,6 +603,72 @@ async function loadOwnedEligibleSeatRows(
       ...(gameIds ? [inArray(schema.games.id, [...gameIds])] : []),
     ))
     .orderBy(desc(schema.games.endedAt), desc(schema.gameResults.finishedAt), desc(schema.games.id));
+}
+
+function buildInfluenceEligibleSummary(input: {
+  playerId: string;
+  winnerId: string | null;
+  roundsPlayed: number | null;
+  playerCount: number | null;
+  eliminations: ReadonlyArray<{ playerId: string; round: number | null }>;
+}): Extract<OwnerLearningEligibleGameSummary, { gameKind: "influence" }> {
+  const elimIndex = input.eliminations.findIndex((entry) => entry.playerId === input.playerId);
+  const maxElimRound = input.eliminations.reduce((max, entry) => Math.max(max, entry.round ?? 0), 0);
+  const roundsPlayed = input.roundsPlayed ?? (maxElimRound > 0 ? maxElimRound : null);
+  if (elimIndex >= 0) {
+    const placement = input.playerCount != null
+      ? Math.max(2, input.playerCount - elimIndex)
+      : null;
+    return {
+      gameKind: "influence",
+      outcome: "eliminated",
+      placement,
+      playerCount: input.playerCount,
+      roundsPlayed,
+      eliminatedRound: input.eliminations[elimIndex]!.round,
+    };
+  }
+  if (input.winnerId && input.winnerId === input.playerId) {
+    return {
+      gameKind: "influence",
+      outcome: "won",
+      placement: 1,
+      playerCount: input.playerCount,
+      roundsPlayed,
+      eliminatedRound: null,
+    };
+  }
+  if (
+    input.winnerId
+    && input.playerCount != null
+    && input.eliminations.length >= Math.max(1, input.playerCount - 2)
+  ) {
+    return {
+      gameKind: "influence",
+      outcome: "finalist",
+      placement: 2,
+      playerCount: input.playerCount,
+      roundsPlayed,
+      eliminatedRound: null,
+    };
+  }
+  return {
+    gameKind: "influence",
+    outcome: "completed",
+    placement: null,
+    playerCount: input.playerCount,
+    roundsPlayed,
+    eliminatedRound: null,
+  };
+}
+
+function humanizeGameSlug(slug: string): string {
+  const formatted = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+  return formatted || slug;
 }
 
 function belongsToCurrentStrategyFamily(
@@ -528,14 +702,114 @@ async function loadOwnedWerewolfSeatRows(db: OwnerLearningEligibilityDB, ownerUs
     .from(schema.games).innerJoin(schema.werewolfEvents, and(eq(schema.games.id, schema.werewolfEvents.gameId), eq(schema.werewolfEvents.sequence, 1)))
     .where(and(eq(schema.games.gameKind, "werewolf"), eq(schema.games.status, "completed"),
       ...(gameIds ? [inArray(schema.games.id, [...gameIds])] : [])));
-  return rows.flatMap(({ game, event }) => {
-    if (!isViewerGame(game) || !game.endedAt || event.type !== "werewolf.started") return [];
-    return event.payload.players.flatMap(player => !player.agentProfileId || !owned.has(player.agentProfileId) ? [] : [{
-      gameKind: "werewolf" as const, gameId: game.id, slug: game.slug, status: game.status, trackType: game.trackType,
-      completionAt: game.endedAt, transcriptCaptureVersion: game.transcriptCaptureVersion,
-      cognitiveArtifactCaptureVersion: game.cognitiveArtifactCaptureVersion, playerId: player.id,
-      agentProfileId: player.agentProfileId, analyticalRevisionId: werewolfReviewIdentity(player),
-      analyticalRevisionTrigger: "werewolf", analyticalRevisionPriorRevisionId: null,
-    }]);
+
+  const candidateRows = rows.filter(({ game, event }) =>
+    isViewerGame(game)
+    && Boolean(game.endedAt)
+    && event.type === "werewolf.started"
+    && SUPPORTED_WEREWOLF_RULES_VERSIONS.has(event.payload.config.rulesVersion)
+    && event.payload.players.some((player) => Boolean(player.agentProfileId && owned.has(player.agentProfileId))),
+  );
+  if (candidateRows.length === 0) return [];
+
+  const candidateGameIds = candidateRows.map(({ game }) => game.id);
+  const summaryEventRows = await db.select({
+    gameId: schema.werewolfEvents.gameId,
+    sequence: schema.werewolfEvents.sequence,
+    event: schema.werewolfEvents.event,
+  })
+    .from(schema.werewolfEvents)
+    .where(and(
+      inArray(schema.werewolfEvents.gameId, candidateGameIds),
+      sql`${schema.werewolfEvents.event}->>'type' IN ('werewolf.phase_started', 'werewolf.night_resolved', 'werewolf.day_vote_resolved', 'werewolf.completed', 'werewolf.retrospective_completed')`,
+    ))
+    .orderBy(asc(schema.werewolfEvents.gameId), asc(schema.werewolfEvents.sequence));
+
+  const stateByGameId = new Map<string, {
+    currentDay: number;
+    daysPlayed: number;
+    eliminations: Map<string, number>;
+    completedFaction: "wolves" | "village" | null | undefined;
+    hasRetrospectiveCompleted: boolean;
+  }>();
+  for (const row of summaryEventRows) {
+    let entry = stateByGameId.get(row.gameId);
+    if (!entry) {
+      entry = {
+        currentDay: 1,
+        daysPlayed: 1,
+        eliminations: new Map(),
+        completedFaction: undefined,
+        hasRetrospectiveCompleted: false,
+      };
+      stateByGameId.set(row.gameId, entry);
+    }
+    const ev = row.event;
+    if (ev.type === "werewolf.phase_started") {
+      entry.currentDay = ev.payload.day;
+      entry.daysPlayed = Math.max(entry.daysPlayed, ev.payload.day);
+    } else if (ev.type === "werewolf.night_resolved") {
+      if (ev.payload.killedId && !entry.eliminations.has(ev.payload.killedId)) {
+        entry.eliminations.set(ev.payload.killedId, entry.currentDay);
+      }
+      const snipeKilledId = ev.payload.snipe?.killedId ?? null;
+      if (snipeKilledId && !entry.eliminations.has(snipeKilledId)) {
+        entry.eliminations.set(snipeKilledId, entry.currentDay);
+      }
+    } else if (ev.type === "werewolf.day_vote_resolved") {
+      if (ev.payload.eliminatedId && !entry.eliminations.has(ev.payload.eliminatedId)) {
+        entry.eliminations.set(ev.payload.eliminatedId, entry.currentDay);
+      }
+    } else if (ev.type === "werewolf.completed") {
+      entry.completedFaction = ev.payload.faction;
+    } else if (ev.type === "werewolf.retrospective_completed") {
+      entry.hasRetrospectiveCompleted = true;
+    }
+  }
+
+  return candidateRows.flatMap(({ game, event }) => {
+    if (event.type !== "werewolf.started") return [];
+    const summaryState = stateByGameId.get(game.id);
+    if (!summaryState || summaryState.completedFaction === undefined) return [];
+    if (event.payload.config.rulesVersion >= 8 && !summaryState.hasRetrospectiveCompleted) return [];
+    return event.payload.players.flatMap((player) => {
+      if (!player.agentProfileId || !owned.has(player.agentProfileId)) return [];
+      const role = event.payload.roles[player.id] ?? null;
+      const faction = role === "werewolf" ? "wolves" as const : role ? "village" as const : null;
+      const outcome = summaryState.completedFaction === null
+        ? "draw" as const
+        : faction && summaryState.completedFaction === faction
+          ? "won" as const
+          : "lost" as const;
+      const eliminationDay = summaryState.eliminations.get(player.id) ?? null;
+      const werewolfSummary: Extract<OwnerLearningEligibleGameSummary, { gameKind: "werewolf" }> = {
+        gameKind: "werewolf",
+        outcome,
+        role,
+        faction,
+        survived: eliminationDay === null,
+        playerCount: event.payload.players.length,
+        daysPlayed: summaryState.daysPlayed,
+        eliminationDay,
+      };
+      return [{
+        gameKind: "werewolf" as const,
+        gameId: game.id,
+        slug: game.slug,
+        status: game.status,
+        trackType: game.trackType,
+        completionAt: game.endedAt!,
+        transcriptCaptureVersion: game.transcriptCaptureVersion,
+        cognitiveArtifactCaptureVersion: game.cognitiveArtifactCaptureVersion,
+        playerId: player.id,
+        agentProfileId: player.agentProfileId,
+        analyticalRevisionId: werewolfReviewIdentity(player),
+        analyticalRevisionTrigger: "werewolf",
+        analyticalRevisionPriorRevisionId: null,
+        winnerId: null as string | null,
+        roundsPlayed: null as number | null,
+        werewolfSummary,
+      }];
+    });
   });
 }

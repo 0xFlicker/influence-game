@@ -248,6 +248,8 @@ describe("owner learning activation", () => {
     expect(refreshing).not.toContain("Placed 1 after four rounds.");
     expect(failed).toContain('aria-busy="false"');
     expect(failed).toContain("Evidence loading stopped. Change the selected games to try again.");
+    expect(failed).toContain("could not load recorded facts");
+    expect(failed).not.toContain("recorded facts ready");
     expect(failed).not.toContain("olm-button-spinner");
     expect(ready).toContain('aria-busy="false"');
     expect(ready).not.toContain("olm-button-spinner");
@@ -351,6 +353,121 @@ describe("owner learning activation", () => {
     expect(entry).toContain("Unlimited reviews");
     expect(entry.toLowerCase()).not.toContain("sysop");
     expect(entry).not.toContain("disabled");
+  });
+
+  test("shows Influence/Werewolf switcher, friendly titles, match stats, and empty-mode explanation", () => {
+    const wolfOnlyEligible = eligibleFixture({
+      profiles: [{
+        gameKind: "werewolf",
+        agentProfileId: "agent-wolf",
+        name: "Milo Hartwell",
+        currentRevisionId: "wolf-rev-1",
+        strategyStyle: null,
+        qualifyingGameCount: 2,
+        freshGameCount: 2,
+        games: [
+          {
+            gameId: "wolf-1",
+            slug: "free-olive-flare",
+            title: "The Midnight Lantern",
+            playerId: "p-1",
+            completionAt: "2026-12-05T12:00:00.000Z",
+            analyticalRevisionId: "wolf-rev-1",
+            transcriptCaptureVersion: 1,
+            cognitiveArtifactCaptureVersion: 1,
+            previouslyAnalyzed: false,
+            summary: {
+              gameKind: "werewolf",
+              outcome: "won",
+              role: "seer",
+              faction: "village",
+              survived: true,
+              playerCount: 8,
+              daysPlayed: 3,
+              eliminationDay: null,
+            },
+          },
+          {
+            gameId: "wolf-2",
+            slug: "fast-sage-reef",
+            playerId: "p-2",
+            completionAt: "2026-10-14T12:00:00.000Z",
+            analyticalRevisionId: "wolf-rev-1",
+            transcriptCaptureVersion: 1,
+            cognitiveArtifactCaptureVersion: 1,
+            previouslyAnalyzed: false,
+            summary: {
+              gameKind: "werewolf",
+              outcome: "lost",
+              role: "werewolf",
+              faction: "wolves",
+              survived: false,
+              playerCount: 8,
+              daysPlayed: 2,
+              eliminationDay: 2,
+            },
+          },
+        ],
+        recommendedGameIds: ["wolf-1", "wolf-2"],
+      }],
+      recommendedAgentProfileId: "agent-wolf",
+    });
+
+    const wolfHtml = renderToStaticMarkup(
+      <OwnerLearningEntryView
+        eligible={wolfOnlyEligible}
+        gameKind="werewolf"
+        agent={null}
+        selectedProfileId="agent-wolf"
+        selectedGameIds={["wolf-1"]}
+        preflight={null}
+        preflightPending={false}
+        preflightFailed
+        startPending={false}
+        notice="Request failed (HTTP 500)."
+        onChangeGameKind={() => undefined}
+        onChangeProfile={() => undefined}
+        onToggleGame={() => undefined}
+        onRetryPreflight={() => undefined}
+        onStart={() => undefined}
+      />,
+    );
+
+    expect(wolfHtml).toContain("Influence");
+    expect(wolfHtml).toContain("Werewolf");
+    expect(wolfHtml).toContain("Milo Hartwell has no completed Daily Free Influence games on the current strategy revision yet.");
+    expect(wolfHtml).toContain("The Midnight Lantern");
+    expect(wolfHtml).toContain("Fast Sage Reef");
+    expect(wolfHtml).toContain("Seer");
+    expect(wolfHtml).toContain("Survived");
+    expect(wolfHtml).toContain("Out Day 2");
+    expect(wolfHtml).toContain("8 players · 3 days");
+    expect(wolfHtml).toContain("/games/free-olive-flare/results");
+    expect(wolfHtml).toContain("could not load recorded facts");
+    expect(wolfHtml).toContain("Retry");
+
+    const emptyInfluenceHtml = renderToStaticMarkup(
+      <OwnerLearningEntryView
+        eligible={wolfOnlyEligible}
+        gameKind="influence"
+        agent={null}
+        selectedProfileId="agent-wolf"
+        selectedGameIds={[]}
+        preflight={null}
+        preflightPending={false}
+        preflightFailed={false}
+        startPending={false}
+        notice={null}
+        onChangeGameKind={() => undefined}
+        onChangeProfile={() => undefined}
+        onToggleGame={() => undefined}
+        onStart={() => undefined}
+      />,
+    );
+
+    expect(emptyInfluenceHtml).toContain('data-testid="owner-learning-mode-empty"');
+    expect(emptyInfluenceHtml).toContain("No eligible Influence games for Milo Hartwell yet.");
+    expect(emptyInfluenceHtml).toContain("Review Werewolf (2 games)");
   });
 });
 

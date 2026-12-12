@@ -50,6 +50,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   const [loading, setLoading] = useState(true);
   const [preflightPending, setPreflightPending] = useState(false);
   const [preflightFailed, setPreflightFailed] = useState(false);
+  const [preflightNonce, setPreflightNonce] = useState(0);
   const [startPending, setStartPending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const preflightRequest = useRef(0);
@@ -124,10 +125,25 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       .finally(() => {
         if (requestId === preflightRequest.current) setPreflightPending(false);
       });
-  }, [eligible, selectedGameIds, selectedProfileId]);
+  }, [eligible, preflightNonce, selectedGameIds, selectedProfileId]);
+
+  function changeGameKind(nextKind: "influence" | "werewolf") {
+    if (!eligible) return;
+    setGameKind(nextKind);
+    window.history.replaceState(null, "", `${window.location.pathname}?game=${nextKind}`);
+    const matchingProfile = eligible.profiles.find(
+      (entry) => entry.agentProfileId === selectedProfileId && entry.gameKind === nextKind,
+    );
+    setSelectedGameIds(matchingProfile ? defaultSelectedGameIds(matchingProfile) : []);
+    setPreflight(null);
+    setPreflightFailed(false);
+    setNotice(null);
+    startIdentity.current = null;
+  }
 
   function changeProfile(profileId: string, kind = gameKind) {
     const profile = eligible?.profiles.find((entry) => entry.agentProfileId === profileId && entry.gameKind === kind)
+      ?? eligible?.profiles.find((entry) => entry.agentProfileId === profileId)
       ?? eligible?.profiles.find((entry) => entry.gameKind === kind);
     if (!profile) return;
     setGameKind(profile.gameKind);
@@ -138,6 +154,13 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     setPreflightFailed(false);
     setNotice(null);
     startIdentity.current = null;
+  }
+
+  function retryPreflight() {
+    if (selectedGameIds.length === 0) return;
+    setNotice(null);
+    setPreflightFailed(false);
+    setPreflightNonce((current) => current + 1);
   }
 
   function toggleGame(gameId: string) {
@@ -223,46 +246,34 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   );
 
   return (
-    <>
-      {new Set(eligible.profiles.map((profile) => profile.gameKind)).size > 1 && (
-        <label className="olm-agent-switcher mb-6">
-          <span>Game</span>
-          <select
-            aria-label="Review game"
-            value={gameKind}
-            onChange={(event) => changeProfile(selectedProfileId, event.target.value === "werewolf" ? "werewolf" : "influence")}
-          >
-            <option value="influence">Influence</option>
-            <option value="werewolf">Werewolf</option>
-          </select>
-        </label>
-      )}
-      <OwnerLearningEntryView
-        eligible={{ ...eligible, profiles: eligible.profiles.filter((profile) => profile.gameKind === gameKind) }}
-        agent={agent}
-        selectedProfileId={selectedProfileId}
-        selectedGameIds={selectedGameIds}
-        reviewScope={reviewScope}
-        modelTier={modelTier}
-        preflight={preflight}
-        preflightPending={preflightPending}
-        preflightFailed={preflightFailed}
-        startPending={startPending}
-        notice={notice}
-        onChangeProfile={(id) => changeProfile(id)}
-        onToggleGame={toggleGame}
-        onChangeReviewScope={(nextScope) => {
-          setReviewScope(nextScope);
-          startIdentity.current = null;
-        }}
-        onChangeModelTier={(nextTier) => {
-          setModelTier(nextTier);
-          startIdentity.current = null;
-        }}
-        onStart={() => void startReview()}
-        onDismiss={canDismiss ? () => void dismissPrompt() : undefined}
-      />
-    </>
+    <OwnerLearningEntryView
+      eligible={eligible}
+      gameKind={gameKind}
+      agent={agent}
+      selectedProfileId={selectedProfileId}
+      selectedGameIds={selectedGameIds}
+      reviewScope={reviewScope}
+      modelTier={modelTier}
+      preflight={preflight}
+      preflightPending={preflightPending}
+      preflightFailed={preflightFailed}
+      startPending={startPending}
+      notice={notice}
+      onChangeGameKind={changeGameKind}
+      onChangeProfile={(id) => changeProfile(id)}
+      onToggleGame={toggleGame}
+      onRetryPreflight={retryPreflight}
+      onChangeReviewScope={(nextScope) => {
+        setReviewScope(nextScope);
+        startIdentity.current = null;
+      }}
+      onChangeModelTier={(nextTier) => {
+        setModelTier(nextTier);
+        startIdentity.current = null;
+      }}
+      onStart={() => void startReview()}
+      onDismiss={canDismiss ? () => void dismissPrompt() : undefined}
+    />
   );
 }
 
