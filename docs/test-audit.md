@@ -41,11 +41,15 @@ The `CI` workflow exposes stable sibling conclusions:
 
 | Conclusion | Command / responsibility |
 |------------|--------------------------|
-| `check` | release-policy checks, test classification, typecheck, lint |
+| `check` | release-policy checks, test classification, typecheck, MCP schema verification, lint |
 | `Provider-free tests` | `bun run test:provider-free` |
 | `API / PostgreSQL tests` | `bun run test:postgres` |
 
+CI runs release guards, typecheck, MCP schema verification, and lint in parallel. The required `check` job waits for all four before image publication. Three Bun file shards feed the required `Provider-free tests` check.
+
 The provider-free and API/PostgreSQL jobs use no repository secrets and are safe for fork pull requests. The `Build PR` pre-deploy check reruns the same deterministic commands before an authorized ephemeral image build. On `main`, image builds may run alongside tests, but release-manifest publication requires successful `check`, `Provider-free tests`, `API / PostgreSQL tests`, and all image builds. Staging dispatch depends on that manifest, so a failed, canceled, or skipped required check cannot deploy the candidate. Browser Coverage remains a separate non-blocking workflow. `scripts/test-e2e-candidate-contract.sh` validates these job dependencies.
+
+On main, each image family uses a separate BuildKit cache scope. Look for cache imports and exports in the build log and cached dependency layers on the next release with unchanged inputs. Both API targets share a builder. Proof builds skip cache credentials. Compare the time from push to approval and the time from approval to production health separately so reviewer delay is excluded.
 
 ## Browser Coverage
 
@@ -62,7 +66,7 @@ The format viewer harness seeds `dark-coral-horn`, `mild-cream-rune`, `young-rub
 
 ## PostgreSQL isolation
 
-`bun run test:postgres` starts four Bun file shards in parallel by default. The runner creates one disposable database per shard and removes it after the shard exits. CI invokes `--shard=n/4` to run one shard on each independent PostgreSQL service. An overridden `TEST_DATABASE_URL` must target loopback PostgreSQL and name a database ending in `_test`; the runner leaves that database untouched. Tests that mutate their shard's shared database must call `setupTestDB()` before mutation and remain sequential within their shard process (`--max-concurrency 1`). The helper's reserved PostgreSQL connection still holds a process-lifetime advisory lock, so direct Bun processes aimed at the same `TEST_DATABASE_URL` wait instead of truncating underneath one another. The lock does not serialize `test.concurrent` or `describe.concurrent`; those APIs remain prohibited for tests sharing a database.
+`bun run test:postgres` starts four Bun file shards in parallel by default. The runner creates one disposable database per shard and removes it after the shard exits. CI invokes `--shard=n/8` to run one shard on each independent PostgreSQL service. An overridden `TEST_DATABASE_URL` must target loopback PostgreSQL and name a database ending in `_test`; the runner leaves that database untouched. Tests that mutate their shard's shared database must call `setupTestDB()` before mutation and remain sequential within their shard process (`--max-concurrency 1`). The helper's reserved PostgreSQL connection still holds a process-lifetime advisory lock, so direct Bun processes aimed at the same `TEST_DATABASE_URL` wait instead of truncating underneath one another. The lock does not serialize `test.concurrent` or `describe.concurrent`; those APIs remain prohibited for tests sharing a database.
 
 The reset list covers every current Influence schema table. Browser harnesses do not use the shared truncation list: they create and drop per-run databases.
 

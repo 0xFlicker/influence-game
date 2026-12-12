@@ -32,6 +32,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - run: python3 -m unittest discover -s scripts -p test_staging_ecr_mirror.py
   release:
     if: github.repository_id == '1183905474' && github.repository_owner_id == '97764360' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (vars.HOUSE_PROD_RENDER_IMAGES_ENABLED == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.id == 1183905474))
@@ -49,6 +52,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - name: Verify terminal ordinary main CI and exact release evidence
         id: release
         env:
@@ -72,6 +78,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - name: Restore and independently verify production image provenance
         env:
           GH_TOKEN: ${{ github.token }}

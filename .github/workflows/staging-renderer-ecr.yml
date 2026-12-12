@@ -53,6 +53,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - run: python3 -m unittest discover -s scripts -p 'test_staging_ecr_mirror.py'
   mirror:
     # The owner may inspect metadata on a review branch. AWS publication remains main-only.
@@ -73,6 +76,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
       - name: Verify source run before downloading release evidence
         env:
           GH_TOKEN: ${{ github.token }}
