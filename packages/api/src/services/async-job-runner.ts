@@ -65,6 +65,7 @@ import { dispatchRenderJobs } from "./render-job-dispatch.js";
 import { ordinaryRenderFilter } from "./render-jobs.js";
 import {
   COMPLETED_GAME_VIEW_NAMES,
+  EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
   flushPendingPublicProjectionRefreshes,
   invalidateStalePublicProjectionsAfterFailure,
   refreshPublicProjectionsBestEffort,
@@ -338,7 +339,7 @@ export async function executeAsyncJob(
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
         gameId: envelope.targetId !== "sweep" ? envelope.targetId : undefined,
-        views: ["episode"],
+        views: EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
       });
       const [activeLease] = await db
         .select({

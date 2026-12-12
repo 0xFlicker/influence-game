@@ -7,6 +7,7 @@ import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/dat
 import { decodeEpisodeCopy, queueEpisodeCopy, readEpisodePreview } from "../services/episode-presentation.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
   isCacheableCompletedEpisodePreview,
   readCompletedGameViewProjection,
   refreshPublicProjectionsBestEffort,
@@ -95,7 +96,7 @@ export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions
       gameId: game.id,
       gameSlug: game.slug,
       seasonId: game.seasonId,
-      ...(game.status === "completed" ? { views: ["episode"] as const } : {}),
+      ...(game.status === "completed" ? { views: EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS } : {}),
     });
     return c.json({ saved: true });
   });

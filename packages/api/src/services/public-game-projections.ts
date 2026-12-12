@@ -137,6 +137,15 @@ export const IDENTITY_BEARING_COMPLETED_GAME_VIEWS = [
 
 export type CompletedGameViewName = (typeof COMPLETED_GAME_VIEW_NAMES)[number];
 
+/** Completed-game views that embed episode title, description, or cover metadata. */
+export const EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS = [
+  "episode",
+  "detail",
+  "postgame-analysis",
+  "results",
+  "werewolf-lobby",
+] as const satisfies readonly CompletedGameViewName[];
+
 export const GAME_PROJECTION_KEYS = {
   gamesCatalog: "games/catalog.json",
   gamesCollection: (collectionKey: string) => `games/collections/${collectionKey}.json`,

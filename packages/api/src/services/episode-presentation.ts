@@ -222,11 +222,14 @@ export async function runEpisodeJob(db: DrizzleDB, generate = generateEpisodeCop
       .where(guard)
       .returning({ gameId: table.gameId });
     if (updated.length > 0) {
-      const { refreshPublicProjectionsBestEffort } = await import("./public-read-projections.js");
+      const {
+        EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
+        refreshPublicProjectionsBestEffort,
+      } = await import("./public-read-projections.js");
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
         gameId: job.gameId,
-        views: ["episode"],
+        views: EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
       });
     }
   } catch (error) {

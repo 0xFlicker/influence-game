@@ -71,6 +71,7 @@ import {
 } from "../services/public-game-projections.js";
 import {
   createMemoryPublicProjectionStore,
+  EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
   mergeCompletedGameViewMapProjection,
   PROJECTION_KEYS,
   readCompletedGameEntryMetadataProjection,
@@ -3640,5 +3641,167 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameEntry("open-parlor"))).toBeNull();
     expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameIdIndex(WAITING_UUID))).toBeNull();
     expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor"))).toBeNull();
+  });
+
+  test("refreshes all episode-bearing completed views (detail, results, werewolf-lobby, episode) when episode copy changes while preserving immutable views", async () => {
+    await seedPublicHouseData();
+    const prevJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = "episode-refresh-test-secret";
+    try {
+      await seedRBAC(db);
+      const [sysopRole] = await db
+        .select({ id: schema.roles.id })
+        .from(schema.roles)
+        .where(eq(schema.roles.name, "sysop"));
+      await db.insert(schema.userRoles).values({ userId: "admin-1", roleId: sysopRole!.id });
+      await db.insert(schema.legalAcceptances).values({
+        id: "77777777-7777-4777-8777-777777777778",
+        userId: "admin-1",
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+        deploymentSha: "0123456789abcdef0123456789abcdef01234567",
+        source: "existing_account",
+        acceptedAt: "2026-12-06T12:00:00.000Z",
+      });
+      const adminToken = await createSessionToken("admin-1", {
+        roles: ["sysop"],
+        permissions: ["manage_postgame_media", "manage_roles"],
+      });
+
+      // 1. Influence completed game: auto-warm everything, then PATCH episode copy.
+      await db
+        .insert(schema.gameEpisodePresentations)
+        .values({
+          gameId: GAME_UUID,
+          title: "Old Influence Title",
+          description: "Old Influence summary.",
+          status: "ready",
+          revision: 1,
+        })
+        .onConflictDoUpdate({
+          target: schema.gameEpisodePresentations.gameId,
+          set: {
+            title: "Old Influence Title",
+            description: "Old Influence summary.",
+            status: "ready",
+            revision: 1,
+          },
+        });
+      await refreshPublicProjectionsForTransition(
+        db,
+        { kind: "game_completed", gameId: GAME_UUID, gameSlug: "gilded-alibi", seasonId: "season-1" },
+        { store },
+      );
+
+      const transcriptKey = PROJECTION_KEYS.completedGameView("gilded-alibi", "transcript");
+      const beforeTranscript = await store.get(transcriptKey);
+      expect(beforeTranscript).not.toBeNull();
+
+      const episodeApp = createEpisodeRoutes(db, { store });
+      const patchRes = await episodeApp.request(`http://localhost/api/admin/games/${GAME_UUID}/episode`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          title: "Fresh Influence Title",
+          description: "Fresh Influence summary.",
+          locked: true,
+          coverUrl: null,
+          revision: 1,
+          frameOrder: [],
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+
+      // Zero-DB reads for episode, detail, and card entry immediately reflect the new title,
+      // while transcript remains untouched in S3.
+      const zeroDb = throwingDbProxy();
+      const zeroEpisodeRes = await createEpisodeRoutes(zeroDb, { store }).request(
+        "http://localhost/api/games/gilded-alibi/episode",
+      );
+      expect(zeroEpisodeRes.status).toBe(200);
+      expect(zeroEpisodeRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(await zeroEpisodeRes.json()).toMatchObject({
+        episode: { title: "Fresh Influence Title", description: "Fresh Influence summary." },
+      });
+
+      const zeroDetailRes = await createGameRoutes(zeroDb, { store }).request(
+        "http://localhost/api/games/gilded-alibi",
+      );
+      expect(zeroDetailRes.status).toBe(200);
+      expect(zeroDetailRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(await zeroDetailRes.json()).toMatchObject({
+        episode: { title: "Fresh Influence Title", description: "Fresh Influence summary." },
+      });
+
+      expect((await store.get(transcriptKey))?.etag).toBe(beforeTranscript!.etag);
+
+      // 2. Werewolf completed game: update episode copy and trigger episode-dependent targeted refresh ->
+      //    werewolf-lobby, results, and episode all serve the new title while werewolf-watch-mystery stays untouched.
+      const wolf = await createCompletedPublicWerewolfGame();
+      await db
+        .insert(schema.gameEpisodePresentations)
+        .values({
+          gameId: wolf.id,
+          title: "Old Wolf Title",
+          description: "Old Wolf summary.",
+          status: "ready",
+          revision: 1,
+        })
+        .onConflictDoUpdate({
+          target: schema.gameEpisodePresentations.gameId,
+          set: {
+            title: "Old Wolf Title",
+            description: "Old Wolf summary.",
+            status: "ready",
+            revision: 1,
+          },
+        });
+      await refreshPublicProjectionsForTransition(
+        db,
+        { kind: "game_completed", gameId: wolf.id, gameSlug: wolf.slug },
+        { store },
+      );
+
+      const watchKey = PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-watch-mystery");
+      const beforeWatch = await store.get(watchKey);
+      expect(beforeWatch).not.toBeNull();
+
+      await db
+        .update(schema.gameEpisodePresentations)
+        .set({ title: "Fresh Wolf Title", description: "Fresh Wolf summary.", status: "ready", revision: 2 })
+        .where(eq(schema.gameEpisodePresentations.gameId, wolf.id));
+      await refreshPublicProjectionsForTransition(
+        db,
+        { kind: "game_changed", gameId: wolf.id, views: EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS },
+        { store },
+      );
+
+      const zeroLobbyRes = await createWerewolfRoutes(zeroDb, { store }).request(
+        `http://localhost/api/werewolf/${wolf.slug}/lobby`,
+      );
+      expect(zeroLobbyRes.status).toBe(200);
+      expect(zeroLobbyRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(await zeroLobbyRes.json()).toMatchObject({
+        episode: { title: "Fresh Wolf Title", description: "Fresh Wolf summary." },
+      });
+
+      const zeroWolfResultsRes = await createGameResultsRoutes(zeroDb, { store }).request(
+        `http://localhost/api/games/${wolf.slug}/results`,
+      );
+      expect(zeroWolfResultsRes.status).toBe(200);
+      expect(zeroWolfResultsRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(await zeroWolfResultsRes.json()).toMatchObject({
+        ok: true,
+        game: { episode: { title: "Fresh Wolf Title", description: "Fresh Wolf summary." } },
+      });
+
+      expect((await store.get(watchKey))?.etag).toBe(beforeWatch!.etag);
+    } finally {
+      if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwtSecret;
+    }
   });
 });

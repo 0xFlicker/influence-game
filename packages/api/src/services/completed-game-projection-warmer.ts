@@ -914,6 +914,56 @@ export async function warmTargetedCompletedGameViews(
     });
   }
 
+  if (viewSet.has("detail") && game.gameKind === "influence") {
+    await runView("detail", async () => {
+      await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "detail",
+        async (readDb) => {
+          const built = await buildInfluenceGameDetailProjection(readDb, game);
+          if (built.shouldCache) updated.push(PROJECTION_KEYS.completedGameView(game.slug, "detail"));
+          return built;
+        },
+        storeOptions,
+      );
+    });
+  }
+
+  if (viewSet.has("postgame-analysis") && game.gameKind === "influence") {
+    await runView("postgame-analysis", async () => {
+      await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "postgame-analysis",
+        async (readDb) => {
+          const built = await buildCompletedPostgameAnalysisProjection(readDb, game.id);
+          if (built.shouldCache) {
+            updated.push(PROJECTION_KEYS.completedGameView(game.slug, "postgame-analysis"));
+          }
+          return built;
+        },
+        storeOptions,
+      );
+    });
+  }
+
+  if (viewSet.has("werewolf-lobby") && game.gameKind === "werewolf") {
+    await runView("werewolf-lobby", async () => {
+      await buildAndWriteCompletedGameViewProjection(
+        db,
+        game,
+        "werewolf-lobby",
+        async (readDb) => {
+          const lobby = await readWerewolfLobby(readDb, game.id);
+          updated.push(PROJECTION_KEYS.completedGameView(game.slug, "werewolf-lobby"));
+          return { payload: lobby, shouldCache: true };
+        },
+        storeOptions,
+      );
+    });
+  }
+
   if (viewSet.has("assets")) {
     await runView("assets", async () => {
       await buildAndWriteCompletedGameViewProjection(
