@@ -2,6 +2,7 @@ import {and,asc,desc,eq,ilike,or,sql,type SQL} from "drizzle-orm";
 import {createHash} from "node:crypto";
 import {schema,type DrizzleDB} from "../db";
 import {renderJobView,RenderJobError} from "./render-jobs";
+import {ordinaryGameFilter} from "./game-visibility";
 
 const states=["uploading_inputs","queued","rendering","uploading","verifying","succeeded","failed","cancelled"];
 const activeStates=["uploading_inputs","queued","rendering","uploading","verifying"];
@@ -36,7 +37,7 @@ export async function readRenderMonitor(db:DrizzleDB,query:RenderMonitorQuery) {
   const active=sql`${jobs.state} IN ('uploading_inputs','queued','rendering','uploading','verifying')`;
   const rank=sql<number>`CASE WHEN ${active} THEN 0 ELSE 1 END`,created=sql`${jobs.createdAt}::timestamptz`;
   const pattern=query.search?`%${query.search.replace(/[\\%_]/g,"\\$&")}%`:undefined;
-  const scope=and(query.gameId?eq(jobs.gameId,query.gameId):undefined,query.workload?eq(jobs.workload,query.workload):undefined,
+  const scope=and(ordinaryGameFilter(),query.gameId?eq(jobs.gameId,query.gameId):undefined,query.workload?eq(jobs.workload,query.workload):undefined,
     pattern?or(ilike(games.slug,pattern),ilike(episodes.title,pattern),ilike(sql`${jobs.id}::text`,pattern)):undefined);
   const status=query.status==="all"?sql`true`:query.status==="active"?active:eq(jobs.state,query.status);
   const cursor=query.cursor;

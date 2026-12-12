@@ -15,6 +15,7 @@ import { schema } from "./index.js";
 // ---------------------------------------------------------------------------
 
 const PERMISSIONS = [
+  { name: "manage_competitions", description: "Build, qualify and operate House competition games" },
   { name: "manage_award_definitions", description: "Define reusable account and agent awards" },
   { name: "dispatch_championship", description: "Dispatch and reconcile explicitly activated championship events" },
   { name: "manage_championships", description: "Manage competition drafts and frozen fields" },
@@ -73,6 +74,7 @@ const ROLES = [
       "manage_provider_health",
       "manage_seasons",
       "manage_championships",
+      "manage_competitions",
       "dispatch_championship",
       "manage_awards",
       "retry_game_settlement",
@@ -93,6 +95,12 @@ const ROLES = [
       "start_game",
       "fill_game",
     ],
+  },
+  {
+    name: "puzzlemaster",
+    description: "Build, qualify and publish games in the Puzzler library",
+    isSystem: 1,
+    permissions: ["manage_competitions"],
   },
   {
     name: "producer",

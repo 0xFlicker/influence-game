@@ -2,7 +2,7 @@ import { loadPayloads } from "../services/payload-storage.js";
 import { grantTestAuthority, testUserIdForWallet } from "./rbac-fixtures.js";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql, TransactionRollbackError } from "drizzle-orm";
 import { Hono } from "hono";
 import sharp from "sharp";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -61,6 +61,28 @@ beforeEach(async () => {
 });
 
 describe("editorial game assets", () => {
+  test("unsupported games cannot be read, managed or reached through an old operation receipt", async () => {
+    const { asset } = await payload(await upload("older-asset"));
+    const receipt = "/api/game-asset-operations/older-asset";
+    expect((await read(receipt, producerToken)).status).toBe(200);
+    await expect(db.transaction(async tx => {
+      const routes = createGameAssetRoutes(tx as unknown as DrizzleDB, storage);
+      const headers = { Authorization: `Bearer ${producerToken}` };
+      await tx.execute(sql`ALTER TABLE games DROP CONSTRAINT games_game_kind_check`);
+      for (const kind of ["puzzler", "future"]) {
+        await tx.execute(sql`UPDATE games SET game_kind = ${kind} WHERE id = ${gameId}`);
+        for (const key of [gameId, `asset-${gameId}`]) {
+          const url = `/api/games/${key}/assets`;
+          expect((await routes.request(`${url}/${asset.id}/content`)).status).toBe(404);
+          expect((await routes.request(`${url}/upload-url`, { method: "POST", headers })).status).toBe(404);
+        }
+        expect((await routes.request(receipt, { headers })).status).toBe(404);
+        expect((await routes.request(`${receipt}/cleanup`, { method: "POST", headers })).status).toBe(404);
+      }
+      tx.rollback();
+    })).rejects.toBeInstanceOf(TransactionRollbackError);
+  });
+
   test("walletless producer retains upload permission and loses it immediately on revoke", async () => {
     await db.update(schema.users).set({ walletAddress: null }).where(eq(schema.users.id, producer));
     expect((await upload("walletless-upload")).status).toBe(201);

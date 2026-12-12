@@ -2,6 +2,8 @@ import { operationalError, REQUEST_ID_HEADER, safeMethod, uuid } from "@influenc
 import { diagnosticEndpoint } from "./diagnostic-endpoint";
 import { cache } from "react";
 import { gamePathSegment } from "./game-links";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
+import type { HouseCutsResponse } from "@influence/engine/house-cuts/publication";
 import { getPublicRuntimeConfig } from "./server-runtime-config";
 import type {
   EpisodePreview,
@@ -20,16 +22,28 @@ import type {
 } from "./api";
 
 import type { GameEntryIdentity } from "./game-entry";
-import type { PlayerCardMetadataGame } from "./player-card";
+import type { PlayerCardGame, PlayerCardMetadataGame } from "./player-card";
 import type { WerewolfLobbyData } from "./werewolf-api";
 import { apiErrorMessage, readApiErrorBody } from "./api-error-message";
 
-// Social metadata and route dispatch share this public read within a render.
+// Social cards, embeds and SSR game dispatch only support the ordinary two games.
+function ordinaryGameCard<T extends PlayerCardMetadataGame>(card: T): T {
+  if (!isOrdinaryGameKind(card.gameKind)) throw new ServerApiError(404, "Game not found");
+  return card;
+}
+
+export function fetchServerGameCard(key: string, signal?: AbortSignal): Promise<PlayerCardGame> {
+  return serverApiFetch<PlayerCardGame>(`/api/game-entries/${gamePathSegment(key)}/card`,
+    { cache: "no-store", signal }).then(ordinaryGameCard);
+}
+
+export function fetchServerGameMetadata(key: string, signal?: AbortSignal): Promise<PlayerCardMetadataGame> {
+  return serverApiFetch<PlayerCardMetadataGame>(`/api/game-entries/${gamePathSegment(key)}/card?view=metadata`,
+    { cache: "no-store", signal }).then(ordinaryGameCard);
+}
+
 export const getServerGameMetadata = cache((key: string) =>
-  serverApiFetch<PlayerCardMetadataGame>(`/api/game-entries/${gamePathSegment(key)}/card?view=metadata`, {
-    cache: "no-store",
-    signal: AbortSignal.timeout(1500),
-  }));
+  fetchServerGameMetadata(key, AbortSignal.timeout(1500)));
 
 export async function getServerGameEntry(key: string): Promise<GameEntryIdentity> {
   const { id, slug, gameKind, visibility } = await getServerGameMetadata(key);
@@ -41,8 +55,9 @@ export function getServerWerewolfLobby(key: string, options?: RequestInit): Prom
 }
 
 /** Anonymous, uncached preview; the full browser remains the source for filtering. */
-export function getServerRecentGames(): Promise<GameSummary[]> {
-  return serverApiFetch("/api/public-games/preview?limit=6", { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(1500) });
+export async function getServerRecentGames(): Promise<GameSummary[]> {
+  const games = await serverApiFetch<GameSummary[]>("/api/public-games/preview?limit=6", { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(1500) });
+  return games.filter(game => !("gameKind" in game) || game.gameKind === "influence");
 }
 
 export interface ServerPublicGamesOverviewSnapshot {
@@ -341,8 +356,10 @@ export function getServerPublicPlayerHistory(
   return serverApiFetch(`/api/players/${encodeURIComponent(identifier)}/history?${query}`, { cache: "no-store" });
 }
 
-export function getServerHouseCuts(slug: string, audience?: string): Promise<import("@influence/engine/house-cuts/publication").HouseCutsResponse> {
-  return serverApiFetch(`/api/games/${gamePathSegment(slug)}/cuts${audience ? `?audience=${encodeURIComponent(audience)}` : ""}`, { cache: "no-store" });
+export async function getServerHouseCuts(slug: string, audience?: string): Promise<HouseCutsResponse> {
+  const cuts = await serverApiFetch<HouseCutsResponse>(`/api/games/${gamePathSegment(slug)}/cuts${audience ? `?audience=${encodeURIComponent(audience)}` : ""}`, { cache: "no-store" });
+  if (!isOrdinaryGameKind(cuts.game.kind)) throw new ServerApiError(404, "Game not found");
+  return cuts;
 }
 
 export function getServerPublicAgentProfile(id: string, gameKind: "all" | "influence" | "werewolf" = "all"): Promise<PublicAgentProfileEnvelope> {

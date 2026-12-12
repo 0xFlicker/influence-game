@@ -51,7 +51,7 @@ export async function launchExactGameWithOutcome(
   options.signal?.throwIfAborted();
   const { startGame, isGameRunning } = await import("./game-lifecycle.js");
   const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
-  if (!game) {
+  if (!game || (game.gameKind !== "influence" && game.gameKind !== "werewolf")) {
     if (options.allowInactiveNoop) return { outcome: "not_found" };
     throw new ChampionshipError("Game not found", 404);
   }

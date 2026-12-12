@@ -4,6 +4,7 @@ import { randomUUID } from "crypto";
 import { and, desc, eq, inArray, isNull, ne, notExists, or, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import { eligibleAgentContent, hasFullBodyAgentArt } from "./agent-content-eligibility.js";
 import type { GameStatus, TrackType } from "../db/schema.js";
 import { modelLabelFromConfig } from "../lib/model-label.js";
@@ -168,6 +169,7 @@ export function dailyFreeDrawEligibility(db: DatabaseExecutor) {
     .innerJoin(schema.games, eq(schema.games.id, schema.gamePlayers.gameId))
     .where(and(
       eq(schema.gamePlayers.userId, schema.freeGameQueue.userId),
+      ordinaryGameFilter(),
       eq(schema.games.trackType, "free"),
       inArray(schema.games.status, DAILY_FREE_BUSY_GAME_STATUSES),
     ));
@@ -200,7 +202,7 @@ export async function getQueueStatus(
         createdAt: schema.games.createdAt,
       })
       .from(schema.games)
-      .where(eq(schema.games.trackType, "free"))
+      .where(and(ordinaryGameFilter(), eq(schema.games.trackType, "free")))
       .orderBy(desc(schema.games.createdAt))
       .limit(1),
     getActiveSeason(db),
@@ -376,6 +378,7 @@ export async function listOpenGames(
     .select()
     .from(schema.games)
     .where(and(
+      ordinaryGameFilter(),
       eq(schema.games.status, "waiting"),
       eq(schema.games.trackType, "custom"),
       isNull(schema.games.hiddenAt),
@@ -578,7 +581,7 @@ async function resolveJoinableOpenGame(db: DatabaseExecutor, gameIdOrSlug: strin
   const game = (await db
     .select()
     .from(schema.games)
-    .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
+    .where(and(ordinaryGameFilter(), or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))))
     .limit(1))[0];
 
   if (!game || game.hiddenAt || game.trackType !== "custom" || game.status !== "waiting") {
@@ -613,6 +616,7 @@ export async function getRelevantDailyFreeGame(
     .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
     .where(and(
       eq(schema.gamePlayers.userId, userId),
+      ordinaryGameFilter(),
       eq(schema.games.trackType, "free"),
       inArray(schema.games.status, ["waiting", "in_progress", "suspended"]),
     ))
@@ -711,6 +715,7 @@ async function getActiveEnrollmentForAgent(
     .where(and(
       eq(schema.gamePlayers.userId, userId),
       eq(schema.gamePlayers.agentProfileId, agentId),
+      ordinaryGameFilter(),
       inArray(schema.games.status, ["waiting", "in_progress", "suspended"]),
       ...(excludeGameId ? [ne(schema.games.id, excludeGameId)] : []),
     ))

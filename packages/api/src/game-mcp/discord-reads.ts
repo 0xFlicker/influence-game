@@ -38,7 +38,8 @@ import { discordUnavailable, referencePattern, signDiscordRef, verifyDiscordRef,
 const string = { type: "string", minLength: 1, maxLength: 128 };
 const game = { game: string };
 const page = { cursor: { type: "string", maxLength: 2048 } };
-const gameKind = { type: "string", enum: ["influence", "werewolf"] };
+const discordGameKinds = ["influence", "werewolf"] as const;
+const gameKind = { type: "string", enum: discordGameKinds };
 const mysteryView = { audience: { type: "string", enum: ["mystery"] } };
 const range = { after: { type: "integer", minimum: 0, maximum: 2147483647 } };
 const evidence = { evidence: { type: "string", enum: ["decision", "provider"] } };
@@ -178,7 +179,7 @@ async function findDiscordGame(
   options: { needAudience?: boolean } = {},
 ) {
   const [row] = await db.select().from(schema.games)
-    .where(or(eq(schema.games.id, selector), eq(schema.games.slug, selector))).limit(1);
+    .where(and(inArray(schema.games.gameKind, discordGameKinds), or(eq(schema.games.id, selector), eq(schema.games.slug, selector)))).limit(1);
   if (!row || !isViewerGame(row)) return null;
   if (grant.lane === "room" && storedGameVisibility(row.config) !== "public") return null;
   if (grant.lane === "owner" && !(await discordUserOwnsGame(db, grant.userId, row))) return null;
@@ -498,8 +499,8 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
     const [enrollment, feed] = await Promise.all([
       readSeasonEnrollment(db, season, false),
       grant.lane === "owner"
-        ? discordOwnedGameIds(db, grant.userId).then(ids => readSeasonGamePage(db, season.id, continuation?.after, [...ids]))
-        : readSeasonGamePage(db, season.id, continuation?.after),
+        ? discordOwnedGameIds(db, grant.userId).then(ids => readSeasonGamePage(db, season.id, continuation?.after, [...ids], discordGameKinds))
+        : readSeasonGamePage(db, season.id, continuation?.after, undefined, discordGameKinds),
     ]);
     const nextDrawAt = enrollment && (!season.admissionClosesAt
       || Date.parse(enrollment.nextDrawAt) < Date.parse(season.admissionClosesAt))
@@ -544,7 +545,7 @@ export async function discordRead(db: DrizzleDB, grant: DiscordGrant, secret: st
       .from(g)
       .leftJoin(schema.gameEpisodePresentations, eq(schema.gameEpisodePresentations.gameId, g.id))
       .where(and(
-        input.gameKind ? eq(g.gameKind, kind) : undefined,
+        input.gameKind ? eq(g.gameKind, kind) : inArray(g.gameKind, discordGameKinds),
         discordViewerGameFilter(grant.lane === "room"),
         allowed ? inArray(g.id, [...allowed]) : undefined,
       ))

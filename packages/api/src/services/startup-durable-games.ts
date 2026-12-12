@@ -126,6 +126,7 @@ export async function adoptInProgressDurableGamesOnStartup(
       else skipped.push({ gameId: row.gameId, reason: "adoption_conflict", detail: claim.error });
       continue;
     }
+    if (row.gameKind !== "influence") continue;
     if (!row.executionGameId) {
       const claim = await adoptUninitializedDurableGameRunOwner(db, row.gameId, {
         ...(options.processId && { processId: options.processId }),

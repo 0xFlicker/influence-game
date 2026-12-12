@@ -1,3 +1,4 @@
+import { ordinaryGameFilter } from "./game-visibility";
 import { isHouseModelCutoffActive, isModelRetired } from "@influence/engine/model-route-metadata";
 import { modelCatalogEntryById, normalizeProviderManifest, type GameProviderManifest, type GameProviderManifestEntry } from "@influence/engine/model-catalog";
 import { assertCurrentGameModelRouting, assertModelEntitlement, gameModelPolicy, normalizeGameModelRouting, type GameModelRouting, type ModelPreference } from "@influence/engine/game-model-routing";
@@ -88,7 +89,7 @@ async function planMigration(db: Reader, userId: string, value: unknown, setting
   const matches = schema.championshipMatches;
   const attempts = schema.championshipMatchAttempts;
   const gamesQuery = db.select({ id: games.id, slug: games.slug, kind: games.gameKind, config: games.config }).from(games).where(and(
-    eq(games.status, "waiting"),
+    ordinaryGameFilter(), eq(games.status, "waiting"),
     sql`not exists (select 1 from ${matches} where ${matches.gameId} = ${games.id})`,
     sql`not exists (select 1 from ${attempts} where ${attempts.gameId} = ${games.id})`,
     sql`(strpos(${games.config}, ${sourceCatalogId}) > 0

@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, isNull, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { hasGameAssetPermission } from "./mcp-oauth.js";
 import type { GameAssetActor } from "../middleware/game-asset-auth.js";
 import { requireAssetManager } from "../middleware/game-asset-auth.js";
-import { isViewerGame } from "./game-visibility.js";
+import { isViewerGame, ordinaryGameFilter } from "./game-visibility.js";
 import { GameAssetError, type GameAssetStorage, type NormalizedGameImage } from "./game-asset-storage.js";
 
 type Asset = typeof schema.gameAssets.$inferSelect;
@@ -59,7 +59,8 @@ export class GameAssetsService {
   constructor(private readonly db: DrizzleDB, private readonly storage: GameAssetStorage) {}
 
   async game(idOrSlug: string, actor: GameAssetActor | null, management = false) {
-    const [game] = await this.db.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))).limit(1);
+    const [game] = await this.db.select().from(schema.games)
+      .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))).limit(1);
     if (!game) return notFound();
     if (management) { requireAssetManager(actor); return game; }
     if (!isViewerGame(game)) return notFound();
@@ -302,7 +303,10 @@ export class GameAssetsService {
   async operation(actor: GameAssetActor, requestId: string): Promise<Operation> {
     requireAssetManager(actor);
     await freshManager(this.db, actor);
-    const [op] = await this.db.select().from(schema.gameAssetOperations).where(and(eq(schema.gameAssetOperations.actorId, actor.id), eq(schema.gameAssetOperations.requestId, requestId)));
+    const [op] = await this.db.select(getTableColumns(schema.gameAssetOperations))
+      .from(schema.gameAssetOperations)
+      .innerJoin(schema.games, eq(schema.games.id, schema.gameAssetOperations.gameId))
+      .where(and(ordinaryGameFilter(), eq(schema.gameAssetOperations.actorId, actor.id), eq(schema.gameAssetOperations.requestId, requestId)));
     if (!op) return notFound();
     return op;
   }

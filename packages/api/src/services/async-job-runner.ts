@@ -64,6 +64,7 @@ import {
   type ProviderSpendReconciliationResult,
 } from "./provider-call-journal.js";
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
+import { ordinaryRenderFilter } from "./render-jobs.js";
 import {
   flushPendingPublicProjectionRefreshes,
   invalidateStalePublicProjectionsAfterFailure,
@@ -1036,7 +1037,7 @@ export async function executeAsyncJob(
         const [unsubmitted] = await db
           .select({ id: schema.renderJobs.id })
           .from(schema.renderJobs)
-          .where(and(eq(schema.renderJobs.state, "queued"), isNull(schema.renderJobs.batchId)))
+          .where(and(ordinaryRenderFilter(db), eq(schema.renderJobs.state, "queued"), isNull(schema.renderJobs.batchId)))
           .limit(1);
         if (unsubmitted) {
           candidateDelays.push(clampDelaySeconds(30 * 2 ** Math.min(prevRetryAttempt, 5), 15, 900));

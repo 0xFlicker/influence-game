@@ -10,7 +10,8 @@ import { previewFinalsRebuild } from "./visual-rebuild-preview.js";
 
 /** Existing view_admin record: includes private diary cues, never used by the watch feed. */
 export async function readVisualProductionExport(db: DrizzleDB, gameIdOrSlug: string) {
-  const [game] = await db.select({ id: schema.games.id, config: schema.games.config, status: schema.games.status }).from(schema.games).where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)));
+  const [game] = await db.select({ id: schema.games.id, config: schema.games.config, status: schema.games.status }).from(schema.games)
+    .where(and(eq(schema.games.gameKind, "influence"), or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))));
   if (!game) throw new Error("Game not found");
   const [assets, scenes, accounting, cues, events] = await loadPayloads(Promise.all([
     db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, game.id)),

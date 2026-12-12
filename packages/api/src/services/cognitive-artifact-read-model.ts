@@ -16,6 +16,7 @@ import {
   type CognitiveArtifactAccessor,
 } from "./cognitive-artifact-policy.js";
 import { COGNITIVE_ARTIFACT_CAPTURE_VERSION } from "./cognitive-artifact-writer.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import {
   bindProducerIndexCursor,
   decodeProducerIndexCursor,
@@ -545,7 +546,7 @@ export class CognitiveArtifactReadModel {
         cognitiveArtifactCaptureVersion: schema.games.cognitiveArtifactCaptureVersion,
       })
       .from(schema.games)
-      .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+      .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))))
       .limit(1))[0];
     if (!row) return null;
     return {

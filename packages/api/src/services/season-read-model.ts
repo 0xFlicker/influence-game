@@ -1,5 +1,5 @@
 import { Hydrated, loadPayloads } from "./payload-storage.js";
-import { publicGameFilter, isViewerGame } from "./game-visibility.js";
+import { ordinaryGameFilter, publicGameFilter, isViewerGame } from "./game-visibility.js";
 import { MAX_NEW_GAME_PLAYERS } from "@influence/engine";
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
@@ -48,6 +48,7 @@ export async function readSeasonGamePage(
   seasonId: string,
   after?: SeasonGamePosition,
   allowedGameIds?: string[],
+  gameKinds?: ReadonlyArray<typeof schema.games.$inferSelect.gameKind>,
 ) {
   const game = schema.games;
   const rank = sql<number>`CASE ${game.status} WHEN 'in_progress' THEN 0 WHEN 'completed' THEN 1 WHEN 'waiting' THEN 2 ELSE 3 END`;
@@ -60,7 +61,8 @@ export async function readSeasonGamePage(
     id: game.id, slug: game.slug, gameKind: game.gameKind, status: game.status,
     createdAt: game.createdAt, startedAt: game.startedAt, endedAt: game.endedAt, rank,
   }).from(game).where(and(eq(game.seasonId, seasonId), publicGameFilter(),
-    allowedGameIds ? inArray(game.id, allowedGameIds) : undefined, seek))
+    allowedGameIds ? inArray(game.id, allowedGameIds) : undefined,
+    gameKinds ? inArray(game.gameKind, gameKinds) : undefined, seek))
     .orderBy(asc(rank), desc(game.createdAt), desc(game.id)).limit(PUBLIC_SEASON_GAME_PAGE_SIZE + 1);
   const page = rows.slice(0, PUBLIC_SEASON_GAME_PAGE_SIZE);
   const last = page.at(-1);
@@ -307,13 +309,13 @@ export async function getPublicGameCompetitionReceipts(
   db: DrizzleDB,
   seasonIdOrSlug: string,
   gameIdOrSlug: string,
-  preloadedGame?: Pick<typeof schema.games.$inferSelect, "id" | "config" | "hiddenAt" | "seasonId">,
+  preloadedGame?: Pick<typeof schema.games.$inferSelect, "id" | "gameKind" | "config" | "hiddenAt" | "seasonId">,
 ): Promise<{ season: PublicSeasonIdentity; receipts: PublicGameCompetitionReceipt[] } | null> {
   const [season, game] = await Promise.all([
     resolveSeason(db, seasonIdOrSlug),
     preloadedGame !== undefined
       ? Promise.resolve(preloadedGame)
-      : db.select({ id: schema.games.id, config: schema.games.config, hiddenAt: schema.games.hiddenAt, seasonId: schema.games.seasonId }).from(schema.games)
+      : db.select({ id: schema.games.id, gameKind: schema.games.gameKind, config: schema.games.config, hiddenAt: schema.games.hiddenAt, seasonId: schema.games.seasonId }).from(schema.games)
           .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))).limit(1).then((rows) => rows[0]),
   ]);
   if (!season || !game || !isViewerGame(game) || game.seasonId !== season.id) return null;
@@ -330,6 +332,7 @@ export async function getPublicGameCompetitionReceipts(
     }).from(schema.competitionReceipts)
       .innerJoin(schema.games, eq(schema.competitionReceipts.gameId, schema.games.id))
       .where(and(
+        ordinaryGameFilter(),
         eq(schema.competitionReceipts.seasonId, season.id),
         eq(schema.competitionReceipts.eligibilityStatus, "eligible"),
         inArray(schema.competitionReceipts.agentProfileId, agentIds),
@@ -510,7 +513,7 @@ export async function getProducerSeasonDiagnostics(
       eligibilityStatus: schema.competitionReceipts.eligibilityStatus,
     }).from(schema.competitionReceipts).where(eq(schema.competitionReceipts.seasonId, season.id)),
     db.select({ id: schema.games.id, status: schema.games.status })
-      .from(schema.games).where(eq(schema.games.seasonId, season.id)),
+      .from(schema.games).where(and(eq(schema.games.seasonId, season.id), ordinaryGameFilter())),
   ]);
   const receiptIds = receiptRows.map((receipt) => receipt.id);
   const agentIds = [...new Set(receiptRows.map((receipt) => receipt.agentProfileId))];
@@ -717,7 +720,7 @@ async function loadReceiptRows(
     .leftJoin(schema.users, eq(schema.users.id, schema.competitionReceipts.ownerId))
     .where(and(
       eq(schema.competitionReceipts.seasonId, seasonId),
-      options.discovery ? publicGameFilter() : undefined,
+      options.discovery ? publicGameFilter() : ordinaryGameFilter(),
       options.gameId ? eq(schema.competitionReceipts.gameId, options.gameId) : undefined,
       options.agentProfileId ? eq(schema.competitionReceipts.agentProfileId, options.agentProfileId) : undefined,
       options.ownerId ? eq(schema.competitionReceipts.ownerId, options.ownerId) : undefined,

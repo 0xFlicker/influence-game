@@ -1,4 +1,5 @@
-import {eq,or} from "drizzle-orm";
+import {and,eq,or} from "drizzle-orm";
+import {ordinaryGameFilter} from "./game-visibility.js";
 import {schema,type DrizzleDB} from "../db/index.js";
 import {buildInfluenceProductionSourceSnapshot,decodeInfluenceProductionSnapshot} from "./influence-production-source.js";
 import {buildWerewolfProductionSourceSnapshot,decodeWerewolfProductionSnapshot} from "./werewolf-production-source.js";
@@ -11,7 +12,8 @@ export function productionOptions(body:Record<string,unknown>):{audience:"public
   return {audience:audience as "public"|"mystery"|"omniscient",thinking};
 }
 export async function productionGame(db:Pick<DrizzleDB,"select">,id:string) {
-  const [game]=await db.select({id:schema.games.id,gameKind:schema.games.gameKind,status:schema.games.status}).from(schema.games).where(or(eq(schema.games.id,id),eq(schema.games.slug,id)));
+  const [game]=await db.select({id:schema.games.id,gameKind:schema.games.gameKind,status:schema.games.status}).from(schema.games)
+    .where(and(ordinaryGameFilter(),or(eq(schema.games.id,id),eq(schema.games.slug,id))));
   if (!game) throw new WerewolfGameError("Production game not found",404);
   return game;
 }

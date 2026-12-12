@@ -1,3 +1,4 @@
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { listAgentGenerations, cancelAgentGeneration } from "../services/agent-generations.js";
 import { requestCharacterReference, readCharacterReference, retryCharacterReference, decideCharacterReference } from "../services/character-reference-jobs.js";
 import { PLAYER_VOICES, voiceSamplePath } from "@influence/engine/voice-catalog";
@@ -835,7 +836,8 @@ export class ProductionGameMcpJsonRpcServer {
     const thinking = optionalBoolean(args, "thinking");
 
     const catalog = await this.readModel.listGames(auth, 8, "public");
-    const recentGames = (catalog.games ?? [])
+    const playable = (catalog.games ?? []).filter(g => isOrdinaryGameKind(g.gameKind));
+    const recentGames = playable
       .filter((g) => g.status !== "waiting")
       .slice(0, 8)
       .map((g) => ({
@@ -882,7 +884,7 @@ export class ProductionGameMcpJsonRpcServer {
           id: dbGame.id,
           slug: dbGame.slug,
           title: title ?? dbGame.slug,
-          gameKind: dbGame.gameKind === "werewolf" ? "werewolf" : "influence",
+          gameKind: dbGame.gameKind,
           status: dbGame.status,
           visibility: storedGameVisibility(dbGame.config),
         };
@@ -890,7 +892,7 @@ export class ProductionGameMcpJsonRpcServer {
         if (!(error instanceof HouseInspectionError)) throw error;
       }
     } else {
-      const matched = (catalog.games ?? []).find(
+      const matched = playable.find(
         (g) => g.id === gameIdOrSlug || g.slug === gameIdOrSlug,
       );
       if (matched) {
@@ -898,7 +900,7 @@ export class ProductionGameMcpJsonRpcServer {
           id: matched.id,
           slug: matched.slug,
           title: matched.title ?? matched.slug,
-          gameKind: matched.gameKind === "werewolf" ? "werewolf" : "influence",
+          gameKind: matched.gameKind,
           status: matched.status,
           visibility: "public",
         };

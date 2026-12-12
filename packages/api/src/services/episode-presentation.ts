@@ -1,4 +1,5 @@
 import { providerRequestTimeoutMs } from "./provider-request-timeout.js";
+import { ordinaryGameFilter } from "./game-visibility";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -110,7 +111,7 @@ export async function readEpisodePresentations(db: Pick<DrizzleDB, "select" | "s
     db.select().from(table).where(inArray(table.gameId, ids)),
     readEpisodeCast(db, games),
     seasonIds.length
-      ? db.select({ id: schema.games.id, seasonId: schema.games.seasonId }).from(schema.games).where(inArray(schema.games.seasonId, seasonIds)).orderBy(asc(schema.games.createdAt), asc(schema.games.id))
+      ? db.select({ id: schema.games.id, seasonId: schema.games.seasonId }).from(schema.games).where(and(eq(schema.games.gameKind, "influence"), inArray(schema.games.seasonId, seasonIds))).orderBy(asc(schema.games.createdAt), asc(schema.games.id))
       : Promise.resolve([]),
     influenceIds.length
       ? db.selectDistinctOn([schema.visualScenes.gameId], { id: schema.visualScenes.id, gameId: schema.visualScenes.gameId, artifact: schema.visualScenes.imageArtifactId, plan: schema.visualScenes.plan }).from(schema.visualScenes).where(and(inArray(schema.visualScenes.gameId, influenceIds), eq(schema.visualScenes.roomId, "lobby"), eq(schema.visualScenes.status, "ready"))).orderBy(asc(schema.visualScenes.gameId), asc(schema.visualScenes.boundarySequence))
@@ -200,7 +201,7 @@ export async function runEpisodeJob(db: DrizzleDB, generate = generateEpisodeCop
   if (!job) return;
   const guard = and(eq(table.gameId, job.gameId), eq(table.revision, job.revision), eq(table.leaseToken, job.leaseToken!), eq(table.locked, false));
   try {
-    const [game] = await db.select().from(schema.games).where(eq(schema.games.id, job.gameId));
+    const [game] = await db.select().from(schema.games).where(and(ordinaryGameFilter(), eq(schema.games.id, job.gameId)));
     if (!game || game.hiddenAt || game.status === "waiting") throw new Error("Episode naming requires a visible, started game");
     let cast: Array<{ name: string; personality: string }>;
     if (game.gameKind === "werewolf") {

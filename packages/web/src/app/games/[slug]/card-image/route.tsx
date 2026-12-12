@@ -7,7 +7,7 @@ import type { PlayerCardGame } from "@/lib/player-card";
 import {
   getServerApiEdgeHeaders,
   resolveServerApiUrl,
-  serverApiFetch,
+  fetchServerGameCard,
   ServerApiError,
 } from "@/lib/server-api";
 import { createCardImageRenderQueue, CardImageRenderOverloadedError } from "../highlights/card-image/card-image-render-queue";
@@ -111,7 +111,7 @@ export async function GET(request: Request, {params}: {params: Promise<{slug: st
     });
     // Queue results are shared. Recheck each request independently so hiding a
     // game or changing its waiting cast while rendering cannot leak stale art.
-    const current = await serverApiFetch<PlayerCardGame>(`/api/game-entries/${encodeURIComponent(slug)}/card`, {cache:"no-store"});
+    const current = await fetchServerGameCard(slug);
     if (castIdentity(current) !== rendered.cast) throw new PortraitUnavailableError("Game cast changed while rendering", "5");
     return rendered.response.clone();
   } catch (error) {

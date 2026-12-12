@@ -1,7 +1,10 @@
-import { apiFetch } from "./api";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
+import { ApiError, apiFetch } from "./api";
 import { gamePathSegment } from "./game-links";
 
 export interface GameEntryIdentity { id: string; slug: string; gameKind: "influence" | "werewolf"; visibility: import("./api").GameVisibility }
-export function getGameEntry(key: string, signal?: AbortSignal): Promise<GameEntryIdentity> {
-  return apiFetch(`/api/game-entries/${gamePathSegment(key)}`, { signal });
+export async function getGameEntry(key: string, signal?: AbortSignal): Promise<GameEntryIdentity> {
+  const entry = await apiFetch<GameEntryIdentity>(`/api/game-entries/${gamePathSegment(key)}`, { signal, cache: "no-store" });
+  if (!isOrdinaryGameKind(entry.gameKind)) throw new ApiError(404, "Game not found");
+  return entry;
 }

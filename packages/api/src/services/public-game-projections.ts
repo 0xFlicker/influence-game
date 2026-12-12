@@ -10,8 +10,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { enabledGameKinds } from "@influence/engine/game-availability";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { enabledGameKinds, isOrdinaryGameKind, type HouseGameKind } from "@influence/engine/game-availability";
 import {
   parseHouseShareTarget,
   SHARE_CODE_PATTERN,
@@ -41,7 +41,7 @@ import {
 } from "./public-library-summaries.js";
 import { publicAwardDefinitions } from "./awards.js";
 import { readChampionship } from "./championships.js";
-import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
+import { isViewerGame, publicGameFilter, storedGameVisibility } from "./game-visibility.js";
 import {
   createOpenTicket,
   readSignupCampaignSharePath,
@@ -63,6 +63,7 @@ import {
 import type {
   ProjectionReadResult,
   PublicChampionshipSnapshot,
+  PublicGameEntryMetadataSnapshot,
   PublicGamesOverviewSnapshot,
   PublicProjectionStore,
 } from "./public-read-projections.js";
@@ -283,24 +284,41 @@ export interface PublicGamesCollectionSnapshot {
   page: PublicGamesPageResult;
 }
 
+// A page containing a retired kind must be rebuilt as a whole. Removing its rows
+// after pagination would return the wrong limits and continuation cursor.
+function isPublicSummary(kind: unknown, summary: unknown): boolean {
+  return isOrdinaryGameKind(kind)
+    && summary !== null && typeof summary === "object"
+    && (!("gameKind" in summary) || summary.gameKind === kind);
+}
+
+function isPublicGamesPage(page: unknown): page is PublicGamesPageResult {
+  return page !== null && typeof page === "object" && "items" in page
+    && Array.isArray(page.items)
+    && page.items.every((item) => isPublicSummary(item?.kind, item?.game));
+}
+
 function isGamesCollectionSnapshot(value: unknown): value is PublicGamesCollectionSnapshot {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
-  const page = r.page as Record<string, unknown> | undefined;
   return (
     r.schemaVersion === 1
     && typeof r.collectionKey === "string"
-    && Boolean(page && typeof page === "object" && Array.isArray(page.items))
+    && isPublicGamesPage(r.page)
   );
 }
 
-function isGamesOverviewLike(value: unknown): value is PublicGamesOverviewSnapshot {
+export function isGamesOverviewSnapshot(value: unknown): value is PublicGamesOverviewSnapshot {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
   return (
     r.schemaVersion === 1
     && Array.isArray(r.seasons)
-    && Boolean(r.pages && typeof r.pages === "object" && !Array.isArray(r.pages))
+    && r.pages !== null && typeof r.pages === "object" && !Array.isArray(r.pages)
+    && Object.entries(r.pages).every(([query, page]) => {
+      const kind = new URLSearchParams(query).get("kind");
+      return (kind === "all" || isOrdinaryGameKind(kind)) && isPublicGamesPage(page);
+    })
   );
 }
 
@@ -527,7 +545,7 @@ export type PublicInfluenceListSummary = Awaited<ReturnType<typeof readPublicInf
 export type PublicWerewolfListSummary = Awaited<ReturnType<typeof readPublicWerewolfSummaries>>[number];
 
 export interface PublicCatalogEntry {
-  kind: "influence" | "werewolf";
+  kind: HouseGameKind;
   id: string;
   status: string;
   seasonId: string | null;
@@ -548,7 +566,8 @@ export interface PublicGamesCatalogSnapshot {
 function isPublicGamesCatalogSnapshot(value: unknown): value is PublicGamesCatalogSnapshot {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
-  return r.schemaVersion === 1 && typeof r.generatedAt === "string" && Array.isArray(r.entries);
+  return r.schemaVersion === 1 && typeof r.generatedAt === "string" && Array.isArray(r.entries)
+    && r.entries.every((entry) => isPublicSummary(entry?.kind, entry?.summary));
 }
 
 function compareAscC(a: string, b: string): number {
@@ -599,13 +618,7 @@ export async function buildPublicGamesCatalogSnapshot(
         createdSortTime: sql<string | null>`CASE WHEN ${createdTime} IS NULL THEN NULL ELSE to_char(${createdTime} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`,
       })
       .from(g)
-      .where(
-        and(
-          inArray(g.gameKind, ["influence", "werewolf"]),
-          isNull(g.hiddenAt),
-          sql`public.public_game_is_public(${g.config})`,
-        ),
-      )
+      .where(publicGameFilter())
       .orderBy(sql`${rank} DESC`, sql`${sort} DESC`, sql`${g.id} COLLATE "C" DESC`);
 
     const influenceGames = rows
@@ -633,7 +646,7 @@ export async function buildPublicGamesCatalogSnapshot(
       readPublicWerewolfSummaries(tx, werewolfGames, { includeEpisodeNumbers: true }),
     ]);
 
-    const summaryById = new Map<string, PublicInfluenceListSummary | PublicWerewolfListSummary>([
+    const summaryById = new Map<string, PublicCatalogEntry["summary"]>([
       ...influenceSummaries.map((item) => [item.id, item] as const),
       ...werewolfSummaries.map((item) => [item.id, item] as const),
     ]);
@@ -641,9 +654,9 @@ export async function buildPublicGamesCatalogSnapshot(
     const built: PublicCatalogEntry[] = [];
     for (const row of rows) {
       const summary = summaryById.get(row.game.id);
-      if (!summary) continue;
+      if (!summary || !isOrdinaryGameKind(row.game.gameKind)) continue;
       built.push({
-        kind: row.game.gameKind === "werewolf" ? "werewolf" : "influence",
+        kind: row.game.gameKind,
         id: row.game.id,
         status: row.game.status,
         seasonId: row.game.seasonId ?? null,
@@ -895,7 +908,7 @@ export async function readPublicGamesPageSnapshot(
   // 1. Check whether this matches one of the pre-built `/games` overview shelves.
   const overviewLookup = normalizedOverviewLookupKey(searchParams);
   if (overviewLookup) {
-    const overview = await storeGetJson(store, GAMES_OVERVIEW_DEFAULT_KEY, isGamesOverviewLike);
+    const overview = await storeGetJson(store, GAMES_OVERVIEW_DEFAULT_KEY, isGamesOverviewSnapshot);
     const matched = overview?.pages[overviewLookup];
     if (matched && !isPublicGamesPageStaleForActiveInfluence(overview?.generatedAt, matched, nowMs)) {
       const body = JSON.stringify(matched);
@@ -1354,7 +1367,7 @@ interface CompletedGameIdPointer {
   schemaVersion: 1;
   gameId: string;
   slug: string;
-  gameKind: "influence" | "werewolf";
+  gameKind: HouseGameKind;
 }
 
 function isCompletedGameIdPointer(value: unknown): value is CompletedGameIdPointer {
@@ -1365,7 +1378,7 @@ function isCompletedGameIdPointer(value: unknown): value is CompletedGameIdPoint
     && typeof r.gameId === "string"
     && typeof r.slug === "string"
     && isSafeSlug(r.slug)
-    && (r.gameKind === "influence" || r.gameKind === "werewolf")
+    && isOrdinaryGameKind(r.gameKind)
   );
 }
 
@@ -1387,7 +1400,7 @@ function isCompletedGameViewEnvelope(value: unknown): value is CompletedGameView
     r.schemaVersion === 1
     && typeof r.gameId === "string"
     && typeof r.slug === "string"
-    && (r.gameKind === "influence" || r.gameKind === "werewolf")
+    && isOrdinaryGameKind(r.gameKind)
     && r.status === "completed"
     && r.visibility === "public"
     && "payload" in r
@@ -1397,7 +1410,7 @@ function isCompletedGameViewEnvelope(value: unknown): value is CompletedGameView
 export async function resolveCompletedGameSlugFromStore(
   store: PublicProjectionStore,
   idOrSlug: string,
-): Promise<{ slug: string; gameKind?: "influence" | "werewolf" } | null> {
+): Promise<{ slug: string; gameKind?: HouseGameKind; gameId?: string } | null> {
   const trimmed = idOrSlug.trim();
   if (!trimmed) return null;
   if (isUuidShapedPublicIdentity(trimmed)) {
@@ -1406,7 +1419,7 @@ export async function resolveCompletedGameSlugFromStore(
       GAME_PROJECTION_KEYS.completedGameIdIndex(trimmed),
       isCompletedGameIdPointer,
     );
-    return pointer ? { slug: pointer.slug, gameKind: pointer.gameKind } : null;
+    return pointer?.gameId.toLowerCase() === trimmed.toLowerCase() ? pointer : null;
   }
   return isSafeSlug(trimmed) ? { slug: trimmed } : null;
 }
@@ -1414,19 +1427,20 @@ export async function resolveCompletedGameSlugFromStore(
 export interface CompletedGameEntryIdentity {
   id: string;
   slug: string;
-  gameKind: "influence" | "werewolf";
+  gameKind: HouseGameKind;
   status: "completed";
   visibility: "public";
 }
 
-function isCompletedGameEntryIdentity(value: unknown): value is CompletedGameEntryIdentity {
+function isCompletedGameEntryIdentity(value: unknown): value is PublicGameEntryMetadataSnapshot & CompletedGameEntryIdentity {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
   return (
-    typeof r.id === "string"
+    r.schemaVersion === 1
+    && typeof r.id === "string"
     && typeof r.slug === "string"
     && isSafeSlug(r.slug)
-    && (r.gameKind === "influence" || r.gameKind === "werewolf")
+    && isOrdinaryGameKind(r.gameKind)
     && r.status === "completed"
     && r.visibility === "public"
   );
@@ -1441,15 +1455,18 @@ function isCompletedGameEntryIdentity(value: unknown): value is CompletedGameEnt
 export async function readCompletedGameEntryMetadataFromStore(
   store: PublicProjectionStore,
   idOrSlug: string,
-): Promise<CompletedGameEntryIdentity | null> {
+): Promise<(PublicGameEntryMetadataSnapshot & CompletedGameEntryIdentity) | null> {
   if (store.backend === "disabled") return null;
   const resolved = await resolveCompletedGameSlugFromStore(store, idOrSlug);
   if (!resolved) return null;
-  return storeGetJson(
+  const entry = await storeGetJson(
     store,
     COMPLETED_GAME_ENTRY_KEY(resolved.slug),
     isCompletedGameEntryIdentity,
   );
+  if (!entry || entry.slug !== resolved.slug) return null;
+  if (resolved.gameId && (entry.id !== resolved.gameId || entry.gameKind !== resolved.gameKind)) return null;
+  return entry;
 }
 
 export async function readCompletedGameViewFromStore<T>(
@@ -1465,7 +1482,9 @@ export async function readCompletedGameViewFromStore<T>(
     GAME_PROJECTION_KEYS.completedGameView(resolved.slug, view),
     isCompletedGameViewEnvelope,
   );
-  return envelope as CompletedGameViewEnvelope<T> | null;
+  if (!envelope || envelope.slug !== resolved.slug) return null;
+  if (resolved.gameId && (envelope.gameId !== resolved.gameId || envelope.gameKind !== resolved.gameKind)) return null;
+  return envelope as CompletedGameViewEnvelope<T>;
 }
 
 export async function writeCompletedGameIdIndexToStore(
@@ -1475,11 +1494,11 @@ export async function writeCompletedGameIdIndexToStore(
   if (store.backend === "disabled") return;
   if (
     game.status !== "completed"
+    || !isOrdinaryGameKind(game.gameKind)
     || Boolean(game.hiddenAt)
     || storedGameVisibility(game.config) !== "public"
     || !isSafeSlug(game.slug)
     || !isUuidShapedPublicIdentity(game.id)
-    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
   ) {
     return;
   }
@@ -1503,10 +1522,10 @@ export async function writeCompletedGameViewToStore<T>(
   if (store.backend === "disabled") return false;
   if (
     game.status !== "completed"
+    || !isOrdinaryGameKind(game.gameKind)
     || Boolean(game.hiddenAt)
     || storedGameVisibility(game.config) !== "public"
     || !isSafeSlug(game.slug)
-    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
   ) {
     return false;
   }
@@ -1530,7 +1549,7 @@ export async function writeCompletedGameViewToStore<T>(
       || Boolean(fresh.hiddenAt)
       || storedGameVisibility(fresh.config) !== "public"
       || !isSafeSlug(fresh.slug)
-      || (fresh.gameKind !== "influence" && fresh.gameKind !== "werewolf")
+      || !isOrdinaryGameKind(fresh.gameKind)
     ) {
       return false;
     }
@@ -1573,10 +1592,10 @@ export async function mergeCompletedGameViewMapToStore<V>(
   if (store.backend === "disabled") return false;
   if (
     game.status !== "completed"
+    || !isOrdinaryGameKind(game.gameKind)
     || Boolean(game.hiddenAt)
     || storedGameVisibility(game.config) !== "public"
     || !isSafeSlug(game.slug)
-    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
   ) {
     return false;
   }
@@ -1600,7 +1619,7 @@ export async function mergeCompletedGameViewMapToStore<V>(
       || Boolean(fresh.hiddenAt)
       || storedGameVisibility(fresh.config) !== "public"
       || !isSafeSlug(fresh.slug)
-      || (fresh.gameKind !== "influence" && fresh.gameKind !== "werewolf")
+      || !isOrdinaryGameKind(fresh.gameKind)
     ) {
       return false;
     }
@@ -1658,10 +1677,10 @@ export async function buildAndWriteCompletedGameViewToStore<T>(
   if (
     store.backend === "disabled"
     || game.status !== "completed"
+    || !isOrdinaryGameKind(game.gameKind)
     || Boolean(game.hiddenAt)
     || storedGameVisibility(game.config) !== "public"
     || !isSafeSlug(game.slug)
-    || (game.gameKind !== "influence" && game.gameKind !== "werewolf")
   ) {
     const built = await build(db);
     return built.payload;
@@ -1690,7 +1709,7 @@ export async function buildAndWriteCompletedGameViewToStore<T>(
       || Boolean(fresh.hiddenAt)
       || storedGameVisibility(fresh.config) !== "public"
       || !isSafeSlug(fresh.slug)
-      || (fresh.gameKind !== "influence" && fresh.gameKind !== "werewolf")
+      || !isOrdinaryGameKind(fresh.gameKind)
     ) {
       return built.payload;
     }
@@ -1922,9 +1941,7 @@ async function isShareTargetStillCachedInStore(
   const id = cached.targetIdentifier?.trim();
   if (!id) return false;
   if (cached.targetKind === "game") {
-    const resolved = await resolveCompletedGameSlugFromStore(store, id);
-    if (!resolved) return false;
-    return Boolean(await store.get(COMPLETED_GAME_ENTRY_KEY(resolved.slug)));
+    return Boolean(await readCompletedGameEntryMetadataFromStore(store, id));
   }
   if (cached.targetKind === "agent") {
     if (!isUuidShapedPublicIdentity(id)) return false;
@@ -2037,6 +2054,7 @@ export async function readPublicShareLinkSnapshot(
       .select({
         id: schema.games.id,
         slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
         status: schema.games.status,
         hiddenAt: schema.games.hiddenAt,
         config: schema.games.config,

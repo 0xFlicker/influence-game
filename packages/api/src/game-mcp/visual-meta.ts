@@ -1,7 +1,9 @@
 import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { isViewerGame } from "../services/game-visibility.js";
+import { isGamesOverviewSnapshot } from "../services/public-game-projections.js";
 import {
   PROFILE_PROJECTION_KEYS,
 } from "../services/public-profile-projections.js";
@@ -284,8 +286,9 @@ export async function resolveGameVisuals(
       .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
       .limit(1);
 
-    if (gameRow && isViewerGame(gameRow)) {
-      gameKind = gameRow.gameKind === "werewolf" ? "werewolf" : "influence";
+    if (gameRow) {
+      if (!isOrdinaryGameKind(gameRow.gameKind) || !isViewerGame(gameRow)) return null;
+      gameKind = gameRow.gameKind;
       const [castMap, visualAssetsRows, sceneRows] = await Promise.all([
         readEpisodeCast(db, [gameRow]),
         gameKind === "influence"
@@ -366,12 +369,12 @@ export async function resolveGamesCatalogVisuals(
   const normalizedGames = structuredGames
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null)
-    .map(g => ({
+    .flatMap(g => isOrdinaryGameKind(g.gameKind) ? [{
       id: asString(g.id) ?? "",
       slug: asString(g.slug) ?? asString(g.id) ?? "",
-      gameKind: (g.gameKind === "werewolf" ? "werewolf" : "influence") as "influence" | "werewolf",
+      gameKind: g.gameKind,
       status: asString(g.status) ?? "completed",
-    }))
+    }] : [])
     .filter(g => g.slug.length > 0);
 
   if (normalizedGames.length === 0) return null;
@@ -385,12 +388,9 @@ export async function resolveGamesCatalogVisuals(
   // 1. Projection-first: inspect `games/overview/default.json` (single object read, 0 SQL).
   const overview = await readStoreJson(store, GAMES_OVERVIEW_KEY);
   const indexedFromOverview = new Map<string, { backdropUrl?: string; cast: HouseVisualPlayer[] }>();
-  if (overview) {
-    const pages = asRecord(overview.pages) ?? {};
-    for (const rawPage of Object.values(pages)) {
-      const page = asRecord(rawPage);
-      for (const rawGame of asArray(page?.games)) {
-        const g = asRecord(rawGame);
+  if (isGamesOverviewSnapshot(overview)) {
+    for (const page of Object.values(overview.pages)) {
+      for (const { game: g } of page.items) {
         const id = asString(g?.id);
         const slug = asString(g?.slug);
         const episode = asRecord(g?.episode);
@@ -524,7 +524,8 @@ export async function resolveGamesCatalogVisuals(
           }
         }
         for (const g of viewerGames) {
-          const kind = g.gameKind === "werewolf" ? "werewolf" : "influence";
+          const kind = g.gameKind;
+          if (!isOrdinaryGameKind(kind)) continue;
           const cast = (castMap.get(g.id) ?? []).slice(0, MAX_CATALOG_CAST).map(member => ({
             id: member.id,
             name: member.name,
@@ -679,7 +680,8 @@ function extractMatchHints(
     asString(gameRec?.gameKind)
     ?? asString(resultEnvelope?.gameKind)
     ?? asString(rec?.gameKind);
-  const gameKind = rawKind === "werewolf" ? "werewolf" : rawKind === "influence" ? "influence" : undefined;
+  if (rawKind !== undefined && !isOrdinaryGameKind(rawKind)) return {};
+  const gameKind = rawKind;
   const phase = asString(roundFacts?.phase) ?? asString(asRecord(rec?.snapshot)?.phase);
   const audience = asString(rec?.audience) ?? asString(args.audience);
   return { gameIdOrSlug, gameKind, phase, audience };

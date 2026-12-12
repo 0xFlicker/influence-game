@@ -741,6 +741,8 @@ async function startGameWithOwner(
     return {};
   }
 
+  if (game.gameKind !== "influence") return { error: "Unsupported game kind" };
+
   // Load players
   const players = await db
     .select()

@@ -99,8 +99,11 @@ export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions =
   const app = new Hono<AuthEnv>();
   const storeOptions = options.store ? { store: options.store } : {};
   const legacyWerewolfGuard: import("hono").MiddlewareHandler<AuthEnv> = async (c, next) => {
-    const [game] = await db.select({ kind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, c.req.param("id")!));
+    const key = c.req.param("id")!;
+    const [game] = await db.select({ kind: schema.games.gameKind }).from(schema.games)
+      .where(or(eq(schema.games.id, key), eq(schema.games.slug, key)));
     if (game?.kind === "werewolf") return c.json({ error: "Use Werewolf production administration" }, 409);
+    if (game?.kind !== "influence") return c.json({ error: "Game not found" }, 404);
     await next();
   };
   app.use("/api/admin/games/:id/visual", legacyWerewolfGuard);

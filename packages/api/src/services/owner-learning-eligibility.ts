@@ -23,13 +23,14 @@ export interface OwnerLearningGameEligibilityCandidate {
   completionAt: string | null;
   agentProfileId: string | null;
   analyticalRevisionId: string | null;
-  gameKind: ReviewGameKind;
+  gameKind: typeof schema.games.$inferSelect.gameKind;
 }
 
 export const ownerLearningGameEligibilityPolicy = Object.freeze({
   version: OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION,
-  admits(candidate: OwnerLearningGameEligibilityCandidate): boolean {
-    return candidate.status === "completed"
+  admits<T extends OwnerLearningGameEligibilityCandidate>(candidate: T): candidate is T & { gameKind: ReviewGameKind } {
+    return (candidate.gameKind === "influence" || candidate.gameKind === "werewolf")
+      && candidate.status === "completed"
       && (candidate.gameKind === "werewolf" ? candidate.trackType === "custom" : candidate.trackType === "free")
       && candidate.completionAt != null
       && candidate.agentProfileId != null
@@ -319,14 +320,12 @@ export async function validateOwnerLearningSelection(
   )).limit(1))[0];
   if (!profile?.currentRevisionId) throw new OwnerLearningEligibilityError("profile_unavailable");
   const candidates = [...await loadOwnedEligibleSeatRows(db, input.ownerUserId, gameIds),
-    ...await loadOwnedWerewolfSeatRows(db, input.ownerUserId, gameIds)];
+    ...await loadOwnedWerewolfSeatRows(db, input.ownerUserId, gameIds)].filter(ownerLearningGameEligibilityPolicy.admits);
   const kinds = new Set(candidates.map(row => row.gameKind));
   if (kinds.size !== 1) throw new OwnerLearningEligibilityError("selection_unavailable");
   const gameKind = candidates[0]!.gameKind;
   const currentRevisionId = currentReviewIdentity(gameKind, profile)!;
-  const rows = candidates
-    .filter(ownerLearningGameEligibilityPolicy.admits)
-    .filter((row) =>
+  const rows = candidates.filter((row) =>
       row.agentProfileId === profile.id
       && belongsToCurrentStrategyFamily(row, currentRevisionId)
     );

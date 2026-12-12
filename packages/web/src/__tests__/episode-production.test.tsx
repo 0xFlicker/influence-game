@@ -47,10 +47,15 @@ test("shared library naming preserves drafts, queues exact reviewed IDs and reco
     }
     if (String(input).endsWith("/episode")) return failEpisodeRead ? new Response("Episode read unavailable", { status: 503 })
       : Response.json({ episode: { revision: 1, status: "ready" } });
-    return Response.json({ items: [game("influence", "influence", true), game("wolf", "werewolf", true), game("readonly", "werewolf", false)], nextCursor: null, skippedInvalidPauses: 0 });
+    return Response.json({ items: [
+      { gameKind: "puzzler", slug: "restricted" }, { gameKind: "future", slug: "unknown" },
+      game("influence", "influence", true), game("wolf", "werewolf", true), game("readonly", "werewolf", false),
+    ], nextCursor: null, skippedInvalidPauses: 0 });
   }, { preconnect: originalFetch.preconnect }) as typeof fetch;
   const view = render(<ProductionLibrary />, { wrapper: adminTestWrapper() });
   await waitFor(() => expect(view.getByRole("checkbox", { name: "Select wolf-slug" })).toBeTruthy());
+  expect(view.queryByText("restricted")).toBeNull();
+  expect(view.queryByText("unknown")).toBeNull();
   expect(view.queryByRole("checkbox", { name: "Select readonly-slug" })).toBeNull(); expect(writes).toHaveLength(0);
   fireEvent.click(view.getByRole("checkbox", { name: "Select influence-slug" }));
   fireEvent.click(view.getByRole("checkbox", { name: "Select wolf-slug" }));

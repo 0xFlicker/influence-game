@@ -1,3 +1,4 @@
+import { ordinaryGameFilter } from "./game-visibility";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { hasProductionRole } from "../db/rbac.js";
@@ -59,6 +60,7 @@ export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibr
     createdAt: games.createdAt, hiddenAt: games.hiddenAt, playerCount: games.maxPlayers,
     title: episodes.title, namingStatus: episodes.status, needsAttention })
     .from(games).leftJoin(episodes, eq(episodes.gameId, games.id)).where(and(
+      ordinaryGameFilter(),
       query.id && access.permissions.includes("view_admin")
         ? or(inArray(games.status, ["completed", "suspended"]),eq(games.gameKind,"influence"))
         : inArray(games.status, ["completed", "suspended"]),

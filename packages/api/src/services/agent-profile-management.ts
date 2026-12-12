@@ -1,3 +1,4 @@
+import { ordinaryGameFilter } from "./game-visibility.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { recordAgentCreated, recordAgentReady } from "./campaign-conversions.js";
 import { parseAgentEntryIntent, saveAgentEntryIntent } from "./agent-entry-intents.js";
@@ -1025,6 +1026,7 @@ export async function findWaitingFollowerGames(
   }).from(schema.gamePlayers)
     .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
     .where(and(
+      ordinaryGameFilter(),
       eq(schema.gamePlayers.agentProfileId, agentProfileId),
       eq(schema.games.status, "waiting"),
     ))
@@ -1294,6 +1296,7 @@ async function loadAgentSerializationContext(
     .from(schema.gamePlayers)
     .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
     .where(and(
+      ordinaryGameFilter(),
       eq(schema.gamePlayers.userId, userId),
       inArray(schema.gamePlayers.agentProfileId, profileIds),
       inArray(schema.games.status, ["waiting", "in_progress", "suspended"]),
@@ -1586,9 +1589,9 @@ function clampLimit(value: number | undefined, fallback: number, max: number): n
 export async function describeAgentMutationReceipt(tx:DatabaseExecutor,profile:AgentProfileRow,revision:EnsuredAgentRevision,references?:AgentMutationWaitingSeatReference[]):Promise<AgentMutationReceipt>{
  const [standing,frozen]=await Promise.all([
   tx.select({id:schema.freeGameQueue.id}).from(schema.freeGameQueue).where(eq(schema.freeGameQueue.agentProfileId,profile.id)).limit(1),
-  tx.select({count:sql<number>`count(*)::int`}).from(schema.gamePlayers).innerJoin(schema.games,eq(schema.games.id,schema.gamePlayers.gameId)).where(and(eq(schema.gamePlayers.agentProfileId,profile.id),inArray(schema.games.status,["in_progress","suspended"]))),
+  tx.select({count:sql<number>`count(*)::int`}).from(schema.gamePlayers).innerJoin(schema.games,eq(schema.games.id,schema.gamePlayers.gameId)).where(and(ordinaryGameFilter(),eq(schema.gamePlayers.agentProfileId,profile.id),inArray(schema.games.status,["in_progress","suspended"]))),
  ]);
- const rows=references??(await tx.select({gameId:schema.games.id,slug:schema.games.slug,effectiveRevisionId:schema.gamePlayers.agentRevisionId}).from(schema.gamePlayers).innerJoin(schema.games,eq(schema.games.id,schema.gamePlayers.gameId)).where(and(eq(schema.gamePlayers.agentProfileId,profile.id),eq(schema.games.status,"waiting")))).map(row=>({...row,disposition:"already_current" as const}));
+ const rows=references??(await tx.select({gameId:schema.games.id,slug:schema.games.slug,effectiveRevisionId:schema.gamePlayers.agentRevisionId}).from(schema.gamePlayers).innerJoin(schema.games,eq(schema.games.id,schema.gamePlayers.gameId)).where(and(ordinaryGameFilter(),eq(schema.gamePlayers.agentProfileId,profile.id),eq(schema.games.status,"waiting")))).map(row=>({...row,disposition:"already_current" as const}));
  rows.sort((a,b)=>a.gameId.localeCompare(b.gameId));
  return {...emptyMutationReceipt(profile.id,revision,"updated"),dailyFree:standing.length?"preserved_follows_profile":"not_enrolled",frozenSeats:{unchanged:frozen[0]?.count??0},waitingSeats:{total:rows.length,reconciled:rows.filter(row=>row.disposition==="reconciled").length,alreadyCurrent:rows.filter(row=>row.disposition==="already_current").length,crossedFreeze:rows.filter(row=>row.disposition==="crossed_freeze").length,...boundAgentMutationWaitingSeatReferences(rows)}};
 }

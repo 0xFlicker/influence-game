@@ -9,11 +9,11 @@ import {readJson,loadPayloads} from "./payload-storage.js";
 import {validateProductionSelection} from "./production-export-selection.js";
 import {readAudioPublication,readPublishedAudioBytes} from "./audio-publication.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "./werewolf-production-source.js";
-import {createRenderJob,queueRenderJob,renderJobView,RenderJobError} from "./render-jobs.js";
+import {createRenderJob,ordinaryRenderFilter,queueRenderJob,renderJobView,RenderJobError} from "./render-jobs.js";
 
 export const renderOrderHash=(value:unknown)=>createHash("sha256").update(stableProductionJson(value)).digest("hex");
 export async function findProductionRenderOrder(db:DrizzleDB,userId:string,requestKey:string,requestHash:string) {
-  const [row]=await db.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.requestedBy,userId),eq(schema.renderJobs.requestKey,requestKey)));
+  const [row]=await db.select().from(schema.renderJobs).where(and(ordinaryRenderFilter(db),eq(schema.renderJobs.requestedBy,userId),eq(schema.renderJobs.requestKey,requestKey)));
   if(!row)return null;
   const input=await readJson(row.input);
   if(!("preparation" in input)||input.preparation.requestHash!==requestHash)throw new RenderJobError("Idempotency key already used for a different render");

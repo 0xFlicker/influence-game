@@ -3,6 +3,7 @@ import { summarizeModelRouting, actorProviderManifest, assertCurrentGameModelRou
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import { lifecycleDefaultManifest, readModelLifecycle } from "./model-lifecycle-settings.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 
 export class GameModelRoutingError extends Error {
   constructor(message: string, public readonly status: 400 | 403 | 404 | 409 = 400) { super(message); }
@@ -66,7 +67,8 @@ export async function sealRosterModelRouting(tx: Tx, config: Record<string, unkn
 export async function readGameModelRouting(db: DrizzleDB, userId: string, gameId: string, update?: unknown) {
   if (!await userHasAnyRole(db, userId, ["admin", "sysop"])) throw new GameModelRoutingError("Game model settings require admin or sysop access", 403);
   return db.transaction(async tx => {
-    const [game] = await tx.select().from(schema.games).where(or(eq(schema.games.id, gameId), eq(schema.games.slug, gameId))).for("update");
+    const [game] = await tx.select().from(schema.games)
+      .where(and(ordinaryGameFilter(), or(eq(schema.games.id, gameId), eq(schema.games.slug, gameId)))).for("update");
     if (!game) throw new GameModelRoutingError("Game not found");
     const config = JSON.parse(game.config) as Record<string, unknown>;
     const seats = game.gameKind === "werewolf"

@@ -1,6 +1,7 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 
 export interface EvidenceAccessor {
   userId?: string;
@@ -104,7 +105,8 @@ async function readEvidenceManifestInternal(
   const row = (await db
     .select()
     .from(schema.gameEvidenceManifests)
-    .where(conditions))[0];
+    .where(and(conditions, inArray(schema.gameEvidenceManifests.gameId,
+      db.select({ id: schema.games.id }).from(schema.games).where(ordinaryGameFilter())))))[0];
 
   if (!row) {
     return { ok: false, status: "not_found", error: "Evidence manifest not found" };

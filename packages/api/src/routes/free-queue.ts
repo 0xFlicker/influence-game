@@ -157,7 +157,7 @@ export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOpt
         createdAt: schema.games.createdAt,
       })
       .from(schema.games)
-      .where(eq(schema.games.trackType, "free"))
+      .where(and(eq(schema.games.gameKind, "influence"), eq(schema.games.trackType, "free")))
       .orderBy(desc(schema.games.createdAt))
       .limit(1))[0];
 
@@ -317,6 +317,7 @@ export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOpt
       const existingDraw = (await tx.select({ id: schema.games.id, slug: schema.games.slug })
         .from(schema.games)
         .where(and(
+          eq(schema.games.gameKind, "influence"),
           eq(schema.games.trackType, "free"),
           eq(schema.games.freeDrawRequestKey, idempotencyKey),
         ))
@@ -332,6 +333,7 @@ export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOpt
       const waitingGame = (await tx.select({ id: schema.games.id, slug: schema.games.slug })
         .from(schema.games)
         .where(and(
+          eq(schema.games.gameKind, "influence"),
           eq(schema.games.trackType, "free"),
           eq(schema.games.status, "waiting"),
         ))
@@ -374,6 +376,7 @@ export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOpt
           eq(schema.gameCompletionSettlements.gameId, schema.games.id),
         )
         .where(and(
+          eq(schema.games.gameKind, "influence"),
           eq(schema.games.trackType, "free"),
           eq(schema.games.status, "suspended"),
           inArray(schema.gamePlayers.userId, pickedOwnerIds),
@@ -478,6 +481,7 @@ export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOpt
   app.post("/api/free-queue/start", requireServiceAuth(db), requirePermission("schedule_free_game"), async (c) => {
     const requestedGameId = c.req.query("gameId")?.trim();
     const gameConditions = [
+      eq(schema.games.gameKind, "influence"),
       eq(schema.games.trackType, "free"),
       eq(schema.games.status, "waiting"),
       ...(requestedGameId ? [eq(schema.games.id, requestedGameId)] : []),

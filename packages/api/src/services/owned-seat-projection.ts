@@ -1,3 +1,4 @@
+import { ordinaryGameFilter } from "./game-visibility.js";
 import { freezeChampionshipInfluenceRoster } from "./championship-game-roster.js";
 import { authorizedModelPreference } from "./game-model-routing.js";
 import { Hydrated } from "./payload-storage.js";
@@ -80,11 +81,12 @@ export async function lockRosterGamesInTransaction(
     SELECT id
     FROM games
     WHERE id IN (${sql.join(sortedIds.map((id) => sql`${id}`), sql`, `)})
+      AND ${ordinaryGameFilter()}
     ORDER BY id
     FOR UPDATE
   `);
   return tx.select().from(schema.games)
-    .where(inArray(schema.games.id, sortedIds))
+    .where(and(ordinaryGameFilter(), inArray(schema.games.id, sortedIds)))
     .orderBy(asc(schema.games.id));
 }
 
@@ -96,9 +98,9 @@ export async function lockWaitingGameForRosterWrite(
   tx: DrizzleTransaction,
   gameId: string,
 ): Promise<GameRow> {
-  await tx.execute(sql`SELECT id FROM games WHERE id = ${gameId} FOR UPDATE`);
+  await tx.execute(sql`SELECT id FROM games WHERE id = ${gameId} AND ${ordinaryGameFilter()} FOR UPDATE`);
   const game = (await tx.select().from(schema.games)
-    .where(eq(schema.games.id, gameId)).limit(1))[0];
+    .where(and(ordinaryGameFilter(), eq(schema.games.id, gameId))).limit(1))[0];
   if (!game) {
     throw projectionError("Game not found.", "rated_roster_invalid", "game_not_found");
   }
@@ -560,6 +562,7 @@ async function liveGameIdsForProfile(
     .from(schema.gamePlayers)
     .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
     .where(and(
+      ordinaryGameFilter(),
       eq(schema.gamePlayers.agentProfileId, profileId),
       inArray(schema.games.status, ["waiting", "in_progress", "suspended"]),
     ))

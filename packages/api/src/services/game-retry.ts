@@ -12,6 +12,7 @@ import { enqueueDiscordAnnouncement } from "./discord-announcement-jobs.js";
 import { purgeGameMemoryIndex } from "./game-memory-index.js";
 import { currentCaptureVersionFields, initialGameTranscriptStateValues } from "./transcript-capture.js";
 import { requestGameStart } from "./game-ownership.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import { queueEpisodeCopy } from "./episode-presentation.js";
 
 /** Remap only routing coordinates; never rewrite character text or consult mutable profiles. */
@@ -32,7 +33,7 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
     const [match] = await tx.select().from(schema.championshipMatches).where(eq(schema.championshipMatches.gameId, originalGameId));
     if (match) await tx.select().from(schema.championshipEvents).where(eq(schema.championshipEvents.id, match.eventId)).for("update");
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('influence.game-turn'), hashtext(${originalGameId}))`);
-    const [old] = await tx.select().from(schema.games).where(eq(schema.games.id, originalGameId)).for("update");
+    const [old] = await tx.select().from(schema.games).where(and(ordinaryGameFilter(), eq(schema.games.id, originalGameId))).for("update");
     if (!old) throw new ChampionshipError("Game not found", 404);
     const [existing] = await tx.select().from(schema.gameRetries).where(eq(schema.gameRetries.originalGameId, originalGameId));
     if (existing) return existing;
@@ -115,8 +116,9 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
     const [record] = await tx.insert(schema.gameRetries).values({ originalGameId, replacementGameId, actorId, createdAt: now }).returning();
     return record!;
   });
-  const [game] = await db.select().from(schema.games).where(eq(schema.games.id, replacement.replacementGameId));
-  if (game?.status === "waiting") {
+  const [game] = await db.select().from(schema.games).where(and(ordinaryGameFilter(), eq(schema.games.id, replacement.replacementGameId)));
+  if (!game) throw new ChampionshipError("Game not found", 404);
+  if (game.status === "waiting") {
     const started = await requestGameStart(db, game.id);
     if (!started.ok) throw new ChampionshipError(started.error, 409);
   }

@@ -1,4 +1,5 @@
-import { asc, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
@@ -122,9 +123,10 @@ export async function getGameWatchStateSummaryReadsByGameIds(
   if (gameIds.length === 0) return reads;
 
   const rows = await db
-    .select()
+    .select(getTableColumns(schema.gameWatchStateSummaries))
     .from(schema.gameWatchStateSummaries)
-    .where(inArray(schema.gameWatchStateSummaries.gameId, [...gameIds]));
+    .innerJoin(schema.games, eq(schema.games.id, schema.gameWatchStateSummaries.gameId))
+    .where(and(ordinaryGameFilter(), inArray(schema.gameWatchStateSummaries.gameId, [...gameIds])));
 
   for (const row of rows) {
     reads.set(row.gameId, readForRow(row));
@@ -177,16 +179,11 @@ export async function backfillGameWatchStateSummaries(
   db: DrizzleDB,
   options: { force?: boolean; limit?: number } = {},
 ): Promise<GameWatchStateSummaryBackfillResult> {
-  const gameRows = options.limit === undefined
-    ? await db
-      .select({ id: schema.games.id })
-      .from(schema.games)
-      .orderBy(asc(schema.games.createdAt), asc(schema.games.id))
-    : await db
-      .select({ id: schema.games.id })
-      .from(schema.games)
-      .orderBy(asc(schema.games.createdAt), asc(schema.games.id))
-      .limit(Math.max(0, options.limit));
+  const query = db.select({ id: schema.games.id })
+    .from(schema.games)
+    .where(ordinaryGameFilter())
+    .orderBy(asc(schema.games.createdAt), asc(schema.games.id));
+  const gameRows = options.limit === undefined ? await query : await query.limit(Math.max(0, options.limit));
   const existing = await getRawSummaryRowsByGameIds(db, gameRows.map((game) => game.id));
   const eventHeads = await getEventHeadSequencesByGameIds(db, gameRows.map((game) => game.id));
   const result: GameWatchStateSummaryBackfillResult = {

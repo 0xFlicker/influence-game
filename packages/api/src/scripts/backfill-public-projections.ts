@@ -3,7 +3,8 @@
  * collections, championships, leaderboard, award definitions, completed public
  * games (entries, UUID indexes, opening-cast Werewolf character pointers, and
  * cover visual artifact pointers), public agent images, voice samples, share
- * links, eligible public agents, and public players.
+ * links, eligible public agents, and public players. The games pass also
+ * invalidates completed entries and views for non-catalog game kinds.
  *
  * Usage:
  *   bun run packages/api/src/scripts/backfill-public-projections.ts
@@ -12,14 +13,14 @@
  *   bun run packages/api/src/scripts/backfill-public-projections.ts --limit=100
  */
 
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, not } from "drizzle-orm";
 import type { ProductionAudience } from "@influence/engine/production-moments";
 import { PLAYER_VOICES } from "@influence/engine/voice-catalog";
 import { voiceSampleId } from "../services/voice-samples.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
 import { createDB, schema, type DrizzleDB } from "../db/index.js";
 import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
-import { publicGameFilter } from "../services/game-visibility.js";
+import { ordinaryGameFilter, publicGameFilter } from "../services/game-visibility.js";
 import { readEpisodeCast, readEpisodePresentations, readEpisodePreview } from "../services/episode-presentation.js";
 import { getGameWatchReplayFrames } from "../services/game-watch-state.js";
 import { readGamePresentation } from "../services/game-presentation.js";
@@ -75,6 +76,7 @@ import {
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import {
+  purgeCompletedGameViewProjections,
   withGameProjectionLock,
   writeCompletedGameIdIndexToStore,
 } from "../services/public-game-projections.js";
@@ -139,6 +141,7 @@ export interface BackfillPublicProjectionsSummary {
   core: { updatedKeys: number; deletedKeys: number };
   games: {
     examined: number;
+    restricted: number;
     entriesWritten: number;
     detailsWritten: number;
     resultsWritten: number;
@@ -196,6 +199,7 @@ export async function runBackfillPublicProjections(
     core: { updatedKeys: 0, deletedKeys: 0 },
     games: {
       examined: 0,
+      restricted: 0,
       entriesWritten: 0,
       detailsWritten: 0,
       resultsWritten: 0,
@@ -244,6 +248,22 @@ export async function runBackfillPublicProjections(
 
   // 2. Completed public games: entry cards + UUID index + settled public views & media pointers
   if (sections.has("games")) {
+    // A former public writer may already have cached these rows. Purge by
+    // canonical ID and slug even when the old pointer is no longer readable.
+    const restrictedQuery = db
+      .select({ id: schema.games.id, slug: schema.games.slug })
+      .from(schema.games)
+      .where(not(ordinaryGameFilter()))
+      .orderBy(asc(schema.games.id));
+    const restricted = options.limit ? await restrictedQuery.limit(options.limit) : await restrictedQuery;
+    summary.games.restricted = restricted.length;
+    if (!dryRun) {
+      for (const game of restricted) {
+        await withGameProjectionLock(db, game.id, () =>
+          purgeCompletedGameViewProjections(store, { gameId: game.id, gameSlug: game.slug, includeEntry: true }),
+        );
+      }
+    }
     const query = db
       .select()
       .from(schema.games)
@@ -905,7 +925,7 @@ export async function runBackfillPublicProjections(
       for (const link of links) {
         try {
           const result = await readPublicShareLinkProjection(db, link.code, storeOptions);
-          if (result) summary.shares.warmed += 1;
+          if (result.link) summary.shares.warmed += 1;
         } catch (error) {
           summary.shares.failed += 1;
           console.warn(`[backfill-public-projections] Share link ${link.code} failed:`, error);

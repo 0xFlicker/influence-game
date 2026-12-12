@@ -1,3 +1,4 @@
+import { ordinaryGameFilter } from "../services/game-visibility";
 import { loadPayloads } from "../services/payload-storage.js";
 import { isVisualFallbackImageModelId, isVisualFallbackTrigger, isVisualImageModelId } from "@influence/engine/visual-mode";
 import { readWerewolfVisualPause, queueWerewolfFormRepair } from "../services/werewolf-visual-policy.js";
@@ -51,6 +52,12 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
   });
   // Discovery is deliberately separate; every existing detail or paid command remains producer-only.
   app.use(`${root}/*`, producer);
+  app.use(`${root}/games/:id/visual/*`, async (c, next) => {
+    const [game] = await db.select({ id: schema.games.id }).from(schema.games)
+      .where(and(ordinaryGameFilter(), eq(schema.games.id, c.req.param("id")!)));
+    if (!game) return c.json({ error: "Production game not found" }, 404);
+    await next();
+  });
   app.get(`${root}/games/:id/visual`, async c => c.json(await readReplayVisualProduction(db, c.req.param("id"))));
   app.post(`${root}/games/:id/visual/control`, requirePermission("start_game"), async c => {
     let body: unknown;

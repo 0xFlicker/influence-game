@@ -1,7 +1,8 @@
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { gameHref } from "@influence/engine/game-links";
+import { isOrdinaryGameKind, type HouseGameKind } from "@influence/engine/game-availability";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
+import { isViewerGame, ordinaryGameFilter, publicGameFilter } from "./game-visibility.js";
 import { resolveSubjectGameAccessClaims } from "./match-access-context.js";
 
 export type HouseReadDB = Pick<DrizzleDB, "select">;
@@ -28,15 +29,15 @@ export class HouseInspectionError extends Error {
 export async function resolveHouseSpectatorGame(
   db: HouseReadDB,
   idOrSlug: string,
-): Promise<HouseGame> {
+): Promise<HouseGame & { gameKind: HouseGameKind }> {
   const [game] = await db
     .select()
     .from(schema.games)
-    .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+    .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))))
     .limit(1);
-  if (!game || !isViewerGame(game))
+  if (!game || !isOrdinaryGameKind(game.gameKind) || !isViewerGame(game))
     throw new HouseInspectionError("not_accessible", "Game is unavailable");
-  return game;
+  return { ...game, gameKind: game.gameKind };
 }
 export function normalizeGameTitle(title?: string | null): string | undefined {
   if (typeof title !== "string") return undefined;
@@ -67,6 +68,8 @@ export function houseGameIdentity(
   game: Pick<HouseGame, "id" | "slug" | "gameKind" | "status" | "createdAt">,
   title?: string | null,
 ) {
+  if (!isOrdinaryGameKind(game.gameKind))
+    throw new HouseInspectionError("not_accessible", "Game is unavailable");
   const normalizedTitle = normalizeGameTitle(title);
   return {
     id: game.id,
@@ -117,7 +120,7 @@ export async function listHouseGames(
   db: HouseReadDB,
   input: {
     collection?: HouseCollection;
-    gameKind?: HouseGame["gameKind"];
+    gameKind?: HouseGameKind;
     limit?: number;
   },
   access: { userId: string; producer: boolean },
@@ -139,24 +142,22 @@ export async function listHouseGames(
     );
   const owned =
     collection === "mine" ? await houseOwnedGameIds(db, access.userId) : null;
-  const rows = await db
+  const query = db
     .select()
     .from(schema.games)
     .where(
       and(
+        collection === "public" ? publicGameFilter() : ordinaryGameFilter(),
+        owned ? inArray(schema.games.id, [...owned]) : undefined,
         input.gameKind ? eq(schema.games.gameKind, input.gameKind) : undefined,
       ),
     )
     .orderBy(desc(schema.games.createdAt), desc(schema.games.id));
-  const selected = rows
-    .filter((game) => {
-      if (collection === "producer") return true;
-      if (!isViewerGame(game)) return false;
-      return collection === "mine"
-        ? owned!.has(game.id)
-        : storedGameVisibility(game.config) === "public";
-    })
-    .slice(0, input.limit ?? 20);
+  // Owner visibility includes Unlisted and still excludes hidden or malformed rows.
+  const limit = input.limit ?? 20;
+  const selected = collection === "mine"
+    ? (await query).filter(isViewerGame).slice(0, limit)
+    : await query.limit(limit);
   const titles = await readHouseGameTitles(
     db,
     selected.map((game) => game.id),

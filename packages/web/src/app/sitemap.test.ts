@@ -14,6 +14,8 @@ function mockSitemapEndpoints(options: {
     schemaVersion: 1,
     generatedAt: "2026-11-29T13:00:00.000Z",
     trailers: [
+      { slug: "restricted", gameKind: "puzzler" },
+      { slug: "unsupported", gameKind: "future" },
       {
         slug: "video & slug",
         gameKind: "influence",
@@ -98,6 +100,7 @@ describe("sitemap", () => {
     expect(urls).toContain("https://thehouse.game/games/video%20%26%20slug");
     expect(urls).toContain("https://thehouse.game/games/lanterns-and-lies");
     expect(urls.some((url) => url.endsWith("/trailer"))).toBe(false);
+    expect(urls.some(url => url.includes("puzzler") || url.endsWith("/restricted") || url.endsWith("/unsupported"))).toBe(false);
 
     const influenceEntry = entries.find((entry) => entry.url === "https://thehouse.game/games/video%20%26%20slug");
     expect(influenceEntry?.videos).toEqual([{

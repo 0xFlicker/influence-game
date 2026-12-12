@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { decodeRenderInput, type RenderInput } from "@influence/engine/render-job";
 import { stableProductionJson } from "@influence/engine/production-moments/export";
@@ -10,6 +10,7 @@ import { claimPostgameMedia } from "./postgame-media-worker.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { postgameMediaPublicArtifactLocations, postgameMediaPublicStorageIdentity } from "./postgame-media-uploads.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 type JobDB=Pick<DrizzleDB,"select"|"insert"|"update">;
 
 export class RenderJobError extends Error {
@@ -31,8 +32,12 @@ export function renderExecutionToken(id:string,executionId:string) {
   return createHmac("sha256",secret).update(`render/v1/${id}/${executionId}`).digest("hex");
 }
 export const inputKey=(id:string,path:string)=>`renders/v1/${id}/inputs/${path}`;
+/** Studio export and trailer jobs only accept the ordinary game kinds. */
+export function ordinaryRenderFilter(db: Pick<DrizzleDB, "select">) {
+  return inArray(schema.renderJobs.gameId, db.select({ id: schema.games.id }).from(schema.games).where(ordinaryGameFilter()));
+}
 export async function renderJob(db:DrizzleDB,id:string) {
-  const [row]=await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.id,id));
+  const [row]=await db.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id,id),ordinaryRenderFilter(db)));
   if(!row) throw new RenderJobError("Render job not found",404);
   return row;
 }
@@ -45,6 +50,8 @@ export async function createRenderJob(db:JobDB,args:{gameId:string;userId:string
   if(!/^[A-Za-z0-9._:-]{1,128}$/.test(args.requestKey) || !/^sha256:[a-f0-9]{64}$/.test(args.rendererDigest)) throw new RenderJobError("Invalid render request identity",400);
   const input=decodeRenderInput(args.input);
   if(input.workload==="trailer"&&input.gameId!==args.gameId)throw new RenderJobError("Trailer game identity mismatch",400);
+  const [game]=await db.select({id:schema.games.id}).from(schema.games).where(and(eq(schema.games.id,args.gameId),ordinaryGameFilter()));
+  if(!game)throw new RenderJobError("Render game not found",404);
   const requestHash=hash(stableProductionJson({gameId:args.gameId,input:"preparation" in input ? {requestHash:input.preparation.requestHash}:input,rendererDigest:args.rendererDigest}));
   const existing=await db.select().from(schema.renderJobs).where(and(args.userId===null?isNull(schema.renderJobs.requestedBy):eq(schema.renderJobs.requestedBy,args.userId),eq(schema.renderJobs.requestKey,args.requestKey)));
   if(existing[0]) {if(existing[0].requestHash!==requestHash) throw new RenderJobError("Idempotency key already used for a different render");return existing[0];}
@@ -81,7 +88,7 @@ export async function claimRenderJob(db:DrizzleDB,id:string,workerId:string,rend
   if(!/^[A-Za-z0-9._:-]{1,200}$/.test(workerId)) throw new RenderJobError("Invalid worker identity",400);
   const token=randomBytes(32).toString("hex");
   const [row]=await db.update(schema.renderJobs).set({state:"rendering",workerId,leaseHash:hash(token),leaseExpiresAt:leaseEnd(),
-    attempt:sql`${schema.renderJobs.attempt}+1`,updatedAt:time()}).where(and(eq(schema.renderJobs.id,id),
+    attempt:sql`${schema.renderJobs.attempt}+1`,updatedAt:time()}).where(and(eq(schema.renderJobs.id,id),ordinaryRenderFilter(db),
     eq(schema.renderJobs.state,"queued"),eq(schema.renderJobs.executionId,executionId),eq(schema.renderJobs.rendererDigest,rendererDigest))).returning();
   if(!row) throw new RenderJobError("Execution is not claimable");
   const input:RenderInput=await readJson(row.input);
@@ -146,7 +153,7 @@ export async function verifyPendingRenders(db:DrizzleDB) {
 export async function cancelRenderJob(db:DrizzleDB,id:string) {
   let invalidatedGameId: string | null = null;
   await db.transaction(async tx=> {
-    const [row]=await tx.select().from(schema.renderJobs).where(eq(schema.renderJobs.id,id)).for("update");
+    const [row]=await tx.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id,id),ordinaryRenderFilter(tx))).for("update");
     if(!row||["succeeded","failed","cancelled"].includes(row.state))return;
     if(row.workload==="trailer") {
       if(row.sourceRenderVersion===null)throw new RenderJobError("Trailer source identity is unavailable");

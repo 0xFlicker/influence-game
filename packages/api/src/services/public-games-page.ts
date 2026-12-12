@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 
+import type { HouseGameKind } from "@influence/engine/game-availability";
+
 export interface PublicGamesFilter {
-  kind: "all" | "influence" | "werewolf";
+  kind: "all" | HouseGameKind;
   status: "all" | "waiting" | "in_progress" | "suspended" | "completed" | "cancelled" | "nonwaiting";
   collection: "all" | "public" | "season";
   season: string | null;

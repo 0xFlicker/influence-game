@@ -1,4 +1,5 @@
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { parseGameVisibility } from "@influence/engine/game-visibility";
 import { schema, type DrizzleDB } from "../db/index.js";
 
@@ -9,19 +10,24 @@ export function storedGameVisibility(config: string) {
 }
 
 /** Unsupported stored data stays inaccessible, including to ordinary operator viewing. */
-export function isViewerGame(game: { id: string; config: string; hiddenAt?: string | null } | undefined): boolean {
-  if (!game || game.hiddenAt) return false;
+export function isViewerGame(game: { id: string; gameKind: string; config: string; hiddenAt?: string | null } | undefined): boolean {
+  if (!game || !isOrdinaryGameKind(game.gameKind) || game.hiddenAt) return false;
   try { storedGameVisibility(game.config); return true; }
   catch (error) { console.error(`[game-visibility] Invalid configuration for ${game.id}:`, error instanceof Error ? error.message : error); return false; }
 }
 
-/** Apply before limits/counts. Explicit null is invalid; only an absent field defaults. */
+/** Apply before limits, counts and cursors, including for unlisted and Producer lists. */
+export function ordinaryGameFilter() {
+  return inArray(schema.games.gameKind, ["influence", "werewolf"]);
+}
+
 export function publicGameFilter() {
-  return and(isNull(schema.games.hiddenAt), sql`jsonb_typeof(${schema.games.config}::jsonb) = 'object' AND (NOT (${schema.games.config}::jsonb ? 'visibility') OR ${schema.games.config}::jsonb->'visibility' = '"public"'::jsonb)`);
+  const { config, hiddenAt } = schema.games;
+  return and(ordinaryGameFilter(), isNull(hiddenAt), sql`public.public_game_is_public(${config})`);
 }
 
 export async function viewerGameAvailable(db: DrizzleDB, id: string): Promise<boolean> {
-  const [game] = await db.select({ id: schema.games.id, config: schema.games.config, hiddenAt: schema.games.hiddenAt }).from(schema.games)
+  const [game] = await db.select({ id: schema.games.id, gameKind: schema.games.gameKind, config: schema.games.config, hiddenAt: schema.games.hiddenAt }).from(schema.games)
     .where(or(eq(schema.games.id, id), eq(schema.games.slug, id)));
   return isViewerGame(game);
 }

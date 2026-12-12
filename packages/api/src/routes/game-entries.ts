@@ -25,6 +25,7 @@ export async function renderGameCardPortraitPng(
   player: { id: string; name: string; avatarUrl: string | null; personaKey: string | null },
   kind: "portrait" | "cutout",
 ): Promise<Buffer | null> {
+  if (game.gameKind !== "influence" && game.gameKind !== "werewolf") return null;
   if (kind === "portrait" && !player.avatarUrl && (game.gameKind !== "werewolf" || game.status === "waiting")) {
     return null;
   }

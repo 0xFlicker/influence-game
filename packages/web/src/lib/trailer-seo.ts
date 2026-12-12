@@ -1,4 +1,5 @@
 import type { PublicPostgameTrailerIndexEntry, ReadyPostgameMediaResponse } from "./api";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 
 const GENERIC_TRAILER_TITLES = new Set([
   "house highlights",
@@ -237,18 +238,20 @@ export function validateSitemapTrailerEntries(
     || !("schemaVersion" in value)
     || (value as { schemaVersion?: unknown }).schemaVersion !== 1
     || !("trailers" in value)
-    || !Array.isArray((value as { trailers?: unknown }).trailers)
+    || !Array.isArray(value.trailers)
   ) {
     throw new Error("Invalid public postgame trailer response for sitemap");
   }
 
-  return (value as { trailers: unknown[] }).trailers.map((raw) => {
+  const trailers: PublicPostgameTrailerIndexEntry[] = [];
+  for (const raw of value.trailers) {
     const entry = raw as Partial<PublicPostgameTrailerIndexEntry> | null;
+    if (typeof entry?.gameKind === "string" && !isOrdinaryGameKind(entry.gameKind)) continue;
     if (
       !entry
       || typeof entry.slug !== "string"
       || !entry.slug.trim()
-      || (entry.gameKind !== "influence" && entry.gameKind !== "werewolf")
+      || !entry.gameKind
       || typeof entry.gameTitle !== "string"
       || !entry.gameTitle.trim()
       || entry.media?.status !== "ready"
@@ -270,6 +273,7 @@ export function validateSitemapTrailerEntries(
     ) {
       throw new Error("Invalid published trailer content type for sitemap");
     }
-    return entry as PublicPostgameTrailerIndexEntry;
-  });
+    trailers.push(entry as PublicPostgameTrailerIndexEntry);
+  }
+  return trailers;
 }

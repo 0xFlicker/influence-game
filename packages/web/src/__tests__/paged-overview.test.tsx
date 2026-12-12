@@ -31,7 +31,13 @@ test("overview snapshot hydrates all shelves in one zero-DB read without per-she
         generatedAt: "2026-12-06T00:00:00.000Z",
         seasons: [activeSeason],
         pages: {
-          "status=waiting&category=all&limit=8&kind=all&collection=all": { items: [wolf("open-w", "waiting")], nextCursor: null },
+          "status=waiting&category=all&limit=8&kind=all&collection=all": { items: [
+            { kind: "future", game: { id: "unknown" } },
+            { kind: "puzzler", game: { id: "restricted" } },
+            { kind: "influence", game: { id: "mismatched", gameKind: "puzzler" } },
+            wolf("open-w", "waiting"),
+          ], nextCursor: null },
+          "status=nonwaiting&category=all&limit=8&kind=puzzler&collection=all": { items: [], nextCursor: null },
           "status=nonwaiting&category=all&limit=8&kind=influence&collection=season&season=s1": { items: [house("season-1", "completed", "s1")], nextCursor: null },
           "status=nonwaiting&category=all&limit=8&kind=werewolf&collection=all": { items: [wolf("wolf-1", "completed")], nextCursor: null },
           "status=nonwaiting&category=all&limit=8&kind=influence&collection=all&excludeSeason=s1": { items: [house("house-1", "completed")], nextCursor: null },
@@ -46,8 +52,9 @@ test("overview snapshot hydrates all shelves in one zero-DB read without per-she
   expect(element.props.initialSeasons).toEqual([activeSeason]);
   const pages = element.props.initialOverview as Record<string, Promise<{ items: unknown[] } | undefined>>;
   expect(Object.keys(pages)).toHaveLength(4);
+  expect(Object.keys(pages).some(key => key.includes("puzzler"))).toBe(false);
   const firstPage = await Object.values(pages)[0];
-  expect(firstPage?.items).toHaveLength(1);
+  expect(firstPage?.items).toEqual([wolf("open-w", "waiting")]);
 });
 
 test("independent shelf reads start before seasons when overview snapshot is unavailable", async () => {

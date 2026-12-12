@@ -59,7 +59,7 @@ export type CompletedSeasonReceiptsProjection =
 
 export async function buildCompletedSeasonReceiptsProjection(
   db: DrizzleDB,
-  game: Pick<typeof schema.games.$inferSelect, "id" | "config" | "hiddenAt" | "seasonId">,
+  game: Pick<typeof schema.games.$inferSelect, "id" | "gameKind" | "config" | "hiddenAt" | "seasonId">,
 ): Promise<{ payload: CompletedSeasonReceiptsProjection; shouldCache: boolean }> {
   if (!game.seasonId) {
     return { payload: null, shouldCache: true };
