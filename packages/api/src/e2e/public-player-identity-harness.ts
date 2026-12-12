@@ -59,6 +59,7 @@ async function main(): Promise<void> {
       databaseUrl,
       jwtSecret: JWT_SECRET,
       publicIdentityLaunchCutoff: LAUNCH_CUTOFF,
+      allowDeterministicPublicIdentityModeration: true,
       signal: signals.signal,
     });
     if (signals.requested()) return;

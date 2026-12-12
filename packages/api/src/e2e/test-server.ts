@@ -39,6 +39,8 @@ export interface StartTestServersOptions {
   jwtSecret?: string;
   /** Frozen identity-onboarding cutoff shared by every test producer. */
   publicIdentityLaunchCutoff?: string;
+  /** Preload an isolated allow-all public-identity moderation double for provider-free browser suites. */
+  allowDeterministicPublicIdentityModeration?: boolean;
   /** Skip starting the web server (useful for API-only tests) */
   skipWeb?: boolean;
   /** Root directory for bounded service logs, usually uploaded only on failure. */
@@ -116,8 +118,18 @@ export async function startTestServers(
     CORS_ORIGINS: webPort ? `http://localhost:${webPort}` : "",
   };
 
+  const apiArgs = [
+    "bun",
+    "run",
+    "--preload",
+    "./src/e2e/payload-store-preload.ts",
+    ...(opts.allowDeterministicPublicIdentityModeration
+      ? ["--preload", "./src/e2e/public-identity-moderation-preload.ts"]
+      : []),
+    "src/index.ts",
+  ];
   const apiProcess = Bun.spawn(
-    ["bun", "run", "--preload", "./src/e2e/payload-store-preload.ts", "src/index.ts"],
+    apiArgs,
     {
       cwd: path.join(WORKSPACE_ROOT, "packages/api"),
       env: apiEnv,
