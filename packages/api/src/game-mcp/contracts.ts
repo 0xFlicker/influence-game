@@ -608,7 +608,7 @@ const ownerLearningReviewSchema = closedObject(
     ownerRetriesRemaining: { type: "number", enum: [0, 1] },
     logicalCallCount: { type: "number" },
     diveCount: { type: "number" },
-    liveThemes: { type: "array", items: { type: "string" } },
+    liveThemes: { type: "array", items: ownerLearningGeneratedTextSchema },
     applyDisposition: {
       type: "string",
       enum: ["not_ready", "awaiting_owner", "submitted", "available", "applied", "manual_update", "declined", "no_change", "failed", "superseded", "unavailable"],

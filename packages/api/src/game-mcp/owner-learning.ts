@@ -196,6 +196,7 @@ export class OwnerLearningMcpAdapter {
 export function toOwnerLearningMcpReview(review: OwnerLearningReviewDTO) {
   return {
     ...review,
+    liveThemes: (review.liveThemes ?? []).map(generatedText),
     evidence: {
       ...review.evidence,
       games: review.evidence.games.map((game) => ({

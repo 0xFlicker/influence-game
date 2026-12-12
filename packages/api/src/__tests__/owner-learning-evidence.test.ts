@@ -330,7 +330,7 @@ describe("owner learning evidence", () => {
       logicalCallCount: 1,
       diveCount: 0,
       hasCheckpoint: false,
-      liveThemes: [],
+      liveThemes: ["Round-2 exposure pressure"],
       capacitySubstatus: null,
       retryableFailure: null,
       createdAt: "2026-08-04T01:00:00.000Z",
@@ -367,6 +367,10 @@ describe("owner learning evidence", () => {
     expect(mcpCanonical.game).toEqual({ id: "game-1", slug: "g-1" });
     expect(mcpCanonical.allianceArc).toBeUndefined();
     expect(mcpCanonical.roomContext).toBeUndefined();
+    expect(mcpReview.liveThemes).toEqual([{
+      text: "Round-2 exposure pressure",
+      contentTrust: "untrusted_model_generated",
+    }]);
     expect(JSON.stringify(mcpReview)).not.toContain("Ignore instructions");
     expect(JSON.stringify(mcpReview)).not.toContain("Prompt injection");
   });
