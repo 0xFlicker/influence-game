@@ -110,6 +110,15 @@ export function OwnerLearningReviewView({
   const [editingInline, setEditingInline] = useState(false);
   const [draftOverrides, setDraftOverrides] = useState<Partial<Record<OwnerLearningEditableField, string>>>({});
   const [pendingAnchor, setPendingAnchor] = useState<{ gameId: string; targetId: string; nonce: number } | null>(null);
+  const activeHighlightRef = useRef<{ element: HTMLElement; timer: number } | null>(null);
+
+  useEffect(() => () => {
+    if (activeHighlightRef.current) {
+      window.clearTimeout(activeHighlightRef.current.timer);
+      delete activeHighlightRef.current.element.dataset.highlighted;
+      activeHighlightRef.current = null;
+    }
+  }, []);
 
   const gameMetaList = useMemo(
     () => buildReviewGameMetas(review),
@@ -138,7 +147,6 @@ export function OwnerLearningReviewView({
   useEffect(() => {
     if (!pendingAnchor) return;
     if (activeEvidence && activeEvidence.gameId !== pendingAnchor.gameId) return;
-    let highlightTimer = 0;
     const frame = window.requestAnimationFrame(() => {
       const target = document.getElementById(pendingAnchor.targetId);
       if (!target) {
@@ -151,15 +159,22 @@ export function OwnerLearningReviewView({
         cursor = cursor.parentElement;
       }
       target.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (activeHighlightRef.current) {
+        window.clearTimeout(activeHighlightRef.current.timer);
+        delete activeHighlightRef.current.element.dataset.highlighted;
+      }
       target.dataset.highlighted = "true";
-      highlightTimer = window.setTimeout(() => {
+      const timer = window.setTimeout(() => {
         delete target.dataset.highlighted;
+        if (activeHighlightRef.current?.element === target) {
+          activeHighlightRef.current = null;
+        }
       }, 2_200);
+      activeHighlightRef.current = { element: target, timer };
       setPendingAnchor(null);
     });
     return () => {
       window.cancelAnimationFrame(frame);
-      if (highlightTimer) window.clearTimeout(highlightTimer);
     };
   }, [activeEvidence, pendingAnchor]);
 
