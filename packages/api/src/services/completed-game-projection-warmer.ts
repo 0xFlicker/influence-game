@@ -11,6 +11,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { ProductionAudience } from "@influence/engine/production-moments";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { isCompletedGameAudioSettled } from "./audio-frontier.js";
+import { readCharacterArtwork } from "./character-art.js";
 import {
   readEpisodeCast,
   readEpisodePresentations,
@@ -1084,6 +1085,37 @@ export async function warmIdlePublicNonCompletedGameProjections(
   const openingCast = gameCast.slice(0, 4);
   let cardPortraitMapWritten = false;
   if (openingCast.length > 0) {
+    const openingCastById = new Map(openingCast.map((member) => [member.id, member]));
+    const openingIds = openingCast.map((member) => member.id);
+    const [originalSeatRows, originalInfluenceArt] = game.gameKind === "influence"
+      ? await Promise.all([
+          db
+            .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
+            .from(schema.gamePlayers)
+            .where(
+              and(
+                eq(schema.gamePlayers.gameId, game.id),
+                inArray(schema.gamePlayers.id, openingIds),
+              ),
+            ),
+          readCharacterArtwork(db, game.id),
+        ])
+      : [[], []];
+    const originalSeatPersonaById = new Map(originalSeatRows.map((row) => [row.id, row.persona]));
+    const artSignature = (item: (typeof originalInfluenceArt)[number] | undefined): string =>
+      item
+        ? JSON.stringify({
+            sourceArtifactId: item.sourceArtifactId ?? null,
+            fullBodyReferenceUrl: item.fullBodyReferenceUrl ?? null,
+            headRectangle: item.headRectangle ?? null,
+            headSourceHash: item.headPosition?.sourceHash ?? null,
+            headConfirmed: Boolean(item.headPosition?.confirmation),
+          })
+        : "";
+    const originalArtSigById = new Map(
+      originalInfluenceArt.map((item) => [item.id, artSignature(item)]),
+    );
+
     const existingEnvelope = await readPublicNonCompletedCardPortraitsFromStore<
       Record<string, StoredPayload<Buffer> | null>
     >(store, game.slug);
@@ -1107,23 +1139,75 @@ export async function warmIdlePublicNonCompletedGameProjections(
         store,
         game,
         async (existing, tx) => {
+          const [freshGame] = await tx
+            .select({
+              id: schema.games.id,
+              slug: schema.games.slug,
+              seasonId: schema.games.seasonId,
+              gameKind: schema.games.gameKind,
+              status: schema.games.status,
+            })
+            .from(schema.games)
+            .where(eq(schema.games.id, game.id))
+            .limit(1);
+          if (!freshGame || freshGame.status !== game.status) {
+            return null;
+          }
           let changed = false;
           const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
-          let freshCastById: Map<string, (typeof openingCast)[number]> | null = null;
+          const freshCast = ((await readEpisodeCast(tx, [freshGame])).get(game.id) ?? []).slice(0, 4);
+          const freshCastById = new Map(freshCast.map((member) => [member.id, member]));
+          const hasCutoutEntry = Object.keys(nextEntries).some((key) => key.startsWith("cutout:"));
+          const [freshSeatRows, freshInfluenceArt] =
+            hasCutoutEntry && game.gameKind === "influence"
+              ? await Promise.all([
+                  tx
+                    .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
+                    .from(schema.gamePlayers)
+                    .where(
+                      and(
+                        eq(schema.gamePlayers.gameId, game.id),
+                        inArray(schema.gamePlayers.id, openingIds),
+                      ),
+                    ),
+                  readCharacterArtwork(tx, game.id),
+                ])
+              : [[], []];
+          const freshSeatPersonaById = new Map(freshSeatRows.map((row) => [row.id, row.persona]));
+          const freshArtSigById = new Map(
+            freshInfluenceArt.map((item) => [item.id, artSignature(item)]),
+          );
+
           for (const [key, value] of Object.entries(nextEntries)) {
             if (Object.hasOwn(merged, key)) {
               if (merged[key] !== null || value === null) continue;
             }
-            if (value === null) {
-              const sep = key.indexOf(":");
-              const kind = key.slice(0, sep) as "portrait" | "cutout";
-              const memberId = key.slice(sep + 1);
-              if (!freshCastById) {
-                const cast = ((await readEpisodeCast(tx, [game])).get(game.id) ?? []).slice(0, 4);
-                freshCastById = new Map(cast.map((m) => [m.id, m]));
+            const sep = key.indexOf(":");
+            const kind = key.slice(0, sep) as "portrait" | "cutout";
+            const memberId = key.slice(sep + 1);
+            const originalMember = openingCastById.get(memberId);
+            const freshMember = freshCastById.get(memberId);
+            if (
+              !originalMember
+              || !freshMember
+              || freshMember.name !== originalMember.name
+              || freshMember.avatarUrl !== originalMember.avatarUrl
+              || freshMember.personaKey !== originalMember.personaKey
+            ) {
+              continue;
+            }
+            if (kind === "cutout" && game.gameKind === "influence") {
+              const originalPersona = originalSeatPersonaById.get(memberId);
+              const freshPersona = freshSeatPersonaById.get(memberId);
+              if (
+                originalPersona === undefined
+                || freshPersona !== originalPersona
+                || freshArtSigById.get(memberId) !== originalArtSigById.get(memberId)
+              ) {
+                continue;
               }
-              const freshMember = freshCastById.get(memberId);
-              if (!freshMember) continue;
+            }
+            if (value === null) {
               try {
                 if (await renderGameCardPortraitPng(tx, game, freshMember, kind)) continue;
               } catch {

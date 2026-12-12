@@ -44,6 +44,7 @@ import { createVisualReplayProductionRoutes } from "../routes/visual-replay-prod
 import { createWatchIntelligenceRoutes } from "../routes/watch-intelligence.js";
 import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
+import { warmIdlePublicNonCompletedGameProjections } from "../services/completed-game-projection-warmer.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import {
@@ -3803,5 +3804,62 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = prevJwtSecret;
     }
+  });
+
+  test("revalidates positive idle lobby portraits under the projection lock so stale artwork cannot overwrite a concurrent update", async () => {
+    await seedPublicHouseData();
+    const agentId = "88888888-8888-4888-8888-888888888888";
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId: "admin-1",
+      name: "Portrait Envoy",
+      personality: "diplomatic",
+      personaKey: "diplomatic",
+      avatarUrl: "/avatars/personas/diplomatic.png",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: "idle-portrait-p1",
+      gameId: WAITING_UUID,
+      agentProfileId: agentId,
+      userId: "admin-1",
+      persona: JSON.stringify({
+        name: "Portrait Envoy",
+        personality: "diplomatic",
+        personaKey: "diplomatic",
+      }),
+      agentConfig: "{}",
+      joinedAt: "2026-12-06T12:01:00.000Z",
+    });
+
+    const [waitingGame] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, WAITING_UUID));
+
+    // Pass a preloadedCast snapshot representing the pre-update avatar while the DB
+    // already holds a newer avatarUrl (simulating a concurrent agent_profile_updated
+    // between pre-lock rendering and lock acquisition).
+    await db
+      .update(schema.agentProfiles)
+      .set({ avatarUrl: "/avatars/personas/strategic.png" })
+      .where(eq(schema.agentProfiles.id, agentId));
+
+    const warmed = await warmIdlePublicNonCompletedGameProjections(db, waitingGame!, {
+      store,
+      preloadedCast: [
+        {
+          id: "idle-portrait-p1",
+          name: "Portrait Envoy",
+          avatarUrl: "/avatars/personas/diplomatic.png",
+          personaKey: "diplomatic",
+        },
+      ],
+    });
+    expect(warmed.entryWritten).toBe(true);
+    // Stale positive portrait must NOT be written under the lock!
+    expect(warmed.cardPortraitMapWritten).toBe(false);
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits("open-parlor"))).toBeNull();
   });
 });
