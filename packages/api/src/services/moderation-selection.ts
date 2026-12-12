@@ -33,7 +33,22 @@ export function planModerationSelection(input: {
   if (rejected) {
     for (const [id, state] of states) {
       const alreadyRejected = state.review.disposition === "rejected" && state.review.status === "resolved";
-      if (id !== input.targetId && !alreadyRejected && (unknownAncestry || chain(id).slice(1).includes(input.targetId))) {
+      // When rejecting an older, never-published (still held) revision whose ancestry is
+      // known, do not re-hold descendants that were already explicitly approved as complete
+      // whole snapshots. Previously-published ancestors (held === false) still hold
+      // descendants so revoked live content forces descendant review.
+      const alreadyApprovedDescendantOfHeld =
+        target.review.held
+        && !unknownAncestry
+        && state.review.disposition === "allowed"
+        && state.review.status === "resolved"
+        && !state.review.held;
+      if (
+        id !== input.targetId
+        && !alreadyRejected
+        && !alreadyApprovedDescendantOfHeld
+        && (unknownAncestry || chain(id).slice(1).includes(input.targetId))
+      ) {
         state.review.held = true;
         heldIds.push(id);
       }

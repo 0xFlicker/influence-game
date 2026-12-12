@@ -44,7 +44,7 @@ type Screening = {
   result: { recommendation: "no_concern" | "review" | "inconclusive"; summary: string; findings: { category: string; source: "text" | "image"; field: string; quote: string; assetHash: string; explanation: string }[] } | null;
   safetySignals: { model: string; flagged: boolean; categories: Record<string, boolean>; scores: Record<string, number> } | null;
 };
-type Revision = { userId?: string; snapshot: Record<string, unknown> };
+type Revision = { id?: string; userId?: string; snapshot: Record<string, unknown> };
 type OwnerSummary = {
   publicId: string;
   handle: string | null;
@@ -55,6 +55,7 @@ type OwnerSummary = {
 type Detail = {
   screening: Screening | null;
   isLatestSubmission: boolean;
+  newerRevisionIsLive?: boolean;
   canUndo: boolean;
   archived: boolean;
   owner?: OwnerSummary | null;
@@ -70,6 +71,8 @@ type Preview = {
   reviewVersion: number;
   beforeDisposition: Disposition;
   afterDisposition: Disposition;
+  beforeRevisionId?: string | null;
+  afterRevisionId?: string | null;
   unavailable: boolean;
   archived: boolean;
   heldRevisionCount: number;
@@ -115,27 +118,66 @@ function formatShortDate(value?: string) {
   return Number.isFinite(parsed.getTime()) ? parsed.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) : "";
 }
 
-function decisionButtonLabel(review: Detail["review"], action: "accept" | "reject"): string {
+export function decisionButtonLabel(
+  review: Pick<Detail["review"], "disposition" | "held">,
+  action: "accept" | "reject",
+  newerRevisionIsLive = false,
+): string {
   if (review.disposition === "allowed") {
-    if (action === "accept") return review.held ? "Approve & publish" : "Keep live (Approve)";
-    return "Remove revision";
+    if (action === "accept") {
+      if (newerRevisionIsLive) return "Allow (keep newer live)";
+      return review.held ? "Approve & publish" : "Keep live (Approve)";
+    }
+    return newerRevisionIsLive && review.held ? "Block older revision" : "Remove revision";
   }
-  return action === "accept" ? "Keep removed" : "Restore to live";
+  if (action === "accept") return "Keep removed";
+  return newerRevisionIsLive ? "Allow (keep newer live)" : "Restore to live";
 }
 
-function outcomeSummary(preview: Preview): { headline: string; tone: "emerald" | "red" | "amber" } {
+export function outcomeSummary(
+  preview: Pick<Preview, "beforeDisposition" | "afterDisposition" | "beforeRevisionId" | "afterRevisionId" | "unavailable" | "heldRevisionCount">,
+  context: { revisionId?: string; reviewHeld?: boolean; newerRevisionIsLive?: boolean } = {},
+): { headline: string; detail: string; tone: "emerald" | "red" | "amber" } {
+  const newerStaysLive = Boolean(
+    context.newerRevisionIsLive
+    && preview.afterRevisionId
+    && preview.afterRevisionId !== context.revisionId,
+  );
+  const impactBase = preview.unavailable
+    ? "Character will be unavailable for future games."
+    : newerStaysLive
+      ? "The newer live revision will stay live for future games."
+      : "A permitted revision will be available for future games.";
+  const dependentSuffix = preview.heldRevisionCount > 0
+    ? ` ${preview.heldRevisionCount} dependent revision${preview.heldRevisionCount === 1 ? "" : "s"} will be held for review.`
+    : "";
+  const detail = `${impactBase}${dependentSuffix}`;
+
   if (preview.afterDisposition === "rejected") {
     return {
       headline: preview.beforeDisposition === "rejected"
         ? "This revision will stay REMOVED."
-        : "This revision will be REMOVED.",
+        : newerStaysLive
+          ? "This older revision will be BLOCKED."
+          : "This revision will be REMOVED.",
+      detail,
       tone: "red",
+    };
+  }
+  if (newerStaysLive) {
+    return {
+      headline: "This older revision will be marked ALLOWED without replacing the newer live revision.",
+      detail,
+      tone: "emerald",
     };
   }
   return {
     headline: preview.beforeDisposition === "rejected"
       ? "This revision will be RESTORED to live."
-      : "This revision will be LIVE (allowed).",
+      : context.reviewHeld && preview.afterRevisionId === context.revisionId
+        ? "This revision will be APPROVED and PUBLISHED live."
+        : "This revision will be LIVE (allowed).",
+    detail,
     tone: "emerald",
   };
 }
@@ -580,7 +622,13 @@ export function ModerationInbox() {
 
   const mine = Boolean(detail?.claim?.token && seconds > 0);
   const reasonRequiredForDecision = decision === "reject" || Boolean(undoActionId);
-  const previewOutcome = preview ? outcomeSummary(preview) : null;
+  const previewOutcome = preview && detail
+    ? outcomeSummary(preview, {
+      revisionId: detail.revision.id,
+      reviewHeld: detail.review.held,
+      newerRevisionIsLive: detail.newerRevisionIsLive,
+    })
+    : null;
 
   return (
     <main className="mx-auto max-w-7xl px-4 py-8 text-text-primary sm:px-6">
@@ -736,6 +784,7 @@ export function ModerationInbox() {
                     </span>
                     {detail.archived && <span className="rounded-md bg-white/10 px-2 py-0.5 text-xs text-white/75">Archived</span>}
                     {!detail.isLatestSubmission && <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-xs text-amber-200">Older revision</span>}
+                    {detail.newerRevisionIsLive && <span className="rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-xs text-emerald-100">Newer revision live</span>}
                   </div>
                   {detail.canUndo && (
                     <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
@@ -820,12 +869,19 @@ export function ModerationInbox() {
               {/* Primary Outcome Decision Buttons (visible immediately at top when claimed) */}
               {detail.review.status === "pending" && (
                 <div className="space-y-3 border-t border-white/10 pt-4">
+                  {detail.newerRevisionIsLive && (
+                    <p className="rounded-lg border border-emerald-400/25 bg-emerald-950/20 px-3 py-2 text-xs text-emerald-100/90">
+                      {detail.review.held
+                        ? "A newer revision of this character is already live. Blocking this older never-published revision keeps the newer live revision active; allowing it clears this review without rolling back."
+                        : "A newer revision of this character is currently live. Allowing this older revision clears the review without rolling back; removing a previously live ancestor will hold dependent revisions for review."}
+                    </p>
+                  )}
                   {!mine && (
                     <p className="text-xs text-white/60">Claim this revision above to enable Approve, Remove, Flag, or Pass actions.</p>
                   )}
                   <div className="flex flex-wrap items-center gap-2.5">
                     {(["accept", "reject"] as const).map(action => {
-                      const label = decisionButtonLabel(detail.review, action);
+                      const label = decisionButtonLabel(detail.review, action, detail.newerRevisionIsLive);
                       const targetDisposition = action === "accept" ? detail.review.disposition : detail.review.disposition === "allowed" ? "rejected" : "allowed";
                       const style = targetDisposition === "rejected" ? dangerRemoveButton : primaryApproveButton;
                       return (
@@ -913,10 +969,7 @@ export function ModerationInbox() {
                 >
                   <h3 className="text-base font-semibold">Confirm whole-revision decision</h3>
                   <p className="text-sm font-medium">{previewOutcome.headline}</p>
-                  <p className="text-sm text-white/80">
-                    {preview.unavailable ? "Character will be unavailable for future games." : "A permitted revision will be available for future games."}
-                    {preview.heldRevisionCount > 0 ? ` ${preview.heldRevisionCount} dependent revision${preview.heldRevisionCount === 1 ? "" : "s"} will be held for review.` : ""}
-                  </p>
+                  <p className="text-sm text-white/80">{previewOutcome.detail}</p>
                   {preview.recovery && <p className="text-sm text-amber-200">Admin recovery: {preview.recovery}</p>}
                   <p className="text-xs text-white/60">{preview.scope}</p>
                   <div className="flex flex-wrap gap-2">

@@ -268,7 +268,30 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
   const history = historyRows.map(({ result, ...event }) => ({ ...event,
     ...(["accept", "reject", "undo"].includes(event.kind) ? { decisionVersion: result.version, beforeDisposition: result.beforeDisposition, disposition: result.disposition, unavailable: result.afterRevisionId === null } : {}),
   }));
-  const [profile] = await db.select({ archivedAt: schema.agentProfiles.archivedAt, latestContentRevisionId: schema.agentProfiles.latestContentRevisionId }).from(schema.agentProfiles).where(eq(schema.agentProfiles.id, revision!.agentProfileId));
+  const [profile] = await db.select({
+    archivedAt: schema.agentProfiles.archivedAt,
+    latestContentRevisionId: schema.agentProfiles.latestContentRevisionId,
+    contentRevisionId: schema.agentProfiles.contentRevisionId,
+  }).from(schema.agentProfiles).where(eq(schema.agentProfiles.id, revision!.agentProfileId));
+  let newerRevisionIsLive = false;
+  if (profile && !profile.archivedAt && profile.contentRevisionId && profile.contentRevisionId !== review.contentRevisionId) {
+    const lineageRows = await db
+      .select({ id: revisions.id, parentRevisionId: revisions.parentRevisionId })
+      .from(revisions)
+      .where(eq(revisions.agentProfileId, revision!.agentProfileId));
+    const parentById = new Map<string, string | null>(lineageRows.map(row => [row.id, row.parentRevisionId]));
+    const visited = new Set<string>();
+    let cursor: string | null = profile.contentRevisionId;
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      const nextParent: string | null = parentById.get(cursor) ?? null;
+      if (nextParent === review.contentRevisionId) {
+        newerRevisionIsLive = true;
+        break;
+      }
+      cursor = nextParent;
+    }
+  }
   const [ownerRow] = authority.canUndo && revision?.userId
     ? await db.select({
       publicId: schema.users.publicId,
@@ -288,7 +311,9 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
   const screening = await readAgentScreening(db, review.contentRevisionId);
   return { review, revision, parent: parent ?? null, archived: Boolean(profile?.archivedAt), history, serverTime: now,
     owner,
-    screening, isLatestSubmission: profile?.latestContentRevisionId === review.contentRevisionId,
+    screening,
+    isLatestSubmission: profile?.latestContentRevisionId === review.contentRevisionId,
+    newerRevisionIsLive,
     claim: claim ? { reviewerId: claim.reviewerId, acquiredAt: claim.acquiredAt, expiresAt: claim.expiresAt,
       ...(claim.reviewerId === userId ? { token: claim.token } : {}) } : null, ...authority };
 }
