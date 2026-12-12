@@ -133,6 +133,13 @@ describe("Werewolf House owner learning", () => {
       title: "The Midnight Lantern",
       description: "Shadows gather in the square.",
       status: "ready",
+    }).onConflictDoUpdate({
+      target: schema.gameEpisodePresentations.gameId,
+      set: {
+        title: "The Midnight Lantern",
+        description: "Shadows gather in the square.",
+        status: "ready",
+      },
     });
 
     const influence = await insertPlayedOwnerLearningAgent(db, { ownerUserId: f.ownerUserId });
@@ -141,6 +148,13 @@ describe("Werewolf House owner learning", () => {
       title: "Glass Crown",
       description: "Alliances fracture early.",
       status: "ready",
+    }).onConflictDoUpdate({
+      target: schema.gameEpisodePresentations.gameId,
+      set: {
+        title: "Glass Crown",
+        description: "Alliances fracture early.",
+        status: "ready",
+      },
     });
 
     const eligible = await getOwnerLearningEligibleInputs(db, { ownerUserId: f.ownerUserId });
@@ -162,7 +176,8 @@ describe("Werewolf House owner learning", () => {
     expect(influenceProfile?.games[0]?.title).toBe("Glass Crown");
     expect(influenceProfile?.games[0]?.summary).toMatchObject({
       gameKind: "influence",
-      playerCount: 4,
+      playerCount: 1,
+      roundsPlayed: 4,
     });
 
     // Rewrite every stored v8 turn hash to the pre-Oct-2026 observation shape
