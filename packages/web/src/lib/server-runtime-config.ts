@@ -39,6 +39,12 @@ export function getPublicRuntimeConfig(): PublicRuntimeConfig {
 
   return {
     PUBLIC_MEDIA_DELIVERY: configuredPublicMediaDelivery() ?? null,
+    VAPID_PUBLIC_KEY: (
+      runtimeEnvironment.WEB_PUSH_VAPID_PUBLIC_KEY ??
+      runtimeEnvironment.VAPID_PUBLIC_KEY ??
+      runtimeEnvironment.NEXT_PUBLIC_VAPID_PUBLIC_KEY ??
+      ""
+    ).trim(),
     TURNSTILE_SITE_KEY: runtimeEnvironment.NEXT_PUBLIC_TURNSTILE_SITE_KEY ?? "",
     POSTHOG_PROJECT_TOKEN: runtimeEnvironment.NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN ?? "",
     PRIVY_APP_ID:

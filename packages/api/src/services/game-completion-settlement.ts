@@ -1,5 +1,9 @@
 import { queueHouseCuts } from "./house-cut-queue.js";
 import { enqueueDiscordAnnouncement } from "./discord-announcement-jobs.js";
+import {
+  enqueueInfluenceCompletionNotificationsInTransaction,
+  maybeEnqueueThreeGameReviewReminders,
+} from "./browser-notifications.js";
 import { assertInfluenceRetrospectiveCompletion } from "./game-retrospective-completion.js";
 import { randomUUID } from "crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -850,7 +854,8 @@ export async function settleCapturedGameCompletion(
   context: SettleCapturedGameCompletionContext,
 ): Promise<SettleCapturedGameCompletionResult> {
   try {
-    return await db.transaction(async (tx) => {
+    let completedOwnerUserIds: string[] = [];
+    const txOutcome: SettleCapturedGameCompletionResult = await db.transaction(async (tx): Promise<SettleCapturedGameCompletionResult> => {
       const settlement = (await tx.select()
         .from(schema.gameCompletionSettlements)
         .where(eq(schema.gameCompletionSettlements.gameId, gameId))
@@ -1180,6 +1185,12 @@ export async function settleCapturedGameCompletion(
 
       await purgeGameMemoryIndex(tx, gameId);
       await enqueueDiscordAnnouncement(tx, gameId, "finish");
+      const notificationHook = await enqueueInfluenceCompletionNotificationsInTransaction(tx, {
+        gameId,
+        rankedPlayerIds: envelope.result.rankedPlayerIds,
+        winnerId: envelope.result.winnerId,
+      });
+      completedOwnerUserIds = notificationHook.ownerUserIds;
       await queueHouseCuts(tx, gameId);
       await releaseHeldTerminalPublications(tx, {
         gameId,
@@ -1268,6 +1279,14 @@ export async function settleCapturedGameCompletion(
         }),
       };
     });
+    if (completedOwnerUserIds.length > 0) {
+      await maybeEnqueueThreeGameReviewReminders(db, {
+        gameId,
+        gameKind: "influence",
+        ownerUserIds: completedOwnerUserIds,
+      });
+    }
+    return txOutcome;
   } catch (error) {
     if (error instanceof GameCompletionSettlementError) {
       throw error;

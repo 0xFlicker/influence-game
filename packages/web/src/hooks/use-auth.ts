@@ -39,6 +39,7 @@ import {
   type ProviderAuthenticationAttempt,
 } from "@/lib/auth-session-coordinator";
 import { isLayeredAuthE2EAdapterEnabled } from "@/lib/e2e-layered-auth";
+import { unsubscribeCurrentBrowserPush } from "@/lib/browser-notifications";
 import { currentPrivyProof } from "@/lib/privy-proof";
 
 const AUTH_GENERATION_KEY = "influence_auth_generation";
@@ -747,6 +748,14 @@ export function InfluenceAuthProvider({
     setNeedsInvite(false);
     setInviteError(null);
     setSubmittingInvite(false);
+    // Disassociate browser push subscription while the bearer token is still present,
+    // bounded so sign-out is never delayed if the Service Worker or network stalls.
+    await Promise.race([
+      unsubscribeCurrentBrowserPush().catch(() => {}),
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, 2000);
+      }),
+    ]);
     await coordinator.logout();
   }, [coordinator, privyAuthenticationSettlement]);
 

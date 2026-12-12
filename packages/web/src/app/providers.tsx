@@ -40,6 +40,8 @@ import {
 } from "@/components/public-identity-onboarding-model";
 import { MiniAppProvider } from "@/components/farcaster-miniapp-provider";
 import { FarcasterMiniAppAuthBootstrap } from "@/components/farcaster-miniapp-auth-bootstrap";
+import { HouseNextActionProvider } from "@/components/cta/house-next-action-provider";
+import { HouseNextActionDock } from "@/components/cta/house-next-action-ui";
 
 const queryClient = new QueryClient();
 
@@ -127,6 +129,7 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
   } = useAuth();
   const [identity, setIdentity] = useState<AuthenticatedPublicIdentity | null>(null);
   const [identityDismissed, setIdentityDismissed] = useState(false);
+  const [explicitDeferrableIdentityOpen, setExplicitDeferrableIdentityOpen] = useState(false);
   const [legalAcceptanceOverridePublicId, setLegalAcceptanceOverridePublicId] =
     useState<string | null>(null);
   const identityPublicIdRef = useRef<string | null>(null);
@@ -154,6 +157,7 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
 
     identityPublicIdRef.current = nextPublicId;
     setIdentity(next);
+    setExplicitDeferrableIdentityOpen(false);
     setIdentityDismissed(nextPublicId
       ? sessionStorage.getItem(identityDismissalKey(nextPublicId)) === "true"
       : false);
@@ -206,6 +210,7 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
     if (!identity || identity.publicIdentityOnboarding.state !== "deferrable") return;
     sessionStorage.setItem(identityDismissalKey(identity.publicId), "true");
     setIdentityDismissed(true);
+    setExplicitDeferrableIdentityOpen(false);
   }
 
   const handleIdentitySaved = useCallback((
@@ -239,17 +244,28 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
   return (
     <InviteContext.Provider value={inviteState}>
       <PublicIdentityContext.Provider value={identity}>
-        <div className="contents">
-          {children}
-        </div>
-        <InviteCodeModal />
-        {(promptDecision === "identity-required" || promptDecision === "identity-deferrable") && identity && (
-          <PublicIdentityOnboarding
-            identity={identity}
-            onSaved={handleIdentitySaved}
-            onDismiss={dismissIdentityForSession}
-          />
-        )}
+        <HouseNextActionProvider
+          onOpenProfileOnboarding={
+            identity?.publicIdentityOnboarding.state === "deferrable"
+              ? () => setExplicitDeferrableIdentityOpen(true)
+              : undefined
+          }
+        >
+          <div className="contents">
+            {children}
+          </div>
+          <HouseNextActionDock />
+          <InviteCodeModal />
+          {(promptDecision === "identity-required"
+            || (explicitDeferrableIdentityOpen && identity?.publicIdentityOnboarding.state === "deferrable"))
+            && identity && (
+              <PublicIdentityOnboarding
+                identity={identity}
+                onSaved={handleIdentitySaved}
+                onDismiss={dismissIdentityForSession}
+              />
+            )}
+        </HouseNextActionProvider>
       </PublicIdentityContext.Provider>
     </InviteContext.Provider>
   );
