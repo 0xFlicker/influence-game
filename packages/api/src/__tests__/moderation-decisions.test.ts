@@ -274,6 +274,27 @@ describe("whole-revision moderation decisions", () => {
     expect(r3Review).toMatchObject({ status: "pending", held: true });
     expect(await profile(firstB.profile.id)).toMatchObject({ contentRevisionId: secondB.receipt.contentRevisionId, personality: "R2 approved" });
   });
+  test("rejecting a previously published revision with an inherited hold (cycle > 1) still re-holds its approved descendant", async () => {
+    const r1 = await create();
+    const r2 = await edit(r1.profile.id, "R2 published");
+    await decideModerationReview(db, moderator, await command(r2.receipt.moderationRecordId!, "accept"));
+    const r3 = await edit(r1.profile.id, "R3 published");
+    await decideModerationReview(db, moderator, await command(r3.receipt.moderationRecordId!, "accept"));
+
+    // Reject R1: holds previously published R2 (cycle=2, held=true) and R3 (cycle=2, held=true)
+    await decideModerationReview(db, moderator, await command(r1.receipt.moderationRecordId!, "reject"));
+    // Explicitly reapprove R3 while R2 still carries the inherited hold
+    await decideModerationReview(db, moderator, await command(r3.receipt.moderationRecordId!, "accept"));
+    expect(await profile(r1.profile.id)).toMatchObject({ contentRevisionId: r3.receipt.contentRevisionId });
+
+    // Rejecting R2 must NOT treat R2 as never-published: R3 must be held again
+    const preview = await previewModerationDecision(db, moderator, { reviewId: r2.receipt.moderationRecordId!, action: "reject" });
+    expect(preview).toMatchObject({ unavailable: true, heldRevisionCount: 1, afterRevisionId: null });
+    await decideModerationReview(db, moderator, await command(r2.receipt.moderationRecordId!, "reject"));
+    const [r3After] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, r3.receipt.moderationRecordId!));
+    expect(r3After).toMatchObject({ status: "pending", held: true, cycle: 3 });
+    expect((await profile(r1.profile.id)).contentRevisionId).toBeNull();
+  });
   test("admin can claim and decide their own submission while moderators remain blocked", async () => {
     const adminOwn = await createAcceptedTestProfile(db, { userId: admin, publicBaseUrl: "http://localhost" }, { name: "Admin Own Agent", personality: "Owned by admin", gender: "non-binary" });
     const adminCmd = await command(adminOwn.receipt.moderationRecordId!, "accept", admin);

@@ -3,19 +3,20 @@ import { decisionButtonLabel, outcomeSummary } from "../moderation-inbox";
 
 describe("moderation inbox older-revision decision labels and previews", () => {
   test("labels actions accurately when a newer revision is already live", () => {
-    expect(decisionButtonLabel({ disposition: "allowed", held: true }, "accept", true)).toBe("Allow (keep newer live)");
-    expect(decisionButtonLabel({ disposition: "allowed", held: true }, "reject", true)).toBe("Block older revision");
-    expect(decisionButtonLabel({ disposition: "allowed", held: false }, "accept", true)).toBe("Allow (keep newer live)");
-    expect(decisionButtonLabel({ disposition: "allowed", held: false }, "reject", true)).toBe("Remove revision");
-    expect(decisionButtonLabel({ disposition: "rejected", held: false }, "reject", true)).toBe("Allow (keep newer live)");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "accept", true)).toBe("Allow (keep newer live)");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "reject", true)).toBe("Block older revision");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 2 }, "reject", true)).toBe("Remove revision");
+    expect(decisionButtonLabel({ disposition: "allowed", held: false, status: "pending", cycle: 2 }, "accept", true)).toBe("Allow (keep newer live)");
+    expect(decisionButtonLabel({ disposition: "allowed", held: false, status: "pending", cycle: 2 }, "reject", true)).toBe("Remove revision");
+    expect(decisionButtonLabel({ disposition: "rejected", held: false, status: "pending", cycle: 2 }, "reject", true)).toBe("Allow (keep newer live)");
   });
 
   test("preserves latest-revision action labels when no newer revision is live", () => {
-    expect(decisionButtonLabel({ disposition: "allowed", held: true }, "accept", false)).toBe("Approve & publish");
-    expect(decisionButtonLabel({ disposition: "allowed", held: true }, "reject", false)).toBe("Remove revision");
-    expect(decisionButtonLabel({ disposition: "allowed", held: false }, "accept", false)).toBe("Keep live (Approve)");
-    expect(decisionButtonLabel({ disposition: "rejected", held: false }, "accept", false)).toBe("Keep removed");
-    expect(decisionButtonLabel({ disposition: "rejected", held: false }, "reject", false)).toBe("Restore to live");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "accept", false)).toBe("Approve & publish");
+    expect(decisionButtonLabel({ disposition: "allowed", held: true, status: "pending", cycle: 1 }, "reject", false)).toBe("Remove revision");
+    expect(decisionButtonLabel({ disposition: "allowed", held: false, status: "pending", cycle: 1 }, "accept", false)).toBe("Keep live (Approve)");
+    expect(decisionButtonLabel({ disposition: "rejected", held: false, status: "pending", cycle: 2 }, "accept", false)).toBe("Keep removed");
+    expect(decisionButtonLabel({ disposition: "rejected", held: false, status: "pending", cycle: 2 }, "reject", false)).toBe("Restore to live");
   });
 
   test("describes preview impact accurately for older vs latest revisions", () => {
@@ -33,6 +34,23 @@ describe("moderation inbox older-revision decision labels and previews", () => {
     )).toEqual({
       headline: "This older revision will be BLOCKED.",
       detail: "The newer live revision will stay live for future games.",
+      tone: "red",
+    });
+
+    // Rejecting a previously published ancestor (R1) that rolls R2 back to R0 must NOT claim the newer live revision stays live
+    expect(outcomeSummary(
+      {
+        beforeDisposition: "allowed",
+        afterDisposition: "rejected",
+        beforeRevisionId: "rev-2",
+        afterRevisionId: "rev-0",
+        unavailable: false,
+        heldRevisionCount: 1,
+      },
+      { revisionId: "rev-1", reviewHeld: false, newerRevisionIsLive: true },
+    )).toEqual({
+      headline: "This revision will be REMOVED.",
+      detail: "A permitted revision will be available for future games. 1 dependent revision will be held for review.",
       tone: "red",
     });
 

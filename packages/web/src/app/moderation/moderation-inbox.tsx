@@ -59,7 +59,7 @@ type Detail = {
   canUndo: boolean;
   archived: boolean;
   owner?: OwnerSummary | null;
-  review: { id: string; version: number; status: string; route: Route; disposition: Disposition; held: boolean; createdAt?: string };
+  review: { id: string; version: number; cycle?: number; status: string; route: Route; disposition: Disposition; held: boolean; createdAt?: string };
   revision: Revision;
   parent: Revision | null;
   claim: { token?: string; expiresAt: string } | null;
@@ -119,16 +119,17 @@ function formatShortDate(value?: string) {
 }
 
 export function decisionButtonLabel(
-  review: Pick<Detail["review"], "disposition" | "held">,
+  review: Pick<Detail["review"], "disposition" | "held" | "status" | "cycle">,
   action: "accept" | "reject",
   newerRevisionIsLive = false,
 ): string {
+  const neverPublished = review.held && review.status === "pending" && (review.cycle ?? 1) === 1;
   if (review.disposition === "allowed") {
     if (action === "accept") {
       if (newerRevisionIsLive) return "Allow (keep newer live)";
       return review.held ? "Approve & publish" : "Keep live (Approve)";
     }
-    return newerRevisionIsLive && review.held ? "Block older revision" : "Remove revision";
+    return newerRevisionIsLive && neverPublished ? "Block older revision" : "Remove revision";
   }
   if (action === "accept") return "Keep removed";
   return newerRevisionIsLive ? "Allow (keep newer live)" : "Restore to live";
@@ -141,6 +142,7 @@ export function outcomeSummary(
   const newerStaysLive = Boolean(
     context.newerRevisionIsLive
     && preview.afterRevisionId
+    && preview.afterRevisionId === preview.beforeRevisionId
     && preview.afterRevisionId !== context.revisionId,
   );
   const impactBase = preview.unavailable
@@ -871,7 +873,7 @@ export function ModerationInbox() {
                 <div className="space-y-3 border-t border-white/10 pt-4">
                   {detail.newerRevisionIsLive && (
                     <p className="rounded-lg border border-emerald-400/25 bg-emerald-950/20 px-3 py-2 text-xs text-emerald-100/90">
-                      {detail.review.held
+                      {detail.review.held && (detail.review.cycle ?? 1) === 1
                         ? "A newer revision of this character is already live. Blocking this older never-published revision keeps the newer live revision active; allowing it clears this review without rolling back."
                         : "A newer revision of this character is currently live. Allowing this older revision clears the review without rolling back; removing a previously live ancestor will hold dependent revisions for review."}
                     </p>

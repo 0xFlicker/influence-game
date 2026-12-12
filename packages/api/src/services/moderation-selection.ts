@@ -31,14 +31,15 @@ export function planModerationSelection(input: {
   const unknownAncestry = rejected && input.states.some(s => !s.revision.ancestryKnown);
   const heldIds: string[] = [];
   if (rejected) {
+    // Only a first-cycle, still-pending held review is guaranteed never to have been
+    // published; previously approved revisions reopened by an admin or via a dependent
+    // hold advance `cycle` past 1, so rejecting them still holds their descendants.
+    const targetNeverPublished =
+      target.review.held && target.review.status === "pending" && target.review.cycle === 1;
     for (const [id, state] of states) {
       const alreadyRejected = state.review.disposition === "rejected" && state.review.status === "resolved";
-      // When rejecting an older, never-published (still held) revision whose ancestry is
-      // known, do not re-hold descendants that were already explicitly approved as complete
-      // whole snapshots. Previously-published ancestors (held === false) still hold
-      // descendants so revoked live content forces descendant review.
-      const alreadyApprovedDescendantOfHeld =
-        target.review.held
+      const alreadyApprovedDescendantOfNeverPublished =
+        targetNeverPublished
         && !unknownAncestry
         && state.review.disposition === "allowed"
         && state.review.status === "resolved"
@@ -46,7 +47,7 @@ export function planModerationSelection(input: {
       if (
         id !== input.targetId
         && !alreadyRejected
-        && !alreadyApprovedDescendantOfHeld
+        && !alreadyApprovedDescendantOfNeverPublished
         && (unknownAncestry || chain(id).slice(1).includes(input.targetId))
       ) {
         state.review.held = true;
