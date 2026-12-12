@@ -334,7 +334,7 @@ describe("Serverless runtime foundations", () => {
     }
   });
 
-  test("Lambda SQS pass-through rejects external traffic, parses async jobs, and routes owner_learning_review to Fargate", async () => {
+  test("Lambda SQS pass-through rejects external traffic, parses async jobs, and routes owner_learning_review to async Lambda queue", async () => {
     expect(
       parseAsyncJobEnvelope(
         JSON.stringify({
@@ -355,8 +355,10 @@ describe("Serverless runtime foundations", () => {
     const sent: Array<{ queueUrl: string; body: Record<string, unknown> }> = [];
     const oldLaunch = process.env.HOUSE_GAME_LAUNCH_QUEUE_URL;
     const oldAsync = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    const oldOpenAiKey = process.env.OPENAI_API_KEY;
     process.env.HOUSE_GAME_LAUNCH_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-game-launch-staging";
     process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    delete process.env.OPENAI_API_KEY;
     setCloudJobTransportForTests({
       async send(input) {
         sent.push({
@@ -371,10 +373,10 @@ describe("Serverless runtime foundations", () => {
       fireAndForgetAsyncJob("owner_learning_review", "11111111-2222-3333-4444-555555555555");
       await new Promise((r) => setTimeout(r, 10));
       expect(sent[0]).toMatchObject({
-        queueUrl: "https://sqs.us-west-1.amazonaws.com/978355607658/house-game-launch-staging",
+        queueUrl: "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging",
         body: {
-          schema: "house.fargate-job.v1",
-          jobKind: "owner_learning_review",
+          schema: "house.async-job.v1",
+          kind: "owner_learning_review",
           targetId: "11111111-2222-3333-4444-555555555555",
         },
       });
@@ -415,19 +417,16 @@ describe("Serverless runtime foundations", () => {
       );
       expect(passThrough.status).toBe(200);
       expect(await passThrough.json()).toEqual({ batchItemFailures: [] });
-      expect(sent[1]).toMatchObject({
-        body: {
-          schema: "house.fargate-job.v1",
-          jobKind: "owner_learning_review",
-          targetId: "22222222-3333-4444-5555-666666666666",
-        },
-      });
+      // No Fargate delegation occurs anymore — Lambda executes owner_learning_review directly.
+      expect(sent).toHaveLength(1);
     } finally {
       setCloudJobTransportForTests(null);
       if (oldLaunch === undefined) delete process.env.HOUSE_GAME_LAUNCH_QUEUE_URL;
       else process.env.HOUSE_GAME_LAUNCH_QUEUE_URL = oldLaunch;
       if (oldAsync === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
       else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = oldAsync;
+      if (oldOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = oldOpenAiKey;
     }
   });
 

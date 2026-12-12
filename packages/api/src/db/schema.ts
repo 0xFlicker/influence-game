@@ -52,6 +52,7 @@ import type { AgentGender } from "../lib/agent-gender.js";
 import type {
   OwnerLearningAnalysisStatus,
   OwnerLearningAnalysisTrack,
+  OwnerLearningAppliedFieldChanges,
   OwnerLearningCallCostReceipt,
   OwnerLearningCallEvidenceState,
   OwnerLearningCallFailureCode,
@@ -63,11 +64,13 @@ import type {
   OwnerLearningFailureManifestState,
   OwnerLearningResolution,
   OwnerLearningReviewResult,
+  OwnerLearningReviewScope,
   OwnerLearningSafeFailureCode,
   OwnerLearningStage,
   OwnerLearningTokenReceipt,
   OwnerLearningTransportReceiptEntry,
 } from "../services/owner-learning-contracts.js";
+import type { OwnerLearningModelTier } from "../services/owner-learning-models.js";
 import type {
   OwnerLearningEventKind,
   OwnerLearningEventPayloads,
@@ -3433,6 +3436,25 @@ export const agentLearningReviewEntitlements = pgTable("agent_learning_review_en
   `),
 ]);
 
+export const agentLearningPromptDismissals = pgTable("agent_learning_prompt_dismissals", {
+  ownerUserId: text("owner_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "restrict" }),
+  agentProfileId: text("agent_profile_id")
+    .notNull()
+    .references(() => agentProfiles.id, { onDelete: "cascade" }),
+  gameKind: text("game_kind").notNull().$type<"influence" | "werewolf">(),
+  dismissedCompletionAt: text("dismissed_completion_at").notNull(),
+  dismissedGameId: text("dismissed_game_id")
+    .notNull()
+    .references(() => games.id, { onDelete: "restrict" }),
+  updatedAt: text("updated_at").notNull().default(sql`now()::text`),
+}, (table) => [
+  primaryKey({ columns: [table.ownerUserId, table.agentProfileId, table.gameKind] }),
+  index("agent_learning_prompt_dismissals_owner_idx").on(table.ownerUserId),
+  check("agent_learning_prompt_dismissals_game_kind_check", sql`${table.gameKind} IN ('influence', 'werewolf')`),
+]);
+
 export const agentLearningGameEvidence = pgTable("agent_learning_game_evidence", {
   id: text("id").primaryKey(),
   gameKind: text("game_kind").notNull().$type<"influence" | "werewolf">().default("influence"),
@@ -3493,6 +3515,8 @@ export const agentLearningReviews = pgTable("agent_learning_reviews", {
   schemaVersion: text("schema_version").notNull(),
   providerPolicyVersion: text("provider_policy_version").notNull(),
   selectedModel: text("selected_model").notNull(),
+  reviewScope: text("review_scope").notNull().$type<OwnerLearningReviewScope>().default("strategy_only"),
+  modelTier: text("model_tier").notNull().$type<OwnerLearningModelTier>().default("balanced"),
   analysisTrack: text("analysis_track").notNull().$type<Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence">>(),
   analysisStatus: text("analysis_status").notNull().$type<OwnerLearningAnalysisStatus>().default("queued"),
   stage: text("stage").notNull().$type<OwnerLearningStage>().default("evidence_ready"),
@@ -3546,8 +3570,14 @@ export const agentLearningReviews = pgTable("agent_learning_reviews", {
   check("agent_learning_reviews_analysis_status_check", sql`
     ${table.analysisStatus} IN ('queued', 'retry_queued', 'running', 'ready', 'no_change', 'failed')
   `),
+  check("agent_learning_reviews_review_scope_check", sql`
+    ${table.reviewScope} IN ('strategy_only', 'full_profile')
+  `),
+  check("agent_learning_reviews_model_tier_check", sql`
+    ${table.modelTier} IN ('balanced', 'high_craft', 'flagship')
+  `),
   check("agent_learning_reviews_stage_check", sql`
-    ${table.stage} IN ('evidence_ready', 'scanning_narratives', 'investigating_moments', 'drafting_recommendations', 'complete')
+    ${table.stage} IN ('preparing_evidence', 'evidence_ready', 'scanning_narratives', 'investigating_moments', 'drafting_recommendations', 'complete')
   `),
   check("agent_learning_reviews_execution_phase_check", sql`
     ${table.executionPhase} IS NULL OR ${table.executionPhase} IN (
@@ -3590,7 +3620,6 @@ export const agentLearningReviewGames = pgTable("agent_learning_review_games", {
     .notNull()
     .references(() => agentLearningReviews.id, { onDelete: "cascade" }),
   gameEvidenceId: text("game_evidence_id")
-    .notNull()
     .references(() => agentLearningGameEvidence.id, { onDelete: "restrict" }),
   gameId: text("game_id")
     .notNull()
@@ -3661,7 +3690,7 @@ export const agentLearningReviewCalls = pgTable("agent_learning_review_calls", {
     .on(table.reviewId, table.ordinal)
     .where(sql`${table.state} = 'succeeded'`),
   check("agent_learning_review_calls_ordinal_check", sql`${table.ordinal} BETWEEN 1 AND 4`),
-  check("agent_learning_review_calls_attempt_ordinal_check", sql`${table.attemptOrdinal} BETWEEN 1 AND 2`),
+  check("agent_learning_review_calls_attempt_ordinal_check", sql`${table.attemptOrdinal} BETWEEN 1 AND 4`),
   check("agent_learning_review_calls_protocol_check", sql`char_length(${table.providerTurnProtocol}) > 0`),
   check("agent_learning_review_calls_state_check", sql`
     ${table.state} IN ('reserved', 'dispatched', 'succeeded', 'failed', 'ambiguous')
@@ -3671,17 +3700,17 @@ export const agentLearningReviewCalls = pgTable("agent_learning_review_calls", {
     OR (${table.state} <> 'succeeded' AND ${table.validatedCheckpoint} IS NULL)
   `),
   check("agent_learning_review_calls_tier_check", sql`
-    ${table.requestedTier} = 'flex'
+    ${table.requestedTier} IN ('flex', 'auto', 'default')
     AND (${table.effectiveTier} IS NULL OR ${table.effectiveTier} IN ('flex', 'auto', 'default'))
   `),
-  check("agent_learning_review_calls_reasoning_check", sql`${table.requestedReasoningEffort} = 'low'`),
+  check("agent_learning_review_calls_reasoning_check", sql`${table.requestedReasoningEffort} IN ('low', 'medium', 'high')`),
   check("agent_learning_review_calls_transport_check", sql`
     jsonb_typeof(${table.transportReceipts}) = 'array'
     AND jsonb_array_length(${table.transportReceipts}) <= 4
     AND ${table.flex429Count} BETWEEN 0 AND 3
   `),
   check("agent_learning_review_calls_capacity_path_check", sql`
-    ${table.capacityPath} IS NULL OR ${table.capacityPath} IN ('flex', 'standard_fallback')
+    ${table.capacityPath} IS NULL OR ${table.capacityPath} IN ('flex', 'standard_fallback', 'standard')
   `),
   check("agent_learning_review_calls_response_check", sql`
     (
@@ -3924,7 +3953,6 @@ export const agentLearningReviewFailureManifestReads = pgTable("agent_learning_r
 export const agentLearningMomentEvidence = pgTable("agent_learning_moment_evidence", {
   id: text("id").primaryKey(),
   gameEvidenceId: text("game_evidence_id")
-    .notNull()
     .references(() => agentLearningGameEvidence.id, { onDelete: "restrict" }),
   agentProfileId: text("agent_profile_id")
     .notNull()
@@ -3963,9 +3991,13 @@ export const agentLearningReviewApplications = pgTable("agent_learning_review_ap
   submissionContentRevisionId: text("submission_content_revision_id"),
   priorStrategyStyle: text("prior_strategy_style").notNull(),
   resultingStrategyStyle: text("resulting_strategy_style").notNull(),
+  appliedFieldChanges: payloadColumn("applied_field_changes_object", "json-gzip").$type<StoredPayload<OwnerLearningAppliedFieldChanges>>(),
   mutationReceipt: jsonb("mutation_receipt").notNull().$type<Record<string, unknown>>(),
   appliedAt: text("applied_at").default(sql`now()::text`),
 }, (table) => [
+  ...payloadChecks("agent_learning_review_applications", {
+    appliedFieldChanges: [table.appliedFieldChanges, "json-gzip"],
+  }),
   foreignKey({
     columns: [table.reviewId, table.proposalFingerprint],
     foreignColumns: [agentLearningReviews.id, agentLearningReviews.proposalFingerprint],
@@ -3974,7 +4006,10 @@ export const agentLearningReviewApplications = pgTable("agent_learning_review_ap
   check("agent_learning_review_applications_strategy_check", sql`
     length(${table.priorStrategyStyle}) <= 2000
     AND length(${table.resultingStrategyStyle}) <= 2000
-    AND ${table.priorStrategyStyle} <> ${table.resultingStrategyStyle}
+    AND (
+      ${table.priorStrategyStyle} <> ${table.resultingStrategyStyle}
+      OR ${table.appliedFieldChanges} IS NOT NULL
+    )
   `),
 ]);
 

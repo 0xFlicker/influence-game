@@ -29,6 +29,7 @@ export const STORAGE_PAYLOAD_COLUMNS = [
   {"table": "agent_learning_review_calls", "column": "validated_checkpoint", "kind": "json", "primaryKey": ["id"]},
   {"table": "agent_learning_review_calls", "column": "request_evidence_body", "kind": "text", "primaryKey": ["id"]},
   {"table": "agent_learning_review_calls", "column": "response_evidence_body", "kind": "text", "primaryKey": ["id"]},
+  {"table": "agent_learning_review_applications", "column": "applied_field_changes", "kind": "json", "primaryKey": ["review_id"]},
   {"table": "agent_learning_review_failure_evidence_outbox", "column": "body", "kind": "text", "primaryKey": ["diagnostic_id"]},
   {"table": "visual_operation_events", "column": "evidence", "kind": "json", "primaryKey": ["id"]},
   {"table": "visual_render_operations", "column": "request", "kind": "json", "primaryKey": ["id"]},

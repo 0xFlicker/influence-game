@@ -1,7 +1,10 @@
 import type {
+  OwnerLearningEditableField,
+  OwnerLearningExecutionPhase,
   OwnerLearningPreflight,
   OwnerLearningRecommendation,
   OwnerLearningReviewStatus,
+  OwnerLearningScorecardEntry,
   OwnerLearningStage,
 } from "@/lib/api";
 
@@ -11,26 +14,131 @@ export const OWNER_LEARNING_STAGES: Array<{
   detail: string;
 }> = [
   {
+    stage: "preparing_evidence",
+    label: "Preparing match film",
+    detail: "Collecting canonical votes, alliances, and thoughts",
+  },
+  {
     stage: "evidence_ready",
     label: "Game records loaded",
-    detail: "Results, decisions, and votes",
+    detail: "Results, decisions, and counterplay verified",
   },
   {
     stage: "scanning_narratives",
-    label: "Decisions mapped",
-    detail: "Pairing choices with the room's counterplay",
+    label: "Reading play & reasoning",
+    detail: "Comparing choices across rounds and private thoughts",
   },
   {
     stage: "investigating_moments",
-    label: "Repeated patterns compared",
-    detail: "Checking the moments most likely to matter",
+    label: "Auditing turning points",
+    detail: "Inspecting the moments most likely to shift outcomes",
   },
   {
     stage: "drafting_recommendations",
-    label: "Focused update drafted",
-    detail: "At most three evidence-backed recommendations",
+    label: "Drafting coaching & diff",
+    detail: "Writing scorecard, strengths, and focused updates",
   },
 ];
+
+export function executionPhaseLabel(phase: OwnerLearningExecutionPhase | null | undefined): string | null {
+  if (!phase) return null;
+  if (phase === "selection") return "Validating selected games";
+  if (phase === "evidence_projection") return "Assembling match film & private reasoning";
+  if (phase === "materialization") return "Snapshotting verified evidence";
+  if (phase === "call_reservation") return "Preparing coaching pass";
+  if (phase === "provider_invocation") return "Coach is reviewing the games";
+  if (phase === "output_validation") return "Verifying citations & proposal bounds";
+  if (phase === "checkpoint_persistence") return "Saving intermediate findings";
+  if (phase === "finalization") return "Finalizing coaching report";
+  return null;
+}
+
+export function editableFieldLabel(field: OwnerLearningEditableField): string {
+  if (field === "strategyStyle") return "Influence strategy";
+  if (field === "werewolfStrategyStyle") return "Werewolf strategy";
+  if (field === "personality") return "Personality prompt";
+  return "Performance instructions";
+}
+
+export function scorecardRatingMeta(
+  rating: OwnerLearningScorecardEntry["rating"],
+): { label: string; tone: "strong" | "solid" | "mixed" | "needs_work" } {
+  if (rating === "strong") return { label: "Strong", tone: "strong" };
+  if (rating === "solid") return { label: "Solid", tone: "solid" };
+  if (rating === "mixed") return { label: "Mixed", tone: "mixed" };
+  return { label: "Needs work", tone: "needs_work" };
+}
+
+export interface WordDiffSegment {
+  kind: "equal" | "added" | "removed";
+  text: string;
+}
+
+/** Deterministic word-level LCS diff for clean inline proposal review. */
+export function computeWordDiff(beforeText: string, afterText: string): WordDiffSegment[] {
+  const before = tokenizeWords(beforeText);
+  const after = tokenizeWords(afterText);
+  if (before.length === 0 && after.length === 0) return [];
+  if (before.length === 0) return [{ kind: "added", text: afterText }];
+  if (after.length === 0) return [{ kind: "removed", text: beforeText }];
+
+  // Guard worst-case O(N*M) memory on very long prompts by falling back to line diff.
+  if (before.length * after.length > 160_000) {
+    return [
+      { kind: "removed", text: beforeText },
+      { kind: "added", text: afterText },
+    ];
+  }
+
+  const rows = before.length + 1;
+  const cols = after.length + 1;
+  const dp = new Int32Array(rows * cols);
+  for (let i = before.length - 1; i >= 0; i -= 1) {
+    for (let j = after.length - 1; j >= 0; j -= 1) {
+      if (before[i] === after[j]) {
+        dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
+      } else {
+        const down = dp[(i + 1) * cols + j]!;
+        const right = dp[i * cols + (j + 1)]!;
+        dp[i * cols + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const raw: WordDiffSegment[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < before.length && j < after.length) {
+    if (before[i] === after[j]) {
+      raw.push({ kind: "equal", text: before[i]! });
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + (j + 1)]!) {
+      raw.push({ kind: "removed", text: before[i]! });
+      i += 1;
+    } else {
+      raw.push({ kind: "added", text: after[j]! });
+      j += 1;
+    }
+  }
+  while (i < before.length) raw.push({ kind: "removed", text: before[i++]! });
+  while (j < after.length) raw.push({ kind: "added", text: after[j++]! });
+
+  const merged: WordDiffSegment[] = [];
+  for (const segment of raw) {
+    const prev = merged.at(-1);
+    if (prev && prev.kind === segment.kind) {
+      prev.text += segment.text;
+    } else {
+      merged.push({ ...segment });
+    }
+  }
+  return merged;
+}
+
+function tokenizeWords(input: string): string[] {
+  return input.match(/\S+|\s+/g) ?? [];
+}
 
 export interface OwnerLearningCanonicalFacts {
   game: {

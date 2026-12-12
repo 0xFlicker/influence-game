@@ -1352,6 +1352,13 @@
       "when": 1797040000000,
       "tag": "0192_public_identity_moderation_events",
       "breakpoints": true
+    },
+    {
+      "idx": 193,
+      "version": "7",
+      "when": 1797050000000,
+      "tag": "0193_owner_learning_overhaul",
+      "breakpoints": true
     }
   ]
 }

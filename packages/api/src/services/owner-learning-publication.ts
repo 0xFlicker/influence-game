@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import { schema } from "../db/index.js";
+import { loadPayloads } from "./payload-storage.js";
 import type { AgentMutationReceipt } from "./agent-mutation-receipt.js";
 import type { OwnerLearningResolutionTransaction } from "./owner-learning-resolution.js";
 import {
@@ -38,11 +39,11 @@ export async function finalizePublishedLearning(
     ownerUserId: after.userId,
     reviewId: candidate.id,
   });
-  const [application] = await tx
+  const [application] = await loadPayloads(tx
     .select()
     .from(schema.agentLearningReviewApplications)
     .where(eq(schema.agentLearningReviewApplications.reviewId, review.id))
-    .for("update");
+    .for("update"));
   const nowIso = new Date().toISOString();
   if (
     application?.submissionContentRevisionId === revisionId &&
@@ -51,6 +52,22 @@ export async function finalizePublishedLearning(
     const resultingRevisionId = currentReviewIdentity(review.gameKind, after);
     if (!resultingRevisionId)
       throw new Error("Accepted strategy revision is unavailable");
+    const proposal = review.result?.proposal;
+    const proposedByField = new Map<string, string>();
+    if (proposal) {
+      if (proposal.fieldChanges?.length) {
+        for (const change of proposal.fieldChanges) {
+          proposedByField.set(change.field, change.after);
+        }
+      } else {
+        proposedByField.set(proposal.field, proposal.after);
+      }
+    }
+    const appliedFieldChanges = application.appliedFieldChanges ?? null;
+    const usedCustomOverride = appliedFieldChanges != null
+      && Object.entries(appliedFieldChanges).some(
+        ([field, change]) => change != null && proposedByField.has(field) && proposedByField.get(field) !== change.after,
+      );
     await tx
       .update(schema.agentLearningReviewApplications)
       .set({
@@ -61,7 +78,7 @@ export async function finalizePublishedLearning(
       .where(eq(schema.agentLearningReviewApplications.reviewId, review.id));
     await persistOwnerLearningResolution(tx, {
       review,
-      resolution: "applied",
+      resolution: usedCustomOverride ? "manual_update" : "applied",
       nowIso,
     });
     const event = createOwnerLearningEvent(

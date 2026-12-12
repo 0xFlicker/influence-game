@@ -228,6 +228,8 @@ export interface ReadMatchNarrativeOptions {
   reviewedAgentProfileId?: string;
   cursorSecret?: string;
   nowMs?: number;
+  /** Internal server-only flag: return all matched groups in one read snapshot without 50-group pagination. */
+  unbounded?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -673,7 +675,7 @@ async function readOwnerNarrativePage(
         subjectUserId: options.subjectUserId,
         cursorSecret: options.cursorSecret,
         nowMs,
-        limit: input.limit,
+        limit: options.unbounded ? Number.MAX_SAFE_INTEGER : input.limit,
         transcriptCaptureVersion: context.transcriptCaptureVersion,
         cognitiveCaptureVersion,
         ownedPlayerIds: context.ownedPlayerIds,

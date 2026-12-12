@@ -140,6 +140,7 @@ describe("owner learning schema", () => {
       "agent_learning_events",
       "agent_learning_game_evidence",
       "agent_learning_moment_evidence",
+      "agent_learning_prompt_dismissals",
       "agent_learning_review_applications",
       "agent_learning_review_calls",
       "agent_learning_review_entitlements",

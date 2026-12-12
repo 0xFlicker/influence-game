@@ -3,7 +3,7 @@ import { isViewerGame } from "./game-visibility.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
-import { userHasRole } from "../db/rbac.js";
+import { userHasAnyRole, userHasRole } from "../db/rbac.js";
 import type { GameStatus } from "../db/schema.js";
 import {
   OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION,
@@ -12,6 +12,10 @@ import {
   type OwnerLearningAnalysisTrack,
   type OwnerLearningStage,
 } from "./owner-learning-contracts.js";
+import {
+  OWNER_LEARNING_PUBLIC_MODEL_TIERS,
+  type OwnerLearningPublicModelTier,
+} from "./owner-learning-models.js";
 
 const OWNER_LEARNING_ROLLING_START_MS = 24 * 60 * 60 * 1_000;
 type OwnerLearningEligibilityDB = Pick<DrizzleDB, "select">;
@@ -108,6 +112,16 @@ export interface OwnerLearningEligibleGame {
   transcriptCaptureVersion: number;
   cognitiveArtifactCaptureVersion: number;
   previouslyAnalyzed: boolean;
+  olderThanLastReview?: boolean;
+}
+
+export interface OwnerLearningProfilePromptState {
+  threshold: 1 | 3 | null;
+  prominent: boolean;
+  suppressedByDismissal: boolean;
+  shouldSurfaceBanner: boolean;
+  hasCompletedReviewOnRevision: boolean;
+  freshGamesUntilNextNudge: number;
 }
 
 export interface OwnerLearningEligibleProfile {
@@ -117,8 +131,10 @@ export interface OwnerLearningEligibleProfile {
   currentRevisionId: string;
   strategyStyle: string | null;
   qualifyingGameCount: number;
+  freshGameCount: number;
   games: OwnerLearningEligibleGame[];
   recommendedGameIds: string[];
+  prompt: OwnerLearningProfilePromptState;
 }
 
 export interface OwnerLearningOpenReviewSummary {
@@ -132,6 +148,8 @@ export interface OwnerLearningOpenReviewSummary {
 export interface OwnerLearningEligibleInputs {
   eligibilityPolicyVersion: typeof OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION;
   credit: OwnerLearningPublishedCredit;
+  canSelectModelTier: boolean;
+  modelTiers: readonly OwnerLearningPublicModelTier[];
   profiles: OwnerLearningEligibleProfile[];
   recommendedAgentProfileId: string | null;
   prompt: {
@@ -175,13 +193,24 @@ export async function getOwnerLearningEligibleInputs(
   input: { ownerUserId: string; now?: Date },
 ): Promise<OwnerLearningEligibleInputs> {
   const now = input.now ?? new Date();
-  const [profileRows, seatRows, entitlementRows, openReviewRows, successfulReviewGameRows, unlimited] = await Promise.all([
+  const [
+    profileRows,
+    seatRows,
+    entitlementRows,
+    profileDismissalRows,
+    openReviewRows,
+    successfulReviewGameRows,
+    unlimited,
+    canSelectModelTier,
+  ] = await Promise.all([
     db.select().from(schema.agentProfiles)
       .where(eq(schema.agentProfiles.userId, input.ownerUserId)),
     loadOwnedEligibleSeatRows(db, input.ownerUserId),
     db.select().from(schema.agentLearningReviewEntitlements)
       .where(eq(schema.agentLearningReviewEntitlements.ownerUserId, input.ownerUserId))
       .limit(1),
+    db.select().from(schema.agentLearningPromptDismissals)
+      .where(eq(schema.agentLearningPromptDismissals.ownerUserId, input.ownerUserId)),
     db.select({
       id: schema.agentLearningReviews.id,
       agentProfileId: schema.agentLearningReviews.agentProfileId,
@@ -194,17 +223,26 @@ export async function getOwnerLearningEligibleInputs(
         sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
       ))
       .limit(1),
-    db.select({ gameId: schema.agentLearningReviewGames.gameId, agentProfileId: schema.agentLearningReviews.agentProfileId })
+    db.select({
+      gameId: schema.agentLearningReviewGames.gameId,
+      agentProfileId: schema.agentLearningReviews.agentProfileId,
+      gameKind: schema.agentLearningReviews.gameKind,
+      reviewedRevisionId: schema.agentLearningReviews.reviewedRevisionId,
+      completionAt: sql<string | null>`coalesce(${schema.games.endedAt}, ${schema.gameResults.finishedAt})`,
+    })
       .from(schema.agentLearningReviewGames)
       .innerJoin(
         schema.agentLearningReviews,
         eq(schema.agentLearningReviewGames.reviewId, schema.agentLearningReviews.id),
       )
+      .innerJoin(schema.games, eq(schema.agentLearningReviewGames.gameId, schema.games.id))
+      .leftJoin(schema.gameResults, eq(schema.gameResults.gameId, schema.games.id))
       .where(and(
         eq(schema.agentLearningReviews.ownerUserId, input.ownerUserId),
         inArray(schema.agentLearningReviews.analysisStatus, ["ready", "no_change"]),
       )),
     userHasRole(db, input.ownerUserId, "sysop"),
+    userHasAnyRole(db, input.ownerUserId, ["admin", "sysop"]),
   ]);
 
   const werewolfRows = await loadOwnedWerewolfSeatRows(db, input.ownerUserId);
@@ -219,6 +257,55 @@ export async function getOwnerLearningEligibleInputs(
     : null;
   const earnedCredit = deriveOwnerLearningCredit(uniqueCompletions, consumedWatermark);
   const analyzedGameIds = new Set(successfulReviewGameRows.map((row) => `${row.agentProfileId}:${row.gameId}`));
+
+  // Track the latest reviewed game per (agentProfileId, gameKind, reviewedRevisionId).
+  // Any game completed at or before that watermark will never re-trigger nudges or auto-fill recommendations.
+  const reviewedWatermarkByProfileRevision = new Map<string, OwnerLearningCompletionCoordinate>();
+  for (const row of successfulReviewGameRows) {
+    if (!row.completionAt) continue;
+    const key = `${row.agentProfileId}:${row.gameKind}:${row.reviewedRevisionId}`;
+    const candidate: OwnerLearningCompletionCoordinate = {
+      gameId: row.gameId,
+      completionAt: row.completionAt,
+    };
+    const existing = reviewedWatermarkByProfileRevision.get(key);
+    if (!existing || compareOwnerLearningCompletion(candidate, existing) > 0) {
+      reviewedWatermarkByProfileRevision.set(key, candidate);
+    }
+  }
+
+  const dismissalByProfileKey = new Map<string, OwnerLearningCompletionCoordinate>();
+  for (const row of profileDismissalRows) {
+    dismissalByProfileKey.set(`${row.agentProfileId}:${row.gameKind}`, {
+      gameId: row.dismissedGameId,
+      completionAt: row.dismissedCompletionAt,
+    });
+  }
+  const legacyGlobalDismissalWatermark = entitlement?.dismissedCompletionAt && entitlement.dismissedGameId
+    ? { completionAt: entitlement.dismissedCompletionAt, gameId: entitlement.dismissedGameId }
+    : null;
+
+  const lastStartMs = entitlement?.lastPaidReviewStartedAt
+    ? Date.parse(entitlement.lastPaidReviewStartedAt)
+    : Number.NaN;
+  const nextEligibleMs = Number.isFinite(lastStartMs)
+    ? lastStartMs + OWNER_LEARNING_ROLLING_START_MS
+    : null;
+  const nextAvailableAt = nextEligibleMs != null && now.getTime() < nextEligibleMs
+    ? new Date(nextEligibleMs).toISOString()
+    : null;
+  let credit: OwnerLearningPublishedCredit;
+  if (unlimited) {
+    credit = { ...earnedCredit, mode: "unlimited", balance: null, nextAvailableAt: null };
+  } else if (earnedCredit.balance === 0) {
+    credit = { ...earnedCredit, mode: "metered", balance: 0, nextAvailableAt: null };
+  } else if (nextAvailableAt) {
+    credit = { ...earnedCredit, mode: "metered", balance: 0, nextAvailableAt };
+  } else {
+    credit = { ...earnedCredit, mode: "metered", balance: 1, nextAvailableAt: null };
+  }
+  const creditAllowsStart = credit.mode === "unlimited" || credit.balance === 1;
+
   const currentProfileRows = new Map(profileRows.flatMap((profile) =>
     profile.currentRevisionId == null ? [] : [[profile.id, profile] as const]
   ));
@@ -244,66 +331,86 @@ export async function getOwnerLearningEligibleInputs(
 
   const profiles = profileRows.flatMap((profile) => (["influence", "werewolf"] as const).flatMap((gameKind): OwnerLearningEligibleProfile[] => {
     if (profile.currentRevisionId == null) return [];
-    const games = (gamesByProfile.get(`${profile.id}:${gameKind}`) ?? [])
+    const rawGames = (gamesByProfile.get(`${profile.id}:${gameKind}`) ?? [])
       .sort((left, right) => -compareOwnerLearningCompletion(left, right));
-    if (games.length === 0) return [];
+    if (rawGames.length === 0) return [];
+    const currentRevisionId = currentReviewIdentity(gameKind, profile)!;
+    const reviewedWatermark = reviewedWatermarkByProfileRevision.get(
+      `${profile.id}:${gameKind}:${currentRevisionId}`,
+    ) ?? null;
+    const games = rawGames.map((game) => ({
+      ...game,
+      olderThanLastReview: reviewedWatermark != null
+        && compareOwnerLearningCompletion(game, reviewedWatermark) <= 0,
+    }));
+    const freshGames = games.filter((game) => !game.olderThanLastReview);
+    const freshGameCount = freshGames.length;
+    const hasCompletedReviewOnRevision = reviewedWatermark != null;
+    const profileThreshold: 1 | 3 | null = hasCompletedReviewOnRevision
+      ? (freshGameCount >= 3 ? 3 : null)
+      : (freshGameCount >= 3 ? 3 : freshGameCount >= 1 ? 1 : null);
+    const latestFresh = freshGames[0] ?? null;
+    const profileDismissalWatermark = dismissalByProfileKey.get(`${profile.id}:${gameKind}`) ?? null;
+    const suppressedByProfileDismissal = latestFresh != null
+      && profileDismissalWatermark != null
+      && compareOwnerLearningCompletion(latestFresh, profileDismissalWatermark) <= 0;
+    const suppressedByGlobalDismissal = latestFresh != null
+      && legacyGlobalDismissalWatermark != null
+      && compareOwnerLearningCompletion(latestFresh, legacyGlobalDismissalWatermark) <= 0;
+    const suppressedByDismissal = latestFresh != null
+      && (suppressedByProfileDismissal || suppressedByGlobalDismissal);
+    const shouldSurfaceBanner = profileThreshold != null
+      && creditAllowsStart
+      && !suppressedByDismissal;
+    const freshGamesUntilNextNudge = hasCompletedReviewOnRevision
+      ? Math.max(0, 3 - freshGameCount)
+      : (freshGameCount >= 1 ? 0 : 1);
+
     return [{
       agentProfileId: profile.id,
       gameKind,
       name: profile.name,
-      currentRevisionId: currentReviewIdentity(gameKind, profile)!,
+      currentRevisionId,
       strategyStyle: gameKind === "werewolf" ? profile.werewolfStrategyStyle : profile.strategyStyle,
       qualifyingGameCount: games.length,
+      freshGameCount,
       games,
-      recommendedGameIds: [...games]
-        .sort((left, right) => Number(left.previouslyAnalyzed) - Number(right.previouslyAnalyzed)
-          || -compareOwnerLearningCompletion(left, right))
-        .slice(0, 3)
-        .map((game) => game.gameId),
+      // Auto-recommend only games completed after the last finished review on this revision.
+      recommendedGameIds: freshGames.slice(0, 3).map((game) => game.gameId),
+      prompt: {
+        threshold: profileThreshold,
+        prominent: profileThreshold === 3 && creditAllowsStart && !suppressedByDismissal,
+        suppressedByDismissal,
+        shouldSurfaceBanner,
+        hasCompletedReviewOnRevision,
+        freshGamesUntilNextNudge,
+      },
     }];
   })).sort((left, right) =>
     -compareOwnerLearningCompletion(left.games[0]!, right.games[0]!)
   );
 
-  const latestProfileCompletionCount = profiles[0]?.qualifyingGameCount ?? 0;
-  const threshold = latestProfileCompletionCount >= 3 ? 3 : latestProfileCompletionCount >= 1 ? 1 : null;
-  const dismissalWatermark = entitlement?.dismissedCompletionAt && entitlement.dismissedGameId
-    ? { completionAt: entitlement.dismissedCompletionAt, gameId: entitlement.dismissedGameId }
-    : null;
-  const suppressedByDismissal = earnedCredit.latestEligibleCompletion != null
-    && dismissalWatermark != null
-    && compareOwnerLearningCompletion(earnedCredit.latestEligibleCompletion, dismissalWatermark) <= 0;
-  const lastStartMs = entitlement?.lastPaidReviewStartedAt
-    ? Date.parse(entitlement.lastPaidReviewStartedAt)
-    : Number.NaN;
-  const nextEligibleMs = Number.isFinite(lastStartMs)
-    ? lastStartMs + OWNER_LEARNING_ROLLING_START_MS
-    : null;
-  const nextAvailableAt = nextEligibleMs != null && now.getTime() < nextEligibleMs
-    ? new Date(nextEligibleMs).toISOString()
-    : null;
-  let credit: OwnerLearningPublishedCredit;
-  if (unlimited) {
-    credit = { ...earnedCredit, mode: "unlimited", balance: null, nextAvailableAt: null };
-  } else if (earnedCredit.balance === 0) {
-    credit = { ...earnedCredit, mode: "metered", balance: 0, nextAvailableAt: null };
-  } else if (nextAvailableAt) {
-    credit = { ...earnedCredit, mode: "metered", balance: 0, nextAvailableAt };
-  } else {
-    credit = { ...earnedCredit, mode: "metered", balance: 1, nextAvailableAt: null };
-  }
+  const nudgeableProfile = profiles.find((profile) => profile.prompt.shouldSurfaceBanner) ?? null;
+  const topFreshProfile = nudgeableProfile
+    ?? profiles.find((profile) => profile.prompt.threshold != null)
+    ?? null;
+  const globalSuppressedByDismissal = topFreshProfile
+    ? topFreshProfile.prompt.suppressedByDismissal
+    : (earnedCredit.latestEligibleCompletion != null
+      && legacyGlobalDismissalWatermark != null
+      && compareOwnerLearningCompletion(earnedCredit.latestEligibleCompletion, legacyGlobalDismissalWatermark) <= 0);
 
   return {
     eligibilityPolicyVersion: OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION,
     credit,
+    canSelectModelTier,
+    modelTiers: OWNER_LEARNING_PUBLIC_MODEL_TIERS,
     profiles,
-    recommendedAgentProfileId: profiles[0]?.agentProfileId ?? null,
+    recommendedAgentProfileId: nudgeableProfile?.agentProfileId ?? profiles[0]?.agentProfileId ?? null,
     prompt: {
-      threshold,
-      prominent: threshold === 3
-        && (credit.mode === "unlimited" || credit.balance === 1)
-        && !suppressedByDismissal,
-      suppressedByDismissal,
+      threshold: topFreshProfile?.prompt.threshold ?? null,
+      prominent: Boolean(nudgeableProfile?.prompt.prominent),
+      suppressedByDismissal: globalSuppressedByDismissal,
     },
     openReview: openReviewRows[0] ?? null,
   };

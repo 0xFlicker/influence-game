@@ -29,6 +29,7 @@ import {
   getOwnedOwnerLearningReview,
   getOwnedOwnerLearningReviewStatus,
   listOpenOwnedOwnerLearningReviews,
+  listOwnedAgentLearningHistory,
   OwnerLearningReadError,
 } from "../services/owner-learning-read.js";
 import {
@@ -36,6 +37,7 @@ import {
   retryOwnedOwnerLearningReview,
 } from "../services/owner-learning-retry.js";
 import {
+  OwnerLearningStartError,
   preflightOwnerLearningReview,
   startOwnerLearningReview,
   type OwnerLearningEvidenceProjector,
@@ -98,11 +100,45 @@ export function createOwnerLearningRoutes(
   });
 
   app.post("/api/agent-learning/prompts/dismiss", requireAuth(db), async (c) => {
+    let agentProfileId: string | undefined;
+    let gameKind: "influence" | "werewolf" | undefined;
+    const contentType = c.req.header("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      const body = await strictJsonBody(c, ["agentProfileId", "gameKind"]);
+      if (!body.ok) return c.json(body.error, 400);
+      if (body.value.agentProfileId !== undefined) {
+        agentProfileId = requiredIdentifier(body.value.agentProfileId, "agentProfileId");
+      }
+      if (body.value.gameKind !== undefined) {
+        if (body.value.gameKind !== "influence" && body.value.gameKind !== "werewolf") {
+          return errorResponse(c, 400, "invalid_input", "gameKind must be influence or werewolf");
+        }
+        gameKind = body.value.gameKind;
+      }
+    }
     try {
       return c.json(await dismissOwnerLearningPrompt(db, {
         ownerUserId: c.get("user").id,
+        ...(agentProfileId ? { agentProfileId } : {}),
+        ...(gameKind ? { gameKind } : {}),
         now: now(),
       }));
+    } catch (error) {
+      return mapOwnerLearningError(c, error);
+    }
+  });
+
+  app.get("/api/agent-learning/agents/:agentProfileId/history", requireAuth(db), async (c) => {
+    const rawLimit = c.req.query("limit");
+    const parsedLimit = rawLimit != null ? Number.parseInt(rawLimit, 10) : undefined;
+    try {
+      return c.json({
+        reviews: await listOwnedAgentLearningHistory(db, {
+          ownerUserId: c.get("user").id,
+          agentProfileId: requiredIdentifier(c.req.param("agentProfileId"), "agentProfileId"),
+          ...(parsedLimit != null && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+        }),
+      });
     } catch (error) {
       return mapOwnerLearningError(c, error);
     }
@@ -130,7 +166,13 @@ export function createOwnerLearningRoutes(
   });
 
   app.post("/api/agent-learning/reviews", requireAuth(db), async (c) => {
-    const body = await strictJsonBody(c, ["agentProfileId", "gameIds", "idempotencyKey"]);
+    const body = await strictJsonBody(c, [
+      "agentProfileId",
+      "gameIds",
+      "idempotencyKey",
+      "reviewScope",
+      "modelTier",
+    ]);
     if (!body.ok) return c.json(body.error, 400);
     let idempotencyKey: string;
     try {
@@ -144,6 +186,8 @@ export function createOwnerLearningRoutes(
         agentProfileId: requiredIdentifier(body.value.agentProfileId, "agentProfileId"),
         gameIds: requiredGameIds(body.value.gameIds),
         idempotencyKey,
+        ...(body.value.reviewScope !== undefined ? { reviewScope: body.value.reviewScope } : {}),
+        ...(body.value.modelTier !== undefined ? { modelTier: body.value.modelTier } : {}),
       }, {
         projector: dependencies.projector,
         generationEnabled,
@@ -238,13 +282,15 @@ export function createOwnerLearningRoutes(
   });
 
   app.post("/api/agent-learning/reviews/:reviewId/apply", requireAuth(db), async (c) => {
-    const body = await strictJsonBody(c, ["proposalFingerprint"]);
+    const body = await strictJsonBody(c, ["proposalFingerprint", "selectedFields", "overrides"]);
     if (!body.ok) return c.json(body.error, 400);
     try {
       return c.json(await applyOwnedOwnerLearningReview(db, {
         ownerUserId: c.get("user").id,
         reviewId: c.req.param("reviewId"),
         proposalFingerprint: body.value.proposalFingerprint,
+        ...(body.value.selectedFields !== undefined ? { selectedFields: body.value.selectedFields } : {}),
+        ...(body.value.overrides !== undefined ? { overrides: body.value.overrides } : {}),
         now: now(),
       }));
     } catch (error) {
@@ -341,6 +387,9 @@ class OwnerLearningRequestError extends Error {
 function mapOwnerLearningError(c: Context<AuthEnv>, error: unknown): Response {
   if (error instanceof OwnerLearningRequestError) {
     return errorResponse(c, 400, "invalid_input", error.message);
+  }
+  if (error instanceof OwnerLearningStartError) {
+    return errorResponse(c, error.statusCode, error.code, error.message);
   }
   if (error instanceof OwnerLearningEligibilityError || error instanceof OwnerLearningReadError) {
     return errorResponse(c, 404, "unavailable", "Review unavailable");

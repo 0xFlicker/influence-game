@@ -3,7 +3,7 @@ import { Nav } from "@/components/nav";
 import { OwnerLearningEntryWorkspace } from "@/app/dashboard/agents/[id]/review/owner-learning-workspace";
 
 export const metadata = {
-  title: "Agent Review — Influence",
+  title: "Agent Review — The House",
 };
 
 export default async function OwnerLearningEntryPage({
