@@ -543,7 +543,7 @@ describe("public agent & player profile read projections", () => {
       });
       const publicRoutes = createPublicPlayerRoutes(db, { store });
       const zeroDbRoutes = createPublicPlayerRoutes(throwingDbProxy(), { store });
-      const profileRoutes = createProfileRoutes(db);
+      const profileRoutes = createProfileRoutes(db, { moderatePublicIdentity: async () => ({ status: "allowed" }) });
 
       // Prime player + handle + owned agent snapshots.
       expect((await publicRoutes.request(`http://localhost/api/players/old-handle`)).status).toBe(200);

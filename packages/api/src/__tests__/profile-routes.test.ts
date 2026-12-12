@@ -23,7 +23,7 @@ describe("public profile surfaces", () => {
   beforeEach(async () => {
     db = await setupTestDB();
     app = new Hono();
-    app.route("/", createProfileRoutes(db));
+    app.route("/", createProfileRoutes(db, { moderatePublicIdentity: async () => ({ status: "allowed" }) }));
     app.route("/", createFreeQueueRoutes(db));
 
     await db.insert(schema.users).values([

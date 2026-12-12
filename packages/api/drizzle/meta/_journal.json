@@ -1345,6 +1345,13 @@
       "when": 1797020000000,
       "tag": "0191_account_bans",
       "breakpoints": true
+    },
+    {
+      "idx": 192,
+      "version": "7",
+      "when": 1797040000000,
+      "tag": "0192_public_identity_moderation_events",
+      "breakpoints": true
     }
   ]
 }

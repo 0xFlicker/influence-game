@@ -506,6 +506,176 @@ function ActiveHouseWakeNotice({
   );
 }
 
+export interface HouseActionWakeStatusProps {
+  active: boolean;
+  steps: readonly [string, string, string];
+  initialTitle: string;
+  initialDetail: string;
+  wakingTitle?: string;
+  wakingDetail?: string;
+  extendedTitle?: string;
+  extendedDetail?: string;
+  thresholds?: ColdStartThresholds;
+  /**
+   * Keeps a geometry-matched CSS Grid slot mounted while `active` is false so
+   * toggling between idle/error and in-flight saving produces 0px layout shift.
+   */
+  reserveSpace?: boolean;
+  /** Optional idle or error content rendered inside the reserved slot when inactive. */
+  idleContent?: ReactNode;
+}
+
+/**
+ * Classy compact multi-step activity panel for in-flight account creation,
+ * public-profile setup, and handle/display-name edits. Keeps a stable footprint
+ * across `initial -> waking -> extended` and promotes immediately when Aurora
+ * reports `database_waking`.
+ */
+export function HouseActionWakeStatus({
+  active,
+  steps,
+  initialTitle,
+  initialDetail,
+  wakingTitle = "Waking The House…",
+  wakingDetail = "The House rests between visits. Waking the ledger — usually ready in about 15 seconds.",
+  extendedTitle = "Almost ready…",
+  extendedDetail = "Still opening the doors after quiet hours. This will finish automatically once online.",
+  thresholds = DEFAULT_COLD_START_THRESHOLDS,
+  reserveSpace = false,
+  idleContent,
+}: HouseActionWakeStatusProps) {
+  const activeCard = active ? (
+    <ActiveHouseActionWakeStatus
+      steps={steps}
+      initialTitle={initialTitle}
+      initialDetail={initialDetail}
+      wakingTitle={wakingTitle}
+      wakingDetail={wakingDetail}
+      extendedTitle={extendedTitle}
+      extendedDetail={extendedDetail}
+      thresholds={thresholds}
+    />
+  ) : null;
+
+  if (!reserveSpace) {
+    return activeCard;
+  }
+
+  return (
+    <div
+      className={styles.actionWakeReservedSlot}
+      data-testid="house-action-wake-slot"
+      data-active={active ? "true" : "false"}
+    >
+      <div className={`${styles.actionWakeCard} ${styles.actionWakeReserveGhost}`} aria-hidden="true">
+        <div className={styles.actionWakeLayout}>
+          <HouseWakeEmblem size="sm" stage="initial" />
+          <div className={styles.actionWakeBody}>
+            <div className={styles.actionWakeTop}>
+              <span
+                className={styles.actionWakeTitleSlot}
+                data-reserve-a={wakingTitle}
+                data-reserve-b={extendedTitle}
+              >
+                <span className={styles.actionWakeTitle}>{initialTitle}</span>
+              </span>
+              <span className={styles.wakeBadgeReserve} data-reserve="Cold start" />
+            </div>
+            <div
+              className={styles.actionWakeDetailSlot}
+              data-reserve-a={wakingDetail}
+              data-reserve-b={extendedDetail}
+            >
+              <p className={styles.actionWakeDetail}>{initialDetail}</p>
+            </div>
+            <div className={styles.actionWakeCadence}>
+              <HouseWakeCadence stage="initial" labels={steps} />
+            </div>
+          </div>
+        </div>
+      </div>
+      {activeCard ?? (idleContent ? <div className="min-w-0">{idleContent}</div> : null)}
+    </div>
+  );
+}
+
+function ActiveHouseActionWakeStatus({
+  steps,
+  initialTitle,
+  initialDetail,
+  wakingTitle,
+  wakingDetail,
+  extendedTitle,
+  extendedDetail,
+  thresholds,
+}: Omit<HouseActionWakeStatusProps, "active" | "reserveSpace" | "idleContent"> & {
+  wakingTitle: string;
+  wakingDetail: string;
+  extendedTitle: string;
+  extendedDetail: string;
+  thresholds: ColdStartThresholds;
+}) {
+  const stage = useColdStartStage(true, thresholds);
+  const isWaking = stage !== "initial";
+  const isExtended = stage === "extended";
+  const title = isExtended ? extendedTitle : isWaking ? wakingTitle : initialTitle;
+  const detail = isExtended ? extendedDetail : isWaking ? wakingDetail : initialDetail;
+  const reserveTitles = isExtended
+    ? [initialTitle, wakingTitle]
+    : isWaking
+      ? [initialTitle, extendedTitle]
+      : [wakingTitle, extendedTitle];
+  const reserveDetails = isExtended
+    ? [initialDetail, wakingDetail]
+    : isWaking
+      ? [initialDetail, extendedDetail]
+      : [wakingDetail, extendedDetail];
+
+  return (
+    <div
+      className={isWaking ? `${styles.actionWakeCard} ${styles.actionWakeCardWaking}` : styles.actionWakeCard}
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      data-testid="house-action-wake-status"
+      data-wait-stage={stage}
+    >
+      <div className={styles.actionWakeLayout}>
+        <HouseWakeEmblem size="sm" stage={stage} />
+        <div className={styles.actionWakeBody}>
+          <div className={styles.actionWakeTop}>
+            <span
+              className={styles.actionWakeTitleSlot}
+              data-reserve-a={reserveTitles[0]}
+              data-reserve-b={reserveTitles[1]}
+            >
+              <span className={styles.actionWakeTitle}>{title}</span>
+            </span>
+            {isWaking ? (
+              <span className={styles.wakeBadge}>
+                <span className={styles.wakeDot} aria-hidden="true" />
+                Cold start
+              </span>
+            ) : (
+              <span className={styles.wakeBadgeReserve} aria-hidden="true" data-reserve="Cold start" />
+            )}
+          </div>
+          <div
+            className={styles.actionWakeDetailSlot}
+            data-reserve-a={reserveDetails[0]}
+            data-reserve-b={reserveDetails[1]}
+          >
+            <p className={styles.actionWakeDetail}>{detail}</p>
+          </div>
+          <div className={styles.actionWakeCadence}>
+            <HouseWakeCadence stage={stage} labels={steps} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export interface HouseColdStartErrorProps {
   eyebrow?: string;
   title?: string;

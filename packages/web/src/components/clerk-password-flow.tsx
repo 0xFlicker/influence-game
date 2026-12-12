@@ -13,6 +13,7 @@ import {
 } from "react";
 import Link from "next/link";
 import { AccountLegalConsent } from "@/components/account-legal-consent";
+import { HouseActionWakeStatus } from "@/components/cold-start/house-cold-start";
 import { SignupAvailabilityGate } from "@/components/signup-availability";
 import {
   acceptCurrentLegalTermsForSession,
@@ -404,6 +405,13 @@ export function ClerkPasswordFlow({
   const busy = localBusy || providerBusy;
   const challengePending = useSyncExternalStore(subscribeSignupProof, signupProofPending, () => false);
   const recoveryEmail = verifiedSessionEmail(clerkSession);
+  const activeBusy = busy && !challengePending;
+  const isAccountCreationStep =
+    intent === "create_account"
+    || step === "verify_email"
+    || step === "account_creation_offer"
+    || step === "setup_incomplete"
+    || step === "invite_required";
 
   // Do not race a second authentication against an unresolved provider operation.
   // Offer a page reload, which discards the old operation before recovery.
@@ -1104,7 +1112,7 @@ export function ClerkPasswordFlow({
         >
           Use a different email
         </button>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1131,7 +1139,7 @@ export function ClerkPasswordFlow({
         >
           Use a different email
         </button>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1171,7 +1179,7 @@ export function ClerkPasswordFlow({
             setStatus("");
           }}
         />
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1191,7 +1199,7 @@ export function ClerkPasswordFlow({
             Cancel
           </button>
         </div>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1206,7 +1214,7 @@ export function ClerkPasswordFlow({
         <button type="button" disabled={busy} className="influence-button-primary rounded-lg px-4 py-2 text-sm" onClick={() => void reauthenticateWallet()}>
           {busy ? "Waiting…" : "Continue with Privy"}
         </button>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1238,7 +1246,7 @@ export function ClerkPasswordFlow({
             email/password accounts can still sign in.
           </p>
         )}
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1269,7 +1277,7 @@ export function ClerkPasswordFlow({
         >
           {busy ? "Verifying…" : "Submit"}
         </button>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1307,7 +1315,7 @@ export function ClerkPasswordFlow({
         >
           {busy ? "Please wait…" : "Accept and link Privy"}
         </button>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1403,7 +1411,7 @@ export function ClerkPasswordFlow({
             Use a different email
           </button>
         </div>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1433,7 +1441,7 @@ export function ClerkPasswordFlow({
             {busy ? "Saving…" : "Reset password"}
           </button>
         </form>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1458,7 +1466,7 @@ export function ClerkPasswordFlow({
         <button type="button" disabled={busy} className="influence-link text-sm" onClick={() => void switchAccount()}>
           Use another account
         </button>
-        <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
       </FlowPanel>
     );
   }
@@ -1544,7 +1552,7 @@ export function ClerkPasswordFlow({
         </button>
       )}
 
-      <FlowMessages error={flowError} status={status} errorRef={errorRef} />
+      <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
     </FlowPanel>
   );
 }
@@ -1572,23 +1580,51 @@ function FlowPanel({
 function FlowMessages({
   error,
   status,
+  busy = false,
+  creating = false,
   errorRef,
 }: {
   error: string | null;
   status: string;
+  busy?: boolean;
+  creating?: boolean;
   errorRef: React.RefObject<HTMLDivElement | null>;
 }) {
+  const steps: readonly [string, string, string] = creating
+    ? ["Verifying credentials", "Waking The House", "Creating account"]
+    : ["Verifying credentials", "Waking The House", "Opening account"];
   return (
-    <>
-      {error && (
-        <div ref={errorRef} tabIndex={-1} role="alert" className="rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-300 outline-none">
-          {error}
+    <HouseActionWakeStatus
+      active={busy}
+      reserveSpace
+      steps={steps}
+      initialTitle={status || (creating ? "Creating your account…" : "Signing in…")}
+      initialDetail={creating ? "Opening your seat at The House." : "Preparing your House session."}
+      wakingTitle="Waking The House…"
+      wakingDetail={
+        creating
+          ? "The House rests between visits. Waking the ledger to create your account (~15s)."
+          : "The House rests between visits. Waking the ledger for your account (~15s)."
+      }
+      extendedTitle="Almost ready…"
+      extendedDetail={
+        creating
+          ? "Still opening the doors after quiet hours. Your account will finish automatically."
+          : "Still opening the doors after quiet hours. Sign-in will finish automatically."
+      }
+      idleContent={(
+        <div className="space-y-2">
+          {error && (
+            <div ref={errorRef} tabIndex={-1} role="alert" className="rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-300 outline-none">
+              {error}
+            </div>
+          )}
+          <p aria-live="polite" role="status" className="influence-copy-muted min-h-5 text-xs">
+            {status}
+          </p>
         </div>
       )}
-      <p aria-live="polite" role="status" className="influence-copy-muted min-h-5 text-xs">
-        {status}
-      </p>
-    </>
+    />
   );
 }
 

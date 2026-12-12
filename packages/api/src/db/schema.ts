@@ -572,6 +572,35 @@ export const bannedIdentities = pgTable("banned_identities", {
   ),
 ]);
 
+export type PublicIdentityModerationSurface = "signup_gate" | "onboarding" | "profile_edit";
+export type PublicIdentityModerationOutcome = "rejected" | "unavailable";
+
+export const publicIdentityModerationEvents = pgTable("public_identity_moderation_events", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+  surface: text("surface").notNull().$type<PublicIdentityModerationSurface>(),
+  outcome: text("outcome").notNull().$type<PublicIdentityModerationOutcome>(),
+  attemptedDisplayName: text("attempted_display_name"),
+  attemptedHandle: text("attempted_handle"),
+  flaggedCategories: jsonb("flagged_categories").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  maxCategoryScore: doublePrecision("max_category_score"),
+  failureReason: text("failure_reason"),
+  createdAt: text("created_at")
+    .notNull()
+    .default(sql`now()::text`),
+}, (table) => [
+  index("public_identity_moderation_events_created_at_idx").on(table.createdAt, table.id),
+  index("public_identity_moderation_events_user_id_created_at_idx").on(table.userId, table.createdAt),
+  check(
+    "public_identity_moderation_events_surface_check",
+    sql`${table.surface} IN ('signup_gate', 'onboarding', 'profile_edit')`,
+  ),
+  check(
+    "public_identity_moderation_events_outcome_check",
+    sql`${table.outcome} IN ('rejected', 'unavailable')`,
+  ),
+]);
+
 export const signupBucket = pgTable("signup_bucket", {
   id: boolean("id").primaryKey().default(true),
   rate: bigint("rate", { mode: "number" }).notNull(),

@@ -3,6 +3,7 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { Window } from "happy-dom";
 import { AuthGate } from "../components/auth-gate";
 import {
+  HouseActionWakeStatus,
   HouseColdStartState,
   HouseWakeNotice,
   useColdStartStage,
@@ -14,6 +15,8 @@ import {
   DATABASE_WAKING_ERROR_CODE,
   anonymousApiFetch,
   apiFetch,
+  providerAuthFetch,
+  updateProfile,
 } from "../lib/api";
 import {
   beginHouseRequest,
@@ -480,5 +483,123 @@ describe("shared cold-start UI primitives and polling discipline", () => {
     // Ensure apiFetch still works cleanly after explicit wake cycle.
     const ping = await apiFetch<{ schemaVersion: number; seasons: unknown[] }>("/api/seasons");
     expect(ping.seasons).toHaveLength(1);
+  });
+
+  test("HouseActionWakeStatus renders a 3-step waker cadence with zero-reflow slots and promotes immediately on waking", async () => {
+    const view = render(
+      <HouseActionWakeStatus
+        active
+        steps={["Checking your name", "Waking The House", "Reserving handle"]}
+        initialTitle="Checking your name…"
+        initialDetail="Verifying your display name and @handle."
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    const card = view.getByTestId("house-action-wake-status");
+    expect(card.getAttribute("data-wait-stage")).toBe("initial");
+    expect(card.querySelector("svg")).toBeTruthy();
+    expect(card.textContent).toContain("Checking your name");
+    expect(card.textContent).toContain("Waking The House");
+    expect(card.textContent).toContain("Reserving handle");
+    const slots = card.querySelectorAll("[data-reserve-a][data-reserve-b]");
+    expect(slots.length).toBe(2);
+
+    act(() => {
+      markHouseWaking();
+    });
+
+    await waitFor(() => {
+      expect(view.getByTestId("house-action-wake-status").getAttribute("data-wait-stage")).toBe("waking");
+      expect(view.getByTestId("house-action-wake-status").textContent).toContain("Cold start");
+    });
+
+    cleanup();
+    resetHouseWakeForTests();
+
+    const reserved = render(
+      <HouseActionWakeStatus
+        active={false}
+        reserveSpace
+        steps={["Checking your name", "Waking The House", "Updating profile"]}
+        initialTitle="Checking your name…"
+        initialDetail="Verifying your display name and @handle."
+        idleContent={<p role="alert">Please pick a different name.</p>}
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    expect(reserved.getByTestId("house-action-wake-slot").getAttribute("data-active")).toBe("false");
+    expect(reserved.queryByTestId("house-action-wake-status")).toBeNull();
+    expect(reserved.getByRole("alert").textContent).toBe("Please pick a different name.");
+
+    reserved.rerender(
+      <HouseActionWakeStatus
+        active
+        reserveSpace
+        steps={["Checking your name", "Waking The House", "Updating profile"]}
+        initialTitle="Checking your name…"
+        initialDetail="Verifying your display name and @handle."
+        idleContent={<p role="alert">Please pick a different name.</p>}
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    expect(reserved.getByTestId("house-action-wake-slot").getAttribute("data-active")).toBe("true");
+    expect(reserved.getByTestId("house-action-wake-status")).toBeTruthy();
+    expect(reserved.queryByRole("alert")).toBeNull();
+  });
+
+  test("providerAuthFetch and PATCH /api/profile promote HouseWake and retry on 503 database_waking", async () => {
+    let authAttempts = 0;
+    let profileAttempts = 0;
+    let sawWakingDuringAuth = false;
+    let sawWakingDuringProfile = false;
+
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path === "/api/auth/managed/create") {
+          authAttempts += 1;
+          if (authAttempts === 1) {
+            return new Response(
+              JSON.stringify({ code: DATABASE_WAKING_ERROR_CODE, error: "Waking up", retryable: true }),
+              { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "0" } },
+            );
+          }
+          sawWakingDuringAuth = getHouseWakeSnapshot().waking;
+          return Response.json({ token: "jwt", user: { publicId: "u1" } });
+        }
+        if (path === "/api/profile") {
+          profileAttempts += 1;
+          if (profileAttempts === 1) {
+            return new Response(
+              JSON.stringify({ code: DATABASE_WAKING_ERROR_CODE, error: "Waking up", retryable: true }),
+              { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "0" } },
+            );
+          }
+          sawWakingDuringProfile = getHouseWakeSnapshot().waking;
+          return Response.json({
+            id: "u1",
+            publicId: "u1",
+            displayName: "Aria Vance",
+            handle: "aria-vance",
+            publicIdentityOnboarding: { state: "complete", diagnosticCode: null },
+          });
+        }
+        throw new Error(`Unexpected request ${path}`);
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    const created = await providerAuthFetch<{ token: string }>("/api/auth/managed/create", {
+      method: "POST",
+      body: JSON.stringify({ token: "clerk-jwt" }),
+    });
+    expect(created.token).toBe("jwt");
+    expect(authAttempts).toBe(2);
+    expect(sawWakingDuringAuth).toBe(true);
+
+    const updated = await updateProfile("Aria Vance", "aria-vance");
+    expect(updated.handle).toBe("aria-vance");
+    expect(profileAttempts).toBe(2);
+    expect(sawWakingDuringProfile).toBe(true);
   });
 });

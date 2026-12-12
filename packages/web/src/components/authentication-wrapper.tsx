@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { usePathname } from "next/navigation";
 import { AccountLegalConsent } from "@/components/account-legal-consent";
+import { HouseActionWakeStatus } from "@/components/cold-start/house-cold-start";
 import { ClerkPasswordFlow, type ManagedAuthMode, type PasswordFlowIntent } from "@/components/clerk-password-flow";
 import { E2ELayeredPasswordFlow } from "@/components/e2e-layered-password-flow";
 import { useSignupPromptOutlet } from "@/components/signup-admission";
@@ -331,7 +332,16 @@ export function AuthenticationWrapper({
     ? "existing-only"
     : managedAuthMode;
   const flow = privyStarting ? (
-    <p role="status" className="influence-copy text-sm">Opening Privy…</p>
+    <HouseActionWakeStatus
+      active
+      steps={["Connecting Privy", "Waking The House", "Opening account"]}
+      initialTitle="Opening Privy…"
+      initialDetail="Waiting for Privy authentication and preparing your House session."
+      wakingTitle="Waking The House…"
+      wakingDetail="The House rests between visits. Waking the ledger for your account (~15s)."
+      extendedTitle="Almost ready…"
+      extendedDetail="Still opening the doors after quiet hours. Your session will finish automatically."
+    />
   ) : privyAccountHandoff && attempt ? (
     <PrivyAccountHandoff
       state={privyAccountHandoff}

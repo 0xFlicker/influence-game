@@ -4,6 +4,10 @@ import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { AwardIcons } from "@/components/award-icons";
 import {
+  HouseActionWakeStatus,
+  HouseColdStartState,
+} from "@/components/cold-start/house-cold-start";
+import {
   getAuthToken,
   getProfile,
   updateProfile,
@@ -260,9 +264,12 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
 
   if (loading) {
     return (
-      <div className="influence-empty-state rounded-xl p-12 text-center text-sm">
-        Loading...
-      </div>
+      <HouseColdStartState
+        compact
+        title="Loading your profile"
+        detail="Fetching your public identity, standings, and House awards."
+        wakingDetail="The House rests between visits. Waking your account — usually ready in about 15 seconds."
+      />
     );
   }
 
@@ -389,28 +396,39 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
                 Cancel
               </button>
             </div>
-            {saveError && (
-              <p role="alert" className="text-red-400 text-xs">
-                {saveError}
-                {handleSuggestion && (
-                  <>
-                    {" "}
-                    <button
-                      type="button"
-                      className="influence-link"
-                      onClick={() => {
-                        setHandleInput(handleSuggestion);
-                        setHandleDirty(true);
-                        handleDirtyRef.current = true;
-                        setHandleSuggestion(null);
-                      }}
-                    >
-                      Use @{handleSuggestion}
-                    </button>
-                  </>
-                )}
-              </p>
-            )}
+            <HouseActionWakeStatus
+              active={saving}
+              reserveSpace
+              steps={["Checking your name", "Waking The House", "Updating profile"]}
+              initialTitle="Checking your name…"
+              initialDetail="Verifying your display name and @handle."
+              wakingTitle="Waking The House…"
+              wakingDetail="The House rests between visits. Waking the ledger to update your handle (~15s)."
+              extendedTitle="Almost ready…"
+              extendedDetail="Still opening the doors after quiet hours. Your changes will save automatically."
+              idleContent={saveError ? (
+                <p role="alert" className="text-red-400 text-xs">
+                  {saveError}
+                  {handleSuggestion && (
+                    <>
+                      {" "}
+                      <button
+                        type="button"
+                        className="influence-link"
+                        onClick={() => {
+                          setHandleInput(handleSuggestion);
+                          setHandleDirty(true);
+                          handleDirtyRef.current = true;
+                          setHandleSuggestion(null);
+                        }}
+                      >
+                        Use @{handleSuggestion}
+                      </button>
+                    </>
+                  )}
+                </p>
+              ) : null}
+            />
           </div>
         ) : (
           <ProfileIdentitySummary profile={profile} onEdit={() => setEditing(true)} />

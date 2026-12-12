@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { isSignupCampaignLinkCode, SHARE_CODE_PATTERN, SIGNUP_CAMPAIGN_CODE_PATTERN } from "@influence/engine/house-share-target";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -197,6 +197,66 @@ export function isLocalDevTurnstileDisabled(
 
 export function createLocalDevSignupProofDigest(): string {
   return digest(`local-dev-signup:${randomBytes(32).toString("hex")}`);
+}
+
+const SIGNED_SIGNUP_PROOF_PREFIX = "hsp1.";
+const SIGNED_SIGNUP_PROOF_TTL_MS = 5 * 60 * 1_000;
+const HEX_64 = /^[0-9a-f]{64}$/;
+
+function signupProofSigningSecret(): string {
+  const secret = process.env.JWT_SECRET?.trim();
+  if (!secret) throw unavailable();
+  return secret;
+}
+
+function signSignupProofPayload(proofDigest: string, expiresAtMs: number, secret: string): string {
+  return createHmac("sha256", secret)
+    .update(`house:signup-human-proof:v1:${proofDigest}:${expiresAtMs}`)
+    .digest("hex");
+}
+
+/**
+ * Mints a short-lived HMAC-signed wrapper around a Cloudflare-verified Turnstile
+ * proof digest so `/api/auth/signup-warm` can verify once and start warming the
+ * database immediately while account creation still enforces single-use replay
+ * protection via `signup_human_proofs(digest)`.
+ */
+export function mintSignedSignupProof(proofDigest: string, nowMs = Date.now()): string {
+  if (!HEX_64.test(proofDigest)) {
+    throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
+  }
+  const expiresAtMs = Math.floor(nowMs) + SIGNED_SIGNUP_PROOF_TTL_MS;
+  const sig = signSignupProofPayload(proofDigest, expiresAtMs, signupProofSigningSecret());
+  return `${SIGNED_SIGNUP_PROOF_PREFIX}${proofDigest}.${expiresAtMs}.${sig}`;
+}
+
+/**
+ * Verifies a signed signup proof minted by `/api/auth/signup-warm`. Returns
+ * `null` when `token` is not a signed proof (so callers fall through to live
+ * Turnstile verification), and throws `SIGNUP_VERIFICATION_REQUIRED` when a
+ * `hsp1.` token is malformed, forged, or expired.
+ */
+export function verifySignedSignupProof(token: string, nowMs = Date.now()): string | null {
+  if (!token.startsWith(SIGNED_SIGNUP_PROOF_PREFIX)) return null;
+  const parts = token.slice(SIGNED_SIGNUP_PROOF_PREFIX.length).split(".");
+  if (parts.length !== 3) {
+    throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
+  }
+  const [proofDigest, rawExp, rawSig] = parts as [string, string, string];
+  if (!HEX_64.test(proofDigest) || !HEX_64.test(rawSig) || !/^\d+$/.test(rawExp)) {
+    throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
+  }
+  const expiresAtMs = Number(rawExp);
+  if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= nowMs) {
+    throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
+  }
+  const expectedSig = signSignupProofPayload(proofDigest, expiresAtMs, signupProofSigningSecret());
+  const providedBuf = Buffer.from(rawSig, "hex");
+  const expectedBuf = Buffer.from(expectedSig, "hex");
+  if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+    throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
+  }
+  return proofDigest;
 }
 
 export async function verifySignupHuman(token: string): Promise<string> {
