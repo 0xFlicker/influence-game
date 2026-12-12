@@ -621,6 +621,8 @@ const ownerLearningReviewSchema = closedObject(
           ["gameId", "position", "canonicalFacts", "candidateMoments", "sourceCaptureVersion", "sourceHash"],
           {
             gameId: { type: "string" },
+            slug: { type: "string" },
+            title: { type: "string" },
             position: { type: "number" },
             canonicalFacts: {},
             candidateMoments: { type: "array", items: { type: "object", additionalProperties: true } },

@@ -142,14 +142,6 @@ export function OwnerLearningEntryView({
           </label>
         )}
       </div>
-
-      {profile && otherModeCount === 0 && (
-        <p className="olm-mode-hint">
-          {otherModeKind === "influence"
-            ? `${agentIdentity.name} has no completed Daily Free Influence games on the current strategy revision yet.`
-            : `${agentIdentity.name} has no completed Werewolf matches on the current strategy yet.`}
-        </p>
-      )}
     </div>
   );
 
@@ -188,9 +180,8 @@ export function OwnerLearningEntryView({
     return (
       <div className="olm-enter" data-testid="owner-learning-entry">
         {pageHeader}
-        <div className="olm-mode-empty-wrap">
-          {controlsBar}
-          <section className="olm-mode-empty" data-testid="owner-learning-mode-empty">
+        {controlsBar}
+        <section className="olm-mode-empty" data-testid="owner-learning-mode-empty">
             <p className="olm-kicker">{isWerewolf ? "Werewolf coaching" : "Influence coaching"}</p>
             <h2>
               No eligible {isWerewolf ? "Werewolf" : "Influence"} games for {agentIdentity.name} yet.
@@ -223,7 +214,6 @@ export function OwnerLearningEntryView({
               <Link href="/games" className="olm-button olm-button-secondary">Browse Games</Link>
             </div>
           </section>
-        </div>
         <McpEntryCallout />
       </div>
     );
@@ -266,6 +256,7 @@ export function OwnerLearningEntryView({
   return (
     <div className="olm-enter" data-testid="owner-learning-entry">
       {pageHeader}
+      {controlsBar}
 
       <div className="olm-entry-hero">
         <section className="olm-hero-copy" aria-labelledby="olm-entry-title">
@@ -279,7 +270,13 @@ export function OwnerLearningEntryView({
               ? `${profile.name} has ${freshGames.length} new ${isWerewolf ? "Werewolf" : "Influence"} game${freshGames.length === 1 ? "" : "s"} since the last review on this strategy. Select up to three to diagnose patterns, score play, and draft focused updates.`
               : `${profile.name} has ${profile.qualifyingGameCount} recorded ${isWerewolf ? "Werewolf" : "Influence"} game${profile.qualifyingGameCount === 1 ? "" : "s"} on this strategy. You have already reviewed the latest games, or you can manually re-run coaching on earlier matches below.`}
           </p>
-          {controlsBar}
+          {otherModeCount === 0 && (
+            <p className="olm-mode-hint">
+              {otherModeKind === "influence"
+                ? `${agentIdentity.name} has no completed Daily Free Influence games on the current strategy revision yet.`
+                : `${agentIdentity.name} has no completed Werewolf matches on the current strategy yet.`}
+            </p>
+          )}
         </section>
 
         <aside className="olm-decision-panel" aria-label="Start coaching review">

@@ -416,6 +416,106 @@ describe("owner learning review", () => {
     expect(css).toContain("animation: none !important");
     expect(css).toContain("overflow-x: clip");
   });
+
+  test("replaces g1/g2/g3 aliases with friendly game title links, hover popovers, and labeled Werewolf evidence links", () => {
+    const wolfReview: OwnerLearningReview = {
+      ...readyReview({
+        diagnosis: "In g1, Milo led early; in g2, Milo hesitated before voting.",
+        recommendations: [{
+          id: "rec-wolf-1",
+          title: "Carry ledger into g2 ballots",
+          disposition: "change",
+          confidence: "high",
+          rationale: "Compare g1 follow-through with the g2 hesitation.",
+          evidenceRefs: [
+            { kind: "decision", gameId: "wolf-1", coordinate: "m-wolf-1", sourceHash: "h1", sourceVersion: "v1" },
+            { kind: "decision", gameId: "wolf-2", coordinate: "m-wolf-2", sourceHash: "h2", sourceVersion: "v1" },
+            // Duplicate ref to the same target should deduplicate cleanly
+            { kind: "game_summary", gameId: "wolf-1", coordinate: "game-summary", sourceHash: "h3", sourceVersion: "v1" },
+          ],
+        }],
+      }),
+      gameKind: "werewolf",
+      selectedGameIds: ["wolf-1", "wolf-2"],
+      evidence: {
+        games: [
+          {
+            gameId: "wolf-1",
+            slug: "free-olive-flare",
+            title: "The Midnight Lantern",
+            position: 0,
+            canonicalFacts: {
+              gameKind: "werewolf",
+              game: { id: "wolf-1", slug: "free-olive-flare", completionAt: "2026-12-05T12:00:00.000Z", roundCount: 3, playerCount: 8 },
+              reviewedPlayer: { id: "p-1", role: "seer", faction: "village", won: true, survived: true, readableSummary: "Milo played seer. The village won." },
+              werewolf: {
+                laterOutcome: { faction: "village", winnerIds: ["p-1"], reason: "wolves_eliminated" },
+                cast: [{ id: "p-1", name: "Milo" }, { id: "p-2", name: "Atlas" }],
+                missingThinkingCount: 0,
+                decisions: [{
+                  sequence: 12,
+                  day: 1,
+                  phase: "vote",
+                  cursor: 7,
+                  action: { actorId: "p-1", action: "public_vote", legalTargetIds: ["p-2"], messageBytes: 240, decision: { kind: "spoken_target", targetId: "p-2", text: "Voting Atlas.", cue: null, thinking: "Atlas contradicted Day 1." }, fallback: null },
+                  thinking: "Atlas contradicted Day 1.",
+                  knownAtDecision: { board: { players: [{ id: "p-1", name: "Milo", alive: true }], entries: [] }, self: { role: "seer", strategy: "Track claims." }, packIds: [], packDiscussion: [], packVotes: [], packAttacks: [], investigations: [], previousProtection: null },
+                }],
+              },
+            },
+            candidateMoments: [{ id: "m-wolf-1", sourceCoordinate: "werewolf:12" }],
+            sourceCaptureVersion: "werewolf-review-v1:rules-14",
+            sourceHash: "h1",
+          },
+          {
+            gameId: "wolf-2",
+            slug: "fast-sage-reef",
+            position: 1,
+            canonicalFacts: {
+              gameKind: "werewolf",
+              game: { id: "wolf-2", slug: "fast-sage-reef", completionAt: "2026-10-14T12:00:00.000Z", roundCount: 2, playerCount: 8 },
+              reviewedPlayer: { id: "p-1", role: "villager", faction: "village", won: false, survived: false, readableSummary: "Milo played villager. The wolves won." },
+              werewolf: {
+                laterOutcome: { faction: "wolves", winnerIds: ["p-2"], reason: "wolf_parity" },
+                cast: [{ id: "p-1", name: "Milo" }, { id: "p-2", name: "Atlas" }],
+                missingThinkingCount: 0,
+                decisions: [{
+                  sequence: 9,
+                  day: 2,
+                  phase: "vote",
+                  cursor: 11,
+                  action: { actorId: "p-1", action: "vote", voteMode: "plurality", legalTargetIds: ["p-2"], decision: { kind: "target", targetId: "p-2", thinking: "Unsure." }, fallback: null },
+                  thinking: "Unsure.",
+                  knownAtDecision: { board: { players: [{ id: "p-1", name: "Milo", alive: true }], entries: [] }, self: { role: "villager", strategy: "Track claims." }, packIds: [], packDiscussion: [], packVotes: [], packAttacks: [], investigations: [], previousProtection: null },
+                }],
+              },
+            },
+            candidateMoments: [{ id: "m-wolf-2", sourceCoordinate: "werewolf:9" }],
+            sourceCaptureVersion: "werewolf-review-v1:rules-8",
+            sourceHash: "h2",
+          },
+        ],
+      },
+    };
+
+    const html = renderReview(wolfReview, { activeGameId: "wolf-1" });
+
+    // Friendly game titles replace raw g1/g2 short codes in prose
+    expect(html).toContain("The Midnight Lantern");
+    expect(html).toContain("Fast Sage Reef");
+    expect(html).not.toContain("In g1,");
+    expect(html).not.toContain("in g2,");
+    expect(html).toContain("/games/free-olive-flare/results");
+    expect(html).toContain("/games/fast-sage-reef/results");
+    // Hover/touch popover includes game stats
+    expect(html).toContain("olm-game-popover");
+    expect(html).toContain("8 players · 3 days · 1 decision");
+    // Labeled Werewolf evidence links replace mashed generic "Open supporting evidence"
+    expect(html).not.toContain("Open supporting evidence");
+    expect(html).toContain("The Midnight Lantern · Day 1 Public vote");
+    expect(html).toContain("Fast Sage Reef · Day 2 Day vote");
+    expect(html).toContain("Watch moment ↗");
+  });
 });
 
 function renderReview(

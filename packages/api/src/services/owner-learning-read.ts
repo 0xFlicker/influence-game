@@ -48,12 +48,17 @@ export async function getOwnedOwnerLearningReview(
       gameId: schema.agentLearningReviewGames.gameId,
       position: schema.agentLearningReviewGames.position,
       gameSlug: schema.games.slug,
+      gameTitle: schema.gameEpisodePresentations.title,
       canonicalFacts: schema.agentLearningGameEvidence.canonicalSnapshot,
       candidateMoments: schema.agentLearningGameEvidence.candidateMoments,
       sourceCaptureVersion: schema.agentLearningGameEvidence.sourceCaptureVersion,
       sourceHash: schema.agentLearningGameEvidence.sourceHash,
     }).from(schema.agentLearningReviewGames)
       .innerJoin(schema.games, eq(schema.agentLearningReviewGames.gameId, schema.games.id))
+      .leftJoin(
+        schema.gameEpisodePresentations,
+        eq(schema.gameEpisodePresentations.gameId, schema.agentLearningReviewGames.gameId),
+      )
       .leftJoin(
         schema.agentLearningGameEvidence,
         and(
@@ -102,6 +107,8 @@ export async function getOwnedOwnerLearningReview(
     evidence: {
       games: evidenceRows.map((entry) => ({
         gameId: entry.gameId,
+        slug: entry.gameSlug,
+        title: entry.gameTitle?.trim() || humanizeGameSlug(entry.gameSlug),
         position: entry.position,
         canonicalFacts: entry.canonicalFacts ?? { game: { id: entry.gameId, slug: entry.gameSlug } },
         candidateMoments: entry.candidateMoments ?? [],
@@ -288,4 +295,13 @@ export async function listOpenOwnedOwnerLearningReviews(
     ownerUserId: input.ownerUserId,
     reviewId: rows[0]!.id,
   })];
+}
+
+function humanizeGameSlug(slug: string): string {
+  const formatted = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+  return formatted || slug;
 }
