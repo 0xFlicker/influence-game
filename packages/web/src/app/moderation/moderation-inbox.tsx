@@ -57,6 +57,7 @@ type Detail = {
   isLatestSubmission: boolean;
   newerRevisionIsLive?: boolean;
   newerLiveRevisionHumanApproved?: boolean;
+  rejectKeepsNewerLive?: boolean;
   canUndo: boolean;
   archived: boolean;
   owner?: OwnerSummary | null;
@@ -123,15 +124,14 @@ export function decisionButtonLabel(
   review: Pick<Detail["review"], "disposition" | "held" | "status" | "cycle">,
   action: "accept" | "reject",
   newerRevisionIsLive = false,
-  newerLiveRevisionHumanApproved = false,
+  rejectKeepsNewerLive = false,
 ): string {
-  const neverPublished = review.held && review.status === "pending" && (review.cycle ?? 1) === 1;
   if (review.disposition === "allowed") {
     if (action === "accept") {
       if (newerRevisionIsLive) return "Allow (keep newer live)";
       return review.held ? "Approve & publish" : "Keep live (Approve)";
     }
-    return newerRevisionIsLive && newerLiveRevisionHumanApproved && neverPublished
+    return newerRevisionIsLive && rejectKeepsNewerLive
       ? "Block older revision"
       : "Remove revision";
   }
@@ -877,11 +877,11 @@ export function ModerationInbox() {
                 <div className="space-y-3 border-t border-white/10 pt-4">
                   {detail.newerRevisionIsLive && (
                     <p className="rounded-lg border border-emerald-400/25 bg-emerald-950/20 px-3 py-2 text-xs text-emerald-100/90">
-                      {detail.review.held && (detail.review.cycle ?? 1) === 1 && detail.newerLiveRevisionHumanApproved
+                      {detail.rejectKeepsNewerLive
                         ? "A newer revision of this character was already human-approved and is live. Blocking this older never-published revision keeps the newer live revision active; allowing it clears this review without rolling back."
-                        : detail.review.held && (detail.review.cycle ?? 1) === 1
+                        : detail.review.held && (detail.review.cycle ?? 1) === 1 && !detail.newerLiveRevisionHumanApproved
                           ? "A newer revision of this character is currently live from automated screening (not human approval). Allowing this older revision clears this review without rolling back; removing it will hold the newer revision for human review."
-                          : "A newer revision of this character is currently live. Allowing this older revision clears the review without rolling back; removing a previously live ancestor will hold dependent revisions for review."}
+                          : "A newer revision of this character is currently live. Allowing this older revision clears this review without rolling back; removing it will hold dependent revisions for review."}
                     </p>
                   )}
                   {!mine && (
@@ -893,7 +893,7 @@ export function ModerationInbox() {
                         detail.review,
                         action,
                         detail.newerRevisionIsLive,
-                        detail.newerLiveRevisionHumanApproved,
+                        detail.rejectKeepsNewerLive,
                       );
                       const targetDisposition = action === "accept" ? detail.review.disposition : detail.review.disposition === "allowed" ? "rejected" : "allowed";
                       const style = targetDisposition === "rejected" ? dangerRemoveButton : primaryApproveButton;

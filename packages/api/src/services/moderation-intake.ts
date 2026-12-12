@@ -325,11 +325,13 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
   }).from(schema.agentProfiles).where(eq(schema.agentProfiles.id, revision!.agentProfileId));
   let newerRevisionIsLive = false;
   let newerLiveRevisionHumanApproved = false;
+  let allAncestryKnown = true;
   if (profile && !profile.archivedAt && profile.contentRevisionId && profile.contentRevisionId !== review.contentRevisionId) {
     const lineageRows = await db
-      .select({ id: revisions.id, parentRevisionId: revisions.parentRevisionId })
+      .select({ id: revisions.id, parentRevisionId: revisions.parentRevisionId, ancestryKnown: revisions.ancestryKnown })
       .from(revisions)
       .where(eq(revisions.agentProfileId, revision!.agentProfileId));
+    allAncestryKnown = lineageRows.every(row => row.ancestryKnown);
     const parentById = new Map<string, string | null>(lineageRows.map(row => [row.id, row.parentRevisionId]));
     const visited = new Set<string>();
     let cursor: string | null = profile.contentRevisionId;
@@ -355,6 +357,13 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
       }
     }
   }
+  const rejectKeepsNewerLive =
+    newerRevisionIsLive
+    && newerLiveRevisionHumanApproved
+    && allAncestryKnown
+    && review.held
+    && review.status === "pending"
+    && review.cycle === 1;
   const [ownerRow] = authority.canUndo && revision?.userId
     ? await db.select({
       publicId: schema.users.publicId,
@@ -378,6 +387,7 @@ export async function readModerationReview(db: DrizzleDB, userId: string, review
     isLatestSubmission: profile?.latestContentRevisionId === review.contentRevisionId,
     newerRevisionIsLive,
     newerLiveRevisionHumanApproved,
+    rejectKeepsNewerLive,
     claim: claim ? { reviewerId: claim.reviewerId, acquiredAt: claim.acquiredAt, expiresAt: claim.expiresAt,
       ...(claim.reviewerId === userId ? { token: claim.token } : {}) } : null, ...authority };
 }

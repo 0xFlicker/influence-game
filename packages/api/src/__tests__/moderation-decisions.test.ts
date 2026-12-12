@@ -217,9 +217,9 @@ describe("whole-revision moderation decisions", () => {
     });
 
     const olderDetail = await readModerationReview(db, moderator, first.receipt.moderationRecordId!);
-    expect(olderDetail).toMatchObject({ isLatestSubmission: false, newerRevisionIsLive: true, newerLiveRevisionHumanApproved: true });
+    expect(olderDetail).toMatchObject({ isLatestSubmission: false, newerRevisionIsLive: true, newerLiveRevisionHumanApproved: true, rejectKeepsNewerLive: true });
     const latestDetail = await readModerationReview(db, moderator, second.receipt.moderationRecordId!);
-    expect(latestDetail).toMatchObject({ isLatestSubmission: true, newerRevisionIsLive: false, newerLiveRevisionHumanApproved: false });
+    expect(latestDetail).toMatchObject({ isLatestSubmission: true, newerRevisionIsLive: false, newerLiveRevisionHumanApproved: false, rejectKeepsNewerLive: false });
 
     const preview = await previewModerationDecision(db, moderator, { reviewId: first.receipt.moderationRecordId!, action: "reject" });
     expect(preview).toMatchObject({
@@ -343,6 +343,7 @@ describe("whole-revision moderation decisions", () => {
       isLatestSubmission: false,
       newerRevisionIsLive: true,
       newerLiveRevisionHumanApproved: false,
+      rejectKeepsNewerLive: false,
     });
     const preview = await previewModerationDecision(db, moderator, { reviewId: first.receipt.moderationRecordId!, action: "reject" });
     expect(preview).toMatchObject({ unavailable: true, heldRevisionCount: 1, afterRevisionId: null });
@@ -350,6 +351,53 @@ describe("whole-revision moderation decisions", () => {
     const [r2After] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, second.receipt.moderationRecordId!));
     expect(r2After).toMatchObject({ status: "pending", held: true, cycle: 2 });
     expect((await profile(first.profile.id)).contentRevisionId).toBeNull();
+  });
+  test("unknown legacy ancestry disables rejectKeepsNewerLive even when the newer live revision was human-approved", async () => {
+    const profileId = randomUUID();
+    const legacyRevId = randomUUID();
+    const legacyReviewId = randomUUID();
+    await db.insert(schema.agentProfiles).values({
+      id: profileId,
+      userId: owner,
+      name: "Unknown Ancestry Child",
+      personality: "R1 held",
+      gender: "non-binary",
+      latestContentRevisionId: null,
+      contentRevisionId: null,
+    });
+    const savedProfile = await profile(profileId);
+    const snapshot = { ...contentSnapshot(savedProfile), assets: {} };
+    await db.insert(schema.agentContentRevisions).values(await storeFields({
+      id: legacyRevId,
+      agentProfileId: profileId,
+      userId: owner,
+      parentRevisionId: null,
+      ancestryKnown: false,
+      fingerprint: randomUUID(),
+      snapshot,
+    }, { snapshot: "json-gzip" }));
+    await db.insert(schema.agentModerationReviews).values({
+      id: legacyReviewId,
+      contentRevisionId: legacyRevId,
+      held: true,
+      status: "pending",
+    });
+    await db.update(schema.agentProfiles)
+      .set({ latestContentRevisionId: legacyRevId })
+      .where(eq(schema.agentProfiles.id, profileId));
+
+    const second = await edit(profileId, "R2 human approved");
+    await decideModerationReview(db, moderator, await command(second.receipt.moderationRecordId!, "accept"));
+
+    const olderDetail = await readModerationReview(db, moderator, legacyReviewId);
+    expect(olderDetail).toMatchObject({
+      isLatestSubmission: false,
+      newerRevisionIsLive: true,
+      newerLiveRevisionHumanApproved: true,
+      rejectKeepsNewerLive: false,
+    });
+    const preview = await previewModerationDecision(db, moderator, { reviewId: legacyReviewId, action: "reject" });
+    expect(preview).toMatchObject({ unavailable: true, heldRevisionCount: 1, unknownAncestry: true, afterRevisionId: null });
   });
   test("admin can claim and decide their own submission while moderators remain blocked", async () => {
     const adminOwn = await createAcceptedTestProfile(db, { userId: admin, publicBaseUrl: "http://localhost" }, { name: "Admin Own Agent", personality: "Owned by admin", gender: "non-binary" });
