@@ -187,7 +187,7 @@ export function NotificationsSettingsSection() {
     try {
       const result = await sendTestPushNotification(currentEndpoint);
       if (result.deliveredCount > 0) {
-        setStatusMessage("Test notification sent to this device.");
+        setStatusMessage("Test notification sent to this device. Didn't see a banner? Check your OS notification settings for this browser or Do Not Disturb.");
       } else {
         setError("Push service rejected the subscription. Try re-enabling this device.");
         await load();
