@@ -4,7 +4,7 @@ import Ajv from "ajv";
 import { testUserIdForWallet } from "./rbac-fixtures.js";
 import { contentImageFixture, headPositionFixture } from "./content-image-fixture.js";
 import { describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { eq, sql, TransactionRollbackError } from "drizzle-orm";
 import { AGENT_PROFILE_LIMITS } from "@influence/engine";
 import {
   ProductionGameMcpJsonRpcServer as ProductionGameMcpJsonRpcServerBase,
@@ -1865,6 +1865,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
         schemaVersion: 2,
         collection: "public",
         games: [
+          { id: "unsupported", slug: "unknown-game", title: "Never display", gameKind: "future", status: "completed" },
           {
             id: "season-one",
             slug: "season-one",
@@ -1903,6 +1904,15 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       ],
     });
 
+    const unsupported = await server.handle({
+      jsonrpc: "2.0",
+      id: "watch-unknown",
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: { gameIdOrSlug: "unknown-game" } },
+    }, GAMES_AUTH);
+    expect(unsupported?.result).toMatchObject({ structuredContent: { mode: "unavailable" } });
+    expect(JSON.stringify(unsupported)).not.toContain("Never display");
+
     const single = await server.handle({
       jsonrpc: "2.0",
       id: "watch-single",
@@ -1940,6 +1950,32 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect((read?.result as { contents: Array<{ mimeType: string }> }).contents[0]?.mimeType).toBe(
       INFLUENCE_MCP_APP_MIME_TYPE,
     );
+  });
+
+  test("list_games serves all collections when a newer writer adds an unknown kind", async () => {
+    const db = await setupTestDB();
+    await expect(db.transaction(async tx => {
+      // Keep the schema change local to this transaction. Exercise the real
+      // SQL, follow-ups, output validator and MCP App response together.
+      await tx.execute(sql`ALTER TABLE games DROP CONSTRAINT games_game_kind_check`);
+      await tx.insert(schema.users).values({ id: GAMES_AUTH.userId });
+      for (const [kind, createdAt] of [["influence", "2026-01-01"], ["werewolf", "2026-01-02"], ["future", "2026-01-03"]] as const) {
+        await tx.execute(sql`INSERT INTO games (id, slug, game_kind, config, status, created_at, created_by_id)
+          VALUES (${kind}, ${kind}, ${kind}, '{}', 'completed', ${createdAt}, ${GAMES_AUTH.userId})`);
+      }
+      const server = new ProductionGameMcpJsonRpcServer(new ProductionGameMcpReadModel(tx as unknown as DrizzleDB));
+      for (const collection of ["public", "mine", "producer"]) {
+        const response = await server.handle({
+          jsonrpc: "2.0", id: collection, method: "tools/call",
+          params: { name: "list_games", arguments: { collection, limit: 2 } },
+        }, collection === "producer" ? PRODUCER_AUTH : GAMES_AUTH);
+        expect(response?.error).toBeUndefined();
+        const result = response?.result as { structuredContent: { games: { gameKind: string }[] } };
+        expect(result.structuredContent.games.map(game => game.gameKind)).toEqual(["werewolf", "influence"]);
+        expect(JSON.stringify(result)).not.toContain('"future"');
+      }
+      tx.rollback();
+    })).rejects.toBeInstanceOf(TransactionRollbackError);
   });
 
   test("routes tool calls to the production read model", async () => {

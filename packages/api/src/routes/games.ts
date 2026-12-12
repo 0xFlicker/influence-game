@@ -333,6 +333,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     }
     const id = decodeURIComponent(c.req.path.split("/")[3] ?? "");
     const [game] = id ? await db.select({ id: schema.games.id, config: schema.games.config, hiddenAt: schema.games.hiddenAt, gameKind: schema.games.gameKind }).from(schema.games).where(or(eq(schema.games.id, id), eq(schema.games.slug, id))) : [];
+    if (game && game.gameKind !== "influence" && game.gameKind !== "werewolf") return c.json({ error: "Game not found" }, 404);
     if (game && (c.req.method === "GET" || /\/(join|fill|start)$/.test(c.req.path)) && !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
     if (game?.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(id)}` }, 409);
     await next();

@@ -5,6 +5,7 @@ import { useAdminRead, useAdminSession, useAdminValue, type Operation } from "..
 import { productionLibraryFilters, type ProductionLibraryPage } from "@/lib/production-studio";
 import styles from "./studio.module.css";
 import {usePermissions} from "@/hooks/use-permissions";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 
 type NamingReview = {gameIds: string[]; calls: number; skipped: number; queued: boolean};
 type NamingBaseline = Record<string,{revision:number;status:string}>;
@@ -23,7 +24,8 @@ export function ProductionLibrary() {
   const [preparing, setPreparing] = useAdminValue(`ui:${resource}:preparing`, false);
   const [operation] = useAdminValue<Operation | undefined>(key, undefined);
   const busy = preparing || operation?.phase === "submitting", unknown = operation?.phase === "unknown";
-  const selectable = page.data?.items.filter(game => game.capabilities.episodeEdit && selected.includes(game.id)) ?? [];
+  const games = page.data?.items.filter(game => isOrdinaryGameKind(game.gameKind)) ?? [];
+  const selectable = games.filter(game => game.capabilities.episodeEdit && selected.includes(game.id));
   function change(key: string, value: string) {const next = new URLSearchParams(filters); if (value) next.set(key, value); else next.delete(key); setSelected([]); setReview(null); router.replace(`/admin/production?${next}`);}
   async function readNamingStates(gameIds:string[]):Promise<NamingBaseline> {
     const states = await Promise.all(gameIds.map(async id => {
@@ -77,17 +79,17 @@ export function ProductionLibrary() {
     {unknown && <p role="alert" className={styles.warning}>The naming batch outcome is unknown. Check each selected episode before retrying. <button disabled={busy} onClick={() => void checkSaved()}>Check saved naming batch</button></p>}
     {!page.data && !page.error && <p role="status">Loading bounded library page…</p>}
     {page.data && <>
-      {page.data.items.some(game => game.capabilities.episodeEdit) && <div className={styles.batchTools}>
+      {games.some(game => game.capabilities.episodeEdit) && <div className={styles.batchTools}>
         <span>{selectable.length} selected on this page</span><label><input type="checkbox" checked={replace} disabled={busy || unknown} onChange={event => {setReplace(event.target.checked); setReview(null);}} /> Replace existing titles</label>
         <button disabled={busy || unknown || !selectable.length} onClick={() => void naming(true)}>Review naming batch</button>
-        {review && <div className={styles.warning}><p>{review.calls} House naming calls · {review.skipped} skipped</p><ul>{review.gameIds.map(id => <li key={id}>{page.data!.items.find(game => game.id === id)?.title ?? id}</li>)}</ul><button disabled={busy || unknown || !review.calls} onClick={() => void naming(false)}>Queue {review.calls} naming requests</button><button disabled={busy || unknown} onClick={() => setReview(null)}>Cancel</button></div>}
+        {review && <div className={styles.warning}><p>{review.calls} House naming calls · {review.skipped} skipped</p><ul>{review.gameIds.map(id => <li key={id}>{games.find(game => game.id === id)?.title ?? id}</li>)}</ul><button disabled={busy || unknown || !review.calls} onClick={() => void naming(false)}>Queue {review.calls} naming requests</button><button disabled={busy || unknown} onClick={() => setReview(null)}>Cancel</button></div>}
       </div>}
-      <div className={styles.libraryList}>{page.data.items.map(game => <article key={game.id} className={styles.libraryGame}>
+      <div className={styles.libraryList}>{games.map(game => <article key={game.id} className={styles.libraryGame}>
         {game.capabilities.episodeEdit && <input type="checkbox" aria-label={`Select ${game.slug}`} checked={selected.includes(game.id)} disabled={busy || unknown} onChange={event => {setSelected(event.target.checked ? [...selected, game.id] : selected.filter(id => id !== game.id)); setReview(null);}} />}
         <div><h2>{game.title ?? game.slug}</h2><p>{game.gameKind === "werewolf" ? "Werewolf" : "Influence"} · {game.status === "suspended" ? "Paused" : "Completed"} · {game.playerCount} players{game.hidden ? " · Hidden" : ""}</p><p>{game.slug}{game.needsAttention ? " · Needs attention" : ""}</p></div>
         <Link href={`/admin/production/games/${encodeURIComponent(game.id)}?${new URLSearchParams({return: filters.toString()})}`}>Open studio →</Link>
       </article>)}</div>
-      {!page.data.items.length && <p>No eligible games on this page.</p>}
+      {!games.length && <p>No eligible games on this page.</p>}
       {page.data.nextCursor && <Link className={styles.nextPage} href={`/admin/production?${new URLSearchParams({...Object.fromEntries(filters), cursor: page.data.nextCursor})}`}>Next page →</Link>}
       {page.data.skippedInvalidPauses > 0 && <p className={styles.hint}>{page.data.skippedInvalidPauses} paused games have no validated production frontier.</p>}
     </>}

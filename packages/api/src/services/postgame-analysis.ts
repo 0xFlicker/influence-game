@@ -12,6 +12,7 @@ import {
 } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import type { GameStatus } from "../db/schema.js";
 import {
   getPersistedGameEvents,
@@ -565,7 +566,7 @@ async function loadGame(db: PostgameDB, idOrSlug: string): Promise<GameRow | nul
       schema.gameEpisodePresentations,
       eq(schema.gameEpisodePresentations.gameId, schema.games.id),
     )
-    .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+    .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))))
     .limit(1))[0] ?? null;
 }
 

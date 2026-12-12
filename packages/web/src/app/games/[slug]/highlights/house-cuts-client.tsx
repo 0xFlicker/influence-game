@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { apiFetch } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import type { HouseCutsResponse, PublishedHouseCut } from "@influence/engine/house-cuts/publication";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { HouseShareButton } from "@/components/house-share-button";
 import { gameHref, gameHighlightsHref } from "@/lib/game-links";
 
@@ -22,6 +23,7 @@ export function HouseCutsClient({ slug, audience, selectedId, initialData }: { s
 }
 
 export function HouseCutsView({ slug, data, selectedId }: { slug: string; data: HouseCutsResponse; selectedId?: string }) {
+  if (!isOrdinaryGameKind(data.game.kind)) return <p role="alert">Game not found</p>;
   const cuts = data.publication?.cuts ?? [];
   const selected = cuts.find(c => c.id === selectedId);
   const allHref = `${gameHighlightsHref(slug)}?audience=${data.audience}`;

@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import type { HouseCutsResponse } from "@influence/engine/house-cuts/publication";
-import { serverApiFetch, ServerApiError } from "@/lib/server-api";
+import { fetchServerGameMetadata, serverApiFetch, ServerApiError } from "@/lib/server-api";
 import type { PlayerCardMetadataGame } from "@/lib/player-card";
 import {
   isEmbedVisibleGame,
@@ -22,10 +22,7 @@ export function canonicalEmbedOrigin(): string {
  */
 export async function loadEmbedGame(slug: string): Promise<PlayerCardMetadataGame | null> {
   try {
-    const game = await serverApiFetch<PlayerCardMetadataGame>(
-      `/api/game-entries/${encodeURIComponent(slug)}/card?view=metadata`,
-      { cache: "no-store" },
-    );
+    const game = await fetchServerGameMetadata(slug);
     if (!isEmbedVisibleGame(game.visibility)) return null;
     return game;
   } catch (error) {

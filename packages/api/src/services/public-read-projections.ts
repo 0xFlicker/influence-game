@@ -23,7 +23,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
-import { enabledGameKinds } from "@influence/engine/game-availability";
+import { enabledGameKinds, isOrdinaryGameKind, type HouseGameKind } from "@influence/engine/game-availability";
 import { schema, type DrizzleDB } from "../db/index.js";
 import {
   localObjectStorageEnabled,
@@ -37,7 +37,7 @@ import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { readEpisodeCast, readEpisodePresentations } from "./episode-presentation.js";
 import { getNextDailyFreeDrawAt, getNextFreeGameTime } from "./free-game-schedule.js";
 import { getRedactedKernelHealth } from "./game-kernel-health.js";
-import { isViewerGame, publicGameFilter, storedGameVisibility } from "./game-visibility.js";
+import { isViewerGame, ordinaryGameFilter, publicGameFilter, storedGameVisibility } from "./game-visibility.js";
 import {
   listPublicPostgameTrailers,
   type PublicPostgameTrailerIndexItem,
@@ -99,6 +99,7 @@ import {
   defaultCanonicalCollectionSpecs,
   deletePublicAgentImagePointerFromStore,
   GAME_PROJECTION_KEYS,
+  isGamesOverviewSnapshot,
   isPublicGamesOverviewStaleForActiveInfluence,
   mergeCompletedGameViewMapToStore,
   purgeCompletedGameIdentityViewsForAgents,
@@ -118,7 +119,6 @@ import {
   refreshPublicChampionshipSnapshots,
   refreshPublicGamesCatalogSnapshot,
   refreshPublicGamesCollectionSnapshots,
-  resolveCompletedGameSlugFromStore,
   slicePublicGamesCatalogForInfluenceList,
   slicePublicGamesCatalogForWerewolfList,
   withGameProjectionLock,
@@ -712,7 +712,7 @@ export interface PublicGamesOverviewSnapshot {
 export interface PublicRecentlyFinishedGameSnapshot {
   id: string;
   slug: string;
-  gameKind: "influence" | "werewolf";
+  gameKind: HouseGameKind;
   completedAt: string | null;
   title: string;
   cast: Array<{
@@ -734,7 +734,7 @@ export interface PublicGameEntryMetadataSnapshot {
   generatedAt: string;
   id: string;
   slug: string;
-  gameKind: "influence" | "werewolf";
+  gameKind: HouseGameKind;
   status: string;
   visibility: "public" | "unlisted";
   title: string;
@@ -1028,19 +1028,23 @@ export async function buildPublicRecentlyFinishedSnapshot(
   return {
     schemaVersion: 1,
     generatedAt: now.toISOString(),
-    games: rows.map((game) => ({
-      id: game.id,
-      slug: game.slug,
-      gameKind: game.gameKind as "influence" | "werewolf",
-      completedAt: game.endedAt,
-      title: episodes.get(game.id)!.title,
-      cast: episodes.get(game.id)!.cast.slice(0, 4).map((member) => ({
-        id: member.id,
-        name: member.name,
-        avatarUrl: member.avatarUrl ?? null,
-        personaKey: member.personaKey ?? null,
-      })),
-    })),
+    games: rows.flatMap((game) => {
+      const episode = episodes.get(game.id);
+      if (!episode || !isOrdinaryGameKind(game.gameKind)) return [];
+      return [{
+        id: game.id,
+        slug: game.slug,
+        gameKind: game.gameKind,
+        completedAt: game.endedAt,
+        title: episode.title,
+        cast: episode.cast.slice(0, 4).map((member) => ({
+          id: member.id,
+          name: member.name,
+          avatarUrl: member.avatarUrl ?? null,
+          personaKey: member.personaKey ?? null,
+        })),
+      }];
+    }),
   };
 }
 
@@ -1081,7 +1085,7 @@ export async function buildPublicGameEntryMetadata(
     .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
     .limit(1);
 
-  if (!game || !isViewerGame(game)) return null;
+  if (!game || !isViewerGame(game) || !isOrdinaryGameKind(game.gameKind)) return null;
   const visibility = storedGameVisibility(game.config);
   const cast = ((await readEpisodeCast(db, [game])).get(game.id) ?? [])
     .slice(0, 4)
@@ -1091,7 +1095,7 @@ export async function buildPublicGameEntryMetadata(
     generatedAt: now.toISOString(),
     id: game.id,
     slug: game.slug,
-    gameKind: game.gameKind as "influence" | "werewolf",
+    gameKind: game.gameKind,
     status: game.status,
     visibility,
     title: game.title ?? game.slug,
@@ -1221,37 +1225,17 @@ function isSeasonBundleSnapshot(value: unknown): value is PublicSeasonBundleSnap
     record.schemaVersion === 2
     && Array.isArray(record.seasons)
     && Array.isArray(record.games)
+    && record.games.every((game) => isOrdinaryGameKind(game?.gameKind))
     && Array.isArray(record.championships)
     && Boolean(record.publicQueue && typeof record.publicQueue === "object")
-  );
-}
-
-function isGamesOverviewSnapshot(value: unknown): value is PublicGamesOverviewSnapshot {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return (
-    record.schemaVersion === 1
-    && Array.isArray(record.seasons)
-    && Boolean(record.pages && typeof record.pages === "object" && !Array.isArray(record.pages))
   );
 }
 
 function isRecentlyFinishedSnapshot(value: unknown): value is PublicRecentlyFinishedSnapshot {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  return record.schemaVersion === 1 && Array.isArray(record.games);
-}
-
-function isCompletedGameEntrySnapshot(value: unknown): value is PublicGameEntryMetadataSnapshot {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return (
-    record.schemaVersion === 1
-    && typeof record.id === "string"
-    && typeof record.slug === "string"
-    && record.status === "completed"
-    && record.visibility === "public"
-  );
+  return record.schemaVersion === 1 && Array.isArray(record.games)
+    && record.games.every((game) => isOrdinaryGameKind(game?.gameKind));
 }
 
 export interface ReadProjectionOptions {
@@ -1400,6 +1384,7 @@ export async function buildSeasonReceiptTotalsSnapshot(
     .innerJoin(schema.games, eq(schema.competitionReceipts.gameId, schema.games.id))
     .where(
       and(
+        ordinaryGameFilter(),
         eq(schema.competitionReceipts.seasonId, seasonId),
         eq(schema.competitionReceipts.eligibilityStatus, "eligible"),
       ),
@@ -1655,25 +1640,17 @@ export async function readPublicGameEntrySnapshot(
 ): Promise<ProjectionReadResult<PublicGameEntryMetadataSnapshot> | null> {
   const store = options.store ?? activePublicProjectionStore();
   const trimmed = idOrSlug.trim();
-  const resolved = await resolveCompletedGameSlugFromStore(store, trimmed);
-  const candidateSlug = resolved?.slug ?? (isValidProjectionSlug(trimmed) ? trimmed : null);
-  if (candidateSlug) {
-    const cached = await tryStoreGetJson(
-      store,
-      PROJECTION_KEYS.completedGameEntry(candidateSlug),
-      isCompletedGameEntrySnapshot,
-    );
-    if (cached && (!options.requireCast || Array.isArray(cached.cast))) {
-      const body = JSON.stringify(cached);
-      return {
-        data: cached,
-        body,
-        etag: computeProjectionEtag(body),
-        source: "hit",
-        dbState: "bypassed",
-        cacheablePublic: true,
-      };
-    }
+  const cached = await readCompletedGameEntryMetadataFromStore(store, trimmed);
+  if (cached && (!options.requireCast || Array.isArray(cached.cast))) {
+    const body = JSON.stringify(cached);
+    return {
+      data: cached,
+      body,
+      etag: computeProjectionEtag(body),
+      source: "hit",
+      dbState: "bypassed",
+      cacheablePublic: true,
+    };
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
@@ -1697,7 +1674,8 @@ export async function readPublicGameEntrySnapshot(
       ]);
       return freshBuilt;
     });
-    if (refreshed) built = refreshed;
+    if (!refreshed) return null;
+    built = refreshed;
   }
   const body = JSON.stringify(built.snapshot);
   return {
@@ -2315,6 +2293,7 @@ export async function refreshPublicProjectionsForTransition(
       const [game] = await db
         .select({
           id: schema.games.id,
+          gameKind: schema.games.gameKind,
           hiddenAt: schema.games.hiddenAt,
           config: schema.games.config,
         })

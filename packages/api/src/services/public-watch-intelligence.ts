@@ -159,7 +159,10 @@ export async function getPublicWatchIntelligence(
       gameKernel: schema.games.gameKernel,
     })
     .from(schema.games)
-    .where(or(eq(schema.games.id, params.gameIdOrSlug), eq(schema.games.slug, params.gameIdOrSlug)))
+    .where(and(
+      eq(schema.games.gameKind, "influence"),
+      or(eq(schema.games.id, params.gameIdOrSlug), eq(schema.games.slug, params.gameIdOrSlug)),
+    ))
     .limit(1))[0];
   if (!game) {
     return {
@@ -829,7 +832,7 @@ export async function buildCompletedWatchIntelligencePlaybackProjection(
     .from(schema.games)
     .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
     .limit(1))[0];
-  if (!game || game.gameKind === "werewolf" || game.status !== "completed" || game.hiddenAt) {
+  if (!game || game.gameKind !== "influence" || game.status !== "completed" || game.hiddenAt) {
     return { payload: null, shouldCache: false };
   }
   if (!(await isCompletedGameAudioSettled(db, game))) {

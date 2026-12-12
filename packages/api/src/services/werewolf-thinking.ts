@@ -14,7 +14,7 @@ export interface ReadWerewolfThinkingOptions {
   throughEventSequence?: number;
   includeHidden?: boolean;
   actorId?: string;
-  preloadedGame?: Pick<typeof schema.games.$inferSelect, "id" | "config" | "hiddenAt" | "startedAt">;
+  preloadedGame?: Pick<typeof schema.games.$inferSelect, "id" | "gameKind" | "config" | "hiddenAt" | "startedAt">;
   preloadedEvents?: WerewolfEvent[];
 }
 
@@ -45,8 +45,8 @@ export async function readWerewolfProductionThinking(
   options: ReadWerewolfThinkingOptions = {},
 ): Promise<WerewolfProductionThinking> {
   if (audience !== "omniscient") throw new WerewolfGameError("Thinking is available only in Omniscient mode", 403);
-  const game = options.preloadedGame ?? (await db.select({ id: schema.games.id, config: schema.games.config, hiddenAt: schema.games.hiddenAt, startedAt: schema.games.startedAt }).from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), options.includeHidden ? undefined : isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id)))))[0];
-  if (!game || !isViewerGame(options.includeHidden ? { ...game, hiddenAt: null } : game)) throw new WerewolfGameError("Game not found", 404);
+  const game = options.preloadedGame ?? (await db.select({ id: schema.games.id, gameKind: schema.games.gameKind, config: schema.games.config, hiddenAt: schema.games.hiddenAt, startedAt: schema.games.startedAt }).from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), options.includeHidden ? undefined : isNull(schema.games.hiddenAt), or(eq(schema.games.id, id), eq(schema.games.slug, id)))))[0];
+  if (!game || game.gameKind !== "werewolf" || !isViewerGame(options.includeHidden ? { ...game, hiddenAt: null } : game)) throw new WerewolfGameError("Game not found", 404);
   if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
   const [ready, rawEvents] = await Promise.all([
     options.includeHidden ? Promise.resolve(null) : audioReadySequence(db, game.id, game.config),

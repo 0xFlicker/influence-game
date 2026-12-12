@@ -13,7 +13,7 @@ import {renderExecutionConfig,isLocalRenderExecution,localRendererDigest,type Re
 import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker-auth.js";
 import {parseJsonBody} from "../lib/parse-json-body.js";
 import {parseRenderMonitorQuery,readRenderMonitor} from "../services/render-job-monitor.js";
-import { cancelRenderJob, claimRenderJob, failRenderJob, heartbeatRenderJob,
+import { cancelRenderJob, claimRenderJob, failRenderJob, heartbeatRenderJob, ordinaryRenderFilter,
   inputTargets, outputTarget, queueRenderJob, renderExecutionToken, renderJob, RenderJobError, renderJobView,retryRenderJob,requestRenderFinalization,verifyPendingRenderById } from "../services/render-jobs.js";
 
 const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -45,8 +45,8 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     if(!body||typeof body!=="object"||Object.keys(body).join()!=="rendererDigest"||!("rendererDigest" in body)||typeof body.rendererDigest!=="string")return c.json({error:"Invalid renderer identity"},400);
     if(body.rendererDigest!==localRendererDigest())return c.json({error:"Local renderer source identity differs"},409);
     await db.update(schema.renderJobs).set({state:"failed",failure:"renderer_unavailable",updatedAt:new Date().toISOString()}).where(and(
-      eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),isNull(schema.renderJobs.batchId),ne(schema.renderJobs.rendererDigest,body.rendererDigest)));
-    const [row]=await db.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),
+      ordinaryRenderFilter(db),eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),isNull(schema.renderJobs.batchId),ne(schema.renderJobs.rendererDigest,body.rendererDigest)));
+    const [row]=await db.select().from(schema.renderJobs).where(and(ordinaryRenderFilter(db),eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),
       eq(schema.renderJobs.rendererDigest,body.rendererDigest),isNull(schema.renderJobs.batchId))).orderBy(asc(schema.renderJobs.createdAt),asc(schema.renderJobs.id)).limit(1);
     return c.json({assignment:row?{jobId:row.id,executionId:row.executionId,rendererDigest:row.rendererDigest,token:renderExecutionToken(row.id,row.executionId)}:null});
   });

@@ -45,6 +45,17 @@ test("share metadata uses published text and preserves explicit spoiler audience
   expect(JSON.stringify(metadata.openGraph?.images)).toContain("?audience=omniscient");
 });
 
+test("a stale restricted cut cannot supply a gallery or share card", async () => {
+  const data = houseCutsFixture("public");
+  Object.assign(data.game, { kind: "puzzler" });
+  globalThis.fetch = Object.assign(async () => Response.json(data), { preconnect: originalFetch.preconnect }) as typeof fetch;
+  const metadata = await generateMetadata({ params: Promise.resolve({ slug: data.game.slug }), searchParams: Promise.resolve({ scene: "v1-1" }) });
+  expect(JSON.stringify(metadata)).not.toContain(data.publication!.cuts[0]!.title);
+  const html = renderToString(<HouseCutsView slug={data.game.slug} data={data} />);
+  expect(html).toContain("Game not found");
+  expect(html).not.toContain("Influence");
+});
+
 test("shared Cut is a landing page with a single headline, background and working next steps", () => {
   const data = houseCutsFixture("mystery");
   const cut = data.publication!.cuts[0]!;

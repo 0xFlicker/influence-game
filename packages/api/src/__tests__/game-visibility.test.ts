@@ -34,7 +34,7 @@ test("missing visibility defaults public; null and removed or malformed values f
   for (const value of [null,"private","other",false,{},["public"]]) {
     const config=JSON.stringify({visibility:value});
     await db.insert(schema.games).values({id:JSON.stringify(value),slug:JSON.stringify(value),config});
-    expect(isViewerGame({id:"invalid",config})).toBe(false);
+    expect(isViewerGame({id:"invalid",gameKind:"influence",config})).toBe(false);
   }
   await db.insert(schema.games).values({id:"default",slug:"default",config:"{}"});
   expect((await db.select().from(schema.games).where(publicGameFilter())).map(g=>g.id)).toEqual(["default"]);

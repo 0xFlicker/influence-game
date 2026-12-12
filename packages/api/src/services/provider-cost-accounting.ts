@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { ordinaryGameFilter } from "./game-visibility";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import {
   estimateCostForKnownModel, modelRateCard, estimateRouteCost, type ModelRateCard,
   estimateTierAwareOpenAICost,
@@ -1281,7 +1282,7 @@ export async function getGameCostDetail(
   const game = (await db
     .select({ id: schema.games.id })
     .from(schema.games)
-    .where(sql`${schema.games.id} = ${idOrSlug} OR ${schema.games.slug} = ${idOrSlug}`))[0];
+    .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))))[0];
   if (!game) return { ok: false, statusCode: 404, error: "Game not found" };
 
   const entries = await db

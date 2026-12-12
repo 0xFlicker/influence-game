@@ -77,6 +77,7 @@ import {
 } from "../services/imported-agent-profile-names.js";
 import { createAdminAccountRoutes } from "./admin-accounts.js";
 import { containsEmailLike } from "../lib/display-name.js";
+import { ordinaryGameFilter } from "../services/game-visibility";
 import { requireRole } from "../middleware/auth.js";
 
 import {
@@ -238,7 +239,7 @@ export function createAdminRoutes(
     const game = (await db
       .select({ id: schema.games.id })
       .from(schema.games)
-      .where(sql`${schema.games.id} = ${idOrSlug} OR ${schema.games.slug} = ${idOrSlug}`))[0];
+      .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))))[0];
     return game?.id ?? null;
   }
 
@@ -638,6 +639,7 @@ export function createAdminRoutes(
         slug: schema.games.slug,
         status: schema.games.status,
       }).from(schema.games).where(and(
+        eq(schema.games.gameKind, "influence"),
         eq(schema.games.trackType, "free"),
         eq(schema.games.status, "waiting"),
       )).orderBy(desc(schema.games.createdAt)).limit(1)]);
@@ -653,6 +655,7 @@ export function createAdminRoutes(
         .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
         .where(and(
           inArray(schema.gamePlayers.userId, rows.map((row) => row.userId)),
+          eq(schema.games.gameKind, "influence"),
           eq(schema.games.trackType, "free"),
         )).orderBy(desc(schema.games.createdAt));
     const lastGameByOwner = new Map<string, (typeof gameRows)[number]>();
@@ -1384,7 +1387,7 @@ export function createAdminRoutes(
     const game = (await db
       .select()
       .from(schema.games)
-      .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))))[0];
+      .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))))[0];
 
     if (!game) {
       return c.json({ error: "Game not found" }, 404);

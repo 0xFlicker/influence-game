@@ -1,5 +1,6 @@
 import type { HouseCutsResponse } from "@influence/engine/house-cuts/publication";
-import { isServerDatabaseWakingError, serverApiFetch, ServerApiError } from "@/lib/server-api";
+import { fetchServerGameCard, isServerDatabaseWakingError, serverApiFetch, ServerApiError } from "@/lib/server-api";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import type { PlayerCardGame } from "@/lib/player-card";
 import { decodePagedGamesPage, type PagedGameItem } from "@/lib/paged-games";
 import type { EmbedAudience, EmbedGameKind } from "@/lib/embed-contract";
@@ -19,10 +20,7 @@ export interface FeaturedLoaderDeps {
 const defaultDeps: FeaturedLoaderDeps = {
   async fetchPublicCard(slug) {
     try {
-      const card = await serverApiFetch<PlayerCardGame>(
-        `/api/game-entries/${encodeURIComponent(slug)}/card`,
-        { cache: "no-store", signal: AbortSignal.timeout(12_000) },
-      );
+      const card = await fetchServerGameCard(slug, AbortSignal.timeout(12_000));
       if (card.visibility !== "public" || card.status !== "completed") return null;
       return card;
     } catch (error) {
@@ -93,7 +91,7 @@ export async function loadFeaturedEmbedMatches(
     );
     for (const outcome of settled) {
       if (outcome.status === "fulfilled") {
-        if (outcome.value) {
+        if (outcome.value && isOrdinaryGameKind(outcome.value.gameKind)) {
           candidates.push({
             game: outcome.value,
             castNames: outcome.value.cast.map(member => member.name),
@@ -128,6 +126,7 @@ export async function loadFeaturedEmbedMatches(
       }
     }
     candidates = interleaved
+      .filter(item => isOrdinaryGameKind(item.kind))
       .filter(item => item.game.status === "completed")
       .slice(0, 6)
       .map(item => ({

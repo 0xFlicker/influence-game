@@ -36,14 +36,15 @@ export function configuredDiscordAnnouncementChannel() {
   return channel && discordIdPattern.test(channel) ? channel : null;
 }
 
-function isPublicGame(game: { id: string; config: string; hiddenAt: string | null } | undefined) {
-  return !!game && isViewerGame(game) && storedGameVisibility(game.config) === "public";
+function isPublicGame(game: { id: string; gameKind: string; config: string; hiddenAt: string | null } | undefined) {
+  return !!game && (game.gameKind === "influence" || game.gameKind === "werewolf")
+    && isViewerGame(game) && storedGameVisibility(game.config) === "public";
 }
 
 export async function enqueueDiscordAnnouncement(tx: Pick<DrizzleDB, "select" | "insert">, gameId: string, kind: DiscordAnnouncementKind) {
   const channelId = configuredDiscordAnnouncementChannel();
   if (!channelId) return;
-  const [game] = await tx.select({ id: games.id, config: games.config, hiddenAt: games.hiddenAt })
+  const [game] = await tx.select({ id: games.id, gameKind: games.gameKind, config: games.config, hiddenAt: games.hiddenAt })
     .from(games).where(eq(games.id, gameId));
   if (!isPublicGame(game)) return;
   await tx.insert(jobs).values({ gameId, kind, channelId }).onConflictDoNothing({ target: [jobs.gameId, jobs.kind] });

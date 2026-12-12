@@ -14,7 +14,8 @@ import { previewAudioTrack, queueAudioBackfill, retryAudioTrack, AudioTrackConfl
 import { isGeminiAudioDeliveryMode, type GeminiAudioDeliveryMode } from "../services/audio-provider.js";
 import {Hono} from "hono";
 import {createMiddleware} from "hono/factory";
-import {eq,or} from "drizzle-orm";
+import {ordinaryGameFilter} from "../services/game-visibility";
+import {and,eq,or} from "drizzle-orm";
 import {resolveProductionMomentIds,type ProductionCatalog} from "@influence/engine/production-moments";
 import {decodeProductionExport} from "@influence/engine/production-moments/export";
 import {schema,type DrizzleDB} from "../db/index.js";
@@ -54,7 +55,7 @@ function options(body:Record<string,unknown>):{audience:"public"|"mystery"|"omni
 }
 async function kind(db:Pick<DrizzleDB,"select">,id:string) {
   const [game] = await db.select({id:schema.games.id,gameKind:schema.games.gameKind}).from(schema.games)
-    .where(or(eq(schema.games.id,id),eq(schema.games.slug,id)));
+    .where(and(ordinaryGameFilter(),or(eq(schema.games.id,id),eq(schema.games.slug,id))));
   if (!game) throw new WerewolfGameError("Production game not found",404);
   return game;
 }
@@ -81,6 +82,11 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     if (error instanceof ProductionEditorialInputError || error instanceof StudioInputError || error instanceof InfluenceProductionSourceError) return c.json({error:error.message},400);
     console.error("[production-studio]",error);
     return c.json({error:"Production request failed. Refresh to check saved state."},500);
+  });
+  // This Studio API reads Influence and Werewolf sources.
+  app.use(`${root}/*`, async (c, next) => {
+    await kind(db, c.req.param("id")!);
+    await next();
   });
   app.post(`${root}/follow-context`,async c=>c.json(await readGameFollowContext(db,c.req.param('id'),await c.req.json())));
   app.post(`${root}/cut-preview`,async c => {

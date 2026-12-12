@@ -40,7 +40,8 @@ export async function guardInfluenceInspection(
     .from(schema.games)
     .where(or(eq(schema.games.id, id), eq(schema.games.slug, id)))
     .limit(1);
-  if (game?.gameKind !== "werewolf") return;
+  if (!game || game.gameKind === "influence") return;
+  if (game.gameKind !== "werewolf") throw new HouseInspectionError("not_accessible", "Game is unavailable");
   if (
     !access.producer &&
     !(await houseOwnedGameIds(db, access.userId, !privateLane)).has(game.id)

@@ -3,6 +3,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HouseGameRoute } from "@/app/games/[slug]/house-route";
+import { loadEmbedGame } from "@/lib/embed-game-loader";
+import { loadFeaturedEmbedMatches } from "@/lib/embed-featured-loader";
+import { getPlayerCardGame, getResultsCardMetadata } from "@/lib/server-player-card";
 import { InfluenceAuthContext, type InfluenceAuthState } from "@/hooks/use-auth";
 import GameViewerPage, { generateMetadata } from "./page";
 
@@ -40,7 +43,7 @@ async function renderEntryPage(props: { params: Promise<{ slug: string }> }): Pr
 
 function mockGamePageApi(options: {
   slug?: string;
-  gameKind?: "influence" | "werewolf";
+  gameKind?: "influence" | "werewolf" | "puzzler" | "future";
   gameStatus?: "completed" | "in_progress" | "waiting";
   visibility?: "public" | "unlisted";
   mediaStatus?: "ready" | "queued" | "not_requested" | "failed";
@@ -170,6 +173,22 @@ function mockGamePageApi(options: {
 }
 
 describe("canonical /games/[slug] watch page SSR and video SEO", () => {
+  test.each(["puzzler", "future"] as const)("discards a stale %s card before SSR, social metadata or embeds", async gameKind => {
+    const {slug, requests} = mockGamePageApi({ slug: "restricted", gameKind });
+    const props = { params: Promise.resolve({ slug }) };
+    const metadata = await generateMetadata(props);
+    expect(metadata.robots).toEqual({ index: false, follow: false });
+    expect(metadata.openGraph).toBeUndefined();
+    expect((await getResultsCardMetadata(slug)).openGraph).toBeUndefined();
+    expect(await loadEmbedGame(slug)).toBeNull();
+    expect(await loadFeaturedEmbedMatches({ requestedSlugs: [slug], gameFilter: "all", werewolfAudience: "mystery" }))
+      .toEqual({ matches: [], status: "empty" });
+    await expect(getPlayerCardGame(slug)).rejects.toMatchObject({status: 404});
+    const html = await renderEntryPage(props);
+    expect(html).not.toContain("Bright Fox River");
+    expect(html).not.toContain("VideoObject");
+    expect(requests.every(path => path.startsWith("/api/game-entries/restricted/card"))).toBe(true);
+  });
   test("renders a completed public Influence game trailer in initial HTML with watch-first layout, VideoObject, and og:video", async () => {
     mockGamePageApi({ slug: "bright-fox-river", gameKind: "influence" });
     const props = { params: Promise.resolve({ slug: "bright-fox-river" }) };

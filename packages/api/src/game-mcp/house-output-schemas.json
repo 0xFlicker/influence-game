@@ -562,11 +562,7 @@
             "type": "object",
             "properties": {
               "gameKind": {
-                "enum": [
-                  "influence",
-                  "werewolf"
-                ],
-                "type": "string"
+                "$ref": "#/definitions/HouseGameKind"
               },
               "status": {
                 "$ref": "#/definitions/GameStatus"
@@ -1547,11 +1543,7 @@
             "type": "object",
             "properties": {
               "gameKind": {
-                "enum": [
-                  "influence",
-                  "werewolf"
-                ],
-                "type": "string"
+                "$ref": "#/definitions/HouseGameKind"
               },
               "status": {
                 "$ref": "#/definitions/GameStatus"
@@ -2955,6 +2947,13 @@
         "enum": [
           "majority",
           "plurality"
+        ],
+        "type": "string"
+      },
+      "HouseGameKind": {
+        "enum": [
+          "influence",
+          "werewolf"
         ],
         "type": "string"
       },
@@ -6445,11 +6444,7 @@
             "type": "object",
             "properties": {
               "gameKind": {
-                "enum": [
-                  "influence",
-                  "werewolf"
-                ],
-                "type": "string"
+                "$ref": "#/definitions/HouseGameKind"
               },
               "status": {
                 "$ref": "#/definitions/GameStatus"
@@ -6553,11 +6548,7 @@
             "type": "object",
             "properties": {
               "gameKind": {
-                "enum": [
-                  "influence",
-                  "werewolf"
-                ],
-                "type": "string"
+                "$ref": "#/definitions/HouseGameKind"
               },
               "status": {
                 "$ref": "#/definitions/GameStatus"
@@ -6894,6 +6885,13 @@
           "snipe",
           "speaking_priority",
           "vote"
+        ],
+        "type": "string"
+      },
+      "HouseGameKind": {
+        "enum": [
+          "influence",
+          "werewolf"
         ],
         "type": "string"
       },
@@ -10440,11 +10438,7 @@
             "type": "object",
             "properties": {
               "gameKind": {
-                "enum": [
-                  "influence",
-                  "werewolf"
-                ],
-                "type": "string"
+                "$ref": "#/definitions/HouseGameKind"
               },
               "status": {
                 "$ref": "#/definitions/GameStatus"
@@ -10671,6 +10665,13 @@
       }
     ],
     "definitions": {
+      "HouseGameKind": {
+        "enum": [
+          "influence",
+          "werewolf"
+        ],
+        "type": "string"
+      },
       "GameStatus": {
         "enum": [
           "cancelled",
@@ -11964,11 +11965,7 @@
               "type": "object",
               "properties": {
                 "gameKind": {
-                  "enum": [
-                    "influence",
-                    "werewolf"
-                  ],
-                  "type": "string"
+                  "$ref": "#/definitions/HouseGameKind"
                 },
                 "status": {
                   "$ref": "#/definitions/GameStatus"
@@ -12256,6 +12253,13 @@
           "mine",
           "producer",
           "public"
+        ],
+        "type": "string"
+      },
+      "HouseGameKind": {
+        "enum": [
+          "influence",
+          "werewolf"
         ],
         "type": "string"
       },

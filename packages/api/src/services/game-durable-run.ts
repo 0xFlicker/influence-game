@@ -1,4 +1,5 @@
 import { loadPayloads } from "./payload-storage.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import { and, asc, desc, eq, isNotNull, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
@@ -575,14 +576,14 @@ async function resolveGameByIdOrSlug(
   const byId = (await db
     .select(selection)
     .from(schema.games)
-    .where(eq(schema.games.id, idOrSlug))
+    .where(and(ordinaryGameFilter(), eq(schema.games.id, idOrSlug)))
     .limit(1))[0];
   if (byId) return byId;
 
   return (await db
     .select(selection)
     .from(schema.games)
-    .where(eq(schema.games.slug, idOrSlug))
+    .where(and(ordinaryGameFilter(), eq(schema.games.slug, idOrSlug)))
     .limit(1))[0] ?? null;
 }
 

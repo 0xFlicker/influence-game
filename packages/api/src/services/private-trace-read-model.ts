@@ -3,6 +3,7 @@ import { and, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { createHash } from "crypto";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import { acceptedActionDecisionRefs } from "./accepted-action-correlation.js";
 import {
   readEvidenceManifest,
@@ -263,7 +264,7 @@ export class PrivateTraceReadModel {
     const row = (await this.db
       .select({ id: schema.games.id })
       .from(schema.games)
-      .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))))[0];
+      .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))))[0];
     return row?.id ?? null;
   }
 
@@ -287,6 +288,7 @@ export class PrivateTraceReadModel {
       })
       .from(schema.games)
       .leftJoin(schema.gameRunOwners, eq(schema.gameRunOwners.gameId, schema.games.id))
+      .where(ordinaryGameFilter())
       .orderBy(desc(schema.games.createdAt))
       .limit(Math.max(1, Math.min(limit, 100)));
 

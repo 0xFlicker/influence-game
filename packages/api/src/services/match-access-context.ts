@@ -12,7 +12,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { asc, eq, or, sql } from "drizzle-orm";
+import { and, asc, eq, or, sql } from "drizzle-orm";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 
@@ -114,7 +115,7 @@ export async function resolveSubjectGameAccessClaims(
   const createdRows = await db
     .select({ gameId: schema.games.id })
     .from(schema.games)
-    .where(eq(schema.games.createdById, userId));
+    .where(and(ordinaryGameFilter(), eq(schema.games.createdById, userId)));
 
   const playerRows = await db
     .select({
@@ -123,14 +124,15 @@ export async function resolveSubjectGameAccessClaims(
       agentProfileId: schema.gamePlayers.agentProfileId,
     })
     .from(schema.gamePlayers)
+    .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
     .leftJoin(
       schema.agentProfiles,
       eq(schema.gamePlayers.agentProfileId, schema.agentProfiles.id),
     )
-    .where(or(
+    .where(and(ordinaryGameFilter(), or(
       eq(schema.gamePlayers.userId, userId),
       eq(schema.agentProfiles.userId, userId),
-    ));
+    )));
 
   const createdGameIds = new Set(createdRows.map((row) => row.gameId));
   const joinedGameIds = new Set<string>();
@@ -366,7 +368,7 @@ async function loadGameIdentity(
       transcriptCaptureVersion: schema.games.transcriptCaptureVersion,
     })
     .from(schema.games)
-    .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
+    .where(and(ordinaryGameFilter(), or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))))
     .limit(1))[0];
   return row ?? null;
 }

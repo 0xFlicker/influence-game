@@ -314,6 +314,8 @@ describe("SSR public snapshots & zero-DB hydration", () => {
       async (input: string | URL | Request, init?: RequestInit) => {
         seen.push({ url: String(input), credentials: init?.credentials });
         return Response.json([
+          { id: "restricted", gameKind: "puzzler" },
+          { id: "other", gameKind: "future" },
           {
             id: "g1",
             slug: "crimson-crown",

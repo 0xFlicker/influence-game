@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, TransactionRollbackError } from "drizzle-orm";
 import OpenAI from "openai";
 import sharp from "sharp";
 import {
@@ -31,7 +31,7 @@ import { createGameResultsRoutes } from "../routes/game-results.js";
 import { createGameRoutes } from "../routes/games.js";
 import { createHouseShareRoutes } from "../routes/house-share-links.js";
 import { createProfileRoutes } from "../routes/profile.js";
-import { createPublicGamesPageRoutes } from "../routes/public-games-page.js";
+import { createPublicGamesPageRoutes, readPublicGamesPage } from "../routes/public-games-page.js";
 import { createPublicPlayerRoutes } from "../routes/public-players.js";
 import {
   MUTABLE_PUBLIC_CACHE_CONTROL,
@@ -61,17 +61,25 @@ import { hashPostgameMediaToken } from "../services/postgame-media-worker-auth.j
 import { failPostgameMediaAttempt } from "../services/postgame-media-worker.js";
 import {
   ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS,
+  buildPublicGamesCatalogSnapshot,
   canonicalPublicGamesCollectionKey,
   defaultCanonicalCollectionSpecs,
+  resolveCompletedGameSlugFromStore,
   withGameProjectionLock,
+  writeCompletedGameIdIndexToStore,
 } from "../services/public-game-projections.js";
 import {
   createMemoryPublicProjectionStore,
   mergeCompletedGameViewMapProjection,
   PROJECTION_KEYS,
+  readCompletedGameEntryMetadataProjection,
+  readCompletedGameViewProjection,
+  readPublicGameEntrySnapshot,
   readPublicGamesCatalogProjection,
   readPublicGamesOverviewSnapshot,
   readPublicGamesPageProjection,
+  readPublicRecentlyFinishedSnapshot,
+  readPublicShareLinkProjection,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
@@ -79,7 +87,12 @@ import {
   type MemoryPublicProjectionStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
-import { GAME_WATCH_STATE_SUMMARY_SCHEMA_VERSION } from "../services/game-watch-state-summary.js";
+import { CognitiveArtifactReadModel } from "../services/cognitive-artifact-read-model.js";
+import { getGameCostDetail } from "../services/provider-cost-accounting";
+import { retryFailedGame } from "../services/game-retry.js";
+import { getGameWatchReplayFrames } from "../services/game-watch-state.js";
+import { GAME_WATCH_STATE_SUMMARY_SCHEMA_VERSION, refreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
+import { listHouseGames } from "../services/house-game-access.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
 import { prepareVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
 import { getPublicGameAlliances } from "../services/public-alliance-read-model.js";
@@ -292,6 +305,123 @@ async function seedPublicHouseData() {
 }
 
 describe("zero-DB S3 public projections across discovery, media, shares, and completed game views", () => {
+  test("mixed SQL rows never occupy a public page, cursor, completed entry, share or catalog", async () => {
+    await seedPublicHouseData();
+    // Simulate an older reader sharing a DB with a newer writer. Roll back the
+    // widened check constraint and fixture rows together on this connection.
+    await expect(db.transaction(async (tx) => {
+      const mixed = tx as unknown as DrizzleDB;
+      await tx.execute(sql`ALTER TABLE games DROP CONSTRAINT games_game_kind_check`);
+      const cognition = new CognitiveArtifactReadModel(mixed);
+      const producer = { userId: "admin-1", authProfile: "producer", surfaceCapability: "producer" } as const;
+      for (const kind of ["puzzler", "future"]) {
+        const id = crypto.randomUUID();
+        const slug = `restricted-${kind}`;
+        const config = JSON.stringify({ visibility: "public" });
+        await tx.execute(sql`INSERT INTO games (id, slug, game_kind, config, status, ended_at)
+          VALUES (${id}, ${slug}, ${kind}, ${config}, 'completed', '2030-01-01T00:00:00Z')`);
+        const code = kind === "puzzler" ? "C2kM9pQ3rT" : "F2kM9pQ3rT";
+        await tx.insert(schema.houseShareLinks).values({ code, path: `/games/${slug}`, createdAt: new Date() });
+        for (const key of [id, slug]) {
+          expect(await readPublicGameEntrySnapshot(mixed, key, { store })).toBeNull();
+          expect(await getGameCostDetail(mixed, key)).toMatchObject({ ok: false, statusCode: 404 });
+          expect(await getGameWatchReplayFrames(mixed, key)).toBeNull();
+          expect(await cognition.listArtifacts({ gameIdOrSlug: key }, producer)).toMatchObject({ ok: false, status: "not_found" });
+          expect(await cognition.readArtifact({ gameIdOrSlug: key, artifactId: "example" }, producer)).toMatchObject({ ok: false, status: "not_found", error: "Game not found" });
+        }
+        expect(await refreshGameWatchStateSummary(mixed, id)).toMatchObject({ ok: false, error: "game_not_found" });
+        await expect(retryFailedGame(mixed, id, producer.userId)).rejects.toMatchObject({ status: 404 });
+        expect((await readPublicShareLinkProjection(mixed, code, { store })).link).toBeNull();
+        const game = { id, slug, config, gameKind: kind, status: "completed", hiddenAt: null };
+        await writeCompletedGameIdIndexToStore(store, game);
+        expect(await writeCompletedGameViewProjection(mixed, game, "media", {}, { store })).toBe(false);
+        expect(store.keys()).toEqual([]);
+      }
+      const producerList = await listHouseGames(mixed, { collection: "producer", limit: 100 }, { userId: producer.userId, producer: true });
+      expect(producerList.games.map(game => game.id).sort()).toEqual([GAME_UUID, WAITING_UUID, UNLISTED_UUID].sort());
+      const page = await readPublicGamesPage(mixed, new URLSearchParams({ limit: "1", status: "completed" }));
+      expect(page.items.map(item => item.game.id)).toEqual([GAME_UUID]);
+      expect(page.nextCursor).toBeNull();
+      const catalog = await buildPublicGamesCatalogSnapshot(mixed);
+      expect(catalog.entries.map(entry => entry.id)).toEqual([WAITING_UUID, GAME_UUID]);
+      // Limit the games backfill to stale-key invalidation in this fixture.
+      await tx.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, GAME_UUID));
+      const restricted = await tx.select().from(schema.games).where(sql`game_kind IN ('puzzler', 'future')`);
+      for (const game of restricted) {
+        await store.put(PROJECTION_KEYS.completedGameEntry(game.slug), "{}");
+        await store.put(PROJECTION_KEYS.completedGameIdIndex(game.id), "{}");
+        await store.put(PROJECTION_KEYS.completedGameView(game.slug, "media"), "{}");
+      }
+      const options = { store, sections: new Set(["games"] as const) };
+      const dryRun = await runBackfillPublicProjections(mixed, { ...options, dryRun: true });
+      expect(dryRun.games.restricted).toBe(2);
+      expect(store.keys()).toHaveLength(6);
+      const backfill = await runBackfillPublicProjections(mixed, options);
+      expect(backfill.games.examined).toBe(0);
+      expect(store.keys()).toEqual([]);
+      tx.rollback();
+    })).rejects.toBeInstanceOf(TransactionRollbackError);
+  });
+
+  test("rejects stale unsupported entries, ID pointers, media and shares before returning cached data", async () => {
+    for (const kind of ["puzzler", "future"]) {
+      const id = crypto.randomUUID();
+      const slug = `restricted-${kind}`;
+      const code = "S2kM9pQ3rT";
+      const meta = { schemaVersion: 1, generatedAt: new Date().toISOString() };
+      const entry = { ...meta, id, slug, gameKind: kind, status: "completed", visibility: "public" };
+      await store.put(PROJECTION_KEYS.completedGameEntry(slug), JSON.stringify(entry));
+      await store.put(PROJECTION_KEYS.completedGameIdIndex(id), JSON.stringify({ ...entry, gameId: id }));
+      await store.put(PROJECTION_KEYS.completedGameView(slug, "media"), JSON.stringify({ ...entry, gameId: id, payload: {} }));
+      await store.put(PROJECTION_KEYS.shareLinkByCode(code), JSON.stringify({
+        ...meta, code, path: `/games/${slug}`, hasOwner: false, targetKind: "game", targetIdentifier: slug,
+      }));
+      expect(await resolveCompletedGameSlugFromStore(store, id)).toBeNull();
+      for (const key of [id, slug]) {
+        expect(await readCompletedGameEntryMetadataProjection(key, { store })).toBeNull();
+        expect(await readCompletedGameViewProjection(key, "media", { store })).toBeNull();
+        expect(await readPublicGameEntrySnapshot(db, key, { store })).toBeNull();
+      }
+      expect((await readPublicShareLinkProjection(db, code, { store })).link).toBeNull();
+    }
+  });
+
+  test("rebuilds mixed discovery snapshots, then serves ordinary games without SQL", async () => {
+    await seedPublicHouseData();
+    await db.insert(schema.games).values({
+      id: "wolf", slug: "wolf", gameKind: "werewolf", config: PUBLIC_CONFIG,
+      status: "completed", endedAt: "2026-12-05T12:00:00Z",
+    });
+    const meta = { schemaVersion: 1, generatedAt: new Date().toISOString() };
+    const game = { id: "restricted", gameKind: "puzzler", status: "completed" };
+    const page = { items: [{ kind: game.gameKind, game }], nextCursor: "stale" };
+    await store.put(PROJECTION_KEYS.gamesCatalog, JSON.stringify({
+      ...meta, entries: [{ id: game.id, kind: game.gameKind, summary: game }],
+    }));
+    await store.put(PROJECTION_KEYS.gamesCollection("all-default"), JSON.stringify({
+      ...meta, collectionKey: "all-default", page,
+    }));
+    await store.put(PROJECTION_KEYS.gamesRecentlyFinished, JSON.stringify({ ...meta, games: [game] }));
+    await store.put(PROJECTION_KEYS.gamesOverviewDefault, JSON.stringify({
+      ...meta, seasons: [], pages: { "kind=all": page, "kind=future": { items: [], nextCursor: null } },
+    }));
+    for (const [reader, source] of [[db, "miss"], [throwingDbProxy(), "hit"]] as const) {
+      const collection = await readPublicGamesPageProjection(reader, new URLSearchParams(), { store });
+      const catalog = await readPublicGamesCatalogProjection(reader, { store });
+      const overview = await readPublicGamesOverviewSnapshot(reader, { store });
+      const recent = await readPublicRecentlyFinishedSnapshot(reader, { store });
+      for (const result of [collection, catalog, overview, recent]) {
+        expect(result.source).toBe(source);
+        expect(result.body).not.toContain("restricted");
+      }
+      expect(collection.data.items.map(item => item.game.id)).toEqual([WAITING_UUID, "wolf", GAME_UUID]);
+      expect(collection.data.nextCursor).toBeNull();
+      expect(catalog.data.entries.map(entry => entry.id)).toEqual([WAITING_UUID, "wolf", GAME_UUID]);
+      expect(recent.data.games.map(game => game.id)).toEqual([GAME_UUID, "wolf"]);
+      expect(Object.keys(overview.data.pages).some(key => key.includes("future"))).toBe(false);
+    }
+  });
+
   test("serves seasons, collections, recently-finished, championships, leaderboard, awards, and anonymous free-queue with 0 DB queries on S3 hit", async () => {
     await seedPublicHouseData();
 

@@ -1,14 +1,12 @@
 import { cache } from "react";
 import type { Metadata } from "next";
 import { headers } from "next/headers";
-import { getServerGameMetadata, getServerPostgameMediaCached, serverApiFetch } from "./server-api";
+import { fetchServerGameCard, getServerGameMetadata, getServerPostgameMediaCached, ServerApiError } from "./server-api";
 import { gameHref } from "./game-links";
-import { playerCardMetadata, resultsCardMetadata, type PlayerCardGame, type ReplaySearch } from "./player-card";
+import { playerCardMetadata, resultsCardMetadata, type ReplaySearch } from "./player-card";
 import { normalizePublicMediaUrl } from "./trailer-seo";
 
-export const getPlayerCardGame = cache((slug: string) =>
-  serverApiFetch<PlayerCardGame>(`/api/game-entries/${encodeURIComponent(slug)}/card`, { cache: "no-store" }),
-);
+export const getPlayerCardGame = cache((slug: string) => fetchServerGameCard(slug));
 
 async function cardOrigin(): Promise<string> {
   const origin = process.env.WEB_BASE_URL?.trim();
@@ -76,7 +74,7 @@ export async function getPlayerCardMetadata(
       },
     };
   } catch (error) {
-    console.error("[PlayerCard] Metadata unavailable", error);
+    if (!(error instanceof ServerApiError && error.status === 404)) console.error("[PlayerCard] Metadata unavailable", error);
     return { title: "Replay — The House", description: "Watch the game in the House player.", robots: { index: false, follow: false }, twitter: { card: "summary", title: "The House" } };
   }
 }
@@ -84,7 +82,7 @@ export async function getPlayerCardMetadata(
 export async function getResultsCardMetadata(slug: string): Promise<Metadata> {
   try { return resultsCardMetadata(await getServerGameMetadata(slug), await cardOrigin()); }
   catch (error) {
-    console.error("[ResultsCard] Metadata unavailable", error);
+    if (!(error instanceof ServerApiError && error.status === 404)) console.error("[ResultsCard] Metadata unavailable", error);
     return { title: "Results — The House", description: "View game results at The House.", robots: { index: false, follow: false } };
   }
 }

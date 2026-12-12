@@ -1,5 +1,6 @@
 "use client";
 import { HouseCutsPanel } from "./house-cuts-panel";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import {RenderJobsPanel} from "./render-jobs-panel";
 import { AudioGenerationPanel } from "./audio-generation-panel";
 import { attachGeneratedAudio } from "../../../lib/replay-export/generated-audio";
@@ -60,6 +61,7 @@ export function ProductionWorkspace({gameId}: {gameId: string}) {
   const metadata = useAdminRead<ProductionLibraryGame>(productionGameRoot(gameId));
   if(review.error) return <p role="alert">{review.error}</p>;
   if (!metadata.data) return <div>{metadata.error ? <p role="alert">{metadata.error}</p> : <p role="status">Loading game production capabilities…</p>}<Link href="/admin/production">← Production library</Link></div>;
+  if (!isOrdinaryGameKind(metadata.data.gameKind)) return <p role="alert">Game not found</p>;
   if(review.value && (metadata.data.gameKind === "influence" ? review.value.audience !== "public" : review.value.audience === "public")) return <p role="alert">Review audience does not match this game. Request a new cut preview.</p>;
   return <GameWorkspace key={`${gameId}:${params.get("review") ?? ""}`} game={metadata.data} review={review.value} />;
 }

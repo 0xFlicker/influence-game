@@ -1,8 +1,9 @@
-import {and,asc,eq,sql} from "drizzle-orm";
+import {and,asc,eq,inArray,sql} from "drizzle-orm";
 import {renderExecutionConfig,type RenderExecution} from "@influence/engine/render-execution-config";
 import {schema,type DrizzleDB} from "../db";
 import {signedRenderWake} from "./postgame-media-execution";
-import {createRenderJob,verifyPendingRenders,failAssignedTrailer} from "./render-jobs";
+import {createRenderJob,ordinaryRenderFilter,verifyPendingRenders,failAssignedTrailer} from "./render-jobs";
+import {ordinaryGameFilter} from "./game-visibility";
 
 export async function reconcileBatchTrailers(db:DrizzleDB,execution:RenderExecution=renderExecutionConfig()) {
   if(execution.targets?.trailer!=="aws-batch")return;
@@ -14,7 +15,8 @@ export async function reconcileBatchTrailers(db:DrizzleDB,execution:RenderExecut
       AND NOT EXISTS (SELECT 1 FROM render_jobs r WHERE r.workload='trailer' AND r.game_id=game_postgame_media.game_id AND r.source_render_version=game_postgame_media.render_version)`);
     if(!active)throw new Error("Trailer lease inventory unavailable");
     if(active.count>0)return;
-    const rows=await tx.select().from(schema.gamePostgameMedia).where(eq(schema.gamePostgameMedia.status,"queued")).limit(10).for("update");
+    const rows=await tx.select().from(schema.gamePostgameMedia).where(and(eq(schema.gamePostgameMedia.status,"queued"),
+      inArray(schema.gamePostgameMedia.gameId,tx.select({id:schema.games.id}).from(schema.games).where(ordinaryGameFilter())))).limit(10).for("update");
     for(const row of rows) {
       const assigned=await tx.select({id:schema.renderJobs.id,state:schema.renderJobs.state}).from(schema.renderJobs).where(and(eq(schema.renderJobs.gameId,row.gameId),eq(schema.renderJobs.sourceRenderVersion,row.renderVersion))).limit(1);
       if(assigned[0]) {
@@ -50,7 +52,7 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
   if(!url && !secret)return;
   const environment=process.env.INFLUENCE_DEPLOYMENT_ENVIRONMENT;
   if(!url||!secret||!["staging","prod"].includes(environment??"")||new URL(url).protocol!=="https:")throw new Error("Incomplete Batch dispatch configuration");
-  const jobs=await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.state,"queued")).orderBy(asc(schema.renderJobs.updatedAt)).limit(10);
+  const jobs=await db.select().from(schema.renderJobs).where(and(ordinaryRenderFilter(db),eq(schema.renderJobs.state,"queued"))).orderBy(asc(schema.renderJobs.updatedAt)).limit(10);
   for(const job of jobs) {
     const body=JSON.stringify({environment,jobId:job.id,executionId:job.executionId,workload:job.workload,rendererDigest:job.rendererDigest});
     const response=await fetch(url,{method:"POST",redirect:"error",signal:AbortSignal.timeout(15_000),headers:{"Content-Type":"application/json",...signedRenderWake(body,secret)},body});

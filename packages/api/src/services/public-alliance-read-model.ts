@@ -698,7 +698,10 @@ async function loadGame(db: PublicAllianceDB, idOrSlug: string): Promise<GameRow
       endedAt: schema.games.endedAt,
     })
     .from(schema.games)
-    .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+    .where(and(
+      eq(schema.games.gameKind, "influence"),
+      or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)),
+    ))
     .limit(1))[0] ?? null;
 }
 

@@ -193,6 +193,9 @@ export async function bindFreeGameToActiveSeason(
 ): Promise<{ rated: boolean; seasonId: string | null }> {
   const admittedAt = normalizeTimestamp(now, "Roster admission time");
   const { game, seats: players } = await projectWaitingOwnedRosterInTransaction(tx, gameId);
+  if (game.gameKind !== "influence") {
+    throw new SeasonStateError("Only Influence games can enter a season.", "rated_roster_invalid");
+  }
   if (game.trackType !== "free") {
     throw new SeasonStateError("Only free-track games can enter a season.", "rated_roster_invalid");
   }
@@ -224,6 +227,7 @@ export async function validateRatedGameRoster(
 ): Promise<RatedRosterValidation> {
   const game = (await db.select().from(schema.games).where(eq(schema.games.id, gameId)).limit(1))[0];
   if (!game) return { rated: false, error: "Game not found" };
+  if (game.gameKind !== "influence") return { rated: false };
   if (!game.seasonId) return { rated: false };
 
   const season = (await db.select().from(schema.seasons)

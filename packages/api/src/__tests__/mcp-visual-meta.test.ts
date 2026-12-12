@@ -66,10 +66,14 @@ describe("MCP _meta.houseVisuals projection-first resolution", () => {
   test("list_games resolves catalog cards from public games overview projection with zero DB calls", async () => {
     const store = createMemoryStore({
       "games/overview/default.json": {
+        schemaVersion: 1,
+        generatedAt: "2026-12-10T00:00:00.000Z",
+        seasons: [],
         pages: {
-          all: {
-            games: [
-              {
+          "kind=all": {
+            nextCursor: null,
+            items: [
+              { kind: "influence", game: {
                 id: "g-inf-1",
                 slug: "spark-match",
                 gameKind: "influence",
@@ -88,8 +92,8 @@ describe("MCP _meta.houseVisuals projection-first resolution", () => {
                     },
                   ],
                 },
-              },
-              {
+              } },
+              { kind: "werewolf", game: {
                 id: "g-ww-1",
                 slug: "lantern-night",
                 gameKind: "werewolf",
@@ -103,7 +107,7 @@ describe("MCP _meta.houseVisuals projection-first resolution", () => {
                     },
                   ],
                 },
-              },
+              } },
             ],
           },
         },
@@ -123,6 +127,26 @@ describe("MCP _meta.houseVisuals projection-first resolution", () => {
     expect(visuals?.games?.["spark-match"]?.cast.length).toBe(2);
     expect(visuals?.games?.["lantern-night"]?.backdropUrl).toBe("/visual/werewolf/lantern-village.webp");
     expect(visuals?.games?.["lantern-night"]?.cast[0]?.name).toBe("Vera");
+  });
+
+  test("a stale mixed overview never supplies art and unsupported rows never get Influence cards", async () => {
+    const store = createMemoryStore({
+      "games/overview/default.json": {
+        schemaVersion: 1,
+        seasons: [],
+        pages: { "kind=all": { items: [
+          { kind: "influence", game: { id: "a", slug: "visible", episode: { cast: [{ name: "stale" }] } } },
+          { kind: "unknown", game: { id: "b", slug: "hidden" } },
+        ] } },
+      },
+    });
+    const visuals = await resolveGamesCatalogVisuals([
+      { id: "a", slug: "visible", gameKind: "influence" },
+      { id: "b", slug: "hidden", gameKind: "unknown" },
+    ], { store });
+    expect(visuals?.games?.visible?.cast).toEqual([]);
+    expect(visuals?.games?.hidden).toBeUndefined();
+    expect(JSON.stringify(visuals)).not.toContain("stale");
   });
 
   test("read_game_brief resolves Influence backdrop and player art from completed projections with zero DB calls", async () => {

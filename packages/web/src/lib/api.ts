@@ -1,4 +1,5 @@
 import { diagnosticEndpoint } from "./diagnostic-endpoint";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { observeApiRequest, type RequestObservation } from "./request-diagnostics";
 import { requestSignupStep, waitForCampaignRedemption } from "./signup-verification";
 import { getAnalyticsConsent, loadAnalyticsConsent } from "./analytics-consent";
@@ -1013,7 +1014,8 @@ export async function listGames(
   const q = status
     ? `?status=${Array.isArray(status) ? status.join(",") : status}`
     : "";
-  return apiFetch(`/api/games${q}`, { signal });
+  const games = await apiFetch<GameSummary[]>(`/api/games${q}`, { signal });
+  return games.filter(game => !("gameKind" in game) || game.gameKind === "influence");
 }
 
 export interface RecentlyFinishedGame {
@@ -1026,10 +1028,11 @@ export interface RecentlyFinishedGame {
 }
 
 export async function listRecentlyFinishedGames(signal?: AbortSignal): Promise<RecentlyFinishedGame[]> {
-  return anonymousApiFetch<RecentlyFinishedGame[]>(
+  const games = await anonymousApiFetch<RecentlyFinishedGame[]>(
     "/api/games/recently-finished",
     { signal },
   );
+  return games.filter(game => isOrdinaryGameKind(game.gameKind));
 }
 
 export interface AdminHouseCutsSummary {

@@ -13,7 +13,8 @@ import {
   type PostVotePressureStatus,
   type ViewerDecisionEvent,
 } from "@influence/engine";
-import { asc, eq, or } from "drizzle-orm";
+import { and, asc, eq, or } from "drizzle-orm";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import type { ModelPreference } from "@influence/engine/game-model-routing";
 import { gamePlayerModelPreference } from "./game-player-model-preference.js";
 import type { DrizzleDB } from "../db/index.js";
@@ -242,7 +243,7 @@ export async function getGameWatchState(
       gameKernel: schema.games.gameKernel,
     })
     .from(schema.games)
-    .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+    .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))))
     .limit(1))[0];
 
   if (!game) return null;
@@ -369,7 +370,7 @@ export async function getGameWatchReplayFrames(
       status: schema.games.status,
     })
     .from(schema.games)
-    .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+    .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))))
     .limit(1))[0];
 
   if (!game) return null;
