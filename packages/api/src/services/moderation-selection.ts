@@ -12,6 +12,7 @@ export function planModerationSelection(input: {
   disposition: "allowed" | "rejected";
   latestId: string | null;
   effectiveId: string | null;
+  humanApprovedRevisionIds?: ReadonlySet<string>;
 }) {
   const states = new Map(input.states.map(s => [s.revision.id, { revision: s.revision, review: { ...s.review } }]));
   const target = states.get(input.targetId);
@@ -31,9 +32,28 @@ export function planModerationSelection(input: {
   const unknownAncestry = rejected && input.states.some(s => !s.revision.ancestryKnown);
   const heldIds: string[] = [];
   if (rejected) {
+    // Only a first-cycle, still-pending held review is guaranteed never to have been
+    // published; previously approved revisions reopened by an admin or via a dependent
+    // hold advance `cycle` past 1, so rejecting them still holds their descendants.
+    // Furthermore, only descendants with durable human-approval provenance are exempt;
+    // automated `no_concern` auto-publications must still be held for human review.
+    const targetNeverPublished =
+      target.review.held && target.review.status === "pending" && target.review.cycle === 1;
     for (const [id, state] of states) {
       const alreadyRejected = state.review.disposition === "rejected" && state.review.status === "resolved";
-      if (id !== input.targetId && !alreadyRejected && (unknownAncestry || chain(id).slice(1).includes(input.targetId))) {
+      const alreadyHumanApprovedDescendantOfNeverPublished =
+        targetNeverPublished
+        && !unknownAncestry
+        && state.review.disposition === "allowed"
+        && state.review.status === "resolved"
+        && !state.review.held
+        && Boolean(input.humanApprovedRevisionIds?.has(id));
+      if (
+        id !== input.targetId
+        && !alreadyRejected
+        && !alreadyHumanApprovedDescendantOfNeverPublished
+        && (unknownAncestry || chain(id).slice(1).includes(input.targetId))
+      ) {
         state.review.held = true;
         heldIds.push(id);
       }

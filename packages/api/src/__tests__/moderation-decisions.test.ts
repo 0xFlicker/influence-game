@@ -7,10 +7,12 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import { setupTestDB, createAcceptedTestProfile, acceptTestAgent } from "./test-utils.js";
 import { createOwnedAgentProfile, updateOwnedAgentProfile } from "../services/agent-profile-management.js";
-import { claimModerationReview, decideModerationReview, previewModerationDecision, reopenModerationReview } from "../services/moderation-intake.js";
+import { bulkApproveLegacyModerationQueue, claimModerationReview, decideModerationReview, previewModerationDecision, readModerationReview, reopenModerationReview } from "../services/moderation-intake.js";
 import { archiveOwnedAgentProfile, restoreArchivedAgentProfile } from "../services/agent-profile-lifecycle.js";
 import { contentSnapshot, decodeContentSnapshot, readOwnerContent } from "../services/agent-content-submissions.js";
 import { planModerationSelection } from "../services/moderation-selection.js";
+import { publishScreenedAgent } from "../services/agent-screening-publication.js";
+import { SCREENING_POLICY_VERSION } from "../services/agent-screening-policy.js";
 import { joinQueue, getQueueStatus } from "../services/queue-enrollment.js";
 import { createSeason } from "../services/seasons.js";
 import { getPublicAgentPreviewsByProfileIds } from "../services/public-agent-preview.js";
@@ -204,6 +206,198 @@ describe("whole-revision moderation decisions", () => {
     const [childReview] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, child.receipt.moderationRecordId!));
     expect(childReview).toMatchObject({ status: "resolved", disposition: "rejected", held: false, cycle: 1 });
     expect((await profile(first.profile.id)).contentRevisionId).toBeNull();
+  });
+  test("rejecting an older never-published revision does not re-hold an already-approved newer revision", async () => {
+    const first = await createOwnedAgentProfile(db, context(), { name: "Celestia Test", personality: "Initial held draft", gender: "female" });
+    const second = await edit(first.profile.id, "Clean revised draft");
+    await decideModerationReview(db, moderator, await command(second.receipt.moderationRecordId!, "accept"));
+    expect(await profile(first.profile.id)).toMatchObject({
+      contentRevisionId: second.receipt.contentRevisionId,
+      personality: "Clean revised draft",
+    });
+
+    const olderDetail = await readModerationReview(db, moderator, first.receipt.moderationRecordId!);
+    expect(olderDetail).toMatchObject({ isLatestSubmission: false, newerRevisionIsLive: true, newerLiveRevisionHumanApproved: true, rejectKeepsNewerLive: true });
+    const latestDetail = await readModerationReview(db, moderator, second.receipt.moderationRecordId!);
+    expect(latestDetail).toMatchObject({ isLatestSubmission: true, newerRevisionIsLive: false, newerLiveRevisionHumanApproved: false, rejectKeepsNewerLive: false });
+
+    const preview = await previewModerationDecision(db, moderator, { reviewId: first.receipt.moderationRecordId!, action: "reject" });
+    expect(preview).toMatchObject({
+      unavailable: false,
+      heldRevisionCount: 0,
+      beforeRevisionId: second.receipt.contentRevisionId,
+      afterRevisionId: second.receipt.contentRevisionId,
+    });
+
+    await decideModerationReview(db, moderator, await command(first.receipt.moderationRecordId!, "reject"));
+    expect(await profile(first.profile.id)).toMatchObject({
+      contentRevisionId: second.receipt.contentRevisionId,
+      personality: "Clean revised draft",
+      moderationRequired: true,
+    });
+    const [firstReview] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, first.receipt.moderationRecordId!));
+    const [secondReview] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, second.receipt.moderationRecordId!));
+    expect(firstReview).toMatchObject({ status: "resolved", disposition: "rejected", held: false });
+    expect(secondReview).toMatchObject({ status: "resolved", disposition: "allowed", held: false, cycle: 1 });
+    expect((await db.select().from(schema.moderationActions)).some(a => a.kind === "dependent_reopen")).toBe(false);
+  });
+  test("allowing an older never-published revision keeps the newer live revision active and still holds pending unapproved descendants on rejection", async () => {
+    const first = await createOwnedAgentProfile(db, context(), { name: "Celestia Allow", personality: "Initial held draft", gender: "female" });
+    const second = await edit(first.profile.id, "Approved live draft");
+    await decideModerationReview(db, moderator, await command(second.receipt.moderationRecordId!, "accept"));
+
+    const allowPreview = await previewModerationDecision(db, moderator, { reviewId: first.receipt.moderationRecordId!, action: "accept" });
+    expect(allowPreview).toMatchObject({
+      unavailable: false,
+      beforeRevisionId: second.receipt.contentRevisionId,
+      afterRevisionId: second.receipt.contentRevisionId,
+    });
+    await decideModerationReview(db, moderator, await command(first.receipt.moderationRecordId!, "accept"));
+    expect(await profile(first.profile.id)).toMatchObject({
+      contentRevisionId: second.receipt.contentRevisionId,
+      personality: "Approved live draft",
+    });
+
+    // Rejecting a held ancestor still holds pending unapproved descendants while preserving an already-approved middle revision
+    const firstB = await createOwnedAgentProfile(db, context(), { name: "Celestia Three", personality: "R1 held", gender: "female" });
+    const secondB = await edit(firstB.profile.id, "R2 approved");
+    await decideModerationReview(db, moderator, await command(secondB.receipt.moderationRecordId!, "accept"));
+    const thirdB = await edit(firstB.profile.id, "R3 pending");
+    const rejectPreview = await previewModerationDecision(db, moderator, { reviewId: firstB.receipt.moderationRecordId!, action: "reject" });
+    expect(rejectPreview).toMatchObject({
+      unavailable: false,
+      heldRevisionCount: 1,
+      afterRevisionId: secondB.receipt.contentRevisionId,
+    });
+    await decideModerationReview(db, moderator, await command(firstB.receipt.moderationRecordId!, "reject"));
+    const [r2Review] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, secondB.receipt.moderationRecordId!));
+    const [r3Review] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, thirdB.receipt.moderationRecordId!));
+    expect(r2Review).toMatchObject({ status: "resolved", disposition: "allowed", held: false, cycle: 1 });
+    expect(r3Review).toMatchObject({ status: "pending", held: true });
+    expect(await profile(firstB.profile.id)).toMatchObject({ contentRevisionId: secondB.receipt.contentRevisionId, personality: "R2 approved" });
+  });
+  test("rejecting a previously published revision with an inherited hold (cycle > 1) still re-holds its approved descendant", async () => {
+    const r1 = await create();
+    const r2 = await edit(r1.profile.id, "R2 published");
+    await decideModerationReview(db, moderator, await command(r2.receipt.moderationRecordId!, "accept"));
+    const r3 = await edit(r1.profile.id, "R3 published");
+    await decideModerationReview(db, moderator, await command(r3.receipt.moderationRecordId!, "accept"));
+
+    // Reject R1: holds previously published R2 (cycle=2, held=true) and R3 (cycle=2, held=true)
+    await decideModerationReview(db, moderator, await command(r1.receipt.moderationRecordId!, "reject"));
+    // Explicitly reapprove R3 while R2 still carries the inherited hold
+    await decideModerationReview(db, moderator, await command(r3.receipt.moderationRecordId!, "accept"));
+    expect(await profile(r1.profile.id)).toMatchObject({ contentRevisionId: r3.receipt.contentRevisionId });
+
+    // Rejecting R2 must NOT treat R2 as never-published: R3 must be held again
+    const preview = await previewModerationDecision(db, moderator, { reviewId: r2.receipt.moderationRecordId!, action: "reject" });
+    expect(preview).toMatchObject({ unavailable: true, heldRevisionCount: 1, afterRevisionId: null });
+    await decideModerationReview(db, moderator, await command(r2.receipt.moderationRecordId!, "reject"));
+    const [r3After] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, r3.receipt.moderationRecordId!));
+    expect(r3After).toMatchObject({ status: "pending", held: true, cycle: 3 });
+    expect((await profile(r1.profile.id)).contentRevisionId).toBeNull();
+  });
+  test("rejecting an older held revision still re-holds an auto-published descendant that lacks human approval", async () => {
+    const first = await createOwnedAgentProfile(db, context(), { name: "AutoPublished Child", personality: "R1 held draft", gender: "non-binary" });
+    const second = await edit(first.profile.id, "R2 auto-published draft");
+    // Simulate automated screening returning no_concern on R2 and auto-publishing without human approval
+    await db.update(schema.agentScreenings)
+      .set({ status: "completed", recommendation: "no_concern", failureCode: null })
+      .where(eq(schema.agentScreenings.contentRevisionId, second.receipt.contentRevisionId!));
+    await db.update(schema.agentScreenings)
+      .set({ policyVersion: SCREENING_POLICY_VERSION })
+      .where(eq(schema.agentScreenings.contentRevisionId, second.receipt.contentRevisionId!));
+    await publishScreenedAgent(db, second.receipt.contentRevisionId!);
+    expect(await profile(first.profile.id)).toMatchObject({ contentRevisionId: second.receipt.contentRevisionId });
+
+    const olderDetail = await readModerationReview(db, moderator, first.receipt.moderationRecordId!);
+    expect(olderDetail).toMatchObject({
+      isLatestSubmission: false,
+      newerRevisionIsLive: true,
+      newerLiveRevisionHumanApproved: false,
+    });
+
+    const preview = await previewModerationDecision(db, moderator, { reviewId: first.receipt.moderationRecordId!, action: "reject" });
+    expect(preview).toMatchObject({
+      unavailable: true,
+      heldRevisionCount: 1,
+      afterRevisionId: null,
+    });
+
+    await decideModerationReview(db, moderator, await command(first.receipt.moderationRecordId!, "reject"));
+    const [r2After] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, second.receipt.moderationRecordId!));
+    expect(r2After).toMatchObject({ status: "pending", held: true, cycle: 2 });
+    expect((await profile(first.profile.id)).contentRevisionId).toBeNull();
+  });
+  test("rejecting an older held revision still re-holds a bulk-cleared legacy descendant", async () => {
+    const first = await createOwnedAgentProfile(db, context(), { name: "Legacy Bulk Child", personality: "R1 held draft", gender: "non-binary" });
+    const second = await edit(first.profile.id, "R2 legacy unscreened");
+    // Simulate a legacy unscreened, unheld live revision cleared via bulkApproveLegacyModerationQueue
+    await db.delete(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId, second.receipt.contentRevisionId!));
+    await db.update(schema.agentModerationReviews).set({ held: false }).where(eq(schema.agentModerationReviews.id, second.receipt.moderationRecordId!));
+    await db.update(schema.agentProfiles).set({ contentRevisionId: second.receipt.contentRevisionId }).where(eq(schema.agentProfiles.id, first.profile.id));
+    expect(await bulkApproveLegacyModerationQueue(db, admin)).toEqual({ clearedCount: 1 });
+
+    const olderDetail = await readModerationReview(db, moderator, first.receipt.moderationRecordId!);
+    expect(olderDetail).toMatchObject({
+      isLatestSubmission: false,
+      newerRevisionIsLive: true,
+      newerLiveRevisionHumanApproved: false,
+      rejectKeepsNewerLive: false,
+    });
+    const preview = await previewModerationDecision(db, moderator, { reviewId: first.receipt.moderationRecordId!, action: "reject" });
+    expect(preview).toMatchObject({ unavailable: true, heldRevisionCount: 1, afterRevisionId: null });
+    await decideModerationReview(db, moderator, await command(first.receipt.moderationRecordId!, "reject"));
+    const [r2After] = await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, second.receipt.moderationRecordId!));
+    expect(r2After).toMatchObject({ status: "pending", held: true, cycle: 2 });
+    expect((await profile(first.profile.id)).contentRevisionId).toBeNull();
+  });
+  test("unknown legacy ancestry disables rejectKeepsNewerLive even when the newer live revision was human-approved", async () => {
+    const profileId = randomUUID();
+    const legacyRevId = randomUUID();
+    const legacyReviewId = randomUUID();
+    await db.insert(schema.agentProfiles).values({
+      id: profileId,
+      userId: owner,
+      name: "Unknown Ancestry Child",
+      personality: "R1 held",
+      gender: "non-binary",
+      latestContentRevisionId: null,
+      contentRevisionId: null,
+    });
+    const savedProfile = await profile(profileId);
+    const snapshot = { ...contentSnapshot(savedProfile), assets: {} };
+    await db.insert(schema.agentContentRevisions).values(await storeFields({
+      id: legacyRevId,
+      agentProfileId: profileId,
+      userId: owner,
+      parentRevisionId: null,
+      ancestryKnown: false,
+      fingerprint: randomUUID(),
+      snapshot,
+    }, { snapshot: "json-gzip" }));
+    await db.insert(schema.agentModerationReviews).values({
+      id: legacyReviewId,
+      contentRevisionId: legacyRevId,
+      held: true,
+      status: "pending",
+    });
+    await db.update(schema.agentProfiles)
+      .set({ latestContentRevisionId: legacyRevId })
+      .where(eq(schema.agentProfiles.id, profileId));
+
+    const second = await edit(profileId, "R2 human approved");
+    await decideModerationReview(db, moderator, await command(second.receipt.moderationRecordId!, "accept"));
+
+    const olderDetail = await readModerationReview(db, moderator, legacyReviewId);
+    expect(olderDetail).toMatchObject({
+      isLatestSubmission: false,
+      newerRevisionIsLive: true,
+      newerLiveRevisionHumanApproved: true,
+      rejectKeepsNewerLive: false,
+    });
+    const preview = await previewModerationDecision(db, moderator, { reviewId: legacyReviewId, action: "reject" });
+    expect(preview).toMatchObject({ unavailable: true, heldRevisionCount: 1, unknownAncestry: true, afterRevisionId: null });
   });
   test("admin can claim and decide their own submission while moderators remain blocked", async () => {
     const adminOwn = await createAcceptedTestProfile(db, { userId: admin, publicBaseUrl: "http://localhost" }, { name: "Admin Own Agent", personality: "Owned by admin", gender: "non-binary" });
