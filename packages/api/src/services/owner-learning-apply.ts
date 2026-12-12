@@ -139,10 +139,12 @@ export async function applyOwnedOwnerLearningReview(
         ) {
           throw new OwnerLearningApplyError("review_revision_conflict", 409);
         }
-        if (review.reviewScope !== "full_profile") {
-          if (proposedEntries.some((entry) => entry.field !== strategyField)) {
-            throw new OwnerLearningApplyError("review_revision_conflict", 409);
-          }
+        const hasNonStrategyProposal = proposedEntries.some((entry) => entry.field !== strategyField);
+        if (review.reviewScope !== "full_profile" && hasNonStrategyProposal) {
+          throw new OwnerLearningApplyError("review_revision_conflict", 409);
+        }
+        if (hasNonStrategyProposal && (!selectedFields || selectedFields.length === 0)) {
+          throw new OwnerLearningApplyError("proposal_mismatch", 409);
         }
         const activeEntries = selectedFields
           ? proposedEntries.filter((entry) => selectedFields.includes(entry.field))

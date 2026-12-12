@@ -140,7 +140,10 @@ export function OwnerLearningReviewView({
       }
     }
     const hasOverrides = Object.keys(overridesToSend).length > 0;
-    if (!isMultiField && !hasOverrides) {
+    const hasNonStrategyProposal = proposedFields.some(
+      (entry) => entry.field !== "strategyStyle" && entry.field !== "werewolfStrategyStyle",
+    );
+    if (!isMultiField && !hasOverrides && !hasNonStrategyProposal) {
       onApply();
       return;
     }

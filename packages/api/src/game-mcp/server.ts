@@ -2014,8 +2014,8 @@ function ownerLearningTools(): GameMcpToolDescriptor[] {
     }),
     tool({
       name: APPLY_LEARNING_REVIEW_TOOL,
-      title: "Apply approved strategy changes to an agent",
-      description: "Apply only the exact persisted game-specific strategy proposal (strategyStyle for Influence, werewolfStrategyStyle for Werewolf) from an owned ready review. Immediately before calling, show the user the exact persisted before/after diff and obtain a fresh affirmative user message. Accepts only reviewId and proposalFingerprint; the server enforces ownership, exact fingerprint, idempotency, and revision freshness, but does not claim to verify conversational consent. Requires agents:read, games:read, and agents:write. Side effect: updates the Agent Profile and resolves the review as applied.",
+      title: "Apply approved strategy or profile changes to an agent",
+      description: "Apply the exact persisted proposal from an owned ready review (strategyStyle for Influence, werewolfStrategyStyle for Werewolf, and — only when reviewScope is full_profile — approved personality or performanceInstructions edits). Immediately before calling, show the user the exact persisted before/after diff for every field to be changed and obtain a fresh affirmative user message. Whenever a full_profile proposal includes personality or performanceInstructions, callers MUST pass explicit selectedFields listing every owner-approved field; omitting selectedFields is only accepted for strategy-only proposals. The server enforces ownership, exact proposalFingerprint, field selection, idempotency, and revision freshness, but does not claim to verify conversational consent. Requires agents:read, games:read, and agents:write. Side effect: updates the Agent Profile and resolves the review as applied.",
       inputSchema: APPLY_LEARNING_REVIEW_INPUT_SCHEMA,
       outputSchema: APPLY_LEARNING_REVIEW_OUTPUT_SCHEMA,
       scopes: OWNER_LEARNING_MCP_WRITE_SCOPES,

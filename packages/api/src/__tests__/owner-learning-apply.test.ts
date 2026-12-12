@@ -488,6 +488,13 @@ test("supports full_profile multi-field selection and inline overrides", async (
     updatedAt: "2026-08-04T03:30:00.000Z",
   }, { checkpoint: "json-gzip", result: "json-gzip" })).where(eq(schema.agentLearningReviews.id, reviewId));
 
+  // Omitting selectedFields on a full_profile proposal touching non-strategy fields must be rejected.
+  await expect(applyOwnedOwnerLearningReview(db, {
+    ownerUserId: fixture.ownerUserId,
+    reviewId,
+    proposalFingerprint,
+  })).rejects.toMatchObject({ code: "proposal_mismatch", statusCode: 409 });
+
   // Cherry-pick strategyStyle + personality, and customize strategyStyle inline -> manual_update.
   const applied = await applyOwnedOwnerLearningReview(db, {
     ownerUserId: fixture.ownerUserId,
