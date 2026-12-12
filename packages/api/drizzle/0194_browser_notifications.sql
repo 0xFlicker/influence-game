@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS "notification_deliveries" (
   "attempts" integer DEFAULT 0 NOT NULL,
   "next_attempt_at" timestamp with time zone DEFAULT now() NOT NULL,
   "last_error" text,
+  "delivered_subscription_ids" text[] DEFAULT ARRAY[]::text[] NOT NULL,
   "sent_at" timestamp with time zone,
   "created_at" timestamp with time zone DEFAULT now() NOT NULL,
   CONSTRAINT "notification_deliveries_dedupe_unique"

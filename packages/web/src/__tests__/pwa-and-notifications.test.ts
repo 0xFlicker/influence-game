@@ -27,6 +27,8 @@ describe("PWA manifest, Service Worker, runtime config, and privacy disclosure",
     expect(source).toContain('addEventListener("push"');
     expect(source).toContain('addEventListener("notificationclick"');
     expect(source).toContain("suppressIfFocusedPath");
+    expect(source).toContain("normalizeDestinationKey");
+    expect(source).toContain("client.navigate(targetUrl)");
     expect(source).not.toContain('addEventListener("fetch"');
   });
 

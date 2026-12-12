@@ -4972,6 +4972,7 @@ export const notificationDeliveries = pgTable("notification_deliveries", {
   attempts: integer("attempts").notNull().default(0),
   nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
   lastError: text("last_error"),
+  deliveredSubscriptionIds: text("delivered_subscription_ids").array().notNull().default(sql`ARRAY[]::text[]`),
   sentAt: timestamp("sent_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, table => [

@@ -1107,8 +1107,24 @@ export async function processBrowserNotificationDelivery(
     return { status: "suppressed", deliveredCount: 0, prunedCount: 0 };
   }
 
-  // Burst protection for game_finished notifications.
-  if (delivery.category === "game_finished") {
+  const alreadyDelivered = new Set(delivery.deliveredSubscriptionIds ?? []);
+  const remainingSubs = subs.filter((sub) => !alreadyDelivered.has(sub.id));
+
+  // If all active devices already received this delivery on an earlier attempt, finalize it.
+  if (remainingSubs.length === 0 && alreadyDelivered.size > 0) {
+    await db.update(schema.notificationDeliveries)
+      .set({
+        state: "delivered",
+        leaseUntil: null,
+        sentAt: now,
+        lastError: null,
+      })
+      .where(and(eq(schema.notificationDeliveries.id, delivery.id), eq(schema.notificationDeliveries.lease, lease)));
+    return { status: "delivered", deliveredCount: 0, prunedCount: 0 };
+  }
+
+  // Burst protection for initial game_finished attempts (do not abort remaining-device retries).
+  if (delivery.category === "game_finished" && alreadyDelivered.size === 0) {
     const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
     const [recentCountRow] = await db.select({
       count: sql<number>`count(*)::int`,
@@ -1130,12 +1146,13 @@ export async function processBrowserNotificationDelivery(
 
   const serializedPayload = JSON.stringify(delivery.payloadJson);
   const sender = activeSender();
+  const nextDeliveredIds = [...alreadyDelivered];
   let deliveredCount = 0;
   let prunedCount = 0;
   let retryableError: { error: string; retryAfterSeconds?: number } | null = null;
   let lastError: string | null = null;
 
-  for (const sub of subs) {
+  for (const sub of remainingSubs) {
     const result = await sender({
       subscription: { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth },
       payload: serializedPayload,
@@ -1145,6 +1162,7 @@ export async function processBrowserNotificationDelivery(
 
     if (result.outcome === "delivered") {
       deliveredCount += 1;
+      nextDeliveredIds.push(sub.id);
       await db.update(schema.pushSubscriptions)
         .set({ lastDeliveredAt: now, consecutiveFailures: 0 })
         .where(eq(schema.pushSubscriptions.id, sub.id));
@@ -1167,11 +1185,33 @@ export async function processBrowserNotificationDelivery(
     }
   }
 
-  if (deliveredCount > 0) {
+  // If any device had a transient retryable error and attempts remain, persist already-delivered
+  // device IDs and retry ONLY the remaining devices so no device is dropped or duplicated.
+  if (retryableError && delivery.attempts < MAX_DELIVERY_ATTEMPTS) {
+    const backoffSeconds = retryableError.retryAfterSeconds
+      ?? Math.min(900, 30 * Math.pow(3, Math.max(0, delivery.attempts - 1)));
+    const nextAttemptAt = new Date(now.getTime() + backoffSeconds * 1000);
+    await db.update(schema.notificationDeliveries)
+      .set({
+        state: "pending",
+        leaseUntil: null,
+        nextAttemptAt,
+        deliveredSubscriptionIds: nextDeliveredIds,
+        lastError: retryableError.error,
+      })
+      .where(and(eq(schema.notificationDeliveries.id, delivery.id), eq(schema.notificationDeliveries.lease, lease)));
+    await enqueueAsyncJobIfConfigured("web_push_delivery", delivery.id, {
+      delaySeconds: Math.max(5, Math.min(900, backoffSeconds)),
+    });
+    return { status: "retry_scheduled", deliveredCount, prunedCount };
+  }
+
+  if (nextDeliveredIds.length > 0) {
     await db.update(schema.notificationDeliveries)
       .set({
         state: "delivered",
         leaseUntil: null,
+        deliveredSubscriptionIds: nextDeliveredIds,
         sentAt: now,
         lastError: null,
       })
@@ -1179,7 +1219,7 @@ export async function processBrowserNotificationDelivery(
     return { status: "delivered", deliveredCount, prunedCount };
   }
 
-  if (prunedCount === subs.length) {
+  if (prunedCount === remainingSubs.length) {
     await db.update(schema.notificationDeliveries)
       .set({
         state: "suppressed",
@@ -1190,28 +1230,11 @@ export async function processBrowserNotificationDelivery(
     return { status: "suppressed", deliveredCount: 0, prunedCount };
   }
 
-  if (retryableError && delivery.attempts < MAX_DELIVERY_ATTEMPTS) {
-    const backoffSeconds = retryableError.retryAfterSeconds
-      ?? Math.min(900, 30 * Math.pow(3, Math.max(0, delivery.attempts - 1)));
-    const nextAttemptAt = new Date(now.getTime() + backoffSeconds * 1000);
-    await db.update(schema.notificationDeliveries)
-      .set({
-        state: "pending",
-        leaseUntil: null,
-        nextAttemptAt,
-        lastError: retryableError.error,
-      })
-      .where(and(eq(schema.notificationDeliveries.id, delivery.id), eq(schema.notificationDeliveries.lease, lease)));
-    await enqueueAsyncJobIfConfigured("web_push_delivery", delivery.id, {
-      delaySeconds: Math.max(5, Math.min(900, backoffSeconds)),
-    });
-    return { status: "retry_scheduled", deliveredCount: 0, prunedCount };
-  }
-
   await db.update(schema.notificationDeliveries)
     .set({
       state: "failed",
       leaseUntil: null,
+      deliveredSubscriptionIds: nextDeliveredIds,
       lastError: lastError ?? "delivery_failed",
     })
     .where(and(eq(schema.notificationDeliveries.id, delivery.id), eq(schema.notificationDeliveries.lease, lease)));

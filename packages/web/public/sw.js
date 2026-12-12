@@ -81,10 +81,26 @@ self.addEventListener("push", (event) => {
   })());
 });
 
+function normalizeDestinationKey(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return "/";
+  try {
+    const parsed = new URL(rawUrl, self.location.origin);
+    const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+    const params = new URLSearchParams(parsed.search);
+    params.delete("notif_src");
+    params.sort();
+    const query = params.toString();
+    return query ? `${pathname}?${query}` : pathname;
+  } catch {
+    return "/";
+  }
+}
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = event.notification && event.notification.data ? event.notification.data : {};
   const targetUrl = buildTargetUrl(data.url, data.category);
+  const targetKey = normalizeDestinationKey(targetUrl);
   const targetPath = normalizePath(targetUrl);
 
   event.waitUntil((async () => {
@@ -92,8 +108,18 @@ self.addEventListener("notificationclick", (event) => {
       type: "window",
       includeUncontrolled: true,
     });
+    // Prefer an exact pathname + query match so we don't reload an identical view.
     for (const client of windowClients) {
-      if (client && normalizePath(client.url) === targetPath && "focus" in client) {
+      if (client && normalizeDestinationKey(client.url) === targetKey && "focus" in client) {
+        await client.focus();
+        return;
+      }
+    }
+    // If a tab shares the pathname with different query parameters (e.g. ?game=werewolf vs
+    // ?game=influence or ?settings=notifications), navigate it to targetUrl before focusing.
+    for (const client of windowClients) {
+      if (client && normalizePath(client.url) === targetPath && "navigate" in client && "focus" in client) {
+        await client.navigate(targetUrl);
         await client.focus();
         return;
       }

@@ -464,4 +464,68 @@ describe("Browser notifications Postgres integration", () => {
     });
     expect(reminders).toEqual([]);
   });
+
+  test("retries transient failures only for remaining devices without duplicating already-delivered devices", async () => {
+    const user = await seedUser("notif-multi-device");
+    const desktopKeys = generateBrowserPushKeys();
+    const phoneKeys = generateBrowserPushKeys();
+    const desktopEndpoint = "https://fcm.googleapis.com/fcm/send/desktop-device";
+    const phoneEndpoint = "https://web.push.apple.com/phone-device";
+
+    await app.request("/api/notifications/subscriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        endpoint: desktopEndpoint,
+        keys: { p256dh: desktopKeys.p256dh, auth: desktopKeys.auth },
+        isStandalone: false,
+      }),
+    });
+    await app.request("/api/notifications/subscriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        endpoint: phoneEndpoint,
+        keys: { p256dh: phoneKeys.p256dh, auth: phoneKeys.auth },
+        isStandalone: true,
+      }),
+    });
+
+    const agentId = await seedAgent(user.id, "Kestrel");
+    const deliveryId = await db.transaction((tx) =>
+      enqueueReviewReadyNotificationInTransaction(tx, {
+        reviewId: randomUUID(),
+        ownerUserId: user.id,
+        agentProfileId: agentId,
+        noChange: false,
+      }),
+    );
+    expect(deliveryId).not.toBeNull();
+
+    const attemptsByEndpoint = new Map<string, number>();
+    setWebPushSenderForTests(async (input) => {
+      const count = (attemptsByEndpoint.get(input.subscription.endpoint) ?? 0) + 1;
+      attemptsByEndpoint.set(input.subscription.endpoint, count);
+      if (input.subscription.endpoint === phoneEndpoint && count === 1) {
+        return { outcome: "retry", status: 503, retryAfterSeconds: 30, error: "Temporary outage" };
+      }
+      return { outcome: "delivered", status: 201 };
+    });
+
+    // Attempt 1: desktop succeeds, phone gets 503 -> must schedule retry for phone
+    const first = await processBrowserNotificationDelivery(db, deliveryId!);
+    expect(first.status).toBe("retry_scheduled");
+    expect(first.deliveredCount).toBe(1);
+    expect(attemptsByEndpoint.get(desktopEndpoint)).toBe(1);
+    expect(attemptsByEndpoint.get(phoneEndpoint)).toBe(1);
+
+    // Attempt 2: only phone is retried; desktop is NOT duplicated
+    const second = await processBrowserNotificationDelivery(db, deliveryId!, {
+      now: new Date(Date.now() + 60_000),
+    });
+    expect(second.status).toBe("delivered");
+    expect(second.deliveredCount).toBe(1);
+    expect(attemptsByEndpoint.get(desktopEndpoint)).toBe(1);
+    expect(attemptsByEndpoint.get(phoneEndpoint)).toBe(2);
+  });
 });
