@@ -63,7 +63,7 @@ export interface RecordProviderSpendForAttemptInput {
   completedAt: string;
   latencyMs?: number;
   outcomeKind: string;
-  attemptStatus?: "terminal" | "indeterminate";
+  attemptStatus?: "terminal" | "indeterminate" | "response_captured";
   indeterminateReason?: string;
   providerRequestId?: string | null;
   accounting?: ProviderAttemptAccountingFacts | null;
@@ -837,7 +837,7 @@ export async function recordProviderSpendForAttempt(
       sourceKey,
       captureSource: "live_trace" as const,
       costSource,
-      callStatus: isIndeterminate
+      callStatus: isIndeterminate || input.attemptStatus === "response_captured"
         ? "unknown" as const
         : input.outcomeKind === "usable"
           ? "succeeded" as const

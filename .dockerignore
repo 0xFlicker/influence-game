@@ -3,6 +3,7 @@ node_modules
 .git
 *.md
 !docs/rules-page-content.md
+!packages/api/src/competition-authoring/skills/**/*.md
 !docs/werewolf-rules-page-content.md
 *.log
 .env*
@@ -16,3 +17,5 @@ coverage
 **/.next
 **/.renders
 **/coverage
+.puzzler-local
+**/docs/simulations

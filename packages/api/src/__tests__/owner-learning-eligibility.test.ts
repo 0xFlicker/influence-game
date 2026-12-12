@@ -33,6 +33,8 @@ describe("owner learning eligibility", () => {
       trackType: "custom",
     })).toBe(false);
     expect(ownerLearningGameEligibilityPolicy.admits({ ...base, gameKind: "werewolf", status: "completed", trackType: "custom" })).toBe(true);
+    expect(ownerLearningGameEligibilityPolicy.admits({ ...base, gameKind: "puzzler", status: "completed", trackType: "custom" })).toBe(false);
+    expect(ownerLearningGameEligibilityPolicy.admits({ ...base, gameKind: "puzzler", status: "completed", trackType: "free" })).toBe(false);
     expect(ownerLearningGameEligibilityPolicy.admits({
       ...base,
       status: "in_progress",

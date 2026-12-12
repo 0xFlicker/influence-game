@@ -11,10 +11,13 @@ export const MCP_OAUTH_SCOPE_VALUES = [
   "moderation:write",
   "assets:manage",
   "producer:media",
+  "competitions:read",
+  "competitions:edit",
+  "competitions:run",
 ] as const;
 
 export type McpOAuthScope = typeof MCP_OAUTH_SCOPE_VALUES[number];
-export type McpOAuthScopeGroup = "agents" | "games" | "developer" | "moderation" | "assets";
+export type McpOAuthScopeGroup = "agents" | "games" | "developer" | "moderation" | "assets" | "competitions";
 export type McpOAuthRequiredRole = "producer" | "moderator";
 
 export interface McpOAuthScopeDefinition {
@@ -25,10 +28,25 @@ export interface McpOAuthScopeDefinition {
   defaultSelected: boolean;
   requiredScopes: readonly McpOAuthScope[];
   requiredRole?: McpOAuthRequiredRole;
-  requiredPermission?: "manage_game_assets" | "resume_game_retrospective";
+  requiredPermission?: "manage_game_assets" | "resume_game_retrospective" | "manage_competitions";
 }
 
 export const MCP_OAUTH_SCOPE_DEFINITIONS: Record<McpOAuthScope, McpOAuthScopeDefinition> = {
+  "competitions:read": {
+    scope: "competitions:read", label: "Review Puzzler competitions", group: "competitions",
+    description: "Inspect the competition library, build status, presentation drafts and replay previews.",
+    defaultSelected: false, requiredScopes: [], requiredPermission: "manage_competitions",
+  },
+  "competitions:edit": {
+    scope: "competitions:edit", label: "Edit and publish Puzzler competitions", group: "competitions",
+    description: "Request paid presentation edits, publish or restore them, run rules checks and release versions. With Run access, create and revise games.",
+    defaultSelected: false, requiredScopes: ["competitions:read"], requiredPermission: "manage_competitions",
+  },
+  "competitions:run": {
+    scope: "competitions:run", label: "Run Puzzler competitions", group: "competitions",
+    description: "Start or resume paid contestant trials. With Edit access, start paid game builds. These calls can spend credits without a dollar limit.",
+    defaultSelected: false, requiredScopes: ["competitions:read"], requiredPermission: "manage_competitions",
+  },
   "producer:routing": {
     scope: "producer:routing", label: "Edit waiting-game model routing",
     description: "Change waiting-game models, fallback limits, exclusions and cast overrides using your current admin or sysop permission.",

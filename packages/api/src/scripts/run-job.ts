@@ -21,6 +21,8 @@ import {
   enqueueAsyncJobIfConfigured,
   enqueueFargateJobIfConfigured,
   flushPendingCloudDispatches,
+  dispatchPuzzlerJob,
+  isPuzzlerLibraryJob,
   type AsyncJobKind,
 } from "../services/cloud-job-dispatcher.js";
 import { computeLeaseConflictDelaySeconds } from "../services/game-launch.js";
@@ -151,6 +153,10 @@ export async function runFargateJobWorker(
       dbReady = true;
       abortController.signal.throwIfAborted();
     } catch (startupError) {
+      if (abortController.signal.aborted && isPuzzlerLibraryJob(envelope.kind)) {
+        await dispatchPuzzlerJob(envelope.kind, envelope.targetId, 10, true);
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "interrupted", followUpScheduled: true, followUpDelaySeconds: 10 };
+      }
       if (abortController.signal.aborted && envelope.kind === "owner_learning_review") {
         const followUp = dbReady
           ? await scheduleRemainingOwnerLearningWorkIfNeeded(db, envelope.targetId, true)
@@ -179,6 +185,7 @@ export async function runFargateJobWorker(
       if (!abortController.signal.aborted) {
         throw jobError;
       }
+      if (isPuzzlerLibraryJob(envelope.kind)) await dispatchPuzzlerJob(envelope.kind, envelope.targetId, 10, true);
       outcome = {
         kind: envelope.kind,
         targetId: envelope.targetId,

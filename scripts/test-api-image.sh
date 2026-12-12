@@ -67,6 +67,18 @@ docker run --rm --network "$scope" -e DATABASE_URL="$fixture_database_url" \
 
 echo "Packaged browse indexes built and verified against the isolated database"
 
+# Exercise the packaged Fargate entry point on the migrated, empty database.
+# No admission exists, so a named delivery must complete without starting work.
+for kind in puzzler_build puzzler_portable_package puzzler_presentation_feedback puzzler_replay; do
+  output="$(docker run --rm --network "$scope" -e DATABASE_URL="$fixture_database_url" \
+    -e INFLUENCE_API_ROLE=game-worker -e JOB_KIND="$kind" -e JOB_TARGET_ID=image-check \
+    --entrypoint bun "$image" dist/run-job.js)"
+  if [[ "$output" != *'"status":"missing"'* ]]; then
+    echo "Unexpected response for empty Puzzler job $kind: $output" >&2
+    exit 1
+  fi
+done
+
 for role in gateway game-worker; do
   docker run -d --name "$api" --network "$scope" \
     -e DATABASE_URL="$fixture_database_url" \

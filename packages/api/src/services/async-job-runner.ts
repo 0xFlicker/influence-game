@@ -40,6 +40,8 @@ import {
   drainCloudWakeupOutbox,
   enqueueAsyncJobIfConfigured,
   flushPendingCloudDispatches,
+  dispatchPuzzlerJob,
+  puzzlerLibraryJobKinds,
   type AsyncJobKind,
 } from "./cloud-job-dispatcher.js";
 import { runEpisodeJob } from "./episode-presentation.js";
@@ -74,6 +76,7 @@ import { pruneSignupCredentials } from "./signup-admission.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
 
 const VALID_JOB_KINDS = new Set<AsyncJobKind>([
+  ...puzzlerLibraryJobKinds,
   "episode_name",
   "house_cut",
   "character_reference",
@@ -1267,6 +1270,18 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
+    case "puzzler_build":
+    case "puzzler_presentation_feedback":
+    case "puzzler_replay":
+    case "puzzler_portable_package": {
+      const runtime = options.runtime ?? (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" ? "lambda" : "fargate");
+      if (runtime === "lambda") {
+        await dispatchPuzzlerJob(envelope.kind, envelope.targetId);
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "dispatched_to_fargate" };
+      }
+      const { runNamedPuzzlerLibraryJob } = await import("./puzzler/library-worker");
+      return { kind: envelope.kind, targetId: envelope.targetId, status: await runNamedPuzzlerLibraryJob(db, envelope.kind, envelope.targetId, options.signal) };
+    }
     case "owner_learning_review": {
       const apiKey = process.env.OPENAI_API_KEY?.trim();
       if (!apiKey || !ownerLearningDeploymentEnabled() || !ownerLearningGenerationEnabled()) {

@@ -60,8 +60,8 @@ export function compactionOrientation(invocation: ModelInvocation, call: Provide
     characterContext: actor.role === "player" ? invocation.compactionCharacter ?? null : null,
     pendingAction: {
       action, phase, round,
-      messages: invocation.messages.map(message => ({ role: message.role,
-        content: message.content === null ? null : segments(message.content, invocation.contextSpans ?? [])
+      messages: invocation.messages.map((message, index) => ({ role: message.role,
+        content: message.content === null ? null : segments(message.content, invocation.contextSpans ?? [], index)
           .map(segment => segment.compact ? (segment.format === "json" ? '{"contextSource":"supplied separately in chunks"}' : '[Context source supplied separately in chunks]') : segment.text).join("") })),
       outputContract: invocation.result.kind === "text" ? { kind: "text" }
         : { kind: invocation.result.kind, name: invocation.result.artifact.name, schema: invocation.result.artifact.schema },
@@ -71,7 +71,7 @@ export function compactionOrientation(invocation: ModelInvocation, call: Provide
 
 type Segment = { text: string; compact: boolean; format?: "text" | "json" };
 /** Match only explicit builder-owned spans, preserving all other bytes. */
-function segments(text: string, spans: NonNullable<ModelInvocation["contextSpans"]>): Segment[] {
+function segments(text: string, spans: NonNullable<ModelInvocation["contextSpans"]>, messageIndex: number): Segment[] {
   const result: Segment[] = [];
   let offset = 0;
   while (offset < text.length) {
@@ -79,6 +79,7 @@ function segments(text: string, spans: NonNullable<ModelInvocation["contextSpans
     let selected = "";
     let format: "text" | "json" = "text";
     for (const candidate of spans) {
+      if (candidate.messageIndex !== undefined && candidate.messageIndex !== messageIndex) continue;
       const span = candidate.text;
       if (!span) continue;
       const index = text.indexOf(span, offset);
@@ -141,15 +142,19 @@ export async function compactInvocation<T>(input: {
     }
   };
   const messages: ModelInvocationMessage[] = [];
-  for (const message of input.invocation.messages) {
+  for (const [index, message] of input.invocation.messages.entries()) {
     const output: string[] = [];
-    for (const segment of segments(message.content ?? "", input.invocation.contextSpans ?? [])) {
+    for (const segment of segments(message.content ?? "", input.invocation.contextSpans ?? [], index)) {
       if (!segment.compact || segment.text.length < 512) { output.push(segment.text); continue; }
       const memory = await compact(segment.text);
       output.push(segment.format === "json" ? JSON.stringify({ derivedContextMemory: memory })
         : `[Derived context memory; original source retained]\n${memory}`);
     }
-    messages.push({ ...message, content: message.content === null ? null : output.join("") });
+    // Signed assistant turns require the original prefix. Keep their text after
+    // adaptation and don't let a text-only image fallback restore a large span.
+    const { continuation: _continuation, ...retained } = message;
+    const content = message.content === null ? null : output.join("");
+    messages.push({ ...retained, content, ...(content !== null && message.imageTextContext === message.content && { imageTextContext: content }) });
   }
   const before = JSON.stringify(input.invocation.messages).length;
   if (JSON.stringify(messages).length >= before) throw new ProviderUnavailableError("Context compaction did not reduce the request", "context_overflow");

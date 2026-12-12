@@ -58,3 +58,19 @@ test("championship navigation uses its explicit permission", () => {
   expect(permitsAdminEntry(entry, { roles: [], permissions: ["manage_championships"] })).toBe(true);
   expect(permitsAdminEntry(entry, { roles: ["producer"], permissions: [] })).toBe(false);
 });
+
+test("Puzzler requires current access and production additionally requires a Producer role", () => {
+  const producer = { roles: ["producer"], permissions: [], puzzlerAllowed: true };
+  const puzzlemaster = { roles: ["puzzlemaster"], permissions: ["manage_competitions"], puzzlerAllowed: true };
+  for (const path of ["/admin/puzzler", "/admin/puzzler/", "/admin/puzzler/editor/game"]) {
+    expect(permitsAdminEntry(adminRoute(path)!, producer)).toBe(false);
+    expect(permitsAdminEntry(adminRoute(path)!, puzzlemaster)).toBe(true);
+    expect(permitsAdminEntry(adminRoute(path)!, { ...puzzlemaster, puzzlerAllowed: false })).toBe(false);
+  }
+  const studio = adminRoute("/admin/puzzler/game/")!;
+  expect(permitsAdminEntry(studio, producer)).toBe(false);
+  expect(permitsAdminEntry(studio, puzzlemaster)).toBe(false);
+  expect(permitsAdminEntry(studio, { ...puzzlemaster, roles: ["producer"] })).toBe(true);
+  expect(permitsAdminEntry(studio, { ...puzzlemaster, roles: ["sysop"], puzzlerAllowed: false })).toBe(false);
+  expect(permitsAdminEntry(studio, { roles: [], permissions: ["view_admin"] })).toBe(false);
+});

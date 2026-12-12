@@ -1,0 +1,85 @@
+import { execFile } from "node:child_process";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { strToU8, zipSync } from "fflate";
+import type { SceneRecipe, SceneSpeech, SceneResult } from "@influence/engine/competitions/scene";
+import { sdk } from "../../../competition-sandbox/sdk";
+import { buildTrustedPuzzlerRenderer } from "../../puzzler/renderer-build";
+import { readCompetitionBackground, resolveCompetitionBackground } from "./background";
+import { decodeDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
+import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
+import skill from "../../../competition-authoring/skills/build-house-competition/SKILL.md" with { type: "text" };
+import contract from "../../../competition-authoring/skills/build-house-competition/references/package-contract.md" with { type: "text" };
+import presentation from "../../../competition-authoring/skills/build-house-competition/references/presentation-components.md" with { type: "text" };
+import scenarios from "../../../competition-authoring/skills/build-house-competition/references/scenarios.md" with { type: "text" };
+
+const skillPath = ".agents/skills/build-house-competition/";
+const compile = promisify(execFile);
+
+// Compile only trusted repository entries. Each build runs with its own resolver so
+// the browser renderer's alias plugin cannot change the CLI's React dependencies.
+export async function buildCodexKit(root: string, renderer: Uint8Array) {
+  async function bundle(entry: string) {
+    // This is trusted build output. Drain the bundle directly from the child
+    // instead of buffering multi-megabyte JavaScript through an extra shell.
+    const { stdout } = await compile(process.execPath, ["build", join(root, entry), "--target=bun", "--production"],
+      { encoding: "buffer", maxBuffer: Infinity, timeout: 60_000 });
+    return stdout;
+  }
+  const house = await bundle("packages/api/src/competition-authoring/workbench/cli.ts");
+  const preview = await bundle("packages/web/src/components/games/puzzler/preview.ts");
+  return zipSync({
+    house: strToU8('#!/bin/sh\nexec bun /workspace/bin/house.js "$@"\n'),
+    "bin/house.js": house,
+    "bin/preview.js": preview,
+    "bin/puzzler/renderer.js": renderer,
+    "bin/puzzler/sdk.js": strToU8(sdk),
+    [skillPath + "SKILL.md"]: strToU8(skill),
+    [skillPath + "references/package-contract.md"]: strToU8(contract),
+    [skillPath + "references/presentation-components.md"]: strToU8(presentation),
+    [skillPath + "references/scenarios.md"]: strToU8(scenarios),
+  });
+}
+
+export function buildWorkOrder({ brief, seatCount, outcome, backgroundId }: AuthorBrief, design: CompetitionDesign,
+  { examples }: Pick<CompetitionDesignAudit, "examples">, base?: SourceDraft): Record<string, Uint8Array> {
+  return {
+    "brief.json": strToU8(JSON.stringify({ brief, seatCount, outcome, backgroundId, design, examples }, null, 2)),
+    ...(base && editableDraftFiles(base)),
+  };
+}
+
+/** No provider receipts, sealed independent checks or workspace files are copied. */
+export function editableDraftFiles(draft: SourceDraft, prefix: "" | "reference/" = "") {
+  const { entries, sourceFiles } = decodeDraft({ entries: draft.entries, sourceFiles: draft.sourceFiles });
+  const files: Record<string, Uint8Array> = {};
+  files[prefix + "package.json"] = strToU8(JSON.stringify({ version: 1, entries }, null, 2));
+  for (const { path, content } of sourceFiles) files[prefix + "source/" + path] = strToU8(content);
+  return files;
+}
+
+export interface PresenterExample {
+  request: { kind: SceneRecipe["kind"]; observation: unknown; events: unknown[] };
+  previousScene: SceneRecipe;
+  speech?: SceneSpeech;
+  result?: SceneResult;
+}
+
+export async function workspaceFiles(root: string, input: AuthorBrief, design: CompetitionDesign, audit: Pick<CompetitionDesignAudit, "examples">,
+  base?: SourceDraft, extras: { example?: PresenterExample; reference?: SourceDraft } = {}) {
+  const kit = import.meta.path.endsWith(".js")
+    ? await Bun.file(join(root, "author.zip")).bytes()
+    : await buildCodexKit(root, (await buildTrustedPuzzlerRenderer(root)).bytes);
+  const { extension } = resolveCompetitionBackground(input.backgroundId);
+  const { bytes } = await readCompetitionBackground(root, input.backgroundId);
+  const project = zipSync({
+    ...buildWorkOrder(input, design, audit, base),
+    ...(extras.example && { "example.json": strToU8(JSON.stringify(extras.example, null, 2)) }),
+    ...(extras.reference && editableDraftFiles(extras.reference, "reference/")),
+    ["bin/puzzler/background." + extension]: [bytes, { level: 0 }],
+  });
+  const inline = (name: string, contents: Uint8Array) => ({
+    type: "inline" as const, path: "/workspace/" + name, data: Buffer.from(contents).toString("base64"),
+  });
+  return [inline("author.zip", kit), inline("game.zip", project)];
+}

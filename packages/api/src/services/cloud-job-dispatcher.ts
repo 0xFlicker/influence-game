@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
+import type { DrizzleDB } from "../db";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -20,7 +22,14 @@ export type GameLaunchTrigger =
   | "retrospective_resume"
   | "exact_launch";
 
+export const puzzlerLibraryJobKinds = ["puzzler_portable_package", "puzzler_build", "puzzler_presentation_feedback", "puzzler_replay"] as const;
+export type PuzzlerLibraryJobKind = (typeof puzzlerLibraryJobKinds)[number];
+export function isPuzzlerLibraryJob(kind: string): kind is PuzzlerLibraryJobKind {
+  return puzzlerLibraryJobKinds.some(value => value === kind);
+}
+
 export type AsyncJobKind =
+  | PuzzlerLibraryJobKind
   | "episode_name"
   | "house_cut"
   | "character_reference"
@@ -339,6 +348,7 @@ async function sendWithRetryOrPersist(
   label: string,
   meta: Record<string, unknown>,
   env?: NodeJS.ProcessEnv,
+  requireDurable = false,
 ): Promise<void> {
   const transport = activeTransport();
   let lastError: unknown;
@@ -374,6 +384,7 @@ async function sendWithRetryOrPersist(
       });
       return;
     } catch (storeError) {
+      if (requireDurable) throw new Error(`${label} failed in both SQS and the recovery outbox`, { cause: storeError });
       console.error(`[cloud-job-dispatcher] ${label} S3 recovery outbox write failed; retaining in memory`, {
         ...meta,
         outboxId: entry.id,
@@ -382,6 +393,7 @@ async function sendWithRetryOrPersist(
       });
     }
   } else {
+    if (requireDurable) throw new Error(`${label} failed and the recovery outbox is unavailable`, { cause: lastError });
     console.warn(`[cloud-job-dispatcher] ${label} failed; retaining wakeup in memory outbox`, {
       ...meta,
       outboxId: entry.id,
@@ -494,6 +506,51 @@ export function configuredGameLaunchQueueUrl(env: NodeJS.ProcessEnv = process.en
 export function configuredAsyncJobsQueueUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const url = env.HOUSE_ASYNC_JOBS_QUEUE_URL?.trim();
   return url ? url : null;
+}
+
+type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+/** Hold until commit or rollback. A racing delivery takes the same lock before
+ * querying the committed row, so a fast launcher cannot consume the only wakeup. */
+export async function lockPuzzlerAdmission(tx: Transaction, kind: PuzzlerLibraryJobKind, id: string) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"puzzler:" + kind + ":" + id}, 0))`);
+}
+
+function puzzlerQueue() {
+  const queue = configuredGameLaunchQueueUrl();
+  if (!queue && (configuredAsyncJobsQueueUrl() || process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda"
+    || process.env.HOUSE_EXECUTION_PLATFORM === "aws-fargate")) throw new Error("Puzzler jobs require the House game-launch queue");
+  return queue;
+}
+
+/** The launcher deduplicates active ECS tasks by (kind, targetId). Give an
+ * explicit requeue a fresh launch slot when the previous task may still be
+ * exiting. Every delivery still claims the original DB job under its lease. */
+export async function dispatchPuzzlerJob(kind: PuzzlerLibraryJobKind, id: string, delaySeconds = 0, handoff = false) {
+  const queueUrl = puzzlerQueue();
+  if (!queueUrl) return; // The local execution worker claims directly from the DB.
+  const jobId = puzzlerJobId(id);
+  const targetId = handoff ? jobId + "." + randomUUID() : id;
+  const body = JSON.stringify({ schema: "house.fargate-job.v1", jobKind: kind, targetId, requestedAt: new Date().toISOString() });
+  await sendWithRetryOrPersist(
+    { queueUrl, delaySeconds: Math.min(900, Math.max(0, Math.ceil(delaySeconds))), body },
+    "Puzzler job dispatch", { kind, targetId }, process.env, true,
+  );
+}
+
+export function puzzlerJobId(targetId: string) {
+  // The launcher permits 128 characters including a 37-character handoff.
+  // Never pass an empty ID to a worker, which would claim an unrelated row.
+  const found = /^([a-zA-Z0-9:_-]{1,91})(?:\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/.exec(targetId);
+  if (!found) throw new Error("Invalid Puzzler job target");
+  return found[1]!;
+}
+
+/** Await SQS or a durable S3 wakeup before letting the admission commit. */
+export async function schedulePuzzlerJob(tx: Transaction, kind: PuzzlerLibraryJobKind, id: string, handoff = false) {
+  if (!puzzlerQueue()) return;
+  await lockPuzzlerAdmission(tx, kind, id);
+  await dispatchPuzzlerJob(kind, id, 0, handoff);
 }
 
 export async function enqueueGameLaunchIfConfigured(
@@ -628,7 +685,7 @@ export async function enqueueFargateJobIfConfigured(
  *   outbox without failing user-facing mutations.
  */
 export function fireAndForgetAsyncJob(
-  kind: AsyncJobKind,
+  kind: Exclude<AsyncJobKind, PuzzlerLibraryJobKind>,
   targetId: string,
   options: {
     delaySeconds?: number;

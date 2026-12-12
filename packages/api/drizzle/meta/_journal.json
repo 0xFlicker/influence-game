@@ -1359,6 +1359,111 @@
       "when": 1797050000000,
       "tag": "0193_owner_learning_overhaul",
       "breakpoints": true
+    },
+    {
+      "idx": 194,
+      "version": "7",
+      "when": 1797050000001,
+      "tag": "0194_puzzler_competitions",
+      "breakpoints": true
+    },
+    {
+      "idx": 195,
+      "version": "7",
+      "when": 1797050000002,
+      "tag": "0195_provider_pending_validation",
+      "breakpoints": true
+    },
+    {
+      "idx": 196,
+      "version": "7",
+      "when": 1797050000003,
+      "tag": "0196_puzzler_queries",
+      "breakpoints": true
+    },
+    {
+      "idx": 197,
+      "version": "7",
+      "when": 1797050000004,
+      "tag": "0197_puzzler_presentation_sources",
+      "breakpoints": true
+    },
+    {
+      "idx": 198,
+      "version": "7",
+      "when": 1797050000005,
+      "tag": "0198_puzzler_failures",
+      "breakpoints": true
+    },
+    {
+      "idx": 199,
+      "version": "7",
+      "when": 1797050000006,
+      "tag": "0199_competition_authoring",
+      "breakpoints": true
+    },
+    {
+      "idx": 200,
+      "version": "7",
+      "when": 1797050000007,
+      "tag": "0200_puzzler_presentation_revisions",
+      "breakpoints": true
+    },
+    {
+      "idx": 201,
+      "version": "7",
+      "when": 1797050000008,
+      "tag": "0201_puzzler_source_pin_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 202,
+      "version": "7",
+      "when": 1797050000009,
+      "tag": "0202_puzzler_version_presenters",
+      "breakpoints": true
+    },
+    {
+      "idx": 203,
+      "version": "7",
+      "when": 1797050000010,
+      "tag": "0203_puzzlemaster_scopes",
+      "breakpoints": true
+    },
+    {
+      "idx": 204,
+      "version": "7",
+      "when": 1797050000011,
+      "tag": "0204_puzzler_portable_packages",
+      "breakpoints": true
+    },
+    {
+      "idx": 205,
+      "version": "7",
+      "when": 1797050000012,
+      "tag": "0205_puzzler_presentation_feedback",
+      "breakpoints": true
+    },
+    {
+      "idx": 206,
+      "version": "7",
+      "when": 1797050000013,
+      "tag": "0206_puzzler_game_source",
+      "breakpoints": true
+    },
+    {
+      "idx": 207,
+      "version": "7",
+      "when": 1797050000014,
+      "tag": "0207_puzzler_qualification_version",
+      "breakpoints": true
+    },
+    {
+      "idx": 208,
+      "version": "7",
+      "when": 1797062400000,
+      "tag": "0208_puzzler_replay_jobs",
+      "breakpoints": true
     }
   ]
 }

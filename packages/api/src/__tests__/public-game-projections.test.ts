@@ -317,7 +317,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       for (const kind of ["puzzler", "future"]) {
         const id = crypto.randomUUID();
         const slug = `restricted-${kind}`;
-        const config = JSON.stringify({ visibility: "public" });
+        const config = JSON.stringify({ visibility: "public", puzzlerSdk: 3 });
         await tx.execute(sql`INSERT INTO games (id, slug, game_kind, config, status, ended_at)
           VALUES (${id}, ${slug}, ${kind}, ${config}, 'completed', '2030-01-01T00:00:00Z')`);
         const code = kind === "puzzler" ? "C2kM9pQ3rT" : "F2kM9pQ3rT";

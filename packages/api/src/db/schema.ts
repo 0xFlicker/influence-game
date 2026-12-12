@@ -667,7 +667,7 @@ export const seasons = pgTable("seasons", {
 ]);
 
 export const games = pgTable("games", {
-  gameKind: text("game_kind").notNull().$type<"influence" | "werewolf">().default("influence"),
+  gameKind: text("game_kind").notNull().$type<"influence" | "werewolf" | "puzzler">().default("influence"),
   id: text("id").primaryKey(), // UUID
   slug: text("slug").notNull().unique(), // Human-readable identifier, e.g. "punk-green-apple"
   config: text("config").notNull(), // JSON-serialized GameConfig
@@ -697,7 +697,7 @@ export const games = pgTable("games", {
     .default(sql`now()::text`),
 }, (table) => [
   index("games_created_by_id_idx").on(table.createdById),
-  check("games_game_kind_check", sql`${table.gameKind} IN ('influence', 'werewolf')`),
+  check("games_game_kind_check", sql`${table.gameKind} IN ('influence', 'werewolf', 'puzzler')`),
   index("games_season_id_status_idx").on(table.seasonId, table.status),
   index("games_status_ended_at_idx").on(table.status, table.endedAt),
   index("games_status_ended_created_idx").on(table.status, table.endedAt, table.createdAt),
@@ -2091,7 +2091,7 @@ export type ProviderCallRateLimitOutcome =
   | "pending"
   | "recovered"
   | "exhausted";
-export type ProviderCallAttemptStatus = "reserved" | "indeterminate" | "terminal";
+export type ProviderCallAttemptStatus = "reserved" | "indeterminate" | "response_captured" | "pending_validation" | "terminal";
 export type ProviderAttemptEvidenceState =
   | "pending"
   | "not_required"
@@ -2245,6 +2245,13 @@ export const providerCallAttempts = pgTable("provider_call_attempts", {
   reservationHash: text("reservation_hash").notNull(),
   terminalHash: text("terminal_hash"),
   status: text("status").notNull().$type<ProviderCallAttemptStatus>().default("reserved"),
+  responseCapture: payloadColumn("response_capture_object", "json-gzip").$type<StoredPayload<import("@influence/engine").ProviderCapturedResponse>>(),
+  responseCaptureHash: text("response_capture_hash"),
+  responseCapturedAt: text("response_captured_at"),
+  decodedCandidate: payloadColumn("decoded_candidate_object", "json-gzip").$type<StoredPayload<import("@influence/engine").ProviderCandidateValidation<unknown>>>(),
+  candidateHash: text("candidate_hash"),
+  validationClaimId: text("validation_claim_id"),
+  validationOwnerEpoch: text("validation_owner_epoch"),
   transport: text("request_shape").notNull(),
   providerProfileId: text("provider_profile_id").notNull(),
   catalogId: text("catalog_id"),
@@ -2278,6 +2285,17 @@ export const providerCallAttempts = pgTable("provider_call_attempts", {
   updatedAt: text("updated_at").notNull().default(sql`now()::text`),
 }, (table) => [
   check("provider_call_attempts_authority_kind_check", sql`${table.authorityKind} IN ('game', 'episode_copy')`),
+  ...payloadChecks("provider_call_attempts", { responseCapture: [table.responseCapture, "json-gzip"], decodedCandidate: [table.decodedCandidate, "json-gzip"] }),
+  check("provider_call_attempts_capture_shape_check", sql`
+    ((${table.responseCapture} IS NULL AND ${table.responseCaptureHash} IS NULL AND ${table.responseCapturedAt} IS NULL)
+      OR (${table.responseCapture} IS NOT NULL AND ${table.responseCaptureHash} ~ '^sha256:[a-f0-9]{64}$' AND ${table.responseCapturedAt} IS NOT NULL))
+    AND ((${table.decodedCandidate} IS NULL AND ${table.candidateHash} IS NULL)
+      OR (${table.responseCapture} IS NOT NULL AND ${table.decodedCandidate} IS NOT NULL AND ${table.candidateHash} ~ '^sha256:[a-f0-9]{64}$'))
+    AND ((${table.validationClaimId} IS NULL AND ${table.validationOwnerEpoch} IS NULL)
+      OR (${table.responseCapture} IS NOT NULL AND ${table.validationClaimId} IS NOT NULL AND ${table.validationOwnerEpoch} IS NOT NULL))
+    AND (${table.status} NOT IN ('response_captured','pending_validation') OR ${table.responseCapture} IS NOT NULL)
+    AND (${table.status} <> 'pending_validation' OR (${table.decodedCandidate} IS NOT NULL AND ${table.validationClaimId} IS NOT NULL))
+  `),
   uniqueIndex("provider_call_attempts_id_game_unique").on(table.id, table.gameId),
   uniqueIndex("provider_call_attempts_call_ordinal_unique")
     .on(table.logicalCallId, table.attemptOrdinal),
@@ -2308,7 +2326,7 @@ export const providerCallAttempts = pgTable("provider_call_attempts", {
   ),
   check(
     "provider_call_attempts_status_check",
-    sql`${table.status} IN ('reserved', 'indeterminate', 'terminal')`,
+    sql`${table.status} IN ('reserved', 'indeterminate', 'response_captured', 'pending_validation', 'terminal')`,
   ),
   check(
     "provider_call_attempts_request_shape_check",
@@ -2358,6 +2376,13 @@ export const providerCallAttempts = pgTable("provider_call_attempts", {
         AND ${table.completedAt} IS NULL
         AND ${table.outcomeKind} IS NULL
         AND ${table.disposition} IS NULL
+      ) OR (
+        ${table.status} IN ('response_captured','pending_validation')
+        AND ${table.terminalHash} IS NULL
+        AND ${table.completedAt} IS NOT NULL
+        AND ${table.outcomeKind} IS NULL
+        AND ${table.disposition} IS NULL
+        AND ${table.latencyMs} >= 0
       ) OR (
         ${table.status} = 'terminal'
         AND ${table.terminalHash} IS NOT NULL
@@ -4899,3 +4924,6 @@ export const agentEntryIntents = pgTable("agent_entry_intents", {
   userId: text("user_id").notNull().references(() => users.id),
   intent: jsonb("intent").notNull().$type<{flow:"join_game";gameId:string}|{flow:"daily_free";seasonId:string;season?:string}>(),
 });
+
+export * from "./puzzler-schema";
+export * from "./puzzler-package-jobs";

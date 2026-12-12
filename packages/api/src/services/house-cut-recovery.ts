@@ -26,6 +26,7 @@ export async function readCutDiagnostics(db: DrizzleDB, gameIdOrSlug: string, us
   await authorize(db, userId);
   const [game] = await db.select().from(schema.games).where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)));
   if (!game || !isViewerGame(game)) throw new HouseInspectionError("not_accessible", "Game unavailable");
+  if (game.gameKind !== "influence" && game.gameKind !== "werewolf") throw new HouseInspectionError("unsupported_game_kind", "House Cuts are not supported for this game");
   const jobs = await loadPayloads(db.select().from(schema.houseCutJobs).where(eq(schema.houseCutJobs.gameId, game.id)));
   const audiences = game.gameKind === "werewolf" ? ["mystery", "omniscient"] as const : ["public"] as const;
   return audiences.map(audience => {
@@ -57,6 +58,7 @@ export async function backfillHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inp
   return db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))).for("update");
     if (!game || !isViewerGame(game) || game.status !== "completed") throw new HouseInspectionError("not_accessible", "Completed game unavailable");
+    if (game.gameKind !== "influence" && game.gameKind !== "werewolf") throw new HouseInspectionError("unsupported_game_kind", "House Cuts are not supported for this game");
     if (game.gameKind === "werewolf" ? audience === "public" : audience !== "public") throw new HouseInspectionError("invalid_input", "Audience does not match this game");
     await tx.insert(schema.houseCutJobs).values({ gameId: game.id, audience }).onConflictDoNothing();
     const [job] = await tx.select({ id: schema.houseCutJobs.id, status: schema.houseCutJobs.status }).from(schema.houseCutJobs)
@@ -76,6 +78,7 @@ export async function recoverHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inpu
   return db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))).for("update");
     if (!game || !isViewerGame(game) || game.status !== "completed") throw new HouseInspectionError("not_accessible", "Completed game unavailable");
+    if (game.gameKind !== "influence" && game.gameKind !== "werewolf") throw new HouseInspectionError("unsupported_game_kind", "House Cuts are not supported for this game");
     const [job] = await loadPayloads(tx.select().from(schema.houseCutJobs).where(and(eq(schema.houseCutJobs.gameId, game.id), eq(schema.houseCutJobs.audience, input.audience))).for("update"));
     if (!job) throw new HouseInspectionError("invalid_input", "Cuts job not found");
     if (job.journal?.recovery?.key === input.idempotencyKey) return { id: job.id, status: job.status };

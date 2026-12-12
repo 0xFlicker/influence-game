@@ -15,6 +15,7 @@ import {parseTimingProfile} from "../lib/replay-export/timing";
 import {selectProductionMoments,resolveProductionMomentIds} from "@influence/engine/production-moments";
 import {decodeProductionExport,stableProductionJson} from "@influence/engine/production-moments/export";
 import { resolveCliApiSession } from "@influence/engine/cli-api-session";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import {
   ReplayAssets,
   bundlePath,
@@ -199,9 +200,10 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
           );
           return (await response.json()) as T;
         };
-        const entry = await read<{id:string;slug:string;gameKind:"influence"|"werewolf"}>(descriptor
+        const entry = await read<{id:string;slug:string;gameKind:string}>(descriptor
           ? `/api/admin/production/games/${encodeURIComponent(descriptor.gameId)}`
           : `/api/game-entries/${encodeURIComponent(positionals[0]!)}`);
+        if (!isOrdinaryGameKind(entry.gameKind)) throw new Error("This exporter supports only Influence and Werewolf");
         if (descriptor && (entry.id !== descriptor.gameId || entry.gameKind !== descriptor.gameKind)) throw new Error("Frozen selection belongs to another game");
         if (descriptor && positionals[0] && positionals[0] !== entry.id && positionals[0] !== entry.slug) throw new Error("Frozen selection belongs to another game");
         const audience = descriptor?.audience ?? (entry.gameKind === "werewolf" ? args.audience as "mystery"|"omniscient"|undefined ?? "mystery" : "public");

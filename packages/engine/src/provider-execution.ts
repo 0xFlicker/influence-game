@@ -50,6 +50,8 @@ export type ProviderActionCoordinateV1 =
   | { version: 1; kind: "episode_copy"; revision: number; }
   | { version: 1; kind: "house_cut_discovery"; sourceHash: string; windowId: string; editorialVersion: string; }
   | { version: 1; kind: "werewolf_action"; eventSequence: number; }
+  | { version: 1; kind: "puzzler_build"; buildId: string; attempt: number; }
+  | { version: 1; kind: "puzzler_action"; packageDigest: string; inputHash: string; slot: string; subcallOrdinal: number; }
   | {
       version: 1;
       kind: "phase_call";
@@ -138,6 +140,10 @@ export function canonicalProviderSemanticCoordinate(
       return JSON.stringify({ version: 1, kind: coordinate.kind, sourceHash: coordinate.sourceHash, windowId: coordinate.windowId, editorialVersion: coordinate.editorialVersion });
     case "werewolf_action":
       return JSON.stringify({ version: 1, kind: coordinate.kind, eventSequence: coordinate.eventSequence });
+    case "puzzler_build":
+      return JSON.stringify({ version: 1, kind: coordinate.kind, buildId: coordinate.buildId, attempt: coordinate.attempt });
+    case "puzzler_action":
+      return JSON.stringify({ version: 1, kind: coordinate.kind, packageDigest: coordinate.packageDigest, inputHash: coordinate.inputHash, slot: coordinate.slot, subcallOrdinal: coordinate.subcallOrdinal });
     case "phase_call":
       return JSON.stringify({
         version: 1,
@@ -274,6 +280,18 @@ export function assertProviderSemanticCoordinate(
     case "werewolf_action":
       exactFields(["version", "kind", "eventSequence"]);
       positiveInteger(coordinate.eventSequence, "eventSequence");
+      return;
+    case "puzzler_build":
+      exactFields(["version", "kind", "buildId", "attempt"]);
+      nonBlank(coordinate.buildId, "buildId");
+      positiveInteger(coordinate.attempt, "attempt");
+      return;
+    case "puzzler_action":
+      exactFields(["version", "kind", "packageDigest", "inputHash", "slot", "subcallOrdinal"]);
+      if (!/^sha256:[a-f0-9]{64}$/.test(coordinate.packageDigest)) throw new Error("Invalid Puzzler package digest");
+      if (!/^sha256:[a-f0-9]{64}$/.test(coordinate.inputHash)) throw new Error("Invalid Puzzler input hash");
+      nonBlank(coordinate.slot, "slot");
+      nonNegativeInteger(coordinate.subcallOrdinal, "subcallOrdinal");
       return;
     case "phase_call":
       exactFields(["version", "kind", "phase", "round", "canonicalEventSequence", "callSlot"]);
@@ -425,6 +443,8 @@ export interface ProviderAttemptIntent {
 }
 
 export interface ProviderAttemptRecord extends ProviderAttemptIntent {
+  /** Current-owner claim authorizing validation of an immutable captured response. */
+  validationClaim?: { id: string; ownerEpoch: string; candidateHash: string };
   /** Separate remote wait from reservation/storage overhead. Historical records may omit these. */
   transportTiming?: { dispatchedAt: string; completedAt: string; elapsedMs: number; timeoutMs?: number; responseHeadersAt?: string };
   /** Private production metadata, never returned as the accepted gameplay value. */
@@ -460,6 +480,20 @@ export interface ProviderAcceptedResult<TValue = unknown> {
 
 export interface ProviderTerminalReceipt {
   acceptedAttemptId?: string;
+}
+
+/** JSON-safe normalized transport response, retained before decoding/semantic work. */
+export interface ProviderCapturedResponse {
+  /** Remaining output attempts in this sealed manifest entry, excluding this capture. */
+  remainingAttempts: number;
+  record: Omit<ProviderAttemptRecord, "outcome" | "disposition" | "acceptedValue" | "validationClaim">;
+  response: unknown;
+}
+export interface ProviderPendingValidation {
+  capture: ProviderCapturedResponse;
+  candidate?: ProviderCandidateValidation<unknown>;
+  claimId: string;
+  ownerEpoch: string;
 }
 
 export const FLEX_COOLDOWN_MS = 300_000;
@@ -499,6 +533,9 @@ export class ProviderDeferredError extends Error {
 }
 
 export interface ProviderExecutionHooks {
+  onCaptureResponse?(capture: ProviderCapturedResponse): Promise<void>;
+  onReadPending?(coordinate: ProviderLogicalCallCoordinate): Promise<ProviderPendingValidation | undefined>;
+  onCaptureCandidate?(pending: ProviderPendingValidation, candidate: ProviderCandidateValidation<unknown>): Promise<void>;
   /** Durable binary attachments; implementations must verify upload before returning a reference. */
   images?: ProviderImageStorage;
   onResolveOpenAIServiceTier?(catalogId: string): Promise<"flex" | "default">;
@@ -518,6 +555,8 @@ export interface ProviderExecutionHooks {
   ): Promise<number> | number;
   /** Future durable authority hook. Throwing prevents the network dispatch. */
   onReserve?(intent: ProviderAttemptIntent): Promise<void> | void;
+  /** Only called if cancellation arrived during admission, before invoking dispatch. */
+  onReleaseUndispatched?(intent: ProviderAttemptIntent): Promise<void> | void;
   /** Budget/authority admission before dispatching an intra-turn tool continuation. */
   onReserveContinuation?(
     continuation: ProviderAttemptContinuationIntent,
@@ -588,7 +627,12 @@ export interface ExecuteProviderCallOptions<TResponse, TValue> {
     }): Promise<void>;
   }): Promise<TResponse>;
   validate(response: TResponse): ProviderCandidateValidation<TValue>;
-  validateAcceptedValue?(value: unknown): ProviderAcceptedValueValidation<TValue>;
+  /** Optional pure snapshot/decoder pair; never reconstruct a live provider SDK object. */
+  captureResponse?(response: TResponse): unknown;
+  validateCapturedResponse?(response: unknown): ProviderCandidateValidation<TValue>;
+  /** Awaited inside the attempt boundary after durable response/candidate capture. */
+  validateSemantic?(value: TValue): Promise<ProviderCandidateValidation<TValue>>;
+  validateAcceptedValue?(value: unknown): ProviderAcceptedValueValidation<TValue> | Promise<ProviderAcceptedValueValidation<TValue>>;
   classifyError?(
     error: unknown,
     signal?: AbortSignal,
@@ -610,7 +654,7 @@ export interface ExecuteProviderManifestCallOptions<TResponse, TValue> {
   /** Admission for fresh dispatch only; accepted journal replay needs no transport. */
   beforeDispatch?(): Promise<void>;
   cancellationSignal?: AbortSignal;
-  validateAcceptedValue?(value: unknown): ProviderAcceptedValueValidation<TValue>;
+  validateAcceptedValue?(value: unknown): ProviderAcceptedValueValidation<TValue> | Promise<ProviderAcceptedValueValidation<TValue>>;
 }
 
 export interface ProviderManifestCallResult<TValue> {
@@ -865,8 +909,14 @@ export class ProviderLogicalCallExecution {
       };
     }
 
-    options.cancellationSignal?.throwIfAborted();
-    await options.beforeDispatch?.();
+    const pending = await this.hooks?.onReadPending?.(this.coordinate);
+    const pendingPosition = pending ? options.entries.findIndex(entry => entry.catalogId === pending.capture.record.preparedRequest.catalogId) : -1;
+    if (pending && pendingPosition < 0) throw new Error("Captured provider response references a missing sealed entry");
+    let admitted = false;
+    const admitDispatch = async () => {
+      options.cancellationSignal?.throwIfAborted();
+      if (!admitted) { await options.beforeDispatch?.(); admitted = true; }
+    };
     let lastAttemptError: ProviderUnavailableError | undefined;
     let availabilityError: ProviderUnavailableError | undefined;
     let lastBudgetError: ProviderCallBudgetExhaustedError | undefined;
@@ -874,13 +924,15 @@ export class ProviderLogicalCallExecution {
     let lastCompatibilityError: ProviderEntryIncompatibleError | undefined;
     let lastJournalError: ProviderJournalEntryExhaustedError | undefined;
     for (const [manifestPosition, entry] of options.entries.entries()) {
-      options.cancellationSignal?.throwIfAborted();
-      if ((this.cooldowns.get(entry.catalogId) ?? 0) > this.now()) {
+      if (pending && manifestPosition < pendingPosition) continue;
+      const resuming = pending && manifestPosition === pendingPosition;
+      if (!resuming) await admitDispatch();
+      if (!resuming && (this.cooldowns.get(entry.catalogId) ?? 0) > this.now()) {
         lastCircuitError = new ProviderCircuitOpenError(entry.catalogId, `entry:${entry.catalogId}`, 0, false);
         availabilityError = lastCircuitError;
         continue;
       }
-      const compatibility = entry.compatibility?.();
+      const compatibility = !resuming && entry.compatibility?.();
       if (compatibility && !compatibility.compatible) {
         lastCompatibilityError = new ProviderEntryIncompatibleError(
           entry.catalogId,
@@ -889,12 +941,14 @@ export class ProviderLogicalCallExecution {
         continue;
       }
       try {
-        const value = await this.executeWithoutAcceptedReplay({
+        const invocation = {
           ...entry,
           ...(options.cancellationSignal && {
             cancellationSignal: options.cancellationSignal,
           }),
-        });
+        };
+        const value = resuming ? await this.resumeCaptured(invocation, pending, admitDispatch)
+          : await this.executeWithoutAcceptedReplay(invocation);
         const accepted = this.acceptedResult;
         if (!accepted) {
           throw new Error("Usable provider call did not retain its acceptance receipt");
@@ -952,15 +1006,52 @@ export class ProviderLogicalCallExecution {
   ): Promise<TValue> {
     const accepted = await this.readAccepted<TValue>(options.validateAcceptedValue);
     if (accepted) return accepted.value;
+    const pending = await this.hooks?.onReadPending?.(this.coordinate);
+    if (pending) return this.resumeCaptured(options, pending);
     return this.executeWithoutAcceptedReplay(options);
   }
 
+  private async resumeCaptured<TResponse, TValue>(options: ExecuteProviderCallOptions<TResponse, TValue>, pending: ProviderPendingValidation, beforeDispatch?: () => Promise<void>): Promise<TValue> {
+    if (!options.validateCapturedResponse || !this.hooks?.onCaptureCandidate) throw new Error("This invocation cannot decode its retained provider response");
+    const decoded = options.validateCapturedResponse(pending.capture.response);
+    const candidateHash = hashCanonicalJson(decoded);
+    if (pending.candidate !== undefined && candidateHash !== hashCanonicalJson(pending.candidate)) throw new Error("Retained provider candidate changed under the frozen decoder");
+    await this.hooks.onCaptureCandidate(pending, decoded);
+    const validation = decoded.status === "usable" && options.validateSemantic ? await options.validateSemantic(decoded.value) : decoded;
+    if (!Number.isSafeInteger(pending.capture.remainingAttempts) || pending.capture.remainingAttempts < 0
+      || pending.capture.remainingAttempts >= options.maxAttempts) throw new Error("Captured provider retry policy conflicts with its sealed invocation");
+    const willRetry = validation.status !== "usable" && (validation.retryable ?? defaultRetryable(validation.kind))
+      && pending.capture.remainingAttempts > 0;
+    const record: ProviderAttemptRecord = {
+      ...pending.capture.record,
+      validationClaim: { id: pending.claimId, ownerEpoch: pending.ownerEpoch, candidateHash },
+      outcome: validation.status === "usable" ? { kind: "usable" } : {
+        kind: validation.kind, message: validation.message, retryable: validation.retryable ?? defaultRetryable(validation.kind),
+        ...(validation.feedback && { feedback: validation.feedback }),
+      },
+      disposition: validation.status === "usable" ? "accepted" : willRetry ? "retry_scheduled" : "exhausted",
+      ...(validation.status === "usable" && { acceptedValue: boundedAcceptedValue(validation.value) }),
+      ...(validation.status === "usable" && decoded.status === "usable" && decoded.audioDelivery && { audioDelivery: decoded.audioDelivery }),
+    };
+    const receipt = await this.hooks.onTerminal?.(record);
+    if (validation.status !== "usable") {
+      if (!willRetry) throw new ProviderAttemptError(record);
+      await options.onRetry?.(record);
+      options.cancellationSignal?.throwIfAborted();
+      await beforeDispatch?.();
+      return this.executeWithoutAcceptedReplay({ ...options, maxAttempts: pending.capture.remainingAttempts });
+    }
+    this.acceptedResult = { ...(receipt?.acceptedAttemptId && { attemptId: receipt.acceptedAttemptId }),
+      attemptOrdinal: record.attemptOrdinal, catalogId: record.preparedRequest.catalogId, value: validation.value };
+    return validation.value;
+  }
+
   private async readAccepted<TValue>(
-    validateAcceptedValue?: (value: unknown) => ProviderAcceptedValueValidation<TValue>,
+    validateAcceptedValue?: (value: unknown) => ProviderAcceptedValueValidation<TValue> | Promise<ProviderAcceptedValueValidation<TValue>>,
   ): Promise<ProviderAcceptedResult<TValue> | undefined> {
     const accepted = this.hooks?.onReadAccepted ? await this.hooks.onReadAccepted(this.coordinate) : this.acceptedResult;
     if (!accepted) return undefined;
-    const validation = validateAcceptedValue?.(accepted.value);
+    const validation = await validateAcceptedValue?.(accepted.value);
     if (validation?.status === "invalid") {
       throw new ProviderAcceptedValueIntegrityError(validation.message);
     }
@@ -1035,6 +1126,7 @@ export class ProviderLogicalCallExecution {
       transportCapture.request = intent.preparedRequest;
 
       providerAdmissionGuard.getStore()?.();
+      if (this.hooks?.onReleaseUndispatched) options.cancellationSignal?.throwIfAborted();
       try {
         await this.hooks?.onReserve?.(intent);
       } catch (error) {
@@ -1044,6 +1136,10 @@ export class ProviderLogicalCallExecution {
           continue;
         }
         throw error;
+      }
+      if (options.cancellationSignal?.aborted && this.hooks?.onReleaseUndispatched) {
+        await this.hooks.onReleaseUndispatched(intent);
+        options.cancellationSignal.throwIfAborted();
       }
       activeTransportCaptures.set(attemptId, transportCapture);
 
@@ -1196,92 +1292,58 @@ export class ProviderLogicalCallExecution {
       }
 
       if (dispatchResult.status === "success") {
-        // Validation is local application code, not a provider dispatch. Let
-        // validator bugs fail fast instead of turning them into retries or
-        // manifest failover.
-        const validation = options.validate(dispatchResult.response);
         const completedAtMs = this.now();
         const requestId = sanitizeProviderRequestId(
-          options.requestId?.(dispatchResult.response) ??
-            requestIdFromResponse(
-              dispatchResult.response,
-              transportCapture.response,
-            ),
+          options.requestId?.(dispatchResult.response) ?? requestIdFromResponse(dispatchResult.response, transportCapture.response),
           transportCapture.credentialValues,
         );
-        if (validation.status === "usable") {
-          const accounting = options.accounting?.(dispatchResult.response) ??
-            extractProviderAttemptAccounting(
-              dispatchResult.response,
-              transportCapture.response?.body,
-            );
-          capturedRecord = {
-            ...intent,
-            ...(transportCapture.request && {
-              rawRequest: transportCapture.request,
-            }),
-            ...(transportCapture.exchanges.length > 0 && {
-              rawExchanges: transportCapture.exchanges,
-            }),
-            completedAt: new Date(completedAtMs).toISOString(),
-            latencyMs: Math.max(0, Math.round(completedAtMs - startedAtMs)),
-            outcome: { kind: "usable" },
-            ...(validation.audioDelivery && { audioDelivery: {
-              version: validation.audioDelivery.version,
-              fields: validation.audioDelivery.fields.map(field => ({
-                path: field.path,
-                // Redaction changes offsets: rebuild the document from sanitized source.
-                delivery: compileAudioDelivery(
-                  String(sanitizeProviderEvidence(field.delivery.sourceText, transportCapture.credentialValues)),
-                  field.delivery.context,
-                ),
-              })),
-            } }),
-            ...(accounting && { accounting }),
-            ...(requestId && { requestId }),
-            rawResponse: transportCapture.response ?? {
-              body: sanitizeProviderEvidence(
-                options.nativeResponse?.(dispatchResult.response) ?? dispatchResult.response,
-                transportCapture.credentialValues,
-              ),
-            },
-          };
-          usableResult = { value: validation.value };
-        } else {
-          const outcome: ProviderAttemptFailureOutcome = {
-            kind: validation.kind,
-            message: validation.message,
-            retryable:
-              validation.retryable ?? defaultRetryable(validation.kind),
-            ...(validation.feedback && { feedback: validation.feedback }),
-          };
-          const accounting = options.accounting?.(dispatchResult.response) ??
-            extractProviderAttemptAccounting(
-              dispatchResult.response,
-              transportCapture.response?.body,
-            );
-          capturedRecord = {
-            ...intent,
-            ...(transportCapture.request && {
-              rawRequest: transportCapture.request,
-            }),
-            ...(transportCapture.exchanges.length > 0 && {
-              rawExchanges: transportCapture.exchanges,
-            }),
-            completedAt: new Date(completedAtMs).toISOString(),
-            latencyMs: Math.max(0, Math.round(completedAtMs - startedAtMs)),
-            outcome,
-            ...(accounting && { accounting }),
-            ...(requestId && { requestId }),
-            rawResponse: transportCapture.response ?? {
-              body: sanitizeProviderEvidence(
-                options.nativeResponse?.(dispatchResult.response) ??
-                  dispatchResult.response,
-                transportCapture.credentialValues,
-              ),
-            },
-          };
+        const accounting = options.accounting?.(dispatchResult.response) ?? extractProviderAttemptAccounting(dispatchResult.response, transportCapture.response?.body);
+        const durableCapture = Boolean(options.captureResponse && options.validateCapturedResponse && this.hooks?.onCaptureResponse);
+        let capture: ProviderCapturedResponse = {
+          remainingAttempts: maxAttempts - localAttempt,
+          record: {
+            ...intent, ...(transportCapture.request && { rawRequest: transportCapture.request }),
+            ...(transportCapture.exchanges.length > 0 && { rawExchanges: transportCapture.exchanges }),
+            completedAt: new Date(completedAtMs).toISOString(), latencyMs: Math.max(0, Math.round(completedAtMs - startedAtMs)),
+            ...(accounting && { accounting }), ...(requestId && { requestId }),
+            ...(transportCapture.timing && { transportTiming: transportCapture.timing }),
+            rawResponse: transportCapture.response ?? { body: sanitizeProviderEvidence(options.nativeResponse?.(dispatchResult.response) ?? dispatchResult.response, transportCapture.credentialValues) },
+          },
+          response: durableCapture ? sanitizeProviderEvidence(options.captureResponse!(dispatchResult.response), transportCapture.credentialValues) : null,
+        };
+        if (durableCapture && transportCapture.images) capture = await transportCapture.images.evidence(capture);
+        // A captured response remains recoverable even if pure decode or external validation fails.
+        let pending: ProviderPendingValidation | undefined;
+        if (durableCapture) {
+          if (!this.hooks?.onReadPending || !this.hooks.onCaptureCandidate) throw new Error("Durable response capture requires pending read and candidate hooks");
+          await this.hooks.onCaptureResponse!(capture);
+          pending = await this.hooks.onReadPending(this.coordinate);
+          if (!pending || pending.capture.record.attemptId !== intent.attemptId) throw new Error("Captured response is unavailable for validation");
         }
+        let validation = pending ? options.validateCapturedResponse!(pending.capture.response) : options.validate(dispatchResult.response);
+        const candidateHash = pending ? hashCanonicalJson(validation) : undefined;
+        if (pending) await this.hooks!.onCaptureCandidate!(pending, validation);
+        if (validation.status === "usable" && options.validateSemantic) {
+          const audioDelivery = validation.audioDelivery;
+          const semantic = await options.validateSemantic(validation.value);
+          validation = semantic.status === "usable" && audioDelivery ? { ...semantic, audioDelivery } : semantic;
+        }
+        capturedRecord = {
+          ...capture.record,
+          ...(pending && candidateHash && { validationClaim: { id: pending.claimId, ownerEpoch: pending.ownerEpoch, candidateHash } }),
+          outcome: validation.status === "usable" ? { kind: "usable" } : {
+            kind: validation.kind, message: validation.message,
+            retryable: validation.retryable ?? defaultRetryable(validation.kind),
+            ...(validation.feedback && { feedback: validation.feedback }),
+          },
+          ...(validation.status === "usable" && validation.audioDelivery && { audioDelivery: {
+            version: validation.audioDelivery.version,
+            fields: validation.audioDelivery.fields.map(field => ({ path: field.path, delivery: compileAudioDelivery(
+              String(sanitizeProviderEvidence(field.delivery.sourceText, transportCapture.credentialValues)), field.delivery.context,
+            ) })),
+          } }),
+        };
+        if (validation.status === "usable") usableResult = { value: validation.value };
       } else {
         capturedRecord = dispatchResult.record;
       }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { hashCanonicalJson } from "@influence/prompt-lab-protocol";
-import { compactInvocation, contextSummaryArtifact, ContextSourceConflictError } from "../context-adaptation";
+import { compactInvocation, compactionOrientation, contextSummaryArtifact, ContextSourceConflictError } from "../context-adaptation";
 import { executeModelInvocation } from "../provider-adapters";
 import { classifyProviderError, ProviderExecutionCoordinator, providerLogicalCallId, type ProviderAttemptRecord, type ProviderExecutionHooks } from "../provider-execution";
 import type { ModelInvocation, LlmProviderAdapter } from "../model-invocation";
@@ -112,6 +112,21 @@ describe("context adaptation", () => {
       call: new ProviderExecutionCoordinator().startCall(coordinate), summarize: async () => "Ada made a private promise." });
     expect(JSON.parse(compacted.messages[0]!.content!).board).toEqual({ targets: ["b"], role: "seer" });
     expect(compacted.result).toBe(source.result);
+  });
+  test("a message-scoped lookup does not compact the same value on the current board", async () => {
+    const value = JSON.stringify({ tiles: "occupied ".repeat(100) });
+    const request: ModelInvocation = {
+      ...invocation, messages: [{ role: "user", content: `Current board: ${value}` }, { role: "user", content: value }],
+      contextSpans: [{ text: value, format: "json", messageIndex: 1 }],
+    };
+    const call = new ProviderExecutionCoordinator().startCall(coordinate);
+    const orientation = compactionOrientation(request, call).pendingAction.messages;
+    expect(orientation[0]).toEqual(request.messages[0]!);
+    expect(orientation[1]!.content).not.toContain(value);
+    const compacted = await compactInvocation({ invocation: request, sourceHash: hashCanonicalJson(request.messages),
+      revision: 1, call, summarize: async () => "Occupied." });
+    expect(compacted.messages[0]).toEqual(request.messages[0]!);
+    expect(JSON.parse(compacted.messages[1]!.content!)).toEqual({ derivedContextMemory: "Occupied." });
   });
   test.each(["plain", 'prefix {"summary":"x","extra":true}', '```json\n{"summary":"x",}\n```', '{}', '{"summary":""}', '{"summary":"x","extra":true}', '{"summary":4}'])("rejects malformed summary %s", text => {
     expect(exactStructuredOutputRegistry.decodeJsonDocument(contextSummaryArtifact(100), text).status).toBe("invalid");

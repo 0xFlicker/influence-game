@@ -8,15 +8,15 @@ const record = (value: unknown): Schema => {
   return value as Schema;
 };
 
-/** Lossless wire encoding, never a schema simplifier. Unsupported contracts fail closed.
- * Bounded arrays use required numbered properties, since Anthropic rejects maxItems.
- * Native wire validation precedes decoding; the original schema is validated again.
+/** Strict wire encoding with the original contract validated after decoding.
+ * Bounded arrays use required numbered properties because Anthropic rejects maxItems.
+ * Invocations may explicitly move unsupported scalar grammar bounds to host validation.
  */
-export function compileAnthropicOutputSchema(original: Schema) {
+export function compileAnthropicOutputSchema(original: Schema, fieldBounds?: "host-validated") {
   // Validators live with this invocation; a global Ajv cache would retain every
   // dynamically generated legal-target schema for the lifetime of the worker.
   const ajv = new Ajv({ strict: false, allErrors: true, allowUnionTypes: true });
-  const codec = compile(original, ajv);
+  const codec = compile(original, ajv, fieldBounds);
   const wireValid = ajv.compile(codec.schema);
   const originalValid = ajv.compile(original);
   return { schema: codec.schema, decode(document: string): string {
@@ -28,7 +28,7 @@ export function compileAnthropicOutputSchema(original: Schema) {
   } };
 }
 
-function compile(input: Schema, ajv: Ajv): Codec {
+function compile(input: Schema, ajv: Ajv, fieldBounds?: "host-validated"): Codec {
   const schema = structuredClone(input);
   const identity = (value: unknown) => value;
   for (const unsupported of ["$ref", "$defs", "definitions", "oneOf", "not", "if", "contains", "uniqueItems", "multipleOf", "exclusiveMinimum", "exclusiveMaximum"]) {
@@ -54,11 +54,11 @@ function compile(input: Schema, ajv: Ajv): Codec {
     // This is a bijection: the domain excludes empty text, so the empty wire
     // string can represent null without a union or any loss of valid content.
     const child = compile({ ...schema, type: "string", minLength: 0,
-      description: `${schema.description ?? "Optional text"}. Use an empty string to encode null.` }, ajv);
+      description: `${schema.description ?? "Optional text"}. Use an empty string to encode null.` }, ajv, fieldBounds);
     return { schema: child.schema, decode: value => value === "" ? null : child.decode(value) };
   }
   if (Array.isArray(schema.anyOf)) {
-    const branches = schema.anyOf.map(value => compile(record(value), ajv));
+    const branches = schema.anyOf.map(value => compile(record(value), ajv, fieldBounds));
     const validators = branches.map(branch => ajv.compile(branch.schema));
     schema.anyOf = branches.map(branch => branch.schema);
     return { schema, decode: value => {
@@ -74,12 +74,29 @@ function compile(input: Schema, ajv: Ajv): Codec {
   }
   if (type === "object") {
     if (schema.additionalProperties !== false) throw new Error("Anthropic requires closed objects");
-    const properties = Object.entries(record(schema.properties ?? {})).map(([key, child]) => [key, compile(record(child), ajv)] as const);
+    const properties = Object.entries(record(schema.properties ?? {})).map(([key, child]) => [key, compile(record(child), ajv, fieldBounds)] as const);
     schema.properties = Object.fromEntries(properties.map(([key, child]) => [key, child.schema]));
     return { schema, decode: value => {
       const object = record(value);
       return Object.fromEntries(properties.filter(([key]) => Object.hasOwn(object, key)).map(([key, child]) => [key, child.decode(object[key])]));
     } };
+  }
+  if (fieldBounds === "host-validated") {
+    // Claude's grammar rejects range quantifiers on the character pattern used
+    // below for bounded strings. Describe those limits here while the original
+    // schema (above) still rejects illegal values after native decoding.
+    const descriptions: string[] = [];
+    if (type === "string") {
+      if (schema.minLength !== undefined) descriptions.push(`Minimum characters: ${schema.minLength}.`);
+      if (schema.maxLength !== undefined) descriptions.push(`Maximum characters: ${schema.maxLength}.`);
+      if (schema.pattern !== undefined) descriptions.push(`Required string pattern: ${schema.pattern}.`);
+      delete schema.minLength; delete schema.maxLength; delete schema.pattern;
+    } else if (type === "integer" && !schema.enum && typeof schema.minimum === "number" && typeof schema.maximum === "number"
+      && schema.maximum - schema.minimum > 32) {
+      descriptions.push(`Use an integer between ${schema.minimum} and ${schema.maximum}, inclusive.`);
+      delete schema.minimum; delete schema.maximum;
+    }
+    if (descriptions.length) schema.description = [schema.description, ...descriptions].filter(Boolean).join(" ");
   }
   if (type === "string" && (schema.minLength !== undefined || schema.maxLength !== undefined)) {
     const min = typeof schema.minLength === "number" ? schema.minLength : 0;
@@ -125,7 +142,7 @@ function compile(input: Schema, ajv: Ajv): Codec {
     } else throw new Error("Anthropic requires an explicit exact encoding for this numeric range");
   }
   if (type === "array") {
-    const child = compile(record(schema.items), ajv);
+    const child = compile(record(schema.items), ajv, fieldBounds);
     const min = typeof schema.minItems === "number" ? schema.minItems : 0;
     const max = schema.maxItems;
     if (typeof max === "number") {

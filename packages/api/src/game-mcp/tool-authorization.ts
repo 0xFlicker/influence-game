@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import { puzzlerToolNames, puzzlerToolScopes, type PuzzlerToolName } from "./puzzler-contracts.js";
 import {
   invalidMcpOAuthScopeSetReason,
   mcpOAuthScopeSetIncludesAll,
@@ -38,6 +39,7 @@ export interface GameMcpEligibilityRequest extends GameMcpEligibilityIdentity {
   needsProducerRole: boolean;
   needsModerationRole?: boolean;
   needsRetrospectiveRecoveryAccess?: boolean;
+  needsCompetitionAccess?: boolean;
 }
 
 export interface GameMcpEligibilitySnapshot {
@@ -45,6 +47,7 @@ export interface GameMcpEligibilitySnapshot {
   hasProducerRole: boolean;
   hasModerationRole?: boolean;
   hasRetrospectiveRecoveryAccess?: boolean;
+  hasCompetitionAccess?: boolean;
 }
 
 export type GameMcpEligibilityResolver = (
@@ -69,17 +72,19 @@ async function loadUserEligibilityRbac(db: DrizzleDB, userId: string) {
     .where(eq(schema.users.id, userId));
 
   if (rows.length === 0) {
-    return { activeUser: false, hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false };
+    return { activeUser: false, hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false, hasCompetitionAccess: false };
   }
   const activeUser = rows[0]!.deletedAt === null && rows[0]!.bannedAt === null;
   let hasProducerRole = false;
   let hasModerationRole = false;
   let hasRecoveryRole = false;
   let hasRecoveryPermission = false;
+  let hasCompetitionAccess = false;
   for (const row of rows) {
     if (row.role === "producer") hasProducerRole = true;
     if (row.role && RETROSPECTIVE_RECOVERY_ROLES.has(row.role)) hasRecoveryRole = true;
     if (row.permission === "review_agent_content") hasModerationRole = true;
+    if (row.permission === "manage_competitions") hasCompetitionAccess = true;
     if (row.permission === "resume_game_retrospective") hasRecoveryPermission = true;
   }
   return {
@@ -87,6 +92,7 @@ async function loadUserEligibilityRbac(db: DrizzleDB, userId: string) {
     hasProducerRole,
     hasModerationRole,
     hasRetrospectiveRecoveryAccess: hasRecoveryRole && hasRecoveryPermission,
+    hasCompetitionAccess,
   };
 }
 
@@ -98,7 +104,7 @@ export function createGameMcpEligibilityResolver(
     const needsModeration = request.needsModerationRole ?? true;
     const needsRecovery = request.needsRetrospectiveRecoveryAccess ?? true;
 
-    if (!needsProducer && !needsModeration && !needsRecovery) {
+    if (!needsProducer && !needsModeration && !needsRecovery && !request.needsCompetitionAccess) {
       const clientScopes = await resolveMcpOAuthClientScopeEnvelope(
         db,
         request.clientId,
@@ -117,6 +123,7 @@ export function createGameMcpEligibilityResolver(
     return {
       clientScopes,
       hasProducerRole: needsProducer ? rbac.hasProducerRole : false,
+      hasCompetitionAccess: rbac.activeUser && rbac.hasCompetitionAccess,
       hasModerationRole: needsModeration ? rbac.hasModerationRole : false,
       hasRetrospectiveRecoveryAccess: needsRecovery ? rbac.hasRetrospectiveRecoveryAccess : false,
     };
@@ -129,6 +136,7 @@ interface GameMcpToolScopeAlternative {
   clientEnvelopeScopes: readonly McpOAuthScope[];
   requiredRole?: McpOAuthRequiredRole;
   requiredRecoveryAccess?: true;
+  requiredCompetitionAccess?: true;
 }
 
 export interface GameMcpToolAccessSpec {
@@ -232,6 +240,7 @@ const PRODUCER_TOOLS = [
 ] as const;
 
 export type GameMcpToolName =
+  | PuzzlerToolName
   | ProductionMediaToolName
   | "order_production_render" | "cancel_production_render" | "retry_production_render"
   | "set_game_model_routing"
@@ -285,7 +294,20 @@ const OWNER_LEARNING_WRITE_ALTERNATIVE: GameMcpToolScopeAlternative = {
   clientEnvelopeScopes: OWNER_LEARNING_MCP_WRITE_SCOPES,
 };
 
+function competitionToolSpecs<T extends PuzzlerToolName>(names: readonly T[]) {
+  const entries = names.map(name => {
+    const scopes = puzzlerToolScopes(name);
+    const access: GameMcpToolAccessSpec = { name, scopeAlternatives: [{
+      requiredCompetitionAccess: true, requiredScopes: scopes,
+      catalogBaselineScopes: scopes, clientEnvelopeScopes: scopes,
+    }] };
+    return [name, access];
+  });
+  return Object.fromEntries(entries) as Record<T, GameMcpToolAccessSpec>;
+}
+
 export const GAME_MCP_TOOL_ACCESS = {
+  ...competitionToolSpecs(puzzlerToolNames),
   ...specsFor(productionMediaToolNames, [{
     requiredScopes: productionMediaScopes, catalogBaselineScopes: ["producer"], clientEnvelopeScopes: productionMediaScopes, requiredRole: "producer",
   }]),
@@ -345,6 +367,11 @@ export function gameMcpToolNeedsModerationRole(name: GameMcpToolName): boolean {
   return alternatives.some(
     (alternative) => alternative.requiredRole === "moderator",
   );
+}
+
+export function gameMcpToolNeedsCompetitionAccess(name: GameMcpToolName): boolean {
+  const alternatives: readonly GameMcpToolScopeAlternative[] = GAME_MCP_TOOL_ACCESS[name].scopeAlternatives;
+  return alternatives.some(alternative => alternative.requiredCompetitionAccess);
 }
 
 export function gameMcpToolNeedsRetrospectiveRecoveryAccess(name: GameMcpToolName): boolean {
@@ -433,6 +460,7 @@ interface GameMcpToolAccessContext {
   hasProducerRole: boolean;
   hasModerationRole?: boolean;
   hasRetrospectiveRecoveryAccess?: boolean;
+  hasCompetitionAccess?: boolean;
 }
 
 function accessContext(
@@ -445,6 +473,7 @@ function accessContext(
     hasProducerRole: eligibility.hasProducerRole,
     hasModerationRole: eligibility.hasModerationRole,
     hasRetrospectiveRecoveryAccess: eligibility.hasRetrospectiveRecoveryAccess,
+    hasCompetitionAccess: eligibility.hasCompetitionAccess,
   };
 }
 
@@ -452,6 +481,7 @@ function roleAllows(
   alternative: GameMcpToolScopeAlternative,
   context: GameMcpToolAccessContext,
 ): boolean {
+  if (alternative.requiredCompetitionAccess && !context.hasCompetitionAccess) return false;
   if (alternative.requiredRecoveryAccess) return context.hasRetrospectiveRecoveryAccess === true;
   if (alternative.requiredRole === "moderator") return context.hasModerationRole === true;
   return alternative.requiredRole !== "producer" || context.hasProducerRole;

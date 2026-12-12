@@ -126,7 +126,7 @@ it.each([
 });
 
 function runtime(
-  catalogId: "katana:claude-opus-4-7" | "openai:gpt-5.6-luna" | "openai:gpt-6-luna" | "katana:grok-4-5" | "katana:grok-4-6" | "katana:glm-5-2" | "meta-muse:muse-spark-1.3-contributor" | "meta-muse:muse-ember-1.0",
+  catalogId: "katana:claude-opus-4-7" | "openai:gpt-5.6-luna" | "openai:gpt-6-luna" | "xai:grok-4.7" | "katana:grok-4-5" | "katana:grok-4-6" | "katana:glm-5-2" | "meta-muse:muse-spark-1.3-contributor" | "meta-muse:muse-ember-1.0",
   client: OpenAI,
   position = 0,
 ): LlmProviderRuntime {
@@ -149,6 +149,27 @@ function runtime(
     ...(position > 0 && { maxCallsPerGame: 20 }),
   };
 }
+
+it.each(["openai:gpt-6-luna", "xai:grok-4.7", "meta-muse:muse-ember-1.0"] as const)("preserves append-only Responses input on %s without sharing native state across routes", catalogId => {
+  const route = runtime(catalogId, {} as OpenAI);
+  const first: ModelInvocation = { ...invocation, appendOnly: true };
+  const prepared = route.adapter.compile(first, route);
+  const initial = prepared.body as { input: unknown[] };
+  expect(initial.input).toEqual(first.messages.slice(prepared.transport === "xai.responses" ? 0 : 1));
+  if (prepared.transport !== "openai.responses" && prepared.transport !== "xai.responses" && prepared.transport !== "meta-muse.responses") throw new Error("Expected Responses transport");
+  const items = [{ type: "reasoning" as const, id: "rs_test", summary: [], encrypted_content: "opaque-fixture" },
+    { type: "message" as const, role: "assistant" as const, content: [{ type: "output_text" as const, text: '{"target":"Atlas"}' }] }];
+  const then: ModelInvocation = { ...first, messages: [...first.messages,
+    { role: "assistant", content: '{"target":"Atlas"}', continuation: { transport: prepared.transport, model: route.modelId, items } },
+    { role: "user", content: "Check result." },
+  ] };
+  const sent = route.adapter.compile(then, route).body as { input: unknown[] };
+  expect(sent.input).toEqual([...initial.input, ...items, { role: "user", content: "Check result." }]);
+  const another = runtime(catalogId === "openai:gpt-6-luna" ? "xai:grok-4.7" : "openai:gpt-6-luna", {} as OpenAI);
+  const alternateFirst = another.adapter.compile(first, another).body as { input: unknown[] };
+  const fallback = another.adapter.compile(then, another).body as { input: unknown[] };
+  expect(fallback.input).toEqual([...alternateFirst.input, { role: "assistant", content: '{"target":"Atlas"}' }, { role: "user", content: "Check result." }]);
+});
 
 async function executeVoteInvocation(
   providerRuntime: LlmProviderRuntime,
@@ -283,6 +304,35 @@ describe("provider-native adapters", () => {
     expect(records[0]!.context?.sourceHash).toBe(originalHash);
     expect(source.messages[0]!.content).toBe("Play the game.");
     expect(result.liveOutcome?.invocationMessages?.[0]?.content?.includes(THINKING_CONTENT_GUIDANCE)).toBe(thinking);
+  });
+
+  it("applies trusted semantic repair to subsequent native requests without changing the retained context hash", async () => {
+    const source = { ...invocation, messages: [{ role: "user" as const, content: "Frozen history" }], contextSpans: [{ text: "Frozen history", format: "text" as const }] };
+    const sourceHash = contextSourceHash(source), records: ProviderAttemptRecord[] = [], requests: unknown[] = [];
+    let repair = "Only choose an eligible target.";
+    const client = { chat: { completions: { create: async (body: unknown) => {
+      requests.push(body);
+      return { id: `repair-${requests.length}`, choices: [{ finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ target: requests.length === 1 ? "Ineligible" : "Blair" }) } }] };
+    } } } } as unknown as OpenAI;
+    const call = new ProviderExecutionCoordinator({ wait: async () => {}, hooks: {
+      onReadContextAttempts: async () => [{ catalogId: "katana:grok-4-5", sourceHash, revision: 0, outcome: "cancellation" }],
+      onTerminal: record => { records.push(record); },
+    } }).startCall({ actor: { role: "player", name: "Dax" }, action: voteArtifact.action,
+      semantic: { version: 1, kind: "phase_call", phase: Phase.VOTE, round: 0, canonicalEventSequence: 0, callSlot: 1 } });
+    const result = await executeModelInvocation({ call, runtimes: [runtime("katana:grok-4-5", client)], invocation: source, maxAttempts: 2,
+      attemptRepairs: () => [{ role: "user", content: repair }],
+      validate: (_outcome, value) => value ? { status: "usable", value } : { status: "unusable", kind: "malformed_output", message: "Missing vote" },
+      validateSemantic: async value => {
+        if (value.target === "Blair") return { status: "usable", value };
+        repair = "Previous target is ineligible. Your eligible target is Blair.";
+        return { status: "unusable", kind: "malformed_output", message: repair };
+      },
+    });
+    expect(result.value).toEqual({ target: "Blair" });
+    expect((requests[0] as { messages: { content: string }[] }).messages.at(-1)?.content).toBe("Only choose an eligible target.");
+    expect((requests[1] as { messages: { content: string }[] }).messages.at(-1)?.content).toBe(repair);
+    expect(records.map(record => record.context?.sourceHash)).toEqual([sourceHash, sourceHash]);
+    expect(contextSourceHash(source)).toBe(sourceHash);
   });
 
   it("adds English guidance to text-only calls without a system prompt, without rejecting other languages", async () => {

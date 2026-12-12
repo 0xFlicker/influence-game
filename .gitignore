@@ -19,3 +19,6 @@ packages/web/.renders/
 .agents/
 
 scripts/__pycache__/
+
+# Local Puzzler operator session and spend ledger
+.puzzler-local/

@@ -1,0 +1,126 @@
+import type { HouseCommission, OutcomeRequirement } from "@influence/engine/competitions/result";
+import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
+import type { SceneMoment } from "@influence/engine/competitions/scene";
+import type { CharacterHeadPosition, PortraitCrop } from "@influence/engine/character-portrait";
+import { apiFetch, resolveApiUrl, type ProviderModelInventory } from "./api";
+import { readPuzzlerSourceResponse } from "@influence/engine/puzzler/source-read";
+import { puzzlerSourcePath } from "./puzzler-replay-paths";
+
+export interface PuzzlerCastMember { id: string; name: string; avatarUrl: string | null; fullBodyReferenceUrl: string | null; headPosition?: CharacterHeadPosition | null; portraitCrop?: PortraitCrop | null }
+export interface PuzzlerAsset { id: string; role: "background"; sha256: string; byteLength: number; mimeType: string; width: number; height: number; provenance: {kind: "library"; libraryId: string} | {kind: "generated"; jobId: string; requestDigest: string}; url: string }
+export type PuzzlerAudience = { kind: "combined" | "public" | "operator" } | { kind: "seat"; playerId: string };
+export interface PuzzlerSource { gameId: string; versionDigest: string; rendererDigest: string; sourceDigest: string; audience: PuzzlerAudience; status: string; seats: PuzzlerCastMember[]; moments: SceneMoment[]; assets?: PuzzlerAsset[] }
+export interface PuzzlerVersion { digest: string; competitionId: string; title: string; version: number; status: "candidate" | "qualified" | "rejected"; checked: boolean; checkedOutcome: HouseCommission["outcome"] | null; playerCount: number; criteriaId: string; tiePolicyId: string }
+export const canPlayPuzzlerVersion = (version?: PuzzlerVersion) => version?.status === "qualified" ||
+  Boolean(version?.status === "candidate" && version.checked && version.checkedOutcome);
+export interface PuzzlerCreateInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: { model: string; agentProfileId: string }[]; maxProviderCostUsd?: number; qualification?: boolean }
+export const getPuzzlerLibrary = (signal?: AbortSignal) => apiFetch<{ versions: PuzzlerVersion[] }>("/api/admin/puzzler/library", { signal });
+export const getPuzzlerModels = (signal?: AbortSignal) => apiFetch<ProviderModelInventory>("/api/admin/puzzler/models", { signal });
+export const createPuzzler = (input: PuzzlerCreateInput) => apiFetch<{ gameId: string }>("/api/admin/puzzler/matches", { method: "POST", body: JSON.stringify(input) });
+export const runPuzzler = (id: string) => apiFetch<{ gameId: string; status: string }>(`/api/admin/puzzler/matches/${encodeURIComponent(id)}/run`, { method: "POST", body: JSON.stringify({ policy: "models" }) });
+export async function getPuzzlerSource(id: string, audience: "combined" | "public" | "operator", signal?: AbortSignal, revision?: string): Promise<PuzzlerSource> {
+  const path = puzzlerSourcePath(id, audience, revision);
+  const response = await readPuzzlerSourceResponse(sequence => apiFetch(sequence ? path + "&sequence=" + sequence : path, { signal, cache: "no-store" }, async result => result), signal);
+  const source = await response.json() as PuzzlerSource;
+  return { ...source, ...(source.assets ? {assets: source.assets.map(asset => ({...asset, url: resolveApiUrl(asset.url)}))} : {}), seats: source.seats.map(seat => ({ ...seat, avatarUrl: seat.avatarUrl ? resolveApiUrl(seat.avatarUrl) : null, fullBodyReferenceUrl: seat.fullBodyReferenceUrl ? resolveApiUrl(seat.fullBodyReferenceUrl) : null, portraitCrop: seat.portraitCrop ? { ...seat.portraitCrop, sourceUrl: resolveApiUrl(seat.portraitCrop.sourceUrl) } : null, headPosition: seat.headPosition ? { ...seat.headPosition, sourceUrl: resolveApiUrl(seat.headPosition.sourceUrl) } : null })) };
+}
+
+const libraryPath = "/api/admin/puzzler";
+const versionPath = (digest: string) => `${libraryPath}/versions/${encodeURIComponent(digest)}`;
+export const revisionsPath = (gameId: string) => `${libraryPath}/matches/${encodeURIComponent(gameId)}/presentation-revisions`;
+export const feedbackPath = `${libraryPath}/feedback`;
+export interface PresentationEdition {
+  id: string; label: string; sourceDigest: string | null; published: boolean; everPublished: boolean;
+}
+export interface PresentationEditions {
+  versionDigest: string; active: string; generation: number; revisions: PresentationEdition[];
+}
+export interface PresentationJob {
+  id: string; status: "queued" | "running" | "ready" | "failed" | "cancelled";
+  gameId: string; versionDigest: string; momentId: string; feedback: string; baseRevision: string;
+  sourceDigest: string; revisionId: string | null; failure: string | null; createdAt: string;
+  estimatedCostUsd: number; unpricedAttempts: number; submissions: number; cancelling: boolean;
+  audience: "combined" | "public"; maxBuildCostUsd?: number;
+}
+export interface PresentationJobList { jobs: PresentationJob[]; unreadable?: number }
+export const getPresentationEditions = (gameId: string, signal: AbortSignal) =>
+  apiFetch<PresentationEditions>(revisionsPath(gameId), {signal, cache: "no-store"});
+export const getPresentationJobs = (versionDigest: string, signal: AbortSignal) =>
+  apiFetch<PresentationJobList>(`${versionPath(versionDigest)}/feedback`, {signal, cache: "no-store"});
+export const cancelPresentationJob = (jobId: string) =>
+  apiFetch<PresentationJob>(`${feedbackPath}/${encodeURIComponent(jobId)}/cancel`, {method: "POST"});
+export const updatePresentation = (gameId: string, action: "publish" | "discard", review: {
+  revisionId: string; expectedGeneration: number; expectedVersionDigest: string; sourceDigest: string;
+}) => apiFetch<PresentationEditions>(`${revisionsPath(gameId)}/${action}`, {method: "POST", body: JSON.stringify(review)});
+export const buildsPath = `${libraryPath}/builds`;
+export const buildPath = (id: string) => `${buildsPath}/${encodeURIComponent(id)}`;
+export const checkpointsPath = (id: string) => `${buildPath(id)}/checkpoints`;
+export interface BuildCheckpoint {
+  attempt: number; createdAt: string; files: string[]; changes: {added: string[]; changed: string[]; removed: string[]};
+}
+export interface DraftFiles { files: {path: string; content: string}[] }
+export const versionBriefPath = (digest: string) => `${versionPath(digest)}/brief`;
+export interface PuzzlerBuildSettings {
+  brief: string; seatCount: number; outcome: OutcomeRequirement; backgroundId: CompetitionBackgroundId;
+}
+export interface PuzzlerVersionBrief extends PuzzlerBuildSettings { rules: string[] }
+export interface PuzzlerBuildRequest extends PuzzlerBuildSettings {
+  requestId: string; maxBuildAttempts: number; maxBuildCostUsd?: number; baseVersionDigest?: string; referenceVersionDigest?: string;
+}
+export interface PuzzlerBuild extends Omit<PuzzlerBuildRequest, "requestId"> {
+  id: string; createdAt: string;
+  stage: "designing" | "specifying_tests" | "authoring" | "compiling" | "checking" | "review_ready" | "needs_revision" | "interrupted" | "failed" | "cancelled";
+  versionDigest?: string; title?: string; rules?: string[]; diagnostic?: string;
+  checks?: {id: string; rules: string[]; steps: string[]}[];
+  resume?: {buildId: string; attempt: number; feedback?: string};
+  changes?: {
+    rules: { before?: string; after?: string }[];
+    checks: { added: string[]; changed: string[]; removed: string[] };
+  };
+  attempt: number; estimatedCostUsd: number; unpricedAttempts: number;
+}
+export interface PuzzlerBuildList { builds: PuzzlerBuild[]; available: boolean; model: string; unreadable?: number }
+export interface PuzzlerPackageJob {
+  id: string; kind: "install" | "qualify"; stage: "queued" | "running" | "ready" | "failed";
+  sourceDigest: string; versionDigest: string | null; gameId: string | null; error: string | null;
+}
+const MiB = 1024 * 1024;
+export async function importPuzzlerPackage(file: File, signal?: AbortSignal) {
+  if (file.size > 8 * MiB) throw new Error("Choose a plugin ZIP up to 8 MiB.");
+  const path = `${libraryPath}/packages`;
+  // Larger binaries would exceed Lambda's request envelope after base64 encoding.
+  if (file.size <= 4 * MiB) return apiFetch<PuzzlerPackageJob>(`${path}/import`, {
+    method: "POST", headers: { "Content-Type": "application/zip" }, body: file, signal,
+  });
+  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  const sha256 = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, "0")).join("");
+  const body = JSON.stringify({byteLength: file.size, sha256});
+  signal?.throwIfAborted();
+  const upload = await apiFetch<{uploadUrl: string; headers: Record<string, string>}>(`${path}/upload`, {
+    method: "POST", body, signal,
+  });
+  signal?.throwIfAborted();
+  // Only the two House calls carry account credentials. Never report the signed URL.
+  const result = await fetch(upload.uploadUrl, {
+    method: "PUT", body: file, headers: upload.headers, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal,
+  }).catch(() => { throw new Error("Plugin upload interrupted. Select the ZIP again to retry."); });
+  if (!result.ok) throw new Error("Plugin upload failed. Select the ZIP again to retry.");
+  signal?.throwIfAborted();
+  return apiFetch<PuzzlerPackageJob>(`${path}/import-staged`, {method: "POST", body, signal});
+}
+export async function getPuzzlerPackageJobs(signal?: AbortSignal, tracked?: string) {
+  const { jobs } = await apiFetch<{ jobs: PuzzlerPackageJob[] }>(`${libraryPath}/package-jobs`, { signal });
+  if (!tracked) return { jobs };
+  // A retry keeps its original job ID and can fall outside the latest 50.
+  const active = jobs.find(job => job.id === tracked) ??
+    await apiFetch<PuzzlerPackageJob>(`${libraryPath}/package-jobs/${encodeURIComponent(tracked)}`, { signal });
+  return { jobs: [active, ...jobs.filter(job => job.id !== tracked)] };
+}
+export const qualifyPuzzlerPackage = (version: string) =>
+  apiFetch<PuzzlerPackageJob>(`${versionPath(version)}/qualify`, { method: "POST" });
+export const releasePuzzlerPackage = (version: string, gameId: string) =>
+  apiFetch<unknown>(`${versionPath(version)}/release`, { method: "POST", body: JSON.stringify({ gameId }) });
+export const downloadPuzzlerPackage = (version: string) =>
+  apiFetch<Blob>(`${versionPath(version)}/export`, {}, response => response.blob());
+export const getPuzzlerRecordings = (version: string, signal?: AbortSignal) =>
+  apiFetch<{ matches: { gameId: string; name: string; status: "ready" | "running" | "interrupted" | "completed"; failure: string | null; createdAt: string; canRelease: boolean }[] }>(`${versionPath(version)}/recordings`, { signal });

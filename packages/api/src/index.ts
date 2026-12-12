@@ -1,3 +1,6 @@
+import { createPuzzlerLibraryRoutes } from "./routes/puzzler-library";
+import { startPuzzlerLibraryWorker } from "./services/puzzler/library-worker";
+import { createPuzzlerRoutes } from "./routes/puzzler";
 import { randomUUID } from "node:crypto";
 import { FAILURE_HEADER, REQUEST_ID_HEADER, operationalError } from "@influence/engine/operational-errors";
 import { requestDiagnostics } from "./middleware/request-diagnostics.js";
@@ -582,6 +585,7 @@ async function finishBackgroundRuntimeStartup(
   const gamePublicationRuntime = apiRuntimeRole === "gateway"
     ? await startDueGamePublicationRuntime(db, { broadcast: broadcastGamePublication })
     : null;
+  const puzzlerLibraryWorker = gameExecutionWorker ? startPuzzlerLibraryWorker(db, () => !stopping && runtimeActivation.canClaimWork() && gameExecutionWorker.canClaimGames(), context.signal) : null;
   const reconciliationTimer = gameExecutionWorker
     ? setInterval(() => { void reconcilePendingRecovery(); }, 5_000)
     : null;
@@ -649,6 +653,7 @@ async function finishBackgroundRuntimeStartup(
       await agentScreeningWorker?.stop();
       if (reconciliationTimer) clearInterval(reconciliationTimer);
       if (executionScanTimer) clearInterval(executionScanTimer);
+      await puzzlerLibraryWorker?.stop();
       if (accountDeletionTimer) clearInterval(accountDeletionTimer);
       if (accountDeletionWork) await accountDeletionWork;
       if (conversionDeliveryTimer) clearInterval(conversionDeliveryTimer);
@@ -870,6 +875,8 @@ app.route("/", freeQueueRoutes);
 
 // Dual Crown seasons and competition data
 app.route("/", createChampionshipRoutes(db, wakeRouteOptions));
+app.route("/", createPuzzlerLibraryRoutes(db));
+app.route("/", createPuzzlerRoutes(db));
 app.route("/", createGameRetryRoutes(db));
 const seasonRoutes = createSeasonRoutes(db, wakeRouteOptions);
 app.route("/", seasonRoutes);
@@ -948,8 +955,8 @@ const server = await listenBeforeRuntimeInitialization({
           if (!gameRow || !isViewerGame(gameRow)) {
             return new Response("Game not found", { status: 404 });
           }
-          if (gameRow.gameKind === "werewolf") {
-            return new Response("Werewolf uses its audience-scoped HTTP viewer", { status: 409 });
+          if (gameRow.gameKind !== "influence") {
+            return new Response("This game uses its audience-scoped HTTP viewer", { status: 409 });
           }
 
           const gameId = gameRow.id;

@@ -7,6 +7,15 @@ export const MIGRATION_LOCK_NAMESPACE = 0x494e464c; // INFL
 export const MIGRATION_LOCK_ID = 0x4d494752; // MIGR
 const EMAIL_BACKFILL = "-- account-email-hash-backfill-v1";
 
+// Earlier checkouts used split batches, then one contiguous range after 0192.
+// Main owns 0193. Match the original Puzzler receipts by stamp and SQL hash.
+const PUZZLER_PREVIOUS_STARTS = [1795219200007, 1795910400001, 1796256000001, 1796342400001] as const;
+const PUZZLER_AFTER_0192 = 1797040000001;
+const PUZZLER_NEW_FIRST = 1797050000001;
+const PUZZLER_MIGRATION_COUNT = 14;
+const MAIN_VISUAL_GOOGLE = 1796083200000;
+const LAST_FORK_STAMP = PUZZLER_NEW_FIRST + PUZZLER_MIGRATION_COUNT - 1;
+
 /**
  * Keep the Drizzle journal contract, but acquire the database-wide lock BEFORE
  * its bootstrap/read. Drizzle's stock migrator reads the journal before opening
@@ -26,6 +35,12 @@ export async function applyMigrationsSerialized(connectionString: string, migrat
       await tx.unsafe("CREATE SCHEMA IF NOT EXISTS drizzle");
       await tx.unsafe("CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint)");
       const [last] = await tx.unsafe<{created_at: string}[]>("SELECT created_at FROM drizzle.__drizzle_migrations ORDER BY created_at DESC LIMIT 1");
+      // A later local receipt doesn't establish that the intervening main DDL ran.
+      const forkReceipts = last && Number(last.created_at) >= PUZZLER_PREVIOUS_STARTS[0]
+        ? await tx.unsafe<{id: number; created_at: string; hash: string}[]>(
+          "SELECT id, created_at, hash FROM drizzle.__drizzle_migrations WHERE created_at BETWEEN $1 AND $2",
+          [PUZZLER_PREVIOUS_STARTS[0], LAST_FORK_STAMP])
+        : [];
       if (options.verifyWritersStopped) {
         const [connection] = await tx.unsafe(`
           SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
@@ -33,7 +48,29 @@ export async function applyMigrationsSerialized(connectionString: string, migrat
         if (connection) throw new Error("Disconnect all account database clients before cutover");
       }
       for (const migration of migrations) {
-        if (last && Number(last.created_at) >= migration.folderMillis) continue;
+        const stamp = migration.folderMillis;
+        if (stamp >= MAIN_VISUAL_GOOGLE && stamp <= LAST_FORK_STAMP) {
+          const stamps = [stamp];
+          const offset = stamp - PUZZLER_NEW_FIRST;
+          if (offset >= 0) {
+            stamps.push(PUZZLER_AFTER_0192 + offset);
+            if (offset < 6) stamps.push(...PUZZLER_PREVIOUS_STARTS.map(start => start + offset));
+            else if (offset < 8) stamps.push(1796356800000 + offset - 6);
+            else if (offset < 13) stamps.push(1796558400000 + offset - 8);
+          }
+          const existing = forkReceipts.filter(row => stamps.includes(Number(row.created_at)));
+          if (existing.length) {
+            const receipt = existing[0]!;
+            if (existing.length !== 1 || receipt.hash !== migration.hash) {
+              const kind = stamps.length > 1 ? "local Puzzler migration" : "migration";
+              throw new Error(`Conflicting ${kind} receipt at ${stamp}`);
+            }
+            if (Number(receipt.created_at) !== stamp) {
+              await tx.unsafe("UPDATE drizzle.__drizzle_migrations SET created_at = $1 WHERE id = $2", [stamp, receipt.id]);
+            }
+            continue;
+          }
+        } else if (last && Number(last.created_at) >= stamp) continue;
         for (const statement of migration.sql) {
           if (statement.trim() === EMAIL_BACKFILL) {
             if (last && !options.accountEmailCutover) throw new Error("Account email migration requires a stopped-writer cutover");

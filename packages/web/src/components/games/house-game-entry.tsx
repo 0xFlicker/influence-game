@@ -2,6 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useQuery } from "@tanstack/react-query";
+import { AUTH_GENERATION_KEY, useAuth } from "@/hooks/use-auth";
 import { EpisodeLanding } from "@/app/games/episode-landing";
 import { WerewolfEntry } from "./werewolf/werewolf-entry";
 import { GameSiteEntry } from "./game-site-entry";
@@ -23,6 +24,7 @@ const WerewolfResults = dynamic(() => import("./werewolf/werewolf-results").then
 const InfluenceResults = dynamic(() => import("@/app/games/[slug]/components/influence-results-entry").then(m => m.InfluenceResultsEntry), { loading: () => <GameEntrySkeleton results /> });
 const GameViewer = dynamic(() => import("@/app/games/[slug]/game-viewer").then(m => m.GameViewer));
 const Highlights = dynamic(() => import("@/app/games/[slug]/highlights/house-cuts-client").then(m => m.HouseCutsClient));
+const PuzzlerEntry = dynamic(() => import("./puzzler/puzzler-entry").then(m => m.PuzzlerEntry), { loading: () => <GameEntryLoading /> });
 
 export interface HouseGameEntryProps {
   slug: string;
@@ -42,25 +44,36 @@ export interface HouseGameEntryProps {
 }
 
 export function HouseGameEntry(props: HouseGameEntryProps) {
+  // Public cards never bootstrap a competition. Resolve the URL with the current
+  // House session, including after login, logout or a change of operator grants.
+  const { account, authenticated, ready } = useAuth();
+  const operator = authenticated && account?.permissions.includes("manage_competitions");
+  const generation = authenticated && typeof window !== "undefined" ? localStorage.getItem(AUTH_GENERATION_KEY) : null;
   const query = useQuery({
-    queryKey: ["house-entry", props.slug],
+    queryKey: ["house-entry", props.slug, account?.id, generation, operator],
     queryFn: ({ signal }) => getGameEntry(props.slug, AbortSignal.any([signal, AbortSignal.timeout(45_000)])),
-    initialData: props.identity,
-    enabled: !props.identity,
+    enabled: !props.identity && ready,
     retry: false,
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnWindowFocus: operator === true,
   });
-  const identity = query.data;
+  const identity = props.identity ?? (query.isSuccess && query.isFetchedAfterMount ? query.data : undefined);
   if (!identity) {
     if (query.isFetching || !query.error) return <GameEntryLoading results={props.mode === "results"} />;
     return <GameEntryError
-      missing={query.error instanceof ApiError && query.error.status === 404}
+      missing={query.error instanceof ApiError && [401, 403, 404].includes(query.error.status)}
       waking={isDatabaseWakingError(query.error)}
       onRetry={() => void query.refetch()}
     />;
   }
 
+  if (identity.gameKind === "puzzler") {
+    if (!operator || props.identity || props.mode === "highlights" || props.startSequence !== undefined) {
+      return <GameEntryError missing onRetry={() => void query.refetch()} />;
+    }
+    return <PuzzlerEntry key={identity.id} gameId={identity.id} slug={identity.slug} results={props.mode === "results"} />;
+  }
   if (props.mode === "highlights") return <GameSiteEntry><Highlights slug={identity.slug} selectedId={props.scene} audience={Array.isArray(props.audience) ? props.audience[0] : props.audience} /></GameSiteEntry>;
   if (identity.gameKind === "werewolf") {
     if (props.startSequence !== undefined) {

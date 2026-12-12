@@ -1,7 +1,8 @@
 import { Hono } from "hono";
+import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { and, eq, or } from "drizzle-orm";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
-import type { AuthEnv } from "../middleware/auth.js";
+import { optionalAuth, type AuthEnv } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import {
   mergeCompletedGameViewMapProjection,
@@ -11,6 +12,7 @@ import {
 } from "../services/public-read-projections.js";
 import { readPayload, storeImage, type StoredPayload } from "../services/payload-storage.js";
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
+import { canAccessPuzzler, hasPuzzlerAccess } from "../services/puzzler/access";
 import { isViewerGame } from "../services/game-visibility.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
@@ -21,16 +23,16 @@ import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../serv
 
 export async function renderGameCardPortraitPng(
   db: DrizzleDB,
-  game: { id: string; gameKind: "influence" | "werewolf"; status: string },
+  game: { id: string; gameKind: typeof schema.games.$inferSelect.gameKind; status: string },
   player: { id: string; name: string; avatarUrl: string | null; personaKey: string | null },
   kind: "portrait" | "cutout",
 ): Promise<Buffer | null> {
-  if (game.gameKind !== "influence" && game.gameKind !== "werewolf") return null;
+  if (!isOrdinaryGameKind(game.gameKind)) return null;
   if (kind === "portrait" && !player.avatarUrl && (game.gameKind !== "werewolf" || game.status === "waiting")) {
     return null;
   }
   if (kind === "cutout") {
-    return readGameCardCutout(db, game, player.id);
+    return readGameCardCutout(db, { ...game, gameKind: game.gameKind }, player.id);
   }
   const bytes = game.gameKind === "werewolf" && game.status !== "waiting"
     ? await readWerewolfCharacter(db, game.id, player.id)
@@ -52,11 +54,24 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
     ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
     ...(options.store ? { store: options.store } : {}),
   };
+  const readSession = optionalAuth(db);
   app.get("/api/game-entries/:idOrSlug", async c => {
     c.header("Cache-Control", "private, no-store");
     const key = c.req.param("idOrSlug");
     try {
       const result = await readPublicGameEntrySnapshot(db, key, readOptions);
+      // Restricted routing identities never enter the public snapshot or shared ID map.
+      if (!result) {
+        // A completed public hit must stay free of account queries, even with a bearer.
+        await readSession(c, async () => {});
+        if (!hasPuzzlerAccess(c.get("userPermissions") ?? [])) return c.json({ error: "Game not found" }, 404);
+        const { id, slug, gameKind } = schema.games;
+        const [match] = await db.select({ id, slug, gameKind }).from(schema.games)
+          .where(and(eq(gameKind, "puzzler"), or(eq(id, key), eq(slug, key))));
+        if (match && await canAccessPuzzler(db, c.get("user")?.id)) {
+          return c.json({ ...match, visibility: "unlisted" });
+        }
+      }
       if (!result) return c.json({ error: "Game not found" }, 404);
       c.header(PROJECTION_HEADER, result.source);
       c.header(DATABASE_STATE_HEADER, result.dbState);
@@ -145,7 +160,8 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       const [game] = await db.select({id:schema.games.id, slug:schema.games.slug, gameKind:schema.games.gameKind,
         status:schema.games.status, seasonId:schema.games.seasonId, config:schema.games.config, hiddenAt:schema.games.hiddenAt})
         .from(schema.games).where(or(eq(schema.games.id,key), eq(schema.games.slug,key)));
-      if (!isViewerGame(game)) return c.json({error:"Game not found"},404);
+      if (!game || !isViewerGame(game) || !isOrdinaryGameKind(game.gameKind)) return c.json({error:"Game not found"},404);
+      const portraitGame = { ...game!, gameKind: game!.gameKind };
       return await withPublicArtworkCapacity(async () => {
       const cast = ((await readEpisodeCast(db, [game!])).get(game!.id) ?? []).slice(0, 4);
       const player = cast.find(p => p.id === playerId);
@@ -180,7 +196,7 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
                 } else if (freshPlayer.avatarUrl) {
                   return null;
                 }
-              } else if (await readGameCardCutout(tx, game!, freshPlayer.id)) {
+              } else if (await readGameCardCutout(tx, portraitGame, freshPlayer.id)) {
                 return null;
               }
               return { ...existing, [portraitKey]: null };

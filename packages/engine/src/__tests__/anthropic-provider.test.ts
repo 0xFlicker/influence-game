@@ -70,6 +70,36 @@ describe("native Anthropic", () => {
     expect(JSON.parse(outcome.text!)).toEqual({ target: "a", priority: 50, text: null });
   });
 
+  test("replays the exact signed assistant turn with the matching Anthropic route", () => {
+    const adapter = new AnthropicProviderAdapter(new Anthropic({ apiKey: "fixture" }));
+    const initial = adapter.compile(invocation, runtime).body as { messages: unknown[] };
+    const blocks = [{ type: "thinking" as const, thinking: "", signature: "opaque-signed-fixture" },
+      { type: "text" as const, text: '{"target":"a","priority":50,"text":""}' }];
+    const continued: ModelInvocation = { ...invocation, messages: [...invocation.messages,
+      { role: "assistant", content: '{"target":"a","priority":50,"text":null}',
+        continuation: { transport: "anthropic.messages", model: runtime.modelId, blocks } },
+      { role: "user", content: "Check result." },
+    ] };
+    const next = adapter.compile(continued, runtime).body as { messages: unknown[] };
+    expect(next.messages.slice(0, initial.messages.length)).toEqual(initial.messages);
+    expect(next.messages.at(-2)).toEqual({ role: "assistant", content: blocks });
+    const other = adapter.compile(continued, { ...runtime, modelId: "claude-sonnet-5-5" }).body as { messages: unknown[] };
+    expect(other.messages.at(-2)).toEqual({ role: "assistant", content: continued.messages.at(-2)?.content });
+  });
+
+  test("host-bound grammar lowering still rejects malformed native values after decoding", () => {
+    const original = { type: "object", properties: { sentence: { type: "string", minLength: 1, maxLength: 320 },
+      offset: { type: "integer", minimum: 5, maximum: 512 }, digest: { type: "string", pattern: "^sha256:[a-f0-9]{64}$" } },
+      required: ["sentence", "offset", "digest"], additionalProperties: false };
+    const codec = compileAnthropicOutputSchema(original, "host-validated");
+    const valid = { sentence: "Hello", offset: 5, digest: "sha256:" + "0".repeat(64) };
+    expect(JSON.parse(codec.decode(JSON.stringify(valid)))).toEqual(valid);
+    for (const invalid of [{ ...valid, sentence: "a".repeat(321) }, { ...valid, offset: 513 }, { ...valid, digest: "invalid" }]) {
+      expect(() => codec.decode(JSON.stringify(invalid))).toThrow("original decision schema");
+    }
+    expect(() => codec.decode(JSON.stringify({ ...valid, extra: true }))).toThrow("exact wire schema");
+  });
+
   for (const [reason, kind] of [["refusal", "refusal"], ["max_tokens", "undecodable_structured_output"], ["model_context_window_exceeded", "context_overflow"], ["tool_use", "malformed_output"]] as const) {
     test(`rejects ${reason} while retaining billable usage`, async () => {
       const adapter = new AnthropicProviderAdapter(new Anthropic({ apiKey: "fixture", fetch: async () => new Response(JSON.stringify(response({ stop_reason: reason })), { headers: { "content-type": "application/json" } }) }));

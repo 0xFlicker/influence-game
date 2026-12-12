@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import postgres from "postgres";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { applyMigrationsSerialized, MIGRATION_LOCK_ID, MIGRATION_LOCK_NAMESPACE } from "../db/serialized-migrations.js";
@@ -108,3 +108,79 @@ test("concurrent upgrades preserve existing rows and append exactly one migratio
     expect(upgraded[0]!.upgraded).toBe(true);
   } finally { a.kill(); b.kill(); await Promise.all([a.exited, b.exited]); }
 }), 30000);
+
+for (const history of [
+  { name: "fresh", mainThrough: 180, puzzlerCount: 0, oldFirst: null },
+  { name: "main through 0184", mainThrough: 184, puzzlerCount: 0, oldFirst: null },
+  { name: "main through 0185", mainThrough: 185, puzzlerCount: 0, oldFirst: null },
+  { name: "main through 0192", mainThrough: 192, puzzlerCount: 0, oldFirst: null },
+  { name: "main through 0193", mainThrough: 193, puzzlerCount: 0, oldFirst: null },
+  { name: "Puzzler through original 0207", mainThrough: 192, puzzlerCount: 15, oldFirst: 1797040000001 },
+  { name: "Puzzler through original 0198", mainThrough: 185, puzzlerCount: 13, oldFirst: 1796342400001 },
+  { name: "pre-season Puzzler", mainThrough: 180, puzzlerCount: 6, oldFirst: 1795219200007 },
+  { name: "Puzzler with presentation revisions", mainThrough: 181, puzzlerCount: 8, oldFirst: 1795910400001 },
+  { name: "Puzzler through original 0197", mainThrough: 184, puzzlerCount: 13, oldFirst: 1796256000001 },
+] as const) {
+  test(`Puzzler and main migration histories converge from ${history.name}`, async () => fixture(async f => {
+    process.env.ACCOUNT_EMAIL_HMAC_KEY ??= Buffer.alloc(32, 7).toString("base64");
+    const full = path.resolve(import.meta.dir, "../../drizzle");
+    const journal = JSON.parse(readFileSync(path.join(full, "meta/_journal.json"), "utf8")) as {
+      entries: { idx: number; version: string; when: number; tag: string; breakpoints: boolean }[];
+    };
+    const prefix = journal.entries.filter(entry => entry.idx <= 180);
+    const { mainThrough, puzzlerCount, oldFirst } = history;
+    if (history.name !== "fresh") {
+      const main = journal.entries.slice(181, mainThrough + 1);
+      const puzzler = oldFirst === null ? [] : journal.entries.slice(194, 194 + puzzlerCount).map((entry, i) => {
+        if (oldFirst === 1797040000001) return { ...entry, when: i === 14 ? 1797062400000 : oldFirst + i };
+        return { ...entry, when: i < 6 ? oldFirst + i : i < 8 ? 1796356800000 + i - 6 : 1796558400000 + i - 8 };
+      });
+      const entries = [...prefix, ...main, ...puzzler].map((entry, idx) => ({ ...entry, idx }));
+      writeFileSync(path.join(f.folder, "meta/_journal.json"), JSON.stringify({ ...journal, entries }));
+      for (const { tag } of entries) symlinkSync(path.join(full, tag + ".sql"), path.join(f.folder, tag + ".sql"));
+      await applyMigrationsSerialized(f.url, f.folder);
+    }
+    const oldReceipts = history.name === "fresh" ? [] : await f.observer<{ id: number; hash: string }[]>`
+      SELECT id,hash FROM drizzle.__drizzle_migrations WHERE created_at > ${prefix.at(-1)!.when} ORDER BY id`;
+    if (history.name === "Puzzler through original 0197") {
+      expect(await f.observer`SELECT to_regclass('public.competition_portable_source_lookup')::text AS source,
+        to_regclass('public.game_publications_mutation_xid_idx')::text AS polling`)
+        .toMatchObject([{ source: "competition_portable_source_lookup", polling: null }]);
+    }
+    if (oldFirst !== null) {
+      await f.observer`INSERT INTO users (id) VALUES ('local-operator')`;
+      await f.observer`INSERT INTO competition_package_operations (id,actor_id,fingerprint,stage)
+        VALUES ('existing-build','local-operator','fixture','building')`;
+      const [original] = await f.observer`SELECT hash FROM drizzle.__drizzle_migrations WHERE created_at = ${oldFirst + 5}`;
+      await f.observer`UPDATE drizzle.__drizzle_migrations SET hash='unrecognized' WHERE created_at = ${oldFirst + 5}`;
+      await expect(applyMigrationsSerialized(f.url, full)).rejects.toThrow("Conflicting local Puzzler migration receipt");
+      if (mainThrough < 185) {
+        expect(await f.observer`SELECT to_regclass('public.game_publications_mutation_xid_idx') AS polling`).toMatchObject([{ polling: null }]);
+      }
+      if (mainThrough < 183) {
+        expect(await f.observer`SELECT to_regclass('public.game_memory_index') AS memory`).toMatchObject([{ memory: null }]);
+      }
+      await f.observer`UPDATE drizzle.__drizzle_migrations SET hash=${original!.hash} WHERE created_at = ${oldFirst + 5}`;
+    }
+    await applyMigrationsSerialized(f.url, full);
+    await applyMigrationsSerialized(f.url, full);
+    const expected = journal.entries.slice(prefix.length).map(entry => ({
+      stamp: String(entry.when), hash: createHash("sha256").update(readFileSync(path.join(full, entry.tag + ".sql"))).digest("hex"),
+    }));
+    const applied = await f.observer<{ id: number; stamp: string; hash: string }[]>`SELECT id,created_at::text AS stamp,hash FROM drizzle.__drizzle_migrations
+      WHERE created_at > ${prefix.at(-1)!.when}
+      ORDER BY created_at`;
+    expect(applied.map(({ stamp, hash }) => ({ stamp, hash }))).toEqual(expected);
+    expect(await f.observer`SELECT 1 FROM information_schema.columns WHERE table_name='seasons' AND column_name='model_manifest'`).toHaveLength(1);
+    expect(await f.observer`SELECT 1 FROM information_schema.columns WHERE table_name='werewolf_turns' AND column_name='recalled_event_sequences'`).toHaveLength(1);
+    expect(await f.observer`SELECT 1 FROM information_schema.columns WHERE table_name='game_memory_index' AND column_name='embedding'`).toHaveLength(1);
+    expect(await f.observer`SELECT to_regclass('public.game_publications_mutation_xid_idx')::text AS polling`)
+      .toMatchObject([{ polling: "game_publications_mutation_xid_idx" }]);
+    expect(await f.observer`SELECT to_regclass('public.agent_learning_prompt_dismissals')::text AS table_name`)
+      .toMatchObject([{ table_name: "agent_learning_prompt_dismissals" }]);
+    expect(await f.observer`SELECT 1 FROM information_schema.columns WHERE table_name='puzzler_presentation_sources' AND column_name='source_digest'`).toHaveLength(1);
+    expect(await f.observer`SELECT to_regclass('public.puzzler_version_presenters')::text AS table_name`).toMatchObject([{ table_name: "puzzler_version_presenters" }]);
+    for (const receipt of oldReceipts) expect(applied.find(row => row.id === receipt.id)?.hash).toBe(receipt.hash);
+    if (oldFirst !== null) expect(await f.observer`SELECT id FROM competition_package_operations WHERE id='existing-build'`).toHaveLength(1);
+  }), 60_000);
+}

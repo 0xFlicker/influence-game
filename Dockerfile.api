@@ -31,6 +31,12 @@ COPY packages/prompt-lab-protocol/ packages/prompt-lab-protocol/
 COPY packages/web/package.json packages/web/
 
 # Restore workspace-specific node_modules (bun creates symlinks into root .bun cache)
+COPY packages/web/src/ packages/web/src/
+COPY packages/web/tsconfig.json packages/web/
+COPY packages/web/public/fonts/ packages/web/public/fonts/
+COPY packages/web/public/visual/influence/rooms-v1/ packages/web/public/visual/influence/rooms-v1/
+COPY packages/web/public/visual/werewolf/rooms-v1/ packages/web/public/visual/werewolf/rooms-v1/
+COPY --from=deps /app/packages/web/node_modules ./packages/web/node_modules
 COPY --from=deps /app/packages/api/node_modules ./packages/api/node_modules
 COPY --from=deps /app/packages/engine/node_modules ./packages/engine/node_modules
 COPY --from=deps /app/packages/mcp-apps/node_modules ./packages/mcp-apps/node_modules
@@ -38,6 +44,7 @@ COPY --from=deps /app/packages/mcp-apps/node_modules ./packages/mcp-apps/node_mo
 RUN bun run --cwd packages/mcp-apps build
 
 WORKDIR /app/packages/api
+RUN bun src/scripts/prepare-puzzler.ts
 RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcemap=external \
   && bun build src/scripts/backfill-game-watch-state-summaries.ts --target=bun --external sharp --outdir=dist --entry-naming=backfill-game-watch-state-summaries.js --sourcemap=external \
   && bun build src/scripts/backfill-agent-revisions.ts --target=bun --external sharp --outdir=dist --entry-naming=backfill-agent-revisions.js --sourcemap=external \
@@ -52,6 +59,7 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/mint-deployment-control-token.ts --target=bun --external sharp --outdir=dist --entry-naming=mint-deployment-control-token.js --sourcemap=external \
   && bun build src/scripts/check-visual-runtime.ts --target=bun --external sharp --outdir=dist --sourcemap=external \
   && bun build src/scripts/check-audio-runtime.ts --target=bun --outdir=dist --sourcemap=external \
+  && bun build src/scripts/check-puzzler-runtime.ts --target=bun --external sharp --outdir=dist \
   && bun build src/db/public-browse-indexes.ts --target=bun --outdir=dist --entry-naming=public-browse-indexes.js --sourcemap=external \
   && bun build src/db/migrate.ts --target=bun --outdir=dist --entry-naming=migrate.js --sourcemap=external \
   && bun build src/scripts/deploy-migrate.ts --target=bun --outdir=dist --entry-naming=deploy-migrate.js --sourcemap=external \
@@ -75,6 +83,8 @@ LABEL org.opencontainers.image.source=https://github.com/0xFlicker/influence-gam
   com.thehouse.influence.release-control-protocol="1"
 
 COPY --from=build /app/packages/api/dist/ ./dist/
+# Puzzler qualification fingerprints the trusted checker in both API and worker processes.
+COPY --from=build /app/packages/api/src/services/competitions/qualification/fixtures.ts /app/packages/api/src/services/competitions/qualification/fixture-runner.ts ./dist/
 COPY --from=build /app/packages/api/drizzle/ ./drizzle/
 COPY --from=build /app/packages/api/package.json ./
 COPY --from=deps /sharp-runtime/ ./node_modules/
@@ -85,6 +95,7 @@ ENV WEREWOLF_ASSET_DIR=/app/assets/werewolf
 # Provider-free: decode every bundled default and exercise the native image library.
 RUN bun dist/check-visual-runtime.js
 RUN bun dist/check-audio-runtime.js
+RUN bun dist/check-puzzler-runtime.js
 
 COPY deployment/render-execution.json /app/deployment/render-execution.json
 ENV INFLUENCE_RENDER_CONFIG_PACKAGED=1

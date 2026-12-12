@@ -1,7 +1,8 @@
 import { actorProviderManifest, modelRateCard, withLocalTaskBudget, isFlexCapacityFailure, isProviderAvailabilityFailure } from "@influence/engine";
-import { storeJson, Hydrated, loadPayloads, storeFields } from "./payload-storage.js";
+import { storeJson, readJson, Hydrated, loadPayloads, storeFields } from "./payload-storage.js";
 import { providerImageStorage } from "./provider-images.js";
 import { assertWerewolfProviderTurn } from "./werewolf-games.js";
+import { consumesPuzzlerCorrection, PUZZLER_OUTPUT_ATTEMPTS } from "./puzzler/provider-policy.js";
 import { ProviderJournalEntryExhaustedError, retrospectiveAttemptsPerModel } from "@influence/engine";
 import { and, eq, getTableColumns, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { createHash, randomUUID } from "crypto";
@@ -23,6 +24,9 @@ import type {
   ProviderAttemptRecord,
   ProviderExecutionHooks,
   ProviderLogicalCallCoordinate,
+  ProviderCapturedResponse,
+  ProviderPendingValidation,
+  ProviderCandidateValidation,
 } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
@@ -45,7 +49,7 @@ import {
   recordProviderHealthOutcomeInTransaction,
 } from "./provider-health.js";
 
-type AttemptRow = typeof schema.providerCallAttempts.$inferSelect;
+type AttemptRow = Hydrated<typeof schema.providerCallAttempts.$inferSelect>;
 // Gameplay recovery must not fetch private production documents.
 const { audioDelivery: _audioDelivery, ...logicalCallColumns } = getTableColumns(schema.providerLogicalCalls);
 type LogicalCallRow = Hydrated<Omit<typeof schema.providerLogicalCalls.$inferSelect, "audioDelivery">>;
@@ -82,6 +86,8 @@ export interface CreateApiProviderExecutionHooksOptions {
   gameId: string;
   ownerEpoch: string;
   episodeLease?: { revision: number };
+  /** Retain paid output across the separate package validation step. */
+  captureBeforeValidation?: boolean;
   evidenceStorage?: PrivateTraceStorageAdapter;
   projectSpend?: (
     db: DrizzleDB,
@@ -228,6 +234,17 @@ async function assertDurableTurnSubcall(
 ): Promise<void> {
   coordinate = providerActionCoordinate(coordinate);
   await assertWerewolfProviderTurn(tx, options.gameId, coordinate);
+  if (coordinate.semantic.kind === "puzzler_action") {
+    const semantic = coordinate.semantic;
+    const [match] = await tx.select().from(schema.puzzlerMatches).where(eq(schema.puzzlerMatches.gameId, options.gameId));
+    const [turn] = await tx.select().from(schema.puzzlerTurns).where(and(eq(schema.puzzlerTurns.gameId, options.gameId), eq(schema.puzzlerTurns.slot, semantic.slot)));
+    if (!match || match.status !== "running" || match.versionDigest !== semantic.packageDigest || !turn || turn.baseHead !== match.head || turn.status === "accepted") throw new Error("Puzzler provider turn is not pending");
+    const plan = await readJson(turn.plan) as import("./puzzler/package-runtime").PackageDecisionPlan;
+    if (sha256StableJson(plan) !== turn.inputHash || turn.inputHash !== semantic.inputHash || plan.queryCount !== semantic.subcallOrdinal
+      || coordinate.actor.role !== "player" || coordinate.actor.id !== plan.actorId || coordinate.action !== "puzzler." + plan.kind) throw new Error("Puzzler provider coordinate differs from frozen decision");
+    if (coordinate.durableTurn) throw new Error("Puzzler packages use their own durable turn authority");
+    return;
+  }
   const binding = coordinate.durableTurn;
   if (!binding) return;
   const turn = (await loadPayloads(tx.select({
@@ -420,6 +437,12 @@ async function allocateAttemptOrdinal(
       !== stableJson(logicalCallIdentity(coordinate, options.gameId))) {
       throw new Error("Provider logical call id has conflicting immutable identity");
     }
+    if (options.captureBeforeValidation) {
+      const [pending] = await tx.select({ id: schema.providerCallAttempts.id }).from(schema.providerCallAttempts).where(and(
+        eq(schema.providerCallAttempts.logicalCallId, callId), inArray(schema.providerCallAttempts.status, ["response_captured", "pending_validation"]),
+      )).limit(1);
+      if (pending) throw new Error("Captured provider response must be validated before another dispatch");
+    }
 
     const indeterminateAttempts = await tx.update(schema.providerCallAttempts).set({
       status: "indeterminate",
@@ -467,6 +490,22 @@ async function contextRecoveryAt(tx: Parameters<Parameters<DrizzleDB["transactio
   return resume?.logicalCallId === logicalCallId(providerActionCoordinate(coordinate), options) ? resume.resumedAt : undefined;
 }
 
+/** Dispatch hasn't been invoked. Keep the allocated ordinal, release only our untouched reservation. */
+async function releaseUndispatched(db: DrizzleDB, options: CreateApiProviderExecutionHooksOptions, intent: ProviderAttemptIntent) {
+  assertCoordinate(intent, options);
+  const attempts = schema.providerCallAttempts;
+  const id = attemptJournalId(logicalCallId(intent.coordinate, options), intent.attemptOrdinal);
+  const [released] = await db.delete(attempts).where(and(
+    eq(attempts.id, id), eq(attempts.ownerEpoch, options.ownerEpoch), eq(attempts.status, "reserved"),
+    eq(attempts.transportAttemptId, intent.attemptId), eq(attempts.reservationHash, reservationHash(intent)),
+  )).returning({ id: attempts.id });
+  if (!released) throw new Error("Undispatched provider reservation changed during cancellation");
+}
+
+function consumesAttempt(row: { status: string; outcome: string | null }, puzzler: boolean): boolean {
+  return (puzzler && row.status === "indeterminate") || (row.outcome !== null && !isProviderAvailabilityFailure(row.outcome));
+}
+
 async function reserveAttempt(
   db: DrizzleDB,
   options: CreateApiProviderExecutionHooksOptions,
@@ -480,6 +519,19 @@ async function reserveAttempt(
   await db.transaction(async (tx) => {
     await assertActiveOwner(tx, options);
     await assertDurableTurnSubcall(tx, options, intent.coordinate, "dispatch");
+    const semantic = providerActionCoordinate(intent.coordinate).semantic;
+    if (semantic.kind === "puzzler_action" && intent.coordinate.semantic.kind === "puzzler_action") {
+      const calls = schema.providerLogicalCalls;
+      const attempts = schema.providerCallAttempts;
+      const previous = await tx.select({ status: attempts.status, outcome: attempts.outcomeKind }).from(attempts).innerJoin(calls, eq(calls.id, attempts.logicalCallId))
+        .where(and(eq(attempts.gameId, options.gameId), inArray(attempts.status, ["terminal", "indeterminate"]),
+          sql`${calls.semanticCoordinate}->>'kind' = 'puzzler_action'`, sql`${calls.semanticCoordinate}->>'slot' = ${semantic.slot}`));
+      // Lost or cancelled dispatches spend an attempt even when no provider usage was returned.
+      const spent = previous.filter(row => row.status === "indeterminate" || row.outcome === "cancellation" || consumesPuzzlerCorrection(row.outcome));
+      if (spent.length >= PUZZLER_OUTPUT_ATTEMPTS) {
+        throw new ProviderJournalEntryExhaustedError(intent.preparedRequest.catalogId!);
+      }
+    }
     if (intent.context || intent.coordinate.semantic.kind === "context_compaction") {
       const identity = intent.context;
       const limit = identity?.maxAttempts ?? 2;
@@ -488,17 +540,26 @@ async function reserveAttempt(
       ))) throw new Error("Invalid context attempt policy");
       const recoveredAt = await contextRecoveryAt(tx, options, intent.coordinate);
       const previous = await tx.select({ startedAt: schema.providerCallAttempts.startedAt, sourceHash: schema.providerCallAttempts.contextSourceHash,
-        revision: schema.providerCallAttempts.contextRevision, outcome: schema.providerCallAttempts.outcomeKind,
+        revision: schema.providerCallAttempts.contextRevision, outcome: schema.providerCallAttempts.outcomeKind, status: schema.providerCallAttempts.status,
         catalogId: schema.providerCallAttempts.catalogId }).from(schema.providerCallAttempts)
         .where(eq(schema.providerCallAttempts.logicalCallId, callId));
       if (identity && previous.some(row => row.sourceHash && row.sourceHash !== identity.sourceHash)) throw new Error("Context source identity conflict");
-      const matching = previous.filter(row => row.outcome !== null && !isProviderAvailabilityFailure(row.outcome) && (!recoveredAt || row.startedAt >= recoveredAt) && row.catalogId === intent.preparedRequest.catalogId && (row.revision ?? 0) === (identity?.revision ?? 0));
+      const matching = previous.filter(row => consumesAttempt(row, semantic.kind === "puzzler_action")
+        && (!recoveredAt || row.startedAt >= recoveredAt) && row.catalogId === intent.preparedRequest.catalogId && (row.revision ?? 0) === (identity?.revision ?? 0));
       if (matching.length >= limit || matching.some(row => row.outcome === "context_overflow")) {
+        throw new ProviderJournalEntryExhaustedError(intent.preparedRequest.catalogId!);
+      }
+    } else if (semantic.kind === "puzzler_action") {
+      // Even an opening context with no history has a durable output retry ceiling.
+      const limit = PUZZLER_OUTPUT_ATTEMPTS;
+      const previous = await tx.select({ status: schema.providerCallAttempts.status, outcome: schema.providerCallAttempts.outcomeKind }).from(schema.providerCallAttempts)
+        .where(and(eq(schema.providerCallAttempts.logicalCallId, callId), eq(schema.providerCallAttempts.catalogId, intent.preparedRequest.catalogId!)));
+      if (previous.filter(row => consumesAttempt(row, true)).length >= limit) {
         throw new ProviderJournalEntryExhaustedError(intent.preparedRequest.catalogId!);
       }
     } else if (intent.coordinate.action === "retrospective-statement") {
       const [game] = await tx.select({ config: schema.games.config, gameKind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, options.gameId));
-      if (!game || !intent.preparedRequest.catalogId) throw new Error("Retrospective dispatch requires its sealed model identity");
+      if (!game || game.gameKind === "puzzler" || !intent.preparedRequest.catalogId) throw new Error("Retrospective dispatch requires its supported game and sealed model identity");
       const resume = (JSON.parse(game.config) as { retrospectiveResume?: { logicalCallId?: string | null; retryAfterAttemptOrdinal?: number } }).retrospectiveResume;
       const floor = resume?.logicalCallId === callId ? resume.retryAfterAttemptOrdinal ?? 0 : 0;
       const previous = await tx.select({ ordinal: schema.providerCallAttempts.attemptOrdinal, outcome: schema.providerCallAttempts.outcomeKind, disposition: schema.providerCallAttempts.disposition })
@@ -666,6 +727,77 @@ async function readLengthFeedback(
   return undefined;
 }
 
+async function captureResponse(
+  db: DrizzleDB, options: CreateApiProviderExecutionHooksOptions, capture: ProviderCapturedResponse,
+): Promise<void> {
+  assertCoordinate(capture.record, options);
+  const callId = logicalCallId(capture.record.coordinate, options);
+  const id = attemptJournalId(callId, capture.record.attemptOrdinal);
+  const captureHash = sha256StableJson(capture);
+  const reference = await storeJson(capture);
+  const saved = await db.transaction(async tx => {
+    const [existing] = await loadPayloads(tx.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.id, id)).for("update"));
+    if (!existing || existing.ownerEpoch !== options.ownerEpoch || existing.reservationHash !== reservationHash(capture.record)) throw new Error("Provider response does not match its reserved dispatch");
+    if (existing.responseCaptureHash !== null) {
+      if (existing.responseCaptureHash !== captureHash) throw new Error("Provider response capture is immutable");
+      return existing;
+    }
+    if (existing.status !== "reserved" && existing.status !== "indeterminate") throw new Error("Provider attempt cannot capture another response");
+    const [updated] = await loadPayloads(tx.update(schema.providerCallAttempts).set({
+      status: "response_captured", responseCapture: reference, responseCaptureHash: captureHash,
+      responseCapturedAt: new Date().toISOString(), completedAt: capture.record.completedAt,
+      latencyMs: capture.record.latencyMs, accounting: capture.record.accounting, providerRequestId: capture.record.requestId,
+      spendProjectionState: "pending", updatedAt: new Date().toISOString(),
+    }).where(eq(schema.providerCallAttempts.id, id)).returning());
+    return updated!;
+  });
+  const [call] = await loadPayloads(db.select(logicalCallColumns).from(schema.providerLogicalCalls).where(eq(schema.providerLogicalCalls.id, callId)));
+  if (!call || !await projectAttemptSpend(db, saved, call, options.projectSpend ?? defaultProjectSpend)) throw new Error("Captured provider response spend could not be persisted");
+}
+
+async function readPendingValidation(
+  db: DrizzleDB, options: CreateApiProviderExecutionHooksOptions, coordinate: ProviderLogicalCallCoordinate,
+): Promise<ProviderPendingValidation | undefined> {
+  assertCoordinate({ coordinate }, options);
+  return db.transaction(async tx => {
+    await assertActiveOwner(tx, options);
+    await assertDurableTurnSubcall(tx, options, coordinate, "replay");
+    const rows = await loadPayloads(tx.select().from(schema.providerCallAttempts).where(and(
+      eq(schema.providerCallAttempts.logicalCallId, logicalCallId(coordinate, options)),
+      inArray(schema.providerCallAttempts.status, ["response_captured", "pending_validation"]),
+    )).for("update"));
+    if (!rows.length) return undefined;
+    if (rows.length !== 1) throw new Error("Multiple captured responses require operator inspection before validation");
+    const row = rows[0]!;
+    const capture = row.responseCapture;
+    if (!capture || row.responseCaptureHash !== sha256StableJson(capture) || row.reservationHash !== reservationHash(capture.record)
+      || stableJson(logicalCallIdentity(capture.record.coordinate, options.gameId)) !== stableJson(logicalCallIdentity(coordinate, options.gameId))) throw new Error("Captured provider response failed integrity validation");
+    if (row.decodedCandidate !== null && row.candidateHash !== sha256StableJson(row.decodedCandidate)) throw new Error("Captured provider candidate failed integrity validation");
+    const claimId = randomUUID();
+    await tx.update(schema.providerCallAttempts).set({ validationClaimId: claimId, validationOwnerEpoch: options.ownerEpoch, updatedAt: new Date().toISOString() }).where(eq(schema.providerCallAttempts.id, row.id));
+    return { capture, ...(row.decodedCandidate !== null && { candidate: row.decodedCandidate }), claimId, ownerEpoch: options.ownerEpoch };
+  });
+}
+
+async function captureCandidate(
+  db: DrizzleDB, options: CreateApiProviderExecutionHooksOptions, pending: ProviderPendingValidation, candidate: ProviderCandidateValidation<unknown>,
+): Promise<void> {
+  const record = pending.capture.record;
+  const reference = await storeJson(candidate);
+  const hash = sha256StableJson(candidate);
+  await db.transaction(async tx => {
+    await assertActiveOwner(tx, options);
+    await assertDurableTurnSubcall(tx, options, { ...record.coordinate, ownerEpoch: options.ownerEpoch }, "replay");
+    const id = attemptJournalId(logicalCallId(record.coordinate, options), record.attemptOrdinal);
+    const [row] = await tx.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.id, id)).for("update");
+    if (!row || !["response_captured", "pending_validation"].includes(row.status)
+      || row.validationClaimId !== pending.claimId || row.validationOwnerEpoch !== options.ownerEpoch
+      || row.responseCaptureHash !== sha256StableJson(pending.capture)) throw new Error("Provider validation claim lost");
+    if (row.candidateHash !== null && row.candidateHash !== hash) throw new Error("Captured provider candidate is immutable");
+    await tx.update(schema.providerCallAttempts).set({ status: "pending_validation", decodedCandidate: reference, candidateHash: hash, updatedAt: new Date().toISOString() }).where(eq(schema.providerCallAttempts.id, id));
+  });
+}
+
 async function terminalizeAttempt(
   db: DrizzleDB,
   options: CreateApiProviderExecutionHooksOptions,
@@ -675,7 +807,7 @@ async function terminalizeAttempt(
   logicalCall: LogicalCallRow;
   circuit?: { scopeKey: string; revision: number; haltManifest: boolean };
 }> {
-  assertCoordinate(record, options);
+  assertCoordinate({ coordinate: record.validationClaim ? { ...record.coordinate, ownerEpoch: record.validationClaim.ownerEpoch } : record.coordinate }, options);
   const callId = logicalCallId(record.coordinate, options);
   const attemptId = attemptJournalId(callId, record.attemptOrdinal);
   const hash = terminalHash(record);
@@ -692,13 +824,14 @@ async function terminalizeAttempt(
   const evidenceState = "pending";
   const preparedEvidence = prepareProviderAttemptEvidence({
           gameId: options.gameId,
-          ownerEpoch: options.ownerEpoch,
+          ownerEpoch: record.coordinate.ownerEpoch ?? options.ownerEpoch,
           logicalCallId: callId,
           attemptJournalId: attemptId,
           record,
         });
   return db.transaction(async (tx) => {
     await assertActiveOwner(tx, options);
+    if (record.validationClaim) await assertDurableTurnSubcall(tx, options, { ...record.coordinate, ownerEpoch: options.ownerEpoch }, "replay");
     await tx.execute(sql`
       SELECT id
       FROM provider_call_attempts
@@ -713,7 +846,9 @@ async function terminalizeAttempt(
       eq(schema.providerCallAttempts.logicalCallId, schema.providerLogicalCalls.id),
     ).where(eq(schema.providerCallAttempts.id, attemptId))))[0];
     if (!existing) throw new Error("Provider attempt was not reserved");
-    if (existing.attempt.ownerEpoch !== options.ownerEpoch) {
+    const claimed = record.validationClaim;
+    if (claimed ? existing.attempt.validationClaimId !== claimed.id || existing.attempt.validationOwnerEpoch !== options.ownerEpoch
+      || existing.attempt.candidateHash !== claimed.candidateHash : existing.attempt.ownerEpoch !== options.ownerEpoch) {
       throw new Error("Provider attempt belongs to a stale owner epoch");
     }
     if (existing.attempt.status === "terminal") {
@@ -728,7 +863,7 @@ async function terminalizeAttempt(
       });
       return { ...existing, ...(circuit && { circuit }) };
     }
-    if (existing.attempt.status !== "reserved") {
+    if (existing.attempt.status !== (claimed ? "pending_validation" : "reserved")) {
       throw new Error("Provider attempt lost ownership before terminalization");
     }
     if (existing.attempt.reservationHash !== reservationHash(record)) {
@@ -742,7 +877,7 @@ async function terminalizeAttempt(
       throw new Error("Provider logical call already accepted another attempt");
     }
 
-    const rows = await tx.update(schema.providerCallAttempts).set({
+    const rows = await loadPayloads(tx.update(schema.providerCallAttempts).set({
       terminalHash: hash,
       status: "terminal",
       completedAt: record.completedAt,
@@ -759,9 +894,9 @@ async function terminalizeAttempt(
       updatedAt: record.completedAt,
     }).where(and(
       eq(schema.providerCallAttempts.id, attemptId),
-      eq(schema.providerCallAttempts.status, "reserved"),
-      eq(schema.providerCallAttempts.ownerEpoch, options.ownerEpoch),
-    )).returning();
+      eq(schema.providerCallAttempts.status, claimed ? "pending_validation" : "reserved"),
+      claimed ? eq(schema.providerCallAttempts.validationClaimId, claimed.id) : eq(schema.providerCallAttempts.ownerEpoch, options.ownerEpoch),
+    )).returning());
     if (rows.length === 0) {
       throw new Error("Provider attempt terminal update lost its active reservation");
     }
@@ -988,7 +1123,8 @@ async function defaultProjectSpend(
       }),
     });
   }
-  if (attempt.status !== "terminal" || !attempt.completedAt || attempt.latencyMs == null || !attempt.outcomeKind) {
+  const captured = attempt.status === "response_captured" || attempt.status === "pending_validation";
+  if ((!captured && attempt.status !== "terminal") || !attempt.completedAt || attempt.latencyMs == null || (!captured && !attempt.outcomeKind)) {
     throw new Error("Provider attempt is not terminal");
   }
   return recordProviderSpendForAttempt(db, {
@@ -1010,8 +1146,8 @@ async function defaultProjectSpend(
     rateCard: attempt.rateCard,
     completedAt: attempt.completedAt,
     latencyMs: attempt.latencyMs,
-    outcomeKind: attempt.outcomeKind,
-    attemptStatus: "terminal",
+    outcomeKind: captured ? "response_captured" : attempt.outcomeKind!,
+    attemptStatus: captured ? "response_captured" : "terminal",
     providerRequestId: attempt.providerRequestId,
     accounting: attempt.accounting,
   });
@@ -1534,6 +1670,12 @@ export function createApiProviderExecutionHooks(
   options: CreateApiProviderExecutionHooksOptions,
 ): ProviderExecutionHooks {
   return withLocalTaskBudget({
+    ...(options.captureBeforeValidation && {
+      onReleaseUndispatched: intent => releaseUndispatched(db, options, intent),
+      onCaptureResponse: capture => captureResponse(db, options, capture),
+      onReadPending: coordinate => readPendingValidation(db, options, coordinate),
+      onCaptureCandidate: (pending, candidate) => captureCandidate(db, options, pending, candidate),
+    }),
     images: providerImageStorage,
     onResolveOpenAIServiceTier: catalogId => resolveOpenAIServiceTier(db, catalogId),
     onReadLengthFeedback: (coordinate) => readLengthFeedback(db, options, coordinate),
@@ -1604,7 +1746,7 @@ export async function reconcileProviderAttemptSpend(
       eq(schema.providerCallAttempts.logicalCallId, schema.providerLogicalCalls.id),
     )
     .where(and(
-      inArray(schema.providerCallAttempts.status, ["indeterminate", "terminal"]),
+      inArray(schema.providerCallAttempts.status, ["indeterminate", "response_captured", "pending_validation", "terminal"]),
       inArray(schema.providerCallAttempts.spendProjectionState, ["pending", "failed"]),
     ))
     .limit(Math.max(1, Math.min(1_000, Math.floor(limit)))));
