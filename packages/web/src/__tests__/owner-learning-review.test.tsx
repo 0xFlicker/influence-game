@@ -516,6 +516,83 @@ describe("owner learning review", () => {
     expect(html).toContain("Fast Sage Reef · Day 2 Day vote");
     expect(html).toContain("Watch moment ↗");
   });
+
+  test("replaces mutation buttons with live checking state and preserves submitted custom text while automated screening runs", () => {
+    const html = renderReview({
+      ...readyReview(),
+      applyDisposition: "submitted",
+      applySubmissionState: "reviewing",
+      resolution: null,
+      application: {
+        sourceRecommendationIds: ["rec-1"],
+        priorRevisionId: "revision-atlas-01",
+        resultingRevisionId: null,
+        priorStrategyStyle: "Commit early to the first alliance.",
+        resultingStrategyStyle: "Owner custom strategy awaiting moderation.",
+        appliedFieldChanges: {
+          strategyStyle: {
+            before: "Commit early to the first alliance.",
+            after: "Owner custom strategy awaiting moderation.",
+          },
+        },
+        mutationReceipt: {},
+        appliedAt: null,
+      },
+    });
+
+    expect(html).toContain('data-state="submitted"');
+    expect(html).toContain("Checking &amp; applying update");
+    expect(html).toContain("Checking update…");
+    expect(html).toContain("Submitted (customized)");
+    expect(html.replace(/<del[^>]*>.*?<\/del>/g, "").replace(/<[^>]+>/g, "")).toContain(
+      "Owner custom strategy awaiting moderation.",
+    );
+    expect(html).not.toContain("Wait for reciprocal support before locking an alliance.");
+    expect(html).toContain("Go to agent →");
+    expect(html).toContain("reviewSubmitted=1");
+    expect(html).not.toContain("submission=held");
+    expect(html).not.toContain("Customize text");
+    expect(html).not.toContain("Edit suggested strategy");
+    expect(html).not.toContain("Keep current strategy");
+    expect(html).not.toContain("Apply strategy update");
+  });
+
+  test("shows static held moderation state without spinner or false timing copy when screening requires human review", () => {
+    const html = renderReview({
+      ...readyReview(),
+      applyDisposition: "submitted",
+      applySubmissionState: "held",
+      resolution: null,
+      application: {
+        sourceRecommendationIds: ["rec-1"],
+        priorRevisionId: "revision-atlas-01",
+        resultingRevisionId: null,
+        priorStrategyStyle: "Commit early to the first alliance.",
+        resultingStrategyStyle: "Held custom strategy text.",
+        appliedFieldChanges: {
+          strategyStyle: {
+            before: "Commit early to the first alliance.",
+            after: "Held custom strategy text.",
+          },
+        },
+        mutationReceipt: {},
+        appliedAt: null,
+      },
+    });
+
+    expect(html).toContain("Update awaiting moderation review");
+    expect(html).toContain("Needs moderation review");
+    expect(html.replace(/<del[^>]*>.*?<\/del>/g, "").replace(/<[^>]+>/g, "")).toContain(
+      "Held custom strategy text.",
+    );
+    expect(html).not.toContain("Wait for reciprocal support before locking an alliance.");
+    expect(html).toContain("Check moderation status");
+    expect(html).toContain("/dashboard/agents/agent-1/edit");
+    expect(html).toContain("submission=held");
+    expect(html).not.toContain("Checking update…");
+    expect(html).not.toContain("Usually takes a few seconds");
+    expect(html).not.toContain("olm-button-spinner");
+  });
 });
 
 function renderReview(

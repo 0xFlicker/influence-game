@@ -419,18 +419,40 @@ async function markReviewReady(
   return { proposalFingerprint, recommendationIds, after };
 }
 
-test("an exact learning proposal remains submitted until its content is accepted",async()=>{
+test("an exact learning proposal remains submitted until its content is accepted and distinguishes reviewing from held screening",async()=>{
   const {applyOwnedOwnerLearningReview:submit}=await import("../services/owner-learning-apply.js");
+  const {getOwnedOwnerLearningReview,getOwnedOwnerLearningReviewStatus}=await import("../services/owner-learning-read.js");
   const db=await setupTestDB(),fixture=await insertPlayedOwnerLearningAgent(db);
   const reviewId=await startFixtureOwnerLearningReview(db,fixture),ready=await markReviewReady(db,reviewId);
   const result=await submit(db,{ownerUserId:fixture.ownerUserId,reviewId,proposalFingerprint:ready.proposalFingerprint});
   expect(result.receipt.publication).toBe("reviewing");
   expect((await db.select().from(schema.agentLearningReviewApplications))[0]!.appliedAt).toBeNull();
   expect((await db.select().from(schema.agentLearningReviews).where(eq(schema.agentLearningReviews.id,reviewId)))[0]!.resolvedAt).toBeNull();
+
+  const reviewingRead = await getOwnedOwnerLearningReview(db, { ownerUserId: fixture.ownerUserId, reviewId });
+  const reviewingStatus = await getOwnedOwnerLearningReviewStatus(db, { ownerUserId: fixture.ownerUserId, reviewId });
+  expect(reviewingRead.applyDisposition).toBe("submitted");
+  expect(reviewingRead.applySubmissionState).toBe("reviewing");
+  expect(reviewingStatus.applyDisposition).toBe("submitted");
+  expect(reviewingStatus.applySubmissionState).toBe("reviewing");
+
+  await db.update(schema.agentScreenings)
+    .set({ status: "completed", recommendation: "review" })
+    .where(eq(schema.agentScreenings.contentRevisionId, result.receipt.contentRevisionId!));
+  const heldRead = await getOwnedOwnerLearningReview(db, { ownerUserId: fixture.ownerUserId, reviewId });
+  const heldStatus = await getOwnedOwnerLearningReviewStatus(db, { ownerUserId: fixture.ownerUserId, reviewId });
+  expect(heldRead.applyDisposition).toBe("submitted");
+  expect(heldRead.applySubmissionState).toBe("held");
+  expect(heldStatus.applyDisposition).toBe("submitted");
+  expect(heldStatus.applySubmissionState).toBe("held");
+
   await acceptTestAgent(db,fixture.agentProfileId);
   const replay=await submit(db,{ownerUserId:fixture.ownerUserId,reviewId,proposalFingerprint:ready.proposalFingerprint});
   expect(replay.receipt.publication).toBe("published");
   expect((await db.select().from(schema.agentLearningReviewApplications))[0]!.appliedAt).not.toBeNull();
+  const acceptedStatus = await getOwnedOwnerLearningReviewStatus(db, { ownerUserId: fixture.ownerUserId, reviewId });
+  expect(acceptedStatus.applyDisposition).toBe("applied");
+  expect(acceptedStatus.applySubmissionState).toBeNull();
 });
 
 test("supports full_profile multi-field selection and inline overrides", async () => {

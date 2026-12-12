@@ -2086,6 +2086,15 @@
   white-space: nowrap;
 }
 
+.olm-dock-badge-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-color: rgb(var(--olm-signal) / 0.45);
+  background: rgb(var(--olm-signal) / 0.14);
+  color: rgb(246 229 190);
+}
+
 .olm-inline-edit-toggle {
   min-height: 36px;
   padding: 6px 12px;
