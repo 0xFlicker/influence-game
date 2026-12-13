@@ -669,6 +669,7 @@ describe("serverless Aurora database wake middleware", () => {
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {
     const entry = readFileSync(path.resolve(import.meta.dir, "../index.ts"), "utf8");
     expect(entry).toContain("idleTimeout: 60");
+    expect(entry).toContain("allowLongAsyncJob: () => server.timeout(req, 0)");
     expect(entry).toContain("createDatabaseWakeController(db)");
     expect(entry).toContain("databaseWakingResponse(c, error)");
     expect(entry).toContain('app.get("/api/wake-status"');

@@ -63,16 +63,39 @@ export async function previewAudioTrack(db: DrizzleDB, gameId: string) {
   ) as Record<GeminiAudioDeliveryMode, { estimateUsd: number; retryBudgetUsd: number }>;
   const defaultEstimate = estimateAudioLinesUsd(source.lines, voices, defaultMode);
 
+  const clipCountRows = existingRows.length > 0
+    ? await db
+        .select({
+          trackId: clips.trackId,
+          total: sql<number>`count(*)::int`,
+          ready: sql<number>`count(*) filter (where ${clips.activeVersionId} is not null)::int`,
+          generating: sql<number>`count(*) filter (where ${clips.activeVersionId} is null and ${clips.status} = 'generating')::int`,
+          failed: sql<number>`count(*) filter (where ${clips.activeVersionId} is null and ${clips.status} = 'failed')::int`,
+          pending: sql<number>`count(*) filter (where ${clips.activeVersionId} is null and ${clips.status} = 'pending')::int`,
+        })
+        .from(clips)
+        .where(inArray(clips.trackId, existingRows.map(row => row.id)))
+        .groupBy(clips.trackId)
+    : [];
+  const clipCountsByTrackId = new Map(
+    clipCountRows.map(({ trackId, total, ready, pending, generating, failed }) => [
+      trackId,
+      { total, ready, pending, generating, failed },
+    ]),
+  );
+
   const [game] = await db.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, gameId));
   const [owner] = await db.select({ epoch: schema.gameRunOwners.ownerEpoch, reason: schema.gameRunOwners.failureReason }).from(schema.gameRunOwners).where(eq(schema.gameRunOwners.gameId, gameId)).orderBy(desc(schema.gameRunOwners.createdAt)).limit(1);
   const resumeOwnerEpoch = game?.status === "suspended" && owner?.reason === "required_audio_failed" && stored?.mode === "live" && stored.status === "ready" ? owner.epoch : null;
-  const existing = existingRows.map(({ id, status, active, error, reservedCharacters, mode, geminiDeliveryMode, geminiBatchState }) => ({
+  const existing = existingRows.map(({ id, status, active, error, reservedCharacters, mode, geminiDeliveryMode, geminiBatchState, retryAfterAt }) => ({
     id,
     status,
     active,
     error,
     reservedCharacters,
     geminiDeliveryMode,
+    retryAfterAt: retryAfterAt ? retryAfterAt.toISOString() : null,
+    clipCounts: clipCountsByTrackId.get(id) ?? { total: 0, ready: 0, pending: 0, generating: 0, failed: 0 },
     batchState: geminiBatchState
       ? {
           jobName: geminiBatchState.jobName,
@@ -246,7 +269,11 @@ export async function runAudioTrack(
         : undefined,
       options?.ignoreBatchPollSchedule
         ? sql`(${tracks.active} OR ${tracks.mode} = 'backfill')
-          AND (${tracks.status} = 'queued' OR (${tracks.status} = 'running' AND ${tracks.leaseExpiresAt} < now()))`
+          AND (
+            (${tracks.status} = 'queued'
+              AND (${tracks.retryAfterAt} IS NULL OR ${tracks.retryAfterAt} <= now()))
+            OR (${tracks.status} = 'running' AND ${tracks.leaseExpiresAt} < now())
+          )`
         : sql`(${tracks.active} OR ${tracks.mode} = 'backfill')
           AND (
             (${tracks.status} = 'queued'

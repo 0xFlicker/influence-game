@@ -60,12 +60,15 @@ export const productionMediaInputs = {
 
 const status = { status: { const: "ok" }, gameId: id };
 const batchState = object({ jobName: id, state: text, submittedAt: text, lastPolledAt: text, pollCount: integer });
+const clipCounts = object({ total: integer, ready: integer, pending: integer, generating: integer, failed: integer });
 const track = object({
   id,
   status: { enum: ["queued", "running", "ready", "failed"] },
   active: bool,
   retryable: bool,
   geminiDeliveryMode,
+  clipCounts,
+  error: nullable(text),
   batchState: nullable(batchState),
 });
 const modeEstimate = object({ estimateUsd: amount, retryBudgetUsd: amount });
@@ -142,7 +145,9 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
       const { source, previewHash, characters, hasGeminiClips, estimateUsd, retryBudgetUsd, estimatesByMode, existing, voices } = await previewAudioTrack(db, gameId);
       return result({ ...ok, previewHash, clipCount: source.lines.length, characters, hasGeminiClips, estimateUsd, retryBudgetUsd, estimatesByMode,
         voices: Object.fromEntries(Object.entries(voices).map(([speakerId, voice]) => [speakerId, voice.voiceId])),
-        tracks: existing.map(({ id, status, active, retryable, geminiDeliveryMode: mode, batchState: batch }) => ({ id, status, active, retryable, geminiDeliveryMode: mode, batchState: batch })) });
+        tracks: existing.map(({ id, status, active, retryable, geminiDeliveryMode: mode, clipCounts: counts, error: trackError, batchState: batch }) => ({
+          id, status, active, retryable, geminiDeliveryMode: mode, clipCounts: counts, error: trackError, batchState: batch,
+        })) });
     }
     if (name === "generate_production_audio") {
       if (args.action === "generate") {
