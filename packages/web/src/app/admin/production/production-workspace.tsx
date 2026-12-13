@@ -19,6 +19,7 @@ import {decodeProductionReview,type ProductionReview} from "@influence/engine/pr
 import { ApiError, apiFetch, resolveApiUrl } from "@/lib/api";
 import { usePermissions } from "@/hooks/use-permissions";
 import { loadProductionStudioSource, prepareProductionAssets, prepareProductionAudio, productionGameRoot, productionLibraryFilters, type LoadedProductionSource, type MomentAnnotation, type ProductionLibraryGame } from "@/lib/production-studio";
+import { usePublicMediaDelivery } from "@/lib/public-media-delivery-context";
 import type { CachedAsset } from "@/lib/replay-export/assets";
 import { compilePresentation } from "@/lib/replay-export/presentation";
 import { parseTimingProfile } from "@/lib/replay-export/timing";
@@ -110,7 +111,7 @@ function GameWorkspace({game,review}: {game: ProductionLibraryGame;review?:Produ
 }
 
 function MomentWorkspace({game, audience, thinking, review, readScopeGeneration, identity, scopeControls, gameContent}: {review?:ProductionReview;game: ProductionLibraryGame; audience: "public" | "mystery" | "omniscient"; thinking: boolean; readScopeGeneration: () => number; identity: ReactNode; scopeControls: ReactNode; gameContent: GamePanelContent}) {
-  const params = useSearchParams(), router = useRouter(), session = useAdminSession(), client = useQueryClient();
+  const params = useSearchParams(), router = useRouter(), session = useAdminSession(), client = useQueryClient(), publicDelivery = usePublicMediaDelivery();
   // Load the complete authorized catalog once. Thinking visibility selects
   // from that pin; it must not request newer history or published visuals.
   const sourceThinking = review?.thinking ?? audience !== "mystery";
@@ -202,11 +203,11 @@ function MomentWorkspace({game, audience, thinking, review, readScopeGeneration,
   const stableSelectedIds = useMemo(() => JSON.parse(selectedKey) as string[], [selectedKey]);
   const playableIds = useMemo(() => view === "source" ? loaded?.catalog.moments.filter(moment => thinking || moment.kind !== "thinking").map(moment => moment.id) ?? [] : stableSelectedIds, [view, loaded, stableSelectedIds, thinking]);
   const preparationIds = useMemo(() => productionMediaIds(playableIds, stableSelectedIds), [playableIds, stableSelectedIds]);
-  const media = useQuery({queryKey: ["admin", session.scope, `${scope}:media`, loaded?.snapshot.sourceHash, JSON.stringify(preparationIds)], enabled: Boolean(loaded) && !blocked, staleTime: Infinity, retry: false, refetchOnWindowFocus: false, queryFn: ({signal}) => {
+  const media = useQuery({queryKey: ["admin", session.scope, `${scope}:media`, loaded?.snapshot.sourceHash, JSON.stringify(preparationIds), JSON.stringify(publicDelivery ?? null)], enabled: Boolean(loaded) && !blocked, staleTime: Infinity, retry: false, refetchOnWindowFocus: false, queryFn: ({signal}) => {
     const hash = loaded!.snapshot.sourceHash;
     let cache = assetCaches.current.get(hash);
     if (!cache) {cache = {assets: new Map(), urls: new Map()}; assetCaches.current.set(hash, cache);}
-    return prepareProductionAssets(loaded!.presentation.filter(moment => preparationIds.includes(moment.id)).flatMap(moment => moment.segments), signal, cache.assets, {read: (url, abort) => session.readMedia(url, abort), urls: cache.urls});
+    return prepareProductionAssets(loaded!.presentation.filter(moment => preparationIds.includes(moment.id)).flatMap(moment => moment.segments), signal, cache.assets, {read: (url, abort) => session.readMedia(url, abort), urls: cache.urls}, publicDelivery);
   }});
   const readyPresentation = useMemo(() => {
     if (!loaded || !media.data) return null;

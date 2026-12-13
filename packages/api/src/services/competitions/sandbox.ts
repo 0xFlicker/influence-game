@@ -65,17 +65,35 @@ async function invokeGuest(input: RuntimeInvocation, request: RequestEnvelope, b
   const contract = manifest.contracts[input.operation];
   // Guest exceptions may mention hidden information. The host supplies all
   // correlation fields and error text, then validates the full response.
-  const text = await evaluatePlugin(bundle, `
-    const op = plugin.operations[input.operation];
-    if (plugin.role !== input.role || sdk.default["competitions/schemas"].canonicalDigest({
-      inputSchema: op.inputSchema, outputSchema: op.outputSchema
-    }) !== input.contract) throw Error("Unexpected contract");
-    try { return { ok: true, output: await op.run(input.body) }; }
-    catch (error) {
-      return { ok: false, code: error instanceof Error ? error.code : null };
-    }`, { role, operation: input.operation, body: request.body, contract: canonicalDigest(contract) }, input.timeoutMs);
+  let text: string;
+  try {
+    text = await evaluatePlugin(bundle, `
+      const op = plugin.operations[input.operation];
+      if (plugin.role !== input.role || sdk.default["competitions/schemas"].canonicalDigest({
+        inputSchema: op.inputSchema, outputSchema: op.outputSchema
+      }) !== input.contract) throw Error("Unexpected contract");
+      try { return { ok: true, output: await op.run(input.body) }; }
+      catch (error) {
+        return {
+          ok: false,
+          code: error instanceof Error ? error.code : null,
+          name: error instanceof Error ? String(error.name).slice(0, 120) : null,
+          message: error instanceof Error ? String(error.message).slice(0, 1000) : String(error).slice(0, 1000),
+          stack: error instanceof Error && typeof error.stack === "string" ? error.stack.slice(0, 1500) : null,
+        };
+      }`, { role, operation: input.operation, body: request.body, contract: canonicalDigest(contract) }, input.timeoutMs);
+  } catch (error) {
+    if (error instanceof SandboxPackageError) {
+      throw new SandboxPackageError(error.message, {
+        cause: error.cause,
+        privateDiagnostics: { operation: input.operation, role, ...error.privateDiagnostics },
+      });
+    }
+    throw error;
+  }
   const correlation = { protocolVersion: 1, requestId: request.requestId, packageDigest: digest, inputDigest: request.inputDigest };
   let response: ResponseEnvelope;
+  let guestDetail: Record<string, unknown> | undefined;
   try {
     const value = JSON.parse(text);
     if (value.ok === true && Object.keys(value).sort().join() === "ok,output") {
@@ -83,9 +101,25 @@ async function invokeGuest(input: RuntimeInvocation, request: RequestEnvelope, b
     } else if (value.ok === false && (value.code === "invalid_action" || value.code === "invalid_query")) {
       const message = value.code === "invalid_action" ? "Action is not legal in this decision" : "Query is not legal for this audience";
       response = parseResponse(JSON.stringify({ ...correlation, ok: false, error: { code: value.code, message } }), request, contract);
-    } else throw new Error("Invalid result");
-  } catch {
-    throw new SandboxPackageError("Competition package failed its runtime contract");
+    } else {
+      guestDetail = {
+        guestOk: value?.ok ?? null,
+        ...(value?.code != null ? { guestCode: value.code } : {}),
+        ...(typeof value?.name === "string" ? { guestErrorName: value.name } : {}),
+        ...(typeof value?.message === "string" ? { guestErrorMessage: value.message } : {}),
+        ...(typeof value?.stack === "string" ? { guestErrorStack: value.stack } : {}),
+      };
+      throw new Error("Invalid result");
+    }
+  } catch (error) {
+    throw new SandboxPackageError("Competition package failed its runtime contract", {
+      privateDiagnostics: {
+        operation: input.operation,
+        role,
+        ...(guestDetail ?? {}),
+        contractError: error instanceof Error ? error.message.slice(0, 1000) : String(error).slice(0, 1000),
+      },
+    });
   }
   if (!response.ok) throw new CompetitionRuntimeError(response.error.code, response.error.message);
   return { output: response.output, stderr: "", request, response };

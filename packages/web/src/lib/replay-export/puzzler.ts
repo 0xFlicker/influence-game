@@ -9,6 +9,7 @@ import type { PuzzlerSource } from "../puzzler-api";
 import type { PuzzlerRenderer } from "../../components/games/puzzler/load-renderer";
 import type { PuzzlerRenderInput } from "../../remotion/house-replay";
 import { readPuzzlerSourceResponse } from "@influence/engine/puzzler/source-read";
+import { resolvePublicMediaUrl } from "../public-media-delivery";
 import { writeHouseStylesheet } from "./house-styles";
 
 export interface PuzzlerSelection { sourceDigest: string; gameId: string; audience: "combined" | "public" | "operator"; selectedIds: string[]; width: number; height: number }
@@ -20,7 +21,7 @@ export async function preparePuzzlerExport(options: { apiOrigin: string; token: 
   if (!options.token) throw new Error("Export requires an authenticated operator session");
   const origin = new URL(options.apiOrigin).origin;
   function request(path: string): Promise<Response> {
-    const url = new URL(path, origin);
+    const url = new URL(resolvePublicMediaUrl(new URL(path, origin).toString()));
     const headers = url.origin === origin ? { Authorization: `Bearer ${options.token}` } : undefined;
     return fetch(url, { headers, redirect: "error" });
   }

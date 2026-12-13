@@ -2,6 +2,8 @@
 import type { ReactNode } from "react";
 import type { CharacterHeadPosition, PortraitCrop } from "@influence/engine/character-portrait";
 import { sceneCameraProgress } from "../../app/games/[slug]/components/visual-scene-layout";
+import { resolvePublicMediaUrl } from "../../lib/public-media-delivery";
+import { usePublicMediaDelivery } from "../../lib/public-media-delivery-context";
 import { HouseSpeechFrame } from "./house-speech-frame";
 
 export interface HouseConversationBox { left: number; top: number; width: number; height: number }
@@ -14,11 +16,13 @@ export interface HousePortraitSource {
 
 /** Frozen image/crop handling shared by the room and game-specific detail shots. */
 export function HousePortrait({ source, body = false }: { source: HousePortraitSource; body?: boolean }) {
+  const delivery = usePublicMediaDelivery();
   const image = body ? source.fullBodyReferenceUrl ?? source.avatarUrl : source.avatarUrl ?? source.portraitCrop?.sourceUrl ?? source.headPosition?.sourceUrl ?? source.fullBodyReferenceUrl;
   const crop = !body && source.portraitCrop?.sourceUrl === image ? source.portraitCrop : null;
   const head = !body && source.headPosition?.sourceUrl === image ? source.headPosition : null;
-  return image ? <div style={{ width: "100%", height: "100%", position: "relative", overflow: "hidden", borderRadius: body ? 0 : "50%" }}>
-    <img src={image} alt="" style={crop ? { position: "absolute", width: `${100 / crop.width}%`, height: `${100 / crop.height}%`, maxWidth: "none", left: `${-100 * crop.x / crop.width}%`, top: `${-100 * crop.y / crop.height}%` }
+  const delivered = image ? resolvePublicMediaUrl(image, delivery) : null;
+  return delivered ? <div style={{ width: "100%", height: "100%", position: "relative", overflow: "hidden", borderRadius: body ? 0 : "50%" }}>
+    <img src={delivered} alt="" style={crop ? { position: "absolute", width: `${100 / crop.width}%`, height: `${100 / crop.height}%`, maxWidth: "none", left: `${-100 * crop.x / crop.width}%`, top: `${-100 * crop.y / crop.height}%` }
       : { width: "100%", height: "100%", objectFit: body ? "contain" : "cover", objectPosition: body ? "center bottom" : head ? `${100 * (head.rect.x + head.rect.width / 2)}% ${100 * (head.rect.y + head.rect.height / 2)}%` : "center" }} />
   </div> : null;
 }

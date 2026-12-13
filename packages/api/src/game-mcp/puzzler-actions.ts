@@ -28,6 +28,7 @@ import {
 } from "../services/competitions/portable-jobs";
 import {
   castChoices,
+  editorDiagnostics,
   editorLibrary,
   editorPreview,
   editorRecording,
@@ -190,6 +191,8 @@ async function perform(db: DrizzleDB, userId: string, name: PuzzlerToolName, arg
       return { status: (await startOperatorPuzzlerMatch(db, gameId, "models", userId)).status };
     case "read_puzzler_results":
       return (await readSceneAcceptedResult(db, gameId)).result;
+    case "read_puzzler_diagnostics":
+      return editorDiagnostics(db, gameId);
     case "release_competition_version":
       return { status: (await releasePortablePackage(db, userId, v.digest, gameId)).status };
     case "list_puzzler_presentation_revisions":
