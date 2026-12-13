@@ -18,12 +18,23 @@ export class SandboxPackageError extends Error {
 export const runtimeDigest = canonicalDigest({ engine: name, version, abi: 1 });
 const memoryLimit = 32 * 1024 * 1024;
 const maxOutput = 8 * 1024 * 1024;
-const maxTimeMs = 2_000;
+const maxTimeMs = 10_000;
 let wasm: Promise<QuickJSWASMModule> | undefined;
 
 async function loadVm() {
   try {
-    return await (wasm ??= newQuickJSWASMModuleFromVariant(variant));
+    return await (wasm ??= newQuickJSWASMModuleFromVariant(variant).then(engine => {
+      // Warm up QuickJS WASM compilation once outside any guest deadline.
+      const warmup = engine.newContext({ intrinsics: { ...DefaultIntrinsics, Date: false } });
+      try {
+        const result = warmup.evalCode("JSON.stringify([1, 2, 3])", "warmup.js", { type: "global" });
+        if (result.error) result.error.dispose();
+        else result.value.dispose();
+      } finally {
+        warmup.dispose();
+      }
+      return engine;
+    }));
   } catch (cause) {
     wasm = undefined;
     throw new SandboxOperationalError("Could not load the Puzzler WebAssembly runtime", { cause });
@@ -63,15 +74,30 @@ function formatGuestDump(value: unknown): string {
 export async function evaluatePlugin(bundle: string, invocation: string, input: unknown = null, timeoutMs = maxTimeMs): Promise<string> {
   const engine = await loadVm();
   const vm = engine.newContext({ intrinsics: { ...DefaultIntrinsics, Date: false } });
-  const deadline = performance.now() + Math.min(timeoutMs || maxTimeMs, maxTimeMs);
+  const startedAt = performance.now();
+  const limitMs = Math.min(timeoutMs || maxTimeMs, maxTimeMs);
+  const deadline = startedAt + limitMs;
+  const bundleBytes = Buffer.byteLength(bundle);
   const expired = () => performance.now() >= deadline;
-  const failure = (kind: string, guestError?: string) => new SandboxPackageError(
+  const failure = (phase: string, kind: string, guestError?: string) => new SandboxPackageError(
     expired()
       ? "Competition exceeded the execution time limit"
       : "Competition failed to return a JSON result within its resource limits",
-    { privateDiagnostics: { kind: expired() ? "timeout" : kind, ...(guestError ? { guestError } : {}) } },
+    {
+      privateDiagnostics: {
+        kind: expired() ? "timeout" : kind,
+        phase,
+        elapsedMs: Math.round(performance.now() - startedAt),
+        timeoutMs: limitMs,
+        bundleBytes,
+        ...(guestError ? { guestError } : {}),
+      },
+    },
   );
   const readError = (handle: Parameters<typeof vm.dump>[0]) => {
+    // Disarm the interrupt handler before dumping error metadata so an already-expired deadline
+    // cannot abort reading the QuickJS stack trace.
+    vm.runtime.removeInterruptHandler();
     try { return formatGuestDump(vm.dump(handle)); }
     catch { return undefined; }
     finally { handle.dispose(); }
@@ -91,7 +117,7 @@ ${bundle}
 })()`;
     const run = vm.evalCode(script, "plugin.js", { type: "global" });
     if (run.error) {
-      throw failure("eval_error", readError(run.error));
+      throw failure("eval_code", "eval_error", readError(run.error));
     }
     try {
       // Guest promises may finish via microtasks. Never wait on host events or
@@ -99,21 +125,27 @@ ${bundle}
       while (vm.runtime.hasPendingJob() && !expired()) {
         const jobs = vm.runtime.executePendingJobs(32);
         if (jobs.error) {
-          throw failure("job_error", readError(jobs.error));
+          throw failure("pending_jobs", "job_error", readError(jobs.error));
         }
       }
-      if (expired()) throw failure("timeout");
+      if (expired()) {
+        const state = vm.getPromiseState(run.value);
+        let guestError: string | undefined;
+        if (state.type === "rejected") guestError = readError(state.error);
+        else if (state.type === "fulfilled" && !state.notAPromise) state.value.dispose();
+        throw failure("post_eval", "timeout", guestError);
+      }
       const state = vm.getPromiseState(run.value);
-      if (state.type === "pending") throw failure("promise_pending");
+      if (state.type === "pending") throw failure("promise_state", "promise_pending");
       if (state.type === "rejected") {
-        throw failure("promise_rejected", readError(state.error));
+        throw failure("promise_state", "promise_rejected", readError(state.error));
       }
       try {
-        if (vm.typeof(state.value) !== "string") throw failure("non_string_output");
+        if (vm.typeof(state.value) !== "string") throw failure("output_decode", "non_string_output");
         const text = vm.getString(state.value);
         if (Buffer.byteLength(text) > maxOutput) {
           throw new SandboxPackageError("Competition exceeded the result size limit", {
-            privateDiagnostics: { kind: "output_limit", byteLength: Buffer.byteLength(text), maxOutput },
+            privateDiagnostics: { kind: "output_limit", phase: "output_decode", byteLength: Buffer.byteLength(text), maxOutput, bundleBytes },
           });
         }
         return text;
