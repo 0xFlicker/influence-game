@@ -223,11 +223,11 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(selectedHtml).not.toContain('aria-label="Result players"');
   });
 
-  it("renders outgoing + incoming layers mid-dissolve for cross-dissolving phases", () => {
+  it("renders outgoing + incoming layers mid-dissolve without resurrecting outgoing speech bubbles", () => {
     const p1 = { id: "p1", name: "Lyra", persona: "", fullBodyReferenceUrl: "/a.webp" };
     const p2 = { id: "p2", name: "Rex", persona: "", fullBodyReferenceUrl: "/b.webp" };
-    const intro1: VisualPresentationBeat = { kind: "portrait", purpose: "Introduction", player: p1, speech: { id: "1", playerId: "p1", speaker: "Lyra", text: "Hello." } };
-    const intro2: VisualPresentationBeat = { kind: "portrait", purpose: "Introduction", player: p2, speech: { id: "2", playerId: "p2", speaker: "Rex", text: "Hi." } };
+    const intro1: VisualPresentationBeat = { kind: "portrait", purpose: "Introduction", player: p1, speech: { id: "1", playerId: "p1", speaker: "Lyra", text: "LYRA_PRIOR_INTRO_MUST_NOT_REAPPEAR" } };
+    const intro2: VisualPresentationBeat = { kind: "portrait", purpose: "Introduction", player: p2, speech: { id: "2", playerId: "p2", speaker: "Rex", text: "REX_NEXT_INTRO" } };
 
     const midHtml = renderToString(
       <VisualPresentationFrame beat={intro2} previousBeat={intro1} rooms={[]} elapsedMs={225} />,
@@ -235,11 +235,26 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(midHtml).toContain("data-stage-dissolve");
     expect(midHtml).toContain("data-stage-dissolve-outgoing");
     expect(midHtml).toContain("data-stage-dissolve-incoming");
+    // Outgoing portrait stays settled underneath while outgoing speech stays gone (never resurrects).
+    expect(midHtml).toContain('alt="Lyra"');
+    expect(midHtml).toContain('alt="Rex"');
+    expect(midHtml).not.toContain("LYRA_PRIOR_INTRO_MUST_NOT_REAPPEAR");
+    expect(midHtml).not.toContain("data-speech-bubble");
+
+    // Same guarantee when dissolving between Mingle rooms.
+    const room1: VisualPresentationBeat = { kind: "portrait-room", roomNumber: 1, participants: [p1, p2], speech: { id: "3", playerId: "p1", speaker: "Lyra", text: "ROOM1_EXITED_SPEECH" } };
+    const room2: VisualPresentationBeat = { kind: "portrait-room", roomNumber: 2, participants: [p1, p2], speech: { id: "4", playerId: "p2", speaker: "Rex", text: "ROOM2_NEXT_SPEECH" } };
+    const roomDissolveHtml = renderToString(
+      <VisualPresentationFrame beat={room2} previousBeat={room1} rooms={[]} elapsedMs={225} />,
+    );
+    expect(roomDissolveHtml).toContain("data-stage-dissolve-outgoing");
+    expect(roomDissolveHtml).not.toContain("ROOM1_EXITED_SPEECH");
 
     const settledHtml = renderToString(
       <VisualPresentationFrame beat={intro2} previousBeat={intro1} rooms={[]} elapsedMs={STAGE_DISSOLVE_MS} />,
     );
     expect(settledHtml).not.toContain("data-stage-dissolve-outgoing");
+    expect(settledHtml).not.toContain("data-stage-dissolve=");
   });
 
   it("handles undefined Werewolf cues cleanly", () => {

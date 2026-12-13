@@ -635,3 +635,45 @@ duplicated backdrops:
 
 Existing prepared Studio bundles and MP4s do not auto-update and must be
 re-prepared and re-encoded to adopt the floor-grounded framing.
+
+## Centered solo introductions, clean cross-dissolves, and layered thinking zoom
+
+Solo full-body stages (`SoloPresentation` for Influence and Werewolf Introductions,
+ballots, decisions, farewells, and retrospectives) and all thinking camera zooms
+share one parity contract across live/replay viewer, Studio Source, Studio
+Selected cut, and Remotion video export:
+
+- **Centered speaker with head-anchored speech caret (`layoutSoloPresentation`):**
+  Full-body solo speakers stand horizontally centered on the room floor rather
+  than being pushed off-center beside the transparent PNG bounding box. On
+  landscape stages (`width >= 540` with `>= 220px` right of the head), the
+  speech bubble attaches directly beside the speaker's measured head rectangle
+  (`headRight + 14px`, vertically centered on the face) so the caret connects
+  tightly to the head without obscuring the face. Narrow/portrait stages place
+  the bubble cleanly above the centered speaker's head with a downward caret.
+  `FormatMenuStage` explicitly opts into `"side-by-side"` mode to retain its
+  left-standing Empowered player + right format cards layout.
+- **Clean cross-dissolves without speech resurrection (`StageCrossDissolve`):**
+  `StageCrossDissolve` keeps a stable wrapper around the incoming stage so React
+  never unmounts or remounts active stages when a dissolve completes at `450ms`.
+  Outgoing dissolve layers (`outgoingDissolve`) keep the settled room and
+  character visible while explicitly suppressing already-faded speech bubbles
+  across Influence (`SoloPresentation`, `VotePresentation`, `FormatMenuStage`,
+  `DiaryRoomStage`, `PortraitRoom`, `VisualSceneView`) and Werewolf
+  (`WerewolfHouseLayout` / `WerewolfContentFrame`).
+- **Layered 3D parallax thinking zoom with zero letterboxing (`thinkingFocus`):**
+  Composed and solo stages (`SoloPresentation`, `DiaryRoomStage`,
+  `FormatMenuStage`, `PortraitRoom`, `SafetyChain`, and composed
+  `VisualSceneView`) separate the room backdrop (`[data-thinking-camera]`,
+  `focus.backgroundStyle`) from the foreground character plane
+  (`[data-thinking-foreground]`, `focus.relativeForegroundStyle`). During
+  thinking focus, the distant room backdrop zooms gently with all four edges
+  strictly pinned (`x <= 0`, `y <= 0`, `x + w*scale >= w`, `y + h*scale >= h` —
+  zero top or side letterboxing), while the foreground character translates down
+  and scales closer into the spotlight for natural 3D depth separation. Single-layer
+  baked Visual Mode scenes (`layered = false`) apply the same four-edge clamp so
+  baked rooms never letterbox either.
+
+Existing prepared Studio bundles and MP4s do not auto-update and must be
+re-prepared and re-encoded to adopt centered solo framing, clean dissolves, and
+layered thinking zoom.

@@ -140,7 +140,7 @@ export function VisualPresentation({ director, retainTail = true, ...props }: Om
   return <VisualPresentationFrame {...props} {...clock} onSceneReadyChange={onSceneReadyChange} holdAtTail={holdAtTail} elapsedMs={elapsedMs} readingElapsedMs={director.getSpeechElapsedBaseMs()} paused={!state.isPlaying && !director.isAnimating()} speechPresentation={director.getActiveCue()?.speechPresentation} navigationRevision={director.getNavigationRevision()} />;
 }
 
-export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, retainedScene: sourceRetainedScene, previousSpeakerId = null, previousBeat: sourcePreviousBeat = null, previousRooms: sourcePreviousRooms = [], previousVoteLedger = null, elapsedMs, readingElapsedMs: readingTime = elapsedMs, holdAtTail = false, paused = false, reducedMotion = false, status, fullscreen = false, controlsInset = fullscreen ? 140 : 0, navigationRevision = 0, speechPresentation, currentStateEntry = false, voteLedger, roster: sourceRoster = [], onSceneReadyChange, hideHouseNarration = false, naturalHouseMessages = true, houseLogoUrl, focusActor: sourceFocusActor }: {
+export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, retainedScene: sourceRetainedScene, previousSpeakerId = null, previousBeat: sourcePreviousBeat = null, previousRooms: sourcePreviousRooms = [], previousVoteLedger = null, elapsedMs, readingElapsedMs: readingTime = elapsedMs, holdAtTail = false, outgoingDissolve = false, paused = false, reducedMotion = false, status, fullscreen = false, controlsInset = fullscreen ? 140 : 0, navigationRevision = 0, speechPresentation, currentStateEntry = false, voteLedger, roster: sourceRoster = [], onSceneReadyChange, hideHouseNarration = false, naturalHouseMessages = true, houseLogoUrl, focusActor: sourceFocusActor }: {
   beat: VisualPresentationBeat;
   hideHouseNarration?: boolean;
   naturalHouseMessages?: boolean;
@@ -156,6 +156,8 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   elapsedMs: number;
   readingElapsedMs?: number;
   holdAtTail?: boolean;
+  /** Internal outgoing cross-dissolve layer: keep the settled stage visible without resurrecting faded speech. */
+  outgoingDissolve?: boolean;
   paused?: boolean;
   currentStateEntry?: boolean;
   reducedMotion?: boolean;
@@ -192,7 +194,7 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   if (beat.kind === "alliance-introduction") {
     content = <AllianceIntroductionStage {...beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} />;
   } else if (beat.kind === "diary-highlight") {
-    content = <DiaryRoomStage beat={beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} speechPresentation={speechPresentation} navigationRevision={navigationRevision} previousActorId={previousSpeakerId} onReadyChange={onSceneReadyChange} />;
+    content = <DiaryRoomStage beat={beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} speechPresentation={speechPresentation} navigationRevision={navigationRevision} previousActorId={previousSpeakerId} hideSpeech={outgoingDissolve} onReadyChange={onSceneReadyChange} />;
   } else if (beat.kind === "house-result") {
     const unifiedFormat = naturalHouseMessages && beat.result.kind === "format-result" && isUnifiedFormatSelectionCue(beat.result.cue, currentStateEntry) ? beat.result : null;
     if (unifiedFormat) {
@@ -229,13 +231,13 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   } else if (beat.kind === "safety-bounce") {
     content = <SafetyBounceScene beat={beat} elapsedMs={clockElapsedMs} paused={paused} reducedMotion={reducedMotion} currentStateEntry={currentStateEntry} fullscreen={fullscreen} controlsInset={controlsInset} />;
   } else if (beat.kind === "portrait-room") {
-    content = <PortraitRoom previousSpeakerId={beat.participants.length>0 && beat.participants.every(player=>player.fullBodyReferenceUrl) ? previousSpeakerId : undefined} navigationRevision={navigationRevision} paused={paused} onReadyChange={onSceneReadyChange} paginateLargeCast={beat.paginateLargeCast} floorPerspective backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} reducedMotion={reducedMotion} speechPresentation={speechPresentation} />;
+    content = <PortraitRoom previousSpeakerId={beat.participants.length>0 && beat.participants.every(player=>player.fullBodyReferenceUrl) ? previousSpeakerId : undefined} navigationRevision={navigationRevision} paused={paused} onReadyChange={onSceneReadyChange} paginateLargeCast={beat.paginateLargeCast} floorPerspective backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} reducedMotion={reducedMotion} speechPresentation={speechPresentation} hideSpeech={outgoingDissolve} />;
   } else if (beat.kind === "portrait") {
     content = voteLedger ? <VotePresentation backgroundUrl={backgroundUrl} beat={beat} ledger={voteLedger} roster={roster} controlsInset={controlsInset} onReadyChange={onSceneReadyChange} continuousImage
-      paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} />
+      hideSpeech={outgoingDissolve} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} />
       : beat.formatOffer ? <FormatMenuStage player={beat.player} offeredFormatIds={beat.formatOffer} backgroundUrl={backgroundUrl} controlsInset={controlsInset} handoff={empowerHandoff}
-          speech={{text: beat.speech.text, elapsedMs: clockElapsedMs, readingElapsedMs, paused, reducedMotion, speechPresentation, continuousImage: true, holdTailImage: true, onReadyChange: onSceneReadyChange}} />
-      : <SoloPresentation backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} onReadyChange={onSceneReadyChange} continuousImage />;
+          speech={outgoingDissolve ? null : {text: beat.speech.text, elapsedMs: clockElapsedMs, readingElapsedMs, paused, reducedMotion, speechPresentation, continuousImage: true, holdTailImage: true, onReadyChange: onSceneReadyChange}} />
+      : <SoloPresentation backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} hideSpeech={outgoingDissolve} reserveSpeechSpace imageOpacity={outgoingDissolve ? 1 : undefined} onReadyChange={onSceneReadyChange} continuousImage />;
   } else if (beat.kind === "anonymous") {
     const opacity = sceneSpeechOpacity(beat.speech.text, clockElapsedMs, reducedMotion);
     content = <section aria-label="Anonymous speech" className={`mx-auto w-full max-w-2xl py-10 ${fullscreen ? "flex min-h-0 flex-1 flex-col px-4" : ""}`}><p className="mb-4 text-xs text-white/50">Anonymous</p>{opacity > 0 && <blockquote data-speech-bubble style={{ opacity }} className={`rounded-2xl border-2 border-white/60 bg-black/85 p-5 ${fullscreen ? "flex min-h-0 flex-1 flex-col" : ""}`}>{fullscreen ? <TimedSpeech advancePart="speech" text={beat.speech.text} elapsedMs={readingElapsedMs - SCENE_SPEECH_START_MS} /> : beat.speech.text}</blockquote>}</section>;
@@ -248,7 +250,10 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
     const selectedScene = rooms.find((room) => room.roomId === selectedRoom);
     const scene = selectedScene ?? retainedScene;
     // Never anchor new-scene dialogue to an old scene, including while a room is pinned.
-    const speech = selectedScene?.id === beat.sceneId && selectedRoom === beat.roomId ? beat.speech : null;
+    // On outgoing dissolves, hide the speech bubble while retaining the speaker's shot/camera focus.
+    const sceneSpeech = selectedScene?.id === beat.sceneId && selectedRoom === beat.roomId ? beat.speech : null;
+    const speech = outgoingDissolve ? null : sceneSpeech;
+    const sceneFocusPlayerId = focusActor?.id ?? sceneSpeech?.playerId ?? undefined;
     content = <div className="flex min-h-0 flex-1 flex-col gap-3">
       {beat.roomLabel && <p data-room-context-label className="shrink-0 text-center text-sm font-medium tracking-wide text-[#e6ce9a]">{beat.roomLabel}</p>}
       {isMingle && !beat.roomLabel && !fullscreen && <nav aria-label="Mingle rooms" className="flex shrink-0 flex-wrap justify-center gap-2">
@@ -256,7 +261,7 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
         {mingleRooms.map((room) => <button key={room.roomId} type="button" aria-pressed={pinnedRoom === room.roomId} onClick={() => setPinnedRoom(room.roomId)} className="rounded-full border border-white/20 px-3 py-1.5 text-sm aria-pressed:bg-white aria-pressed:text-black">{VISUAL_ROOMS[room.roomId].name}</button>)}
       </nav>}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {scene && <VisualSceneView onReadyChange={onSceneReadyChange} controlsInset={controlsInset} scene={scene} speech={speech} focusPlayerId={focusActor?.id} focusActor={focusActor} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} speechDurationMs={beat.speechDurationMs} navigationRevision={navigationRevision} reducedMotion={reducedMotion} />}
+        {scene && <VisualSceneView onReadyChange={onSceneReadyChange} controlsInset={controlsInset} scene={scene} speech={speech} focusPlayerId={sceneFocusPlayerId} focusActor={focusActor} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} speechDurationMs={beat.speechDurationMs} navigationRevision={navigationRevision} reducedMotion={reducedMotion} />}
       </div>
     </div>;
   } else {
@@ -264,20 +269,23 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
     throw new Error(`Unsupported visual presentation: ${JSON.stringify(unsupported)}`);
   }
   const thought = useSceneThinking();
-  const canDissolve = !thought && shouldCrossDissolveInfluence(sourcePreviousBeat, sourceBeat, previousVoteLedger, voteLedger);
+  const canDissolve = !outgoingDissolve && !thought && shouldCrossDissolveInfluence(sourcePreviousBeat, sourceBeat, previousVoteLedger, voteLedger);
   const dissolveProgress = canDissolve ? stageDissolveProgress(clockElapsedMs, paused, reducedMotion) : 1;
   const incomingNode = <div data-presentation-current-entry={currentStateEntry || undefined} className={`w-full text-white ${(beat.kind !== "anonymous" || fullscreen) ? "flex min-h-0 flex-1 flex-col" : ""}`}>
     {content}
     {status && <p role="status" className="mt-3 shrink-0 text-center text-sm text-white/60">{status === "preparing" ? "Preparing the next scene…" : "Using portraits for this scene."}</p>}
   </div>;
-  if (canDissolve && dissolveProgress < 1 && sourcePreviousBeat) {
-    const outgoingNode = <SceneThinkingProvider thought={null}>
+  if (outgoingDissolve || (beat.kind === "anonymous" && !fullscreen)) {
+    return incomingNode;
+  }
+  const outgoingNode = canDissolve && dissolveProgress < 1 && sourcePreviousBeat ? (
+    <SceneThinkingProvider thought={null}>
       <VisualPresentationFrame
         beat={sourcePreviousBeat}
         rooms={sourcePreviousRooms}
         elapsedMs={999_999}
         readingElapsedMs={999_999}
-        holdAtTail
+        outgoingDissolve
         paused
         reducedMotion
         fullscreen={fullscreen}
@@ -288,10 +296,9 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
         naturalHouseMessages={naturalHouseMessages}
         houseLogoUrl={houseLogoUrl}
       />
-    </SceneThinkingProvider>;
-    return <StageCrossDissolve progress={dissolveProgress} outgoing={outgoingNode} incoming={incomingNode} />;
-  }
-  return incomingNode;
+    </SceneThinkingProvider>
+  ) : null;
+  return <StageCrossDissolve progress={dissolveProgress} outgoing={outgoingNode} incoming={incomingNode} />;
 }
 
 

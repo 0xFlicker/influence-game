@@ -160,9 +160,10 @@ function CircularPortraitRoom({ beat, elapsedMs, readingElapsedMs, reducedMotion
   return <section ref={frame} aria-label={beat.roomLabel ?? (beat.roomNumber === null ? "Mingle room" : `Mingle room ${beat.roomNumber}`)} data-portrait-room={!paginated || undefined}
     className={`relative min-h-0 w-full flex-1 overflow-hidden ${paginated ? "flex flex-col" : ""}`} style={{ perspective: 1200 }}>
     {paginated ? <PaginatedPortraitRoom beat={beat} elapsedMs={elapsedMs} readingElapsedMs={readingElapsedMs} reducedMotion={reducedMotion} backgroundUrl={backgroundUrl} hideSpeech={hideSpeech} onImageReady={onImageReady} /> : <>
-    <div data-thinking-camera className="absolute inset-0" style={{...focus.mediaStyle,perspective:1200}}>
+    <div data-thinking-camera className="absolute inset-0" style={{...focus.backgroundStyle,perspective:1200}}>
     <RoomBackdrop source={backgroundUrl ?? DEFAULT_ROOM_BACKDROP} />
     <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_50%_70%,transparent,rgba(0,0,0,.55))]" />
+    <div data-thinking-foreground className="absolute inset-0" style={{...focus.relativeForegroundStyle,perspective:1200}}>
     <p data-room-context-label className="absolute inset-x-0 top-4 text-center text-xs font-medium uppercase tracking-[.2em] text-white/60">{roomLabel}</p>
     <div aria-hidden="true" className="absolute rounded-[50%] border border-white/10 bg-black/15" style={{ left: centerX, top: centerY - (deep ? roomDepth * 2 : 0) + diameter * .1, width: Math.max(0, size.width * (beside ? .5 : 1) - 80), height: diameter * .7 + (deep ? roomDepth * 2 : 0), transform: "translateX(-50%) rotateX(35deg)" }} />
     {beat.participants.map((player, index) => {
@@ -180,6 +181,7 @@ function CircularPortraitRoom({ beat, elapsedMs, readingElapsedMs, reducedMotion
         {Boolean(player.items?.length) && <span className="mt-1"><ItemBadges items={player.items} compact /></span>}
       </div>;
     })}
+    </div>
     </div>
     {showSpeech && <div data-speech-bubble className="absolute z-[200] flex flex-col rounded-2xl border-2 border-white/60 bg-black/90 px-5 py-4 shadow-xl"
       style={{...bubble, opacity, padding:speechFit.padding}}>

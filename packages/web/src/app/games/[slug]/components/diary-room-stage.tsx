@@ -256,6 +256,7 @@ export function DiaryRoomStage({
   navigationRevision = 0,
   previousActorId = null,
   logoUrl = "/logo.png",
+  hideSpeech = false,
   onReadyChange,
 }: {
   beat: Extract<VisualPresentationBeat, { kind: "diary-highlight" }>;
@@ -268,6 +269,7 @@ export function DiaryRoomStage({
   navigationRevision?: number;
   previousActorId?: string | null;
   logoUrl?: string;
+  hideSpeech?: boolean;
   onReadyChange?: (ready: boolean) => void;
 }) {
   const caption = beat.isJuror ? "Diary Room · Juror" : "Diary Room";
@@ -278,7 +280,7 @@ export function DiaryRoomStage({
         <div data-diary-room-stage="visual-answer" className="relative flex min-h-0 w-full flex-1 flex-col">
           <VisualSceneView
             scene={beat.scene}
-            speech={{ ...beat.speech, formalLabel: caption }}
+            speech={hideSpeech ? null : { ...beat.speech, formalLabel: caption }}
             focusPlayerId={beat.player.id}
             focusActor={beat.player}
             elapsedMs={elapsedMs}
@@ -305,6 +307,7 @@ export function DiaryRoomStage({
         reducedMotion={reducedMotion}
         controlsInset={controlsInset}
         logoUrl={logoUrl}
+        hideSpeech={hideSpeech}
         onReadyChange={onReadyChange}
       />
     );
@@ -324,6 +327,8 @@ export function DiaryRoomStage({
       speechPresentation={speechPresentation}
       previousActorId={previousActorId}
       logoUrl={logoUrl}
+      hideSpeech={hideSpeech}
+      forcedImageOpacity={hideSpeech ? 1 : undefined}
       onReadyChange={onReadyChange}
     />
   );
@@ -556,37 +561,39 @@ function StandardDiaryStage({
       data-solo-image={fullBody ? "full-body" : "portrait"}
       className="relative min-h-0 w-full flex-1 overflow-hidden bg-black"
     >
-      <div data-thinking-camera className="absolute inset-0" style={focus.mediaStyle}>
+      <div data-thinking-camera className="absolute inset-0" style={focus.backgroundStyle}>
         <RoomBackdrop source={INFLUENCE_ROOMS.diary} />
-        {/* eslint-disable-next-line @next/next/no-img-element -- frozen full-body contestant art */}
-        <img
-          data-solo-portrait
-          key={source}
-          src={source}
-          alt={player.name}
-          onLoad={(event) => {
-            setLoaded({
-              source,
-              width: event.currentTarget.naturalWidth,
-              height: event.currentTarget.naturalHeight,
-            });
-          }}
-          onError={(event) =>
-            void characterImageError(
-              event,
-              () => {
-                if (source === resolveAgentAvatarUrl(null, player.persona, player.name, player.personaKey)) {
-                  setMissing(source);
-                  return;
-                }
-                setFailedImages((previous) => new Set(previous).add(source));
-              },
-              () => setMissing(source),
-            )
-          }
-          className={`absolute max-w-none ${fullBody ? `object-contain ${backdropStyles.featheredBody}` : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"}`}
-          style={{ ...layout.image, opacity: portraitOpacity }}
-        />
+        <div data-thinking-foreground className="absolute inset-0" style={focus.relativeForegroundStyle}>
+          {/* eslint-disable-next-line @next/next/no-img-element -- frozen full-body contestant art */}
+          <img
+            data-solo-portrait
+            key={source}
+            src={source}
+            alt={player.name}
+            onLoad={(event) => {
+              setLoaded({
+                source,
+                width: event.currentTarget.naturalWidth,
+                height: event.currentTarget.naturalHeight,
+              });
+            }}
+            onError={(event) =>
+              void characterImageError(
+                event,
+                () => {
+                  if (source === resolveAgentAvatarUrl(null, player.persona, player.name, player.personaKey)) {
+                    setMissing(source);
+                    return;
+                  }
+                  setFailedImages((previous) => new Set(previous).add(source));
+                },
+                () => setMissing(source),
+              )
+            }
+            className={`absolute max-w-none ${fullBody ? `object-contain ${backdropStyles.featheredBody}` : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"}`}
+            style={{ ...layout.image, opacity: portraitOpacity }}
+          />
+        </div>
       </div>
 
       {!thought && !hideSpeech && motion.speechOpacity > 0 && (
@@ -634,6 +641,7 @@ function VisualDiaryHouseQuestion({
   reducedMotion,
   controlsInset,
   logoUrl,
+  hideSpeech = false,
   onReadyChange,
 }: {
   beat: Extract<VisualPresentationBeat, { kind: "diary-highlight" }>;
@@ -645,6 +653,7 @@ function VisualDiaryHouseQuestion({
   reducedMotion: boolean;
   controlsInset: number;
   logoUrl: string;
+  hideSpeech?: boolean;
   onReadyChange?: (ready: boolean) => void;
 }) {
   const { player, speech } = beat;
@@ -784,7 +793,7 @@ function VisualDiaryHouseQuestion({
         )}
         <SceneImage layers={[layer]} failedUrl={failedUrl} />
       </div>
-      {imageKnown && motion.speechOpacity > 0 && (
+      {!hideSpeech && imageKnown && motion.speechOpacity > 0 && (
         <HouseDiaryQuestionBubble
           logoUrl={logoUrl}
           caption={caption}

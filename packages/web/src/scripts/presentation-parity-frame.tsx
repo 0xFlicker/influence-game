@@ -329,6 +329,23 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
             } else if (bubbleRect.bottom > portraitRect.top + 1)
               throw new Error(`Narrow solo speech bubble must sit above the player's head: ${JSON.stringify({bubbleRect, portraitRect})}`);
           }
+          if (bubble && Number(getComputedStyle(bubble).opacity) > .1 && !soloStage.closest("[data-format-menu-stage]") && bubble.dataset.diaryHouseQuestion !== "true" && stageRect.width >= 540) {
+            const headX = Number(portrait.dataset.headX ?? .38), headY = Number(portrait.dataset.headY ?? .05), headWidth = Number(portrait.dataset.headWidth ?? .24), headHeight = Number(portrait.dataset.headHeight ?? .16);
+            const head = { left: portraitRect.left + portraitRect.width * headX, right: portraitRect.left + portraitRect.width * (headX + headWidth), top: portraitRect.top + portraitRect.height * headY, bottom: portraitRect.top + portraitRect.height * (headY + headHeight) };
+            const caret = soloStage.querySelector<HTMLElement>("[data-speech-tail], [data-speech-caret]")?.getBoundingClientRect();
+            if (!caret || caret.left > head.right + 28 || caret.right < head.left - 28 || caret.bottom < head.top - 28 || caret.top > head.bottom + 28)
+              throw new Error(`Solo speech caret misses the speaker's head: ${JSON.stringify({head, caret})}`);
+          }
+        }
+      }
+      const thinkingCamera = activeRoot.querySelector<HTMLElement>("[data-thinking-camera]");
+      if (thinkingCamera && activeRoot.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
+        const backdrop = thinkingCamera.querySelector<HTMLElement>("[data-room-backdrop]");
+        const stage = (thinkingCamera.closest<HTMLElement>("[data-influence-stage], [data-werewolf-stage]") ?? thinkingCamera.parentElement)?.getBoundingClientRect();
+        if (backdrop && stage) {
+          const rect = backdrop.getBoundingClientRect();
+          if (rect.top > stage.top + 1 || rect.left > stage.left + 1 || rect.right < stage.right - 1 || rect.bottom < stage.bottom - 1)
+            throw new Error(`Thinking camera background letterboxed the stage: ${JSON.stringify({stage, backdrop: rect})}`);
         }
       }
       setResult(JSON.stringify({geometry:Array.from(document.querySelectorAll<HTMLElement>("[data-solo-image], [data-solo-portrait], [data-night-hunt], [data-doctor-save]")).map(node=>({tag:node.tagName,rect:node.getBoundingClientRect().toJSON()})),frame,formatOverlay:!!pill,roomLabel:!!label,castPage:room?.dataset.castPage,
