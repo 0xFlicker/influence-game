@@ -7,10 +7,24 @@ import { replayHuddleForDialogue, replayHuddleSchedules } from "./replay-huddle-
 import { readLatestDiaryHighlightPublication } from "./diary-highlight-publications.js";
 
 /** Viewer selection only; no accepted game or transcript records are rewritten. */
-export async function readViewerMedia(db: Pick<DrizzleDB, "select">, gameId: string, snapshot?: Record<string, number>, options: { includeHidden?: boolean; artifactUrl?: (id: string) => string; sceneIds?: readonly string[] } = {}) {
+export async function readViewerMedia(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+  snapshot?: Record<string, number>,
+  options: {
+    includeHidden?: boolean;
+    artifactUrl?: (id: string) => string;
+    sceneIds?: readonly string[];
+    /** Explicit pinned diary highlight publication (or null for no publication overlay). Omit to read latest live publication. */
+    diaryHighlightPublication?: Awaited<ReturnType<typeof readLatestDiaryHighlightPublication>>;
+  } = {},
+) {
   const [game] = await db.select({ kind: schema.games.gameKind, hidden: schema.games.hiddenAt }).from(schema.games).where(eq(schema.games.id, gameId));
   // Werewolf uses its own audience/cursor-checked presentation and media routes.
   if (!game || game.kind === "werewolf" || game.hidden && !options.includeHidden) return { publicationSnapshot: {} as Record<string, number>, bindings: {} as Record<string, string>, scenes: [] };
+  const diaryPublicationPromise = "diaryHighlightPublication" in options
+    ? Promise.resolve(options.diaryHighlightPublication ?? null)
+    : readLatestDiaryHighlightPublication(db, gameId);
   const [sceneRows, publications, versions, dialogue, canonicalEvents, diaryPublication] = await Promise.all([
     db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, gameId)).orderBy(asc(schema.visualScenes.boundarySequence)),
     db.select().from(schema.visualMediaPublications).where(eq(schema.visualMediaPublications.gameId, gameId)).orderBy(asc(schema.visualMediaPublications.revision)),
@@ -20,7 +34,7 @@ export async function readViewerMedia(db: Pick<DrizzleDB, "select">, gameId: str
       .innerJoin(schema.gameTurns, eq(schema.transcripts.gameTurnId, schema.gameTurns.id))
       .where(and(eq(schema.transcripts.gameId, gameId), eq(schema.gameTurns.status, "committed"))),
     db.select({ sequence: schema.gameEvents.sequence, envelope: schema.gameEvents.envelope }).from(schema.gameEvents).where(and(eq(schema.gameEvents.gameId, gameId), inArray(schema.gameEvents.eventType, ["game.roster_initialized", "endgame.stage_set", "game.phase_entered", "player.eliminated"]))).orderBy(asc(schema.gameEvents.sequence)),
-    readLatestDiaryHighlightPublication(db, gameId),
+    diaryPublicationPromise,
   ]);
   const scenes = options.sceneIds ? sceneRows.filter(scene => options.sceneIds!.includes(scene.id)) : sceneRows;
   const selection = snapshot ?? Object.fromEntries(publications.map(p => [p.sceneId, p.revision]));

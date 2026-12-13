@@ -310,7 +310,12 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
     if (publication.versionGameId !== game.id || publication.versionSceneId !== publication.sceneId) throw new InfluenceProductionSourceError("Published visual version has invalid source identity");
     if (sceneIds.includes(publication.sceneId)) publicationSnapshot[publication.sceneId] = publication.revision;
   }
-  const media = await readViewerMedia(db, game.id, publicationSnapshot, { includeHidden: true, artifactUrl, sceneIds });
+  const media = await readViewerMedia(db, game.id, publicationSnapshot, {
+    includeHidden: true,
+    artifactUrl,
+    sceneIds,
+    diaryHighlightPublication,
+  });
   const fullBodies: Record<string, string> = {}, fullBodyHeads: Record<string, HeadRectangle> = {};
   for (const art of await readCharacterArtwork(db, game.id, artifactUrl)) {
     const id = art.id;

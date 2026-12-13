@@ -613,3 +613,190 @@ test("House backfill and producer revision publishing update public viewer & Stu
     else process.env.JWT_SECRET = prevSecret;
   }
 });
+
+test("pinned Visual Mode Studio sources preserve diary media bindings after a later highlight revision", async () => {
+  await db.update(schema.games).set({ status: "completed", config: JSON.stringify({ visualMode: true }) }).where(eq(schema.games.id, "diary-vis"));
+  await db.insert(schema.users).values({ id: "producer-pinned", displayName: "Producer" });
+  await grantTestAuthority(db, "producer-pinned", [], "producer");
+
+  await db.insert(schema.gamePlayers).values([
+    { id: "p1", gameId: "diary-vis", agentConfig: "{}", persona: JSON.stringify({ name: "Atlas", personaKey: "strategic" }) },
+    { id: "p2", gameId: "diary-vis", agentConfig: "{}", persona: JSON.stringify({ name: "Lyra", personaKey: "observer" }) },
+  ]);
+
+  const rosterState = new GameState([
+    { id: "p1", name: "Atlas" },
+    { id: "p2", name: "Lyra" },
+  ], { gameId: "diary-vis" });
+  const canonicalEvents = [...rosterState.getCanonicalEvents()];
+  await appendGameEvents(db, { gameId: "diary-vis", ownerEpoch, events: canonicalEvents });
+  const lastEvent = canonicalEvents.at(-1)!;
+  const eventHash = hashCanonicalEvent(lastEvent);
+  await db.update(schema.gameExecutionStates).set({
+    eventHeadSequence: lastEvent.sequence,
+    eventHeadHash: eventHash,
+    dialogueHeadSequence: 2,
+    committedTurnSequence: 1,
+    status: "terminal",
+    executionCursor: { version: 1, kind: "terminal", stage: "commit_game" },
+  }).where(eq(schema.gameExecutionStates.gameId, "diary-vis"));
+
+  const intent: GameTurnIntentV1 = {
+    version: 1,
+    gameId: "diary-vis",
+    turnId: "turn:diary-vis:pinned",
+    turnSequence: 1,
+    seed: "seed:diary-vis:pinned",
+    baseHeads: { version: 1, eventSequence: lastEvent.sequence, eventHash, dialogueSequence: 0, publicationSequence: 0, turnSequence: 0 },
+    branch: { version: 1, kind: "engine", action: "diary_room" },
+    actorIds: ["p1", "p2"],
+    targetIds: [],
+    handles: [],
+    participantIds: ["p1", "p2"],
+    providerSubcalls: [],
+  };
+  const hash = `sha256:${"d".repeat(64)}`;
+  const committedAt = "2026-12-12T00:00:02.000Z";
+  await db.insert(schema.gameTurns).values(await storeFields({
+    id: intent.turnId,
+    gameId: "diary-vis",
+    turnSequence: 1,
+    plannedOwnerEpoch: ownerEpoch,
+    committedOwnerEpoch: ownerEpoch,
+    baseEventSequence: lastEvent.sequence,
+    baseDialogueSequence: 0,
+    basePublicationSequence: 0,
+    intent,
+    intentHash: hash,
+    effectHash: hash,
+    status: "committed" as const,
+    committedAt,
+    commitResult: {
+      version: 1 as const,
+      gameId: "diary-vis",
+      turnId: intent.turnId,
+      turnSequence: 1,
+      intentHash: hash,
+      effectHash: hash,
+      committedAt,
+      state: { ...execution, heads: { version: 1, eventSequence: lastEvent.sequence, eventHash, dialogueSequence: 2, publicationSequence: 0, turnSequence: 1 } },
+      canonicalEvents: [],
+      dialogueSequences: [1, 2],
+      publications: [],
+      alreadyCommitted: false,
+    },
+  }, { intent: "json-gzip", commitResult: "json-gzip" }));
+
+  await db.insert(schema.transcripts).values([
+    {
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "House -> Lyra", speakerPlayerId: null,
+      toPlayerIds: JSON.stringify(["p2"]), scope: "diary", text: "Lyra, what is your read?", timestamp: 2000,
+      entrySequence: null, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: null, captureVersion: 1,
+      dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 1,
+    },
+    {
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "p2", speakerPlayerId: "p2",
+      toPlayerIds: null, scope: "diary", text: "Atlas is overplaying.", thinking: "Watch Atlas.", timestamp: 2010,
+      entrySequence: null, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: null, captureVersion: 1,
+      dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 2,
+    },
+    {
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: null, speakerPlayerId: null,
+      toPlayerIds: null, scope: "system", text: "Lyra, what is your read?", timestamp: 2020,
+      entrySequence: 1, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: [], captureVersion: 1,
+      dialogueKind: "system_announcement",
+      safeContext: {
+        version: 1,
+        diaryHighlight: { highlightId: "r1:p2:0", role: "question", playerId: "p2", precedingPhase: Phase.LOBBY, exchangeIndex: 0 },
+      },
+      gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 3,
+    },
+    {
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "Lyra", speakerPlayerId: "p2",
+      toPlayerIds: null, scope: "system", text: "Atlas is overplaying.", thinking: "Watch Atlas.", timestamp: 2021,
+      entrySequence: 2, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: [], captureVersion: 1,
+      dialogueKind: "system_announcement",
+      safeContext: {
+        version: 1,
+        diaryHighlight: { highlightId: "r1:p2:0", role: "answer", playerId: "p2", precedingPhase: Phase.LOBBY, exchangeIndex: 0 },
+      },
+      gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 4,
+    },
+  ]);
+
+  const artifact = await storeVisualArtifact(db, "diary-vis", png);
+  const castMemberP2 = { id: "p2", name: "Lyra", referenceArtifactId: artifact, performanceInstructions: "Watchful" };
+  const plannedP2 = await prepareVisualScene(db, {
+    gameId: "diary-vis",
+    boundarySequence: 0,
+    afterDialogueSequence: 0,
+    plan: planVisualScene({ roomId: "diary", backgroundArtifactId: artifact, cast: [castMemberP2] }),
+  });
+  const acceptedP2 = await acceptVisualScene(db, {
+    sceneId: plannedP2.id,
+    planHash: plannedP2.planHash,
+    imageArtifactId: artifact,
+    anchors: [{ playerId: "p2", label: 1, head: { x: 0.4, y: 0.2, width: 0.2, height: 0.2 }, confidence: "clear" }],
+  });
+
+  // Pin a v11 source snapshot BEFORE publishing an empty Diary Room revision
+  const pinnedV11 = await buildInfluenceProductionSourceSnapshot(db, "diary-vis");
+  expect(pinnedV11.visual.bindings).toEqual({ 1: acceptedP2.id, 2: acceptedP2.id });
+
+  // Also construct a pinned v10 snapshot (projectionVersion < 11: no diary publication overlay)
+  const v10Boundary = {
+    gameId: pinnedV11.snapshot.gameId,
+    gameKind: "influence" as const,
+    audience: "public" as const,
+    projectionVersion: 10 as const,
+    throughEventSequence: pinnedV11.snapshot.throughEventSequence,
+    throughTurnSequence: pinnedV11.snapshot.throughTurnSequence,
+    transcriptPrefix: pinnedV11.snapshot.transcriptPrefix,
+    acceptedCutoff: pinnedV11.snapshot.acceptedCutoff,
+  };
+  const v10AcceptedHash = sha256StableJson({
+    acceptedBoundary: v10Boundary,
+    game: { ...pinnedV11.game, status: undefined },
+    messages: pinnedV11.messages,
+    frames: pinnedV11.frames,
+    acceptedThoughts: pinnedV11.acceptedThoughts,
+    catalog: pinnedV11.catalog,
+  });
+  const { fullBodies: _fb, fullBodyHeads: _fbh, ...v10MediaFacts } = pinnedV11.snapshot.mediaReferences;
+  const { fullBodies: _vfb, fullBodyHeads: _vfbh, ...v10VisualFacts } = pinnedV11.visual;
+  void _fb; void _fbh; void _vfb; void _vfbh;
+  const v10Base = {
+    ...v10Boundary,
+    acceptedSourceHash: v10AcceptedHash,
+    publicationCutoff: pinnedV11.snapshot.publicationCutoff,
+    mediaReferences: pinnedV11.snapshot.mediaReferences,
+  };
+  const pinnedV10 = {
+    ...v10Base,
+    sourceHash: sha256StableJson({ boundary: { ...v10Base, mediaReferences: v10MediaFacts }, visual: v10VisualFacts }),
+  };
+
+  // Publish an empty Diary Room revision AFTER the pinned cutoff
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const emptyRev = await publishDiaryHighlightRevision(db, "diary-vis", "producer-pinned", {
+    expectedRevision: 0,
+    source: "producer",
+    exchangeKeys: [],
+  });
+  expect(emptyRev.revision).toBe(1);
+  expect(emptyRev.liveCount).toBe(0);
+
+  // Reopening both pinned v11 and pinned v10 MUST succeed with unchanged bindings & sourceHash
+  const reopenedV11 = await buildInfluenceProductionSourceSnapshot(db, "diary-vis", { snapshot: pinnedV11.snapshot });
+  expect(reopenedV11.snapshot).toEqual(pinnedV11.snapshot);
+  expect(reopenedV11.visual.bindings).toEqual({ 1: acceptedP2.id, 2: acceptedP2.id });
+
+  const reopenedV10 = await buildInfluenceProductionSourceSnapshot(db, "diary-vis", { snapshot: pinnedV10 });
+  expect(reopenedV10.snapshot).toEqual(pinnedV10);
+  expect(reopenedV10.visual.bindings).toEqual({ 1: acceptedP2.id, 2: acceptedP2.id });
+
+  // A fresh unpinned v11 source adopts the empty revision and drops the original highlight bindings
+  const freshAfterEmpty = await buildInfluenceProductionSourceSnapshot(db, "diary-vis");
+  expect(freshAfterEmpty.messages.some((m) => Boolean(m.diaryHighlight))).toBe(false);
+  expect(freshAfterEmpty.visual.bindings).toEqual({});
+});
