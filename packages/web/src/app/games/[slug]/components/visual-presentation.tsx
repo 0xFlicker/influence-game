@@ -234,10 +234,10 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
     content = <PortraitRoom previousSpeakerId={beat.participants.length>0 && beat.participants.every(player=>player.fullBodyReferenceUrl) ? previousSpeakerId : undefined} navigationRevision={navigationRevision} paused={paused} onReadyChange={onSceneReadyChange} paginateLargeCast={beat.paginateLargeCast} floorPerspective backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} reducedMotion={reducedMotion} speechPresentation={speechPresentation} hideSpeech={outgoingDissolve} />;
   } else if (beat.kind === "portrait") {
     content = voteLedger ? <VotePresentation backgroundUrl={backgroundUrl} beat={beat} ledger={voteLedger} roster={roster} controlsInset={controlsInset} onReadyChange={onSceneReadyChange} continuousImage
-      silent={outgoingDissolve} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} />
+      hideSpeech={outgoingDissolve} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} />
       : beat.formatOffer ? <FormatMenuStage player={beat.player} offeredFormatIds={beat.formatOffer} backgroundUrl={backgroundUrl} controlsInset={controlsInset} handoff={empowerHandoff}
           speech={outgoingDissolve ? null : {text: beat.speech.text, elapsedMs: clockElapsedMs, readingElapsedMs, paused, reducedMotion, speechPresentation, continuousImage: true, holdTailImage: true, onReadyChange: onSceneReadyChange}} />
-      : <SoloPresentation backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} hideSpeech={outgoingDissolve} imageOpacity={outgoingDissolve ? 1 : undefined} onReadyChange={onSceneReadyChange} continuousImage />;
+      : <SoloPresentation backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} hideSpeech={outgoingDissolve} reserveSpeechSpace imageOpacity={outgoingDissolve ? 1 : undefined} onReadyChange={onSceneReadyChange} continuousImage />;
   } else if (beat.kind === "anonymous") {
     const opacity = sceneSpeechOpacity(beat.speech.text, clockElapsedMs, reducedMotion);
     content = <section aria-label="Anonymous speech" className={`mx-auto w-full max-w-2xl py-10 ${fullscreen ? "flex min-h-0 flex-1 flex-col px-4" : ""}`}><p className="mb-4 text-xs text-white/50">Anonymous</p>{opacity > 0 && <blockquote data-speech-bubble style={{ opacity }} className={`rounded-2xl border-2 border-white/60 bg-black/85 p-5 ${fullscreen ? "flex min-h-0 flex-1 flex-col" : ""}`}>{fullscreen ? <TimedSpeech advancePart="speech" text={beat.speech.text} elapsedMs={readingElapsedMs - SCENE_SPEECH_START_MS} /> : beat.speech.text}</blockquote>}</section>;
@@ -250,7 +250,10 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
     const selectedScene = rooms.find((room) => room.roomId === selectedRoom);
     const scene = selectedScene ?? retainedScene;
     // Never anchor new-scene dialogue to an old scene, including while a room is pinned.
-    const speech = !outgoingDissolve && selectedScene?.id === beat.sceneId && selectedRoom === beat.roomId ? beat.speech : null;
+    // On outgoing dissolves, hide the speech bubble while retaining the speaker's shot/camera focus.
+    const sceneSpeech = selectedScene?.id === beat.sceneId && selectedRoom === beat.roomId ? beat.speech : null;
+    const speech = outgoingDissolve ? null : sceneSpeech;
+    const sceneFocusPlayerId = focusActor?.id ?? sceneSpeech?.playerId ?? undefined;
     content = <div className="flex min-h-0 flex-1 flex-col gap-3">
       {beat.roomLabel && <p data-room-context-label className="shrink-0 text-center text-sm font-medium tracking-wide text-[#e6ce9a]">{beat.roomLabel}</p>}
       {isMingle && !beat.roomLabel && !fullscreen && <nav aria-label="Mingle rooms" className="flex shrink-0 flex-wrap justify-center gap-2">
@@ -258,7 +261,7 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
         {mingleRooms.map((room) => <button key={room.roomId} type="button" aria-pressed={pinnedRoom === room.roomId} onClick={() => setPinnedRoom(room.roomId)} className="rounded-full border border-white/20 px-3 py-1.5 text-sm aria-pressed:bg-white aria-pressed:text-black">{VISUAL_ROOMS[room.roomId].name}</button>)}
       </nav>}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {scene && <VisualSceneView onReadyChange={onSceneReadyChange} controlsInset={controlsInset} scene={scene} speech={speech} focusPlayerId={focusActor?.id} focusActor={focusActor} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} speechDurationMs={beat.speechDurationMs} navigationRevision={navigationRevision} reducedMotion={reducedMotion} />}
+        {scene && <VisualSceneView onReadyChange={onSceneReadyChange} controlsInset={controlsInset} scene={scene} speech={speech} focusPlayerId={sceneFocusPlayerId} focusActor={focusActor} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} speechDurationMs={beat.speechDurationMs} navigationRevision={navigationRevision} reducedMotion={reducedMotion} />}
       </div>
     </div>;
   } else {

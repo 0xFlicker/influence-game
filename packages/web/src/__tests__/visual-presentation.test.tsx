@@ -796,3 +796,125 @@ test("portrait-only galleries keep their original speaker-to-speaker ring rotati
   view.rerender(frame("1",650));expect(transforms(view.container)).not.toEqual(before);
  }finally {cleanup();for(const [key,descriptor]of dimensions){if(descriptor)Object.defineProperty(prototype,key,descriptor);else Reflect.deleteProperty(prototype,key);}}
 });
+
+test("outgoing solo cross-dissolve preserves narrow full-body speech-space geometry without jumping", () => {
+  const prototype = dom.HTMLElement.prototype;
+  const dimensions = new Map(["clientWidth", "clientHeight"].map(key => [key, Object.getOwnPropertyDescriptor(prototype, key)]));
+  try {
+    Object.defineProperty(prototype, "clientWidth", { configurable: true, get: () => 390 });
+    Object.defineProperty(prototype, "clientHeight", { configurable: true, get: () => 700 });
+    const intro1: VisualPresentationBeat = {
+      kind: "portrait",
+      purpose: "Introduction",
+      player: { id: "p1", name: "Lyra", persona: "", fullBodyReferenceUrl: "/body-lyra.webp" },
+      speech: { id: "1", playerId: "p1", speaker: "Lyra", text: "First introduction line." },
+    };
+    const intro2: VisualPresentationBeat = {
+      kind: "portrait",
+      purpose: "Introduction",
+      player: { id: "p2", name: "Rex", persona: "", fullBodyReferenceUrl: "/body-rex.webp" },
+      speech: { id: "2", playerId: "p2", speaker: "Rex", text: "Second introduction line." },
+    };
+
+    const settledView = render(<VisualPresentationFrame beat={intro1} rooms={[]} elapsedMs={1500} controlsInset={0} />);
+    const settledImg = settledView.container.querySelector<HTMLImageElement>("[data-solo-portrait]")!;
+    Object.defineProperty(settledImg, "naturalWidth", { configurable: true, value: 1024 });
+    Object.defineProperty(settledImg, "naturalHeight", { configurable: true, value: 1536 });
+    fireEvent.load(settledImg);
+    const activeRect = { top: settledImg.style.top, height: settledImg.style.height, width: settledImg.style.width };
+    cleanup();
+
+    const dissolveView = render(<VisualPresentationFrame beat={intro2} previousBeat={intro1} rooms={[]} elapsedMs={200} controlsInset={0} />);
+    const outgoingLayer = dissolveView.container.querySelector<HTMLElement>("[data-stage-dissolve-outgoing]")!;
+    const outgoingImg = outgoingLayer.querySelector<HTMLImageElement>("[data-solo-portrait]")!;
+    Object.defineProperty(outgoingImg, "naturalWidth", { configurable: true, value: 1024 });
+    Object.defineProperty(outgoingImg, "naturalHeight", { configurable: true, value: 1536 });
+    fireEvent.load(outgoingImg);
+
+    expect(outgoingLayer.querySelector("[data-speech-bubble]")).toBeNull();
+    expect({ top: outgoingImg.style.top, height: outgoingImg.style.height, width: outgoingImg.style.width }).toEqual(activeRect);
+  } finally {
+    cleanup();
+    for (const [key, descriptor] of dimensions) {
+      if (descriptor) Object.defineProperty(prototype, key, descriptor);
+      else Reflect.deleteProperty(prototype, key);
+    }
+  }
+});
+
+test("outgoing Visual Mode grouped scene dissolve hides speech while preserving the outgoing speaker's shot", () => {
+  const groupedScene: AcceptedVisualScene = {
+    id: "scene-mingle-1",
+    roomId: "mingle-1",
+    version: 1,
+    imageUrl: "/scenes/group-0.webp",
+    annotatedImageUrl: "",
+    participantIds: ["p1", "p2", "p3", "p4"],
+    anchors: [
+      { playerId: "p1", label: 1, confidence: "clear", head: { x: 0.2, y: 0.2, width: 0.1, height: 0.15 } },
+      { playerId: "p2", label: 2, confidence: "clear", head: { x: 0.7, y: 0.2, width: 0.1, height: 0.15 } },
+    ],
+    shots: {
+      mode: "groups",
+      overview: null,
+      groups: [
+        {
+          imageUrl: "/scenes/group-0.webp",
+          annotatedImageUrl: "",
+          participantIds: ["p1", "p2", "p3", "p4"],
+          visibleParticipantIds: ["p1", "p2"],
+          pointers: [],
+          anchors: [
+            { playerId: "p1", label: 1, confidence: "clear", head: { x: 0.2, y: 0.2, width: 0.1, height: 0.15 } },
+            { playerId: "p2", label: 2, confidence: "clear", head: { x: 0.7, y: 0.2, width: 0.1, height: 0.15 } },
+          ],
+        },
+        {
+          imageUrl: "/scenes/group-1.webp",
+          annotatedImageUrl: "",
+          participantIds: ["p1", "p2", "p3", "p4"],
+          visibleParticipantIds: ["p3", "p4"],
+          pointers: [],
+          anchors: [
+            { playerId: "p3", label: 3, confidence: "clear", head: { x: 0.3, y: 0.2, width: 0.1, height: 0.15 } },
+            { playerId: "p4", label: 4, confidence: "clear", head: { x: 0.7, y: 0.2, width: 0.1, height: 0.15 } },
+          ],
+        },
+      ],
+    },
+  };
+  const outgoingSceneBeat: VisualPresentationBeat = {
+    kind: "scene",
+    sceneId: "scene-mingle-1",
+    roomId: "mingle-1",
+    speech: { id: "s1", playerId: "p3", speaker: "Vera", text: "OUTGOING_SCENE_LINE_MUST_STAY_HIDDEN" },
+  };
+  const nextIntroBeat: VisualPresentationBeat = {
+    kind: "portrait",
+    purpose: "Decision",
+    player: { id: "p1", name: "Lyra", persona: "", fullBodyReferenceUrl: "/body-lyra.webp" },
+    speech: { id: "s2", playerId: "p1", speaker: "Lyra", text: "Next phase." },
+  };
+  const images = {
+    "/scenes/group-0.webp": { width: 1280, height: 720 },
+    "/scenes/group-1.webp": { width: 1280, height: 720 },
+  };
+  const view = render(
+    <SampledStageProvider value={{ images, previousScene: null, previousSpeaker: null, firstInScene: true }}>
+      <VisualPresentationFrame
+        beat={nextIntroBeat}
+        rooms={[]}
+        previousBeat={outgoingSceneBeat}
+        previousRooms={[groupedScene]}
+        elapsedMs={200}
+        controlsInset={0}
+      />
+    </SampledStageProvider>,
+  );
+  const outgoingLayer = view.container.querySelector<HTMLElement>("[data-stage-dissolve-outgoing]")!;
+  expect(outgoingLayer).not.toBeNull();
+  expect(outgoingLayer.textContent).not.toContain("OUTGOING_SCENE_LINE_MUST_STAY_HIDDEN");
+  expect(outgoingLayer.querySelector("[data-speech-bubble]")).toBeNull();
+  const sceneLayerSources = Array.from(outgoingLayer.querySelectorAll<HTMLImageElement>("[data-scene-layer] img")).map(img => img.getAttribute("src"));
+  expect(sceneLayerSources).toEqual(["/scenes/group-1.webp"]);
+});

@@ -13,7 +13,7 @@ import { SILENT_BALLOT_DURATION_MS, VOTE_LEDGER_HEIGHT, votePresentationTiming }
 import type { SceneFrame } from "./visual-scene-layout";
 import backdropStyles from "./stage-backdrop.module.css";
 
-export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInset = 0, silent = false, staticSpeech = true, onImageReady, ...props }: {
+export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInset = 0, silent = false, hideSpeech = false, staticSpeech = true, onImageReady, ...props }: {
   beat: Extract<VisualPresentationBeat, { kind: "portrait" }>;
   ledger: VoteLedgerState;
   roster: readonly FormatPresentationRosterPlayer[];
@@ -21,6 +21,8 @@ export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInse
   controlsInset?: number;
   backgroundUrl?: string;
   silent?: boolean;
+  /** Hide only the speech bubble (e.g. during outgoing dissolve) while preserving spoken ballot geometry. */
+  hideSpeech?: boolean;
   /** Short ballot receipts stay static; spoken explanations use measured pages. */
   staticSpeech?: boolean;
   onImageReady?: (source: string | null) => void;
@@ -100,7 +102,7 @@ export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInse
       {(["safe", "vulnerable"] as const).map(pool => <div key={pool} className={`rounded-xl bg-black/80 p-2 ${pool === "safe" ? "text-emerald-200" : "text-amber-200"}`}><p className="mb-1 capitalize">{pool} · {ledger.safetyPools![pool].length}</p><div className="flex flex-wrap gap-1">{ledger.safetyPools![pool].map(id => {const player = roster.find(p => p.id === id); return player ? <span key={id} title={player.name}><AgentAvatar {...player} persona={player.persona ?? ""} size="8" /></span> : null;})}</div></div>)}
     </div>}
     <SoloPresentation {...props} beat={beat} elapsedMs={elapsedMs} controlsInset={controlsInset} topInset={topInset}
-      hideSpeech={silent || ledger.complete} staticSpeech={staticSpeech} onImageReady={source => {setImageSource(source); onImageReady?.(source);}}
+      hideSpeech={hideSpeech || silent || ledger.complete} reserveSpeechSpace={!silent && !ledger.complete} staticSpeech={staticSpeech} onImageReady={source => {setImageSource(source); onImageReady?.(source);}}
       imageOpacity={ledger.complete || canFly && progress > 0 ? 0 : undefined} />
     {ledger.complete && <div className="pointer-events-none absolute inset-x-6 flex flex-col items-center justify-center text-center" style={{ top: topInset, bottom: controlsInset + 12 }} data-vote-complete>
       <p className="text-sm uppercase tracking-widest text-white/60">{ledger.title}</p>
