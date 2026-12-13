@@ -7,6 +7,7 @@ import { resolvePublicMediaUrl, type PublicMediaDelivery } from "./public-media-
 import { bindInfluenceProductionPresentation, bindWerewolfProductionPresentation } from "./replay-export/production-presentation";
 import type { PresentationMoment } from "./replay-export/presentation";
 import { loadProductionReplaySource, type ProductionSnapshot, type ProductionAnnotation, type ProductionSourceInput } from "./replay-export/production-source";
+import type { ReadReplayJsonInit } from "./replay-export/source";
 export type { ProductionSnapshot } from "./replay-export/production-source";
 export type MomentAnnotation = ProductionAnnotation;
 
@@ -27,8 +28,8 @@ export interface LoadedProductionSource {
 }
 
 /** Canonical paging and moment binding are shared with the exporter. */
-export async function loadProductionStudioSource(read: <T>(url: string, signal: AbortSignal) => Promise<T>, input: ProductionSourceInput & {signal: AbortSignal}): Promise<LoadedProductionSource> {
-  const loaded = await loadProductionReplaySource(url => read(url, input.signal), input);
+export async function loadProductionStudioSource(read: <T>(url: string, signal: AbortSignal, init?: ReadReplayJsonInit) => Promise<T>, input: ProductionSourceInput & {signal: AbortSignal}): Promise<LoadedProductionSource> {
+  const loaded = await loadProductionReplaySource((url, init) => read(url, input.signal, init), input);
   input.signal.throwIfAborted();
   const presentation = loaded.source.kind === "werewolf"
     ? await bindWerewolfProductionPresentation({source: loaded.source, catalog: loaded.catalog, provenance: loaded.provenance, thoughts: loaded.thoughts})

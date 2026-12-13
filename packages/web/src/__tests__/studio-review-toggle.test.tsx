@@ -32,7 +32,7 @@ test("Source thinking preserves an MCP review's cut, workspace and source reques
   const originalFetch = globalThis.fetch;
   let sourceReads = 0;
   globalThis.fetch = Object.assign(async (input:string|URL|Request) => {
-    if (String(input).includes("/source?")) {sourceReads++;return new Promise<Response>(() => {});}
+    if (String(input).endsWith("/source") || String(input).includes("/source?")) {sourceReads++;return new Promise<Response>(() => {});}
     return Response.json({id:"wolf",slug:"wolf",gameKind:"werewolf",status:"completed",title:null,hidden:false,playerCount:6,needsAttention:false,capabilities:{editorial:true}});
   },{preconnect:originalFetch.preconnect}) as typeof fetch;
   const {AdminShell} = await import("../app/admin/admin-shell");

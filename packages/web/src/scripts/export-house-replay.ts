@@ -191,12 +191,14 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
           signal: abort.signal,
         });
         console.log("Loading completed replay…");
-        const read = async <T>(path: string): Promise<T> => {
+        const read = async <T>(path: string, init?: { method?: "GET" | "POST"; body?: unknown }): Promise<T> => {
           const response = await fetchReplay(
             new URL(path, api),
             api,
             token,
             AbortSignal.any([abort.signal, AbortSignal.timeout(60000)]),
+            fetch,
+            init,
           );
           return (await response.json()) as T;
         };

@@ -164,8 +164,12 @@ function MomentWorkspace({game, audience, thinking, review, readScopeGeneration,
   }
   useEffect(() => () => {importRequest.current?.abort();}, []);
   useEffect(() => () => {if (speechImport) disposeBrowserSpeech(speechImport.value);}, [speechImport]);
+  const readSource = <T,>(url: string, signal: AbortSignal, init?: {method?: "GET" | "POST"; body?: unknown}) =>
+    init?.method === "POST"
+      ? session.read<T>(url, signal, () => apiFetch<T>(url, {method: "POST", signal, cache: "no-store", body: JSON.stringify(init.body)}))
+      : session.read<T>(url, signal);
   const query = useQuery({queryKey: ["admin", session.scope, scope], enabled: !blocked, staleTime: Infinity, retry: false, refetchOnWindowFocus: false, queryFn: ({signal}) => {
-    return loadProductionStudioSource((url, abort) => session.read(url, abort), {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal});
+    return loadProductionStudioSource(readSource, {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal});
   }});
   const loaded = blocked ? null : refreshed?.scope === scope ? refreshed.source : query.data;
   useEffect(() => {
@@ -294,14 +298,14 @@ function MomentWorkspace({game, audience, thinking, review, readScopeGeneration,
     if (!loaded) return;
     preview.current?.pauseAndRetainAnchor(); setRefreshing(true); setNotice(null);
     try {
-      const result = await loadProductionStudioSource((url, signal) => session.read(url, signal), {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal: AbortSignal.timeout(120_000), snapshot: loaded.snapshot, refreshVisuals: true});
+      const result = await loadProductionStudioSource(readSource, {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal: AbortSignal.timeout(120_000), snapshot: loaded.snapshot, refreshVisuals: true});
       if (alive.current) {setRefreshed({scope,source:result}); setNotice("Published visuals refreshed at the same accepted source boundary.");}
     } catch (error) {if (alive.current) setNotice(message(error));} finally {if (alive.current) setRefreshing(false);}
   }
   async function reloadCanonicalSource(reason: string) {
     preview.current?.pauseAndRetainAnchor(); setRefreshing(true); setNotice(null);
     try {
-      const result = await loadProductionStudioSource((url, signal) => session.read(url, signal), {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal: AbortSignal.timeout(120_000)});
+      const result = await loadProductionStudioSource(readSource, {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal: AbortSignal.timeout(120_000)});
       if (alive.current) {setRefreshed({scope,source:result}); setCutConflict(false); setCutNeedsReview(true); setNotice(reason);}
     } catch (error) {if (alive.current) setNotice(message(error));} finally {if (alive.current) setRefreshing(false);}
   }
@@ -363,7 +367,7 @@ function MomentWorkspace({game, audience, thinking, review, readScopeGeneration,
     if (!loaded) return;
     preview.current?.pauseAndRetainAnchor(); setRefreshing(true); setNotice(null);
     try {
-      const result = await loadProductionStudioSource((url, signal) => session.read(url, signal), {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal: AbortSignal.timeout(120_000), snapshot: loaded.snapshot});
+      const result = await loadProductionStudioSource(readSource, {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal: AbortSignal.timeout(120_000), snapshot: loaded.snapshot});
       if (alive.current) {setRefreshed({scope,source:result}); setSaved(current => {const revisions = new Map(result.annotations.map(annotation => [annotation.momentId,annotation.revision])); return Object.fromEntries(Object.entries(current).filter(([id,annotation]) => annotation.revision > (revisions.get(id) ?? 0)));}); setCutConflict(false); setCutNeedsReview(true); setNotice("Saved tags refreshed at the pinned source boundary. Review the selected cut before downloading.");}
     } catch (error) {if (alive.current) setNotice(message(error));} finally {if (alive.current) setRefreshing(false);}
   }
