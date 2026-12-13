@@ -1,16 +1,50 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { ProviderAttemptError, ProviderJournalEntryExhaustedError, sanitizeProviderEvidence } from "@influence/engine";
+import { CompetitionRuntimeError } from "@influence/engine/competitions/protocol";
 import { schema, type DrizzleDB } from "../../db";
 import { storeJson } from "../payload-storage";
 import { PuzzlerTimeoutError } from "./execution-window";
+import { PuzzlerError } from "./journal";
 
-function diagnostic(error: unknown): unknown {
+export interface PuzzlerFailureContext {
+  stage?: string;
+  slot?: string;
+  actorId?: string;
+}
+
+function diagnostic(error: unknown, depth = 0): unknown {
   if (!(error instanceof Error)) return { message: String(error) };
-  return { name: error.name, message: error.message, stack: error.stack,
-    ...("privateDiagnostics" in error && { privateDiagnostics: error.privateDiagnostics }),
-    ...(error.cause instanceof Error && { cause: { name: error.cause.name, message: error.cause.message, stack: error.cause.stack } }),
+  const record: Record<string, unknown> = {
+    name: error.name,
+    message: error.message,
+    stack: error.stack,
   };
+  if ("privateDiagnostics" in error && error.privateDiagnostics !== undefined) {
+    record.privateDiagnostics = error.privateDiagnostics;
+  }
+  if (error instanceof CompetitionRuntimeError) {
+    record.code = error.code;
+  }
+  if (error instanceof PuzzlerError) {
+    record.status = error.status;
+  }
+  if (error instanceof ProviderAttemptError) {
+    record.providerAttempt = {
+      catalogId: error.record.preparedRequest.catalogId ?? null,
+      providerProfileId: error.record.preparedRequest.providerProfileId,
+      modelName: error.record.preparedRequest.model,
+      transport: error.record.preparedRequest.transport,
+      attemptOrdinal: error.record.attemptOrdinal,
+      disposition: error.record.disposition,
+      requestId: error.record.requestId ?? null,
+      outcome: error.outcome,
+    };
+  }
+  if (error.cause !== undefined && depth < 3) {
+    record.cause = diagnostic(error.cause, depth + 1);
+  }
+  return record;
 }
 
 export class PuzzlerBudgetError extends Error {
@@ -41,8 +75,22 @@ export function sanitizedPuzzlerDiagnostic(error: unknown) {
 }
 
 /** Retain private operational evidence before closing this owner; never manufacture a gameplay pass. */
-export async function interruptPuzzlerMatch(db: DrizzleDB, gameId: string, ownerEpoch: string, error: unknown, reason: "failure" | "shutdown" = "failure"): Promise<void> {
-  const evidence = await storeJson({ version: 1, gameId, ownerEpoch, reason, error: sanitizedPuzzlerDiagnostic(error) });
+export async function interruptPuzzlerMatch(
+  db: DrizzleDB,
+  gameId: string,
+  ownerEpoch: string,
+  error: unknown,
+  reason: "failure" | "shutdown" = "failure",
+  context?: PuzzlerFailureContext,
+): Promise<void> {
+  const evidence = await storeJson({
+    version: 1,
+    gameId,
+    ownerEpoch,
+    reason,
+    ...(context && Object.keys(context).length > 0 ? { context } : {}),
+    error: sanitizedPuzzlerDiagnostic(error),
+  });
   await db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     if (!game || game.gameKind !== "puzzler") throw new Error("Puzzler interruption has no game");

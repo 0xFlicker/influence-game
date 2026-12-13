@@ -5,7 +5,7 @@ import { readJson } from "../payload-storage";
 import { restoreCompetitionPackage } from "../competitions/package-storage";
 import { assertModelMatch } from "./journal";
 import { readPuzzlerSceneSource } from "./scene-source";
-import { interruptPuzzlerMatch } from "./failure";
+import { interruptPuzzlerMatch, type PuzzlerFailureContext } from "./failure";
 import { executionDeadline, PuzzlerTimeoutError, remainingExecutionTime } from "./execution-window";
 import { initializePackageMatch, loadPackageAdmission, preparePackageDecision, submitPackageDecision, verifyPackageHistory } from "./package-runtime";
 
@@ -32,6 +32,7 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
   let installed: Awaited<ReturnType<typeof restoreCompetitionPackage>> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let leaseError: unknown;
+  let context: PuzzlerFailureContext = { stage: "load_config" };
   const heartbeat = setInterval(() => {
     if (!signal.aborted) void renewGameRunOwner(db, gameId, epoch, { leaseMs: 120_000 }).catch(error => { leaseError = error; });
   }, 20_000);
@@ -41,21 +42,31 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
     if (config?.puzzlerSdk !== 3 || config.executionPolicy !== "models") throw new Error("Puzzler requires a model execution policy");
     const deadline = executionDeadline(config.executionDeadlineMs);
     timeout = setTimeout(() => controller.abort(new PuzzlerTimeoutError()), remainingExecutionTime(deadline));
+    context = { stage: "load_admission" };
     const { row, input } = await loadPackageAdmission(db, gameId);
     assertModelMatch(input);
+    context = { stage: "restore_package" };
     installed = await restoreCompetitionPackage(db, row.versionDigest, input.purpose);
     const run = { db, gameId, epoch, input, artifact: installed, signal, deadline };
-    if (row.head === 0) await initializePackageMatch(run);
-    else await verifyPackageHistory(run);
+    if (row.head === 0) {
+      context = { stage: "initialize" };
+      await initializePackageMatch(run);
+    } else {
+      context = { stage: "verify_history" };
+      await verifyPackageHistory(run);
+    }
     for (;;) {
       signal.throwIfAborted(); if (leaseError) throw leaseError;
+      context = { stage: "prepare_decision" };
       const plan = await preparePackageDecision(run);
       if (!plan) break;
+      context = { stage: "provider_decision", slot: plan.slot, actorId: plan.actorId };
       const [turn] = await db.select().from(schema.puzzlerTurns).where(and(eq(schema.puzzlerTurns.gameId, gameId), eq(schema.puzzlerTurns.slot, plan.slot)));
       let candidate: unknown;
       if (turn?.status === "captured" && turn.evidence) candidate = (await readJson(turn.evidence) as { candidate: unknown }).candidate;
       else candidate = await (await import("./package-provider")).executePackageProviderDecision(run, plan);
       signal.throwIfAborted(); if (leaseError) throw leaseError;
+      context = { stage: "submit_decision", slot: plan.slot, actorId: plan.actorId };
       await submitPackageDecision(run, plan, candidate);
     }
     // The result closed the lease. A projection failure must not replay paid turns.
@@ -68,7 +79,7 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
     const shutdown = signal.reason instanceof PuzzlerShutdownError;
     // Provider cancellation may wrap the original timeout in a transport error.
     const failure = signal.reason instanceof PuzzlerTimeoutError ? signal.reason : error;
-    await interruptPuzzlerMatch(db, gameId, epoch, failure, shutdown ? "shutdown" : "failure");
+    await interruptPuzzlerMatch(db, gameId, epoch, failure, shutdown ? "shutdown" : "failure", context);
     // Let the shared worker enqueue its continuation while the game remains in progress.
     if (!shutdown && !(failure instanceof PuzzlerTimeoutError)) throw error;
   } finally {

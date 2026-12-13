@@ -18,6 +18,7 @@ import { PackageLibrary } from "./package-library";
 import { ModelSpendNotice, resolveTrialCast, TrialCast, type CastSelection } from "./trial-cast";
 import { OptionalBudget, optionalBudgetUsd } from "./optional-budget";
 import { GameBuilder } from "./game-builder";
+import { PuzzlerMatchDiagnosticsPanel } from "./match-diagnostics";
 
 const field = "w-full rounded-md border border-white/20 bg-[#111720] px-3 py-2 text-sm text-white focus:outline-cyan-300";
 export function PuzzlerAdmin() {
@@ -221,7 +222,10 @@ export function PuzzlerStudio({ gameId }: { gameId: string }) {
   return <div className="mx-auto max-w-7xl space-y-6 px-5 py-8 text-white">
     <nav className="flex gap-5 text-sm text-white/60"><Link href="/admin/puzzler">← Puzzler library</Link><Link href={`/games/${gameId}`}>Watch game</Link></nav>
     <header><p className="text-xs uppercase tracking-[.2em] text-cyan-100/60">Puzzler · Production</p><h1 className="mt-3 text-3xl">{viewed?.moments[0]?.scene.title ?? "House competition"}</h1></header>
-    {source.error && <p role="alert" className="text-red-200">{source.error.message} <button className="underline" onClick={() => void source.refetch()}>Try again</button></p>}
+    {source.error && <div className="space-y-4">
+      <p role="alert" className="text-red-200">{source.error.message} <button className="underline" onClick={() => void source.refetch()}>Try again</button></p>
+      <PuzzlerMatchDiagnosticsPanel gameId={gameId} />
+    </div>}
     {!source.data && !source.error && <p role="status">Preparing the authorized source…</p>}
     {viewed && <>
       <div className="flex flex-wrap items-center gap-3"><button aria-pressed={mode === "source"} className={button} onClick={() => setMode("source")}>Source</button>

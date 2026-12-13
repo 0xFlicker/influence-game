@@ -8,6 +8,11 @@ export class SandboxOperationalError extends Error {
 }
 export class SandboxPackageError extends Error {
   override name = "SandboxPackageError";
+  readonly privateDiagnostics?: Record<string, unknown>;
+  constructor(message: string, options?: ErrorOptions & { privateDiagnostics?: Record<string, unknown> }) {
+    super(message, options);
+    if (options?.privateDiagnostics) this.privateDiagnostics = options.privateDiagnostics;
+  }
 }
 
 export const runtimeDigest = canonicalDigest({ engine: name, version, abi: 1 });
@@ -40,15 +45,37 @@ globalThis.TextEncoder = class {
 };
 `;
 
+function formatGuestDump(value: unknown): string {
+  if (typeof value === "string") return value.slice(0, 1_500);
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const name = typeof record.name === "string" ? record.name : "";
+    const message = typeof record.message === "string" ? record.message : "";
+    const stack = typeof record.stack === "string" ? record.stack : "";
+    const combined = [name && message ? `${name}: ${message}` : (message || name), stack].filter(Boolean).join("\n");
+    if (combined) return combined.slice(0, 1_500);
+    try { return JSON.stringify(value).slice(0, 1_500); } catch { /* fall through */ }
+  }
+  return String(value).slice(0, 1_500);
+}
+
 /** A fresh runtime/heap per call. Only serialized JSON crosses this boundary. */
 export async function evaluatePlugin(bundle: string, invocation: string, input: unknown = null, timeoutMs = maxTimeMs): Promise<string> {
   const engine = await loadVm();
   const vm = engine.newContext({ intrinsics: { ...DefaultIntrinsics, Date: false } });
   const deadline = performance.now() + Math.min(timeoutMs || maxTimeMs, maxTimeMs);
   const expired = () => performance.now() >= deadline;
-  const failure = () => new SandboxPackageError(expired()
-    ? "Competition exceeded the execution time limit"
-    : "Competition failed to return a JSON result within its resource limits");
+  const failure = (kind: string, guestError?: string) => new SandboxPackageError(
+    expired()
+      ? "Competition exceeded the execution time limit"
+      : "Competition failed to return a JSON result within its resource limits",
+    { privateDiagnostics: { kind: expired() ? "timeout" : kind, ...(guestError ? { guestError } : {}) } },
+  );
+  const readError = (handle: Parameters<typeof vm.dump>[0]) => {
+    try { return formatGuestDump(vm.dump(handle)); }
+    catch { return undefined; }
+    finally { handle.dispose(); }
+  };
   try {
     vm.runtime.setMemoryLimit(memoryLimit);
     vm.runtime.setMaxStackSize(512 * 1024);
@@ -64,8 +91,7 @@ ${bundle}
 })()`;
     const run = vm.evalCode(script, "plugin.js", { type: "global" });
     if (run.error) {
-      run.error.dispose();
-      throw failure();
+      throw failure("eval_error", readError(run.error));
     }
     try {
       // Guest promises may finish via microtasks. Never wait on host events or
@@ -73,21 +99,23 @@ ${bundle}
       while (vm.runtime.hasPendingJob() && !expired()) {
         const jobs = vm.runtime.executePendingJobs(32);
         if (jobs.error) {
-          jobs.error.dispose();
-          throw failure();
+          throw failure("job_error", readError(jobs.error));
         }
       }
-      if (expired()) throw failure();
+      if (expired()) throw failure("timeout");
       const state = vm.getPromiseState(run.value);
-      if (state.type === "pending") throw failure();
+      if (state.type === "pending") throw failure("promise_pending");
       if (state.type === "rejected") {
-        state.error.dispose();
-        throw failure();
+        throw failure("promise_rejected", readError(state.error));
       }
       try {
-        if (vm.typeof(state.value) !== "string") throw failure();
+        if (vm.typeof(state.value) !== "string") throw failure("non_string_output");
         const text = vm.getString(state.value);
-        if (Buffer.byteLength(text) > maxOutput) throw new SandboxPackageError("Competition exceeded the result size limit");
+        if (Buffer.byteLength(text) > maxOutput) {
+          throw new SandboxPackageError("Competition exceeded the result size limit", {
+            privateDiagnostics: { kind: "output_limit", byteLength: Buffer.byteLength(text), maxOutput },
+          });
+        }
         return text;
       } finally { if (!state.notAPromise) state.value.dispose(); }
     } finally { run.value.dispose(); }
