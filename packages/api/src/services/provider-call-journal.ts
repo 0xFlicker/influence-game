@@ -571,18 +571,22 @@ async function reserveAttempt(
         !/^sha256:[a-f0-9]{64}$/.test(identity.sourceHash) || !Number.isSafeInteger(identity.revision) || identity.revision < 0 || identity.revision > 3
       ))) throw new Error("Invalid context attempt policy");
       const recoveredAt = await contextRecoveryAt(tx, options, intent.coordinate);
-      const previous = await tx.select({ startedAt: schema.providerCallAttempts.startedAt, sourceHash: schema.providerCallAttempts.contextSourceHash,
+      const previous = await tx.select({ attemptOrdinal: schema.providerCallAttempts.attemptOrdinal,
+        startedAt: schema.providerCallAttempts.startedAt, sourceHash: schema.providerCallAttempts.contextSourceHash,
         revision: schema.providerCallAttempts.contextRevision, outcome: schema.providerCallAttempts.outcomeKind, status: schema.providerCallAttempts.status,
         disposition: schema.providerCallAttempts.disposition, catalogId: schema.providerCallAttempts.catalogId }).from(schema.providerCallAttempts)
         .where(eq(schema.providerCallAttempts.logicalCallId, callId));
       if (identity && previous.some(row => row.sourceHash && row.sourceHash !== identity.sourceHash)) throw new Error("Context source identity conflict");
-      const matching = previous.filter(row => consumesAttempt(row, semantic.kind === "puzzler_action")
-        && (!recoveredAt || row.startedAt >= recoveredAt) && row.catalogId === intent.preparedRequest.catalogId && (row.revision ?? 0) === (identity?.revision ?? 0));
-      const alreadyExhausted = matching.some(row => row.disposition === "exhausted");
-      const lengthRepairBonus = !alreadyExhausted && maxLengthRepair > 0
+      const matching = previous
+        .filter(row => consumesAttempt(row, semantic.kind === "puzzler_action")
+          && (!recoveredAt || row.startedAt >= recoveredAt) && row.catalogId === intent.preparedRequest.catalogId && (row.revision ?? 0) === (identity?.revision ?? 0))
+        .sort((a, b) => a.attemptOrdinal - b.attemptOrdinal);
+      const latest = matching.at(-1);
+      const lengthRepairPending = latest?.outcome === "malformed_output" && latest.disposition === "retry_scheduled";
+      const lengthRepairBonus = lengthRepairPending && maxLengthRepair > 0
         ? Math.min(maxLengthRepair, matching.filter(row => row.outcome === "malformed_output" && row.disposition === "retry_scheduled").length)
         : 0;
-      if (alreadyExhausted || matching.length >= limit + lengthRepairBonus || matching.some(row => row.outcome === "context_overflow")) {
+      if (matching.length >= limit + lengthRepairBonus || matching.some(row => row.outcome === "context_overflow")) {
         throw new ProviderJournalEntryExhaustedError(intent.preparedRequest.catalogId!);
       }
     } else if (semantic.kind === "puzzler_action") {
