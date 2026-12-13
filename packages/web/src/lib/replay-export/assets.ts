@@ -214,7 +214,7 @@ export class ReplayAssets {
       if (
         typeof item === "string" &&
         (/url$|^src$/i.test(key) ||
-          /wolfForms|portraits|fullBodyReferences/.test(parent)) &&
+          /wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent)) &&
         /^(https?:\/\/|\/)/.test(item)
       )
         return this.cache(item);

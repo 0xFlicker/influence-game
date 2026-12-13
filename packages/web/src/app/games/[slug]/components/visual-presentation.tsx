@@ -111,7 +111,7 @@ export function VisualPresentation({ director, retainTail = true, ...props }: Om
   return <VisualPresentationFrame {...props} {...clock} onSceneReadyChange={onSceneReadyChange} holdAtTail={holdAtTail} elapsedMs={elapsedMs} readingElapsedMs={director.getSpeechElapsedBaseMs()} paused={!state.isPlaying && !director.isAnimating()} speechPresentation={director.getActiveCue()?.speechPresentation} navigationRevision={director.getNavigationRevision()} />;
 }
 
-export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, retainedScene: sourceRetainedScene, previousSpeakerId = null, elapsedMs, readingElapsedMs: readingTime = elapsedMs, holdAtTail = false, paused = false, reducedMotion = false, status, fullscreen = false, controlsInset = fullscreen ? 140 : 0, navigationRevision = 0, speechPresentation, currentStateEntry = false, voteLedger, roster: sourceRoster = [], onSceneReadyChange, hideHouseNarration = false, naturalHouseMessages = true, houseLogoUrl, focusActor }: {
+export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, retainedScene: sourceRetainedScene, previousSpeakerId = null, elapsedMs, readingElapsedMs: readingTime = elapsedMs, holdAtTail = false, paused = false, reducedMotion = false, status, fullscreen = false, controlsInset = fullscreen ? 140 : 0, navigationRevision = 0, speechPresentation, currentStateEntry = false, voteLedger, roster: sourceRoster = [], onSceneReadyChange, hideHouseNarration = false, naturalHouseMessages = true, houseLogoUrl, focusActor: sourceFocusActor }: {
   beat: VisualPresentationBeat;
   hideHouseNarration?: boolean;
   naturalHouseMessages?: boolean;
@@ -137,7 +137,7 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   onSceneReadyChange?: (ready: boolean) => void;
 }) {
   const publicDelivery = usePublicMediaDelivery();
-  const {beat, rooms, retainedScene, roster} = useMemo(() => publicMediaDeliveryView({beat:sourceBeat, rooms:sourceRooms, retainedScene:sourceRetainedScene, roster:sourceRoster}, publicDelivery), [sourceBeat, sourceRooms, sourceRetainedScene, sourceRoster, publicDelivery]);
+  const {beat, rooms, retainedScene, roster, focusActor} = useMemo(() => publicMediaDeliveryView({beat:sourceBeat, rooms:sourceRooms, retainedScene:sourceRetainedScene, roster:sourceRoster, focusActor:sourceFocusActor}, publicDelivery), [sourceBeat, sourceRooms, sourceRetainedScene, sourceRoster, sourceFocusActor, publicDelivery]);
   const [pinnedRoom, setPinnedRoom] = useState<VisualRoomId | null>(null);
   // Older runs without a final tableau still leave a readable last frame.
   const tailTime = beat.kind === "portrait" ? soloPresentationDurationMs(beat.speech.text) - SOLO_EXIT_MS - 1

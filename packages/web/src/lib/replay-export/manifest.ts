@@ -147,7 +147,7 @@ export function validateManifest(value: ReplayManifest): void {
     if (
       typeof item === "string" &&
       (/url$|^src$/i.test(key) ||
-        /wolfForms|portraits|fullBodyReferences/.test(parent)) &&
+        /wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent)) &&
       item &&
       !item.startsWith("assets/")
     )
