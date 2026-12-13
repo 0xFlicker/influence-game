@@ -1,5 +1,5 @@
 import { createHash } from "crypto";
-import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import {
@@ -31,6 +31,7 @@ export interface PurgeEligiblePrivateTracesInput {
   purpose?: string;
   gameId?: string;
   manifestIds?: readonly string[];
+  excludeManifestIds?: readonly string[];
   retentionDays?: number;
   limit?: number;
   dryRun?: boolean;
@@ -45,6 +46,7 @@ export interface PurgedPrivateTraceItem {
   evidenceType: string;
   targetStatus: "expired" | "redacted";
   storageDeleted: boolean;
+  byteLength: number;
 }
 
 export interface PurgePrivateTraceFailure {
@@ -65,7 +67,11 @@ export type PurgeEligiblePrivateTracesResult =
       retentionDays: number;
       evaluatedAt: string;
       eligibleCount: number;
+      eligibleByteLength: number;
+      totalEligibleCount?: number;
+      totalEligibleByteLength?: number;
       purgedCount: number;
+      purgedByteLength: number;
       alreadyPurgedCount: number;
       skippedCount: number;
       failedCount: number;
@@ -101,6 +107,14 @@ export type RedactPrivateTraceManifestResult =
 
 function sha256Text(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function manifestByteLength(metadata: Record<string, unknown> | null | undefined): number {
+  const raw = metadata?.byteLength;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.floor(raw);
+  }
+  return 0;
 }
 
 function normalizeLimit(limit: number | undefined): number {
@@ -298,6 +312,8 @@ export async function purgeEligiblePrivateTraces(
   let rows: Array<typeof schema.gameEvidenceManifests.$inferSelect>;
   let alreadyPurgedCount = 0;
   let skippedCount = 0;
+  let totalEligibleCount: number | undefined;
+  let totalEligibleByteLength: number | undefined;
 
   if (input.manifestIds && input.manifestIds.length > 0) {
     const uniqueIds = Array.from(new Set(input.manifestIds)).slice(0, MAX_PURGE_BATCH_LIMIT);
@@ -314,17 +330,24 @@ export async function purgeEligiblePrivateTraces(
       .where(and(...conditions))
       .orderBy(asc(schema.gameEvidenceManifests.createdAt), asc(schema.gameEvidenceManifests.id));
 
-    rows = [];
+    const eligibleRows: Array<typeof schema.gameEvidenceManifests.$inferSelect> = [];
     for (const row of fetched) {
       if (isAlreadyPurged(row)) {
         alreadyPurgedCount += 1;
       } else if (isEligibleForExpiryPurge(row, nowMs, cutoffMs)) {
-        rows.push(row);
+        eligibleRows.push(row);
       } else {
         skippedCount += 1;
       }
     }
-    rows = rows.slice(0, limit);
+    if (dryRun) {
+      totalEligibleCount = eligibleRows.length;
+      totalEligibleByteLength = eligibleRows.reduce(
+        (sum, row) => sum + manifestByteLength(row.metadata),
+        0,
+      );
+    }
+    rows = eligibleRows.slice(0, limit);
   } else {
     const hasStoragePointer = or(
       isNotNull(schema.gameEvidenceManifests.storageProvider),
@@ -355,6 +378,21 @@ export async function purgeEligiblePrivateTraces(
     if (input.gameId) {
       conditions.push(eq(schema.gameEvidenceManifests.gameId, input.gameId));
     }
+    if (input.excludeManifestIds && input.excludeManifestIds.length > 0) {
+      conditions.push(notInArray(schema.gameEvidenceManifests.id, [...input.excludeManifestIds]));
+    }
+
+    if (dryRun) {
+      const [totals] = await db
+        .select({
+          count: sql<number>`count(*)::int`,
+          bytes: sql<string>`coalesce(sum(case when (${schema.gameEvidenceManifests.metadata}->>'byteLength') ~ '^[0-9]+$' then (${schema.gameEvidenceManifests.metadata}->>'byteLength')::bigint else 0 end), 0)::text`,
+        })
+        .from(schema.gameEvidenceManifests)
+        .where(and(...conditions));
+      totalEligibleCount = totals?.count ?? 0;
+      totalEligibleByteLength = Number(totals?.bytes ?? "0");
+    }
 
     rows = await db
       .select()
@@ -365,6 +403,10 @@ export async function purgeEligiblePrivateTraces(
   }
 
   const eligibleManifestIds = rows.map((row) => row.id);
+  const eligibleByteLength = rows.reduce(
+    (sum, row) => sum + manifestByteLength(row.metadata),
+    0,
+  );
   if (dryRun) {
     return {
       ok: true,
@@ -372,7 +414,11 @@ export async function purgeEligiblePrivateTraces(
       retentionDays,
       evaluatedAt: nowIso,
       eligibleCount: rows.length,
+      eligibleByteLength,
+      ...(totalEligibleCount !== undefined ? { totalEligibleCount } : {}),
+      ...(totalEligibleByteLength !== undefined ? { totalEligibleByteLength } : {}),
       purgedCount: 0,
+      purgedByteLength: 0,
       alreadyPurgedCount,
       skippedCount,
       failedCount: 0,
@@ -385,6 +431,7 @@ export async function purgeEligiblePrivateTraces(
   const storage = input.storage ?? createPrivateTraceStorageAdapter();
   const purged: PurgedPrivateTraceItem[] = [];
   const failed: PurgePrivateTraceFailure[] = [];
+  let purgedByteLength = 0;
 
   for (const row of rows) {
     const targetStatus: "expired" | "redacted" =
@@ -398,12 +445,15 @@ export async function purgeEligiblePrivateTraces(
       abortSignal: input.abortSignal,
     });
     if (result.ok) {
+      const byteLength = manifestByteLength(row.metadata);
+      purgedByteLength += byteLength;
       purged.push({
         manifestId: row.id,
         gameId: row.gameId,
         evidenceType: row.evidenceType,
         targetStatus,
         storageDeleted: result.storageDeleted,
+        byteLength,
       });
     } else {
       failed.push({
@@ -420,7 +470,9 @@ export async function purgeEligiblePrivateTraces(
     retentionDays,
     evaluatedAt: nowIso,
     eligibleCount: rows.length,
+    eligibleByteLength,
     purgedCount: purged.length,
+    purgedByteLength,
     alreadyPurgedCount,
     skippedCount,
     failedCount: failed.length,
