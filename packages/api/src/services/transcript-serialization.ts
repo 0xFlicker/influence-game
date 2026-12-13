@@ -168,6 +168,7 @@ function modernFieldsForCurrentCapture(
     ...(entry.dialogueContext?.allianceId && { allianceId: entry.dialogueContext.allianceId }),
     ...(entry.dialogueContext?.allianceName && { allianceName: entry.dialogueContext.allianceName }),
     ...(entry.dialogueContext?.allianceIntroduction && { allianceIntroduction: structuredClone(entry.dialogueContext.allianceIntroduction) }),
+    ...(entry.dialogueContext?.diaryHighlight && { diaryHighlight: structuredClone(entry.dialogueContext.diaryHighlight) }),
     ...(entry.dialogueContext?.scheduleId && { scheduleId: entry.dialogueContext.scheduleId }),
     ...(entry.dialogueContext?.sessionId && { sessionId: entry.dialogueContext.sessionId }),
     ...(entry.dialogueContext?.window && { window: entry.dialogueContext.window }),

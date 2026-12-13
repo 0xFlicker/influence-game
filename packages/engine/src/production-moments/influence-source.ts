@@ -2,6 +2,7 @@ import {twoNamesDecisionSpeechAction, TWO_NAMES_PUBLIC_DECISION_ACTIONS} from ".
 import { INFLUENCE_BALLOT_ACTIONS } from "../influence-decision-speech";
 import { formatWalkthroughPolicy, type ViewerDecisionEvent } from "../viewer-decision-events";
 import { orderAllianceIntroductions, type AllianceIntroduction } from "../alliance-introduction-presentation";
+import type { DiaryHighlightPresentation } from "../diary-highlight-presentation";
 import { assembleProductionCatalog, type InfluenceProductionPresentation, type ProductionSource } from "./index";
 
 /** Structured display metadata only. Legacy prose subparts stay inside this row. */
@@ -14,6 +15,7 @@ export interface InfluenceProductionTranscript {
   acceptedBallot?: { voterId: string; targetId: string; purpose: "empower" | "eliminate" | "winner" };
   thinking?: string | null;
   allianceIntroduction?: AllianceIntroduction;
+  diaryHighlight?: DiaryHighlightPresentation;
   retrospectiveSource?: { eventSequence: number; ordinal: number };
 }
 export interface InfluenceProductionFrame {
@@ -32,18 +34,20 @@ export interface InfluenceProductionThought {
 
 export const INFLUENCE_PRODUCTION_FORMAT_PHASES = ["INTRODUCTION", "LOBBY", "VOTE", "FORMAT_MENU", "FORMAT_PICK", "FORMAT_MINGLE", "FORMAT_RESOLVE", "RETROSPECTIVE", "END"] as const;
 export const INFLUENCE_PRODUCTION_PHASE_ORDER = [
-  "INIT", "INTRODUCTION", "LOBBY", "MINGLE_I", "PRE_VOTE_HUDDLE", "VOTE", "FORMAT_MENU", "FORMAT_PICK", "FORMAT_MINGLE", "FORMAT_RESOLVE", "WHISPER", "MINGLE", "POST_VOTE_MINGLE", "RUMOR", "POWER", "REVEAL", "PRE_COUNCIL_HUDDLE", "COUNCIL", "PLEA", "ACCUSATION", "DEFENSE", "DIARY_ROOM", "OPENING_STATEMENTS", "JURY_QUESTIONS", "CLOSING_ARGUMENTS", "JURY_VOTE", "RETROSPECTIVE", "END", "SUSPENDED",
+  "INIT", "INTRODUCTION", "LOBBY", "MINGLE_I", "PRE_VOTE_HUDDLE", "VOTE", "FORMAT_MENU", "FORMAT_PICK", "FORMAT_MINGLE", "FORMAT_RESOLVE", "WHISPER", "MINGLE", "POST_VOTE_MINGLE", "RUMOR", "POWER", "REVEAL", "PRE_COUNCIL_HUDDLE", "COUNCIL", "PLEA", "ACCUSATION", "DEFENSE", "OPENING_STATEMENTS", "DIARY_ROOM", "JURY_QUESTIONS", "CLOSING_ARGUMENTS", "JURY_VOTE", "RETROSPECTIVE", "END", "SUSPENDED",
 ] as const;
 const FORMAT_AUTHORITY_PHASES = new Set(["VOTE", "FORMAT_MENU", "FORMAT_PICK", "FORMAT_RESOLVE"]);
 
-export function isInfluenceProductionStoryDialogue(message: Pick<InfluenceProductionTranscript, "decisionSpeech" | "scope" | "acceptedBallot" | "dialogueKind" | "presentationPurpose" | "anonymous" | "speakerPlayerId" | "fromPlayerId">): boolean {
+export function isInfluenceProductionStoryDialogue(message: Pick<InfluenceProductionTranscript, "decisionSpeech" | "scope" | "acceptedBallot" | "dialogueKind" | "presentationPurpose" | "anonymous" | "speakerPlayerId" | "fromPlayerId" | "diaryHighlight">): boolean {
+  if (message.diaryHighlight) return true;
   if (message.decisionSpeech) return true;
   if (message.scope === "thinking" || message.scope === "diary") return false;
   if (message.acceptedBallot?.purpose === "winner") return false;
   if (message.dialogueKind === "house_summary" || message.presentationPurpose === "farewell" || message.acceptedBallot) return true;
   return message.scope !== "system" && Boolean(message.anonymous || message.speakerPlayerId || message.fromPlayerId);
 }
-export function isInfluenceProductionSocialTranscript(message: Pick<InfluenceProductionTranscript, "decisionSpeech" | "phase" | "presentationPurpose" | "dialogueKind">): boolean {
+export function isInfluenceProductionSocialTranscript(message: Pick<InfluenceProductionTranscript, "decisionSpeech" | "phase" | "presentationPurpose" | "dialogueKind" | "diaryHighlight">): boolean {
+  if (message.diaryHighlight) return true;
   if (message.decisionSpeech) return !INFLUENCE_BALLOT_ACTIONS.has(message.decisionSpeech.action) && message.decisionSpeech.action !== "format-ballot";
   return message.dialogueKind === "house_summary" || message.presentationPurpose === "farewell" || !FORMAT_AUTHORITY_PHASES.has(message.phase);
 }
@@ -121,7 +125,9 @@ export function buildInfluenceProductionSources(input: {
       })) continue;
     }
     if (!isInfluenceProductionStoryDialogue(message) || input.gameKernel === "format" && !isInfluenceProductionSocialTranscript(message)) continue;
-    const token = message.anonymous ? undefined : message.speakerPlayerId ?? message.fromPlayerId ?? undefined;
+    const token = message.diaryHighlight
+      ? (message.diaryHighlight.role === "answer" ? message.diaryHighlight.playerId : undefined)
+      : (message.anonymous ? undefined : message.speakerPlayerId ?? message.fromPlayerId ?? undefined);
     const roster = frames.find(frame => frame.round === message.round)?.players ?? [];
     const named = roster.filter(player => player.name === token);
     const actorId = token ? roster.find(player => player.id === token)?.id ?? (named.length === 1 ? named[0]!.id : token) : undefined;

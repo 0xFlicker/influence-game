@@ -109,6 +109,7 @@ export function wsEntryToTranscriptEntry(
     entrySequence: entry.entrySequence,
     dialogueKind: entry.dialogueKind,
     allianceIntroduction: entry.allianceIntroduction,
+    diaryHighlight: entry.diaryHighlight,
     allianceSession: entry.allianceSession,
     firstDurableEventSequence: entry.firstDurableEventSequence,
     speakerPlayerId: entry.speakerPlayerId,

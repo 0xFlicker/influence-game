@@ -76,6 +76,7 @@ export interface FormatPresentationRosterPlayer {
   personaKey?: string;
   avatarUrl?: string;
   fullBodyReferenceUrl?: string | null;
+  headRectangle?: import("@influence/engine/character-portrait").HeadRectangle;
   currentAgent?: GamePlayer["currentAgent"];
   modelPreference?: GamePlayer["modelPreference"];
 }

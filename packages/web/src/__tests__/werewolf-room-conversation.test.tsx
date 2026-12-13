@@ -223,7 +223,13 @@ test("private pack composes only living wolves from frozen body art, never trans
 
 test.each(["omniscient","mystery"] as const)("composed village rooms retain audience-filtered Hunter items for %s", async audience => {
   const projected=projectWerewolfProductionWatch(await completedHunterFixture("held",{conversation:true}),audience);
-  const moment=projected.moments.find(moment=>werewolfMomentCues(moment).some(cue=>!werewolfCueMoment(cue).pack && werewolfPortraitRoom(cue)));
+  const moment=projected.moments.find(moment=>werewolfMomentCues(moment).some(cue=>{
+    const room = !werewolfCueMoment(cue).pack ? werewolfPortraitRoom(cue) : null;
+    if (!room) return false;
+    return audience === "omniscient"
+      ? room.speech.playerId === moment.snapshot.players.find(player => player.alive && player.items?.includes("snipe"))?.id
+      : true;
+  })) ?? projected.moments.find(moment=>werewolfMomentCues(moment).some(cue=>!werewolfCueMoment(cue).pack && werewolfPortraitRoom(cue)));
   if(!moment)throw new Error("Expected Hunter village conversation");
   moment.snapshot.players=moment.snapshot.players.map(player=>({...player,fullBodyReferenceUrl:"/body.png"}));
   const allowed=moment.snapshot.players.filter(player=>player.alive && player.items?.includes("snipe"));

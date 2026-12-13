@@ -16,6 +16,12 @@ export function influenceProductionReference(cue:PresentationCue,findCue:(key:st
   if (cue.source === "classic") {
     const message = messageFor(cue);
     if (!message) throw new Error("Transcript presentation is missing its accepted source");
+    if (message.diaryHighlight) {
+      return {
+        source: { kind: "influence-transcript", transcriptId: String(message.id) },
+        part: { kind: message.diaryHighlight.role === "answer" ? "speech" : "scene" },
+      };
+    }
     return {source:{kind:"influence-transcript",transcriptId:String(message.id)},part:message.acceptedBallot
       ? {kind:"ballot",voterId:message.acceptedBallot.voterId,purpose:message.acceptedBallot.purpose,juryTiebreaker:false,revote:false}
       : {kind:message.speakerPlayerId || message.fromPlayerId || message.anonymous ? "speech" : "scene"}};

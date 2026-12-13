@@ -46,7 +46,7 @@ test("current builds retain alliance presentation and pinned v6–v8 source iden
     audiencePlayerIds: ["atlas", "echo"], toPlayerIds: '["echo"]', captureVersion: 1, dialogueKind: "huddle_speech",
     safeContext: { version: 1, allianceId: "ae", allianceName: "Night Shift", sessionId: "meeting-ae", sessionAudiencePlayerIds: ["atlas", "echo"] } });
   const current = await buildInfluenceProductionSourceSnapshot(db, gameId);
-  expect(current.snapshot.projectionVersion).toBe(10);
+  expect(current.snapshot.projectionVersion).toBe(11);
   expect(current.messages.find(row => row.entrySequence === 1)?.allianceSession?.allianceName).toBe("Night Shift");
   const { gameKind, audience, throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff } = current.snapshot;
   for (const projectionVersion of [6, 7, 8] as const) {

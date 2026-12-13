@@ -323,6 +323,7 @@ export function publicTranscriptEntry(row: {
     dialogueKind: row.dialogueKind,
     ...(formalSpeech && { formalSpeech }),
     allianceIntroduction: row.safeContext?.allianceIntroduction,
+    ...(row.safeContext?.diaryHighlight && { diaryHighlight: row.safeContext.diaryHighlight }),
     allianceSession: allianceSessionPresentation(row.safeContext, events, row.firstDurableEventSequence ?? undefined),
     firstDurableEventSequence: row.firstDurableEventSequence,
     ...(!row.safeContext?.anonymous && row.speakerPlayerId && { speakerPlayerId: row.speakerPlayerId }),

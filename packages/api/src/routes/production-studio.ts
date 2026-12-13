@@ -26,6 +26,13 @@ import {decodeInfluenceProductionSnapshot,readInfluenceProductionSource,Influenc
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionSource,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "../services/werewolf-production-source.js";
 import {readProductionScenes,readProductionScene} from "../services/production-scenes.js";
 import {readProductionRecovery} from "../services/production-recovery.js";
+import {
+  DiaryHighlightCurationError,
+  DiaryHighlightRevisionConflict,
+  publishDiaryHighlightRevision,
+  readDiaryHighlightCurationState,
+  runHouseDiaryHighlightBackfill,
+} from "../services/diary-highlight-publications.js";
 import {ReplayVisualError} from "../services/visual-replay-production.js";
 import {WerewolfGameError} from "../services/werewolf-games.js";
 
@@ -76,6 +83,8 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     if(error instanceof RenderJobError)return c.json({error:error.message},error.status);
     if(error instanceof HouseInspectionError)return c.json({error:error.message},error.code==='not_accessible'?404:400);
     if (error instanceof AudioTrackConflict || error instanceof LiveAudioBlocked) return c.json({error:error.message},409);
+    if (error instanceof DiaryHighlightRevisionConflict) return c.json({error:error.message,code:error.code,current:error.current},409);
+    if (error instanceof DiaryHighlightCurationError) return c.json({error:error.message,code:error.code},error.status);
     if (error instanceof AnnotationConflict) return c.json({error:error.message,current:error.current},409);
     if (error instanceof WerewolfGameError) return c.json({error:error.message},error.status);
     if (error instanceof ReplayVisualError) return c.json({error:error.message,code:error.code},error.status);
@@ -261,6 +270,40 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
       fireAndForgetAsyncJob("render_dispatch", view.id);
       return view;
     }),202);
+  });
+  app.get(`${root}/diary-highlights`, async c => {
+    const game = await kind(db, c.req.param("id"));
+    if (game.gameKind !== "influence") throw new StudioInputError("Diary Room curation is only available for Influence games");
+    return c.json(await readDiaryHighlightCurationState(db, game.id));
+  });
+  app.post(`${root}/diary-highlights`, async c => {
+    const game = await kind(db, c.req.param("id"));
+    if (game.gameKind !== "influence") throw new StudioInputError("Diary Room curation is only available for Influence games");
+    let body: Record<string, unknown>;
+    try { body = object(await c.req.json()); } catch { throw new StudioInputError("Invalid Diary Room curation JSON"); }
+    fields(body, ["expectedRevision", "exchangeKeys"]);
+    if (typeof body.expectedRevision !== "number" || !Array.isArray(body.exchangeKeys) || body.exchangeKeys.some(k => typeof k !== "string")) {
+      throw new StudioInputError("expectedRevision and exchangeKeys are required");
+    }
+    return c.json(await publishDiaryHighlightRevision(db, game.id, c.get("user").id, {
+      expectedRevision: body.expectedRevision,
+      source: "producer",
+      exchangeKeys: body.exchangeKeys as string[],
+    }));
+  });
+  app.post(`${root}/diary-highlights/backfill`, async c => {
+    const game = await kind(db, c.req.param("id"));
+    if (game.gameKind !== "influence") throw new StudioInputError("Diary Room backfill is only available for Influence games");
+    let body: Record<string, unknown>;
+    try { body = object(await c.req.json()); } catch { throw new StudioInputError("Invalid Diary Room backfill JSON"); }
+    fields(body, ["expectedRevision", "publish"]);
+    if (typeof body.expectedRevision !== "number" || (body.publish !== undefined && typeof body.publish !== "boolean")) {
+      throw new StudioInputError("expectedRevision and optional boolean publish are required");
+    }
+    return c.json(await runHouseDiaryHighlightBackfill(db, game.id, c.get("user").id, {
+      expectedRevision: body.expectedRevision,
+      publish: body.publish === true,
+    }));
   });
   app.get(`${root}/scenes`,async c => {
     fields(c.req.query(),["offset","limit","audience"]);

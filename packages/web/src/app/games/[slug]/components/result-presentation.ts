@@ -27,22 +27,48 @@ export function withResultPresentation(cues: readonly PresentationCue[], scenes:
       && candidate.round === cue.round && (!compactEmpower || candidate.source !== "format" || !candidate.visualBallot && !candidate.voteSummary)
       && (candidate.source === "format" || candidate.source === "endgame")
       && ["empowered_tally", "empowered_tie", ...(compactEmpower ? ["format_menu"] : []), "format_selected", "format_elimination", "endgame_elimination", "endgame_winner"].includes(candidate.kind));
-    // A rules-reveal stage is the final selected-format frame, not the preceding menu reveal.
-    const candidates = matches.filter(candidate => candidate.kind !== "format_selected" || candidate.stage === "rules_reveal" || candidate.repeatPick);
+    // When compactEmpower is active and choice_legible has an offered pair, pair the House
+    // announcement with choice_legible BEFORE rules_reveal so it merges seamlessly into
+    // the unified Empowered selection stage instead of playing as a trailing beat after instructions.
+    const choiceTarget = compactEmpower
+      ? matches.find(candidate => candidate.kind === "format_selected" && candidate.stage === "choice_legible" && Boolean(candidate.before.offeredFormatIds))
+      : undefined;
+    const candidates = choiceTarget
+      ? [choiceTarget]
+      : matches.filter(candidate => candidate.kind !== "format_selected" || candidate.stage === "rules_reveal" || candidate.repeatPick);
     if (candidates.length !== 1) continue;
     const target = candidates[0]!;
     if (target.source !== "format" && target.source !== "endgame") continue;
+    const previousCue = result[index - 1];
+    const rulesBetween = Boolean(
+      choiceTarget
+      && index >= 2
+      && result[index - 2]?.key === target.key
+      && previousCue?.kind === "format_selected"
+      && previousCue.stage === "rules_reveal",
+    );
     // Keep both source identities. Playback can use the narrated shot for both
     // moments when the result is directly followed by its House announcement.
     const joinsPreviousResult = !(target.kind === "format_selected" && target.stage === "rules_reveal")
-      && result[index-1]?.key === target.key;
+      && (previousCue?.key === target.key || rulesBetween);
     const minimumDurationMs = Math.max(
       resultReadingMs(target) ?? 6000,
       target.kind === "endgame_winner" ? target.minimumDurationMs ?? 0 : 0,
     );
-    result[index] = {...cue, houseResultCue: target, ...(joinsPreviousResult && {joinsPreviousResult:true}),
-      ...(target.kind === "endgame_winner" && {readingHold: target.readingHold}),
-      minimumDurationMs, baseDurationMs: Math.max(minimumDurationMs, cue.baseDurationMs)};
+    const linked = {
+      ...cue,
+      houseResultCue: target,
+      ...(joinsPreviousResult ? { joinsPreviousResult: true as const } : {}),
+      ...(target.kind === "endgame_winner" ? { readingHold: target.readingHold } : {}),
+      minimumDurationMs,
+      baseDurationMs: Math.max(minimumDurationMs, cue.baseDurationMs),
+    };
+    if (rulesBetween && previousCue) {
+      result[index] = previousCue;
+      result[index - 1] = linked;
+    } else {
+      result[index] = linked;
+    }
   }
   return result;
 }

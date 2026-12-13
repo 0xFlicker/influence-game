@@ -14,6 +14,7 @@
     "./competitions/provider-schema": "./src/competitions/provider-schema.ts",
     "./operational-errors": "./src/operational-errors.ts",
     "./alliance-introductions": "./src/alliance-introduction-presentation.ts",
+    "./diary-highlights": "./src/diary-highlight-presentation.ts",
     "./provider-images": "./src/provider-images.ts",
     "./provider-safety-id": "./src/provider-safety-id.ts",
     "./viewer-phase-prefix": "./src/viewer-phase-prefix.ts",

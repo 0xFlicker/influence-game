@@ -1363,6 +1363,9 @@
                         "allianceIntroduction": {
                           "$ref": "#/definitions/AllianceIntroduction"
                         },
+                        "diaryHighlight": {
+                          "$ref": "#/definitions/DiaryHighlightPresentation"
+                        },
                         "scheduleId": {
                           "type": "string"
                         },
@@ -6320,8 +6323,46 @@
           "sessionId"
         ]
       },
+      "DiaryHighlightPresentation": {
+        "description": "Browser-safe viewer metadata for a House-curated Diary Room producer beat.",
+        "type": "object",
+        "properties": {
+          "highlightId": {
+            "description": "Stable identifier pairing a curated House question with its contestant answer.",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "answer",
+              "question"
+            ],
+            "type": "string"
+          },
+          "playerId": {
+            "type": "string"
+          },
+          "isJuror": {
+            "type": "boolean"
+          },
+          "precedingPhase": {
+            "$ref": "#/definitions/Phase"
+          },
+          "exchangeIndex": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "exchangeIndex",
+          "highlightId",
+          "playerId",
+          "precedingPhase",
+          "role"
+        ]
+      },
       "VisualRoomId": {
         "enum": [
+          "diary",
           "finals",
           "lobby",
           "mingle-1",
