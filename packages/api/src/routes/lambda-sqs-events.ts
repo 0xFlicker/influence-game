@@ -160,7 +160,7 @@ export function createLambdaSqsEventRoutes(
   db: DrizzleDB,
   options?: { apiRuntimeRole?: ApiRuntimeRole },
 ) {
-  const app = new Hono<{ Bindings: { clientAddress?: string } }>();
+  const app = new Hono<{ Bindings: { clientAddress?: string; allowLongAsyncJob?: () => void } }>();
 
   app.post("/api/internal/lambda-sqs-events", async (c) => {
     const configuredRole =
@@ -176,6 +176,7 @@ export function createLambdaSqsEventRoutes(
     if (!isLocalLambdaRuntimeEventRequest(c.req.raw.headers, c.env?.clientAddress)) {
       return c.json({ error: "Direct external access is forbidden" }, 403);
     }
+    c.env?.allowLongAsyncJob?.();
 
     let payload: SqsOrScheduleEventPayload;
     try {

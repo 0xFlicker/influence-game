@@ -169,9 +169,13 @@ completion also waits. Influence's required gate is outside the optional,
 error-swallowing projection callback. Neither game receives audio, tags or URLs
 in contestant context.
 
-Studio's Recordings panel previews the full-track count, frozen voices and price.
+Studio's Recordings panel previews the full-track count, frozen voices and price, and displays per-clip progress counts (`ready`, `pending`, `generating`/`interrupted`, `failed`) while tracks run or after a failure (`GET /api/admin/production/games/:id/audio` and MCP `read_production_audio`).
 For an originally non-audio completed game, Generate full audio track explicitly
-queues its first track; reopening Studio never generates it. Ready tracks publish
+queues its first track; reopening Studio never generates it. On AWS serverless,
+`HouseJobWorker` Lambda offloads claimable `audio_track` synthesis and batch
+ingestion to ECS Fargate (`dist/run-job.js` via `house-game-launch`) so large
+tracks never hit Lambda's 15-minute ceiling while stateless zero-DB Gemini Batch
+polling remains on Lambda. Ready tracks publish
 automatically. Retry missing clips uses the same frozen recipes. For a suspended
 live game, finish retrying and then choose Resume game with ready audio. That
 separate operation checks the exact failed owner and never clears an unrelated

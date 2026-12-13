@@ -313,7 +313,20 @@ test("producer MCP generates and reviews media, publishes the exact version, and
   expect(await read("generate_production_audio", generateAudio)).toMatchObject({trackId});
   const bytes = await readFile(new URL("../../../web/public/visual/werewolf/opening-v1/door-effects.mp3", import.meta.url));
   await runAudioTrack(db, async () => ({ bytes, evidence: { fixture: true } }), undefined, trackId);
-  expect(await read("read_production_audio", game)).toMatchObject({ tracks: [{ id: trackId, status: "ready" }] });
+  expect(await read("read_production_audio", game)).toMatchObject({
+    tracks: [{
+      id: trackId,
+      status: "ready",
+      error: null,
+      clipCounts: {
+        total: preview.clipCount,
+        ready: preview.clipCount,
+        pending: 0,
+        generating: 0,
+        failed: 0,
+      },
+    }],
+  });
 
   const queued = await read<{receipt: {accepted: boolean; jobId: string}}>("generate_production_image", generateImage);
   expect(queued.receipt.accepted).toBe(true);

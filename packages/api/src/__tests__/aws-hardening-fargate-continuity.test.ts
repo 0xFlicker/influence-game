@@ -21,6 +21,8 @@ import { freezeLiveAudio, pauseLiveAudio, resumeLiveAudio } from "../services/au
 import { audioCharacters, audioEstimateUsd } from "../services/audio-provider.js";
 import { audioRecipe, audioSourceHash, type AudioSourceManifest } from "../services/audio-source.js";
 import { runAudioTrack } from "../services/audio-tracks.js";
+import { executeAsyncJob } from "../services/async-job-runner.js";
+import type { GeminiBatchClient } from "../services/audio-gemini-batch.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 import {
   assertChampionshipLaunchConfigured,
@@ -1767,4 +1769,290 @@ process.exit(0);
       await rm(tempDir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("Lambda audio_track offloads claimable backfills and terminal batches to Fargate while keeping zero-DB batch polling and active live tracks off Fargate", async () => {
+    const db = await setupTestDB();
+    const gameLaunchQueueUrl = "https://sqs.us-west-1.amazonaws.com/978355607658/house-game-launch-staging";
+    const asyncJobsQueueUrl = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+    process.env.HOUSE_GAME_LAUNCH_QUEUE_URL = gameLaunchQueueUrl;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = asyncJobsQueueUrl;
+
+    const sent: Array<{ queueUrl: string; delaySeconds?: number; body: Record<string, unknown> }> = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        sent.push({
+          queueUrl: input.queueUrl,
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `aud-fargate-${sent.length}` };
+      },
+    });
+
+    const uploadDir = await mkdtemp(join(tmpdir(), "audio-fargate-offload-"));
+    const oldBackend = process.env.INFLUENCE_STORAGE_BACKEND;
+    const oldDir = process.env.INFLUENCE_LOCAL_UPLOAD_DIR;
+    process.env.INFLUENCE_STORAGE_BACKEND = "local";
+    process.env.INFLUENCE_LOCAL_UPLOAD_DIR = uploadDir;
+
+    try {
+      const voices = await storeJson({});
+
+      // 1) Claimable backfill track -> Lambda dispatches house.fargate-job.v1 to game-launch queue
+      const backfillGameId = randomUUID();
+      const backfillTrackId = randomUUID();
+      await db.insert(schema.games).values({
+        id: backfillGameId,
+        slug: `bf-${backfillGameId.slice(0, 8)}`,
+        gameKind: "influence",
+        status: "completed",
+        config: "{}",
+      });
+      await db.insert(schema.gameAudioTracks).values({
+        id: backfillTrackId,
+        gameId: backfillGameId,
+        mode: "backfill",
+        status: "queued",
+        active: false,
+        budgetUsd: 5,
+        voices,
+      });
+
+      const offloadRes = await executeAsyncJob(
+        db,
+        { schema: "house.async-job.v1", kind: "audio_track", targetId: backfillTrackId },
+        { runtime: "lambda" },
+      );
+      expect(offloadRes).toEqual({
+        kind: "audio_track",
+        targetId: backfillTrackId,
+        status: "dispatched_to_fargate",
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        queueUrl: gameLaunchQueueUrl,
+        delaySeconds: 0,
+        body: {
+          schema: "house.fargate-job.v1",
+          jobKind: "audio_track",
+          targetId: backfillTrackId,
+        },
+      });
+      sent.length = 0;
+
+      // 2) Active running lease on backfill -> Lambda does NOT spawn duplicate Fargate task; schedules post-lease async check
+      await db.update(schema.gameAudioTracks).set({
+        status: "running",
+        leaseId: randomUUID(),
+        leaseExpiresAt: new Date(Date.now() + 120_000),
+      }).where(eq(schema.gameAudioTracks.id, backfillTrackId));
+
+      const leasedRes = await executeAsyncJob(
+        db,
+        { schema: "house.async-job.v1", kind: "audio_track", targetId: backfillTrackId },
+        { runtime: "lambda" },
+      );
+      expect(leasedRes.status).toBe("idle");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.queueUrl).toBe(asyncJobsQueueUrl);
+      expect(sent[0]?.body.kind).toBe("audio_track");
+      expect(sent[0]?.delaySeconds).toBeGreaterThanOrEqual(115);
+      await db.update(schema.gameAudioTracks).set({
+        status: "ready",
+        active: true,
+        leaseId: null,
+        leaseExpiresAt: null,
+      }).where(eq(schema.gameAudioTracks.id, backfillTrackId));
+      sent.length = 0;
+
+      // 3) Live track for an in-progress game with an active gameRunOwners lease stays owned by run-single-game
+      const liveGameId = randomUUID();
+      const liveTrackId = randomUUID();
+      await db.insert(schema.games).values({
+        id: liveGameId,
+        slug: `live-${liveGameId.slice(0, 8)}`,
+        gameKind: "influence",
+        status: "in_progress",
+        config: JSON.stringify({ audioMode: true }),
+      });
+      await db.insert(schema.gameRunOwners).values({
+        id: randomUUID(),
+        gameId: liveGameId,
+        ownerEpoch: randomUUID(),
+        processId: "fargate-game-1",
+        status: "active",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        kernelHealth: "healthy",
+      });
+      await db.insert(schema.gameAudioTracks).values({
+        id: liveTrackId,
+        gameId: liveGameId,
+        mode: "live",
+        status: "queued",
+        active: true,
+        budgetUsd: 5,
+        voices,
+      });
+
+      const ownedLiveRes = await executeAsyncJob(
+        db,
+        { schema: "house.async-job.v1", kind: "audio_track", targetId: liveTrackId },
+        { runtime: "lambda" },
+      );
+      expect(ownedLiveRes.status).toBe("idle");
+      expect(sent).toHaveLength(0);
+
+      // Once that live game is suspended and retried in Studio (owner revoked), Lambda DOES offload to Fargate
+      await db.update(schema.games).set({ status: "suspended" }).where(eq(schema.games.id, liveGameId));
+      await db.update(schema.gameRunOwners).set({ status: "revoked" }).where(eq(schema.gameRunOwners.gameId, liveGameId));
+
+      const suspendedLiveRes = await executeAsyncJob(
+        db,
+        { schema: "house.async-job.v1", kind: "audio_track", targetId: liveTrackId },
+        { runtime: "lambda" },
+      );
+      expect(suspendedLiveRes).toEqual({
+        kind: "audio_track",
+        targetId: liveTrackId,
+        status: "dispatched_to_fargate",
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.queueUrl).toBe(gameLaunchQueueUrl);
+      await db.update(schema.gameAudioTracks).set({ status: "ready" }).where(eq(schema.gameAudioTracks.id, liveTrackId));
+      sent.length = 0;
+
+      // 4) Gemini Batch: pending poll stays zero-DB on Lambda; terminal SUCCEEDED hands off to Fargate; stale job ignored
+      const batchGameId = randomUUID();
+      const batchTrackId = randomUUID();
+      await db.insert(schema.games).values({
+        id: batchGameId,
+        slug: `batch-${batchGameId.slice(0, 8)}`,
+        gameKind: "influence",
+        status: "completed",
+        config: "{}",
+      });
+      await db.insert(schema.gameAudioTracks).values({
+        id: batchTrackId,
+        gameId: batchGameId,
+        mode: "backfill",
+        geminiDeliveryMode: "batch",
+        status: "queued",
+        active: false,
+        budgetUsd: 5,
+        voices,
+        geminiBatchState: {
+          jobName: "batches/fargate-handoff-1",
+          inputFileName: "files/in-1",
+          state: "JOB_STATE_RUNNING",
+          clipIds: [],
+          attemptIdsByClipId: {},
+          submittedAt: new Date().toISOString(),
+          lastPolledAt: new Date().toISOString(),
+          nextPollAt: new Date(Date.now() + 180_000).toISOString(),
+          pollCount: 1,
+        },
+      });
+
+      let pollStage: "running" | "succeeded" = "running";
+      const batchClient: GeminiBatchClient = {
+        async uploadJsonl() { throw new Error("unexpected upload"); },
+        async createBatch() { throw new Error("unexpected create"); },
+        async getBatch(jobName) {
+          return pollStage === "running"
+            ? { name: jobName, state: "JOB_STATE_RUNNING", raw: {} }
+            : { name: jobName, state: "JOB_STATE_SUCCEEDED", outputFileName: "files/out-1", raw: {} };
+        },
+        async downloadFile() { throw new Error("unexpected download on Lambda"); },
+      };
+
+      const zeroDb = new Proxy({} as typeof db, {
+        get() { throw new Error("Aurora must not wake during pending Gemini batch poll"); },
+      });
+      const pendingBatch = await executeAsyncJob(
+        zeroDb,
+        {
+          schema: "house.async-job.v1",
+          kind: "audio_track",
+          targetId: batchTrackId,
+          payload: { geminiBatchJobName: "batches/fargate-handoff-1", pollCount: 1 },
+        },
+        { runtime: "lambda", geminiBatchClient: batchClient },
+      );
+      expect(pendingBatch.status).toBe("batch_pending");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.queueUrl).toBe(asyncJobsQueueUrl);
+      sent.length = 0;
+
+      pollStage = "succeeded";
+      const terminalBatch = await executeAsyncJob(
+        db,
+        {
+          schema: "house.async-job.v1",
+          kind: "audio_track",
+          targetId: batchTrackId,
+          payload: { geminiBatchJobName: "batches/fargate-handoff-1", pollCount: 2 },
+        },
+        { runtime: "lambda", geminiBatchClient: batchClient },
+      );
+      expect(terminalBatch).toEqual({
+        kind: "audio_track",
+        targetId: batchTrackId,
+        status: "dispatched_to_fargate",
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        queueUrl: gameLaunchQueueUrl,
+        body: {
+          schema: "house.fargate-job.v1",
+          jobKind: "audio_track",
+          targetId: batchTrackId,
+        },
+      });
+      sent.length = 0;
+
+      const staleBatch = await executeAsyncJob(
+        db,
+        {
+          schema: "house.async-job.v1",
+          kind: "audio_track",
+          targetId: batchTrackId,
+          payload: { geminiBatchJobName: "batches/stale-other", pollCount: 2 },
+        },
+        { runtime: "lambda", geminiBatchClient: batchClient },
+      );
+      expect(staleBatch.status).toBe("idle");
+      expect(sent).toHaveLength(0);
+
+      // 5) runFargateJobWorker requeues audio_track cleanly if aborted before DB startup finishes
+      const preAborted = new AbortController();
+      preAborted.abort(new Error("Terminated by SIGTERM"));
+      const startupAbortOutcome = await runFargateJobWorker(
+        { schema: "house.async-job.v1", kind: "audio_track", targetId: backfillTrackId },
+        { db, signal: preAborted.signal },
+      );
+      expect(startupAbortOutcome).toEqual({
+        kind: "audio_track",
+        targetId: backfillTrackId,
+        status: "interrupted",
+        followUpScheduled: true,
+        followUpDelaySeconds: 10,
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        queueUrl: asyncJobsQueueUrl,
+        delaySeconds: 10,
+        body: {
+          schema: "house.async-job.v1",
+          kind: "audio_track",
+          targetId: backfillTrackId,
+        },
+      });
+    } finally {
+      if (oldBackend === undefined) delete process.env.INFLUENCE_STORAGE_BACKEND;
+      else process.env.INFLUENCE_STORAGE_BACKEND = oldBackend;
+      if (oldDir === undefined) delete process.env.INFLUENCE_LOCAL_UPLOAD_DIR;
+      else process.env.INFLUENCE_LOCAL_UPLOAD_DIR = oldDir;
+      await rm(uploadDir, { recursive: true, force: true });
+    }
+  });
 });
