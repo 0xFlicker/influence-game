@@ -792,3 +792,78 @@ test("reloading clears an unreadable tracked build and exposes the rest of the l
   expect(polls).toBe(1);
   expect(reads).toBe(2);
 });
+
+test("recorded matches expose saved diagnostics for interrupted runs", async () => {
+  const view = mount((path) => {
+    if (path === versionPath + "/recordings") {
+      return {
+        matches: [{
+          gameId: "broken-match",
+          name: "puzzler-broken-match",
+          status: "interrupted",
+          head: 0,
+          failure: "Execution interrupted. Accepted play and the unfinished opportunity are retained; review the saved diagnostics before resuming.",
+          failureCount: 1,
+          createdAt: "2026-12-13T00:00:00.000Z",
+          canRelease: false,
+        }],
+      };
+    }
+    if (path === api + "/matches/broken-match/diagnostics") {
+      return {
+        gameId: "broken-match",
+        slug: "puzzler-broken-match",
+        versionDigest: "night",
+        status: "interrupted",
+        gameStatus: "suspended",
+        head: 0,
+        failure: "Execution interrupted. Accepted play and the unfinished opportunity are retained; review the saved diagnostics before resuming.",
+        purpose: "qualification",
+        createdAt: "2026-12-13T00:00:00.000Z",
+        startedAt: "2026-12-13T00:00:01.000Z",
+        endedAt: null,
+        executionDeadlineMs: 1_800_000_000_000,
+        maxProviderCostUsd: 1.5,
+        admissionError: null,
+        seats: [{ id: "p1", name: "Agent 1", model: "fixture-model", providerProfileId: "openai" }],
+        cost: { actualCostUsd: 0, estimatedCostUsd: 0, callCount: 0, failedCallCount: 0, unpricedCallCount: 0 },
+        failures: [{
+          id: "fail-1",
+          createdAt: "2026-12-13T00:00:02.000Z",
+          ownerEpoch: "epoch-12345678",
+          sourceHead: 0,
+          reason: "failure",
+          context: { stage: "initialize" },
+          error: {
+            name: "SandboxPackageError",
+            message: "Competition package failed its runtime contract",
+            privateDiagnostics: { operation: "initialize", guestErrorMessage: "TypeError: missing deck" },
+          },
+          evidenceUnavailable: false,
+        }],
+        runOwners: [{
+          ownerEpoch: "epoch-12345678",
+          status: "closed",
+          processId: "worker-1",
+          acquiredAt: "2026-12-13T00:00:01.000Z",
+          heartbeatAt: "2026-12-13T00:00:01.000Z",
+          expiresAt: null,
+          closedAt: "2026-12-13T00:00:02.000Z",
+          lastPersistedEventSequence: 0,
+          failureReason: "Puzzler execution interrupted; accepted state retained",
+        }],
+        providerAttempts: [],
+        turns: [],
+      };
+    }
+  });
+  const button = await view.findByRole("button", { name: "View diagnostics (1)" });
+  fireEvent.click(button);
+  const panel = await view.findByRole("region", { name: "Match diagnostics" });
+  expect(within(panel).getByText(/SandboxPackageError: Competition package failed its runtime contract/)).toBeTruthy();
+  expect(within(panel).getByText(/stage: initialize/)).toBeTruthy();
+  expect(within(panel).getByText(/TypeError: missing deck/)).toBeTruthy();
+  expect(within(panel).getByText(/worker-1/)).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Hide diagnostics" }));
+  expect(view.queryByRole("region", { name: "Match diagnostics" })).toBeNull();
+});

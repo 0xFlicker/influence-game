@@ -122,5 +122,92 @@ export const releasePuzzlerPackage = (version: string, gameId: string) =>
   apiFetch<unknown>(`${versionPath(version)}/release`, { method: "POST", body: JSON.stringify({ gameId }) });
 export const downloadPuzzlerPackage = (version: string) =>
   apiFetch<Blob>(`${versionPath(version)}/export`, {}, response => response.blob());
+export interface PuzzlerDiagnosticError {
+  name?: string;
+  message?: string;
+  stack?: string;
+  code?: string;
+  status?: number;
+  privateDiagnostics?: unknown;
+  providerAttempt?: unknown;
+  cause?: PuzzlerDiagnosticError;
+}
+export interface PuzzlerFailureDiagnostic {
+  id: string;
+  createdAt: string;
+  ownerEpoch: string;
+  sourceHead: number;
+  reason: string | null;
+  context: { stage?: string; slot?: string; actorId?: string } | null;
+  error: PuzzlerDiagnosticError | null;
+  evidenceUnavailable: boolean;
+  evidenceError?: string;
+}
+export interface PuzzlerRunOwnerDiagnostic {
+  ownerEpoch: string;
+  status: string;
+  processId: string | null;
+  acquiredAt: string;
+  heartbeatAt: string;
+  expiresAt: string | null;
+  closedAt: string | null;
+  lastPersistedEventSequence: number;
+  failureReason: string | null;
+}
+export interface PuzzlerProviderAttemptDiagnostic {
+  id: string;
+  logicalCallId: string;
+  actorId: string | null;
+  actorName: string;
+  action: string;
+  slot: string | null;
+  subcallOrdinal: number | null;
+  attemptOrdinal: number;
+  status: string;
+  catalogId: string | null;
+  providerProfileId: string;
+  modelName: string;
+  transport: string;
+  outcomeKind: string | null;
+  outcomeMessage: string | null;
+  disposition: string | null;
+  retryable: boolean | null;
+  latencyMs: number | null;
+  providerRequestId: string | null;
+  startedAt: string;
+  completedAt: string | null;
+  indeterminateAt: string | null;
+  indeterminateReason: string | null;
+}
+export interface PuzzlerMatchDiagnostics {
+  gameId: string;
+  slug: string;
+  versionDigest: string;
+  status: "ready" | "running" | "interrupted" | "completed";
+  gameStatus: string;
+  head: number;
+  failure: string | null;
+  purpose: "play" | "qualification" | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  executionDeadlineMs: number | null;
+  maxProviderCostUsd: number | null;
+  admissionError: string | null;
+  seats: Array<{ id: string; name: string; model: string; providerProfileId: string | null }>;
+  cost: {
+    actualCostUsd: number;
+    estimatedCostUsd: number;
+    callCount: number;
+    failedCallCount: number;
+    unpricedCallCount: number;
+  };
+  failures: PuzzlerFailureDiagnostic[];
+  runOwners: PuzzlerRunOwnerDiagnostic[];
+  providerAttempts: PuzzlerProviderAttemptDiagnostic[];
+  turns: Array<{ slot: string; baseHead: number; status: string }>;
+}
+export const getPuzzlerMatchDiagnostics = (id: string, signal?: AbortSignal) =>
+  apiFetch<PuzzlerMatchDiagnostics>(`${libraryPath}/matches/${encodeURIComponent(id)}/diagnostics`, { signal, cache: "no-store" });
 export const getPuzzlerRecordings = (version: string, signal?: AbortSignal) =>
-  apiFetch<{ matches: { gameId: string; name: string; status: "ready" | "running" | "interrupted" | "completed"; failure: string | null; createdAt: string; canRelease: boolean }[] }>(`${versionPath(version)}/recordings`, { signal });
+  apiFetch<{ matches: { gameId: string; name: string; status: "ready" | "running" | "interrupted" | "completed"; head?: number; failure: string | null; failureCount?: number; createdAt: string; canRelease: boolean }[] }>(`${versionPath(version)}/recordings`, { signal });

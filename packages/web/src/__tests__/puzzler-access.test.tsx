@@ -63,6 +63,45 @@ test("Puzzler operator access follows the current session across administration,
     if (url === "/api/game-entries/ferry" || url === "/api/game-entries/recording") {
       return Response.json({ id: "recording", slug: "ferry", gameKind: "puzzler", visibility: "unlisted" });
     }
+    if (url === "/api/game-entries/broken") {
+      return Response.json({ id: "broken", slug: "broken", gameKind: "puzzler", visibility: "unlisted" });
+    }
+    if (url === "/api/puzzler/broken/source?audience=combined") {
+      return Response.json({ error: "Match interrupted before the first event. Resume from the library." }, { status: 409 });
+    }
+    if (url === "/api/admin/puzzler/matches/broken/diagnostics") {
+      return Response.json({
+        gameId: "broken",
+        slug: "puzzler-broken",
+        versionDigest: "sha256:fixture",
+        status: "interrupted",
+        gameStatus: "suspended",
+        head: 0,
+        failure: "Execution interrupted. Accepted play and the unfinished opportunity are retained; review the saved diagnostics before resuming.",
+        purpose: "qualification",
+        createdAt: "2026-12-13T00:00:00.000Z",
+        startedAt: "2026-12-13T00:00:01.000Z",
+        endedAt: null,
+        executionDeadlineMs: null,
+        maxProviderCostUsd: null,
+        admissionError: null,
+        seats: [],
+        cost: { actualCostUsd: 0, estimatedCostUsd: 0, callCount: 0, failedCallCount: 0, unpricedCallCount: 0 },
+        failures: [{
+          id: "fail-1",
+          createdAt: "2026-12-13T00:00:02.000Z",
+          ownerEpoch: "epoch-broken",
+          sourceHead: 0,
+          reason: "failure",
+          context: { stage: "restore_package" },
+          error: { name: "Error", message: "Pinned competition runtime is unavailable" },
+          evidenceUnavailable: false,
+        }],
+        runOwners: [],
+        providerAttempts: [],
+        turns: [],
+      });
+    }
     if (url === "/api/puzzler/recording/source?audience=combined") return Response.json({
       sourceDigest: "sha256:fixture", status: "completed", seats: [], moments: [
         { id: "first", scene: { kind: "play", title: "Night Ferry" } },
@@ -124,6 +163,10 @@ test("Puzzler operator access follows the current session across administration,
     expect(view.getByRole("link", { name: "Watch" }).getAttribute("href")).toBe("/games/ferry");
     expect(view.getByRole("link", {name: "Edit this moment"}).getAttribute("href")).toBe(
       "/admin/puzzler/editor/recording?moment=last&revision=sha256%3Afixture&audience=combined");
+    path = "/games/broken/results";
+    view.rerender(ui("operator"));
+    await view.findByText(/Match interrupted before the first event/);
+    await view.findByText(/Pinned competition runtime is unavailable/);
     allowed = false;
     await act(() => client.refetchQueries({ queryKey: ["house-entry"] }));
     await view.findByText("Game not found");
@@ -131,7 +174,7 @@ test("Puzzler operator access follows the current session across administration,
     view.rerender(ui("guest"));
     expect(view.queryByText("last")).toBeNull();
     await view.findByText("Game not found");
-    expect(requests.filter(url => url.includes("/source"))).toHaveLength(2);
+    expect(requests.filter(url => url.includes("/source"))).toHaveLength(3);
   } finally {
     cleanup();
     client.clear();
