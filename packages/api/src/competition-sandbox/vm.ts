@@ -19,6 +19,7 @@ export const runtimeDigest = canonicalDigest({ engine: name, version, abi: 1 });
 const memoryLimit = 32 * 1024 * 1024;
 const maxOutput = 8 * 1024 * 1024;
 const maxTimeMs = 10_000;
+const diagnosticTimeMs = 50;
 let wasm: Promise<QuickJSWASMModule> | undefined;
 
 async function loadVm() {
@@ -95,9 +96,10 @@ export async function evaluatePlugin(bundle: string, invocation: string, input: 
     },
   );
   const readError = (handle: Parameters<typeof vm.dump>[0]) => {
-    // Disarm the interrupt handler before dumping error metadata so an already-expired deadline
-    // cannot abort reading the QuickJS stack trace.
-    vm.runtime.removeInterruptHandler();
+    // Keep diagnostic extraction under a short bounded interrupt handler so a
+    // guest getter or toJSON hook on a thrown value cannot block the worker.
+    const diagDeadline = performance.now() + diagnosticTimeMs;
+    vm.runtime.setInterruptHandler(() => performance.now() >= diagDeadline);
     try { return formatGuestDump(vm.dump(handle)); }
     catch { return undefined; }
     finally { handle.dispose(); }

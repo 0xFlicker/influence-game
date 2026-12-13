@@ -47,6 +47,10 @@ test("guest time, heap and pending work are bounded and exceptions stay in the V
     timeoutMs: 20,
     guestError: expect.stringContaining("spinTop"),
   });
+  const getterStart = performance.now();
+  const hostileGetter = await evaluatePlugin("", "throw { get message() { while (true) {} } }", null, 50).catch(error => error);
+  expect(hostileGetter).toBeInstanceOf(SandboxPackageError);
+  expect(performance.now() - getterStart).toBeLessThan(1_000);
   expect(await evaluatePlugin("", "return 'next'")).toBe('"next"');
 });
 
