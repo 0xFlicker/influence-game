@@ -49,6 +49,96 @@ const influence = buildExportCues({kind:"influence",game:{id:"g",slug:"g",status
 const menu = influence.find(cue=>cue.picture.kind === "influence" && cue.picture.cue.kind === "format_menu");
 if (!menu) throw new Error("Missing format-menu readiness fixture");
 cases.push({name:"format-menu",reference:menu,cue:menu});
+{
+  const menuDecision = fixture.decisions.find((d) => d.type === "format.menu_offered");
+  const selectedDecision = fixture.decisions.find((d) => d.type === "format.selected");
+  if (menuDecision?.type === "format.menu_offered" && selectedDecision?.type === "format.selected") {
+    const empowered = players.find((p) => p.id === menuDecision.payload.empoweredId)!;
+    const selectionMessages: TranscriptEntry[] = [
+      {
+        id: 700,
+        gameId: "g",
+        entrySequence: 700,
+        round: menuDecision.round,
+        phase: "FORMAT_MENU",
+        scope: "public",
+        fromPlayerId: null,
+        fromPlayerName: "The House",
+        toPlayerIds: [],
+        text: `${empowered.name} is empowered and must choose the next format from Safety Bounce and The Short List. That pick now shapes how this round's votes will count.`,
+        timestamp: Date.parse(menuDecision.timestamp),
+        dialogueKind: "house_summary",
+        firstDurableEventSequence: menuDecision.sequence,
+        houseResult: { eventSequence: menuDecision.sequence, authoringRevision: "results-mc-v1" },
+      },
+      {
+        id: 701,
+        gameId: "g",
+        entrySequence: 701,
+        round: selectedDecision.round,
+        phase: "FORMAT_PICK",
+        scope: "public",
+        fromPlayerId: empowered.id,
+        fromPlayerName: empowered.name,
+        speakerPlayerId: empowered.id,
+        toPlayerIds: [],
+        text: "I'm choosing Safety Bounce — the highest vote total in the vulnerable pool decides who exits, no fewest-vote tiebreak to manufacture a save.",
+        timestamp: Date.parse(selectedDecision.timestamp),
+        firstDurableEventSequence: selectedDecision.sequence,
+        decisionSpeech: { action: "format-pick", actorId: empowered.id },
+      },
+      {
+        id: 702,
+        gameId: "g",
+        entrySequence: 702,
+        round: selectedDecision.round,
+        phase: "FORMAT_PICK",
+        scope: "public",
+        fromPlayerId: null,
+        fromPlayerName: "The House",
+        toPlayerIds: [],
+        text: `${empowered.name} chose Safety Bounce: safety passes from player to player until the last unchosen contestants enter the vulnerable pool.`,
+        timestamp: Date.parse(selectedDecision.timestamp) + 500,
+        dialogueKind: "house_summary",
+        firstDurableEventSequence: selectedDecision.sequence + 1,
+        houseResult: { eventSequence: selectedDecision.sequence, authoringRevision: "results-mc-v1" },
+      },
+    ];
+    const selectionCues = buildExportCues({
+      kind: "influence",
+      game: { id: "g", slug: "g", status: "completed", gameKernel: "format", players },
+      messages: selectionMessages,
+      frames,
+      thoughts: {},
+      visual: {
+        enabled: false,
+        status: null,
+        portraits: {},
+        scenes: [],
+        fullBodies: Object.fromEntries(players.map((player) => [player.id, "/avatars/personas/full-body-v1/strategic.webp"])),
+      },
+    });
+    const unwrapFormat = (c: ExportCue) => {
+      if (c.picture.kind !== "influence" || !c.picture.beat) return null;
+      const target = c.picture.beat.kind === "house-result" ? c.picture.beat.result : c.picture.beat;
+      return target.kind === "format-result" ? target.cue : null;
+    };
+    const tallyBeat = selectionCues.find((c) => unwrapFormat(c)?.kind === "empowered_tally");
+    const offerBeat = selectionCues.find((c) => c.picture.kind === "influence" && c.picture.beat?.kind === "house-result" && unwrapFormat(c)?.kind === "format_menu")
+      ?? selectionCues.find((c) => unwrapFormat(c)?.kind === "format_menu");
+    const pickBeat = selectionCues.find((c) => c.picture.kind === "influence" && c.picture.beat?.kind === "portrait" && Boolean(c.picture.beat.formatOffer));
+    const choiceBeat = selectionCues.find((c) => {
+      const target = unwrapFormat(c);
+      return c.picture.kind === "influence" && c.picture.beat?.kind === "house-result" && target?.kind === "format_selected" && target.stage === "choice_legible";
+    }) ?? selectionCues.find((c) => {
+      const target = unwrapFormat(c);
+      return target?.kind === "format_selected" && target.stage === "choice_legible";
+    });
+    if (!offerBeat || !pickBeat || !choiceBeat) throw new Error("Missing unified format selection sequence fixture");
+    const seq = [...(tallyBeat ? [tallyBeat] : []), offerBeat, pickBeat, choiceBeat];
+    cases.push({ name: "format-selection-sequence", cue: seq[0]!, reference: seq[0]!, sequence: seq, references: seq });
+  }
+}
 const selectedRules = influence.find(cue => cue.picture.kind === "influence" && cue.picture.cue.source === "format" && cue.picture.cue.kind === "format_selected" && cue.picture.cue.stage === "rules_reveal");
 if (!selectedRules) throw new Error("Missing selected rules fixture");
 cases.push({name:"format-rules",reference:selectedRules,cue:selectedRules});
@@ -1164,7 +1254,7 @@ try {
       const encodeWalkthrough = process.env.FORMAT_WALKTHROUGH_PARITY === "1" && ["format-rules", "format-rules-two-names", "format-rules-even-votes", "format-rules-repeat"].includes(item.name);
       const encodeWinnerGallery = (width === 1280 || width === 390) && item.name === "influence-winner-recap";
       const encodeDiaryRoom = diaryRoomParity && width === 640 && ["diary-standard-question", "diary-standard-answer", "diary-standard-question-recorded", "diary-standard-sequence", "diary-visual-question", "diary-visual-answer"].includes(item.name);
-      if (encodeWinnerGallery || encodeDiaryRoom || packEntrance && width === 360 || (dialogLayout && (width === 640 || width === 390) && ["dialog-formal-speech", "dialog-werewolf-ballot", "dialog-werewolf-intro", "dialog-safety-chain-speech"].includes(item.name)) || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
+      if (encodeWinnerGallery || encodeDiaryRoom || packEntrance && width === 360 || (dialogLayout && (width === 640 || width === 390) && ["dialog-formal-speech", "dialog-werewolf-ballot", "dialog-werewolf-intro", "dialog-safety-chain-speech"].includes(item.name)) || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-selection-sequence","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
         const recorded = item.name.endsWith("-recorded");
         const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-") || dialogLayout || encodeDiaryRoom;
         if (process.env.COMPOSED_ROOM_PARITY === "1" || encodeDiaryRoom) await resetComparisonBrowser();

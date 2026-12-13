@@ -143,7 +143,7 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
     return { rooms, beat };
   }
   if (cue?.source === "format") {
-    const twoNamesRoster = () => players.map(player => ({...player, avatarUrl:data.portraits[player.id] ?? player.avatarUrl, fullBodyReferenceUrl:data.fullBodies?.[player.id]}));
+    const twoNamesRoster = () => players.map(player => ({...player, avatarUrl:data.portraits[player.id] ?? player.avatarUrl, fullBodyReferenceUrl:data.fullBodies?.[player.id], headRectangle:data.fullBodyHeads?.[player.id]}));
     if (cue.kind === "format_selected" && cue.stage === "rules_reveal") return {rooms, beat:{kind:"format-result",cue,roster:twoNamesRoster()}};
     if (twoNamesDecisionSpeechAction(cue.kind) && cue.decisionSpeechEntry) {
       const actor = players.find(player => player.id === cue.decisionSpeechEntry!.decisionSpeech!.actorId);
@@ -244,7 +244,22 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
   const speakerId = speaker?.id ?? speakerToken;
   if (message.decisionSpeech) {
     portrait(message.decisionSpeech.actorId, message.text, "Decision", message.decisionSpeech.action === "format-pick" ? "Format choice" : "Decision", message.decisionSpeech.action === "format-pick" ? "empower" : "council");
-    if (beat) (beat as Extract<VisualPresentationBeat, { kind: "portrait" }>).thinkingAllowed = decisionSpeechPolicy(message.decisionSpeech.action)?.thinking ?? false;
+    if (beat) {
+      const portraitBeat = beat as Extract<VisualPresentationBeat, { kind: "portrait" }>;
+      portraitBeat.thinkingAllowed = decisionSpeechPolicy(message.decisionSpeech.action)?.thinking ?? false;
+      if (message.decisionSpeech.action === "format-pick") {
+        const seq = message.firstDurableEventSequence ?? cue?.canonicalSequence ?? Infinity;
+        const menuEvent = frames.findLast((frame) =>
+          frame.sequence <= seq
+          && frame.round === message.round
+          && frame.viewerDecisionEvent?.type === "format.menu_offered"
+          && frame.viewerDecisionEvent.payload.empoweredId === message.decisionSpeech!.actorId,
+        )?.viewerDecisionEvent;
+        if (menuEvent?.type === "format.menu_offered") {
+          portraitBeat.formatOffer = [...menuEvent.payload.offeredFormatIds];
+        }
+      }
+    }
   }
   else if (message.acceptedBallot) {
     const ballot = message.acceptedBallot;

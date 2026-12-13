@@ -19,7 +19,29 @@ export function exportPreviousSpeaker(current: ExportCue, previous?: ExportCue):
   return previous?.picture.kind === "thinking" ? previous.picture.actor.id : previous?.speech?.speakerId ?? null;
 }
 
-/** Only the thought's own response or paired Diary Q→A continues its established portrait. */
+function unifiedFormatSelectionActor(cue?: ExportCue): string | null {
+  if (!cue || cue.picture.kind !== "influence") return null;
+  const beat = cue.picture.beat;
+  if (!beat) return null;
+  if (beat.kind === "portrait" && beat.formatOffer) return beat.player.id;
+  const target = beat.kind === "house-result" ? beat.result : beat;
+  if (target.kind !== "format-result") return null;
+  if (target.cue.kind === "format_menu" && target.cue.resultsPresentation && target.cue.compactEmpower) {
+    return target.cue.empoweredId;
+  }
+  if (
+    target.cue.kind === "format_selected"
+    && target.cue.stage === "choice_legible"
+    && target.cue.resultsPresentation
+    && target.cue.compactEmpower
+    && target.cue.before.offeredFormatIds
+  ) {
+    return target.cue.empoweredId;
+  }
+  return null;
+}
+
+/** Only the thought's own response, paired Diary Q→A, or continuous Empowered format selection continues its portrait. */
 export function exportContinuedActor(current: ExportCue, previous?: ExportCue): string | null {
   if (
     previous?.picture.kind === "influence" && previous.picture.beat?.kind === "diary-highlight"
@@ -28,6 +50,10 @@ export function exportContinuedActor(current: ExportCue, previous?: ExportCue): 
     && previous.picture.beat.player.id === current.picture.beat.player.id
   ) {
     return current.picture.beat.player.id;
+  }
+  const formatActor = unifiedFormatSelectionActor(current);
+  if (formatActor && formatActor === unifiedFormatSelectionActor(previous)) {
+    return formatActor;
   }
   if (previous?.picture.kind !== "thinking" || current.picture.kind === "thinking"
     || JSON.stringify(current.source) !== JSON.stringify(previous.source)) return null;

@@ -95,15 +95,42 @@ export function compilePresentation(input: {
     throw new Error("Selection must preserve source order");
   if (!ordered.length) return {momentIds:[],moments:[],cues:[],timeline:[],audio:{clips:[],durationMs:0}};
   const joinedResults: Record<string, string> = Object.create(null);
-  const playable = ordered.filter(({moment,sourceOrder}, index) => {
+  const reordered: typeof ordered = [];
+  const consumedSummary = new Set<number>();
+  for (let index = 0; index < ordered.length; index++) {
+    if (consumedSummary.has(index)) continue;
+    const current = ordered[index]!;
     const next = ordered[index + 1];
-    if (!next || next.sourceOrder !== sourceOrder + 1 || moment.segments.length !== 1 || next.moment.segments.length !== 1) return true;
-    const result = moment.segments[0]!.picture, summary = next.moment.segments[0]!.picture;
-    if (result.kind !== "influence" || summary.kind !== "influence" || summary.beat?.kind !== "house-result"
-      || !joinsHouseResult(result.cue, summary.cue)) return true;
-    joinedResults[moment.id] = next.moment.id;
-    return false;
-  });
+    const afterNext = ordered[index + 2];
+    const currentPic = current.moment.segments.length === 1 ? current.moment.segments[0]!.picture : null;
+    const nextPic = next && next.moment.segments.length === 1 ? next.moment.segments[0]!.picture : null;
+    const afterNextPic = afterNext && afterNext.moment.segments.length === 1 ? afterNext.moment.segments[0]!.picture : null;
+    // Direct adjacent result + joined House summary: emit only the combined narrated shot.
+    if (
+      next && next.sourceOrder === current.sourceOrder + 1
+      && currentPic?.kind === "influence" && nextPic?.kind === "influence" && nextPic.beat?.kind === "house-result"
+      && joinsHouseResult(currentPic.cue, nextPic.cue)
+    ) {
+      joinedResults[current.moment.id] = next.moment.id;
+      continue;
+    }
+    // choice_legible followed by rules_reveal followed by joined choice_legible House summary:
+    // place the combined Empowered selection shot before rules_reveal, never after instructions.
+    if (
+      next && afterNext
+      && next.sourceOrder === current.sourceOrder + 1 && afterNext.sourceOrder === current.sourceOrder + 2
+      && currentPic?.kind === "influence" && nextPic?.kind === "influence" && afterNextPic?.kind === "influence"
+      && nextPic.cue.kind === "format_selected" && nextPic.cue.stage === "rules_reveal"
+      && afterNextPic.beat?.kind === "house-result" && joinsHouseResult(currentPic.cue, afterNextPic.cue)
+    ) {
+      joinedResults[current.moment.id] = afterNext.moment.id;
+      reordered.push(afterNext);
+      consumedSummary.add(index + 2);
+      continue;
+    }
+    reordered.push(current);
+  }
+  const playable = reordered;
   const cues = playable.flatMap(({moment}) => {
     if (!moment.segments.length) throw new Error(`Moment has no presentation: ${moment.id}`);
     return moment.segments.map((cue,index): ExportCue => ({...cue,momentId:moment.id,

@@ -192,7 +192,7 @@ export function ReplayFrame({
               {cue.activeFormatId && <ActiveFormatOverlay formatId={cue.activeFormatId} />}
               {picture.kind === "influence" && picture.cue.resultsPresentation && !(picture.beat ? presentationBeatOwnsBackdrop(picture.beat) : picture.cue.source === "format" ? formatPresentationOwnsBackdrop(picture.cue, false) : false) && <div className="absolute inset-0 -z-10"><RoomBackdrop source={resultRoom(picture.cue.phase)} resilient /></div>}
               {picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "werewolf" ? (
-                <WerewolfHouseLayout cue={picture.cue} elapsed={sample.elapsedMs} narration={houseWindow} logoUrl={staticFile("logo.png")}>
+                <WerewolfHouseLayout cue={picture.cue} previousCue={previous?.picture.kind === "werewolf" ? previous.picture.cue : undefined} previousScene={previous?.picture.kind === "werewolf" ? previous.picture.scene : null} elapsed={sample.elapsedMs} reduced={data.reducedMotion} narration={houseWindow} logoUrl={staticFile("logo.png")}>
                 <WerewolfContentFrame
                   compactResults
                   hideHouseCaption
@@ -211,6 +211,9 @@ export function ReplayFrame({
                   hideHouseNarration={Boolean(houseAudio)}
                   beat={picture.beat}
                   rooms={picture.rooms}
+                  previousBeat={previous?.picture.kind === "influence" ? previous.picture.beat ?? null : null}
+                  previousRooms={previous?.picture.kind === "influence" ? previous.picture.rooms : []}
+                  previousVoteLedger={previous?.picture.kind === "influence" ? previous.picture.ledger ?? null : null}
                   elapsedMs={sample.elapsedMs}
                   reducedMotion={data.reducedMotion}
                   fullscreen

@@ -6,7 +6,7 @@ import type { FormatPresentationCue, FormatPresentationRosterPlayer } from "./ty
 import { ActiveFormatLabel } from "./active-format-label";
 import { FormatBallotReveal } from "./format-ballot-reveal";
 import { FormatEmpowerVoteStage } from "./format-empower-vote-stage";
-import {FormatMenuStage} from "./format-menu-stage";
+import {FormatMenuStage, type FormatMenuHandoff, type FormatMenuHouseMessage} from "./format-menu-stage";
 import { FormatOfferStage } from "./format-offer-stage";
 import { FormatResolutionStage } from "./format-resolution-stage";
 import { SafetyBounceStage } from "./safety-bounce-stage";
@@ -17,6 +17,18 @@ import {resultRoom} from "./influence-rooms";
 import {FormatWalkthrough} from "./format-walkthrough";
 
 /**
+ * True when this cue renders in the unified full-size Empowered Format Selection stage
+ * (House offer menu and Format selected choice reveal), keeping the Empowered player
+ * full-sized and the two format cards on screen continuously across all 3 beats.
+ */
+export function isUnifiedFormatSelectionCue(cue: FormatPresentationCue, currentStateEntry = false): boolean {
+  if (!cue.resultsPresentation || !cue.compactEmpower) return false;
+  if (cue.kind === "format_menu") return true;
+  if (cue.kind === "format_selected" && cue.stage === "choice_legible" && !currentStateEntry && Boolean(cue.before.offeredFormatIds)) return true;
+  return false;
+}
+
+/**
  * True when this cue paints its own full-stage room backdrop (a ResultStage
  * or a Two Names result stage). Stage roots must suppress their fallback
  * scenery for these cues, or the same room renders twice: once across the
@@ -24,7 +36,7 @@ import {FormatWalkthrough} from "./format-walkthrough";
  */
 export function formatPresentationOwnsBackdrop(cue: FormatPresentationCue, currentStateEntry: boolean): boolean {
   if (cue.kind === "format_selected" && cue.stage === "rules_reveal" && !currentStateEntry) return true;
-  if (cue.kind === "format_menu" && cue.resultsPresentation && cue.compactEmpower) return true;
+  if (isUnifiedFormatSelectionCue(cue, currentStateEntry)) return true;
   if (cue.kind.startsWith("two_names_")) return true;
   if ((cue.kind === "format_aggregate" || cue.kind === "format_elimination") && cue.after.activeFormatId === "two_names") return true;
   const specialized = cue.kind.startsWith("two_names_") || cue.kind.startsWith("safety_bounce_")
@@ -37,10 +49,10 @@ export function isCompactEmpowerResult(cue: FormatPresentationCue): boolean {
 }
 
 export function isGroundedFormatResult(cue: FormatPresentationCue): boolean {
-  return isCompactEmpowerResult(cue) || Boolean(cue.kind === "format_menu" && cue.resultsPresentation && cue.compactEmpower);
+  return isCompactEmpowerResult(cue);
 }
 
-export function FormatPresentation(sourceProps: Parameters<typeof FormatPresentationContent>[0] & {sharedBackdrop?: boolean}) {
+export function FormatPresentation(sourceProps: Parameters<typeof FormatPresentationContent>[0] & {sharedBackdrop?: boolean; hideArt?: boolean; houseMessage?: FormatMenuHouseMessage | null; handoff?: FormatMenuHandoff | null; onReadyChange?: (ready: boolean) => void}) {
   const publicDelivery = usePublicMediaDelivery();
   const delivery = useMemo(() => publicMediaDeliveryView({cue:sourceProps.cue, roster:sourceProps.roster}, publicDelivery), [sourceProps.cue, sourceProps.roster, publicDelivery]);
   const props = {...sourceProps, ...delivery};
@@ -50,10 +62,24 @@ export function FormatPresentation(sourceProps: Parameters<typeof FormatPresenta
       <FormatWalkthrough formatId={cue.formatId} elapsedMs={props.elapsedMs ?? 0} controlsInset={props.controlsInset ?? 0} />
     </ResultStage>;
   }
-  if(cue.kind === "format_menu" && cue.resultsPresentation && cue.compactEmpower) {
-    const player=roster.find(player=>player.id===cue.empoweredId);
-    if(!player) throw new Error("Format menu references a missing Empowered player");
-    return <ResultStage packed open background={props.sharedBackdrop ? null : resultRoom(cue.phase)}><FormatMenuStage player={player} offeredFormatIds={cue.offeredFormatIds} /></ResultStage>;
+  if (isUnifiedFormatSelectionCue(cue, props.currentStateEntry)) {
+    const empoweredId = cue.kind === "format_menu" ? cue.empoweredId : cue.kind === "format_selected" ? cue.empoweredId : null;
+    const offeredFormatIds = cue.kind === "format_menu" ? cue.offeredFormatIds : cue.kind === "format_selected" ? cue.before.offeredFormatIds ?? null : null;
+    const player = empoweredId ? roster.find((entry) => entry.id === empoweredId) : null;
+    if (!player || !offeredFormatIds) throw new Error("Format selection stage references a missing Empowered player or offered pair");
+    return (
+      <FormatMenuStage
+        player={player}
+        offeredFormatIds={offeredFormatIds}
+        selectedFormatId={cue.kind === "format_selected" ? cue.formatId : null}
+        repeatPick={cue.kind === "format_selected" ? Boolean(cue.repeatPick) : false}
+        houseMessage={props.houseMessage ?? null}
+        handoff={props.handoff ?? null}
+        controlsInset={props.controlsInset ?? 0}
+        backgroundUrl={props.sharedBackdrop ? null : resultRoom(cue.phase)}
+        onReadyChange={props.onReadyChange}
+      />
+    );
   }
   const specialized = cue.kind.startsWith("two_names_") || cue.kind.startsWith("safety_bounce_")
     || cue.after.activeFormatId === "two_names";
@@ -72,6 +98,7 @@ function FormatPresentationContent({
   controlsInset = 0,
   elapsedMs,
   reducedMotion,
+  hideArt = false,
 }: {
   cue: FormatPresentationCue;
   roster: readonly FormatPresentationRosterPlayer[];
@@ -79,11 +106,13 @@ function FormatPresentationContent({
   controlsInset?: number;
   elapsedMs?: number;
   reducedMotion?: boolean;
+  hideArt?: boolean;
 }) {
   if (cue.kind === "empowered_tally" || cue.kind === "empowered_tie") {
     return (
       <FormatEmpowerVoteStage
         compact={cue.compactEmpower}
+        hideArt={hideArt}
         empoweredId={cue.kind === "empowered_tally" ? cue.empoweredId : null}
         tiedPlayerIds={cue.kind === "empowered_tie" ? cue.tiedPlayerIds : []}
         resolutionMethod={cue.kind === "empowered_tally" ? cue.resolutionMethod : undefined}

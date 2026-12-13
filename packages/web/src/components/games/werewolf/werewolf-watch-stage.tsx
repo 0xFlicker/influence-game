@@ -23,34 +23,51 @@ import {VotePresentation} from "@/app/games/[slug]/components/vote-presentation"
 import type {VisualPresentationBeat} from "@/app/games/[slug]/components/visual-presentation";
 import {RoomBackdrop} from "@/app/games/[slug]/components/stage-backdrop";
 import {werewolfCueMoment, werewolfHouseCentered, werewolfTransformationCast, type WerewolfWatchCue} from "./werewolf-watch-model";
+import {StageCrossDissolve} from "@/components/watch/stage-cross-dissolve";
+import {shouldCrossDissolveWerewolf, stageDissolveProgress} from "@/components/watch/stage-dissolve";
+import {SceneThinkingProvider, useSceneThinking} from "@/components/watch/watch-thinking";
 import {replayMoment} from "./replay-moment";
 import {WerewolfSoloShot} from "./werewolf-solo-shot";
 import {SOLO_EXIT_MS} from "@/app/games/[slug]/components/solo-presentation-timing";
 import {SCENE_EXIT_HOLD_MS, VISUAL_SPEECH_FADE_MS} from "@influence/engine/visual-speech";
 
 const ignoreReadiness = () => {};
-type Neighbors = {previousCue?: WerewolfWatchCue; nextCue?: WerewolfWatchCue; hideHouseCaption?: boolean};
+type Neighbors = {previousCue?: WerewolfWatchCue; previousScene?: AcceptedVisualScene | null; nextCue?: WerewolfWatchCue; hideHouseCaption?: boolean};
 
 /** Shared result/caption geometry for the viewer, Studio and offline frames. */
-export function WerewolfHouseLayout({cue, elapsed, readingElapsed = elapsed, holding = false, narration, logoUrl, children}: {
-  cue:WerewolfWatchCue; elapsed:number; readingElapsed?:number; holding?:boolean;
+export function WerewolfHouseLayout({cue, previousCue, previousScene = null, elapsed, readingElapsed = elapsed, holding = false, paused = false, reduced = false, narration, logoUrl, children}: {
+  cue:WerewolfWatchCue; previousCue?:WerewolfWatchCue; previousScene?:AcceptedVisualScene | null; elapsed:number; readingElapsed?:number; holding?:boolean; paused?:boolean; reduced?:boolean;
   narration?:NarrationWindow | null; logoUrl?:string; children:ReactNode;
 }) {
+  const thought = useSceneThinking();
   const moment = werewolfCueMoment(cue);
   const showHouse = moment.house && !cue.ballot && (!holding || cue.moment.entry.kind === "result")
     && !(cue.transformation && elapsed < cue.transformation.durationMs);
-  if (!showHouse) return <>{children}</>;
   const grounded = Boolean(
     (!cue.ballot && cue.moment.entry.kind === "vote" && cue.moment.entry.result.eliminatedId)
     || (!cue.nightAction && cue.moment.entry.kind === "night" && (cue.moment.entry.killedId || cue.moment.entry.snipeKilledId))
     || (cue.nightAction && !cue.nightDecision),
   );
-  return <><RoomBackdrop source={cue.moment.entry.kind === "vote" ? WEREWOLF_ROOMS.vote : werewolfBackdrop(cue)} />
-    <HouseResultLayout grounded={grounded} text={moment.text} logoUrl={logoUrl} elapsedMs={Math.max(0, readingElapsed - (cue.transformation?.durationMs ?? 0))}
-      progress={narration ? narration.elapsedMs / narration.durationMs : undefined} progressDurationMs={narration?.durationMs}>{children}</HouseResultLayout></>;
+  const currentNode = showHouse
+    ? <><RoomBackdrop source={cue.moment.entry.kind === "vote" ? WEREWOLF_ROOMS.vote : werewolfBackdrop(cue)} />
+      <HouseResultLayout grounded={grounded} text={moment.text} logoUrl={logoUrl} elapsedMs={Math.max(0, readingElapsed - (cue.transformation?.durationMs ?? 0))}
+        progress={narration ? narration.elapsedMs / narration.durationMs : undefined} progressDurationMs={narration?.durationMs}>{children}</HouseResultLayout></>
+    : <>{children}</>;
+  const canDissolve = !thought && shouldCrossDissolveWerewolf(previousCue, cue);
+  const dissolveProgress = canDissolve ? stageDissolveProgress(elapsed, paused, reduced) : 1;
+  if (canDissolve && dissolveProgress < 1 && previousCue) {
+    const outgoingElapsed = Math.max(0, previousCue.baseDurationMs - 1);
+    const outgoingNode = <SceneThinkingProvider thought={null}>
+      <WerewolfHouseLayout cue={previousCue} elapsed={outgoingElapsed} readingElapsed={outgoingElapsed} holding paused reduced logoUrl={logoUrl}>
+        <WerewolfContentFrame compactResults hideHouseCaption cue={previousCue} scene={previousScene} elapsed={outgoingElapsed} readingElapsed={outgoingElapsed} paused reduced />
+      </WerewolfHouseLayout>
+    </SceneThinkingProvider>;
+    return <StageCrossDissolve progress={dissolveProgress} outgoing={outgoingNode} incoming={currentNode} />;
+  }
+  return currentNode;
 }
 
-export function WerewolfWatchStage({cue, scene, elapsed, reduced, director, holding, preparing = false, error = null, status, contextLabel, navigationRevision = 0, previousCue, nextCue, houseNarration, hideHouseCaption}: Neighbors & {houseNarration?: NarrationWindow | null; cue: WerewolfWatchCue | null; scene: AcceptedVisualScene | null; elapsed: number; reduced: boolean; director: Pick<PresentationDirector<WerewolfWatchCue>, "manualAdvance" | "setReady" | "getSpeechElapsedBaseMs" | "getSnapshot">; holding: boolean; preparing?: boolean; error?: string | null; status?: string; contextLabel?: string; navigationRevision?: number}) {
+export function WerewolfWatchStage({cue, scene, elapsed, reduced, director, holding, preparing = false, error = null, status, contextLabel, navigationRevision = 0, previousCue, previousScene = null, nextCue, houseNarration, hideHouseCaption}: Neighbors & {houseNarration?: NarrationWindow | null; cue: WerewolfWatchCue | null; scene: AcceptedVisualScene | null; elapsed: number; reduced: boolean; director: Pick<PresentationDirector<WerewolfWatchCue>, "manualAdvance" | "setReady" | "getSpeechElapsedBaseMs" | "getSnapshot">; holding: boolean; preparing?: boolean; error?: string | null; status?: string; contextLabel?: string; navigationRevision?: number}) {
   const moment = cue ? werewolfCueMoment(cue) : null;
   const holdingSolo = holding && cue && moment?.actor && !cue.ballot && !cue.nightAction && cue.moment.entry.kind !== "night" && cue.moment.entry.kind !== "vote" && !werewolfPortraitRoom(cue);
   const holdingRoomSpeech = holding && cue && moment?.spoken && werewolfPortraitRoom(cue);
@@ -71,7 +88,7 @@ export function WerewolfWatchStage({cue, scene, elapsed, reduced, director, hold
   return <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-black" data-werewolf-stage data-cursor={cue?.moment.cursor} data-elapsed={Math.floor(elapsed)} onClick={event => {if (!(event.target instanceof Element) || !event.target.closest("button,a,input,select,summary")) director.manualAdvance();}}>
     <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60" data-watch-context>{cue?.nightAction ? `Night ${cue.moment.snapshot.day} · ${cue.nightAction.kind === "hunt" ? "The hunt" : cue.nightAction.kind === "protect" ? "Doctor" : cue.nightAction.kind === "snipe" ? "Hunter · Snipe" : "Seer"}` : contextLabel ?? moment?.title ?? "The village"}</div>
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      {cue ? <WerewolfHouseLayout cue={cue} elapsed={elapsed} readingElapsed={director.getSpeechElapsedBaseMs()} holding={holding} narration={narration}>{sceneContent}</WerewolfHouseLayout> : sceneContent}
+      {cue ? <WerewolfHouseLayout cue={cue} previousCue={previousCue} previousScene={previousScene} elapsed={elapsed} readingElapsed={director.getSpeechElapsedBaseMs()} holding={holding} paused={!director.getSnapshot().isPlaying} reduced={reduced} narration={narration}>{sceneContent}</WerewolfHouseLayout> : sceneContent}
       {cue && holding && status === "in_progress" && director.getSnapshot().isPlaying && <WatchBuffering />}
     </div>
   </div>;

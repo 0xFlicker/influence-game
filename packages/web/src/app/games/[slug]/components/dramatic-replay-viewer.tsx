@@ -369,10 +369,14 @@ function DramaticReplayTheater({
   const visual = visualWatchPresentation(
     visualData ?? { enabled: true, status: null, portraits: {}, scenes: [] }, revealedWinners[Math.min(directorSnapshot.cursor, presentationCues.length - 1)] ?? activeCue, currentMessage, replayPlayers, priorLobbyMessages, replayFrames,
   );
-  const previousCue = presentationCues[presentationCues.findIndex(cue => cue.key === activeCue?.key) - 1];
-  const previousMessage = previousCue?.source === "classic" ? scenes[previousCue.sceneIndex]?.messages[previousCue.messageIndex] ?? null : null;
-  const previousBeat = (visual.beat?.kind === "portrait-room" || visual.beat?.kind === "diary-highlight") && previousCue
-    ? visualWatchPresentation(visualData ?? {enabled:true,status:null,portraits:{},scenes:[]}, previousCue, previousMessage, replayPlayers, [], replayFrames).beat : null;
+  const previousIndex = presentationCues.findIndex(cue => cue.key === activeCue?.key) - 1;
+  const previousCue = previousIndex >= 0 ? presentationCues[previousIndex] : undefined;
+  const previousMessage = previousCue?.source === "classic" ? scenes[previousCue.sceneIndex]?.messages[previousCue.messageIndex] ?? null : previousCue?.decisionSpeechEntry ?? null;
+  const previousVisual = previousCue && previousCue.source !== "opening"
+    ? visualWatchPresentation(visualData ?? {enabled:true,status:null,portraits:{},scenes:[]}, revealedWinners[previousIndex] ?? previousCue, previousMessage, replayPlayers, [], replayFrames)
+    : null;
+  const previousBeat = previousVisual?.beat ?? null;
+  const previousVoteLedger = previousIndex >= 0 ? voteLedgers[previousIndex] ?? null : null;
   const previousSpeakerId = visual.beat?.kind === "diary-highlight"
     ? (previousBeat?.kind === "diary-highlight" && previousBeat.player.id === visual.beat.player.id ? previousBeat.player.id : null)
     : previousPortraitRoomSpeaker(visual.beat, previousBeat);
@@ -938,7 +942,7 @@ function DramaticReplayTheater({
           {formatCompilationNotice ? (
             <div className="mb-3 shrink-0">{formatCompilationNotice}</div>
           ) : null}
-          {visual?.beat ? <VisualPresentation previousSpeakerId={previousSpeakerId} hideHouseNarration={voice.houseNarrationAvailable} fullscreen={expanded} controlsInset={expanded ? expandedControlsInset : 0} director={director} currentStateEntry={currentStateEntry} beat={visual.beat} rooms={visual.rooms} reducedMotion={reducedMotion}
+          {visual?.beat ? <VisualPresentation previousSpeakerId={previousSpeakerId} previousBeat={previousBeat} previousRooms={previousVisual?.rooms ?? []} previousVoteLedger={previousVoteLedger} hideHouseNarration={voice.houseNarrationAvailable} fullscreen={expanded} controlsInset={expanded ? expandedControlsInset : 0} director={director} currentStateEntry={currentStateEntry} beat={visual.beat} rooms={visual.rooms} reducedMotion={reducedMotion}
             voteLedger={voteLedgers[directorSnapshot.cursor] ?? null} roster={formatRoster.map(player => ({ ...player, avatarUrl: visualData?.portraits[player.id] ?? player.avatarUrl }))} /> : <>
           {formatCue && (
             <div className={`min-h-0 flex-1 ${formatCue.kind === "two_names_plea" ? "h-full" : ""}`}>

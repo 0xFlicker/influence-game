@@ -18,6 +18,21 @@ mounted React picture. Freeze that actor ID before selecting a cut so omitted
 neighbors do not change the first 450 ms or contribute their dialogue. Rebuild
 old bundles to acquire the canonical predecessor metadata; existing selection
 IDs and accepted source remain valid.
+Phase boundaries, Mingle room switches, and Introduction handoffs cross-dissolve
+over 450 ms on the shared sampled clock (`StageCrossDissolve`) across viewer,
+Studio, and video exports, while same-room dialogue, same-actor handoffs, Diary
+Room Q→A, ballot roll-calls, and Safety Chains remain continuous without
+ghosting the same player.
+Influence's Empowered Format Selection keeps the full-size Empowered player on
+one unified stage across offer (`format_menu`), head-anchored choice speech
+(`format-pick`, caret anchored directly to the speaker's head), and selection
+highlight (`format_selected` `choice_legible`, including its merged House
+summary ahead of `rules_reveal` walkthrough instructions). When handing off from
+`empowered_tally` for the same Empowered player, the single character smoothly
+glides into the left full-body slot while only the surrounding UI cross-dissolves.
+Rebuild prepared bundles from the same selection and re-encode existing movies
+to adopt the cross-dissolve transitions and unified Empowered selection staging;
+pinned production moment IDs and accepted source remain valid.
 
 ## Define the comparison
 
