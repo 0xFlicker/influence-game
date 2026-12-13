@@ -801,6 +801,32 @@ test("pinned Visual Mode Studio sources preserve diary media bindings after a la
   const freshAfterEmpty = await buildInfluenceProductionSourceSnapshot(db, "diary-vis");
   expect(freshAfterEmpty.messages.some((m) => Boolean(m.diaryHighlight))).toBe(false);
   expect(freshAfterEmpty.visual.bindings).toEqual({});
+
+  // Re-publishing a revision that retains Lyra's originally aired exchange MUST preserve
+  // its original transcript IDs, entrySequence, and visual bindings so existing recordings stay attached.
+  const curationBeforeRetain = await readDiaryHighlightCurationState(db, "diary-vis");
+  const lyraExchange = curationBeforeRetain.exchanges.find((ex) => ex.playerId === "p2");
+  expect(lyraExchange).toBeDefined();
+  expect(lyraExchange!.originalQuestionTranscriptId).not.toBeNull();
+  expect(lyraExchange!.originalAnswerTranscriptId).not.toBeNull();
+  expect(lyraExchange!.publishedQuestionTranscriptId).toBe(lyraExchange!.originalQuestionTranscriptId!);
+  expect(lyraExchange!.publishedAnswerTranscriptId).toBe(lyraExchange!.originalAnswerTranscriptId!);
+
+  const retainedRev = await publishDiaryHighlightRevision(db, "diary-vis", "producer-pinned", {
+    expectedRevision: 1,
+    source: "producer",
+    exchangeKeys: [lyraExchange!.exchangeKey],
+  });
+  expect(retainedRev.revision).toBe(2);
+
+  const freshRetained = await buildInfluenceProductionSourceSnapshot(db, "diary-vis");
+  const retainedHighlights = freshRetained.messages.filter((m) => Boolean(m.diaryHighlight));
+  expect(retainedHighlights).toHaveLength(2);
+  expect(retainedHighlights.map((m) => ({ id: m.id, entrySequence: m.entrySequence }))).toEqual([
+    { id: lyraExchange!.originalQuestionTranscriptId!, entrySequence: 1 },
+    { id: lyraExchange!.originalAnswerTranscriptId!, entrySequence: 2 },
+  ]);
+  expect(freshRetained.visual.bindings).toEqual({ 1: acceptedP2.id, 2: acceptedP2.id });
 });
 
 test("extractDiaryExchangesFromTranscriptRows resolves historical juror labels with null speakerPlayerId", () => {

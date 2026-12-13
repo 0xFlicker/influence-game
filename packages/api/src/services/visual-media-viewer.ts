@@ -46,10 +46,12 @@ export async function readViewerMedia(
     : null;
   const bindings: Record<string, string> = {};
   const publishedDiaryPlayerByTranscriptId = new Map<number, string>();
+  const publishedHighlightIds = new Set<string>();
   if (diaryPublication) {
     for (const entry of diaryPublication.entries) {
       publishedDiaryPlayerByTranscriptId.set(entry.questionTranscriptId, entry.playerId);
       publishedDiaryPlayerByTranscriptId.set(entry.answerTranscriptId, entry.playerId);
+      publishedHighlightIds.add(entry.highlightId);
     }
   }
   for (const row of dialogue) {
@@ -60,11 +62,13 @@ export async function readViewerMedia(
       if (diaryScene) bindings[row.sequence] = diaryScene.id;
       continue;
     }
-    if (!diaryPublication && row.context?.diaryHighlight && row.sequence) {
-      const playerId = row.context.diaryHighlight.playerId;
-      const diaryScene = scenes.find(scene => scene.roomId === "diary"
-        && scene.plan.cast.length === 1 && scene.plan.cast[0]!.id === playerId);
-      if (diaryScene) bindings[row.sequence] = diaryScene.id;
+    if (row.context?.diaryHighlight && row.sequence) {
+      if (!diaryPublication || publishedHighlightIds.has(row.context.diaryHighlight.highlightId)) {
+        const playerId = row.context.diaryHighlight.playerId;
+        const diaryScene = scenes.find(scene => scene.roomId === "diary"
+          && scene.plan.cast.length === 1 && scene.plan.cast[0]!.id === playerId);
+        if (diaryScene) bindings[row.sequence] = diaryScene.id;
+      }
       continue;
     }
     if (!row.sequence || !row.speaker || row.scope === "diary" || row.scope === "thinking" || row.context?.presentationPurpose === "farewell" || (row.context?.acceptedBallot || row.context?.decisionSpeech)) continue;

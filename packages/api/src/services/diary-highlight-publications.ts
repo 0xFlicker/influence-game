@@ -235,13 +235,17 @@ export function extractDiaryExchangesFromTranscriptRows(
       || resolved.isJurorLabel
       || Boolean(questionRow.fromPlayerId && /\s*\(juror\)$/i.test(questionRow.fromPlayerId.trim()));
 
+    const retainedOriginalPair = exactOriginal && exactOriginal.qId !== null && exactOriginal.aId !== null
+      ? { qId: exactOriginal.qId, aId: exactOriginal.aId }
+      : null;
+
     extracted.push({
       exchangeKey: `${questionRow.id}:${row.id}`,
       highlightId,
       questionTranscriptId: questionRow.id,
       answerTranscriptId: row.id,
-      publishedQuestionTranscriptId: PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + questionRow.id,
-      publishedAnswerTranscriptId: PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + row.id,
+      publishedQuestionTranscriptId: retainedOriginalPair?.qId ?? (PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + questionRow.id),
+      publishedAnswerTranscriptId: retainedOriginalPair?.aId ?? (PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + row.id),
       originalQuestionTranscriptId: exactOriginal?.qId ?? null,
       originalAnswerTranscriptId: exactOriginal?.aId ?? null,
       playerId: resolved.player.id,
@@ -299,6 +303,58 @@ export function applyDiaryHighlightPublicationToTranscriptRows(
   if (!publication) return [...rows];
 
   const byId = new Map(rows.map((row) => [row.id, row]));
+  // Index originally aired diaryHighlight pairs so retained exchanges keep their exact
+  // original transcript IDs and entrySequence (preserving recorded audio & visual coordinates).
+  type OriginalAiredPair = { highlightId: string; qRow: TranscriptRowLike; aRow: TranscriptRowLike };
+  const originalPartials = new Map<string, { qRow?: TranscriptRowLike; aRow?: TranscriptRowLike }>();
+  for (const row of rows) {
+    const hl = row.safeContext?.diaryHighlight;
+    if (!hl) continue;
+    const partial = originalPartials.get(hl.highlightId) ?? {};
+    if (hl.role === "question") partial.qRow = row;
+    else partial.aRow = row;
+    originalPartials.set(hl.highlightId, partial);
+  }
+  const originalByHighlightId = new Map<string, OriginalAiredPair>();
+  const originalByPlayerRoundText = new Map<string, OriginalAiredPair>();
+  for (const [highlightId, partial] of originalPartials) {
+    if (!partial.qRow || !partial.aRow) continue;
+    const hl = partial.qRow.safeContext?.diaryHighlight;
+    if (!hl) continue;
+    const pair: OriginalAiredPair = { highlightId, qRow: partial.qRow, aRow: partial.aRow };
+    originalByHighlightId.set(highlightId, pair);
+    originalByPlayerRoundText.set(
+      `${partial.qRow.round}:${hl.playerId}:${partial.qRow.text}\0${partial.aRow.text}`,
+      pair,
+    );
+  }
+  const claimedOriginalHighlightIds = new Set<string>();
+  const claimOriginalAiredPair = (
+    entry: PublicationRow["entries"][number],
+    qRow: TranscriptRowLike,
+    aRow: TranscriptRowLike,
+  ): OriginalAiredPair | null => {
+    const direct = originalByHighlightId.get(entry.highlightId);
+    if (
+      direct
+      && !claimedOriginalHighlightIds.has(direct.highlightId)
+      && direct.qRow.safeContext?.diaryHighlight?.playerId === entry.playerId
+      && direct.qRow.text === qRow.text
+      && direct.aRow.text === aRow.text
+    ) {
+      claimedOriginalHighlightIds.add(direct.highlightId);
+      return direct;
+    }
+    const byContent = originalByPlayerRoundText.get(
+      `${entry.round}:${entry.playerId}:${qRow.text}\0${aRow.text}`,
+    );
+    if (byContent && !claimedOriginalHighlightIds.has(byContent.highlightId)) {
+      claimedOriginalHighlightIds.add(byContent.highlightId);
+      return byContent;
+    }
+    return null;
+  };
+
   // Keep every non-highlight row (including all raw scope="diary" rows for Inspector)
   const baseRows = rows.filter((row) => !row.safeContext?.diaryHighlight);
   const synthesized: TranscriptRowLike[] = [];
@@ -343,10 +399,12 @@ export function applyDiaryHighlightPublicationToTranscriptRows(
       const questionTimestamp = pairIndex === 0 ? rawQSlot : Math.max(prevTs + 1, rawQSlot);
       const answerTimestamp = Math.max(questionTimestamp + 1, rawASlot);
       prevTs = answerTimestamp;
+      const originalPair = claimOriginalAiredPair(entry, qRow, aRow);
 
       synthesized.push({
         ...qRow,
-        id: PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + qRow.id,
+        id: originalPair?.qRow.id ?? (PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + qRow.id),
+        entrySequence: originalPair?.qRow.entrySequence ?? qRow.entrySequence,
         round: entry.round,
         phase: Phase.DIARY_ROOM,
         scope: "system",
@@ -355,13 +413,13 @@ export function applyDiaryHighlightPublicationToTranscriptRows(
         speakerPlayerId: null,
         toPlayerIds: null,
         audiencePlayerIds: [],
-        firstDurableEventSequence: sharedEventSeq,
+        firstDurableEventSequence: originalPair?.qRow.firstDurableEventSequence ?? sharedEventSeq,
         timestamp: questionTimestamp,
         thinking: null,
         safeContext: {
           version: 1,
           diaryHighlight: {
-            highlightId: entry.highlightId,
+            highlightId: originalPair?.highlightId ?? entry.highlightId,
             role: "question",
             playerId: entry.playerId,
             precedingPhase: entry.precedingPhase,
@@ -373,7 +431,8 @@ export function applyDiaryHighlightPublicationToTranscriptRows(
 
       synthesized.push({
         ...aRow,
-        id: PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + aRow.id,
+        id: originalPair?.aRow.id ?? (PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + aRow.id),
+        entrySequence: originalPair?.aRow.entrySequence ?? aRow.entrySequence,
         round: entry.round,
         phase: Phase.DIARY_ROOM,
         scope: "system",
@@ -382,12 +441,12 @@ export function applyDiaryHighlightPublicationToTranscriptRows(
         speakerPlayerId: entry.playerId,
         toPlayerIds: null,
         audiencePlayerIds: [],
-        firstDurableEventSequence: sharedEventSeq,
+        firstDurableEventSequence: originalPair?.aRow.firstDurableEventSequence ?? sharedEventSeq,
         timestamp: answerTimestamp,
         safeContext: {
           version: 1,
           diaryHighlight: {
-            highlightId: entry.highlightId,
+            highlightId: originalPair?.highlightId ?? entry.highlightId,
             role: "answer",
             playerId: entry.playerId,
             precedingPhase: entry.precedingPhase,
