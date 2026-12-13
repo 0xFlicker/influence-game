@@ -219,7 +219,7 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     evaluationStatus: "evaluation-candidate",
     defaultReasoningPolicy: "medium",
   })),
-  ...(["gpt-6.2-sol", "gpt-6.2-astra"] as const).map((modelId): ModelDefinition => ({
+  ...(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] as const).map((modelId): ModelDefinition => ({
     id: `openai:${modelId}`, providerProfileId: "openai", modelId,
     displayName: `OpenAI ${modelId}`, evaluationStatus: "evaluation-candidate",
     defaultReasoningPolicy: "medium",

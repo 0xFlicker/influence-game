@@ -51,7 +51,7 @@ describe("provider model inventory", () => {
     const excluded = ["gpt-image-2", "gpt-image-1-mini", "gpt-image-1.5", "chatgpt-image-latest", "gpt-image-1",
       "gpt-image-2-2026-04-21", "sora-2", "gpt-4o-transcribe", "omni-moderation-latest"];
     const inventory = await providerModelInventory({ OPENAI_API_KEY: "fixture" }, true,
-      async () => ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-luna", "gpt-5-nano-2025-08-07", ...excluded]);
+      async () => ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-5-nano-2025-08-07", ...excluded]);
     expect(inventory.models.find(model => model.catalogId === "openai:gpt-6.1-sol")).toMatchObject({
       available: true, capabilityEvidence: "documented", capabilities: { supportsImageInput: true, supportsOpenAIResponses: true },
       metadata: { rateCard: { rates: { inputPer1M: 2, outputPer1M: 10 } } },
@@ -60,6 +60,19 @@ describe("provider model inventory", () => {
     expect(inventory.models.find(model => model.catalogId === "openai:gpt-6.2-sol")).toMatchObject({
       available: true, capabilityEvidence: "documented", capabilities: { supportsFlexProcessing: false },
     });
+    expect(inventory.models.find(model => model.catalogId === "openai:gpt-6.3-astra")).toMatchObject({
+      available: true,
+      experimental: true,
+      capabilityEvidence: "documented",
+      capabilities: { supportsImageInput: true, supportsOpenAIResponses: true, supportsFlexProcessing: false },
+      metadata: {
+        documented: { checkedAt: "2026-12-13" },
+        rateCard: { version: "2026-12-13", rates: { inputPer1M: 8, cachedInputPer1M: 0.4, outputPer1M: 40 } },
+      },
+    });
+    const ordinary = await providerModelInventory({ OPENAI_API_KEY: "fixture" }, false,
+      async () => ["gpt-6.3-astra", "gpt-6-luna"]);
+    expect(ordinary.models.some(model => model.catalogId === "openai:gpt-6.3-astra")).toBe(false);
     expect(inventory.models.find(model => model.catalogId === "openai:gpt-5-nano-2025-08-07")).toMatchObject({
       available: true,
       metadata: { documented: { retired: false, deprecation: { retirementDate: "2026-12-11", replacementModelId: "gpt-6-luna" } } },
