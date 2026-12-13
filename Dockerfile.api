@@ -65,7 +65,8 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/deploy-migrate.ts --target=bun --outdir=dist --entry-naming=deploy-migrate.js --sourcemap=external \
   && bun build src/scripts/restore-database-from-s3.ts --target=bun --outdir=dist --entry-naming=restore-database-from-s3.js --sourcemap=external \
   && bun build src/scripts/run-single-game.ts --target=bun --external sharp --outdir=dist --entry-naming=run-single-game.js --sourcemap=external \
-  && bun build src/scripts/run-job.ts --target=bun --external sharp --outdir=dist --entry-naming=run-job.js --sourcemap=external
+  && bun build src/scripts/run-job.ts --target=bun --external sharp --outdir=dist --entry-naming=run-job.js --sourcemap=external \
+  && bun build src/scripts/purge-private-traces.ts --target=bun --outdir=dist --entry-naming=purge-private-traces.js --sourcemap=external
 
 # Slim runtime base — shared by ECS Fargate, Docker Compose, and AWS Lambda
 FROM oven/bun:1-slim AS runtime-base
