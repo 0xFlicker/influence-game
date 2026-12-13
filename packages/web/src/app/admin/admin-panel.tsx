@@ -1,5 +1,6 @@
 "use client";
 import { RetryGameButton } from "./retry-game-button";
+import { ResumeGameButton } from "./resume-game-button";
 
 import { useState, useEffect, useCallback, useContext, useRef } from "react";
 import { useRouter } from "next/navigation";
@@ -416,6 +417,7 @@ function RecentGameRow({
   canManageHouseCuts,
   onRefresh,
   onGameRetried,
+  onGameResumed,
   onOpenCosts,
   onOpenHighlights,
   onOpenHouseCuts,
@@ -429,6 +431,7 @@ function RecentGameRow({
   canManageHouseCuts: boolean;
   onRefresh: () => void;
   onGameRetried: (gameId: string) => void;
+  onGameResumed: (gameSlug: string) => void;
   onOpenCosts: () => void;
   onOpenHighlights: () => void;
   onOpenHouseCuts: () => void;
@@ -534,6 +537,7 @@ function RecentGameRow({
               Retry settlement
             </button>
           )}
+          {canStop && hasPermission("start_game") && game.providerSuspended && !settlementRetryIsAvailable(game, canRetrySettlement) ? <ResumeGameButton gameId={game.id} onResumed={() => { onGameResumed(game.slug); onRefresh(); }} /> : null}
           {canHide && canStop && hasPermission("start_game") && ["suspended", "cancelled"].includes(game.status) && !settlementRetryIsAvailable(game, canRetrySettlement) ? <RetryGameButton gameId={game.id} onRetried={id => { onGameRetried(id); onRefresh(); }} /> : null}
           {canVoidSuspendedGame(game.status, canStop) && (
             <button
@@ -636,6 +640,7 @@ export function AdminPanel() {
   const [providerFailuresGame, setProviderFailuresGame] = useState<AdminGameSummary | null>(null);
   const [retryGame, setRetryGame] = useState<AdminGameSummary | null>(null);
   const [retriedGameId, setRetriedGameId] = useState<string | null>(null);
+  const [resumedGameSlug, setResumedGameSlug] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const fetchRequestIdRef = useRef(0);
@@ -717,6 +722,7 @@ export function AdminPanel() {
         </div>
       </div>
 
+      {resumedGameSlug ? <p role="status" className="mb-4 text-sm text-emerald-300">Game resumed in place. <Link className="underline" href={`/games/${resumedGameSlug}`}>Open {resumedGameSlug}</Link></p> : null}
       {retriedGameId ? <p role="status" className="mb-4 text-sm">Game retry accepted. <Link className="underline" href={`/games/${retriedGameId}`}>View replacement</Link></p> : null}
       {error && (
         <div className="mb-6 border border-red-900/40 bg-red-900/20 rounded-xl p-4 text-red-400 text-sm">
@@ -792,6 +798,7 @@ export function AdminPanel() {
                     game={g}
                     onRefresh={fetchGames}
                     onGameRetried={setRetriedGameId}
+                    onGameResumed={setResumedGameSlug}
                     canHide={canHideGame}
                     canStop={canStopGame}
                     canRetrySettlement={canRetrySettlement}
@@ -882,6 +889,7 @@ export function AdminPanel() {
                     canManageHouseCuts={canManageHouseCuts}
                     onRefresh={fetchGames}
                     onGameRetried={setRetriedGameId}
+                    onGameResumed={setResumedGameSlug}
                     onOpenCosts={() => setCostGame(g)}
                     onOpenHighlights={() => setHighlightsGame(g)}
                     onOpenHouseCuts={() => setHouseCutsGame(g)}

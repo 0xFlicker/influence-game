@@ -1578,18 +1578,49 @@ describe("LLMHouseInterviewer authored House summaries", () => {
     expect(milestone).toContain("PRIVATE DIARY CANARY");
   });
 
-  it("records exact UTF-16 feedback for an oversized emoji summary draft", async () => {
+  it("gives an oversized emoji summary draft one cache-preserving length-repair turn", async () => {
     const requests: Array<{ params: Record<string, unknown>; options?: Record<string, unknown> }> = [];
     const attempts: ProviderAttemptRecord[] = [];
     const house = new LLMHouseInterviewer(makeHouseSummaryOpenAIStub(requests, [
       { structured: { publicSummary: "😀".repeat(91), privateNarrativeNotebook: null } },
+      { structured: { publicSummary: "A concise recap of the vote.", privateNarrativeNotebook: null } },
     ]), "test-model", { providerExecutionHooks: { onTerminal: record => { attempts.push(record); } } });
     const result = await house.generateHouseSummary(makeHouseSummaryContext());
-    expect(result).toMatchObject({ status: "failed", reason: "provider_failure" });
+    expect(result).toMatchObject({
+      status: "emitted",
+      beat: { publicSummary: "A concise recap of the vote." },
+      providerCalls: 2,
+    });
     expect(attempts[0]?.outcome).toMatchObject({ kind: "malformed_output", feedback: {
       field: "publicSummary", measured: 182, allowed: 180, overage: 2, unit: "utf16_code_units",
     } });
-    expect(requests).toHaveLength(1);
+    expect(attempts[0]?.disposition).toBe("retry_scheduled");
+    expect(requests).toHaveLength(2);
+    const firstMessages = requests[0]!.params.messages as Array<{ role: string; content: string }>;
+    const secondMessages = requests[1]!.params.messages as Array<{ role: string; content: string }>;
+    expect(secondMessages.slice(0, firstMessages.length)).toEqual(firstMessages);
+    expect(secondMessages.at(-2)).toEqual({
+      role: "assistant",
+      content: JSON.stringify({ publicSummary: "😀".repeat(91), privateNarrativeNotebook: null }),
+    });
+    expect(secondMessages.at(-1)?.role).toBe("user");
+    expect(secondMessages.at(-1)?.content).toContain("over by 2");
+  });
+
+  it("fails cleanly after exhausting its single length-repair turn on persistently oversized summaries", async () => {
+    for (const structured of [
+      { publicSummary: "x".repeat(181), privateNarrativeNotebook: null },
+      { publicSummary: null, privateNarrativeNotebook: "x".repeat(1_201) },
+    ]) {
+      const requests: Array<{ params: Record<string, unknown>; options?: Record<string, unknown> }> = [];
+      const result = await new LLMHouseInterviewer(
+        makeHouseSummaryOpenAIStub(requests, [{ structured }, { structured }]),
+        "test-model",
+      ).generateHouseSummary(makeHouseSummaryContext());
+      expect(result).toMatchObject({ status: "failed", reason: "provider_failure", providerCalls: 2 });
+      expect(result).not.toHaveProperty("beat");
+      expect(requests).toHaveLength(2);
+    }
   });
 
   it("treats both nullable fields as an intentional model skip", async () => {
@@ -1638,8 +1669,6 @@ describe("LLMHouseInterviewer authored House summaries", () => {
       { publicSummary: "extra", privateNarrativeNotebook: null, claims: [] },
       { publicSummary: "", privateNarrativeNotebook: null },
       { publicSummary: "bad\u0007summary", privateNarrativeNotebook: null },
-      { publicSummary: "x".repeat(181), privateNarrativeNotebook: null },
-      { publicSummary: null, privateNarrativeNotebook: "x".repeat(1_201) },
     ];
 
     for (const structured of cases) {

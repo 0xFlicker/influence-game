@@ -1170,6 +1170,7 @@ export class LLMHouseInterviewer implements IHouseInterviewer {
       contextSpans: this.contextSpans.snapshot(),
       result,
       outputTokenLimit,
+      ...(this.privateTraceGameId && { promptCache: { key: `house:${this.privateTraceGameId}` } }),
       ...(effort && { reasoning: { effort } }),
       temperature,
     };
@@ -1748,6 +1749,7 @@ Respond with JSON only.`;
           0.65,
         ),
         maxAttempts: 1,
+        onRetry: () => { providerCalls += 1; },
         requestSignalFactory: () => providerDeadlineSignal(remainingMs),
         validate: (_response, decoded) => decoded
           ? { status: "usable", value: decoded }

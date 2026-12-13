@@ -1045,6 +1045,7 @@ export interface AdminHouseCutsSummary {
 export interface AdminGameSummary extends GameSummary {
   hidden: boolean;
   hiddenAt?: string;
+  providerSuspended?: boolean;
   cost?: AdminGameCostSummary | null;
   completionSettlement: GameCompletionSettlementSummary;
   houseCuts?: AdminHouseCutsSummary;
