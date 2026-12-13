@@ -446,5 +446,27 @@ describe("provider call journal length-repair, availability budget, and resume w
       preparedRequest: fallbackPrepared,
       startedAt: afterResumeTs,
     })).resolves.toBeUndefined();
+
+    // A later suspension for a non-budget reason (e.g. request_error) followed by a second resume
+    // preserves the existing fallbackBudgetResetAt window instead of re-counting pre-reset attempts.
+    const [afterFirstResume] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+    const firstResetAt = (JSON.parse(afterFirstResume!.config) as { providerResume?: { fallbackBudgetResetAt?: string } })
+      .providerResume?.fallbackBudgetResetAt;
+    expect(typeof firstResetAt).toBe("string");
+
+    await deferProviderGame(
+      db,
+      gameId,
+      ownerEpoch2,
+      new ProviderDeferredError(
+        new ProviderUnavailableError("request_error", "request_error"),
+        coordinate2,
+      ),
+    );
+    const secondResume = await resumeSuspendedGame(db, gameId, actorId);
+    expect(secondResume).toMatchObject({ gameId, status: "in_progress", alreadyResumed: false, resumeCount: 2 });
+    const [afterSecondResume] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+    expect((JSON.parse(afterSecondResume!.config) as { providerResume?: { fallbackBudgetResetAt?: string } })
+      .providerResume?.fallbackBudgetResetAt).toBe(firstResetAt);
   });
 });

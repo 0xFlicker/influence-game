@@ -218,13 +218,16 @@ export async function resumeSuspendedGame(
 
     const { providerRetry, ...restConfig } = config;
     const resumeCount = (config.providerResume?.resumeCount ?? 0) + 1;
+    const fallbackBudgetResetAt = providerRetry?.code === "budget_exhausted"
+      ? now
+      : config.providerResume?.fallbackBudgetResetAt;
     const providerResume: ProviderResumeConfigState = {
       resumedAt: now,
       actorId,
       logicalCallId: typeof providerRetry?.logicalCallId === "string" ? providerRetry.logicalCallId : null,
       previousCode: typeof providerRetry?.code === "string" ? providerRetry.code : null,
       resumeCount,
-      ...(providerRetry?.code === "budget_exhausted" && { fallbackBudgetResetAt: now }),
+      ...(fallbackBudgetResetAt !== undefined && { fallbackBudgetResetAt }),
     };
 
     await tx
