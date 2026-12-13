@@ -706,6 +706,8 @@ export {
   ExactStructuredOutputRegistry,
   createExactStructuredOutputArtifact,
   measureLengthFeedback,
+  formatLengthRepairAssistantMessage,
+  formatLengthRepairFollowUp,
   formatLengthRepairNote,
   compileProviderNormalizer,
   exactStructuredOutputRegistry,

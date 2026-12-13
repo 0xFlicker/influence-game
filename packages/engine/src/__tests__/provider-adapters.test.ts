@@ -256,10 +256,71 @@ describe("provider-native adapters", () => {
     });
     expect(result.value).toEqual({ text: "ok" });
     expect(requestBodies).toHaveLength(2);
-    const messages = (requestBodies[1] as { messages: { content: string }[] }).messages;
-    expect(messages.at(-1)?.content).toContain('"oversized draft"');
+    const firstMessages = (requestBodies[0] as { messages: Array<{ role: string; content: string }> }).messages;
+    const messages = (requestBodies[1] as { messages: Array<{ role: string; content: string }> }).messages;
+    expect(messages.slice(0, firstMessages.length)).toEqual(firstMessages);
+    expect(messages.at(-2)).toEqual({ role: "assistant", content: JSON.stringify({ text: "oversized draft" }) });
+    expect(messages.at(-1)?.role).toBe("user");
     expect(messages.at(-1)?.content).toContain("measured 15 unicode_code_points, allowed 3 (over by 12)");
+    expect(messages.at(-1)?.content).toContain("Make it shorter");
     expect(messages.at(-1)?.content).toContain("preserving its intent");
+  });
+
+  it("grants at least one cache-preserving length-repair turn even when maxAttempts is 1 instead of falling back to another model", async () => {
+    const repairArtifact = createExactStructuredOutputArtifact<{ text: string }, { text: string }>({
+      action: "test.repair-single-attempt.v1", name: "repair_text",
+      schema: { type: "object", additionalProperties: false, required: ["text"], properties: { text: { type: "string", maxLength: 5 } } },
+      acceptedValueUsesProviderSchema: true,
+      decodeProviderPayload: value => ({ status: "valid", value }),
+      decodeAcceptedValue: value => ({ status: "valid", value: value as { text: string } }),
+    });
+    const primaryBodies: Array<Record<string, unknown>> = [];
+    let fallbackCalls = 0;
+    const primaryClient = { responses: { create: async (body: Record<string, unknown>) => {
+      primaryBodies.push(body);
+      const text = primaryBodies.length === 1 ? "too long" : "short";
+      return { id: `resp-${primaryBodies.length}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ text }) }] }] };
+    } } } as unknown as OpenAI;
+    const fallbackClient = { chat: { completions: { create: async () => {
+      fallbackCalls += 1;
+      throw new Error("Fallback model should not be called when primary repairs length");
+    } } } } as unknown as OpenAI;
+    const primaryRuntime = runtime("openai:gpt-6-luna", primaryClient, 0);
+    const fallbackRuntime = runtime("katana:grok-4-5", fallbackClient, 1);
+
+    const result = await executeModelInvocation({
+      call: new ProviderExecutionCoordinator({ wait: async () => {} }).startCall({
+        actor: { name: "The House", role: "house" },
+        action: repairArtifact.action,
+        semantic: { version: 1, kind: "phase_call", phase: Phase.PLEA, round: 9, canonicalEventSequence: 0, callSlot: 1 },
+      }),
+      runtimes: [primaryRuntime, fallbackRuntime],
+      maxAttempts: 1,
+      invocation: {
+        contextSpans: [{ text: "Round 9 plea context", format: "text" }],
+        promptCache: { key: "house:test-game" },
+        messages: [
+          { role: "system", content: "You are The House." },
+          { role: "user", content: "Summarize round 9." },
+        ],
+        result: { kind: "structured", artifact: repairArtifact },
+        outputTokenLimit: 256,
+      },
+      validate: (_outcome, value) => value ? { status: "usable", value } : { status: "unusable", kind: "malformed_output", message: "missing" },
+    });
+
+    expect(result.value).toEqual({ text: "short" });
+    expect(result.catalogId).toBe("openai:gpt-6-luna");
+    expect(fallbackCalls).toBe(0);
+    expect(primaryBodies).toHaveLength(2);
+    expect(primaryBodies[1]!.instructions).toBe(primaryBodies[0]!.instructions);
+    expect(primaryBodies[1]!.prompt_cache_key).toBe("house:test-game");
+    const retryInput = primaryBodies[1]!.input as Array<{ role: string; content: string }>;
+    expect(retryInput).toHaveLength(3);
+    expect(retryInput[0]).toEqual({ role: "user", content: "Summarize round 9." });
+    expect(retryInput[1]).toEqual({ role: "assistant", content: JSON.stringify({ text: "too long" }) });
+    expect(retryInput[2]?.role).toBe("user");
+    expect(retryInput[2]?.content).toContain("over by 3");
   });
 
   it.each([

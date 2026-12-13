@@ -37,7 +37,8 @@ import type {
 
 import {
   exactStructuredOutputRegistry,
-  formatLengthRepairNote,
+  formatLengthRepairAssistantMessage,
+  formatLengthRepairFollowUp,
   type ExactStructuredOutputResult,
 } from "./structured-output";
 import {
@@ -69,6 +70,8 @@ export interface ExecuteModelInvocationOptions<TValue, TStructuredValue = unknow
     | ModelInvocation<TStructuredValue>
     | (() => ModelInvocation<TStructuredValue>);
   maxAttempts: number;
+  /** Extra bounded turns granted when an attempt fails solely due to field length overage. Defaults to 1. */
+  maxLengthRepairAttempts?: number;
   cancellationSignal?: AbortSignal;
   requestSignalFactory?: () => AbortSignal | undefined;
   beforeDispatch?(): Promise<void>;
@@ -164,10 +167,17 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
     entries: options.runtimes.map((runtime) => {
       const adapterRuntime = runtime as AdapterBackedRuntime;
       const invocation = () => ({ ...(typeof options.invocation === "function" ? options.invocation() : options.invocation), contextSpans, compactionCharacter });
-      // Repair instructions belong to this attempt, not the frozen context source.
-      // Append after compaction so retries retain both the source hash and exact draft.
+      // Repair turns append the prior assistant draft and a concise user follow-up
+      // instead of mutating system/instructions so every provider keeps its prefix cache hot.
       const withRepair = (base: ModelInvocation<TStructuredValue>): ModelInvocation<TStructuredValue> => latestLengthFeedback
-        ? { ...base, messages: [...base.messages, { role: "system" as const, content: formatLengthRepairNote(latestLengthFeedback) }] }
+        ? {
+            ...base,
+            messages: [
+              ...base.messages,
+              { role: "assistant" as const, content: formatLengthRepairAssistantMessage(latestLengthFeedback) },
+              { role: "user" as const, content: formatLengthRepairFollowUp(latestLengthFeedback) },
+            ],
+          }
         : base;
       let current: ModelInvocation<TStructuredValue> | undefined;
       let context: import("./provider-execution").ProviderContextIdentity | undefined;
@@ -193,7 +203,11 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
         }
         const revision = attempts.reduce((value, attempt) => Math.max(value, attempt.revision + (attempt.catalogId === runtime.catalogId && attempt.outcome === "context_overflow" ? 1 : 0)), 0);
         if (revision > CONTEXT_MAX_REVISIONS) throw new ProviderUnavailableError("Context adaptation exhausted", "context_overflow");
-        context = { sourceHash, revision, maxAttempts: Math.max(1, Math.floor(options.maxAttempts)) };
+        context = {
+          sourceHash,
+          revision,
+          maxAttempts: Math.max(1, Math.floor(options.maxAttempts)),
+        };
         if (!revision) return;
         const orientation = compactionOrientation(original, options.call);
         current = await compactInvocation({ invocation: original, call: options.call, sourceHash, revision,
@@ -249,7 +263,13 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
       return {
         catalogId: runtime.catalogId,
         beforeAttempt: prepare,
-        contextIdentity: () => context,
+        contextIdentity: () => {
+          if (!context) return undefined;
+          const repairAllowance = Math.max(0, Math.floor(options.maxLengthRepairAttempts ?? 1));
+          return latestLengthFeedback && repairAllowance > 0
+            ? { ...context, maxLengthRepairAttempts: repairAllowance }
+            : context;
+        },
         adaptContext: options.call.coordinate.semantic.kind !== "context_compaction" && Boolean(invocation().contextSpans?.length),
         compatibility: () =>
           adapterRuntime.adapter.validate(
@@ -267,6 +287,9 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
           };
         },
         maxAttempts: options.maxAttempts,
+        ...(options.maxLengthRepairAttempts !== undefined && {
+          maxLengthRepairAttempts: options.maxLengthRepairAttempts,
+        }),
         dispatch: async ({ attemptOrdinal, requestOptions, serviceTier, checkpoint, reserveContinuation }) => {
           const key = `${runtime.catalogId}:${attemptOrdinal}`;
           const compiled = compiledByAttempt.get(key);
