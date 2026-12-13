@@ -71,17 +71,29 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
     await assertCompetitionOperator(db, claimed.ownerId);
     await session.recover();
     const base = input.baseVersionDigest ? await installedPortablePackage(db, input.baseVersionDigest) : undefined;
+    let reviewFindings = progress.rejectedAudit && (await readJson(progress.rejectedAudit)).findings;
     for (;;) {
       signal.throwIfAborted();
       const { stage } = session.current();
       const { diagnostic } = progress;
       if (stage === "designing") {
-        await session.generate(designTask(input, base, diagnostic), decodeDesign, ref => { progress.design = ref; });
+        const proposal = progress.design && await readJson(progress.design);
+        const task = designTask(input, base, diagnostic, proposal, reviewFindings);
+        await session.generate(task, value => decodeDesign(value, proposal), (ref, design) => {
+          progress.design = ref;
+          if (design.issues.length) return "Unresolved design issues: " + design.issues.join("; ");
+        });
       } else if (stage === "specifying_tests" && progress.design) {
         const design = await readJson(progress.design);
-        await session.generate(auditTask(input, design, diagnostic, base), value => decodeReview(value, design), (ref, audit) => {
+        const task = auditTask(input, design, diagnostic, base, reviewFindings);
+        await session.generate(task, value => decodeReview(value, design), (ref, audit) => {
+          if (audit.verdict === "needs_revision") {
+            progress.rejectedAudit = ref;
+            reviewFindings = audit.findings;
+            return audit.findings.join(" ");
+          }
+          delete progress.rejectedAudit;
           progress.audit = ref;
-          if (audit.verdict === "needs_revision") return audit.findings.join(" ");
         });
       } else if (stage === "authoring" && progress.design && progress.audit) {
         const [design, audit] = await Promise.all([readJson(progress.design), readJson(progress.audit)]);

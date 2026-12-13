@@ -9,6 +9,9 @@ import { builds, checkpointBuild, type BuildRow, type BuildStage, type loadBuild
 
 type State = Awaited<ReturnType<typeof loadBuild>>;
 const nextStage = { design: "specifying_tests", audit: "authoring" } as const;
+// Leave room for a self-correction and a correction after independent review.
+// These are paid model calls, separate from Codex implementation submissions.
+const callLimits = { design: 3, audit: 2 } as const;
 
 // Reservations, receipts and the next step share one fencing token. No database lock spans inference.
 export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, signal: AbortSignal) {
@@ -40,7 +43,7 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
   }
   async function generate<T>(task: AuthorTask, decode: (value: unknown) => T, accept: (ref: StoredPayload<T>, value: T) => void | string) {
     const { phase } = task;
-    if (progress.calls[phase] >= 2) {
+    if (progress.calls[phase] >= callLimits[phase]) {
       return stop(progress.diagnostic ?? "No build attempts left.", "needs_revision");
     }
     if (input.maxBuildCostUsd !== undefined && progress.estimatedCostUsd >= input.maxBuildCostUsd) {
@@ -85,7 +88,9 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
             const objection = accept(await storeJson(value), value);
             if (objection) {
               progress.diagnostic = objection.slice(0, 1600);
-              stage = "needs_revision";
+              // A new design is only useful if we can still independently check it.
+              stage = progress.calls.design < callLimits.design && progress.calls.audit < callLimits.audit
+                ? "designing" : "needs_revision";
             } else {
               delete progress.diagnostic;
               stage = nextStage[phase];
