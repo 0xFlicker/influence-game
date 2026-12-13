@@ -60,8 +60,27 @@ test("each scoped response compiles as a native exact model decision and rejects
   }
 });
 
+test("the authoring and provider schemas allow repeated discussions up to positive safe integer counts", () => {
+  const { schema } = designTask(brief);
+  const plan = (maxOccurrences: number): typeof design => ({ ...design, communication: [
+    { id: "before-round", maxOccurrences: 12, windows: [{ kind: "lobby", profile: "short" }] },
+    { id: "between-bids", maxOccurrences, windows: [{ kind: "lobby", profile: "single" }] },
+  ] });
+  for (const count of [1, 192, Number.MAX_SAFE_INTEGER]) {
+    const candidate = plan(count);
+    expect(validateValue<typeof design>(schema, candidate)).toEqual(candidate);
+    expect(decodeDesign(candidate)).toEqual(candidate);
+  }
+  for (const count of [-1, 0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(() => validateValue(schema, plan(count))).toThrow("maxOccurrences");
+    expect(() => decodeDesign(plan(count))).toThrow("maxOccurrences");
+  }
+});
+
 test("design, independent audit and draft semantics are checked before accepting a candidate", () => {
-  expect(() => decodeDesign({ ...design, issues: ["unresolved"] })).toThrow("unresolved");
+  const proposal = decodeDesign({ ...design, issues: ["unresolved"] });
+  expect(() => decodeReview(audit, proposal)).toThrow("unresolved");
+  expect(() => decodeDesign({ ...design, rationale: "All fixed" }, proposal)).toThrow("unchanged");
   expect(() => decodeDesign({ ...design, configJson: "[]" })).toThrow("one JSON object");
   expect(() => decodeDesign({ ...design, rules: [...design.rules, design.rules[0]] })).toThrow("unique identity");
   expect(() => decodeAudit(design, { ...audit, verdict: "needs_revision", findings: ["bad math"] })).toThrow("bad math");
@@ -72,6 +91,23 @@ test("design, independent audit and draft semantics are checked before accepting
   for (const path of ["../outside.ts", "package.json", entries.rules, "rules.ts/nested.ts", "node_modules/foo.ts", ".hidden.ts"]) {
     expect(() => decodeDraft({ ...draft, sourceFiles: [...draft.sourceFiles, { path, content: "bad" }] })).toThrow();
   }
+});
+
+test("an auction correction preserves the brief and fixes the discussion limit and shared award before review", () => {
+  const auction = { ...brief, brief: "Twelve blind auctions. Raise by 30 until release. Each player starts with 500." };
+  const proposal = decodeDesign({ ...design, communication: [
+    { id: "round", maxOccurrences: 12, windows: [{ kind: "lobby", profile: "short" }] },
+    { id: "beat", maxOccurrences: 12, windows: [{ kind: "lobby", profile: "single" }] },
+  ], interfaceNotes: "Two tied winners of one point each score 1.", issues: ["Too few discussions.", "Wrong point totals."] });
+  const task = designTask(auction, undefined, "Fix the proposal", proposal);
+  expect(JSON.parse(task.user)).toMatchObject({ brief: auction.brief, proposal });
+  expect(task.system).toContain("split the round's points equally");
+  const corrected = decodeDesign({ ...proposal, issues: [],
+    communication: [proposal.communication[0], { ...proposal.communication[1], maxOccurrences: 192 }],
+    interfaceNotes: "Two tied winners of one point each score 0.5." }, proposal);
+  const independent = JSON.parse(auditTask(auction, corrected).user);
+  expect(independent.design).toEqual(corrected);
+  expect(independent).not.toHaveProperty("proposal");
 });
 
 test("an explained review veto is a valid decision while only a fully checked design can pass", () => {

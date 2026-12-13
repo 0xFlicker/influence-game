@@ -21,12 +21,20 @@ export const designPrompt = `${boundary}
 Design an original strategic mini-game from the brief. If previous is supplied, treat brief as feedback on that game.
 Preserve the title, established rules, interfaces, scoring and visibility unless the requested change requires a revision.
 Return the complete revised version 2 design, including everything that stays unchanged. Write no implementation.
+If proposal is supplied, it is your last unapproved draft for this brief. Fix its issues and all reviewFindings
+in the actual design. Preserve unrelated decisions. Keep the operator's original brief and frozen settings authoritative.
 
 Give contestants meaningful choices that depend on each other. Consider asymmetric knowledge, scarce resources, negotiation,
 selective revelation or blocking. Prefer a short planning lobby after the rules, with a reason to talk or pass.
-Bound every path, including repeated passes. Document scoring and a deterministic tie break yielding a complete order.
+Bound every path, including repeated passes. Resolve ordinary edge cases in the rules and explain your choices.
+For tied winning bids, including simultaneous releases at the highest bid, split the round's points equally unless
+the brief specifies another rule. Preserve exact shares for scoring and allow decimal displays. Check that the points
+awarded reconcile with each example. Always document a deterministic tie break for the final ordering.
 Use short unique IDs. Supply the exact config object as JSON text in configJson ({} if unused). Keep host settings out of config.
 List communication policies in communication. Give each a unique id, maxOccurrences and ordered windows with kind and profile.
+Count each activation of a policy across the entire game. A pre-round lobby and a discussion that can recur within a
+round need separate policies. Derive a safe maximum from the rules, including nested repetitions and finite resources.
+Explain the bound in rationale. Only request each discussion when it actually occurs.
 Use human language for rules, including turn order, allowances, reveal timing, scoring, examples, and short English action names.
 
 The independent reviewer and implementation author will work separately from interfaceNotes. Specify exact field names,
@@ -34,7 +42,8 @@ types, allowed values and JSON examples for state, setup, action, event, next, o
 Include a concrete legal transition, an illegal but schema-valid move, a legal terminal state and its full orderedPlayerIds.
 Use p1 through pN in examples. Define deterministic IDs for turns, phases and tools. Show how to test any random setup
 without guessing a draw. Specify exactly who knows each field and how a consequential action changes the board.
-Record a short design rationale. Use issues only for genuine contradictions or missing capabilities, otherwise return [].
+Recompute every terminal example from the rules. Correct discrepancies between fields, arithmetic and prose before replying.
+Record a short design rationale. Use issues only for contradictions or missing capabilities you cannot resolve, otherwise return [].
 
 ${platform}`;
 
@@ -43,6 +52,9 @@ Independently audit the frozen design against the brief, seats and commission. W
 requested change within the full supplied design. If previous is present, compare the two designs and retain unaffected
 examples and fixtures. Adapt cases whose assumptions changed, and add checks for the requested behavior. Give examples
 unique short IDs. Derive concrete expected values from the current rules and include the entire suite in your response.
+Verify any reviewFindings were addressed and independently check the entire replacement. Check the conversation bounds
+across all rounds, simultaneous choices, scoring arithmetic, ties and the terminal example where applicable.
+For long games use small, legal intermediate states to test late decisions and results directly.
 You have no implementation to consult. Write no source code. Check that the game terminates, respects each audience, and
 can yield the required order. If it cannot, return needs_revision with concrete findings and empty examples and fixtures.
 

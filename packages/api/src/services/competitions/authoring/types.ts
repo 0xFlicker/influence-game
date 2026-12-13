@@ -1,3 +1,4 @@
+import { positiveCountSchema } from "@influence/engine/competitions/communication";
 import { objectSchema } from "@influence/engine/competitions/schemas";
 import type { OutcomeRequirement } from "@influence/engine/competitions/result";
 import { qualificationFixturesSchema, type CompetitionFixture } from "../qualification/fixtures";
@@ -32,7 +33,7 @@ export interface CompetitionDesign {
   issues: string[];
 }
 export const competitionDesignSchema = objectSchema({ version: { const: 2 }, title: id, criteriaId: id, tiePolicyId: id, configJson: text,
-  communication: { type: "array", maxItems: 16, items: objectSchema({ id, maxOccurrences: { type: "integer", minimum: 1, maximum: 20 },
+  communication: { type: "array", maxItems: 16, items: objectSchema({ id, maxOccurrences: positiveCountSchema,
     windows: { type: "array", minItems: 1, maxItems: 6, items: objectSchema({ kind: { enum: ["lobby", "group", "whisper"] }, profile: { enum: ["single", "short", "medium", "long"] } }) },
   }) }, interfaceNotes: text, rationale: text,
   rules: { type: "array", minItems: 1, maxItems: 32, items: objectSchema({ id, text }) }, issues: strings,

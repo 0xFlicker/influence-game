@@ -41,7 +41,7 @@ type Build = Awaited<ReturnType<typeof import("../services/competitions/authorin
 interface ModelRequest {
   model: string;
   text: { format: { type: string; strict: boolean; schema: { properties: object } } };
-  input: unknown;
+  input: string;
 }
 
 async function setup(answers: object[] = [], drafts: object[] = []) {
@@ -133,15 +133,70 @@ test("a build can cross a soft budget once and stops before the next call", asyn
   expect(await db.select().from(schema.games)).toHaveLength(0);
 });
 
-test("a reviewer veto stops before source generation without paying for another opinion", async () => {
-  const objection = "Define what happens when two players tie.";
-  const { create, run, calls, read } = await setup([fixtureDesign, {
-    verdict: "needs_revision", findings: [objection], examples: [], fixtures: [], ruleIds: [],
-  }]);
+const veto = { verdict: "needs_revision", findings: ["Define what happens when two players tie."], examples: [], fixtures: [], ruleIds: [] };
+
+test("the designer corrects its example and then a review finding before the first Codex submission", async () => {
+  const missingTie = { ...fixtureDesign, interfaceNotes: "Take gives two tokens. The first seat begins.",
+    rules: fixtureDesign.rules.map(rule => rule.id === "ranking" ? { ...rule, text: "Most tokens wins." } : rule) };
+  const first = { ...missingTie, interfaceNotes: "One Take action gives three tokens.", issues: ["The example should award two tokens."] };
+  const { create, run, calls, read, hosted, db } = await setup([first, missingTie, veto, fixtureDesign, fixtureAudit], [counterDraft()]);
+  const { id } = await create({ ...idea, maxBuildAttempts: 1 });
+  expect((await run(id)).status).toBe("review_ready");
+  const inputs = calls.map(call => JSON.parse(call.input));
+  expect(inputs).toHaveLength(5);
+  for (const input of inputs) expect(input.brief).toBe(idea.brief);
+  expect(inputs[1].proposal).toEqual(first);
+  expect(inputs[2].design).toEqual(missingTie);
+  expect(inputs[3]).toMatchObject({ proposal: missingTie, reviewFindings: veto.findings });
+  expect(inputs[3]).not.toHaveProperty("fixtures");
+  expect(inputs[4]).toMatchObject({ design: fixtureDesign, reviewFindings: veto.findings });
+  expect(hosted.workspaces).toHaveLength(1);
+  expect(hosted.workspaces[0]?.brief).toMatchObject({ design: fixtureDesign, examples: fixtureAudit.examples });
+  expect(JSON.stringify(hosted.workspaces[0])).not.toContain(veto.findings[0]!);
+  const [row] = await db.select().from(schema.competitionBuilds).where(eq(schema.competitionBuilds.id, id));
+  const { progress } = await loadBuild(row!);
+  expect(progress.calls).toEqual({ design: 3, audit: 2, implement: 1 });
+  expect(progress.rejectedAudit).toBeUndefined();
+  expect((await read(id)).diagnostic).toBeUndefined();
+  expect(await db.select().from(schema.games)).toHaveLength(0);
+}, 60_000);
+
+test("a second veto stops before implementation without asking for another review", async () => {
+  const revised = { ...fixtureDesign, interfaceNotes: "Resolve ties by seat order." };
+  const objection = "The tie example is still inconsistent.";
+  const { create, run, calls, read, hosted } = await setup([fixtureDesign, veto, revised, { ...veto, findings: [objection] }]);
   const { id } = await create(idea);
   await run(id);
   expect(await read(id)).toMatchObject({ stage: "needs_revision", diagnostic: objection, attempt: 0 });
+  expect((await run(id)).status).toBe("needs_revision");
+  expect(calls).toHaveLength(4);
+  expect(hosted.workspaces).toHaveLength(0);
+});
+
+test("unresolved or unchanged proposals never reach approval, even after a worker handoff", async () => {
+  const { db, create, run, calls, read, hosted } = await setup([fixtureDesign, { ...fixtureDesign, rationale: "Fixed." }]);
+  const { id } = await create(idea);
+  const [row] = await db.select().from(schema.competitionBuilds).where(eq(schema.competitionBuilds.id, id));
+  const { progress } = await loadBuild(row!);
+  progress.calls = { design: 1, audit: 1, implement: 0 };
+  progress.design = await storeJson(fixtureDesign);
+  const findings = ["Recheck the example. ".repeat(100), "Preserve this final finding."];
+  progress.rejectedAudit = await storeJson({ ...veto, verdict: "needs_revision", findings });
+  progress.diagnostic = findings[0]!.slice(0, 1600);
+  await db.update(schema.competitionBuilds).set({ checkpoint: await storeJson(progress) }).where(eq(schema.competitionBuilds.id, id));
+  await run(id);
+  expect(await read(id)).toMatchObject({ stage: "needs_revision", attempt: 0 });
   expect(calls).toHaveLength(2);
+  for (const call of calls) expect(JSON.parse(call.input)).toMatchObject({ proposal: fixtureDesign, reviewFindings: findings });
+  expect(hosted.workspaces).toHaveLength(0);
+});
+
+test("a self-reported error cannot start a repair after the build crosses its budget", async () => {
+  const { create, run, calls, read } = await setup([{ ...fixtureDesign, issues: ["Recompute the last score."] }]);
+  const { id } = await create({ ...idea, maxBuildCostUsd: 0.000001 });
+  expect((await run(id)).status).toBe("needs_revision");
+  expect((await read(id)).diagnostic).toContain("budget");
+  expect(calls).toHaveLength(1);
 });
 
 test("a damaged build is retired and cannot prevent a second idea from loading", async () => {

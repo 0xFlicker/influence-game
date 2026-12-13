@@ -538,6 +538,35 @@ test("a lost build response retries the original request while editing a failed 
   expect(requests[2]?.brief).toBe("Give every player two votes.");
 });
 
+test("My builds can retry a failed design unchanged with a fresh request each time", async () => {
+  version.status = "qualified";
+  const settings = {
+    brief: "Run 12 blind auctions.\nLet everyone speak between bidding beats.",
+    seatCount: 6, outcome: { kind: "selection", direction: "top", count: 2 },
+    backgroundId: "werewolf/rooms-v1/village-hall", referenceVersionDigest: version.digest,
+    maxBuildAttempts: 1, maxBuildCostUsd: 1.5,
+  };
+  const failed = { ...build, ...settings, stage: "needs_revision", diagnostic: "Inconsistent point totals." };
+  const requests: { requestId: string }[] = [];
+  const view = mount((path, method, body) => {
+    if (path !== buildPath) return;
+    if (method === "GET") return { ...builds, builds: [failed] };
+    requests.push(body as { requestId: string });
+    return { ...failed, id: "retry-" + requests.length };
+  });
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    change(await view.findByLabelText("My builds"), failed.id);
+    fireEvent.click(await view.findByText("Edit and retry"));
+    const form = within(await view.findByRole("form", {name: "Game builder"}));
+    expect((form.getByLabelText("Game prompt") as HTMLTextAreaElement).value).toBe(settings.brief);
+    fireEvent.click(form.getByText("Build game"));
+    await waitFor(() => expect((view.getByLabelText("My builds") as HTMLSelectElement).value).toBe("retry-" + attempt));
+  }
+  const expected = { ...settings, requestId: expect.any(String) };
+  expect(requests).toEqual([expected, expected]);
+  expect(requests[0]!.requestId).not.toBe(requests[1]!.requestId);
+});
+
 test("reload finds active work, allows cancellation and leaves imports available without the builder", async () => {
   const posts: string[] = [];
   const view = mount((path, method) => {

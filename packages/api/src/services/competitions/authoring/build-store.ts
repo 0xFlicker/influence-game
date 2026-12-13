@@ -70,6 +70,9 @@ export interface BuildCheckpoint {
   unpricedAttempts: number;
   pending?: string;
   diagnostic?: string;
+  // Keep the full findings across worker handoffs and malformed replies. The
+  // operator diagnostic is shortened and may describe a later transport error.
+  rejectedAudit?: StoredPayload<CompetitionDesignAudit>;
   design?: StoredPayload<CompetitionDesign>;
   audit?: StoredPayload<CompetitionDesignAudit>;
   draft?: StoredPayload<SourceDraft>;

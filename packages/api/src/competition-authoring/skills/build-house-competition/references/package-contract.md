@@ -69,8 +69,10 @@ const choices = { oneOf: [buy, pass] };
     Optional tools are `[{id,label,inputSchema}]` with distinct short IDs.
     The SDK serializes dynamic schemas to JSON text for transport.
   - `{kind:"communication",phaseId,policyId,windows}`. Match the frozen policy
-    ID, occurrence limit and ordered thread list exactly. Give each occurrence
-    and window a fresh deterministic ID. A window can be built with
+    ID and ordered thread list. `maxOccurrences` caps activations of this policy
+    across the entire game. Each phase counts once, regardless of the number of
+    windows or speakers. Open it only when the rules call for it. Give each
+    occurrence and window a fresh deterministic ID. A window can be built with
     `profiledWindow("plan1","lobby","short",state.roster,"Discuss alliances or pass.")`.
     Lobby includes everyone, whisper exactly two, group a named subset. Use
     single, short, medium or long for one through four turns each. The host runs

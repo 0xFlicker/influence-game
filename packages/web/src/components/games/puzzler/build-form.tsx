@@ -122,7 +122,7 @@ export function BuildForm({ draft, examples, onChange, model, submitting, unknow
         <OptionalBudget label="Build budget · USD" value={draft.budget} onChange={budget => update({ budget })} />
       </div>
       <p id="submission-limit" className="leading-relaxed">
-        Only submissions for independent checks count toward this limit. {draft.attempts === 1
+        Only code submissions count toward this limit. Design corrections and reviews use the build budget. {draft.attempts === 1
           ? "If a check fails, the build stops for your review."
           : "If a check fails, Codex can fix the game in the same workspace and resubmit."}
       </p>

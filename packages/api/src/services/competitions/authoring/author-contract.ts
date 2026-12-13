@@ -1,7 +1,7 @@
 import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import { nativeCompetitionSchema } from "@influence/engine/competitions/provider-schema";
 import type { OutcomeRequirement } from "@influence/engine/competitions/result";
-import { objectSchema, validateValue } from "@influence/engine/competitions/schemas";
+import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { validateCandidateSourcePackage } from "../../../competition-authoring/check-source";
 import { validateCompetitionCandidateSources } from "../package-build";
 import { packSourceFiles, validatePortablePath, type PortablePackage } from "../portable-package";
@@ -34,18 +34,21 @@ function settings({ brief, seatCount, outcome, backgroundId }: AuthorBrief) {
   return { brief, seatCount, outcome, backgroundId, consequence: { kind: "record_result" } };
 }
 
-export function designTask(brief: AuthorBrief, prior?: PortablePackage, diagnostic?: string): AuthorTask {
+export function designTask(brief: AuthorBrief, prior?: PortablePackage, diagnostic?: string,
+  proposal?: CompetitionDesign, reviewFindings?: string[]): AuthorTask {
   return {
     phase: "design", schema: nativeCompetitionSchema(competitionDesignSchema), system: designPrompt,
-    user: JSON.stringify({ ...settings(brief), previous: prior && { brief: prior.brief, design: prior.design }, diagnostic }),
+    user: JSON.stringify({ ...settings(brief), previous: prior && { brief: prior.brief, design: prior.design },
+      proposal, reviewFindings, diagnostic }),
   };
 }
 
-export function auditTask(brief: AuthorBrief, design: CompetitionDesign, diagnostic?: string, prior?: PortablePackage): AuthorTask {
+export function auditTask(brief: AuthorBrief, design: CompetitionDesign, diagnostic?: string, prior?: PortablePackage,
+  reviewFindings?: string[]): AuthorTask {
   return {
     phase: "audit", schema: nativeCompetitionSchema(competitionDesignAuditSchema), system: auditPrompt,
     user: JSON.stringify({
-      ...settings(brief), design, diagnostic,
+      ...settings(brief), design, diagnostic, reviewFindings,
       previous: prior && {
         design: prior.design, examples: [prior.catalog.example, ...prior.catalog.additionalExamples ?? []],
         fixtures: prior.fixtures.fixtures,
@@ -54,9 +57,14 @@ export function auditTask(brief: AuthorBrief, design: CompetitionDesign, diagnos
   };
 }
 
-export function decodeDesign(value: unknown): CompetitionDesign {
+// A reported issue is valid feedback for the designer. Only a changed proposal
+// with no open issues may advance to independent review.
+export function decodeDesign(value: unknown, proposal?: CompetitionDesign): CompetitionDesign {
   const design = decodeCompetitionDesign(value);
-  if (design.issues.length) throw new Error("Unresolved design issues: " + design.issues.join("; "));
+  const content = (d: CompetitionDesign) => canonicalDigest({ ...d, issues: [], rationale: "" });
+  if (proposal && !design.issues.length && content(design) === content(proposal)) {
+    throw new Error("The design is unchanged. Correct the reported problems in the rules or specification.");
+  }
   return design;
 }
 
