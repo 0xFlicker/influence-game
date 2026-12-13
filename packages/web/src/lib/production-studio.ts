@@ -3,6 +3,7 @@ import type { PublishedAudioClip } from "@influence/engine/audio-track";
 import type { CachedAsset } from "./replay-export/assets";
 import type { ExportCue } from "./replay-export/cues";
 import { resolveApiUrl, type GameStatus } from "./api";
+import { resolvePublicMediaUrl, type PublicMediaDelivery } from "./public-media-delivery";
 import { bindInfluenceProductionPresentation, bindWerewolfProductionPresentation } from "./replay-export/production-presentation";
 import type { PresentationMoment } from "./replay-export/presentation";
 import { loadProductionReplaySource, type ProductionSnapshot, type ProductionAnnotation, type ProductionSourceInput } from "./replay-export/production-source";
@@ -67,11 +68,11 @@ export async function prepareProductionAudio(clip: PublishedAudioClip, signal: A
 /** Preparation is browser-owned metadata only. Playback remains in Remotion. */
 export async function prepareProductionAssets(cues: readonly ExportCue[], signal: AbortSignal, cache = new Map<string, CachedAsset>(), privateMedia?: {
   read: (url: string, signal: AbortSignal) => Promise<Blob>; urls: Map<string, string>;
-}): Promise<{cues: ExportCue[]; assets: Record<string, CachedAsset>}> {
+}, publicDelivery?: PublicMediaDelivery | null): Promise<{cues: ExportCue[]; assets: Record<string, CachedAsset>}> {
   const media = new Map<string, "image" | "audio" | "video">();
   const walk = (value: unknown, key = "", parent = ""): unknown => {
-    if (typeof value === "string" && (/url$|^src$/i.test(key) || /wolfForms|portraits|fullBodyReferences/.test(parent)) && /^(https?:\/\/|\/)/.test(value)) {
-      const url = value.startsWith("/api/") ? resolveApiUrl(value) : value;
+    if (typeof value === "string" && (/url$|^src$/i.test(key) || /wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent)) && /^(https?:\/\/|\/)/.test(value)) {
+      const url = value.startsWith("/api/") ? resolveApiUrl(value) : resolvePublicMediaUrl(value, publicDelivery);
       const type = /music|effect/i.test(key) || key === "src" && parent === "music" ? "audio" : /video/i.test(key) ? "video" : "image";
       media.set(url, type); return url;
     }
@@ -83,7 +84,7 @@ export async function prepareProductionAssets(cues: readonly ExportCue[], signal
   // Recordings have a semantic asset reference rather than a URL-named field.
   for (const cue of prepared) if (cue.timing.recording) {
     const recording = cue.timing.recording;
-    const url = recording.assetId.startsWith("/api/") ? resolveApiUrl(recording.assetId) : recording.assetId;
+    const url = recording.assetId.startsWith("/api/") ? resolveApiUrl(recording.assetId) : resolvePublicMediaUrl(recording.assetId, publicDelivery);
     recording.assetId = url; media.set(url, "audio");
   }
   const entries: [string, CachedAsset][] = [];

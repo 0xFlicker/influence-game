@@ -7,9 +7,14 @@ import { createFormatKernelViewerScenario } from "@influence/engine/fixtures/for
 import { completedWerewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { projectWerewolfProductionWatch } from "@influence/engine/werewolf/watch";
 import { configuredPublicMediaDelivery, publicMediaDeliveryView, resolvePublicMediaUrl } from "./public-media-delivery";
+import { PublicMediaDeliveryProvider } from "./public-media-delivery-context";
+import { prepareProductionAssets } from "./production-studio";
 import { fetchReplay, ReplayAssets, sha256 } from "./replay-export/assets";
 import { buildExportCues } from "./replay-export/cues";
 import { AgentAvatar, resolveAgentAvatarUrl } from "../components/agent-avatar";
+import { HousePortrait } from "../components/watch/house-conversation";
+import { SampledStageProvider } from "../components/watch/sampled-stage";
+import { SceneThinkingProvider } from "../components/watch/watch-thinking";
 import { RuntimeConfigProvider } from "./runtime-config";
 import { getPublicRuntimeConfig } from "./server-runtime-config";
 import EmbedLayout from "../app/embed/layout";
@@ -165,4 +170,125 @@ test("the shared Werewolf result renderer resolves historical portraits without 
   expect(markup).toContain(`${target}/characters/`);
   expect(markup).not.toContain(old);
   expect(JSON.stringify(item)).toBe(before);
+});
+
+test("Studio prepareProductionAssets resolves legacy public URLs through runtime delivery without mutating source cues", async () => {
+  const delivery = { version: 1 as const, publicBaseUrl: "https://assets.thehouse.game", legacyBases: ["https://influence-assets-prd.us-iad-10.linodeobjects.com", "https://us-iad-10.linodeobjects.com/influence-assets-prd"] };
+  const cropKey = `pfp/crops/${"a".repeat(64)}.webp`;
+  const legacyUrl = `https://influence-assets-prd.us-iad-10.linodeobjects.com/${cropKey}`;
+  const expectedUrl = `https://assets.thehouse.game/${cropKey}`;
+  const fixture = createFormatKernelViewerScenario("safety_bounce_tie");
+  const players = fixture.roster.map((player, index) => ({ ...player, persona: "", avatarUrl: index === 0 ? legacyUrl : `https://us-iad-10.linodeobjects.com/influence-assets-prd/pfp/${player.id}.png`, status: "alive" as const, shielded: false }));
+  const frames: GameWatchReplayFrame[] = fixture.decisions.map(event => ({ schemaVersion: 3, gameId: "g", slug: "g", sequence: event.sequence, eventType: event.type, timestamp: Date.parse(event.timestamp), round: event.round, phase: event.phase ?? "INIT", players, viewerDecisionEvent: event, counts: { totalPlayers: players.length, alivePlayers: players.length, eliminatedPlayers: 0, unknownPlayers: 0 } }));
+  const cues = buildExportCues({ kind: "influence", game: { id: "g", slug: "g", status: "completed", gameKernel: "format", players }, messages: [], frames, thoughts: {}, visual: { enabled: false, status: null, portraits: {}, scenes: [] } });
+  const targetCue = cues.find(cue => JSON.stringify(cue).includes(legacyUrl))!;
+  expect(targetCue).toBeTruthy();
+  const before = JSON.stringify(targetCue);
+  const loadedUrls: string[] = [];
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const savedImage = Object.getOwnPropertyDescriptor(globalThis, "Image");
+  const savedHTMLImageElement = Object.getOwnPropertyDescriptor(globalThis, "HTMLImageElement");
+  const savedHTMLMediaElement = Object.getOwnPropertyDescriptor(globalThis, "HTMLMediaElement");
+  const savedHTMLVideoElement = Object.getOwnPropertyDescriptor(globalThis, "HTMLVideoElement");
+  class FakeMediaElement {
+    preload = "";
+    duration = 5;
+    onloadedmetadata: (() => void) | null = null;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    #src = "";
+    set src(value: string) {
+      this.#src = value;
+      loadedUrls.push(value);
+      queueMicrotask(() => {
+        if (value.includes("linodeobjects.com")) this.onerror?.();
+        else this.onloadedmetadata?.();
+      });
+    }
+    get src() { return this.#src; }
+    removeAttribute() { this.#src = ""; }
+    load() {}
+  }
+  class FakeVideoElement extends FakeMediaElement {
+    videoWidth = 1280;
+    videoHeight = 720;
+  }
+  class FakeImageElement {
+    naturalWidth = 512;
+    naturalHeight = 512;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    #src = "";
+    set src(value: string) {
+      this.#src = value;
+      loadedUrls.push(value);
+      queueMicrotask(() => {
+        if (value.includes("linodeobjects.com")) this.onerror?.();
+        else this.onload?.();
+      });
+    }
+    get src() { return this.#src; }
+    removeAttribute() { this.#src = ""; }
+  }
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { origin: "https://thehouse.game" } } });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: (tag: string) => tag === "video" ? new FakeVideoElement() : new FakeMediaElement() } });
+  Object.defineProperty(globalThis, "Image", { configurable: true, value: FakeImageElement });
+  Object.defineProperty(globalThis, "HTMLImageElement", { configurable: true, value: FakeImageElement });
+  Object.defineProperty(globalThis, "HTMLMediaElement", { configurable: true, value: FakeMediaElement });
+  Object.defineProperty(globalThis, "HTMLVideoElement", { configurable: true, value: FakeVideoElement });
+  try {
+    // Explicit browser delivery maps prod legacy URLs to AWS CloudFront even if process env differs.
+    const prepared = await prepareProductionAssets([targetCue], AbortSignal.timeout(5000), new Map(), undefined, delivery);
+    expect(loadedUrls).toContain(expectedUrl);
+    expect(loadedUrls.some(url => url.includes("linodeobjects.com"))).toBe(false);
+    expect(prepared.assets[expectedUrl]).toMatchObject({ path: expectedUrl, width: 512, height: 512, mediaType: "image" });
+    expect(JSON.stringify(prepared.cues)).toContain(expectedUrl);
+    expect(JSON.stringify(prepared.cues)).not.toContain("linodeobjects.com");
+    expect(JSON.stringify(targetCue)).toBe(before);
+    // Explicit legacy mode (null) leaves legacy URLs untouched rather than falling back to process env.
+    await expect(prepareProductionAssets([targetCue], AbortSignal.timeout(5000), new Map(), undefined, null)).rejects.toThrow(`Media could not load: ${legacyUrl}`);
+  } finally {
+    const restore = (key: string, descriptor: PropertyDescriptor | undefined) => {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    };
+    restore("window", savedWindow);
+    restore("document", savedDocument);
+    restore("Image", savedImage);
+    restore("HTMLImageElement", savedHTMLImageElement);
+    restore("HTMLMediaElement", savedHTMLMediaElement);
+    restore("HTMLVideoElement", savedHTMLVideoElement);
+  }
+});
+
+test("VisualPresentationFrame focusActor fallback and HousePortrait resolve legacy public URLs", () => {
+  const delivery = { version: 1 as const, publicBaseUrl: target, legacyBases: [old] };
+  const cropSource = `${old}/pfp/body.png`;
+  const portraitHtml = renderToStaticMarkup(
+    <PublicMediaDeliveryProvider delivery={delivery}>
+      <HousePortrait source={{ avatarUrl: null, fullBodyReferenceUrl: cropSource, portraitCrop: { sourceUrl: cropSource, x: 0.2, y: 0.1, width: 0.4, height: 0.4 } }} />
+    </PublicMediaDeliveryProvider>,
+  );
+  expect(portraitHtml).toContain(`${target}/pfp/body.png`);
+  expect(portraitHtml).not.toContain(old);
+  expect(portraitHtml).toContain("width:250%");
+
+  const sceneHtml = renderToStaticMarkup(
+    <PublicMediaDeliveryProvider delivery={delivery}>
+      <SampledStageProvider value={{ images: { [`${target}/scenes/lobby.png`]: { width: 1280, height: 720 } }, previousScene: null, previousSpeaker: null, firstInScene: false }}>
+        <SceneThinkingProvider thought={{ text: "Thinking through the vote.", speaker: "Ada", elapsedMs: 600, focus: 1, opacity: 1, durationMs: 3000 }}>
+          <VisualPresentationFrame
+            beat={{ kind: "scene", sceneId: "scene-1", roomId: "lobby", speech: null }}
+            rooms={[{ id: "scene-1", roomId: "lobby", version: 1, imageUrl: `${old}/scenes/lobby.png`, annotatedImageUrl: "", participantIds: ["p1"], anchors: [] }]}
+            focusActor={{ id: "p1", name: "Ada", persona: "", avatarUrl: `${old}/pfp/ada.png` }}
+            elapsedMs={600}
+            reducedMotion
+          />
+        </SceneThinkingProvider>
+      </SampledStageProvider>
+    </PublicMediaDeliveryProvider>,
+  );
+  expect(sceneHtml).toContain(`${target}/pfp/ada.png`);
+  expect(sceneHtml).not.toContain(old);
 });
