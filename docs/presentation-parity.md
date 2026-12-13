@@ -498,19 +498,32 @@ threading) and never enter live playback, Studio, or video exports.
 
 Both Standard and Visual modes share `DiaryRoomStage`:
 
-- **Standard mode:** the contestant stands full-body on the floor of the
-  velvet-curtained Diary Room backdrop (`/visual/influence/rooms-v1/diary.jpg`).
+- **Standard mode:** the contestant stands full-body, horizontally centered on
+  the floor of the velvet-curtained Diary Room backdrop
+  (`/visual/influence/rooms-v1/diary.jpg`), at identical coordinates across
+  House Question, optional Thinking (`StandardDiaryThinkingStage` /
+  `diaryFraming: true`), and Contestant Answer. The contestant holds full
+  opacity through the end of the House Question and skips entrance fade-in on
+  the paired Answer so there is zero fade-out/fade-in flicker.
 - **Visual mode:** the contestant is rendered seated in the Diary Room chair
   once per game and that ready `diary` scene is reused across all subsequent
   diary highlights for that player, bound to both the House question and the
   contestant answer.
-- **House question vs. player answer:** House questions render in a gold-bordered
-  House bubble with the bundled House logo (`/logo.png` / `staticFile("logo.png")`)
-  and a 2px caret pointing offscreen (right edge on wide stages, outer edge on
-  portrait stages), suppressing duplicate `HouseNarration` captions when recorded
-  House audio is attached. Contestant answers use the standard speech bubble with
-  a 2px caret attached to the contestant's head, and optional thinking close-ups
-  stay in the same Diary Room backdrop/chair scene.
+- **House question vs. player answer:** House questions render centered below
+  the contestant in a gold-bordered House bubble with the bundled House logo
+  (`/logo.png` / `staticFile("logo.png")`) and a 2px caret pointing offscreen
+  at the bottom edge (falling back above only if a visual-mode head anchor
+  leaves `< 110px` below), suppressing duplicate `HouseNarration` captions when
+  recorded House audio is attached. Contestant answers use the standard speech
+  bubble with a 2px caret attached directly to the contestant's head (beside
+  the head on landscape stages, above the head on narrow portrait stages), and
+  optional thinking close-ups zoom smoothly from the same centered Diary Room
+  backdrop/chair scene.
+- **Atomic Q→A ordering:** `applyDiaryHighlightPublicationToTranscriptRows`
+  assigns strictly consecutive non-interleaving timestamps per Diary Room
+  session so parallel interviews never split a House question from its own
+  contestant's Thinking and Answer across public viewer, Studio Source,
+  Studio Selected cut, or video exports.
 
 From `packages/web`, run:
 

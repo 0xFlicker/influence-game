@@ -293,66 +293,100 @@ export function applyDiaryHighlightPublicationToTranscriptRows(
   const baseRows = rows.filter((row) => !row.safeContext?.diaryHighlight);
   const synthesized: TranscriptRowLike[] = [];
 
+  // Group published exchanges by session so parallel raw diary interviews never interleave
+  // (e.g. Lyra Q, Sage Q, Lyra A, Sage A -> Lyra Q, Lyra A, Sage Q, Sage A) across viewer,
+  // Studio Source, Studio Selected cut, and exports.
+  type ValidPublishedPair = {
+    entry: PublicationRow["entries"][number];
+    qRow: TranscriptRowLike;
+    aRow: TranscriptRowLike;
+    sharedEventSeq: number | null;
+    sessionKey: string;
+  };
+  const sessions = new Map<string, ValidPublishedPair[]>();
   for (const entry of publication.entries) {
     const qRow = byId.get(entry.questionTranscriptId);
     const aRow = byId.get(entry.answerTranscriptId);
     if (!qRow || !aRow || qRow.scope !== "diary" || aRow.scope !== "diary") continue;
-
-    const playerName = playerNameById?.get(entry.playerId) ?? aRow.fromPlayerId ?? entry.playerId;
     const sharedEventSeq = qRow.firstDurableEventSequence ?? aRow.firstDurableEventSequence;
-    const answerTimestamp = Math.max(qRow.timestamp + 1, aRow.timestamp);
+    const sessionKey = `${entry.round}:${entry.precedingPhase}:${sharedEventSeq ?? "none"}`;
+    const list = sessions.get(sessionKey) ?? [];
+    list.push({ entry, qRow, aRow, sharedEventSeq, sessionKey });
+    sessions.set(sessionKey, list);
+  }
 
-    synthesized.push({
-      ...qRow,
-      id: PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + qRow.id,
-      round: entry.round,
-      phase: Phase.DIARY_ROOM,
-      scope: "system",
-      dialogueKind: "system_announcement",
-      fromPlayerId: null,
-      speakerPlayerId: null,
-      toPlayerIds: null,
-      audiencePlayerIds: [],
-      firstDurableEventSequence: sharedEventSeq,
-      thinking: null,
-      safeContext: {
-        version: 1,
-        diaryHighlight: {
-          highlightId: entry.highlightId,
-          role: "question",
-          playerId: entry.playerId,
-          precedingPhase: entry.precedingPhase,
-          exchangeIndex: entry.exchangeIndex,
-          ...(entry.isJuror ? { isJuror: true } : {}),
-        },
-      },
-    });
+  for (const pairs of sessions.values()) {
+    pairs.sort(
+      (left, right) =>
+        Math.min(left.qRow.timestamp, left.aRow.timestamp) - Math.min(right.qRow.timestamp, right.aRow.timestamp)
+        || left.qRow.id - right.qRow.id,
+    );
+    const slotTimes = pairs
+      .flatMap((pair) => [pair.qRow.timestamp, pair.aRow.timestamp])
+      .sort((a, b) => a - b);
+    let prevTs = -Infinity;
 
-    synthesized.push({
-      ...aRow,
-      id: PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + aRow.id,
-      round: entry.round,
-      phase: Phase.DIARY_ROOM,
-      scope: "system",
-      dialogueKind: "system_announcement",
-      fromPlayerId: playerName,
-      speakerPlayerId: entry.playerId,
-      toPlayerIds: null,
-      audiencePlayerIds: [],
-      firstDurableEventSequence: sharedEventSeq,
-      timestamp: answerTimestamp,
-      safeContext: {
-        version: 1,
-        diaryHighlight: {
-          highlightId: entry.highlightId,
-          role: "answer",
-          playerId: entry.playerId,
-          precedingPhase: entry.precedingPhase,
-          exchangeIndex: entry.exchangeIndex,
-          ...(entry.isJuror ? { isJuror: true } : {}),
+    for (const [pairIndex, { entry, qRow, aRow, sharedEventSeq }] of pairs.entries()) {
+      const playerName = playerNameById?.get(entry.playerId) ?? aRow.fromPlayerId ?? entry.playerId;
+      const rawQSlot = slotTimes[pairIndex * 2] ?? qRow.timestamp;
+      const rawASlot = slotTimes[pairIndex * 2 + 1] ?? Math.max(rawQSlot + 1, aRow.timestamp);
+      const questionTimestamp = pairIndex === 0 ? rawQSlot : Math.max(prevTs + 1, rawQSlot);
+      const answerTimestamp = Math.max(questionTimestamp + 1, rawASlot);
+      prevTs = answerTimestamp;
+
+      synthesized.push({
+        ...qRow,
+        id: PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + qRow.id,
+        round: entry.round,
+        phase: Phase.DIARY_ROOM,
+        scope: "system",
+        dialogueKind: "system_announcement",
+        fromPlayerId: null,
+        speakerPlayerId: null,
+        toPlayerIds: null,
+        audiencePlayerIds: [],
+        firstDurableEventSequence: sharedEventSeq,
+        timestamp: questionTimestamp,
+        thinking: null,
+        safeContext: {
+          version: 1,
+          diaryHighlight: {
+            highlightId: entry.highlightId,
+            role: "question",
+            playerId: entry.playerId,
+            precedingPhase: entry.precedingPhase,
+            exchangeIndex: entry.exchangeIndex,
+            ...(entry.isJuror ? { isJuror: true } : {}),
+          },
         },
-      },
-    });
+      });
+
+      synthesized.push({
+        ...aRow,
+        id: PUBLISHED_DIARY_HIGHLIGHT_ID_OFFSET + aRow.id,
+        round: entry.round,
+        phase: Phase.DIARY_ROOM,
+        scope: "system",
+        dialogueKind: "system_announcement",
+        fromPlayerId: playerName,
+        speakerPlayerId: entry.playerId,
+        toPlayerIds: null,
+        audiencePlayerIds: [],
+        firstDurableEventSequence: sharedEventSeq,
+        timestamp: answerTimestamp,
+        safeContext: {
+          version: 1,
+          diaryHighlight: {
+            highlightId: entry.highlightId,
+            role: "answer",
+            playerId: entry.playerId,
+            precedingPhase: entry.precedingPhase,
+            exchangeIndex: entry.exchangeIndex,
+            ...(entry.isJuror ? { isJuror: true } : {}),
+          },
+        },
+      });
+    }
   }
 
   return [...baseRows, ...synthesized].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);

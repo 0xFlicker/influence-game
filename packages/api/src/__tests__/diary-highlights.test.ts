@@ -393,7 +393,8 @@ test("House backfill and producer revision publishing update public viewer & Stu
     },
   }, { intent: "json-gzip", commitResult: "json-gzip" }));
 
-  // Historical game: ONLY raw scope="diary" rows (no original diaryHighlight rows;
+  // Historical game: ONLY raw scope="diary" rows with parallel interleaved timestamps
+  // (all House questions emitted before players answer, matching real parallel Diary sessions;
   // raw diary rows always have entrySequence=null, audiencePlayerIds=null, dialogueKind=null)
   const insertedRaw = await db.insert(schema.transcripts).values([
     {
@@ -403,15 +404,15 @@ test("House backfill and producer revision publishing update public viewer & Stu
       dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 1,
     },
     {
-      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "p1", speakerPlayerId: "p1",
-      toPlayerIds: null, scope: "diary", text: "Lyra thinks we are allies — she is next.",
-      thinking: "Keep Lyra comfortable until vote.", timestamp: 2010,
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "House -> Lyra", speakerPlayerId: null,
+      toPlayerIds: JSON.stringify(["p2"]), scope: "diary", text: "Lyra, do you trust Atlas?", timestamp: 2001,
       entrySequence: null, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: null, captureVersion: 1,
       dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 2,
     },
     {
-      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "House -> Lyra", speakerPlayerId: null,
-      toPlayerIds: JSON.stringify(["p2"]), scope: "diary", text: "Lyra, do you trust Atlas?", timestamp: 2020,
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "p1", speakerPlayerId: "p1",
+      toPlayerIds: null, scope: "diary", text: "Lyra thinks we are allies — she is next.",
+      thinking: "Keep Lyra comfortable until vote.", timestamp: 2020,
       entrySequence: null, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: null, captureVersion: 1,
       dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 3,
     },
@@ -481,8 +482,8 @@ test("House backfill and producer revision publishing update public viewer & Stu
   expect(initialState.revision).toBe(0);
   expect(initialState.totalExchanges).toBe(2);
   expect(initialState.liveCount).toBe(0);
-  const atlasKey = `${insertedRaw[0]!.id}:${insertedRaw[1]!.id}`;
-  const lyraKey = `${insertedRaw[2]!.id}:${insertedRaw[3]!.id}`;
+  const atlasKey = `${insertedRaw[0]!.id}:${insertedRaw[2]!.id}`;
+  const lyraKey = `${insertedRaw[1]!.id}:${insertedRaw[3]!.id}`;
 
   // 2. Run House backfill preview (does not publish yet) then backfill & publish (Rev 1)
   const house = new TemplateHouseInterviewer();
@@ -581,6 +582,32 @@ test("House backfill and producer revision publishing update public viewer & Stu
     expect(postRes.status).toBe(200);
     const postBody = (await postRes.json()) as { revision: number; liveCount: number };
     expect(postBody).toMatchObject({ revision: 3, liveCount: 2 });
+
+    // 9. Parallel interleaved raw diary rows MUST emit strictly atomic Q -> A -> Q -> A
+    //    in BOTH public viewer transcript AND Studio production catalog (never Q1 -> Q2 -> A1 -> A2).
+    const bothTranscriptResp = await gameRoutes.request("/api/games/diary-vis/transcript");
+    expect(bothTranscriptResp.status).toBe(200);
+    const bothTranscript = (await bothTranscriptResp.json()) as Array<{ diaryHighlight?: { playerId: string; role: string } }>;
+    expect(
+      bothTranscript.filter((r) => Boolean(r.diaryHighlight)).map((r) => `${r.diaryHighlight!.playerId}:${r.diaryHighlight!.role}`),
+    ).toEqual(["p1:question", "p1:answer", "p2:question", "p2:answer"]);
+
+    const bothV11 = await buildInfluenceProductionSourceSnapshot(db, "diary-vis");
+    const diaryMoments = bothV11.catalog.moments
+      .filter((m) => m.source.kind === "influence-transcript")
+      .map((m) => {
+        const msg = bothV11.messages.find((row) => String(row.id) === (m.source.kind === "influence-transcript" ? m.source.transcriptId : ""));
+        return msg?.diaryHighlight ? `${msg.diaryHighlight.playerId}:${msg.diaryHighlight.role}:${m.kind}` : null;
+      })
+      .filter((x): x is string => x !== null);
+    expect(diaryMoments).toEqual([
+      "p1:question:scene",
+      "p1:answer:thinking",
+      "p1:answer:speech",
+      "p2:question:scene",
+      "p2:answer:thinking",
+      "p2:answer:speech",
+    ]);
   } finally {
     if (prevSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = prevSecret;

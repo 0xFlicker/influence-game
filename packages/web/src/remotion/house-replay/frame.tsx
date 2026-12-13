@@ -38,6 +38,7 @@ import { audioGain, placeAudioClip } from "../../lib/replay-export/audio";
 import { samplePresentationEntrances } from "../../app/games/[slug]/components/presentation-entrances";
 import type { ExportCue } from "../../lib/replay-export/cues";
 import { VisualSceneView } from "../../app/games/[slug]/components/visual-scene-view";
+import { StandardDiaryThinkingStage } from "../../app/games/[slug]/components/diary-room-stage";
 import { SoloPresentation } from "../../app/games/[slug]/components/solo-presentation";
 import { PortraitRoom } from "../../app/games/[slug]/components/portrait-room";
 import {voteLedgerInset} from "../../app/games/[slug]/components/vote-presentation-timing";
@@ -302,6 +303,7 @@ function ThinkingFrame({picture, elapsedMs: sourceElapsedMs, reduced}: {
     rooms={[picture.scene]} focusActor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} />;
   if (picture.scene) return <VisualSceneView scene={picture.scene} speech={null}
     focusPlayerId={actor.id} focusActor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} controlsInset={0} fitShortThought={Boolean(transformation)} />;
+  if (picture.diaryFraming) return <StandardDiaryThinkingStage actor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} controlsInset={0} />;
   return <div ref={soloStage} className="relative flex min-h-0 flex-1 flex-col"><SoloPresentation beat={{kind:"portrait", purpose:"Conversation", player:actor,
     roleLabel:picture.roleLabel, speech:{id:actor.id, playerId:actor.id, speaker:actor.name, text:""}}}
     backgroundUrl={picture.backgroundUrl} reserveSpeechSpace

@@ -1,16 +1,23 @@
 "use client";
 
 import { useLayoutEffect, useRef, useState } from "react";
+import { validHeadRectangle, type HeadRectangle } from "@influence/engine/character-portrait";
 import { selectVisualShot, type AcceptedVisualScene } from "@influence/engine/visual-mode";
 import { resolveAgentAvatarUrl } from "@/components/agent-avatar";
 import { characterImageError } from "@/components/character/image-error";
 import { HouseSpeechFrame } from "@/components/watch/house-speech-frame";
 import { useSampledStage } from "@/components/watch/sampled-stage";
+import { SpeechBubble } from "@/components/watch/speech-bubble";
+import { thinkingFocus, ThinkingFocusOverlay } from "@/components/watch/thinking-focus";
 import { useBubbleTypography } from "@/components/watch/use-bubble-typography";
+import { useSceneThinking } from "@/components/watch/watch-thinking";
 import { INFLUENCE_ROOMS } from "./influence-rooms";
-import { SoloPresentation } from "./solo-presentation";
-import { layoutSoloPresentation } from "./solo-presentation-layout";
-import { SOLO_IMAGE_FADE_MS, soloPresentationMotion } from "./solo-presentation-timing";
+import { SCENE_SPEECH_START_MS, sceneSpeechOpacity } from "./scene-speech-timing";
+import {
+  SOLO_IMAGE_FADE_MS,
+  soloPresentationDurationMs,
+  soloPresentationMotion,
+} from "./solo-presentation-timing";
 import { RoomBackdrop, StageBackdrop, sceneBackdropSources } from "./stage-backdrop";
 import backdropStyles from "./stage-backdrop.module.css";
 import { TimedSpeech } from "./timed-speech";
@@ -21,14 +28,221 @@ import type { VisualPresentationBeat } from "./visual-presentation";
 
 const HOUSE_GOLD_BORDER = "rgba(230, 206, 154, 0.85)";
 const HOUSE_BUBBLE_BG = "rgba(0, 0, 0, 0.9)";
+const DEFAULT_FULL_BODY_HEAD: HeadRectangle = { x: 0.38, y: 0.05, width: 0.24, height: 0.16 };
+const DEFAULT_PORTRAIT_HEAD: HeadRectangle = { x: 0.24, y: 0.12, width: 0.52, height: 0.52 };
+
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+
+export interface CenteredDiaryLayout {
+  image: SceneFrame;
+  head: SceneFrame;
+  /** Answer speech bubble region attached to the centered player's head. */
+  answerSide: "right" | "above";
+  answerBox: SceneFrame;
+  /** House question bubble region centered below the player with offscreen bottom caret. */
+  houseBox: SceneFrame;
+}
+
+/**
+ * Pure geometry for Standard-mode Diary Room beats (Question, Thinking, and Answer).
+ *
+ * Guarantees:
+ * - Contestant is horizontally centered in the velvet-curtained Diary Room at identical
+ *   coordinates across Question, Thinking, and Answer (zero horizontal or vertical jump).
+ * - Answer bubble attaches its caret directly to the contestant's head (beside the head
+ *   on landscape stages, directly above the head on portrait/narrow stages).
+ * - House question bubble sits centered below the contestant near the bottom edge with
+ *   an offscreen bottom caret and never covers the contestant's face.
+ */
+export function layoutCenteredDiaryStage(
+  width: number,
+  height: number,
+  imageWidth: number,
+  imageHeight: number,
+  fullBody: boolean,
+  controlsInset: number,
+  head?: HeadRectangle,
+): CenteredDiaryLayout {
+  const margin = 12;
+  const caretPad = 14;
+  const headGap = 16;
+  const available = Math.max(0, height - controlsInset);
+
+  if (width <= 0 || available <= 0) {
+    const empty: SceneFrame = { left: 0, top: 0, width: 0, height: 0 };
+    return { image: empty, head: empty, answerSide: "above", answerBox: empty, houseBox: empty };
+  }
+
+  const floorPad = Math.min(controlsInset > 0 ? 8 : 6, available / 2);
+
+  if (!fullBody) {
+    const landscape = width >= 560 && available >= 220;
+    const diameter = landscape
+      ? clamp(Math.min(available * 0.44, width * 0.24, 240), 96, 240)
+      : clamp(Math.min(available * 0.34, width * 0.5, 200), 84, 200);
+    const imageTop = landscape
+      ? Math.max(margin, available * 0.34 - diameter / 2)
+      : Math.max(margin + 128, available * 0.5 - diameter / 2);
+    const image: SceneFrame = {
+      left: (width - diameter) / 2,
+      top: clamp(imageTop, margin, Math.max(margin, available - floorPad - diameter)),
+      width: diameter,
+      height: diameter,
+    };
+    const headFrame: SceneFrame = {
+      left: image.left + image.width * DEFAULT_PORTRAIT_HEAD.x,
+      top: image.top + image.height * DEFAULT_PORTRAIT_HEAD.y,
+      width: image.width * DEFAULT_PORTRAIT_HEAD.width,
+      height: image.height * DEFAULT_PORTRAIT_HEAD.height,
+    };
+    const rightStart = image.left + image.width + headGap;
+    const rightSpace = width - rightStart - margin;
+    const answerSide: "right" | "above" = landscape && rightSpace >= 220 ? "right" : "above";
+    const answerBox: SceneFrame = answerSide === "right"
+      ? {
+          left: rightStart,
+          top: margin,
+          width: Math.min(520, rightSpace),
+          height: Math.max(0, Math.min(360, available - margin * 2)),
+        }
+      : {
+          left: margin,
+          top: margin,
+          width: Math.max(0, width - margin * 2),
+          height: Math.max(0, image.top - headGap - margin),
+        };
+    const houseTopFloor = image.top + image.height + 14;
+    const houseAvailHeight = Math.max(0, available - caretPad - houseTopFloor);
+    const houseWidth = Math.max(0, Math.min(760, width - margin * 2));
+    const houseHeight = Math.max(0, Math.min(230, houseAvailHeight));
+    const houseBox: SceneFrame = {
+      left: (width - houseWidth) / 2,
+      top: Math.max(houseTopFloor, available - caretPad - houseHeight),
+      width: houseWidth,
+      height: houseHeight,
+    };
+    return { image, head: headFrame, answerSide, answerBox, houseBox };
+  }
+
+  const ratio = imageWidth > 0 && imageHeight > 0 ? imageWidth / imageHeight : 2 / 3;
+  const measured = validHeadRectangle(head) ? head : DEFAULT_FULL_BODY_HEAD;
+
+  // Compute landscape centered standing dimensions first, then check whether right-of-head
+  // fits a comfortable speech column (>= 220px). If not (portrait/narrow), reserve space
+  // above the centered contestant's head so Answer sits above their head on the same axes.
+  const landscapeMaxH = Math.max(0, available * 0.88 - floorPad);
+  const landscapeMaxW = Math.max(0, width * 0.44);
+  const landscapeH = Math.min(landscapeMaxH, landscapeMaxW / ratio);
+  const landscapeW = landscapeH * ratio;
+  const landscapeLeft = (width - landscapeW) / 2;
+  const landscapeHeadRight = landscapeLeft + landscapeW * (measured.x + measured.width);
+  const landscapeRightSpace = width - (landscapeHeadRight + headGap) - margin;
+
+  const answerSide: "right" | "above" = width >= 560 && landscapeRightSpace >= 220 ? "right" : "above";
+
+  let image: SceneFrame;
+  if (answerSide === "right") {
+    image = {
+      left: landscapeLeft,
+      top: Math.max(margin, available - floorPad - landscapeH),
+      width: landscapeW,
+      height: landscapeH,
+    };
+  } else {
+    const topReserve = Math.max(132, Math.min(280, available * 0.38));
+    const artHeight = Math.max(100, available - margin - floorPad - topReserve - headGap);
+    const artWidth = Math.max(0, width - margin * 2);
+    const h = Math.min(artHeight, artWidth / ratio);
+    const w = h * ratio;
+    image = {
+      left: (width - w) / 2,
+      top: Math.max(margin, available - floorPad - h),
+      width: w,
+      height: h,
+    };
+  }
+
+  const headFrame: SceneFrame = {
+    left: image.left + image.width * measured.x,
+    top: image.top + image.height * measured.y,
+    width: image.width * measured.width,
+    height: image.height * measured.height,
+  };
+
+  const answerBox: SceneFrame = answerSide === "right"
+    ? {
+        left: headFrame.left + headFrame.width + headGap,
+        top: margin,
+        width: Math.max(0, Math.min(540, width - (headFrame.left + headFrame.width + headGap) - margin)),
+        height: Math.max(0, Math.min(380, available - margin * 2)),
+      }
+    : {
+        left: margin,
+        top: margin,
+        width: Math.max(0, width - margin * 2),
+        height: Math.max(0, image.top - headGap - margin),
+      };
+
+  // House question bubble sits centered below the contestant near the bottom edge,
+  // strictly below their face/head so their expression stays unobstructed.
+  const houseMinTop = Math.min(Math.max(margin, available - caretPad - 108), headFrame.top + headFrame.height + 14);
+  const houseWidth = Math.max(0, Math.min(760, width - margin * 2));
+  const houseMaxHeight = Math.min(230, Math.max(116, available * 0.36));
+  const houseHeight = Math.max(0, Math.min(houseMaxHeight, available - caretPad - houseMinTop));
+  const houseBox: SceneFrame = {
+    left: (width - houseWidth) / 2,
+    top: Math.max(houseMinTop, available - caretPad - houseHeight),
+    width: houseWidth,
+    height: houseHeight,
+  };
+
+  return { image, head: headFrame, answerSide, answerBox, houseBox };
+}
+
+/**
+ * Pure opacity curve for the Diary Room contestant image across Question and Answer beats.
+ *
+ * - Question: fades IN on entry unless continuing from the same actor, and NEVER fades OUT
+ *   at the end (stays at opacity 1 into the player's Thinking / Answer beat).
+ * - Answer: skips fade-IN when continuing from the same actor (Question or Thinking), and
+ *   fades OUT cleanly at the end of the Answer.
+ */
+export function diaryContestantOpacity(input: {
+  role: "question" | "answer";
+  text: string;
+  elapsedMs: number;
+  paused: boolean;
+  reducedMotion: boolean;
+  continuedFromSamePlayer: boolean;
+  speechPresentation: "solo" | "scene";
+}): number {
+  if (input.reducedMotion || input.speechPresentation === "scene") return 1;
+  const duration = soloPresentationDurationMs(input.text);
+  const time = input.paused && input.elapsedMs === 0 ? SOLO_IMAGE_FADE_MS : input.elapsedMs;
+  if (time < 0) return input.continuedFromSamePlayer ? 1 : 0;
+
+  const enterOpacity = input.continuedFromSamePlayer
+    ? 1
+    : clamp(time / SOLO_IMAGE_FADE_MS, 0, 1);
+
+  if (input.role === "question") {
+    // Hold character at full opacity through the end of the House question so there is
+    // zero fade-out/fade-in flicker when transitioning into Thinking or Answer.
+    return enterOpacity;
+  }
+
+  if (time >= duration) return 0;
+  const exitOpacity = clamp((duration - time) / SOLO_IMAGE_FADE_MS, 0, 1);
+  return Math.min(enterOpacity, exitOpacity);
+}
 
 /**
  * Shared Diary Room producer beat stage for Viewer, Studio Source, Studio Selected cut,
  * and Remotion video export.
  *
- * - Standard mode: contestant stands full-body on the floor of the velvet-curtained Diary Room.
+ * - Standard mode: contestant stands centered full-body on the floor of the velvet-curtained Diary Room.
  * - Visual mode: contestant is rendered seated in the Diary Room chair (reused across sessions).
- * - House question: House-branded bubble with House logo and caret pointing OFFSCREEN.
+ * - House question: House-branded bubble below the contestant with House logo and offscreen bottom caret.
  * - Contestant answer: speech bubble with caret attached directly to the contestant's head.
  */
 export function DiaryRoomStage({
@@ -40,6 +254,7 @@ export function DiaryRoomStage({
   controlsInset = 0,
   speechPresentation = "solo",
   navigationRevision = 0,
+  previousActorId = null,
   logoUrl = "/logo.png",
   onReadyChange,
 }: {
@@ -51,18 +266,19 @@ export function DiaryRoomStage({
   controlsInset?: number;
   speechPresentation?: "solo" | "scene";
   navigationRevision?: number;
+  previousActorId?: string | null;
   logoUrl?: string;
   onReadyChange?: (ready: boolean) => void;
 }) {
   const caption = beat.isJuror ? "Diary Room · Juror" : "Diary Room";
 
-  if (beat.role === "answer") {
-    if (beat.scene) {
+  if (beat.scene) {
+    if (beat.role === "answer") {
       return (
         <div data-diary-room-stage="visual-answer" className="relative flex min-h-0 w-full flex-1 flex-col">
           <VisualSceneView
             scene={beat.scene}
-            speech={{ ...beat.speech, formalLabel: beat.isJuror ? "Diary Room · Juror" : "Diary Room" }}
+            speech={{ ...beat.speech, formalLabel: caption }}
             focusPlayerId={beat.player.id}
             focusActor={beat.player}
             elapsedMs={elapsedMs}
@@ -78,31 +294,6 @@ export function DiaryRoomStage({
       );
     }
 
-    return (
-      <div data-diary-room-stage="standard-answer" className="relative flex min-h-0 w-full flex-1 flex-col">
-        <SoloPresentation
-          backgroundUrl={INFLUENCE_ROOMS.diary}
-          beat={{
-            kind: "portrait",
-            purpose: "Diary",
-            caption,
-            player: beat.player,
-            speech: beat.speech,
-          }}
-          elapsedMs={elapsedMs}
-          readingElapsedMs={readingElapsedMs}
-          paused={paused}
-          reducedMotion={reducedMotion}
-          controlsInset={controlsInset}
-          speechPresentation={speechPresentation}
-          onReadyChange={onReadyChange}
-          continuousImage
-        />
-      </div>
-    );
-  }
-
-  if (beat.scene) {
     return (
       <VisualDiaryHouseQuestion
         beat={beat}
@@ -120,47 +311,120 @@ export function DiaryRoomStage({
   }
 
   return (
-    <StandardDiaryHouseQuestion
-      beat={beat}
+    <StandardDiaryStage
+      role={beat.role}
+      player={beat.player}
+      speech={beat.speech}
       caption={caption}
       elapsedMs={elapsedMs}
       readingElapsedMs={readingElapsedMs}
       paused={paused}
       reducedMotion={reducedMotion}
       controlsInset={controlsInset}
+      speechPresentation={speechPresentation}
+      previousActorId={previousActorId}
       logoUrl={logoUrl}
       onReadyChange={onReadyChange}
     />
   );
 }
 
-function StandardDiaryHouseQuestion({
-  beat,
+/**
+ * Shared Thinking-only stage for Standard-mode Diary Room moments in Studio and Remotion export.
+ * Uses the exact same centered full-body layout as StandardDiaryStage so Question -> Thinking -> Answer
+ * shares identical character coordinates across every surface.
+ */
+export function StandardDiaryThinkingStage({
+  actor,
+  elapsedMs,
+  reducedMotion = false,
+  controlsInset = 0,
+  onReadyChange,
+}: {
+  actor: Extract<VisualPresentationBeat, { kind: "diary-highlight" }>["player"];
+  elapsedMs: number;
+  reducedMotion?: boolean;
+  controlsInset?: number;
+  onReadyChange?: (ready: boolean) => void;
+}) {
+  return (
+    <StandardDiaryStage
+      role="answer"
+      player={actor}
+      speech={{ id: actor.id, playerId: actor.id, speaker: actor.name, text: "" }}
+      caption="Diary Room"
+      elapsedMs={elapsedMs}
+      readingElapsedMs={elapsedMs}
+      paused={false}
+      reducedMotion={reducedMotion}
+      controlsInset={controlsInset}
+      speechPresentation="solo"
+      previousActorId={actor.id}
+      logoUrl="/logo.png"
+      hideSpeech
+      forcedImageOpacity={1}
+      onReadyChange={onReadyChange}
+    />
+  );
+}
+
+function StandardDiaryStage({
+  role,
+  player,
+  speech,
   caption,
   elapsedMs,
   readingElapsedMs,
   paused,
   reducedMotion,
   controlsInset,
+  speechPresentation,
+  previousActorId,
   logoUrl,
+  hideSpeech = false,
+  forcedImageOpacity,
   onReadyChange,
 }: {
-  beat: Extract<VisualPresentationBeat, { kind: "diary-highlight" }>;
+  role: "question" | "answer";
+  player: Extract<VisualPresentationBeat, { kind: "diary-highlight" }>["player"];
+  speech: Extract<VisualPresentationBeat, { kind: "diary-highlight" }>["speech"];
   caption: string;
   elapsedMs: number;
   readingElapsedMs: number;
   paused: boolean;
   reducedMotion: boolean;
   controlsInset: number;
+  speechPresentation: "solo" | "scene";
+  previousActorId: string | null;
   logoUrl: string;
+  hideSpeech?: boolean;
+  forcedImageOpacity?: number;
   onReadyChange?: (ready: boolean) => void;
 }) {
-  const { player, speech } = beat;
   const sampled = useSampledStage();
-  const motion = soloPresentationMotion(speech.text, elapsedMs, paused, reducedMotion);
-  const portraitOpacity = sampled?.continuedActorId === player.id && elapsedMs < SOLO_IMAGE_FADE_MS
+  const thought = useSceneThinking();
+  const effectivePreviousActorId = sampled ? sampled.continuedActorId : previousActorId;
+  const continuedFromSamePlayer = effectivePreviousActorId === player.id;
+
+  const motion = role === "answer" && speechPresentation === "scene"
+    ? {
+        imageOpacity: 1,
+        speechOpacity: sceneSpeechOpacity(speech.text, elapsedMs, reducedMotion),
+        speechElapsedMs: elapsedMs - SCENE_SPEECH_START_MS,
+      }
+    : soloPresentationMotion(speech.text, elapsedMs, paused, reducedMotion);
+
+  const portraitOpacity = forcedImageOpacity ?? (thought
     ? 1
-    : motion.imageOpacity;
+    : diaryContestantOpacity({
+        role,
+        text: speech.text,
+        elapsedMs,
+        paused,
+        reducedMotion,
+        continuedFromSamePlayer,
+        speechPresentation,
+      }));
 
   const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(new Set());
   const fullBody = player.fullBodyReferenceUrl && !failedImages.has(player.fullBodyReferenceUrl)
@@ -198,79 +462,101 @@ function StandardDiaryHouseQuestion({
     return () => observer.disconnect();
   }, []);
 
-  const geometry = layoutSoloPresentation(
+  const layout = layoutCenteredDiaryStage(
     size.width,
     size.height,
     imageKnown ? effectiveLoaded.width : 0,
     imageKnown ? effectiveLoaded.height : 0,
     Boolean(fullBody),
     controlsInset,
-    440,
     player.headRectangle,
-    true,
-    false,
-    0,
   );
-  const stageAvailable = Math.max(0, size.height - controlsInset);
-  const caretPad = 14;
-  // Reserve room on the outer frame edge so the offscreen-pointing caret is never clipped.
-  const speechBox: SceneFrame = geometry.beside
-    ? {
-        ...geometry.bubble,
-        width: Math.max(0, Math.min(geometry.bubble.width, size.width - geometry.bubble.left - caretPad)),
-      }
-    : {
-        ...geometry.bubble,
-        top: Math.max(caretPad, geometry.bubble.top),
-        height: Math.max(0, geometry.bubble.height - Math.max(0, caretPad - geometry.bubble.top)),
-      };
 
-  const headerParts = ["The House", caption];
+  const stageAvailable = Math.max(0, size.height - controlsInset);
+  const compact = stageAvailable < 300 || (size.width < 480 && stageAvailable < 340);
+  const focus = thinkingFocus(
+    size.width,
+    stageAvailable,
+    layout.head,
+    thought?.focus ?? 0,
+    !fullBody,
+    reducedMotion,
+  );
+
+  const speechBox = role === "question" ? layout.houseBox : layout.answerBox;
+  const headerParts = role === "question"
+    ? ["The House", caption]
+    : [player.name, caption];
   const speechFit = useBubbleTypography(
     frame,
-    speech.text,
+    hideSpeech ? "" : speech.text,
     speechBox,
     "speech",
-    stageAvailable < 300 || (size.width < 480 && stageAvailable < 340),
+    compact,
     undefined,
     headerParts,
-    32,
+    role === "question" ? 32 : 0,
   );
   const fittedWidth = speechFit.typography?.width ?? speechBox.width;
   const fittedHeight = speechFit.typography?.height ?? speechBox.height;
 
-  const minRightColumnLeft = geometry.image.left + geometry.image.width + 16;
-  const bubble: SceneFrame = geometry.beside
-    ? {
-        left: Math.max(
-          minRightColumnLeft,
-          size.width - fittedWidth - caretPad,
-        ),
-        top: Math.max(12, Math.min(stageAvailable - fittedHeight - 12, speechBox.top)),
-        width: fittedWidth,
-        height: fittedHeight,
-      }
-    : {
-        left: speechBox.left + (speechBox.width - fittedWidth) / 2,
-        top: Math.max(caretPad, speechBox.top + (speechBox.height - fittedHeight)),
-        width: fittedWidth,
-        height: fittedHeight,
-      };
+  const margin = 12;
+  const caretPad = 14;
+  const headCenterX = layout.head.left + layout.head.width / 2;
+  const headCenterY = layout.head.top + layout.head.height / 2;
 
-  const offscreenSide: "right" | "top" = geometry.beside ? "right" : "top";
-  const tailStyle = offscreenSide === "right"
-    ? { top: Math.max(16, Math.min(bubble.height - 28, bubble.height * 0.35)) }
-    : { left: Math.max(16, Math.min(bubble.width - 28, bubble.width / 2 - 8)) };
+  let bubble: SceneFrame;
+  let tail: { side: "left" | "top" | "bottom"; style: React.CSSProperties };
+
+  if (role === "question") {
+    bubble = {
+      left: Math.max(margin, (size.width - fittedWidth) / 2),
+      top: Math.max(margin, stageAvailable - caretPad - fittedHeight),
+      width: fittedWidth,
+      height: fittedHeight,
+    };
+    tail = {
+      side: "bottom",
+      style: { left: clamp(fittedWidth / 2 - 8, 16, Math.max(16, fittedWidth - 28)) },
+    };
+  } else if (layout.answerSide === "right") {
+    const desiredTop = headCenterY - Math.min(44, fittedHeight * 0.32);
+    bubble = {
+      left: layout.answerBox.left,
+      top: clamp(desiredTop, margin, Math.max(margin, stageAvailable - margin - fittedHeight)),
+      width: fittedWidth,
+      height: fittedHeight,
+    };
+    tail = {
+      side: "left",
+      style: { top: clamp(headCenterY - bubble.top - 8, 16, Math.max(16, fittedHeight - 28)) },
+    };
+  } else {
+    bubble = {
+      left: Math.max(margin, (size.width - fittedWidth) / 2),
+      top: Math.max(margin, layout.answerBox.top + (layout.answerBox.height - fittedHeight)),
+      width: fittedWidth,
+      height: fittedHeight,
+    };
+    tail = {
+      side: "bottom",
+      style: { left: clamp(headCenterX - bubble.left - 8, 16, Math.max(16, fittedWidth - 28)) },
+    };
+  }
+
+  const speechElapsedMs = role === "answer" && speechPresentation === "scene"
+    ? readingElapsedMs - SCENE_SPEECH_START_MS
+    : soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs;
 
   return (
     <section
       ref={frame}
-      aria-label={`Diary Room Question for ${player.name}`}
-      data-diary-room-stage="standard-question"
+      aria-label={role === "question" ? `Diary Room Question for ${player.name}` : `Diary: ${player.name}`}
+      data-diary-room-stage={role === "question" ? "standard-question" : "standard-answer"}
       data-solo-image={fullBody ? "full-body" : "portrait"}
       className="relative min-h-0 w-full flex-1 overflow-hidden bg-black"
     >
-      <div className="absolute inset-0">
+      <div data-thinking-camera className="absolute inset-0" style={focus.mediaStyle}>
         <RoomBackdrop source={INFLUENCE_ROOMS.diary} />
         {/* eslint-disable-next-line @next/next/no-img-element -- frozen full-body contestant art */}
         <img
@@ -299,23 +585,41 @@ function StandardDiaryHouseQuestion({
             )
           }
           className={`absolute max-w-none ${fullBody ? `object-contain ${backdropStyles.featheredBody}` : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"}`}
-          style={{ ...geometry.image, opacity: portraitOpacity }}
+          style={{ ...layout.image, opacity: portraitOpacity }}
         />
       </div>
-      {motion.speechOpacity > 0 && (
-        <HouseDiaryQuestionBubble
-          logoUrl={logoUrl}
-          caption={caption}
-          text={speech.text}
-          box={bubble}
-          opacity={motion.speechOpacity}
-          typography={speechFit.typography}
-          padding={speechFit.padding}
-          headerStyle={speechFit.headerStyle}
-          elapsedMs={soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs}
-          tail={{ side: offscreenSide, style: tailStyle }}
-        />
+
+      {!thought && !hideSpeech && motion.speechOpacity > 0 && (
+        role === "question" ? (
+          <HouseDiaryQuestionBubble
+            logoUrl={logoUrl}
+            caption={caption}
+            text={speech.text}
+            box={bubble}
+            opacity={motion.speechOpacity}
+            typography={speechFit.typography}
+            padding={speechFit.padding}
+            headerStyle={speechFit.headerStyle}
+            elapsedMs={speechElapsedMs}
+            tail={{ side: "bottom", style: tail.style }}
+          />
+        ) : (
+          <SpeechBubble
+            speaker={player.name}
+            caption={caption}
+            text={speech.text}
+            box={bubble}
+            opacity={motion.speechOpacity}
+            typography={speechFit.typography}
+            padding={speechFit.padding}
+            headerStyle={speechFit.headerStyle}
+            elapsedMs={speechElapsedMs}
+            tail={tail}
+          />
+        )
       )}
+
+      <ThinkingFocusOverlay frame={frame} layout={focus} />
     </section>
   );
 }
@@ -379,18 +683,28 @@ function VisualDiaryHouseQuestion({
   const head = imageFailed ? undefined : anchor?.head;
   const available = Math.max(0, size.height - controlsInset);
   let framing = frameVisualScene(size.width, size.height, imageKnown ? loaded.width : 0, imageKnown ? loaded.height : 0, head);
-  let rawBubble = placeSceneBubble(size.width, available, framing, head);
-  if (head && rawBubble.height < 110) {
+  if (head && placeSceneBubble(size.width, available, framing, head).height < 110) {
     framing = frameVisualScene(size.width, size.height, loaded.width, loaded.height);
-    rawBubble = placeSceneBubble(size.width, available, framing, undefined);
   }
 
+  const margin = 12;
   const caretPad = 14;
+  const headTopPx = head ? framing.top + head.y * framing.height : 0;
+  const headBottomPx = head ? framing.top + (head.y + head.height) * framing.height : 0;
+  const belowSpace = head ? Math.max(0, available - caretPad - (headBottomPx + 14)) : Math.max(0, available - caretPad - margin);
+  const aboveSpace = head ? Math.max(0, headTopPx - 14 - caretPad) : 0;
+  // Prefer placing The House's question cleanly below the seated player with a bottom offscreen caret;
+  // only fall back above if a low head anchor leaves less than 110px below.
+  const placeBelow = !head || belowSpace >= 110 || belowSpace >= aboveSpace;
+
+  const boxWidth = Math.max(0, Math.min(760, size.width - margin * 2));
+  const maxBoxHeight = Math.min(230, Math.max(116, available * 0.36));
+  const boxHeight = Math.max(0, Math.min(maxBoxHeight, placeBelow ? belowSpace : aboveSpace));
   const speechBox: SceneFrame = {
-    left: Math.max(caretPad, rawBubble.left),
-    top: Math.max(caretPad, rawBubble.top),
-    width: Math.max(0, Math.min(rawBubble.width, size.width - Math.max(caretPad, rawBubble.left) - caretPad)),
-    height: Math.max(0, Math.min(rawBubble.height, available - Math.max(caretPad, rawBubble.top) - caretPad)),
+    left: (size.width - boxWidth) / 2,
+    top: placeBelow ? Math.max(margin, available - caretPad - boxHeight) : caretPad,
+    width: boxWidth,
+    height: boxHeight,
   };
 
   const speechFit = useBubbleTypography(
@@ -406,26 +720,17 @@ function VisualDiaryHouseQuestion({
   const fittedWidth = speechFit.typography?.width ?? speechBox.width;
   const fittedHeight = speechFit.typography?.height ?? speechBox.height;
 
-  // Position clear of the seated player's head, flush near the outer edge for the offscreen caret.
-  const placeBelow = rawBubble.below;
   const bubble: SceneFrame = {
-    left: Math.max(caretPad, size.width - fittedWidth - caretPad),
+    left: Math.max(margin, (size.width - fittedWidth) / 2),
     top: placeBelow
-      ? Math.max(caretPad, Math.min(available - fittedHeight - caretPad, speechBox.top))
-      : Math.max(caretPad, speechBox.top + (speechBox.height - fittedHeight)),
+      ? Math.max(margin, available - caretPad - fittedHeight)
+      : caretPad,
     width: fittedWidth,
     height: fittedHeight,
   };
 
-  // Caret always points OFFSCREEN (right edge on wide stages, or top/bottom outer edge away from the head).
-  const offscreenSide: "right" | "top" | "bottom" = size.width >= 600
-    ? "right"
-    : placeBelow
-      ? "bottom"
-      : "top";
-  const tailStyle = offscreenSide === "right"
-    ? { top: Math.max(16, Math.min(bubble.height - 28, bubble.height * 0.35)) }
-    : { left: Math.max(16, Math.min(bubble.width - 28, bubble.width / 2 - 8)) };
+  const offscreenSide: "top" | "bottom" = placeBelow ? "bottom" : "top";
+  const tailStyle = { left: clamp(fittedWidth / 2 - 8, 16, Math.max(16, fittedWidth - 28)) };
 
   const motion = soloPresentationMotion(speech.text, elapsedMs, paused, reducedMotion);
   const layer = {

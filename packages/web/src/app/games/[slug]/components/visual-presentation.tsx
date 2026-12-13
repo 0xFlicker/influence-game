@@ -170,7 +170,7 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   if (beat.kind === "alliance-introduction") {
     content = <AllianceIntroductionStage {...beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} />;
   } else if (beat.kind === "diary-highlight") {
-    content = <DiaryRoomStage beat={beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} speechPresentation={speechPresentation} navigationRevision={navigationRevision} onReadyChange={onSceneReadyChange} />;
+    content = <DiaryRoomStage beat={beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} speechPresentation={speechPresentation} navigationRevision={navigationRevision} previousActorId={previousSpeakerId} onReadyChange={onSceneReadyChange} />;
   } else if (beat.kind === "house-result") {
     const empower = naturalHouseMessages && beat.result.kind === "format-result" && isCompactEmpowerResult(beat.result.cue) ? beat.result : null;
     const result = empower

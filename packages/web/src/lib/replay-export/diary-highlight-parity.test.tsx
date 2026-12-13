@@ -11,6 +11,8 @@ import { exportContinuedActor } from "./room-continuity";
 import { parseTimingProfile } from "./timing";
 import type { ReplaySource } from "./source";
 import { VisualPresentationFrame, hasInlineHouseMessage } from "../../app/games/[slug]/components/visual-presentation";
+import { diaryContestantOpacity, layoutCenteredDiaryStage } from "../../app/games/[slug]/components/diary-room-stage";
+import { soloPresentationDurationMs } from "../../app/games/[slug]/components/solo-presentation-timing";
 import { SampledStageProvider } from "../../components/watch/sampled-stage";
 import { INFLUENCE_ROOMS } from "../../app/games/[slug]/components/influence-rooms";
 
@@ -284,10 +286,11 @@ describe("Diary Room producer beat presentation parity", () => {
         }
       }
 
-      // Thinking extraction preserves diary background & visual chair scene without answer text
+      // Thinking extraction preserves diary background, centered standard framing, and visual chair scene without answer text
       const thoughtPic = thinkingPicture(aCue, "p1");
       expect(thoughtPic.backgroundUrl).toBe(INFLUENCE_ROOMS.diary);
       expect(Boolean(thoughtPic.scene)).toBe(mode === "visual");
+      expect(Boolean(thoughtPic.diaryFraming)).toBe(mode === "standard");
 
       // Compile isolated cuts cleanly
       const profile = parseTimingProfile({});
@@ -300,4 +303,61 @@ describe("Diary Room producer beat presentation parity", () => {
       expect(buildExportCues(source).some((c) => c.label.includes("Diary Room · Atlas"))).toBe(true);
     });
   }
+
+  it("centers the full-body contestant, attaches answer caret to head, and places House question below across viewports", () => {
+    const head = { x: 0.38, y: 0.06, width: 0.24, height: 0.16 };
+    for (const [width, height, expectedSide] of [
+      [1280, 720, "right"],
+      [640, 360, "right"],
+      [390, 700, "above"],
+    ] as const) {
+      const layout = layoutCenteredDiaryStage(width, height, 600, 900, true, 0, head);
+      // Contestant is centered horizontally
+      expect(Math.abs(layout.image.left + layout.image.width / 2 - width / 2)).toBeLessThan(1);
+      // Answer bubble attaches directly to head
+      expect(layout.answerSide).toBe(expectedSide);
+      if (expectedSide === "right") {
+        expect(Math.abs(layout.answerBox.left - (layout.head.left + layout.head.width + 16))).toBeLessThan(1);
+      } else {
+        expect(layout.answerBox.top + layout.answerBox.height).toBeLessThanOrEqual(layout.head.top - 15);
+      }
+      // House question sits centered below the contestant's head
+      expect(Math.abs(layout.houseBox.left + layout.houseBox.width / 2 - width / 2)).toBeLessThan(1);
+      expect(layout.houseBox.top).toBeGreaterThanOrEqual(layout.head.top + layout.head.height);
+    }
+  });
+
+  it("holds contestant opacity at 1 across Question exit -> Answer entry (zero fade flicker)", () => {
+    const qText = "Lyra, did you really think Vera would stay loyal?";
+    const qDur = soloPresentationDurationMs(qText);
+    // Question fades in on initial entry, then holds opacity=1 all the way through exit
+    expect(diaryContestantOpacity({
+      role: "question", text: qText, elapsedMs: 150, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: false, speechPresentation: "solo",
+    })).toBeGreaterThan(0);
+    expect(diaryContestantOpacity({
+      role: "question", text: qText, elapsedMs: qDur - 150, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: false, speechPresentation: "solo",
+    })).toBe(1);
+    expect(diaryContestantOpacity({
+      role: "question", text: qText, elapsedMs: qDur - 1, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: false, speechPresentation: "solo",
+    })).toBe(1);
+
+    // Answer continuing from same player starts immediately at opacity=1 (no fade-in)
+    const aText = "Never for a second — she was always playing both sides.";
+    expect(diaryContestantOpacity({
+      role: "answer", text: aText, elapsedMs: 0, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: true, speechPresentation: "solo",
+    })).toBe(1);
+    expect(diaryContestantOpacity({
+      role: "answer", text: aText, elapsedMs: 100, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: true, speechPresentation: "solo",
+    })).toBe(1);
+    // Isolated answer cut (no preceding same-player beat) still fades in smoothly
+    expect(diaryContestantOpacity({
+      role: "answer", text: aText, elapsedMs: 150, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: false, speechPresentation: "solo",
+    })).toBeLessThan(1);
+  });
 });

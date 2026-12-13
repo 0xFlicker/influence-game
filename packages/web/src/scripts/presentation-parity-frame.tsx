@@ -275,7 +275,10 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
             throw new Error(`Solo full-body player is not standing on the floor: ${JSON.stringify({stageRect, portraitRect})}`);
           if (bubble && Number(getComputedStyle(bubble).opacity) > .1 && stageRect.width < 480 && stageRect.height - controlsInset >= 320) {
             const bubbleRect = bubble.getBoundingClientRect();
-            if (bubbleRect.bottom > portraitRect.top + 1)
+            if (bubble.dataset.diaryHouseQuestion === "true") {
+              if (bubbleRect.top < portraitRect.top + portraitRect.height * 0.25)
+                throw new Error(`Narrow diary House question overlaps contestant head: ${JSON.stringify({bubbleRect, portraitRect})}`);
+            } else if (bubbleRect.bottom > portraitRect.top + 1)
               throw new Error(`Narrow solo speech bubble must sit above the player's head: ${JSON.stringify({bubbleRect, portraitRect})}`);
           }
         }
@@ -362,7 +365,7 @@ function ViewerFrame({manifest,reference:singleReference,references,controlsInse
       <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">{reference.label}</div>
       <div data-influence-stage className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden"><SceneThinkingProvider thought={thought}>
         {reference.activeFormatId && <ActiveFormatOverlay formatId={reference.activeFormatId} onOpen={() => {}} />}
-        <VisualPresentationFrame previousSpeakerId={reference.previousRoomSpeakerId !== undefined ? reference.previousRoomSpeakerId : previousPortraitRoomSpeaker(picture.beat, previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null)} beat={picture.beat} rooms={picture.rooms} elapsedMs={sample.elapsedMs} reducedMotion={manifest.reducedMotion} fullscreen controlsInset={controlsInset} roster={picture.roster} voteLedger={picture.ledger ?? undefined} houseLogoUrl={staticFile("logo.png")}/>
+        <VisualPresentationFrame previousSpeakerId={reference.previousRoomSpeakerId !== undefined ? reference.previousRoomSpeakerId : picture.beat.kind === "diary-highlight" ? (previousPicture?.kind === "influence" && previousPicture.beat?.kind === "diary-highlight" && previousPicture.beat.player.id === picture.beat.player.id ? picture.beat.player.id : previousPicture?.kind === "thinking" && previousPicture.actor.id === picture.beat.player.id ? picture.beat.player.id : null) : previousPortraitRoomSpeaker(picture.beat, previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null)} beat={picture.beat} rooms={picture.rooms} elapsedMs={sample.elapsedMs} reducedMotion={manifest.reducedMotion} fullscreen controlsInset={controlsInset} roster={picture.roster} voteLedger={picture.ledger ?? undefined} houseLogoUrl={staticFile("logo.png")}/>
       </SceneThinkingProvider></div>
     </> : null}
     <FormatAudit key={frame} expectedCircular={manifest.game.slug.startsWith("composed-lobby-fallback")} controlsInset={controlsInset} expectedItemPlayers={manifest.game.slug.startsWith("composed-hunter-held-") && picture.kind==="werewolf" ? picture.cue.moment.snapshot.players.filter(player=>player.alive && player.items?.length).map(player=>player.id) : undefined} expectedFormat={reference.activeFormatId} expectedPaged={picture.kind === "influence" && picture.beat?.kind === "portrait-room" && picture.beat.paginateLargeCast === true && picture.beat.participants.length > 4 && (manifest.width < 600 || manifest.height < 374 || picture.beat.participants.length > 8)} />

@@ -358,9 +358,11 @@ function DramaticReplayTheater({
   );
   const previousCue = presentationCues[presentationCues.findIndex(cue => cue.key === activeCue?.key) - 1];
   const previousMessage = previousCue?.source === "classic" ? scenes[previousCue.sceneIndex]?.messages[previousCue.messageIndex] ?? null : null;
-  const previousBeat = visual.beat?.kind === "portrait-room" && previousCue
+  const previousBeat = (visual.beat?.kind === "portrait-room" || visual.beat?.kind === "diary-highlight") && previousCue
     ? visualWatchPresentation(visualData ?? {enabled:true,status:null,portraits:{},scenes:[]}, previousCue, previousMessage, replayPlayers, [], replayFrames).beat : null;
-  const previousSpeakerId = previousPortraitRoomSpeaker(visual.beat, previousBeat);
+  const previousSpeakerId = visual.beat?.kind === "diary-highlight"
+    ? (previousBeat?.kind === "diary-highlight" && previousBeat.player.id === visual.beat.player.id ? previousBeat.player.id : null)
+    : previousPortraitRoomSpeaker(visual.beat, previousBeat);
   // Self-painting scenes own the sole stage backdrop; the fallback room in
   // the stage must not render a second copy inset behind them. Computed
   // before the memoized callbacks below as a pure read of the current beat.
