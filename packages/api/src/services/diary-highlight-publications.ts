@@ -113,29 +113,37 @@ function resolveDiaryRowRoleAndPlayer(
   row: Pick<TranscriptRowLike, "fromPlayerId" | "speakerPlayerId" | "toPlayerIds">,
   seatsById: Map<string, SeatIdentity>,
   seatsByLowerName: Map<string, SeatIdentity>,
-): { isQuestion: boolean; player: SeatIdentity } | null {
+): { isQuestion: boolean; player: SeatIdentity; isJurorLabel: boolean } | null {
   const from = row.fromPlayerId?.trim() ?? null;
   const speaker = row.speakerPlayerId?.trim() ?? null;
   const toIds = parseToPlayerIds(row.toPlayerIds);
+  const jurorSuffixPattern = /\s*\(juror\)$/i;
+  const isJurorLabel = Boolean((from && jurorSuffixPattern.test(from)) || (speaker && jurorSuffixPattern.test(speaker)));
 
   const lookup = (token: string | null | undefined): SeatIdentity | null => {
     if (!token) return null;
-    return seatsById.get(token) ?? seatsByLowerName.get(token.toLowerCase()) ?? null;
+    const direct = seatsById.get(token) ?? seatsByLowerName.get(token.toLowerCase());
+    if (direct) return direct;
+    const stripped = token.replace(jurorSuffixPattern, "").trim();
+    if (stripped && stripped !== token) {
+      return seatsById.get(stripped) ?? seatsByLowerName.get(stripped.toLowerCase()) ?? null;
+    }
+    return null;
   };
 
   if (from?.startsWith("House -> ")) {
     const targetName = from.slice("House -> ".length).trim();
     const player = lookup(toIds[0]) ?? lookup(targetName);
-    return player ? { isQuestion: true, player } : null;
+    return player ? { isQuestion: true, player, isJurorLabel } : null;
   }
 
   if (from === null && !speaker && toIds.length === 1) {
     const player = lookup(toIds[0]);
-    return player ? { isQuestion: true, player } : null;
+    return player ? { isQuestion: true, player, isJurorLabel } : null;
   }
 
   const player = lookup(speaker) ?? lookup(from);
-  return player ? { isQuestion: false, player } : null;
+  return player ? { isQuestion: false, player, isJurorLabel } : null;
 }
 
 /**
@@ -223,7 +231,9 @@ export function extractDiaryExchangesFromTranscriptRows(
     );
     const highlightId = exactOriginal?.highlightId
       ?? buildDiaryHighlightId(row.round, sessionPhase, `${resolved.player.id}:${nextIndex}`);
-    const isJuror = eliminatedBeforeTimestamp ? eliminatedBeforeTimestamp(resolved.player.id, row.timestamp) : false;
+    const isJuror = (eliminatedBeforeTimestamp ? eliminatedBeforeTimestamp(resolved.player.id, row.timestamp) : false)
+      || resolved.isJurorLabel
+      || Boolean(questionRow.fromPlayerId && /\s*\(juror\)$/i.test(questionRow.fromPlayerId.trim()));
 
     extracted.push({
       exchangeKey: `${questionRow.id}:${row.id}`,

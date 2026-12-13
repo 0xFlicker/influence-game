@@ -25,6 +25,7 @@ import { classifyAuthorizedTranscriptRow } from "../services/transcript-visibili
 import { storeFields } from "../services/payload-storage.js";
 import {
   DiaryHighlightRevisionConflict,
+  extractDiaryExchangesFromTranscriptRows,
   publishDiaryHighlightRevision,
   readDiaryHighlightCurationState,
   runHouseDiaryHighlightBackfill,
@@ -799,4 +800,72 @@ test("pinned Visual Mode Studio sources preserve diary media bindings after a la
   const freshAfterEmpty = await buildInfluenceProductionSourceSnapshot(db, "diary-vis");
   expect(freshAfterEmpty.messages.some((m) => Boolean(m.diaryHighlight))).toBe(false);
   expect(freshAfterEmpty.visual.bindings).toEqual({});
+});
+
+test("extractDiaryExchangesFromTranscriptRows resolves historical juror labels with null speakerPlayerId", () => {
+  const seats = [
+    { id: "p1", name: "Atlas" },
+    { id: "p2", name: "Lyra" },
+  ];
+  const rows = [
+    {
+      id: 101,
+      gameId: "diary-vis",
+      createdAt: "2026-12-12T00:00:05.000Z",
+      gameTurnId: "turn:diary-vis:juror",
+      gameTurnTranscriptOrdinal: 1,
+      captureVersion: 1,
+      round: 5,
+      phase: Phase.DIARY_ROOM,
+      scope: "diary" as const,
+      dialogueKind: null,
+      fromPlayerId: "House -> Atlas (juror)",
+      speakerPlayerId: null,
+      toPlayerIds: JSON.stringify(["p1"]),
+      audiencePlayerIds: null,
+      text: "Atlas, who earned your final jury vote?",
+      thinking: null,
+      timestamp: 5000,
+      entrySequence: null,
+      firstDurableEventSequence: 42,
+      safeContext: null,
+      roomId: null,
+      roomMetadata: null,
+    },
+    {
+      id: 102,
+      gameId: "diary-vis",
+      createdAt: "2026-12-12T00:00:06.000Z",
+      gameTurnId: "turn:diary-vis:juror",
+      gameTurnTranscriptOrdinal: 2,
+      captureVersion: 1,
+      round: 5,
+      phase: Phase.DIARY_ROOM,
+      scope: "diary" as const,
+      dialogueKind: null,
+      fromPlayerId: "Atlas (juror)",
+      speakerPlayerId: null,
+      toPlayerIds: null,
+      audiencePlayerIds: null,
+      text: "Lyra owned every move she made.",
+      thinking: "Reward clean strategy.",
+      timestamp: 5010,
+      entrySequence: null,
+      firstDurableEventSequence: 42,
+      safeContext: null,
+      roomId: null,
+      roomMetadata: null,
+    },
+  ];
+  const exchanges = extractDiaryExchangesFromTranscriptRows(rows, seats);
+  expect(exchanges).toHaveLength(1);
+  expect(exchanges[0]).toMatchObject({
+    exchangeKey: "101:102",
+    playerId: "p1",
+    playerName: "Atlas",
+    isJuror: true,
+    questionText: "Atlas, who earned your final jury vote?",
+    answerText: "Lyra owned every move she made.",
+    thinking: "Reward clean strategy.",
+  });
 });
