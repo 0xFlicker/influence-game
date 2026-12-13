@@ -85,10 +85,10 @@ export async function checkSharedWerewolfWatch(page:Page,url:string,apiUrl:strin
  // This manual-control scenario starts from a known preference; persistence has its own proof.
  await page.evaluate("localStorage.removeItem('house:watch:viewer:v1')");
  await page.waitForSelector('a[href$="/replay?audience=mystery"]'); await page.click('a[href$="/replay?audience=mystery"]');
- await skipWerewolfOpening(page);await pauseWerewolf(page);await watchText(page,"Cross-examine this game with your AI.");
+ await skipWerewolfOpening(page);await pauseWerewolf(page);
  expect(await page.$('select[aria-label="Spectator mode"]')).toBeNull();
  expect(await page.$('button[aria-label^="Viewing mode:"]')).not.toBeNull();
- expect(await page.$$('a[href="/get-mcp"]')).toHaveLength(1);expect(await page.$$('[data-watch-context]')).toHaveLength(1);expect(await page.evaluate("document.body.innerText.includes('Role unknown')")).toBe(false);
+ expect(await page.$$('a[href="/get-mcp"]')).toHaveLength(0);expect(await page.$$('[data-watch-context]')).toHaveLength(1);expect(await page.evaluate("document.body.innerText.includes('Role unknown')")).toBe(false);
  const presentation=await(await fetch(`${apiUrl}/api/werewolf/${slug}/presentation?audience=mystery`)).json() as WerewolfPresentation;
  const first=presentation.view.entries.findIndex(entry=>entry.kind==="speech" && entry.audience==="public" && Boolean(entry.text))+1;
  if(first===0)throw new Error("Shared watch fixture requires a recorded public introduction");
@@ -172,7 +172,7 @@ export async function checkSharedWerewolfWatch(page:Page,url:string,apiUrl:strin
  expect(await page.evaluate("document.documentElement.scrollWidth<=innerWidth")).toBe(true);
  await page.screenshot({path:"/tmp/shared-watch-320.png"});
  await page.setViewport({width:390,height:844});
- await page.locator('[aria-label="Cast selection"] button[aria-label^="Inspect "]').click();await watchText(page,"Close player info");expect(errors).toEqual([]);
+ expect(await page.$('[aria-label="Cast selection"]')).toBeNull();expect(errors).toEqual([]);
  console.log(`Shared watch proof: ${requests.length} bounded window reads; desktop/mobile, seek, audience switching, fullscreen and pause checked.`);
 }
 

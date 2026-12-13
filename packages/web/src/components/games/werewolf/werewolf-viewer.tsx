@@ -11,7 +11,7 @@ import type {WerewolfAudience} from "@influence/engine/werewolf/observation";
 import type {WerewolfWatchWindow} from "@influence/engine/werewolf/watch-contract";
 import {GamePlayerAvatarPreview} from "@/components/game-player-avatar-preview";
 import {WatchShell, ShellHeader} from "@/components/watch/watch-shell";
-import {CastRail, MobileContextPanel} from "@/components/watch/watch-cast";
+import {CastRail} from "@/components/watch/watch-cast";
 import {WatchInspector, InspectorSection} from "@/components/watch/watch-inspector";
 import {speechMusicVolume} from "@/components/watch/watch-music";
 import {useWatchMusic} from "@/components/watch/use-watch-music";
@@ -83,7 +83,7 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
   const [selected, setSelected] = useState<string | null>(null);
   const {thinking, setThinking} = preferences;
   const timeline = useWatchTimeline(director, watch.timingCues, audience === "omniscient" && thinking);
-  const [inspecting, setInspecting] = useState(false), [transcript, setTranscript] = useState(false);
+  const [transcript, setTranscript] = useState(false);
   const [stopping, setStopping] = useState(false), [stopError, setStopError] = useState<string | null>(null);
   const cursor = active?.cursor ?? 1;
   const playbackCue = director.getActiveCue();
@@ -186,8 +186,7 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
   ]} />;
   return <WatchShell contained={contained} embedded={embedded} mode="replay" header={<ShellHeader model={header} gamePath={slug} showResultsCta={false} exitHref="/games" gameKind="werewolf" />}
     cast={<CastRail model={cast} onSelectPlayer={setSelected} />}
-    mobileCast={<div className="shrink-0 xl:hidden"><MobileContextPanel model={cast} onSelectPlayer={id => {setSelected(id);setInspecting(true);}} /><button className="px-3 py-1 text-xs text-white/60" onClick={() => setInspecting(true)}>Player info</button></div>}
-    inspector={<div role={inspecting ? "dialog" : undefined} aria-modal={inspecting || undefined} aria-label={inspecting ? "Player information" : undefined} className={inspecting ? "fixed inset-3 z-50 flex min-h-0 flex-col bg-black xl:static" : "hidden min-h-0 xl:block"}>{inspecting && <button className="shrink-0 p-3 text-right text-sm text-white/70 xl:hidden" onClick={() => setInspecting(false)}>Close player info</button>}{inspect}</div>}
+    inspector={<div className="hidden min-h-0 xl:block">{inspect}</div>}
     theater={<section className={`flex min-h-0 flex-1 flex-col overflow-hidden ${readOnlyEmbed ? "bg-black" : "rounded-lg border border-white/10 bg-black/45"}`}>
       {voice.error && <div role="alert">{voice.error}</div>}
       {watch.error && <div role="alert" className="shrink-0 p-2 text-xs text-amber-100">{watch.error} <button onClick={watch.retry}>Retry</button></div>}
@@ -204,7 +203,7 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
         {watch.preparing && (watch.openingCue || cue) && <p role="status" className="absolute right-3 top-2 text-xs text-white/40">Preparing…</p>}
         {!embedded && active?.entry.kind === "result" && <Link className="self-center rounded-lg border border-white/20 px-4 py-2 text-sm text-white" href={gameResultsHref(slug)}>View final results</Link>}
         <div data-replay-controls className={`shrink-0 border-t ${fullscreen.expanded ? "border-white/5 bg-black/70" : chromeTheme === "light" ? "border-black/10 bg-[#f7f6f3] text-zinc-900 [color-scheme:light]" : "border-white/5 bg-black/70"} ${readOnlyEmbed ? "px-2 py-1.5 sm:px-3" : "px-1 py-2 sm:px-3"}`}>
-          <WatchTransport audience={data ? {value:audience,onChange:next => {setTranscript(false);setInspecting(false);void watch.switchAudience(next,thinking).then(changed => {
+          <WatchTransport audience={data ? {value:audience,onChange:next => {setTranscript(false);void watch.switchAudience(next,thinking).then(changed => {
             if (!changed) return;
             onAudienceChange?.(next);
             if (!embedded) {

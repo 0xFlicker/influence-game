@@ -136,12 +136,9 @@ describe("MatchWatchShell", () => {
     expect(html).toContain('href="/profile/arden-voss"');
     expect(html).toContain("Owner: <!-- -->Arden Voss");
     expect(html).toContain('aria-label="View Arden Voss&#x27;s public profile"');
-    expect(sharedShellSource).toContain('href="/get-mcp"');
-    expect(sharedShellSource).toContain("Cross-examine this game with your AI.");
-    expect(sharedShellSource).toContain("Analyze this game");
-    expect(sharedShellSource.indexOf("<McpBanner />")).toBeLessThan(
-      sharedShellSource.indexOf("{cast}"),
-    );
+    expect(sharedShellSource).not.toContain('href="/get-mcp"');
+    expect(sharedShellSource).not.toContain("Cross-examine");
+    expect(sharedShellSource).not.toContain("<McpBanner");
   });
 
   it("keeps portrait previews separate from cast inspection and historical identity", () => {
@@ -197,7 +194,7 @@ describe("MatchWatchShell", () => {
     expect(html).toContain('data-influence-opening="house"');
     expect(html).toContain("Skip intro");
     expect(html).toContain("Cast &amp; Status");
-    expect(html).toContain('aria-label="Cast selection"');
+    expect(html).not.toContain('aria-label="Cast selection"');
     expect(html).toContain('data-testid="match-watch-count-alive"');
     expect(html).toContain('data-testid="match-watch-count-out"');
     expect(html).not.toContain("Strategy Lens");
@@ -337,8 +334,8 @@ describe("MatchWatchShell", () => {
     expect(textHtml).not.toContain("Lyra gathers pressure with social warmth.");
     expect(html).not.toContain("Durable Projection");
     expect(html).toContain("Mingle is live.");
-    expect(textHtml).toContain("Cross-examine this game with your AI.");
-    expect(html).toContain('href="/get-mcp"');
+    expect(textHtml).not.toContain("Cross-examine");
+    expect(html).not.toContain('href="/get-mcp"');
     expect(html).toContain("Thinking");
     expect(html).toContain("Strategy");
     expect(html).toContain("Alliance");

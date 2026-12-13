@@ -40,8 +40,13 @@ export function WerewolfHouseLayout({cue, elapsed, readingElapsed = elapsed, hol
   const showHouse = moment.house && !cue.ballot && (!holding || cue.moment.entry.kind === "result")
     && !(cue.transformation && elapsed < cue.transformation.durationMs);
   if (!showHouse) return <>{children}</>;
+  const grounded = Boolean(
+    (!cue.ballot && cue.moment.entry.kind === "vote" && cue.moment.entry.result.eliminatedId)
+    || (!cue.nightAction && cue.moment.entry.kind === "night" && (cue.moment.entry.killedId || cue.moment.entry.snipeKilledId))
+    || (cue.nightAction && !cue.nightDecision),
+  );
   return <><RoomBackdrop source={cue.moment.entry.kind === "vote" ? WEREWOLF_ROOMS.vote : werewolfBackdrop(cue)} />
-    <HouseResultLayout text={moment.text} logoUrl={logoUrl} elapsedMs={Math.max(0, readingElapsed - (cue.transformation?.durationMs ?? 0))}
+    <HouseResultLayout grounded={grounded} text={moment.text} logoUrl={logoUrl} elapsedMs={Math.max(0, readingElapsed - (cue.transformation?.durationMs ?? 0))}
       progress={narration ? narration.elapsedMs / narration.durationMs : undefined} progressDurationMs={narration?.durationMs}>{children}</HouseResultLayout></>;
 }
 
@@ -127,11 +132,12 @@ export function WerewolfContentFrame({compactResults = false, cue: sourceCue, sc
     && (previousEntry.kind === "discussion" || previousEntry.kind === "conversation" || previousEntry.kind === "proposal" || previousEntry.kind === "speech" && previousMoment.pack);
   const previousRoomSpeakerId = previousRoomSpeech && previousMoment.pack === moment.pack && previousEntry.day === cue.moment.entry.day
     && room?.participants.some(player => player.id === previousMoment.actor?.id) ? previousMoment.actor!.id : null;
+  const sharedBackdrop = Boolean(hideHouseCaption && moment.house);
   if (cue.transformation && elapsed < lead) return <WerewolfTransformationStage wolves={werewolfTransformationCast(cue)} elapsed={elapsed} reduced={reduced} onReady={onReady} />;
-  if (!cue.nightAction && cue.moment.entry.kind === "night" && (cue.moment.entry.killedId || cue.moment.entry.snipeKilledId)) return <WerewolfNightOutcome compact={compactResults} cue={cue} elapsed={elapsed} reduced={reduced} hideCaption={hideHouseCaption && moment.house} />;
-  if (!cue.ballot && cue.moment.entry.kind === "vote" && cue.moment.entry.result.eliminatedId) return <WerewolfVoteOutcome compact={compactResults} cue={cue} elapsed={elapsed} reduced={reduced} hideCaption={hideHouseCaption} onReady={onReady} />;
-  if (cue.nightAction?.kind === "hunt") return <WerewolfHuntStage cue={cue} scene={timedOut ? null : scene} onReady={onReady ?? ignoreReadiness} />;
-  if (cue.nightAction && !cue.nightDecision) return <WerewolfRoleStage action={cue.nightAction} players={cue.moment.snapshot.players} />;
+  if (!cue.nightAction && cue.moment.entry.kind === "night" && (cue.moment.entry.killedId || cue.moment.entry.snipeKilledId)) return <WerewolfNightOutcome compact={compactResults} cue={cue} elapsed={elapsed} reduced={reduced} hideCaption={sharedBackdrop} sharedBackdrop={sharedBackdrop} />;
+  if (!cue.ballot && cue.moment.entry.kind === "vote" && cue.moment.entry.result.eliminatedId) return <WerewolfVoteOutcome compact={compactResults} cue={cue} elapsed={elapsed} reduced={reduced} hideCaption={hideHouseCaption} sharedBackdrop={sharedBackdrop} onReady={onReady} />;
+  if (cue.nightAction?.kind === "hunt") return <WerewolfHuntStage cue={cue} scene={timedOut ? null : scene} sharedBackdrop={sharedBackdrop} onReady={onReady ?? ignoreReadiness} />;
+  if (cue.nightAction && !cue.nightDecision) return <WerewolfRoleStage action={cue.nightAction} players={cue.moment.snapshot.players} sharedBackdrop={sharedBackdrop} />;
   if (cue.ballot && beat) return <VotePresentation backgroundUrl={backgroundUrl} beat={beat} ledger={cue.ballot}
     roster={cue.moment.snapshot.players.map(p => ({id:p.id, name:p.name, persona:"", avatarUrl:p.avatarUrl ?? undefined}))}
     elapsedMs={sceneElapsed} readingElapsedMs={readingElapsed} reducedMotion={reduced}

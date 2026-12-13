@@ -120,7 +120,7 @@
   .heading { padding: 0; }
   .heading h2 { font-size: clamp(22px, 6cqw, 50px); overflow-wrap: anywhere; }
   .winnerImage { align-self: stretch; }
-  .winnerImage img { object-position: center; }
+  .winnerImage img { object-position: center bottom; }
   .remaining { padding-top: 0; }
   .counts { margin-top: 0; }
   .standingsSpace { align-items: start; }

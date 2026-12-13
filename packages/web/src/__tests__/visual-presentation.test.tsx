@@ -507,7 +507,7 @@ test("complete frozen room art composes full bodies on the portrait-room plate a
   </SampledStageProvider>);
   expect(view.container.querySelector("[data-composed-room]")).not.toBeNull();
   expect(view.container.querySelector("[data-portrait-room]")).toBeNull();
-  expect(view.container.querySelector('[data-scene-layer] img')?.getAttribute("src")).toBe(INFLUENCE_ROOMS.mingle[1]);
+  expect(view.container.querySelector("[data-room-backdrop]")?.getAttribute("data-room-backdrop")).toBe(INFLUENCE_ROOMS.mingle[1]);
   expect([...view.container.querySelectorAll("[data-room-player]")].map(image=>image.getAttribute("src"))).toEqual(["/a-body.png","/b-body.png"]);
   view.rerender(<VisualPresentationFrame beat={{...beat,participants:[beat.participants[0]!,{...beat.participants[1]!,fullBodyReferenceUrl:null}]}} rooms={[]} elapsedMs={1200} controlsInset={0}/>);
   expect(view.container.querySelector("[data-composed-room]")).toBeNull();
@@ -560,15 +560,22 @@ test.each([2,8,12])("composed %i-player cast fits the floor and retains image as
   expect(composeRoomCast(participants,{}).ready).toBe(false);
 });
 
-test("eight-player rooms stagger the floor rows and scale the back row into perspective", () => {
+test("eight-player staggered rooms keep realistic human scale in a true 16:9 hall without parallax drift", () => {
   const participants = Array.from({length:8},(_,index)=>({id:String(index),name:`Player ${index}`,persona:"",fullBodyReferenceUrl:"/body.png"}));
-  const {cast} = composeRoomCast(participants,{"/body.png":{width:400,height:900}});
+  const room = composeRoomCast(participants,{"/body.png":{width:400,height:900}});
+  const {cast} = room;
+  expect(room.width).toBe(1600);
+  expect(room.height).toBe(900);
   const center = (player: typeof cast[number]) => player.frame.left + player.frame.width / 2;
   for (let index=0; index<4; index++) {
     const back = cast[index]!, front = cast[index+4]!;
-    expect(front.frame.height/back.frame.height).toBeGreaterThan(1.2);
-    expect(Math.abs(center(front)-center(back))).toBeGreaterThan(back.frame.width/2);
-    expect(back.frame.top+back.frame.height).toBeLessThan(front.frame.top+front.frame.height);
+    // Both rows stay realistically human-sized (~51% back, ~58% front)
+    expect(back.frame.height / room.height).toBeGreaterThanOrEqual(.5);
+    expect(front.frame.height / room.height).toBeGreaterThanOrEqual(.56);
+    expect(front.frame.height).toBeGreaterThan(back.frame.height);
+    // Front row staggers cleanly between back-row gaps
+    expect(Math.abs(center(front) - center(back))).toBeGreaterThan(100);
+    expect(back.frame.top + back.frame.height).toBeLessThan(front.frame.top + front.frame.height);
   }
 });
 
@@ -577,8 +584,8 @@ test.each([[1280,720],[640,360],[390,700],[360,200]])("responsive cast feet stay
   const room=composeRoomCast(participants,{"/body.png":{width:600,height:900}},{width,height});
   for(const player of room.cast) {
     const floor=(player.frame.top+player.frame.height)/room.height;
-    expect(floor).toBeGreaterThanOrEqual(.8);
-    expect(floor).toBeLessThanOrEqual(.92);
+    expect(floor).toBeGreaterThanOrEqual(.84);
+    expect(floor).toBeLessThanOrEqual(.95);
   }
 });
 
@@ -590,8 +597,8 @@ test("small composed rooms on narrow portrait viewports stand players on the flo
   const room = composeRoomCast(participants, {"/a.png":{width:600,height:900},"/b.png":{width:600,height:900}}, {width:390,height:700});
   for (const player of room.cast) {
     const floor = (player.frame.top + player.frame.height) / room.height;
-    expect(floor).toBeGreaterThanOrEqual(.88);
-    expect(floor).toBeLessThanOrEqual(.92);
+    expect(floor).toBeGreaterThanOrEqual(.9);
+    expect(floor).toBeLessThanOrEqual(.95);
   }
 });
 
@@ -697,7 +704,7 @@ test.each([[390,700],[360,240],[640,360],[640,700]])("crowded composed rooms ret
   }
 });
 
-test("compact full-body rooms reserve the expanded player's transport inset",()=>{
+test("compact full-body rooms keep full-bleed backdrop (no black bar) while feet stay above transport inset",()=>{
  const prototype=dom.HTMLElement.prototype;
  const dimensions=new Map(["clientWidth","clientHeight"].map(key=>[key,Object.getOwnPropertyDescriptor(prototype,key)]));
  try {
@@ -705,12 +712,19 @@ test("compact full-body rooms reserve the expanded player's transport inset",()=
   Object.defineProperty(prototype,"clientHeight",{configurable:true,get:()=>700});
   const participants=Array.from({length:8},(_,index)=>({id:String(index),name:`P${index}`,persona:"",fullBodyReferenceUrl:"/body.png"}));
   const view=render(<SampledStageProvider value={{images:{"/body.png":{width:400,height:900}},previousScene:null,previousSpeaker:null,firstInScene:true}}><VisualPresentationFrame beat={{kind:"portrait-room",roomNumber:null,roomLabel:"Lobby",participants,speech:{id:"inset",playerId:"0",speaker:"P0",text:"Yes."}}} rooms={[]} elapsedMs={2000} controlsInset={140}/></SampledStageProvider>);
-  expect(view.container.querySelector<HTMLElement>("[data-composed-room]")?.style.paddingBottom).toBe("140px");
-  expect(view.container.querySelectorAll("[data-room-player]")).toHaveLength(8);
+  // Zero paddingBottom black bar on the room container; backdrop bleeds full height
+  expect(view.container.querySelector<HTMLElement>("[data-composed-room]")?.style.paddingBottom).toBe("");
+  const players=[...view.container.querySelectorAll<HTMLElement>("[data-room-player]")];
+  expect(players).toHaveLength(8);
+  // Every cast member's feet stay strictly above the 140px transport inset (700 - 140 = 560)
+  for (const player of players) {
+    const bottom = parseFloat(player.style.top) + parseFloat(player.style.height);
+    expect(bottom).toBeLessThanOrEqual(560.5);
+  }
  }finally {cleanup();for(const [key,descriptor]of dimensions){if(descriptor)Object.defineProperty(prototype,key,descriptor);else Reflect.deleteProperty(prototype,key);}}
 });
 
-test.each([[1280,720],[640,360],[390,700],[360,240]])("large Mingle keeps its cast positions and connects the active speaker at %i by %i",(width,height)=>{
+test.each([[1280,720],[640,360],[390,700],[360,240]])("large Mingle keeps realistic staggered scale and pans horizontally on narrow viewports at %i by %i",(width,height)=>{
  const prototype=dom.HTMLElement.prototype;
  const dimensions=new Map(["clientWidth","clientHeight"].map(key=>[key,Object.getOwnPropertyDescriptor(prototype,key)]));
  try {
@@ -720,19 +734,31 @@ test.each([[1280,720],[640,360],[390,700],[360,240]])("large Mingle keeps its ca
   const images={"/body.png":{width:400,height:900},[INFLUENCE_ROOMS.mingle[0]]:{width:1600,height:900}};
   const draw=(speaker:string)=><SampledStageProvider value={{images,previousScene:null,previousSpeaker:null,firstInScene:true}}><VisualPresentationFrame beat={{kind:"portrait-room",roomNumber:1,roomLabel:"Mingle · Room 1",participants,speech:{id:speaker,playerId:speaker,speaker:`Player ${speaker}`,text:"Let us hear everyone."}}} rooms={[]} elapsedMs={1200} controlsInset={0}/></SampledStageProvider>;
   const view=render(draw("0"));
-  const positions=()=>[...view.container.querySelectorAll<HTMLImageElement>("[data-room-player]")].map(player=>[player.dataset.roomPlayer,player.style.left,player.style.top]);
-  const original=positions();
-  expect(original).toHaveLength(12);
+  const readPlayers=()=>[...view.container.querySelectorAll<HTMLImageElement>("[data-room-player]")].map(player=>({id:player.dataset.roomPlayer!,left:parseFloat(player.style.left),top:parseFloat(player.style.top),width:parseFloat(player.style.width),height:parseFloat(player.style.height)}));
+  const atZero=readPlayers();
+  expect(atZero).toHaveLength(12);
   expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(0);
   expect(view.container.querySelector("[data-speech-caret]")).not.toBeNull();
   expect(view.container.querySelector("[data-speaker-connector]")).toBeNull();
-  view.rerender(draw("7"));
-  expect(positions()).toEqual(original);
-  expect(view.container.querySelector('[data-room-player="7"]')?.getAttribute("data-active-speaker")).toBe("true");
+  // Active speaker 0 (back row) stays realistically sized (~48%+ of stage height) and framed in view
+  expect(atZero[0]!.height).toBeGreaterThanOrEqual(height * .46);
+  expect(atZero[0]!.left).toBeGreaterThanOrEqual(-1);
+  expect(atZero[0]!.left + atZero[0]!.width).toBeLessThanOrEqual(width + 1);
+  // Switch to player 11 (far right front row): framed cleanly in view, panning horizontally on narrow viewports
+  view.rerender(draw("11"));
+  const atEleven=readPlayers();
+  expect(atEleven[11]!.height).toBeGreaterThanOrEqual(height * .52);
+  expect(atEleven[11]!.left).toBeGreaterThanOrEqual(-1);
+  expect(atEleven[11]!.left + atEleven[11]!.width).toBeLessThanOrEqual(width + 1);
+  if (width / height < 16 / 9) {
+    expect(atEleven[0]!.left).toBeLessThan(atZero[0]!.left);
+  }
+  expect(atEleven[11]!.left - atEleven[0]!.left).toBeCloseTo(atZero[11]!.left - atZero[0]!.left, 2);
+  expect(view.container.querySelector('[data-room-player="11"]')?.getAttribute("data-active-speaker")).toBe("true");
  }finally {cleanup();for(const [key,descriptor]of dimensions){if(descriptor)Object.defineProperty(prototype,key,descriptor);else Reflect.deleteProperty(prototype,key);}}
 });
 
-test("a very short large room pages all guests without floating names",()=>{
+test("a very short large room pans to the speaker at realistic scale without slicing the cast into pages",()=>{
  const prototype=dom.HTMLElement.prototype;
  const dimensions=new Map(["clientWidth","clientHeight"].map(key=>[key,Object.getOwnPropertyDescriptor(prototype,key)]));
  try {
@@ -740,16 +766,12 @@ test("a very short large room pages all guests without floating names",()=>{
   Object.defineProperty(prototype,"clientHeight",{configurable:true,get:()=>200});
   const participants=Array.from({length:12},(_,index)=>({id:String(index),name:`Player ${index}`,persona:"",fullBodyReferenceUrl:"/body.png"}));
   const images={"/body.png":{width:400,height:900},[INFLUENCE_ROOMS.lobby]:{width:1600,height:900}};
-  const draw=(elapsedMs:number)=><SampledStageProvider value={{images,previousScene:null,previousSpeaker:null,firstInScene:true}}><VisualPresentationFrame beat={{kind:"portrait-room",roomNumber:null,roomLabel:"Lobby",participants,speech:{id:"speech",playerId:"0",speaker:"Player 0",text:"Let us hear everyone."}}} rooms={[]} elapsedMs={elapsedMs} controlsInset={0}/></SampledStageProvider>;
-  const view=render(draw(1800));const seen=new Set<string>();
-  for(const elapsed of [1800,5300,8800,12300]) {
-    view.rerender(draw(elapsed));
-    expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(0);
-    const cast=[...view.container.querySelectorAll<HTMLElement>("[data-room-player]")];
-    expect(cast.length).toBeLessThanOrEqual(4);
-    for(const player of cast)seen.add(player.dataset.roomPlayer!);
-  }
-  expect(seen.size).toBe(12);
+  const view=render(<SampledStageProvider value={{images,previousScene:null,previousSpeaker:null,firstInScene:true}}><VisualPresentationFrame beat={{kind:"portrait-room",roomNumber:null,roomLabel:"Lobby",participants,speech:{id:"speech",playerId:"5",speaker:"Player 5",text:"Let us hear everyone."}}} rooms={[]} elapsedMs={1800} controlsInset={0}/></SampledStageProvider>);
+  expect(view.container.querySelectorAll("[data-room-player-name]")).toHaveLength(0);
+  const active = view.container.querySelector<HTMLImageElement>('[data-room-player="5"]')!;
+  expect(parseFloat(active.style.height)).toBeGreaterThanOrEqual(200 * .46);
+  expect(parseFloat(active.style.left)).toBeGreaterThanOrEqual(-1);
+  expect(parseFloat(active.style.left) + parseFloat(active.style.width)).toBeLessThanOrEqual(361);
  }finally {cleanup();for(const [key,descriptor]of dimensions){if(descriptor)Object.defineProperty(prototype,key,descriptor);else Reflect.deleteProperty(prototype,key);}}
 });
 

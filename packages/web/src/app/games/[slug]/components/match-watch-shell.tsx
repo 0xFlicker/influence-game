@@ -4,7 +4,7 @@ import { startTransition, useCallback, useEffect, useMemo, useState } from "reac
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { WatchInspector, InspectorSection, EmptyInspectorState } from "@/components/watch/watch-inspector";
-import { CastRail, MobileContextPanel } from "@/components/watch/watch-cast";
+import { CastRail } from "@/components/watch/watch-cast";
 import { WatchShell, ShellHeader } from "@/components/watch/watch-shell";
 import { GamePlayerAvatarPreview } from "@/components/game-player-avatar-preview";
 import { completedGameModeHref } from "@/lib/game-links";
@@ -218,7 +218,6 @@ export function MatchWatchShell({
   return <WatchShell embedded={contained} contained={contained} mode={model.mode}
     header={<ShellHeader model={model} gamePath={gamePath} showResultsCta={replayAtFinalResults} gameKind="influence" />}
     cast={<CastRail model={castModel} onSelectPlayer={setSelectedPlayerId} showPhase={false} />}
-    mobileCast={<MobileContextPanel model={castModel} onSelectPlayer={setSelectedPlayerId} />}
     theater={<TheaterPanel game={game} messages={displayMessages} replayFrames={replayFrames} live={live} connStatus={connStatus} presentationHydrationStatus={presentationHydrationStatus} startSequence={startSequence} model={model} onPlaybackStateChange={handlePlaybackStateChange} />}
     inspector={<InspectorPanel model={model} intelligence={intelligenceModel} allianceModel={allianceModel} messages={inspectorMessages} />}
     footer={<ReplayDock model={model} gamePath={gamePath} showResultsCta={replayAtFinalResults} />}

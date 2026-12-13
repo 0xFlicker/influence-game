@@ -19,7 +19,7 @@ import {useWatchTimeline} from "@/components/watch/use-watch-timeline";
 import {isFormatSocialTranscriptMessage, buildClassicPresentationCues, buildReplayPlayersForCue, classicEliminatedPlayerIds, comparePresentationCues, findCueForAdjacentScene, formatCueScene, formatSnapshotForPresentationCursor, mergeFormatAndSocialCues} from "./influence-replay-cues";
 export {isFormatSocialTranscriptMessage, buildClassicPresentationCues, buildReplayPlayersForCue, comparePresentationCues, findCueForAdjacentScene, formatSnapshotForPresentationCursor} from "./influence-replay-cues";
 
-import { Component, type ReactNode, useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { Component, type ReactNode, useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from "react";
 import { FitPresentation } from "./fit-presentation";
 import { usePlayerFullscreen } from "@/components/watch/use-player-fullscreen";
 import {WatchThinking} from "@/components/watch/watch-thinking";
@@ -243,6 +243,19 @@ function DramaticReplayTheater({
   const controlsRef = useRef<HTMLDivElement>(null);
   const controlsHovered = useRef(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [expandedControlsInset, setExpandedControlsInset] = useState(140);
+  useLayoutEffect(() => {
+    const node = controlsRef.current;
+    if (!expanded || !node) return;
+    const measure = () => {
+      const measured = Math.ceil(node.offsetHeight);
+      if (measured > 0) setExpandedControlsInset(prev => prev === measured ? prev : measured);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [expanded]);
   const controlsVisibleRef = useRef(true);
   const controlsRevealedByMoveAtRef = useRef<number | null>(null);
   const controlsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -925,7 +938,7 @@ function DramaticReplayTheater({
           {formatCompilationNotice ? (
             <div className="mb-3 shrink-0">{formatCompilationNotice}</div>
           ) : null}
-          {visual?.beat ? <VisualPresentation previousSpeakerId={previousSpeakerId} hideHouseNarration={voice.houseNarrationAvailable} fullscreen={expanded} director={director} currentStateEntry={currentStateEntry} beat={visual.beat} rooms={visual.rooms} reducedMotion={reducedMotion}
+          {visual?.beat ? <VisualPresentation previousSpeakerId={previousSpeakerId} hideHouseNarration={voice.houseNarrationAvailable} fullscreen={expanded} controlsInset={expanded ? expandedControlsInset : 0} director={director} currentStateEntry={currentStateEntry} beat={visual.beat} rooms={visual.rooms} reducedMotion={reducedMotion}
             voteLedger={voteLedgers[directorSnapshot.cursor] ?? null} roster={formatRoster.map(player => ({ ...player, avatarUrl: visualData?.portraits[player.id] ?? player.avatarUrl }))} /> : <>
           {formatCue && (
             <div className={`min-h-0 flex-1 ${formatCue.kind === "two_names_plea" ? "h-full" : ""}`}>
@@ -947,7 +960,7 @@ function DramaticReplayTheater({
 
         </div>
         </WatchThinking>}
-        {voice.houseNarrationAvailable && !(visual?.beat?.kind === "alliance-introduction" || (visual?.beat?.kind === "diary-highlight" && visual.beat.role === "question") || visual?.beat?.kind === "house-result" || visual?.beat?.kind === "house" && visual.beat.text !== null) && <WatchPageContext.Provider value={director}><WatchClock director={director}>{() => <HouseNarration readable text={currentMessage?.text ?? ""} window={voice.getHouseNarration()} bottom={expanded ? 140 : 16} />}</WatchClock></WatchPageContext.Provider>}
+        {voice.houseNarrationAvailable && !(visual?.beat?.kind === "alliance-introduction" || (visual?.beat?.kind === "diary-highlight" && visual.beat.role === "question") || visual?.beat?.kind === "house-result" || visual?.beat?.kind === "house" && visual.beat.text !== null) && <WatchPageContext.Provider value={director}><WatchClock director={director}>{() => <HouseNarration readable text={currentMessage?.text ?? ""} window={voice.getHouseNarration()} bottom={expanded ? expandedControlsInset : 16} />}</WatchClock></WatchPageContext.Provider>}
         {live && isPlaying && directorSnapshot.waitingAtTail && activeCue && <WatchBuffering />}
       </div>
 

@@ -47,9 +47,9 @@ export function TwoNamesStage({
   return (
     <section
       data-format-cue={cue.kind}
-      style={{paddingBottom:controlsInset + 16}}
+      style={{paddingBottom:controlsInset}}
       data-presentation-current-entry={currentStateEntry ? "true" : undefined}
-      className="relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-[#0b0b0d] p-4 text-[#f5f1ea] md:px-8"
+      className="relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-[#0b0b0d] px-4 pt-4 pb-0 text-[#f5f1ea] md:px-8"
       aria-live="polite"
     >
       <RoomBackdrop source={INFLUENCE_ROOMS.council} />
@@ -60,7 +60,7 @@ export function TwoNamesStage({
         <RoleAnchor role="Override" player={player(facts.overrideHolderId, roster)} side="right" />
       ) : null}
 
-      <div className="relative z-10 flex min-h-0 flex-1 flex-col items-center pt-16 pb-4">
+      <div className={`relative z-10 flex min-h-0 flex-1 flex-col items-center pb-0 ${showEmpoweredAnchor || showOverrideAnchor ? "pt-14" : "pt-2"}`}>
         {cue.kind === "two_names_empowered_intro" ? (
           <PortraitReveal label="Empowered" player={player(cue.empoweredId, roster)} tone="gold" />
         ) : null}
@@ -161,23 +161,25 @@ export function TwoNamesResultStage({cue, roster, controlsInset = 0}: {
   const eliminatedId = cue.kind === "format_elimination" ? cue.eliminatedId : null;
   const tied = ids && totals[ids[0]] === totals[ids[1]];
   return <section data-format-cue={cue.kind} data-resolution-kind={cue.kind === "format_elimination" ? cue.resolutionKind : undefined}
-    style={{paddingBottom:controlsInset + 16}}
-    className="relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-[#0b0b0d] p-4 text-[#f5f1ea] md:px-8" aria-live="polite">
+    style={{paddingBottom:controlsInset}}
+    className="relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-[#0b0b0d] px-4 pt-4 pb-0 text-[#f5f1ea] md:px-8" aria-live="polite">
     <RoomBackdrop source={INFLUENCE_ROOMS.council} />
     <div className="relative z-10 flex min-h-0 flex-1 flex-col items-center">
-      <h2 className="mb-4 shrink-0 text-center text-xl font-semibold md:text-3xl">
+      <h2 className="mb-3 shrink-0 text-center text-xl font-semibold [text-shadow:0_1px_12px_black] md:text-3xl">
         {eliminatedId ? `${name(eliminatedId, roster)} is eliminated` : tied ? "Tie · Empowered decides" : "Result locked"}
       </h2>
       <dl aria-label="Two Names vote totals" className="mx-auto grid min-h-0 w-full max-w-6xl flex-1 grid-cols-2 gap-4 text-center md:gap-12">
         {ids?.map(id => <div key={id} className="flex min-h-0 min-w-0 flex-col items-center">
+          <div className="mb-2 shrink-0 rounded-lg bg-black/45 px-3 py-1.5 [text-shadow:0_1px_8px_black]">
+            <dt className="font-serif text-xl md:text-3xl">{name(id, roster)}</dt>
+            <dd className="mt-1 text-2xl font-semibold" aria-label={`${name(id, roster)}: ${totals[id] ?? 0} exit vote${totals[id] === 1 ? "" : "s"}`}>
+              {totals[id] ?? 0}<span className="ml-2 text-sm font-normal text-white/70">Exit votes</span>
+            </dd>
+            {eliminatedId ? <p className={`mt-1 text-xs font-semibold uppercase tracking-widest ${id === eliminatedId ? "text-[#ff7b91]" : "text-[#e7bd70]"}`}>
+              {id === eliminatedId ? "Eliminated" : "Safe"}
+            </p> : null}
+          </div>
           <CharacterArt player={player(id, roster)} />
-          <dt className="mt-3 font-serif text-xl md:text-3xl">{name(id, roster)}</dt>
-          <dd className="mt-2 text-2xl font-semibold" aria-label={`${name(id, roster)}: ${totals[id] ?? 0} exit vote${totals[id] === 1 ? "" : "s"}`}>
-            {totals[id] ?? 0}<span className="ml-2 text-sm font-normal text-white/70">Exit votes</span>
-          </dd>
-          {eliminatedId ? <p className={`mt-2 text-xs font-semibold uppercase tracking-widest ${id === eliminatedId ? "text-[#ff7b91]" : "text-[#e7bd70]"}`}>
-            {id === eliminatedId ? "Eliminated" : "Safe"}
-          </p> : null}
         </div>)}
       </dl>
     </div>
@@ -265,10 +267,10 @@ function NomineeOverrideHandoff({ids, holderId, roster, elapsedMs, immediate}: {
             width:selected ? "calc(var(--card-width) + (100% - var(--card-width)) * var(--handoff))" : "var(--card-width)",
             opacity:selected ? 1 : 1 - Math.min(1, fraction * 2),
           }}>
+          <h2 className="mb-1 shrink-0 font-serif leading-tight [text-shadow:0_1px_10px_black]" style={{fontSize:selected ? "calc(var(--name-start) + (var(--name-end) - var(--name-start)) * var(--handoff))" : "var(--name-start)"}}>{name(id, roster)}</h2>
+          <p className="mb-2 shrink-0 overflow-hidden text-[9px] font-semibold uppercase tracking-[0.28em] text-[#ff7b91]"
+            style={{height:16 * (selected ? 1 - progress : 1), opacity:selected ? 1 - progress : 1}}>Nominated</p>
           <CharacterArt player={player(id, roster)} portraitScale={selected ? 1 + progress : 1} />
-          <h2 className="mt-3 shrink-0 font-serif leading-tight" style={{fontSize:selected ? "calc(var(--name-start) + (var(--name-end) - var(--name-start)) * var(--handoff))" : "var(--name-start)"}}>{name(id, roster)}</h2>
-          <p className="shrink-0 overflow-hidden text-[9px] font-semibold uppercase tracking-[0.28em] text-[#ff7b91]"
-            style={{height:21.5 * (selected ? 1 - progress : 1), paddingTop:8 * (selected ? 1 - progress : 1), opacity:selected ? 1 - progress : 1}}>Nominated</p>
         </article>;
       })}
     </div>
@@ -282,9 +284,9 @@ function PortraitReveal({ player: source, label, tone }: {
 }) {
   return (
     <div data-two-names-reveal="portrait" className="flex min-h-0 w-full flex-1 flex-col text-center">
-      <p className={`mb-4 shrink-0 text-xl font-semibold uppercase tracking-[0.16em] md:text-3xl ${tone === "gold" ? "text-[#e7bd70]" : "text-[#a68cff]"}`}>{label}</p>
+      <p className={`shrink-0 text-xl font-semibold uppercase tracking-[0.16em] [text-shadow:0_1px_10px_black] md:text-3xl ${tone === "gold" ? "text-[#e7bd70]" : "text-[#a68cff]"}`}>{label}</p>
+      <h2 className="mt-1 mb-2 shrink-0 font-serif text-3xl [text-shadow:0_1px_12px_black] md:text-5xl" title={source.name}>{source.name}</h2>
       <CharacterArt player={source} prominent />
-      <h2 className="mt-3 shrink-0 font-serif text-3xl md:text-5xl" title={source.name}>{source.name}</h2>
     </div>
   );
 }
@@ -308,9 +310,9 @@ function DossierPair({ ids, roster, removedId, enteringId, reveal = false }: {
           className="relative flex min-h-0 min-w-0 flex-col items-center"
         >
           <div className="flex min-h-0 w-full flex-1 flex-col items-center">
+            <h3 className="max-w-full shrink-0 text-center font-serif text-xl leading-tight [text-shadow:0_1px_10px_black] md:text-3xl" title={name(id, roster)}>{name(id, roster)}</h3>
+            <p className="mt-1 mb-2 shrink-0 text-[9px] font-semibold uppercase tracking-[0.28em] text-[#ff7b91]">Nominated</p>
             <CharacterArt player={player(id, roster)} />
-            <h3 className="mt-3 max-w-full shrink-0 text-center font-serif text-xl leading-tight md:text-3xl" title={name(id, roster)}>{name(id, roster)}</h3>
-            <p className="mt-2 shrink-0 text-[9px] font-semibold uppercase tracking-[0.28em] text-[#ff7b91]">Nominated</p>
           </div>
           {removedId === id ? <span className="absolute left-[12%] top-1/2 h-0.5 w-[76%] -rotate-12 bg-[#ff7b91] shadow-[0_0_16px_rgba(255,123,145,0.65)]" aria-label="Removed" /> : null}
         </article>
@@ -352,7 +354,7 @@ function CharacterArt({player: source, prominent = false, portraitScale = 1}: {p
   if (!body || body === failedSource) return <div data-two-names-art="portrait" className="flex min-h-0 flex-1 items-center justify-center"><div style={{transform:`scale(${portraitScale})`}}><Avatar player={source} size={prominent ? "32" : "16"} /></div></div>;
   return <div data-two-names-art="full-body" className="relative mx-auto min-h-0 w-full flex-1">
     {/* eslint-disable-next-line @next/next/no-img-element -- frozen cutout with historical portrait fallback */}
-    <img src={body} alt={source.name} className="absolute inset-0 h-full w-full object-contain object-bottom" onError={event => void characterImageError(event, () => setFailedSource(body))} />
+    <img src={body} alt={source.name} className="absolute inset-0 h-full w-full object-contain object-bottom drop-shadow-[0_12px_12px_rgba(0,0,0,0.5)]" onError={event => void characterImageError(event, () => setFailedSource(body))} />
   </div>;
 }
 

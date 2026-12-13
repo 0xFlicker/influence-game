@@ -9,7 +9,7 @@ import {INFLUENCE_ROOMS} from "./influence-rooms";
 export function ResultStage({children, players = [], background = INFLUENCE_ROOMS.council, label, packed = false, compactCast = false, open = false}: {
   children: ReactNode; players?: readonly FormatPresentationRosterPlayer[]; background?: string | null; label?:string; packed?:boolean; compactCast?:boolean; open?:boolean;
 }) {
-  return <section aria-label={label} data-result-stage className={`relative isolate flex min-h-0 min-w-0 w-full flex-1 flex-col justify-start rounded-2xl ${packed ? "p-1" : compactCast ? "gap-2 p-2" : "gap-3 p-4 sm:p-6"}`}>
+  return <section aria-label={label} data-result-stage className={`relative isolate flex min-h-0 min-w-0 w-full flex-1 flex-col justify-start rounded-2xl ${packed ? open ? "px-1 pt-1 pb-0" : "p-1" : compactCast ? "gap-2 p-2" : "gap-3 p-4 sm:p-6"}`}>
     {background && <RoomBackdrop source={background} resilient />}
     {players.length > 0 && <div className={compactCast ? "relative grid min-h-0 gap-1" : "relative flex shrink-0 flex-wrap justify-center gap-4"} style={compactCast ? {gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,80px),1fr))"} : undefined} aria-label="Result players">
       {players.map(player => <div key={player.id} className={compactCast ? "flex min-w-0 items-center gap-1 rounded-lg bg-black/60 p-1" : "flex items-center gap-2 rounded-xl bg-black/60 px-3 py-2"}>

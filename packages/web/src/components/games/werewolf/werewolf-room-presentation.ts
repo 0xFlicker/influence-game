@@ -19,6 +19,6 @@ export function werewolfPortraitRoom(cue: WerewolfWatchCue): Extract<VisualPrese
 export function werewolfBackdrop(cue: WerewolfWatchCue) {
   if (cue.ballot) return WEREWOLF_ROOMS.vote;
   return cue.nightAction?.kind === "protect" ? WEREWOLF_ROOMS.doctor : cue.nightAction?.kind === "investigate" ? WEREWOLF_ROOMS.seer
-    : cue.nightAction?.kind === "snipe" ? WEREWOLF_ROOMS.hunter
+    : cue.nightAction?.kind === "snipe" ? WEREWOLF_ROOMS.hunter : cue.nightAction?.kind === "hunt" ? WEREWOLF_ROOMS.pack
     : werewolfCueMoment(cue).pack ? WEREWOLF_ROOMS.pack : WEREWOLF_ROOMS.village;
 }

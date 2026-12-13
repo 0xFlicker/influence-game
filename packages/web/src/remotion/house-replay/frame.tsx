@@ -316,8 +316,9 @@ function PreviewFrameReady({frame, stage, content}: {frame: number; stage: RefOb
   const [failure, setFailure] = useState<{frame: number; content: ReplayManifest; error: Error} | null>(null);
   useLayoutEffect(() => {
     const currentPictures = Array.from(stage.current?.querySelectorAll("img") ?? []);
-    // Ready frames are sampled immediately. A readiness wait must not throttle normal playback.
-    if (document.fonts.status === "loaded" && currentPictures.every(image => image.complete && image.naturalWidth > 0)) return;
+    // Ready frames are sampled immediately. A readiness wait must not throttle normal playback,
+    // but a scene still settling its preload dimensions (`data-scene-loading`) must complete first.
+    if (document.fonts.status === "loaded" && !stage.current?.querySelector("[data-scene-loading]") && currentPictures.every(image => image.complete && image.naturalWidth > 0)) return;
     const waiting = delayPlayback();
     let active = true;
     void (async () => {

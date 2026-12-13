@@ -36,6 +36,10 @@ export function isCompactEmpowerResult(cue: FormatPresentationCue): boolean {
   return Boolean(cue.compactEmpower && (cue.kind === "empowered_tally" || cue.kind === "empowered_tie"));
 }
 
+export function isGroundedFormatResult(cue: FormatPresentationCue): boolean {
+  return isCompactEmpowerResult(cue) || Boolean(cue.kind === "format_menu" && cue.resultsPresentation && cue.compactEmpower);
+}
+
 export function FormatPresentation(sourceProps: Parameters<typeof FormatPresentationContent>[0] & {sharedBackdrop?: boolean}) {
   const publicDelivery = usePublicMediaDelivery();
   const delivery = useMemo(() => publicMediaDeliveryView({cue:sourceProps.cue, roster:sourceProps.roster}, publicDelivery), [sourceProps.cue, sourceProps.roster, publicDelivery]);
@@ -49,7 +53,7 @@ export function FormatPresentation(sourceProps: Parameters<typeof FormatPresenta
   if(cue.kind === "format_menu" && cue.resultsPresentation && cue.compactEmpower) {
     const player=roster.find(player=>player.id===cue.empoweredId);
     if(!player) throw new Error("Format menu references a missing Empowered player");
-    return <ResultStage packed background={resultRoom(cue.phase)}><FormatMenuStage player={player} offeredFormatIds={cue.offeredFormatIds} /></ResultStage>;
+    return <ResultStage packed open background={props.sharedBackdrop ? null : resultRoom(cue.phase)}><FormatMenuStage player={player} offeredFormatIds={cue.offeredFormatIds} /></ResultStage>;
   }
   const specialized = cue.kind.startsWith("two_names_") || cue.kind.startsWith("safety_bounce_")
     || cue.after.activeFormatId === "two_names";

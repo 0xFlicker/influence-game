@@ -550,3 +550,70 @@ public replay viewer immediately adopt the latest published revision. Existing
 Studio bundles and MP4s do not auto-update and must be re-prepared and re-encoded
 to adopt updates to `DiaryRoomStage`, `diary.jpg`, or newly published Diary Room
 revisions.
+
+## Realistic-scale staggered composed rooms (Influence & Werewolf)
+
+Both Influence (Lobby, Mingle rooms, Alliance huddles) and Werewolf (Village Hall,
+Pack Lair) share `ComposedRoom` + `VisualSceneView` + `RoomBackdrop`:
+
+- **Realistic human scale in a true 16:9 room (zero parallax drift):**
+  `composeRoomCast` keeps the virtual room at true 16:9 (`1600×900`, locked 1:1
+  to the room backdrop) while sizing every participant realistically (~48–59% of
+  stage height) firmly on the room floor. Casts of 5–12 arrange into two
+  staggered, naturally overlapping rows (back row peeking cleanly between
+  front-row shoulders, painted back-to-front so every face remains unobstructed).
+- **Unified 1:1 horizontal camera panning on narrow viewports:** On portrait and
+  narrow screens (`width / available < 16 / 9`), `VisualSceneView` pans the
+  unified 16:9 room backdrop and cast together (`panOverscan = 1`, identical to
+  Visual Mode) to center the active speaker on the shared `elapsedMs` clock
+  (`450ms` cubic ease).
+- **Full-bleed fullscreen / theater backdrop (no black bar):** `ComposedRoom`
+  renders `RoomBackdrop` across 100% of the stage height with zero
+  `paddingBottom` clipping. `controlsInset` (measured from the actual replay
+  controls bar in fullscreen/theater mode) constrains only the cast floor and
+  speech bubble so transport controls never overlap characters or speech while
+  the room art stays edge-to-edge.
+- **Head-attached speech bubbles across all viewports:** Speech bubbles sit cleanly
+  above the active speaker's head (clear of top room/format labels) with a bottom
+  caret pointing to their head, and automatically shift beside the speaker's head
+  with a horizontal caret on ultra-short viewports (`844×390`, `640×360`, `360×240`)
+  without zooming the room out.
+
+From `packages/web`, run:
+
+```sh
+COMPOSED_ROOM_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  FORMAT_CONTEXT_CASE="composed-eight,composed-camera-sequence,composed-eight-thought,composed-large,composed-lobby-short,composed-werewolf-omniscient,composed-hunter-held-omniscient,composed-pack-thought" \
+  PARITY_GEOMETRIES="1280x720,844x390,640x360,390x700,360x240" \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/panoramic-room-parity
+```
+
+Existing prepared Studio bundles and MP4s do not auto-update and must be
+re-prepared and re-encoded to adopt the staggered realistic-scale room framing
+and full-bleed backdrop.
+
+## Floor-grounded full-body result, role, and reveal scenes
+
+Full-body character stages across Influence and Werewolf stand characters directly
+on the room floor instead of pushing their feet above bottom captions or
+duplicated backdrops:
+
+- **`HouseResultLayout` (`grounded` mode):** On stacked viewports, grounded
+  full-body scenes place `HouseMessage` in the upper ceiling/arch track so the
+  character stage spans down to the foreground floor (`paddingBottom: controlsInset`
+  with full-bleed `RoomBackdrop` behind). Wide short viewports (`layout === "wide"`)
+  place the grounded full-body scene full-height on the left beside `HouseMessage`.
+- **Influence scenes:** Empower results/ties (`FormatEmpowerVoteStage`), Format
+  Menu offers (`FormatMenuStage`, including stacked mobile portrait full-body),
+  Two Names reveals/nominees/results (`TwoNamesStage`, `TwoNamesResultStage`),
+  Nominee Selection (`NomineeSelection`), and portrait `WinnerScene` place titles,
+  role/vote labels, and format cards above the character art so full-body boots
+  touch the floor (`object-bottom`).
+- **Werewolf scenes:** Village eliminations (`WerewolfVoteOutcome`), dawn night
+  eliminations (`WerewolfNightOutcome`), Doctor/Seer/Hunter role actions
+  (`WerewolfRoleStage`), and fallback Pack Hunt views (`WerewolfHuntStage`) share
+  the unified `WerewolfHouseLayout` backdrop without duplicating inner room plates
+  and place headings/captions above the floor-grounded full-body cutouts.
+
+Existing prepared Studio bundles and MP4s do not auto-update and must be
+re-prepared and re-encoded to adopt the floor-grounded framing.

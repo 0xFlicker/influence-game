@@ -198,10 +198,50 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         }
       }
       const itemPlayers=Array.from(document.querySelectorAll<HTMLElement>("[data-composed-item-player]")).map(node=>node.dataset.composedItemPlayer!);
-      if(expectedItemPlayers && JSON.stringify([...itemPlayers].sort()) !== JSON.stringify([...expectedItemPlayers].sort()))throw new Error(`Audience-safe item badges differ: ${JSON.stringify({itemPlayers,expectedItemPlayers})}`);
+      const panoramicRoom=document.querySelector<HTMLElement>('[data-panoramic-room="true"]');
+      if(expectedItemPlayers) {
+        const expectedVisible = panoramicRoom
+          ? expectedItemPlayers.filter(id => {
+              const node = panoramicRoom.querySelector<HTMLElement>(`[data-room-player="${id}"]`);
+              if (!node) return false;
+              const r = node.getBoundingClientRect();
+              const cx = r.left + r.width / 2;
+              return cx >= 0 && cx <= window.innerWidth;
+            })
+          : expectedItemPlayers;
+        if(JSON.stringify([...itemPlayers].sort()) !== JSON.stringify([...expectedVisible].sort()))throw new Error(`Audience-safe item badges differ: ${JSON.stringify({itemPlayers,expectedItemPlayers:expectedVisible})}`);
+      }
       for(const item of document.querySelectorAll<HTMLElement>("[data-composed-item-player]")) {
         const rect=item.getBoundingClientRect();
         if(rect.left < 0 || rect.top < 0 || rect.right > window.innerWidth+1 || rect.bottom > window.innerHeight+1)throw new Error("Held-item badge leaves the player picture");
+      }
+      if(panoramicRoom && !document.querySelector("[data-thinking-shot]")) {
+        const stage=panoramicRoom.getBoundingClientRect(), bubble=panoramicRoom.querySelector<HTMLElement>("[data-speech-bubble]");
+        const backdrop=panoramicRoom.querySelector<HTMLElement>("[data-room-backdrop]");
+        if(!backdrop || backdrop.getBoundingClientRect().bottom < stage.bottom - 1)
+          throw new Error(`Panoramic room backdrop leaves a black bar: ${JSON.stringify({stage, backdrop:backdrop?.getBoundingClientRect()})}`);
+        const speaker=panoramicRoom.querySelector<HTMLImageElement>('[data-room-player][data-active-speaker="true"]');
+        if(speaker) {
+          const rect=speaker.getBoundingClientRect();
+          const minRealisticHeight=(stage.height-controlsInset)*.42;
+          if(rect.height < minRealisticHeight)
+            throw new Error(`Panoramic speaker is too small relative to the room: ${speaker.alt} (${rect.height}px < ${minRealisticHeight}px)`);
+          if(rect.bottom>stage.bottom-controlsInset+1)
+            throw new Error(`Active panoramic speaker overlaps transport inset: ${speaker.alt} ${JSON.stringify({rect,stage,controlsInset})}`);
+          const headX=Number(speaker.dataset.headX ?? .4),headY=Number(speaker.dataset.headY ?? .04),headWidth=Number(speaker.dataset.headWidth ?? .2),headHeight=Number(speaker.dataset.headHeight ?? .16);
+          const head={left:rect.left+rect.width*headX,right:rect.left+rect.width*(headX+headWidth),top:rect.top+rect.height*headY,bottom:rect.top+rect.height*(headY+headHeight)};
+          const caption=bubble?.getBoundingClientRect();
+          if(bubble && Number(getComputedStyle(bubble).opacity)>.1) {
+            // Once the 450ms camera pan has settled and speech is shown, the speaker must be fully inside the viewport.
+            if(rect.left<stage.left-1 || rect.top<stage.top-1 || rect.right>stage.right+1)
+              throw new Error(`Active panoramic speaker leaves the visible stage: ${speaker.alt} ${JSON.stringify({rect,stage,controlsInset})}`);
+            if(caption && head.left<caption.right && head.right>caption.left && head.top<caption.bottom && head.bottom>caption.top)
+              throw new Error(`Panoramic speech bubble obscures speaker head: ${speaker.alt}`);
+            const caret=panoramicRoom.querySelector<HTMLElement>("[data-speech-caret]")?.getBoundingClientRect();
+            if(!caret || caret.right<head.left-24 || caret.left>head.right+24 || caret.bottom<head.top-24 || caret.top>head.bottom+24)
+              throw new Error(`Panoramic speech caret misses speaker head: ${speaker.alt}`);
+          }
+        }
       }
       const fitted=document.querySelector<HTMLElement>('[data-fit-cast="true"]:not([data-thinking-shot])');
       if(fitted) {
@@ -250,6 +290,13 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
           const rect = label.getBoundingClientRect();
           if (rect.left < bounds.left || rect.right > bounds.right + 1 || rect.top < bounds.top || rect.bottom > bounds.bottom + 1)
             throw new Error(`Empower label leaves the player's space at frame ${frame}: ${label.textContent} ${JSON.stringify({rect,bounds})}`);
+        }
+        const fullBodyImg = player.querySelector<HTMLImageElement>("[data-empower-fullbody] img");
+        if (fullBodyImg && fullBodyImg.getBoundingClientRect().height > 0 && houseResult) {
+          const imgRect = fullBodyImg.getBoundingClientRect();
+          const resultRect = houseResult.getBoundingClientRect();
+          if (imgRect.bottom < resultRect.bottom - controlsInset - 12)
+            throw new Error(`Empowered player is not standing on the floor: ${JSON.stringify({imgBottom: imgRect.bottom, floorBottom: resultRect.bottom - controlsInset})}`);
         }
       }
       const voteStage = document.querySelector<HTMLElement>("[data-vote-presentation]");
@@ -399,7 +446,7 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
         const content=document.querySelector<HTMLElement>(`[data-composition-frame="${frame}"]`);
         // Hidden portrait fallbacks are lazy in the browser and have no pixels
         // to contribute while the full-body art is visible.
-        if(content && Array.from(content.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0)) {
+        if(content && !content.querySelector("[data-scene-loading]") && Array.from(content.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0)) {
           await document.fonts.ready;
           await new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
           if(document.body.textContent?.includes("OMITTED NEIGHBOR MUST NOT APPEAR")) throw new Error("Studio exposed an omitted neighboring speech");
