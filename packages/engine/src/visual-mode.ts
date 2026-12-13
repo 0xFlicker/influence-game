@@ -1,6 +1,6 @@
 import { Phase } from "./types";
 
-export type VisualRoomId = "lobby" | "mingle-1" | "mingle-2" | "mingle-3" | "mingle-4" | "mingle-5" | "tribunal" | "finals";
+export type VisualRoomId = "lobby" | "mingle-1" | "mingle-2" | "mingle-3" | "mingle-4" | "mingle-5" | "tribunal" | "finals" | "diary";
 export interface VisualRoomDefinition {
   id: VisualRoomId;
   version: 1;
@@ -33,6 +33,9 @@ export const VISUAL_ROOMS: Readonly<Record<VisualRoomId, VisualRoomDefinition>> 
     seating("finalists", "distinct finalist armchairs"),
     seating("jury-left", "left jury bench facing finalists"),
     seating("jury-right", "right jury bench facing finalists"),
+  ]),
+  diary: room("diary", "Diary Room", "Small, quiet, personal confessional booth enclosed by deep imperial-purple velvet curtains on the sides, warm dark walnut paneling behind, soft golden sconce lighting, and one sculptural high-backed confessional armchair centered facing the camera.", [
+    { id: "chair", furniture: "one sculptural high-backed confessional armchair centered in the booth", positions: ["seated in the diary room chair"] },
   ]),
 };
 

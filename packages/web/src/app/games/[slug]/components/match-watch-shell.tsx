@@ -20,7 +20,7 @@ import {
 } from "@/lib/api";
 import { formatTime, PHASE_LABELS, setEndgameAttr, setPhaseAttr } from "./constants";
 import { DramaticReplayViewer } from "./dramatic-replay-viewer";
-import { diaryPlayerName, groupMessages } from "./diary-room";
+import { resolveDiaryEntryIdentity } from "./diary-room";
 import {
   buildMatchWatchIntelligenceModel,
   type MatchWatchIntelligenceModel,
@@ -352,13 +352,23 @@ function InspectorPanel({
   messages: TranscriptEntry[];
 }) {
   const selected = model.selectedPlayer;
-  const diaryEntries = useMemo(() => buildDiaryArchiveEntries(messages), [messages]);
+  const players = useMemo(() => model.players.map((card) => card.player), [model.players]);
+  const diaryEntries = useMemo(
+    () =>
+      selected
+        ? buildDiaryArchiveEntries(messages, {
+            players,
+            selectedPlayerId: selected.player.id,
+          })
+        : [],
+    [messages, players, selected],
+  );
   return <div className="hidden min-h-0 xl:block"><WatchInspector hero={selected ? <InspectorHero card={selected} /> : null} sections={[
     {id:"overview",label:"Overview",content:<InspectorSection title="Audience Lens" section={intelligence.overview} />},
     {id:"thinking",label:"Thinking",content:<InspectorSection title="Thinking" meta={sectionMeta(intelligence)} section={intelligence.thinking} expandableCards />},
     {id:"strategy",label:"Strategy",content:<InspectorSection title="Strategy" meta={sectionMeta(intelligence)} section={intelligence.strategy} />},
-    {id:"alliance",label:"Alliance",content:<MatchWatchAlliancePanel allianceModel={allianceModel} players={model.players.map(card => card.player)} />},
-    {id:"diary",label:"Diary",content:<InspectorDiary entries={diaryEntries} />},
+    {id:"alliance",label:"Alliance",content:<MatchWatchAlliancePanel allianceModel={allianceModel} players={players} />},
+    {id:"diary",label:"Diary",content:<InspectorDiary entries={diaryEntries} selectedPlayerName={selected?.player.name ?? null} />},
   ]} /></div>;
 }
 
@@ -404,17 +414,36 @@ export function AgentOwnerLink({
   );
 }
 
-interface DiaryArchiveEntry {
+export interface DiaryArchiveExchange {
   id: string;
+  questionText?: string;
+  answerText: string | null;
+  timestamp: number;
+}
+
+export interface DiaryArchiveEntry {
+  id: string;
+  playerId: string | null;
   playerName: string;
+  isJuror?: boolean;
   round: number;
   phase: TranscriptEntry["phase"];
   timestamp: number;
   questionText?: string;
   answerText: string | null;
+  exchanges: DiaryArchiveExchange[];
 }
 
-function InspectorDiary({ entries }: { entries: DiaryArchiveEntry[] }) {
+function InspectorDiary({
+  entries,
+  selectedPlayerName,
+}: {
+  entries: DiaryArchiveEntry[];
+  selectedPlayerName: string | null;
+}) {
+  const emptyReason = selectedPlayerName
+    ? `${selectedPlayerName} has no diary entries yet.`
+    : "Select a player to inspect their diary entries.";
   return (
     <section className="rounded-md border border-white/10 bg-white/[0.02] p-3">
       <div className="mb-3 flex items-center justify-between gap-3">
@@ -432,18 +461,27 @@ function InspectorDiary({ entries }: { entries: DiaryArchiveEntry[] }) {
           ))}
         </div>
       ) : (
-        <EmptyInspectorState reason="No diary entries yet." />
+        <EmptyInspectorState reason={emptyReason} />
       )}
     </section>
   );
 }
 
+const COMPACT_DIARY_ANSWER_LIMIT = 320;
+
 function DiaryArchiveCard({ entry }: { entry: DiaryArchiveEntry }) {
+  const [expanded, setExpanded] = useState(false);
+  const exchanges = entry.exchanges.length > 0
+    ? entry.exchanges
+    : [{ id: entry.id, questionText: entry.questionText, answerText: entry.answerText, timestamp: entry.timestamp }];
+  const hasLongAnswer = exchanges.some((ex) => (ex.answerText?.length ?? 0) > COMPACT_DIARY_ANSWER_LIMIT);
   return (
     <article className="border-t border-white/5 pt-3 first:border-t-0 first:pt-0">
       <div className="mb-2 flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h4 className="truncate text-[10px] font-semibold text-white/82">{entry.playerName}</h4>
+          <h4 className="truncate text-[10px] font-semibold text-white/82">
+            {entry.playerName}{entry.isJuror ? " (juror)" : ""}
+          </h4>
           <p className="mt-0.5 truncate text-[7px] uppercase tracking-[0.12em] text-white/30">
             Round {entry.round} / {PHASE_LABELS[entry.phase]}
           </p>
@@ -452,55 +490,181 @@ function DiaryArchiveCard({ entry }: { entry: DiaryArchiveEntry }) {
           {formatTime(entry.timestamp)}
         </span>
       </div>
-      {entry.questionText ? (
-        <p className="mb-2 rounded border border-purple-300/10 bg-purple-300/[0.04] px-2.5 py-2 text-[9px] italic leading-4 text-purple-100/50">
-          {entry.questionText}
-        </p>
+      <div className="space-y-2.5">
+        {exchanges.map((exchange) => (
+          <div key={exchange.id} className="space-y-1.5">
+            {exchange.questionText ? (
+              <div className="rounded border border-purple-300/15 bg-purple-300/[0.05] px-2.5 py-2">
+                <p className="mb-0.5 text-[7px] font-semibold uppercase tracking-[0.14em] text-purple-200/55">
+                  The House
+                </p>
+                <p className="text-[9px] italic leading-4 text-purple-100/70">
+                  {exchange.questionText}
+                </p>
+              </div>
+            ) : null}
+            {exchange.answerText ? (
+              <div className="border-l-2 border-purple-400/25 pl-2.5">
+                <p
+                  className={`${hasLongAnswer && !expanded ? "line-clamp-6" : ""} whitespace-pre-wrap text-[10px] leading-5 text-white/75`}
+                >
+                  {exchange.answerText}
+                </p>
+              </div>
+            ) : (
+              <p className="pl-2.5 text-[10px] italic leading-5 text-white/35">Awaiting response...</p>
+            )}
+          </div>
+        ))}
+      </div>
+      {hasLongAnswer ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+          className="mt-2 rounded border border-white/10 bg-white/[0.03] px-2 py-1 text-[8px] font-semibold uppercase tracking-[0.12em] text-white/45 transition-colors hover:border-white/20 hover:text-white/70"
+        >
+          {expanded ? "Show less" : "Show full"}
+        </button>
       ) : null}
-      {entry.answerText ? (
-        <p className="line-clamp-6 text-[10px] leading-5 text-white/65">{entry.answerText}</p>
-      ) : (
-        <p className="text-[10px] italic leading-5 text-white/35">Awaiting response...</p>
-      )}
     </article>
   );
 }
 
-export function buildDiaryArchiveEntries(messages: readonly TranscriptEntry[]): DiaryArchiveEntry[] {
-  return groupMessages([...messages])
-    .flatMap((item): DiaryArchiveEntry[] => {
-      if (item.kind === "diary_pair") {
-        const targetName = item.question.fromPlayerId
-          ? diaryPlayerName(item.question.fromPlayerId)
-          : item.answer?.fromPlayerName ?? "Unknown";
-        return [{
-          id: `diary-pair-${item.question.id}-${item.answer?.id ?? "pending"}`,
-          playerName: targetName,
-          round: item.answer?.round ?? item.question.round,
-          phase: item.answer?.phase ?? item.question.phase,
-          timestamp: item.answer?.timestamp ?? item.question.timestamp,
-          questionText: item.question.text,
-          answerText: item.answer?.text ?? null,
-        }];
-      }
+export function buildDiaryArchiveEntries(
+  messages: readonly TranscriptEntry[],
+  options?: {
+    players?: readonly Pick<GameDetail["players"][number], "id" | "name">[];
+    selectedPlayerId?: string | null;
+  },
+): DiaryArchiveEntry[] {
+  const players = options?.players ?? [];
+  const selectedPlayerId = options?.selectedPlayerId ?? null;
+  const selectedPlayer = selectedPlayerId ? players.find((p) => p.id === selectedPlayerId) : undefined;
 
-      if (item.kind === "diary_orphan_answer") {
-        const playerName =
-          item.answer.fromPlayerName ??
-          (item.answer.fromPlayerId ? diaryPlayerName(item.answer.fromPlayerId) : "Unknown");
-        return [{
-          id: `diary-entry-${item.answer.id}`,
-          playerName,
-          round: item.answer.round,
-          phase: item.answer.phase,
-          timestamp: item.answer.timestamp,
-          answerText: item.answer.text,
-        }];
-      }
+  type SessionAccumulator = {
+    key: string;
+    order: number;
+    playerId: string | null;
+    playerName: string;
+    isJuror: boolean;
+    round: number;
+    phase: TranscriptEntry["phase"];
+    latestTimestamp: number;
+    exchanges: Array<{
+      id: string;
+      question: TranscriptEntry | null;
+      answer: TranscriptEntry | null;
+    }>;
+  };
 
-      return [];
+  const sessionsByKey = new Map<string, SessionAccumulator>();
+  const sessions: SessionAccumulator[] = [];
+  let sessionEpoch = 0;
+  let sawDiaryInEpoch = false;
+
+  for (const msg of messages) {
+    if (msg.scope !== "diary") {
+      // Separate distinct diary windows within the same round when another phase occurs between them.
+      if (sawDiaryInEpoch && msg.phase !== "DIARY_ROOM" && msg.scope !== "thinking") {
+        sessionEpoch += 1;
+        sawDiaryInEpoch = false;
+      }
+      continue;
+    }
+
+    const identity = resolveDiaryEntryIdentity(msg, players);
+    if (!identity) continue;
+    sawDiaryInEpoch = true;
+
+    if (selectedPlayerId) {
+      const matchesId = identity.playerId !== null && identity.playerId === selectedPlayerId;
+      const matchesLegacyName = identity.playerId === null && selectedPlayer !== undefined && identity.playerName === selectedPlayer.name;
+      if (!matchesId && !matchesLegacyName) continue;
+    }
+
+    const findExistingSession = () => {
+      const byIdKey = identity.playerId ? `${sessionEpoch}:${msg.round}:id:${identity.playerId}` : null;
+      const byNameKey = identity.playerName !== "Unknown" ? `${sessionEpoch}:${msg.round}:name:${identity.playerName}` : null;
+      return (byIdKey ? sessionsByKey.get(byIdKey) : undefined)
+        ?? (byNameKey ? sessionsByKey.get(byNameKey) : undefined);
+    };
+    const playerKey = identity.playerId ? `id:${identity.playerId}` : `name:${identity.playerName}`;
+    const sessionKey = `${sessionEpoch}:${msg.round}:${playerKey}`;
+    let session = findExistingSession();
+    if (!session) {
+      session = {
+        key: sessionKey,
+        order: sessions.length,
+        playerId: identity.playerId,
+        playerName: identity.playerName,
+        isJuror: identity.isJuror,
+        round: msg.round,
+        phase: msg.phase,
+        latestTimestamp: msg.timestamp,
+        exchanges: [],
+      };
+      sessions.push(session);
+    }
+    if (identity.playerId) {
+      if (!session.playerId) session.playerId = identity.playerId;
+      sessionsByKey.set(`${sessionEpoch}:${msg.round}:id:${identity.playerId}`, session);
+    }
+    if (identity.playerName !== "Unknown") {
+      if (session.playerName === "Unknown") session.playerName = identity.playerName;
+      sessionsByKey.set(`${sessionEpoch}:${msg.round}:name:${identity.playerName}`, session);
+    }
+    if (identity.isJuror) session.isJuror = true;
+    if (msg.timestamp > session.latestTimestamp) session.latestTimestamp = msg.timestamp;
+
+    if (identity.role === "question") {
+      session.exchanges.push({
+        id: `diary-q-${msg.id}`,
+        question: msg,
+        answer: null,
+      });
+    } else {
+      const pending = session.exchanges.find((ex) => ex.question !== null && ex.answer === null);
+      if (pending) {
+        pending.answer = msg;
+        pending.id = `diary-pair-${pending.question!.id}-${msg.id}`;
+      } else {
+        session.exchanges.push({
+          id: `diary-entry-${msg.id}`,
+          question: null,
+          answer: msg,
+        });
+      }
+    }
+  }
+
+  return sessions
+    .map((session): DiaryArchiveEntry => {
+      const exchanges: DiaryArchiveExchange[] = session.exchanges.map((ex) => ({
+        id: ex.id,
+        ...(ex.question ? { questionText: ex.question.text } : {}),
+        answerText: ex.answer?.text ?? null,
+        timestamp: ex.answer?.timestamp ?? ex.question?.timestamp ?? session.latestTimestamp,
+      }));
+      const first = exchanges[0];
+      return {
+        id: `diary-session-${session.key}-${first?.id ?? "empty"}`,
+        playerId: session.playerId,
+        playerName: session.playerName,
+        ...(session.isJuror ? { isJuror: true } : {}),
+        round: session.round,
+        phase: session.phase,
+        timestamp: session.latestTimestamp,
+        ...(first?.questionText ? { questionText: first.questionText } : {}),
+        answerText: first?.answerText ?? null,
+        exchanges,
+      };
     })
-    .sort((left, right) => right.timestamp - left.timestamp || right.id.localeCompare(left.id));
+    .sort((left, right) => {
+      if (right.round !== left.round) return right.round - left.round;
+      if (right.timestamp !== left.timestamp) return right.timestamp - left.timestamp;
+      return right.id.localeCompare(left.id);
+    });
 }
 
 export function buildReplayTranscriptSlice(

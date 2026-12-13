@@ -486,3 +486,54 @@ and freshly encoded H.264 clips.
 Existing selection JSONs and frozen sources can be reused directly: rebuild
 prepared bundles to capture the updated typography layout keys and top-ledger
 framing, then re-encode existing MP4s.
+
+## Influence Diary Room producer beat
+
+After each Influence Diary Room session, the House agent selects 0–2 standout
+exchanges (scaled by remaining players: `0` under 2 alive, `0..1` for 2–5 alive,
+`0..2` for 6+ alive) and emits them as viewer-only `diaryHighlight` beats in the
+canonical presentation order. Unselected raw `scope: "diary"` entries remain in
+the Inspector Diary tab (scoped to the selected player with chronological Q&A
+threading) and never enter live playback, Studio, or video exports.
+
+Both Standard and Visual modes share `DiaryRoomStage`:
+
+- **Standard mode:** the contestant stands full-body on the floor of the
+  velvet-curtained Diary Room backdrop (`/visual/influence/rooms-v1/diary.jpg`).
+- **Visual mode:** the contestant is rendered seated in the Diary Room chair
+  once per game and that ready `diary` scene is reused across all subsequent
+  diary highlights for that player, bound to both the House question and the
+  contestant answer.
+- **House question vs. player answer:** House questions render in a gold-bordered
+  House bubble with the bundled House logo (`/logo.png` / `staticFile("logo.png")`)
+  and a 2px caret pointing offscreen (right edge on wide stages, outer edge on
+  portrait stages), suppressing duplicate `HouseNarration` captions when recorded
+  House audio is attached. Contestant answers use the standard speech bubble with
+  a 2px caret attached to the contestant's head, and optional thinking close-ups
+  stay in the same Diary Room backdrop/chair scene.
+
+From `packages/web`, run:
+
+```sh
+DIARY_ROOM_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/diary-room-parity
+```
+
+The proof covers standard-mode Question, Answer, Thinking, recorded House Question
+(verifying single-caption audio parity), Q→A sequence continuity, and visual-mode
+chair Question, Answer, and Thinking across 1280×720, 640×360, and 390×700 in
+Viewer, Studio Source, Studio Selected cut, reverse-order sampling, and freshly
+encoded H.264 clips.
+
+Historical games without `diaryHighlight` rows remain byte-for-byte unchanged
+across viewer, Studio, and fresh exports. Completed games can also be backfilled
+by The House or surgically curated in Studio (**Diary Room** → `[ ] Live`
+checkboxes, **Ask The House to pick**, **Backfill & publish**, **Match Selected
+cut**, and **Publish canonical Rev N**) via the append-only
+`game_diary_highlight_publications` layer without mutating raw `transcripts`
+rows. Pinned Studio snapshots (`projectionVersion <= 10`) ignore later Diary
+Room publications; fresh/reloaded `projectionVersion: 11` Studio sources and the
+public replay viewer immediately adopt the latest published revision. Existing
+Studio bundles and MP4s do not auto-update and must be re-prepared and re-encoded
+to adopt updates to `DiaryRoomStage`, `diary.jpg`, or newly published Diary Room
+revisions.

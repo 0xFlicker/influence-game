@@ -1029,7 +1029,7 @@ describe("GameRunner durable logical turns", () => {
 
     await expectAborted(runner.run());
 
-    expect(store.plannedActions).toEqual(["bootstrap-roster", "introduction"]);
+    expect(store.plannedActions).toEqual(["bootstrap-roster", "introduction", "house-diary-highlights"]);
     expect(agents.every((agent) => agent.introductionCalls === 1)).toBe(true);
     expect(
       runner.transcriptLog
@@ -1037,8 +1037,8 @@ describe("GameRunner durable logical turns", () => {
         .map((entry) => entry.from),
     ).toEqual(["Alpha", "Beta", "Gamma"]);
     const introductionDraft = store.committedDrafts.find((draft) =>
-      draft.nextExecution.cursor.kind === "phase_enter"
-      && draft.nextExecution.cursor.actor === "lobby"
+      draft.nextExecution.cursor.kind === "diary_highlights"
+      && draft.nextExecution.cursor.nextActor === "lobby"
     );
     expect(introductionDraft).toBeDefined();
     const publicationTimes = introductionDraft!.publications.map((publication) => publication.availableAt);
@@ -1542,10 +1542,15 @@ describe("GameRunner durable logical turns", () => {
     expect(setupAgents.reduce((sum, agent) => sum + agent.openingCalls, 0)).toBe(2);
     expect(setupAgents.reduce((sum, agent) => sum + agent.diaryCalls, 0)).toBe(5);
     const openingDraft = store.committedDrafts.find((draft) =>
+      draft.nextExecution.cursor.kind === "diary_highlights"
+      && draft.nextExecution.cursor.nextActor === "judgment_jury_questions"
+    );
+    expect(openingDraft?.transcriptEntries.some((entry) => entry.scope === "diary")).toBe(true);
+    const curationDraft = store.committedDrafts.find((draft) =>
       draft.nextExecution.cursor.kind === "phase_enter"
       && draft.nextExecution.cursor.actor === "judgment_jury_questions"
     );
-    expect(openingDraft?.transcriptEntries.some((entry) => entry.scope === "diary")).toBe(true);
+    expect(curationDraft?.transcriptEntries.some((entry) => Boolean(entry.dialogueContext?.diaryHighlight))).toBe(true);
 
     const questionAgents = endgameAgents(ids);
     const questionRunner = new GameRunner(questionAgents, config, undefined, {

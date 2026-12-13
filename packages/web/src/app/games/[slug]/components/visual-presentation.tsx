@@ -26,6 +26,7 @@ import type { SafetyBounceSceneBeat } from "./safety-bounce-scene-model";
 import { WinnerScene, type WinnerSceneBeat } from "./winner-scene";
 import { PortraitRoom } from "./portrait-room";
 import { AllianceIntroductionStage } from "./alliance-introduction-stage";
+import { DiaryRoomStage } from "./diary-room-stage";
 import { soloPresentationDurationMs, SOLO_EXIT_MS } from "./solo-presentation-timing";
 import { visualSpeechDurationMs, VISUAL_SPEECH_FADE_MS } from "@influence/engine/visual-speech";
 import { VotePresentation } from "./vote-presentation";
@@ -35,6 +36,24 @@ import type { FormatPresentationRosterPlayer } from "./types";
 /** Constructed from accepted dialogue or structured ballot facts at their reveal cue. */
 export type VisualPresentationBeat =
   | {kind:"alliance-introduction"; allianceName:string; participants:FormatPresentationRosterPlayer[]; text:string}
+  | {
+      kind: "diary-highlight";
+      highlightId: string;
+      role: "question" | "answer";
+      isJuror?: boolean;
+      player: {
+        headRectangle?: import("@influence/engine/character-portrait").HeadRectangle;
+        fullBodyReferenceUrl?: string | null;
+        id: string;
+        name: string;
+        avatarUrl?: string | null;
+        persona: string;
+        personaKey?: string | null;
+        items?: readonly string[];
+      };
+      scene?: AcceptedVisualScene | null;
+      speech: VisualSpeech;
+    }
   | {kind:"house-result"; result: VisualPresentationBeat; text:string}
   | {kind:"canonical-result"; headline:string; detail:string; players:FormatPresentationRosterPlayer[]}
   | {kind:"format-result"; cue:FormatPresentationCue; roster:SafetyChainBeat["roster"]}
@@ -59,6 +78,7 @@ export type VisualPresentationBeat =
 export function presentationBeatOwnsBackdrop(beat: VisualPresentationBeat, currentStateEntry = false): boolean {
   switch (beat.kind) {
     case "alliance-introduction":
+    case "diary-highlight":
     case "canonical-result":
     case "elimination-result":
     case "two-names-decision":
@@ -92,7 +112,7 @@ export function VisualPresentation({ director, retainTail = true, ...props }: Om
   const onSceneReadyChange = useCallback((ready: boolean) => {
     if (cueKey) director.setReady(cueKey, ready);
   }, [director, cueKey]);
-  const waitsForMedia = props.beat.kind === "scene" || props.beat.kind === "portrait" || props.beat.kind === "portrait-room" && props.beat.participants.length > 0 && props.beat.participants.every(player => player.fullBodyReferenceUrl);
+  const waitsForMedia = props.beat.kind === "scene" || props.beat.kind === "portrait" || props.beat.kind === "diary-highlight" || props.beat.kind === "portrait-room" && props.beat.participants.length > 0 && props.beat.participants.every(player => player.fullBodyReferenceUrl);
   useLayoutEffect(() => {
     if (!waitsForMedia) onSceneReadyChange(true);
     return () => onSceneReadyChange(true);
@@ -140,7 +160,7 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   const {beat, rooms, retainedScene, roster} = useMemo(() => publicMediaDeliveryView({beat:sourceBeat, rooms:sourceRooms, retainedScene:sourceRetainedScene, roster:sourceRoster}, publicDelivery), [sourceBeat, sourceRooms, sourceRetainedScene, sourceRoster, publicDelivery]);
   const [pinnedRoom, setPinnedRoom] = useState<VisualRoomId | null>(null);
   // Older runs without a final tableau still leave a readable last frame.
-  const tailTime = beat.kind === "portrait" ? soloPresentationDurationMs(beat.speech.text) - SOLO_EXIT_MS - 1
+  const tailTime = beat.kind === "portrait" || beat.kind === "diary-highlight" ? soloPresentationDurationMs(beat.speech.text) - SOLO_EXIT_MS - 1
     : beat.kind === "house" ? (beat.text === null ? 2000 : visualSpeechDurationMs(beat.text)) - VISUAL_SPEECH_FADE_MS - 1 : elapsedMs;
   const clockElapsedMs = holdAtTail ? Math.min(elapsedMs, tailTime) : elapsedMs;
   const readingElapsedMs = holdAtTail ? Math.min(readingTime, tailTime) : readingTime;
@@ -149,6 +169,8 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   let content;
   if (beat.kind === "alliance-introduction") {
     content = <AllianceIntroductionStage {...beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} />;
+  } else if (beat.kind === "diary-highlight") {
+    content = <DiaryRoomStage beat={beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} speechPresentation={speechPresentation} navigationRevision={navigationRevision} onReadyChange={onSceneReadyChange} />;
   } else if (beat.kind === "house-result") {
     const empower = naturalHouseMessages && beat.result.kind === "format-result" && isCompactEmpowerResult(beat.result.cue) ? beat.result : null;
     const result = empower
@@ -232,5 +254,8 @@ function TwoNamesDecision({beat, elapsedMs, currentStateEntry, reducedMotion, co
 
 /** Natural House copy lives with its scenery/result, including when audio is present. */
 export function hasInlineHouseMessage(beat: VisualPresentationBeat | null | undefined): boolean {
-  return beat?.kind === "alliance-introduction" || beat?.kind === "house-result" || beat?.kind === "house" && beat.text !== null;
+  return beat?.kind === "alliance-introduction"
+    || (beat?.kind === "diary-highlight" && beat.role === "question")
+    || beat?.kind === "house-result"
+    || beat?.kind === "house" && beat.text !== null;
 }

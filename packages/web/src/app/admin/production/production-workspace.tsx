@@ -1,5 +1,6 @@
 "use client";
 import { HouseCutsPanel } from "./house-cuts-panel";
+import { DiaryCurationPanel } from "./diary-curation-panel";
 import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import {RenderJobsPanel} from "./render-jobs-panel";
 import { AudioGenerationPanel } from "./audio-generation-panel";
@@ -43,11 +44,11 @@ import "../../games/episodes.css";
 
 
 const initialSettings: ProductionPresentationSettings = {width: 1280, height: 720, fps: 30, reducedMotion: false, music: true, volume: .3, profile: parseTimingProfile()};
-const panelTitles = {presentation:"Presentation",recordings:"Local recordings",export:"Export selected cut",cut:"Selected cut rule",scene:"Scene versions & production",tools:"Workspace",navigation:"The House navigation",source:"Source settings",keyboard:"Keyboard hints",episode:"Episode presentation",trailer:"Trailer & poster",recovery:"Game production and recovery",cuts:"House Cuts"};
+const panelTitles = {presentation:"Presentation",recordings:"Local recordings",export:"Export selected cut",cut:"Selected cut rule",diary:"Diary Room",scene:"Scene versions & production",tools:"Workspace",navigation:"The House navigation",source:"Source settings",keyboard:"Keyboard hints",episode:"Episode presentation",trailer:"Trailer & poster",recovery:"Game production and recovery",cuts:"House Cuts"};
 const gamePanels = ["episode","trailer","recovery","cuts"] as const;
 type GamePanel = typeof gamePanels[number];
 type GamePanelContent = Record<GamePanel,ReactNode>;
-const toolPanels = ["presentation","recordings","source","keyboard","scene",...gamePanels,"tools"] as const;
+const toolPanels = ["presentation","recordings","source","keyboard","diary","scene",...gamePanels,"tools"] as const;
 const toolLabels = {...panelTitles,recordings:"Recordings",scene:"Scene versions…"};
 const characterPreference = "house.studio.character-shortcuts.v1";
 function message(error: unknown) {return error instanceof Error ? error.message : "Production request failed";}
@@ -296,6 +297,13 @@ function MomentWorkspace({game, audience, thinking, review, readScopeGeneration,
       if (alive.current) {setRefreshed({scope,source:result}); setNotice("Published visuals refreshed at the same accepted source boundary.");}
     } catch (error) {if (alive.current) setNotice(message(error));} finally {if (alive.current) setRefreshing(false);}
   }
+  async function reloadCanonicalSource(reason: string) {
+    preview.current?.pauseAndRetainAnchor(); setRefreshing(true); setNotice(null);
+    try {
+      const result = await loadProductionStudioSource((url, signal) => session.read(url, signal), {gameId: game.id, gameKind: game.gameKind, audience, thinking: sourceThinking, signal: AbortSignal.timeout(120_000)});
+      if (alive.current) {setRefreshed({scope,source:result}); setCutConflict(false); setCutNeedsReview(true); setNotice(reason);}
+    } catch (error) {if (alive.current) setNotice(message(error));} finally {if (alive.current) setRefreshing(false);}
+  }
   async function freeze(retryExact = false) {
     if (!retryExact && (!loaded || !selectedIds.length || selectionError || cutConflict || cutNeedsReview || reviewPending || !base)) return;
     if (retryExact && selectionOperation?.phase !== "unknown") return;
@@ -368,8 +376,8 @@ function MomentWorkspace({game, audience, thinking, review, readScopeGeneration,
       setSpeechImport({id: crypto.randomUUID(), value}); setNotice(`${value.bindings.size} local recording references imported. Recordings stay in this browser until you order a cloud render. Keep the same manifest and files for local export.`);
     } catch (error) {if (!request.signal.aborted && alive.current) setNotice(message(error));} finally {if (!request.signal.aborted && alive.current) setImporting(false);}
   }
-  const header = <header className={styles.commandBar}>{identity}<div className={styles.commands}><div className={styles.segmented}><button {...studioShortcutProps("source",characterShortcuts)} aria-pressed={view === "source"} onClick={() => changeView("source")}>Source</button><button {...studioShortcutProps("cut",characterShortcuts)} aria-pressed={view === "cut"} onClick={() => changeView("cut")}>Selected cut</button></div><button aria-label="Cut rules" title={recipeSummary(selection)} disabled={!loaded} onClick={() => openPanel("cut")}><span className={styles.cutRulesPrefix}>Cut </span>rules</button><button onClick={() => openPanel(loaded ? "presentation" : "source")}>Tools</button><button {...studioShortcutProps("export",characterShortcuts)} disabled={!loaded} className={styles.primary} onClick={() => openPanel("export")}>Export…</button><button aria-label="The House navigation" title="The House navigation" onClick={() => openPanel("navigation")}>☰</button></div></header>;
-  const sidebar = panel && toolPanels.some(key => key === panel) ? <nav className={styles.dialogSidebar} aria-label="Studio tools">{toolPanels.filter(key => !gamePanels.some(gamePanel => gamePanel === key) || gameContent[key as GamePanel]).map(key => <button key={key} aria-current={key === panel ? "page" : undefined} disabled={!loaded && (key === "presentation" || key === "recordings")} onClick={() => openPanel(key)}>{toolLabels[key]}</button>)}</nav> : undefined;
+  const header = <header className={styles.commandBar}>{identity}<div className={styles.commands}><div className={styles.segmented}><button {...studioShortcutProps("source",characterShortcuts)} aria-pressed={view === "source"} onClick={() => changeView("source")}>Source</button><button {...studioShortcutProps("cut",characterShortcuts)} aria-pressed={view === "cut"} onClick={() => changeView("cut")}>Selected cut</button></div><button aria-label="Cut rules" title={recipeSummary(selection)} disabled={!loaded} onClick={() => openPanel("cut")}><span className={styles.cutRulesPrefix}>Cut </span>rules</button>{game.gameKind === "influence" && <button onClick={() => openPanel("diary")}>Diary Room</button>}<button onClick={() => openPanel(loaded ? "presentation" : "source")}>Tools</button><button {...studioShortcutProps("export",characterShortcuts)} disabled={!loaded} className={styles.primary} onClick={() => openPanel("export")}>Export…</button><button aria-label="The House navigation" title="The House navigation" onClick={() => openPanel("navigation")}>☰</button></div></header>;
+  const sidebar = panel && toolPanels.some(key => key === panel) ? <nav className={styles.dialogSidebar} aria-label="Studio tools">{toolPanels.filter(key => (key !== "diary" || game.gameKind === "influence") && (!gamePanels.some(gamePanel => gamePanel === key) || gameContent[key as GamePanel])).map(key => <button key={key} aria-current={key === panel ? "page" : undefined} disabled={!loaded && (key === "presentation" || key === "recordings")} onClick={() => openPanel(key)}>{toolLabels[key]}</button>)}</nav> : undefined;
   const tools = <><p className={styles.dialogIntro}>Resize the workspace without changing movie geometry or presentation settings.</p><button onClick={() => {localStorage.removeItem("house.studio.moments-width"); setLayoutReset(value => value + 1); setNotice("Workspace layout reset. Export geometry is unchanged.");}}>Reset layout</button></>;
   const hints = <StudioShortcutHints characters={characterShortcuts} onCharactersChange={setCharacterPreference} />;
   const ratio = settings.width === settings.height ? "1:1" : settings.width < settings.height ? "9:16" : "16:9";
@@ -423,6 +431,7 @@ function MomentWorkspace({game, audience, thinking, review, readScopeGeneration,
         {cloudOperation && <button disabled={cloudBusy} onClick={()=>void orderCloud(true)}>Resume exact render order</button>}
         <button disabled={cloudBusy||!!cloudOperation||view!=="cut"||!base||!selectedIds.length||!!selectionError||cutConflict||cutNeedsReview||reviewPending||game.status!=="completed"||selectionOperation?.phase==="submitting"||selectionOperation?.phase==="unknown"} onClick={()=>void orderCloud()}>{cloudBusy?"Ordering render…":"Render video"}</button>
       </>}
+      {panel === "diary" && game.gameKind === "influence" && <DiaryCurationPanel gameId={game.id} gameStatus={game.status} loadedSource={loaded ?? null} selectedCutMomentIds={stableSelectedIds} onSeekMoment={momentId => {if (view === "cut" && !stableSelectedIds.includes(momentId)) changeView("source"); seekMoment(momentId); setPanel(null);}} onPublished={next => reloadCanonicalSource(`Published Diary Room Rev ${next.revision} (${next.liveCount} live). Reloaded canonical Studio source.`)} />}
       {panel === "scene" && <><ProductionSceneInspector game={game} source={loaded ?? undefined} audience={audience} contextSceneId={contextSceneId} onOpenGameTools={() => openPanel("recovery")} /><div className={styles.actions}><button disabled={!loaded || refreshing} onClick={() => void refreshPublished()}>Refresh published visuals</button></div><p className={styles.dialogIntro}>Publishing and gameplay resume are separate. Refresh explicitly to use published visuals at the same source boundary.</p></>}
       {gamePanels.some(key => key === panel) && (gameContent[panel as GamePanel] ?? <p>These tools are unavailable with your current permissions.</p>)}
       {refreshing && <p role="status">Refreshing the pinned source snapshot…</p>}{notice && <p role="status" className={styles.status}>{notice}</p>}

@@ -19,10 +19,12 @@ export const INFLUENCE_ROOMS = {
   ],
   empower: "/visual/influence/rooms-v1/empower.jpg",
   council: "/visual/influence/rooms-v1/council.jpg",
+  diary: "/visual/influence/rooms-v1/diary.jpg",
 } as const;
 
 /** Select from structured room/ballot identity, never the displayed caption or speech. */
 export function influenceRoomBackground(beat: VisualPresentationBeat, ledger?: VoteLedgerState | null): string | undefined {
+  if (beat.kind === "diary-highlight") return INFLUENCE_ROOMS.diary;
   if (beat.kind === "two-names-decision" || beat.kind === "nominee-selection" || beat.kind === "safety-chain") return INFLUENCE_ROOMS.council;
   if (beat.kind === "portrait-room") {
     return beat.roomNumber === null ? INFLUENCE_ROOMS.lobby
@@ -34,7 +36,7 @@ export function influenceRoomBackground(beat: VisualPresentationBeat, ledger?: V
   if (beat.purpose === "Ballot") return (beat.ballotPurpose ?? ledger?.current.choice) === "empower"
     ? INFLUENCE_ROOMS.empower : INFLUENCE_ROOMS.council;
   switch (beat.purpose) {
-    case "Diary": return INFLUENCE_ROOMS.mingle[4];
+    case "Diary": return INFLUENCE_ROOMS.diary;
     case "Retrospective": return INFLUENCE_ROOMS.lobby;
     case "Conversation": return INFLUENCE_ROOMS.lobby;
     case "Night decision": return INFLUENCE_ROOMS.council;

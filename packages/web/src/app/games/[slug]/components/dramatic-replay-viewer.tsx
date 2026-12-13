@@ -594,7 +594,7 @@ function DramaticReplayTheater({
   const isTwoNamesPresentation = formatCue?.after.activeFormatId === "two_names";
   const isEmpowerPresentation = formatCue?.kind === "empowered_tally" || formatCue?.kind === "empowered_tie";
   const usesFullHeightContent = Boolean(openingCue) || expanded || isEmpowerPresentation || Boolean(formatCue) || visual.beat !== null;
-  const isSoloPresentation = visual.beat?.kind === "portrait" || visual.beat?.kind === "nominee-selection";
+  const isSoloPresentation = visual.beat?.kind === "portrait" || visual.beat?.kind === "diary-highlight" || visual.beat?.kind === "nominee-selection";
   const isHousePresentation = visual.beat?.kind === "house" && (visual.beat.text !== null || Boolean(visual.beat.backgroundUrl));
   useEffect(() => {
     if (!scene || !onPlaybackStateChange) return;
@@ -945,7 +945,7 @@ function DramaticReplayTheater({
 
         </div>
         </WatchThinking>}
-        {voice.houseNarrationAvailable && !(visual?.beat?.kind === "alliance-introduction" || visual?.beat?.kind === "house-result" || visual?.beat?.kind === "house" && visual.beat.text !== null) && <WatchPageContext.Provider value={director}><WatchClock director={director}>{() => <HouseNarration readable text={currentMessage?.text ?? ""} window={voice.getHouseNarration()} bottom={expanded ? 140 : 16} />}</WatchClock></WatchPageContext.Provider>}
+        {voice.houseNarrationAvailable && !(visual?.beat?.kind === "alliance-introduction" || (visual?.beat?.kind === "diary-highlight" && visual.beat.role === "question") || visual?.beat?.kind === "house-result" || visual?.beat?.kind === "house" && visual.beat.text !== null) && <WatchPageContext.Provider value={director}><WatchClock director={director}>{() => <HouseNarration readable text={currentMessage?.text ?? ""} window={voice.getHouseNarration()} bottom={expanded ? 140 : 16} />}</WatchClock></WatchPageContext.Provider>}
         {live && isPlaying && directorSnapshot.waitingAtTail && activeCue && <WatchBuffering />}
       </div>
 

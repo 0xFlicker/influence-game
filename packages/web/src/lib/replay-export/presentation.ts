@@ -44,6 +44,7 @@ export function thinkingPicture(cue: ExportCue, actorId = cue.speech?.speakerId)
   const beat = picture.beat;
   const rosterActor = picture.roster.find(player => player.id === actorId);
   const actor = beat?.kind === "portrait" && beat.player.id === actorId ? beat.player
+    : beat?.kind === "diary-highlight" && beat.player.id === actorId ? beat.player
     : beat?.kind === "portrait-room" ? beat.participants.find(player => player.id === actorId) ?? rosterActor : rosterActor;
   if (!actor) throw new Error(`Thinking actor is absent from source roster: ${actorId}`);
   const backgroundUrl = beat ? influenceRoomBackground(beat,picture.ledger) : undefined;
@@ -53,7 +54,8 @@ export function thinkingPicture(cue: ExportCue, actorId = cue.speech?.speakerId)
         roster:beat.roster.map(player => ({id:player.id,name:player.name,persona:player.persona,personaKey:player.personaKey,
           avatarUrl:player.avatarUrl,status:player.status,shielded:player.shielded,fullBodyReferenceUrl:player.fullBodyReferenceUrl,headRectangle:player.headRectangle}))},
     }),
-    scene:beat?.kind === "scene" ? picture.rooms.find(scene => scene.id === beat.sceneId) ?? null : null,
+    scene:beat?.kind === "scene" ? picture.rooms.find(scene => scene.id === beat.sceneId) ?? null
+      : beat?.kind === "diary-highlight" ? beat.scene ?? null : null,
     ...(beat?.kind === "scene" && beat.roomLabel && {sceneRoomLabel:beat.roomLabel}),
     ...(beat?.kind === "portrait-room" && {room:{number:beat.roomNumber,label:beat.roomLabel,players:beat.participants,backgroundUrl,floorPerspective:true,paginateLargeCast:beat.paginateLargeCast}})};
 }

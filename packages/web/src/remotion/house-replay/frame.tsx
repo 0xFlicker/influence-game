@@ -51,7 +51,9 @@ function sceneFor(cue?: ExportCue) {
   const beat = picture.kind === "influence" ? picture.beat : null;
   return beat?.kind === "scene"
     ? ((picture.kind === "influence" ? picture.rooms : []).find((room) => room.id === beat.sceneId) ?? null)
-    : null;
+    : beat?.kind === "diary-highlight"
+      ? beat.scene ?? null
+      : null;
 }
 /** All URL-bearing data is local to the verified bundle before Chromium starts. */
 function localize<T>(value: T): T {
@@ -226,7 +228,7 @@ export function ReplayFrame({
                   />
                 </FitPresentation>
               ) : null}
-              {picture.kind !== "werewolf" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={cue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
+              {picture.kind !== "werewolf" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.beat?.kind === "diary-highlight" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={cue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
             </div>
           </div>
         </SampledStageProvider>

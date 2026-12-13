@@ -19,6 +19,10 @@ import { readGameExecutionHeads } from "./game-turn-commit.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { readViewerMedia } from "./visual-media-viewer.js";
 import { readInfluenceVisualPause } from "./visual-policy.js";
+import {
+  applyDiaryHighlightPublicationToTranscriptRows,
+  readLatestDiaryHighlightPublication,
+} from "./diary-highlight-publications.js";
 
 type SourceDB = Pick<DrizzleDB, "select">;
 export class InfluenceProductionSourceError extends Error {}
@@ -32,7 +36,7 @@ export interface InfluenceProductionSnapshot {
   gameId: string;
   gameKind: "influence";
   audience: "public";
-  projectionVersion: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+  projectionVersion: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11;
   throughEventSequence: number;
   throughTurnSequence: number | null;
   transcriptPrefix: { maxId: number; maxEntrySequence: number };
@@ -62,7 +66,7 @@ export function decodeInfluenceProductionSnapshot(value: unknown): InfluenceProd
   if (!value || typeof value !== "object" || Array.isArray(value)) return fail();
   const row = value as Record<string, unknown>;
   if (Object.keys(row).sort().join() !== "acceptedCutoff,acceptedSourceHash,audience,gameId,gameKind,mediaReferences,projectionVersion,publicationCutoff,sourceHash,throughEventSequence,throughTurnSequence,transcriptPrefix"
-    || row.gameKind !== "influence" || row.audience !== "public" || (row.projectionVersion !== 3 && row.projectionVersion !== 4 && row.projectionVersion !== 5 && row.projectionVersion !== 6 && row.projectionVersion !== 7 && row.projectionVersion !== 8 && row.projectionVersion !== 9 && row.projectionVersion !== 10)
+    || row.gameKind !== "influence" || row.audience !== "public" || (row.projectionVersion !== 3 && row.projectionVersion !== 4 && row.projectionVersion !== 5 && row.projectionVersion !== 6 && row.projectionVersion !== 7 && row.projectionVersion !== 8 && row.projectionVersion !== 9 && row.projectionVersion !== 10 && row.projectionVersion !== 11)
     || typeof row.gameId !== "string" || !row.gameId || row.gameId.length > 200
     || !Number.isSafeInteger(row.throughEventSequence) || Number(row.throughEventSequence) < 0
     || row.throughTurnSequence !== null && (!Number.isSafeInteger(row.throughTurnSequence) || Number(row.throughTurnSequence) < 0)
@@ -85,7 +89,7 @@ export function decodeInfluenceProductionSnapshot(value: unknown): InfluenceProd
   if ([portraits, bodies, heads].some(map => Object.keys(map).length > 256)
     || [...Object.values(portraits), ...Object.values(bodies)].some(url => !reference(url))
     || Object.values(heads).some(head => !validHeadRectangle(head as HeadRectangle))) return fail();
-  return { gameId: row.gameId, gameKind: "influence", audience: "public", projectionVersion: row.projectionVersion as 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10,
+  return { gameId: row.gameId, gameKind: "influence", audience: "public", projectionVersion: row.projectionVersion as 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11,
     throughEventSequence: Number(row.throughEventSequence), throughTurnSequence: row.throughTurnSequence === null ? null : Number(row.throughTurnSequence),
     transcriptPrefix: { maxId: Number(bound.maxId), maxEntrySequence: Number(bound.maxEntrySequence) },
     acceptedCutoff: row.acceptedCutoff, acceptedSourceHash: row.acceptedSourceHash,
@@ -213,13 +217,21 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
     }),
   }; });
   if (frames.length !== throughEventSequence) throw new InfluenceProductionSourceError("Influence source has an incomplete accepted prefix");
+  const includeDiaryHighlightPublication = !supplied || supplied.projectionVersion >= 11;
+  const diaryHighlightPublication = includeDiaryHighlightPublication
+    ? await readLatestDiaryHighlightPublication(db, game.id, acceptedCutoff)
+    : null;
+  const playerNameById = new Map([...frozen.entries()].map(([id, seat]) => [id, seat.player.name]));
+  const effectiveRows = diaryHighlightPublication
+    ? applyDiaryHighlightPublicationToTranscriptRows(selectedRows, diaryHighlightPublication, playerNameById)
+    : selectedRows;
   const historicalResults: Awaited<ReturnType<typeof readHistoricalHouseResults>> = !supplied || supplied.projectionVersion >= 6
-    ? await readHistoricalHouseResults(db,game.id,selectedRows.filter(row=>!row.safeContext?.houseResult),history.events.map(event=>event.envelope)) : new Map();
-  const allianceEvents = selectedRows.some(row => row.safeContext?.sessionId && !row.safeContext.allianceName)
+    ? await readHistoricalHouseResults(db,game.id,effectiveRows.filter(row=>!row.safeContext?.houseResult),history.events.map(event=>event.envelope)) : new Map();
+  const allianceEvents = effectiveRows.some(row => row.safeContext?.sessionId && !row.safeContext.allianceName)
     ? history.events.map(event => event.envelope) : [];
   const includeAlliancePresentation = !supplied || supplied.projectionVersion >= 8;
   const formalSpeech = indexFormalSpeech([...acceptedEnvelopes.values()]);
-  const messages = selectedRows.map(row => {
+  const messages = effectiveRows.map(row => {
     if (!Object.values(Phase).includes(row.phase as Phase)) throw new InfluenceProductionSourceError("Unknown accepted transcript phase");
     const anonymous = row.safeContext?.anonymous === true;
     const fromPlayerId = anonymous ? null : row.fromPlayerId;
@@ -231,6 +243,7 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
       entrySequence: row.entrySequence ?? undefined, dialogueKind: row.dialogueKind,
       ...(includeAlliancePresentation && { allianceIntroduction: row.safeContext?.allianceIntroduction,
         allianceSession: allianceSessionPresentation(row.safeContext, allianceEvents, row.firstDurableEventSequence ?? undefined) }),
+      ...(row.safeContext?.diaryHighlight && { diaryHighlight: row.safeContext.diaryHighlight }),
       firstDurableEventSequence: row.firstDurableEventSequence, speakerPlayerId: anonymous ? null : row.speakerPlayerId,
       anonymous, presentationPurpose: row.safeContext?.presentationPurpose, acceptedBallot: row.safeContext?.acceptedBallot, houseResult: row.safeContext?.houseResult ?? historicalResults.get(row.id),
         decisionSpeech: row.safeContext?.decisionSpeech,
@@ -264,7 +277,7 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
   for (const row of cognition) {
     if (!row.eventSequence || !row.actorId || typeof row.payload.thinking !== "string" || !row.payload.thinking.trim()) continue;
     if (!frozen.has(row.actorId)) throw new InfluenceProductionSourceError("Accepted thinking actor has no frozen game identity");
-    const dialogue = row.decisionId ? selectedRows.findIndex(message => message.safeContext?.decisionId === row.decisionId) : -1;
+    const dialogue = row.decisionId ? effectiveRows.findIndex(message => message.safeContext?.decisionId === row.decisionId) : -1;
     if (dialogue >= 0) {
       // Exact modern response provenance joins one thought to its speech row; no heuristic prose/actor aggregation.
       const message = messages[dialogue]!, speaker = message.speakerPlayerId ?? message.fromPlayerId;
@@ -334,7 +347,7 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
     // Preserve historical pinned source hashes: an absent version already means v1.
     ...(config.empowerRevoteVersion === undefined ? {} : { empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion) }),
     formatManifest: resolveFormatManifest(config.formatManifest ?? LEGACY_FORMAT_MANIFEST) };
-  const acceptedBoundary = { gameId: game.id, gameKind: "influence" as const, audience: "public" as const, projectionVersion: supplied?.projectionVersion ?? 10 as const,
+  const acceptedBoundary = { gameId: game.id, gameKind: "influence" as const, audience: "public" as const, projectionVersion: supplied?.projectionVersion ?? 11 as const,
     throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff };
   const acceptedSourceHash = sha256StableJson({ acceptedBoundary, game: { ...exportGame, status: undefined }, messages, frames, acceptedThoughts, catalog });
   if (supplied && supplied.acceptedSourceHash !== acceptedSourceHash) throw new InfluenceProductionSourceError("Pinned Influence accepted source changed; reload the source explicitly");

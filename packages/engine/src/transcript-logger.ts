@@ -431,14 +431,48 @@ export class TranscriptLogger {
     this.pushDialogueEntry(entry);
   }
 
+  logDiaryHighlight(input: {
+    round?: number;
+    highlight: import("./diary-highlight-presentation").DiaryHighlightPresentation;
+    text: string;
+    thinking?: string;
+    reasoningContext?: string;
+  }): void {
+    const isAnswer = input.highlight.role === "answer";
+    const from = isAnswer ? this.gameState.getPlayerName(input.highlight.playerId) : "House";
+    const speakerPlayerId = isAnswer ? input.highlight.playerId : null;
+    const entry: TranscriptEntry = {
+      round: input.round ?? this.gameState.round,
+      phase: Phase.DIARY_ROOM,
+      timestamp: Date.now(),
+      from,
+      scope: "system",
+      text: input.text,
+      speakerPlayerId,
+      entrySequence: this.nextDialogueSequence(),
+      dialogueKind: "system_announcement",
+      audiencePlayerIds: [],
+      dialogueContext: {
+        version: 1,
+        diaryHighlight: { ...input.highlight },
+      },
+      ...(isAnswer && input.thinking && { thinking: input.thinking }),
+      ...(isAnswer && input.reasoningContext && { reasoningContext: input.reasoningContext }),
+    };
+    this.pushDialogueEntry(entry);
+  }
+
   logDiary(
     from: string,
     text: string,
     thinking?: string,
     reasoningContext?: string,
     recipientPlayerId?: string,
+    speakerPlayerIdOverride?: UUID | null,
   ): void {
-    const speakerPlayerId = resolvePlayerIdByName(this.gameState, from);
+    const speakerPlayerId = speakerPlayerIdOverride !== undefined
+      ? speakerPlayerIdOverride
+      : resolvePlayerIdByName(this.gameState, from);
     const entry: TranscriptEntry = {
       round: this.gameState.round,
       phase: Phase.DIARY_ROOM,

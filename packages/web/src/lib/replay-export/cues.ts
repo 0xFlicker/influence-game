@@ -282,7 +282,9 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
         }),
         ...(message?.scope === "huddle" && message.allianceSession && {huddleSessionId:message.allianceSession.sessionId}),
       },
-      label: `Round ${cue.round} · ${message?.allianceIntroduction?.allianceName ?? message?.allianceSession?.allianceName ?? (cue.phase === "FORMAT_MINGLE" ? "Mingle" : cue.phase)}`,
+      label: message?.diaryHighlight
+        ? `Round ${cue.round} · Diary Room · ${game.players.find(player => player.id === message.diaryHighlight!.playerId)?.name ?? "Player"} (${message.diaryHighlight.role === "question" ? "Question" : "Answer"})`
+        : `Round ${cue.round} · ${message?.allianceIntroduction?.allianceName ?? message?.allianceSession?.allianceName ?? (cue.phase === "FORMAT_MINGLE" ? "Mingle" : cue.phase)}`,
       speech:
         message?.dialogueKind === "house_summary"
           ? {

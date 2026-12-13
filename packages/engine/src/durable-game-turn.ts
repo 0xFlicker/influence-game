@@ -212,6 +212,15 @@ export type GameExecutionCursorV1 =
   | { version: 1; kind: "format"; progress: FormatProgressV1 }
   | { version: 1; kind: "two_names"; progress: TwoNamesProgressV1 }
   | { version: 1; kind: "diary"; progress: DiaryProgressV1 }
+  | {
+      version: 1;
+      kind: "diary_highlights";
+      precedingPhase: Phase;
+      round: number;
+      stage: "curate" | "emit";
+      remaining: string[];
+      nextActor: RuntimeActorCoordinate;
+    }
   | { version: 1; kind: "rules"; operation: RulesOperationV1 }
   | { version: 1; kind: "house"; operation: HouseOperationV1 }
   | { version: 1; kind: "terminal"; stage: "commit_game" };
@@ -679,6 +688,22 @@ function validateCursor(value: unknown): string[] {
     case "diary":
       if (!exactRecord(value, ["version", "kind", "progress"])) return ["diary cursor fields are not exact"];
       errors.push(...validateDiaryProgress(value.progress));
+      break;
+    case "diary_highlights":
+      if (!exactRecord(value, ["version", "kind", "precedingPhase", "round", "stage", "remaining", "nextActor"])) {
+        return ["diary_highlights cursor fields are not exact"];
+      }
+      if (typeof value.precedingPhase !== "string" || !PHASES.has(value.precedingPhase)) {
+        errors.push("diary_highlights precedingPhase is invalid");
+      }
+      requireNonNegativeInteger(value.round, "diary_highlights round", errors);
+      if (value.stage !== "curate" && value.stage !== "emit") {
+        errors.push("diary_highlights stage is invalid");
+      }
+      validateBoundedUniqueStrings(value.remaining, "diary_highlights remaining", errors);
+      if (typeof value.nextActor !== "string" || !RUNTIME_ACTORS.has(value.nextActor)) {
+        errors.push("diary_highlights nextActor is invalid");
+      }
       break;
     case "rules":
       if (!exactRecord(value, ["version", "kind", "operation"])) return ["rules cursor fields are not exact"];

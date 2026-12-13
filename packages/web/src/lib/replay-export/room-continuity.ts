@@ -19,11 +19,19 @@ export function exportPreviousSpeaker(current: ExportCue, previous?: ExportCue):
   return previous?.picture.kind === "thinking" ? previous.picture.actor.id : previous?.speech?.speakerId ?? null;
 }
 
-/** Only the thought's own response continues its established portrait. */
+/** Only the thought's own response or paired Diary Q→A continues its established portrait. */
 export function exportContinuedActor(current: ExportCue, previous?: ExportCue): string | null {
+  if (
+    previous?.picture.kind === "influence" && previous.picture.beat?.kind === "diary-highlight"
+    && current.picture.kind === "influence" && current.picture.beat?.kind === "diary-highlight"
+    && previous.picture.beat.highlightId === current.picture.beat.highlightId
+    && previous.picture.beat.player.id === current.picture.beat.player.id
+  ) {
+    return current.picture.beat.player.id;
+  }
   if (previous?.picture.kind !== "thinking" || current.picture.kind === "thinking"
     || JSON.stringify(current.source) !== JSON.stringify(previous.source)) return null;
   const actorId = current.picture.kind === "werewolf" ? current.picture.cue.ballot?.current.voterId ?? current.speech?.speakerId
-    : current.picture.kind === "influence" && current.picture.beat?.kind === "portrait" ? current.picture.beat.player.id : current.speech?.speakerId;
+    : current.picture.kind === "influence" && (current.picture.beat?.kind === "portrait" || current.picture.beat?.kind === "diary-highlight") ? current.picture.beat.player.id : current.speech?.speakerId;
   return actorId === previous.picture.actor.id ? actorId : null;
 }

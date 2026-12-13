@@ -27,6 +27,7 @@ function isMingleDialogue(message: TranscriptEntry) {
 
 /** Reserve solo staging from committed transcript metadata, never image load timing. */
 export function isSoloTranscript(message: TranscriptEntry): boolean {
+  if (message.diaryHighlight) return true;
   return Boolean(!message.anonymous && (message.decisionSpeech || message.acceptedBallot || ((message.speakerPlayerId || message.fromPlayerId)
     && (message.phase === "RETROSPECTIVE" || message.presentationPurpose === "farewell" || message.phase === "INTRODUCTION" || message.scope === "diary" || (!message.visualScene && message.phase !== "LOBBY" && !isMingleDialogue(message))))));
 }
@@ -201,6 +202,42 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
         if (!player) throw new Error("Alliance introduction member is missing from the frozen roster");
         return { ...player, avatarUrl: data.portraits[id] ?? player.avatarUrl };
       }), text: message.text } };
+  }
+  if (message.diaryHighlight) {
+    const highlight = message.diaryHighlight;
+    const player = players.find(entry => entry.id === highlight.playerId);
+    if (player) {
+      const binding = message.entrySequence !== undefined ? data.bindings?.[message.entrySequence] : undefined;
+      const diarySceneRow = (binding ? data.scenes.find(scene => scene.id === binding) : undefined)
+        ?? data.scenes.find(scene => scene.roomId === "diary"
+          && scene.participantIds.length === 1 && scene.participantIds[0] === player.id);
+      const diaryScene: AcceptedVisualScene | null = diarySceneRow
+        ? { ...diarySceneRow, annotatedImageUrl: "" }
+        : null;
+      const isAnswer = highlight.role === "answer";
+      return {
+        rooms,
+        beat: {
+          kind: "diary-highlight",
+          highlightId: highlight.highlightId,
+          role: highlight.role,
+          ...(highlight.isJuror ? { isJuror: true } : {}),
+          player: {
+            ...player,
+            avatarUrl: data.portraits[player.id] ?? player.avatarUrl,
+            fullBodyReferenceUrl: data.fullBodies?.[player.id],
+            headRectangle: data.fullBodyHeads?.[player.id],
+          },
+          scene: diaryScene,
+          speech: {
+            id: cue?.key ?? String(message.id),
+            playerId: isAnswer ? player.id : null,
+            speaker: isAnswer ? player.name : "The House",
+            text: message.text,
+          },
+        },
+      };
+    }
   }
   const speakerToken = message.anonymous ? null : message.speakerPlayerId ?? message.fromPlayerId;
   const speaker = resolveTranscriptPlayer(speakerToken, players);
