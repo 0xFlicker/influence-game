@@ -27,7 +27,11 @@ export type ReplaySource =
       windows: WerewolfWatchWindow[];
       thoughts: WerewolfThinking["entries"];
     };
-export type ReadReplayJson = <T>(path: string) => Promise<T>;
+export interface ReadReplayJsonInit {
+  method?: "GET" | "POST";
+  body?: unknown;
+}
+export type ReadReplayJson = <T>(path: string, init?: ReadReplayJsonInit) => Promise<T>;
 
 /** Defense in depth on the serialized boundary; terminal public cast roles remain allowed. */
 export function assertMysteryWindow(window: WerewolfWatchWindow) {

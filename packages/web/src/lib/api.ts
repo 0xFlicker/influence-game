@@ -477,7 +477,8 @@ async function unmeasuredApiFetch<T>(
   const canRetryDatabaseWake =
     method === "GET"
     || method === "HEAD"
-    || (method === "PATCH" && path === "/api/profile");
+    || (method === "PATCH" && path === "/api/profile")
+    || (method === "POST" && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(path));
 
   let res!: Response;
   let retriedAfterRefresh = false;

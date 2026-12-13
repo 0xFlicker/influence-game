@@ -5,15 +5,16 @@ import {assembleProductionCatalog} from "@influence/engine/production-moments";
 import {buildWerewolfProductionSources} from "@influence/engine/production-moments/werewolf-source";
 import {buildInfluenceProductionSources} from "@influence/engine/production-moments/influence-source";
 import {loadProductionReplaySource} from "./production-source";
-import type {ReadReplayJson} from "./source";
+import type {ReadReplayJson,ReadReplayJsonInit} from "./source";
 import {assertMysteryWindow} from "./source";
 import {buildExportCues} from "./cues";
 import {compilePresentation} from "./presentation";
 import {bindWerewolfProductionPresentation} from "./production-presentation";
 import {parseTimingProfile} from "./timing";
 
-function reader(values:unknown[],paths:string[]=[]):ReadReplayJson {
-  return async <T>(path:string) => {paths.push(path);if (!values.length) throw new Error("Unexpected source read");return values.shift() as T;};
+type RecordedRequest = {path:string;init?:ReadReplayJsonInit};
+function reader(values:unknown[],requests:RecordedRequest[]=[]):ReadReplayJson {
+  return async <T>(path:string,init?:ReadReplayJsonInit) => {requests.push({path,init});if (!values.length) throw new Error("Unexpected source read");return values.shift() as T;};
 }
 async function wolfPages() {
   const gameId="paged-production",audience="mystery" as const,events=await werewolfResultsFixture("village",gameId);
@@ -30,20 +31,21 @@ async function wolfPages() {
   return {pages,input:{gameId,gameKind:"werewolf" as const,audience,thinking:false}};
 }
 test("Mystery refuses private thinking before any source read",async()=>{
-  const paths:string[]=[];
-  await expect(loadProductionReplaySource(reader([],paths),{gameId:"g",gameKind:"werewolf",audience:"mystery",thinking:true})).rejects.toThrow("Mystery");
-  expect(paths).toEqual([]);
+  const requests:RecordedRequest[]=[];
+  await expect(loadProductionReplaySource(reader([],requests),{gameId:"g",gameKind:"werewolf",audience:"mystery",thinking:true})).rejects.toThrow("Mystery");
+  expect(requests).toEqual([]);
 });
 test("bounded Werewolf pages assemble complete safe source before selection",async()=>{
-  const {pages,input}=await wolfPages(),paths:string[]=[];
+  const {pages,input}=await wolfPages(),requests:RecordedRequest[]=[];
   expect(pages.length).toBeGreaterThan(1);
-  const loaded=await loadProductionReplaySource(reader(structuredClone(pages),paths),input);
+  const loaded=await loadProductionReplaySource(reader(structuredClone(pages),requests),input);
   expect(loaded.source.kind).toBe("werewolf");
   if(loaded.source.kind!=="werewolf") throw new Error("Werewolf source expected");
   loaded.source.windows.forEach(assertMysteryWindow);
   expect(loaded.source.windows.flatMap(page=>page.moments)).toHaveLength(loaded.snapshot.throughCursor!);
-  expect(paths.slice(1).every(path=>new URL(path,"http://local").searchParams.has("snapshot"))).toBe(true);
-  expect(paths.every(path=>new URL(path,"http://local").searchParams.get("limit")==="64")).toBe(true);
+  expect(requests.every(req=>req.path===`/api/admin/production/games/${input.gameId}/source` && req.init?.method==="POST")).toBe(true);
+  expect(requests.slice(1).every(req=>Boolean((req.init?.body as Record<string,unknown>)?.snapshot))).toBe(true);
+  expect(requests.every(req=>(req.init?.body as Record<string,unknown>)?.limit===64)).toBe(true);
   const moments=await bindWerewolfProductionPresentation({source:loaded.source,catalog:loaded.catalog,provenance:loaded.provenance,thoughts:loaded.thoughts});
   const result=loaded.catalog.moments.find(moment=>moment.kind==="result")!;
   const compiled=compilePresentation({source:moments,selectedIds:[result.id],profile:parseTimingProfile({ending:{holdMs:0}}),fps:30,assets:{},music:false});
@@ -60,17 +62,24 @@ test("gaps, truncated tails and changing source hashes fail before compilation",
   const tail=structuredClone(pages);tail[0]!.nextCursor=null;
   await expect(loadProductionReplaySource(reader(tail),input)).rejects.toThrow("incomplete");
 });
-test("Influence independently exhausted paging lanes do not reload old frames or lose scene bindings",async()=>{
-  const gameId="g",messages=[1,2].map(id=>({id,gameId,round:1,phase:"INTRODUCTION",scope:"public",fromPlayerId:"a",text:`Speech ${id}`,timestamp:id}));
+test("Influence independently exhausted paging lanes send large snapshots via POST body without exceeding URL limits",async()=>{
+  const gameId="dce54153-a7f2-465d-9f8b-b47f1880e5d2",messages=[1,2].map(id=>({id,gameId,round:1,phase:"INTRODUCTION",scope:"public",fromPlayerId:"a",text:`Speech ${id}`,timestamp:id}));
   const catalog=assembleProductionCatalog({gameId,gameKind:"influence",audience:"public",sources:buildInfluenceProductionSources({gameId,gameKernel:"classic",transcripts:messages,frames:[]})});
-  const snapshot={gameId,gameKind:"influence",audience:"public",throughEventSequence:2,publicationCutoff:"2026-10-09T00:00:00.000Z",sourceHash:`sha256:${"a".repeat(64)}`};
+  // Simulate a large cast and 150 scenes whose serialized snapshot exceeds CloudFront's 8 KiB URL cap.
+  const sceneIds=Array.from({length:150},(_,i)=>`00000000-0000-4000-8000-${String(i).padStart(12,"0")}`);
+  const portraits=Object.fromEntries(Array.from({length:12},(_,i)=>[`player-${i}`,`/api/admin/production/games/${gameId}/visual/artifacts/11111111-1111-4111-8111-${String(i).padStart(12,"0")}`]));
+  const snapshot={gameId,gameKind:"influence" as const,audience:"public" as const,throughEventSequence:2,publicationCutoff:"2026-10-09T00:00:00.000Z",mediaReferences:{portraits,fullBodies:portraits,fullBodyHeads:{},sceneIds},sourceHash:`sha256:${"a".repeat(64)}`};
+  expect(encodeURIComponent(JSON.stringify(snapshot)).length).toBeGreaterThan(8192);
   // This adapter test owns pagination only; canonical frame projection is proved by source services.
   const base={snapshot,status:"completed",game:{id:gameId,slug:gameId,status:"completed",players:[]},acceptedThoughts:[],annotations:[],totalFrames:2,totalMessages:2,totalMoments:catalog.moments.length,totalThoughts:0,totalScenes:2,nextSequence:null,nextThoughtOffset:null};
   const pages=[{...base,messages:[messages[0]],frames:[{sequence:1},{sequence:2}],catalog:{...catalog,moments:catalog.moments.slice(0,2)},visual:{enabled:true,status:null,portraits:{},scenes:[{id:"scene-1"}],bindings:{first:"scene-1"},publicationSnapshot:{}},nextMessageOffset:1,nextCatalogOffset:2,nextVisualOffset:1},
     {...base,messages:[messages[1]],frames:[],catalog:{...catalog,moments:catalog.moments.slice(2)},visual:{enabled:true,status:null,portraits:{},scenes:[{id:"scene-2"}],bindings:{second:"scene-2"},publicationSnapshot:{}},nextMessageOffset:null,nextCatalogOffset:null,nextVisualOffset:null}];
-  const paths:string[]=[],loaded=await loadProductionReplaySource(reader(pages,paths),{gameId,gameKind:"influence",audience:"public",thinking:false});
-  const next=new URL(paths[1]!,"http://local").searchParams;
-  expect(next.get("afterSequence")).toBe("2");expect(next.get("offset")).toBe("1");expect(next.get("catalogOffset")).toBe("2");expect(next.get("visualOffset")).toBe("1");
+  const requests:RecordedRequest[]=[],loaded=await loadProductionReplaySource(reader(pages,requests),{gameId,gameKind:"influence",audience:"public",thinking:false});
+  expect(requests).toHaveLength(2);
+  expect(requests.every(req=>req.path===`/api/admin/production/games/${gameId}/source` && req.path.length<128 && !req.path.includes("?") && req.init?.method==="POST")).toBe(true);
+  const next=requests[1]!.init?.body as Record<string,unknown>;
+  expect(next.afterSequence).toBe(2);expect(next.offset).toBe(1);expect(next.catalogOffset).toBe(2);expect(next.visualOffset).toBe(1);
+  expect(next.snapshot).toEqual(snapshot);
   expect(loaded.catalog.moments).toEqual(catalog.moments);
   if(loaded.source.kind!=="influence") throw new Error("Influence source expected");
   expect(loaded.source.messages).toHaveLength(2);expect(loaded.source.frames).toHaveLength(2);
