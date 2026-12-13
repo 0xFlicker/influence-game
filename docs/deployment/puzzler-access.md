@@ -42,7 +42,15 @@ The API image builds the workbench, preview CLI, trusted browser renderer and [a
 | `./house scenes` and `./house preview` | Render sample scenes with the House renderer at a chosen width, height and page using a numbered sample cast. |
 | `./house submit` | Recheck the opening and write the editable source draft. The host accepts only `/workspace/outputs/draft.json` from this turn and supplies the frozen commission, test suite and dependency lock itself. |
 
-The server assigns **p1 through pN** in seating order. Model decisions, recipients, gameplay, fixtures, inventories and results use these IDs directly. Select agent profiles and models in order. The match API accepts only `agentProfileId` and `model` on a seat. In a source archive, update any literal fixture IDs to the same convention before packing. The package receives the actual roster on initialization.
+The server assigns **p1 through pN** in seating order. Model decisions, recipients, gameplay, fixtures, inventories and results use these IDs directly. The match API accepts only `agentProfileId` and `model` on a seat. In a source archive, update any literal fixture IDs to the same convention before packing. The package receives the actual roster on initialization.
+
+### Cast and models
+
+Use **Choose agents** to search your published profiles by name, role or preferred model. Select portraits in seat order, then **Apply cast**. To replace someone, open **Edit cast**, remove them and select another agent. The new agent fills the open seat without inheriting the previous agent’s model override.
+
+**Default model** starts with the first eligible model in the House contestant defaults. If none are available, choose a default once for any agents who need it. **Use agent preferences** starts on. Each agent uses their saved model when available, otherwise the match default. Turn it off for a common model. A manual seat override takes priority in either mode. Search by name or catalog ID and press Enter to select. **Reset** clears an override for this match. These controls leave saved profiles unchanged.
+
+Review the model shown for each agent before starting. Puzzler freezes one model per seat. Retrying an unchanged request after a lost response reuses the original choices even if the defaults have changed.
 
 ### Spending and time
 
@@ -56,7 +64,7 @@ A live match also has a 60-minute execution window starting at launch, including
 
 1. Sign in to the [staging library](https://staging.thehouse.game/admin/puzzler) once the candidate has deployed. Use a permitted House account with a distinct eligible profile for each seat. Verify the environment and signed-out denial before spending.
 2. Choose **Create game** and give it your own idea. A useful first test has two or three seats, a decision with hidden information and a reveal. Inspect the build and independent checks. A generated candidate already passed those checks. For a ZIP import, use **Check rules** on the installed candidate first. Checking a package runs its sealed cases and creates no game.
-3. Choose **Set up playtest**. Pick a profile and a configured model per seat. Models can repeat. The first trial uses the checked outcome. Optionally enter a model budget and choose **Start playtest**.
+3. Choose **Set up playtest**, then **Choose agents**. Apply the cast and review the resolved models. The first trial uses the checked outcome. Optionally enter a model budget and choose **Start playtest**.
 4. Open **Watch accepted play**. Use **Refresh accepted play** to catch up during a match. **Recorded matches** offers Watch, results and resume for an interrupted run. Keep the staging game ID, completion status, cost and Watch URL. Confirm that the same URL gives a signed-out browser no access.
 5. Review the first successful model playtest under the current check. The library identifies it by completion time, requiring accepted model decisions and a complete result under the checked commission. **Release game version** is available on that recording. This authorizes additional operator games within the installation. Public visibility stays unchanged.
 
