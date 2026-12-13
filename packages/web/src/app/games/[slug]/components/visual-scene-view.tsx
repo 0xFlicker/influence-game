@@ -169,8 +169,9 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
   const faceFrame = fallback ? fallbackFrame : {left:framing.left + framing.width * face.x, top:framing.top + framing.height * face.y,
     width:framing.width * (face.width || .1),height:framing.height * (face.height || .12)};
   const compactThought = fitShortThought && size.width < 640 && size.width >= available && available < 340;
+  const layeredThinking = Boolean(composition?.floor);
   const focus = thinkingFocus(size.width, available, faceFrame, thinkingReady ? thought?.focus ?? 0 : 0, fallback, reducedMotion,
-    !fallback && (faceFrame.left + faceFrame.width / 2) > size.width * .5 ? "right" : "left", Boolean(composition) || compactThought);
+    !fallback && (faceFrame.left + faceFrame.width / 2) > size.width * .5 ? "right" : "left", Boolean(composition) || compactThought, layeredThinking);
   // Panoramic rooms keep speech cleanly above the speaker's head (clear of top room/format labels),
   // falling back beside the head on ultra-short embeds so characters stay realistically scaled.
   const panoramicTopMargin = available >= 340 ? 36 : 24;
@@ -266,7 +267,7 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
     return <RoomBackdrop source={layer.url} viewport={size} panRatio={panRatio} panOverscan={1} naturalRatio={backdropNaturalRatio} />;
   };
   return <section ref={frameRef} aria-label="Current room" data-fit-cast={composition?.fitCast || undefined} data-panoramic-room={composition?.panoramic || undefined} data-ensemble={composition?.ensemble || undefined} data-thinking-shot={Boolean(thought) || undefined} data-panel-treatment={treatment} data-scene-loading={!imageKnown || undefined} data-panel-transition={transitioning || undefined} className="relative min-h-0 w-full flex-1 overflow-hidden">
-    <div data-thinking-camera className="absolute inset-0" style={focus.mediaStyle}>
+    <div data-thinking-camera className="absolute inset-0" style={layeredThinking ? focus.backgroundStyle : focus.mediaStyle}>
     {layers.filter(layer => layer.url).map(layer => <div key={layer.url} data-backdrop-layer className="pointer-events-none absolute inset-0" style={{ opacity: layer.opacity }}>
       {composition?.floor ? renderFloorBackdrop(layer) : <StageBackdrop source={layer.url} frame={layer.frame} panelTreatment={layer.panelTreatment} {...sceneBackdropSources(layer.url, layer.shots)} />}
     </div>)}
@@ -275,6 +276,7 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
       setLoaded({ url: scene.imageUrl, width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
     }} />}
     {!composition?.floor && <SceneImage layers={layers} failedUrl={failedUrl} />}
+    <div data-thinking-foreground className="pointer-events-none absolute inset-0" style={layeredThinking ? focus.relativeForegroundStyle : undefined}>
     {composition && imageKnown && layers.map(layer => <div key={layer.url} data-composed-cast className="pointer-events-none absolute inset-0" style={{opacity:layer.opacity}}>
       {/* eslint-disable-next-line @next/next/no-img-element -- frozen transparent characters share the scene camera */}
       {composition.cast.map(player => <img key={player.id} data-room-player={player.id} data-active-speaker={player.id === focusedPlayerId} data-head-x={(player.head.x*composition.width-player.frame.left)/Math.max(1,player.frame.width)} data-head-y={(player.head.y*composition.height-player.frame.top)/Math.max(1,player.frame.height)} data-head-width={player.head.width*composition.width/Math.max(1,player.frame.width)} data-head-height={player.head.height*composition.height/Math.max(1,player.frame.height)} src={player.source} alt={player.name}
@@ -305,6 +307,7 @@ export function VisualSceneView({ scene: roomScene, composition, previousFocusPl
     {/* eslint-disable-next-line @next/next/no-img-element -- frozen speaker portrait when scene head geometry is unavailable */}
     {thinkingReady && thought && fallback && portraitActor && <img alt={portraitActor.name} src={resolveAgentAvatarUrl(portraitActor.avatarUrl,portraitActor.persona,portraitActor.name,portraitActor.personaKey)}
       className="absolute rounded-full object-cover" style={{...fallbackFrame,opacity:thought.focus}} />}
+    </div>
     </div>
     {!thought && speech && imageKnown && !transitioning && opacity > 0 && <div data-speech-bubble className="absolute z-10 flex flex-col rounded-2xl border-2 border-white/60 bg-black/90 px-4 py-3 text-white shadow-xl"
       style={{ opacity, width: bubble.width, height: bubble.height, left: bubble.left, top: bubble.top, padding:speechFit.padding }}>

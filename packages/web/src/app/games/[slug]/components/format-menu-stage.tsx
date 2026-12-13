@@ -178,6 +178,7 @@ export function FormatMenuStage({
     true,
     false,
     0,
+    "side-by-side",
   );
 
   // Smooth single-character glide from prior Empowered tally beat (never cross-dissolve the same player).
@@ -372,42 +373,44 @@ export function FormatMenuStage({
       aria-label={selectedFormatId ? `Format selected: ${selectedMetadata?.displayName ?? selectedFormatId}` : "House format offer"}
       className="relative min-h-0 w-full flex-1 overflow-hidden bg-black text-white"
     >
-      <div data-thinking-camera className="absolute inset-0" style={focus.mediaStyle}>
+      <div data-thinking-camera className="absolute inset-0" style={focus.backgroundStyle}>
         {backgroundUrl !== null && <RoomBackdrop source={backgroundUrl ?? INFLUENCE_ROOMS.council} resilient />}
-        {/* eslint-disable-next-line @next/next/no-img-element -- match-frozen full-body character artwork */}
-        <img
-          data-solo-portrait
-          data-format-menu-fullbody={useFullBody ? "" : undefined}
-          key={source}
-          src={source}
-          alt={player.name}
-          onLoad={(event) => {
-            setLoaded({
-              source,
-              width: event.currentTarget.naturalWidth,
-              height: event.currentTarget.naturalHeight,
-            });
-          }}
-          onError={(event) =>
-            void characterImageError(
-              event,
-              () => {
-                if (source === resolveAgentAvatarUrl(null, player.persona ?? "", player.name, player.personaKey)) {
-                  setMissing(source);
-                  return;
-                }
-                setFailedImages((previous) => new Set(previous).add(source));
-              },
-              () => setMissing(source),
-            )
-          }
-          className={`absolute max-w-none ${
-            useFullBody
-              ? `object-contain ${backdropStyles.featheredBody} drop-shadow-[0_12px_12px_rgba(0,0,0,0.5)]`
-              : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"
-          }`}
-          style={{ ...characterFrame, opacity: rawImageOpacity }}
-        />
+        <div data-thinking-foreground className="absolute inset-0" style={focus.relativeForegroundStyle}>
+          {/* eslint-disable-next-line @next/next/no-img-element -- match-frozen full-body character artwork */}
+          <img
+            data-solo-portrait
+            data-format-menu-fullbody={useFullBody ? "" : undefined}
+            key={source}
+            src={source}
+            alt={player.name}
+            onLoad={(event) => {
+              setLoaded({
+                source,
+                width: event.currentTarget.naturalWidth,
+                height: event.currentTarget.naturalHeight,
+              });
+            }}
+            onError={(event) =>
+              void characterImageError(
+                event,
+                () => {
+                  if (source === resolveAgentAvatarUrl(null, player.persona ?? "", player.name, player.personaKey)) {
+                    setMissing(source);
+                    return;
+                  }
+                  setFailedImages((previous) => new Set(previous).add(source));
+                },
+                () => setMissing(source),
+              )
+            }
+            className={`absolute max-w-none ${
+              useFullBody
+                ? `object-contain ${backdropStyles.featheredBody} drop-shadow-[0_12px_12px_rgba(0,0,0,0.5)]`
+                : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"
+            }`}
+            style={{ ...characterFrame, opacity: rawImageOpacity }}
+          />
+        </div>
       </div>
 
       {/* Outgoing Empowered tally UI fading out cleanly while the single player glides into place */}

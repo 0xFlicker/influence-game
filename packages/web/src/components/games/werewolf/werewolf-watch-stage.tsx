@@ -35,8 +35,8 @@ const ignoreReadiness = () => {};
 type Neighbors = {previousCue?: WerewolfWatchCue; previousScene?: AcceptedVisualScene | null; nextCue?: WerewolfWatchCue; hideHouseCaption?: boolean};
 
 /** Shared result/caption geometry for the viewer, Studio and offline frames. */
-export function WerewolfHouseLayout({cue, previousCue, previousScene = null, elapsed, readingElapsed = elapsed, holding = false, paused = false, reduced = false, narration, logoUrl, children}: {
-  cue:WerewolfWatchCue; previousCue?:WerewolfWatchCue; previousScene?:AcceptedVisualScene | null; elapsed:number; readingElapsed?:number; holding?:boolean; paused?:boolean; reduced?:boolean;
+export function WerewolfHouseLayout({cue, previousCue, previousScene = null, elapsed, readingElapsed = elapsed, holding = false, outgoingDissolve = false, paused = false, reduced = false, narration, logoUrl, children}: {
+  cue:WerewolfWatchCue; previousCue?:WerewolfWatchCue; previousScene?:AcceptedVisualScene | null; elapsed:number; readingElapsed?:number; holding?:boolean; outgoingDissolve?:boolean; paused?:boolean; reduced?:boolean;
   narration?:NarrationWindow | null; logoUrl?:string; children:ReactNode;
 }) {
   const thought = useSceneThinking();
@@ -53,18 +53,18 @@ export function WerewolfHouseLayout({cue, previousCue, previousScene = null, ela
       <HouseResultLayout grounded={grounded} text={moment.text} logoUrl={logoUrl} elapsedMs={Math.max(0, readingElapsed - (cue.transformation?.durationMs ?? 0))}
         progress={narration ? narration.elapsedMs / narration.durationMs : undefined} progressDurationMs={narration?.durationMs}>{children}</HouseResultLayout></>
     : <>{children}</>;
+  if (outgoingDissolve) return currentNode;
   const canDissolve = !thought && shouldCrossDissolveWerewolf(previousCue, cue);
   const dissolveProgress = canDissolve ? stageDissolveProgress(elapsed, paused, reduced) : 1;
-  if (canDissolve && dissolveProgress < 1 && previousCue) {
-    const outgoingElapsed = Math.max(0, previousCue.baseDurationMs - 1);
-    const outgoingNode = <SceneThinkingProvider thought={null}>
-      <WerewolfHouseLayout cue={previousCue} elapsed={outgoingElapsed} readingElapsed={outgoingElapsed} holding paused reduced logoUrl={logoUrl}>
-        <WerewolfContentFrame compactResults hideHouseCaption cue={previousCue} scene={previousScene} elapsed={outgoingElapsed} readingElapsed={outgoingElapsed} paused reduced />
+  const outgoingElapsed = previousCue ? Math.max(0, previousCue.baseDurationMs - 1) : 0;
+  const outgoingNode = canDissolve && dissolveProgress < 1 && previousCue ? (
+    <SceneThinkingProvider thought={null}>
+      <WerewolfHouseLayout cue={previousCue} elapsed={outgoingElapsed} readingElapsed={outgoingElapsed} holding outgoingDissolve paused reduced logoUrl={logoUrl}>
+        <WerewolfContentFrame compactResults hideHouseCaption outgoingDissolve cue={previousCue} scene={previousScene} elapsed={outgoingElapsed} readingElapsed={outgoingElapsed} paused reduced />
       </WerewolfHouseLayout>
-    </SceneThinkingProvider>;
-    return <StageCrossDissolve progress={dissolveProgress} outgoing={outgoingNode} incoming={currentNode} />;
-  }
-  return currentNode;
+    </SceneThinkingProvider>
+  ) : null;
+  return <StageCrossDissolve progress={dissolveProgress} outgoing={outgoingNode} incoming={currentNode} />;
 }
 
 export function WerewolfWatchStage({cue, scene, elapsed, reduced, director, holding, preparing = false, error = null, status, contextLabel, navigationRevision = 0, previousCue, previousScene = null, nextCue, houseNarration, hideHouseCaption}: Neighbors & {houseNarration?: NarrationWindow | null; cue: WerewolfWatchCue | null; scene: AcceptedVisualScene | null; elapsed: number; reduced: boolean; director: Pick<PresentationDirector<WerewolfWatchCue>, "manualAdvance" | "setReady" | "getSpeechElapsedBaseMs" | "getSnapshot">; holding: boolean; preparing?: boolean; error?: string | null; status?: string; contextLabel?: string; navigationRevision?: number}) {
@@ -116,8 +116,8 @@ function SceneContent({cue, moment, scene, elapsed, freezeReading, reduced, dire
 }
 
 /** Content only: browser readiness and export preparation own loading independently. */
-export function WerewolfContentFrame({compactResults = false, cue: sourceCue, scene: sourceScene, elapsed, reduced, navigationRevision = 0, timedOut = false, readingElapsed: readingTime = elapsed, paused = false, onReady, previousCue: sourcePreviousCue, nextCue: sourceNextCue, hideHouseCaption}: Neighbors & {
-  compactResults?:boolean; cue: WerewolfWatchCue; scene: AcceptedVisualScene | null; elapsed: number; reduced: boolean;
+export function WerewolfContentFrame({compactResults = false, outgoingDissolve = false, cue: sourceCue, scene: sourceScene, elapsed, reduced, navigationRevision = 0, timedOut = false, readingElapsed: readingTime = elapsed, paused = false, onReady, previousCue: sourcePreviousCue, nextCue: sourceNextCue, hideHouseCaption}: Neighbors & {
+  compactResults?:boolean; outgoingDissolve?:boolean; cue: WerewolfWatchCue; scene: AcceptedVisualScene | null; elapsed: number; reduced: boolean;
   navigationRevision?: number; timedOut?: boolean; readingElapsed?: number; paused?: boolean; onReady?: (ready: boolean) => void;
 }) {
   const publicDelivery = usePublicMediaDelivery();
@@ -158,10 +158,10 @@ export function WerewolfContentFrame({compactResults = false, cue: sourceCue, sc
   if (cue.ballot && beat) return <VotePresentation backgroundUrl={backgroundUrl} beat={beat} ledger={cue.ballot}
     roster={cue.moment.snapshot.players.map(p => ({id:p.id, name:p.name, persona:"", avatarUrl:p.avatarUrl ?? undefined}))}
     elapsedMs={sceneElapsed} readingElapsedMs={readingElapsed} reducedMotion={reduced}
-    paused={paused} staticSpeech={cue.moment.entry.kind !== "ballot"} silent={cue.moment.entry.kind === "ballot" ? !moment.spoken : cue.ballot.current.targetId === null} onImageReady={() => onReady?.(true)} />;
+    paused={paused} staticSpeech={cue.moment.entry.kind !== "ballot"} silent={outgoingDissolve || (cue.moment.entry.kind === "ballot" ? !moment.spoken : cue.ballot.current.targetId === null)} onImageReady={() => onReady?.(true)} />;
   return <>
-    {visual ? <VisualSceneView paused={paused} navigationRevision={navigationRevision} scene={scene} focusPlayerId={moment.actor?.id} fitShortThought={Boolean(cue.transformation)} speech={moment.spoken && moment.actor ? {id: cue.key, playerId: moment.actor.id, speaker: moment.speaker, text: moment.text, portrait: {avatarUrl: moment.actor.avatarUrl, persona: "", personaKey: moment.actor.personaKey}} : null} elapsedMs={sceneElapsed} readingElapsedMs={readingElapsed} reducedMotion={reduced} onReadyChange={onReady} /> : room ? <PortraitRoom navigationRevision={navigationRevision} paused={paused} onReadyChange={onReady} previousSpeakerId={previousRoomSpeakerId} floorPerspective backgroundUrl={backgroundUrl} beat={room} elapsedMs={sceneElapsed} readingElapsedMs={readingElapsed} reducedMotion={reduced} controlsInset={0} speechPresentation="scene" onImageReady={() => onReady?.(true)} /> : beat ? <WerewolfSoloShot cue={cue} previousCue={previousCue} nextCue={nextCue} backgroundUrl={backgroundUrl} beat={beat} elapsedMs={sceneElapsed} readingElapsedMs={readingElapsed}
-      paused={paused} compactSideBySide={moment.pack} speechPresentation={moment.retrospective || cue.nightDecision ? "solo" : "scene"} reducedMotion={reduced} hideSpeech={!moment.spoken || moment.house} onImageReady={() => onReady?.(true)} /> : <RoomBackdrop source={backgroundUrl} />}
+    {visual ? <VisualSceneView paused={paused} navigationRevision={navigationRevision} scene={scene} focusPlayerId={moment.actor?.id} fitShortThought={Boolean(cue.transformation)} speech={!outgoingDissolve && moment.spoken && moment.actor ? {id: cue.key, playerId: moment.actor.id, speaker: moment.speaker, text: moment.text, portrait: {avatarUrl: moment.actor.avatarUrl, persona: "", personaKey: moment.actor.personaKey}} : null} elapsedMs={sceneElapsed} readingElapsedMs={readingElapsed} reducedMotion={reduced} onReadyChange={onReady} /> : room ? <PortraitRoom navigationRevision={navigationRevision} paused={paused} onReadyChange={onReady} previousSpeakerId={previousRoomSpeakerId} floorPerspective backgroundUrl={backgroundUrl} beat={room} elapsedMs={sceneElapsed} readingElapsedMs={readingElapsed} reducedMotion={reduced} controlsInset={0} speechPresentation="scene" hideSpeech={outgoingDissolve} onImageReady={() => onReady?.(true)} /> : beat ? <WerewolfSoloShot cue={cue} previousCue={previousCue} nextCue={nextCue} backgroundUrl={backgroundUrl} beat={beat} elapsedMs={sceneElapsed} readingElapsedMs={readingElapsed}
+      paused={paused} compactSideBySide={moment.pack} speechPresentation={moment.retrospective || cue.nightDecision ? "solo" : "scene"} reducedMotion={reduced} hideSpeech={outgoingDissolve || !moment.spoken || moment.house} onImageReady={() => onReady?.(true)} /> : <RoomBackdrop source={backgroundUrl} />}
     {moment.house && !hideHouseCaption && !cue.ballot && <HouseNarration centered={werewolfHouseCentered(cue)} text={moment.text} window={{elapsedMs: sceneElapsed, durationMs: Math.max(cue.baseDurationMs, sceneElapsed + 1)}} />}
     {!moment.spoken && !moment.house && <div className="absolute inset-x-4 top-1/2 -translate-y-1/2 mx-auto h-[60%] max-w-xl text-center">
       <HouseMessage text={[moment.text,...moment.details].join("\n")} elapsedMs={sceneElapsed} />
