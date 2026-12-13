@@ -80,10 +80,28 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
   const schedules = replayHuddleSchedules(events.events.map(event => event.envelope));
   const stagedHuddles = new Set<string>();
   const stagedDiaryPlayers = new Set<string>();
+  const usedDiaryBoundaries = new Set(
+    scenes.filter((scene) => scene.roomId === "diary").map((scene) => scene.boundarySequence),
+  );
+  const finalState = events.events.length
+    ? GameState.fromCanonicalEvents(events.events.map((event) => event.envelope))
+    : null;
+  const rosterIds = finalState ? finalState.getAllPlayers().map((player) => player.id) : [];
+  let fallbackDiarySlot = 0;
+  const allocateDiaryBoundary = (playerId: string, preferred?: number): number => {
+    if (preferred !== undefined && !usedDiaryBoundaries.has(preferred)) {
+      usedDiaryBoundaries.add(preferred);
+      return preferred;
+    }
+    const seatIndex = rosterIds.indexOf(playerId);
+    let boundary = seatIndex >= 0 ? -(seatIndex + 1) : -1000 - ++fallbackDiarySlot;
+    while (usedDiaryBoundaries.has(boundary)) boundary -= 1;
+    usedDiaryBoundaries.add(boundary);
+    return boundary;
+  };
   const prior = new Map<VisualRoomId, string>();
   let unsupported = 0;
   if (diaryPublication) {
-    const finalState = events.events.length ? GameState.fromCanonicalEvents(events.events.map((event) => event.envelope)) : null;
     for (const entry of diaryPublication.entries) {
       const playerId = entry.playerId;
       if (stagedDiaryPlayers.has(playerId)) continue;
@@ -91,7 +109,7 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
       const existing = scenes.find((scene) => scene.roomId === "diary"
         && scene.plan.cast.length === 1 && scene.plan.cast[0]!.id === playerId);
       const playerName = existing?.plan.cast[0]?.name ?? finalState?.getPlayerName(playerId) ?? playerId;
-      const boundarySequence = existing?.boundarySequence ?? 0;
+      const boundarySequence = existing?.boundarySequence ?? allocateDiaryBoundary(playerId);
       const data = candidate(gameId, {
         sceneId: existing?.id ?? null,
         roomId: "diary",
@@ -116,7 +134,7 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
       const prefix = events.events.filter((event) => event.sequence <= row.baseEvents).map((event) => event.envelope);
       const state = prefix.length ? GameState.fromCanonicalEvents(prefix) : null;
       const playerName = existing?.plan.cast[0]?.name ?? state?.getPlayerName(playerId) ?? playerId;
-      const boundarySequence = existing?.boundarySequence ?? row.turn;
+      const boundarySequence = existing?.boundarySequence ?? allocateDiaryBoundary(playerId, row.turn);
       const data = candidate(gameId, {
         sceneId: existing?.id ?? null,
         roomId: "diary",

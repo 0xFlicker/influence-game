@@ -33,6 +33,7 @@ import {
 import { createProductionStudioRoutes } from "../routes/production-studio.js";
 import { createGameRoutes } from "../routes/games.js";
 import { buildInfluenceProductionSourceSnapshot } from "../services/influence-production-source.js";
+import { readReplayVisualSceneCatalog } from "../services/visual-replay-production.js";
 import { appendGameEvents, hashCanonicalEvent } from "../services/game-events.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 
@@ -868,4 +869,118 @@ test("extractDiaryExchangesFromTranscriptRows resolves historical juror labels w
     answerText: "Lyra owned every move she made.",
     thinking: "Reward clean strategy.",
   });
+});
+
+test("readReplayVisualSceneCatalog allocates distinct stable boundaries for multiple backfilled diary players", async () => {
+  await db.update(schema.games).set({ status: "completed", config: JSON.stringify({ visualMode: true }) }).where(eq(schema.games.id, "diary-vis"));
+  await db.insert(schema.users).values({ id: "producer-multi", displayName: "Producer" });
+  await grantTestAuthority(db, "producer-multi", [], "producer");
+
+  await db.insert(schema.gamePlayers).values([
+    { id: "p1", gameId: "diary-vis", agentConfig: "{}", persona: JSON.stringify({ name: "Atlas", personaKey: "strategic" }) },
+    { id: "p2", gameId: "diary-vis", agentConfig: "{}", persona: JSON.stringify({ name: "Lyra", personaKey: "observer" }) },
+  ]);
+
+  const rosterState = new GameState([
+    { id: "p1", name: "Atlas" },
+    { id: "p2", name: "Lyra" },
+  ], { gameId: "diary-vis" });
+  const canonicalEvents = [...rosterState.getCanonicalEvents()];
+  await appendGameEvents(db, { gameId: "diary-vis", ownerEpoch, events: canonicalEvents });
+  const lastEvent = canonicalEvents.at(-1)!;
+  const eventHash = hashCanonicalEvent(lastEvent);
+  await db.update(schema.gameExecutionStates).set({
+    eventHeadSequence: lastEvent.sequence,
+    eventHeadHash: eventHash,
+    dialogueHeadSequence: 0,
+    committedTurnSequence: 1,
+    status: "terminal",
+    executionCursor: { version: 1, kind: "terminal", stage: "commit_game" },
+  }).where(eq(schema.gameExecutionStates.gameId, "diary-vis"));
+
+  const intent: GameTurnIntentV1 = {
+    version: 1,
+    gameId: "diary-vis",
+    turnId: "turn:diary-vis:multi-backfill",
+    turnSequence: 1,
+    seed: "seed:diary-vis:multi-backfill",
+    baseHeads: { version: 1, eventSequence: lastEvent.sequence, eventHash, dialogueSequence: 0, publicationSequence: 0, turnSequence: 0 },
+    branch: { version: 1, kind: "engine", action: "diary_room" },
+    actorIds: ["p1", "p2"],
+    targetIds: [],
+    handles: [],
+    participantIds: ["p1", "p2"],
+    providerSubcalls: [],
+  };
+  const hash = `sha256:${"e".repeat(64)}`;
+  const committedAt = "2026-12-12T00:00:02.000Z";
+  await db.insert(schema.gameTurns).values(await storeFields({
+    id: intent.turnId,
+    gameId: "diary-vis",
+    turnSequence: 1,
+    plannedOwnerEpoch: ownerEpoch,
+    committedOwnerEpoch: ownerEpoch,
+    baseEventSequence: lastEvent.sequence,
+    baseDialogueSequence: 0,
+    basePublicationSequence: 0,
+    intent,
+    intentHash: hash,
+    effectHash: hash,
+    status: "committed" as const,
+    committedAt,
+    commitResult: {
+      version: 1 as const,
+      gameId: "diary-vis",
+      turnId: intent.turnId,
+      turnSequence: 1,
+      intentHash: hash,
+      effectHash: hash,
+      committedAt,
+      state: { ...execution, heads: { version: 1, eventSequence: lastEvent.sequence, eventHash, dialogueSequence: 0, publicationSequence: 0, turnSequence: 1 } },
+      canonicalEvents: [],
+      dialogueSequences: [],
+      publications: [],
+      alreadyCommitted: false,
+    },
+  }, { intent: "json-gzip", commitResult: "json-gzip" }));
+
+  const inserted = await db.insert(schema.transcripts).values([
+    {
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "House -> Atlas", speakerPlayerId: null,
+      toPlayerIds: JSON.stringify(["p1"]), scope: "diary", text: "Atlas, who is next?", timestamp: 2000,
+      entrySequence: null, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: null, captureVersion: 1,
+      dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 1,
+    },
+    {
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "p1", speakerPlayerId: "p1",
+      toPlayerIds: null, scope: "diary", text: "Lyra.", timestamp: 2010,
+      entrySequence: null, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: null, captureVersion: 1,
+      dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 2,
+    },
+    {
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "House -> Lyra", speakerPlayerId: null,
+      toPlayerIds: JSON.stringify(["p2"]), scope: "diary", text: "Lyra, who is next?", timestamp: 2020,
+      entrySequence: null, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: null, captureVersion: 1,
+      dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 3,
+    },
+    {
+      gameId: "diary-vis", round: 1, phase: Phase.DIARY_ROOM, fromPlayerId: "p2", speakerPlayerId: "p2",
+      toPlayerIds: null, scope: "diary", text: "Atlas.", timestamp: 2030,
+      entrySequence: null, firstDurableEventSequence: lastEvent.sequence, audiencePlayerIds: null, captureVersion: 1,
+      dialogueKind: null, gameTurnId: intent.turnId, gameTurnTranscriptOrdinal: 4,
+    },
+  ]).returning();
+
+  await publishDiaryHighlightRevision(db, "diary-vis", "producer-multi", {
+    expectedRevision: 0,
+    source: "producer",
+    exchangeKeys: [`${inserted[0]!.id}:${inserted[1]!.id}`, `${inserted[2]!.id}:${inserted[3]!.id}`],
+  });
+
+  const catalog = await readReplayVisualSceneCatalog(db, "diary-vis");
+  const diaryCandidates = catalog.scenes.filter((scene) => scene.roomId === "diary");
+  expect(diaryCandidates).toHaveLength(2);
+  expect(new Set(diaryCandidates.map((scene) => scene.boundarySequence)).size).toBe(2);
+  expect(new Set(diaryCandidates.map((scene) => scene.key)).size).toBe(2);
+  expect(diaryCandidates.map((scene) => scene.participants[0]?.id).sort()).toEqual(["p1", "p2"]);
 });
