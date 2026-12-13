@@ -1,55 +1,129 @@
 "use client";
+
+import { useState } from "react";
 import { AgentAvatar } from "@/components/agent-avatar";
+import { CastPicker } from "@/components/casting/agent-picker";
+import { ModelCombobox } from "@/components/model-combobox";
+import { modelRateLabel } from "@/components/model-pricing";
 import { resolveApiUrl, type ProviderModelInventoryEntry, type SavedAgent } from "@/lib/api";
 import type { PuzzlerCreateInput } from "@/lib/puzzler-api";
 
-export interface SeatChoice { agentId: string; model: string }
-interface CastOptions { agents: SavedAgent[]; models: ProviderModelInventoryEntry[]; roster: SeatChoice[] }
-const field = "mt-1 w-full rounded-md border border-white/20 bg-[#111720] px-3 py-2 text-sm text-white focus:outline-cyan-300";
+export interface CastSelection {
+  seats: { agentId: string; override?: string }[];
+  defaultModel?: string;
+  usePreferences: boolean;
+}
 
-export function resolveTrialCast({ agents, models, roster }: CastOptions): PuzzlerCreateInput["seats"] {
-  if (roster.some(seat => !seat.agentId) || new Set(roster.map(seat => seat.agentId)).size !== roster.length) {
-    throw new Error(`Choose ${roster.length} distinct agents.`);
+interface CastOptions {
+  agents: SavedAgent[];
+  models: ProviderModelInventoryEntry[];
+  houseDefault?: string;
+  selection: CastSelection;
+}
+
+// Keep the operator's choices separate from the resolved models. A change to the
+// match default should only move the seats that actually follow it.
+function resolveSeat({ agents, models, houseDefault, selection }: CastOptions, { agentId, override }: CastSelection["seats"][number]) {
+  const agent = agents.find(item => item.id === agentId);
+  const preference = agent?.modelPreference;
+  const preferredId = selection.usePreferences && preference && preference !== "default" ? preference.catalogId : undefined;
+  const preferred = models.find(item => item.catalogId === preferredId);
+  const matchDefault = models.find(item => item.catalogId === (selection.defaultModel ?? houseDefault));
+  if (override) {
+    const model = override === "default" ? matchDefault : models.find(item => item.catalogId === override);
+    return { agent, preferred, model, source: override === "default" ? "Match default" : "Override" };
   }
-  return roster.map(seat => {
-    const agent = agents.find(item => item.id === seat.agentId);
-    if (!agent) throw new Error("A selected agent is no longer available.");
-    if (!models.some(model => model.catalogId === seat.model)) {
-      throw new Error(`Choose a configured model for ${agent.name}.`);
-    }
-    return { agentProfileId: agent.id, model: seat.model };
+  if (preferred) return { agent, preferred, model: preferred, source: "Agent preference" };
+  return { agent, preferred, model: matchDefault, source: preferredId ? "Preference unavailable · using default" : "Match default" };
+}
+
+export function resolveTrialCast(options: CastOptions): PuzzlerCreateInput["seats"] {
+  const { seats } = options.selection;
+  if (seats.some(seat => !seat.agentId) || new Set(seats.map(seat => seat.agentId)).size !== seats.length) {
+    throw new Error(`Choose ${seats.length} distinct agents.`);
+  }
+  return seats.map(seat => {
+    const { agent, model } = resolveSeat(options, seat);
+    if (!agent) throw new Error("A selected agent is no longer available. Edit the cast to replace them.");
+    if (!model) throw new Error(seat.override && seat.override !== "default"
+      ? `Choose an available model for ${agent.name} or reset their override.`
+      : "Choose a default model for agents without an available preference.");
+    return { agentProfileId: agent.id, model: model.catalogId };
   });
 }
 
-export function TrialCast({ agents, models, roster, onChange }: CastOptions & {
-  onChange: (index: number, patch: Partial<SeatChoice>) => void;
+export function TrialCast({ onChange, disabled, ...options }: CastOptions & {
+  onChange: (selection: CastSelection) => void;
+  disabled: boolean;
 }) {
-  return <div className="grid gap-3 sm:grid-cols-[repeat(auto-fit,minmax(14rem,1fr))]">
-    {roster.map((seat, index) => {
-      const selected = agents.find(agent => agent.id === seat.agentId);
-      return <div key={index} className="min-w-0 space-y-3 rounded-lg border border-white/10 bg-white/[.03] p-4">
-        <div className="flex items-center gap-3">
-          {selected
-            ? <AgentAvatar name={selected.name} persona={selected.personaKey ?? ""} avatarUrl={selected.avatarUrl} size="10" />
-            : <span className="grid size-10 place-items-center rounded-full border border-dashed border-white/25 text-white/50">{index + 1}</span>}
-          <span className="truncate font-medium">{selected?.name ?? "Open seat"}</span>
-        </div>
-        <label className="block text-xs text-white/70">Agent {index + 1}
-          <select aria-label={`Agent ${index + 1}`} className={field}
-            value={seat.agentId} onChange={event => onChange(index, { agentId: event.target.value })}>
-            <option value="">Choose an agent</option>
-            {agents.map(agent => <option key={agent.id} value={agent.id} disabled={roster.some((other, i) => index !== i && other.agentId === agent.id)}>{agent.name}</option>)}
-          </select>
-        </label>
-        <label className="block text-xs text-white/70">Model
-          <select aria-label={`Model ${index + 1}`} className={field}
-            value={seat.model} onChange={event => onChange(index, { model: event.target.value })}>
-            <option value="">{models.length ? "Choose a model" : "No configured models"}</option>
-            {models.map(model => <option key={model.catalogId} value={model.catalogId}>{model.displayName} · {model.providerProfileId}</option>)}
-          </select>
-        </label>
-      </div>;
-    })}
+  const [editing, setEditing] = useState(false);
+  const { agents, models, houseDefault, selection } = options;
+  const { seats, usePreferences } = selection;
+  const filled = seats.some(seat => seat.agentId);
+  const defaultModel = models.find(model => model.catalogId === (selection.defaultModel ?? houseDefault));
+  const choices = models.map(model => ({
+    value: model.catalogId, label: model.displayName,
+    detail: model.metadata?.rateCard ? modelRateLabel(model.metadata.rateCard) : undefined,
+  }));
+
+  function setOverride(index: number, override?: string) {
+    onChange({ ...selection, seats: seats.map((seat, i) => i === index ? { ...seat, override } : seat) });
+  }
+
+  return <div className="space-y-4">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <h3 className="font-medium">Cast <span className="ml-2 text-sm font-normal text-white/65">{seats.length} agents</span></h3>
+      <button type="button" className="influence-button-secondary rounded-md px-4 py-2.5 text-sm" onClick={() => setEditing(true)}>
+        {filled ? "Edit cast" : "Choose agents"}
+      </button>
+    </div>
+    {editing && <CastPicker agents={agents} selectedIds={seats.map(seat => seat.agentId)} onClose={() => setEditing(false)}
+      onApply={ids => {
+        if (ids.some((id, i) => id !== seats[i]?.agentId)) {
+          onChange({ ...selection, seats: ids.map(agentId => seats.find(seat => seat.agentId === agentId) ?? { agentId }) });
+        }
+        setEditing(false);
+      }} />}
+    <div className="grid items-center gap-4 md:grid-cols-2 md:gap-8">
+      <div className="min-w-0">
+        <ModelCombobox label="Default model" options={choices} value={defaultModel?.catalogId ?? ""} disabled={disabled}
+          onChange={defaultModel => onChange({ ...selection, defaultModel })} />
+        <p className="mt-1.5 text-xs text-white/65">{defaultModel?.metadata?.rateCard
+          ? modelRateLabel(defaultModel.metadata.rateCard)
+          : "Choose a default if any agent needs one."}</p>
+      </div>
+      <label className="flex cursor-pointer items-start gap-3 text-sm">
+        <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-indigo-400" checked={usePreferences}
+          onChange={event => onChange({ ...selection, usePreferences: event.target.checked })} />
+        <span>Use agent preferences
+          <span className="mt-1 block text-xs leading-5 text-white/65">{usePreferences
+            ? "Agents use their saved model when available. Everyone else uses the default."
+            : "Everyone uses the default unless you override their model."}</span>
+        </span>
+      </label>
+    </div>
+    {filled && <ol className="grid gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+      {seats.map((seat, index) => {
+        const { agent, model, source, preferred } = resolveSeat(options, seat);
+        const followsDefault = seat.override === "default";
+        return <li key={seat.agentId} className="flex min-w-0 flex-col justify-between gap-2 border-t border-white/10 pt-3">
+          <div className="flex items-center gap-3">
+            {agent ? <>
+              <AgentAvatar name={agent.name} persona={agent.personaKey ?? ""} avatarUrl={agent.avatarUrl} size="10" />
+              <span className="min-w-0 break-words font-medium">{agent.name}</span>
+            </> : <span role="alert">Agent unavailable. Edit cast to replace.</span>}
+            {seat.override && <button type="button" className="ml-auto px-1 py-2 text-xs text-indigo-200 hover:underline"
+              aria-label={`Reset model for seat ${index + 1}`} onClick={() => setOverride(index)}>Reset</button>}
+          </div>
+          <ModelCombobox label={`Seat ${index + 1} · ${model ? source : "Choose a model"}`}
+            value={followsDefault && model ? "default" : model?.catalogId ?? ""}
+            options={(preferred || followsDefault) && defaultModel
+              ? [{ value: "default", label: `Match default · ${defaultModel.displayName}` }, ...choices]
+              : choices}
+            onChange={value => setOverride(index, value)} disabled={disabled || !agent} />
+        </li>;
+      })}
+    </ol>}
   </div>;
 }
 
