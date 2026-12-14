@@ -1060,8 +1060,10 @@ try {
       const studioViews: readonly ("source" | "cut")[] = process.env.FORMAT_CONTEXT_STUDIO === "1"
         ? ["source","cut"]
         : rangeParity ? ["cut"] : [];
+      const parsedStudioScale = Number(process.env.STUDIO_MONITOR_SCALE);
+      const studioScale = Number.isFinite(parsedStudioScale) && parsedStudioScale > 0 && parsedStudioScale < 1 ? parsedStudioScale : undefined;
       const studio = studioViews.length ? await Promise.all(studioViews.map(async view=>({view,
-        composition:await selectComposition({serveUrl,id:view === "source" ? "StudioSource" : "StudioCut",inputProps:{...inputProps,view},puppeteerInstance:browser})}))) : [];
+        composition:await selectComposition({serveUrl,id:view === "source" ? "StudioSource" : "StudioCut",inputProps:{...inputProps,view,studioScale},puppeteerInstance:browser})}))) : [];
       const thought=timeline[0]!.thought;
       let rulesSamples:number[]|null = null;
       const formatCue = item.cue.picture.kind === "influence" && item.cue.picture.cue.kind === "format_selected" ? item.cue.picture.cue : null;
@@ -1176,7 +1178,9 @@ try {
         ...timeline.flatMap(row => [row.startFrame - manifestRange.fromFrame, row.startFrame - manifestRange.fromFrame + 30]),
         rangeDuration - 1,
       ].filter(frame => frame >= 0 && frame < rangeDuration) : [];
-      const samples=[...new Set((item.range ? rangeSamples : [...(rulesSamples ?? (thought ? [Math.round((thought.insertAt+thought.enterMs*.5)*fps/1000),Math.round((thought.insertAt+thought.readAtMs+500)*fps/1000),Math.round((thought.insertAt+thought.returnAtMs+450)*fps/1000)] : item.cue.picture.kind === "werewolf-opening" || item.cue.picture.kind === "werewolf" && (item.cue.picture.cue.reprise || item.cue.picture.cue.transformation) ? [0,15,60,120,rangeDuration-1].map(frame=>Math.min(frame,rangeDuration-1)) : (item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("diary-") || item.name.startsWith("format-") && item.name !== "format-menu") ? [0,Math.min(60,rangeDuration-1),rangeDuration-1] : [Math.min(60,rangeDuration-1)])),...(item.name.startsWith("lone-wolf-") ? [Math.floor(rangeDuration*.65)] : []),...entranceSamples,...castSamples,...dialogueSamples,...roomSamples,...winnerSamples,...cameraSamples,...(item.sequence ? timeline.flatMap(row=>[row.startFrame,Math.min(row.endFrame-1,row.startFrame+60),row.endFrame-1]) : [])]).filter(frame=>frame>=0 && frame<rangeDuration))];
+      const ballotFlightSamples = (item.name === "dialog-werewolf-ballot" || item.name === "page-werewolf-ballot")
+        ? [Math.round((timeline[0]!.endMs - 375) * fps / 1000)] : [];
+      const samples=[...new Set((item.range ? rangeSamples : [...(rulesSamples ?? (thought ? [Math.round((thought.insertAt+thought.enterMs*.5)*fps/1000),Math.round((thought.insertAt+thought.readAtMs+500)*fps/1000),Math.round((thought.insertAt+thought.returnAtMs+450)*fps/1000)] : item.cue.picture.kind === "werewolf-opening" || item.cue.picture.kind === "werewolf" && (item.cue.picture.cue.reprise || item.cue.picture.cue.transformation) ? [0,15,60,120,rangeDuration-1].map(frame=>Math.min(frame,rangeDuration-1)) : (item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("diary-") || item.name.startsWith("format-") && item.name !== "format-menu") ? [0,Math.min(60,rangeDuration-1),rangeDuration-1] : [Math.min(60,rangeDuration-1)])),...(item.name.startsWith("lone-wolf-") ? [Math.floor(rangeDuration*.65)] : []),...ballotFlightSamples,...entranceSamples,...castSamples,...dialogueSamples,...roomSamples,...winnerSamples,...cameraSamples,...(item.sequence ? timeline.flatMap(row=>[row.startFrame,Math.min(row.endFrame-1,row.startFrame+60),row.endFrame-1]) : [])]).filter(frame=>frame>=0 && frame<rangeDuration))];
       const observedCast = new Set<string>();
       const observedWinnerCast = new Set<string>();
       const observedDialoguePages = new Set<string>(), observedRoomPages = new Set<string>();
@@ -1285,10 +1289,21 @@ try {
         if(meanDifference>1) throw new Error(`Viewer/export mismatch: ${item.name} ${width} frame ${frame}: ${meanDifference}`);
         for(const {view,composition} of studio) {
           const path=`${prefix}-${frame}-studio-${view}.png`;
-          await renderStill({serveUrl,composition,inputProps:{...inputProps,view},frame,output:path,imageFormat:"png",puppeteerInstance:browser,timeoutInMilliseconds:60000});
-          const delta=difference(await pixels(paths.export),await pixels(path));
-          studioResults.push({name:item.name,width,height,frame,view,meanDifference:delta,path});
-          if(delta>1) throw new Error(`Studio ${view} mismatch: ${item.name} ${width} frame ${frame}: ${delta}`);
+          await renderStill({serveUrl,composition,inputProps:{...inputProps,view,studioScale},frame,output:path,imageFormat:"png",puppeteerInstance:browser,timeoutInMilliseconds:60000});
+          let referenceExportPath = paths.export;
+          let actualStudioPath = path;
+          const studioW = studioScale ? Math.round(width * studioScale) : width;
+          const studioH = studioScale ? Math.round(height * studioScale) : height;
+          if (studioScale) {
+            referenceExportPath = join(scratch, `export-scaled-${studioW}x${studioH}.png`);
+            actualStudioPath = join(scratch, `studio-cropped-${view}-${studioW}x${studioH}.png`);
+            await runProcess("ffmpeg",["-y","-v","error","-i",paths.export,"-vf",`scale=${studioW}:${studioH}:flags=area`,referenceExportPath]);
+            await runProcess("ffmpeg",["-y","-v","error","-i",path,"-vf",`crop=${studioW}:${studioH}:0:0`,actualStudioPath]);
+          }
+          const delta=difference(await pixels(referenceExportPath),await pixels(actualStudioPath));
+          studioResults.push({name:item.name,width:studioW,height:studioH,frame,view,meanDifference:delta,path});
+          const studioTolerance = studioScale ? 5 : 1;
+          if(delta>studioTolerance) throw new Error(`Studio ${view} mismatch: ${item.name} ${width} (scale=${studioScale ?? 1}) frame ${frame}: ${delta}`);
         }
       }
       if((item.name.startsWith("format-huddle-large") || item.name === "format-huddle-six-thought" || item.name === "format-huddle-five") && expectedCast.some(player=>!observedCast.has(player.id))) throw new Error(`Not every huddle member appeared: ${[...observedCast].join(", ")}`);

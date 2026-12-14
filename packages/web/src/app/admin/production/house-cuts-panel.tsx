@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AdminGameSummary } from "@/lib/api";
+import { invalidateStudioTasks } from "@/lib/production-studio-tasks";
 import { usePermissions } from "@/hooks/use-permissions";
 import { accessDenied, adminAccessResource, useAdminSession, useAdminValue, type Operation } from "../admin-session";
 import styles from "./workspace.module.css";
@@ -47,7 +48,7 @@ export function HouseCutsPanel({ gameId, slug, onUpdated }: { gameId: string; sl
   if (!diagnostics.data) return <p role="status">Loading House Cuts…</p>;
   return <section className={styles.cutsPanel} aria-label="House Cuts">
     <p className={styles.dialogIntro}>Generate highlights for completed games or retry a failed generation. Each audience has a $1 total generation budget; retries use the remaining budget.</p>
-    {diagnostics.data.map(job => <CutAudience key={job.audience} job={job} root={root} slug={slug} refresh={async () => { await diagnostics.refetch(); onUpdated?.(); }} />)}
+    {diagnostics.data.map(job => <CutAudience key={job.audience} gameId={gameId} job={job} root={root} slug={slug} refresh={async () => { await diagnostics.refetch(); onUpdated?.(); }} />)}
   </section>;
 }
 
@@ -133,8 +134,9 @@ export function AdminHouseCutsDialog({
   );
 }
 
-function CutAudience({ job, root, slug, refresh }: { job: CutStatus; root: string; slug: string; refresh: () => Promise<void> }) {
+function CutAudience({ gameId, job, root, slug, refresh }: { gameId: string; job: CutStatus; root: string; slug: string; refresh: () => Promise<void> }) {
   const session = useAdminSession();
+  const client = useQueryClient();
   const key = `operation:${root}:${job.audience}`;
   const [operation] = useAdminValue<Operation | undefined>(key, undefined);
   const pending = operation?.phase === "submitting";
@@ -145,6 +147,7 @@ function CutAudience({ job, root, slug, refresh }: { job: CutStatus; root: strin
       await session.execute(key, `${root}/${job.action}`, job.action === "recover"
         ? { audience: job.audience, expectedUpdatedAt: job.expectedUpdatedAt, idempotencyKey: crypto.randomUUID() }
         : { audience: job.audience }, unknown);
+      await invalidateStudioTasks(client, session.scope, gameId);
     } catch { /* AdminSession retains the error and exact request for safe retry. */ }
     await refresh();
   }

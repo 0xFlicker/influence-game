@@ -8,6 +8,7 @@ import { CloseIcon, CopyIcon, DownloadIcon, ExportIcon, OpsIcon } from "@/compon
 import { RenderJobsPanel } from "./render-jobs-panel";
 import { StudioSelect } from "./studio-select";
 import { StudioShortcutHints } from "./studio-shortcut-hints";
+import { studioAspectRatio, studioGeometry } from "./studio-workspace-layout";
 import styles from "./workspace.module.css";
 
 export type OpsSection =
@@ -41,15 +42,6 @@ const OPS_ORDER: readonly OpsSection[] = [
   "recovery",
   "keyboard",
 ];
-
-function geometry(ratio: string, longest: number) {
-  const short = Math.round(((longest * 9) / 16) / 2) * 2;
-  return ratio === "1:1"
-    ? { width: longest, height: longest }
-    : ratio === "9:16"
-      ? { width: short, height: longest }
-      : { width: longest, height: short };
-}
 
 function formatClock(frames: number, fps: number) {
   const safe = Math.max(0, Math.round(frames));
@@ -166,8 +158,7 @@ export function StudioOpsDrawer({
     return true;
   });
 
-  const ratio =
-    settings.width === settings.height ? "1:1" : settings.width < settings.height ? "9:16" : "16:9";
+  const ratio = studioAspectRatio(settings.width, settings.height);
   const exportBlocked =
     view !== "cut" ||
     !hasBase ||
@@ -254,7 +245,7 @@ export function StudioOpsDrawer({
                     value={ratio}
                     disabled={!loaded}
                     onChange={(value) =>
-                      onUpdateSettings({ ...settings, ...geometry(value, Math.max(settings.width, settings.height)) })
+                      onUpdateSettings({ ...settings, ...studioGeometry(value, Math.max(settings.width, settings.height)) })
                     }
                     options={[
                       { value: "16:9", label: "Landscape · 16:9" },
@@ -267,7 +258,7 @@ export function StudioOpsDrawer({
                     value={String(Math.max(settings.width, settings.height))}
                     disabled={!loaded}
                     onChange={(value) =>
-                      onUpdateSettings({ ...settings, ...geometry(ratio, Number(value)) })
+                      onUpdateSettings({ ...settings, ...studioGeometry(ratio, Number(value)) })
                     }
                     options={[
                       { value: "640", label: "640 px · draft" },
@@ -383,7 +374,7 @@ export function StudioOpsDrawer({
                     compact
                     label="Output size"
                     value={String(Math.max(settings.width, settings.height))}
-                    onChange={(value) => onUpdateSettings({ ...settings, ...geometry(ratio, Number(value)) })}
+                    onChange={(value) => onUpdateSettings({ ...settings, ...studioGeometry(ratio, Number(value)) })}
                     options={[
                       { value: "640", label: "640 px · draft" },
                       { value: "1280", label: "1280 px · HD" },

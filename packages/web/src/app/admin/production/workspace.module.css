@@ -215,6 +215,7 @@
   background: linear-gradient(180deg, rgb(var(--surface-raised) / 0.92), rgb(var(--surface) / 0.98));
   border-bottom: 1px solid rgb(var(--border-active) / 0.9);
   box-shadow: 0 1px 0 rgb(var(--glass-fill) / 0.04);
+  user-select: none;
 }
 
 .commandLeft {
@@ -280,6 +281,17 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 8px;
+}
+
+.historyGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgb(var(--void) / 0.72);
+  border: 1px solid rgb(var(--border-active));
 }
 
 .segmented {
@@ -375,9 +387,47 @@
   flex-direction: column;
 }
 
+.verticalGroup {
+  flex: 1;
+  min-height: 0;
+}
+
+.deckPane,
+.timelinePane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .paneGroup {
   flex: 1;
   min-height: 0;
+}
+
+.verticalSeparator {
+  height: 7px;
+  background: rgb(var(--void));
+  border-block: 1px solid rgb(var(--border-active) / 0.75);
+  position: relative;
+  cursor: row-resize;
+}
+
+.verticalSeparator::after {
+  content: "";
+  position: absolute;
+  left: calc(50% - 24px);
+  top: 2px;
+  height: 1px;
+  width: 48px;
+  background: rgb(var(--border-strong));
+}
+
+.verticalSeparator:hover,
+.verticalSeparator:focus-visible {
+  background: rgb(var(--accent-rgb) / 0.22);
+  outline: 2px solid rgb(var(--accent-rgb));
+  outline-offset: -2px;
 }
 
 .browserPane,
@@ -420,6 +470,18 @@
   outline-offset: -2px;
 }
 
+.paneSeparator[aria-disabled="true"] {
+  width: 2px;
+  border-inline: 0;
+  cursor: default;
+  pointer-events: none;
+  opacity: 0.2;
+}
+
+.paneSeparator[aria-disabled="true"]::after {
+  display: none;
+}
+
 /* =========================================================================
    Left Dock: Macro Chapter Map + Virtualized Beat Browser + Bulk Bar
    ========================================================================= */
@@ -431,6 +493,12 @@
   display: flex;
   flex-direction: column;
   background: rgb(var(--surface) / 0.92);
+  user-select: none;
+}
+
+.browser input,
+.browser textarea {
+  user-select: text;
 }
 
 .chapterSection {
@@ -1033,9 +1101,10 @@
 .sectionHeading {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-height: 26px;
   margin-bottom: 6px;
+  user-select: none;
 }
 
 .sectionHeading h2 {
@@ -1044,6 +1113,36 @@
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: rgb(var(--text-secondary));
+  white-space: nowrap;
+}
+
+.aspectSwitcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgb(var(--void) / 0.8);
+  border: 1px solid rgb(var(--border-active));
+  flex: none;
+}
+
+.studio .aspectSwitcher button {
+  min-height: 21px;
+  padding: 1px 7px;
+  font: 10.5px ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgb(var(--text-secondary));
+}
+
+.studio .aspectSwitcher button[aria-pressed="true"] {
+  background: rgb(var(--accent-rgb) / 0.22);
+  border-color: rgb(var(--accent-rgb) / 0.55);
+  color: rgb(var(--brand-light));
+  font-weight: 600;
 }
 
 .monitorSpecs {
@@ -1096,6 +1195,7 @@
   color: rgb(var(--text-secondary));
   margin-top: 6px;
   font-variant-numeric: tabular-nums;
+  user-select: none;
 }
 
 .monitorCaption > span:first-child {
@@ -1127,28 +1227,46 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 6px 10px;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 6px 8px;
   border-bottom: 1px solid rgb(var(--border-active));
   background: rgb(var(--surface-raised) / 0.45);
+  user-select: none;
 }
 
 .inspectorTabs {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.inspectorTabs::-webkit-scrollbar {
+  display: none;
 }
 
 .studio .inspectorTabs button {
+  flex: none;
   min-height: 28px;
-  padding: 4px 8px;
-  font-size: 11.5px;
+  padding: 4px 6px;
+  gap: 4px;
+  font-size: 11px;
   font-weight: 500;
+  white-space: nowrap;
   border-color: transparent;
   background: transparent;
   color: rgb(var(--text-secondary));
+}
+
+.studio .inspectorHeader > .subtleButton {
+  flex: none;
+  white-space: nowrap;
+  padding: 3px 7px;
+  font-size: 11px;
 }
 
 .studio .inspectorTabs button[aria-pressed="true"] {
@@ -1236,6 +1354,7 @@
   border-radius: 8px;
   background: rgb(var(--void) / 0.68);
   border: 1px solid rgb(var(--border-active));
+  user-select: text;
 }
 
 .labelChoices {
@@ -1322,6 +1441,7 @@
   font: 10px ui-monospace, monospace;
   color: rgb(var(--text-muted));
   overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .metadata {
@@ -1515,14 +1635,24 @@
    ========================================================================= */
 
 .timelinePanel {
-  flex: none;
+  flex: 1;
+  height: 100%;
   min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border-top: 1px solid rgb(var(--border-strong) / 0.65);
   padding: 7px 14px 5px;
   background: linear-gradient(180deg, rgb(var(--surface-raised) / 0.8), rgb(var(--surface) / 0.98));
+  user-select: none;
+}
+
+.timelinePanel input {
+  user-select: text;
 }
 
 .transport {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1657,6 +1787,7 @@
 }
 
 .timelineHeader {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1702,6 +1833,10 @@
 }
 
 .timelineScroll {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow-x: auto;
   overflow-y: hidden;
   padding-top: 6px;
@@ -1710,6 +1845,8 @@
 
 .timeline {
   position: relative;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1733,6 +1870,7 @@
 }
 
 .timelineChapterLane {
+  flex: none;
   position: relative;
   height: 15px;
 }
@@ -1753,6 +1891,7 @@
 }
 
 .timelineInclusionLane {
+  flex: none;
   position: relative;
   height: 5px;
   background: rgb(var(--border) / 0.65);
@@ -1766,8 +1905,9 @@
 }
 
 .timelineBeatLane {
+  flex: 1;
+  min-height: 28px;
   position: relative;
-  height: 28px;
 }
 
 .timelineMoment {
@@ -1809,6 +1949,7 @@
 }
 
 .timelineAudioLane {
+  flex: none;
   position: relative;
   height: 8px;
   background: rgb(var(--void) / 0.8);
@@ -1906,12 +2047,14 @@
 }
 
 .timelineFooter {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
 .statusLine {
+  flex: none;
   min-height: 18px;
   font-size: 10px;
   line-height: 1.45;
@@ -2076,6 +2219,16 @@
   border-color: rgb(var(--warning-rgb) / 0.45);
 }
 
+.taskCard[data-clickable="true"] {
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.taskCard[data-clickable="true"]:hover {
+  border-color: rgb(var(--accent-rgb) / 0.72);
+  background: rgb(var(--surface-raised) / 0.9);
+}
+
 .taskCardHead {
   display: flex;
   align-items: flex-start;
@@ -2162,6 +2315,7 @@
   font-size: 11px;
   line-height: 1.45;
   color: rgb(var(--danger-rgb));
+  user-select: text;
 }
 
 .taskCardFoot {
@@ -2585,6 +2739,7 @@
   padding: 12px;
   font-size: 12px;
   line-height: 1.55;
+  user-select: text;
 }
 
 .exportSummary code {
@@ -2601,6 +2756,7 @@
   border-radius: 8px;
   font-size: 11.5px;
   line-height: 1.55;
+  user-select: text;
 }
 
 .warning p {
@@ -2698,9 +2854,19 @@
     order: 3;
     justify-content: flex-start;
   }
+  .wideOnlyControl {
+    display: none !important;
+  }
 }
 
 @media (max-width: 700px) {
+  .desktopOnlyControl,
+  .wideOnlyControl {
+    display: none !important;
+  }
+  .monitorSpecs {
+    display: none;
+  }
   .commandBar {
     padding: 4px 8px;
     min-height: 0;
@@ -2895,7 +3061,7 @@
     height: 4px;
   }
   .timelineBeatLane {
-    height: 20px;
+    min-height: 20px;
   }
   .timelineAudioLane {
     height: 6px;
@@ -2946,6 +3112,6 @@
     padding-top: 5px;
   }
   .timelineBeatLane {
-    height: 22px;
+    min-height: 22px;
   }
 }

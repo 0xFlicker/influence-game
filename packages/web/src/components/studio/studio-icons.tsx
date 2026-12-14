@@ -444,3 +444,49 @@ export function CopyIcon(props: StudioIconProps) {
     </Icon>
   );
 }
+
+export function UndoIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M7.5 5.5 3.8 9.2l3.7 3.7" />
+      <path d="M4.2 9.2h7.6a4.2 4.2 0 1 1 0 8.4H9.5" />
+    </Icon>
+  );
+}
+
+export function RedoIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12.5 5.5 16.2 9.2l-3.7 3.7" />
+      <path d="M15.8 9.2H8.2a4.2 4.2 0 1 0 0 8.4h2.3" />
+    </Icon>
+  );
+}
+
+export function PanelLeftIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3" y="4" width="14" height="12" rx="1.8" />
+      <path d="M7.6 4v12" />
+    </Icon>
+  );
+}
+
+export function PanelRightIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3" y="4" width="14" height="12" rx="1.8" />
+      <path d="M12.4 4v12" />
+    </Icon>
+  );
+}
+
+export function StageFocusIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3" y="4.5" width="14" height="11" rx="1.8" />
+      <path d="M7 8.5 5.3 10 7 11.5" />
+      <path d="M13 8.5 14.7 10 13 11.5" />
+    </Icon>
+  );
+}

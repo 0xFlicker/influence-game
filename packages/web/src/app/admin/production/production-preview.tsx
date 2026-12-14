@@ -14,6 +14,7 @@ import {
 } from "react";
 import type { ProductionMoment } from "@influence/engine/production-moments";
 import type { ProductionFrameRange } from "@influence/engine/production-moments/settings";
+import { prewarmBuiltinHouseImages } from "@/lib/builtin-house-images";
 import { ReplayFrame } from "@/remotion/house-replay/frame";
 import { retainPresentationAnchor, type CompiledPresentation, type PresentationMoment } from "@/lib/replay-export/presentation";
 import { clampPresentationRange, cueIndexAt, type ReplayManifest } from "@/lib/replay-export/manifest";
@@ -30,12 +31,15 @@ import {
   MuteIcon,
   NextBeatIcon,
   NextSceneIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
   PauseIcon,
   PlayIcon,
   PrevBeatIcon,
   PrevSceneIcon,
   RecenterIcon,
   SpeedIcon,
+  StageFocusIcon,
   StepBack1sIcon,
   StepBackFrameIcon,
   StepForward1sIcon,
@@ -57,7 +61,8 @@ import {
   visibleScroll,
   wheelPixels,
 } from "./timeline-viewport";
-import { matchStudioShortcut, studioShortcutProps, type PreviewCommand } from "./studio-shortcuts";
+import { matchStudioShortcut, studioLayerOpen, studioShortcutProps, type PreviewCommand } from "./studio-shortcuts";
+import { STUDIO_ASPECT_RATIOS, studioAspectRatio, type StudioAspectRatio } from "./studio-workspace-layout";
 
 export type ProductionPreviewHandle = {
   pauseAndRetainAnchor: () => void;
@@ -103,6 +108,12 @@ export interface ProductionPreviewProps {
   onPlayheadCueChange?: (cueIndex: number) => void;
   onPlayingChange?: (playing: boolean) => void;
   prefetchLabel?: string | null;
+  onAspectRatioChange?: (ratio: StudioAspectRatio) => void;
+  leftCollapsed?: boolean;
+  rightCollapsed?: boolean;
+  onToggleLeftPanel?: () => void;
+  onToggleRightPanel?: () => void;
+  onToggleStageFocus?: () => void;
 }
 
 /** One Player owns time and all composition audio. Editing preserves a semantic moment anchor. */
@@ -135,6 +146,12 @@ export const ProductionPreview = forwardRef<ProductionPreviewHandle, ProductionP
     onPlayheadCueChange,
     onPlayingChange,
     prefetchLabel,
+    onAspectRatioChange,
+    leftCollapsed,
+    rightCollapsed,
+    onToggleLeftPanel,
+    onToggleRightPanel,
+    onToggleStageFocus,
   },
   ref,
 ) {
@@ -198,6 +215,10 @@ export const ProductionPreview = forwardRef<ProductionPreviewHandle, ProductionP
 
   const autoScrollRef = useRef(autoScroll);
   const playingRef = useRef(playing);
+  useEffect(() => {
+    prewarmBuiltinHouseImages(base.game.kind);
+  }, [base.game.kind]);
+
   useEffect(() => {
     autoScrollRef.current = autoScroll;
   }, [autoScroll]);
@@ -747,17 +768,70 @@ export const ProductionPreview = forwardRef<ProductionPreviewHandle, ProductionP
   }));
 
   const activeIncluded = activeId ? (includedSet ? includedSet.has(activeId) : true) : false;
+  const currentRatio = studioAspectRatio(base.width, base.height);
+  const stageFocused = Boolean(leftCollapsed && rightCollapsed);
 
   // IMPORTANT: Preserve exact 3-child structure inside <section aria-label="Playable preview">
   // so packages/web/src/scripts/presentation-parity-frame.tsx hides :first-child & :last-child cleanly!
   const monitor = (
     <section className={styles.monitor} aria-label="Playable preview">
       <div className={styles.sectionHeading}>
+        {onToggleLeftPanel && (
+          <button
+            type="button"
+            className={`${styles.iconBtnSmall} ${styles.desktopOnlyControl}`}
+            aria-pressed={!leftCollapsed}
+            aria-label={leftCollapsed ? "Show beats panel" : "Hide beats panel"}
+            title={leftCollapsed ? "Show beats panel" : "Hide beats panel"}
+            onClick={onToggleLeftPanel}
+          >
+            <PanelLeftIcon size={13} />
+          </button>
+        )}
         <h2>{view === "source" ? "Source monitor" : "My Cut monitor"}</h2>
+        {onAspectRatioChange && (
+          <div className={styles.aspectSwitcher} role="group" aria-label="Monitor aspect ratio">
+            {STUDIO_ASPECT_RATIOS.map((ratio) => (
+              <button
+                key={ratio}
+                type="button"
+                aria-pressed={currentRatio === ratio}
+                title={`Switch aspect ratio to ${ratio}`}
+                onClick={() => onAspectRatioChange(ratio)}
+              >
+                {ratio}
+              </button>
+            ))}
+          </div>
+        )}
         <span className={styles.monitorSpecs}>
           {base.width} × {base.height} · {base.fps} fps
           {view === "cut" && range ? ` · Trim ${time(effectiveRange.fromFrame, base.fps)}–${time(effectiveRange.untilFrame, base.fps)}` : ""}
         </span>
+        {onToggleStageFocus && (
+          <button
+            type="button"
+            className={`${styles.iconBtnSmall} ${styles.desktopOnlyControl}`}
+            aria-pressed={stageFocused}
+            aria-label={stageFocused ? "Restore side panels" : "Stage focus"}
+            title={stageFocused ? "Restore side panels" : "Stage focus (maximize monitor width)"}
+            onClick={onToggleStageFocus}
+          >
+            <StageFocusIcon size={13} />
+          </button>
+        )}
+        {onToggleRightPanel && (
+          <button
+            type="button"
+            className={`${styles.iconBtnSmall} ${styles.wideOnlyControl}`}
+            aria-pressed={!rightCollapsed}
+            aria-label={rightCollapsed ? "Show inspector panel" : "Hide inspector panel"}
+            title={rightCollapsed ? "Show inspector panel" : "Hide inspector panel"}
+            onClick={onToggleRightPanel}
+          >
+            <PanelRightIcon size={13} />
+          </button>
+        )}
         <button
           type="button"
           className={styles.iconBtn}
@@ -1008,7 +1082,7 @@ export const ProductionPreview = forwardRef<ProductionPreviewHandle, ProductionP
                 disabled={!activeId}
                 aria-pressed={activeIncluded}
                 aria-label={activeIncluded ? "Exclude beat from cut" : "Include beat in cut"}
-                {...studioShortcutProps("toggleExclude", characterShortcuts)}
+                {...studioShortcutProps(activeIncluded ? "exclude" : "include", characterShortcuts)}
                 onClick={() => {
                   if (activeId) onToggleBeatInclusion(activeId);
                 }}
@@ -1153,13 +1227,17 @@ export const ProductionPreview = forwardRef<ProductionPreviewHandle, ProductionP
           onPointerCancel={(event) => pointerFinish(event, true)}
           onLostPointerCapture={(event) => pointerFinish(event, true)}
           onKeyDown={(event) => {
+            if (studioLayerOpen(document)) return;
             if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
               const binding = matchStudioShortcut(
                 event.nativeEvent,
                 false,
                 event.key === "ArrowUp" ? "ArrowRight" : event.key === "ArrowDown" ? "ArrowLeft" : event.key,
               );
-              if (binding && runShortcut(binding.id as PreviewCommand)) event.preventDefault();
+              if (binding && runShortcut(binding.id as PreviewCommand)) {
+                event.preventDefault();
+                event.stopPropagation();
+              }
             }
           }}
         >
@@ -1253,7 +1331,7 @@ export const ProductionPreview = forwardRef<ProductionPreviewHandle, ProductionP
         </button>
       </div>
       <div className={styles.statusLine} role="status">
-        {buffering ? "Buffering the intended frame…" : notice ?? "Drag to scrub · Wheel to zoom · Shift+wheel to pan · I/O trim · X toggle cut"}
+        {buffering ? "Buffering the intended frame…" : notice ?? "Drag to scrub · Wheel to zoom · Shift+wheel to pan · Shift+I/O trim · I include · X exclude"}
       </div>
     </section>
   );

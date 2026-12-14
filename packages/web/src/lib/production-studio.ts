@@ -1,3 +1,10 @@
+import {
+  BUILTIN_HOUSE_IMAGE_DIMENSIONS,
+  getPrewarmedBuiltinImage,
+  prewarmBuiltinHouseImages,
+} from "./builtin-house-images";
+import { getHousePortraitKey, HOUSE_PORTRAIT_KEYS } from "@influence/engine/house-personas";
+export { BUILTIN_HOUSE_IMAGE_DIMENSIONS, prewarmBuiltinHouseImages };
 import type { ProductionCatalog } from "@influence/engine/production-moments";
 import type { ProductionRecording } from "@influence/engine/production-moments/recordings";
 import type { PublishedAudioClip, PublishedAudioTrack } from "@influence/engine/audio-track";
@@ -34,6 +41,23 @@ const BUILTIN_HOUSE_AUDIO_DURATIONS_MS: Readonly<Record<string, number>> = {
   "/visual/werewolf/opening-v1/door-effects.mp3": 5_184,
 };
 
+const PERSONA_PORTRAIT_KEYS: ReadonlySet<string> = new Set(HOUSE_PORTRAIT_KEYS);
+const MAX_DECODED_IMAGE_CACHE = 128;
+
+export function builtinHouseImageAssets(): Record<string, CachedAsset> {
+  const assets: Record<string, CachedAsset> = {};
+  for (const [path, dimensions] of Object.entries(BUILTIN_HOUSE_IMAGE_DIMENSIONS)) {
+    assets[path] = {
+      path,
+      sha256: "builtin-preview",
+      mediaType: "image",
+      width: dimensions.width,
+      height: dimensions.height,
+    };
+  }
+  return assets;
+}
+
 export interface ProductionCapabilities {
   visualRead: boolean; sceneRepair: boolean; editorial: boolean; policy: boolean; resume: boolean;
   influenceRecovery: boolean; formRepair: boolean; episodeRead: boolean; episodeEdit: boolean; trailerRead: boolean; trailerRender: boolean;
@@ -53,6 +77,8 @@ export interface LoadedProductionSource {
 export interface PreviewMediaCache {
   assets: Map<string, CachedAsset>;
   urls: Map<string, string>;
+  /** Optional bounded decoded HTMLImageElement refs to keep active cast/room bitmaps hot in browser memory cache. */
+  decodedImages?: Map<string, HTMLImageElement>;
 }
 
 export interface PreviewMediaProgress {
@@ -96,7 +122,26 @@ export interface PreparePreviewMediaWindowOptions {
   publicDelivery?: PublicMediaDelivery | null;
   /** Optional probe override (defaults to browser Image/HTMLMediaElement metadata probe). */
   probe?: (url: string, type: "image" | "audio" | "video", signal: AbortSignal) => Promise<Pick<CachedAsset, "width" | "height" | "durationMs">>;
+  onAssetReady?: (url: string, asset: CachedAsset, progress: PreviewMediaProgress) => void;
   onProgress?: (progress: PreviewMediaProgress) => void;
+}
+
+export interface PreparePreviewCastMediaOptions {
+  signal: AbortSignal;
+  cache: PreviewMediaCache;
+  privateMedia?: {
+    read: (url: string, signal: AbortSignal) => Promise<Blob>;
+    urls: Map<string, string>;
+  };
+  /** Bounded concurrent loads (default 6, clamped to 1..8). */
+  concurrency?: number;
+  /** Maximum distinct cast image URLs to preload on initial burst (default 48). */
+  maxUrls?: number;
+  /** Optional public media delivery config for resolving legacy public media URLs. */
+  publicDelivery?: PublicMediaDelivery | null;
+  /** Optional probe override (defaults to browser Image metadata probe). */
+  probe?: (url: string, type: "image", signal: AbortSignal) => Promise<Pick<CachedAsset, "width" | "height">>;
+  onAssetReady?: (url: string, asset: CachedAsset) => void;
 }
 
 export interface PreparePreviewMediaWindowResult {
@@ -229,12 +274,145 @@ function collectStaticAudioUrls(cues: readonly ExportCue[]): Set<string> {
   return urls;
 }
 
+function retainDecodedImage(
+  cache: Map<string, HTMLImageElement> | undefined,
+  key: string,
+  image: HTMLImageElement,
+): void {
+  if (!cache) return;
+  if (cache.has(key)) cache.delete(key);
+  else if (cache.size >= MAX_DECODED_IMAGE_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, image);
+}
+
+function normalizeCastPersonaAvatar(
+  personaKey: string | null | undefined,
+  persona: string | null | undefined,
+  name: string | null | undefined,
+): string | null {
+  if (!name) return null;
+  const fromKey = personaKey?.trim().toLowerCase();
+  const fromPersona = persona?.trim().toLowerCase();
+  const resolved =
+    (fromKey && PERSONA_PORTRAIT_KEYS.has(fromKey) ? fromKey : null) ??
+    (fromPersona && PERSONA_PORTRAIT_KEYS.has(fromPersona) ? fromPersona : null) ??
+    getHousePortraitKey(name);
+  return `/avatars/personas/${resolved}.png`;
+}
+
+function resolvePreviewImageUrl(raw: string, publicDelivery?: PublicMediaDelivery | null): string | null {
+  if (!raw || !/^(https?:\/\/|\/)/.test(raw)) return null;
+  return raw.startsWith("/api/") ? resolveApiUrl(raw) : resolvePublicMediaUrl(raw, publicDelivery);
+}
+
+/**
+ * Collect the bounded set of cast character art (full-body cutouts, headshots, fallback persona avatars,
+ * and Werewolf wolf forms) across cues so initial Studio preload eliminates frame-0 black flashes in
+ * ComposedRoom, SoloPresentation, VotePresentation, and DiaryRoomStage for the whole game.
+ */
+export function collectPreviewCastImageUrls(
+  cues: readonly ExportCue[],
+  publicDelivery?: PublicMediaDelivery | null,
+  maxUrls = 48,
+): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string | null | undefined) => {
+    if (!raw || urls.length >= maxUrls) return;
+    const resolved = resolvePreviewImageUrl(raw, publicDelivery);
+    if (!resolved || seen.has(resolved)) return;
+    seen.add(resolved);
+    urls.push(resolved);
+  };
+  const addPlayer = (player: {
+    fullBodyReferenceUrl?: string | null;
+    avatarUrl?: string | null;
+    persona?: string | null;
+    personaKey?: string | null;
+    name?: string | null;
+  } | null | undefined) => {
+    if (!player) return;
+    // Prioritize full-body cutouts first so ComposedRoom & SoloPresentation are ready immediately.
+    if (player.fullBodyReferenceUrl) add(player.fullBodyReferenceUrl);
+    if (player.avatarUrl) add(player.avatarUrl);
+    else add(normalizeCastPersonaAvatar(player.personaKey, player.persona, player.name));
+  };
+
+  for (const cue of cues) {
+    if (urls.length >= maxUrls) break;
+    const picture = cue.picture;
+    if (picture.kind === "influence") {
+      for (const player of picture.roster) addPlayer(player);
+      const beat = picture.beat;
+      if (beat) {
+        if (beat.kind === "portrait" || beat.kind === "diary-highlight" || beat.kind === "two-names-decision") {
+          addPlayer(beat.player);
+        } else if (beat.kind === "portrait-room" || beat.kind === "alliance-introduction") {
+          for (const participant of beat.participants) addPlayer(participant);
+        } else if (beat.kind === "elimination-result") {
+          addPlayer(beat.player);
+        } else if (beat.kind === "canonical-result") {
+          for (const player of beat.players) addPlayer(player);
+        } else if (
+          beat.kind === "safety-chain" ||
+          beat.kind === "format-result" ||
+          beat.kind === "two-names-stage" ||
+          beat.kind === "nominee-selection" ||
+          beat.kind === "safety-bounce" ||
+          beat.kind === "winner"
+        ) {
+          if ("roster" in beat && Array.isArray(beat.roster)) {
+            for (const player of beat.roster) addPlayer(player);
+          }
+        }
+      }
+    } else if (picture.kind === "thinking") {
+      addPlayer(picture.actor);
+      if (picture.room) {
+        for (const player of picture.room.players) addPlayer(player);
+      }
+      if (picture.chain) {
+        for (const player of picture.chain.roster) addPlayer(player);
+      }
+      if (picture.transformation) {
+        for (const wolf of picture.transformation.wolves) {
+          add(wolf.originalUrl);
+          add(wolf.wolfUrl);
+        }
+      }
+    } else if (picture.kind === "werewolf") {
+      for (const player of picture.cue.moment.snapshot.players) addPlayer(player);
+      if (picture.cue.moment.wolfForms) {
+        for (const url of Object.values(picture.cue.moment.wolfForms)) add(url);
+      }
+    } else if (picture.kind === "influence-opening") {
+      add(picture.fullBodyUrl);
+      add(picture.portraitUrl);
+      add(picture.fallbackPortraitUrl);
+      add(picture.cue.opening.player?.avatarUrl);
+    } else if (picture.kind === "werewolf-opening") {
+      add(picture.cue.opening.player?.imageUrl);
+    }
+  }
+  return urls;
+}
+
 async function probeBrowserMedia(
   source: string,
   originalUrl: string,
   type: "image" | "audio" | "video",
   signal: AbortSignal,
+  decodedImageCache?: Map<string, HTMLImageElement>,
 ): Promise<Pick<CachedAsset, "width" | "height" | "durationMs">> {
+  if (type === "image") {
+    const warmed = decodedImageCache?.get(source) ?? getPrewarmedBuiltinImage(source);
+    if (warmed && warmed.complete && warmed.naturalWidth > 0 && warmed.naturalHeight > 0) {
+      return { width: warmed.naturalWidth, height: warmed.naturalHeight };
+    }
+  }
   const element = type === "image" ? new Image() : document.createElement(type === "video" ? "video" : "audio");
   if (element instanceof HTMLMediaElement) element.preload = "metadata";
   await new Promise<void>((accept, reject) => {
@@ -260,6 +438,15 @@ async function probeBrowserMedia(
   });
   signal.throwIfAborted();
   if (element instanceof HTMLImageElement) {
+    if (typeof element.decode === "function") {
+      try {
+        await element.decode();
+      } catch {
+        // Ignore decode failures after a successful load event (e.g. headless/non-visual DOMs).
+      }
+      signal.throwIfAborted();
+    }
+    retainDecodedImage(decodedImageCache, source, element);
     return { width: element.naturalWidth, height: element.naturalHeight };
   }
   const durationMs = element.duration * 1000;
@@ -320,7 +507,7 @@ export function buildPreviewAudioMetadata(
 ): PreviewAudioMetadataResult {
   const selected = options?.selectedIds ? new Set(options.selectedIds) : null;
   const clipsByMoment = new Map(track?.clips.map(clip => [clip.momentId, clip]));
-  const assets: Record<string, CachedAsset> = {};
+  const assets: Record<string, CachedAsset> = builtinHouseImageAssets();
   const metadata: Record<string, PreviewAudioAssetMetadata> = {};
   const recordings: ProductionRecording[] = [];
   const clips: PublishedAudioClip[] = [];
@@ -429,7 +616,7 @@ export async function preparePreviewMediaWindow(
   activeCueIndex: number,
   options: PreparePreviewMediaWindowOptions,
 ): Promise<PreparePreviewMediaWindowResult> {
-  const { signal, cache, privateMedia, publicDelivery, radius = DEFAULT_PREVIEW_WINDOW_RADIUS, concurrency = DEFAULT_PREVIEW_CONCURRENCY, includeMusic = true, privateOnly = false, probe, onProgress } = options;
+  const { signal, cache, privateMedia, publicDelivery, radius = DEFAULT_PREVIEW_WINDOW_RADIUS, concurrency = DEFAULT_PREVIEW_CONCURRENCY, includeMusic = true, privateOnly = false, probe, onAssetReady, onProgress } = options;
   signal.throwIfAborted();
   if (!cues.length) {
     return {
@@ -498,7 +685,7 @@ export async function preparePreviewMediaWindow(
     }
     const probed = probe
       ? await probe(source, type, signal)
-      : await probeBrowserMedia(source, url, type, signal);
+      : await probeBrowserMedia(source, url, type, signal, cache.decodedImages);
     signal.throwIfAborted();
     const asset: CachedAsset = {
       path: source,
@@ -511,7 +698,9 @@ export async function preparePreviewMediaWindow(
     cache.assets.set(url, asset);
     resolved[url] = asset;
     loaded++;
-    onProgress?.({ loaded, total, windowStart, windowEnd });
+    const progress: PreviewMediaProgress = { loaded, total, windowStart, windowEnd };
+    onAssetReady?.(url, asset, progress);
+    onProgress?.(progress);
   });
   return {
     windowStart,
@@ -522,6 +711,83 @@ export async function preparePreviewMediaWindow(
     loaded,
     total,
   };
+}
+
+/**
+ * Prioritized initial background burst that preloads the game's bounded set of cast cutouts,
+ * portraits, and wolf forms so ComposedRoom, SoloPresentation, VotePresentation, and DiaryRoomStage
+ * have exact sampled dimensions and hot decoded bitmaps across the entire episode.
+ */
+export async function preparePreviewCastMedia(
+  cues: readonly ExportCue[],
+  options: PreparePreviewCastMediaOptions,
+): Promise<Record<string, CachedAsset>> {
+  const {
+    signal,
+    cache,
+    privateMedia,
+    publicDelivery,
+    concurrency = DEFAULT_PREVIEW_CONCURRENCY,
+    maxUrls = 48,
+    probe,
+    onAssetReady,
+  } = options;
+  signal.throwIfAborted();
+  const urls = collectPreviewCastImageUrls(cues, publicDelivery, maxUrls);
+  const resolved: Record<string, CachedAsset> = {};
+  const pending: string[] = [];
+  for (const url of urls) {
+    const cached = cache.assets.get(url);
+    if (cached && (!isPrivateProductionMediaUrl(cached.path) || cache.urls.has(url))) {
+      resolved[url] = cached;
+    } else {
+      pending.push(url);
+    }
+  }
+  const urlStore = privateMedia?.urls ?? cache.urls;
+  await runWithConcurrency(pending, concurrency, signal, async (url) => {
+    signal.throwIfAborted();
+    const cached = cache.assets.get(url);
+    if (cached && (!isPrivateProductionMediaUrl(cached.path) || cache.urls.has(url))) {
+      resolved[url] = cached;
+      return;
+    }
+    try {
+      let source = url;
+      if (isPrivateProductionMediaUrl(url)) {
+        if (!privateMedia) return;
+        source = urlStore.get(url) ?? cache.urls.get(url) ?? "";
+        if (!source) {
+          const target = new URL(url, defaultUrlOrigin());
+          const blob = await privateMedia.read(`${target.pathname}${target.search}`, signal);
+          signal.throwIfAborted();
+          source = urlStore.get(url) ?? cache.urls.get(url) ?? URL.createObjectURL(blob);
+          urlStore.set(url, source);
+          cache.urls.set(url, source);
+        }
+      }
+      const probed = probe
+        ? await probe(source, "image", signal)
+        : await probeBrowserMedia(source, url, "image", signal, cache.decodedImages);
+      signal.throwIfAborted();
+      const asset: CachedAsset = {
+        path: source,
+        sha256: "browser-preview",
+        mediaType: "image",
+        ...(probed.width !== undefined ? { width: probed.width } : {}),
+        ...(probed.height !== undefined ? { height: probed.height } : {}),
+      };
+      cache.assets.set(url, asset);
+      resolved[url] = asset;
+      onAssetReady?.(url, asset);
+    } catch (error) {
+      if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
+        throw error;
+      }
+      // Best-effort cast burst: an unavailable optional avatar falls back via stage error handling.
+    }
+  });
+  return resolved;
 }
 
 /**

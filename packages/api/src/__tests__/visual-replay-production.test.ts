@@ -11,9 +11,13 @@ import { insertOwner, insertCanonicalEventRows } from "./durable-run-test-utils.
 import { createInitialGameExecutionStateV1 } from "../services/game-turn-commit.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { createVisualReplayProductionRoutes } from "../routes/visual-replay-production.js";
+import { createProductionStudioRoutes } from "../routes/production-studio.js";
 import { readReplayVisualProduction, renderMissingReplayScene } from "../services/visual-replay-production.js";
 import { readVisualMedia, controlVisualMedia } from "../services/visual-media-repair.js";
-import { claimVisualMediaJob, executeVisualMediaJob } from "../services/visual-media-worker.js";
+import { claimVisualMediaJob, executeVisualMediaJob, startVisualMediaWorker } from "../services/visual-media-worker.js";
+import { executeAsyncJob } from "../services/async-job-runner.js";
+import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
+import { decodeStudioTaskQueueResponse } from "@influence/engine/production-studio-contracts";
 import { storeVisualArtifact } from "../services/visual-scene-store.js";
 import { readViewerMedia } from "../services/visual-media-viewer.js";
 import { readInfluenceProductionSource } from "../services/influence-production-source.js";
@@ -113,7 +117,8 @@ test("one selected historical scene queues once; candidates require publication 
   const refreshed = await readReplayVisualProduction(db, gameId);
   expect(refreshed.scenes.find(scene => scene.key === selected.key)?.previewHash).toBe(selected.previewHash);
   expect(await render(selected, "same-request")).toEqual(receipts[0]);
-  expect(await render(inventory.scenes[0]!, "another-request")).toMatchObject({ accepted: false, code: "game_pending" });
+  expect(await render(selected, "duplicate-same-scene")).toMatchObject({ accepted: false, code: "stale_version" });
+  expect(await controlVisualMedia(db, gameId, "operator", { action: "regenerate", requestId: "active-same-scene", sceneId: refreshed.scenes.find(scene => scene.key === selected.key)!.sceneId!, expectedVersion: 1 })).toMatchObject({ accepted: false, code: "already_pending" });
   expect((await readVisualMedia(db, gameId)).jobs).toHaveLength(1);
   const job = await complete();
   expect((await readViewerMedia(db, gameId)).scenes).toHaveLength(0);
@@ -426,5 +431,222 @@ test("new renders retain the frozen reference artifact and its head framing", as
   await render((await readReplayVisualProduction(db, gameId)).scenes[0]!);
   const job = (await claimVisualMediaJob(db, "test-worker"))!;
   expect(job.plan.cast.find(member => member.id === "p0")).toMatchObject({ referenceArtifactId, headRectangle });
+  expect(calls).toBe(0);
+});
+
+test("multi-scene visual renders queue back-to-back, enforce per-scene safety, and appear immediately in /api/admin/production/tasks", async () => {
+  const headers = await operator("producer");
+  const app = new Hono()
+    .route("/", createVisualReplayProductionRoutes(db))
+    .route("/", createProductionStudioRoutes(db));
+  const root = `/api/admin/production/games/${gameId}`;
+  const scenesRes = await app.request(`${root}/scenes?audience=public&limit=50`, { headers });
+  expect(scenesRes.status).toBe(200);
+  const { items: scenes } = await scenesRes.json() as { items: Array<{ key: string; previewHash: string; roomName: string; round: number | null }> };
+  expect(scenes).toHaveLength(3);
+
+  // Queue all 3 different scenes concurrently/back-to-back on the same game without game_pending rejection.
+  const responses = await Promise.all(
+    scenes.map((scene, index) =>
+      app.request(`${root}/visual/missing`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ key: scene.key, previewHash: scene.previewHash, requestId: `multi-scene-${index}` }),
+      }),
+    ),
+  );
+  const receipts = await Promise.all(responses.map(async (res) => {
+    expect(res.status).toBe(200);
+    return await res.json() as { accepted: boolean; code: string; version: number; jobId: string };
+  }));
+  for (const receipt of receipts) {
+    expect(receipt).toMatchObject({ accepted: true, code: "queued", version: 1 });
+    expect(typeof receipt.jobId).toBe("string");
+  }
+  expect(new Set(receipts.map(r => r.jobId)).size).toBe(3);
+
+  // Per-scene active uniqueness still blocks queuing a second active job on the exact same scene.
+  const duplicateMissing = await app.request(`${root}/visual/missing`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ key: scenes[0]!.key, previewHash: scenes[0]!.previewHash, requestId: "dup-missing-0" }),
+  });
+  expect(duplicateMissing.status).toBe(409);
+  expect(await duplicateMissing.json()).toMatchObject({ accepted: false, code: "stale_version" });
+
+  const mediaAfterQueue = await readVisualMedia(db, gameId);
+  expect(mediaAfterQueue.jobs).toHaveLength(3);
+  expect(mediaAfterQueue.jobs.map(j => j.id).sort()).toEqual(receipts.map(r => r.jobId).sort());
+  const firstSceneId = mediaAfterQueue.jobs.find(j => j.id === receipts[0]!.jobId)!.sceneId!;
+  const duplicateMedia = await app.request(`${root}/visual/media`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "regenerate", sceneId: firstSceneId, expectedVersion: 1, requestId: "dup-media-0" }),
+  });
+  expect(duplicateMedia.status).toBe(409);
+  expect(await duplicateMedia.json()).toMatchObject({ accepted: false, code: "already_pending" });
+  expect((await readVisualMedia(db, gameId)).jobs).toHaveLength(3);
+
+  // All 3 queued visual_scene jobs immediately surface in GET /api/admin/production/tasks with canonical sceneKeys and labels.
+  const tasksRes = await app.request(`/api/admin/production/tasks?gameId=${encodeURIComponent(gameId)}`, { headers });
+  expect(tasksRes.status).toBe(200);
+  const tasksBody = decodeStudioTaskQueueResponse(await tasksRes.json());
+  expect(tasksBody.summary.active).toBe(3);
+  const visualTasks = tasksBody.tasks.filter(t => t.kind === "visual_scene");
+  expect(visualTasks).toHaveLength(3);
+  expect(new Set(visualTasks.map(t => t.target.sceneKey))).toEqual(new Set(scenes.map(s => s.key)));
+  expect(visualTasks.map(t => t.target.label).sort()).toEqual([
+    "Garden nook · Round 1 · v1",
+    "Lobby · Round 1 · v1",
+    "Lobby · Round 2 · v1",
+  ]);
+  for (const task of visualTasks) {
+    expect(task.status).toBe("queued");
+    // Clicking "Inspect scene" from the Task Drawer resolves the exact scene via canonical sceneKey.
+    const detailRes = await app.request(`${root}/scenes/${encodeURIComponent(task.target.sceneKey!)}?audience=public`, { headers });
+    expect(detailRes.status).toBe(200);
+  }
+
+  // Claiming one job surfaces it as running while the others remain queued.
+  const claimed = await claimVisualMediaJob(db, "tasks-check-worker");
+  expect(claimed).not.toBeNull();
+  const runningRes = await app.request(`/api/admin/production/tasks?gameId=${encodeURIComponent(gameId)}&status=active`, { headers });
+  const runningBody = decodeStudioTaskQueueResponse(await runningRes.json());
+  expect(runningBody.summary.active).toBe(3);
+  expect(runningBody.tasks.find(t => t.id === `visual:${claimed!.id}`)).toMatchObject({
+    status: "running",
+    progress: { completed: 0, total: 1, pct: 40, step: "rendering" },
+  });
+  expect(runningBody.tasks.filter(t => t.status === "queued")).toHaveLength(2);
+
+  // Complete all 3 jobs, then queue regeneration on 2 different scenes via POST /visual/media back-to-back.
+  const image = await sharp({ create: { width: 640, height: 360, channels: 3, background: "#332244" } }).png().toBuffer();
+  const imageArtifactId = await storeVisualArtifact(db, gameId, image);
+  await executeVisualMediaJob(db, claimed!, new AbortController().signal, async () => ({
+    imageArtifactId,
+    localization: { count: claimed!.plan.cast.length, verifiedParticipantIds: claimed!.plan.cast.map(m => m.id), anchors: [] },
+  }));
+  await complete();
+  await complete();
+
+  const allSceneIds = [...new Set((await readVisualMedia(db, gameId)).jobs.map(j => j.sceneId!))];
+  expect(allSceneIds).toHaveLength(3);
+  const regenA = await app.request(`${root}/visual/media`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "regenerate", sceneId: allSceneIds[0]!, expectedVersion: 1, requestId: "regen-a" }),
+  });
+  const regenB = await app.request(`${root}/visual/media`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "regenerate", sceneId: allSceneIds[1]!, expectedVersion: 1, requestId: "regen-b" }),
+  });
+  expect(regenA.status).toBe(200);
+  expect(regenB.status).toBe(200);
+  expect(await regenA.json()).toMatchObject({ accepted: true, code: "queued", version: 2 });
+  expect(await regenB.json()).toMatchObject({ accepted: true, code: "queued", version: 2 });
+
+  const afterRegenRes = await app.request(`/api/admin/production/tasks?gameId=${encodeURIComponent(gameId)}`, { headers });
+  const afterRegenBody = decodeStudioTaskQueueResponse(await afterRegenRes.json());
+  expect(afterRegenBody.summary).toMatchObject({ active: 2, succeeded: 3, failed: 0 });
+  expect(calls).toBe(0);
+});
+
+test("local visual media worker and SQS visual_repair handler both drain multi-scene queues sequentially in FIFO order", async () => {
+  const inventory = await readReplayVisualProduction(db, gameId);
+  expect(inventory.scenes).toHaveLength(3);
+  const image = await sharp({ create: { width: 640, height: 360, channels: 3, background: "#223344" } }).png().toBuffer();
+  const imageArtifactId = await storeVisualArtifact(db, gameId, image);
+
+  // 1. Local dev worker (startVisualMediaWorker) drains Scene 0 -> Scene 1 -> Scene 2 immediately without SQS.
+  const firstBatchIds: string[] = [];
+  for (const [index, scene] of inventory.scenes.entries()) {
+    const receipt = await render(scene, `local-drain-${index}`);
+    expect(receipt).toMatchObject({ accepted: true, code: "queued" });
+    firstBatchIds.push(receipt.jobId!);
+  }
+  const executedLocal: string[] = [];
+  let resolveLocalDone!: () => void;
+  const localDone = new Promise<void>(resolve => { resolveLocalDone = resolve; });
+  const worker = startVisualMediaWorker(db, () => true, async (workerDb, job, signal) => {
+    await executeVisualMediaJob(workerDb, job, signal, async () => ({
+      imageArtifactId,
+      localization: { count: job.plan.cast.length, verifiedParticipantIds: job.plan.cast.map(m => m.id), anchors: [] },
+    }));
+    executedLocal.push(job.id);
+    if (executedLocal.length === firstBatchIds.length) resolveLocalDone();
+  });
+  try {
+    await Promise.race([
+      localDone,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Local visual media worker did not drain queued jobs")), 5_000)),
+    ]);
+  } finally {
+    await worker.stop();
+  }
+  expect(executedLocal).toEqual(firstBatchIds);
+  expect((await readVisualMedia(db, gameId)).jobs.every(j => j.status === "ready")).toBe(true);
+
+  // 2. AWS SQS handler (executeAsyncJob visual_repair) drains remaining queued jobs via 1s follow-ups and stops clean when empty.
+  const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  const sent: Array<{ delaySeconds: number; body: { kind: string; targetId: string } }> = [];
+  process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/123456789012/test-async";
+  setCloudJobTransportForTests({
+    async send(spec) {
+      sent.push({ delaySeconds: spec.delaySeconds ?? 0, body: JSON.parse(spec.body) as { kind: string; targetId: string } });
+      return { messageId: `msg-${sent.length}` };
+    },
+  });
+  try {
+    const sceneRows = await db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, gameId));
+    expect(sceneRows).toHaveLength(3);
+    const secondBatchIds: string[] = [];
+    for (const [index, sceneRow] of sceneRows.entries()) {
+      const receipt = await controlVisualMedia(db, gameId, "operator", {
+        action: "regenerate",
+        sceneId: sceneRow.id,
+        expectedVersion: 1,
+        requestId: `sqs-drain-${index}`,
+      });
+      expect(receipt).toMatchObject({ accepted: true, code: "queued", version: 2 });
+      secondBatchIds.push(receipt.jobId!);
+    }
+    // Flush any fire-and-forget SQS messages from queueing so we isolate follow-ups from executeAsyncJob.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    sent.length = 0;
+
+    const executedSqs: string[] = [];
+    const executeVisualMedia: typeof executeVisualMediaJob = async (workerDb, job, signal) => {
+      await executeVisualMediaJob(workerDb, job, signal, async () => ({
+        imageArtifactId,
+        localization: { count: job.plan.cast.length, verifiedParticipantIds: job.plan.cast.map(m => m.id), anchors: [] },
+      }));
+      executedSqs.push(job.id);
+    };
+
+    // Pass 1: claims job 0, enqueues follow-up for job 1.
+    const r1 = await executeAsyncJob(db, { schema: "house.async-job.v1", kind: "visual_repair", targetId: secondBatchIds[0]! }, { executeVisualMedia });
+    expect(r1.status).toBe("processed");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ delaySeconds: 1, body: { kind: "visual_repair", targetId: secondBatchIds[1]! } });
+    sent.length = 0;
+
+    // Pass 2: claims job 1, enqueues follow-up for job 2.
+    const r2 = await executeAsyncJob(db, { schema: "house.async-job.v1", kind: "visual_repair", targetId: secondBatchIds[1]! }, { executeVisualMedia });
+    expect(r2.status).toBe("processed");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ delaySeconds: 1, body: { kind: "visual_repair", targetId: secondBatchIds[2]! } });
+    sent.length = 0;
+
+    // Pass 3: claims job 2, queue empty -> schedules ZERO follow-ups (Aurora 0-ACU safe).
+    const r3 = await executeAsyncJob(db, { schema: "house.async-job.v1", kind: "visual_repair", targetId: secondBatchIds[2]! }, { executeVisualMedia });
+    expect(r3.status).toBe("processed");
+    expect(sent).toEqual([]);
+    expect(executedSqs).toEqual(secondBatchIds);
+  } finally {
+    setCloudJobTransportForTests(null);
+    if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+  }
   expect(calls).toBe(0);
 });

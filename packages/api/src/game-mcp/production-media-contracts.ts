@@ -188,7 +188,7 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
     if (!sceneId) throw new ReplayVisualError("Generate the missing scene first.", "scene_missing");
     const control = { sceneId, requestId, expectedVersion: args.expectedVersion };
     if (name === "generate_production_image") {
-      return result({ ...ok, receipt: await controlVisualMedia(db, gameId, userId, { ...control, action: "regenerate" }, { oneAtATime: true }) });
+      return result({ ...ok, receipt: await controlVisualMedia(db, gameId, userId, { ...control, action: "regenerate" }) });
     }
     if ("purpose" in detail.scene && args.publicationAudience === "public" &&
       (detail.scene.purpose !== "village" || detail.scene.audience !== "public")) {
@@ -197,7 +197,7 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
     const published = await controlVisualMedia(db, gameId, userId, {
       ...control, action: "publish", versionId: versionId!,
       expectedPublication: args.expectedPublication, audience: args.publicationAudience,
-    }, { oneAtATime: true });
+    });
     return result({ ...ok, receipt: published });
   } catch (error) {
     if (error instanceof ReplayVisualError) return result({ status: "rejected", code: error.code, message: error.message });

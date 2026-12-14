@@ -12,7 +12,9 @@ import {
   type ProductionMoment,
   type ProductionMomentKind,
   type ProductionRecipe,
+  type ProductionTags,
 } from "@influence/engine/production-moments";
+import type { StudioTaskItem } from "@influence/engine/production-studio-contracts";
 import { ApiError } from "@/lib/api";
 import {
   productionGameRoot,
@@ -32,7 +34,7 @@ import {
 } from "@/components/studio/studio-icons";
 import { useAdminSession, useAdminValue, type Operation } from "../admin-session";
 import { AudioGenerationPanel } from "./audio-generation-panel";
-import { ProductionSceneInspector } from "./production-scenes";
+import { ProductionSceneInspector, type CursorSceneContext } from "./production-scenes";
 import { isDiaryRoomMoment } from "./studio-chapters";
 import { StudioCutRules, recipeSummary } from "./studio-cut-rules";
 import { studioLayerOpen, studioSaveChord, studioShortcutProps } from "./studio-shortcuts";
@@ -67,7 +69,7 @@ export interface StudioInspectorProps {
   keyboardAvailable: () => boolean;
   isCurrentWorkspace: () => boolean;
   onPin: (momentId: string) => void;
-  onSavedAnnotation: (annotation: MomentAnnotation) => void;
+  onSavedAnnotation: (annotation: MomentAnnotation, previousTags?: ProductionTags) => void;
   /* Cut rules */
   recipe: ProductionRecipe;
   onRecipeChange: (next: ProductionRecipe) => void;
@@ -84,6 +86,9 @@ export interface StudioInspectorProps {
   onOpenDiaryCuration?: () => void;
   /* Visuals */
   contextSceneId: string | null | undefined;
+  cursorSceneContext?: CursorSceneContext | null;
+  tasks?: readonly StudioTaskItem[];
+  pinnedSceneRequest?: { ref: string; seq: number } | null;
   onRefreshPublishedVisuals: () => Promise<void>;
   onOpenRecovery: () => void;
   /* Audio */
@@ -129,6 +134,9 @@ export function StudioInspector({
   onWatchCut,
   onOpenDiaryCuration,
   contextSceneId,
+  cursorSceneContext,
+  tasks,
+  pinnedSceneRequest,
   onRefreshPublishedVisuals,
   onOpenRecovery,
   audioStatusLabel,
@@ -199,6 +207,7 @@ export function StudioInspector({
           includedInCut={includedInCut}
           onToggleBeatInclusion={() => onToggleBeatInclusion(inspected.id)}
           hasScene={Boolean(contextSceneId)}
+          hasRoomSceneCandidate={Boolean(cursorSceneContext?.roomId)}
           hasRecording={hasRecording}
           audioStatusLabel={audioStatusLabel}
           onOpenVisualTab={() => onTabChange("visual")}
@@ -256,6 +265,9 @@ export function StudioInspector({
             source={loaded}
             audience={audience}
             contextSceneId={contextSceneId}
+            cursorContext={cursorSceneContext}
+            tasks={tasks}
+            pinnedSceneRequest={pinnedSceneRequest}
             onOpenGameTools={onOpenRecovery}
           />
           <div className={styles.actions}>
@@ -328,6 +340,7 @@ function BeatInspectorBody({
   includedInCut,
   onToggleBeatInclusion,
   hasScene,
+  hasRoomSceneCandidate,
   hasRecording,
   audioStatusLabel,
   onOpenVisualTab,
@@ -346,13 +359,14 @@ function BeatInspectorBody({
   includedInCut: boolean;
   onToggleBeatInclusion: () => void;
   hasScene: boolean;
+  hasRoomSceneCandidate: boolean;
   hasRecording: boolean;
   audioStatusLabel: string;
   onOpenVisualTab: () => void;
   onOpenAudioTab: () => void;
   isCurrentWorkspace: () => boolean;
   keyboardAvailable: () => boolean;
-  onSaved: (annotation: MomentAnnotation) => void;
+  onSaved: (annotation: MomentAnnotation, previousTags?: ProductionTags) => void;
   onPin: () => void;
 }) {
   const session = useAdminSession();
@@ -403,6 +417,7 @@ function BeatInspectorBody({
         const tags = validateProductionTags(Object.fromEntries(replacement));
         input = { snapshot: loaded.snapshot, audience, thinking, expectedRevision: revision, tags };
       }
+      const previousTags = { ...annotation.tags };
       const result = await session.execute<MomentAnnotation>(
         operationKey,
         `${root}/moments/${encodeURIComponent(moment.id)}/annotation`,
@@ -420,7 +435,7 @@ function BeatInspectorBody({
         const settled = Object.entries(result.tags).filter(
           ([key]) => !removed.has(key) && !pending.some(([dKey]) => dKey === key),
         );
-        onSaved(result);
+        onSaved(result, previousTags);
         setDraft({ revision: result.revision, rows: [...settled, ...pending] });
         setConflict(null);
       }
@@ -536,7 +551,13 @@ function BeatInspectorBody({
             <ImageIcon size={14} />
             <div>
               <strong>Scene Visual</strong>
-              <span>{hasScene ? "Published scene attached" : "Portrait / room framing"}</span>
+              <span>
+                {hasScene
+                  ? "Published scene attached"
+                  : hasRoomSceneCandidate
+                    ? "Room scene missing · Generate in Visual"
+                    : "Portrait / room framing"}
+              </span>
             </div>
             <span className={styles.contextCardCta}>Inspect →</span>
           </button>

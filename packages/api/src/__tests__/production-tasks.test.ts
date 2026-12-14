@@ -338,12 +338,16 @@ test("aggregates all 6 background tables purely via indexed SQL with zero S3 rea
   // Verify preparing render job
   const prepTask = allBody.tasks.find(t => t.kind === "render_export" && t.status === "preparing");
   expect(prepTask).toMatchObject({ cancellable: true, retryable: false, gameId: gameA });
-  // Verify visual repair job joined to visual_scenes
+  // Verify visual repair job joined to visual_scenes with canonical sceneKey and human-readable label
   const visualTask = allBody.tasks.find(t => t.id === "visual:vrj-1");
   expect(visualTask).toMatchObject({
     kind: "visual_scene",
     status: "needs_reconciliation",
-    target: { sceneKey: "scene-lobby-1", jobId: "vrj-1" },
+    target: {
+      sceneKey: sha256StableJson({ gameId: gameA, roomId: "lobby", boundarySequence: 5 }),
+      jobId: "vrj-1",
+      label: "Lobby · #5 · v1",
+    },
   });
 
   // Game-scoped query by slug with stalePins cutoffs
@@ -438,4 +442,197 @@ test("production-library needsAttention surfaces failed audio tracks, render job
   const cleanItem = sysopPage.items.find(item => item.id === "lib-clean");
   expect(cleanItem?.capabilities).toMatchObject({ editorial: false, sceneRepair: false, formRepair: false });
   await db.update(schema.games).set({ status: "completed" }).where(eq(schema.games.id, "lib-clean"));
+});
+
+test("visual_scene tasks include live in-progress preparing scenes without duplicating repair jobs or completed stubs, and format room/round labels purely in SQL", async () => {
+  const liveGame = "tasks-live-game";
+  const completedGame = "tasks-completed-stub";
+  const wolfGame = "tasks-wolf-game";
+  await db.insert(schema.games).values([
+    { id: liveGame, slug: "tasks-live", gameKind: "influence", status: "in_progress", config: "{}" },
+    { id: completedGame, slug: "tasks-completed", gameKind: "influence", status: "completed", config: "{}" },
+    { id: wolfGame, slug: "tasks-wolf", gameKind: "werewolf", status: "completed", config: "{}" },
+  ]);
+  const artBytes = await storeBinary(Buffer.from("png"));
+  for (const gId of [liveGame, completedGame, wolfGame]) {
+    await db.insert(schema.visualArtifacts).values({
+      id: `art-${gId}`,
+      gameId: gId,
+      contentHash: artBytes.sha256,
+      image: artBytes,
+      width: 64,
+      height: 64,
+    });
+  }
+
+  // Live in-progress Influence game preparing a Mingle scene (NO visual_repair_jobs row)
+  const livePlan = planVisualScene({
+    roomId: "mingle-1",
+    backgroundArtifactId: `art-${liveGame}`,
+    cast: [{ id: "p1", name: "Atlas", referenceArtifactId: `art-${liveGame}`, performanceInstructions: "Frozen" }],
+  });
+  await db.insert(schema.transcripts).values({
+    gameId: liveGame,
+    round: 2,
+    phase: "mingle",
+    scope: "public",
+    text: "Live mingle line",
+    timestamp: 100,
+    entrySequence: 4,
+  });
+  await db.insert(schema.visualScenes).values({
+    id: "live-preparing-scene",
+    gameId: liveGame,
+    roomId: "mingle-1",
+    boundarySequence: 7,
+    afterDialogueSequence: 3,
+    status: "preparing",
+    plan: livePlan,
+    planHash: sha256StableJson(livePlan),
+  });
+
+  // Completed Influence game with a replay stub visual_scenes row (status='preparing', NO active repair job) -> must NOT count as active!
+  // Plus a queued Diary Room repair job and an Alliance Huddle repair job on the completed game.
+  const stubPlan = planVisualScene({
+    roomId: "lobby",
+    backgroundArtifactId: `art-${completedGame}`,
+    cast: [{ id: "p1", name: "Atlas", referenceArtifactId: `art-${completedGame}`, performanceInstructions: "Frozen" }],
+  });
+  const diaryPlan = planVisualScene({
+    roomId: "diary",
+    backgroundArtifactId: `art-${completedGame}`,
+    cast: [{ id: "p1", name: "Atlas", referenceArtifactId: `art-${completedGame}`, performanceInstructions: "Frozen" }],
+  });
+  const huddlePlan = {
+    ...planVisualScene({
+      roomId: "mingle-5",
+      backgroundArtifactId: `art-${completedGame}`,
+      cast: [{ id: "p1", name: "Atlas", referenceArtifactId: `art-${completedGame}`, performanceInstructions: "Frozen" }],
+    }),
+    replayHuddleSessionId: "huddle-session-1",
+  };
+  await db.insert(schema.visualScenes).values([
+    { id: "completed-stub-only", gameId: completedGame, roomId: "lobby", boundarySequence: 1, status: "preparing", plan: stubPlan, planHash: sha256StableJson(stubPlan) },
+    { id: "completed-diary", gameId: completedGame, roomId: "diary", boundarySequence: -1, status: "preparing", plan: diaryPlan, planHash: sha256StableJson(diaryPlan) },
+    { id: "completed-huddle", gameId: completedGame, roomId: "mingle-5", boundarySequence: 4, status: "preparing", plan: huddlePlan, planHash: sha256StableJson(huddlePlan) },
+  ]);
+  const renderCtx = await storeJson({ style: "neon", roomName: "Fixture", roomDirection: "wide" });
+  await db.insert(schema.visualRepairJobs).values([
+    {
+      id: "vrj-diary",
+      gameId: completedGame,
+      sceneId: "completed-diary",
+      version: 1,
+      operatorId: "tasks-producer",
+      mode: "regenerate",
+      plan: diaryPlan,
+      renderContext: renderCtx,
+      status: "queued",
+      createdAt: "2026-12-10T12:00:00.000Z",
+    },
+    {
+      id: "vrj-huddle",
+      gameId: completedGame,
+      sceneId: "completed-huddle",
+      version: 1,
+      operatorId: "tasks-producer",
+      mode: "regenerate",
+      plan: huddlePlan,
+      renderContext: renderCtx,
+      status: "rendering",
+      step: "queued",
+      createdAt: "2026-12-10T12:01:00.000Z",
+      startedAt: "2026-12-10T12:02:00.000Z",
+    },
+  ]);
+
+  // Werewolf completed game with werewolf_events day + Village round table repair job
+  await db.insert(schema.werewolfEvents).values([
+    {
+      gameId: wolfGame,
+      sequence: 1,
+      event: { gameId: wolfGame, sequence: 1, type: "werewolf.phase_started", payload: { phase: "day", day: 2 } },
+    },
+  ]);
+  const wolfPlan = {
+    ...planVisualScene({
+      roomId: "lobby",
+      backgroundArtifactId: `art-${wolfGame}`,
+      cast: [{ id: "p1", name: "Wolfy", referenceArtifactId: `art-${wolfGame}`, performanceInstructions: "Frozen" }],
+    }),
+    direction: { purpose: "werewolf-village" as const, revision: "lantern-village-v1", style: "rustic", roomName: "Village round table", roomDirection: "table" },
+  };
+  await db.insert(schema.visualScenes).values({
+    id: "wolf-village-scene",
+    gameId: wolfGame,
+    roomId: "lobby",
+    boundarySequence: 3,
+    status: "preparing",
+    plan: wolfPlan,
+    planHash: sha256StableJson(wolfPlan),
+  });
+  await db.insert(schema.visualRepairJobs).values({
+    id: "vrj-wolf",
+    gameId: wolfGame,
+    sceneId: "wolf-village-scene",
+    version: 1,
+    operatorId: "tasks-producer",
+    mode: "regenerate",
+    plan: wolfPlan,
+    renderContext: renderCtx,
+    status: "queued",
+    createdAt: "2026-12-10T12:03:00.000Z",
+  });
+
+  // Trap S3 reads to prove zero payloadColumn hydration!
+  setPayloadObjectStoreForTests({
+    putIfAbsent: async () => { throw new Error("S3 write forbidden on task queue read"); },
+    get: async () => { throw new Error("S3 payloadColumn read forbidden on task queue"); },
+  });
+
+  const res = await getTasks("kind=visual_scene");
+  expect(res.status).toBe(200);
+  const body = decodeStudioTaskQueueResponse(await res.json());
+  // Active: live-preparing-scene (preparing) + vrj-diary (queued) + vrj-huddle (running) + vrj-wolf (queued) = 4
+  // completed-stub-only is NOT counted!
+  expect(body.summary).toEqual({ active: 4, failed: 0, needsReconciliation: 0, succeeded: 0 });
+  expect(body.tasks).toHaveLength(4);
+  expect(body.tasks.find(t => t.id === "visual_scene:live-preparing-scene")).toMatchObject({
+    status: "preparing",
+    target: {
+      sceneKey: sha256StableJson({ gameId: liveGame, roomId: "mingle-1", boundarySequence: 7 }),
+      label: "Garden nook · Round 2 · Live",
+    },
+  });
+  expect(body.tasks.find(t => t.id === "visual:vrj-diary")).toMatchObject({
+    status: "queued",
+    target: {
+      sceneKey: sha256StableJson({ gameId: completedGame, roomId: "diary", boundarySequence: -1 }),
+      jobId: "vrj-diary",
+      label: "Diary Room · Atlas · v1",
+    },
+  });
+  expect(body.tasks.find(t => t.id === "visual:vrj-huddle")).toMatchObject({
+    status: "running",
+    progress: { step: "rendering", pct: 40 },
+    target: {
+      sceneKey: sha256StableJson({ gameId: completedGame, roomId: "mingle-5", boundarySequence: 4 }),
+      jobId: "vrj-huddle",
+      label: "Alliance huddle · Den · #4 · v1",
+    },
+  });
+  expect(body.tasks.find(t => t.id === "visual:vrj-wolf")).toMatchObject({
+    status: "queued",
+    target: {
+      sceneKey: sha256StableJson({ gameId: wolfGame, roomId: "lobby", boundarySequence: 3 }),
+      jobId: "vrj-wolf",
+      label: "Village round table · Day 2 · v1",
+    },
+  });
+
+  // status=failed returns 0 items while preserving summary.active = 4 (including the live preparing scene)
+  const failedRes = await getTasks("kind=visual_scene&status=failed");
+  const failedBody = decodeStudioTaskQueueResponse(await failedRes.json());
+  expect(failedBody.tasks).toEqual([]);
+  expect(failedBody.summary.active).toBe(4);
 });

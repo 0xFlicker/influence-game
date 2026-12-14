@@ -269,8 +269,23 @@ export function StudioTaskDrawer({
             const costLabel = formatStudioTaskCost(task.costUsd, task.budgetUsd);
             const busy = actionBusyId === task.id;
             const isRender = task.kind === "render_export" || task.kind === "render_trailer";
+            const visualJumpable = task.kind === "visual_scene" && Boolean(onJumpToVisual);
             return (
-              <article key={task.id} className={styles.taskCard} data-tone={tone} data-task-id={task.id}>
+              <article
+                key={task.id}
+                className={styles.taskCard}
+                data-tone={tone}
+                data-task-id={task.id}
+                data-clickable={visualJumpable || undefined}
+                onClick={
+                  visualJumpable
+                    ? (event) => {
+                        if (event.target instanceof Element && event.target.closest("button,a")) return;
+                        onJumpToVisual?.(task.target.sceneKey);
+                      }
+                    : undefined
+                }
+              >
                 <div className={styles.taskCardHead}>
                   <div>
                     <span className={styles.taskKind}>{STUDIO_TASK_KIND_LABELS[task.kind]}</span>

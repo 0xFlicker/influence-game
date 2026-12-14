@@ -11,8 +11,10 @@ import {
   type StudioTaskQueueSummary,
   type StudioTaskStatus,
 } from "@influence/engine/production-studio-contracts";
+import { VISUAL_ROOMS, type VisualRoomId } from "@influence/engine/visual-mode";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
+import { sha256StableJson } from "./stable-hash.js";
 
 export class ProductionTasksInputError extends Error {}
 
@@ -142,6 +144,56 @@ function addSummary(target: StudioTaskQueueSummary, delta: StudioTaskQueueSummar
 
 function emptySummary(): StudioTaskQueueSummary {
   return { active: 0, failed: 0, needsReconciliation: 0, succeeded: 0 };
+}
+
+function formatVisualSceneTaskLabel(input: {
+  mode: "regenerate" | "harmonize" | "verify" | "continue" | "review" | "forms" | "live";
+  version: number | null;
+  gameKind: string;
+  roomId: VisualRoomId | null;
+  boundarySequence: number | null;
+  planRoomName: string | null;
+  planPurpose: string | null;
+  planReplayHuddle: string | null;
+  planFirstCastName: string | null;
+  round: number | null;
+}): string {
+  if (input.mode === "forms") {
+    return `Wolf Forms Repair v${input.version ?? 1}`;
+  }
+  let roomLabel: string;
+  const explicitRoomName = nonEmptyBounded(input.planRoomName, 120);
+  if (explicitRoomName) {
+    roomLabel = explicitRoomName;
+  } else if (input.planPurpose === "werewolf-village") {
+    roomLabel = "Village round table";
+  } else if (input.planPurpose === "werewolf-pack") {
+    roomLabel = "Private pack cellar";
+  } else if (input.planPurpose === "werewolf-hunt") {
+    roomLabel = "Moonlit hunt";
+  } else if (input.roomId === "diary") {
+    const castName = nonEmptyBounded(input.planFirstCastName, 80);
+    roomLabel = castName ? `Diary Room · ${castName}` : "Diary Room";
+  } else if (input.roomId && input.roomId in VISUAL_ROOMS) {
+    const baseName = VISUAL_ROOMS[input.roomId].name;
+    roomLabel = input.planReplayHuddle ? `Alliance huddle · ${baseName}` : baseName;
+  } else if (input.roomId) {
+    roomLabel = input.roomId;
+  } else {
+    roomLabel = "Scene Repair";
+  }
+
+  const parts: string[] = [roomLabel];
+  const validRound = typeof input.round === "number" && Number.isSafeInteger(input.round) && input.round > 0
+    ? input.round
+    : null;
+  if (validRound !== null) {
+    parts.push(input.gameKind === "werewolf" ? `Day ${validRound}` : `Round ${validRound}`);
+  } else if (input.roomId !== "diary" && input.boundarySequence !== null && input.boundarySequence >= 0) {
+    parts.push(`#${input.boundarySequence}`);
+  }
+  parts.push(input.version !== null ? `v${input.version}` : "Live");
+  return nonEmptyBounded(parts.join(" · "), 300) ?? "Scene Repair";
 }
 
 /**
@@ -439,12 +491,14 @@ export async function readProductionTasks(
       };
     })(),
 
-    // 3. visual_repair_jobs joined to visual_scenes
+    // 3. visual_repair_jobs joined to visual_scenes + live in-progress preparing visual_scenes
     (async (): Promise<{ items: StudioTaskItem[]; summary: StudioTaskQueueSummary }> => {
       if (!wantsKind("visual_scene")) return { items: [], summary: emptySummary() };
 
       const vrj = schema.visualRepairJobs;
       const vs = schema.visualScenes;
+      const transcripts = schema.transcripts;
+      const werewolfEvents = schema.werewolfEvents;
       const baseWhere = and(
         ordinaryGameFilter(),
         resolvedGameId ? eq(vrj.gameId, resolvedGameId) : undefined,
@@ -458,12 +512,41 @@ export async function readProductionTasks(
           : failedExpr;
       const rankExpr = sql<number>`CASE WHEN ${activeExpr} THEN 0 WHEN ${failedExpr} THEN 1 ELSE 2 END`;
       const updatedExpr = sql`COALESCE(${vrj.finishedAt}, ${vrj.startedAt}, ${vrj.createdAt})::timestamptz`;
+      const sceneRoundSql = sql<number | null>`CASE
+        WHEN ${vs.id} IS NULL THEN NULL
+        WHEN ${games.gameKind} = 'werewolf' THEN (
+          SELECT (${werewolfEvents.event}->'payload'->>'day')::int
+          FROM ${werewolfEvents}
+          WHERE ${werewolfEvents.gameId} = ${vs.gameId}
+            AND ${werewolfEvents.sequence} <= ${vs.boundarySequence}
+            AND ${werewolfEvents.event}->>'type' = 'werewolf.phase_started'
+            AND (${werewolfEvents.event}->'payload'->>'day') ~ '^[0-9]+$'
+          ORDER BY ${werewolfEvents.sequence} DESC
+          LIMIT 1
+        )
+        WHEN ${vs.roomId} <> 'diary' AND ${vs.afterDialogueSequence} >= 0 THEN (
+          SELECT ${transcripts.round}
+          FROM ${transcripts}
+          WHERE ${transcripts.gameId} = ${vs.gameId}
+            AND ${transcripts.entrySequence} = ${vs.afterDialogueSequence} + 1
+          LIMIT 1
+        )
+        ELSE NULL
+      END`;
+      const livePreparingWhere = and(
+        ordinaryGameFilter(),
+        eq(games.status, "in_progress"),
+        eq(vs.status, "preparing"),
+        resolvedGameId ? eq(vs.gameId, resolvedGameId) : undefined,
+        sql`NOT EXISTS (SELECT 1 FROM ${vrj} WHERE ${vrj.sceneId} = ${vs.id})`,
+      );
 
-      const [rows, [counts]] = await Promise.all([
+      const [rows, [counts], liveRows, [liveCounts]] = await Promise.all([
         db
           .select({
             id: vrj.id,
             gameId: vrj.gameId,
+            gameKind: games.gameKind,
             sceneId: vrj.sceneId,
             version: vrj.version,
             mode: vrj.mode,
@@ -475,6 +558,11 @@ export async function readProductionTasks(
             finishedAt: vrj.finishedAt,
             sceneRoomId: vs.roomId,
             sceneBoundarySequence: vs.boundarySequence,
+            planRoomName: sql<string | null>`COALESCE(${vs.plan}->'direction'->>'roomName', ${vrj.plan}->'direction'->>'roomName')`,
+            planPurpose: sql<string | null>`COALESCE(${vs.plan}->'direction'->>'purpose', ${vrj.plan}->'direction'->>'purpose')`,
+            planReplayHuddle: sql<string | null>`COALESCE(${vs.plan}->>'replayHuddleSessionId', ${vrj.plan}->>'replayHuddleSessionId')`,
+            planFirstCastName: sql<string | null>`COALESCE(${vs.plan}->'cast'->0->>'name', ${vrj.plan}->'cast'->0->>'name')`,
+            sceneRound: sceneRoundSql,
             gameSlug: games.slug,
             gameTitle: episodes.title,
           })
@@ -495,9 +583,40 @@ export async function readProductionTasks(
           .from(vrj)
           .innerJoin(games, eq(games.id, vrj.gameId))
           .where(baseWhere),
+        query.status === "failed"
+          ? Promise.resolve([])
+          : db
+              .select({
+                sceneId: vs.id,
+                gameId: vs.gameId,
+                gameKind: games.gameKind,
+                sceneRoomId: vs.roomId,
+                sceneBoundarySequence: vs.boundarySequence,
+                planRoomName: sql<string | null>`${vs.plan}->'direction'->>'roomName'`,
+                planPurpose: sql<string | null>`${vs.plan}->'direction'->>'purpose'`,
+                planReplayHuddle: sql<string | null>`${vs.plan}->>'replayHuddleSessionId'`,
+                planFirstCastName: sql<string | null>`${vs.plan}->'cast'->0->>'name'`,
+                sceneRound: sceneRoundSql,
+                createdAt: vs.createdAt,
+                gameSlug: games.slug,
+                gameTitle: episodes.title,
+              })
+              .from(vs)
+              .innerJoin(games, eq(games.id, vs.gameId))
+              .leftJoin(episodes, eq(episodes.gameId, games.id))
+              .where(livePreparingWhere)
+              .orderBy(desc(sql`${vs.createdAt}::timestamptz`), desc(vs.id))
+              .limit(fetchLimit),
+        db
+          .select({
+            active: sql<number>`count(*)::int`,
+          })
+          .from(vs)
+          .innerJoin(games, eq(games.id, vs.gameId))
+          .where(livePreparingWhere),
       ]);
 
-      const items: StudioTaskItem[] = rows.map(row => {
+      const repairItems: StudioTaskItem[] = rows.map(row => {
         const status: StudioTaskStatus = row.status === "ready"
           ? "succeeded"
           : row.status === "rendering"
@@ -510,11 +629,28 @@ export async function readProductionTasks(
             : row.status === "rendering"
               ? 40
               : 0;
-        const label = row.mode === "forms"
-          ? `Wolf Forms Repair v${row.version}`
-          : row.sceneRoomId
-            ? `Scene ${row.sceneRoomId} (#${row.sceneBoundarySequence ?? 0} v${row.version})`
-            : `Scene Repair v${row.version}`;
+        const sceneKey = row.sceneRoomId !== null && row.sceneBoundarySequence !== null
+          ? sha256StableJson({
+              gameId: row.gameId,
+              roomId: row.sceneRoomId,
+              boundarySequence: row.sceneBoundarySequence,
+            })
+          : row.sceneId ?? undefined;
+        const label = formatVisualSceneTaskLabel({
+          mode: row.mode,
+          version: row.version,
+          gameKind: row.gameKind,
+          roomId: row.sceneRoomId,
+          boundarySequence: row.sceneBoundarySequence,
+          planRoomName: row.planRoomName,
+          planPurpose: row.planPurpose,
+          planReplayHuddle: row.planReplayHuddle,
+          planFirstCastName: row.planFirstCastName,
+          round: row.sceneRound,
+        });
+        const step = row.status === "rendering" && row.step === "queued"
+          ? "rendering"
+          : (nonEmptyBounded(row.step, 256) ?? row.status);
         const updatedIso = toIsoTimestamp(row.finishedAt ?? row.startedAt ?? row.createdAt, nowIso);
         return {
           id: `visual:${row.id}`,
@@ -524,15 +660,15 @@ export async function readProductionTasks(
           gameTitle: nonEmptyBounded(row.gameTitle, 300),
           status,
           target: {
-            ...(row.sceneId ? { sceneKey: row.sceneId } : {}),
+            ...(sceneKey ? { sceneKey } : {}),
             jobId: row.id,
-            label: nonEmptyBounded(label, 300) ?? "Scene Repair",
+            label,
           },
           progress: {
             completed: row.status === "ready" ? 1 : 0,
             total: 1,
             pct,
-            step: nonEmptyBounded(row.step, 256) ?? row.status,
+            step,
           },
           costUsd: null,
           budgetUsd: null,
@@ -544,10 +680,56 @@ export async function readProductionTasks(
         };
       });
 
+      const liveItems: StudioTaskItem[] = liveRows.map(row => {
+        const sceneKey = sha256StableJson({
+          gameId: row.gameId,
+          roomId: row.sceneRoomId,
+          boundarySequence: row.sceneBoundarySequence,
+        });
+        const label = formatVisualSceneTaskLabel({
+          mode: "live",
+          version: null,
+          gameKind: row.gameKind,
+          roomId: row.sceneRoomId,
+          boundarySequence: row.sceneBoundarySequence,
+          planRoomName: row.planRoomName,
+          planPurpose: row.planPurpose,
+          planReplayHuddle: row.planReplayHuddle,
+          planFirstCastName: row.planFirstCastName,
+          round: row.sceneRound,
+        });
+        const createdIso = toIsoTimestamp(row.createdAt, nowIso);
+        return {
+          id: `visual_scene:${row.sceneId}`,
+          kind: "visual_scene",
+          gameId: row.gameId,
+          gameSlug: row.gameSlug,
+          gameTitle: nonEmptyBounded(row.gameTitle, 300),
+          status: "preparing",
+          target: {
+            sceneKey,
+            label,
+          },
+          progress: {
+            completed: 0,
+            total: 1,
+            pct: 25,
+            step: "preparing",
+          },
+          costUsd: null,
+          budgetUsd: null,
+          failure: null,
+          retryable: false,
+          cancellable: false,
+          createdAt: createdIso,
+          updatedAt: createdIso,
+        };
+      });
+
       return {
-        items,
+        items: [...repairItems, ...liveItems],
         summary: {
-          active: counts?.active ?? 0,
+          active: (counts?.active ?? 0) + (liveCounts?.active ?? 0),
           failed: counts?.failed ?? 0,
           needsReconciliation: counts?.needsReconciliation ?? 0,
           succeeded: counts?.succeeded ?? 0,

@@ -2,7 +2,7 @@ import { operationalError } from "@influence/engine/operational-errors";
 import { Hydrated, loadPayloads } from "./payload-storage.js";
 import { resolveCharacterVariants } from "./visual-character-variants.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { assertVisualAnchors, assertVisualShot } from "@influence/engine/visual-mode";
 import { annotateVisualScene } from "./visual-scene-localization.js";
@@ -20,9 +20,9 @@ export async function claimVisualMediaJob(db: DrizzleDB, owner: string): Promise
   return db.transaction(async tx => {
     // One media render globally, independent of the game's execution owner.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('visual-media-worker'))`);
-    const [live] = await loadPayloads(tx.select().from(jobs).where(sql`${jobs.status} IN ('rendering','verifying') AND ${jobs.leaseUntil}::timestamptz > now()`).limit(1));
+    const [live] = await tx.select({ id: jobs.id }).from(jobs).where(sql`${jobs.status} IN ('rendering','verifying') AND ${jobs.leaseUntil}::timestamptz > now()`).limit(1);
     if (live) return null;
-    const [job] = await loadPayloads(tx.select().from(jobs).where(sql`${jobs.status} = 'queued' OR (${jobs.status} IN ('rendering','verifying') AND ${jobs.leaseUntil}::timestamptz <= now())`).orderBy(jobs.createdAt).limit(1).for("update", { skipLocked: true }));
+    const [job] = await tx.select({ id: jobs.id, startedAt: jobs.startedAt }).from(jobs).where(sql`${jobs.status} = 'queued' OR (${jobs.status} IN ('rendering','verifying') AND ${jobs.leaseUntil}::timestamptz <= now())`).orderBy(asc(jobs.createdAt), asc(jobs.id)).limit(1).for("update", { skipLocked: true });
     if (!job) return null;
     const [claimed] = await loadPayloads(tx.update(jobs).set({ owner, leaseUntil: expiry(), status: "rendering", startedAt: job.startedAt ?? now() }).where(eq(jobs.id, job.id)).returning());
     return claimed!;
@@ -92,13 +92,20 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
   }
 }
 
-export function startVisualMediaWorker(db: DrizzleDB, canClaim: () => boolean) {
+export function startVisualMediaWorker(
+  db: DrizzleDB,
+  canClaim: () => boolean,
+  execute: (db: DrizzleDB, job: Job, signal: AbortSignal) => Promise<void> = executeVisualMediaJob,
+) {
   let stopped = false, running: Promise<void> | null = null, controller: AbortController | null = null;
+  let drainTimer: ReturnType<typeof setTimeout> | null = null;
   const tick = () => {
     if (stopped || running || !canClaim()) return;
+    let claimed = false, aborted = false;
     running = (async () => {
       const job = await claimVisualMediaJob(db, randomUUID());
       if (!job) return;
+      claimed = true;
       // Shutdown or drain can arrive while the database claim is in flight.
       if (stopped || !canClaim()) {
         await db.update(jobs).set({ leaseUntil: now() }).where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)));
@@ -110,14 +117,29 @@ export function startVisualMediaWorker(db: DrizzleDB, canClaim: () => boolean) {
       const timeout = setTimeout(() => current.abort(new Error("Media repair timed out")), 15 * 60_000);
       // A non-cooperating provider cannot hold this lease forever. Late evidence stays in its journal.
       const abort = new Promise<void>(resolve => current.signal.addEventListener("abort", () => resolve(), { once: true }));
-      const work = executeVisualMediaJob(db, job, current.signal);
+      const work = execute(db, job, current.signal);
       try { await Promise.race([work, abort]); }
       finally { clearInterval(heartbeat); clearTimeout(timeout); controller = null; }
       if (current.signal.aborted) {
+        aborted = true;
         await db.update(jobs).set({ leaseUntil: now() }).where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)));
       }
-    })().catch(error => console.error("[worker-error]", operationalError("visual-media-worker", "media_iteration_failed", "The media worker iteration failed.", error))).finally(() => { running = null; });
+    })().catch(error => console.error("[worker-error]", operationalError("visual-media-worker", "media_iteration_failed", "The media worker iteration failed.", error))).finally(() => {
+      running = null;
+      if (claimed && !aborted && !stopped && canClaim()) {
+        drainTimer = setTimeout(() => { drainTimer = null; tick(); }, 0);
+        drainTimer.unref();
+      }
+    });
   };
   const timer = setInterval(tick, 2000); timer.unref(); tick();
-  return { async stop() { stopped = true; clearInterval(timer); controller?.abort(new Error("Media worker shutdown")); await running; } };
+  return {
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+      controller?.abort(new Error("Media worker shutdown"));
+      await running;
+    },
+  };
 }

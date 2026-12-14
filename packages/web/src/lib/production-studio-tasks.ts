@@ -1,3 +1,4 @@
+import type { QueryClient } from "@tanstack/react-query";
 import {
   decodeBulkMomentAnnotationRequest,
   decodeBulkMomentAnnotationResponse,
@@ -13,6 +14,32 @@ import {
 import { productionGameRoot } from "./production-studio";
 
 export const STUDIO_TASKS_POLL_MS = 4000;
+
+/**
+ * Immediately refreshes active Studio Task Queue queries after any task-creating mutation.
+ * Preserves Aurora 0-ACU safety: polling starts ONLY if the server returns summary.active > 0.
+ */
+export async function invalidateStudioTasks(
+  client: Pick<QueryClient, "invalidateQueries">,
+  scope: string,
+  gameId?: string,
+): Promise<void> {
+  await client.invalidateQueries({
+    predicate: (query) => {
+      if (query.queryKey[0] !== "admin" || query.queryKey[1] !== scope) return false;
+      const resource = String(query.queryKey[2] ?? "");
+      if (!resource.startsWith("/api/admin/production/tasks")) return false;
+      if (!gameId) return true;
+      try {
+        const parsed = new URL(resource, "http://studio.local");
+        const queryGameId = parsed.searchParams.get("gameId");
+        return !queryGameId || queryGameId === gameId;
+      } catch {
+        return true;
+      }
+    },
+  });
+}
 
 export interface StudioTasksQueryParams {
   gameId?: string;

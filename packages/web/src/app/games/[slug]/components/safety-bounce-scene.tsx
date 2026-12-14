@@ -1,6 +1,7 @@
 "use client";
 
 import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useSampledStage } from "@/components/watch/sampled-stage";
 import { SafetyBounceStage } from "./safety-bounce-stage";
 import { FormatPresentation } from "./format-presentation";
 import { bounceArrowPath, safetyBounceAnchors, type SafetyBounceSceneBeat } from "./safety-bounce-scene-model";
@@ -24,6 +25,7 @@ export function SafetyBounceScene({ beat, elapsedMs, paused, reducedMotion, curr
   const board = cue.after.safetyBounce!;
   const [failedImage, setFailedImage] = useState<string | null>(null);
   const markerId = useId().replaceAll(":", "");
+  const sampled = useSampledStage();
   const frameRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [loaded, setLoaded] = useState<{ url: string; width: number; height: number } | null>(null);
@@ -36,8 +38,14 @@ export function SafetyBounceScene({ beat, elapsedMs, paused, reducedMotion, curr
     observer.observe(element);
     return () => observer.disconnect();
   }, [scene.imageUrl, failedImage]);
-  const imageKnown = loaded?.url === scene.imageUrl;
-  const frame = frameVisualScene(size.width, size.height, imageKnown ? loaded.width : 0, imageKnown ? loaded.height : 0);
+  const known = sampled?.images[scene.imageUrl];
+  const effectiveLoaded = loaded?.url === scene.imageUrl
+    ? loaded
+    : known && known.width > 0 && known.height > 0
+      ? { url: scene.imageUrl, width: known.width, height: known.height }
+      : null;
+  const imageKnown = Boolean(effectiveLoaded);
+  const frame = frameVisualScene(size.width, size.height, effectiveLoaded ? effectiveLoaded.width : 0, effectiveLoaded ? effectiveLoaded.height : 0);
   if (failedImage === scene.imageUrl) return cue.kind === "safety_bounce_started" || cue.kind === "safety_bounce_pointer"
     ? <SafetyBounceStage cue={cue} roster={roster} currentStateEntry={currentStateEntry} />
     : <FormatPresentation cue={cue} roster={roster} currentStateEntry={currentStateEntry} />;

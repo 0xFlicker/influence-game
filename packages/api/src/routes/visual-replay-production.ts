@@ -113,7 +113,7 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
     const [game] = await db.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, c.req.param("id")));
     if (!game) return c.json({ error: "Game not found" }, 404);
     if (game.status !== "completed" && !await readWerewolfVisualPause(db, c.req.param("id"))) return c.json({ error: "Replay image production requires a completed game" }, 409);
-    const receipt = await controlVisualMedia(db, c.req.param("id"), c.get("user").id, control, { oneAtATime: true });
+    const receipt = await controlVisualMedia(db, c.req.param("id"), c.get("user").id, control);
     return c.json({ ...receipt, ...(!receipt.accepted && { error: receipt.message }) }, receipt.accepted ? 200 : 409);
   });
   app.get(`${root}/games/:id/visual/scenes/:scene/review`, async c => {

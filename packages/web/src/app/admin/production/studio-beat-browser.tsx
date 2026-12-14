@@ -112,6 +112,9 @@ export interface StudioBeatBrowserProps {
   searchInputRef: RefObject<HTMLInputElement | null>;
   characterShortcuts: boolean;
   bulkBusy: boolean;
+  selectedMomentIds?: ReadonlySet<string>;
+  onSelectedMomentIdsChange?: (next: ReadonlySet<string>) => void;
+  onListedMomentIdsChange?: (ids: readonly string[]) => void;
   onInspectMoment: (id: string) => void;
   onSeekMoment: (id: string, at?: "start" | "content") => void;
   onToggleBeatInclusion: (id: string) => void;
@@ -144,6 +147,9 @@ export function StudioBeatBrowser({
   searchInputRef,
   characterShortcuts,
   bulkBusy,
+  selectedMomentIds,
+  onSelectedMomentIdsChange,
+  onListedMomentIdsChange,
   onInspectMoment,
   onSeekMoment,
   onToggleBeatInclusion,
@@ -163,8 +169,20 @@ export function StudioBeatBrowser({
       : !window.matchMedia("(max-width: 700px)").matches,
   );
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
-  const [checkedIds, setCheckedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [internalCheckedIds, setInternalCheckedIds] = useState<ReadonlySet<string>>(() => new Set());
   const lastClickedIndex = useRef<number | null>(null);
+  const checkedIds = selectedMomentIds ?? internalCheckedIds;
+  const setCheckedIds = useCallback(
+    (updater: ReadonlySet<string> | ((prev: ReadonlySet<string>) => ReadonlySet<string>)) => {
+      if (onSelectedMomentIdsChange) {
+        const next = typeof updater === "function" ? updater(checkedIds) : updater;
+        onSelectedMomentIdsChange(next);
+      } else {
+        setInternalCheckedIds(updater);
+      }
+    },
+    [onSelectedMomentIdsChange, checkedIds],
+  );
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -257,8 +275,14 @@ export function StudioBeatBrowser({
     });
   }, [browsable, kindFilter, speakerFilter, tagFilter, searchLower, presentationById, annotations, includedSet]);
 
+  // Report visible/listed IDs to workspace so Cmd+A and global X/I stay 100% synced.
+  const listedIds = useMemo(() => listed.map((moment) => moment.id), [listed]);
+  useEffect(() => {
+    onListedMomentIdsChange?.(listedIds);
+  }, [listedIds, onListedMomentIdsChange]);
+
   // Drop stale checked IDs when view or catalog changes.
-  const listedIdSet = useMemo(() => new Set(listed.map((moment) => moment.id)), [listed]);
+  const listedIdSet = useMemo(() => new Set(listedIds), [listedIds]);
   const activeCheckedIds = useMemo(() => {
     if (checkedIds.size === 0) return checkedIds;
     const filtered = new Set<string>();
@@ -289,30 +313,59 @@ export function StudioBeatBrowser({
   const endIndex = Math.min(listed.length, Math.ceil((scrollTop + effectiveHeight) / ROW_HEIGHT) + OVERSCAN);
   const visibleSlice = listed.slice(startIndex, endIndex);
 
+  const resolveAnchorIndex = useCallback(
+    (fallbackIndex: number) => {
+      if (lastClickedIndex.current !== null && lastClickedIndex.current >= 0 && lastClickedIndex.current < listed.length) {
+        return lastClickedIndex.current;
+      }
+      if (inspectedId) {
+        const inspectedIndex = listed.findIndex((moment) => moment.id === inspectedId);
+        if (inspectedIndex >= 0) return inspectedIndex;
+      }
+      return fallbackIndex;
+    },
+    [listed, inspectedId],
+  );
+
+  const rangeSelectTo = useCallback(
+    (index: number) => {
+      const anchorIndex = resolveAnchorIndex(index);
+      const lo = Math.min(anchorIndex, index);
+      const hi = Math.max(anchorIndex, index);
+      const next = new Set(activeCheckedIds);
+      for (let cursor = lo; cursor <= hi; cursor++) {
+        const candidate = listed[cursor];
+        if (candidate) next.add(candidate.id);
+      }
+      setCheckedIds(next);
+      lastClickedIndex.current = anchorIndex;
+    },
+    [resolveAnchorIndex, activeCheckedIds, listed, setCheckedIds],
+  );
+
   const toggleChecked = useCallback(
     (index: number, id: string, shiftKey: boolean) => {
-      setCheckedIds((prev) => {
-        const next = new Set(prev);
-        if (shiftKey && lastClickedIndex.current !== null && lastClickedIndex.current < listed.length) {
-          const lo = Math.min(lastClickedIndex.current, index);
-          const hi = Math.max(lastClickedIndex.current, index);
-          const shouldCheck = !next.has(id);
-          for (let cursor = lo; cursor <= hi; cursor++) {
-            const candidate = listed[cursor];
-            if (!candidate) continue;
-            if (shouldCheck) next.add(candidate.id);
-            else next.delete(candidate.id);
-          }
-        } else if (next.has(id)) {
-          next.delete(id);
-        } else {
-          next.add(id);
+      const next = new Set(activeCheckedIds);
+      if (shiftKey) {
+        const anchorIndex = resolveAnchorIndex(index);
+        const lo = Math.min(anchorIndex, index);
+        const hi = Math.max(anchorIndex, index);
+        const shouldCheck = !next.has(id);
+        for (let cursor = lo; cursor <= hi; cursor++) {
+          const candidate = listed[cursor];
+          if (!candidate) continue;
+          if (shouldCheck) next.add(candidate.id);
+          else next.delete(candidate.id);
         }
-        return next;
-      });
-      lastClickedIndex.current = index;
+        lastClickedIndex.current = anchorIndex;
+      } else {
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        lastClickedIndex.current = index;
+      }
+      setCheckedIds(next);
     },
-    [listed],
+    [activeCheckedIds, resolveAnchorIndex, listed, setCheckedIds],
   );
 
   const checkedList = useMemo(() => [...activeCheckedIds], [activeCheckedIds]);
@@ -576,9 +629,18 @@ export function StudioBeatBrowser({
                       onClick={(event: MouseEvent<HTMLButtonElement>) => {
                         if (event.shiftKey) {
                           event.preventDefault();
-                          toggleChecked(index, moment.id, true);
+                          rangeSelectTo(index);
                           return;
                         }
+                        if (event.metaKey || event.ctrlKey) {
+                          event.preventDefault();
+                          toggleChecked(index, moment.id, false);
+                          return;
+                        }
+                        if (checkedIds.size > 0) {
+                          setCheckedIds(new Set());
+                        }
+                        lastClickedIndex.current = index;
                         onInspectMoment(moment.id);
                       }}
                     >
@@ -630,7 +692,7 @@ export function StudioBeatBrowser({
                         data-included={included}
                         aria-pressed={included}
                         aria-label={included ? "Exclude beat from cut" : "Include beat in cut"}
-                        title={included ? "Exclude beat from cut (X)" : "Include beat in cut (X)"}
+                        title={included ? "Exclude beat from cut (X)" : "Include beat in cut (I)"}
                         onClick={() => onToggleBeatInclusion(moment.id)}
                       >
                         {included ? <IncludeIcon size={14} /> : <ExcludeIcon size={14} />}
@@ -684,13 +746,15 @@ export function StudioBeatBrowser({
               <button
                 type="button"
                 className={styles.subtleButton}
-                onClick={() => setCheckedIds(new Set(listed.map((moment) => moment.id)))}
+                title="Select all visible beats (⌘A / Ctrl+A)"
+                onClick={() => setCheckedIds(new Set(listedIds))}
               >
                 All visible ({listed.length})
               </button>
               <button
                 type="button"
                 className={styles.subtleButton}
+                title="Clear beat selection (Esc)"
                 onClick={() => setCheckedIds(new Set())}
               >
                 Clear
@@ -701,10 +765,10 @@ export function StudioBeatBrowser({
             <button
               type="button"
               className={styles.bulkIncludeBtn}
+              title="Include selected beats in cut (I)"
               disabled={bulkBusy}
               onClick={() => {
                 onBulkInclusion(checkedList, true);
-                setCheckedIds(new Set());
               }}
             >
               <IncludeIcon size={13} /> Include
@@ -712,10 +776,10 @@ export function StudioBeatBrowser({
             <button
               type="button"
               className={styles.bulkExcludeBtn}
+              title="Exclude selected beats from cut (X)"
               disabled={bulkBusy}
               onClick={() => {
                 onBulkInclusion(checkedList, false);
-                setCheckedIds(new Set());
               }}
             >
               <ExcludeIcon size={13} /> Exclude
@@ -727,7 +791,6 @@ export function StudioBeatBrowser({
                 disabled={bulkBusy}
                 onClick={() => {
                   onScopeToChapters(selectedChapterScopes);
-                  setCheckedIds(new Set());
                 }}
               >
                 <FilterIcon size={13} /> Scope ({selectedChapterScopes.length})
@@ -754,7 +817,7 @@ export function StudioBeatBrowser({
       )}
 
       <div className={styles.browserFoot}>
-        <span>Shift+click to multi-select · X toggles cut</span>
+        <span>Shift+click range · I include · X exclude</span>
         <button type="button" onClick={() => onChangeView(view === "source" ? "cut" : "source")}>
           {view === "source" ? "Watch My Cut →" : "← Browse Source"}
         </button>

@@ -337,6 +337,7 @@ export async function executeAsyncJob(
     signal?: AbortSignal;
     runtime?: "lambda" | "fargate";
     geminiBatchClient?: GeminiBatchClient;
+    executeVisualMedia?: typeof executeVisualMediaJob;
   } = {},
 ): Promise<{ kind: AsyncJobKind; targetId: string; status: string }> {
   const signal = options.signal ?? new AbortController().signal;
@@ -585,7 +586,7 @@ export async function executeAsyncJob(
         }, 15_000);
         heartbeat.unref();
         try {
-          await executeVisualMediaJob(db, job, combinedSignal);
+          await (options.executeVisualMedia ?? executeVisualMediaJob)(db, job, combinedSignal);
         } finally {
           clearInterval(heartbeat);
         }
@@ -614,6 +615,7 @@ export async function executeAsyncJob(
           .where(
             sql`${schema.visualRepairJobs.status} = 'queued' OR (${schema.visualRepairJobs.status} IN ('rendering', 'verifying') AND (${schema.visualRepairJobs.leaseUntil} IS NULL OR ${schema.visualRepairJobs.leaseUntil}::timestamptz <= now()))`,
           )
+          .orderBy(asc(schema.visualRepairJobs.createdAt), asc(schema.visualRepairJobs.id))
           .limit(1);
         if (remaining) {
           await enqueueAsyncJobIfConfigured("visual_repair", remaining.id, {

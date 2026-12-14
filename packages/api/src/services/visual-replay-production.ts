@@ -289,5 +289,5 @@ export async function renderMissingReplayScene(db: DrizzleDB, gameId: string, op
   });
   return controlVisualMedia(db, gameId, operatorId, { sceneId: scene.id, requestId: input.requestId, expectedVersion: 0, action: "regenerate",
     ...(input.imageModel ? { imageModel: input.imageModel } : {}),
-    previewKey: input.key, previewHash: input.previewHash }, { oneAtATime: true });
+    previewKey: input.key, previewHash: input.previewHash });
 }

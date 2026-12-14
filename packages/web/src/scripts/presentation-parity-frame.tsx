@@ -17,7 +17,7 @@ import {ProductionPreview} from "../app/admin/production/production-preview";
 import {PortraitRoom} from "../app/games/[slug]/components/portrait-room";
 import {werewolfPortraitRoom, werewolfBackdrop} from "../components/games/werewolf/werewolf-room-presentation";
 
-export type ParityProps = {manifest:ReplayManifest; reference:ExportCue; references?:ExportCue[]; controlsInset?:number; prepare?:boolean};
+export type ParityProps = {manifest:ReplayManifest; reference:ExportCue; references?:ExportCue[]; controlsInset?:number; prepare?:boolean; studioScale?:number};
 
 function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, controlsInset=0, expectedCircular=false}: {expectedFormat?:string; expectedPaged:boolean; expectedItemPlayers?:string[];controlsInset?:number;expectedCircular?:boolean}) {
   const frame = useCurrentFrame();
@@ -451,7 +451,7 @@ function ExportFrame(props:ParityProps) {
 }
 
 /** Exercise the real Studio Player with an isolated selected moment. */
-function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
+function StudioFrame({manifest,view,studioScale}:ParityProps & {view:"source"|"cut"}) {
   const frame=useCurrentFrame();
   const globalFrame=frame + manifest.range.fromFrame;
   const expectedCompositionFrame=view === "cut" ? frame : globalFrame;
@@ -471,9 +471,34 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
         const content=document.querySelector<HTMLElement>(`[data-composition-frame="${expectedCompositionFrame}"]`);
         // Hidden portrait fallbacks are lazy in the browser and have no pixels
         // to contribute while the full-body art is visible.
-        if(content && !content.querySelector("[data-scene-loading]") && Array.from(content.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0)) {
+        const imagesReady=(node:HTMLElement)=>Array.from(node.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0);
+        if(content && !content.querySelector("[data-scene-loading]") && imagesReady(content)) {
           await document.fonts.ready;
           await new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+          if(!imagesReady(content)) continue;
+          if(studioScale && studioScale > 0 && studioScale < 1 && content.clientWidth > 0) {
+            const observedScale = content.getBoundingClientRect().width / content.clientWidth;
+            if(Math.abs(observedScale - studioScale) > 0.05)
+              throw new Error(`Expected scaled Studio Player (${studioScale}), observed scale ${observedScale}`);
+          }
+          const voteStage = content.querySelector<HTMLElement>("[data-vote-presentation]");
+          const flying = voteStage?.querySelector<HTMLElement>("[data-ballot-collection]");
+          const soloPortrait = voteStage?.querySelector<HTMLElement>("[data-solo-portrait]");
+          const voterPortrait = voteStage?.querySelector<HTMLElement>('[data-ledger-current="true"] [data-voter-portrait]');
+          if (voteStage && flying && soloPortrait && voterPortrait && voteStage.clientHeight > 0) {
+            const stageBox = voteStage.getBoundingClientRect();
+            const scaleY = stageBox.height / voteStage.clientHeight;
+            const fromBox = soloPortrait.getBoundingClientRect();
+            const toBox = voterPortrait.getBoundingClientRect();
+            const flyBox = flying.getBoundingClientRect();
+            if (Math.abs(toBox.width - fromBox.width) > 4) {
+              const p = (flyBox.width - fromBox.width) / (toBox.width - fromBox.width);
+              const expectedLeft = fromBox.left + (toBox.left - fromBox.left) * p;
+              const expectedTop = fromBox.top + (toBox.top - fromBox.top) * p - Math.sin(p * Math.PI) * 48 * scaleY;
+              if (p <= 0 || p >= 1 || Math.abs(flyBox.left - expectedLeft) > 3 || Math.abs(flyBox.top - expectedTop) > 3)
+                throw new Error(`Scaled Studio ballot flight drifted from trajectory: ${JSON.stringify({ p, flyBox, expectedLeft, expectedTop, fromBox, toBox })}`);
+            }
+          }
           if(document.body.textContent?.includes("OMITTED NEIGHBOR MUST NOT APPEAR")) throw new Error("Studio exposed an omitted neighboring speech");
           if(active) continueRender(ready);
           return;
@@ -486,11 +511,16 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
       })}`);
     })().catch(cancelRender);
     return ()=>{active=false;};
-  },[expectedCompositionFrame,ready]);
-  return <div className="format-proof-studio" style={{width:"100%",height:"100%"}}>
+  },[expectedCompositionFrame,ready,studioScale]);
+  const activeScale = studioScale && studioScale > 0 && studioScale < 1 ? studioScale : 1;
+  const boxStyle = activeScale < 1
+    ? {width: Math.round(manifest.width * activeScale), height: Math.round(manifest.height * activeScale)}
+    : {width: "100%", height: "100%"};
+  return <div className="format-proof-studio" style={boxStyle}>
     <style>{`.format-proof-studio [data-production-preview],.format-proof-studio [aria-label="Playable preview"]{width:100%;height:100%;display:flex;flex-direction:column;min-height:0;padding:0;border:0}
       .format-proof-studio [aria-label="Playable preview"] > :first-child,.format-proof-studio [aria-label="Playable preview"] > :last-child{display:none}
-      .format-proof-studio [aria-label="Preview keyboard controls"]{width:100%;height:100%;min-height:0;flex:1;padding:0;border:0;border-radius:0}`}</style>
+      .format-proof-studio [aria-label="Preview keyboard controls"]{width:100%;height:100%;min-height:0;flex:1;padding:0;border:0;border-radius:0}
+      .format-proof-studio [data-preview-frame]{border:0;border-radius:0;box-shadow:none}`}</style>
     <ProductionPreview key={`${view}:${frame}`} base={manifest} source={source} compiled={compiled} selectedIds={ids} view={view}
       range={view === "cut" ? manifest.range : undefined}
       onActiveMomentChange={()=>{}} onViewChange={()=>{}} emptyLabel="Empty" readAnchor={()=>{const index=cueIndexAt(manifest.timeline,globalFrame*1000/manifest.fps);return {momentId:ids[index]!,offsetMs:(globalFrame-manifest.timeline[index]!.startFrame)*1000/manifest.fps};}}

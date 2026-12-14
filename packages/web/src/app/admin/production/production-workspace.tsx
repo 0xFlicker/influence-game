@@ -12,6 +12,7 @@ import {
   type ProductionLabel,
   type ProductionMomentKind,
   type ProductionRecipe,
+  type ProductionTags,
 } from "@influence/engine/production-moments";
 import { decodeProductionReview, type ProductionReview } from "@influence/engine/production-moments/review";
 import type {
@@ -27,7 +28,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -39,10 +39,13 @@ import { ApiError, apiFetch, resolveApiUrl } from "@/lib/api";
 import { usePermissions } from "@/hooks/use-permissions";
 import {
   buildPreviewAudioMetadata,
+  builtinHouseImageAssets,
   findNearestPreviewClipIndex,
   loadProductionStudioSource,
   prefetchPreviewAudioWindow,
+  preparePreviewCastMedia,
   preparePreviewMediaWindow,
+  prewarmBuiltinHouseImages,
   productionGameRoot,
   productionLibraryFilters,
   type LoadedProductionSource,
@@ -50,7 +53,8 @@ import {
   type PreviewMediaCache,
   type ProductionLibraryGame,
 } from "@/lib/production-studio";
-import { submitBulkMomentAnnotations } from "@/lib/production-studio-tasks";
+import { PreviewAssetProvider, PreviewAssetStore } from "@/remotion/house-replay/preview-asset-context";
+import { invalidateStudioTasks, submitBulkMomentAnnotations } from "@/lib/production-studio-tasks";
 import { usePublicMediaDelivery } from "@/lib/public-media-delivery-context";
 import type { CachedAsset } from "@/lib/replay-export/assets";
 import { compilePresentation } from "@/lib/replay-export/presentation";
@@ -68,7 +72,9 @@ import {
   ExportIcon,
   MenuIcon,
   OpsIcon,
+  RedoIcon,
   TasksIcon,
+  UndoIcon,
 } from "@/components/studio/studio-icons";
 import { ADMIN_ENTRIES, permitsAdminEntry } from "../admin-sections";
 import { useAdminRead, useAdminSession, useAdminValue, type Operation } from "../admin-session";
@@ -78,6 +84,7 @@ import { GameProductionRecovery } from "../production-recovery-tools";
 import { VisualOperations } from "../games/[id]/visual/visual-operations";
 import { HouseCutsPanel } from "./house-cuts-panel";
 import { ProductionPreview, type PresentationAnchor, type ProductionPreviewHandle } from "./production-preview";
+import { extractCursorSceneContext } from "./production-scenes";
 import { productionMediaIds } from "./production-media-selection";
 import { StudioBeatBrowser } from "./studio-beat-browser";
 import {
@@ -90,17 +97,43 @@ import {
 } from "./studio-chapters";
 import { initialRecipe, recipeSummary } from "./studio-cut-rules";
 import { StudioDialog } from "./studio-dialog";
+import {
+  areStudioRecipesEqual,
+  areStudioSettingsEqual,
+  areStudioTagsEqual,
+  clearStudioHistory,
+  computeUniformBulkTagPatch,
+  createStudioHistory,
+  peekRedo,
+  peekUndo,
+  pushStudioHistory,
+  stepRedo,
+  stepUndo,
+  type StudioHistoryState,
+  type StudioTagChange,
+} from "./studio-history";
 import { StudioInspector, type InspectorTab } from "./studio-inspector";
 import { OPS_SECTION_TITLES, StudioOpsDrawer, type OpsSection } from "./studio-ops-drawer";
 import { StudioSelect } from "./studio-select";
 import {
   allowsStudioShortcut,
+  isStudioTextEntryTarget,
   matchStudioShortcut,
   studioLayerOpen,
+  studioRedoChord,
+  studioSelectAllChord,
   studioShortcutProps,
+  studioUndoChord,
 } from "./studio-shortcuts";
 import { StudioTaskDrawer, useStudioTaskQueue } from "./studio-task-drawer";
-import { StudioWorkspaceLayout } from "./studio-workspace-layout";
+import {
+  STUDIO_LEFT_PREF,
+  STUDIO_RIGHT_PREF,
+  STUDIO_TIMELINE_PREF,
+  StudioWorkspaceLayout,
+  studioGeometry,
+  type StudioAspectRatio,
+} from "./studio-workspace-layout";
 import styles from "./workspace.module.css";
 
 const initialSettings: ProductionPresentationSettings = {
@@ -449,10 +482,44 @@ function MomentWorkspace({
   }));
   const [saved, setSaved] = useState<Record<string, MomentAnnotation>>({});
   const [selection, setSelection] = useState<ProductionRecipe>(() => review?.recipe ?? initialRecipe(sourceThinking));
+  const [history, setHistory] = useState<StudioHistoryState>(() => createStudioHistory());
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [selectedMomentIds, setSelectedMomentIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [listedMomentIds, setListedMomentIds] = useState<readonly string[]>([]);
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [pinnedSceneRequest, setPinnedSceneRequest] = useState<{ ref: string; seq: number } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [exportCommand, setExportCommand] = useState<string | null>(null);
+
+  const settingsRef = useRef(settings);
+  const selectionRef = useRef(selection);
+  const savedRef = useRef(saved);
+  const historyRef = useRef(history);
+  const historyQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const jumpSeqRef = useRef(0);
+  const prevTaskDrawerOpenRef = useRef(false);
+  const latestKeyHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+  useEffect(() => {
+    selectionRef.current = selection;
+  }, [selection]);
+  useEffect(() => {
+    savedRef.current = saved;
+  }, [saved]);
+  useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
+  useEffect(() => {
+    const fresh = clearStudioHistory();
+    historyRef.current = fresh;
+    setHistory(fresh);
+  }, [game.id, audience]);
 
   const [opsSection, setOpsSection] = useState<OpsSection | null>(null);
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
@@ -497,23 +564,12 @@ function MomentWorkspace({
   const settlementGeneration = useRef(readScopeGeneration()).current;
   const assetCaches = useRef(new Map<string, PreviewMediaCache>());
 
-  // Sliding-window media & audio prefetch state (never blocks initial Player mount or changes playerKey).
+  // Sliding-window media & audio prefetch state (never blocks initial Player mount or changes inputProps/playerKey).
   const [playheadCueIndex, setPlayheadCueIndex] = useState(0);
-  const [prefetchVersion, setPrefetchVersion] = useState(0);
   const [audioProbeVersion, setAudioProbeVersion] = useState(0);
   const [prefetchLabel, setPrefetchLabel] = useState<string | null>(null);
   const lastPrefetchRef = useRef<{ key: string; cueIndex: number } | null>(null);
-  const playingRef = useRef(false);
-  const pendingAssetCommitRef = useRef(false);
   const cloudAbortRef = useRef<AbortController | null>(null);
-
-  const handlePlayingChange = useCallback((isPlaying: boolean) => {
-    playingRef.current = isPlaying;
-    if (!isPlaying && pendingAssetCommitRef.current) {
-      pendingAssetCommitRef.current = false;
-      setPrefetchVersion((version) => version + 1);
-    }
-  }, []);
 
   useEffect(() => {
     alive.current = true;
@@ -604,6 +660,7 @@ function MomentWorkspace({
         void client.cancelQueries(filter);
         client.removeQueries(filter);
         cache.urls.forEach((url) => URL.revokeObjectURL(url));
+        cache.decodedImages?.clear();
         assetCaches.current.delete(hash);
       }
     }
@@ -620,7 +677,10 @@ function MomentWorkspace({
       };
       void client.cancelQueries(filter);
       client.removeQueries(filter);
-      caches.forEach((cache) => cache.urls.forEach((url) => URL.revokeObjectURL(url)));
+      caches.forEach((cache) => {
+        cache.urls.forEach((url) => URL.revokeObjectURL(url));
+        cache.decodedImages?.clear();
+      });
       caches.clear();
     };
   }, [client, root, session.scope]);
@@ -652,6 +712,13 @@ function MomentWorkspace({
     },
     !blocked,
   );
+  const refetchTasks = taskQueue.refetch;
+  useEffect(() => {
+    if (taskDrawerOpen && !prevTaskDrawerOpenRef.current && !blocked) {
+      void refetchTasks();
+    }
+    prevTaskDrawerOpenRef.current = taskDrawerOpen;
+  }, [taskDrawerOpen, blocked, refetchTasks]);
 
   const annotations = useMemo(
     () =>
@@ -752,30 +819,36 @@ function MomentWorkspace({
   const attachedPresentation = speechImport ? (recordings.data?.source ?? null) : (previewAudioMeta?.source ?? null);
   const selectedRecordings = speechImport ? recordings.data?.recordings : previewAudioMeta?.recordings;
 
-  // Compilation assets stay decoupled from sliding-window media hydration so compilePresentation & prefetch never churn.
+  // Source-scoped live preview asset store so sliding-window images/audio stream into ReplayFrame
+  // without mutating <Player inputProps>, re-running localize(), or deferring mid-playback commits.
+  const sourceHash = loaded?.snapshot.sourceHash ?? null;
+  const previewAssetStore = useMemo(
+    () => new PreviewAssetStore(builtinHouseImageAssets()),
+    // Re-create cleanly per pinned sourceHash so revoked ObjectURLs never linger across reloads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sourceHash],
+  );
+
+  // Pre-warm static House room plates + brand logo once per browser session for frame-0 transitions.
+  useEffect(() => {
+    prewarmBuiltinHouseImages(game.gameKind);
+  }, [game.gameKind]);
+
+  // Compilation assets stay decoupled from sliding-window media hydration so manifest & <Player inputProps> never churn.
   const compileAssets = useMemo<Record<string, CachedAsset> | null>(() => {
     if (!loaded) return null;
+    const builtins = builtinHouseImageAssets();
     const cache = assetCaches.current.get(loaded.snapshot.sourceHash);
     const cached = snapshotCacheAssets(cache);
     if (speechImport) {
       if (!recordings.data) return null;
-      return { ...cached, ...recordings.data.assets };
+      return { ...builtins, ...cached, ...recordings.data.assets };
     }
     if (!previewAudioMeta) return null;
-    return { ...previewAudioMeta.assets, ...cached };
+    return { ...builtins, ...previewAudioMeta.assets, ...cached };
     // audioProbeVersion only bumps when a non-builtin score track had to be probed before initial compile.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, speechImport, recordings.data, previewAudioMeta, audioProbeVersion]);
-
-  // Hydrated manifest assets merge resolved ObjectURLs cleanly for ReplayFrame without recompiling the timeline.
-  const assets = useMemo<Record<string, CachedAsset> | null>(() => {
-    if (!loaded || !compileAssets) return null;
-    const cache = assetCaches.current.get(loaded.snapshot.sourceHash);
-    const cached = snapshotCacheAssets(cache);
-    return { ...compileAssets, ...cached };
-    // prefetchVersion intentionally flushes settled sliding-window ObjectURLs into manifest.assets.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, compileAssets, prefetchVersion]);
 
   // Compile synchronously for immediate Player mount; if a non-builtin score track still needs probing, catch cleanly.
   const compiledResult = useMemo(() => {
@@ -798,6 +871,52 @@ function MomentWorkspace({
 
   const all = compiledResult.compiled;
 
+  // Prioritized initial burst: preload the game's bounded set of cast cutouts, portraits, and wolf forms
+  // once per source so ComposedRoom, SoloPresentation, VotePresentation, and DiaryRoomStage are ready across the whole episode.
+  useEffect(() => {
+    if (!loaded || blocked || !attachedPresentation) return;
+    const sourceCues = attachedPresentation.flatMap((moment) => moment.segments);
+    if (!sourceCues.length) return;
+    const hash = loaded.snapshot.sourceHash;
+    let cache = assetCaches.current.get(hash);
+    if (!cache) {
+      cache = { assets: new Map(), urls: new Map(), decodedImages: new Map() };
+      assetCaches.current.set(hash, cache);
+    }
+    const existing = snapshotCacheAssets(cache);
+    if (Object.keys(existing).length > 0) {
+      previewAssetStore.merge(existing);
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    void preparePreviewCastMedia(sourceCues, {
+      signal,
+      cache,
+      privateMedia: {
+        read: (url, abort) => session.readMedia(url, abort),
+        urls: cache.urls,
+      },
+      publicDelivery,
+      concurrency: 6,
+      onAssetReady: (url, asset) => {
+        if (!signal.aborted && alive.current) {
+          previewAssetStore.merge({ [url]: asset });
+        }
+      },
+    })
+      .then((resolved) => {
+        if (!signal.aborted && alive.current && Object.keys(resolved).length > 0) {
+          previewAssetStore.merge(resolved);
+        }
+      })
+      .catch(() => {
+        // Cast preload is best-effort; sliding-window prefetch and stage handlers cover retries/errors.
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [loaded, blocked, attachedPresentation, session, publicDelivery, previewAssetStore]);
+
   // Bounded-concurrency sliding-window media & audio prefetch around playhead (Strict Mode safe, never blocks Player mount!)
   useEffect(() => {
     if (!loaded || blocked || !attachedPresentation) return;
@@ -806,7 +925,7 @@ function MomentWorkspace({
     const hash = loaded.snapshot.sourceHash;
     let cache = assetCaches.current.get(hash);
     if (!cache) {
-      cache = { assets: new Map(), urls: new Map() };
+      cache = { assets: new Map(), urls: new Map(), decodedImages: new Map() };
       assetCaches.current.set(hash, cache);
     }
     const windowKey = `${hash}:${view}:${view === "cut" ? selectedKey : "all"}:${audioPublication.dataUpdatedAt}:${speechImport?.id ?? "pub"}:${JSON.stringify(publicDelivery ?? null)}`;
@@ -836,6 +955,11 @@ function MomentWorkspace({
             radius: 12,
             concurrency: 6,
             includeMusic: true,
+            onAssetReady: (url, asset) => {
+              if (!signal.aborted && alive.current) {
+                previewAssetStore.merge({ [url]: asset });
+              }
+            },
             onProgress: (progress) => {
               if (!signal.aborted && alive.current && progress.total > 0) {
                 setPrefetchLabel(
@@ -853,8 +977,9 @@ function MomentWorkspace({
                 read: (url, abort) => session.readMedia(url, abort),
                 radius: 12,
                 concurrency: 6,
-                onClipReady: (_clip, _asset, progress) => {
+                onClipReady: (clip, asset, progress) => {
                   if (!signal.aborted && alive.current) {
+                    previewAssetStore.merge({ [clip.url]: asset });
                     setPrefetchLabel(
                       progress.loaded < progress.total
                         ? `Audio window ${progress.loaded}/${progress.total}`
@@ -868,30 +993,15 @@ function MomentWorkspace({
         if (signal.aborted || !alive.current) return;
         // Commit window watermark ONLY after successful non-aborted completion (Strict Mode safe!).
         lastPrefetchRef.current = { key: windowKey, cueIndex: playheadCueIndex };
-        const resolvedKeys = [
-          ...Object.keys(mediaRes.resolved),
-          ...(audioRes ? Object.keys(audioRes.resolved) : []),
-        ];
+        const mergedResolved: Record<string, CachedAsset> = {
+          ...mediaRes.resolved,
+          ...(audioRes ? audioRes.resolved : {}),
+        };
         setPrefetchLabel(null);
-        if (resolvedKeys.length > 0) {
+        if (Object.keys(mergedResolved).length > 0) {
+          previewAssetStore.merge(mergedResolved);
           if (compiledResult.missingAudioError) {
             setAudioProbeVersion((version) => version + 1);
-          }
-          if (!playingRef.current) {
-            pendingAssetCommitRef.current = false;
-            setPrefetchVersion((version) => version + 1);
-          } else {
-            // While playing, only flush manifest.assets mid-playback if a newly resolved clip/image is imminent;
-            // otherwise defer flush until pause so <Player> never re-syncs active audio.
-            const imminentSlice = cues.slice(playheadCueIndex, Math.min(cues.length, playheadCueIndex + 4));
-            const imminentBlob = JSON.stringify(imminentSlice);
-            const neededSoon = resolvedKeys.some((url) => imminentBlob.includes(url));
-            if (neededSoon) {
-              pendingAssetCommitRef.current = false;
-              setPrefetchVersion((version) => version + 1);
-            } else {
-              pendingAssetCommitRef.current = true;
-            }
           }
         }
       } catch (error) {
@@ -921,15 +1031,16 @@ function MomentWorkspace({
     session,
     publicDelivery,
     compiledResult.missingAudioError,
+    previewAssetStore,
   ]);
 
-  // Stable base.revision: does NOT churn on tag toggles or prefetch hydration!
+  // Stable base.revision & base.assets: does NOT churn on tag toggles or sliding-window prefetch hydration!
   const stableAudioRev =
     speechImport?.id ??
     (audioPublication.data ? `${audioPublication.data.id}:${audioPublication.data.clips.length}` : "no-recordings");
   const base = useMemo<ReplayManifest | null>(
     () =>
-      loaded && all && assets
+      loaded && all && compileAssets
         ? {
             schema: "house.replay-export",
             version: 2,
@@ -944,7 +1055,7 @@ function MomentWorkspace({
             cues: all.cues,
             timeline: all.timeline,
             audio: all.audio,
-            assets,
+            assets: compileAssets,
             staticFiles: {},
             boundary: {
               eventSequence: loaded.snapshot.throughEventSequence,
@@ -956,7 +1067,7 @@ function MomentWorkspace({
             dirty: false,
           }
         : null,
-    [loaded, all, assets, settings, game.id, game.slug, game.gameKind, audience, thinking, sourceThinking, view, stableAudioRev],
+    [loaded, all, compileAssets, settings, game.id, game.slug, game.gameKind, audience, thinking, sourceThinking, view, stableAudioRev],
   );
   const visibleMoments = useMemo(() => loaded?.catalog.moments ?? [], [loaded]);
   const inspected =
@@ -969,15 +1080,16 @@ function MomentWorkspace({
     [loaded],
   );
 
-  const contextPicture = inspected ? presentationById.get(inspected.id)?.segments[0]?.picture : undefined;
-  const contextSceneId =
-    contextPicture?.kind === "werewolf" || contextPicture?.kind === "thinking"
-      ? contextPicture.scene?.id
-      : contextPicture?.kind === "influence" && contextPicture.beat?.kind === "scene"
-        ? contextPicture.beat.sceneId
-        : contextPicture?.kind === "influence" && contextPicture.beat?.kind === "diary-highlight"
-          ? contextPicture.beat.scene?.id ?? null
-          : null;
+  const inspectedCue = inspected ? presentationById.get(inspected.id)?.segments[0] : undefined;
+  const cursorSceneContext = useMemo(
+    () => extractCursorSceneContext(inspected, inspectedCue),
+    [inspected, inspectedCue],
+  );
+  const contextSceneId = cursorSceneContext?.sceneId ?? null;
+  const effectiveSelectedIds = useMemo(
+    () => (selectedMomentIds.size === 0 ? [] : listedMomentIds.filter((id) => selectedMomentIds.has(id))),
+    [listedMomentIds, selectedMomentIds],
+  );
 
   const visiblePresentation = useMemo(() => {
     const visible = new Set(
@@ -1072,9 +1184,212 @@ function MomentWorkspace({
     action();
   }
 
+  function commitHistoryEntry(entry: Parameters<typeof pushStudioHistory>[1]) {
+    const nextHistory = pushStudioHistory(historyRef.current, entry);
+    historyRef.current = nextHistory;
+    setHistory(nextHistory);
+  }
+
+  function applyRecipeChange(
+    updater: ProductionRecipe | ((prev: ProductionRecipe) => ProductionRecipe),
+    label: string,
+  ): boolean {
+    const prev = selectionRef.current;
+    const next = typeof updater === "function" ? updater(prev) : updater;
+    if (areStudioRecipesEqual(prev, next)) return false;
+    edit(() => {
+      selectionRef.current = next;
+      setSelection(next);
+    });
+    commitHistoryEntry({ kind: "recipe", label, before: prev, after: next });
+    return true;
+  }
+
+  function applySettingsChange(
+    updater: ProductionPresentationSettings | ((prev: ProductionPresentationSettings) => ProductionPresentationSettings),
+    label: string,
+  ): boolean {
+    const prev = settingsRef.current;
+    const next = typeof updater === "function" ? updater(prev) : updater;
+    if (areStudioSettingsEqual(prev, next)) return false;
+    edit(() => {
+      settingsRef.current = next;
+      setSettings(next);
+    });
+    commitHistoryEntry({ kind: "settings", label, before: prev, after: next });
+    return true;
+  }
+
+  function syncAnnotationDrafts(records: readonly MomentAnnotation[]) {
+    for (const rec of records) {
+      const draftKey = `draft:${root}:${audience}:moment:${rec.momentId}`;
+      if (session.get(draftKey) !== undefined) {
+        session.set(draftKey, { revision: rec.revision, rows: Object.entries(rec.tags) });
+      }
+      session.delete(`${draftKey}:conflict`);
+      session.delete(`${draftKey}:error`);
+    }
+  }
+
+  async function applyTagChangesToServer(
+    changes: readonly StudioTagChange[],
+    direction: "undo" | "redo",
+  ): Promise<void> {
+    if (!loaded || changes.length === 0) return;
+    const byId = new Map<string, MomentAnnotation>([
+      ...loaded.annotations.map((item): [string, MomentAnnotation] => [item.momentId, item]),
+      ...Object.values(savedRef.current).map((item): [string, MomentAnnotation] => [item.momentId, item]),
+    ]);
+
+    const applyRecords = (records: readonly MomentAnnotation[]) => {
+      const nextSaved = { ...savedRef.current };
+      for (const rec of records) {
+        nextSaved[rec.momentId] = rec;
+        byId.set(rec.momentId, rec);
+      }
+      savedRef.current = nextSaved;
+      if (alive.current) {
+        setSaved(nextSaved);
+        syncAnnotationDrafts(records);
+      }
+    };
+
+    const uniformPatch = changes.length > 1 ? computeUniformBulkTagPatch(changes, direction) : null;
+    if (uniformPatch) {
+      const ids = changes.map((change) => change.momentId);
+      let conflictsCount = 0;
+      for (let start = 0; start < ids.length; start += BULK_ANNOTATION_MAX_MOMENTS) {
+        const chunk = ids.slice(start, start + BULK_ANNOTATION_MAX_MOMENTS);
+        const expectedRevisions: Record<string, number> = {};
+        for (const id of chunk) expectedRevisions[id] = byId.get(id)?.revision ?? 0;
+        const response = await submitBulkMomentAnnotations(
+          (key, url, body, retryUnknown) => session.execute(key, url, body, retryUnknown),
+          game.id,
+          {
+            snapshot: loaded.snapshot as unknown as Record<string, unknown>,
+            audience,
+            thinking: sourceThinking,
+            momentIds: chunk,
+            ...(uniformPatch.addTags ? { addTags: uniformPatch.addTags } : {}),
+            ...(uniformPatch.removeTagKeys ? { removeTagKeys: uniformPatch.removeTagKeys } : {}),
+            expectedRevisions,
+          },
+        );
+        if (response) {
+          applyRecords([...response.annotations, ...(response.conflicts ?? [])]);
+          conflictsCount += response.conflicts?.length ?? 0;
+        }
+      }
+      if (conflictsCount > 0) {
+        setCutConflict(true);
+        throw new Error(`${conflictsCount} ${conflictsCount === 1 ? "beat had" : "beats had"} newer saved revisions.`);
+      }
+      return;
+    }
+
+    for (const change of changes) {
+      const targetTags = direction === "undo" ? change.before : change.after;
+      const expectedRevision = byId.get(change.momentId)?.revision ?? 0;
+      const result = await session.execute<MomentAnnotation>(
+        `operation:${root}/moments/${change.momentId}/annotation:history:${crypto.randomUUID()}`,
+        `${root}/moments/${encodeURIComponent(change.momentId)}/annotation`,
+        {
+          snapshot: loaded.snapshot,
+          audience,
+          thinking: sourceThinking,
+          expectedRevision,
+          tags: targetTags,
+        },
+        false,
+      );
+      if (result) applyRecords([result]);
+    }
+  }
+
+  function enqueueHistoryStep(direction: "undo" | "redo") {
+    historyQueueRef.current = historyQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (!alive.current || !loaded) return;
+        const current = historyRef.current;
+        const candidate = direction === "undo" ? peekUndo(current) : peekRedo(current);
+        if (!candidate) return;
+
+        if (candidate.kind === "recipe") {
+          const stepped = direction === "undo" ? stepUndo(current) : stepRedo(current);
+          if (!stepped || stepped.entry.kind !== "recipe") return;
+          const target = direction === "undo" ? stepped.entry.before : stepped.entry.after;
+          edit(() => {
+            selectionRef.current = target;
+            setSelection(target);
+          });
+          historyRef.current = stepped.state;
+          setHistory(stepped.state);
+          setNotice(`${direction === "undo" ? "Undid" : "Redid"}: ${stepped.entry.label}`);
+          return;
+        }
+
+        if (candidate.kind === "settings") {
+          const stepped = direction === "undo" ? stepUndo(current) : stepRedo(current);
+          if (!stepped || stepped.entry.kind !== "settings") return;
+          const target = direction === "undo" ? stepped.entry.before : stepped.entry.after;
+          edit(() => {
+            settingsRef.current = target;
+            setSettings(target);
+          });
+          historyRef.current = stepped.state;
+          setHistory(stepped.state);
+          setNotice(`${direction === "undo" ? "Undid" : "Redid"}: ${stepped.entry.label}`);
+          return;
+        }
+
+        setHistoryBusy(true);
+        preview.current?.pauseAndRetainAnchor();
+        try {
+          await applyTagChangesToServer(candidate.changes, direction);
+          if (!alive.current) return;
+          const stepped = direction === "undo" ? stepUndo(historyRef.current) : stepRedo(historyRef.current);
+          if (stepped) {
+            historyRef.current = stepped.state;
+            setHistory(stepped.state);
+            setNotice(`${direction === "undo" ? "Undid" : "Redid"}: ${stepped.entry.label}`);
+          }
+        } catch (error) {
+          if (!alive.current) return;
+          if (error instanceof ApiError && error.status === 409 && error.payload) {
+            try {
+              const conflictPayload = error.payload as { current?: MomentAnnotation };
+              if (conflictPayload.current?.momentId) {
+                const nextSaved = { ...savedRef.current, [conflictPayload.current.momentId]: conflictPayload.current };
+                savedRef.current = nextSaved;
+                setSaved(nextSaved);
+                syncAnnotationDrafts([conflictPayload.current]);
+                setCutConflict(true);
+              } else {
+                const bulkConflict = decodeBulkMomentAnnotationResponse(error.payload);
+                const merged = [...bulkConflict.annotations, ...(bulkConflict.conflicts ?? [])];
+                const nextSaved = { ...savedRef.current };
+                for (const rec of merged) nextSaved[rec.momentId] = rec;
+                savedRef.current = nextSaved;
+                setSaved(nextSaved);
+                syncAnnotationDrafts(merged);
+                setCutConflict(true);
+              }
+            } catch {
+              setCutConflict(true);
+            }
+          }
+          setNotice(`${direction === "undo" ? "Undo" : "Redo"} failed: ${message(error)}`);
+        } finally {
+          if (alive.current) setHistoryBusy(false);
+        }
+      });
+  }
+
   function changeView(next: "source" | "cut") {
     edit(() => navigate("view", next));
     setSearch("");
+    setSelectedMomentIds(new Set());
     setFollowing(true);
     setMobilePanel("moments");
   }
@@ -1085,18 +1400,34 @@ function MomentWorkspace({
 
   function toggleBeatInclusion(momentId: string) {
     if (!loaded) return;
-    edit(() => {
-      setSelection((prev) =>
-        toggleRecipeBeatInclusion(prev, loaded.catalog, annotations, momentId, includedSet.has(momentId)),
-      );
-    });
+    const currentlyIncluded = includedSet.has(momentId);
+    applyRecipeChange(
+      (prev) => toggleRecipeBeatInclusion(prev, loaded.catalog, annotations, momentId, currentlyIncluded),
+      currentlyIncluded ? "Exclude 1 beat" : "Include 1 beat",
+    );
   }
 
   function bulkInclusion(ids: readonly string[], include: boolean) {
     if (!loaded || !ids.length) return;
-    edit(() => {
-      setSelection((prev) => applyBulkRecipeInclusion(prev, loaded.catalog, annotations, ids, include));
-    });
+    const changed = applyRecipeChange(
+      (prev) => applyBulkRecipeInclusion(prev, loaded.catalog, annotations, ids, include),
+      `${include ? "Include" : "Exclude"} ${ids.length} ${ids.length === 1 ? "beat" : "beats"}`,
+    );
+    if (!changed) {
+      if (include && !selectionRef.current.thinking) {
+        const momentById = new Map(loaded.catalog.moments.map((item) => [item.id, item]));
+        if (ids.every((id) => momentById.get(id)?.kind === "thinking")) {
+          setNotice("Thinking is unavailable in Mystery. Switch to Omniscient to include thoughts.");
+          return;
+        }
+      }
+      setNotice(
+        ids.length === 1
+          ? `Beat is already ${include ? "included in" : "excluded from"} My Cut.`
+          : `All ${ids.length} beats are already ${include ? "included in" : "excluded from"} My Cut.`,
+      );
+      return;
+    }
     setNotice(`${include ? "Included" : "Excluded"} ${ids.length} ${ids.length === 1 ? "beat" : "beats"} in My Cut.`);
   }
 
@@ -1108,8 +1439,13 @@ function MomentWorkspace({
     try {
       const byId = new Map<string, MomentAnnotation>([
         ...loaded.annotations.map((item): [string, MomentAnnotation] => [item.momentId, item]),
-        ...Object.values(saved).map((item): [string, MomentAnnotation] => [item.momentId, item]),
+        ...Object.values(savedRef.current).map((item): [string, MomentAnnotation] => [item.momentId, item]),
       ]);
+      const beforeById = new Map<string, ProductionTags>();
+      for (const id of ids) {
+        beforeById.set(id, { ...(byId.get(id)?.tags ?? {}) });
+      }
+      const recordedChanges: StudioTagChange[] = [];
       let totalUpdated = 0;
       let totalConflicts = 0;
       for (let start = 0; start < ids.length; start += BULK_ANNOTATION_MAX_MOMENTS) {
@@ -1133,23 +1469,34 @@ function MomentWorkspace({
         if (response && alive.current) {
           totalUpdated += response.updatedCount;
           totalConflicts += response.conflicts?.length ?? 0;
-          setSaved((prev) => {
-            const next = { ...prev };
-            for (const rec of response.annotations) {
-              next[rec.momentId] = rec;
+          const nextSaved = { ...savedRef.current };
+          for (const rec of response.annotations) {
+            const before = beforeById.get(rec.momentId) ?? {};
+            if (!areStudioTagsEqual(before, rec.tags)) {
+              recordedChanges.push({ momentId: rec.momentId, before, after: { ...rec.tags } });
+            }
+            nextSaved[rec.momentId] = rec;
+            byId.set(rec.momentId, rec);
+          }
+          if (response.conflicts) {
+            for (const rec of response.conflicts) {
+              nextSaved[rec.momentId] = rec;
               byId.set(rec.momentId, rec);
             }
-            if (response.conflicts) {
-              for (const rec of response.conflicts) {
-                next[rec.momentId] = rec;
-                byId.set(rec.momentId, rec);
-              }
-            }
-            return next;
-          });
+          }
+          savedRef.current = nextSaved;
+          setSaved(nextSaved);
+          syncAnnotationDrafts([...response.annotations, ...(response.conflicts ?? [])]);
         }
       }
       if (alive.current) {
+        if (recordedChanges.length > 0) {
+          commitHistoryEntry({
+            kind: "tags",
+            label: `Tag ${recordedChanges.length} ${recordedChanges.length === 1 ? "beat" : "beats"} as ${PRODUCTION_LABELS[label]}`,
+            changes: recordedChanges,
+          });
+        }
         if (totalConflicts > 0) {
           setCutConflict(true);
           setNotice(
@@ -1164,14 +1511,14 @@ function MomentWorkspace({
       if (error instanceof ApiError && error.status === 409 && error.payload) {
         try {
           const conflictRes = decodeBulkMomentAnnotationResponse(error.payload);
-          setSaved((prev) => {
-            const next = { ...prev };
-            for (const rec of conflictRes.annotations) next[rec.momentId] = rec;
-            if (conflictRes.conflicts) {
-              for (const rec of conflictRes.conflicts) next[rec.momentId] = rec;
-            }
-            return next;
-          });
+          const nextSaved = { ...savedRef.current };
+          for (const rec of conflictRes.annotations) nextSaved[rec.momentId] = rec;
+          if (conflictRes.conflicts) {
+            for (const rec of conflictRes.conflicts) nextSaved[rec.momentId] = rec;
+          }
+          savedRef.current = nextSaved;
+          setSaved(nextSaved);
+          syncAnnotationDrafts([...conflictRes.annotations, ...(conflictRes.conflicts ?? [])]);
           setCutConflict(true);
           const count = conflictRes.conflicts?.length ?? conflictRes.annotations.length;
           setNotice(
@@ -1202,14 +1549,14 @@ function MomentWorkspace({
     if (fullCutDuration <= 0) return;
     const cutFrame = resolveCutFrame(absFrame, momentId, offsetFrames);
     if (cutFrame === null) {
-      setNotice("Current beat is excluded from My Cut. Press X to include it or switch to My Cut to set In.");
+      setNotice("Current beat is excluded from My Cut. Press I to include it or switch to My Cut to set In.");
       return;
     }
     const clampedFrom = Math.max(0, Math.min(fullCutDuration - 1, Math.round(cutFrame)));
-    const existingUntil = settings.range?.untilFrame ?? fullCutDuration;
+    const existingUntil = settingsRef.current.range?.untilFrame ?? fullCutDuration;
     const untilFrame = existingUntil > clampedFrom ? Math.min(fullCutDuration, existingUntil) : fullCutDuration;
     const nextRange: ProductionFrameRange = { fromFrame: clampedFrom, untilFrame };
-    edit(() => setSettings((prev) => ({ ...prev, range: nextRange })));
+    applySettingsChange((prev) => ({ ...prev, range: nextRange }), `Mark In at frame ${clampedFrom}`);
     setNotice(`Marked In at frame ${clampedFrom}.`);
   }
 
@@ -1217,26 +1564,32 @@ function MomentWorkspace({
     if (fullCutDuration <= 0) return;
     const cutFrame = resolveCutFrame(absFrame, momentId, offsetFrames);
     if (cutFrame === null) {
-      setNotice("Current beat is excluded from My Cut. Press X to include it or switch to My Cut to set Out.");
+      setNotice("Current beat is excluded from My Cut. Press I to include it or switch to My Cut to set Out.");
       return;
     }
     const clampedUntil = Math.max(1, Math.min(fullCutDuration, Math.round(cutFrame) + 1));
-    const existingFrom = settings.range?.fromFrame ?? 0;
+    const existingFrom = settingsRef.current.range?.fromFrame ?? 0;
     const fromFrame = existingFrom < clampedUntil ? Math.max(0, existingFrom) : 0;
     const nextRange: ProductionFrameRange = { fromFrame, untilFrame: clampedUntil };
-    edit(() => setSettings((prev) => ({ ...prev, range: nextRange })));
+    applySettingsChange((prev) => ({ ...prev, range: nextRange }), `Mark Out at frame ${clampedUntil}`);
     setNotice(`Marked Out at frame ${clampedUntil}.`);
   }
 
   function handleClearRange() {
-    edit(() => {
-      setSettings((prev) => {
-        const next = { ...prev };
-        delete next.range;
-        return next;
-      });
-    });
+    applySettingsChange((prev) => {
+      const next = { ...prev };
+      delete next.range;
+      return next;
+    }, "Clear In/Out range");
     setNotice("Cleared In/Out trim range.");
+  }
+
+  function handleAspectRatioChange(ratio: StudioAspectRatio) {
+    const changed = applySettingsChange(
+      (prev) => ({ ...prev, ...studioGeometry(ratio, Math.max(prev.width, prev.height)) }),
+      `Aspect ratio ${ratio}`,
+    );
+    if (changed) setNotice(`Monitor & export aspect ratio set to ${ratio}.`);
   }
 
   // Project settings.range onto Source timeline for visual brackets when browsing Source
@@ -1276,17 +1629,60 @@ function MomentWorkspace({
     );
   }
 
-  function handleShortcut(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (
-      !keyboardAvailable() ||
-      event.defaultPrevented ||
-      !(event.target instanceof Element) ||
-      studioLayerOpen(document) ||
-      !allowsStudioShortcut(event.target, event.key)
-    ) {
+  function handleWindowKeyDown(event: KeyboardEvent) {
+    if (!keyboardAvailable() || event.defaultPrevented || studioLayerOpen(document)) {
       return;
     }
-    const binding = matchStudioShortcut(event.nativeEvent, characterShortcuts);
+
+    // Platform Select All visible beats (Cmd+A / Ctrl+A) outside text-entry controls
+    if (studioSelectAllChord(event) && !isStudioTextEntryTarget(event.target)) {
+      if (!loaded) return;
+      event.preventDefault();
+      if (listedMomentIds.length === 0) {
+        setNotice("No visible beats to select.");
+        return;
+      }
+      setSelectedMomentIds(new Set(listedMomentIds));
+      setNotice(
+        `Selected ${listedMomentIds.length} visible ${listedMomentIds.length === 1 ? "beat" : "beats"} · X to exclude, I to include, Esc to clear`,
+      );
+      return;
+    }
+
+    // Generous 100-step Undo / Redo outside text-entry controls
+    if (studioUndoChord(event) && !isStudioTextEntryTarget(event.target)) {
+      if (!loaded || !peekUndo(historyRef.current)) return;
+      event.preventDefault();
+      enqueueHistoryStep("undo");
+      return;
+    }
+    if (studioRedoChord(event) && !isStudioTextEntryTarget(event.target)) {
+      if (!loaded || !peekRedo(historyRef.current)) return;
+      event.preventDefault();
+      enqueueHistoryStep("redo");
+      return;
+    }
+
+    // Escape clears active multi-select when no modal/menu layer is open
+    if (
+      event.key === "Escape" &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !isStudioTextEntryTarget(event.target) &&
+      effectiveSelectedIds.length > 0
+    ) {
+      event.preventDefault();
+      setSelectedMomentIds(new Set());
+      setNotice("Cleared beat selection.");
+      return;
+    }
+
+    if (!allowsStudioShortcut(event.target, event.key)) {
+      return;
+    }
+
+    const binding = matchStudioShortcut(event, characterShortcuts);
     if (!binding || (binding.id !== "help" && binding.id !== "tasks" && !loaded)) return;
     const command = binding.id;
     switch (command) {
@@ -1300,6 +1696,7 @@ function MomentWorkspace({
         preview.current?.pauseAndRetainAnchor();
         setPinnedId(activeId ?? inspected?.id ?? null);
         setFollowing(false);
+        setLeftCollapsed(false);
         setMobilePanel("moments");
         setFocusRequest("search");
         break;
@@ -1308,14 +1705,31 @@ function MomentWorkspace({
         preview.current?.pauseAndRetainAnchor();
         setPinnedId(inspected.id);
         setFollowing(false);
+        setRightCollapsed(false);
         setInspectorTab("beat");
         setMobilePanel("properties");
         setFocusRequest("tags");
         break;
-      case "toggleExclude": {
-        const targetId = inspected?.id ?? activeId;
-        if (!targetId) return;
-        toggleBeatInclusion(targetId);
+      case "exclude": {
+        const targets =
+          effectiveSelectedIds.length > 0
+            ? effectiveSelectedIds
+            : inspected?.id ?? activeId
+              ? [inspected?.id ?? activeId!]
+              : [];
+        if (!targets.length) return;
+        bulkInclusion(targets, false);
+        break;
+      }
+      case "include": {
+        const targets =
+          effectiveSelectedIds.length > 0
+            ? effectiveSelectedIds
+            : inspected?.id ?? activeId
+              ? [inspected?.id ?? activeId!]
+              : [];
+        if (!targets.length) return;
+        bulkInclusion(targets, true);
         break;
       }
       case "follow":
@@ -1336,10 +1750,20 @@ function MomentWorkspace({
     event.preventDefault();
   }
 
+  useEffect(() => {
+    latestKeyHandlerRef.current = handleWindowKeyDown;
+  });
+
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => latestKeyHandlerRef.current(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
   function inspectMoment(id: string) {
     setPinnedId(id);
     setFollowing(false);
-    setInspectorTab("beat");
+    if (inspectorTab !== "visual") setInspectorTab("beat");
     seekMoment(id, "content");
     const next = new URLSearchParams(params);
     next.set("moment", id);
@@ -1373,17 +1797,16 @@ function MomentWorkspace({
   }
 
   function setTiming(key: "readingRate" | "thinkingRate" | "conversationGapMs" | "motionScale", value: string) {
-    edit(() => {
-      const profile = { ...settings.profile };
-      if (!value) delete profile[key];
-      else profile[key] = Number(value);
-      try {
-        setSettings({ ...settings, profile: parseTimingProfile(profile) });
-        setNotice(null);
-      } catch (error) {
-        setNotice(message(error));
-      }
-    });
+    const profile = { ...settingsRef.current.profile };
+    if (!value) delete profile[key];
+    else profile[key] = Number(value);
+    try {
+      const parsed = parseTimingProfile(profile);
+      applySettingsChange((prev) => ({ ...prev, profile: parsed }), `Update timing (${key})`);
+      setNotice(null);
+    } catch (error) {
+      setNotice(message(error));
+    }
   }
 
   async function refreshPublished() {
@@ -1613,13 +2036,15 @@ function MomentWorkspace({
           {},
         );
       }
-      await client.invalidateQueries({
-        predicate: (candidate) =>
-          candidate.queryKey[0] === "admin" &&
-          candidate.queryKey[1] === session.scope &&
-          (String(candidate.queryKey[2]).startsWith("/api/admin/renders/jobs") ||
-            String(candidate.queryKey[2]).startsWith("/api/admin/production/tasks")),
-      });
+      await Promise.all([
+        client.invalidateQueries({
+          predicate: (candidate) =>
+            candidate.queryKey[0] === "admin" &&
+            candidate.queryKey[1] === session.scope &&
+            String(candidate.queryKey[2]).startsWith("/api/admin/renders/jobs"),
+        }),
+        invalidateStudioTasks(client, session.scope, game.id),
+      ]);
       session.delete(cloudOperationKey);
       if (alive.current) {
         setNotice(`Render queued (${resolvedJob.state}): ${resolvedJob.id}. Tracking live in Task Queue.`);
@@ -1714,6 +2139,10 @@ function MomentWorkspace({
       />
     ) : null;
 
+  const undoEntry = peekUndo(history);
+  const redoEntry = peekRedo(history);
+  const isMac = typeof navigator !== "undefined" && navigator.platform.toLowerCase().includes("mac");
+
   const header = (
     <header className={styles.commandBar}>
       <div className={styles.commandLeft}>
@@ -1739,6 +2168,38 @@ function MomentWorkspace({
           >
             My Cut
             <span className={styles.tabularPill}>{selectedIds.length}</span>
+          </button>
+        </div>
+        <div className={styles.historyGroup} role="group" aria-label="Undo and redo">
+          <button
+            type="button"
+            className={styles.iconBtnSmall}
+            aria-label="Undo"
+            aria-keyshortcuts={isMac ? "Meta+z" : "Control+z"}
+            title={
+              undoEntry
+                ? `Undo: ${undoEntry.label} (${isMac ? "⌘Z" : "Ctrl+Z"})`
+                : `Nothing to undo (${isMac ? "⌘Z" : "Ctrl+Z"})`
+            }
+            disabled={!loaded || !undoEntry || historyBusy || bulkBusy}
+            onClick={() => enqueueHistoryStep("undo")}
+          >
+            <UndoIcon size={13} />
+          </button>
+          <button
+            type="button"
+            className={styles.iconBtnSmall}
+            aria-label="Redo"
+            aria-keyshortcuts={isMac ? "Meta+Shift+z" : "Control+Shift+z"}
+            title={
+              redoEntry
+                ? `Redo: ${redoEntry.label} (${isMac ? "⌘⇧Z" : "Ctrl+Shift+Z"})`
+                : `Nothing to redo (${isMac ? "⌘⇧Z" : "Ctrl+Shift+Z"})`
+            }
+            disabled={!loaded || !redoEntry || historyBusy || bulkBusy}
+            onClick={() => enqueueHistoryStep("redo")}
+          >
+            <RedoIcon size={13} />
           </button>
         </div>
       </div>
@@ -1823,12 +2284,22 @@ function MomentWorkspace({
       onSearchChange={setSearch}
       searchInputRef={searchInput}
       characterShortcuts={characterShortcuts}
-      bulkBusy={bulkBusy}
+      bulkBusy={bulkBusy || historyBusy}
+      selectedMomentIds={selectedMomentIds}
+      onSelectedMomentIdsChange={setSelectedMomentIds}
+      onListedMomentIdsChange={setListedMomentIds}
       onInspectMoment={inspectMoment}
       onSeekMoment={seekMoment}
       onToggleBeatInclusion={toggleBeatInclusion}
-      onToggleChapterScope={(scopeItem) => edit(() => setSelection((prev) => toggleRecipeChapterScope(prev, scopeItem)))}
-      onScopeToChapters={(scopes) => edit(() => setSelection((prev) => setRecipeChapterScopes(prev, scopes)))}
+      onToggleChapterScope={(scopeItem) =>
+        applyRecipeChange((prev) => toggleRecipeChapterScope(prev, scopeItem), "Toggle chapter scope")
+      }
+      onScopeToChapters={(scopes) =>
+        applyRecipeChange(
+          (prev) => setRecipeChapterScopes(prev, scopes),
+          `Scope cut to ${scopes.length} ${scopes.length === 1 ? "chapter" : "chapters"}`,
+        )
+      }
       onBulkInclusion={bulkInclusion}
       onBulkTag={handleBulkTag}
       onChangeView={changeView}
@@ -1874,11 +2345,20 @@ function MomentWorkspace({
         setFollowing(false);
         preview.current?.pauseAndRetainAnchor();
       }}
-      onSavedAnnotation={(annotation) =>
-        setSaved((previous) => ({ ...previous, [annotation.momentId]: annotation }))
-      }
+      onSavedAnnotation={(annotation, previousTags) => {
+        const nextSaved = { ...savedRef.current, [annotation.momentId]: annotation };
+        savedRef.current = nextSaved;
+        setSaved(nextSaved);
+        if (previousTags && !areStudioTagsEqual(previousTags, annotation.tags)) {
+          commitHistoryEntry({
+            kind: "tags",
+            label: "Edit beat tags",
+            changes: [{ momentId: annotation.momentId, before: previousTags, after: annotation.tags }],
+          });
+        }
+      }}
       recipe={selection}
-      onRecipeChange={(next) => edit(() => setSelection(next))}
+      onRecipeChange={(next) => applyRecipeChange(next, "Edit cut rules")}
       availableKinds={[...new Set(visibleMoments.map((moment) => moment.kind))] as ProductionMomentKind[]}
       availableScopes={availableScopes}
       selectionError={selectionError}
@@ -1894,6 +2374,9 @@ function MomentWorkspace({
       }}
       onOpenDiaryCuration={game.gameKind === "influence" ? () => openOps("diary") : undefined}
       contextSceneId={contextSceneId}
+      cursorSceneContext={cursorSceneContext}
+      tasks={taskQueue.data?.tasks}
+      pinnedSceneRequest={pinnedSceneRequest}
       onRefreshPublishedVisuals={refreshPublished}
       onOpenRecovery={() => openOps("recovery")}
       audioStatusLabel={audioStatusLabel}
@@ -1937,6 +2420,10 @@ function MomentWorkspace({
       mobilePanel={mobilePanel}
       panelControls={panelControls}
       resetSignal={layoutReset}
+      leftCollapsed={leftCollapsed}
+      rightCollapsed={rightCollapsed}
+      onLeftCollapsedChange={setLeftCollapsed}
+      onRightCollapsedChange={setRightCollapsed}
     />
   );
 
@@ -1944,7 +2431,6 @@ function MomentWorkspace({
     <div
       className={styles.editingWorkspace}
       data-studio-shortcuts
-      onKeyDown={handleShortcut}
       onPointerDown={(event) =>
         capturedPointers.current.set(
           event.pointerId,
@@ -1979,36 +2465,47 @@ function MomentWorkspace({
           )}
         </div>
       ) : base && attachedPresentation && all ? (
-        <ProductionPreview
-          ref={preview}
-          compiled={all}
-          onActiveMomentChange={onActiveMomentChange}
-          readAnchor={readAnchor}
-          onAnchorChange={retainAnchor}
-          playback={playback}
-          onPlaybackChange={setPlayback}
-          base={base}
-          source={visiblePresentation!}
-          selectedIds={stableSelectedIds}
-          view={view}
-          onViewChange={changeView}
-          renderLayout={renderLayout}
-          onOpenHints={() => openOps("keyboard")}
-          characterShortcuts={characterShortcuts}
-          keyboardAvailable={keyboardAvailable}
-          emptyLabel={selectionError ?? "No beats match these rules. Include beats in Source or adjust Cut Rules."}
-          moments={visibleMoments}
-          includedSet={includedSet}
-          range={effectiveCutRange}
-          displayRange={displayRange}
-          onMarkIn={handleMarkIn}
-          onMarkOut={handleMarkOut}
-          onClearRange={handleClearRange}
-          onToggleBeatInclusion={toggleBeatInclusion}
-          onPlayheadCueChange={setPlayheadCueIndex}
-          onPlayingChange={handlePlayingChange}
-          prefetchLabel={prefetchLabel}
-        />
+        <PreviewAssetProvider store={previewAssetStore}>
+          <ProductionPreview
+            ref={preview}
+            compiled={all}
+            onActiveMomentChange={onActiveMomentChange}
+            readAnchor={readAnchor}
+            onAnchorChange={retainAnchor}
+            playback={playback}
+            onPlaybackChange={setPlayback}
+            base={base}
+            source={visiblePresentation!}
+            selectedIds={stableSelectedIds}
+            view={view}
+            onViewChange={changeView}
+            renderLayout={renderLayout}
+            onOpenHints={() => openOps("keyboard")}
+            characterShortcuts={characterShortcuts}
+            keyboardAvailable={keyboardAvailable}
+            emptyLabel={selectionError ?? "No beats match these rules. Include beats in Source or adjust Cut Rules."}
+            moments={visibleMoments}
+            includedSet={includedSet}
+            range={effectiveCutRange}
+            displayRange={displayRange}
+            onMarkIn={handleMarkIn}
+            onMarkOut={handleMarkOut}
+            onClearRange={handleClearRange}
+            onToggleBeatInclusion={toggleBeatInclusion}
+            onPlayheadCueChange={setPlayheadCueIndex}
+            prefetchLabel={prefetchLabel}
+            onAspectRatioChange={handleAspectRatioChange}
+            leftCollapsed={leftCollapsed}
+            rightCollapsed={rightCollapsed}
+            onToggleLeftPanel={() => setLeftCollapsed((collapsed) => !collapsed)}
+            onToggleRightPanel={() => setRightCollapsed((collapsed) => !collapsed)}
+            onToggleStageFocus={() => {
+              const focusBoth = !(leftCollapsed && rightCollapsed);
+              setLeftCollapsed(focusBoth);
+              setRightCollapsed(focusBoth);
+            }}
+          />
+        </PreviewAssetProvider>
       ) : (
         renderLayout(
           <section className={styles.monitor} aria-label="Playable preview">
@@ -2083,8 +2580,11 @@ function MomentWorkspace({
         onClose={() => setTaskDrawerOpen(false)}
         onJumpToVisual={(sceneKey) => {
           setInspectorTab("visual");
+          setRightCollapsed(false);
           setMobilePanel("properties");
           if (sceneKey) {
+            jumpSeqRef.current += 1;
+            setPinnedSceneRequest({ ref: sceneKey, seq: jumpSeqRef.current });
             const next = new URLSearchParams(params);
             next.set("scene", sceneKey);
             next.delete("version");
@@ -2109,13 +2609,33 @@ function MomentWorkspace({
         view={view}
         onChangeView={changeView}
         settings={settings}
-        onUpdateSettings={(next) => edit(() => setSettings(next))}
+        onUpdateSettings={(next) => {
+          const prev = settingsRef.current;
+          const label =
+            prev.width !== next.width || prev.height !== next.height
+              ? `Output geometry ${next.width}×${next.height}`
+              : prev.fps !== next.fps
+                ? `Frame rate ${next.fps} fps`
+                : prev.music !== next.music
+                  ? next.music
+                    ? "Enable score music"
+                    : "Disable score music"
+                  : prev.reducedMotion !== next.reducedMotion
+                    ? next.reducedMotion
+                      ? "Enable reduced motion"
+                      : "Disable reduced motion"
+                    : "Update presentation settings";
+          applySettingsChange(next, label);
+        }}
         onTimingChange={setTiming}
         scopeControls={scopeControls}
         onPauseForControlChange={() => preview.current?.pauseAndRetainAnchor()}
         onResetLayout={() => {
-          localStorage.removeItem("house.studio.moments-width");
-          localStorage.removeItem("house.studio.inspector-width");
+          localStorage.removeItem(STUDIO_LEFT_PREF);
+          localStorage.removeItem(STUDIO_RIGHT_PREF);
+          localStorage.removeItem(STUDIO_TIMELINE_PREF);
+          setLeftCollapsed(false);
+          setRightCollapsed(false);
           setLayoutReset((value) => value + 1);
           setNotice("Workspace layout reset. Export geometry is unchanged.");
         }}

@@ -2,6 +2,7 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { stockVoiceById, type VoiceAssignment } from "@influence/engine/voice-catalog";
+import { invalidateStudioTasks } from "@/lib/production-studio-tasks";
 import { useAdminSession } from "../admin-session";
 import { StudioSelect } from "./studio-select";
 import styles from "./workspace.module.css";
@@ -101,8 +102,11 @@ export function AudioGenerationPanel({ root }: { root: string }) {
         trackId ? `${root}/audio/${trackId}/retry` : `${root}/audio`,
         trackId ? modePayload : { previewHash: preview.data.previewHash, ...modePayload },
       );
-      await client.invalidateQueries({ queryKey: ["admin", session.scope, `${root}/audio`] });
-      await client.invalidateQueries({ predicate: query => query.queryKey[0] === "admin" && query.queryKey[1] === session.scope && String(query.queryKey[2]).endsWith(":generated-audio") });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["admin", session.scope, `${root}/audio`] }),
+        client.invalidateQueries({ predicate: query => query.queryKey[0] === "admin" && query.queryKey[1] === session.scope && String(query.queryKey[2]).endsWith(":generated-audio") }),
+        invalidateStudioTasks(client, session.scope),
+      ]);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Audio request failed"); }
     finally { setBusy(false); }
   }
@@ -112,7 +116,10 @@ export function AudioGenerationPanel({ root }: { root: string }) {
     setBusy(true); setError(null);
     try {
       await session.execute(`operation:${root}/audio:resume`, `${root}/audio/resume`, { ownerEpoch: preview.data.resumeOwnerEpoch });
-      await client.invalidateQueries({ queryKey: ["admin", session.scope, `${root}/audio`] });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["admin", session.scope, `${root}/audio`] }),
+        invalidateStudioTasks(client, session.scope),
+      ]);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Game could not resume"); }
     finally { setBusy(false); }
   }
