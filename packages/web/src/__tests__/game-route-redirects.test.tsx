@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import GameViewerPage from "../app/(site)/games/[slug]/(entry)/page";
 import GameReplayPage from "../app/(site)/games/[slug]/replay/page";
+import { shouldTransitionLobbyToReplay } from "../app/games/episode-landing";
 
 describe("game route compatibility redirects", () => {
   it("keeps replay identity and mode owned by the route", async () => {
@@ -17,6 +18,15 @@ describe("game route compatibility redirects", () => {
 
   it("redirects legacy replay mode URLs to the route-owned replay page", async () => {
     await expectLegacyModeRedirect("replay", "/games/edge%20smoke%2Fdusk/replay");
+  });
+
+  it("transitions waiting Influence lobbies to /replay when playback starts", () => {
+    expect(shouldTransitionLobbyToReplay({ status: "waiting" })).toBe(false);
+    expect(shouldTransitionLobbyToReplay({ status: "in_progress" })).toBe(true);
+    expect(shouldTransitionLobbyToReplay({ status: "completed" })).toBe(true);
+    expect(shouldTransitionLobbyToReplay({ status: "suspended", visualPaused: true })).toBe(true);
+    expect(shouldTransitionLobbyToReplay({ status: "suspended", visualPaused: false })).toBe(false);
+    expect(shouldTransitionLobbyToReplay({ status: "cancelled" })).toBe(false);
   });
 });
 

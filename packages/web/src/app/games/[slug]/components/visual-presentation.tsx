@@ -190,16 +190,18 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
       : outgoingStage;
     return { elapsedMs: clockElapsedMs, paused, reducedMotion, outgoingUi };
   })();
+  const thought = useSceneThinking();
+  const canDissolve = !outgoingDissolve && !thought && shouldCrossDissolveInfluence(sourcePreviousBeat, sourceBeat, previousVoteLedger, voteLedger);
   let content;
   if (beat.kind === "alliance-introduction") {
     content = <AllianceIntroductionStage {...beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} />;
   } else if (beat.kind === "diary-highlight") {
-    content = <DiaryRoomStage beat={beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} speechPresentation={speechPresentation} navigationRevision={navigationRevision} previousActorId={previousSpeakerId} hideSpeech={outgoingDissolve} onReadyChange={onSceneReadyChange} />;
+    content = <DiaryRoomStage beat={beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} speechPresentation={speechPresentation} navigationRevision={navigationRevision} previousActorId={previousSpeakerId} hideSpeech={outgoingDissolve} skipEntranceFade={canDissolve} onReadyChange={onSceneReadyChange} />;
   } else if (beat.kind === "house-result") {
     const unifiedFormat = naturalHouseMessages && beat.result.kind === "format-result" && isUnifiedFormatSelectionCue(beat.result.cue, currentStateEntry) ? beat.result : null;
     if (unifiedFormat) {
       content = <FormatPresentation cue={unifiedFormat.cue} roster={unifiedFormat.roster} currentStateEntry={currentStateEntry} controlsInset={fullscreen ? controlsInset : 0} onReadyChange={onSceneReadyChange} handoff={empowerHandoff}
-        houseMessage={hideHouseNarration ? null : {text: beat.text, elapsedMs: readingElapsedMs, logoUrl: houseLogoUrl}} />;
+        houseMessage={{text: beat.text, elapsedMs: readingElapsedMs, logoUrl: houseLogoUrl}} />;
     } else {
       const groundedResult = naturalHouseMessages && beat.result.kind === "format-result" && isGroundedFormatResult(beat.result.cue) ? beat.result : null;
       const result = groundedResult
@@ -268,8 +270,6 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
     const unsupported: never = beat;
     throw new Error(`Unsupported visual presentation: ${JSON.stringify(unsupported)}`);
   }
-  const thought = useSceneThinking();
-  const canDissolve = !outgoingDissolve && !thought && shouldCrossDissolveInfluence(sourcePreviousBeat, sourceBeat, previousVoteLedger, voteLedger);
   const dissolveProgress = canDissolve ? stageDissolveProgress(clockElapsedMs, paused, reducedMotion) : 1;
   const incomingNode = <div data-presentation-current-entry={currentStateEntry || undefined} className={`w-full text-white ${(beat.kind !== "anonymous" || fullscreen) ? "flex min-h-0 flex-1 flex-col" : ""}`}>
     {content}

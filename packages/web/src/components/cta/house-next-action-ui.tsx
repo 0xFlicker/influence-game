@@ -20,10 +20,12 @@ function HouseNextActionCard({
   action,
   placement,
   onOpenSettings,
+  sectionRef,
 }: {
   action: HouseNextAction;
   placement: "inline" | "dock";
   onOpenSettings?: (section?: "notifications") => void;
+  sectionRef?: (node: HTMLElement | null) => void;
 }) {
   const ctx = useHouseNextAction();
   const [optInPhase, setOptInPhase] = useState<OptInPhase>("idle");
@@ -82,6 +84,7 @@ function HouseNextActionCard({
   if (optInPhase === "subscribed") {
     return (
       <section
+        ref={sectionRef}
         className={containerClass}
         data-testid={`house-cta-${placement}`}
         data-cta-kind="enable_notifications_confirmed"
@@ -142,6 +145,7 @@ function HouseNextActionCard({
           />
         )}
         <section
+          ref={sectionRef}
           className={containerClass}
           data-testid={`house-cta-${placement}`}
           data-cta-kind={action.kind}
@@ -242,6 +246,7 @@ function HouseNextActionCard({
   if (action.kind === "resume_review") {
     return (
       <section
+        ref={sectionRef}
         className={containerClass}
         data-testid={`house-cta-${placement}`}
         data-cta-kind={action.kind}
@@ -272,6 +277,7 @@ function HouseNextActionCard({
   if (action.kind === "create_first_agent") {
     return (
       <section
+        ref={sectionRef}
         className={containerClass}
         data-testid={`house-cta-${placement}`}
         data-cta-kind={action.kind}
@@ -301,6 +307,7 @@ function HouseNextActionCard({
     const seasonTitle = action.seasonName ?? "the active season";
     return (
       <section
+        ref={sectionRef}
         className={containerClass}
         data-testid={`house-cta-${placement}`}
         data-cta-kind={action.kind}
@@ -342,6 +349,7 @@ function HouseNextActionCard({
       : "Inspect accepted actions and decide whether to refine your strategy.";
     return (
       <section
+        ref={sectionRef}
         className={containerClass}
         data-testid={`house-cta-${placement}`}
         data-cta-kind={action.kind}
@@ -373,6 +381,7 @@ function HouseNextActionCard({
   // complete_public_profile
   return (
     <section
+      ref={sectionRef}
       className={containerClass}
       data-testid={`house-cta-${placement}`}
       data-cta-kind={action.kind}
@@ -430,14 +439,63 @@ export function HouseNextActionSlot({
   return <HouseNextActionCard action={action} placement="inline" onOpenSettings={onOpenSettings} />;
 }
 
+const DOCK_CLEARANCE_GAP_PX = 32;
+
 /**
  * Floating non-reflow CTA dock mounted at site root for other logged-in pages.
  * Automatically suppressed during playback, embeds, editors, and pages that own an inline slot.
+ * Renders trailing bottom clearance and scroll-padding-bottom while visible so bottom-of-page
+ * controls can always scroll clear of the fixed dock without shifting content above the fold.
  */
 export function HouseNextActionDock() {
   const ctx = useHouseNextAction();
-  if (!ctx) return null;
-  const action = ctx.selectAction({ placement: "dock" });
+  const action = ctx ? ctx.selectAction({ placement: "dock" }) : null;
+  const hasAction = action !== null;
+  const [dockElement, setDockElement] = useState<HTMLElement | null>(null);
+  const spacerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!hasAction || !dockElement) return;
+    const root = document.documentElement;
+    const spacer = spacerRef.current;
+    const previousScrollPaddingBottom = root.style.scrollPaddingBottom;
+
+    const syncClearance = () => {
+      const measured = Math.ceil(dockElement.getBoundingClientRect().height) + DOCK_CLEARANCE_GAP_PX;
+      if (measured > 0) {
+        const value = `calc(${measured}px + env(safe-area-inset-bottom))`;
+        root.style.scrollPaddingBottom = value;
+        if (spacer) spacer.style.height = value;
+      }
+    };
+
+    syncClearance();
+
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(syncClearance);
+      observer.observe(dockElement);
+    }
+    window.addEventListener("resize", syncClearance);
+
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", syncClearance);
+      root.style.scrollPaddingBottom = previousScrollPaddingBottom;
+      if (spacer) spacer.style.height = "";
+    };
+  }, [hasAction, dockElement]);
+
   if (!action) return null;
-  return <HouseNextActionCard action={action} placement="dock" />;
+  return (
+    <>
+      <HouseNextActionCard action={action} placement="dock" sectionRef={setDockElement} />
+      <div
+        ref={spacerRef}
+        className={styles.dockSpacer}
+        aria-hidden="true"
+        data-testid="house-cta-dock-clearance"
+      />
+    </>
+  );
 }

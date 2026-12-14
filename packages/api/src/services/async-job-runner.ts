@@ -880,8 +880,12 @@ export async function executeAsyncJob(
         : runtime === "fargate" && targetTrackId
           ? targetTrackId
           : undefined;
+      const fargateDeferOptions = runtime === "fargate"
+        ? { deferBackoffThresholdMs: 65_000 }
+        : {};
       const runOptions = expectedBatchJobName
         ? {
+            ...fargateDeferOptions,
             batchClient: options.geminiBatchClient,
             expectedBatchJobName,
             prefetchedBatchStatus,
@@ -889,11 +893,15 @@ export async function executeAsyncJob(
           }
         : runtime === "fargate" && onlyTrackId
           ? {
+              ...fargateDeferOptions,
               ...(options.geminiBatchClient ? { batchClient: options.geminiBatchClient } : {}),
               ignoreBatchPollSchedule: true,
             }
-          : options.geminiBatchClient
-            ? { batchClient: options.geminiBatchClient }
+          : options.geminiBatchClient || runtime === "fargate"
+            ? {
+                ...fargateDeferOptions,
+                ...(options.geminiBatchClient ? { batchClient: options.geminiBatchClient } : {}),
+              }
             : undefined;
 
       const claimed = await runAudioTrack(
@@ -1568,6 +1576,7 @@ function parsePublicProjectionTransition(
     rawViews && rawViews.length > 0 && rawViews.every((v): v is CompletedGameViewName => typeof v === "string" && validViews.has(v))
       ? rawViews
       : undefined;
+  const rewarmCompleted = payload?.rewarmCompleted === true;
   switch (kind) {
     case "queue_changed":
       return { kind: "queue_changed" };
@@ -1584,7 +1593,14 @@ function parsePublicProjectionTransition(
         ? { kind: "game_live_summary_changed", gameId, gameSlug, seasonId }
         : { kind: "all" };
     case "game_changed":
-      return { kind: "game_changed", gameId, gameSlug, seasonId, ...(views ? { views } : {}) };
+      return {
+        kind: "game_changed",
+        gameId,
+        gameSlug,
+        seasonId,
+        ...(views ? { views } : {}),
+        ...(rewarmCompleted ? { rewarmCompleted: true } : {}),
+      };
     case "game_completed":
       return { kind: "game_completed", gameId, gameSlug, seasonId };
     case "game_hidden":

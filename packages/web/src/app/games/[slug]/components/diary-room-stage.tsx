@@ -15,7 +15,6 @@ import { INFLUENCE_ROOMS } from "./influence-rooms";
 import { SCENE_SPEECH_START_MS, sceneSpeechOpacity } from "./scene-speech-timing";
 import {
   SOLO_IMAGE_FADE_MS,
-  soloPresentationDurationMs,
   soloPresentationMotion,
 } from "./solo-presentation-timing";
 import { RoomBackdrop, StageBackdrop, sceneBackdropSources } from "./stage-backdrop";
@@ -202,10 +201,11 @@ export function layoutCenteredDiaryStage(
 /**
  * Pure opacity curve for the Diary Room contestant image across Question and Answer beats.
  *
- * - Question: fades IN on entry unless continuing from the same actor, and NEVER fades OUT
- *   at the end (stays at opacity 1 into the player's Thinking / Answer beat).
- * - Answer: skips fade-IN when continuing from the same actor (Question or Thinking), and
- *   fades OUT cleanly at the end of the Answer.
+ * - Fades IN smoothly on standalone/isolated entry (`!continuedFromSamePlayer && !skipEntranceFade`),
+ *   and stays at `1` when continuing the same contestant (Question -> Thinking -> Answer) or when
+ *   `StageCrossDissolve` already owns the incoming `0 -> 1` fade (back-to-back Diary Rooms or phase handoff).
+ * - Holds at `1` through the exit of both Question and Answer so the contestant never fades out
+ *   to an empty room and snaps back in underneath the next cross-dissolve.
  */
 export function diaryContestantOpacity(input: {
   role: "question" | "answer";
@@ -214,26 +214,14 @@ export function diaryContestantOpacity(input: {
   paused: boolean;
   reducedMotion: boolean;
   continuedFromSamePlayer: boolean;
+  skipEntranceFade?: boolean;
   speechPresentation: "solo" | "scene";
 }): number {
   if (input.reducedMotion || input.speechPresentation === "scene") return 1;
-  const duration = soloPresentationDurationMs(input.text);
   const time = input.paused && input.elapsedMs === 0 ? SOLO_IMAGE_FADE_MS : input.elapsedMs;
-  if (time < 0) return input.continuedFromSamePlayer ? 1 : 0;
-
-  const enterOpacity = input.continuedFromSamePlayer
-    ? 1
-    : clamp(time / SOLO_IMAGE_FADE_MS, 0, 1);
-
-  if (input.role === "question") {
-    // Hold character at full opacity through the end of the House question so there is
-    // zero fade-out/fade-in flicker when transitioning into Thinking or Answer.
-    return enterOpacity;
-  }
-
-  if (time >= duration) return 0;
-  const exitOpacity = clamp((duration - time) / SOLO_IMAGE_FADE_MS, 0, 1);
-  return Math.min(enterOpacity, exitOpacity);
+  if (input.continuedFromSamePlayer || input.skipEntranceFade) return 1;
+  if (time < 0) return 0;
+  return clamp(time / SOLO_IMAGE_FADE_MS, 0, 1);
 }
 
 /**
@@ -257,6 +245,7 @@ export function DiaryRoomStage({
   previousActorId = null,
   logoUrl = "/logo.png",
   hideSpeech = false,
+  skipEntranceFade = false,
   onReadyChange,
 }: {
   beat: Extract<VisualPresentationBeat, { kind: "diary-highlight" }>;
@@ -270,6 +259,8 @@ export function DiaryRoomStage({
   previousActorId?: string | null;
   logoUrl?: string;
   hideSpeech?: boolean;
+  /** True when an outer StageCrossDissolve already fades this beat in from 0 -> 1. */
+  skipEntranceFade?: boolean;
   onReadyChange?: (ready: boolean) => void;
 }) {
   const caption = beat.isJuror ? "Diary Room · Juror" : "Diary Room";
@@ -328,6 +319,7 @@ export function DiaryRoomStage({
       previousActorId={previousActorId}
       logoUrl={logoUrl}
       hideSpeech={hideSpeech}
+      skipEntranceFade={skipEntranceFade}
       forcedImageOpacity={hideSpeech ? 1 : undefined}
       onReadyChange={onReadyChange}
     />
@@ -387,6 +379,7 @@ function StandardDiaryStage({
   previousActorId,
   logoUrl,
   hideSpeech = false,
+  skipEntranceFade = false,
   forcedImageOpacity,
   onReadyChange,
 }: {
@@ -403,6 +396,7 @@ function StandardDiaryStage({
   previousActorId: string | null;
   logoUrl: string;
   hideSpeech?: boolean;
+  skipEntranceFade?: boolean;
   forcedImageOpacity?: number;
   onReadyChange?: (ready: boolean) => void;
 }) {
@@ -428,6 +422,7 @@ function StandardDiaryStage({
         paused,
         reducedMotion,
         continuedFromSamePlayer,
+        skipEntranceFade,
         speechPresentation,
       }));
 

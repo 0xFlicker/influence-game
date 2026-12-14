@@ -4,7 +4,7 @@ import {
 } from "@influence/engine/audio-delivery";
 import { GOOGLE_TTS_MODEL } from "@influence/engine/voice-catalog";
 import type { AudioClipRecipe } from "./audio-source.js";
-import { AudioProviderFailure, parseRetryAfterMs } from "./audio-provider.js";
+import { AudioProviderFailure, extractAudioProviderErrorDetail, parseRetryAfterMs } from "./audio-provider.js";
 
 export type GeminiBatchJobState =
   | "JOB_STATE_PENDING"
@@ -165,8 +165,11 @@ export function createGeminiBatchClient(
         if (!startRes.ok) {
           const bodyText = (await startRes.text()).slice(0, 4000);
           const retryAfterMs = startRes.status === 429 || startRes.status === 503 ? parseRetryAfterMs(startRes, bodyText) : undefined;
+          const detail = extractAudioProviderErrorDetail(bodyText);
           throw new AudioProviderFailure(
-            `Gemini batch file upload init failed (${startRes.status})`,
+            detail
+              ? `Gemini batch file upload init failed (${startRes.status}): ${detail}`
+              : `Gemini batch file upload init failed (${startRes.status})`,
             startRes.status === 429 || startRes.status >= 500,
             { provider: "google", mode: "batch", status: startRes.status, response: bodyText },
             { status: startRes.status, retryAfterMs },
@@ -189,8 +192,11 @@ export function createGeminiBatchClient(
         if (!uploadRes.ok) {
           const bodyText = (await uploadRes.text()).slice(0, 4000);
           const retryAfterMs = uploadRes.status === 429 || uploadRes.status === 503 ? parseRetryAfterMs(uploadRes, bodyText) : undefined;
+          const detail = extractAudioProviderErrorDetail(bodyText);
           throw new AudioProviderFailure(
-            `Gemini batch file upload failed (${uploadRes.status})`,
+            detail
+              ? `Gemini batch file upload failed (${uploadRes.status}): ${detail}`
+              : `Gemini batch file upload failed (${uploadRes.status})`,
             uploadRes.status === 429 || uploadRes.status >= 500,
             { provider: "google", mode: "batch", status: uploadRes.status, response: bodyText },
             { status: uploadRes.status, retryAfterMs },
@@ -226,8 +232,11 @@ export function createGeminiBatchClient(
       if (!res.ok) {
         const bodyText = (await res.text()).slice(0, 4000);
         const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
+        const detail = extractAudioProviderErrorDetail(bodyText);
         throw new AudioProviderFailure(
-          `Gemini batch creation failed (${res.status})`,
+          detail
+            ? `Gemini batch creation failed (${res.status}): ${detail}`
+            : `Gemini batch creation failed (${res.status})`,
           res.status === 429 || res.status >= 500,
           { provider: "google", mode: "batch", status: res.status, response: bodyText },
           { status: res.status, retryAfterMs },
@@ -253,8 +262,11 @@ export function createGeminiBatchClient(
         if (!res.ok) {
           const bodyText = (await res.text()).slice(0, 4000);
           const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
+          const detail = extractAudioProviderErrorDetail(bodyText);
           throw new AudioProviderFailure(
-            `Gemini batch status check failed (${res.status})`,
+            detail
+              ? `Gemini batch status check failed (${res.status}): ${detail}`
+              : `Gemini batch status check failed (${res.status})`,
             res.status === 429 || res.status >= 500,
             { provider: "google", mode: "batch", jobName, status: res.status, response: bodyText },
             { status: res.status, retryAfterMs },

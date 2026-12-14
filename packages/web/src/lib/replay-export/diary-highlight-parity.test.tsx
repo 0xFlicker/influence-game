@@ -10,7 +10,7 @@ import { compilePresentation, thinkingPicture } from "./presentation";
 import { exportContinuedActor } from "./room-continuity";
 import { parseTimingProfile } from "./timing";
 import type { ReplaySource } from "./source";
-import { VisualPresentationFrame, hasInlineHouseMessage } from "../../app/games/[slug]/components/visual-presentation";
+import { VisualPresentationFrame, hasInlineHouseMessage, type VisualPresentationBeat } from "../../app/games/[slug]/components/visual-presentation";
 import { diaryContestantOpacity, layoutCenteredDiaryStage } from "../../app/games/[slug]/components/diary-room-stage";
 import { soloPresentationDurationMs } from "../../app/games/[slug]/components/solo-presentation-timing";
 import { SampledStageProvider } from "../../components/watch/sampled-stage";
@@ -346,6 +346,7 @@ describe("Diary Room producer beat presentation parity", () => {
 
     // Answer continuing from same player starts immediately at opacity=1 (no fade-in)
     const aText = "Never for a second — she was always playing both sides.";
+    const aDur = soloPresentationDurationMs(aText);
     expect(diaryContestantOpacity({
       role: "answer", text: aText, elapsedMs: 0, paused: false, reducedMotion: false,
       continuedFromSamePlayer: true, speechPresentation: "solo",
@@ -354,10 +355,66 @@ describe("Diary Room producer beat presentation parity", () => {
       role: "answer", text: aText, elapsedMs: 100, paused: false, reducedMotion: false,
       continuedFromSamePlayer: true, speechPresentation: "solo",
     })).toBe(1);
-    // Isolated answer cut (no preceding same-player beat) still fades in smoothly
+    // Answer holds opacity=1 through exit so the contestant never fades out and pops back in
+    // underneath the next beat's cross-dissolve (back-to-back Diary Rooms or next phase).
+    expect(diaryContestantOpacity({
+      role: "answer", text: aText, elapsedMs: aDur - 150, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: true, speechPresentation: "solo",
+    })).toBe(1);
+    expect(diaryContestantOpacity({
+      role: "answer", text: aText, elapsedMs: aDur - 1, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: true, speechPresentation: "solo",
+    })).toBe(1);
+    expect(diaryContestantOpacity({
+      role: "answer", text: aText, elapsedMs: aDur, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: true, speechPresentation: "solo",
+    })).toBe(1);
+    // When StageCrossDissolve owns the incoming 0 -> 1 fade (e.g. Diary 1 -> Diary 2),
+    // skipEntranceFade keeps the incoming contestant at opacity=1 so it never double-fades.
+    expect(diaryContestantOpacity({
+      role: "question", text: qText, elapsedMs: 0, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: false, skipEntranceFade: true, speechPresentation: "solo",
+    })).toBe(1);
+    expect(diaryContestantOpacity({
+      role: "question", text: qText, elapsedMs: 150, paused: false, reducedMotion: false,
+      continuedFromSamePlayer: false, skipEntranceFade: true, speechPresentation: "solo",
+    })).toBe(1);
+    // Isolated answer cut (no preceding same-player beat or cross-dissolve) still fades in smoothly
     expect(diaryContestantOpacity({
       role: "answer", text: aText, elapsedMs: 150, paused: false, reducedMotion: false,
       continuedFromSamePlayer: false, speechPresentation: "solo",
     })).toBeLessThan(1);
+  });
+
+  it("cross-dissolves cleanly between back-to-back Diary Rooms without fading out or resurrecting speech", () => {
+    const diary1Answer: VisualPresentationBeat = {
+      kind: "diary-highlight",
+      highlightId: "dh-1",
+      role: "answer",
+      player: { id: "p1", name: "Lyra", persona: "", fullBodyReferenceUrl: "/body-lyra.webp" },
+      scene: null,
+      speech: { id: "s1", playerId: "p1", speaker: "Lyra", text: "LYRA_DIARY_ANSWER_MUST_STAY_HIDDEN" },
+    };
+    const diary2Question: VisualPresentationBeat = {
+      kind: "diary-highlight",
+      highlightId: "dh-2",
+      role: "question",
+      player: { id: "p2", name: "Rex", persona: "", fullBodyReferenceUrl: "/body-rex.webp" },
+      scene: null,
+      speech: { id: "s2", playerId: null, speaker: "The House", text: "Rex, who do you trust?" },
+    };
+
+    const html = renderToStaticMarkup(
+      <VisualPresentationFrame beat={diary2Question} previousBeat={diary1Answer} rooms={[]} elapsedMs={200} />,
+    );
+    expect(html).toContain("data-stage-dissolve-outgoing");
+    expect(html).toContain("data-stage-dissolve-incoming");
+    expect(html).toContain('alt="Lyra"');
+    expect(html).toContain('alt="Rex"');
+    expect(html).not.toContain("LYRA_DIARY_ANSWER_MUST_STAY_HIDDEN");
+    expect(html).not.toContain("data-speech-bubble");
+    // Both outgoing (Lyra) and incoming (Rex, via skipEntranceFade) render at opacity:1 while
+    // StageCrossDissolve smoothly drives the 0 -> 1 cross-dissolve between them.
+    expect(html.match(/<img[^>]*data-solo-portrait[^>]*opacity:1/g)).toHaveLength(2);
   });
 });

@@ -201,8 +201,17 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(handoffHtml).toContain('visibility:hidden');
 
     // Verify all 3 beats render the unified full-size FormatMenuStage (never the tiny avatar ResultStage bar)
-    const menuHtml = renderToString(<VisualPresentationFrame beat={menuBeat} rooms={[]} elapsedMs={600} reducedMotion />);
+    // and retain the inline HouseMessage even when House voice audio sets hideHouseNarration=true.
+    const menuHtml = renderToString(<VisualPresentationFrame beat={menuBeat} rooms={[]} elapsedMs={600} reducedMotion hideHouseNarration />);
     const speechHtml = renderToString(<VisualPresentationFrame beat={pickVisual.beat} rooms={[]} elapsedMs={1200} reducedMotion />);
+    const selectedHouseBeat: VisualPresentationBeat = {
+      kind: "house-result",
+      text: "Safety Bounce is locked in for this round.",
+      result: selectedBeat,
+    };
+    const selectedWithAudioHtml = renderToString(
+      <VisualPresentationFrame beat={selectedHouseBeat} rooms={[]} elapsedMs={600} reducedMotion hideHouseNarration />,
+    );
     const selectedHtml = renderToString(
       <FormatPresentation
         cue={selectedBeat.cue}
@@ -214,6 +223,9 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(menuHtml).toContain("data-format-menu-stage");
     expect(menuHtml).toContain("data-house-message");
     expect(menuHtml).not.toContain("data-house-result");
+    expect(selectedWithAudioHtml).toContain("data-format-menu-stage");
+    expect(selectedWithAudioHtml).toContain("data-house-message");
+    expect(selectedWithAudioHtml).toContain("Safety Bounce is locked in for this round.");
     expect(speechHtml).toContain("data-format-menu-stage");
     expect(speechHtml).toContain("data-speech-bubble");
     expect(speechHtml).toContain("Format choice");
@@ -235,6 +247,10 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(midHtml).toContain("data-stage-dissolve");
     expect(midHtml).toContain("data-stage-dissolve-outgoing");
     expect(midHtml).toContain("data-stage-dissolve-incoming");
+    // Outgoing layer must establish its own z-0 stacking context so high-z children (e.g. z-20 HouseMessage)
+    // can never paint above the z-10 incoming stage during a cross-dissolve.
+    expect(midHtml).toMatch(/data-stage-dissolve-outgoing[^>]*class="[^"]*z-0[^"]*isolate/);
+    expect(midHtml).toMatch(/data-stage-dissolve-incoming[^>]*class="[^"]*z-10[^"]*isolate/);
     // Outgoing portrait stays settled underneath while outgoing speech stays gone (never resurrects).
     expect(midHtml).toContain('alt="Lyra"');
     expect(midHtml).toContain('alt="Rex"');
