@@ -18,6 +18,7 @@ import {
   resolveGeminiAttemptTier,
   transcodeAudioToMp3,
   AudioProviderFailure,
+  InvalidAudioArtifactError,
   type AudioProvider,
   type GeminiAudioDeliveryMode,
 } from "./audio-provider.js";
@@ -474,7 +475,9 @@ export async function runAudioTrack(
             }).where(eq(clips.id, clip.id));
           });
           if (!canRetry) {
-            if (!isBackfill) throw error;
+            const isIsolatableProviderOrArtifactFailure =
+              error instanceof AudioProviderFailure || error instanceof InvalidAudioArtifactError;
+            if (!isBackfill || !isIsolatableProviderOrArtifactFailure) throw error;
             clipFailures.push(errMessage);
             if (isRateLimit429 || isProviderAuthOrConfigFailure(error)) {
               providerStoppedErrors.set(clipProvider, errMessage);
@@ -551,10 +554,14 @@ export async function runAudioTrack(
         let durationMs: number;
         try {
           durationMs = result.durationMs ?? await measureAudio(result.bytes);
-          if (!Number.isFinite(durationMs) || durationMs <= 0) throw new Error("Invalid audio provider duration");
+          if (!Number.isFinite(durationMs) || durationMs <= 0) {
+            throw new InvalidAudioArtifactError("Invalid audio provider duration");
+          }
         } catch (probeError) {
-          if (!isBackfill || signal?.aborted) throw probeError;
-          const probeMessage = probeError instanceof Error ? probeError.message : "Audio probe failed";
+          if (!isBackfill || signal?.aborted || !(probeError instanceof InvalidAudioArtifactError)) {
+            throw probeError;
+          }
+          const probeMessage = probeError.message;
           await db.transaction(async tx => {
             await fence(tx, true);
             await tx.update(schema.gameAudioAttempts).set({ status: "failed" }).where(eq(schema.gameAudioAttempts.id, attemptId));

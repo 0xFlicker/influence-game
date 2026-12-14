@@ -473,4 +473,108 @@ test("backfill continues past isolated clip failures and circuit-breaks after 5 
     status: "failed",
     clipCounts: { total: 7, ready: 0, failed: 5, pending: 2, generating: 0 },
   });
+
+  // 3) Local worker infrastructure errors (e.g. ENOSPC / missing binary) abort the track immediately
+  // after 1 clip without purchasing more audio, while invalid provider MP3 bytes isolate only the bad clip.
+  const localErrGameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: localErrGameId, slug: `loc-${localErrGameId.slice(0, 8)}`, gameKind: "werewolf", status: "completed", config: "{}" });
+  const localLines = [1, 2, 3].map((n) => ({
+    momentId: `loc-${n}`,
+    speakerId: "p1",
+    context: "speech" as const,
+    text: `Local ${n}`,
+    synthesisText: `Local ${n}`,
+    eventSequence: n * 10,
+    audiences: ["public" as const],
+  }));
+  const [localTrack] = await db.insert(schema.gameAudioTracks).values({
+    gameId: localErrGameId,
+    mode: "backfill",
+    voices: await storeJson(voices),
+    manifest: await storeJson({ version: 1, gameId: localErrGameId, throughEventSequence: 30, lines: localLines }),
+    budgetUsd: 5,
+    throughEventSequence: 30,
+  }).returning();
+  for (const line of localLines) {
+    const recipe = audioRecipe(line, playerVoice);
+    await db.insert(schema.gameAudioClips).values({
+      trackId: localTrack!.id,
+      momentId: line.momentId,
+      sourceHash: audioSourceHash(line),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    });
+  }
+
+  let localErrCalls = 0;
+  await runAudioTrack(db, async () => {
+    localErrCalls++;
+    throw new Error("ENOSPC: no space left on device");
+  }, undefined, localTrack!.id);
+  expect(localErrCalls).toBe(1);
+  const localErrPreview = await previewAudioTrack(db, localErrGameId);
+  expect(localErrPreview.existing[0]).toMatchObject({
+    status: "failed",
+    error: "ENOSPC: no space left on device",
+    clipCounts: { total: 3, ready: 0, failed: 1, pending: 2, generating: 0 },
+  });
+
+  // Corrupt provider MP3 bytes (InvalidAudioArtifactError from ffprobe) isolate clip 1 and still finish clips 2-3.
+  await retryAudioTrack(db, localErrGameId, localTrack!.id);
+  let probeCalls = 0;
+  await runAudioTrack(db, async (recipe) => {
+    probeCalls++;
+    if (recipe.text === "Local 1") {
+      return { bytes: new TextEncoder().encode("not-a-valid-mp3"), evidence: { fixture: true } };
+    }
+    return success(recipe);
+  }, undefined, localTrack!.id);
+  expect(probeCalls).toBe(3);
+  const corruptPreview = await previewAudioTrack(db, localErrGameId);
+  expect(corruptPreview.existing[0]).toMatchObject({
+    status: "failed",
+    clipCounts: { total: 3, ready: 2, failed: 1, pending: 0, generating: 0 },
+  });
+
+  // 4) Local measureAudio() infrastructure failure (e.g. broken TMPDIR / mkdtemp ENOENT) also aborts immediately
+  // after 1 clip rather than isolating and buying clips 2-3.
+  const probeInfraGameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: probeInfraGameId, slug: `pinf-${probeInfraGameId.slice(0, 8)}`, gameKind: "werewolf", status: "completed", config: "{}" });
+  const [probeInfraTrack] = await db.insert(schema.gameAudioTracks).values({
+    gameId: probeInfraGameId,
+    mode: "backfill",
+    voices: await storeJson(voices),
+    manifest: await storeJson({ version: 1, gameId: probeInfraGameId, throughEventSequence: 30, lines: localLines }),
+    budgetUsd: 5,
+    throughEventSequence: 30,
+  }).returning();
+  for (const line of localLines) {
+    const recipe = audioRecipe(line, playerVoice);
+    await db.insert(schema.gameAudioClips).values({
+      trackId: probeInfraTrack!.id,
+      momentId: line.momentId,
+      sourceHash: audioSourceHash(line),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    });
+  }
+
+  let probeInfraCalls = 0;
+  const previousTmpDir = process.env.TMPDIR;
+  process.env.TMPDIR = `/nonexistent-house-audio-tmp-${crypto.randomUUID()}`;
+  try {
+    await runAudioTrack(db, async (recipe) => {
+      probeInfraCalls++;
+      return { bytes: (await success(recipe)).bytes, evidence: { fixture: true } };
+    }, undefined, probeInfraTrack!.id);
+  } finally {
+    if (previousTmpDir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpDir;
+  }
+  expect(probeInfraCalls).toBe(1);
+  const probeInfraPreview = await previewAudioTrack(db, probeInfraGameId);
+  expect(probeInfraPreview.existing[0]).toMatchObject({
+    status: "failed",
+    clipCounts: { total: 3, ready: 0, failed: 0, pending: 2, generating: 1 },
+  });
 });

@@ -102,6 +102,15 @@ export interface AudioProviderFailureOptions {
   retryAfterMs?: number;
   status?: number;
 }
+export class InvalidAudioArtifactError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidAudioArtifactError";
+  }
+}
+
+const LOCAL_IO_STDERR_RE = /no space left on device|disk quota exceeded|read-only file system|permission denied|cannot allocate memory|out of memory|input\/output error|no such file or directory|too many open files|resource temporarily unavailable|error while loading shared libraries|cannot open shared object|unknown encoder|encoder .* not found|dyld:/i;
+
 export class AudioProviderFailure extends Error {
   readonly retryAfterMs?: number;
   readonly status?: number;
@@ -201,14 +210,21 @@ export async function measureAudio(bytes: Uint8Array): Promise<number> {
     const path = join(directory, "clip.mp3");
     await writeFile(path, bytes);
     const child = Bun.spawn(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_name,codec_type", "-of", "json", path], { stdout: "pipe", stderr: "pipe" });
-    const timer = setTimeout(() => child.kill(), 15_000);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill(); }, 15_000);
     try {
       const [stdout, stderr, status] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-      if (status !== 0) throw new Error(`Audio probe failed: ${stderr.slice(0, 200)}`);
+      if (status !== 0) {
+        const message = `Audio probe failed: ${stderr.slice(0, 200)}`;
+        if (timedOut || child.signalCode || status < 0 || status === 126 || status === 127 || LOCAL_IO_STDERR_RE.test(stderr)) {
+          throw new Error(message);
+        }
+        throw new InvalidAudioArtifactError(message);
+      }
       const value = JSON.parse(stdout) as { streams?: { codec_name?: string; codec_type?: string }[]; format?: { duration?: string } };
       const durationMs = Number(value.format?.duration) * 1000;
       if (value.streams?.length !== 1 || value.streams[0]?.codec_name !== "mp3" || value.streams[0]?.codec_type !== "audio" || !Number.isFinite(durationMs) || durationMs <= 0)
-        throw new Error("Provider returned invalid MP3 audio");
+        throw new InvalidAudioArtifactError("Provider returned invalid MP3 audio");
       return durationMs;
     } finally { clearTimeout(timer); }
   } finally { await rm(directory, { recursive: true, force: true }); }
@@ -220,7 +236,7 @@ export async function transcodeAudioToMp3(
   mimeType: string,
   sampleRate = 24000,
 ): Promise<Uint8Array> {
-  if (!bytes.byteLength) throw new Error("Empty audio buffer for MP3 transcode");
+  if (!bytes.byteLength) throw new InvalidAudioArtifactError("Empty audio buffer for MP3 transcode");
   const normalizedMime = mimeType.toLowerCase();
   const isMp3 = normalizedMime.includes("audio/mpeg") || normalizedMime.includes("audio/mp3");
   if (isMp3) return bytes;
@@ -233,7 +249,7 @@ export async function transcodeAudioToMp3(
       && bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45);
   const isRawPcm = normalizedMime.includes("audio/l16") || normalizedMime.includes("audio/pcm");
   if (!isWav && !isRawPcm) {
-    throw new Error(`Unsupported Gemini audio mime type: ${mimeType}`);
+    throw new InvalidAudioArtifactError(`Unsupported Gemini audio mime type: ${mimeType}`);
   }
 
   const rateMatch = normalizedMime.match(/rate=(\d+)/);
@@ -250,12 +266,19 @@ export async function transcodeAudioToMp3(
       ["ffmpeg", "-v", "error", "-y", ...inputArgs, "-codec:a", "libmp3lame", "-ar", "44100", "-b:a", "192k", "-f", "mp3", outputPath],
       { stdout: "pipe", stderr: "pipe" },
     );
-    const timer = setTimeout(() => child.kill(), 30_000);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill(); }, 30_000);
     try {
       const [stderr, status] = await Promise.all([new Response(child.stderr).text(), child.exited]);
-      if (status !== 0) throw new Error(`Audio MP3 transcode failed: ${stderr.slice(0, 300)}`);
+      if (status !== 0) {
+        const message = `Audio MP3 transcode failed: ${stderr.slice(0, 300)}`;
+        if (timedOut || child.signalCode || status < 0 || status === 126 || status === 127 || LOCAL_IO_STDERR_RE.test(stderr)) {
+          throw new Error(message);
+        }
+        throw new InvalidAudioArtifactError(message);
+      }
       const mp3Bytes = new Uint8Array(await Bun.file(outputPath).arrayBuffer());
-      if (!mp3Bytes.byteLength) throw new Error("Audio MP3 transcode produced empty output");
+      if (!mp3Bytes.byteLength) throw new InvalidAudioArtifactError("Audio MP3 transcode produced empty output");
       return mp3Bytes;
     } finally { clearTimeout(timer); }
   } finally { await rm(directory, { recursive: true, force: true }); }
