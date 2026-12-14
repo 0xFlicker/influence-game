@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import Stripe from "stripe";
-import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { userHasRole } from "../db/rbac.js";
 import type {
   BillingCatalogKind,
   BillingCheckoutRequestParams,
@@ -153,8 +154,99 @@ function extractInvoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
 
 const ACTIVE_SUBSCRIPTION_STATUSES = ["active", "trialing"] as const;
 
+export const FREE_AGENT_ROSTER_LIMIT = 2;
+export const GAME_MASTER_AGENT_ROSTER_LIMIT = 10;
+
+export interface AgentRosterQuota {
+  activeCount: number;
+  limit: number | null;
+  remaining: number | null;
+  canCreate: boolean;
+  unlimited: boolean;
+  planId: "free" | "game_master" | "operator";
+  grandfatheredOverLimit: boolean;
+}
+
+type BillingDbExecutor =
+  | DrizzleDB
+  | Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
 export function isSubscriptionEntitled(status: string | null | undefined): boolean {
   return status === "active" || status === "trialing";
+}
+
+/**
+ * Resolves a user's active agent roster quota for creating NEW agents.
+ * - `admin` and `sysop` accounts are exempt (unlimited).
+ * - Active Game Master Pass subscribers get up to 10 active agents.
+ * - Free accounts get up to 2 active agents.
+ * Existing accounts with more than `limit` agents are grandfathered: they can
+ * continue viewing, editing, and playing all existing agents, but cannot create
+ * a new agent until `activeCount < limit` or they upgrade.
+ */
+export async function resolveUserAgentRosterQuota(
+  db: BillingDbExecutor,
+  userId: string,
+  mode: StripeMode = resolveStripeRuntimeConfig().mode,
+): Promise<AgentRosterQuota> {
+  const [countRow] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(schema.agentProfiles)
+    .where(
+      and(
+        eq(schema.agentProfiles.userId, userId),
+        isNull(schema.agentProfiles.archivedAt),
+      ),
+    );
+  const activeCount = countRow?.count ?? 0;
+
+  const [isAdmin, isSysop] = await Promise.all([
+    userHasRole(db, userId, "admin"),
+    userHasRole(db, userId, "sysop"),
+  ]);
+  if (isAdmin || isSysop) {
+    return {
+      activeCount,
+      limit: null,
+      remaining: null,
+      canCreate: true,
+      unlimited: true,
+      planId: "operator",
+      grandfatheredOverLimit: false,
+    };
+  }
+
+  const [activeSub] = await db
+    .select({
+      planId: schema.billingSubscriptions.planId,
+      status: schema.billingSubscriptions.status,
+    })
+    .from(schema.billingSubscriptions)
+    .where(
+      and(
+        eq(schema.billingSubscriptions.userId, userId),
+        eq(schema.billingSubscriptions.stripeMode, mode),
+        inArray(schema.billingSubscriptions.status, [
+          ...ACTIVE_SUBSCRIPTION_STATUSES,
+        ]),
+      ),
+    )
+    .limit(1);
+
+  const isGameMaster = isSubscriptionEntitled(activeSub?.status);
+  const limit = isGameMaster
+    ? GAME_MASTER_AGENT_ROSTER_LIMIT
+    : FREE_AGENT_ROSTER_LIMIT;
+
+  return {
+    activeCount,
+    limit,
+    remaining: Math.max(0, limit - activeCount),
+    canCreate: activeCount < limit,
+    unlimited: false,
+    planId: isGameMaster ? "game_master" : "free",
+    grandfatheredOverLimit: activeCount > limit,
+  };
 }
 
 export async function listBillingCatalog(db: DrizzleDB, mode: StripeMode) {
@@ -1269,7 +1361,7 @@ export async function readUserBillingSummary(
   userId: string,
   config: StripeRuntimeConfig,
 ) {
-  const [wallet, catalog, subscriptions, recentCheckouts, customer] =
+  const [wallet, catalog, subscriptions, recentCheckouts, customer, rosterQuota] =
     await Promise.all([
       readHouseCreditWallet(db, userId, { ledgerLimit: 25 }),
       listBillingCatalog(db, config.mode),
@@ -1314,6 +1406,7 @@ export async function readUserBillingSummary(
             eq(schema.billingCustomers.stripeMode, config.mode),
           ),
         ),
+      resolveUserAgentRosterQuota(db, userId, config.mode),
     ]);
 
   const activeSubscription =
@@ -1331,6 +1424,7 @@ export async function readUserBillingSummary(
         ? activeSubscription!.planId
         : "free",
     },
+    rosterQuota,
     subscription: activeSubscription,
     wallet,
     catalog,

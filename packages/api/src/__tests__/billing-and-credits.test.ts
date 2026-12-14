@@ -7,6 +7,13 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { inspectReleaseMigrationFiles } from "../db/migrate.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { createBillingRoutes } from "../routes/billing.js";
+import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
+import { seedRBAC } from "../db/rbac-seed.js";
+import {
+  createOwnedAgentProfile,
+  updateOwnedAgentProfile,
+} from "../services/agent-profile-management.js";
+import { archiveOwnedAgentProfile } from "../services/agent-profile-lifecycle.js";
 import { recordCurrentLegalAcceptance } from "../services/legal-acceptance.js";
 import {
   expireMonthlyAllowanceOnCancellation,
@@ -892,5 +899,195 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     const oldRow = allLiveRows.find((r) => r.stripePriceId === "price_live_gm_v1");
     expect(oldRow?.activeForCheckout).toBe(false);
     expect(oldRow?.creditsGranted).toBe(1900);
+  });
+
+  test("enforces 2 Free / 10 Game Master agent cap, supports idempotent replay, archiving, grandfathering on cancel, and operator exemption", async () => {
+    await seedRBAC(db);
+    const agentApp = createAgentProfileRoutes(db);
+    const freeUser = await seedUser("roster-free");
+
+    const makeBody = (name: string, creationRequestId = randomUUID()) => ({
+      name,
+      personality: "Observant strategist",
+      gender: "non-binary",
+      personaKey: "observer",
+      creationRequestId,
+    });
+
+    // 1. Free user creates 2 agents cleanly
+    const req1Id = randomUUID();
+    const res1 = await agentApp.request("/api/agent-profiles", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(makeBody("Roster One", req1Id)),
+    });
+    expect(res1.status).toBe(201);
+    const created1 = (await res1.json()) as { id: string };
+
+    const req2Id = randomUUID();
+    const res2 = await agentApp.request("/api/agent-profiles", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(makeBody("Roster Two", req2Id)),
+    });
+    expect(res2.status).toBe(201);
+
+    // 2. Idempotent replay of 2nd creationRequestId still succeeds even at cap
+    const replay2 = await agentApp.request("/api/agent-profiles", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(makeBody("Roster Two", req2Id)),
+    });
+    expect(replay2.status).toBe(201);
+
+    // 3. 3rd agent blocked with 403 account_limit_reached
+    const res3 = await agentApp.request("/api/agent-profiles", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(makeBody("Roster Three")),
+    });
+    expect(res3.status).toBe(403);
+    const err3 = (await res3.json()) as {
+      code: string;
+      details: { activeCount: number; limit: number; planId: string };
+    };
+    expect(err3.code).toBe("account_limit_reached");
+    expect(err3.details).toEqual(
+      expect.objectContaining({ activeCount: 2, limit: 2, planId: "free" }),
+    );
+
+    // 4. Archiving 1 agent frees a slot
+    await archiveOwnedAgentProfile(db, freeUser.id, created1.id);
+    const resReplacement = await agentApp.request("/api/agent-profiles", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(makeBody("Roster Replacement")),
+    });
+    expect(resReplacement.status).toBe(201);
+
+    // 5. Upgrade to Game Master Pass -> can create up to 10 agents
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: "sub_roster_gm_1",
+      userId: freeUser.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_roster_gm_1",
+      stripeProductId: "prod_VnYJVwKOeCdaJN",
+      stripePriceId: "price_1UlxCX2QlHmoCOWyE7gexo0W",
+      planId: "game_master",
+      status: "active",
+    });
+
+    const proAgent3 = await createOwnedAgentProfile(
+      db,
+      { userId: freeUser.id },
+      makeBody("Roster Pro Three"),
+    );
+    expect(proAgent3.profile.name).toBe("Roster Pro Three");
+
+    const proAgent4 = await createOwnedAgentProfile(
+      db,
+      { userId: freeUser.id },
+      makeBody("Roster Pro Four"),
+    );
+    expect(proAgent4.profile.name).toBe("Roster Pro Four");
+
+    // 6. Cancel subscription while holding 4 active agents -> grandfathered!
+    await db
+      .update(schema.billingSubscriptions)
+      .set({ status: "canceled" })
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, "sub_roster_gm_1"));
+
+    const quotaRes = await agentApp.request("/api/agent-profiles/quota", {
+      headers: { Authorization: `Bearer ${freeUser.token}` },
+    });
+    expect(quotaRes.status).toBe(200);
+    const quota = (await quotaRes.json()) as {
+      activeCount: number;
+      limit: number;
+      canCreate: boolean;
+      grandfatheredOverLimit: boolean;
+      planId: string;
+    };
+    expect(quota).toEqual(
+      expect.objectContaining({
+        activeCount: 4,
+        limit: 2,
+        canCreate: false,
+        grandfatheredOverLimit: true,
+        planId: "free",
+      }),
+    );
+
+    // Existing grandfathered agent remains editable (queued for moderation, never blocked by roster cap)
+    const edited = await updateOwnedAgentProfile(
+      db,
+      { userId: freeUser.id },
+      proAgent4.profile.id,
+      { personality: "Updated while grandfathered" },
+    );
+    expect(edited.receipt.agent.agentProfileId).toBe(proAgent4.profile.id);
+    expect(edited.profile.id).toBe(proAgent4.profile.id);
+
+    // Creating a 5th agent is blocked
+    const blocked5 = await agentApp.request("/api/agent-profiles", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(makeBody("Roster Five Blocked")),
+    });
+    expect(blocked5.status).toBe(403);
+
+    // 7. Operator (admin/sysop) accounts are exempt from the roster cap
+    const adminUser = await seedUser("roster-admin");
+    const [sysopRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "sysop"));
+    await db.insert(schema.userRoles).values({
+      userId: adminUser.id,
+      roleId: sysopRole!.id,
+      grantedBy: "test",
+    });
+    for (let i = 1; i <= 3; i++) {
+      const created = await createOwnedAgentProfile(
+        db,
+        { userId: adminUser.id },
+        makeBody(`Operator Bot ${i}`),
+      );
+      expect(created.profile.name).toBe(`Operator Bot ${i}`);
+    }
+    const adminQuotaRes = await agentApp.request("/api/agent-profiles/quota", {
+      headers: { Authorization: `Bearer ${adminUser.token}` },
+    });
+    expect(adminQuotaRes.status).toBe(200);
+    const adminQuota = (await adminQuotaRes.json()) as {
+      unlimited: boolean;
+      canCreate: boolean;
+      planId: string;
+    };
+    expect(adminQuota).toEqual(
+      expect.objectContaining({
+        unlimited: true,
+        canCreate: true,
+        planId: "operator",
+      }),
+    );
   });
 });

@@ -64,6 +64,16 @@ export interface BillingCheckoutSummary {
   createdAt: string;
 }
 
+export interface AgentRosterQuota {
+  activeCount: number;
+  limit: number | null;
+  remaining: number | null;
+  canCreate: boolean;
+  unlimited: boolean;
+  planId: "free" | "game_master" | "operator";
+  grandfatheredOverLimit: boolean;
+}
+
 export interface UserBillingSummary {
   stripeConfigured: boolean;
   stripeMode: StripeMode;
@@ -72,6 +82,7 @@ export interface UserBillingSummary {
     gameMasterActive: boolean;
     planId: string;
   };
+  rosterQuota: AgentRosterQuota;
   subscription: BillingSubscriptionSummary | null;
   wallet: {
     monthlyBalance: number;
@@ -103,6 +114,12 @@ export async function getPublicBillingCatalog(): Promise<PublicBillingCatalogRes
   return apiFetch<PublicBillingCatalogResponse>("/api/billing/catalog", {
     credentials: "omit",
   });
+}
+
+export async function getAgentRosterQuota(
+  signal?: AbortSignal,
+): Promise<AgentRosterQuota> {
+  return apiFetch<AgentRosterQuota>("/api/agent-profiles/quota", { signal });
 }
 
 export async function getUserBillingWallet(): Promise<UserBillingSummary> {

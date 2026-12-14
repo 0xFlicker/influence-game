@@ -11,7 +11,7 @@ export async function playedWerewolfReview(db: DrizzleDB, existingOwner?: string
   const ownerUserId = existingOwner ?? randomUUID();
   if (!existingOwner) await db.insert(schema.users).values({ id: ownerUserId });
   const profiles = [];
-  for (let i = 0; i < 8; i++) profiles.push((await createOwnedAgentProfile(db, { userId: ownerUserId }, {
+  for (let i = 0; i < 8; i++) profiles.push((await createOwnedAgentProfile(db, { userId: ownerUserId, bypassRosterLimit: true }, {
     name: `Learner ${i}`, personality: "Patient", gender: "non-binary", personaKey: "observer", backstory: "Librarian",
     strategyStyle: "INFLUENCE_ONLY", werewolfStrategyStyle: null,
   })).profile);

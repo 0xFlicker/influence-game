@@ -23,7 +23,7 @@ beforeEach(async () => {
   db = await setupTestDB(); await seedRBAC(db);
   owner = await user(); moderator = await user("moderator"); admin = await user("admin");
 });
-const create = () => createOwnedAgentProfile(db, { userId: owner }, { name: `Agent ${randomUUID().slice(0, 8)}`, personality: "Original" });
+const create = () => createOwnedAgentProfile(db, { userId: owner, bypassRosterLimit: true }, { name: `Agent ${randomUUID().slice(0, 8)}`, personality: "Original" });
 const edit = (id: string) => updateOwnedAgentProfile(db, { userId: owner }, id, { personality: randomUUID(), submissionId: randomUUID() });
 const unqueue = async (id:string)=>{await db.delete(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId,id));await db.update(schema.agentModerationReviews).set({held:false}).where(eq(schema.agentModerationReviews.contentRevisionId,id));};
 const review = async (id: string) => (await db.select().from(schema.agentModerationReviews).where(eq(schema.agentModerationReviews.id, id)))[0]!;

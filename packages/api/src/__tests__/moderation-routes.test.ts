@@ -56,7 +56,7 @@ describe("protected moderation adapters", () => {
   });
   test("screening overview aggregates current-policy revisions with fresh role boundaries and MCP parity", async () => {
     for (const [index, status] of (["running", "completed", "incomplete", "incomplete"] as const).entries()) {
-      const created = await createOwnedAgentProfile(db, { userId: owner }, { name: `Screening ${index}`, personality: "Original" });
+      const created = await createOwnedAgentProfile(db, { userId: owner, bypassRosterLimit: true }, { name: `Screening ${index}`, personality: "Original" });
       await db.update(schema.agentScreenings).set({ status, recommendation: status === "completed" ? "review" : null,
         failureCode: status === "incomplete" ? "provider_timeout" : null }).where(eq(schema.agentScreenings.contentRevisionId, created.profile.latestContentRevisionId!));
       if (status === "completed") await db.update(schema.agentModerationReviews).set({ status: "resolved" }).where(eq(schema.agentModerationReviews.id, created.receipt.moderationRecordId!));
@@ -114,12 +114,12 @@ describe("protected moderation adapters", () => {
     await db.insert(schema.userRoles).values({ userId: testUserIdForWallet("0xadminbulk"), roleId: adminRole!.id, grantedBy: "test" });
     const adminToken = await createSessionToken(adminId);
 
-    const legacy = await createOwnedAgentProfile(db, { userId: owner }, { name: "Legacy Allowed", personality: "Pre-AI" });
+    const legacy = await createOwnedAgentProfile(db, { userId: owner, bypassRosterLimit: true }, { name: "Legacy Allowed", personality: "Pre-AI" });
     await db.delete(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId, legacy.receipt.contentRevisionId!));
     await db.update(schema.agentModerationReviews).set({ held: false, disposition: "allowed", flagged: false }).where(eq(schema.agentModerationReviews.id, legacy.receipt.moderationRecordId!));
 
     // AI-screened review stays pending
-    const aiScreened = await createOwnedAgentProfile(db, { userId: owner }, { name: "AI Flagged", personality: "Needs review" });
+    const aiScreened = await createOwnedAgentProfile(db, { userId: owner, bypassRosterLimit: true }, { name: "AI Flagged", personality: "Needs review" });
     await db.update(schema.agentScreenings).set({ status: "completed", recommendation: "review" }).where(eq(schema.agentScreenings.contentRevisionId, aiScreened.receipt.contentRevisionId!));
 
     const app = createModerationRoutes(db);

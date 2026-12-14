@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { apiFetch, listAgents, deleteAgent, type SavedAgent } from "@/lib/api";
+import { getAgentRosterQuota } from "@/lib/billing-api";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import { agentPreparationHref } from "@/lib/agent-entry";
@@ -47,6 +48,12 @@ export function AgentsContent() {
     refetchIntervalInBackground: false,
     retry: false,
   });
+  const rosterQuota = useQuery({
+    queryKey: ["agent-roster-quota", account?.id],
+    enabled: authenticated,
+    queryFn: ({ signal }) => getAgentRosterQuota(signal),
+    retry: false,
+  });
   const hadActiveGenerations = useRef(false);
   const refetchCollection = collection.refetch;
   useEffect(() => {
@@ -79,7 +86,7 @@ export function AgentsContent() {
   }
   async function fetchAgents() {
     generations.refresh();
-    await collection.refetch();
+    await Promise.all([collection.refetch(), rosterQuota.refetch()]);
   }
   const restored = useRef(false);
   useEffect(() => {
@@ -234,7 +241,22 @@ export function AgentsContent() {
     <section className={styles.collection}>
       <Link href="/dashboard">← Dashboard</Link>
       <header className={styles.masthead}>
-        <h1>Your agents</h1>
+        <div className="flex flex-wrap items-baseline gap-3">
+          <h1>Your agents</h1>
+          {rosterQuota.data && !rosterQuota.data.unlimited && rosterQuota.data.limit !== null && (
+            <span className="text-xs font-mono text-text-secondary">
+              {rosterQuota.data.activeCount} / {rosterQuota.data.limit} slots
+              {!rosterQuota.data.canCreate && rosterQuota.data.planId === "free" && (
+                <>
+                  {" · "}
+                  <Link href="/pricing" className="influence-link font-sans">
+                    Upgrade for 10
+                  </Link>
+                </>
+              )}
+            </span>
+          )}
+        </div>
         {activityCount > 0 && (
           <button
             type="button"

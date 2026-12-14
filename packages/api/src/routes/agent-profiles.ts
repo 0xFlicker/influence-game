@@ -77,6 +77,7 @@ import {
 } from "../services/agent-profile-management.js";
 import { archiveOwnedAgentProfile } from "../services/agent-profile-lifecycle.js";
 import { isAgentGender, type AgentGender } from "../lib/agent-gender.js";
+import { resolveUserAgentRosterQuota } from "../services/stripe-billing.js";
 
 /** Interactive character creation uses Standard processing with a bounded timeout. */
 export function resolveAgentProfileGenerationLlm(
@@ -470,6 +471,17 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       if (err instanceof APIConnectionTimeoutError) return c.json({ error: "Character generation took too long. Your draft is unchanged—please try again.", requestId }, 504);
       return c.json({ error: "AI generation failed", requestId }, 502);
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // GET /api/agent-profiles/quota — active roster limit & entitlement status
+  // -------------------------------------------------------------------------
+
+  app.get("/api/agent-profiles/quota", requireAuth(db), async (c) => {
+    const user = c.get("user");
+    c.header("Cache-Control", "private, no-store");
+    const quota = await resolveUserAgentRosterQuota(db, user.id);
+    return c.json(quota);
   });
 
   // -------------------------------------------------------------------------

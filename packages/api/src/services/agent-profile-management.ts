@@ -49,6 +49,7 @@ import {
 import { abortActiveOwnerLearningReview } from "./owner-learning-worker.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { isReservedAgentProfileName } from "./agent-profile-names.js";
+import { resolveUserAgentRosterQuota } from "./stripe-billing.js";
 
 type DrizzleTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type DatabaseExecutor = DrizzleDB | DrizzleTransaction;
@@ -165,6 +166,8 @@ export interface AgentProfileManagementContext {
   avatarChangeSource?: AvatarChangeSource;
   avatarGenerationRequestId?: string;
   contentAssets?: ContentAssetEvidence;
+  /** Internal fixture-only bypass; never exposed via HTTP or MCP routes. */
+  bypassRosterLimit?: boolean;
 }
 
 export interface ListOwnedAgentsInput extends AgentProfileManagementContext {
@@ -612,6 +615,38 @@ export async function createOwnedAgentProfile(
   values.headPosition = await confirmProfileHead(values, null, context.userId, contentAssets, context.publicBaseUrl);
   try {
     const result = await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('agent_roster:' || ${context.userId}))`,
+      );
+      if (values.creationRequestId) {
+        const lockedReplay = await findIdempotentCreatedAgent(
+          tx,
+          context.userId,
+          values.creationRequestId,
+          values.creationPayloadFingerprint ?? null,
+        );
+        if (lockedReplay) return lockedReplay;
+      }
+      if (!context.bypassRosterLimit) {
+        const quota = await resolveUserAgentRosterQuota(tx, context.userId);
+        if (!quota.canCreate && quota.limit !== null) {
+          const message =
+            quota.planId === "game_master"
+              ? `Game Master Pass supports up to ${quota.limit} active agents. Archive an existing agent to create a new one.`
+              : `Free accounts can create up to ${quota.limit} active agents. Upgrade to Game Master Pass for up to 10 agents, or archive an existing agent first.`;
+          throw new AgentProfileManagementError(
+            "account_limit_reached",
+            message,
+            403,
+            {
+              activeCount: quota.activeCount,
+              limit: quota.limit,
+              planId: quota.planId,
+              grandfatheredOverLimit: quota.grandfatheredOverLimit,
+            },
+          );
+        }
+      }
       const created = await createAgentProfileInTransaction(tx, values);
       if (created.profile.avatarUrl) {
         const source = context.avatarChangeSource ?? "mcp_provided_avatar";
@@ -658,7 +693,7 @@ export async function createOwnedAgentProfile(
 }
 
 async function findIdempotentCreatedAgent(
-  db: DrizzleDB,
+  db: DatabaseExecutor,
   userId: string,
   creationRequestId: string,
   expectedPayloadFingerprint: string | null,
