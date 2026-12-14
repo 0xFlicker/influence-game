@@ -36,15 +36,45 @@ describe("provider model inventory", () => {
     ]);
     expect(inventory.models.some(model => model.catalogId === "katana:deepseek-v4-flash")).toBe(true);
   });
-  test("ordinary users receive free Haiku, Ember 1.1, and Google Flash-Lite alongside existing choices, without premium Claude, Ember 1.0, or GLM", async () => {
-    const inventory = await providerModelInventory({ ANTHROPIC_API_KEY: "fixture", OPENAI_API_KEY: "fixture", API_KAT_IMGNAI_KEY: "fixture", API_KAT_IMGNAI_SECRET: "fixture", META_MUSE_API_KEY: "fixture", GEMINI_API_KEY: "fixture" }, false,
-      async provider => provider === "anthropic" ? ["claude-haiku-5-5", "claude-sonnet-5-5"] : provider === "openai" ? ["gpt-6-luna"] : provider === "katana" ? ["glm-5-3-flash-private", "deepseek-v4-flash"] : provider === "google" ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-carbon"] : ["muse-spark-1.3-contributor", "muse-ember-1.0", "muse-ember-1.1"]);
-    expect(inventory.models.map(model => model.catalogId).sort()).toEqual([
-      "anthropic:claude-haiku-5-5", "google:gemini-3.1-flash-lite", "google:gemini-3.5-flash-lite", "katana:deepseek-v4-flash", "meta-muse:muse-ember-1.1", "meta-muse:muse-spark-1.3-contributor", "openai:gpt-6-luna",
-    ]);
-    expect(inventory.models.find(model => model.catalogId === "google:gemini-3.5-flash-lite")).toMatchObject({ configured: true, available: true, experimental: true });
-    expect(inventory.models.find(model => model.catalogId === "meta-muse:muse-ember-1.1")).toMatchObject({ configured: true, available: true, experimental: false });
+  test("ordinary users receive Free, Pro Included (locked until Pass), and Frontier models without Operator-only Ember 1.0 or GLM 5.2", async () => {
+    const inventory = await providerModelInventory({ ANTHROPIC_API_KEY: "fixture", OPENAI_API_KEY: "fixture", API_KAT_IMGNAI_KEY: "fixture", API_KAT_IMGNAI_SECRET: "fixture", META_MUSE_API_KEY: "fixture", GEMINI_API_KEY: "fixture", XAI_API_KEY: "fixture" }, false,
+      async provider => provider === "anthropic" ? ["claude-haiku-5-5", "claude-sonnet-5-5"] : provider === "openai" ? ["gpt-6-luna", "gpt-6.1-terra"] : provider === "katana" ? ["glm-5-3-flash-private", "deepseek-v4-flash"] : provider === "google" ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-4-carbon"] : provider === "xai" ? ["grok-4.3", "grok-4.7"] : ["muse-spark-1.3-contributor", "muse-ember-1.0", "muse-ember-1.1"]);
+    const ids = new Set(inventory.models.map(model => model.catalogId));
+    expect(ids.has("anthropic:claude-haiku-5-5")).toBe(true);
+    expect(ids.has("google:gemini-3.1-flash-lite")).toBe(true);
+    expect(ids.has("google:gemini-3.5-flash-lite")).toBe(true);
+    expect(ids.has("katana:deepseek-v4-flash")).toBe(true);
+    expect(ids.has("meta-muse:muse-ember-1.1")).toBe(true);
+    expect(ids.has("meta-muse:muse-spark-1.3-contributor")).toBe(true);
+    expect(ids.has("openai:gpt-6-luna")).toBe(true);
+    // Operator-only models stay hidden from ordinary users
+    expect(ids.has("meta-muse:muse-ember-1.0")).toBe(false);
+    expect(ids.has("katana:glm-5-3-flash-private")).toBe(false);
+    expect(ids.has("katana:glm-5-2")).toBe(false);
+    // Pro Included is visible to Free users as locked (entitled: false)
+    expect(inventory.models.find(model => model.catalogId === "openai:gpt-6.1-terra")).toMatchObject({
+      pricingTier: "pro_included", entitled: false, frontierSeatCredits: null,
+    });
+    // Frontier is open to Free users with credits (entitled: true + player-count schedule)
+    expect(inventory.models.find(model => model.catalogId === "anthropic:claude-sonnet-5-5")).toMatchObject({
+      pricingTier: "frontier", entitled: true, frontierSeatCredits: { influence6p: 20, influence10p: 35, influence12p: 45 },
+    });
+    expect(inventory.models.find(model => model.catalogId === "google:gemini-3.5-flash-lite")).toMatchObject({ configured: true, available: true, experimental: true, pricingTier: "free", entitled: true });
+    expect(inventory.models.find(model => model.catalogId === "meta-muse:muse-ember-1.1")).toMatchObject({ configured: true, available: true, experimental: false, pricingTier: "free", entitled: true });
     expect(inventory.models.find(model => model.catalogId === "anthropic:claude-haiku-5-5")).toMatchObject({ configured: true, available: true, metadata: { rateCard: { rates: { inputPer1M: 0.1, outputPer1M: 0.5 } } } });
+
+    // Active Game Master Pass unlocks Pro Included models
+    const proInventory = await providerModelInventory({ OPENAI_API_KEY: "fixture", XAI_API_KEY: "fixture", GEMINI_API_KEY: "fixture" }, { privileged: false, hasGameMasterPass: true },
+      async provider => provider === "openai" ? ["gpt-6.1-terra"] : provider === "xai" ? ["grok-4.3"] : ["gemini-4-hydrogen"]);
+    expect(proInventory.models.find(model => model.catalogId === "openai:gpt-6.1-terra")).toMatchObject({
+      pricingTier: "pro_included", entitled: true,
+    });
+    expect(proInventory.models.find(model => model.catalogId === "xai:grok-4.3")).toMatchObject({
+      pricingTier: "pro_included", entitled: true,
+    });
+    expect(proInventory.models.find(model => model.catalogId === "google:gemini-4-hydrogen")).toMatchObject({
+      pricingTier: "pro_included", entitled: true,
+    });
   });
 
   test("OpenAI discovery exposes Sol rates and omits media models without hiding image-input text models", async () => {
@@ -71,8 +101,11 @@ describe("provider model inventory", () => {
       },
     });
     const ordinary = await providerModelInventory({ OPENAI_API_KEY: "fixture" }, false,
-      async () => ["gpt-6.3-astra", "gpt-6-luna"]);
-    expect(ordinary.models.some(model => model.catalogId === "openai:gpt-6.3-astra")).toBe(false);
+      async () => ["gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-luna"]);
+    expect(ordinary.models.find(model => model.catalogId === "openai:gpt-6.3-astra")).toMatchObject({
+      pricingTier: "frontier", entitled: true, frontierSeatCredits: { influence10p: 150 },
+    });
+    expect(ordinary.models.some(model => model.catalogId === "openai:gpt-5.6-luna")).toBe(false);
     expect(inventory.models.find(model => model.catalogId === "openai:gpt-5-nano-2025-08-07")).toMatchObject({
       available: true,
       metadata: { documented: { retired: false, deprecation: { retirementDate: "2026-12-11", replacementModelId: "gpt-6-luna" } } },
@@ -244,7 +277,11 @@ describe("provider model inventory", () => {
     };
     expect(freeBody.models.find((model) => model.catalogId === "google:gemini-3.5-flash-lite")).toMatchObject({ configured: true, available: true });
     expect(freeBody.models.find((model) => model.catalogId === "google:gemini-3.1-flash-lite")).toMatchObject({ configured: true, available: true });
-    expect(freeBody.models.some((model) => model.catalogId === "google:gemini-4-carbon")).toBe(false);
+    expect(freeBody.models.find((model) => model.catalogId === "google:gemini-4-carbon")).toMatchObject({
+      pricingTier: "frontier",
+      entitled: true,
+      frontierSeatCredits: { influence10p: 75 },
+    });
 
     const [role] = await db.select().from(schema.roles).where(eq(schema.roles.name, "sysop"));
     await db.insert(schema.userRoles).values({ userId: USER_ID, roleId: role!.id });

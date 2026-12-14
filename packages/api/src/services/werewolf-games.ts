@@ -4,6 +4,7 @@ import {freezeLiveVoices} from "./audio-voices.js";
 import { houseFullBodyUrl, housePortraitUrl } from "@influence/engine/house-character-art";
 import { audioReadySequence } from "./audio-frontier.js";
 import { creationModelRouting, sealRosterModelRouting } from "./game-model-routing.js";
+import { settleFrontierSeatsOnGameCompleted } from "./frontier-seat-billing.js";
 import { readJson, loadPayloads } from "./payload-storage.js";
 import type { WerewolfHouseCharacter } from "../db/werewolf-schema.js";
 import { queueEpisodeCopy } from "./episode-presentation.js";
@@ -169,8 +170,19 @@ export async function createWerewolfGame(db: DrizzleDB, userId: string, input: {
       .where(and(inArray(schema.agentProfiles.id, input.agentProfileIds), eq(schema.agentProfiles.userId, userId))).orderBy(asc(schema.agentProfiles.id)).for("update") : [];
     if (profiles.length !== input.agentProfileIds.length) throw new WerewolfGameError("A selected character is unavailable", 403);
     const players = await freezeWerewolfRoster(tx, input.agentProfileIds.map(agentProfileId => ({ id: randomUUID(), agentProfileId })), count);
-    const sealedConfig = await sealRosterModelRouting(tx, { modelRouting }, players.map(player => ({ id: player.id, agentProfileId: player.agentProfileId,
-      modelPreference: profiles.find(profile => profile.id === player.agentProfileId)?.modelPreference ?? "default" })));
+    const sealedConfig = await sealRosterModelRouting(
+      tx,
+      { modelRouting },
+      players.map(player => ({ id: player.id, agentProfileId: player.agentProfileId,
+        modelPreference: profiles.find(profile => profile.id === player.agentProfileId)?.modelPreference ?? "default" })),
+      false,
+      {
+        gameId,
+        gameKind: "werewolf",
+        playerCount: players.length,
+        fallbackUnfundedSeats: false,
+      },
+    );
     const initial = startWerewolf(gameId, players, rules, randomUUID());
     await tx.insert(schema.games).values({ id: gameId, slug, gameKind: "werewolf", gameKernel: null,
       createdById: userId, status: "in_progress", trackType: "custom", minPlayers: count, maxPlayers: count,
@@ -292,6 +304,7 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
       let completedOwnerUserIds: string[] = [];
       if (werewolfExecutionFinished(next) && !deferCompletion) {
         await tx.update(schema.games).set({ status: "completed", endedAt: new Date().toISOString() }).where(eq(schema.games.id, gameId));
+        await settleFrontierSeatsOnGameCompleted(tx, { gameId, gameKind: "werewolf" });
         await purgeGameMemoryIndex(tx, gameId);
         await enqueueDiscordAnnouncement(tx, gameId, "finish");
         const notificationHook = await enqueueWerewolfCompletionNotificationsInTransaction(tx, {
@@ -330,6 +343,7 @@ export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,owner
     const now = new Date().toISOString();
     await tx.update(schema.gameRunOwners).set({status:"closed",closedAt:now}).where(eq(schema.gameRunOwners.id,owner.id));
     await tx.update(schema.games).set({status:"completed",endedAt:now}).where(eq(schema.games.id,gameId));
+    await settleFrontierSeatsOnGameCompleted(tx, { gameId, gameKind: "werewolf" });
     await purgeGameMemoryIndex(tx,gameId);
     await enqueueDiscordAnnouncement(tx, gameId, "finish");
     const notificationHook = await enqueueWerewolfCompletionNotificationsInTransaction(tx, {

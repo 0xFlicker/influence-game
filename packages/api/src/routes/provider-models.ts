@@ -4,15 +4,19 @@ import {
   createLlmClientFromEnv,
   listLlmClientModelIds,
   MODEL_REASONING_POLICIES,
-  MODEL_CATALOG, FREE_MODEL_CATALOG_IDS, PROVIDER_PROFILES,
+  MODEL_CATALOG, PROVIDER_PROFILES,
   modelCatalogEntryById,
   preferredClaudeCatalogId,
   isKatanaGrokSelection,
+  modelPricingTier,
+  frontierSeatCreditSchedule,
+  isModelEntitled,
   type ProviderProfileId,
 } from "@influence/engine";
 import type { DrizzleDB } from "../db/index.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import { readModelLifecycle } from "../services/model-lifecycle-settings.js";
+import { hasActiveGameMasterSubscription } from "../services/stripe-billing.js";
 
 function providerConfigured(
   providerProfileId: string,
@@ -50,7 +54,8 @@ export function createProviderModelRoutes(
 
   app.get("/api/provider-models", requireAuth(db), async (c) => {
     const privileged = c.get("userRoles").some(role => role === "admin" || role === "sysop");
-    const inventory = await providerModelInventory(env, privileged, listModelIds, db);
+    const hasGameMasterPass = privileged || (await hasActiveGameMasterSubscription(db, c.get("user").id));
+    const inventory = await providerModelInventory(env, { privileged, hasGameMasterPass }, listModelIds, db);
     c.header("Cache-Control", "no-store");
     return c.json(inventory);
   });
@@ -86,7 +91,14 @@ async function listConfiguredProviderModelIds(
   return await listLlmClientModelIds(llm.client);
 }
 
-export async function providerModelInventory(env: NodeJS.ProcessEnv, privileged: boolean, listModelIds = listConfiguredProviderModelIds, db?: Pick<DrizzleDB, "select">) {
+export async function providerModelInventory(
+  env: NodeJS.ProcessEnv,
+  access: boolean | { privileged: boolean; hasGameMasterPass?: boolean },
+  listModelIds = listConfiguredProviderModelIds,
+  db?: Pick<DrizzleDB, "select">,
+) {
+    const privileged = typeof access === "boolean" ? access : access.privileged;
+    const hasGameMasterPass = typeof access === "boolean" ? access : (privileged || Boolean(access.hasGameMasterPass));
     const staticCatalog = MODEL_CATALOG;
     const configuredProviderIds = Object.values(PROVIDER_PROFILES).map(profile => profile.id).filter(id => providerConfigured(id, env));
     const listings = await Promise.all(configuredProviderIds.map(async (providerProfileId) => {
@@ -131,10 +143,13 @@ export async function providerModelInventory(env: NodeJS.ProcessEnv, privileged:
     const catalog = [...catalogById.values()].filter(entry => entry.capabilities.supportsStructuredOutput
       && preferredClaudeCatalogId(entry.id) === entry.id
       && !isKatanaGrokSelection(entry.id)
-      && (privileged || FREE_MODEL_CATALOG_IDS.some(id => id === entry.id)));
+      && (privileged || modelPricingTier(entry.id) !== "operator"));
     const models = catalog.map((entry) => {
       const configured = providerConfigured(entry.providerProfileId, env);
       const listing = listingByProvider.get(entry.providerProfileId);
+      const pricingTier = modelPricingTier(entry.id);
+      const entitled = isModelEntitled({ catalogId: entry.id }, { privileged, hasGameMasterPass, allowFrontier: true });
+      const frontierSeatCredits = frontierSeatCreditSchedule(entry.id);
       return {
       catalogId: entry.id,
       providerProfileId: entry.providerProfileId,
@@ -153,9 +168,12 @@ export async function providerModelInventory(env: NodeJS.ProcessEnv, privileged:
       experimental: entry.evaluationStatus !== "game-ready",
       capabilityEvidence: entry.capabilityEvidence,
       metadata: entry.metadata,
+      pricingTier,
+      entitled,
+      frontierSeatCredits,
     };
     });
   const settings = db ? await readModelLifecycle(db) : { cutoffs: {}, defaultManifest: undefined };
   const cutoffs = Object.fromEntries(Object.entries(settings.cutoffs).map(([id, { cutoffDate, replacementCatalogId }]) => [id, { cutoffDate, replacementCatalogId }]));
-  return { status, providers, models, cutoffs, defaultManifest: settings.defaultManifest };
+  return { status, providers, models, cutoffs, defaultManifest: settings.defaultManifest, entitlements: { privileged, hasGameMasterPass } };
 }

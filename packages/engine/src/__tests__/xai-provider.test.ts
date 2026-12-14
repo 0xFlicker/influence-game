@@ -102,7 +102,7 @@ describe("native xAI", () => {
     for (const [old, current] of Object.entries(NATIVE_GROK_SELECTIONS)) {
       expect(() => assertCurrentGrokSelection(old)).toThrow(current);
       expect(() => assertModelEntitlement({ catalogId: current }, true)).not.toThrow();
-      expect(() => assertModelEntitlement({ catalogId: current }, false)).toThrow("admins");
+      expect(() => assertModelEntitlement({ catalogId: current }, false)).toThrow();
       const routes = resolveProviderManifest([{ catalogId: old }]);
       const frozen = { modelRouting: { version: 1, defaultManifest: [{ catalogId: old }], houseManifest: [{ catalogId: old }], overrides: {}, excludedCatalogIds: [], contestants: { a: [{ catalogId: old }] }, frozenRoutes: { default: routes, house: routes, contestants: { a: routes } } } };
       expect(actorProviderManifest(frozen, { id: "a", role: "player" })[0]?.catalogId).toBe(old);

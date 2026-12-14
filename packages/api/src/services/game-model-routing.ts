@@ -4,9 +4,15 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import { lifecycleDefaultManifest, readModelLifecycle } from "./model-lifecycle-settings.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
+import {
+  FrontierSeatBillingError,
+  reserveFrontierSeatsInTransaction,
+  type DowngradedFrontierSeat,
+} from "./frontier-seat-billing.js";
+import { hasActiveGameMasterSubscription } from "./stripe-billing.js";
 
 export class GameModelRoutingError extends Error {
-  constructor(message: string, public readonly status: 400 | 403 | 404 | 409 = 400) { super(message); }
+  constructor(message: string, public readonly status: 400 | 402 | 403 | 404 | 409 = 400) { super(message); }
 }
 function modelInput<T>(read: () => T): T {
   try { return read(); } catch (error) { throw new GameModelRoutingError(error instanceof Error ? error.message : "Invalid model settings"); }
@@ -18,8 +24,13 @@ export async function authorizedModelPreference(db: Pick<DrizzleDB, "select">, u
   const preference = modelInput(() => normalizeModelPreference(value));
   if (preference === "default") return preference;
   const privileged = await userHasAnyRole(db, userId, ["admin", "sysop"]);
+  const hasGameMasterPass = privileged || (await hasActiveGameMasterSubscription(db, userId));
   const { cutoffs } = await readModelLifecycle(db);
-  try { assertModelEntitlement(preference, privileged, cutoffs); } catch (error) { throw new GameModelRoutingError(error instanceof Error ? error.message : "Model access denied", 403); }
+  try {
+    assertModelEntitlement(preference, { privileged, hasGameMasterPass, allowFrontier: true }, cutoffs);
+  } catch (error) {
+    throw new GameModelRoutingError(error instanceof Error ? error.message : "Model access denied", 403);
+  }
   return preference;
 }
 
@@ -47,17 +58,54 @@ export async function saveModelPreference(db: DrizzleDB, userId: string, profile
   return { modelPreference, receipt: submission.receipt };
 }
 
-/** Caller holds the game row lock; ownership and entitlement are checked at start. */
-export async function sealRosterModelRouting(tx: Tx, config: Record<string, unknown>, seats: Array<{ id: string; agentProfileId?: string | null; modelPreference?: ModelPreference }>, needsImages = config.visualMode === true) {
+export interface SealRosterBillingContext {
+  gameId: string;
+  gameKind: "influence" | "werewolf";
+  playerCount: number;
+  fallbackUnfundedSeats?: boolean;
+  onSeatDowngraded?: (downgraded: readonly DowngradedFrontierSeat[]) => Promise<void>;
+}
+
+/** Caller holds the game row lock; ownership, entitlement, and Frontier seat credit reservations are enforced at start. */
+export async function sealRosterModelRouting(
+  tx: Tx,
+  config: Record<string, unknown>,
+  seats: Array<{ id: string; agentProfileId?: string | null; modelPreference?: ModelPreference }>,
+  needsImages = config.visualMode === true,
+  billing?: SealRosterBillingContext,
+) {
   const policy = modelInput(() => gameModelPolicy(config));
-  for (const seat of seats) {
-    if (Object.hasOwn(policy.overrides, seat.id) || !seat.agentProfileId) continue;
-    const [profile] = await tx.select({ userId: schema.agentProfiles.userId }).from(schema.agentProfiles).where(eq(schema.agentProfiles.id, seat.agentProfileId));
-    if (!profile) throw new GameModelRoutingError("A contestant profile is no longer available");
-    await authorizedModelPreference(tx, profile.userId, seat.modelPreference);
+  let resolvedSeats = seats;
+  if (billing) {
+    try {
+      const reservationResult = await reserveFrontierSeatsInTransaction(tx, {
+        gameId: billing.gameId,
+        gameKind: billing.gameKind,
+        playerCount: billing.playerCount,
+        policy,
+        seats,
+        fallbackUnfundedSeats: billing.fallbackUnfundedSeats,
+      });
+      resolvedSeats = reservationResult.resolvedSeats;
+      if (reservationResult.downgraded.length > 0 && billing.onSeatDowngraded) {
+        await billing.onSeatDowngraded(reservationResult.downgraded);
+      }
+    } catch (error) {
+      if (error instanceof FrontierSeatBillingError) {
+        throw new GameModelRoutingError(error.message, error.status);
+      }
+      throw error;
+    }
+  } else {
+    for (const seat of seats) {
+      if (Object.hasOwn(policy.overrides, seat.id) || !seat.agentProfileId) continue;
+      const [profile] = await tx.select({ userId: schema.agentProfiles.userId }).from(schema.agentProfiles).where(eq(schema.agentProfiles.id, seat.agentProfileId));
+      if (!profile) throw new GameModelRoutingError("A contestant profile is no longer available");
+      await authorizedModelPreference(tx, profile.userId, seat.modelPreference);
+    }
   }
   const { cutoffs } = await readModelLifecycle(tx);
-  const modelRouting = modelInput(() => sealGameModelRouting(policy, seats.map(seat => ({ id: seat.id, preference: seat.modelPreference })), needsImages, cutoffs));
+  const modelRouting = modelInput(() => sealGameModelRouting(policy, resolvedSeats.map(seat => ({ id: seat.id, preference: seat.modelPreference })), needsImages, cutoffs));
   // The new routing document is the sole execution authority. Old running games
   // retain their existing manifest; only a waiting game crosses this boundary.
   const { providerManifest: _manifest, modelSelection: _selection, ...rest } = config;

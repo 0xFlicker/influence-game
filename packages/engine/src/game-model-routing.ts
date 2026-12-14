@@ -25,6 +25,143 @@ function assertCurrentSelection(catalogId: string, cutoffs: HouseModelCutoffs = 
 export const DEFAULT_CONTESTANT_RECOVERY_CALLS = 24;
 
 export const FREE_MODEL_CATALOG_IDS = ["openai:gpt-6-luna", "katana:deepseek-v4-flash", "meta-muse:muse-spark-1.3-contributor", "anthropic:claude-haiku-5-5", "meta-muse:muse-ember-1.1", "google:gemini-3.5-flash-lite", "google:gemini-3.1-flash-lite"] as const;
+
+/** Models included at 0 extra credits for Game Master Pass subscribers. */
+export const PRO_INCLUDED_MODEL_CATALOG_IDS = [
+  "xai:grok-4.3",
+  "openai:gpt-6.1-terra",
+  "google:gemini-4-hydrogen",
+  "katana:deepseek-v4-1-flash-1017",
+  "katana:glm-5-3-flash",
+  "katana:glm-5-3",
+  "katana:glm-5-3-flashx",
+  "katana:minimax-m3-1-flash",
+  "katana:mimo-v2-6-flash",
+  "katana:qwen3-8-flash",
+  "katana:mistral-large-4-0",
+] as const;
+
+/**
+ * Frontier models priced per completed seat in House Credits (open to every tier,
+ * never gated behind a subscription). Values are the 10-player Influence anchor
+ * before player-count and game-kind scaling.
+ */
+export const FRONTIER_MODEL_ANCHOR_CREDITS: Readonly<Record<string, number>> = {
+  "xai:grok-4.5": 25,
+  "xai:grok-4.6": 25,
+  "xai:grok-4.7": 25,
+  "openai:gpt-6.1-sol": 35,
+  "openai:gpt-6.2-sol": 35,
+  "anthropic:claude-sonnet-5-5": 35,
+  "google:gemini-4-neon": 50,
+  "meta-muse:muse-wonder-1.0": 75,
+  "anthropic:claude-opus-5-5": 75,
+  "google:gemini-4-carbon": 75,
+  "google:gemini-4-argon": 75,
+  "anthropic:claude-fable-5-2": 150,
+  "openai:gpt-6.2-astra": 150,
+  "openai:gpt-6.3-astra": 150,
+  "anthropic:claude-fable-5-1": 175,
+};
+
+export const FRONTIER_MODEL_CATALOG_IDS = Object.keys(FRONTIER_MODEL_ANCHOR_CREDITS) as readonly string[];
+
+export type ModelPricingTier = "free" | "pro_included" | "frontier" | "operator";
+
+export interface ModelEntitlementAccess {
+  privileged?: boolean;
+  hasGameMasterPass?: boolean;
+  allowFrontier?: boolean;
+}
+
+export interface FrontierSeatCreditSchedule {
+  influence6p: number;
+  influence8p: number;
+  influence10p: number;
+  influence12p: number;
+  werewolf8p: number;
+  werewolf10p: number;
+  werewolf12p: number;
+}
+
+const FREE_MODEL_SET = new Set<string>(FREE_MODEL_CATALOG_IDS);
+const PRO_INCLUDED_MODEL_SET = new Set<string>(PRO_INCLUDED_MODEL_CATALOG_IDS);
+
+export function modelPricingTier(catalogId: string): ModelPricingTier {
+  if (FREE_MODEL_SET.has(catalogId)) return "free";
+  if (PRO_INCLUDED_MODEL_SET.has(catalogId)) return "pro_included";
+  if (Object.hasOwn(FRONTIER_MODEL_ANCHOR_CREDITS, catalogId)) return "frontier";
+  return "operator";
+}
+
+export function frontierSeatPlayerCountMultiplier(playerCount: number): number {
+  const count = Number.isFinite(playerCount) ? Math.max(2, Math.round(playerCount)) : 10;
+  if (count <= 6) return 0.6;
+  if (count <= 8) return 0.8;
+  if (count <= 10) return 1.0;
+  if (count <= 12) return 1.3;
+  return 1.3 + 0.12 * (count - 12);
+}
+
+export function quoteFrontierSeatCredits(input: {
+  catalogId: string;
+  gameKind: "influence" | "werewolf";
+  playerCount: number;
+}): number {
+  const anchor = FRONTIER_MODEL_ANCHOR_CREDITS[input.catalogId];
+  if (anchor === undefined) return 0;
+  const castMultiplier = frontierSeatPlayerCountMultiplier(input.playerCount);
+  const kindMultiplier = input.gameKind === "werewolf" ? 0.65 : 1.0;
+  const raw = anchor * castMultiplier * kindMultiplier;
+  return Math.max(10, Math.round(raw / 5) * 5);
+}
+
+export function frontierSeatCreditSchedule(catalogId: string): FrontierSeatCreditSchedule | null {
+  if (!Object.hasOwn(FRONTIER_MODEL_ANCHOR_CREDITS, catalogId)) return null;
+  return {
+    influence6p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 6 }),
+    influence8p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 8 }),
+    influence10p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 10 }),
+    influence12p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 12 }),
+    werewolf8p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 8 }),
+    werewolf10p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 10 }),
+    werewolf12p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 12 }),
+  };
+}
+
+/** 50% Early-Exit Rebate for Round-1 Influence eliminations and Night-1 Werewolf kills. */
+export function computeEarlyExitRebateCredits(reservedCredits: number): number {
+  if (!Number.isSafeInteger(reservedCredits) || reservedCredits <= 0) return 0;
+  return Math.floor(reservedCredits / 2);
+}
+
+function normalizeEntitlementAccess(access: boolean | ModelEntitlementAccess): Required<ModelEntitlementAccess> {
+  if (typeof access === "boolean") {
+    return {
+      privileged: access,
+      hasGameMasterPass: access,
+      allowFrontier: access,
+    };
+  }
+  const privileged = Boolean(access.privileged);
+  return {
+    privileged,
+    hasGameMasterPass: privileged || Boolean(access.hasGameMasterPass),
+    allowFrontier: privileged || Boolean(access.allowFrontier),
+  };
+}
+
+export function isModelEntitled(preference: ModelPreference, access: boolean | ModelEntitlementAccess): boolean {
+  if (preference === "default") return true;
+  const resolved = normalizeEntitlementAccess(access);
+  if (resolved.privileged) return true;
+  const tier = modelPricingTier(preference.catalogId);
+  if (tier === "free") return true;
+  if (tier === "pro_included") return resolved.hasGameMasterPass;
+  if (tier === "frontier") return resolved.allowFrontier;
+  return false;
+}
+
 export type ModelPreference = "default" | GameModelSelection;
 
 /** Small game configuration only. Provider evidence and contexts remain in object storage. */
@@ -47,11 +184,22 @@ export function normalizeModelPreference(value: unknown): ModelPreference {
   return normalizeProviderManifest([value])[0]!;
 }
 
-export function assertModelEntitlement(preference: ModelPreference, privileged: boolean, cutoffs?: HouseModelCutoffs): void {
-  if (preference !== "default") assertCurrentSelection(preference.catalogId, cutoffs);
-  if (!privileged && preference !== "default" && !FREE_MODEL_CATALOG_IDS.some(id => id === preference.catalogId)) {
-    throw new Error("This model is available to admins and sysops only");
+export function assertModelEntitlement(
+  preference: ModelPreference,
+  access: boolean | ModelEntitlementAccess,
+  cutoffs?: HouseModelCutoffs,
+): void {
+  if (preference === "default") return;
+  assertCurrentSelection(preference.catalogId, cutoffs);
+  if (isModelEntitled(preference, access)) return;
+  const tier = modelPricingTier(preference.catalogId);
+  if (tier === "pro_included") {
+    throw new Error("This model requires Game Master Pass");
   }
+  if (tier === "frontier") {
+    throw new Error("This model requires House Credits");
+  }
+  throw new Error("This model is available to admins and sysops only");
 }
 
 function record(value: unknown): Record<string, unknown> {

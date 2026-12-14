@@ -184,6 +184,30 @@ export function isSubscriptionEntitled(status: string | null | undefined): boole
  * continue viewing, editing, and playing all existing agents, but cannot create
  * a new agent until `activeCount < limit` or they upgrade.
  */
+export async function hasActiveGameMasterSubscription(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  mode: StripeMode = resolveStripeRuntimeConfig().mode,
+): Promise<boolean> {
+  const [activeSub] = await db
+    .select({
+      status: schema.billingSubscriptions.status,
+    })
+    .from(schema.billingSubscriptions)
+    .where(
+      and(
+        eq(schema.billingSubscriptions.userId, userId),
+        eq(schema.billingSubscriptions.stripeMode, mode),
+        inArray(schema.billingSubscriptions.status, [
+          ...ACTIVE_SUBSCRIPTION_STATUSES,
+        ]),
+      ),
+    )
+    .limit(1);
+
+  return isSubscriptionEntitled(activeSub?.status);
+}
+
 export async function resolveUserAgentRosterQuota(
   db: BillingDbExecutor,
   userId: string,
@@ -216,24 +240,7 @@ export async function resolveUserAgentRosterQuota(
     };
   }
 
-  const [activeSub] = await db
-    .select({
-      planId: schema.billingSubscriptions.planId,
-      status: schema.billingSubscriptions.status,
-    })
-    .from(schema.billingSubscriptions)
-    .where(
-      and(
-        eq(schema.billingSubscriptions.userId, userId),
-        eq(schema.billingSubscriptions.stripeMode, mode),
-        inArray(schema.billingSubscriptions.status, [
-          ...ACTIVE_SUBSCRIPTION_STATUSES,
-        ]),
-      ),
-    )
-    .limit(1);
-
-  const isGameMaster = isSubscriptionEntitled(activeSub?.status);
+  const isGameMaster = await hasActiveGameMasterSubscription(db, userId, mode);
   const limit = isGameMaster
     ? GAME_MASTER_AGENT_ROSTER_LIMIT
     : FREE_AGENT_ROSTER_LIMIT;

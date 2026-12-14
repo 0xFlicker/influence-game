@@ -1,4 +1,5 @@
 import { GameModelRoutingError } from "../services/game-model-routing.js";
+import { refundFrontierSeatsOnGameCancelled } from "../services/frontier-seat-billing.js";
 import { loadPayloads, PORTRAIT_URL_TTL_SECONDS, readImageDelivery, readPayload } from "../services/payload-storage.js";
 import { isViewerGame } from "../services/game-visibility.js";
 import { enabledGameKinds } from "@influence/engine/game-availability";
@@ -620,6 +621,7 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
       const status = outcome ? "suspended" as const : "cancelled" as const;
       await tx.update(schema.games).set({ status, ...(outcome ? {} : { endedAt: new Date().toISOString() }) }).where(eq(schema.games.id, id));
       if (status === "cancelled") {
+        await refundFrontierSeatsOnGameCancelled(tx, { gameId: id, reason: "operator_stop" });
         await purgeGameMemoryIndex(tx, id);
       }
       await tx.update(schema.gameRunOwners).set({ status: "revoked", revokedAt: new Date().toISOString(), failureReason: outcome ? "retrospective_paused" : "operator_stop" })

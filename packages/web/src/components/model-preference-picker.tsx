@@ -1,8 +1,13 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
   FREE_MODEL_CATALOG_IDS,
+  FRONTIER_MODEL_CATALOG_IDS,
+  PRO_INCLUDED_MODEL_CATALOG_IDS,
+  frontierSeatCreditSchedule,
+  modelPricingTier,
   type ModelPreference,
 } from "@influence/engine/game-model-routing";
 import { modelCatalogEntryById } from "@influence/engine/model-catalog";
@@ -13,6 +18,13 @@ import { ModelPricing } from "./model-pricing";
 import { ModelRetirement, modelRetirement } from "./model-retirement";
 import type { HouseModelCutoffs } from "@influence/engine/model-route-metadata";
 import styles from "./model-preference-picker.module.css";
+
+const TIER_SORT_ORDER = {
+  free: 0,
+  pro_included: 1,
+  frontier: 2,
+  operator: 3,
+} as const;
 
 export function ModelPreferencePicker({
   value,
@@ -37,6 +49,7 @@ export function ModelPreferencePicker({
     false;
   const [models, setModels] = useState<ProviderModelInventoryEntry[]>([]);
   const [loadedCutoffs, setLoadedCutoffs] = useState<HouseModelCutoffs>({});
+  const [hasGameMasterPass, setHasGameMasterPass] = useState(privileged);
   const [opened, setOpened] = useState(false);
   const accountId = account?.id;
   const shouldLoad = privileged || opened || value !== "default";
@@ -50,6 +63,11 @@ export function ModelPreferencePicker({
         if (active) {
           setModels(result.models);
           setLoadedCutoffs(result.cutoffs ?? {});
+          if (result.entitlements) {
+            setHasGameMasterPass(
+              result.entitlements.privileged || result.entitlements.hasGameMasterPass,
+            );
+          }
         }
       })
       .catch(() => {
@@ -63,14 +81,18 @@ export function ModelPreferencePicker({
     };
   }, [accountId, inventory, shouldLoad]);
   const effectiveCutoffs = cutoffs ?? loadedCutoffs;
+  const effectiveProAccess = privileged || hasGameMasterPass;
   const selected = value === "default" ? "default" : value.catalogId;
   const discovered = new Map((inventory ?? models).map(model => [model.catalogId, model]));
-  const choices = new Map(
-    FREE_MODEL_CATALOG_IDS.map((id) => [
-      id as string,
-      modelCatalogEntryById(id)!.displayName,
-    ]),
-  );
+  const choices = new Map<string, string>();
+  for (const id of [
+    ...FREE_MODEL_CATALOG_IDS,
+    ...PRO_INCLUDED_MODEL_CATALOG_IDS,
+    ...FRONTIER_MODEL_CATALOG_IDS,
+  ]) {
+    const entry = modelCatalogEntryById(id);
+    if (entry) choices.set(id, entry.displayName);
+  }
   for (const model of discovered.values())
     choices.set(model.catalogId, model.displayName);
   if (selected !== "default" && !choices.has(selected))
@@ -78,6 +100,21 @@ export function ModelPreferencePicker({
   const details = discovered.get(selected);
   const metadata =
     details?.metadata ?? modelCatalogEntryById(selected)?.metadata;
+  const selectedTier = selected === "default" ? null : (details?.pricingTier ?? modelPricingTier(selected));
+  const selectedFrontierSchedule =
+    selected === "default"
+      ? null
+      : (details?.frontierSeatCredits ?? frontierSeatCreditSchedule(selected));
+
+  const sortedChoices = [...choices.entries()].sort(([idA, labelA], [idB, labelB]) => {
+    const tierA = discovered.get(idA)?.pricingTier ?? modelPricingTier(idA);
+    const tierB = discovered.get(idB)?.pricingTier ?? modelPricingTier(idB);
+    if (TIER_SORT_ORDER[tierA] !== TIER_SORT_ORDER[tierB]) {
+      return TIER_SORT_ORDER[tierA] - TIER_SORT_ORDER[tierB];
+    }
+    return labelA.localeCompare(labelB);
+  });
+
   const options = [
     ...(allowDefault
       ? [
@@ -87,9 +124,37 @@ export function ModelPreferencePicker({
           },
         ]
       : []),
-    ...[...choices].map(([key, label]) => {
-      const retirement = modelRetirement(key, discovered.get(key)?.metadata, effectiveCutoffs[key]);
-      return { value: key, label, detail: retirement?.text, disabled: retirement?.retired };
+    ...sortedChoices.map(([key, label]) => {
+      const discoveredEntry = discovered.get(key);
+      const retirement = modelRetirement(key, discoveredEntry?.metadata, effectiveCutoffs[key]);
+      const tier = discoveredEntry?.pricingTier ?? modelPricingTier(key);
+      const entitled =
+        discoveredEntry?.entitled ??
+        (privileged || tier === "free" || tier === "frontier" || (tier === "pro_included" && effectiveProAccess));
+      const schedule = discoveredEntry?.frontierSeatCredits ?? frontierSeatCreditSchedule(key);
+      let tierDetail: string | undefined;
+      if (tier === "free") {
+        tierDetail = "Free";
+      } else if (tier === "pro_included") {
+        tierDetail = entitled
+          ? "Game Master Pass · 0 cr"
+          : "Game Master Pass required";
+      } else if (tier === "frontier" && schedule) {
+        tierDetail = `Frontier · ${schedule.influence6p}–${schedule.influence12p} cr/game`;
+      } else if (tier === "operator") {
+        tierDetail = "House Operator";
+      }
+      const combinedDetail = retirement?.text
+        ? tierDetail
+          ? `${tierDetail} · ${retirement.text}`
+          : retirement.text
+        : tierDetail;
+      return {
+        value: key,
+        label,
+        detail: combinedDetail,
+        disabled: Boolean(retirement?.retired || !entitled),
+      };
     }),
   ];
   return (
@@ -107,6 +172,28 @@ export function ModelPreferencePicker({
         />
       </div>
       <ModelRetirement catalogId={selected} metadata={metadata} cutoff={effectiveCutoffs[selected]} />
+      {!compact && selectedTier === "frontier" && selectedFrontierSchedule && (
+        <p className="text-xs text-text-secondary leading-relaxed">
+          Frontier seat:{" "}
+          <span className="font-mono text-text-primary">
+            {selectedFrontierSchedule.influence10p} cr
+          </span>{" "}
+          for 10p Influence ({selectedFrontierSchedule.influence6p}–{selectedFrontierSchedule.influence12p} cr by player count;{" "}
+          {selectedFrontierSchedule.werewolf8p}–{selectedFrontierSchedule.werewolf12p} cr in Werewolf).
+          Includes 50% Round-1/Night-1 Early-Exit Rebate and 100% refund on incomplete games.{" "}
+          <Link href="/billing" className="text-accent-primary underline hover:opacity-80">
+            Manage credits
+          </Link>
+        </p>
+      )}
+      {!compact && selectedTier === "pro_included" && !effectiveProAccess && (
+        <p className="text-xs text-amber-300 leading-relaxed">
+          Included at 0 credits with Game Master Pass.{" "}
+          <Link href="/pricing" className="underline hover:opacity-80">
+            View plans
+          </Link>
+        </p>
+      )}
       {privileged && selected !== "default" && (
         <ModelPricing rateCard={metadata?.rateCard} />
       )}

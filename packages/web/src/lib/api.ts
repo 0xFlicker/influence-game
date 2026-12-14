@@ -918,12 +918,19 @@ export interface ProviderModelInventoryEntry extends Pick<
   allowedReasoningPolicies: ModelReasoningPolicy[];
   experimental: boolean;
   notes: string | null;
+  pricingTier?: import("@influence/engine/game-model-routing").ModelPricingTier;
+  entitled?: boolean;
+  frontierSeatCredits?: import("@influence/engine/game-model-routing").FrontierSeatCreditSchedule | null;
 }
 
 export interface ProviderModelInventory {
   status: "complete" | "partial" | "unavailable";
   cutoffs?: import("@influence/engine/model-route-metadata").HouseModelCutoffs;
   defaultManifest?: import("@influence/engine/model-catalog").GameProviderManifest;
+  entitlements?: {
+    privileged: boolean;
+    hasGameMasterPass: boolean;
+  };
   providers: Array<{
     providerProfileId: ProviderModelInventoryEntry["providerProfileId"];
     displayName: string;

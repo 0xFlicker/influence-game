@@ -19,6 +19,7 @@ import { enabledGameKinds } from "@influence/engine/game-availability";
 import { createEpisodeRoutes } from "./episodes.js";
 import { readEpisodePresentations } from "../services/episode-presentation.js";
 import { purgeGameMemoryIndex } from "../services/game-memory-index.js";
+import { refundFrontierSeatsOnGameCancelled } from "../services/frontier-seat-billing.js";
 import {
   DEFAULT_VISUAL_IMAGE_MODEL,
   parseVisualFallbackImageModelId,
@@ -1008,6 +1009,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       await tx.update(schema.games)
         .set({ status: "cancelled", endedAt })
         .where(eq(schema.games.id, gameId));
+      await refundFrontierSeatsOnGameCancelled(tx, { gameId, reason: reasonCode });
       await purgeGameMemoryIndex(tx, gameId);
       return { outcome: "cancelled" as const, wasSuspended, reasonCode };
     });

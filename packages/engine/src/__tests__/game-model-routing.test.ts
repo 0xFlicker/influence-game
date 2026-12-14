@@ -1,5 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { actorProviderManifest, assertCurrentGameModelRouting, assertModelEntitlement, contestantManifest, FREE_MODEL_CATALOG_IDS, gameModelPolicy, normalizeGameModelRouting, normalizeModelPreference, sealGameModelRouting } from "../game-model-routing";
+import { actorProviderManifest, assertCurrentGameModelRouting, assertModelEntitlement, computeEarlyExitRebateCredits, contestantManifest, FREE_MODEL_CATALOG_IDS, FRONTIER_MODEL_CATALOG_IDS, gameModelPolicy, modelPricingTier, normalizeGameModelRouting, normalizeModelPreference, PRO_INCLUDED_MODEL_CATALOG_IDS, quoteFrontierSeatCredits, sealGameModelRouting } from "../game-model-routing";
 import { estimateCost } from "../token-tracker";
 import { estimateRouteCost, modelRateCard } from "../model-route-metadata";
 import { previewModelRoster } from "../mixed-model-simulate";
@@ -183,4 +183,51 @@ test("preferred-route share excludes failed attempts and zero denominators are e
   ]);
   expect(report[0]).toMatchObject({ accepted: 1, preferredRouteShare: 0, failedAttempts: 1 });
   expect(report[1]).toMatchObject({ preferredRouteShare: null, preferredRouteShareLabel: "No accepted model decisions" });
+});
+
+test("3-tier model pricing classifies Free, Pro Included, Frontier, and Operator models and scales Frontier seat fees by player count", () => {
+  for (const id of FREE_MODEL_CATALOG_IDS) {
+    expect(modelPricingTier(id)).toBe("free");
+    expect(quoteFrontierSeatCredits({ catalogId: id, gameKind: "influence", playerCount: 10 })).toBe(0);
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: false, allowFrontier: true })).not.toThrow();
+  }
+
+  for (const id of PRO_INCLUDED_MODEL_CATALOG_IDS) {
+    expect(modelPricingTier(id)).toBe("pro_included");
+    expect(quoteFrontierSeatCredits({ catalogId: id, gameKind: "influence", playerCount: 10 })).toBe(0);
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: false, allowFrontier: true })).toThrow("Game Master Pass");
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: true, allowFrontier: true })).not.toThrow();
+  }
+
+  for (const id of FRONTIER_MODEL_CATALOG_IDS) {
+    expect(modelPricingTier(id)).toBe("frontier");
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: false, allowFrontier: true })).not.toThrow();
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: false, allowFrontier: false })).toThrow("House Credits");
+  }
+
+  expect(modelPricingTier("meta-muse:muse-ember-1.0")).toBe("operator");
+  expect(modelPricingTier("katana:glm-5-2")).toBe("operator");
+  expect(() => assertModelEntitlement({ catalogId: "meta-muse:muse-ember-1.0" }, { privileged: false, hasGameMasterPass: true, allowFrontier: true })).toThrow("admins and sysops only");
+  expect(() => assertModelEntitlement({ catalogId: "meta-muse:muse-ember-1.0" }, { privileged: true })).not.toThrow();
+
+  // Player-count and game-kind scaling for Frontier seats
+  const opus6 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "influence", playerCount: 6 });
+  const opus10 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "influence", playerCount: 10 });
+  const opus12 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "influence", playerCount: 12 });
+  const opusWw8 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "werewolf", playerCount: 8 });
+  const opusWw12 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "werewolf", playerCount: 12 });
+
+  expect(opus6).toBe(45);
+  expect(opus10).toBe(75);
+  expect(opus12).toBe(100);
+  expect(opusWw8).toBe(40);
+  expect(opusWw12).toBe(65);
+  expect(opus6).toBeLessThan(opus10);
+  expect(opus10).toBeLessThan(opus12);
+  expect(opusWw8).toBeLessThan(opusWw12);
+
+  // 50% Early-Exit Rebate
+  expect(computeEarlyExitRebateCredits(75)).toBe(37);
+  expect(computeEarlyExitRebateCredits(100)).toBe(50);
+  expect(computeEarlyExitRebateCredits(0)).toBe(0);
 });

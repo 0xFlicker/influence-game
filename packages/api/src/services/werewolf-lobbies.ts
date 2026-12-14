@@ -128,7 +128,20 @@ export async function startWerewolfLobby(db: DrizzleDB, id: string) {
     const seats = await tx.select().from(schema.werewolfLobbySeats).where(eq(schema.werewolfLobbySeats.gameId, game.id)).orderBy(asc(schema.werewolfLobbySeats.joinedAt), asc(schema.werewolfLobbySeats.id));
     if (seats.length !== game.maxPlayers) throw new WerewolfGameError("Fill all seats before starting the game.");
     const players = await freezeWerewolfRoster(tx, seats, game.maxPlayers, normalizeWerewolfCasting(config));
-    const sealedConfig = await sealRosterModelRouting(tx, config, seats, false);
+    const sealedConfig = await sealRosterModelRouting(tx, config, seats, false, {
+      gameId: game.id,
+      gameKind: "werewolf",
+      playerCount: seats.length,
+      fallbackUnfundedSeats: true,
+      onSeatDowngraded: async (downgraded) => {
+        for (const item of downgraded) {
+          await tx
+            .update(schema.werewolfLobbySeats)
+            .set({ modelPreference: "default" })
+            .where(eq(schema.werewolfLobbySeats.id, item.seatId));
+        }
+      },
+    });
     const event = startWerewolf(game.id, players, rules, randomUUID());
     await tx.insert(schema.werewolfEvents).values({ gameId: game.id, sequence: event.sequence, event });
     await tx.update(schema.games).set({ status: "in_progress", startedAt: new Date().toISOString(), config: JSON.stringify({ ...sealedConfig, rulesVersion: rules.rulesVersion }) }).where(eq(schema.games.id, game.id));

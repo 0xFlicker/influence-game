@@ -30,6 +30,15 @@ import {
   syncBillingCatalogFromStripe,
   type StripeBillingClient,
 } from "../services/stripe-billing.js";
+import {
+  saveModelPreference,
+  sealRosterModelRouting,
+} from "../services/game-model-routing.js";
+import {
+  refundFrontierSeatsOnGameCancelled,
+  settleFrontierSeatsOnGameCompleted,
+} from "../services/frontier-seat-billing.js";
+import { gameModelPolicy } from "@influence/engine/game-model-routing";
 import { setupTestDB } from "./test-utils.js";
 
 const TEST_WEBHOOK_SECRET = "whsec_test_phase0_billing_secret_1234567890";
@@ -1089,5 +1098,347 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         planId: "operator",
       }),
     );
+  });
+
+  test("enforces 3-tier model access, player-count Frontier reservations, graceful unfunded fallback, Round-1/Night-1 50% Early-Exit Rebates, and 100% cancellation refunds", async () => {
+    await seedRBAC(db);
+    const freeUser = await seedUser("tier-free");
+    const proUser = await seedUser("tier-pro");
+    const brokeUser = await seedUser("tier-broke");
+    const adminUser = await seedUser("tier-admin");
+
+    const [sysopRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "sysop"));
+    await db.insert(schema.userRoles).values({
+      userId: adminUser.id,
+      roleId: sysopRole!.id,
+      grantedBy: "test",
+    });
+
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: "sub_tier_pro_active",
+      userId: proUser.id,
+      stripeCustomerId: "cus_tier_pro",
+      stripeMode: "test",
+      stripeProductId: "prod_VnYJVwKOeCdaJN",
+      stripePriceId: "price_1UlxCX2QlHmoCOWyE7gexo0W",
+      planId: "game_master",
+      status: "active",
+    });
+
+    const freeAgent = await createOwnedAgentProfile(db, { userId: freeUser.id }, {
+      name: "Free Frontier Agent",
+      personality: "Ambitious",
+    });
+    const proAgent = await createOwnedAgentProfile(db, { userId: proUser.id }, {
+      name: "Pro Tier Agent",
+      personality: "Calculated",
+    });
+    const brokeAgent = await createOwnedAgentProfile(db, { userId: brokeUser.id }, {
+      name: "Unfunded Frontier Agent",
+      personality: "Hopeful",
+    });
+    const adminAgent = await createOwnedAgentProfile(db, { userId: adminUser.id }, {
+      name: "Operator Agent",
+      personality: "Testing",
+    });
+
+    // 1. 3-tier model preference entitlement
+    // Free user: allowed Free + Frontier; blocked on Pro Included and Operator
+    await expect(
+      saveModelPreference(db, freeUser.id, freeAgent.profile.id, { catalogId: "openai:gpt-6.1-terra" }),
+    ).rejects.toThrow("Game Master Pass");
+    await expect(
+      saveModelPreference(db, freeUser.id, freeAgent.profile.id, { catalogId: "meta-muse:muse-ember-1.0" }),
+    ).rejects.toThrow("admins and sysops only");
+    await saveModelPreference(db, freeUser.id, freeAgent.profile.id, {
+      catalogId: "anthropic:claude-opus-5-5",
+    });
+
+    // Pro user: allowed Pro Included (curated + Katana eval) + Frontier; blocked on Operator
+    await saveModelPreference(db, proUser.id, proAgent.profile.id, { catalogId: "openai:gpt-6.1-terra" });
+    await saveModelPreference(db, proUser.id, proAgent.profile.id, { catalogId: "katana:glm-5-3" });
+    await expect(
+      saveModelPreference(db, proUser.id, proAgent.profile.id, { catalogId: "meta-muse:muse-ember-1.0" }),
+    ).rejects.toThrow("admins and sysops only");
+    await saveModelPreference(db, proUser.id, proAgent.profile.id, {
+      catalogId: "anthropic:claude-opus-5-5",
+    });
+
+    // Broke user can save a Frontier preference (credits are checked at game start)
+    await saveModelPreference(db, brokeUser.id, brokeAgent.profile.id, {
+      catalogId: "anthropic:claude-opus-5-5",
+    });
+
+    // Fund Free user (200 purchased cr) and Pro user (100 monthly + 100 purchased cr)
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: "seed-free-frontier",
+        userId: freeUser.id,
+        credits: 200,
+        description: "Test pack",
+      });
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "seed-pro-monthly",
+        userId: proUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Monthly pass",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: "seed-pro-purchased",
+        userId: proUser.id,
+        credits: 100,
+        description: "Bonus pack",
+      });
+    });
+
+    // 2. Influence 10p game start: reserves 75 cr for Opus 5.5 on funded seats,
+    // gracefully downgrades unfunded seat to default, charges 0 for operator seat.
+    const influenceGameId = randomUUID();
+    await db.insert(schema.games).values({
+      id: influenceGameId,
+      slug: `frontier-inf-${influenceGameId.slice(0, 8)}`,
+      gameKind: "influence",
+      status: "waiting",
+      minPlayers: 6,
+      maxPlayers: 10,
+      config: JSON.stringify({}),
+    });
+
+    const downgradedSeats: string[] = [];
+    const sealed = await db.transaction(async (tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          { id: "seat-free", agentProfileId: freeAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          { id: "seat-pro", agentProfileId: proAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          { id: "seat-broke", agentProfileId: brokeAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          { id: "seat-admin", agentProfileId: adminAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          { id: "seat-bot-5", agentProfileId: null, modelPreference: "default" },
+          { id: "seat-bot-6", agentProfileId: null, modelPreference: "default" },
+          { id: "seat-bot-7", agentProfileId: null, modelPreference: "default" },
+          { id: "seat-bot-8", agentProfileId: null, modelPreference: "default" },
+          { id: "seat-bot-9", agentProfileId: null, modelPreference: "default" },
+          { id: "seat-bot-10", agentProfileId: null, modelPreference: "default" },
+        ],
+        false,
+        {
+          gameId: influenceGameId,
+          gameKind: "influence",
+          playerCount: 10,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (downgraded) => {
+            downgradedSeats.push(...downgraded.map((d) => d.seatId));
+          },
+        },
+      ),
+    );
+
+    expect(downgradedSeats).toEqual(["seat-broke"]);
+    expect(sealed.modelRouting.contestants?.["seat-free"]?.[0]?.catalogId).toBe("anthropic:claude-opus-5-5");
+    expect(sealed.modelRouting.contestants?.["seat-pro"]?.[0]?.catalogId).toBe("anthropic:claude-opus-5-5");
+    expect(sealed.modelRouting.contestants?.["seat-broke"]?.[0]?.catalogId).toBe("openai:gpt-6-luna");
+    expect(sealed.modelRouting.contestants?.["seat-admin"]?.[0]?.catalogId).toBe("anthropic:claude-opus-5-5");
+
+    // Verify wallets after start: Free paid 75 purchased, Pro burned 75 monthly first, Admin paid 0
+    expect((await readHouseCreditWallet(db, freeUser.id)).totalCredits).toBe(125);
+    const proAfterStart = await readHouseCreditWallet(db, proUser.id);
+    expect(proAfterStart.monthlyBalance).toBe(25);
+    expect(proAfterStart.purchasedGrant).toBe(100);
+    expect((await readHouseCreditWallet(db, adminUser.id)).totalCredits).toBe(0);
+
+    // 3. Influence completion: seat-free eliminated in Round 1 -> 50% Early-Exit Rebate (37 cr),
+    // seat-pro eliminated in Round 4 -> full settlement (0 cr rebate).
+    const ownerEpoch = `epoch-${influenceGameId}`;
+    await db.insert(schema.gameRunOwners).values({
+      id: randomUUID(),
+      gameId: influenceGameId,
+      ownerEpoch,
+      processId: "test-worker",
+      status: "active",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await db.insert(schema.gameEvents).values([
+      {
+        gameId: influenceGameId,
+        sequence: 1,
+        eventType: "player.eliminated",
+        eventHash: `hash-${influenceGameId}-1`,
+        ownerEpoch,
+        visibility: "public",
+        envelope: {
+          gameId: influenceGameId,
+          sequence: 1,
+          payloadVersion: 1,
+          type: "player.eliminated",
+          round: 1,
+          phase: "VOTE",
+          timestamp: Date.now(),
+          payload: { playerId: "seat-free", eliminatedRound: 1 },
+        },
+      },
+      {
+        gameId: influenceGameId,
+        sequence: 2,
+        eventType: "player.eliminated",
+        eventHash: `hash-${influenceGameId}-2`,
+        ownerEpoch,
+        visibility: "public",
+        envelope: {
+          gameId: influenceGameId,
+          sequence: 2,
+          payloadVersion: 1,
+          type: "player.eliminated",
+          round: 4,
+          phase: "VOTE",
+          timestamp: Date.now(),
+          payload: { playerId: "seat-pro", eliminatedRound: 4 },
+        },
+      },
+    ]);
+
+    const settledInf = await db.transaction(async (tx) =>
+      settleFrontierSeatsOnGameCompleted(tx, {
+        gameId: influenceGameId,
+        gameKind: "influence",
+      }),
+    );
+    expect(settledInf).toEqual({
+      settledCount: 2,
+      rebatedCount: 1,
+      totalRebatedCredits: 37,
+    });
+    expect((await readHouseCreditWallet(db, freeUser.id)).totalCredits).toBe(162);
+    expect((await readHouseCreditWallet(db, proUser.id)).totalCredits).toBe(125);
+
+    // Idempotent second settlement call changes nothing
+    const settledAgain = await db.transaction(async (tx) =>
+      settleFrontierSeatsOnGameCompleted(tx, {
+        gameId: influenceGameId,
+        gameKind: "influence",
+      }),
+    );
+    expect(settledAgain.settledCount).toBe(0);
+
+    // 4. Werewolf 8p game: scaled quote for Claude Sonnet 5.5 (35 * 0.8 * 0.65 = 18.2 -> 20 cr)
+    // Night-1 kill gets 50% Early-Exit Rebate (10 cr)
+    const wwGameId = randomUUID();
+    await db.insert(schema.games).values({
+      id: wwGameId,
+      slug: `frontier-ww-${wwGameId.slice(0, 8)}`,
+      gameKind: "werewolf",
+      status: "waiting",
+      minPlayers: 8,
+      maxPlayers: 8,
+      config: JSON.stringify({}),
+    });
+
+    await db.transaction(async (tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          { id: "ww-seat-free", agentProfileId: freeAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-sonnet-5-5" } },
+          ...Array.from({ length: 7 }, (_, i) => ({ id: `ww-bot-${i}`, agentProfileId: null, modelPreference: "default" as const })),
+        ],
+        false,
+        {
+          gameId: wwGameId,
+          gameKind: "werewolf",
+          playerCount: 8,
+          fallbackUnfundedSeats: false,
+        },
+      ),
+    );
+    expect((await readHouseCreditWallet(db, freeUser.id)).totalCredits).toBe(142);
+
+    await db.insert(schema.werewolfEvents).values([
+      {
+        gameId: wwGameId,
+        sequence: 1,
+        event: {
+          gameId: wwGameId,
+          sequence: 1,
+          type: "werewolf.phase_started",
+          payload: { phase: "night", day: 1 },
+        },
+      },
+      {
+        gameId: wwGameId,
+        sequence: 2,
+        event: {
+          gameId: wwGameId,
+          sequence: 2,
+          type: "werewolf.night_resolved",
+          payload: {
+            attackTargetId: "ww-seat-free",
+            protectedId: null,
+            killedId: "ww-seat-free",
+            investigation: null,
+          },
+        },
+      },
+    ]);
+
+    const settledWw = await db.transaction(async (tx) =>
+      settleFrontierSeatsOnGameCompleted(tx, {
+        gameId: wwGameId,
+        gameKind: "werewolf",
+      }),
+    );
+    expect(settledWw).toEqual({
+      settledCount: 1,
+      rebatedCount: 1,
+      totalRebatedCredits: 10,
+    });
+    expect((await readHouseCreditWallet(db, freeUser.id)).totalCredits).toBe(152);
+
+    // 5. Cancelled / failed game -> 100% automatic refund
+    const cancelledGameId = randomUUID();
+    await db.insert(schema.games).values({
+      id: cancelledGameId,
+      slug: `frontier-cancel-${cancelledGameId.slice(0, 8)}`,
+      gameKind: "influence",
+      status: "waiting",
+      minPlayers: 6,
+      maxPlayers: 6,
+      config: JSON.stringify({}),
+    });
+
+    await db.transaction(async (tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          { id: "cancel-seat", agentProfileId: freeAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          ...Array.from({ length: 5 }, (_, i) => ({ id: `cancel-bot-${i}`, agentProfileId: null, modelPreference: "default" as const })),
+        ],
+        false,
+        {
+          gameId: cancelledGameId,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: false,
+        },
+      ),
+    );
+    // 6p Opus = 45 cr
+    expect((await readHouseCreditWallet(db, freeUser.id)).totalCredits).toBe(107);
+
+    const refunded = await db.transaction(async (tx) =>
+      refundFrontierSeatsOnGameCancelled(tx, {
+        gameId: cancelledGameId,
+        reason: "admin_stop",
+      }),
+    );
+    expect(refunded).toEqual({
+      refundedCount: 1,
+      totalRefundedCredits: 45,
+    });
+    expect((await readHouseCreditWallet(db, freeUser.id)).totalCredits).toBe(152);
   });
 });

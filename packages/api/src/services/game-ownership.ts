@@ -718,7 +718,20 @@ async function transitionWaitingGameToInProgress(
       const competitionRoster = await championshipGameRoster(tx, gameId);
       const sealedConfig = competitionRoster
         ? { ...competitionRoster.execution.influence, modelRouting: competitionRoster.modelRouting }
-        : await sealRosterModelRouting(tx, JSON.parse(game.config), seats);
+        : await sealRosterModelRouting(tx, JSON.parse(game.config), seats, undefined, {
+            gameId,
+            gameKind: "influence",
+            playerCount: seats.length,
+            fallbackUnfundedSeats: true,
+            onSeatDowngraded: async (downgraded) => {
+              for (const item of downgraded) {
+                await tx
+                  .update(schema.gamePlayers)
+                  .set({ modelPreference: "default" })
+                  .where(eq(schema.gamePlayers.id, item.seatId));
+              }
+            },
+          });
       for (const seat of seats) {
         const { model: _oldModel, ...settings } = JSON.parse(seat.agentConfig);
         await tx.update(schema.gamePlayers).set({ agentConfig: JSON.stringify(settings) }).where(eq(schema.gamePlayers.id, seat.id));
