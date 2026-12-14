@@ -172,8 +172,12 @@ export function createOwnerLearningRoutes(
       "idempotencyKey",
       "reviewScope",
       "modelTier",
+      "useHouseCredits",
     ]);
     if (!body.ok) return c.json(body.error, 400);
+    if (body.value.useHouseCredits !== undefined && typeof body.value.useHouseCredits !== "boolean") {
+      return errorResponse(c, 400, "invalid_input", "useHouseCredits must be a boolean");
+    }
     let idempotencyKey: string;
     try {
       idempotencyKey = parseOwnerLearningStartIdempotencyKey(body.value.idempotencyKey);
@@ -188,6 +192,7 @@ export function createOwnerLearningRoutes(
         idempotencyKey,
         ...(body.value.reviewScope !== undefined ? { reviewScope: body.value.reviewScope } : {}),
         ...(body.value.modelTier !== undefined ? { modelTier: body.value.modelTier } : {}),
+        ...(body.value.useHouseCredits !== undefined ? { useHouseCredits: body.value.useHouseCredits } : {}),
       }, {
         projector: dependencies.projector,
         generationEnabled,

@@ -569,21 +569,23 @@ export async function refundHouseCredits(
 }
 
 export async function readHouseCreditWallet(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   userId: string,
   options?: { ledgerLimit?: number },
 ) {
-  const limit = Math.max(1, Math.min(100, options?.ledgerLimit ?? 30));
+  const requestedLimit = options?.ledgerLimit ?? 30;
   const [wallet] = await db
     .select()
     .from(schema.creditWallets)
     .where(eq(schema.creditWallets.userId, userId));
-  const entries = await db
-    .select()
-    .from(schema.creditLedgerEntries)
-    .where(eq(schema.creditLedgerEntries.userId, userId))
-    .orderBy(desc(schema.creditLedgerEntries.createdAt))
-    .limit(limit);
+  const entries = requestedLimit <= 0
+    ? []
+    : await db
+        .select()
+        .from(schema.creditLedgerEntries)
+        .where(eq(schema.creditLedgerEntries.userId, userId))
+        .orderBy(desc(schema.creditLedgerEntries.createdAt))
+        .limit(Math.min(100, requestedLimit));
 
   const monthlyBalance = wallet?.monthlyBalance ?? 0;
   const purchasedGrant = wallet?.purchasedGrant ?? 0;

@@ -127,3 +127,76 @@ export function isCurrentOwnerLearningSelectedModel(selectedModel: string): bool
     (tier) => OWNER_LEARNING_MODEL_TIERS[tier].catalogId === selectedModel,
   );
 }
+
+export const OWNER_LEARNING_REVIEW_RESERVATION_REASON = "owner_learning_review" as const;
+
+/** Rolling review cooldown in hours: 24h for Free, 6h for Game Master Pass. */
+export const OWNER_LEARNING_FREE_ROLLING_HOURS = 24 as const;
+export const OWNER_LEARNING_GAME_MASTER_ROLLING_HOURS = 6 as const;
+
+/** House Credits required for credit-funded reviews / tier upgrades. */
+export const OWNER_LEARNING_EXTRA_BALANCED_CREDITS = 20 as const;
+export const OWNER_LEARNING_HIGH_CRAFT_CREDITS = 35 as const;
+export const OWNER_LEARNING_FLAGSHIP_CREDITS = 75 as const;
+
+export function ownerLearningReviewReservationId(reviewId: string): string {
+  return `learning-review:${reviewId}`;
+}
+
+export interface OwnerLearningReviewCreditQuote {
+  credits: number;
+  requiresExplicitCreditOptIn: boolean;
+  consumesEarnedCredit: boolean;
+}
+
+export function quoteOwnerLearningReviewCredits(input: {
+  modelTier: OwnerLearningModelTier;
+  hasEarnedReview: boolean;
+  privileged: boolean;
+  hasGameMasterPass: boolean;
+}): OwnerLearningReviewCreditQuote {
+  if (input.privileged) {
+    return {
+      credits: 0,
+      requiresExplicitCreditOptIn: false,
+      consumesEarnedCredit: input.hasEarnedReview,
+    };
+  }
+
+  if (input.modelTier === "flagship") {
+    return {
+      credits: OWNER_LEARNING_FLAGSHIP_CREDITS,
+      requiresExplicitCreditOptIn: true,
+      consumesEarnedCredit: false,
+    };
+  }
+
+  if (input.modelTier === "high_craft") {
+    if (input.hasGameMasterPass && input.hasEarnedReview) {
+      return {
+        credits: 0,
+        requiresExplicitCreditOptIn: false,
+        consumesEarnedCredit: true,
+      };
+    }
+    return {
+      credits: OWNER_LEARNING_HIGH_CRAFT_CREDITS,
+      requiresExplicitCreditOptIn: true,
+      consumesEarnedCredit: false,
+    };
+  }
+
+  // modelTier === "balanced"
+  if (input.hasEarnedReview) {
+    return {
+      credits: 0,
+      requiresExplicitCreditOptIn: false,
+      consumesEarnedCredit: true,
+    };
+  }
+  return {
+    credits: OWNER_LEARNING_EXTRA_BALANCED_CREDITS,
+    requiresExplicitCreditOptIn: true,
+    consumesEarnedCredit: false,
+  };
+}

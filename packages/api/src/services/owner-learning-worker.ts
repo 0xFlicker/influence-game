@@ -25,6 +25,10 @@ import type {
 import { enqueueReviewReadyNotificationInTransaction } from "./browser-notifications.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import {
+  refundOwnerLearningReviewCredits,
+  settleOwnerLearningReviewCredits,
+} from "./owner-learning-review.js";
+import {
   fingerprintOwnerLearningRequest,
   fingerprintOwnerLearningValue,
   OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION,
@@ -848,6 +852,11 @@ export async function persistOwnerLearningProviderResponse(
           eq(schema.agentLearningReviews.retryTargetAttemptId, call.id),
           sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
         ));
+        await refundOwnerLearningReviewCredits(tx, {
+          reviewId: review.id,
+          ownerUserId: review.ownerUserId,
+          reason: failureCode,
+        });
         cancelActiveRetry = review.analysisStatus === "running";
       }
     }
@@ -1506,6 +1515,10 @@ export async function finalizeOwnerLearningReview(
       eq(schema.agentLearningReviews.checkpointHash, input.expectedCheckpointHash),
     )).returning({ id: schema.agentLearningReviews.id });
     if (updated.length !== 1) return false;
+    await settleOwnerLearningReviewCredits(tx, {
+      reviewId: review.id,
+      ownerUserId: review.ownerUserId,
+    });
     if (noChange) {
       const event = createOwnerLearningEvent("review_resolved", {
         ownerUserId: review.ownerUserId,
@@ -3560,6 +3573,13 @@ async function failReviewUnderLease(
     capacitySubstatus: null,
     updatedAt: nowIso,
   }).where(eq(schema.agentLearningReviews.id, review.id));
+  if (!ownerRetryAvailable) {
+    await refundOwnerLearningReviewCredits(tx, {
+      reviewId: review.id,
+      ownerUserId: review.ownerUserId,
+      reason: failureCode,
+    });
+  }
   const event = createOwnerLearningEvent("review_failed", {
     ownerUserId: review.ownerUserId,
     reviewId: review.id,

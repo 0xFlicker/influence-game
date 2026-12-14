@@ -265,3 +265,110 @@ export async function cancelCustomGame(gameIdOrSlug: string): Promise<unknown> {
     { method: "POST" },
   );
 }
+
+export interface AdminBillingReasonBreakdown {
+  reason: string;
+  reservedCredits: number;
+  settledNetCredits: number;
+  earlyExitRebatedCredits: number;
+  refundedCredits: number;
+  settledCount: number;
+  refundedCount: number;
+  reservedCount: number;
+  settledNetRetailUsd: number;
+}
+
+export interface AdminBillingFrontierModelBreakdown {
+  catalogId: string;
+  settledCount: number;
+  earlyExitCount: number;
+  refundedCount: number;
+  reservedCount: number;
+  settledNetCredits: number;
+  settledNetRetailUsd: number;
+}
+
+export interface AdminSuspendedCreditHold {
+  gameId: string;
+  slug: string;
+  gameKind: string;
+  lockedCredits: number;
+  reservationCount: number;
+  suspendedAt: string;
+  hoursSuspended: number;
+  hoursRemainingInGraceWindow: number;
+  eligibleForAutoRefund: boolean;
+}
+
+export interface AdminBillingMarginTelemetry {
+  generatedAt: string;
+  stripeMode: "test" | "live";
+  recoveryGraceHours: number;
+  subscriptions: {
+    activeCount: number;
+    estimatedMrrCents: number;
+  };
+  checkouts: {
+    fulfilledCount: number;
+    grossRevenueCents: number;
+    subscriptionRevenueCents: number;
+    creditPackRevenueCents: number;
+  };
+  credits: {
+    reservedCredits: number;
+    settledNetCredits: number;
+    earlyExitRebatedCredits: number;
+    refundedCredits: number;
+    settledNetRetailUsd: number;
+    byReason: AdminBillingReasonBreakdown[];
+  };
+  paidGamesMargin: {
+    paidGameCount: number;
+    settledNetCredits: number;
+    retailUsd: number;
+    providerCostMicrousd: number;
+    providerCostUsd: number;
+    grossMarginUsd: number;
+    grossMarginPct: number | null;
+    byGameKind: Array<{
+      gameKind: string;
+      gameCount: number;
+      settledNetCredits: number;
+      retailUsd: number;
+      providerCostUsd: number;
+      grossMarginUsd: number;
+      grossMarginPct: number | null;
+    }>;
+  };
+  frontierModels: AdminBillingFrontierModelBreakdown[];
+  suspendedHolds: AdminSuspendedCreditHold[];
+}
+
+export async function getAdminBillingMargin(
+  signal?: AbortSignal,
+): Promise<AdminBillingMarginTelemetry> {
+  return apiFetch<AdminBillingMarginTelemetry>("/api/admin/billing/margin", {
+    signal,
+  });
+}
+
+export async function releaseAdminGameCredits(
+  gameId: string,
+  reason = "operator_credit_release",
+): Promise<{ gameId: string; status: string; refundedCount: number; totalRefundedCredits: number }> {
+  return apiFetch(`/api/admin/games/${encodeURIComponent(gameId)}/release-credits`, {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+  });
+}
+
+export async function reclaimExpiredSuspendedCredits(): Promise<{
+  reclaimedGames: Array<{ gameId: string; refundedCount: number; totalRefundedCredits: number }>;
+  skippedWithinGraceCount: number;
+  totalRefundedCredits: number;
+}> {
+  return apiFetch("/api/admin/billing/reclaim-suspended-credits", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}

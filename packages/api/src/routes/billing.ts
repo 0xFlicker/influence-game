@@ -3,11 +3,13 @@ import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import { requireAccountAdmin } from "../services/account-spending.js";
+import { GenerationAdmissionError } from "../services/generation-admission-error.js";
 import {
   grantPurchasedCredits,
   HouseCreditsError,
 } from "../services/house-credits.js";
 import { reclaimExpiredSuspendedGameCredits } from "../services/frontier-seat-billing.js";
+import { readAdminBillingMarginTelemetry } from "../services/admin-billing-margin.js";
 import {
   BillingError,
   createBillingCheckout,
@@ -123,6 +125,9 @@ export function createBillingRoutes(
       return c.json({ error: error.message, code: error.code }, error.status);
     }
     if (error instanceof HouseCreditsError) {
+      return c.json({ error: error.message, code: error.code }, error.status);
+    }
+    if (error instanceof GenerationAdmissionError) {
       return c.json({ error: error.message, code: error.code }, error.status);
     }
     console.error("[billing]", error);
@@ -315,6 +320,16 @@ export function createBillingRoutes(
     const targetUserId = c.req.param("userId");
     const summary = await readUserBillingSummary(db, targetUserId, config);
     return c.json(summary);
+  });
+
+  app.get("/api/admin/billing/margin", async (c) => {
+    const actorId = c.get("user").id;
+    await requireAccountAdmin(db, actorId);
+    const config = getConfig();
+    const telemetry = await readAdminBillingMarginTelemetry(db, {
+      stripeMode: config.mode,
+    });
+    return c.json(telemetry);
   });
 
   app.post("/api/admin/billing/grants", async (c) => {

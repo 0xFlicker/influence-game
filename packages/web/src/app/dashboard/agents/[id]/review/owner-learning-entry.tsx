@@ -243,6 +243,19 @@ export function OwnerLearningEntryView({
     + sumVotes(game.actionsAgainstAgent.empowerVotesReceivedByRound)
     + sumVotes(game.actionsAgainstAgent.exposeVotesReceivedByRound)
     + sumVotes(game.actionsAgainstAgent.councilVotesReceived), 0);
+  const tierCreditCost = resolveReviewTierCreditCost(eligible, modelTier);
+  const showModelTierPicker = Boolean(
+    onChangeModelTier
+    && eligible.modelTiers
+    && eligible.modelTiers.length > 0
+    && (
+      eligible.canSelectModelTier
+      || (
+        eligible.reviewPricing != null
+        && eligible.reviewPricing.houseCreditBalance >= eligible.reviewPricing.tiers.balanced.extraReviewCredits
+      )
+    ),
+  );
   const startState = startAvailability(
     eligible,
     preflight,
@@ -250,6 +263,7 @@ export function OwnerLearningEntryView({
     preflightPending,
     preflightFailed,
     isWerewolf,
+    tierCreditCost,
   );
   const showSpinner = startPending || startState.loadingEvidence;
 
@@ -319,26 +333,39 @@ export function OwnerLearningEntryView({
             </fieldset>
           )}
 
-          {eligible.canSelectModelTier && eligible.modelTiers && eligible.modelTiers.length > 0 && onChangeModelTier && (
+          {showModelTierPicker && eligible.modelTiers && onChangeModelTier && (
             <fieldset className="olm-option-group">
               <legend>
-                Coach depth <span className="olm-admin-pill">Admin</span>
+                Coach depth{" "}
+                <span className="olm-admin-pill">
+                  {eligible.reviewPricing?.privileged
+                    ? "Admin"
+                    : eligible.reviewPricing?.hasGameMasterPass
+                      ? "Game Master"
+                      : eligible.reviewPricing
+                        ? "House Credits"
+                        : "Admin"}
+                </span>
               </legend>
               <div className="olm-tier-grid" role="radiogroup" aria-label="Coaching model tier">
-                {eligible.modelTiers.map((tierOption) => (
-                  <button
-                    key={tierOption.tier}
-                    type="button"
-                    role="radio"
-                    aria-checked={modelTier === tierOption.tier}
-                    data-active={modelTier === tierOption.tier}
-                    onClick={() => onChangeModelTier(tierOption.tier)}
-                    title={tierOption.description}
-                  >
-                    <strong>{tierOption.label}</strong>
-                    <span>{tierOption.tagline}</span>
-                  </button>
-                ))}
+                {eligible.modelTiers.map((tierOption) => {
+                  const optionCost = resolveReviewTierCreditCost(eligible, tierOption.tier);
+                  const costHint = formatReviewTierCostHint(eligible, tierOption.tier, optionCost);
+                  return (
+                    <button
+                      key={tierOption.tier}
+                      type="button"
+                      role="radio"
+                      aria-checked={modelTier === tierOption.tier}
+                      data-active={modelTier === tierOption.tier}
+                      onClick={() => onChangeModelTier(tierOption.tier)}
+                      title={tierOption.description}
+                    >
+                      <strong>{tierOption.label}</strong>
+                      <span>{costHint ? `${tierOption.tagline} · ${costHint}` : tierOption.tagline}</span>
+                    </button>
+                  );
+                })}
               </div>
             </fieldset>
           )}
@@ -353,7 +380,9 @@ export function OwnerLearningEntryView({
             >
               {startPending
                 ? "Starting review…"
-                : `Start ${selectedGameIds.length}-game review`}
+                : tierCreditCost > 0
+                  ? `Start ${selectedGameIds.length}-game review (${tierCreditCost} cr)`
+                  : `Start ${selectedGameIds.length}-game review`}
               {showSpinner
                 ? (
                   <span
@@ -377,9 +406,11 @@ export function OwnerLearningEntryView({
             )}
           </div>
           <p className="olm-purchase-copy">
-            {eligible.credit.mode === "unlimited"
-              ? "Once started, the review stays open until resolved. Nothing changes on your agent until you approve an update."
-              : "Uses your available review slot. Nothing changes on your agent until you approve an update."}
+            {tierCreditCost > 0
+              ? `Reserves ${tierCreditCost} House Credits (${(eligible.reviewPricing?.houseCreditBalance ?? 0).toLocaleString()} available). Refunded 100% if analysis fails. Nothing changes on your agent until you approve an update.`
+              : eligible.credit.mode === "unlimited"
+                ? "Once started, the review stays open until resolved. Nothing changes on your agent until you approve an update."
+                : "Uses your available review slot. Nothing changes on your agent until you approve an update."}
           </p>
         </aside>
       </div>
@@ -705,6 +736,34 @@ function McpEntryCallout() {
   );
 }
 
+export function resolveReviewTierCreditCost(
+  eligible: OwnerLearningEligibleInputs,
+  modelTier: OwnerLearningModelTier,
+): number {
+  const pricing = eligible.reviewPricing;
+  if (!pricing || pricing.privileged) return 0;
+  const hasEarned = eligible.credit.mode === "unlimited" || eligible.credit.balance === 1;
+  if (modelTier === "flagship") {
+    return pricing.tiers.flagship.creditCost;
+  }
+  if (modelTier === "high_craft") {
+    return pricing.hasGameMasterPass && hasEarned ? 0 : pricing.tiers.high_craft.creditCost;
+  }
+  return hasEarned ? 0 : pricing.tiers.balanced.extraReviewCredits;
+}
+
+function formatReviewTierCostHint(
+  eligible: OwnerLearningEligibleInputs,
+  tier: OwnerLearningModelTier,
+  creditCost: number,
+): string | null {
+  const pricing = eligible.reviewPricing;
+  if (!pricing || pricing.privileged) return null;
+  if (creditCost > 0) return `${creditCost} cr`;
+  if (tier === "high_craft" && pricing.hasGameMasterPass) return "Pass included";
+  return "Included";
+}
+
 function startAvailability(
   eligible: OwnerLearningEligibleInputs,
   preflight: OwnerLearningPreflight | null,
@@ -712,21 +771,33 @@ function startAvailability(
   pending: boolean,
   failed: boolean,
   isWerewolf: boolean,
+  tierCreditCost: number,
 ): { available: boolean; detail: string; loadingEvidence: boolean } {
   if (selectedGameIds.length === 0) {
     return { available: false, detail: "Choose at least one eligible game.", loadingEvidence: false };
   }
-  if (eligible.credit.mode === "metered" && eligible.credit.balance === 0 && !eligible.credit.nextAvailableAt) {
-    return {
-      available: false,
-      detail: "Your next review unlocks after another completed qualifying game.",
-      loadingEvidence: false,
-    };
-  }
-  if (eligible.credit.mode === "metered" && eligible.credit.balance === 0 && eligible.credit.nextAvailableAt) {
+  const houseBalance = eligible.reviewPricing?.houseCreditBalance ?? 0;
+  const canFundWithHouseCredits =
+    eligible.reviewPricing != null && tierCreditCost > 0 && houseBalance >= tierCreditCost;
+
+  if (eligible.credit.mode === "metered" && eligible.credit.balance === 0 && !canFundWithHouseCredits) {
+    if (!eligible.credit.nextAvailableAt) {
+      return {
+        available: false,
+        detail: "Your next review unlocks after another completed qualifying game.",
+        loadingEvidence: false,
+      };
+    }
     return {
       available: false,
       detail: `Your next review can start ${formatAvailabilityTimestamp(eligible.credit.nextAvailableAt)}. Your recorded facts stay visible here.`,
+      loadingEvidence: false,
+    };
+  }
+  if (tierCreditCost > 0 && houseBalance < tierCreditCost) {
+    return {
+      available: false,
+      detail: `This coach depth needs ${tierCreditCost} House Credits (${houseBalance.toLocaleString()} available).`,
       loadingEvidence: false,
     };
   }
@@ -761,6 +832,13 @@ function startAvailability(
     return {
       available: false,
       detail: "The selected early exits do not yet contain enough evidence for coaching analysis.",
+      loadingEvidence: false,
+    };
+  }
+  if (canFundWithHouseCredits && eligible.credit.mode === "metered" && eligible.credit.balance === 0) {
+    return {
+      available: true,
+      detail: `Ready to start an extra credit-funded review (${tierCreditCost} House Credits).`,
       loadingEvidence: false,
     };
   }

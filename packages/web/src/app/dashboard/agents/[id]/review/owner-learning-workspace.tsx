@@ -25,7 +25,7 @@ import {
   type OwnerLearningReviewStatus,
   type SavedAgent,
 } from "@/lib/api";
-import { OwnerLearningEntryView } from "./owner-learning-entry";
+import { OwnerLearningEntryView, resolveReviewTierCreditCost } from "./owner-learning-entry";
 import { OwnerLearningReviewView, type OwnerLearningApplySelection } from "./owner-learning-review";
 import { formatAvailabilityTimestamp, isReviewPolling, reviewPath } from "./owner-learning-model";
 
@@ -48,6 +48,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   const [selectedGameIds, setSelectedGameIds] = useState<string[]>([]);
   const [reviewScope, setReviewScope] = useState<OwnerLearningReviewScope>("strategy_only");
   const [modelTier, setModelTier] = useState<OwnerLearningModelTier>("balanced");
+  const userChoseModelTierRef = useRef(false);
   const [preflight, setPreflight] = useState<OwnerLearningPreflight | null>(null);
   const [loading, setLoading] = useState(true);
   const [preflightPending, setPreflightPending] = useState(false);
@@ -82,6 +83,14 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
             ?? next.profiles[0]
             ?? null);
       setEligible(next);
+      if (
+        !userChoseModelTierRef.current
+        && next.reviewPricing?.hasGameMasterPass
+        && !next.reviewPricing.privileged
+        && (next.credit.mode === "unlimited" || next.credit.balance === 1)
+      ) {
+        setModelTier("high_craft");
+      }
       if (profile) {
         setGameKind(profile.gameKind);
         setSelectedProfileId(profile.agentProfileId);
@@ -195,7 +204,9 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
 
   async function startReview() {
     if (!eligible || !preflight || startPending) return;
-    const selection = `${selectedProfileId}:${selectedGameIds.join(",")}:${reviewScope}:${modelTier}`;
+    const tierCreditCost = resolveReviewTierCreditCost(eligible, modelTier);
+    const usesHouseCredits = tierCreditCost > 0;
+    const selection = `${selectedProfileId}:${selectedGameIds.join(",")}:${reviewScope}:${modelTier}:${usesHouseCredits ? "credits" : "earned"}`;
     if (!startIdentity.current || startIdentity.current.selection !== selection) {
       startIdentity.current = {
         selection,
@@ -210,7 +221,8 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         gameIds: selectedGameIds,
         idempotencyKey: startIdentity.current.key,
         reviewScope,
-        ...(eligible.canSelectModelTier ? { modelTier } : {}),
+        ...(eligible.canSelectModelTier || usesHouseCredits ? { modelTier } : {}),
+        ...(usesHouseCredits ? { useHouseCredits: true } : {}),
       });
       if (result.reviewId) {
         let targetAgentId = selectedProfileId;
@@ -286,6 +298,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         startIdentity.current = null;
       }}
       onChangeModelTier={(nextTier) => {
+        userChoseModelTierRef.current = true;
         setModelTier(nextTier);
         startIdentity.current = null;
       }}

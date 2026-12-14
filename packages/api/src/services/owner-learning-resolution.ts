@@ -5,6 +5,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { OwnerLearningResolution } from "./owner-learning-contracts.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
+import { refundOwnerLearningReviewCredits } from "./owner-learning-review.js";
 import { abortActiveOwnerLearningReview } from "./owner-learning-worker.js";
 
 export type OwnerLearningResolutionTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -160,6 +161,13 @@ export async function persistOwnerLearningResolution(
   )).returning({ id: schema.agentLearningReviews.id });
   if (updated.length !== 1) {
     throw new OwnerLearningResolutionError("review_state_conflict", 409);
+  }
+  if (input.resolution === "failed" || input.review.analysisStatus === "failed") {
+    await refundOwnerLearningReviewCredits(tx, {
+      reviewId: input.review.id,
+      ownerUserId: input.review.ownerUserId,
+      reason: `review_resolved_${input.resolution}`,
+    });
   }
   await insertEvent(tx, createOwnerLearningEvent("review_resolved", {
     ownerUserId: input.review.ownerUserId,

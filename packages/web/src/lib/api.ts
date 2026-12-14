@@ -2913,11 +2913,24 @@ export type OwnerLearningEligibleGameSummary =
       eliminationDay: number | null;
     };
 
+export interface OwnerLearningReviewPricing {
+  hasGameMasterPass: boolean;
+  privileged: boolean;
+  houseCreditBalance: number;
+  rollingCooldownHours: number;
+  tiers: {
+    balanced: { includedWithEarned: boolean; extraReviewCredits: number };
+    high_craft: { includedWithEarned: boolean; creditCost: number };
+    flagship: { includedWithEarned: boolean; creditCost: number };
+  };
+}
+
 export interface OwnerLearningEligibleInputs {
   eligibilityPolicyVersion: string;
   credit: OwnerLearningCredit;
   canSelectModelTier?: boolean;
   modelTiers?: OwnerLearningPublicModelTier[];
+  reviewPricing?: OwnerLearningReviewPricing;
   profiles: Array<{
     gameKind: "influence" | "werewolf";
     agentProfileId: string;
@@ -3315,6 +3328,7 @@ export async function startOwnerLearningReview(input: {
   idempotencyKey: string;
   reviewScope?: OwnerLearningReviewScope;
   modelTier?: OwnerLearningModelTier;
+  useHouseCredits?: boolean;
 }): Promise<OwnerLearningStartResult> {
   return apiFetch("/api/agent-learning/reviews", {
     method: "POST",

@@ -10,7 +10,17 @@ import { createBillingRoutes } from "../routes/billing.js";
 import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import { createCustomGameRoutes } from "../routes/custom-games.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
+import { createOwnerLearningRoutes } from "../routes/owner-learning.js";
 import { seedRBAC } from "../db/rbac-seed.js";
+import {
+  refundOwnerLearningReviewCredits,
+  settleOwnerLearningReviewCredits,
+} from "../services/owner-learning-review.js";
+import {
+  failFixtureOwnerLearningReview,
+  fakeOwnerLearningProjection,
+  insertPlayedOwnerLearningAgent,
+} from "./owner-learning-test-utils.js";
 import {
   createOwnedAgentProfile,
   updateOwnedAgentProfile,
@@ -1932,5 +1942,605 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     }
     // Expired 150 cr refunded -> 177; recent 150 cr still locked!
     expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(177);
+  });
+
+  test("Slice 1D: Owner Learning Review tiers, 6h Game Master cooldown, credit-funded extras, and refunds", async () => {
+    const now = new Date("2026-08-04T12:00:00.000Z");
+    const freeFixture = await insertPlayedOwnerLearningAgent(db, {
+      completedAt: "2026-08-04T01:00:00.000Z",
+    });
+    const passFixture = await insertPlayedOwnerLearningAgent(db, {
+      completedAt: "2026-08-04T01:00:00.000Z",
+    });
+
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: `sub_olr_${randomUUID()}`,
+      userId: passFixture.ownerUserId,
+      stripeCustomerId: `cus_olr_${randomUUID()}`,
+      stripeMode: "test",
+      stripeProductId: "prod_gm_pass",
+      stripePriceId: "price_gm_pass",
+      planId: "game_master_monthly",
+      status: "active",
+      currentPeriodStart: now.toISOString(),
+      currentPeriodEnd: new Date(now.getTime() + 30 * 86_400_000).toISOString(),
+    });
+
+    const freeToken = await createSessionToken(freeFixture.ownerUserId);
+    const passToken = await createSessionToken(passFixture.ownerUserId);
+    const evidenceByGameId = new Map<string, string>([
+      [freeFixture.gameId, freeFixture.gameEvidenceId],
+      [passFixture.gameId, passFixture.gameEvidenceId],
+    ]);
+    const app = createOwnerLearningRoutes(db, {
+      generationEnabled: true,
+      now: () => now,
+      projector: async (_db, selection) =>
+        fakeOwnerLearningProjection(selection, evidenceByGameId),
+    });
+
+    // 1. Eligible inputs reflect Pass vs Free entitlements and pricing
+    const freeEligibleRes = await app.request("/api/agent-learning/eligible-inputs", {
+      headers: { Authorization: `Bearer ${freeToken}` },
+    });
+    expect(freeEligibleRes.status).toBe(200);
+    const freeEligible = (await freeEligibleRes.json()) as {
+      canSelectModelTier: boolean;
+      reviewPricing: {
+        hasGameMasterPass: boolean;
+        rollingCooldownHours: number;
+        houseCreditBalance: number;
+        tiers: {
+          balanced: { includedWithEarned: boolean; extraReviewCredits: number };
+          high_craft: { includedWithEarned: boolean; creditCost: number };
+          flagship: { includedWithEarned: boolean; creditCost: number };
+        };
+      };
+    };
+    expect(freeEligible.canSelectModelTier).toBe(false);
+    expect(freeEligible.reviewPricing.hasGameMasterPass).toBe(false);
+    expect(freeEligible.reviewPricing.rollingCooldownHours).toBe(24);
+    expect(freeEligible.reviewPricing.tiers.high_craft).toEqual({
+      includedWithEarned: false,
+      creditCost: 35,
+    });
+    expect(freeEligible.reviewPricing.tiers.flagship).toEqual({
+      includedWithEarned: false,
+      creditCost: 75,
+    });
+
+    const passEligibleRes = await app.request("/api/agent-learning/eligible-inputs", {
+      headers: { Authorization: `Bearer ${passToken}` },
+    });
+    expect(passEligibleRes.status).toBe(200);
+    const passEligible = (await passEligibleRes.json()) as typeof freeEligible;
+    expect(passEligible.canSelectModelTier).toBe(true);
+    expect(passEligible.reviewPricing.hasGameMasterPass).toBe(true);
+    expect(passEligible.reviewPricing.rollingCooldownHours).toBe(6);
+    expect(passEligible.reviewPricing.tiers.high_craft.includedWithEarned).toBe(true);
+
+    // 2. Free user requesting high_craft without explicit useHouseCredits -> 403
+    const forbiddenRes = await app.request("/api/agent-learning/reviews", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: freeFixture.agentProfileId,
+        gameIds: [freeFixture.gameId],
+        idempotencyKey: "free-hc-no-opt-in",
+        modelTier: "high_craft",
+      }),
+    });
+    expect(forbiddenRes.status).toBe(403);
+    expect(await forbiddenRes.json()).toMatchObject({ code: "model_tier_forbidden" });
+
+    // 3. Free user requesting high_craft with useHouseCredits: true and 0 cr -> 402
+    const brokeRes = await app.request("/api/agent-learning/reviews", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: freeFixture.agentProfileId,
+        gameIds: [freeFixture.gameId],
+        idempotencyKey: "free-hc-broke",
+        modelTier: "high_craft",
+        useHouseCredits: true,
+      }),
+    });
+    expect(brokeRes.status).toBe(402);
+    expect(await brokeRes.json()).toMatchObject({ code: "insufficient_credits" });
+
+    // 4. Grant 100 purchased cr to Free user -> start high_craft (35 cr), then refund on terminal failure
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `olr-free-grant-${randomUUID()}`,
+        userId: freeFixture.ownerUserId,
+        credits: 100,
+        description: "Test review credit grant",
+      });
+    });
+
+    const freeHcRes = await app.request("/api/agent-learning/reviews", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: freeFixture.agentProfileId,
+        gameIds: [freeFixture.gameId],
+        idempotencyKey: "free-hc-funded",
+        modelTier: "high_craft",
+        useHouseCredits: true,
+      }),
+    });
+    expect(freeHcRes.status).toBe(200);
+    const freeHcBody = (await freeHcRes.json()) as { status: string; reviewId: string };
+    expect(freeHcBody.status).toBe("started");
+    expect((await readHouseCreditWallet(db, freeFixture.ownerUserId)).totalCredits).toBe(65);
+
+    // Earned watermark was NOT consumed by the credit-funded review
+    const [entitlementAfterCreditReview] = await db
+      .select()
+      .from(schema.agentLearningReviewEntitlements)
+      .where(eq(schema.agentLearningReviewEntitlements.ownerUserId, freeFixture.ownerUserId));
+    expect(entitlementAfterCreditReview?.consumedCompletionAt).toBeNull();
+
+    // Terminal failure refunds 100% of the reserved 35 cr
+    const refunded = await db.transaction(async (tx) =>
+      refundOwnerLearningReviewCredits(tx, {
+        reviewId: freeHcBody.reviewId,
+        ownerUserId: freeFixture.ownerUserId,
+        reason: "test_terminal_failure",
+      }),
+    );
+    expect(refunded).toBe(true);
+    expect((await readHouseCreditWallet(db, freeFixture.ownerUserId)).totalCredits).toBe(100);
+
+    // Close the failed review via canonical diagnostic helper so Free user can start a Flagship review (75 cr) and settle it
+    await failFixtureOwnerLearningReview(db, {
+      reviewId: freeHcBody.reviewId,
+      failureCode: "provider_error",
+      retryable: false,
+      now,
+      reviewUpdates: {
+        resolution: "failed",
+        resolvedAt: now.toISOString(),
+      },
+    });
+
+    const freeFlagshipRes = await app.request("/api/agent-learning/reviews", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${freeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: freeFixture.agentProfileId,
+        gameIds: [freeFixture.gameId],
+        idempotencyKey: "free-flagship-funded",
+        modelTier: "flagship",
+        useHouseCredits: true,
+      }),
+    });
+    expect(freeFlagshipRes.status).toBe(200);
+    const freeFlagshipBody = (await freeFlagshipRes.json()) as { status: string; reviewId: string };
+    expect(freeFlagshipBody.status).toBe("started");
+    expect((await readHouseCreditWallet(db, freeFixture.ownerUserId)).totalCredits).toBe(25);
+
+    const settled = await db.transaction(async (tx) =>
+      settleOwnerLearningReviewCredits(tx, {
+        reviewId: freeFlagshipBody.reviewId,
+        ownerUserId: freeFixture.ownerUserId,
+      }),
+    );
+    expect(settled).toBe(true);
+    expect((await readHouseCreditWallet(db, freeFixture.ownerUserId)).totalCredits).toBe(25);
+
+    // 5. Game Master Pass user gets High-Craft at 0 cr on earned review + 6h rolling cooldown
+    const passHcRes = await app.request("/api/agent-learning/reviews", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${passToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: passFixture.agentProfileId,
+        gameIds: [passFixture.gameId],
+        idempotencyKey: "pass-hc-earned",
+        modelTier: "high_craft",
+      }),
+    });
+    expect(passHcRes.status).toBe(200);
+    const passHcBody = (await passHcRes.json()) as { status: string; reviewId: string };
+    expect(passHcBody.status).toBe("started");
+
+    const [passReviewRow] = await db
+      .select()
+      .from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, passHcBody.reviewId));
+    expect(passReviewRow?.selectedModel).toBe("openai:gpt-6.2-sol");
+
+    // Close Pass review cleanly and insert a newer completed game so only the 6h rolling cooldown applies
+    await failFixtureOwnerLearningReview(db, {
+      reviewId: passHcBody.reviewId,
+      failureCode: "provider_error",
+      retryable: false,
+      now,
+      reviewUpdates: {
+        resolution: "failed",
+        resolvedAt: now.toISOString(),
+      },
+    });
+
+    const secondGameId = randomUUID();
+    const secondCompletedAt = "2026-08-04T02:00:00.000Z";
+    await db.insert(schema.games).values({
+      id: secondGameId,
+      slug: `pass-game-2-${secondGameId.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "completed",
+      minPlayers: 6,
+      maxPlayers: 6,
+      endedAt: secondCompletedAt,
+      config: JSON.stringify({}),
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: randomUUID(),
+      gameId: secondGameId,
+      userId: passFixture.ownerUserId,
+      agentProfileId: passFixture.agentProfileId,
+      agentRevisionId: passFixture.revisionId,
+      persona: JSON.stringify({ name: "Pass Agent", personality: "Observant" }),
+      agentConfig: "{}",
+    });
+    await db.insert(schema.gameResults).values({
+      id: randomUUID(),
+      gameId: secondGameId,
+      roundsPlayed: 4,
+      tokenUsage: "{}",
+      finishedAt: secondCompletedAt,
+    });
+
+    const passAfterRes = await app.request("/api/agent-learning/eligible-inputs", {
+      headers: { Authorization: `Bearer ${passToken}` },
+    });
+    const passAfter = (await passAfterRes.json()) as {
+      credit: { mode: string; balance: number; nextAvailableAt: string | null };
+    };
+    expect(passAfter.credit.mode).toBe("metered");
+    expect(passAfter.credit.balance).toBe(0);
+    expect(passAfter.credit.nextAvailableAt).toBe(
+      new Date(now.getTime() + 6 * 3_600_000).toISOString(),
+    );
+
+    // Pass user can bypass the 6h cooldown with 20 House Credits for an extra Balanced review
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `olr-pass-grant-${randomUUID()}`,
+        userId: passFixture.ownerUserId,
+        credits: 50,
+        description: "Test extra review credits",
+      });
+    });
+    const extraRes = await app.request("/api/agent-learning/reviews", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${passToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: passFixture.agentProfileId,
+        gameIds: [passFixture.gameId],
+        idempotencyKey: "pass-extra-balanced",
+        modelTier: "balanced",
+        useHouseCredits: true,
+      }),
+    });
+    expect(extraRes.status).toBe(200);
+    expect((await extraRes.json()) as { status: string }).toMatchObject({ status: "started" });
+    expect((await readHouseCreditWallet(db, passFixture.ownerUserId)).totalCredits).toBe(30);
+  });
+
+  test("Slice 1D: GET /api/admin/billing/margin reports MRR, revenue, paid-game gross margin, Frontier breakdown, and suspended holds", async () => {
+    await seedRBAC(db);
+    const adminUser = await seedUser("margin-admin");
+    const regularUser = await seedUser("margin-regular");
+    const [adminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    expect(adminRole).toBeDefined();
+    await db.insert(schema.userRoles).values({
+      userId: adminUser.id,
+      roleId: adminRole!.id,
+      grantedBy: adminUser.id,
+    });
+
+    const now = new Date();
+    const expiredAt = new Date(now.getTime() - 26 * 3_600_000).toISOString();
+    const recentAt = new Date(now.getTime() - 4 * 3_600_000).toISOString();
+
+    const packCatalogId = `cat_pack_${randomUUID()}`;
+    await db.insert(schema.billingCatalogItems).values({
+      id: packCatalogId,
+      catalogKey: "pack_1000",
+      stripeMode: "test",
+      kind: "credit_pack",
+      name: "Game Night Pack",
+      description: "1,000 credits",
+      stripeProductId: `prod_pack_${randomUUID()}`,
+      stripePriceId: `price_pack_${randomUUID()}`,
+      unitAmountCents: 1000,
+      currency: "usd",
+      creditsGranted: 1000,
+      rolloverCapMultiplier: 1,
+      activeForCheckout: true,
+      sortOrder: 1,
+    });
+
+    // Seed an active Game Master Pass subscription + completed checkout operation
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: `sub_margin_${randomUUID()}`,
+      userId: regularUser.id,
+      stripeCustomerId: `cus_margin_${randomUUID()}`,
+      stripeMode: "test",
+      stripeProductId: "prod_gm_pass",
+      stripePriceId: "price_gm_pass",
+      planId: "game_master_monthly",
+      status: "active",
+      currentPeriodStart: now.toISOString(),
+      currentPeriodEnd: new Date(now.getTime() + 30 * 86_400_000).toISOString(),
+    });
+    await db.insert(schema.billingCheckoutOperations).values({
+      id: `op_margin_${randomUUID()}`,
+      userId: regularUser.id,
+      stripeMode: "test",
+      idempotencyKey: `idem_margin_${randomUUID()}`,
+      catalogItemId: packCatalogId,
+      kind: "credit_pack",
+      expectedAmountCents: 1000,
+      expectedCurrency: "usd",
+      creditsGranted: 1000,
+      requestParams: {
+        catalogItemId: packCatalogId,
+        catalogKey: "pack_1000",
+        kind: "credit_pack",
+        stripePriceId: "price_pack_1000",
+        stripeCustomerId: "cus_margin",
+        successUrl: "https://thehouse.game/billing",
+        cancelUrl: "https://thehouse.game/billing",
+        integrationIdentifier: STRIPE_INTEGRATION_IDENTIFIER,
+        managedPaymentsEnabled: true,
+      },
+      stripeSessionId: `cs_margin_${randomUUID()}`,
+      status: "completed",
+      fulfilledAt: now.toISOString(),
+    });
+
+    // Grant credits and create:
+    // - 1 completed custom Influence game (200 cr host settled + 75 cr frontier Opus settled with 37 cr rebate = 238 cr net)
+    //   with $1.25 actual provider spend (1,250,000 microusd)
+    // - 1 suspended game within 24h grace (150 cr open)
+    // - 1 suspended game >24h grace (100 cr open)
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `margin-grant-${randomUUID()}`,
+        userId: regularUser.id,
+        credits: 1000,
+        description: "Margin test pack",
+      });
+    });
+
+    const completedGameId = randomUUID();
+    const suspendedRecentId = randomUUID();
+    const suspendedExpiredId = randomUUID();
+
+    await db.insert(schema.games).values([
+      {
+        id: completedGameId,
+        slug: `margin-done-${completedGameId.slice(0, 8)}`,
+        gameKind: "influence",
+        trackType: "custom",
+        status: "completed",
+        minPlayers: 8,
+        maxPlayers: 8,
+        createdById: regularUser.id,
+        config: JSON.stringify({}),
+      },
+      {
+        id: suspendedRecentId,
+        slug: `margin-susp-rec-${suspendedRecentId.slice(0, 8)}`,
+        gameKind: "influence",
+        trackType: "custom",
+        status: "suspended",
+        minPlayers: 6,
+        maxPlayers: 6,
+        createdById: regularUser.id,
+        config: JSON.stringify({}),
+      },
+      {
+        id: suspendedExpiredId,
+        slug: `margin-susp-exp-${suspendedExpiredId.slice(0, 8)}`,
+        gameKind: "werewolf",
+        trackType: "custom",
+        status: "suspended",
+        minPlayers: 6,
+        maxPlayers: 6,
+        createdById: regularUser.id,
+        config: JSON.stringify({}),
+      },
+    ]);
+
+    await db.insert(schema.gameRunOwners).values([
+      {
+        id: randomUUID(),
+        gameId: suspendedRecentId,
+        ownerEpoch: `epoch-${suspendedRecentId}`,
+        processId: "test-worker",
+        status: "revoked",
+        revokedAt: recentAt,
+        expiresAt: recentAt,
+      },
+      {
+        id: randomUUID(),
+        gameId: suspendedExpiredId,
+        ownerEpoch: `epoch-${suspendedExpiredId}`,
+        processId: "test-worker",
+        status: "revoked",
+        revokedAt: expiredAt,
+        expiresAt: expiredAt,
+      },
+    ]);
+
+    await db.transaction(async (tx) => {
+      await reserveHouseCredits(tx, {
+        reservationId: `custom-host:${completedGameId}`,
+        userId: regularUser.id,
+        amount: 200,
+        reason: "custom_game_host",
+        description: "Host 8p Influence",
+        metadata: { activeGameId: completedGameId, gameKind: "influence" },
+      });
+      await settleHouseCredits(tx, {
+        reservationId: `custom-host:${completedGameId}`,
+        userId: regularUser.id,
+      });
+
+      await reserveHouseCredits(tx, {
+        reservationId: `frontier-seat:${completedGameId}:seat-1`,
+        userId: regularUser.id,
+        amount: 75,
+        reason: "frontier_seat",
+        description: "Frontier Opus seat",
+        metadata: {
+          activeGameId: completedGameId,
+          gameKind: "influence",
+          catalogId: "anthropic:claude-opus-5-5",
+        },
+      });
+      await settleHouseCredits(tx, {
+        reservationId: `frontier-seat:${completedGameId}:seat-1`,
+        userId: regularUser.id,
+        rebateCredits: 37,
+        rebateDescription: "Round-1 early exit rebate",
+      });
+
+      await reserveHouseCredits(tx, {
+        reservationId: `custom-host:${suspendedRecentId}`,
+        userId: regularUser.id,
+        amount: 150,
+        reason: "custom_game_host",
+        description: "Suspended recent",
+        metadata: { activeGameId: suspendedRecentId, gameKind: "influence" },
+      });
+      await reserveHouseCredits(tx, {
+        reservationId: `custom-host:${suspendedExpiredId}`,
+        userId: regularUser.id,
+        amount: 100,
+        reason: "custom_game_host",
+        description: "Suspended expired",
+        metadata: { activeGameId: suspendedExpiredId, gameKind: "werewolf" },
+      });
+    });
+
+    await db.insert(schema.gameProviderSpendEntries).values({
+      id: randomUUID(),
+      gameId: completedGameId,
+      sourceKey: `turn-${randomUUID()}`,
+      captureSource: "live_trace",
+      costSource: "provider_actual",
+      callStatus: "succeeded",
+      provider: "anthropic",
+      catalogId: "anthropic:claude-opus-5-5",
+      modelName: "claude-opus-5-5",
+      estimatedCostMicrousd: 1_200_000,
+      actualCostMicrousd: 1_250_000,
+    });
+
+    const billingApp = createBillingRoutes(db);
+    const regularToken = await createSessionToken(regularUser.id);
+    const adminToken = await createSessionToken(adminUser.id);
+
+    const forbiddenRes = await billingApp.request("/api/admin/billing/margin", {
+      headers: { Authorization: `Bearer ${regularToken}` },
+    });
+    expect(forbiddenRes.status).toBe(403);
+
+    const adminRes = await billingApp.request("/api/admin/billing/margin", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminRes.status).toBe(200);
+    const telemetry = (await adminRes.json()) as {
+      subscriptions: { activeCount: number; estimatedMrrCents: number };
+      checkouts: {
+        fulfilledCount: number;
+        grossRevenueCents: number;
+        creditPackRevenueCents: number;
+      };
+      credits: {
+        reservedCredits: number;
+        settledNetCredits: number;
+        earlyExitRebatedCredits: number;
+      };
+      paidGamesMargin: {
+        paidGameCount: number;
+        settledNetCredits: number;
+        retailUsd: number;
+        providerCostUsd: number;
+        grossMarginUsd: number;
+        byGameKind: Array<{ gameKind: string; gameCount: number; settledNetCredits: number }>;
+      };
+      frontierModels: Array<{
+        catalogId: string;
+        settledCount: number;
+        earlyExitCount: number;
+        settledNetCredits: number;
+      }>;
+      suspendedHolds: Array<{
+        gameId: string;
+        lockedCredits: number;
+        eligibleForAutoRefund: boolean;
+      }>;
+    };
+
+    expect(telemetry.subscriptions.activeCount).toBe(1);
+    expect(telemetry.subscriptions.estimatedMrrCents).toBe(1900);
+    expect(telemetry.checkouts.fulfilledCount).toBe(1);
+    expect(telemetry.checkouts.grossRevenueCents).toBe(1000);
+    expect(telemetry.checkouts.creditPackRevenueCents).toBe(1000);
+
+    expect(telemetry.credits.reservedCredits).toBe(250);
+    expect(telemetry.credits.settledNetCredits).toBe(238);
+    expect(telemetry.credits.earlyExitRebatedCredits).toBe(37);
+
+    expect(telemetry.paidGamesMargin.paidGameCount).toBe(1);
+    expect(telemetry.paidGamesMargin.settledNetCredits).toBe(238);
+    expect(telemetry.paidGamesMargin.retailUsd).toBeCloseTo(2.38, 4);
+    expect(telemetry.paidGamesMargin.providerCostUsd).toBeCloseTo(1.25, 4);
+    expect(telemetry.paidGamesMargin.grossMarginUsd).toBeCloseTo(1.13, 4);
+    expect(telemetry.paidGamesMargin.byGameKind).toEqual([
+      expect.objectContaining({ gameKind: "influence", gameCount: 1, settledNetCredits: 238 }),
+    ]);
+
+    expect(telemetry.frontierModels).toEqual([
+      expect.objectContaining({
+        catalogId: "anthropic:claude-opus-5-5",
+        settledCount: 1,
+        earlyExitCount: 1,
+        settledNetCredits: 38,
+      }),
+    ]);
+
+    expect(telemetry.suspendedHolds).toHaveLength(2);
+    const expiredHold = telemetry.suspendedHolds.find((h) => h.gameId === suspendedExpiredId);
+    const recentHold = telemetry.suspendedHolds.find((h) => h.gameId === suspendedRecentId);
+    expect(expiredHold).toMatchObject({ lockedCredits: 100, eligibleForAutoRefund: true });
+    expect(recentHold).toMatchObject({ lockedCredits: 150, eligibleForAutoRefund: false });
   });
 });

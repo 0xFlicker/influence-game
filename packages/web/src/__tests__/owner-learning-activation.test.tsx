@@ -165,6 +165,49 @@ describe("owner learning activation", () => {
     expect(adminHtml).toContain("Balanced");
     expect(adminHtml).toContain("High-Craft");
     expect(adminHtml).toContain("Flagship");
+
+    const passHtml = renderToStaticMarkup(
+      <OwnerLearningEntryView
+        eligible={eligibleFixture({
+          canSelectModelTier: true,
+          modelTiers: [
+            { tier: "balanced", label: "Balanced", tagline: "Standard coaching", description: "Fast" },
+            { tier: "high_craft", label: "High-Craft", tagline: "Sharper synthesis", description: "Deeper" },
+            { tier: "flagship", label: "Flagship", tagline: "Maximum depth", description: "Deepest" },
+          ],
+          reviewPricing: {
+            hasGameMasterPass: true,
+            privileged: false,
+            houseCreditBalance: 1900,
+            rollingCooldownHours: 6,
+            tiers: {
+              balanced: { includedWithEarned: true, extraReviewCredits: 20 },
+              high_craft: { includedWithEarned: true, creditCost: 35 },
+              flagship: { includedWithEarned: false, creditCost: 75 },
+            },
+          },
+        })}
+        agent={null}
+        selectedProfileId="agent-1"
+        selectedGameIds={["game-1", "game-3"]}
+        reviewScope="strategy_only"
+        modelTier="flagship"
+        preflight={preflightFixture("evidence_rich")}
+        preflightPending={false}
+        preflightFailed={false}
+        startPending={false}
+        notice={null}
+        onChangeProfile={() => undefined}
+        onToggleGame={() => undefined}
+        onChangeReviewScope={() => undefined}
+        onChangeModelTier={() => undefined}
+        onStart={() => undefined}
+      />,
+    );
+    expect(passHtml).toContain("Game Master");
+    expect(passHtml).toContain("Pass included");
+    expect(passHtml).toContain("75 cr");
+    expect(passHtml).toContain("Start 2-game review (75 cr)");
   });
 
   test("shows evidence-loading activity with stable geometry reservations", () => {
