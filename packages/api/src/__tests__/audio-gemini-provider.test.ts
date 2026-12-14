@@ -1237,4 +1237,65 @@ test("mixed backfill finishes xAI clips when Google is deferred on 429, and flex
   const [readyFb] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, fbTrack!.id));
   expect(readyFb!.status).toBe("ready");
   expect(readyFb!.reservedCharacters).toBe(fbRecipe.synthesisText.length);
+
+  // 3) When BOTH providers defer in the same mixed backfill pass, wait for the longest Retry-After
+  // so the longer-limited provider is never retried early on wakeup.
+  const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+  const sentBoth: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+  setCloudJobTransportForTests({
+    async send(input) {
+      sentBoth.push({ delaySeconds: input.delaySeconds, body: JSON.parse(input.body) as Record<string, unknown> });
+      return { messageId: `both-${sentBoth.length}` };
+    },
+  });
+  try {
+    const bothGameId = crypto.randomUUID();
+    await db.insert(schema.games).values({ id: bothGameId, slug: "mixed-both-429-max-delay", status: "completed", config: "{}" });
+    const bothSource: AudioSourceManifest = {
+      version: 1,
+      gameId: bothGameId,
+      throughEventSequence: 20,
+      lines: [
+        { momentId: "b-google", eventSequence: 10, speakerId: "p1", context: "speech", text: "Google long wait.", synthesisText: "Google long wait.", audiences: ["public"] },
+        { momentId: "b-xai", eventSequence: 20, speakerId: null, context: "speech", text: "xAI short wait.", synthesisText: "xAI short wait.", audiences: ["public"] },
+      ],
+    };
+    const [bothTrack] = await db.insert(schema.gameAudioTracks).values({
+      gameId: bothGameId,
+      mode: "backfill",
+      geminiDeliveryMode: "flex",
+      active: false,
+      status: "queued",
+      voices: await storeJson(voices),
+      manifest: await storeJson(bothSource),
+      budgetUsd: 5,
+      throughEventSequence: 20,
+    }).returning();
+    for (const line of bothSource.lines) {
+      const voice = voices[line.speakerId ?? "house"]!;
+      const recipe = audioRecipe(line, voice);
+      await db.insert(schema.gameAudioClips).values({
+        trackId: bothTrack!.id,
+        momentId: line.momentId,
+        sourceHash: audioSourceHash(line),
+        recipeHash: sha256StableJson(recipe),
+        recipe: await storeJson(recipe),
+      });
+    }
+
+    await runAudioTrack(db, async (recipe) => {
+      if (recipe.voice.provider === "google") {
+        throw new AudioProviderFailure("Gemini 429", true, { status: 429 }, { status: 429, retryAfterMs: 900_000 });
+      }
+      throw new AudioProviderFailure("xAI 429", true, { status: 429 }, { status: 429, retryAfterMs: 30_000 });
+    }, undefined, bothTrack!.id);
+
+    expect(sentBoth).toHaveLength(1);
+    expect(sentBoth[0]!.delaySeconds).toBe(900);
+  } finally {
+    setCloudJobTransportForTests(null);
+    if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+  }
 });

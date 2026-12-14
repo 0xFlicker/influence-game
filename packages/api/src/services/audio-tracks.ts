@@ -585,7 +585,7 @@ export async function runAudioTrack(
     }
 
     if (deferredProviderDelays.size > 0) {
-      throw new RequeueDelayedAudioTrack(Math.min(...deferredProviderDelays.values()));
+      throw new RequeueDelayedAudioTrack(Math.max(...deferredProviderDelays.values()));
     }
 
     if (batchQueue.length > 0 || track.geminiBatchState) {
