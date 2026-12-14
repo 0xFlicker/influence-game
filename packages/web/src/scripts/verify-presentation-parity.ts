@@ -1008,7 +1008,8 @@ try {
       }
       const expectedCast = item.name === "format-huddle-five" ? fiveMembers : huddleMembers;
       const castPages = portraitRoomPageCount(expectedCast.length);
-      const castSamples = ["format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-recorded","composed-real-lobby","composed-real-lobby-recorded","composed-real-mingle"].includes(item.name) ? Array.from({length:castPages},(_,page) => Math.floor((650 + (item.cue.timing.baseDurationMs - 1050) * (page + .5) / castPages) * fps / 1000))
+      const speechWindow = timeline[0]!.speech;
+      const castSamples = ["format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-recorded","composed-real-lobby","composed-real-lobby-recorded","composed-real-mingle"].includes(item.name) ? Array.from({length:castPages},(_,page) => Math.floor(((speechWindow ? speechWindow.readAtMs + (speechWindow.hideAtMs - speechWindow.readAtMs) * (page + .5) / castPages : 650 + (timeline[0]!.endMs - 1050) * (page + .5) / castPages)) * fps / 1000))
         : (item.name.startsWith("format-huddle-large-thought") || item.name === "format-huddle-six-thought") && thought ? Array.from({length:castPages},(_,page) => Math.floor((thought.readAtMs + (thought.hideAtMs - thought.readAtMs) * (page + .5) / castPages) * fps / 1000)) : [];
       let dialogueSamples:number[]=[];
       let roomSamples:number[]=[];
