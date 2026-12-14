@@ -41,7 +41,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
 }
 function ProductionAccessBoundary() {
   const { roles, hasPermission } = usePermissions(), session = useAdminSession(), client = useQueryClient();
-  const allowed = roles.includes("producer") || roles.includes("sysop");
+  const allowed = roles.includes("producer");
   const discoveryAllowed = allowed || hasPermission("view_admin") || hasPermission("manage_roles");
   useEffect(() => {
     if (allowed) return;

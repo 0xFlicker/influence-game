@@ -137,7 +137,8 @@ export async function readAudioSource(db: DrizzleDB | Parameters<Parameters<Driz
       }
       const {text, recordingText} = productionMomentContent(source, moment);
       if (!text?.trim()) continue;
-      const context = moment.kind === "thinking" ? "thinking" : "speech";
+      const context: AudioDeliveryContext = moment.kind === "thinking" ? "thinking" : "speech";
+      const isDiary = moment.kind === "diary" || message?.scope === "diary";
       const decisionMessage = message?.acceptedBallot ? source.messages.find(row => row.round === message!.round && row.phase === message!.phase
         && row.decisionSpeech && row.decisionSpeech.actorId === message!.acceptedBallot!.voterId && row.decisionSpeech.receiptEntrySequence === message!.entrySequence) : message;
       const decisionId = decisionMessage ? transcriptDecisions.get(Number(decisionMessage.id)) : undefined;
@@ -148,7 +149,7 @@ export async function readAudioSource(db: DrizzleDB | Parameters<Parameters<Driz
       lines.push({ ...(message?.firstDurableEventSequence != null && {annotationSequence:message.firstDurableEventSequence}), momentId: moment.id, speakerId: moment.actorId ?? null,
         text: recordingText ?? text, ...(recordingText !== undefined && { formalSpeechText: text }),
         synthesisText: compileAudioDelivery(text, context).synthesisText, context,
-        watch: {public:{kind:"influence",...(ref.kind === "influence-transcript" ? {transcriptId:ref.transcriptId} : message?.decisionSpeech && ["bounce-pointer", "format-tiebreak", "format-two-names-tiebreak", ...TWO_NAMES_PUBLIC_DECISION_ACTIONS].includes(message.decisionSpeech.action) ? {transcriptId:String(message.id), ...(message.entrySequence !== undefined && {entrySequence:message.entrySequence})} : {}),eventSequence:"eventSequence" in ref ? ref.eventSequence : message?.firstDurableEventSequence ?? 0,actorId:moment.actorId ?? null,part:context}},
+        ...(!isDiary ? { watch: {public:{kind:"influence",...(ref.kind === "influence-transcript" ? {transcriptId:ref.transcriptId} : message?.decisionSpeech && ["bounce-pointer", "format-tiebreak", "format-two-names-tiebreak", ...TWO_NAMES_PUBLIC_DECISION_ACTIONS].includes(message.decisionSpeech.action) ? {transcriptId:String(message.id), ...(message.entrySequence !== undefined && {entrySequence:message.entrySequence})} : {}),eventSequence:"eventSequence" in ref ? ref.eventSequence : message?.firstDurableEventSequence ?? 0,actorId:moment.actorId ?? null,part:context}} } : {}),
         eventSequence: "eventSequence" in ref ? ref.eventSequence : message?.firstDurableEventSequence ?? 0, audiences: ["public"] });
     }
   }

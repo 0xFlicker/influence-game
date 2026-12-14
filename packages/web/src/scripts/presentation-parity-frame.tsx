@@ -179,6 +179,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         if (label.left < box.left || label.right > box.right + 1 || label.top < box.top || label.bottom > box.bottom + 1
           || copy && (copy.top < label.bottom || copy.bottom > box.bottom + 1) || formalLabel.scrollWidth > formalLabel.clientWidth + 1)
           throw new Error(`Formal speech label or copy does not fit at frame ${frame}`);
+        if (Number(getComputedStyle(speechBox).opacity) > .1 && getComputedStyle(speechBox).borderTopWidth !== "2px")
+          throw new Error(`Speech bubble outline must stay 2px at frame ${frame}: ${getComputedStyle(speechBox).borderTopWidth}`);
         for (const item of [speechBox, ...speechBox.querySelectorAll<HTMLElement>("*")]) {
           const style = getComputedStyle(item);
           if (["auto", "scroll"].includes(style.overflowX) || ["auto", "scroll"].includes(style.overflowY))
@@ -281,6 +283,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         }
       }
       setResult(JSON.stringify({geometry:Array.from(document.querySelectorAll<HTMLElement>("[data-solo-image], [data-solo-portrait], [data-night-hunt], [data-doctor-save]")).map(node=>({tag:node.tagName,rect:node.getBoundingClientRect().toJSON()})),frame,formatOverlay:!!pill,roomLabel:!!label,castPage:room?.dataset.castPage,
+        soloImage:document.querySelector<HTMLElement>("[data-solo-image]")?.dataset.soloImage,
+        bubbleBorderWidth:speechBox && Number(getComputedStyle(speechBox).opacity) > .1 ? getComputedStyle(speechBox).borderTopWidth : undefined,
         houseResult: houseResult ? {copy:resultCopy?.textContent ?? "",players:resultPlayers.length} : undefined,
         walkthrough:walkthrough ? Number(walkthrough.dataset.walkthroughShot) : undefined,announcement:announcement?.dataset.formatAnnouncement,
         itemPlayers,
@@ -313,7 +317,7 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
 
 function ViewerFrame({manifest,reference:singleReference,references,controlsInset=0}:ParityProps) {
   const frame = useCurrentFrame();
-  const time = frame * 1000 / manifest.fps;
+  const time = (frame + manifest.range.fromFrame) * 1000 / manifest.fps;
   const index = cueIndexAt(manifest.timeline,time);
   const reference = references?.[index] ?? singleReference;
   const sample = sampleTiming(manifest.timeline[index]!,time);
@@ -380,6 +384,8 @@ function ExportFrame(props:ParityProps) {
 /** Exercise the real Studio Player with an isolated selected moment. */
 function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
   const frame=useCurrentFrame();
+  const globalFrame=frame + manifest.range.fromFrame;
+  const expectedCompositionFrame=view === "cut" ? frame : globalFrame;
   const ids=manifest.cues.map((_,index)=>`format-context-proof-${index}`);
   const cues=manifest.cues.map((cue,index)=>({...cue,momentId:ids[index]!}));
   const cue=cues[0]!;
@@ -387,13 +393,13 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
   const selectedSource=cues.map((item,index)=>({id:ids[index]!,segments:[item]}));
   const source=view === "cut" ? [{id:"omitted",segments:[omitted]},...selectedSource] : selectedSource;
   const compiled={momentIds:ids,moments:ids.map((id,index)=>({id,startFrame:manifest.timeline[index]!.startFrame,contentFrame:manifest.timeline[index]!.startFrame,endFrame:manifest.timeline[index]!.endFrame,sourceOrder:index+(view === "cut" ? 1 : 0)})),
-    cues,timeline:manifest.timeline,audio:manifest.audio};
+    cues,timeline:manifest.timeline,audio:manifest.audio,range:manifest.range};
   const [ready]=useState(()=>delayRender("Studio Player intended frame",{timeoutInMilliseconds:60000}));
   useLayoutEffect(()=>{
     let active=true;
     void (async()=>{
       for(let attempt=0;attempt<360;attempt++) {
-        const content=document.querySelector<HTMLElement>(`[data-composition-frame="${frame}"]`);
+        const content=document.querySelector<HTMLElement>(`[data-composition-frame="${expectedCompositionFrame}"]`);
         // Hidden portrait fallbacks are lazy in the browser and have no pixels
         // to contribute while the full-body art is visible.
         if(content && Array.from(content.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0)) {
@@ -405,19 +411,20 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
         }
         await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
       }
-      throw new Error(`Studio Player did not present frame ${frame}: ${JSON.stringify({
+      throw new Error(`Studio Player did not present frame ${expectedCompositionFrame}: ${JSON.stringify({
         presented:Array.from(document.querySelectorAll<HTMLElement>("[data-composition-frame]")).map(node=>node.dataset.compositionFrame),
         pendingImages:Array.from(document.images).filter(image=>!image.complete || !image.naturalWidth).map(image=>image.src),
       })}`);
     })().catch(cancelRender);
     return ()=>{active=false;};
-  },[frame,ready]);
+  },[expectedCompositionFrame,ready]);
   return <div className="format-proof-studio" style={{width:"100%",height:"100%"}}>
     <style>{`.format-proof-studio [data-production-preview],.format-proof-studio [aria-label="Playable preview"]{width:100%;height:100%;display:flex;flex-direction:column;min-height:0;padding:0;border:0}
       .format-proof-studio [aria-label="Playable preview"] > :first-child,.format-proof-studio [aria-label="Playable preview"] > :last-child{display:none}
       .format-proof-studio [aria-label="Preview keyboard controls"]{width:100%;height:100%;min-height:0;flex:1;padding:0;border:0;border-radius:0}`}</style>
     <ProductionPreview key={`${view}:${frame}`} base={manifest} source={source} compiled={compiled} selectedIds={ids} view={view}
-      onActiveMomentChange={()=>{}} onViewChange={()=>{}} emptyLabel="Empty" readAnchor={()=>{const index=cueIndexAt(manifest.timeline,frame*1000/manifest.fps);return {momentId:ids[index]!,offsetMs:(frame-manifest.timeline[index]!.startFrame)*1000/manifest.fps};}}
+      range={view === "cut" ? manifest.range : undefined}
+      onActiveMomentChange={()=>{}} onViewChange={()=>{}} emptyLabel="Empty" readAnchor={()=>{const index=cueIndexAt(manifest.timeline,globalFrame*1000/manifest.fps);return {momentId:ids[index]!,offsetMs:(globalFrame-manifest.timeline[index]!.startFrame)*1000/manifest.fps};}}
       onAnchorChange={()=>{}} playback={{muted:true,volume:1}} onPlaybackChange={()=>{}} renderLayout={monitor=>monitor}
       onOpenHints={()=>{}} characterShortcuts={false} keyboardAvailable={()=>true} />
   </div>;
@@ -425,14 +432,15 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
 
 registerRoot(() => {
   const props = getInputProps<ParityProps>();
+  const rangeDuration = Math.max(1, props.manifest.range.untilFrame - props.manifest.range.fromFrame);
   return <>
     <Composition id="Export" component={ExportFrame} width={props.manifest.width} height={props.manifest.height} fps={props.manifest.fps}
-      durationInFrames={props.prepare ? props.manifest.timeline.length * 2 : props.manifest.range.untilFrame} defaultProps={props}/>
+      durationInFrames={props.prepare ? props.manifest.timeline.length * 2 : rangeDuration} defaultProps={props}/>
     <Composition id="Viewer" component={ViewerFrame} width={props.manifest.width} height={props.manifest.height} fps={props.manifest.fps}
-      durationInFrames={props.manifest.range.untilFrame} defaultProps={props}/>
+      durationInFrames={rangeDuration} defaultProps={props}/>
     <Composition id="StudioSource" component={StudioFrame} width={props.manifest.width} height={props.manifest.height} fps={props.manifest.fps}
-      durationInFrames={props.manifest.range.untilFrame} defaultProps={{...props,view:"source"}}/>
+      durationInFrames={rangeDuration} defaultProps={{...props,view:"source"}}/>
     <Composition id="StudioCut" component={StudioFrame} width={props.manifest.width} height={props.manifest.height} fps={props.manifest.fps}
-      durationInFrames={props.manifest.range.untilFrame} defaultProps={{...props,view:"cut"}}/>
+      durationInFrames={rangeDuration} defaultProps={{...props,view:"cut"}}/>
   </>;
 });

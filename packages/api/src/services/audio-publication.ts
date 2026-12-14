@@ -5,6 +5,19 @@ import type { PublishedAudioTrack } from "@influence/engine/audio-track";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readJson, readPayload } from "./payload-storage.js";
 import { isViewerGame } from "./game-visibility.js";
+import { BoundedLruCache } from "./production-snapshot-cache.js";
+
+interface ClipAuthMeta {
+  eventSequence: number;
+  audiences: readonly ProductionAudience[];
+  context: string;
+}
+
+const clipAuthMetaCache = new BoundedLruCache<ClipAuthMeta>(2048, 15 * 60_000);
+
+export function clearAudioClipAuthCache(): void {
+  clipAuthMetaCache.clear();
+}
 
 export async function readAudioPublication(db: Pick<DrizzleDB,"select">, id: string, audience: ProductionAudience, thinking: boolean, producer = false, versionIds?: readonly string[]): Promise<PublishedAudioTrack | null> {
   const [game] = await db.select().from(schema.games).where(or(eq(schema.games.id, id), eq(schema.games.slug, id)));
@@ -53,12 +66,60 @@ async function readTrackPublication(db: Pick<DrizzleDB,"select">, gameId: string
       url: `${producer ? "/api/admin/production/games" : "/api/games"}/${encodeURIComponent(gameId)}/audio/${row.version.id}?audience=${audience}&thinking=${thinking ? "on" : "off"}` }];
   }) };
 }
-/** Producer access is granted by the calling route's current-role check, never a request flag. */
+/**
+ * Producer access is granted by the calling route's current-role check, never a request flag.
+ * Resolves the exact clip via indexed SQL without fetching or parsing the full track manifest
+ * or querying game transcripts on every clip byte request.
+ */
 export async function readPublishedAudioBytes(db: DrizzleDB, gameId: string, versionId: string, audience: ProductionAudience, thinking: boolean, producer = false) {
-  const publication = await readAudioPublication(db, gameId, audience, thinking, producer, [versionId]);
-  if (!publication?.clips.some(clip => clip.versionId === versionId)) return null;
-  const [version] = await db.select({ audio: schema.gameAudioVersions.audio }).from(schema.gameAudioVersions).where(eq(schema.gameAudioVersions.id, versionId));
-  return version ? readPayload(version.audio) : null;
+  if (audience === "mystery" && thinking) return null;
+  const [row] = await db
+    .select({
+      game: {
+        id: schema.games.id,
+        gameKind: schema.games.gameKind,
+        status: schema.games.status,
+        hiddenAt: schema.games.hiddenAt,
+        config: schema.games.config,
+      },
+      trackMode: schema.gameAudioTracks.mode,
+      trackStatus: schema.gameAudioTracks.status,
+      trackReadyEventSequence: schema.gameAudioTracks.readyEventSequence,
+      trackManifest: schema.gameAudioTracks.manifest,
+      clipRecipeHash: schema.gameAudioClips.recipeHash,
+      clipRecipe: schema.gameAudioClips.recipe,
+      versionRecipeHash: schema.gameAudioVersions.recipeHash,
+      audio: schema.gameAudioVersions.audio,
+    })
+    .from(schema.gameAudioVersions)
+    .innerJoin(schema.gameAudioClips, eq(schema.gameAudioVersions.clipId, schema.gameAudioClips.id))
+    .innerJoin(schema.gameAudioTracks, eq(schema.gameAudioClips.trackId, schema.gameAudioTracks.id))
+    .innerJoin(schema.games, eq(schema.gameAudioTracks.gameId, schema.games.id))
+    .where(and(
+      eq(schema.gameAudioVersions.id, versionId),
+      or(eq(schema.games.id, gameId), eq(schema.games.slug, gameId)),
+    ))
+    .limit(1);
+  if (!row) return null;
+  if (!isViewerGame(producer ? { ...row.game, hiddenAt: null } : row.game)) return null;
+  if (row.game.gameKind === "werewolf" ? audience === "public" : audience !== "public") return null;
+  if (!row.trackManifest || (row.trackMode !== "live" && row.trackStatus !== "ready")) return null;
+  if (row.clipRecipeHash !== row.versionRecipeHash) return null;
+
+  let meta = clipAuthMetaCache.get(row.clipRecipe.sha256);
+  if (!meta) {
+    const recipe = await readJson(row.clipRecipe);
+    meta = {
+      eventSequence: recipe.eventSequence,
+      audiences: recipe.audiences,
+      context: recipe.context,
+    };
+    clipAuthMetaCache.set(row.clipRecipe.sha256, meta, row.game.id);
+  }
+  if (meta.eventSequence > row.trackReadyEventSequence) return null;
+  if (!meta.audiences.includes(audience)) return null;
+  if (!thinking && meta.context.endsWith("thinking")) return null;
+  return readPayload(row.audio);
 }
 /** Single HTTP byte ranges support movie scrubbing. Unsatisfiable ranges are explicit. */
 export function audioRange(range: string | undefined, length: number): { start: number; end: number } | null {

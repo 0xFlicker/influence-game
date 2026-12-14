@@ -20,7 +20,7 @@ beforeEach(async()=> {
   await db.insert(schema.games).values([{id:"monitor-alpha",slug:"alpha-game",status:"completed",config:"{}"},{id:"monitor-beta",slug:"beta-game",gameKind:"werewolf",status:"completed",config:"{}"}]);
   await db.insert(schema.gameEpisodePresentations).values([{gameId:"monitor-alpha",title:"The last promise"},{gameId:"monitor-beta",title:"Night in the village"}]);
   ids=[];
-  for(const [i,state] of ["rendering","queued","failed","succeeded","cancelled"].entries()) {
+  for(const [i,state] of (["rendering","queued","failed","succeeded","cancelled"] as const).entries()) {
     const gameId=i%2?"monitor-beta":"monitor-alpha",trailer=i===1;
     const job=await createRenderJob(db,{gameId,userId:trailer?null:"monitor-producer",requestKey:`monitor-${i}`,rendererDigest:`sha256:${"a".repeat(64)}`,
       input:trailer?{version:1,workload:"trailer",gameId,renderVersion:1}:{version:1,workload:"studio-export",selectionHash:`sha256:${"b".repeat(64)}`,files:[{path:"manifest.json",sha256:"c".repeat(64),byteLength:1}]}});

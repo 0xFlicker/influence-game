@@ -63,6 +63,7 @@ import {
   type ProviderSpendReconciliationResult,
 } from "./provider-call-journal.js";
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
+import { prepareRenderOrderJob } from "./production-render-order.js";
 import { ordinaryRenderFilter } from "./render-jobs.js";
 import {
   COMPLETED_GAME_VIEW_NAMES,
@@ -89,6 +90,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "championship_artwork",
   "account_deletion",
   "conversion_delivery",
+  "render_prepare",
   "render_dispatch",
   "agent_visual_update",
   "avatar_generation",
@@ -1025,6 +1027,18 @@ export async function executeAsyncJob(
         });
       }
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
+    }
+
+    case "render_prepare": {
+      const outcome = await prepareRenderOrderJob(db, envelope.targetId, { signal });
+      if (outcome.outcome === "aborted") {
+        await enqueueAsyncJobIfConfigured("render_prepare", envelope.targetId, { delaySeconds: 2 });
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome.outcome === "idle" ? "idle" : "processed",
+      };
     }
 
     case "render_dispatch": {

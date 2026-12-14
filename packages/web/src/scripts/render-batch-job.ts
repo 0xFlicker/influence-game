@@ -13,7 +13,7 @@ import { decodeRenderInput, type RenderFile } from "@influence/engine/render-job
 import { bundlePath } from "../lib/replay-export/assets";
 import {renderClaim,type WorkerClaim} from "./render-house-highlights-media-worker";
 import {remotionMediaOptions} from "../lib/house-highlights-trailer-media-bundle";
-import { validateManifest, type ReplayManifest } from "../lib/replay-export/manifest";
+import { clampPresentationRange, validateManifest, type ReplayManifest } from "../lib/replay-export/manifest";
 import { renderReplay } from "../lib/replay-export/render";
 import { fileIdentity } from "../lib/replay-export/provenance";
 
@@ -133,6 +133,12 @@ export async function runBatchRender(env:NodeJS.ProcessEnv=process.env) {
     const manifest=await Bun.file(join(scratch,"manifest.json")).json() as ReplayManifest;
     validateManifest(manifest);
     if(manifest.boundary.selectionHash!==input.selectionHash)throw new Error("Bundle selection mismatch");
+    if("preparation" in input) {
+      const totalFrames=Math.ceil((manifest.audio.durationMs*manifest.fps)/1000);
+      const expectedRange=clampPresentationRange(totalFrames,input.preparation.descriptor.settings.range);
+      if(manifest.range.fromFrame!==expectedRange.fromFrame||manifest.range.untilFrame!==expectedRange.untilFrame)
+        throw new Error("Bundle frame range mismatch");
+    }
     // Enforce the bundle's own checksums as well as transport declarations.
     for(const [path,expected] of Object.entries(manifest.staticFiles)) if((await fileIdentity(bundlePath(scratch,path))).sha256!==expected)throw new Error("Stage art checksum mismatch");
     for(const asset of Object.values(manifest.assets)) if((await fileIdentity(bundlePath(scratch,asset.path))).sha256!==asset.sha256)throw new Error("Asset checksum mismatch");

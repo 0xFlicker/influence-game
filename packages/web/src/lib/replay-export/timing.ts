@@ -17,7 +17,7 @@ export interface TimingInput {
   minimumDurationMs?: number;
   readingHold?: true;
   minimumThinkingMs?: number;
-  kind: "opening" | "thinking" | "speech" | "ballot" | "tally" | "scene" | "result";
+  kind: "opening" | "thinking" | "speech" | "diary" | "ballot" | "tally" | "scene" | "result";
   speech: SpeechBoundaries | null;
   thinking: string | null;
   /** Silent framing position for an independently selected thought. */

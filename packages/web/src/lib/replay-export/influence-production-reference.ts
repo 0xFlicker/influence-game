@@ -1,4 +1,5 @@
 import type {InfluenceProductionPresentation,ProductionMomentPart,ProductionSourceReference} from "@influence/engine/production-moments";
+import {isInfluenceProductionDiaryDialogue} from "@influence/engine/production-moments/influence-source";
 import type {PresentationCue} from "../../app/games/[slug]/components/types";
 import type {TranscriptEntry} from "../api";
 
@@ -16,6 +17,9 @@ export function influenceProductionReference(cue:PresentationCue,findCue:(key:st
   if (cue.source === "classic") {
     const message = messageFor(cue);
     if (!message) throw new Error("Transcript presentation is missing its accepted source");
+    if (isInfluenceProductionDiaryDialogue(message)) {
+      return {source:{kind:"influence-transcript",transcriptId:String(message.id)},part:{kind:"diary"}};
+    }
     return {source:{kind:"influence-transcript",transcriptId:String(message.id)},part:message.acceptedBallot
       ? {kind:"ballot",voterId:message.acceptedBallot.voterId,purpose:message.acceptedBallot.purpose,juryTiebreaker:false,revote:false}
       : {kind:message.speakerPlayerId || message.fromPlayerId || message.anonymous ? "speech" : "scene"}};

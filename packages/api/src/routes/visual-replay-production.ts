@@ -17,7 +17,7 @@ import { canDiscoverProduction, parseProductionLibraryQuery, ProductionLibraryIn
 import { readReplayVisualProduction, renderMissingReplayScene, ReplayVisualError } from "../services/visual-replay-production.js";
 import { reconcileVisualAttempt } from "../services/visual-render-journal.js";
 
-/** Paid replay production requires a current Producer or Sysop role, including on reads. */
+/** Paid replay production requires a current Producer role, including on reads. */
 export function createVisualReplayProductionRoutes(db: DrizzleDB) {
   const app = new Hono<AuthEnv>();
   const producer = createMiddleware<AuthEnv>(async (c, next) => {
@@ -26,7 +26,7 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
     let roles: string[];
     try { roles = (await getPermissionsForUser(db, userId)).roles; }
     catch { return c.json({ error: "Production authorization is temporarily unavailable" }, 503); }
-    if (!roles.some(role => role === "producer" || role === "sysop")) return c.json({ error: "Producer or Sysop role required" }, 403);
+    if (!roles.includes("producer")) return c.json({ error: "Producer role required" }, 403);
     await next();
   });
   app.onError((error, c) => {
@@ -140,7 +140,7 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
     const [artifact] = await loadPayloads(db.select({image:schema.visualArtifacts.image}).from(schema.visualArtifacts)
       .where(and(eq(schema.visualArtifacts.gameId,c.req.param("id")),eq(schema.visualArtifacts.id,c.req.param("artifact")))));
     if (!artifact) return c.json({error:"Image not found"},404);
-    c.header("Cache-Control","private, no-store");
+    c.header("Cache-Control","private, max-age=3600, immutable");
     c.header("Content-Type","image/png");
     return c.body(new Uint8Array(artifact.image));
   });

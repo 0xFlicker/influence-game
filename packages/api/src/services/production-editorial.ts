@@ -43,7 +43,7 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
     const args=input as Record<string,unknown>;
     let roles:string[];
     try {roles=(await getPermissionsForUser(db,userId)).roles;} catch {return fail("unavailable","Production authorization is temporarily unavailable");}
-    if(!roles.some(role=>role==="producer" || role==="sysop")) return fail("unavailable","Current Producer or Sysop role required");
+    if(!roles.includes("producer")) return fail("unavailable","Current Producer role required");
     let authorized:ProductionCatalog|undefined;
     try {
       return await db.transaction(async tx=>{
@@ -93,7 +93,7 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
           const missingMomentIds:string[]=[];
           for(const moment of moments) {
             const content=productionMomentContent(source,moment),clip=clips.get(moment.id);
-            if(!content.text) {if(["speech","thinking","ballot","scene","outcome","result"].includes(moment.kind)) unverifiable++;continue;}
+            if(!content.text) {if(["speech","diary","thinking","ballot","scene","outcome","result"].includes(moment.kind)) unverifiable++;continue;}
             eligible++;
             if(!clip){missing++;if(missingMomentIds.length<100)missingMomentIds.push(moment.id);}
             else if(clip.speakerId!==content.speakerId || clip.textHash!==createHash("sha256").update(content.text).digest("hex")){mismatched++;if(missingMomentIds.length<100)missingMomentIds.push(moment.id);}

@@ -9,18 +9,41 @@ export const STUDIO_SHORTCUTS = [
   {id:"end", key:"End", hint:"End", aria:"End", label:"Timeline end", group:"Playback", character:false, repeat:false, shift:false},
   {id:"mute", key:"m", hint:"M", aria:"m", label:"Mute / unmute monitor", group:"Playback", character:true, repeat:false, shift:false},
   {id:"fullscreen", key:"f", hint:"F", aria:"f", label:"Studio fullscreen", group:"Playback", character:true, repeat:false, shift:false},
-  {id:"previousMoment", key:"[", hint:"[", aria:"[", label:"Previous playable moment · beginning", group:"Navigation", character:true, repeat:false, shift:false},
-  {id:"nextMoment", key:"]", hint:"]", aria:"]", label:"Next playable moment · beginning", group:"Navigation", character:true, repeat:false, shift:false},
+  {id:"previousMoment", key:"[", hint:"[", aria:"[", label:"Previous playable beat", group:"Navigation", character:true, repeat:false, shift:false},
+  {id:"nextMoment", key:"]", hint:"]", aria:"]", label:"Next playable beat", group:"Navigation", character:true, repeat:false, shift:false},
+  {id:"previousChapter", key:"{", hint:"Shift + [", aria:"Shift+[", label:"Previous chapter", group:"Navigation", character:true, repeat:false, shift:null},
+  {id:"nextChapter", key:"}", hint:"Shift + ]", aria:"Shift+]", label:"Next chapter", group:"Navigation", character:true, repeat:false, shift:null},
   {id:"source", key:"1", hint:"1", aria:"1", label:"Source", group:"Navigation", character:true, repeat:false, shift:false},
-  {id:"cut", key:"2", hint:"2", aria:"2", label:"Selected cut", group:"Navigation", character:true, repeat:false, shift:false},
-  {id:"search", key:"/", hint:"/", aria:"/", label:"Find a moment", group:"Navigation", character:true, repeat:false, shift:false},
-  {id:"tags", key:"t", hint:"T", aria:"t", label:"Edit this moment’s metadata", group:"Editing", character:true, repeat:false, shift:false},
-  {id:"follow", key:"r", hint:"R", aria:"r", label:"Follow current moment in Properties", group:"Editing", character:true, repeat:false, shift:false},
+  {id:"cut", key:"2", hint:"2", aria:"2", label:"My Cut", group:"Navigation", character:true, repeat:false, shift:false},
+  {id:"search", key:"/", hint:"/", aria:"/", label:"Find a beat", group:"Navigation", character:true, repeat:false, shift:false},
+  {id:"markIn", key:"i", hint:"I", aria:"i", label:"Mark In point", group:"Editing", character:true, repeat:false, shift:false},
+  {id:"markOut", key:"o", hint:"O", aria:"o", label:"Mark Out point", group:"Editing", character:true, repeat:false, shift:false},
+  {id:"toggleExclude", key:"x", hint:"X", aria:"x", label:"Include / exclude beat in cut", group:"Editing", character:true, repeat:false, shift:false},
+  {id:"tags", key:"t", hint:"T", aria:"t", label:"Edit this beat’s metadata", group:"Editing", character:true, repeat:false, shift:false},
+  {id:"follow", key:"r", hint:"R", aria:"r", label:"Follow current beat in Inspector", group:"Editing", character:true, repeat:false, shift:false},
+  {id:"tasks", key:"q", hint:"Q", aria:"q", label:"Toggle Task Queue drawer", group:"Panels", character:true, repeat:false, shift:false},
   {id:"export", key:"e", hint:"E", aria:"e", label:"Open Export", group:"Panels", character:true, repeat:false, shift:false},
-  {id:"help", key:"?", hint:"?", aria:"?", label:"Keyboard hints", group:"Panels", character:true, repeat:false, shift:null},
+  {id:"help", key:"?", hint:"?", aria:"?", label:"Keyboard shortcuts", group:"Panels", character:true, repeat:false, shift:null},
 ] as const;
 export type StudioCommand = typeof STUDIO_SHORTCUTS[number]["id"];
-export type PreviewCommand = Extract<StudioCommand,"play"|"previousFrame"|"nextFrame"|"previousSecond"|"nextSecond"|"start"|"end"|"mute"|"fullscreen"|"previousMoment"|"nextMoment">;
+export type PreviewCommand = Extract<
+  StudioCommand,
+  | "play"
+  | "previousFrame"
+  | "nextFrame"
+  | "previousSecond"
+  | "nextSecond"
+  | "start"
+  | "end"
+  | "mute"
+  | "fullscreen"
+  | "previousMoment"
+  | "nextMoment"
+  | "previousChapter"
+  | "nextChapter"
+  | "markIn"
+  | "markOut"
+>;
 type KeyEvent = Pick<KeyboardEvent,"key"|"shiftKey"|"metaKey"|"ctrlKey"|"altKey"|"repeat"|"isComposing"|"defaultPrevented"|"getModifierState">;
 
 export function matchStudioShortcut(event: KeyEvent, characters: boolean, key = event.key) {

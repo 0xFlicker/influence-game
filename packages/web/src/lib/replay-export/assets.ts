@@ -120,6 +120,7 @@ export async function fetchReplay(
 export class ReplayAssets {
   readonly table: Record<string, CachedAsset> = {};
   private sources = new Map<string, string>();
+  private inflight = new Map<string, Promise<string>>();
   constructor(
     private root: string,
     private publicRoot: string,
@@ -129,6 +130,19 @@ export class ReplayAssets {
     private fetcher:typeof fetch=fetch,
   ) {}
   async cache(source: string, local = false): Promise<string> {
+    const found = this.sources.get(source);
+    if (found) return found;
+    const pending = this.inflight.get(source);
+    if (pending) return pending;
+    const task = this.cacheUncached(source, local);
+    this.inflight.set(source, task);
+    try {
+      return await task;
+    } finally {
+      this.inflight.delete(source);
+    }
+  }
+  private async cacheUncached(source: string, local: boolean): Promise<string> {
     const found = this.sources.get(source);
     if (found) return found;
     let bytes: Uint8Array;

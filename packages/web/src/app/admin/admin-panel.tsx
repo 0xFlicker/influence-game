@@ -11,7 +11,7 @@ import { usePermissions } from "@/hooks/use-permissions";
 import { TruncatedAddress } from "@/components/truncated-address";
 import { AdminCostPanel, AdminCostPill } from "./admin-cost-view";
 import { AdminHighlightsDiagnosticsPanel, AdminHighlightsPill } from "./admin-highlights-diagnostics";
-import { AdminHouseCutsDialog, AdminHouseCutsPill } from "./production/house-cuts-panel";
+import { AdminHouseCutsDialog, AdminHouseCutsPill, hasProducerRole } from "./production/house-cuts-panel";
 import { AdminPostgameMediaPill } from "./admin-postgame-media";
 import { AdminDeploymentAdmission } from "./admin-deployment-admission";
 import {
@@ -629,7 +629,7 @@ export function AdminPanel() {
   const canFillGame = hasPermission("fill_game");
   const canHideGame = hasPermission("hide_game");
   const canRetrySettlement = hasPermission("retry_game_settlement");
-  const canManageHouseCuts = roles.some(role => role === "admin" || role === "sysop");
+  const canManageHouseCuts = hasProducerRole(roles);
 
   const [games, setGames] = useState<AdminGameSummary[]>([]);
   const [filters, setFilters] = useState<AdminGameFilters>(DEFAULT_ADMIN_GAME_FILTERS);

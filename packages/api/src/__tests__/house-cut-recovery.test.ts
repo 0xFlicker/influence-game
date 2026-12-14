@@ -13,10 +13,20 @@ import { insertCanonicalEventRows, insertGame, insertOwner } from "./durable-run
 let db: DrizzleDB;
 beforeEach(async () => { db = await setupTestDB(); });
 async function fixture() {
-  await db.insert(schema.users).values([{ id: "cuts-operator" }, { id: "cuts-reader" }]);
-  await db.insert(schema.roles).values({ id: "cuts-admin", name: "admin" }).onConflictDoNothing();
-  const [role] = await db.select().from(schema.roles).where(eq(schema.roles.name, "admin"));
-  await db.insert(schema.userRoles).values({ userId: "cuts-operator", roleId: role!.id });
+  await db.insert(schema.users).values([{ id: "cuts-operator" }, { id: "cuts-reader" }, { id: "cuts-admin-only" }, { id: "cuts-sysop-only" }]);
+  await db.insert(schema.roles).values([
+    { id: "cuts-producer", name: "producer" },
+    { id: "cuts-admin", name: "admin" },
+    { id: "cuts-sysop", name: "sysop" },
+  ]).onConflictDoNothing();
+  const [producerRole] = await db.select().from(schema.roles).where(eq(schema.roles.name, "producer"));
+  const [adminRole] = await db.select().from(schema.roles).where(eq(schema.roles.name, "admin"));
+  const [sysopRole] = await db.select().from(schema.roles).where(eq(schema.roles.name, "sysop"));
+  await db.insert(schema.userRoles).values([
+    { userId: "cuts-operator", roleId: producerRole!.id },
+    { userId: "cuts-admin-only", roleId: adminRole!.id },
+    { userId: "cuts-sysop-only", roleId: sysopRole!.id },
+  ]);
   await db.insert(schema.games).values({ id: "cuts-recovery", slug: "cuts-recovery", gameKind: "influence", status: "completed", config: '{"visibility":"public"}' });
   const source = cutSource({ game: { id: "cuts-recovery", slug: "cuts-recovery", kind: "influence" }, audience: "public", cast: [{ id: "a", name: "A" }], evidence: [], limitations: [] });
   const journal = newCutTrialJournal(source, 1);
@@ -25,8 +35,10 @@ async function fixture() {
 }
 test("recovery is authorized, fenced, idempotent and retains the old journal", async () => {
   const { job, input } = await fixture();
-  await expect(readCutDiagnostics(db, "cuts-recovery", "cuts-reader")).rejects.toThrow("operator");
-  await expect(recoverHouseCuts(db, "cuts-recovery", input, "cuts-reader")).rejects.toThrow("operator");
+  for (const unauthorized of ["cuts-reader", "cuts-admin-only", "cuts-sysop-only"]) {
+    await expect(readCutDiagnostics(db, "cuts-recovery", unauthorized)).rejects.toThrow("producer");
+    await expect(recoverHouseCuts(db, "cuts-recovery", input, unauthorized)).rejects.toThrow("producer");
+  }
   await expect(recoverHouseCuts(db, "cuts-recovery", { ...input, expectedUpdatedAt: "stale" }, "cuts-operator")).rejects.toThrow("changed");
   expect((await recoverHouseCuts(db, "cuts-recovery", input, "cuts-operator")).status).toBe("queued");
   expect((await recoverHouseCuts(db, "cuts-recovery", input, "cuts-operator")).status).toBe("queued");
@@ -56,7 +68,7 @@ test("recovery refuses unknown dispatches and spent budgets", async () => {
   await db.update(schema.houseCutJobs).set(await storeFields({ journal: known }, { journal: "json-gzip" })).where(eq(schema.houseCutJobs.id, job.id));
   await expect(recoverHouseCuts(db, "cuts-recovery", input, "cuts-operator")).rejects.toThrow("budget exhausted");
 });
-test("HTTP diagnostics and recovery require current operator roles", async () => {
+test("HTTP diagnostics and recovery require current producer role (rejecting admin and sysop)", async () => {
   await fixture();
   const { createGameResultsRoutes } = await import("../routes/game-results");
   const { createSessionToken } = await import("../middleware/auth");
@@ -66,12 +78,20 @@ test("HTTP diagnostics and recovery require current operator roles", async () =>
     const app = createGameResultsRoutes(db);
     expect((await app.request("/api/games/cuts-recovery/cuts/diagnostics")).status).toBe(401);
     expect((await app.request("/api/games/cuts-recovery/cuts/backfill", { method: "POST" })).status).toBe(401);
-    const token = await createSessionToken("cuts-reader", { roles: ["admin"] });
-    expect((await app.request("/api/games/cuts-recovery/cuts/diagnostics", { headers: { authorization: `Bearer ${token}` } })).status).toBe(403);
-    expect((await app.request("/api/games/cuts-recovery/cuts/recover", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ audience: "public", expectedUpdatedAt: "stale", idempotencyKey: "unauthorized" }) })).status).toBe(403);
-    expect((await app.request("/api/games/cuts-recovery/cuts/backfill", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ audience: "public" }) })).status).toBe(403);
+    for (const [userId, claimedRoles] of [
+      ["cuts-reader", ["producer"]],
+      ["cuts-admin-only", ["admin"]],
+      ["cuts-sysop-only", ["sysop"]],
+    ] as const) {
+      const token = await createSessionToken(userId, { roles: [...claimedRoles] });
+      expect((await app.request("/api/games/cuts-recovery/cuts/diagnostics", { headers: { authorization: `Bearer ${token}` } })).status).toBe(403);
+      expect((await app.request("/api/games/cuts-recovery/cuts/recover", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ audience: "public", expectedUpdatedAt: "stale", idempotencyKey: "unauthorized" }) })).status).toBe(403);
+      expect((await app.request("/api/games/cuts-recovery/cuts/backfill", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ audience: "public" }) })).status).toBe(403);
+    }
+    const producerToken = await createSessionToken("cuts-operator", { roles: ["producer"] });
+    expect((await app.request("/api/games/cuts-recovery/cuts/diagnostics", { headers: { authorization: `Bearer ${producerToken}` } })).status).toBe(200);
   } finally { if (previous === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = previous; }
 });
 
@@ -80,7 +100,8 @@ test("backfill exposes missing audiences and creates each job once without repla
   const { job } = await fixture();
   await db.delete(schema.houseCutJobs).where(eq(schema.houseCutJobs.id, job.id));
   expect((await readCutDiagnostics(db, "cuts-recovery", "cuts-operator"))[0]).toMatchObject({ status: "missing", action: "backfill" });
-  await expect(backfillHouseCuts(db, "cuts-recovery", { audience: "public" }, "cuts-reader")).rejects.toThrow("operator");
+  await expect(backfillHouseCuts(db, "cuts-recovery", { audience: "public" }, "cuts-reader")).rejects.toThrow("producer");
+  await expect(backfillHouseCuts(db, "cuts-recovery", { audience: "public" }, "cuts-sysop-only")).rejects.toThrow("producer");
   await expect(backfillHouseCuts(db, "cuts-recovery", { audience: "mystery" }, "cuts-operator")).rejects.toThrow("Audience");
   await expect(backfillHouseCuts(db, "cuts-recovery", { audience: "public", extra: true }, "cuts-operator")).rejects.toThrow("valid audience");
   await expect(backfillHouseCuts(db, "cuts-recovery", { audience: ["public"] }, "cuts-operator")).rejects.toThrow("valid audience");

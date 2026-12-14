@@ -1,5 +1,5 @@
 import { indexFormalSpeech } from "./formal-speech-presentation.js";
-import { readCharacterArtwork } from "./character-art.js";
+import { readCharacterArtworkWithMeta } from "./character-art.js";
 import {readHistoricalHouseResults} from "./house-result-association.js";
 import {resolveInfluenceGameSchemaVersion} from "@influence/engine/influence-game-schema";
 import {hasLiveAudioTrack} from "./audio-frontier.js";
@@ -11,7 +11,7 @@ import { LEGACY_FORMAT_MANIFEST, Phase, replayCanonicalEvents, resolveFormatMani
 import { validHeadRectangle, type HeadRectangle } from "@influence/engine/character-portrait";
 import { assembleProductionCatalog, type ProductionCatalog } from "@influence/engine/production-moments";
 import { buildInfluenceProductionSources, type InfluenceProductionThought } from "@influence/engine/production-moments/influence-source";
-import { and, asc, eq, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lte, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { getGameWatchReplayFrames } from "./game-watch-state.js";
@@ -19,6 +19,7 @@ import { readGameExecutionHeads } from "./game-turn-commit.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { readViewerMedia } from "./visual-media-viewer.js";
 import { readInfluenceVisualPause } from "./visual-policy.js";
+import { BoundedLruCache, type BoundedLruStats } from "./production-snapshot-cache.js";
 
 type SourceDB = Pick<DrizzleDB, "select">;
 export class InfluenceProductionSourceError extends Error {}
@@ -32,7 +33,7 @@ export interface InfluenceProductionSnapshot {
   gameId: string;
   gameKind: "influence";
   audience: "public";
-  projectionVersion: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+  projectionVersion: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11;
   throughEventSequence: number;
   throughTurnSequence: number | null;
   transcriptPrefix: { maxId: number; maxEntrySequence: number };
@@ -41,6 +42,30 @@ export interface InfluenceProductionSnapshot {
   mediaReferences: InfluenceProductionMediaReferences;
   publicationCutoff: string;
   sourceHash: string;
+}
+
+const VALID_INFLUENCE_PROJECTION_VERSIONS = new Set<number>([3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+interface CachedInfluenceSnapshot {
+  value: Awaited<ReturnType<typeof buildInfluenceProductionSourceSnapshotUncached>>;
+  castDigest: string;
+  assetHashes: readonly string[];
+  transparentUrls: Readonly<Record<string, string | null>>;
+}
+
+const influenceSnapshotCache = new BoundedLruCache<CachedInfluenceSnapshot>(64, 5 * 60_000);
+
+function influenceSnapshotCacheKey(gameId: string, snapshot: InfluenceProductionSnapshot): string {
+  return JSON.stringify([gameId, "public", true, sha256StableJson(snapshot)]);
+}
+
+export function invalidateInfluenceProductionSnapshotCache(gameId?: string): void {
+  if (gameId === undefined) influenceSnapshotCache.clear();
+  else influenceSnapshotCache.invalidateGame(gameId);
+}
+
+export function getInfluenceProductionSnapshotCacheStats(): BoundedLruStats {
+  return influenceSnapshotCache.stats();
 }
 export interface InfluenceProductionSourceOptions {
   snapshot?: InfluenceProductionSnapshot;
@@ -62,7 +87,7 @@ export function decodeInfluenceProductionSnapshot(value: unknown): InfluenceProd
   if (!value || typeof value !== "object" || Array.isArray(value)) return fail();
   const row = value as Record<string, unknown>;
   if (Object.keys(row).sort().join() !== "acceptedCutoff,acceptedSourceHash,audience,gameId,gameKind,mediaReferences,projectionVersion,publicationCutoff,sourceHash,throughEventSequence,throughTurnSequence,transcriptPrefix"
-    || row.gameKind !== "influence" || row.audience !== "public" || (row.projectionVersion !== 3 && row.projectionVersion !== 4 && row.projectionVersion !== 5 && row.projectionVersion !== 6 && row.projectionVersion !== 7 && row.projectionVersion !== 8 && row.projectionVersion !== 9 && row.projectionVersion !== 10)
+    || row.gameKind !== "influence" || row.audience !== "public" || typeof row.projectionVersion !== "number" || !VALID_INFLUENCE_PROJECTION_VERSIONS.has(row.projectionVersion)
     || typeof row.gameId !== "string" || !row.gameId || row.gameId.length > 200
     || !Number.isSafeInteger(row.throughEventSequence) || Number(row.throughEventSequence) < 0
     || row.throughTurnSequence !== null && (!Number.isSafeInteger(row.throughTurnSequence) || Number(row.throughTurnSequence) < 0)
@@ -85,7 +110,7 @@ export function decodeInfluenceProductionSnapshot(value: unknown): InfluenceProd
   if ([portraits, bodies, heads].some(map => Object.keys(map).length > 256)
     || [...Object.values(portraits), ...Object.values(bodies)].some(url => !reference(url))
     || Object.values(heads).some(head => !validHeadRectangle(head as HeadRectangle))) return fail();
-  return { gameId: row.gameId, gameKind: "influence", audience: "public", projectionVersion: row.projectionVersion as 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10,
+  return { gameId: row.gameId, gameKind: "influence", audience: "public", projectionVersion: row.projectionVersion as InfluenceProductionSnapshot["projectionVersion"],
     throughEventSequence: Number(row.throughEventSequence), throughTurnSequence: row.throughTurnSequence === null ? null : Number(row.throughTurnSequence),
     transcriptPrefix: { maxId: Number(bound.maxId), maxEntrySequence: Number(bound.maxEntrySequence) },
     acceptedCutoff: row.acceptedCutoff, acceptedSourceHash: row.acceptedSourceHash,
@@ -133,6 +158,42 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
   if (!acceptedLivePrefix && game.status !== "completed" && (game.status !== "suspended" || !await readInfluenceVisualPause(db, game.id) && !await hasLiveAudioTrack(db,game.id)))
     throw new InfluenceProductionSourceError("Production preview requires a completed game or a validated visual pause");
   if (supplied && supplied.gameId !== game.id) throw new InfluenceProductionSourceError("Production snapshot belongs to another game");
+
+  if (options.refreshVisuals) {
+    influenceSnapshotCache.invalidateGame(game.id);
+  } else if (supplied && !acceptedLivePrefix && game.status === "completed") {
+    const cacheKey = influenceSnapshotCacheKey(game.id, supplied);
+    const cached = influenceSnapshotCache.get(cacheKey);
+    if (cached) {
+      const [episode, visualAssets, assetRows] = await Promise.all([
+        db.select({ title: schema.gameEpisodePresentations.title }).from(schema.gameEpisodePresentations).where(eq(schema.gameEpisodePresentations.gameId, game.id)),
+        db.select({ cast: schema.visualGameAssets.cast }).from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, game.id)),
+        cached.assetHashes.length
+          ? db.select({ hash: schema.agentContentAssets.hash, transparentUrl: schema.agentContentAssets.transparentUrl })
+              .from(schema.agentContentAssets).where(inArray(schema.agentContentAssets.hash, [...cached.assetHashes]))
+          : Promise.resolve([]),
+      ]);
+      const currentCastDigest = sha256StableJson(visualAssets[0]?.cast ?? []);
+      const currentTransparent = new Map(assetRows.map(row => [row.hash, row.transparentUrl ?? null]));
+      const derivativesUnchanged = currentCastDigest === cached.castDigest
+        && cached.assetHashes.every(hash => (currentTransparent.get(hash) ?? null) === (cached.transparentUrls[hash] ?? null));
+      if (derivativesUnchanged) {
+        return { ...cached.value, title: episode[0]?.title ?? undefined };
+      }
+      influenceSnapshotCache.delete(cacheKey);
+    }
+  }
+
+  return buildInfluenceProductionSourceSnapshotUncached(db, game, supplied, options, acceptedLivePrefix);
+}
+
+async function buildInfluenceProductionSourceSnapshotUncached(
+  db: SourceDB,
+  game: { id: string; slug: string; kind: string; status: string; config: string; gameKernel: string | null },
+  supplied: InfluenceProductionSnapshot | undefined,
+  options: InfluenceProductionSourceOptions,
+  acceptedLivePrefix: boolean,
+) {
   const config = record(JSON.parse(game.config));
   const [history, executionHeads, seats, rows, committedTurns] = await Promise.all([
     getPersistedGameEvents(db, game.id), readGameExecutionHeads(db, game.id),
@@ -284,7 +345,20 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
     thoughts.push({ eventSequence: row.eventSequence, actorId: row.actorId, thinking: row.payload.thinking, defaultThinking });
   }
   const gameKernel = resolveGameKernel({ stored: game.gameKernel, events: history.events.filter(event => event.sequence <= throughEventSequence).map(event => event.envelope) }).kernel;
-  const sources = buildInfluenceProductionSources({ gameId: game.id, gameKernel, transcripts: messages, frames, thoughts, attachDecisionSpeech: supplied?.projectionVersion !== 3, attachTwoNamesSpeech: supplied === undefined || supplied.projectionVersion >= 5, keepRepeatedWalkthroughs: supplied !== undefined && supplied.projectionVersion < 9 });
+  const includeChapters = supplied === undefined || supplied.projectionVersion >= 11;
+  const includeDiary = supplied === undefined || supplied.projectionVersion >= 11;
+  const sources = buildInfluenceProductionSources({
+    gameId: game.id,
+    gameKernel,
+    transcripts: messages,
+    frames,
+    thoughts,
+    attachDecisionSpeech: supplied?.projectionVersion !== 3,
+    attachTwoNamesSpeech: supplied === undefined || supplied.projectionVersion >= 5,
+    keepRepeatedWalkthroughs: supplied !== undefined && supplied.projectionVersion < 9,
+    includeChapters,
+    includeDiary,
+  });
   const catalog = assembleProductionCatalog({ gameId: game.id, gameKind: "influence", audience: "public", sources });
   const acceptedThoughts = thoughts.filter(thought => sources.some(source => source.kind === "influence-thinking" && source.eventSequence === thought.eventSequence && source.actorId === thought.actorId));
   const permittedScenes = new Set(sceneRows.filter(scene => scene.afterDialogueSequence <= transcriptPrefix.maxEntrySequence
@@ -299,7 +373,8 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
   }
   const media = await readViewerMedia(db, game.id, publicationSnapshot, { includeHidden: true, artifactUrl, sceneIds });
   const fullBodies: Record<string, string> = {}, fullBodyHeads: Record<string, HeadRectangle> = {};
-  for (const art of await readCharacterArtwork(db, game.id, artifactUrl)) {
+  const characterArtwork = await readCharacterArtworkWithMeta(db, game.id, artifactUrl);
+  for (const art of characterArtwork.artwork) {
     const id = art.id;
     if (!frozen.has(id)) continue;
     const url = reference(art.fullBodyReferenceUrl);
@@ -334,7 +409,7 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
     // Preserve historical pinned source hashes: an absent version already means v1.
     ...(config.empowerRevoteVersion === undefined ? {} : { empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion) }),
     formatManifest: resolveFormatManifest(config.formatManifest ?? LEGACY_FORMAT_MANIFEST) };
-  const acceptedBoundary = { gameId: game.id, gameKind: "influence" as const, audience: "public" as const, projectionVersion: supplied?.projectionVersion ?? 10 as const,
+  const acceptedBoundary = { gameId: game.id, gameKind: "influence" as const, audience: "public" as const, projectionVersion: supplied?.projectionVersion ?? 11 as const,
     throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff };
   const acceptedSourceHash = sha256StableJson({ acceptedBoundary, game: { ...exportGame, status: undefined }, messages, frames, acceptedThoughts, catalog });
   if (supplied && supplied.acceptedSourceHash !== acceptedSourceHash) throw new InfluenceProductionSourceError("Pinned Influence accepted source changed; reload the source explicitly");
@@ -345,8 +420,21 @@ export async function buildInfluenceProductionSourceSnapshot(db: SourceDB, idOrS
   if (supplied && !options.refreshVisuals && supplied.sourceHash !== sourceHash)
     throw new InfluenceProductionSourceError("Pinned Influence production source changed; reload the source explicitly");
   const snapshot: InfluenceProductionSnapshot = { ...boundary, sourceHash };
-  return { snapshot, status: game.status, title: episode[0]?.title ?? undefined, game: exportGame, visual, messages, frames,
+  const built = { snapshot, status: game.status, title: episode[0]?.title ?? undefined, game: exportGame, visual, messages, frames,
     thoughts: {} as Record<string, string>, acceptedThoughts, sources, catalog };
+  if (game.status === "completed" && !acceptedLivePrefix) {
+    influenceSnapshotCache.set(
+      influenceSnapshotCacheKey(game.id, snapshot),
+      {
+        value: built,
+        castDigest: sha256StableJson(assets[0]?.cast ?? []),
+        assetHashes: characterArtwork.assetHashes,
+        transparentUrls: characterArtwork.transparentUrls,
+      },
+      game.id,
+    );
+  }
+  return built;
 }
 
 export async function readInfluenceProductionCatalog(db: SourceDB, id: string, options: InfluenceProductionSourceOptions = {}): Promise<ProductionCatalog> {

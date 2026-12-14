@@ -76,7 +76,7 @@ test("browser orders a frozen selection without local preparation; exact replay 
   const descriptor=await frozen(),body={descriptor,requestKey:"browser-order",files:[]};
   const response=await request(`${root()}/render-orders`,body);expect(response.status).toBe(202);
   const job=await response.json() as {id:string;state:string};expect(job.state).toBe("queued");
-  const input=await readJson((await renderJob(db,job.id)).input);expect("preparation" in input).toBe(true);
+  const input=await readJson((await renderJob(db,job.id)).input!);expect("preparation" in input).toBe(true);
   if(!("preparation" in input))throw new Error("Missing frozen preparation");
   expect(input.preparation.descriptor.hash).toBe(descriptor.hash);expect(input.preparation.source.snapshot).toEqual(descriptor.sourceSnapshot);
   expect((await request(`${root()}/renders`,{descriptor,input,requestKey:"forged-source"})).status).toBe(400);
@@ -108,7 +108,7 @@ test("assigned selection worker gets private frozen source and only referenced m
   const row=await renderJob(db,job.id),bearer=renderExecutionToken(row.id,row.executionId);
   const claim=await request(`/api/internal/renders/${job.id}/claim`,{workerId:"assigned",executionId:row.executionId,rendererDigest:row.rendererDigest},bearer);
   expect(claim.status).toBe(200);const value=await claim.json() as {input?:unknown;inputDownload?:unknown};expect(value.input).toBeUndefined();expect(value.inputDownload).toBeDefined();
-  const source=await readJson(row.input);if(!("preparation" in source))throw new Error("Missing input");
+  const source=await readJson(row.input!);if(!("preparation" in source))throw new Error("Missing input");
   const visual=source.preparation.source.visual as {scenes:Array<{imageUrl:string}>;fullBodies:Record<string,string>;portraits:Record<string,string>};
   const path=visual.scenes[0]!.imageUrl;
   expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(path)}`,undefined,bearer)).status).toBe(200);

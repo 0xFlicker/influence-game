@@ -486,3 +486,60 @@ and freshly encoded H.264 clips.
 Existing selection JSONs and frozen sources can be reused directly: rebuild
 prepared bundles to capture the updated typography layout keys and top-ledger
 framing, then re-encode existing MP4s.
+
+## Influence Diary Room staging
+
+Influence v11+ production sources expose opt-in Diary Room moments (`kind: "diary"`,
+`defaultIncluded: false`) as bridge side-channels without altering existing full cuts,
+bridges, or historical v3–v10 source hashes. House diary prompts render inline with
+`HouseMessage` over the Diary Room backdrop (`mingle-5.jpg`) and bind generated audio
+with `speakerId: null`. Contestant diary confessionals render through the shared solo
+presentation contract (`diaryPresentationBeat`) with a consistent 2 px high-contrast
+speech-bubble outline, the `"Diary Room"` formal label alongside the speaker name,
+floor-anchored full-body art (or circular portrait fallback for historical/missing art),
+clock-driven caption pagination, reflection score (`The Empty Chair`), and zero
+scrollable containers. Isolated diary thinking cuts retain the Diary Room backdrop and
+actor framing without serializing omitted speech or labels. On short landscape stages
+(`width < 640`, `height < 340`, `stackedHeight < 96`), `thinkingFocus` places the
+thought bubble beside the close-up so wrapped long names retain readable copy across
+Viewer, Studio, and exported video.
+
+From `packages/web`, run:
+
+```sh
+DIARY_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/diary-parity
+```
+
+The proof covers a multi-beat sequence (`LOBBY` → Diary House prompt → Diary
+confessional), isolated full-body confessional, isolated diary thought, portrait-only
+fallback, and recorded audio across 1280×720, 640×360, 360×240, and 390×700 in Viewer,
+Studio Source, Studio Selected cut, reverse-order sampling, and freshly encoded
+H.264/AAC clips with PCM alignment. Pinned v3–v10 sources and selections remain valid
+unchanged without Diary Room moments or chapters; load a fresh v11 source and
+re-prepare the cut/bundle to adopt Diary Room staging or the short-landscape thought
+framing, then re-encode existing MP4s.
+
+## Cut-level frame In/Out range
+
+Studio selections, local CLI exports (`--from-frame` / `--until-frame` or
+`--from-cue` / `--until-cue`), and cloud batch workers honor optional cut-level
+`settings.range` (`{ fromFrame, untilFrame }`), clamped safely to `[0, totalFrames]`
+with `fromFrame < untilFrame` via `clampPresentationRange` and validated by
+`validateManifest`, `orderCloudReplay`, and `render-batch-job.ts`. Both `ReplayFrame`
+and `placeAudioClip` sample global time `(frame + range.fromFrame) / fps` and trim
+speech/score source offsets deterministically on direct and reverse seeks.
+
+From `packages/web`, run:
+
+```sh
+RANGE_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/range-parity
+```
+
+The proof verifies a mid-recording cut spanning two recorded cues and an out-of-bounds
+clamped range at 640×360 across Viewer, Studio Source, Studio Selected cut, Export,
+reverse-order sampling, freshly encoded H.264/AAC output duration, and trimmed AAC PCM
+start/duration alignment. Existing selection JSONs without `settings.range` remain
+byte-identical; adopting a custom frame range requires saving/freezing a selection
+with `settings.range`, re-preparing the bundle, and encoding a fresh MP4.

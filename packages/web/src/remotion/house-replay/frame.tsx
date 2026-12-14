@@ -53,6 +53,74 @@ function sceneFor(cue?: ExportCue) {
     ? ((picture.kind === "influence" ? picture.rooms : []).find((room) => room.id === beat.sceneId) ?? null)
     : null;
 }
+function isPrivateProductionMediaUrl(url: string): boolean {
+  if (!url || url.startsWith("blob:") || url.startsWith("data:") || url.startsWith("assets/")) return false;
+  try {
+    const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "http://localhost";
+    return new URL(url, origin).pathname.startsWith("/api/admin/production/");
+  } catch {
+    return false;
+  }
+}
+
+function buildPreviewUrlLookup(assets: ReplayManifest["assets"]): Map<string, string> {
+  const lookup = new Map<string, string>();
+  const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "http://localhost";
+  for (const [key, asset] of Object.entries(assets)) {
+    if (!asset?.path || asset.path === key || isPrivateProductionMediaUrl(asset.path)) continue;
+    lookup.set(key, asset.path);
+    if (isPrivateProductionMediaUrl(key)) {
+      try {
+        const parsed = new URL(key, origin);
+        lookup.set(`${parsed.pathname}${parsed.search}`, asset.path);
+      } catch {
+        // Ignore unparseable keys; exact match still applies.
+      }
+    }
+  }
+  return lookup;
+}
+
+function substitutePreviewUrls<T>(value: T, lookup: ReadonlyMap<string, string>): T {
+  if (!lookup.size) return value;
+  const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "http://localhost";
+  const walk = (item: unknown): unknown => {
+    if (typeof item === "string") {
+      const direct = lookup.get(item);
+      if (direct) return direct;
+      if (isPrivateProductionMediaUrl(item)) {
+        try {
+          const parsed = new URL(item, origin);
+          return lookup.get(`${parsed.pathname}${parsed.search}`) ?? item;
+        } catch {
+          return item;
+        }
+      }
+      return item;
+    }
+    if (Array.isArray(item)) return item.map(walk);
+    if (item && typeof item === "object") {
+      return Object.fromEntries(Object.entries(item).map(([k, v]) => [k, walk(v)]));
+    }
+    return item;
+  };
+  return walk(value) as T;
+}
+
+function hasUnresolvedPrivateMedia(value: unknown, key = "", parent = ""): boolean {
+  if (typeof value === "string") {
+    if ((/url$|^src$/i.test(key) || /wolfForms|portraits|fullBodyReferences/.test(parent)) && isPrivateProductionMediaUrl(value)) {
+      return true;
+    }
+    return false;
+  }
+  if (Array.isArray(value)) return value.some((child) => hasUnresolvedPrivateMedia(child, key, parent));
+  if (value && typeof value === "object") {
+    return Object.entries(value).some(([name, child]) => hasUnresolvedPrivateMedia(child, name, key));
+  }
+  return false;
+}
+
 /** All URL-bearing data is local to the verified bundle before Chromium starts. */
 function localize<T>(value: T): T {
   return JSON.parse(JSON.stringify(value), (_key, item: unknown) =>
@@ -106,10 +174,17 @@ export function ReplayFrame({
     [capture],
   );
   const captureLayout = useMemo(() => capture.add.bind(capture), [capture]);
-  const index = cueIndexAt(data.timeline, timeMs),
-    cue = data.cues[index]!;
+  const previewUrls = useMemo(
+    () => (preview ? buildPreviewUrlLookup(data.assets) : new Map<string, string>()),
+    [preview, data.assets],
+  );
+  const index = cueIndexAt(data.timeline, timeMs);
+  const rawCue = data.cues[index]!;
+  const rawPrevious = data.cues[index - 1];
+  const cue = useMemo(() => (preview ? substitutePreviewUrls(rawCue, previewUrls) : rawCue), [preview, rawCue, previewUrls]);
+  const previous = useMemo(() => (preview && rawPrevious ? substitutePreviewUrls(rawPrevious, previewUrls) : rawPrevious), [preview, rawPrevious, previewUrls]);
+  const pendingPrivateMedia = preview && hasUnresolvedPrivateMedia(cue.picture);
   const sample = sampleTiming(data.timeline[index]!, timeMs);
-  const previous = data.cues[index - 1];
   const nextPicture = data.cues[index + 1]?.picture;
   const scene = sceneFor(cue),
     previousScene = sceneFor(previous);
@@ -117,7 +192,7 @@ export function ReplayFrame({
     () =>
       Object.fromEntries(
         Object.values(data.assets)
-          .filter((asset) => asset.mediaType === "image")
+          .filter((asset) => asset.mediaType === "image" && asset.width !== undefined && asset.height !== undefined)
           .map((asset) => [
             asset.path,
             { width: asset.width!, height: asset.height! },
@@ -188,7 +263,7 @@ export function ReplayFrame({
             >
               {cue.activeFormatId && <ActiveFormatOverlay formatId={cue.activeFormatId} />}
               {picture.kind === "influence" && picture.cue.resultsPresentation && !(picture.beat ? presentationBeatOwnsBackdrop(picture.beat) : picture.cue.source === "format" ? formatPresentationOwnsBackdrop(picture.cue, false) : false) && <div className="absolute inset-0 -z-10"><RoomBackdrop source={resultRoom(picture.cue.phase)} resilient /></div>}
-              {picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "werewolf" ? (
+              {!pendingPrivateMedia && (picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "werewolf" ? (
                 <WerewolfHouseLayout cue={picture.cue} elapsed={sample.elapsedMs} narration={houseWindow} logoUrl={staticFile("logo.png")}>
                 <WerewolfContentFrame
                   compactResults
@@ -225,7 +300,7 @@ export function ReplayFrame({
                     elapsedMs={sample.elapsedMs}
                   />
                 </FitPresentation>
-              ) : null}
+              ) : null)}
               {picture.kind !== "werewolf" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={cue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
             </div>
           </div>
@@ -235,6 +310,8 @@ export function ReplayFrame({
         data.audio.clips.map((clip, index) => {
           const placement = placeAudioClip(clip, data.range, data.fps);
           if (!placement) return null;
+          const audioSrc = preview ? (previewUrls.get(clip.asset) ?? data.assets[clip.asset]?.path ?? clip.asset) : clip.asset;
+          if (preview && isPrivateProductionMediaUrl(audioSrc)) return null;
           return (
             <Sequence
               key={index}
@@ -243,7 +320,7 @@ export function ReplayFrame({
               layout="none"
             >
               <Audio
-                src={clip.asset}
+                src={audioSrc}
                 startFrom={placement.sourceOffsetFrames}
                 volume={
                   clip.purpose === "speech"
@@ -259,7 +336,7 @@ export function ReplayFrame({
             </Sequence>
           );
         })}
-      {preview && <PreviewFrameReady frame={frame} stage={stage} content={data} />}
+      {preview && <PreviewFrameReady frame={frame} stage={stage} content={data} pendingPrivateMedia={pendingPrivateMedia} />}
       {!preview && <PreparedFrame
         frame={frame}
         capture={prepare ? capture.values : undefined}
@@ -300,17 +377,21 @@ function ThinkingFrame({picture, elapsedMs: sourceElapsedMs, reduced}: {
     rooms={[picture.scene]} focusActor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} />;
   if (picture.scene) return <VisualSceneView scene={picture.scene} speech={null}
     focusPlayerId={actor.id} focusActor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} controlsInset={0} fitShortThought={Boolean(transformation)} />;
-  return <div ref={soloStage} className="relative flex min-h-0 flex-1 flex-col"><SoloPresentation beat={{kind:"portrait", purpose:"Conversation", player:actor,
+  return <div ref={soloStage} className="relative flex min-h-0 flex-1 flex-col"><SoloPresentation beat={{kind:"portrait", purpose:picture.diaryFraming ? "Diary" : "Conversation", player:actor,
     roleLabel:picture.roleLabel, speech:{id:actor.id, playerId:actor.id, speaker:actor.name, text:""}}}
     backgroundUrl={picture.backgroundUrl} reserveSpeechSpace
     hideSpeech elapsedMs={elapsedMs} imageOpacity={1} reducedMotion={reduced} controlsInset={0} topInset={picture.ballotFraming ? voteLedgerInset(soloHeight) : 0} /></div>;
 }
 
 /** Player buffers at the requested frame. Stale media completion cannot resume a newer seek. */
-function PreviewFrameReady({frame, stage, content}: {frame: number; stage: RefObject<HTMLDivElement | null>; content: ReplayManifest}) {
+function PreviewFrameReady({frame, stage, content, pendingPrivateMedia = false}: {frame: number; stage: RefObject<HTMLDivElement | null>; content: ReplayManifest; pendingPrivateMedia?: boolean}) {
   const {delayPlayback} = useBufferState();
   const [failure, setFailure] = useState<{frame: number; content: ReplayManifest; error: Error} | null>(null);
   useLayoutEffect(() => {
+    if (pendingPrivateMedia) {
+      const waiting = delayPlayback();
+      return () => {waiting.unblock();};
+    }
     const currentPictures = Array.from(stage.current?.querySelectorAll("img") ?? []);
     // Ready frames are sampled immediately. A readiness wait must not throttle normal playback.
     if (document.fonts.status === "loaded" && currentPictures.every(image => image.complete && image.naturalWidth > 0)) return;
@@ -335,7 +416,7 @@ function PreviewFrameReady({frame, stage, content}: {frame: number; stage: RefOb
       waiting.unblock();
     });
     return () => {active = false; waiting.unblock();};
-  }, [frame, stage, content, delayPlayback]);
+  }, [frame, stage, content, delayPlayback, pendingPrivateMedia]);
   if (failure?.frame === frame && failure.content === content) throw failure.error;
   return null;
 }

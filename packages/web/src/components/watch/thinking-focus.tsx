@@ -7,7 +7,8 @@ import {useBubbleTypography} from "./use-bubble-typography";
 /** Screen-space camera: normal framing is unchanged outside a thought shot. */
 export function thinkingFocus(width: number, height: number, face: SceneFrame, progress: number, portrait = false, reducedMotion = false, faceSide?: "left" | "right", fitShortFrame = false) {
   const margin = 20, gap = 24;
-  const compact = fitShortFrame && height < 340 && width >= height;
+  const stackedHeight = height - (margin + Math.max(0, Math.min(width - margin * 2, height * .48)) + gap) - margin;
+  const compact = height < 340 && width >= height && (fitShortFrame || (width < 640 && stackedHeight < 96));
   const beside = (width >= 640 || compact) && width >= height;
   const faceOnRight = beside && (faceSide ? faceSide === "right" : face.left + face.width / 2 > width / 2);
   const square = Math.max(0, Math.min(beside ? width * (compact ? .3 : .48) : width - margin * 2, beside ? height - margin * 2 : height * .48));

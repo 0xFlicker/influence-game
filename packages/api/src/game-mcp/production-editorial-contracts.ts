@@ -10,11 +10,21 @@ const audience={type:"string",enum:["public","mystery","omniscient"]};
 const tags={type:"object",maxProperties:32,additionalProperties:{type:"string",minLength:1,maxLength:256}};
 const rectangle=object({x:{type:"number"},y:{type:"number"},width:{type:"number"},height:{type:"number"}});
 export const snapshotSchema={oneOf:[
-  object({gameId:id,gameKind:{const:"werewolf"},audience:{enum:["mystery","omniscient"]},thinking:bool,throughEventSequence:integer,throughCursor:integer,publicationCutoff:text,availableCharacterAssets:strings,sourceHash:hash,projectionVersion:{const:1},catalogVersion:{enum:[1,2,3]},legacyPassThoughts:{const:true}},["gameId","gameKind","audience","thinking","throughEventSequence","throughCursor","publicationCutoff","availableCharacterAssets","sourceHash"]),
-  object({gameId:id,gameKind:{const:"influence"},audience:{const:"public"},projectionVersion:{enum:[3,4,5,6,7,8,9,10]},throughEventSequence:integer,throughTurnSequence:{anyOf:[integer,{type:"null"}]},transcriptPrefix:object({maxId:integer,maxEntrySequence:integer}),acceptedCutoff:text,acceptedSourceHash:hash,publicationCutoff:text,sourceHash:hash,mediaReferences:object({portraits:{type:"object",additionalProperties:text},fullBodies:{type:"object",additionalProperties:text},fullBodyHeads:{type:"object",additionalProperties:rectangle},sceneIds:strings})}),
+  object({gameId:id,gameKind:{const:"werewolf"},audience:{enum:["mystery","omniscient"]},thinking:bool,throughEventSequence:integer,throughCursor:integer,publicationCutoff:text,availableCharacterAssets:strings,sourceHash:hash,projectionVersion:{enum:[1,2]},catalogVersion:{enum:[1,2,3]},legacyPassThoughts:{const:true}},["gameId","gameKind","audience","thinking","throughEventSequence","throughCursor","publicationCutoff","availableCharacterAssets","sourceHash"]),
+  object({gameId:id,gameKind:{const:"influence"},audience:{const:"public"},projectionVersion:{enum:[3,4,5,6,7,8,9,10,11]},throughEventSequence:integer,throughTurnSequence:{anyOf:[integer,{type:"null"}]},transcriptPrefix:object({maxId:integer,maxEntrySequence:integer}),acceptedCutoff:text,acceptedSourceHash:hash,publicationCutoff:text,sourceHash:hash,mediaReferences:object({portraits:{type:"object",additionalProperties:text},fullBodies:{type:"object",additionalProperties:text},fullBodyHeads:{type:"object",additionalProperties:rectangle},sceneIds:strings})}),
 ]};
 const policy={oneOf:[object({mode:{enum:["all","none"]}}),object({mode:{const:"any"},labels:{type:"array",uniqueItems:true,maxItems:4,items:{enum:Object.keys(PRODUCTION_LABELS)}}})]};
-export const recipeSchema=object({mode:{const:"recipe"},thinking:bool,base:{enum:["full","empty"]},policies:object(Object.fromEntries(PRODUCTION_MOMENT_KINDS.map(kind=>[kind,policy])),[])});
+const chapterScope=object({unit:{enum:["round","day"]},index:{type:"integer",minimum:0,maximum:100000},phase:{type:"string",minLength:1,maxLength:128},roomId:{type:"string",minLength:1,maxLength:128},huddleSessionId:{type:"string",minLength:1,maxLength:128}},["unit","index"]);
+export const recipeSchema=object({
+  mode:{const:"recipe"},
+  thinking:bool,
+  base:{enum:["full","empty"]},
+  policies:object(Object.fromEntries(PRODUCTION_MOMENT_KINDS.map(kind=>[kind,policy])),[]),
+  scopes:{type:"array",maxItems:1000,items:chapterScope},
+  includeIds:{type:"array",maxItems:50000,uniqueItems:true,items:id},
+  excludeIds:{type:"array",maxItems:50000,uniqueItems:true,items:id},
+  excludeLabels:{type:"array",maxItems:Object.keys(PRODUCTION_LABELS).length,uniqueItems:true,items:{enum:Object.keys(PRODUCTION_LABELS)}},
+},["mode","thinking","base","policies"]);
 const common={gameIdOrSlug:id,audience,thinking:bool,snapshot:snapshotSchema};
 const paging={cursor:{type:"string",minLength:1,maxLength:4096},limit:{type:"integer",minimum:1,maximum:100}};
 export const editorialInputSchemas={

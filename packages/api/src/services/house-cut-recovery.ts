@@ -2,7 +2,7 @@ import Ajv from "ajv";
 import { and, eq, or } from "drizzle-orm";
 import { cutTrialSpend, newCutTrialJournal } from "@influence/engine/house-cuts/trial";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { userHasAnyRole } from "../db/rbac.js";
+import { getPermissionsForUser } from "../db/rbac.js";
 import { HouseInspectionError } from "./house-game-access.js";
 import { isViewerGame } from "./game-visibility.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
@@ -20,7 +20,8 @@ export function assertCutRecoveryInput(value: unknown): asserts value is CutReco
   if (!validate(value)) throw new HouseInspectionError("invalid_input", "Invalid Cuts recovery request");
 }
 async function authorize(db: DrizzleDB, userId: string) {
-  if (!await userHasAnyRole(db, userId, ["admin", "sysop"])) throw new HouseInspectionError("not_accessible", "Cuts diagnostics and recovery require an operator");
+  const { roles } = await getPermissionsForUser(db, userId);
+  if (!roles.includes("producer")) throw new HouseInspectionError("not_accessible", "Cuts diagnostics and recovery require the producer role");
 }
 export async function readCutDiagnostics(db: DrizzleDB, gameIdOrSlug: string, userId: string) {
   await authorize(db, userId);

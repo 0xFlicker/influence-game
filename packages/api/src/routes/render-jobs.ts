@@ -53,7 +53,7 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   app.use("/api/admin/renders/*",requireAuth(db),async(c,next)=> {
     c.header("Cache-Control","private, no-store");
     const {roles}=await getPermissionsForUser(db,c.get("user").id);
-    if(!roles.some(r=>r==="producer"||r==="sysop")) return c.json({error:"Producer or Sysop role required"},403);
+    if(!roles.includes("producer")) return c.json({error:"Producer role required"},403);
     await next();
   });
   app.get("/api/admin/renders/jobs",async c=> {
@@ -86,7 +86,9 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     return c.json(await claimRenderJob(db,c.req.param("id"),String(body.workerId),String(body.rendererDigest),String(body.executionId)));
   });
   app.get("/api/internal/renders/:id/media",async c=> {
-    const row=await renderJob(db,c.req.param("id")),input=await readJson(row.input);
+    const row=await renderJob(db,c.req.param("id"));
+    if(!row.input)throw new RenderJobError("Render media lease is not active");
+    const input=await readJson(row.input);
     if(input.workload==="trailer") {
       if(!["rendering","uploading"].includes(row.state)||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
       const media=await readTrailerRenderMedia(db,row.gameId,row.sourceRenderVersion,c.req.query("path")??"");
@@ -117,7 +119,9 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     const b=await c.req.json();await failRenderJob(db,c.req.param("id"),String(b.leaseToken));return c.json({ok:true});
   });
   app.post("/api/internal/renders/:id/trailer/:operation",async c=> {
-    const row=await renderJob(db,c.req.param("id")),input=await readJson(row.input),operation=c.req.param("operation");
+    const row=await renderJob(db,c.req.param("id"));
+    if(!row.input)throw new RenderJobError("Trailer execution is not active");
+    const input=await readJson(row.input),operation=c.req.param("operation");
     if(input.workload!=="trailer"||!["rendering","uploading"].includes(row.state)||!row.leaseExpiresAt||row.leaseExpiresAt<new Date().toISOString()
       || !["heartbeat","progress","upload-targets","finalize","failure"].includes(operation)) throw new RenderJobError("Trailer execution is not active");
     const response=await trailers.request(new URL(`/api/internal/postgame-media/${encodeURIComponent(input.gameId)}/${operation}`,c.req.url),{

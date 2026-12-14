@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { stockVoiceById, type VoiceAssignment } from "@influence/engine/voice-catalog";
 import { useAdminSession } from "../admin-session";
+import { StudioSelect } from "./studio-select";
 import styles from "./workspace.module.css";
 
 type GeminiDeliveryMode = "flex" | "batch" | "flex_fallback" | "standard";
@@ -51,6 +52,7 @@ export function AudioGenerationPanel({ root }: { root: string }) {
     queryKey: ["admin", session.scope, `${root}/audio`],
     queryFn: ({ signal }) => session.read<Preview>(`${root}/audio`, signal),
     refetchInterval: query => query.state.data?.tracks.some(track => ["queued", "running"].includes(track.status)) ? 3000 : false,
+    refetchIntervalInBackground: false,
   });
 
   async function generate(trackId?: string) {
@@ -102,21 +104,16 @@ export function AudioGenerationPanel({ root }: { root: string }) {
       </p>
       <p>Voices freeze when generation starts. Existing clips are kept when retrying.</p>
       {showModeSelector && (
-        <label className={styles.settingField}>
-          Gemini TTS mode
-          <select
-            aria-label="Gemini TTS delivery mode"
-            value={deliveryMode}
-            disabled={busy}
-            onChange={(event) => setDeliveryMode(event.target.value as GeminiDeliveryMode)}
-          >
-            {(Object.keys(GEMINI_MODE_LABELS) as GeminiDeliveryMode[]).map((mode) => (
-              <option key={mode} value={mode}>
-                {GEMINI_MODE_LABELS[mode]}
-              </option>
-            ))}
-          </select>
-        </label>
+        <StudioSelect
+          label="Gemini TTS delivery mode"
+          value={deliveryMode}
+          disabled={busy}
+          onChange={(value) => setDeliveryMode(value as GeminiDeliveryMode)}
+          options={(Object.keys(GEMINI_MODE_LABELS) as GeminiDeliveryMode[]).map((mode) => ({
+            value: mode,
+            label: GEMINI_MODE_LABELS[mode],
+          }))}
+        />
       )}
       {data.tracks.length ? data.tracks.map(track => (
         <div key={track.id} className={styles.audioPanel}>

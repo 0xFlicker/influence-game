@@ -16,10 +16,11 @@ import { readWerewolfProductionThinking } from "./werewolf-thinking.js";
 import { readWerewolfVisualPause } from "./werewolf-visual-policy.js";
 import { sha256StableJson } from "./stable-hash.js";
 import type { VisualTransaction } from "./visual-execution-boundary.js";
+import { BoundedLruCache, type BoundedLruStats } from "./production-snapshot-cache.js";
 
 export interface WerewolfProductionSnapshot {
-  /** First explicitly versioned source contract. Absent only on historical descriptors. */
-  projectionVersion?: 1;
+  /** Explicitly versioned source contract (1: pre-chapter, 2: canonical chapters). Absent only on historical descriptors. */
+  projectionVersion?: 1 | 2;
   /** Visual refresh retains the verified historical moment contract. */
   catalogVersion?: 1 | 2 | 3;
   legacyPassThoughts?: true;
@@ -34,6 +35,28 @@ export interface WerewolfProductionSnapshot {
   sourceHash: string;
 }
 
+interface CachedWerewolfSnapshot {
+  value: Awaited<ReturnType<typeof buildWerewolfProductionSourceSnapshotUncached>>;
+  playerIds: ReadonlySet<string>;
+  transparentUrls: Readonly<Record<string, string | null>>;
+  artifactContentHashes: Readonly<Record<string, string>>;
+}
+
+const werewolfSnapshotCache = new BoundedLruCache<CachedWerewolfSnapshot>(64, 5 * 60_000);
+
+function werewolfSnapshotCacheKey(gameId: string, audience: WerewolfAudience, thinking: boolean, snapshot: WerewolfProductionSnapshot): string {
+  return JSON.stringify([gameId, audience, thinking, sha256StableJson(snapshot)]);
+}
+
+export function invalidateWerewolfProductionSnapshotCache(gameId?: string): void {
+  if (gameId === undefined) werewolfSnapshotCache.clear();
+  else werewolfSnapshotCache.invalidateGame(gameId);
+}
+
+export function getWerewolfProductionSnapshotCacheStats(): BoundedLruStats {
+  return werewolfSnapshotCache.stats();
+}
+
 export interface WerewolfProductionSourceOptions {
   audience: WerewolfAudience;
   thinking: boolean;
@@ -45,16 +68,17 @@ export function decodeWerewolfProductionSnapshot(value: unknown): WerewolfProduc
   if (!value || typeof value !== "object" || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new WerewolfGameError("Invalid production source snapshot");
   const snapshot = value as Record<string, unknown>;
   const keys = ["gameId", "gameKind", "audience", "thinking", "throughEventSequence", "throughCursor", "publicationCutoff", "availableCharacterAssets", "sourceHash"];
+  const validProjectionVersion = snapshot.projectionVersion === 1 || snapshot.projectionVersion === 2;
   if (Object.keys(snapshot).some(key => !["projectionVersion","catalogVersion","legacyPassThoughts"].includes(key) && !keys.includes(key)) || keys.some(key => !Object.hasOwn(snapshot,key))
-    || Object.hasOwn(snapshot,"projectionVersion") && snapshot.projectionVersion !== 1
-    || Object.hasOwn(snapshot,"catalogVersion") && (snapshot.projectionVersion !== 1 || ![1,2,3].includes(Number(snapshot.catalogVersion)) || typeof snapshot.catalogVersion !== "number")
-    || Object.hasOwn(snapshot,"legacyPassThoughts") && (snapshot.projectionVersion !== 1 || snapshot.legacyPassThoughts !== true)
+    || Object.hasOwn(snapshot,"projectionVersion") && !validProjectionVersion
+    || Object.hasOwn(snapshot,"catalogVersion") && (!validProjectionVersion || ![1,2,3].includes(Number(snapshot.catalogVersion)) || typeof snapshot.catalogVersion !== "number")
+    || Object.hasOwn(snapshot,"legacyPassThoughts") && (!validProjectionVersion || snapshot.legacyPassThoughts !== true)
     || typeof snapshot.gameId !== "string" || !snapshot.gameId || snapshot.gameId.length > 200 || snapshot.gameKind !== "werewolf" || (snapshot.audience !== "mystery" && snapshot.audience !== "omniscient") || typeof snapshot.thinking !== "boolean" || (snapshot.audience === "mystery" && snapshot.thinking)
     || typeof snapshot.throughEventSequence !== "number" || !Number.isSafeInteger(snapshot.throughEventSequence) || snapshot.throughEventSequence < 1 || typeof snapshot.throughCursor !== "number" || !Number.isSafeInteger(snapshot.throughCursor) || snapshot.throughCursor < 1
     || typeof snapshot.publicationCutoff !== "string" || !Number.isFinite(Date.parse(snapshot.publicationCutoff)) || new Date(snapshot.publicationCutoff).toISOString() !== snapshot.publicationCutoff
     || Date.parse(snapshot.publicationCutoff) > Date.now() || !Array.isArray(snapshot.availableCharacterAssets) || snapshot.availableCharacterAssets.length > 64 || snapshot.availableCharacterAssets.some(hash => typeof hash !== "string" || !hash || hash.length > 128) || new Set(snapshot.availableCharacterAssets).size !== snapshot.availableCharacterAssets.length
     || typeof snapshot.sourceHash !== "string" || !/^sha256:[a-f0-9]{64}$/.test(snapshot.sourceHash)) throw new WerewolfGameError("Invalid production source snapshot");
-  return { ...(snapshot.projectionVersion === 1 && {projectionVersion:1 as const}), ...(snapshot.catalogVersion !== undefined && {catalogVersion:snapshot.catalogVersion as 1|2|3}), ...(snapshot.legacyPassThoughts === true && {legacyPassThoughts:true as const}), gameId: snapshot.gameId, gameKind: snapshot.gameKind, audience: snapshot.audience, thinking: snapshot.thinking, throughEventSequence: snapshot.throughEventSequence, throughCursor: snapshot.throughCursor, publicationCutoff: snapshot.publicationCutoff, availableCharacterAssets: snapshot.availableCharacterAssets as string[], sourceHash: snapshot.sourceHash };
+  return { ...(validProjectionVersion && {projectionVersion:snapshot.projectionVersion as 1|2}), ...(snapshot.catalogVersion !== undefined && {catalogVersion:snapshot.catalogVersion as 1|2|3}), ...(snapshot.legacyPassThoughts === true && {legacyPassThoughts:true as const}), gameId: snapshot.gameId, gameKind: snapshot.gameKind, audience: snapshot.audience, thinking: snapshot.thinking, throughEventSequence: snapshot.throughEventSequence, throughCursor: snapshot.throughCursor, publicationCutoff: snapshot.publicationCutoff, availableCharacterAssets: snapshot.availableCharacterAssets as string[], sourceHash: snapshot.sourceHash };
 }
 
 function validateOptions(options: WerewolfProductionSourceOptions) {
@@ -72,14 +96,64 @@ function validateOptions(options: WerewolfProductionSourceOptions) {
  * Canonical history is reduced before source paging or editorial selection. */
 export async function buildWerewolfProductionSourceSnapshot(tx: DrizzleDB | VisualTransaction, id: string, options: WerewolfProductionSourceOptions, acceptedLivePrefix = false) {
   validateOptions(options);
+  const supplied = options.snapshot ? decodeWerewolfProductionSnapshot(options.snapshot) : undefined;
+  if (options.refreshVisuals && supplied) {
+    werewolfSnapshotCache.invalidateGame(supplied.gameId);
+  }
+  if (supplied && !options.refreshVisuals && !acceptedLivePrefix) {
+    const [game] = await tx.select().from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
+    if (!game || !isViewerGame({ ...game, hiddenAt: null })) throw new WerewolfGameError("Game not found", 404);
+    if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
+    if (supplied.gameId !== game.id) throw new WerewolfGameError("Production snapshot belongs to another game");
+    if (game.status === "completed") {
+      const cacheKey = werewolfSnapshotCacheKey(game.id, options.audience, options.thinking, supplied);
+      const cached = werewolfSnapshotCache.get(cacheKey);
+      if (cached) {
+        const artifactIds = Object.keys(cached.artifactContentHashes);
+        const [episodeRows, assetRows, artifactRows] = await Promise.all([
+          tx.select({ title: schema.gameEpisodePresentations.title, description: schema.gameEpisodePresentations.description })
+            .from(schema.gameEpisodePresentations).where(eq(schema.gameEpisodePresentations.gameId, game.id)),
+          supplied.availableCharacterAssets.length
+            ? tx.select({ hash: schema.agentContentAssets.hash, transparentUrl: schema.agentContentAssets.transparentUrl })
+                .from(schema.agentContentAssets).where(inArray(schema.agentContentAssets.hash, supplied.availableCharacterAssets))
+            : Promise.resolve([]),
+          artifactIds.length
+            ? tx.select({ id: schema.visualArtifacts.id, contentHash: schema.visualArtifacts.contentHash })
+                .from(schema.visualArtifacts).where(and(eq(schema.visualArtifacts.gameId, game.id), inArray(schema.visualArtifacts.id, artifactIds)))
+            : Promise.resolve([]),
+        ]);
+        const currentTransparent = new Map(assetRows.map(row => [row.hash, row.transparentUrl ?? null]));
+        const currentArtifacts = new Map(artifactRows.map(row => [row.id, row.contentHash]));
+        const transparentUnchanged = supplied.availableCharacterAssets.every(
+          hash => (currentTransparent.get(hash) ?? null) === (cached.transparentUrls[hash] ?? null),
+        );
+        const artifactsUnchanged = artifactRows.length === artifactIds.length
+          && artifactIds.every(artifactId => currentArtifacts.get(artifactId) === cached.artifactContentHashes[artifactId]);
+        if (transparentUnchanged && artifactsUnchanged) {
+          const episode = episodeRows[0];
+          return {
+            ...cached.value,
+            title: episode?.title ?? "Werewolf",
+            description: episode?.description ?? null,
+          };
+        }
+        werewolfSnapshotCache.delete(cacheKey);
+      }
+    }
+  }
+  return buildWerewolfProductionSourceSnapshotUncached(tx, id, options, acceptedLivePrefix);
+}
+
+async function buildWerewolfProductionSourceSnapshotUncached(tx: DrizzleDB | VisualTransaction, id: string, options: WerewolfProductionSourceOptions, acceptedLivePrefix = false) {
   // Validate the old pin before requesting newer published visuals. Narrative
   // source history remains exactly the old accepted boundary.
   const original: { catalog: ProductionCatalog } | null = options.refreshVisuals
-    ? await buildWerewolfProductionSourceSnapshot(tx, id, { ...options, refreshVisuals: false })
+    ? await buildWerewolfProductionSourceSnapshotUncached(tx, id, { ...options, refreshVisuals: false })
     : null;
   const [game] = await tx.select().from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
   if (!game || !isViewerGame({ ...game, hiddenAt: null })) throw new WerewolfGameError("Game not found", 404);
   if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
+  if (options.refreshVisuals) werewolfSnapshotCache.invalidateGame(game.id);
   const pause = game.status === "suspended" ? await readWerewolfVisualPause(tx, game.id) : null;
   if (!acceptedLivePrefix && game.status !== "completed" && !pause && !(game.status === "suspended" && await hasLiveAudioTrack(tx,game.id))) throw new WerewolfGameError("Production preview requires a completed game or a validated visual pause");
   const allEvents = await readWerewolfNarratedEvents(tx, game.id, options.audience);
@@ -115,9 +189,11 @@ export async function buildWerewolfProductionSourceSnapshot(tx: DrizzleDB | Visu
       : Promise.resolve(null),
   ]);
   const availableCharacterAssets = [...new Set(references.flatMap(ref => [ref.bodyHash, ref.portraitHash].filter((hash): hash is string => hash !== null)))].sort();
+  const projectionVersion: 1 | 2 | undefined = !options.snapshot || options.refreshVisuals ? 2 : options.snapshot.projectionVersion;
+  const includeChapters = projectionVersion === 2;
   const provenance = projectWerewolfProductionProvenance(events, options.audience);
   const thoughts = thinkingResult?.entries ?? [];
-  const sourceInput = { gameId: game.id, audience: options.audience, moments: projection.moments, provenance, thoughts, opening: true };
+  const sourceInput = { gameId: game.id, audience: options.audience, moments: projection.moments, provenance, thoughts, opening: true, includeChapters };
   const sources = buildWerewolfProductionSources(sourceInput);
   const assemble = (werewolfCatalogVersion: 1 | 2 | 3, legacyPassThoughts = false) => assembleProductionCatalog({gameId:game.id, gameKind:"werewolf", audience:options.audience,
     sources:legacyPassThoughts ? buildWerewolfProductionSources({...sourceInput,legacyPassThoughts:true}) : sources, werewolfCatalogVersion});
@@ -130,7 +206,6 @@ export async function buildWerewolfProductionSourceSnapshot(tx: DrizzleDB | Visu
     .where(and(eq(schema.visualArtifacts.gameId, game.id), inArray(schema.visualArtifacts.id, artifactIds))) : [];
   artifacts.sort((a, b) => a.id.localeCompare(b.id));
   if (artifacts.length !== artifactIds.length) throw new WerewolfGameError("Published production imagery is unavailable", 409);
-  const projectionVersion = !options.snapshot || options.refreshVisuals ? 1 : options.snapshot.projectionVersion;
   const contract = {...(projectionVersion && {projectionVersion}),
     ...(projectionVersion && (catalogVersion !== 3 || options.snapshot?.catalogVersion !== undefined) && {catalogVersion}),
     ...(projectionVersion && legacyPassThoughts && {legacyPassThoughts:true as const})};
@@ -149,7 +224,26 @@ export async function buildWerewolfProductionSourceSnapshot(tx: DrizzleDB | Visu
   const permittedMedia = new Set<string>();
   for (const moment of projection.moments) for (const assetId of bindWerewolfScene(rows, game.id, options.audience, moment.cursor, publicationCutoff, moment.staging).permitted) permittedMedia.add(assetId);
   const [episode] = await tx.select({ title: schema.gameEpisodePresentations.title, description: schema.gameEpisodePresentations.description }).from(schema.gameEpisodePresentations).where(eq(schema.gameEpisodePresentations.gameId, game.id));
-  return { snapshot, status: game.status, title: episode?.title ?? "Werewolf", description: episode?.description ?? null, window, provenance, thoughts, catalog, permittedMedia };
+  const built = { snapshot, status: game.status, title: episode?.title ?? "Werewolf", description: episode?.description ?? null, window, provenance, thoughts, catalog, permittedMedia };
+  if (game.status === "completed" && !acceptedLivePrefix) {
+    const transparentByHash: Record<string, string | null> = {};
+    for (const hash of availableCharacterAssets) transparentByHash[hash] = null;
+    for (const ref of references) {
+      if (ref.bodyHash && ref.transparentUrl) transparentByHash[ref.bodyHash] = ref.transparentUrl;
+    }
+    const artifactContentHashes = Object.fromEntries(artifacts.map(artifact => [artifact.id, artifact.contentHash]));
+    werewolfSnapshotCache.set(
+      werewolfSnapshotCacheKey(game.id, options.audience, options.thinking, snapshot),
+      {
+        value: built,
+        playerIds: new Set(window.players.map(player => player.id)),
+        transparentUrls: transparentByHash,
+        artifactContentHashes,
+      },
+      game.id,
+    );
+  }
+  return built;
 }
 
 /** Source pages carry no thought copy or scene imagery outside their window. */
@@ -179,11 +273,39 @@ export async function readWerewolfProductionCatalog(tx: DrizzleDB | VisualTransa
   return { snapshot: source.snapshot, catalog: source.catalog };
 }
 
+async function lookupCachedCompletedWerewolfSnapshot(
+  db: Pick<DrizzleDB, "select">,
+  id: string,
+  snapshot: WerewolfProductionSnapshot,
+): Promise<CachedWerewolfSnapshot | null> {
+  const [game] = await db.select({
+    id: schema.games.id,
+    gameKind: schema.games.gameKind,
+    status: schema.games.status,
+    startedAt: schema.games.startedAt,
+    config: schema.games.config,
+  }).from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), or(eq(schema.games.id, id), eq(schema.games.slug, id)))).limit(1);
+  if (!game || !isViewerGame({ ...game, hiddenAt: null })) throw new WerewolfGameError("Game not found", 404);
+  if (!game.startedAt) throw new WerewolfGameError("This game has not started. Open its casting lobby.");
+  if (snapshot.gameId !== game.id) throw new WerewolfGameError("Production snapshot belongs to another game");
+  if (game.status !== "completed") return null;
+  const cached = werewolfSnapshotCache.get(werewolfSnapshotCacheKey(game.id, snapshot.audience, snapshot.thinking, snapshot));
+  return cached ?? null;
+}
+
 /** Exact pinned published imagery. Producer authorization remains route-owned. */
 export async function readWerewolfProductionMedia(db: DrizzleDB, id: string, assetId: string, options: { snapshot: WerewolfProductionSnapshot }) {
+  const snapshot = decodeWerewolfProductionSnapshot(options.snapshot);
+  const cached = await lookupCachedCompletedWerewolfSnapshot(db, id, snapshot);
+  if (cached) {
+    if (!cached.value.permittedMedia.has(assetId)) throw new WerewolfGameError("Image is not available in this production source", 404);
+    const [image] = await loadPayloads(db.select({ bytes: schema.visualArtifacts.image }).from(schema.visualArtifacts)
+      .where(and(eq(schema.visualArtifacts.id, assetId), eq(schema.visualArtifacts.gameId, cached.value.snapshot.gameId))));
+    if (!image) throw new WerewolfGameError("Image not found", 404);
+    return { bytes: new Uint8Array(image.bytes), contentType: "image/png" };
+  }
   return db.transaction(async tx => {
-    const snapshot = options.snapshot;
-    const source = await buildWerewolfProductionSourceSnapshot(tx, id, { audience: snapshot?.audience, thinking: snapshot?.thinking, snapshot });
+    const source = await buildWerewolfProductionSourceSnapshot(tx, id, { audience: snapshot.audience, thinking: snapshot.thinking, snapshot });
     if (!source.permittedMedia.has(assetId)) throw new WerewolfGameError("Image is not available in this production source", 404);
     const [image] = await loadPayloads(tx.select({ bytes: schema.visualArtifacts.image }).from(schema.visualArtifacts).where(and(eq(schema.visualArtifacts.id, assetId), eq(schema.visualArtifacts.gameId, source.snapshot.gameId))));
     if (!image) throw new WerewolfGameError("Image not found", 404);
@@ -193,9 +315,17 @@ export async function readWerewolfProductionMedia(db: DrizzleDB, id: string, ass
 
 /** Verify pinned gameplay and producer access; body bytes use the frozen revision’s transparent derivative. */
 export async function readWerewolfProductionCharacter(db: DrizzleDB, id: string, playerId: string, options: { snapshot: WerewolfProductionSnapshot; image?: "portrait" | "body" }) {
+  const snapshot = decodeWerewolfProductionSnapshot(options.snapshot);
+  const cached = await lookupCachedCompletedWerewolfSnapshot(db, id, snapshot);
+  if (cached) {
+    if (!cached.playerIds.has(playerId)) throw new WerewolfGameError("Character is not available in this production source", 404);
+    const bytes = await readWerewolfCharacter(db, cached.value.snapshot.gameId, playerId, options.image, cached.value.snapshot.availableCharacterAssets);
+    if (!bytes) throw new WerewolfGameError("Frozen character reference unavailable", 404);
+    const contentType = bytes[0] === 0xff ? "image/jpeg" : bytes.toString("ascii", 0, 4) === "RIFF" ? "image/webp" : "image/png";
+    return { bytes: new Uint8Array(bytes), contentType };
+  }
   return db.transaction(async tx => {
-    const snapshot = options.snapshot;
-    const source = await buildWerewolfProductionSourceSnapshot(tx, id, { audience: snapshot?.audience, thinking: snapshot?.thinking, snapshot });
+    const source = await buildWerewolfProductionSourceSnapshot(tx, id, { audience: snapshot.audience, thinking: snapshot.thinking, snapshot });
     if (!source.window.players.some(player => player.id === playerId)) throw new WerewolfGameError("Character is not available in this production source", 404);
     const bytes = await readWerewolfCharacter(tx, source.snapshot.gameId, playerId, options.image, source.snapshot.availableCharacterAssets);
     if (!bytes) throw new WerewolfGameError("Frozen character reference unavailable", 404);

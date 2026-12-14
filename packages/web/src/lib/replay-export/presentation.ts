@@ -1,9 +1,11 @@
+import type { ProductionFrameRange } from "@influence/engine/production-moments/settings";
 import {werewolfPortraitRoom, werewolfBackdrop} from "../../components/games/werewolf/werewolf-room-presentation";
 import {influenceRoomBackground} from "../../app/games/[slug]/components/influence-rooms";
 import type {ExportCue, ExportPicture} from "./cues";
 import {compileTiming, type TimingProfile, type CompiledTiming} from "./timing";
 import {compileAudio, type AudioSchedule} from "./audio";
 import type {CachedAsset} from "./assets";
+import {clampPresentationRange} from "./manifest";
 import {SOLO_READ_START_MS} from "../../app/games/[slug]/components/solo-presentation-timing";
 import {exportContinuedActor} from "./room-continuity";
 import {joinsHouseResult} from "../../app/games/[slug]/components/result-presentation";
@@ -20,6 +22,7 @@ export interface CompiledPresentation {
   cues: ExportCue[];
   timeline: CompiledTiming[];
   audio: AudioSchedule;
+  range?: ProductionFrameRange;
 }
 
 type ThinkingPicture = Extract<ExportPicture, {kind:"thinking"}>;
@@ -48,6 +51,7 @@ export function thinkingPicture(cue: ExportCue, actorId = cue.speech?.speakerId)
   if (!actor) throw new Error(`Thinking actor is absent from source roster: ${actorId}`);
   const backgroundUrl = beat ? influenceRoomBackground(beat,picture.ledger) : undefined;
   return {kind:"thinking",gameKind:"influence",actor:{...actor,persona:actor.persona ?? ""},sourceElapsedMs,backgroundUrl,ballotFraming:Boolean(picture.ledger),
+    ...(beat?.kind === "portrait" && beat.purpose === "Diary" && {diaryFraming:true}),
     ...(beat?.kind === "safety-chain" && beat.cue.kind === "safety_bounce_pointer" && {
       chain:{kind:"safety-chain-thinking" as const,board:beat.cue.before.safetyBounce!,actorId,round:beat.cue.round,
         roster:beat.roster.map(player => ({id:player.id,name:player.name,persona:player.persona,personaKey:player.personaKey,
@@ -81,6 +85,7 @@ export function compilePresentation(input: {
   assets: Record<string, CachedAsset>;
   music: boolean;
   volume?: number;
+  range?: ProductionFrameRange;
 }): CompiledPresentation {
   const byId = new Map(input.source.map((moment,sourceOrder) => [moment.id,{moment,sourceOrder}]));
   if (byId.size !== input.source.length) throw new Error("Duplicate presentation moment");
@@ -147,8 +152,12 @@ export function compilePresentation(input: {
     return {id:moment.id,startFrame:timing.startFrame,contentFrame,endFrame:timeline[segmentOffset-1]!.endFrame,
       sourceOrder};
   });
+  const range = input.range !== undefined
+    ? clampPresentationRange(Math.ceil((audio.durationMs * input.fps) / 1000), input.range)
+    : undefined;
   return {momentIds:ordered.map(({moment}) => moment.id),moments,cues,timeline,audio,
-    ...(Object.keys(joinedResults).length > 0 && {joinedResults})};
+    ...(Object.keys(joinedResults).length > 0 && {joinedResults}),
+    ...(range !== undefined && {range})};
 }
 
 /** Navigation survives an edit without storing a mutable array position. */

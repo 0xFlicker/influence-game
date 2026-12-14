@@ -1,4 +1,5 @@
 import Ajv from "ajv";
+import {RENDER_JOB_STATES} from "@influence/engine/render-job";
 import {getPermissionsForUser} from "../db/rbac";
 import type {DrizzleDB} from "../db";
 import {renderJob,renderJobView} from "../services/render-jobs";
@@ -6,7 +7,7 @@ import {renderDownload} from "../services/render-object-storage";
 const object=(properties:Record<string,unknown>)=>({type:"object",additionalProperties:false,properties,required:Object.keys(properties)});
 const text={type:"string"},nullable=(v:unknown)=>({anyOf:[v,{type:"null"}]}),integer={type:"integer",minimum:0};
 const error=object({status:{const:"unavailable"},message:text});
-const job=object({id:text,executionId:text,gameId:text,workload:{enum:["trailer","studio-export"]},state:{enum:["uploading_inputs","queued","rendering","uploading","verifying","succeeded","failed","cancelled"]},
+const job=object({id:text,executionId:text,gameId:text,workload:{enum:["trailer","studio-export"]},state:{enum:[...RENDER_JOB_STATES]},
   progress:integer,attempt:integer,rendererDigest:text,failure:nullable(text),createdAt:text,updatedAt:text,
   output:nullable(object({sha256:nullable(text),byteLength:nullable(integer)}))});
 export const renderReadTools=["get_production_render","get_production_render_download"] as const;
@@ -21,7 +22,7 @@ export async function readProductionRender(db:DrizzleDB,userId:string,name:typeo
   let result:Record<string,unknown>;
   try {
     if(!input(args))throw new Error("Invalid render arguments");
-    if(!(await getPermissionsForUser(db,userId)).roles.some(role=>role==="producer"||role==="sysop"))throw new Error("Current producer access required");
+    if(!(await getPermissionsForUser(db,userId)).roles.includes("producer"))throw new Error("Current producer access required");
     const row=await renderJob(db,(args as {jobId:string}).jobId);
     if(name==="get_production_render")result={status:"ok",job:renderJobView(row)};
     else {

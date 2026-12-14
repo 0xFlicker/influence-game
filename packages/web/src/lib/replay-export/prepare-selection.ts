@@ -8,7 +8,7 @@ import {ReplayAssets,sha256,snapshotStageArt} from "./assets";
 import {attachGeneratedAudio,recordingIdentity} from "./generated-audio";
 import {compilePresentation,type PresentationMoment} from "./presentation";
 import {rendererProvenance} from "./provenance";
-import {validateManifest,type ReplayManifest} from "./manifest";
+import {clampPresentationRange,validateManifest,type ReplayManifest} from "./manifest";
 
 /** The assigned worker uses the same source binder, audio validation and compiler as local export. */
 export async function prepareSelectedReplay(input:Extract<RenderInput,{preparation:unknown}>["preparation"],directory:string,webRoot:string,api:URL,signal:AbortSignal,fetcher:typeof fetch) {
@@ -35,20 +35,21 @@ export async function prepareSelectedReplay(input:Extract<RenderInput,{preparati
     if(asset.sha256!==recording.sha256||asset.mediaType!=="audio"||!asset.durationMs||Math.abs(asset.durationMs-recording.durationMs)>50)throw new Error("Imported recording failed integrity validation");
     moment.segments=moment.segments.map(c=>c===cue?{...c,timing:{...c.timing,recording:{assetId:key,durationMs:recording.durationMs}},...(recording.alignment?{alignment:recording.alignment}:{})}:c);
   }
-  const {width,height,fps,profile,music,volume,reducedMotion}=descriptor.settings;
+  const {width,height,fps,profile,music,volume,reducedMotion,range}=descriptor.settings;
   const frozen:PresentationMoment[]=[];
   for(const moment of selectedMoments) {
     const segments=[];for(const cue of moment.segments)segments.push(await assets.freeze({...cue,music:music?cue.music:null}));
     frozen.push({...moment,segments});
   }
   const byId=new Map(frozen.map(m=>[m.id,m]));
-  const compiled=compilePresentation({source:moments.map(m=>byId.get(m.id)??{id:m.id,segments:[]}),selectedIds,profile,fps,assets:assets.table,music,volume});
+  const compiled=compilePresentation({source:moments.map(m=>byId.get(m.id)??{id:m.id,segments:[]}),selectedIds,profile,fps,assets:assets.table,music,volume,range});
   const game=source.kind==="werewolf"?{id:source.windows[0]!.gameId,slug:source.windows[0]!.slug,kind:source.kind,audience:source.windows[0]!.audience}
     :{id:source.game.id,slug:source.game.slug,kind:source.kind};
+  const totalFrames=Math.ceil(compiled.audio.durationMs*fps/1000);
   const manifest:ReplayManifest={schema:"house.replay-export",version:2,game,width,height,fps,reducedMotion,profile,
     thinking:compiled.cues.some(c=>c.picture.kind==="thinking"),cues:compiled.cues,timeline:compiled.timeline,audio:compiled.audio,assets:assets.table,
     staticFiles:await snapshotStageArt(join(webRoot,"public"),directory),boundary:{sourceHash:loaded.snapshot.sourceHash,selectionHash:descriptor.hash,
       eventSequence:loaded.snapshot.throughEventSequence,...(loaded.snapshot.throughCursor!==undefined?{cursor:loaded.snapshot.throughCursor}:{})},
-    range:{fromFrame:0,untilFrame:Math.ceil(compiled.audio.durationMs*fps/1000)},...await rendererProvenance(join(webRoot,"../.."))};
+    range:compiled.range??clampPresentationRange(totalFrames,range),...await rendererProvenance(join(webRoot,"../.."))};
   validateManifest(manifest);signal.throwIfAborted();await writeFile(join(directory,"manifest.json"),JSON.stringify(manifest));return manifest;
 }

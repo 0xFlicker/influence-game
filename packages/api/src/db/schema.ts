@@ -2838,6 +2838,13 @@ export const gameCostAccountingAuditEvents = pgTable("game_cost_accounting_audit
 // Postgame Media (durable House Highlights render state)
 // ---------------------------------------------------------------------------
 
+export interface RenderPrepareInput {
+  version: 1;
+  descriptor: import("@influence/engine/production-moments/export").ProductionExportDescriptor;
+  files: import("@influence/engine/render-job").RenderFile[];
+  requestHash: string;
+}
+
 export const renderJobs = pgTable("render_jobs", {
   id: uuid("id").primaryKey().defaultRandom(),
   gameId: text("game_id").notNull().references(() => games.id),
@@ -2847,9 +2854,10 @@ export const renderJobs = pgTable("render_jobs", {
   executionId: uuid("execution_id").notNull().defaultRandom(),
   workload: text("workload").notNull().$type<"trailer" | "studio-export">(),
   sourceRenderVersion: integer("source_render_version"),
-  input: payloadColumn("input_object", "json-gzip").notNull().$type<StoredPayload<import("@influence/engine/render-job").RenderInput>>(),
+  input: payloadColumn("input_object", "json-gzip").$type<StoredPayload<import("@influence/engine/render-job").RenderInput>>(),
+  prepareInput: payloadColumn("prepare_input_object", "json-gzip").$type<StoredPayload<RenderPrepareInput>>(),
   receipt: payloadColumn("receipt_object", "json-gzip").$type<StoredPayload<Record<string,unknown>>>(),
-  state: text("state").notNull().default("uploading_inputs"),
+  state: text("state").notNull().default("uploading_inputs").$type<import("@influence/engine/render-job").RenderJobState>(),
   rendererDigest: text("renderer_digest").notNull(),
   attempt: integer("attempt").notNull().default(0),
   leaseHash: text("lease_hash"),
@@ -2866,9 +2874,10 @@ export const renderJobs = pgTable("render_jobs", {
 }, t => [unique("render_jobs_request_idx").on(t.requestedBy,t.requestKey).nullsNotDistinct(),
   uniqueIndex("render_jobs_trailer_version_idx").on(t.gameId,t.sourceRenderVersion).where(sql`${t.workload}='trailer'`),
   index("render_jobs_state_idx").on(t.state,t.createdAt),
-  ...payloadChecks("render_jobs", {input:[t.input,"json-gzip"],receipt:[t.receipt,"json-gzip"]}),
+  ...payloadChecks("render_jobs", {input:[t.input,"json-gzip"],prepareInput:[t.prepareInput,"json-gzip"],receipt:[t.receipt,"json-gzip"]}),
   check("render_jobs_workload_check",sql`${t.workload} IN ('trailer','studio-export')`),
-  check("render_jobs_state_check",sql`${t.state} IN ('uploading_inputs','queued','rendering','uploading','verifying','succeeded','failed','cancelled')`),
+  check("render_jobs_state_check",sql`${t.state} IN ('preparing','uploading_inputs','queued','rendering','uploading','verifying','succeeded','failed','cancelled')`),
+  check("render_jobs_input_state_check",sql`(${t.state} IN ('preparing','failed','cancelled') OR ${t.input} IS NOT NULL) AND (${t.state} <> 'preparing' OR ${t.prepareInput} IS NOT NULL)`),
 ]);
 
 export const gamePostgameMedia = pgTable("game_postgame_media", {

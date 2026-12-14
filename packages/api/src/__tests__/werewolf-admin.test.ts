@@ -318,7 +318,7 @@ test("summary and activity share live access while operations retain narrower gr
     expect(summary.status).toBe(200);
     const detail = await summary.json() as {id:string; capabilities:{visibility:boolean;stop:boolean;production:boolean};snapshot:Record<string,unknown>};
     expect(detail.id).toBe(g.id); expect(detail.capabilities.visibility).toBe(false); expect(detail.capabilities.stop).toBe(false);
-    expect(detail.capabilities.production).toBe(headers !== viewer);
+    expect(detail.capabilities.production).toBe(headers === producer);
     expect(Object.keys(detail.snapshot).sort()).toEqual(["cursor","day","outcome","phase","players","rulesVersion"]);
     const activity = await app.request(`/api/admin/werewolf/${g.id}/activity`, {headers});
     expect(activity.status).toBe(200); expect(activity.headers.get("cache-control")).toBe("private, no-store");

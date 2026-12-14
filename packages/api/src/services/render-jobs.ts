@@ -4,12 +4,13 @@ import { decodeRenderInput, type RenderInput } from "@influence/engine/render-jo
 import { stableProductionJson } from "@influence/engine/production-moments/export";
 import {renderExecutionConfig,isLocalRenderExecution,studioRenderEnabled,renderWorkerDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import { schema, type DrizzleDB } from "../db/index.js";
+import type { RenderPrepareInput } from "../db/schema.js";
 import { readJson, storeJson } from "./payload-storage.js";
 import { renderDownload, renderUpload, verifyRenderObject,RenderObjectIntegrityError } from "./render-object-storage.js";
 import { claimPostgameMedia } from "./postgame-media-worker.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { postgameMediaPublicArtifactLocations, postgameMediaPublicStorageIdentity } from "./postgame-media-uploads.js";
-import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { configuredAsyncJobsQueueUrl, fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
 type JobDB=Pick<DrizzleDB,"select"|"insert"|"update">;
 
@@ -66,9 +67,43 @@ export async function createRenderJob(db:JobDB,args:{gameId:string;userId:string
   if(row) return row;
   return createRenderJob(db,args);
 }
+export async function createPreparingRenderJob(
+  db: JobDB,
+  args: { gameId: string; userId: string | null; requestKey: string; prepareInput: RenderPrepareInput; rendererDigest: string },
+) {
+  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(args.requestKey) || !/^sha256:[a-f0-9]{64}$/.test(args.rendererDigest)) {
+    throw new RenderJobError("Invalid render request identity", 400);
+  }
+  const [game] = await db.select({ id: schema.games.id }).from(schema.games).where(and(eq(schema.games.id, args.gameId), ordinaryGameFilter()));
+  if (!game) throw new RenderJobError("Render game not found", 404);
+  const requestHash = hash(stableProductionJson({ gameId: args.gameId, input: { requestHash: args.prepareInput.requestHash }, rendererDigest: args.rendererDigest }));
+  const existing = await db.select().from(schema.renderJobs).where(and(
+    args.userId === null ? isNull(schema.renderJobs.requestedBy) : eq(schema.renderJobs.requestedBy, args.userId),
+    eq(schema.renderJobs.requestKey, args.requestKey),
+  ));
+  if (existing[0]) {
+    if (existing[0].requestHash !== requestHash) throw new RenderJobError("Idempotency key already used for a different render");
+    return existing[0];
+  }
+  const storedPrepare = await storeJson(args.prepareInput);
+  const [row] = await db.insert(schema.renderJobs).values({
+    gameId: args.gameId,
+    requestedBy: args.userId,
+    requestKey: args.requestKey,
+    requestHash,
+    workload: "studio-export",
+    sourceRenderVersion: null,
+    input: null,
+    prepareInput: storedPrepare,
+    state: "preparing",
+    rendererDigest: args.rendererDigest,
+  }).onConflictDoNothing({ target: [schema.renderJobs.requestedBy, schema.renderJobs.requestKey] }).returning();
+  if (row) return row;
+  return createPreparingRenderJob(db, args);
+}
 export async function inputTargets(db:DrizzleDB,id:string) {
   const row=await renderJob(db,id);
-  if(row.state!=="uploading_inputs") throw new RenderJobError("Inputs are already sealed");
+  if(row.state!=="uploading_inputs" || !row.input) throw new RenderJobError("Inputs are already sealed");
   const input=await readJson(row.input);
   if(input.workload!=="studio-export") return [];
   return Promise.all(input.files.map(async file=>({...file,...await renderUpload(inputKey(id,file.path),file.byteLength,file.sha256)})));
@@ -76,6 +111,7 @@ export async function inputTargets(db:DrizzleDB,id:string) {
 export async function queueRenderJob(db:DrizzleDB,id:string) {
   const row=await renderJob(db,id);
   if(row.state!=="uploading_inputs") return renderJobView(row);
+  if(!row.input) throw new RenderJobError("Render input is not prepared");
   const input=await readJson(row.input);
   if(input.workload==="studio-export") for(const file of input.files) await verifyRenderObject(inputKey(id,file.path),file);
   // This durable queued row is also the submission outbox. Adapter admission is
@@ -91,6 +127,7 @@ export async function claimRenderJob(db:DrizzleDB,id:string,workerId:string,rend
     attempt:sql`${schema.renderJobs.attempt}+1`,updatedAt:time()}).where(and(eq(schema.renderJobs.id,id),ordinaryRenderFilter(db),
     eq(schema.renderJobs.state,"queued"),eq(schema.renderJobs.executionId,executionId),eq(schema.renderJobs.rendererDigest,rendererDigest))).returning();
   if(!row) throw new RenderJobError("Execution is not claimable");
+  if(!row.input) throw new RenderJobError("Render input is not prepared");
   const input:RenderInput=await readJson(row.input);
   const trailer=input.workload==="trailer" ? await claimPostgameMedia(db,workerId,new Date(),input) : null;
   if(input.workload==="trailer" && !trailer) {
@@ -204,6 +241,23 @@ export async function retryRenderJob(db:DrizzleDB,id:string,executionId:string,e
   if(row.executionId!==executionId)return renderJobView(row);
   if(!studioRenderEnabled(execution))throw new RenderJobError("Cloud exports are not selected for this environment");
   if(row.rendererDigest!==renderWorkerDigest(execution))throw new RenderJobError("Pinned renderer is unavailable; prepare a new export");
+  if(!row.input) {
+    if(!row.prepareInput)throw new RenderJobError("Frozen input files are unavailable; prepare a new render order");
+    const [retried]=await db.update(schema.renderJobs).set({state:"preparing",executionId:crypto.randomUUID(),batchId:null,workerId:null,
+      leaseHash:null,leaseExpiresAt:null,progress:0,failure:null,outputKey:null,outputHash:null,outputBytes:null,receipt:null,updatedAt:time()})
+      .where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.executionId,executionId),sql`${schema.renderJobs.state} IN ('failed','cancelled')`)).returning();
+    if(!retried) {
+      const current=await renderJob(db,id);if(current.executionId!==executionId)return renderJobView(current);
+      throw new RenderJobError("Only failed or cancelled exports can be retried");
+    }
+    if(configuredAsyncJobsQueueUrl()) {
+      fireAndForgetAsyncJob("render_prepare",retried.id);
+      return renderJobView(retried);
+    }
+    const {prepareRenderOrderJob}=await import("./production-render-order.js");
+    await prepareRenderOrderJob(db,retried.id);
+    return renderJobView(await renderJob(db,retried.id));
+  }
   const input=await readJson(row.input);
   if(input.workload==="studio-export")try {
     for(const file of input.files)await verifyRenderObject(inputKey(id,file.path),file);

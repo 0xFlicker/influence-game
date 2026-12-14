@@ -9,16 +9,30 @@ test("Studio matching preserves browser chords, composition and character prefer
   expect(matchStudioShortcut(key("M"),true)?.id).toBe("mute");
   expect(matchStudioShortcut(key("?",{shiftKey:true}),true)?.id).toBe("help");
   expect(matchStudioShortcut(key("?"),true)?.id).toBe("help");
-  for (const character of ["m","f","1","2","/","t","r","e","?","[","]"]) expect(matchStudioShortcut(key(character),false)).toBeUndefined();
+  expect(matchStudioShortcut(key("i"),true)?.id).toBe("markIn");
+  expect(matchStudioShortcut(key("I"),true)?.id).toBe("markIn");
+  expect(matchStudioShortcut(key("o"),true)?.id).toBe("markOut");
+  expect(matchStudioShortcut(key("O"),true)?.id).toBe("markOut");
+  expect(matchStudioShortcut(key("x"),true)?.id).toBe("toggleExclude");
+  expect(matchStudioShortcut(key("X"),true)?.id).toBe("toggleExclude");
+  expect(matchStudioShortcut(key("q"),true)?.id).toBe("tasks");
+  expect(matchStudioShortcut(key("{",{shiftKey:true}),true)?.id).toBe("previousChapter");
+  expect(matchStudioShortcut(key("}",{shiftKey:true}),true)?.id).toBe("nextChapter");
+  for (const character of ["m","f","1","2","/","t","r","e","?","[","]","i","o","x","q","{","}"]) expect(matchStudioShortcut(key(character),false)).toBeUndefined();
   expect(matchStudioShortcut(key(" "),false)?.id).toBe("play");
   expect(matchStudioShortcut(key("ArrowRight",{shiftKey:true}),false)?.id).toBe("nextSecond");
-  for (const patch of [{metaKey:true},{ctrlKey:true},{altKey:true},{isComposing:true},{defaultPrevented:true},{shiftKey:true}]) expect(matchStudioShortcut(key("f",patch),true)).toBeUndefined();
+  for (const patch of [{metaKey:true},{ctrlKey:true},{altKey:true},{isComposing:true},{defaultPrevented:true},{shiftKey:true}]) {
+    expect(matchStudioShortcut(key("f",patch),true)).toBeUndefined();
+    expect(matchStudioShortcut(key("i",patch),true)).toBeUndefined();
+    expect(matchStudioShortcut(key("o",patch),true)).toBeUndefined();
+    expect(matchStudioShortcut(key("x",patch),true)).toBeUndefined();
+  }
   expect(matchStudioShortcut(key("e",{},true),true)).toBeUndefined();
   expect(matchStudioShortcut(key("Escape"),true)).toBeUndefined();
 });
 test("only frame and second commands repeat; Save uses the platform chord once",()=>{
   for (const name of ["ArrowLeft","ArrowRight"]) for (const shiftKey of [true,false]) expect(matchStudioShortcut(key(name,{repeat:true,shiftKey}),true)).toBeDefined();
-  for (const name of [" ","m","f","1","2","/","t","r","e","?","[","]","Home","End"]) expect(matchStudioShortcut(key(name,{repeat:true}),true)).toBeUndefined();
+  for (const name of [" ","m","f","1","2","/","t","r","e","?","[","]","i","o","x","q","{","}","Home","End"]) expect(matchStudioShortcut(key(name,{repeat:true}),true)).toBeUndefined();
   expect(studioSaveChord(key("Enter",{metaKey:true}),true)).toBe(true);
   expect(studioSaveChord(key("Enter",{ctrlKey:true}),false)).toBe(true);
   expect(studioSaveChord(key("Enter",{ctrlKey:true}),true)).toBe(false);

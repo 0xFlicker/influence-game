@@ -25,6 +25,7 @@ import {
 } from "../lib/replay-export/assets";
 import { attachSpeech } from "../lib/replay-export/speech";
 import {
+  clampPresentationRange,
   validateManifest,
   type ReplayManifest,
 } from "../lib/replay-export/manifest";
@@ -55,6 +56,8 @@ const options = {
   "reduced-motion": { type: "boolean" },
   "from-cue": { type: "string" },
   "until-cue": { type: "string" },
+  "from-frame": { type: "string" },
+  "until-frame": { type: "string" },
 } as const;
 async function main() {
   const { values: args, positionals } = parseArgs({
@@ -78,11 +81,12 @@ Usage: bun run replay:export -- <slug> --output <file.mp4> [options]
 --music on|off           Default on; --volume 0..1 (default 0.3)
 --width N --height N --fps N   Default 1920x1080 at 30fps
 --reduced-motion        Explicit output motion preference
---from-cue KEY --until-cue KEY  Inclusive/exclusive range
+--from-cue KEY --until-cue KEY  Inclusive/exclusive cue range
+--from-frame N --until-frame N  Inclusive/exclusive frame range (clamped to timeline)
 --inspect               Prepare the sibling .bundle and print cue IDs
 --cloud --request-key KEY  Upload a selected bundle and order a cloud render
 --overwrite             Replace output; with a slug, freshly prepare its bundle too
-Production reads reuse a cached Producer/Sysop session; browser sign-in opens when needed.
+Production reads reuse a cached Producer session; browser sign-in opens when needed.
 INFLUENCE_API_SESSION_TOKEN supplies an explicit session for unattended local tooling.
 Run these commands from the influence-game repository root.
 Paths are relative to the invoking directory. --bundle uses frozen settings.
@@ -91,8 +95,21 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
   }
   if (!args.output || !args.output.endsWith(".mp4"))
     throw new Error("--output requires an .mp4 path");
-  if(args.cloud && (!args.selection || !args["request-key"] || args.inspect || args["from-cue"] || args["until-cue"]))
-    throw new Error("Cloud rendering requires --selection and --request-key, without --inspect or a cue range");
+  if(args.cloud && (!args.selection || !args["request-key"] || args.inspect))
+    throw new Error("Cloud rendering requires --selection and --request-key, without --inspect");
+  if ((args["from-cue"] && args["from-frame"]) || (args["until-cue"] && args["until-frame"]))
+    throw new Error("Specify either --from-cue/--until-cue or --from-frame/--until-frame, not both");
+  const parseFrameFlag = (name: "from-frame" | "until-frame") => {
+    const raw = args[name];
+    if (raw === undefined) return undefined;
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 0)
+      throw new Error(`--${name} must be a non-negative integer`);
+    return parsed;
+  };
+  const cliFromFrame = parseFrameFlag("from-frame");
+  const cliUntilFrame = parseFrameFlag("until-frame");
+  const hasCliRange = Boolean(args["from-cue"] || args["until-cue"] || cliFromFrame !== undefined || cliUntilFrame !== undefined);
   if (
     args.bundle
       ? positionals.length ||
@@ -105,14 +122,18 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
               "inspect",
               "from-cue",
               "until-cue",
+              "from-frame",
+              "until-frame",
               ...(args.cloud?["selection","cloud","request-key","api-base-url","web-base-url"]:[]),
             ].includes(key),
         )
-      : args.selection ? positionals.length > 1 || Object.keys(args).some(key => !["selection","output","overwrite","inspect","api-base-url","web-base-url","speech-manifest","cloud","request-key"].includes(key)) : positionals.length !== 1
+      : args.selection ? positionals.length > 1 || Object.keys(args).some(key => !["selection","output","overwrite","inspect","api-base-url","web-base-url","speech-manifest","cloud","request-key","from-cue","until-cue","from-frame","until-frame"].includes(key)) : positionals.length !== 1
   )
     throw new Error("Supply one game OR --bundle; bundle settings are frozen");
   if(args.bundle&&args.selection&&!args.cloud)throw new Error("A bundle and selection can only be combined for a cloud order");
   const descriptor = args.selection ? decodeProductionExport(JSON.parse(await readFile(resolveInput(args.selection),"utf8"))) : null;
+  if (args.cloud && descriptor?.settings.range && hasCliRange)
+    throw new Error("Frozen selection already defines a frame range; omit CLI range overrides for --cloud");
   if (descriptor) {
     const {hash,...frozen} = descriptor;
     if (hash !== `sha256:${sha256(stableProductionJson(frozen))}`) throw new Error("Frozen selection checksum mismatch");
@@ -187,7 +208,7 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
         const token = await resolveCliApiSession({
           apiOrigin: api.origin,
           webOrigin: args["web-base-url"] ?? process.env.INFLUENCE_WEB_BASE_URL ?? "http://localhost:3001",
-          requiredRoles: ["producer", "sysop"],
+          requiredRoles: ["producer"],
           signal: abort.signal,
         });
         console.log("Loading completed replay…");
@@ -262,7 +283,7 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
         // Preserve the complete source ID namespace for legal overrides, without carrying omitted payload into preparation.
         const frozenById = new Map(frozenMoments.map(moment => [moment.id,moment]));
         const preparationSource = moments.map(moment => frozenById.get(moment.id) ?? {id:moment.id,segments:[]});
-        const compiled = compilePresentation({source:preparationSource,selectedIds,profile,fps,assets:assets.table,music,volume});
+        const compiled = compilePresentation({source:preparationSource,selectedIds,profile,fps,assets:assets.table,music,volume,range:descriptor?.settings.range});
         const {cues,timeline,audio} = compiled;
         console.log(`Preparing media for ${cues.length} cues…`);
         const game =
@@ -289,6 +310,20 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
                 transcriptCount: source.messages.length,
                 publications: source.visual.publicationSnapshot,
               };
+        const totalFrames = Math.ceil((audio.durationMs * fps) / 1000);
+        const findPreparedCue = (key: string) => {
+          const cue = timeline.find((entry) => entry.key === key);
+          if (!cue) throw new Error(`Unknown cue: ${key}`);
+          return cue.startFrame;
+        };
+        const preparedRange = (() => {
+          const base = compiled.range ?? clampPresentationRange(totalFrames, descriptor?.settings.range);
+          if (!hasCliRange) return base;
+          const fromFrame = args["from-cue"] ? findPreparedCue(args["from-cue"]) : cliFromFrame ?? base.fromFrame;
+          const untilFrame = args["until-cue"] ? findPreparedCue(args["until-cue"]) : cliUntilFrame ?? base.untilFrame;
+          if (fromFrame >= untilFrame) throw new Error("Range must contain at least one frame");
+          return clampPresentationRange(totalFrames, { fromFrame, untilFrame });
+        })();
         const prepared: ReplayManifest = {
           schema: "house.replay-export",
           version: 2,
@@ -305,10 +340,7 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
           staticFiles,
           boundary:{...boundary,sourceHash:loaded.snapshot.sourceHash,...(descriptor && {selectionHash:descriptor.hash})},
           audio,
-          range: {
-            fromFrame: 0,
-            untilFrame: Math.ceil((audio.durationMs * fps) / 1000),
-          },
+          range: preparedRange,
           ...await rendererProvenance(repoRoot),
         };
         validateManifest(prepared);
@@ -325,17 +357,19 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
       if (!cue) throw new Error(`Unknown cue: ${key}`);
       return cue.startFrame;
     };
+    const totalFrames = Math.ceil((manifest.audio.durationMs * manifest.fps) / 1000);
+    const baseRange = clampPresentationRange(totalFrames, descriptor?.settings.range ?? manifest.range);
+    const resolvedRange = (() => {
+      if (!hasCliRange) return baseRange;
+      const fromFrame = args["from-cue"] ? find(args["from-cue"]) : cliFromFrame ?? baseRange.fromFrame;
+      const untilFrame = args["until-cue"] ? find(args["until-cue"]) : cliUntilFrame ?? baseRange.untilFrame;
+      if (fromFrame >= untilFrame) throw new Error("Range must contain at least one frame");
+      return clampPresentationRange(totalFrames, { fromFrame, untilFrame });
+    })();
     manifest = {
       ...manifest,
-      range: {
-        fromFrame: args["from-cue"] ? find(args["from-cue"]) : 0,
-        untilFrame: args["until-cue"]
-          ? find(args["until-cue"])
-          : Math.ceil((manifest.audio.durationMs * manifest.fps) / 1000),
-      },
+      range: resolvedRange,
     };
-    if (manifest.range.fromFrame >= manifest.range.untilFrame)
-      throw new Error("Range must contain at least one frame");
     console.log(
       `${manifest.game.kind}: ${manifest.cues.length} cues, ${Object.keys(manifest.assets).length} assets, ${((manifest.range.untilFrame - manifest.range.fromFrame) / manifest.fps).toFixed(2)}s at ${manifest.width}×${manifest.height}/${manifest.fps}fps`,
     );
@@ -343,7 +377,7 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
     if(args.cloud) {
       if(!descriptor||!args["request-key"])throw new Error("Cloud rendering requires --selection and a stable --request-key");
       const api=new URL(args["api-base-url"] ?? "http://127.0.0.1:3000");
-      const token=await resolveCliApiSession({apiOrigin:api.origin,webOrigin:args["web-base-url"] ?? "http://localhost:3001",requiredRoles:["producer","sysop"],signal:abort.signal});
+      const token=await resolveCliApiSession({apiOrigin:api.origin,webOrigin:args["web-base-url"] ?? "http://localhost:3001",requiredRoles:["producer"],signal:abort.signal});
       const job=await orderCloudReplay({api,token,descriptor,bundleDir,requestKey:args["request-key"],signal:abort.signal});
       console.log(`Cloud render ${job.id}: ${job.state}. Status: ${api.origin}/api/admin/renders/${job.id}`);
       return;

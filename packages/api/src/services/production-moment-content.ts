@@ -52,7 +52,7 @@ export function productionMomentContent(source:EditorialSource,moment:Production
   const text=moment.kind === "thinking" ? ref.kind === "influence-event"
     ? source.acceptedThoughts.find(row=>row.eventSequence===ref.eventSequence && row.actorId===moment.actorId)?.thinking ?? message?.thinking : message?.thinking
     : event?.type === "format.two_names_plea_recorded" && presentation?.kind === "two_names_plea" && event.payload.status === "accepted" ? event.payload.text
-    : ["speech","scene","ballot","action"].includes(moment.kind) ? message?.formalSpeech?.text ?? message?.text:undefined;
+    : ["speech","diary","scene","ballot","action"].includes(moment.kind) ? message?.formalSpeech?.text ?? message?.text:undefined;
   return {text:text?.trim() ? text:null,
     ...(moment.kind === "speech" && message?.formalSpeech && { recordingText: message.text }),
     actorName:source.game.players.find(row=>row.id===moment.actorId)?.name ?? null,speakerId:moment.actorId ?? null};

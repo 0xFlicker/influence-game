@@ -18,14 +18,16 @@ import {ordinaryGameFilter} from "../services/game-visibility";
 import {and,eq,or} from "drizzle-orm";
 import {resolveProductionMomentIds,type ProductionCatalog} from "@influence/engine/production-moments";
 import {decodeProductionExport} from "@influence/engine/production-moments/export";
+import {decodeBulkMomentAnnotationRequest,type BulkMomentAnnotationRequest,type MomentAnnotationRecord} from "@influence/engine/production-studio-contracts";
 import {schema,type DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
 import {requireAuth,type AuthEnv} from "../middleware/auth.js";
-import {AnnotationConflict,decodeAnnotationReplacement,readMomentAnnotations,replaceMomentAnnotation} from "../services/production-annotations.js";
+import {AnnotationConflict,BulkAnnotationConflict,BulkAnnotationRaceError,bulkPatchMomentAnnotations,decodeAnnotationReplacement,readMomentAnnotations,replaceMomentAnnotation} from "../services/production-annotations.js";
 import {decodeInfluenceProductionSnapshot,readInfluenceProductionSource,InfluenceProductionSourceError} from "../services/influence-production-source.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionSource,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "../services/werewolf-production-source.js";
 import {readProductionScenes,readProductionScene} from "../services/production-scenes.js";
 import {readProductionRecovery} from "../services/production-recovery.js";
+import {parseProductionTasksQuery,ProductionTasksInputError,readProductionTasks} from "../services/production-tasks.js";
 import {ReplayVisualError} from "../services/visual-replay-production.js";
 import {WerewolfGameError} from "../services/werewolf-games.js";
 
@@ -61,7 +63,7 @@ async function kind(db:Pick<DrizzleDB,"select">,id:string) {
 }
 
 
-/** Editorial operations remain Producer/Sysop-only; legacy visual grants live in their existing routes. */
+/** Editorial operations remain Producer-only; legacy visual grants live in their existing routes. */
 export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:RenderExecution}={}) {
   const app = new Hono<AuthEnv & { Bindings: { allowAudioPreparation?: () => void } }>(),root = "/api/admin/production/games/:id";
   app.use("/api/admin/production/*",requireAuth(db),createMiddleware<AuthEnv>(async (c,next) => {
@@ -69,19 +71,23 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     let roles:string[];
     try {roles = (await getPermissionsForUser(db,c.get("user").id)).roles;}
     catch {return c.json({error:"Production authorization is temporarily unavailable"},503);}
-    if (!roles.some(role => role === "producer" || role === "sysop")) return c.json({error:"Producer or Sysop role required"},403);
+    if (!roles.includes("producer")) return c.json({error:"Producer role required"},403);
     await next();
   }));
   app.onError((error,c) => {
     if(error instanceof RenderJobError)return c.json({error:error.message},error.status);
     if(error instanceof HouseInspectionError)return c.json({error:error.message},error.code==='not_accessible'?404:400);
     if (error instanceof AudioTrackConflict || error instanceof LiveAudioBlocked) return c.json({error:error.message},409);
+    if (error instanceof BulkAnnotationConflict) return c.json(error.response,409);
     if (error instanceof AnnotationConflict) return c.json({error:error.message,current:error.current},409);
     if (error instanceof WerewolfGameError) return c.json({error:error.message},error.status);
     if (error instanceof ReplayVisualError) return c.json({error:error.message,code:error.code},error.status);
-    if (error instanceof ProductionEditorialInputError || error instanceof StudioInputError || error instanceof InfluenceProductionSourceError) return c.json({error:error.message},400);
+    if (error instanceof ProductionEditorialInputError || error instanceof ProductionTasksInputError || error instanceof StudioInputError || error instanceof InfluenceProductionSourceError) return c.json({error:error.message},400);
     console.error("[production-studio]",error);
     return c.json({error:"Production request failed. Refresh to check saved state."},500);
+  });
+  app.get("/api/admin/production/tasks", async c => {
+    return c.json(await readProductionTasks(db, parseProductionTasksQuery(c.req.query())));
   });
   // This Studio API reads Influence and Werewolf sources.
   app.use(`${root}/*`, async (c, next) => {
@@ -112,7 +118,7 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     if (thinking !== "on" && thinking !== "off") throw new StudioInputError("Invalid audio thinking option");
     const access = options({audience, thinking: thinking === "on"});
     if (!/^[a-f0-9-]{36}$/.test(version)) return c.json({error:"Audio not found"},404);
-    return audioBytesResponse(c, await readPublishedAudioBytes(db,c.req.param("id"),version,access.audience,access.thinking,true));
+    return audioBytesResponse(c, await readPublishedAudioBytes(db,c.req.param("id"),version,access.audience,access.thinking,true), { immutable: true });
   });
   app.get(`${root}/audio`, async c => {
     const game = await kind(db,c.req.param("id"));
@@ -182,6 +188,7 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
   app.get(`${root}/source/media/:asset`,async c => {
     const snapshot = decodeWerewolfProductionSnapshot(parseSnapshot(c.req.query("snapshot")));
     const media = await readWerewolfProductionMedia(db,c.req.param("id"),c.req.param("asset"),{snapshot});
+    c.header("Cache-Control","private, max-age=3600, immutable");
     c.header("Content-Type",media.contentType);return c.body(media.bytes);
   });
   app.get(`${root}/source/characters/:player`,async c => {
@@ -189,7 +196,42 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     const image = c.req.query("image");
     if (image !== undefined && image !== "body" && image !== "portrait") throw new StudioInputError("Invalid character image");
     const media = await readWerewolfProductionCharacter(db,c.req.param("id"),c.req.param("player"),{snapshot,image});
+    c.header("Cache-Control","private, max-age=3600, immutable");
     c.header("Content-Type",media.contentType);return c.body(media.bytes);
+  });
+  app.post(`${root}/annotations/bulk`,async c => {
+    let rawBody:unknown;
+    try {rawBody = await c.req.json();} catch {throw new StudioInputError("Invalid bulk annotation JSON");}
+    let request:BulkMomentAnnotationRequest;
+    try {request = decodeBulkMomentAnnotationRequest(rawBody);}
+    catch (error) {throw new StudioInputError(error instanceof Error ? error.message : "Invalid bulk annotation request");}
+    let authorizedCatalog:ProductionCatalog|undefined;
+    try {
+      return c.json(await db.transaction(async tx => {
+        const source = await completeSource(tx,c.req.param("id"),{snapshot:request.snapshot,audience:request.audience,thinking:request.thinking});
+        const catalog = request.thinking
+          ? source.catalog
+          : {...source.catalog,moments:source.catalog.moments.filter(moment => moment.kind !== "thinking")};
+        try {resolveProductionMomentIds(catalog,request.momentIds);}
+        catch (error) {throw new StudioInputError(error instanceof Error ? error.message : "Invalid moment");}
+        authorizedCatalog = catalog;
+        return bulkPatchMomentAnnotations(tx,catalog,c.get("user").id,request);
+      },{isolationLevel:"repeatable read"}));
+    } catch (error) {
+      const cause = error && typeof error === "object" && "cause" in error ? error.cause : error;
+      const isSerializationFailure = Boolean(cause && typeof cause === "object" && "code" in cause && cause.code === "40001");
+      if (authorizedCatalog && (error instanceof BulkAnnotationRaceError || isSerializationFailure)) {
+        const catalog = authorizedCatalog;
+        const subset = {...catalog,moments:catalog.moments.filter(moment => request.momentIds.includes(moment.id))};
+        const currentRows = await readMomentAnnotations(db,subset);
+        const byId = new Map(currentRows.map(row => [row.momentId,row]));
+        const annotations:MomentAnnotationRecord[] = request.momentIds.map(momentId => byId.get(momentId) ?? {momentId,tags:{},revision:0});
+        const conflictIds = error instanceof BulkAnnotationRaceError ? new Set(error.conflictedMomentIds) : new Set(request.momentIds);
+        const conflicts = annotations.filter(row => conflictIds.has(row.momentId));
+        throw new BulkAnnotationConflict({annotations,updatedCount:0,conflicts});
+      }
+      throw error;
+    }
   });
   app.post(`${root}/moments/:moment/annotation`,async c => {
     let body:Record<string,unknown>;

@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePermissions } from "@/hooks/use-permissions";
-import { HouseCutsPanel } from "../production/house-cuts-panel";
+import { HouseCutsPanel, hasProducerRole } from "../production/house-cuts-panel";
 import { RetryGameButton } from "../retry-game-button";
 import { ResumeGameButton } from "../resume-game-button";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -54,7 +54,7 @@ export function GameList() {
 export function GameWorkspace({ gameId, children }: { gameId: string; children: React.ReactNode }) {
   const path = usePathname(), params = useSearchParams();
   const { hasPermission, roles } = usePermissions();
-  const canManageHouseCuts = roles.includes("admin") || roles.includes("sysop");
+  const canManageHouseCuts = hasProducerRole(roles);
   const [replacementId, setReplacementId] = useState<string | null>(null);
   const suffix = path.slice(`/admin/werewolf/${gameId}`.length).replace(/^\//, "");
   const valid = suffix === "" || sections.includes(suffix as Section);

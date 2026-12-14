@@ -12,7 +12,7 @@ import styles from "./render-job-monitor.module.css";
 const route="/admin/production/renders";
 export function RenderJobMonitor() {
   const session=useAdminSession(),params=useSearchParams(),{roles}=usePermissions();
-  const allowed=roles.includes("producer")||roles.includes("sysop");
+  const allowed=roles.includes("producer");
   const [denied]=useAdminValue("access-denied:/api/admin/renders",false);
   const [error,setError]=useState<string|null>(null);
   const status=params.get("status")??"all",workload=params.get("workload")??"",gameId=params.get("gameId");
@@ -38,7 +38,7 @@ export function RenderJobMonitor() {
   const data=denied?undefined:jobs.data,filtered=!!(params.get("status")||workload||gameId||params.get("search"));
   const next=new URLSearchParams(params);if(data?.nextCursor)next.set("cursor",data.nextCursor);
   const scopeName=data?.jobs.find(job=>job.gameId===gameId)?.game.title??data?.jobs.find(job=>job.gameId===gameId)?.game.slug??gameId;
-  if(!allowed)return <p role="alert">Current Producer or Sysop access is required to view render jobs.</p>;
+  if(!allowed)return <p role="alert">Current Producer access is required to view render jobs.</p>;
   return <section className={styles.monitor} aria-label="Global render monitor">
     <header className={styles.header}>
       <div><p className={styles.breadcrumb}><Link href="/admin/production">Production library</Link><span aria-hidden="true"> / </span>Render jobs</p>

@@ -1,0 +1,906 @@
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { isActiveRenderJobState } from "@influence/engine/render-job";
+import {
+  isActiveStudioTaskStatus,
+  isStudioTaskKind,
+  mapRenderJobStateToStudioTaskStatus,
+  type StudioStalePins,
+  type StudioTaskItem,
+  type StudioTaskKind,
+  type StudioTaskQueueResponse,
+  type StudioTaskQueueSummary,
+  type StudioTaskStatus,
+} from "@influence/engine/production-studio-contracts";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
+
+export class ProductionTasksInputError extends Error {}
+
+export type ProductionTasksStatusFilter = "active" | "failed" | "all";
+
+export interface ProductionTasksQuery {
+  gameId?: string;
+  status: ProductionTasksStatusFilter;
+  kinds?: readonly StudioTaskKind[];
+  limit: number;
+  visualPublishedCutoff?: string;
+  audioUpdatedCutoff?: string;
+}
+
+const ALLOWED_QUERY_KEYS = new Set([
+  "gameId",
+  "status",
+  "kind",
+  "limit",
+  "visualPublishedCutoff",
+  "audioUpdatedCutoff",
+]);
+
+function parseIsoCutoff(value: string | undefined, label: string): string | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (value.length > 64 || !Number.isFinite(Date.parse(value))) {
+    throw new ProductionTasksInputError(`Invalid ${label}`);
+  }
+  return new Date(value).toISOString();
+}
+
+export function parseProductionTasksQuery(raw: Record<string, string>): ProductionTasksQuery {
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_QUERY_KEYS.has(key)) {
+      throw new ProductionTasksInputError(`Unsupported tasks query parameter: ${key}`);
+    }
+  }
+
+  let gameId: string | undefined;
+  if (raw.gameId !== undefined && raw.gameId !== "") {
+    if (raw.gameId.length > 200 || /[\u0000-\u001f]/.test(raw.gameId)) {
+      throw new ProductionTasksInputError("Invalid gameId filter");
+    }
+    gameId = raw.gameId;
+  }
+
+  const rawStatus = raw.status === undefined || raw.status === "" ? "all" : raw.status;
+  if (rawStatus !== "active" && rawStatus !== "failed" && rawStatus !== "all") {
+    throw new ProductionTasksInputError("Invalid status filter; expected active, failed, or all");
+  }
+
+  let kinds: StudioTaskKind[] | undefined;
+  if (raw.kind !== undefined && raw.kind !== "") {
+    const parts = raw.kind.split(",").map(part => part.trim()).filter(Boolean);
+    if (parts.length === 0 || parts.length > 16) {
+      throw new ProductionTasksInputError("Invalid kind filter");
+    }
+    const unique = new Set<StudioTaskKind>();
+    for (const part of parts) {
+      if (!isStudioTaskKind(part)) {
+        throw new ProductionTasksInputError(`Invalid task kind: ${part}`);
+      }
+      unique.add(part);
+    }
+    kinds = [...unique];
+  }
+
+  const limit = raw.limit === undefined || raw.limit === "" ? 50 : Number(raw.limit);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+    throw new ProductionTasksInputError("Task limit must be an integer from 1 to 200");
+  }
+
+  return {
+    ...(gameId !== undefined ? { gameId } : {}),
+    status: rawStatus,
+    ...(kinds !== undefined ? { kinds } : {}),
+    limit,
+    ...(raw.visualPublishedCutoff !== undefined && raw.visualPublishedCutoff !== ""
+      ? { visualPublishedCutoff: parseIsoCutoff(raw.visualPublishedCutoff, "visualPublishedCutoff") }
+      : {}),
+    ...(raw.audioUpdatedCutoff !== undefined && raw.audioUpdatedCutoff !== ""
+      ? { audioUpdatedCutoff: parseIsoCutoff(raw.audioUpdatedCutoff, "audioUpdatedCutoff") }
+      : {}),
+  };
+}
+
+function toIsoTimestamp(value: Date | string | null | undefined, fallbackIso: string): string {
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : fallbackIso;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  }
+  return fallbackIso;
+}
+
+function nonEmptyBounded(value: string | null | undefined, maxLength: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.length > maxLength ? trimmed.slice(0, maxLength) : trimmed;
+}
+
+function nonNegativeFinite(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function matchesStatusFilter(status: StudioTaskStatus, filter: ProductionTasksStatusFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "active") return isActiveStudioTaskStatus(status);
+  return status === "failed" || status === "needs_reconciliation";
+}
+
+function statusSortRank(status: StudioTaskStatus): number {
+  if (isActiveStudioTaskStatus(status)) return 0;
+  if (status === "failed" || status === "needs_reconciliation") return 1;
+  return 2;
+}
+
+function addSummary(target: StudioTaskQueueSummary, delta: StudioTaskQueueSummary): void {
+  target.active += delta.active;
+  target.failed += delta.failed;
+  target.needsReconciliation += delta.needsReconciliation;
+  target.succeeded += delta.succeeded;
+}
+
+function emptySummary(): StudioTaskQueueSummary {
+  return { active: 0, failed: 0, needsReconciliation: 0, succeeded: 0 };
+}
+
+/**
+ * Pure indexed SQL task queue across all 6 Studio background-work tables.
+ * NEVER reads `payloadColumn` S3 objects.
+ */
+export async function readProductionTasks(
+  db: Pick<DrizzleDB, "select">,
+  query: ProductionTasksQuery,
+): Promise<StudioTaskQueueResponse> {
+  const nowIso = new Date().toISOString();
+  const games = schema.games;
+  const episodes = schema.gameEpisodePresentations;
+
+  let resolvedGameId: string | undefined;
+  if (query.gameId !== undefined) {
+    const [matched] = await db
+      .select({ id: games.id })
+      .from(games)
+      .where(and(ordinaryGameFilter(), or(eq(games.id, query.gameId), eq(games.slug, query.gameId))))
+      .limit(1);
+    if (!matched) {
+      return {
+        tasks: [],
+        summary: emptySummary(),
+        stalePins: { visualsBehind: false, audioBehind: false },
+        nextCursor: null,
+      };
+    }
+    resolvedGameId = matched.id;
+  }
+
+  const kindSet = query.kinds ? new Set(query.kinds) : null;
+  const wantsKind = (kind: StudioTaskKind) => kindSet === null || kindSet.has(kind);
+  const fetchLimit = query.limit;
+
+  const [
+    renderResult,
+    audioResult,
+    visualResult,
+    houseCutResult,
+    episodeResult,
+    trailerMediaResult,
+    stalePins,
+  ] = await Promise.all([
+    // 1. render_jobs (studio-export & trailer)
+    (async (): Promise<{ items: StudioTaskItem[]; summary: StudioTaskQueueSummary }> => {
+      const wantExport = wantsKind("render_export");
+      const wantTrailer = wantsKind("render_trailer");
+      if (!wantExport && !wantTrailer) return { items: [], summary: emptySummary() };
+
+      const rj = schema.renderJobs;
+      const workloads: Array<"studio-export" | "trailer"> = [
+        ...(wantExport ? (["studio-export"] as const) : []),
+        ...(wantTrailer ? (["trailer"] as const) : []),
+      ];
+      const baseWhere = and(
+        ordinaryGameFilter(),
+        resolvedGameId ? eq(rj.gameId, resolvedGameId) : undefined,
+        workloads.length === 1 ? eq(rj.workload, workloads[0]!) : inArray(rj.workload, workloads),
+      );
+      const activeExpr = sql`${rj.state} IN ('preparing','uploading_inputs','queued','rendering','uploading','verifying')`;
+      const statusWhere = query.status === "all"
+        ? undefined
+        : query.status === "active"
+          ? activeExpr
+          : eq(rj.state, "failed");
+      const rankExpr = sql<number>`CASE WHEN ${activeExpr} THEN 0 WHEN ${rj.state} = 'failed' THEN 1 ELSE 2 END`;
+
+      const [rows, [counts]] = await Promise.all([
+        db
+          .select({
+            id: rj.id,
+            gameId: rj.gameId,
+            workload: rj.workload,
+            state: rj.state,
+            progress: rj.progress,
+            failure: rj.failure,
+            createdAt: rj.createdAt,
+            updatedAt: rj.updatedAt,
+            gameSlug: games.slug,
+            gameTitle: episodes.title,
+          })
+          .from(rj)
+          .innerJoin(games, eq(games.id, rj.gameId))
+          .leftJoin(episodes, eq(episodes.gameId, games.id))
+          .where(and(baseWhere, statusWhere))
+          .orderBy(rankExpr, desc(sql`${rj.updatedAt}::timestamptz`), desc(rj.id))
+          .limit(fetchLimit),
+        db
+          .select({
+            active: sql<number>`count(*) FILTER (WHERE ${activeExpr})::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${rj.state} = 'failed')::int`,
+            succeeded: sql<number>`count(*) FILTER (WHERE ${rj.state} = 'succeeded')::int`,
+          })
+          .from(rj)
+          .innerJoin(games, eq(games.id, rj.gameId))
+          .where(baseWhere),
+      ]);
+
+      const items: StudioTaskItem[] = rows.map(row => {
+        const status = mapRenderJobStateToStudioTaskStatus(row.state);
+        const pct = Math.max(0, Math.min(100, row.progress));
+        return {
+          id: `render:${row.id}`,
+          kind: row.workload === "trailer" ? "render_trailer" : "render_export",
+          gameId: row.gameId,
+          gameSlug: row.gameSlug,
+          gameTitle: nonEmptyBounded(row.gameTitle, 300),
+          status,
+          target: {
+            workload: row.workload,
+            jobId: row.id,
+            label: row.workload === "trailer" ? "Highlights Trailer" : "Studio Export",
+          },
+          progress: {
+            completed: pct,
+            total: 100,
+            pct,
+            step: nonEmptyBounded(row.state, 256),
+          },
+          costUsd: null,
+          budgetUsd: null,
+          failure: nonEmptyBounded(row.failure, 2000),
+          retryable: row.workload === "studio-export" && (row.state === "failed" || row.state === "cancelled"),
+          cancellable: isActiveRenderJobState(row.state),
+          createdAt: toIsoTimestamp(row.createdAt, nowIso),
+          updatedAt: toIsoTimestamp(row.updatedAt, nowIso),
+        };
+      });
+
+      return {
+        items,
+        summary: {
+          active: counts?.active ?? 0,
+          failed: counts?.failed ?? 0,
+          needsReconciliation: 0,
+          succeeded: counts?.succeeded ?? 0,
+        },
+      };
+    })(),
+
+    // 2. game_audio_tracks + aggregated ready/failed/total clip counts from game_audio_clips
+    (async (): Promise<{ items: StudioTaskItem[]; summary: StudioTaskQueueSummary }> => {
+      if (!wantsKind("audio_track")) return { items: [], summary: emptySummary() };
+
+      const tracks = schema.gameAudioTracks;
+      const clips = schema.gameAudioClips;
+      const baseWhere = and(
+        ordinaryGameFilter(),
+        resolvedGameId ? eq(tracks.gameId, resolvedGameId) : undefined,
+      );
+      const activeExpr = sql`${tracks.status} IN ('queued','running')`;
+      const statusWhere = query.status === "all"
+        ? undefined
+        : query.status === "active"
+          ? activeExpr
+          : eq(tracks.status, "failed");
+      const rankExpr = sql<number>`CASE WHEN ${activeExpr} THEN 0 WHEN ${tracks.status} = 'failed' THEN 1 ELSE 2 END`;
+
+      const [rows, [counts]] = await Promise.all([
+        db
+          .select({
+            id: tracks.id,
+            gameId: tracks.gameId,
+            mode: tracks.mode,
+            geminiDeliveryMode: tracks.geminiDeliveryMode,
+            geminiBatchState: tracks.geminiBatchState,
+            status: tracks.status,
+            active: tracks.active,
+            budgetUsd: tracks.budgetUsd,
+            error: tracks.error,
+            createdAt: tracks.createdAt,
+            updatedAt: tracks.updatedAt,
+            gameSlug: games.slug,
+            gameTitle: episodes.title,
+          })
+          .from(tracks)
+          .innerJoin(games, eq(games.id, tracks.gameId))
+          .leftJoin(episodes, eq(episodes.gameId, games.id))
+          .where(and(baseWhere, statusWhere))
+          .orderBy(rankExpr, desc(tracks.updatedAt), desc(tracks.id))
+          .limit(fetchLimit),
+        db
+          .select({
+            active: sql<number>`count(*) FILTER (WHERE ${activeExpr})::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${tracks.status} = 'failed')::int`,
+            succeeded: sql<number>`count(*) FILTER (WHERE ${tracks.status} = 'ready')::int`,
+          })
+          .from(tracks)
+          .innerJoin(games, eq(games.id, tracks.gameId))
+          .where(baseWhere),
+      ]);
+
+      const trackIds = rows.map(row => row.id);
+      const clipCountsByTrack = new Map<string, { total: number; ready: number; failed: number }>();
+      if (trackIds.length > 0) {
+        const aggRows = await db
+          .select({
+            trackId: clips.trackId,
+            total: sql<number>`count(*)::int`,
+            ready: sql<number>`count(*) FILTER (WHERE ${clips.status} = 'ready')::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${clips.status} = 'failed')::int`,
+          })
+          .from(clips)
+          .where(inArray(clips.trackId, trackIds))
+          .groupBy(clips.trackId);
+        for (const agg of aggRows) {
+          clipCountsByTrack.set(agg.trackId, {
+            total: agg.total,
+            ready: agg.ready,
+            failed: agg.failed,
+          });
+        }
+      }
+
+      const items: StudioTaskItem[] = rows.map(row => {
+        const clipStats = clipCountsByTrack.get(row.id) ?? { total: 0, ready: 0, failed: 0 };
+        const batchState = row.geminiBatchState?.state;
+        const waitingBatch = row.status === "running"
+          && row.geminiDeliveryMode === "batch"
+          && typeof batchState === "string"
+          && !["JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED"].includes(batchState);
+        const status: StudioTaskStatus = row.status === "ready"
+          ? "succeeded"
+          : row.status === "failed"
+            ? "failed"
+            : row.status === "queued"
+              ? "queued"
+              : waitingBatch
+                ? "waiting_external"
+                : "running";
+        const pct = clipStats.total > 0
+          ? Math.min(100, Math.round((clipStats.ready / clipStats.total) * 100))
+          : row.status === "ready"
+            ? 100
+            : 0;
+        const step = batchState
+          ? nonEmptyBounded(batchState, 256)
+          : clipStats.total > 0
+            ? `${clipStats.ready}/${clipStats.total} clips`
+            : row.status;
+        const failure = nonEmptyBounded(row.error, 2000)
+          ?? (row.status === "failed" && clipStats.failed > 0 ? `${clipStats.failed} clip(s) failed` : null);
+        return {
+          id: `audio:${row.id}`,
+          kind: "audio_track",
+          gameId: row.gameId,
+          gameSlug: row.gameSlug,
+          gameTitle: nonEmptyBounded(row.gameTitle, 300),
+          status,
+          target: {
+            trackId: row.id,
+            label: `${row.mode === "live" ? "Live" : "Backfill"} Audio (${row.geminiDeliveryMode})`,
+          },
+          progress: {
+            completed: clipStats.ready,
+            total: clipStats.total > 0 ? clipStats.total : null,
+            pct,
+            step,
+          },
+          costUsd: null,
+          budgetUsd: nonNegativeFinite(row.budgetUsd),
+          failure,
+          retryable: row.status === "failed" && (row.mode === "backfill" || row.active),
+          cancellable: false,
+          createdAt: toIsoTimestamp(row.createdAt, nowIso),
+          updatedAt: toIsoTimestamp(row.updatedAt, nowIso),
+          ...(row.status === "ready" ? { latestPublicationCutoff: toIsoTimestamp(row.updatedAt, nowIso) } : {}),
+        };
+      });
+
+      return {
+        items,
+        summary: {
+          active: counts?.active ?? 0,
+          failed: counts?.failed ?? 0,
+          needsReconciliation: 0,
+          succeeded: counts?.succeeded ?? 0,
+        },
+      };
+    })(),
+
+    // 3. visual_repair_jobs joined to visual_scenes
+    (async (): Promise<{ items: StudioTaskItem[]; summary: StudioTaskQueueSummary }> => {
+      if (!wantsKind("visual_scene")) return { items: [], summary: emptySummary() };
+
+      const vrj = schema.visualRepairJobs;
+      const vs = schema.visualScenes;
+      const baseWhere = and(
+        ordinaryGameFilter(),
+        resolvedGameId ? eq(vrj.gameId, resolvedGameId) : undefined,
+      );
+      const activeExpr = sql`${vrj.status} IN ('queued','rendering','verifying')`;
+      const failedExpr = sql`${vrj.status} IN ('failed','needs_reconciliation')`;
+      const statusWhere = query.status === "all"
+        ? undefined
+        : query.status === "active"
+          ? activeExpr
+          : failedExpr;
+      const rankExpr = sql<number>`CASE WHEN ${activeExpr} THEN 0 WHEN ${failedExpr} THEN 1 ELSE 2 END`;
+      const updatedExpr = sql`COALESCE(${vrj.finishedAt}, ${vrj.startedAt}, ${vrj.createdAt})::timestamptz`;
+
+      const [rows, [counts]] = await Promise.all([
+        db
+          .select({
+            id: vrj.id,
+            gameId: vrj.gameId,
+            sceneId: vrj.sceneId,
+            version: vrj.version,
+            mode: vrj.mode,
+            status: vrj.status,
+            step: vrj.step,
+            failure: vrj.failure,
+            createdAt: vrj.createdAt,
+            startedAt: vrj.startedAt,
+            finishedAt: vrj.finishedAt,
+            sceneRoomId: vs.roomId,
+            sceneBoundarySequence: vs.boundarySequence,
+            gameSlug: games.slug,
+            gameTitle: episodes.title,
+          })
+          .from(vrj)
+          .innerJoin(games, eq(games.id, vrj.gameId))
+          .leftJoin(vs, eq(vs.id, vrj.sceneId))
+          .leftJoin(episodes, eq(episodes.gameId, games.id))
+          .where(and(baseWhere, statusWhere))
+          .orderBy(rankExpr, desc(updatedExpr), desc(vrj.id))
+          .limit(fetchLimit),
+        db
+          .select({
+            active: sql<number>`count(*) FILTER (WHERE ${activeExpr})::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${vrj.status} = 'failed')::int`,
+            needsReconciliation: sql<number>`count(*) FILTER (WHERE ${vrj.status} = 'needs_reconciliation')::int`,
+            succeeded: sql<number>`count(*) FILTER (WHERE ${vrj.status} = 'ready')::int`,
+          })
+          .from(vrj)
+          .innerJoin(games, eq(games.id, vrj.gameId))
+          .where(baseWhere),
+      ]);
+
+      const items: StudioTaskItem[] = rows.map(row => {
+        const status: StudioTaskStatus = row.status === "ready"
+          ? "succeeded"
+          : row.status === "rendering"
+            ? "running"
+            : row.status;
+        const pct = row.status === "ready"
+          ? 100
+          : row.status === "verifying"
+            ? 80
+            : row.status === "rendering"
+              ? 40
+              : 0;
+        const label = row.mode === "forms"
+          ? `Wolf Forms Repair v${row.version}`
+          : row.sceneRoomId
+            ? `Scene ${row.sceneRoomId} (#${row.sceneBoundarySequence ?? 0} v${row.version})`
+            : `Scene Repair v${row.version}`;
+        const updatedIso = toIsoTimestamp(row.finishedAt ?? row.startedAt ?? row.createdAt, nowIso);
+        return {
+          id: `visual:${row.id}`,
+          kind: "visual_scene",
+          gameId: row.gameId,
+          gameSlug: row.gameSlug,
+          gameTitle: nonEmptyBounded(row.gameTitle, 300),
+          status,
+          target: {
+            ...(row.sceneId ? { sceneKey: row.sceneId } : {}),
+            jobId: row.id,
+            label: nonEmptyBounded(label, 300) ?? "Scene Repair",
+          },
+          progress: {
+            completed: row.status === "ready" ? 1 : 0,
+            total: 1,
+            pct,
+            step: nonEmptyBounded(row.step, 256) ?? row.status,
+          },
+          costUsd: null,
+          budgetUsd: null,
+          failure: nonEmptyBounded(row.failure, 2000),
+          retryable: row.status === "failed",
+          cancellable: false,
+          createdAt: toIsoTimestamp(row.createdAt, nowIso),
+          updatedAt: updatedIso,
+        };
+      });
+
+      return {
+        items,
+        summary: {
+          active: counts?.active ?? 0,
+          failed: counts?.failed ?? 0,
+          needsReconciliation: counts?.needsReconciliation ?? 0,
+          succeeded: counts?.succeeded ?? 0,
+        },
+      };
+    })(),
+
+    // 4. house_cut_jobs
+    (async (): Promise<{ items: StudioTaskItem[]; summary: StudioTaskQueueSummary }> => {
+      if (!wantsKind("house_cut")) return { items: [], summary: emptySummary() };
+
+      const hcj = schema.houseCutJobs;
+      const baseWhere = and(
+        ordinaryGameFilter(),
+        resolvedGameId ? eq(hcj.gameId, resolvedGameId) : undefined,
+      );
+      const activeExpr = sql`${hcj.status} IN ('queued','running')`;
+      const statusWhere = query.status === "all"
+        ? undefined
+        : query.status === "active"
+          ? activeExpr
+          : eq(hcj.status, "failed");
+      const rankExpr = sql<number>`CASE WHEN ${activeExpr} THEN 0 WHEN ${hcj.status} = 'failed' THEN 1 ELSE 2 END`;
+
+      const [rows, [counts]] = await Promise.all([
+        db
+          .select({
+            id: hcj.id,
+            gameId: hcj.gameId,
+            audience: hcj.audience,
+            status: hcj.status,
+            failure: hcj.failure,
+            createdAt: hcj.createdAt,
+            updatedAt: hcj.updatedAt,
+            gameSlug: games.slug,
+            gameTitle: episodes.title,
+          })
+          .from(hcj)
+          .innerJoin(games, eq(games.id, hcj.gameId))
+          .leftJoin(episodes, eq(episodes.gameId, games.id))
+          .where(and(baseWhere, statusWhere))
+          .orderBy(rankExpr, desc(hcj.updatedAt), desc(hcj.id))
+          .limit(fetchLimit),
+        db
+          .select({
+            active: sql<number>`count(*) FILTER (WHERE ${activeExpr})::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${hcj.status} = 'failed')::int`,
+            succeeded: sql<number>`count(*) FILTER (WHERE ${hcj.status} = 'ready')::int`,
+          })
+          .from(hcj)
+          .innerJoin(games, eq(games.id, hcj.gameId))
+          .where(baseWhere),
+      ]);
+
+      const items: StudioTaskItem[] = rows.map(row => {
+        const status: StudioTaskStatus = row.status === "ready" ? "succeeded" : row.status;
+        return {
+          id: `house_cut:${row.id}`,
+          kind: "house_cut",
+          gameId: row.gameId,
+          gameSlug: row.gameSlug,
+          gameTitle: nonEmptyBounded(row.gameTitle, 300),
+          status,
+          target: {
+            jobId: row.id,
+            audience: row.audience,
+            label: `House Cuts (${row.audience})`,
+          },
+          progress: {
+            completed: row.status === "ready" ? 1 : 0,
+            total: 1,
+            pct: row.status === "ready" ? 100 : row.status === "running" ? 50 : 0,
+            step: row.status,
+          },
+          costUsd: null,
+          budgetUsd: 1,
+          failure: nonEmptyBounded(row.failure, 2000),
+          retryable: row.status === "failed",
+          cancellable: false,
+          createdAt: toIsoTimestamp(row.createdAt, nowIso),
+          updatedAt: toIsoTimestamp(row.updatedAt, nowIso),
+        };
+      });
+
+      return {
+        items,
+        summary: {
+          active: counts?.active ?? 0,
+          failed: counts?.failed ?? 0,
+          needsReconciliation: 0,
+          succeeded: counts?.succeeded ?? 0,
+        },
+      };
+    })(),
+
+    // 5. game_episode_presentations
+    (async (): Promise<{ items: StudioTaskItem[]; summary: StudioTaskQueueSummary }> => {
+      if (!wantsKind("episode_name")) return { items: [], summary: emptySummary() };
+
+      const baseWhere = and(
+        ordinaryGameFilter(),
+        resolvedGameId ? eq(episodes.gameId, resolvedGameId) : undefined,
+      );
+      const activeExpr = sql`${episodes.status} IN ('queued','generating')`;
+      const statusWhere = query.status === "all"
+        ? undefined
+        : query.status === "active"
+          ? activeExpr
+          : eq(episodes.status, "failed");
+      const rankExpr = sql<number>`CASE WHEN ${activeExpr} THEN 0 WHEN ${episodes.status} = 'failed' THEN 1 ELSE 2 END`;
+
+      const [rows, [counts]] = await Promise.all([
+        db
+          .select({
+            gameId: episodes.gameId,
+            title: episodes.title,
+            status: episodes.status,
+            failure: episodes.failure,
+            updatedAt: episodes.updatedAt,
+            gameSlug: games.slug,
+          })
+          .from(episodes)
+          .innerJoin(games, eq(games.id, episodes.gameId))
+          .where(and(baseWhere, statusWhere))
+          .orderBy(rankExpr, desc(sql`${episodes.updatedAt}::timestamptz`), desc(episodes.gameId))
+          .limit(fetchLimit),
+        db
+          .select({
+            active: sql<number>`count(*) FILTER (WHERE ${activeExpr})::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${episodes.status} = 'failed')::int`,
+            succeeded: sql<number>`count(*) FILTER (WHERE ${episodes.status} = 'ready')::int`,
+          })
+          .from(episodes)
+          .innerJoin(games, eq(games.id, episodes.gameId))
+          .where(baseWhere),
+      ]);
+
+      const items: StudioTaskItem[] = rows.map(row => {
+        const status: StudioTaskStatus = row.status === "ready"
+          ? "succeeded"
+          : row.status === "generating"
+            ? "running"
+            : row.status;
+        const cleanTitle = nonEmptyBounded(row.title, 200);
+        const updatedIso = toIsoTimestamp(row.updatedAt, nowIso);
+        return {
+          id: `episode:${row.gameId}`,
+          kind: "episode_name",
+          gameId: row.gameId,
+          gameSlug: row.gameSlug,
+          gameTitle: nonEmptyBounded(row.title, 300),
+          status,
+          target: {
+            label: cleanTitle ? `Episode: ${cleanTitle}` : "Episode Naming",
+          },
+          progress: {
+            completed: row.status === "ready" ? 1 : 0,
+            total: 1,
+            pct: row.status === "ready" ? 100 : row.status === "generating" ? 50 : 0,
+            step: row.status,
+          },
+          costUsd: null,
+          budgetUsd: null,
+          failure: nonEmptyBounded(row.failure, 2000),
+          retryable: row.status === "failed",
+          cancellable: false,
+          createdAt: updatedIso,
+          updatedAt: updatedIso,
+        };
+      });
+
+      return {
+        items,
+        summary: {
+          active: counts?.active ?? 0,
+          failed: counts?.failed ?? 0,
+          needsReconciliation: 0,
+          succeeded: counts?.succeeded ?? 0,
+        },
+      };
+    })(),
+
+    // 6. game_postgame_media (non-idle trailer rows not already tracked by render_jobs)
+    (async (): Promise<{ items: StudioTaskItem[]; summary: StudioTaskQueueSummary }> => {
+      if (!wantsKind("render_trailer")) return { items: [], summary: emptySummary() };
+
+      const gpm = schema.gamePostgameMedia;
+      const rj = schema.renderJobs;
+      const notMirroredInRenderJobs = sql`NOT EXISTS (
+        SELECT 1 FROM ${rj}
+        WHERE ${rj.gameId} = ${gpm.gameId}
+          AND ${rj.workload} = 'trailer'
+          AND ${rj.sourceRenderVersion} = ${gpm.renderVersion}
+      )`;
+      const baseWhere = and(
+        ordinaryGameFilter(),
+        resolvedGameId ? eq(gpm.gameId, resolvedGameId) : undefined,
+        sql`${gpm.status} <> 'waiting_inputs'`,
+        notMirroredInRenderJobs,
+      );
+      const activeExpr = sql`${gpm.status} IN ('waiting_music','queued','claimed','rendering','composing','uploading')`;
+      const statusWhere = query.status === "all"
+        ? undefined
+        : query.status === "active"
+          ? activeExpr
+          : eq(gpm.status, "failed");
+      const rankExpr = sql<number>`CASE WHEN ${activeExpr} THEN 0 WHEN ${gpm.status} = 'failed' THEN 1 ELSE 2 END`;
+
+      const [rows, [counts]] = await Promise.all([
+        db
+          .select({
+            gameId: gpm.gameId,
+            status: gpm.status,
+            renderVersion: gpm.renderVersion,
+            failureCategory: gpm.failureCategory,
+            failureMessage: gpm.failureMessage,
+            createdAt: gpm.createdAt,
+            updatedAt: gpm.updatedAt,
+            gameSlug: games.slug,
+            gameTitle: episodes.title,
+          })
+          .from(gpm)
+          .innerJoin(games, eq(games.id, gpm.gameId))
+          .leftJoin(episodes, eq(episodes.gameId, games.id))
+          .where(and(baseWhere, statusWhere))
+          .orderBy(rankExpr, desc(sql`${gpm.updatedAt}::timestamptz`), desc(gpm.gameId))
+          .limit(fetchLimit),
+        db
+          .select({
+            active: sql<number>`count(*) FILTER (WHERE ${activeExpr})::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${gpm.status} = 'failed')::int`,
+            succeeded: sql<number>`count(*) FILTER (WHERE ${gpm.status} = 'ready')::int`,
+          })
+          .from(gpm)
+          .innerJoin(games, eq(games.id, gpm.gameId))
+          .where(baseWhere),
+      ]);
+
+      const items: StudioTaskItem[] = rows.map(row => {
+        const status: StudioTaskStatus = row.status === "ready"
+          ? "succeeded"
+          : row.status === "failed"
+            ? "failed"
+            : row.status === "waiting_music"
+              ? "waiting_external"
+              : row.status === "queued"
+                ? "queued"
+                : "running";
+        const pct = row.status === "ready"
+          ? 100
+          : row.status === "uploading"
+            ? 85
+            : row.status === "composing"
+              ? 65
+              : row.status === "rendering"
+                ? 40
+                : row.status === "claimed"
+                  ? 15
+                  : 0;
+        const failure = nonEmptyBounded(row.failureMessage, 2000) ?? nonEmptyBounded(row.failureCategory, 2000);
+        return {
+          id: `trailer:${row.gameId}:v${row.renderVersion}`,
+          kind: "render_trailer",
+          gameId: row.gameId,
+          gameSlug: row.gameSlug,
+          gameTitle: nonEmptyBounded(row.gameTitle, 300),
+          status,
+          target: {
+            workload: "trailer",
+            label: `Highlights Trailer v${row.renderVersion}`,
+          },
+          progress: {
+            completed: row.status === "ready" ? 1 : 0,
+            total: 1,
+            pct,
+            step: row.status,
+          },
+          costUsd: null,
+          budgetUsd: null,
+          failure,
+          retryable: row.status === "failed",
+          cancellable: false,
+          createdAt: toIsoTimestamp(row.createdAt, nowIso),
+          updatedAt: toIsoTimestamp(row.updatedAt, nowIso),
+        };
+      });
+
+      return {
+        items,
+        summary: {
+          active: counts?.active ?? 0,
+          failed: counts?.failed ?? 0,
+          needsReconciliation: 0,
+          succeeded: counts?.succeeded ?? 0,
+        },
+      };
+    })(),
+
+    // Stale pins check (only when scoped to a single game)
+    (async (): Promise<StudioStalePins> => {
+      if (!resolvedGameId) {
+        return { visualsBehind: false, audioBehind: false };
+      }
+      const pubs = schema.visualMediaPublications;
+      const tracks = schema.gameAudioTracks;
+      const [[latestVisual], [latestAudio]] = await Promise.all([
+        db
+          .select({ latest: sql<string | null>`MAX(${pubs.createdAt})` })
+          .from(pubs)
+          .where(and(eq(pubs.gameId, resolvedGameId), eq(pubs.audience, "public"))),
+        db
+          .select({ latest: sql<Date | string | null>`MAX(${tracks.updatedAt})` })
+          .from(tracks)
+          .where(and(eq(tracks.gameId, resolvedGameId), eq(tracks.status, "ready"))),
+      ]);
+
+      const latestVisualPublishedAt = latestVisual?.latest
+        ? toIsoTimestamp(latestVisual.latest, nowIso)
+        : undefined;
+      const latestAudioUpdatedAt = latestAudio?.latest
+        ? toIsoTimestamp(latestAudio.latest, nowIso)
+        : undefined;
+
+      const visualsBehind = Boolean(
+        latestVisualPublishedAt
+        && query.visualPublishedCutoff
+        && Date.parse(latestVisualPublishedAt) > Date.parse(query.visualPublishedCutoff),
+      );
+      const audioBehind = Boolean(
+        latestAudioUpdatedAt
+        && query.audioUpdatedCutoff
+        && Date.parse(latestAudioUpdatedAt) > Date.parse(query.audioUpdatedCutoff),
+      );
+
+      return {
+        visualsBehind,
+        audioBehind,
+        ...(latestVisualPublishedAt !== undefined ? { latestVisualPublishedAt } : {}),
+        ...(latestAudioUpdatedAt !== undefined ? { latestAudioUpdatedAt } : {}),
+      };
+    })(),
+  ]);
+
+  const summary = emptySummary();
+  for (const part of [renderResult, audioResult, visualResult, houseCutResult, episodeResult, trailerMediaResult]) {
+    addSummary(summary, part.summary);
+  }
+
+  const combined = [
+    ...renderResult.items,
+    ...audioResult.items,
+    ...visualResult.items,
+    ...houseCutResult.items,
+    ...episodeResult.items,
+    ...trailerMediaResult.items,
+  ].filter(item => matchesStatusFilter(item.status, query.status));
+
+  combined.sort((a, b) =>
+    statusSortRank(a.status) - statusSortRank(b.status)
+    || Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+    || b.id.localeCompare(a.id),
+  );
+
+  return {
+    tasks: combined.slice(0, query.limit),
+    summary,
+    stalePins,
+    nextCursor: null,
+  };
+}

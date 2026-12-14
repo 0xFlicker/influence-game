@@ -40,6 +40,7 @@ export type AsyncJobKind =
   | "championship_artwork"
   | "account_deletion"
   | "conversion_delivery"
+  | "render_prepare"
   | "render_dispatch"
   | "agent_visual_update"
   | "avatar_generation"

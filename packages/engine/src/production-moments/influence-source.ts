@@ -1,8 +1,8 @@
 import {twoNamesDecisionSpeechAction, TWO_NAMES_PUBLIC_DECISION_ACTIONS} from "../influence-decision-speech";
 import { INFLUENCE_BALLOT_ACTIONS } from "../influence-decision-speech";
 import { formatWalkthroughPolicy, type ViewerDecisionEvent } from "../viewer-decision-events";
-import { orderAllianceIntroductions, type AllianceIntroduction } from "../alliance-introduction-presentation";
-import { assembleProductionCatalog, type InfluenceProductionPresentation, type ProductionSource } from "./index";
+import { orderAllianceIntroductions, type AllianceIntroduction, type AllianceSessionPresentation } from "../alliance-introduction-presentation";
+import { assembleProductionCatalog, type InfluenceProductionPresentation, type ProductionMomentChapter, type ProductionSource } from "./index";
 
 /** Structured display metadata only. Legacy prose subparts stay inside this row. */
 export interface InfluenceProductionTranscript {
@@ -10,6 +10,10 @@ export interface InfluenceProductionTranscript {
   entrySequence?: number | null; firstDurableEventSequence?: number | null;
   dialogueKind?: string | null; presentationPurpose?: string;
   anonymous?: boolean; speakerPlayerId?: string | null; fromPlayerId?: string | null;
+  toPlayerIds?: readonly string[] | null;
+  roomId?: number | string | null;
+  allianceSession?: AllianceSessionPresentation;
+  huddleSessionId?: string | null;
   decisionSpeech?: { action: string; actorId: string; receiptEntrySequence?: number };
   acceptedBallot?: { voterId: string; targetId: string; purpose: "empower" | "eliminate" | "winner" };
   thinking?: string | null;
@@ -36,12 +40,96 @@ export const INFLUENCE_PRODUCTION_PHASE_ORDER = [
 ] as const;
 const FORMAT_AUTHORITY_PHASES = new Set(["VOTE", "FORMAT_MENU", "FORMAT_PICK", "FORMAT_RESOLVE"]);
 
+const INFLUENCE_CHAPTER_PHASE_LABELS: Readonly<Record<string, string>> = {
+  OPENING: "Opening",
+  INIT: "Init",
+  INTRODUCTION: "Introductions",
+  LOBBY: "Lobby",
+  MINGLE_I: "Mingle I",
+  PRE_VOTE_HUDDLE: "Pre-Vote Huddles",
+  VOTE: "Vote",
+  FORMAT_MENU: "Format Menu",
+  FORMAT_PICK: "Format Pick",
+  FORMAT_MINGLE: "Mingle",
+  FORMAT_RESOLVE: "Format Resolution",
+  WHISPER: "Whisper",
+  MINGLE: "Mingle",
+  POST_VOTE_MINGLE: "Post-Vote Mingle",
+  RUMOR: "Rumor",
+  POWER: "Power",
+  REVEAL: "Reveal",
+  PRE_COUNCIL_HUDDLE: "Pre-Council Huddles",
+  COUNCIL: "Council",
+  PLEA: "Plea",
+  ACCUSATION: "Accusation",
+  DEFENSE: "Defense",
+  DIARY_ROOM: "Diary Room",
+  OPENING_STATEMENTS: "Opening Statements",
+  JURY_QUESTIONS: "Jury Questions",
+  CLOSING_ARGUMENTS: "Closing Arguments",
+  JURY_VOTE: "Jury Vote",
+  RETROSPECTIVE: "Retrospective",
+  END: "End",
+  SUSPENDED: "Suspended",
+};
+
+function normalizeCanonicalCoord(value: number | string | null | undefined): string | undefined {
+  if (typeof value === "number") return Number.isSafeInteger(value) ? String(value) : undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  return undefined;
+}
+
+export function influenceProductionChapter(input: {
+  round: number;
+  phase: string;
+  roomId?: number | string | null;
+  huddleSessionId?: string | null;
+  allianceName?: string | null;
+}): ProductionMomentChapter {
+  const index = Number.isSafeInteger(input.round) && input.round >= 0 ? input.round : 0;
+  if (input.phase === "OPENING") {
+    return { unit: "round", index: 0, phase: "OPENING", label: "Opening" };
+  }
+  const roomId = normalizeCanonicalCoord(input.roomId);
+  const huddleSessionId = normalizeCanonicalCoord(input.huddleSessionId);
+  const phaseLabel = INFLUENCE_CHAPTER_PHASE_LABELS[input.phase] ?? input.phase;
+  const prefix = index > 0 ? `Round ${index} · ${phaseLabel}` : phaseLabel;
+  const label = huddleSessionId
+    ? `${prefix} · ${input.allianceName?.trim() || "Huddle"}`
+    : roomId
+      ? `${prefix} · ${/^\d+$/.test(roomId) ? `Room ${roomId}` : roomId}`
+      : prefix;
+  return {
+    unit: "round",
+    index,
+    phase: input.phase,
+    ...(roomId !== undefined ? { roomId } : {}),
+    ...(huddleSessionId !== undefined ? { huddleSessionId } : {}),
+    label,
+  };
+}
+
 export function isInfluenceProductionStoryDialogue(message: Pick<InfluenceProductionTranscript, "decisionSpeech" | "scope" | "acceptedBallot" | "dialogueKind" | "presentationPurpose" | "anonymous" | "speakerPlayerId" | "fromPlayerId">): boolean {
   if (message.decisionSpeech) return true;
   if (message.scope === "thinking" || message.scope === "diary") return false;
   if (message.acceptedBallot?.purpose === "winner") return false;
   if (message.dialogueKind === "house_summary" || message.presentationPurpose === "farewell" || message.acceptedBallot) return true;
   return message.scope !== "system" && Boolean(message.anonymous || message.speakerPlayerId || message.fromPlayerId);
+}
+export function isInfluenceProductionDiaryDialogue(message: Pick<InfluenceProductionTranscript, "scope" | "speakerPlayerId" | "fromPlayerId" | "toPlayerIds" | "anonymous">): boolean {
+  if (message.scope !== "diary") return false;
+  if (typeof message.speakerPlayerId === "string" && message.speakerPlayerId.length > 0) return true;
+  if (message.speakerPlayerId === null) {
+    if (Array.isArray(message.toPlayerIds) && message.toPlayerIds.length > 0) return true;
+    return typeof message.fromPlayerId === "string" && message.fromPlayerId.startsWith("House ->");
+  }
+  if (typeof message.fromPlayerId === "string" && message.fromPlayerId.length > 0) {
+    return message.fromPlayerId !== "House";
+  }
+  return false;
 }
 export function isInfluenceProductionSocialTranscript(message: Pick<InfluenceProductionTranscript, "decisionSpeech" | "phase" | "presentationPurpose" | "dialogueKind">): boolean {
   if (message.decisionSpeech) return !INFLUENCE_BALLOT_ACTIONS.has(message.decisionSpeech.action) && message.decisionSpeech.action !== "format-ballot";
@@ -82,11 +170,17 @@ export function buildInfluenceProductionSources(input: {
   attachTwoNamesSpeech?: boolean;
   /** Older frozen selections may explicitly name a walkthrough for a repeat pick. */
   keepRepeatedWalkthroughs?: boolean;
+  /** Frozen v3-v10 snapshots omit canonical chapter metadata from hashed catalogs. */
+  includeChapters?: boolean;
+  /** Frozen v3-v10 snapshots omit Influence Diary Room moments from hashed catalogs. */
+  includeDiary?: boolean;
   transcripts: readonly InfluenceProductionTranscript[];
   frames: readonly InfluenceProductionFrame[];
   thoughts?: readonly InfluenceProductionThought[];
 }): ProductionSource[] {
   if (input.gameKernel !== "classic" && input.gameKernel !== "format") throw new Error("Invalid Influence production kernel");
+  const includeChapters = input.includeChapters !== false;
+  const includeDiary = input.includeDiary !== false;
   const frames = [...input.frames].sort((a, b) => a.sequence - b.sequence);
   const needsWalkthrough = formatWalkthroughPolicy(frames.flatMap(frame => frame.viewerDecisionEvent ? [frame.viewerDecisionEvent] : []));
   const frameBySequence = new Map<number, InfluenceProductionFrame>();
@@ -99,7 +193,15 @@ export function buildInfluenceProductionSources(input: {
   }
   const rows: SourceRow[] = [];
   let serial = 0;
-  const append = (source: ProductionSource, round: number, phase: string, sequence: number | null, lane: SourceRow["lane"], summary = false) => rows.push({ source, round, phase, sequence, lane, summary, serial: serial++ });
+  const append = (
+    source: ProductionSource, round: number, phase: string, sequence: number | null, lane: SourceRow["lane"], summary = false,
+    chapterCoord?: { roomId?: number | string | null; huddleSessionId?: string | null; allianceName?: string | null },
+  ) => {
+    const withChapter: ProductionSource = includeChapters
+      ? { ...source, chapter: influenceProductionChapter({ round, phase, ...chapterCoord }) }
+      : source;
+    rows.push({ source: withChapter, round, phase, sequence, lane, summary, serial: serial++ });
+  };
   const transcripts = orderAllianceIntroductions([...input.transcripts].sort((a, b) => a.timestamp - b.timestamp || (typeof a.id === "number" && typeof b.id === "number" ? a.id - b.id : String(a.id).localeCompare(String(b.id)))));
   const byEntrySequence = new Map(transcripts.map(row => [row.entrySequence, row]));
   const transcriptIds = new Set<string>();
@@ -120,8 +222,11 @@ export function buildInfluenceProductionSources(input: {
           : event.type === "format.resolved" && ["format-tiebreak", "format-two-names-tiebreak"].includes(speech.action) && event.payload.tiebreakerId === speech.actorId;
       })) continue;
     }
-    if (!isInfluenceProductionStoryDialogue(message) || input.gameKernel === "format" && !isInfluenceProductionSocialTranscript(message)) continue;
-    const token = message.anonymous ? undefined : message.speakerPlayerId ?? message.fromPlayerId ?? undefined;
+    const isDiary = includeDiary && isInfluenceProductionDiaryDialogue(message);
+    if (!isDiary && (!isInfluenceProductionStoryDialogue(message) || input.gameKernel === "format" && !isInfluenceProductionSocialTranscript(message))) continue;
+    const isDiaryHousePrompt = isDiary && (message.speakerPlayerId === null
+      || (message.speakerPlayerId === undefined && typeof message.fromPlayerId === "string" && (message.fromPlayerId === "House" || message.fromPlayerId.startsWith("House ->"))));
+    const token = message.anonymous || isDiaryHousePrompt ? undefined : message.speakerPlayerId ?? message.fromPlayerId ?? undefined;
     const roster = frames.find(frame => frame.round === message.round)?.players ?? [];
     const named = roster.filter(player => player.name === token);
     const actorId = token ? roster.find(player => player.id === token)?.id ?? (named.length === 1 ? named[0]!.id : token) : undefined;
@@ -130,12 +235,18 @@ export function buildInfluenceProductionSources(input: {
       || message.phase !== "RETROSPECTIVE" && message.retrospectiveSource) throw new Error("Retrospective dialogue requires exact canonical provenance");
     const anchor = message.allianceIntroduction ? byEntrySequence.get(message.allianceIntroduction.beforeEntrySequence) : undefined;
     const sequence = anchor?.firstDurableEventSequence ?? message.retrospectiveSource?.eventSequence ?? message.firstDurableEventSequence ?? latestFrame?.sequence ?? null;
+    const huddleSessionId = message.allianceIntroduction?.sessionId ?? message.allianceSession?.sessionId ?? message.huddleSessionId ?? undefined;
+    const allianceName = message.allianceIntroduction?.allianceName ?? message.allianceSession?.allianceName ?? undefined;
     append({ kind: "influence-transcript", transcriptId: String(message.id), order: { anchor: 0, offset: 0 },
-      presentation: message.acceptedBallot ? "ballot" : actorId || message.anonymous ? "speech" : "scene",
-      ...(message.acceptedBallot ? { ballot: { voterId: message.acceptedBallot.voterId, purpose: message.acceptedBallot.purpose } } : {}),
-      ...(actorId ? { actorId } : {}), thinking: actorId ? message.thinking : undefined, defaultThinking: Boolean(actorId),
+      presentation: isDiary ? "diary" : message.acceptedBallot ? "ballot" : actorId || message.anonymous ? "speech" : "scene",
+      ...(!isDiary && message.acceptedBallot ? { ballot: { voterId: message.acceptedBallot.voterId, purpose: message.acceptedBallot.purpose } } : {}),
+      ...(actorId ? { actorId } : {}), thinking: actorId ? message.thinking : undefined, defaultThinking: !isDiary && Boolean(actorId),
       ...(message.retrospectiveSource ? { retrospectiveSource: message.retrospectiveSource } : {}),
-    }, message.round, message.phase, sequence, "classic", message.dialogueKind === "house_summary");
+    }, message.round, message.phase, sequence, "classic", message.dialogueKind === "house_summary", {
+      roomId: message.roomId,
+      huddleSessionId,
+      allianceName,
+    });
   }
 
   const releases = new Map<number, number>();
@@ -287,25 +398,33 @@ export function buildInfluenceProductionSources(input: {
   rows.sort(compareRows);
   const result: ProductionSource[] = [];
   let previous: SourceRow | undefined, summarized = false;
+  const isBridgeSideChannel = (item: ProductionSource): boolean =>
+    item.kind === "influence-thinking" || (item.kind === "influence-transcript" && item.presentation === "diary");
   for (const [index, row] of rows.entries()) {
     const source = { ...row.source, order: { anchor: index + 1, offset: 1 } };
-    const isThought = source.kind === "influence-thinking";
-    if (!isThought && previous && (previous.round !== row.round || previous.phase !== row.phase)) {
+    const sideChannel = isBridgeSideChannel(source);
+    if (!sideChannel && previous && (previous.round !== row.round || previous.phase !== row.phase)) {
       if (!summarized) {
         const primary = assembleProductionCatalog({ gameId: input.gameId, gameKind: "influence", audience: "public", sources: [source] }).moments.find(m => m.kind !== "thinking");
         if (!primary || primary.source.kind === "influence-bridge") throw new Error("House bridge has no supported following source");
         let first = index;
-        while (first > 0 && rows[first - 1]!.source.kind === "influence-thinking" && rows[first - 1]!.round === row.round && rows[first - 1]!.phase === row.phase) first--;
-        result.push({ kind: "influence-bridge", following: primary.source, followingPart: primary.part, order: { anchor: first + 1, offset: 0 } });
+        while (first > 0 && isBridgeSideChannel(rows[first - 1]!.source) && rows[first - 1]!.round === row.round && rows[first - 1]!.phase === row.phase) first--;
+        result.push({
+          kind: "influence-bridge", following: primary.source, followingPart: primary.part, order: { anchor: first + 1, offset: 0 },
+          ...(includeChapters ? { chapter: influenceProductionChapter({ round: row.round, phase: row.phase }) } : {}),
+        });
       }
       summarized = false;
     }
     result.push(source);
-    if (!isThought) { if (row.summary) summarized = true; previous = row; }
+    if (!sideChannel) { if (row.summary) summarized = true; previous = row; }
   }
   // Fail ambiguous descriptors at their owner before either API or web uses them.
   if (result.some(source => source.kind !== "influence-thinking"))
-    result.unshift({kind: "opening", gameKind: "influence", order: {anchor: 0, offset: 0}});
+    result.unshift({
+      kind: "opening", gameKind: "influence", order: { anchor: 0, offset: 0 },
+      ...(includeChapters ? { chapter: influenceProductionChapter({ round: 0, phase: "OPENING" }) } : {}),
+    });
   assembleProductionCatalog({ gameId: input.gameId, gameKind: "influence", audience: "public", sources: result });
   return result.sort((a, b) => a.order.anchor - b.order.anchor || a.order.offset - b.order.offset);
 }

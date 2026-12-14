@@ -217,8 +217,8 @@ async function operator(role: string) {
   const token = await createSessionToken(id, { roles: [role], permissions: ["view_admin", "start_game"] });
   return { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 }
-test.each(["producer", "sysop"])("Production endpoints authorize current %s roles and reject revoked session claims", async role => {
-  const headers = await operator(role), app = createVisualReplayProductionRoutes(db), root = `/api/admin/production/games/${gameId}/visual`;
+test("Production endpoints authorize current producer role and reject revoked claims and non-producer sysop/admin roles", async () => {
+  const headers = await operator("producer"), app = createVisualReplayProductionRoutes(db), root = `/api/admin/production/games/${gameId}/visual`;
   expect((await app.request(root)).status).toBe(401);
   const read = await app.request(root, { headers }); expect(read.status).toBe(200); expect(read.headers.get("cache-control")).toBe("private, no-store");
   await db.insert(schema.games).values({ id: "not-completed", slug: "waiting-game", status: "waiting", config: "{}" });
@@ -234,12 +234,20 @@ test.each(["producer", "sysop"])("Production endpoints authorize current %s role
   expect((await app.request(`${root}/missing`, { method: "POST", headers, body: JSON.stringify({ key: preview.key, previewHash: preview.previewHash, requestId: "authorized" }) })).status).toBe(200);
   const [artifact] = await loadPayloads(db.select().from(schema.visualArtifacts));
   expect((await app.request(`${root}/evidence/artifact/${artifact!.id}`, { headers })).status).toBe(200);
-  await db.delete(schema.userRoles).where(eq(schema.userRoles.roleId, role));
+  const artifactBytes = await app.request(`${root}/artifacts/${artifact!.id}`, { headers });
+  expect(artifactBytes.status).toBe(200);
+  expect(artifactBytes.headers.get("cache-control")).toBe("private, max-age=3600, immutable");
+  const sysopHeaders = await operator("sysop");
+  for (const path of [root, "/api/admin/production/library", `${root}/evidence/artifact/${artifact!.id}`, `${root}/artifacts/${artifact!.id}`]) {
+    expect((await app.request(path, { headers: sysopHeaders })).status).toBe(403);
+  }
+  expect((await app.request(`${root}/missing`, { method: "POST", headers: sysopHeaders, body: JSON.stringify({ key: preview.key, previewHash: preview.previewHash, requestId: "sysop-denied" }) })).status).toBe(403);
+  await db.delete(schema.userRoles).where(eq(schema.userRoles.roleId, "producer"));
   for (const path of [root, "/api/admin/production/library", `${root}/evidence/artifact/${artifact!.id}`]) expect((await app.request(path, { headers })).status).toBe(403);
   expect((await app.request(`${root}/missing`, { method: "POST", headers, body: JSON.stringify({ key: preview.key, previewHash: preview.previewHash, requestId: "revoked" }) })).status).toBe(403);
   expect((await readVisualMedia(db, gameId)).jobs).toHaveLength(1);
 });
-test("ordinary admin permissions cannot operate the Producer/Sysop panel", async () => {
+test("ordinary admin permissions cannot operate the Producer panel", async () => {
   const headers = await operator("admin"), app = createVisualReplayProductionRoutes(db);
   expect((await app.request("/api/admin/production/library", { headers })).status).toBe(403);
   expect((await app.request(`/api/admin/production/games/${gameId}/visual/missing`, { method: "POST", headers, body: "{}" })).status).toBe(403);
@@ -345,7 +353,7 @@ test("producer MCP generates and reviews media, publishes the exact version, and
   expect((await call("order_production_render", order, ordinary)).body.error?.message).toBe("Unknown or unauthorized MCP tool");
   const ordered = await read<{job: {id: string; state: string}}>("order_production_render", order);
   expect(ordered.job.state).toBe("queued");
-  const frozen = await readJson((await renderJob(db, ordered.job.id)).input);
+  const frozen = await readJson((await renderJob(db, ordered.job.id)).input!);
   if (!("preparation" in frozen)) throw new Error("Expected Studio export preparation");
   expect(frozen.preparation.descriptor.recordings).toHaveLength(1);
   expect(frozen.preparation.descriptor.sourceSnapshot).toMatchObject({mediaReferences: {sceneIds: [job.sceneId]}});
